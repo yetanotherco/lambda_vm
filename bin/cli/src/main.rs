@@ -1101,17 +1101,6 @@ fn check_levels_choices(args: &clap::ArgMatches) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-struct BlockLevelsFile {
-    magic: [u8; 8],
-    statement: prover::block_whir::OwnedBlockStatement,
-    last_level: Vec<u8>,
-}
-
-impl BlockLevelsFile {
-    const MAGIC: [u8; 8] = *b"LVBLOCK1";
-}
-
 fn report_block_levels(result: Result<(), String>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -1129,21 +1118,15 @@ fn cmd_prove_block_levels(
     time: bool,
     digest: bool,
 ) -> Result<(), String> {
-    use prover::lfm::last_level::{LAST_WIRE_DEFAULT, last_level_file};
-    use prover::lfm::levels::{DEFAULT_BLOCK_LAST, prove_blake3_block_levels};
+    use prover::lfm::levels::prove_blake3_block_levels;
+    use prover::lfm::levels_file::BlockLevelsFile;
 
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
     let run =
         prove_blake3_block_levels(&elf, &input).map_err(|e| format!("Block proof failed: {e}"))?;
-    let last = run.proofs.last().ok_or("Block proof has no last level")?;
-    let file = BlockLevelsFile {
-        magic: BlockLevelsFile::MAGIC,
-        statement: run.base_proof.statement().to_owned(),
-        last_level: last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)?,
-    };
-    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&file)
-        .map_err(|e| format!("Failed to serialize the block proof: {e}"))?;
+    let file = BlockLevelsFile::of_run(&run)?;
+    let bytes = file.to_bytes()?;
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
@@ -1166,17 +1149,13 @@ fn cmd_prove_block_levels(
 }
 
 fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), String> {
-    use prover::lfm::levels::verify_blake3_block_levels_file;
+    use prover::lfm::levels_file::BlockLevelsFile;
 
     let bytes = read_aligned_file(proof).map_err(|e| format!("Failed to read block proof: {e}"))?;
-    let file = rkyv::from_bytes::<BlockLevelsFile, rkyv::rancor::Error>(&bytes)
-        .map_err(|e| format!("Failed to read the block proof: {e}"))?;
-    if file.magic != BlockLevelsFile::MAGIC {
-        return Err("the block proof has no BLAKE3 levels file header".into());
-    }
+    let file = BlockLevelsFile::from_bytes(&bytes)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let start = Instant::now();
-    verify_blake3_block_levels_file(&elf, file.statement.view(), &file.last_level)
+    file.verify(&elf)
         .map_err(|e| format!("Verification failed: {e}"))?;
     eprintln!("Verification succeeded!");
     println!("Output: {}", hex(&file.statement.public_output));

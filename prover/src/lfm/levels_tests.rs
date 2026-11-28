@@ -3060,20 +3060,14 @@ fn rta_a_real_block_through_its_levels() {
         Err(_) | Ok("b3") => WlfmFamily::B3,
         Ok(other) => panic!("RTA_FAMILY is p1 or b3, not {other}"),
     };
-    if family == WlfmFamily::B3 {
-        use crate::zf_format::ZfFormat;
-        let zf = super::levels::blake3_levels_zf(
-            ZfFormat::from_env().expect("the environment's format"),
-        );
-        zf.check_leaves().expect("leaves");
-        zf.check_trees().expect("trees");
-        ZfFormat::install(zf).expect("install the format");
-    }
-    let mut cfg = WhirTreeConfig::from_env_for_levels(family).unwrap_or_else(|e| panic!("{e}"));
-    if family == WlfmFamily::B3 {
-        cfg.format.group = multilinear::whir_chain::GroupFold::Indexed;
-        assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
-    }
+    // The BLAKE3 setup is shared with the test that holds it to the CLI's
+    // format (`default_block_tests::the_timing_harness_proves_the_default_format`).
+    let cfg = match family {
+        WlfmFamily::B3 => super::default_block_tests::rta_blake3_config(),
+        WlfmFamily::P1 => {
+            WhirTreeConfig::from_env_for_levels(family).unwrap_or_else(|e| panic!("{e}"))
+        }
+    };
     let beside = std::env::var("RTA_BESIDE").map_or(true, |v| v.trim() != "0");
     let build_beside =
         std::env::var("RTA_BUILD_BESIDE").map_or(family == WlfmFamily::B3, |v| v.trim() == "1");
@@ -5240,8 +5234,16 @@ fn the_pinned_blake3_base_and_both_levels_verify_at_test_security() {
         super::last_level::LAST_WIRE_DEFAULT,
     )
     .expect("the split-memory FRI proof has a last-level file");
-    super::levels::verify_blake3_block_levels_file(&elf, run.base_proof.statement(), &file)
-        .expect_err("the CLI verifier refuses split-memory FRI");
+    let refused =
+        super::levels::verify_blake3_block_levels_file(&elf, run.base_proof.statement(), &file)
+            .expect_err("the CLI verifier refuses split-memory FRI");
+    // A split-memory statement's tables are not the word format's: the
+    // default verifier's frame refuses it (its first page table at the split
+    // format's height, not PAGE_W's) before any proof byte is read.
+    assert!(
+        refused.starts_with("statement: ") && refused.contains("a PAGE_W table is 2^"),
+        "the frame names the table it refused: {refused}"
+    );
 }
 
 /// ★ A public entry accepts: a small block with a keccak call (`test_keccak`,

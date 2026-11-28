@@ -1,0 +1,1527 @@
+//! The default block pipeline: [`super::levels::prove_blake3_block_levels`],
+//! the CLI's file ([`BlockLevelsFile`]) and
+//! [`super::levels::verify_blake3_block_levels_file`].
+//!
+//! - The format both entries name, pinned constant by constant, and the
+//!   statement tag byte for byte, so a change of any constant fails a test by
+//!   name.
+//! - The timing harness's default format is that format.
+//! - At the test posture, an honest small block is proved by the default
+//!   prover, written and read as the CLI does, and accepted; every tamper of
+//!   the verifier's input (the last level's values and bytes, its header, the
+//!   outer file, each statement field) is refused by name.
+//! - Box tier: a proof made with ONE constant changed in the prover alone is
+//!   refused by the default verifier ([`MUTANTS`]).
+//!
+//! Every entry that installs the process format runs in a process of its own:
+//! a parent test starts this binary again on one child test, under an
+//! environment scrubbed of the format words ([`child`]).
+
+use super::last_level::{LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, last_level_file};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, blake3_block_format};
+use super::levels_file::BlockLevelsFile;
+use super::wlfm::WlfmFamily;
+use crate::block_whir::BlockFormat;
+use stark::proof::options::BaseFormat;
+
+/// The environment words a child's environment is scrubbed of: every format
+/// word of the block, its levels and the timing harness, so a box's own words
+/// cannot move what a child proves or checks.
+const SCRUBBED_PREFIXES: [&str; 9] = [
+    "LAMBDA_VM_ZF_",
+    "BLOCK_WHIR_",
+    "LAMBDA_VM_B3_BASE_",
+    "LAMBDA_VM_WHIR_",
+    "LAMBDA_VM_LAST_LEVEL_",
+    "LAMBDA_VM_LFM_",
+    "LAMBDA_VM_LEVELS_",
+    "LFM_WHIR_",
+    "RTA_",
+];
+
+/// Run the child test `name` of this binary in a process of its own, its
+/// environment scrubbed ([`SCRUBBED_PREFIXES`]) and then `env` set. Returns
+/// whether it passed, and its stdout and stderr.
+fn child(name: &str, env: &[(&str, String)]) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+    cmd.args([
+        "--exact",
+        name,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    for (word, _) in std::env::vars_os() {
+        if let Some(word) = word.to_str()
+            && SCRUBBED_PREFIXES.iter().any(|p| word.starts_with(p))
+        {
+            cmd.env_remove(word);
+        }
+    }
+    for (word, value) in env {
+        cmd.env(word, value);
+    }
+    let out = cmd.output().expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (
+        out.status.success() && stdout.contains("1 passed"),
+        stdout,
+        stderr,
+    )
+}
+
+/// Every field of a block format by name, each as its `Debug` text: the
+/// fields of the format and of its WHIR format, destructured with no rest
+/// pattern, so a field added to either fails to compile here until it is
+/// compared.
+fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
+    let BlockFormat {
+        zf,
+        group_polys,
+        b3_rounds,
+        max_groups,
+        prepared,
+        leaf_scale,
+        leaf_query,
+        argue,
+        group,
+        keccak_rnd,
+        memw_aligned,
+        registers,
+        memory,
+        ecdas,
+        page_run_log2,
+    } = f;
+    let crate::zf_format::ZfFormat {
+        cap,
+        whir_cap,
+        fri,
+        one_row,
+        whir_folds,
+        whir_stack,
+        whir_grind,
+        whir_grind_bits,
+        whir_blowup,
+        whir_leaves,
+        whir_trees,
+        lfm_merge,
+        base,
+    } = zf;
+    vec![
+        ("zf.cap", format!("{cap:?}")),
+        ("zf.whir_cap", format!("{whir_cap:?}")),
+        ("zf.fri", format!("{fri:?}")),
+        ("zf.one_row", format!("{one_row:?}")),
+        ("zf.whir_folds", format!("{whir_folds:?}")),
+        ("zf.whir_stack", format!("{whir_stack:?}")),
+        ("zf.whir_grind", format!("{whir_grind:?}")),
+        ("zf.whir_grind_bits", format!("{whir_grind_bits:?}")),
+        ("zf.whir_blowup", format!("{whir_blowup:?}")),
+        ("zf.whir_leaves", format!("{whir_leaves:?}")),
+        ("zf.whir_trees", format!("{whir_trees:?}")),
+        ("zf.lfm_merge", format!("{lfm_merge:?}")),
+        ("zf.base", format!("{base:?}")),
+        ("group_polys", format!("{group_polys:?}")),
+        ("b3_rounds", format!("{b3_rounds:?}")),
+        ("max_groups", format!("{max_groups:?}")),
+        ("prepared", format!("{prepared:?}")),
+        ("leaf_scale", format!("{leaf_scale:?}")),
+        ("leaf_query", format!("{leaf_query:?}")),
+        ("argue", format!("{argue:?}")),
+        ("group", format!("{group:?}")),
+        ("keccak_rnd", format!("{keccak_rnd:?}")),
+        ("memw_aligned", format!("{memw_aligned:?}")),
+        ("registers", format!("{registers:?}")),
+        ("memory", format!("{memory:?}")),
+        ("ecdas", format!("{ecdas:?}")),
+        ("page_run_log2", format!("{page_run_log2:?}")),
+    ]
+}
+
+/// `a` and `b` field for field ([`format_fields`]): the first field that
+/// differs, by name, or `None`.
+fn first_difference(a: &BlockFormat, b: &BlockFormat) -> Option<String> {
+    format_fields(a)
+        .into_iter()
+        .zip(format_fields(b))
+        .find(|((_, x), (_, y))| x != y)
+        .map(|((name, x), (_, y))| format!("{name}: {x} against {y}"))
+}
+
+/// ★ The default block's format, constant by constant: the fields of
+/// [`blake3_block_format`] (every one named, so a new field fails to compile
+/// until it is pinned here), the statement tag it gives, the process cells it
+/// refuses off their values (the BLAKE3 base's cap, final polynomial and
+/// local lookups), the last level's format and file, the chain's stop, the
+/// levels' rate, group size and chunk cap, the statement's caps and the
+/// security target. A silent change of any of them fails here by name.
+#[test]
+fn the_default_block_format_is_pinned_constant_by_constant() {
+    let f = blake3_block_format().expect("the default format");
+    assert_eq!(f.zf.base, BaseFormat::B3_WHIR, "the 7-round BLAKE3 base");
+    let golden: [(&str, &str); 27] = [
+        ("zf.cap", "Auto"),
+        ("zf.whir_cap", "Auto"),
+        ("zf.fri", "Dp"),
+        ("zf.one_row", "Off"),
+        ("zf.whir_folds", "First(FirstFold(6))"),
+        ("zf.whir_stack", "StackVars(27)"),
+        ("zf.whir_grind", "Query"),
+        ("zf.whir_grind_bits", "18"),
+        ("zf.whir_blowup", "2"),
+        ("zf.whir_leaves", "Coset"),
+        ("zf.whir_trees", "One"),
+        ("zf.lfm_merge", "true"),
+        ("zf.base", &format!("{:?}", BaseFormat::B3_WHIR)),
+        ("group_polys", "4"),
+        ("b3_rounds", "Whir { shrink: 3, caps_by_q: true }"),
+        ("max_groups", "1024"),
+        ("prepared", "true"),
+        ("leaf_scale", "DoubledOneTop"),
+        ("leaf_query", "Lean"),
+        (
+            "argue",
+            "Batched { bin_log_cells: 26, pack: Chunks { tree_log_cells: 22 }, ladder: Double }",
+        ),
+        ("group", "Indexed"),
+        ("keccak_rnd", "LeanLocal"),
+        ("memw_aligned", "Limbs"),
+        ("registers", "InRow"),
+        ("memory", "Words"),
+        ("ecdas", "Halves"),
+        ("page_run_log2", "4"),
+    ];
+    let fields = format_fields(&f);
+    assert_eq!(fields.len(), golden.len(), "every field has a golden");
+    let wrong: Vec<String> = fields
+        .iter()
+        .zip(golden)
+        .filter_map(|((name, got), (want_name, want))| {
+            assert_eq!(*name, want_name, "the goldens in field order");
+            (got != want).then(|| format!("{name}: {got}, pinned {want}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "the default format moved: {wrong:#?}");
+    assert_eq!(
+        String::from_utf8(crate::block_whir::block_format_tag(&f)).expect("an ASCII tag"),
+        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2/B3R7/C8/F9/G4/W3/Cq/L2/LL1",
+        "the default block's statement tag"
+    );
+    assert!(
+        f.local_lookups(),
+        "KECCAK_RND's byte lookups argued per group"
+    );
+
+    // The BLAKE3 base's process cells: the verifier refuses a process off
+    // these values (`check_process_format`).
+    assert_eq!(crate::block_whir::b3_base_cap_setting(None), Ok(8));
+    assert_eq!(
+        format!("{:?}", crate::block_whir::b3_base_final_setting(None)),
+        "Ok(Vars(9))"
+    );
+    // `black_box`: the constant is what is pinned.
+    assert!(
+        std::hint::black_box(crate::block_whir::B3_BASE_LOCAL_DEFAULT),
+        "local lookups on"
+    );
+    assert!(
+        !std::hint::black_box(super::chunking::HASH_SPLIT_DEFAULT),
+        "no LFM_HASH split"
+    );
+
+    // The chain and its last level.
+    assert_eq!(LevelStop::DEFAULT, LevelStop::Levels(2));
+    assert_eq!(
+        DEFAULT_BLOCK_LAST,
+        LastLevel {
+            evaluated: true,
+            first_fold: Some(4),
+            final_poly: multilinear::whir_chain::FinalPoly::Vars(9),
+        }
+    );
+    assert_eq!(DEFAULT_BLOCK_LAST.code(), Some(7));
+    assert_eq!(format!("{LAST_WIRE_DEFAULT:?}"), "Dedup");
+    assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
+    assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
+    assert_eq!(LAST_FILE_HEADER, 7);
+    assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK1");
+    assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");
+    assert_eq!(super::wlfm::WLFM_GROUP_POLYS, 4);
+    assert_eq!(super::wlfm::WLFM_CHUNK_LOG, 22);
+
+    // What a statement may state.
+    assert_eq!(crate::block_whir::BLOCK_MAX_GROUPS, 1024);
+    assert_eq!(crate::block_whir::BLOCK_MAX_TABLES, 1 << 16);
+    assert_eq!(crate::block_whir::BLOCK_MAX_TABLE_VARS, 27);
+
+    // The security target, and at production the base chain's round-0
+    // queries and grind at its tallest stack.
+    assert_eq!(crate::multilinear_prove::CHAIN_SECURITY_BITS, 128);
+    if !crate::security_posture::TEST_POSTURE {
+        let config = f.chain_config(&[(1, 27)]);
+        assert_eq!((config.num_queries, config.grind.query), (229, 18));
+    }
+}
+
+/// The CLI's prover and verifier name one format: both default entries take
+/// [`blake3_block_format`], the last level's format and encoding the file
+/// carries are the constants pinned above, and the CLI writes and reads its
+/// file through [`BlockLevelsFile`] alone. Read from the source.
+#[test]
+fn the_default_entries_and_the_cli_name_one_format() {
+    let levels = include_str!("levels.rs");
+    let body = |src: &str, name: &str| -> String {
+        let at = src
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("defines {name}"));
+        let rest = &src[at..];
+        let end = rest.find("\n}\n").expect("a body's end");
+        rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    for (entry, calls) in [
+        (
+            "verify_blake3_block_levels_file",
+            &[
+                "read_last_level_file(file, DEFAULT_BLOCK_LAST)?",
+                "&blake3_block_format()?",
+                "DEFAULT_BLOCK_FAMILY",
+                "LevelStop::DEFAULT",
+                "DEFAULT_BLOCK_LAST",
+                "CapMux::Packed",
+            ][..],
+        ),
+        (
+            "prove_blake3_block_levels",
+            &[
+                "let format = blake3_block_format()?;",
+                "check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;",
+                "LevelStop::DEFAULT",
+            ][..],
+        ),
+    ] {
+        let b = body(levels, entry);
+        for call in calls {
+            assert!(b.contains(call), "{entry} must contain `{call}`");
+        }
+    }
+    let file = include_str!("levels_file.rs");
+    assert!(
+        body(file, "of_run")
+            .contains("last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)?"),
+        "the file holds the default last level in the default encoding"
+    );
+    let cli = include_str!("../../../bin/cli/src/main.rs");
+    let prove = body(cli, "cmd_prove_block_levels");
+    for call in [
+        "prove_blake3_block_levels(&elf, &input)",
+        "BlockLevelsFile::of_run(&run)?",
+        "file.to_bytes()?",
+    ] {
+        assert!(prove.contains(call), "prove-block must contain `{call}`");
+    }
+    let verify = body(cli, "cmd_verify_block_levels");
+    for call in ["BlockLevelsFile::from_bytes(&bytes)?", "file.verify(&elf)"] {
+        assert!(verify.contains(call), "verify-block must contain `{call}`");
+    }
+}
+
+/// The timing harness's BLAKE3 setup (`rta_a_real_block_through_its_levels`):
+/// the environment's WHIR format moved onto the BLAKE3 levels' base and
+/// installed as the process format, the tree's configuration read for the
+/// levels, and each group's runs opened as one chain. Installs the process
+/// format: a test calling it runs in a process of its own.
+pub(super) fn rta_blake3_config() -> super::whir_block_tree::WhirTreeConfig {
+    use crate::zf_format::ZfFormat;
+    let zf =
+        super::levels::blake3_levels_zf(ZfFormat::from_env().expect("the environment's format"));
+    zf.check_leaves().expect("leaves");
+    zf.check_trees().expect("trees");
+    ZfFormat::install(zf).expect("install the format");
+    let mut cfg = super::whir_block_tree::WhirTreeConfig::from_env_for_levels(WlfmFamily::B3)
+        .unwrap_or_else(|e| panic!("{e}"));
+    cfg.format.group = multilinear::whir_chain::GroupFold::Indexed;
+    assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
+    cfg
+}
+
+/// ★ The timing harness proves the CLI's format: in a process with no format
+/// word set, the harness's BLAKE3 format ([`rta_blake3_config`]) is
+/// [`blake3_block_format`] field for field, under the same base options,
+/// last level, cap check and share form the default prover requires. So a
+/// harness timing and a `prove-block` run prove the same bytes' format, and
+/// the two cannot drift apart silently.
+#[test]
+fn the_timing_harness_proves_the_default_format() {
+    let (ok, stdout, stderr) = child(
+        "lfm::default_block_tests::the_timing_harness_format_in_its_own_process",
+        &[("DEFAULT_BLOCK_CHILD", "harness".to_string())],
+    );
+    assert!(ok, "the harness's format child:\n{stdout}\n{stderr}");
+}
+
+/// Run by [`the_timing_harness_proves_the_default_format`].
+#[test]
+#[ignore = "run in a process of its own by the_timing_harness_proves_the_default_format"]
+fn the_timing_harness_format_in_its_own_process() {
+    assert_eq!(
+        std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+        Ok("harness"),
+        "run by its parent"
+    );
+    let cfg = rta_blake3_config();
+    let cli = blake3_block_format().expect("the default format");
+    assert_eq!(
+        first_difference(&cfg.format, &cli),
+        None,
+        "the harness's format and the CLI's"
+    );
+    assert_eq!(
+        crate::block_whir::block_format_tag(&cfg.format),
+        crate::block_whir::block_format_tag(&cli)
+    );
+    assert_eq!(
+        format!("{:?}", super::proof::block_base_options()),
+        format!("{:?}", super::proof::block_base_options_under(&cli.zf)),
+        "the harness's base options and the CLI's"
+    );
+    assert_eq!(
+        super::last_level::last_level(WlfmFamily::B3),
+        Ok(DEFAULT_BLOCK_LAST)
+    );
+    assert_eq!(super::last_level::last_wire(), Ok(LAST_WIRE_DEFAULT));
+    assert_eq!(
+        super::merkle_cap::cap_mux(),
+        super::merkle_cap::CapMux::Packed
+    );
+    assert!(super::whir_block::share_inverse());
+}
+
+/// What a verification of a changed input said: accepted, or refused with
+/// its text.
+fn verdict(r: Result<(), String>) -> String {
+    match r {
+        Ok(()) => "ACCEPTED".to_string(),
+        Err(e) => format!("REFUSED: {e}"),
+    }
+}
+
+/// `file` with its statement changed by `edit`.
+#[cfg(feature = "test-security")]
+fn with_statement(
+    file: &BlockLevelsFile,
+    edit: impl FnOnce(&mut crate::block_whir::OwnedBlockStatement),
+) -> BlockLevelsFile {
+    let mut file = file.clone();
+    edit(&mut file.statement);
+    file
+}
+
+/// `file` with its last level's bytes changed by `edit`.
+#[cfg(feature = "test-security")]
+fn with_last_level(file: &BlockLevelsFile, edit: impl FnOnce(&mut Vec<u8>)) -> BlockLevelsFile {
+    let mut file = file.clone();
+    edit(&mut file.last_level);
+    file
+}
+
+/// The ELF the default block's accept test proves: a small block whose
+/// statement has an output to tamper (four committed bytes).
+const ACCEPT_GUEST: &str = "test_commit_4";
+
+/// ★ The default entries accept their own file, and refuse every tamper of
+/// the verifier's input by name. At the test posture, in a process of its
+/// own (the default prover installs the process format): a small block
+/// proved by [`super::levels::prove_blake3_block_levels`], written as
+/// `prove-block` writes it and read as `verify-block` reads it
+/// ([`BlockLevelsFile`]), is accepted by
+/// [`super::levels::verify_blake3_block_levels_file`]; then, sharing that one
+/// proof:
+/// - one value of the last level's proof changed (a public word, a root's
+///   byte) and its bytes re-encoded, and one byte of its body flipped;
+/// - the last level's header: its magic, version 2, format 6, encoding 3, a
+///   trailing byte, every truncation of the header; the outer file's magic
+///   and a truncated archive;
+/// - each statement field: an output byte, a height, a count, two groups
+///   swapped, the private input's page count, a page range, a word count, a
+///   non-zero fused pair, and 1,025 groups.
+///
+/// Each refusal's text is asserted, so a change that makes the entry refuse
+/// everything, or refuse at another check, fails here.
+#[cfg(feature = "test-security")]
+#[test]
+fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
+    let (ok, stdout, stderr) = child(
+        "lfm::default_block_tests::the_default_block_entry_in_its_own_process",
+        &[("DEFAULT_BLOCK_CHILD", "accept".to_string())],
+    );
+    for line in stdout.lines() {
+        if let Some(at) = line.find("DEFAULT BLOCK") {
+            println!("{}", &line[at..]);
+        }
+    }
+    assert!(ok, "the default block's child:\n{stdout}\n{stderr}");
+}
+
+/// Run by [`the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper`].
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
+fn the_default_block_entry_in_its_own_process() {
+    use super::last_level::read_last_level_file;
+    use crate::tables::types::FE;
+    assert_eq!(
+        std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+        Ok("accept"),
+        "run by its parent"
+    );
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let run = super::levels::prove_blake3_block_levels(&elf, &[])
+        .unwrap_or_else(|e| panic!("the default prover proves {ACCEPT_GUEST}: {e}"));
+    let bytes = BlockLevelsFile::of_run(&run)
+        .and_then(|f| f.to_bytes())
+        .expect("the CLI's file");
+    let file = BlockLevelsFile::from_bytes(&bytes).expect("the CLI reads its own file");
+    file.verify(&elf)
+        .expect("the default verifier accepts the honest file");
+    assert_eq!(
+        file.statement.public_output, run.base_proof.public_output,
+        "the file claims the block's output"
+    );
+    println!(
+        "DEFAULT BLOCK ACCEPTED: {} bytes · {} groups · {} tables · last level {} bytes",
+        bytes.len(),
+        file.statement.groups.len(),
+        file.statement.table_num_vars.len(),
+        file.last_level.len()
+    );
+
+    // The last level's proof, decoded, one value changed, re-encoded.
+    let proof =
+        read_last_level_file(&file.last_level, DEFAULT_BLOCK_LAST).expect("the honest proof");
+    let reencoded = |edit: &dyn Fn(&mut super::wlfm::WlfmProof)| -> BlockLevelsFile {
+        let mut p = proof.clone();
+        edit(&mut p);
+        BlockLevelsFile {
+            last_level: last_level_file(&p, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
+                .expect("re-encode"),
+            ..file.clone()
+        }
+    };
+    let mut cases: Vec<(&str, BlockLevelsFile, &[&str])> = vec![
+        (
+            "a public word",
+            reencoded(&|p| p.public_words[0].1[0] += FE::one()),
+            &[DOES_NOT_VERIFY][..],
+        ),
+        (
+            "a root's byte",
+            reencoded(&|p| p.proof.roots[0][0] ^= 1),
+            &[DOES_NOT_VERIFY][..],
+        ),
+        (
+            "a commit-time answer",
+            reencoded(&|p| p.commit_ood[0] += crate::tables::types::FEE::one()),
+            &[DOES_NOT_VERIFY][..],
+        ),
+    ];
+    // One byte of the body flipped, at its middle and at its end: refused by
+    // the decoder or by the proof's check.
+    let body = file.last_level.len() - LAST_FILE_HEADER;
+    for (what, at) in [
+        (
+            "the body's middle byte flipped",
+            LAST_FILE_HEADER + body / 2,
+        ),
+        ("the body's last byte flipped", file.last_level.len() - 1),
+    ] {
+        cases.push((
+            what,
+            with_last_level(&file, |b| b[at] ^= 0x10),
+            &[DOES_NOT_VERIFY, "the last level's", "compact", "dedup"][..],
+        ));
+    }
+    // The last level's header and encoding.
+    cases.extend([
+        (
+            "the header's magic",
+            with_last_level(&file, |b| b[0] ^= 1),
+            &["no LVLF header"][..],
+        ),
+        (
+            "version 2",
+            with_last_level(&file, |b| b[4] = 2),
+            &["last-level file version 2"][..],
+        ),
+        (
+            "format 6",
+            with_last_level(&file, |b| b[5] = 6),
+            &["is in format 6"][..],
+        ),
+        (
+            "encoding 3",
+            with_last_level(&file, |b| b[6] = 3),
+            &["encoding 3 is unknown"][..],
+        ),
+        (
+            "a trailing byte after the dedup body",
+            with_last_level(&file, |b| b.push(0)),
+            &["trailing"][..],
+        ),
+        (
+            "the body cut in half",
+            with_last_level(&file, |b| b.truncate(LAST_FILE_HEADER + body / 2)),
+            &["the last level's", "compact", "dedup", "short", "end"][..],
+        ),
+    ]);
+    for cut in 0..LAST_FILE_HEADER {
+        cases.push((
+            "the header truncated",
+            with_last_level(&file, |b| b.truncate(cut)),
+            &["shorter than its header"][..],
+        ));
+    }
+    // Each statement field.
+    let two_groups = file.statement.groups.len() >= 2;
+    cases.extend([
+        (
+            "an output byte",
+            with_statement(&file, |s| s.public_output[0] ^= 1),
+            &[DOES_NOT_VERIFY, "does not claim this block"][..],
+        ),
+        (
+            "a height",
+            with_statement(&file, |s| s.table_num_vars[0] += 1),
+            &[DOES_NOT_VERIFY, "rows", "height"][..],
+        ),
+        (
+            "a table count",
+            with_statement(&file, |s| s.table_counts.cpu += 1),
+            &["table", "count"][..],
+        ),
+        // A private page and a word count each imply another table than
+        // the statement states heights for.
+        (
+            "the private input's page count",
+            with_statement(&file, |s| s.num_private_input_pages += 1),
+            &["the statement implies"][..],
+        ),
+        (
+            "a word count",
+            with_statement(&file, |s| s.word_memory[0] += 1),
+            &["the statement implies"][..],
+        ),
+        (
+            "a non-zero fused pair",
+            with_statement(&file, |s| s.fused_memory = [1, 0]),
+            &["fused"][..],
+        ),
+        (
+            "1,025 groups",
+            with_statement(&file, |s| s.groups = vec![vec![0]; 1025]),
+            &["1025", "groups"][..],
+        ),
+    ]);
+    if two_groups {
+        cases.push((
+            "two groups swapped",
+            with_statement(&file, |s| s.groups.swap(0, 1)),
+            &[DOES_NOT_VERIFY, "group"][..],
+        ));
+    }
+    // The partition: a group's tables reordered, and a group cut in two.
+    if file.statement.groups[0].len() >= 2 {
+        cases.push((
+            "a group's first two tables swapped",
+            with_statement(&file, |s| s.groups[0].swap(0, 1)),
+            &[DOES_NOT_VERIFY, "group"][..],
+        ));
+        cases.push((
+            "a group cut in two",
+            with_statement(&file, |s| {
+                let group = s.groups.remove(0);
+                let (a, b) = group.split_at(group.len() / 2);
+                s.groups.insert(0, b.to_vec());
+                s.groups.insert(0, a.to_vec());
+            }),
+            &[DOES_NOT_VERIFY, "group"][..],
+        ));
+    }
+    if !file.statement.runtime_page_ranges.is_empty() {
+        cases.push((
+            "a page range",
+            with_statement(&file, |s| s.runtime_page_ranges[0].count += 1),
+            &["page"][..],
+        ));
+    }
+    let mut wrong = Vec::new();
+    for (what, tampered, expected) in &cases {
+        let got = verdict(tampered.verify(&elf));
+        println!("DEFAULT BLOCK TAMPER {what}: {got}");
+        if !got.starts_with("REFUSED") || !expected.iter().any(|e| got.contains(e)) {
+            wrong.push(format!("{what}: {got} (expected one of {expected:?})"));
+        }
+    }
+    // The outer file: its magic, a truncated archive.
+    let mut magic = file.clone();
+    magic.magic[7] ^= 1;
+    let outer = [
+        (
+            "the outer magic",
+            BlockLevelsFile::from_bytes(&magic.to_bytes().expect("bytes")).err(),
+            "no BLAKE3 levels file header",
+        ),
+        (
+            "the outer archive truncated",
+            BlockLevelsFile::from_bytes(&bytes[..bytes.len() - 1]).err(),
+            "Failed to read the block proof",
+        ),
+    ];
+    for (what, got, expected) in outer {
+        println!("DEFAULT BLOCK TAMPER {what}: {got:?}");
+        if !got.as_deref().is_some_and(|e| e.contains(expected)) {
+            wrong.push(format!("{what}: {got:?} (expected {expected:?})"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "tampers not refused as pinned: {wrong:#?}"
+    );
+}
+
+// ======================= one constant moved by the prover ===================
+
+/// What the default verifier must say: the refusal's text holds one of these.
+const DOES_NOT_VERIFY: &str = "the last level does not verify";
+
+/// What a prover moves off the default block: its format, the chain's stop,
+/// the last level's format (written in the file under its own code, and a
+/// second file with the default's code forged), and the levels' rate.
+#[derive(Clone, Copy)]
+struct Change {
+    format: BlockFormat,
+    stop: LevelStop,
+    last: LastLevel,
+    level_rate_four: bool,
+}
+
+impl Change {
+    fn none() -> Self {
+        Self {
+            format: blake3_block_format().expect("the default format"),
+            stop: LevelStop::DEFAULT,
+            last: DEFAULT_BLOCK_LAST,
+            level_rate_four: false,
+        }
+    }
+}
+
+/// What the default verifier must do with a mutant's file.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// Refused, its text holding one of these.
+    Refused(&'static [&'static str]),
+    /// Accepted: the constant is inert at this format, for the reason given
+    /// (a named survivor).
+    Inert(&'static str),
+    /// Refused at production as [`Expect::Refused`]; inert at the test
+    /// posture, for the reason given.
+    RefusedAtProduction(&'static [&'static str], &'static str),
+    /// Not a proof the prover makes: it refuses the change, its text holding
+    /// one of these (the constant cannot move alone).
+    ProverRefuses(&'static [&'static str]),
+}
+
+/// A guest's private input.
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    None,
+    /// Two pages and 300 bytes (`page_runs` reads both pages).
+    TwoPages,
+}
+
+impl Input {
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            Input::None => Vec::new(),
+            Input::TwoPages => (0..(crate::tables::page::DEFAULT_PAGE_SIZE as u32 + 300))
+                .map(|i| (i * 7 + 3) as u8)
+                .collect(),
+        }
+    }
+}
+
+/// One prover-side change of the default block: its name, the class of
+/// constant it moves (`row`, as [`MUTANTS`] numbers them; 0 for a control or
+/// a survivor), the guest it
+/// proves, the environment its prover's process runs under, the change, and
+/// the expected verdict.
+struct Mutant {
+    name: &'static str,
+    row: u8,
+    guest: &'static str,
+    input: Input,
+    env: &'static [(&'static str, &'static str)],
+    change: fn(&mut Change),
+    expect: Expect,
+}
+
+const FRAME_WORDS: &[&str] = &["the word memory format states no", "fused"];
+
+/// A guest big enough for the argue's packing and bins to bind: a CPU table
+/// of 2^20 rows.
+const BIG_GUEST: &str = "fib_iterative_1M";
+
+/// The argue's trees one a table.
+fn pack_off(c: &mut Change) {
+    if let multilinear::whir_chain::ArgueFormat::Batched { pack, .. } = &mut c.format.argue {
+        *pack = multilinear::whir_chain::GkrPack::Off;
+    }
+}
+
+/// The argue's trees cut where a cut saves more than 2^21 cells.
+fn pack_21(c: &mut Change) {
+    if let multilinear::whir_chain::ArgueFormat::Batched { pack, .. } = &mut c.format.argue {
+        *pack = multilinear::whir_chain::GkrPack::Chunks { tree_log_cells: 21 };
+    }
+}
+
+/// The argue's bins of 2^25 cells.
+fn bins_25(c: &mut Change) {
+    if let multilinear::whir_chain::ArgueFormat::Batched { bin_log_cells, .. } = &mut c.format.argue
+    {
+        *bin_log_cells = 25;
+    }
+}
+
+/// ★ The prover-side changes, one constant each, and the controls (no change,
+/// accepted) for each guest. Survivors are named with why they are inert,
+/// and a change the prover itself refuses (a constant that cannot move
+/// alone) is named with its refusal.
+/// Rows: 1 memory and registers, 2 round form, 3 blowup, 4 leaf order and
+/// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, 8 the BLAKE3 base's
+/// cap and final polynomial, 9 group size, 10 the argue's ladder, packing and
+/// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
+/// share form and cap check, 15 chain stop, 16 the last level's levers, 17
+/// the levels' rate.
+const MUTANTS: &[Mutant] = &[
+    Mutant {
+        name: "control",
+        row: 0,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "memory-split",
+        row: 1,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.memory = crate::tables::fused_memory::MemoryFormat::Split,
+        expect: Expect::Refused(FRAME_WORDS),
+    },
+    Mutant {
+        name: "memory-fused",
+        row: 1,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.memory = crate::tables::fused_memory::MemoryFormat::Fused,
+        expect: Expect::Refused(FRAME_WORDS),
+    },
+    Mutant {
+        name: "rounds-fri",
+        row: 2,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::Fri,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "rounds-caps-by-base",
+        row: 2,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.b3_rounds = crate::block_whir::B3Rounds::Whir {
+                shrink: 3,
+                caps_by_q: false,
+            }
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "rounds-shrink-2",
+        row: 2,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.b3_rounds = crate::block_whir::B3Rounds::Whir {
+                shrink: 2,
+                caps_by_q: true,
+            }
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "blowup-4",
+        row: 3,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_blowup = 4,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "leaves-natural",
+        row: 4,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
+            c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "trees-each",
+        row: 4,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "first-fold-5",
+        row: 5,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.zf.whir_folds = multilinear::whir_chain::WhirFolds::First(
+                multilinear::whir_chain::FirstFold::new(5).expect("a fold of 5"),
+            )
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "folds-uniform",
+        row: 5,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_folds = multilinear::whir_chain::WhirFolds::Uniform,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "stack-26",
+        row: 6,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.zf.whir_stack =
+                multilinear::whir_chain::StackVars::new(26).expect("a stack of 26")
+        },
+        expect: Expect::Inert(
+            "the stack cap bounds each stated group's stack, which the verifier holds to its own \
+             cap of 27 (the widest a format takes, so no prover can raise it); a smaller cap only \
+             gives groups the verifier also admits, and this block's stacks are far below 2^26",
+        ),
+    },
+    Mutant {
+        name: "grind-all",
+        row: 7,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_grind = crate::zf_format::WhirGrind::All,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "grind-bits-20",
+        row: 7,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_grind_bits = 20,
+        expect: Expect::RefusedAtProduction(
+            &[DOES_NOT_VERIFY],
+            "the test posture grinds at most 8 bits whatever the format says, so 18 and 20 \
+             give one chain",
+        ),
+    },
+    Mutant {
+        name: "base-cap-7",
+        row: 8,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
+        change: |_| {},
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "base-final-off",
+        row: 8,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LAMBDA_VM_B3_BASE_FINAL", "off")],
+        change: |_| {},
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "group-3",
+        row: 9,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.group_polys = 3,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY, "group"]),
+    },
+    Mutant {
+        name: "ladder-single",
+        row: 10,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.argue = c
+                .format
+                .argue
+                .with_ladder(multilinear::whir_chain::GkrLadder::Single)
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "pack-off",
+        row: 10,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: pack_off,
+        expect: Expect::Inert(
+            "this block's tables are too small for any to be cut into chunk trees at either \
+             price (pack-21-1m moves the cut on a bigger block)",
+        ),
+    },
+    Mutant {
+        name: "pack-21",
+        row: 10,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: pack_21,
+        expect: Expect::Inert(
+            "this block's tables are too small for any to be cut into chunk trees at either \
+             price (pack-21-1m moves the cut on a bigger block)",
+        ),
+    },
+    Mutant {
+        name: "bins-25",
+        row: 10,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: bins_25,
+        expect: Expect::Inert(
+            "this block's trees fit one bin of 2^25 cells (bins-25-1m splits them on a bigger \
+             block)",
+        ),
+    },
+    Mutant {
+        name: "control-fib-1m",
+        row: 0,
+        guest: BIG_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "pack-off-1m",
+        row: 10,
+        guest: BIG_GUEST,
+        input: Input::None,
+        env: &[],
+        change: pack_off,
+        expect: Expect::Inert(
+            "at the default price of 22 no table of this block is cut either (a cut saves under \
+             2^22 cells), so off and 22 give one layout; pack-21-1m moves the cut and is refused",
+        ),
+    },
+    Mutant {
+        name: "pack-21-1m",
+        row: 10,
+        guest: BIG_GUEST,
+        input: Input::None,
+        env: &[],
+        change: pack_21,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "bins-25-1m",
+        row: 10,
+        guest: BIG_GUEST,
+        input: Input::None,
+        env: &[],
+        change: bins_25,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "control-keccak256",
+        row: 0,
+        guest: "test_keccak256",
+        input: Input::None,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "keccak-rnd-global",
+        row: 11,
+        guest: "test_keccak256",
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.keccak_rnd = crate::tables::keccak_rnd::KeccakRndForm::Lean,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY, "LOCAL", "local"]),
+    },
+    Mutant {
+        name: "control-ecrec",
+        row: 0,
+        guest: "test_ecrec",
+        input: Input::None,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "ecdas-bytes",
+        row: 12,
+        guest: "test_ecrec",
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.ecdas = crate::tables::ecdas::EcdasForm::Bytes,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "control-page-runs",
+        row: 0,
+        guest: "page_runs",
+        input: Input::TwoPages,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "page-run-0",
+        row: 13,
+        guest: "page_runs",
+        input: Input::TwoPages,
+        env: &[],
+        change: |c| c.format.page_run_log2 = 0,
+        expect: Expect::Refused(&["page", "PAGE", DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "page-run-1",
+        row: 13,
+        guest: "page_runs",
+        input: Input::TwoPages,
+        env: &[],
+        change: |c| c.format.page_run_log2 = 1,
+        expect: Expect::Refused(&["page", "PAGE", DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "page-run-5",
+        row: 13,
+        guest: "page_runs",
+        input: Input::TwoPages,
+        env: &[],
+        change: |c| c.format.page_run_log2 = 5,
+        expect: Expect::Inert(
+            "this guest's runs (6 pages from page 64, 4 from page 81, two private pages) cut \
+             into the same aligned blocks at 16 and 32 pages",
+        ),
+    },
+    Mutant {
+        name: "leaf-query-v1",
+        row: 14,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.leaf_query = super::whir_chain::LeafQuery::V1,
+        expect: Expect::Inert(
+            "the lean check differs from v1 on 4-ary trees and outside the round form only \
+             (`ChainShape::tail_round`, `round0_packed`, `paths_rotated`): the default base's \
+             trees are binary and its chains take the round form",
+        ),
+    },
+    Mutant {
+        name: "share-division",
+        row: 14,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LFM_WHIR_SHARE_INVERSE", "0")],
+        change: |_| {},
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "cap-plain",
+        row: 14,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LAMBDA_VM_LFM_CAP_MUX", "plain")],
+        change: |_| {},
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "cap-indexed",
+        row: 14,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LAMBDA_VM_LFM_CAP_MUX", "indexed")],
+        change: |_| {},
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "stop-1",
+        row: 15,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.stop = LevelStop::Levels(1),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "stop-3",
+        row: 15,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.stop = LevelStop::Levels(3),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "last-off",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.last = LastLevel::OFF,
+        expect: Expect::Refused(&["is in format 0"]),
+    },
+    Mutant {
+        name: "last-evaluated-only",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.last = LastLevel {
+                evaluated: true,
+                ..LastLevel::OFF
+            }
+        },
+        expect: Expect::Refused(&["is in format 1"]),
+    },
+    Mutant {
+        name: "last-first-fold-only",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.last = LastLevel {
+                first_fold: DEFAULT_BLOCK_LAST.first_fold,
+                ..LastLevel::OFF
+            }
+        },
+        expect: Expect::Refused(&["is in format 2"]),
+    },
+    Mutant {
+        name: "last-final-only",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.last = LastLevel {
+                final_poly: DEFAULT_BLOCK_LAST.final_poly,
+                ..LastLevel::OFF
+            }
+        },
+        expect: Expect::Refused(&["is in format 4"]),
+    },
+    Mutant {
+        name: "last-evaluated-off",
+        row: 16,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.last.evaluated = false,
+        expect: Expect::ProverRefuses(&["has not been proved end to end"]),
+    },
+    Mutant {
+        name: "level-rate-4",
+        row: 17,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.level_rate_four = true,
+        expect: Expect::ProverRefuses(&["the round form is taken at blowup 2"]),
+    },
+    Mutant {
+        name: "registers-tokens32",
+        row: 1,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.registers = crate::tables::register::RegisterFormat::Tokens32,
+        expect: Expect::ProverRefuses(&["the word memory format needs the in-row register format"]),
+    },
+    Mutant {
+        name: "memw-a-lt",
+        row: 0,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.memw_aligned = crate::tables::memw_aligned::MemwAlignedOrder::Lt;
+        },
+        expect: Expect::Inert("the word memory format has no MEMW_A table"),
+    },
+    Mutant {
+        name: "leaf-scale-fixed",
+        row: 0,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.leaf_scale = super::whir_block::LeafScale::Fixed,
+        expect: Expect::Inert("one leaf: the leaf scale partitions nothing"),
+    },
+];
+
+/// ★ Box tier: a proof made with ONE constant of the default block changed in
+/// the prover alone is refused by the default verifier, with the refusal's
+/// text asserted; a control per guest (no change) is accepted, and the named
+/// survivors (inert at this format) are accepted. Each mutant is proved in a
+/// process of its own, under its environment (the process cells: the BLAKE3
+/// base's cap and final polynomial, the share form, the cap check), its
+/// format installed as the CLI does, its file written as the CLI writes it;
+/// this process, every format word unset, verifies each file through
+/// [`BlockLevelsFile`]. A last-level mutant's file is refused by its header's
+/// code, and the same proof under the default's code forged is refused by
+/// the proof's check. A change the prover refuses is asserted refused there,
+/// by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
+/// `DEFAULT BLOCK MUTANT` line a mutant.
+#[test]
+#[ignore = "proves a small block once per prover-side constant; box tier"]
+fn a_proof_with_one_constant_moved_is_refused_by_the_default_verifier() {
+    let only: Option<Vec<String>> = std::env::var("DEFAULT_BLOCK_MUTANTS")
+        .ok()
+        .map(|list| list.split(',').map(|n| n.trim().to_string()).collect());
+    if let Some(only) = &only {
+        for name in only {
+            assert!(
+                MUTANTS.iter().any(|m| m.name == name.as_str()),
+                "no mutant {name}"
+            );
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("default-block-mutants-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let mut wrong = Vec::new();
+    for m in MUTANTS {
+        if only
+            .as_ref()
+            .is_some_and(|only| !only.iter().any(|n| n == m.name))
+        {
+            continue;
+        }
+        let path = dir.join(format!("{}.lvblock", m.name));
+        let mut env: Vec<(&str, String)> = m.env.iter().map(|&(w, v)| (w, v.to_string())).collect();
+        env.extend([
+            ("DEFAULT_BLOCK_CHILD", "mutant".to_string()),
+            ("DEFAULT_BLOCK_MUTANT", m.name.to_string()),
+            (
+                "DEFAULT_BLOCK_MUTANT_FILE",
+                path.to_str().expect("a UTF-8 path").to_string(),
+            ),
+        ]);
+        let t = std::time::Instant::now();
+        let (ok, stdout, stderr) = child(
+            "lfm::default_block_tests::a_default_block_mutant_in_its_own_process",
+            &env,
+        );
+        let prove_secs = t.elapsed().as_secs_f64();
+        let elf = crate::test_utils::asm_elf_bytes(m.guest);
+        let check = |path: &std::path::Path| -> String {
+            let bytes = std::fs::read(path).expect("the mutant's file");
+            verdict(BlockLevelsFile::from_bytes(&bytes).and_then(|f| f.verify(&elf)))
+        };
+        let t = std::time::Instant::now();
+        let got = if ok {
+            check(&path)
+        } else {
+            stdout
+                .lines()
+                .chain(stderr.lines())
+                .find_map(|l| l.find("PROVER REFUSED").map(|at| l[at..].to_string()))
+                .unwrap_or_else(|| "the child failed without a reason".to_string())
+        };
+        let forged = path.with_extension("forged");
+        let forged_got = forged.exists().then(|| check(&forged));
+        let verify_secs = t.elapsed().as_secs_f64();
+        let want = match m.expect {
+            Expect::RefusedAtProduction(_, why) if crate::security_posture::TEST_POSTURE => {
+                Expect::Inert(why)
+            }
+            Expect::RefusedAtProduction(texts, _) => Expect::Refused(texts),
+            other => other,
+        };
+        let (matched, reason) = match want {
+            Expect::Refused(texts) => (
+                got.starts_with("REFUSED") && texts.iter().any(|t| got.contains(t)),
+                "",
+            ),
+            Expect::Inert(why) => (got == "ACCEPTED", why),
+            Expect::ProverRefuses(texts) => (
+                got.starts_with("PROVER REFUSED") && texts.iter().any(|t| got.contains(t)),
+                "",
+            ),
+            Expect::RefusedAtProduction(..) => unreachable!("resolved above"),
+        };
+        let matched = matched
+            && forged_got
+                .as_ref()
+                .is_none_or(|f| f.starts_with("REFUSED") && f.contains(DOES_NOT_VERIFY));
+        println!(
+            "DEFAULT BLOCK MUTANT {} (row {}, {}): {got}{} · expected {want:?}{} · {} · prove \
+             {prove_secs:.1}s verify {verify_secs:.1}s",
+            m.name,
+            m.row,
+            m.guest,
+            forged_got
+                .as_ref()
+                .map_or(String::new(), |f| format!(" · code 7 forged: {f}")),
+            if reason.is_empty() {
+                String::new()
+            } else {
+                format!(" (inert: {reason})")
+            },
+            if matched { "OK" } else { "WRONG" },
+        );
+        if !matched {
+            println!("DEFAULT BLOCK MUTANT {} child stdout:\n{stdout}", m.name);
+            println!("DEFAULT BLOCK MUTANT {} child stderr:\n{stderr}", m.name);
+            wrong.push(m.name);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(wrong.is_empty(), "mutants not as pinned: {wrong:?}");
+}
+
+/// Run by [`a_proof_with_one_constant_moved_is_refused_by_the_default_verifier`]:
+/// one mutant proved as the CLI proves the default block, its one constant
+/// changed, and its file written.
+#[test]
+#[ignore = "run in a process of its own by a_proof_with_one_constant_moved_is_refused_by_the_default_verifier"]
+fn a_default_block_mutant_in_its_own_process() {
+    assert_eq!(
+        std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+        Ok("mutant"),
+        "run by its parent"
+    );
+    let name = std::env::var("DEFAULT_BLOCK_MUTANT").expect("a mutant's name");
+    let path = std::env::var("DEFAULT_BLOCK_MUTANT_FILE").expect("a file's path");
+    let m = MUTANTS
+        .iter()
+        .find(|m| m.name == name)
+        .unwrap_or_else(|| panic!("no mutant {name}"));
+    let mut c = Change::none();
+    (m.change)(&mut c);
+    super::levels::LEVEL_RATE_FOUR_FOR_TEST
+        .store(c.level_rate_four, std::sync::atomic::Ordering::Relaxed);
+    let _last = super::last_level::set_last_level_for_test(c.last);
+    let elf = crate::test_utils::asm_elf_bytes(m.guest);
+    let input = m.input.bytes();
+    let run = crate::zf_format::ZfFormat::install(c.format.zf)
+        .and_then(|_| {
+            super::levels::prove_block_levels(
+                &elf,
+                &input,
+                &super::proof::block_base_options_under(&c.format.zf),
+                &c.format,
+                &crate::block_whir::BlockOptions::production(),
+                WlfmFamily::B3,
+                c.stop,
+                true,
+                true,
+            )
+        })
+        .unwrap_or_else(|e| panic!("PROVER REFUSED: {e}"));
+    let last = run.proofs.last().expect("a last level");
+    let mut file = BlockLevelsFile {
+        magic: BlockLevelsFile::MAGIC,
+        statement: run.base_proof.statement().to_owned(),
+        last_level: last_level_file(last, c.last, LAST_WIRE_DEFAULT)
+            .unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}")),
+    };
+    std::fs::write(&path, file.to_bytes().expect("bytes")).expect("write the mutant's file");
+    if c.last != DEFAULT_BLOCK_LAST {
+        file.last_level[5] = DEFAULT_BLOCK_LAST.code().expect("a code");
+        let forged = std::path::Path::new(&path).with_extension("forged");
+        std::fs::write(forged, file.to_bytes().expect("bytes")).expect("write the forged file");
+    }
+}
+
+/// ★ Cross-posture (`make test-cross-posture`): the default block proved and
+/// accepted by the test build is refused by the production build's default
+/// verifier at the proof's check, its statement the same block's. The test
+/// build proves without installing the process format (the other exchanges
+/// share its process).
+#[test]
+#[ignore = "proves a small default block in the test build; run make test-cross-posture"]
+fn the_default_block_file_rejects_test_posture() {
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let bytes = if crate::security_posture::TEST_POSTURE {
+        let format = blake3_block_format().expect("the default format");
+        let run = super::levels::prove_block_levels(
+            &elf,
+            &[],
+            &super::proof::block_base_options_under(&format.zf),
+            &format,
+            &crate::block_whir::BlockOptions::production(),
+            WlfmFamily::B3,
+            LevelStop::DEFAULT,
+            true,
+            true,
+        )
+        .expect("the test build proves the default block");
+        let bytes = BlockLevelsFile::of_run(&run)
+            .and_then(|f| f.to_bytes())
+            .expect("the file");
+        BlockLevelsFile::from_bytes(&bytes)
+            .and_then(|f| f.verify(&elf))
+            .expect("the test build accepts its own default block");
+        bytes
+    } else {
+        Vec::new()
+    };
+    crate::security_posture::exchange_test_proof("default-block", &bytes, |foreign| {
+        let file = BlockLevelsFile::from_bytes(foreign).expect("decode the TEST file");
+        let refused = file
+            .verify(&elf)
+            .expect_err("production accepted the TEST default block");
+        println!("DEFAULT BLOCK CROSS POSTURE: {refused}");
+        assert!(refused.contains(DOES_NOT_VERIFY), "{refused}");
+    });
+}
+

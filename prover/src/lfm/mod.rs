@@ -60,6 +60,9 @@ pub mod lde;
 /// The block's recursion as levels: each one W-LFM proof of one program.
 #[cfg(feature = "parallel")]
 pub mod levels;
+/// The default block proof's file (`prove-block`, `verify-block`).
+#[cfg(feature = "parallel")]
+pub mod levels_file;
 pub mod logup;
 pub mod merge;
 pub mod merkle_cap;
@@ -165,6 +168,8 @@ mod chip_records_tests;
 mod commit_ood_leg_tests;
 #[cfg(test)]
 mod constraint_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod default_block_tests;
 #[cfg(test)]
 mod epoch_tests;
 #[cfg(test)]

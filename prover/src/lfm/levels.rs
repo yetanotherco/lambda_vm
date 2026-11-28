@@ -57,6 +57,23 @@ use std::sync::mpsc;
 /// The rate every level proves at: the base's, blowup 2.
 pub const LEVEL_RATE: WlfmRate = WlfmRate::Two;
 
+/// Tests only: every level this process builds at blowup 4, where
+/// [`LEVEL_RATE`] is 2. A prover-side change for the default verifier's
+/// refusal tests, set in a prover's process of its own: its verifier runs in
+/// another process, at [`LEVEL_RATE`].
+#[cfg(test)]
+pub(crate) static LEVEL_RATE_FOUR_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// [`LEVEL_RATE`], or under a test's override blowup 4.
+fn level_rate() -> WlfmRate {
+    #[cfg(test)]
+    if LEVEL_RATE_FOUR_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return WlfmRate::Four;
+    }
+    LEVEL_RATE
+}
+
 /// `LAMBDA_VM_LEVELS_PREFIX_CHECK=1`: the levels' prover checks each table's
 /// preprocessed prefix against the program's before it commits, in a release
 /// build too ([`prefix_check`]).
@@ -1302,7 +1319,7 @@ fn prepare_level_packs_as(
     on_dedicated_pool: bool,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    let mut pre = prepare_wlfm_rounds(program, hasher, LEVEL_RATE, levers, rounds)?;
+    let mut pre = prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)?;
     // Under `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`, once the base has
     // returned, the narrow packs leave their two threads for the caller's
     // pool (the same packs).
@@ -2123,7 +2140,7 @@ pub(crate) fn build_level(
         StackPlace::Card
     };
     let build = prepare_as_level(at.0, at.1, last, family, |levers| {
-        prepare_wlfm_rounds(&program, hasher, LEVEL_RATE, levers, rounds)
+        prepare_wlfm_rounds(&program, hasher, level_rate(), levers, rounds)
     })?
     .commit(place)?;
     Ok(Level { program, build })
@@ -2540,7 +2557,7 @@ const DEFAULT_BLOCK_FAMILY: WlfmFamily = WlfmFamily::B3;
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned(DEFAULT_BLOCK_FAMILY);
 
 /// The format the CLI's BLAKE3 prover and verifier both name.
-fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
+pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
     use crate::block_whir::{B3Rounds, BlockFormat};
     use crate::tables::fused_memory::MemoryFormat;
 
