@@ -286,6 +286,17 @@ pub(crate) fn consume(
         }
         piece.reads[(a - first) as usize] += n;
     }
+    // The one-output select pass, on the piece's counts (later reads
+    // included), first: as the whole program, every check below sees the
+    // instructions after it, so a select's dropped output is unwritten.
+    if frame.lean_selects {
+        let counts = &piece.reads;
+        one_output_selects(&mut piece.instrs, |a| {
+            a.0.checked_sub(first)
+                .and_then(|k| counts.get(k as usize))
+                .is_none_or(|&n| n == 0)
+        });
+    }
 
     // Check 1: every write inside the piece's addresses, once.
     let mut written = vec![false; len];
@@ -388,15 +399,6 @@ pub(crate) fn consume(
     }
     drop(outside_recount);
 
-    // The one-output select pass, on the piece's counts.
-    if frame.lean_selects {
-        let counts = &piece.reads;
-        one_output_selects(&mut piece.instrs, |a| {
-            a.0.checked_sub(first)
-                .and_then(|k| counts.get(k as usize))
-                .is_none_or(|&n| n == 0)
-        });
-    }
     // Pass 1: each write's multiplicity, its builder count.
     {
         let counts = &piece.reads;
@@ -978,6 +980,14 @@ impl Joiner {
                 self.rows, frame.totals
             ));
         }
+        // The integer balance: every read the instructions make (each
+        // piece's recount) is a multiplicity some row holds or a later read
+        // added at its count. With check 4 on every written cell and the
+        // builder's outside reads held to the recount, it can fail only when
+        // an instruction reads a cell whose multiplicity nothing holds: a
+        // select's dropped output read without being counted (refused first
+        // by the written set, which is taken after the select pass), or a
+        // join that loses a cross-piece read. A net, not a rule to drop.
         if self.reads_total != self.mults_total + adds_total {
             return piece_err(format!(
                 "{} reads recounted and {} multiplicities held",

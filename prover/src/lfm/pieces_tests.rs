@@ -1128,3 +1128,288 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         "the readers of `instrs()` outside the test files"
     );
 }
+
+// ======================= hand-built programs in pieces =======================
+
+/// A hand-built program sealed into pieces as it is emitted: each piece with
+/// the cells a later piece may read.
+struct Hand {
+    pieces: Vec<SealedPiece>,
+    declared: Vec<Vec<u64>>,
+    b3_lean: bool,
+    arena_lens: Vec<u32>,
+}
+
+/// A lean BLAKE3 builder, as the levels' programs are built.
+fn lean_builder() -> super::builder::LfmBuilder {
+    super::builder::LfmBuilder::new()
+        .with_wrap_hash(super::edsl::WrapHash::Blake3)
+        .with_b3_lean(true)
+}
+
+impl Hand {
+    fn new(b: &super::builder::LfmBuilder) -> Self {
+        Self {
+            pieces: Vec::new(),
+            declared: Vec::new(),
+            b3_lean: b.b3_lean(),
+            arena_lens: Vec::new(),
+        }
+    }
+
+    /// Seals what `b` emitted since the last cut, with its declared cells.
+    fn cut(&mut self, b: &mut super::builder::LfmBuilder, declared: &[super::builder::Cell]) {
+        self.pieces.push(b.seal());
+        self.declared
+            .push(declared.iter().map(|c| c.addr().0).collect());
+        self.arena_lens = b.arena_schema().lens.clone();
+    }
+
+    /// The whole program the pieces are: their instructions, each cell's
+    /// read count (its piece's and the later pieces'), the select pass made
+    /// as the builder makes it.
+    fn whole(pieces: &[SealedPiece], b3_lean: bool, arena_lens: &[u32]) -> LfmProgramSource {
+        let num_addrs = pieces.last().map_or(0, |p| p.end_addr);
+        let mut counts = vec![0u64; num_addrs as usize];
+        let mut instrs = Vec::new();
+        for p in pieces {
+            for (k, &n) in p.reads.iter().enumerate() {
+                counts[p.first_addr as usize + k] += n;
+            }
+            for &(a, n) in &p.outside {
+                counts[a as usize] += n;
+            }
+            instrs.extend(p.instrs.iter().cloned());
+        }
+        if b3_lean && instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
+            super::builder::one_output_selects(&mut instrs, |a| {
+                counts.get(a.0 as usize).is_none_or(|&n| n == 0)
+            });
+        }
+        LfmProgramSource {
+            instrs,
+            num_addrs,
+            read_counts: counts,
+            arena_schema: super::builder::ArenaSchema {
+                lens: arena_lens.to_vec(),
+            },
+            public_len: 0,
+        }
+    }
+
+    /// The verdicts, whole and in pieces, on the pieces after `mutate`,
+    /// with a row cell changed when `row` names one (`(piece, chip, the
+    /// piece's row, column, value)`).
+    fn verdicts(
+        &self,
+        mutate: impl Fn(&mut Vec<SealedPiece>, &mut Vec<Vec<u64>>),
+        row: Option<(usize, usize, usize, usize, u64)>,
+    ) -> (Option<Kind>, Result<(), Refusal>) {
+        let mut pieces = self.pieces.clone();
+        let mut declared = self.declared.clone();
+        mutate(&mut pieces, &mut declared);
+        let source = Self::whole(&pieces, self.b3_lean, &self.arena_lens);
+        // Each piece's start, from the whole program's instructions after
+        // the select pass.
+        let mut starts = Vec::new();
+        let mut start = PieceStart::default();
+        let mut at = 0usize;
+        let mut totals = [0usize; NUM_CHIPS];
+        for p in &pieces {
+            starts.push(start);
+            for i in &source.instrs[at..at + p.instrs.len()] {
+                let (c, n) = chip_rows_of(i);
+                start.rows[c] += n;
+                totals[c] += n;
+                if matches!(i, Instr::CapTable(_)) {
+                    start.cap_tables += 1;
+                }
+            }
+            at += p.instrs.len();
+        }
+        let whole_row = row.map(|(p, c, r, col, v)| (c, starts[p].rows[c] + r, col, v));
+        let hash16 = source.instrs.iter().any(|i| matches!(i, Instr::Hash16(_)));
+        let whole = whole_verdict(source, whole_row);
+        let rows = ProgramRows {
+            real: totals,
+            width: super::compiler::emit_rows(&[], 0, 0)
+                .into_array()
+                .map(|b| b.width),
+            hash_chunking: super::chunking::HashChunking::for_process(totals[chip::HASH]),
+            hash16,
+        };
+        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
+        let num_vars: Vec<u8> = tables
+            .iter()
+            .map(|t| t.padded.trailing_zeros() as u8)
+            .collect();
+        let points = points_for(&num_vars, &counts, 9);
+        let frame = LevelFrame::new(tables, &counts, &points, totals, hash16, self.b3_lean)
+            .expect("the frame");
+        let run = || -> Result<(), Refusal> {
+            let mut join = Joiner::new();
+            for k in 1..pieces.len() {
+                let out = consume(pieces[k].clone(), &starts[k], &frame, &declared[k], &[])?;
+                join.add(out, &starts[k])?;
+            }
+            let num_addrs = pieces.last().map_or(0, |p| p.end_addr);
+            join.finish(
+                pieces[0].clone(),
+                &starts[0],
+                &frame,
+                num_addrs,
+                &self.arena_lens,
+            )
+            .map(|_| ())
+        };
+        let got = match row {
+            Some((p, c, r, col, value)) => super::pieces::row_faults::with(
+                RowFault {
+                    first_addr: pieces[p].first_addr,
+                    chip: c,
+                    row: r,
+                    col,
+                    value,
+                },
+                run,
+            ),
+            None => run(),
+        };
+        (whole, got)
+    }
+}
+
+/// One lean compression over two digest constants: what makes the select
+/// pass apply.
+fn one_compression(b: &mut super::builder::LfmBuilder) {
+    use super::builder::{B3Block, B3Cv};
+    let w0 = b.digest_const([FE::from(5u64); 4]).as_cell();
+    let w1 = b.digest_const([FE::from(6u64); 4]).as_cell();
+    b.b3_compress(B3Cv::Iv, B3Block::Felts([w0, w1]), 64, 11);
+}
+
+/// ★ The written set is taken after the one-output select pass, as the
+/// whole validator takes it: a select's dropped output is unwritten. Each
+/// case refused by both, as a read of an unwritten cell:
+/// - a conditional hint whose bit is a dropped output (the bit is a
+///   scheduled read, not a counted one), in the select's piece and in a
+///   later piece;
+/// - a counted read of a dropped output (its count zeroed while a row of
+///   its piece still reads it).
+///
+/// Honest, both admit. Across pieces, a counted read whose count the later
+/// piece's builder lost is refused by both too (the pieces by the builder's
+/// outside reads against the recount, before the join's integer balance,
+/// which is the net behind them).
+#[test]
+fn a_dropped_select_output_is_unwritten_in_pieces_as_in_the_whole_program() {
+    use super::builder::Bit;
+    let mut b = lean_builder();
+    let arena = b.declare_arena(4);
+    let mut hand = Hand::new(&b);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let (out_l, out_r) = b.select(bit, l, r);
+    b.public(out_l);
+    one_compression(&mut b);
+    // The bit of a conditional hint: out_r, which nothing counts.
+    let _ = b.hint_word_on(arena, 2, Bit(out_r.addr()), 3);
+    hand.cut(&mut b, &[]);
+    let read = b.hint_word(arena, 2);
+    b.public(read);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND conditional hint on a dropped output: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(
+        whole,
+        Some(Kind::Read),
+        "the validator refuses the hint's bit"
+    );
+    assert!(
+        matches!(pieces, Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr })) if addr == out_r.addr().0),
+        "{pieces:?}"
+    );
+
+    // The same hint in a later piece.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(4);
+    let mut hand = Hand::new(&b);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let (out_l, out_r) = b.select(bit, l, r);
+    b.public(out_l);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let _ = b.hint_word_on(arena, 2, Bit(out_r.addr()), 3);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND the hint in a later piece: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Read));
+    assert!(
+        matches!(
+            pieces,
+            Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { .. }))
+        ),
+        "{pieces:?}"
+    );
+
+    // A counted read of a dropped output (its count zeroed while a row of
+    // its piece still reads it), and honest.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(2);
+    let mut hand = Hand::new(&b);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let (out_l, out_r) = b.select(bit, l, r);
+    b.public(out_l);
+    b.public(out_r);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert_eq!(whole, None, "honest");
+    assert!(pieces.is_ok(), "honest: {pieces:?}");
+    let zeroed = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        let k = (out_r.addr().0 - p[0].first_addr) as usize;
+        p[0].reads[k] = 0;
+    };
+    let (whole, pieces) = hand.verdicts(zeroed, None);
+    println!("HAND a counted read of a dropped output: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Read));
+    assert!(
+        matches!(pieces, Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr })) if addr == out_r.addr().0),
+        "{pieces:?}"
+    );
+    // Across pieces: the later read's count lost by its piece's builder.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(2);
+    let mut hand = Hand::new(&b);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let (out_l, out_r) = b.select(bit, l, r);
+    b.public(out_l);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    b.public(out_r);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let lost_later = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        let e = p[1]
+            .outside
+            .iter_mut()
+            .find(|e| e.0 == out_r.addr().0)
+            .expect("read");
+        e.1 -= 1;
+    };
+    let (whole, pieces) = hand.verdicts(lost_later, None);
+    println!("HAND a later read the builder lost: whole {whole:?} · pieces {pieces:?}");
+    assert!(whole.is_some() && pieces.is_err(), "both refuse");
+}
