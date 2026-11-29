@@ -3734,29 +3734,48 @@ pub struct LevelClock {
     pub end: f64,
 }
 
+/// What the thread beside level 2 hands back under
+/// [`Level1Binding::Evaluated`]: level 1's reduced claims, checked against the
+/// prover's own columns, and on the driver's clock when the replay started,
+/// when it ended and when the columns check ended.
+type Level1Claims = (
+    Result<Vec<super::wlfm::ReducedPrefix>, String>,
+    f64,
+    f64,
+    f64,
+);
+
 /// Under [`Level1Binding::Evaluated`], on the driver's clock: when the replay
 /// of level 1's proof that reads its points ran (beside level 2's prove),
-/// when level 2 ended, and the seconds of the prover's own check of the
-/// digest (after level 2, off the proving clock).
+/// when the prover's check of its claims against its own level-1 columns
+/// that follows it on the same thread ended
+/// ([`super::wlfm::check_claims_against_columns`]), when level 2 ended, and
+/// the seconds of the prover's own check of the digest (after level 2, off
+/// the proving clock).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Level1PointsTimes {
     pub replay_from: f64,
     pub replay_to: f64,
+    pub columns_to: f64,
     pub level2_end: f64,
     pub check: f64,
 }
 
 impl Level1PointsTimes {
-    /// The line the driver prints: both durations, and whether the replay
-    /// ended inside level 2's prove or past it (then on the run's wall).
+    /// The line the driver prints: each duration, and whether the replay and
+    /// the columns check ended inside level 2's prove or past it (then on the
+    /// run's wall).
     pub fn line(&self) -> String {
-        let past = self.replay_to - self.level2_end;
+        let past = self.columns_to - self.level2_end;
         format!(
-            "LEVELS LEVEL 1 POINTS: replay {:.3}s (from {:.3}s to {:.3}s) · level 2 ended at {:.3}s · \
-             replay {} · digest self-check {:.4}s after level 2 (off the proving clock)",
+            "LEVELS LEVEL 1 POINTS: replay {:.3}s (from {:.3}s to {:.3}s) · own columns at the \
+             points {:.3}s (to {:.3}s) · level 2 ended at {:.3}s · replay and columns check {} · \
+             digest self-check {:.4}s after level 2 (off the proving clock)",
             self.replay_to - self.replay_from,
             self.replay_from,
             self.replay_to,
+            self.columns_to - self.replay_to,
+            self.columns_to,
             self.level2_end,
             if past <= 0.0 {
                 format!("ended {:.3}s inside level 2", -past)
@@ -4062,12 +4081,16 @@ pub fn prove_block_levels(
 }
 
 /// [`prove_block_levels`] with level 1 bound per `binding`: under
-/// [`Level1Binding::Evaluated`] level 1 commits no prepared stack, its
-/// program's identity is bound to the plan's id, level 2 publishes its
-/// columns digest after the block's words, and the run carries level 1's
-/// points ([`LevelsRun::level1_points`]), read from its proof beside level
-/// 2's prove ([`super::wlfm::wlfm_reduced_claims`]) and checked against the
-/// digest level 2 published before the run is returned.
+/// [`Level1Binding::Evaluated`] level 1 commits no prepared stack (its
+/// instruction columns are still committed and opened as part of each
+/// table's trace), its program's identity is bound to the plan's id, level 2
+/// publishes its columns digest after the block's words, and the run carries
+/// level 1's points ([`LevelsRun::level1_points`]), read from its proof
+/// beside level 2's prove ([`super::wlfm::wlfm_reduced_claims`]), its claims
+/// checked there against the prover's own level-1 columns
+/// ([`super::wlfm::check_claims_against_columns`]), and the claims' digest
+/// checked against the one level 2 published before the run is returned
+/// ([`level1_points_checked`]).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_block_levels_bound(
     elf: &[u8],
@@ -4903,8 +4926,7 @@ pub fn prove_block_levels_bound(
     let mut proofs: Vec<WlfmProof> = Vec::with_capacity(2);
     // Under the evaluation binding: each level-1 table's reduced claim, read
     // from level 1's proof beside level 2's prove.
-    let mut level1_claims: Option<(Result<Vec<super::wlfm::ReducedPrefix>, String>, f64, f64)> =
-        None;
+    let mut level1_claims: Option<Level1Claims> = None;
     // Read on the driver's thread (a test's override is that thread's).
     let stream_next_on = stream_next();
     std::thread::scope(|scope| -> Result<(), String> {
@@ -5093,14 +5115,24 @@ pub fn prove_block_levels_bound(
         drop(piece_tx);
         let proved = proved?;
         // The points the file carries: level 1's proof replayed against its
-        // shape, on a thread of its own beside level 2.
+        // shape, then its claims against the prover's own level-1 columns at
+        // their points, on a thread of its own beside level 2. The columns
+        // are moved there (level 1 is proved, and its release drops them)
+        // and dropped when the check ends.
         let claims = (binding == Level1Binding::Evaluated).then(|| {
             let shape = levels[0].build.artifacts.without_columns();
+            let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);
             let proof = proved.clone();
             scope.spawn(move || {
                 let from = t0.elapsed().as_secs_f64();
                 let claims = super::wlfm::wlfm_reduced_claims(&shape, &proof);
-                (claims, from, t0.elapsed().as_secs_f64())
+                let replayed = t0.elapsed().as_secs_f64();
+                let claims = claims.and_then(|claims| {
+                    super::wlfm::check_claims_against_columns(&shape, &columns, &claims)
+                        .map(|()| claims)
+                });
+                drop(columns);
+                (claims, from, replayed, t0.elapsed().as_secs_f64())
             })
         });
         proofs.push(proved);
@@ -5295,9 +5327,10 @@ pub fn prove_block_levels_bound(
     })?;
     let level1_points = match level1_claims {
         None => None,
-        Some((claims, from, to)) => {
+        Some((claims, from, replayed, checked)) => {
             // After level 2's prove, off the proving clock: the prover's own
-            // digest of the replayed claims against level 2's words.
+            // digest of the replayed claims (checked already against its own
+            // columns, beside level 2) against level 2's words.
             let t = std::time::Instant::now();
             let points = level1_points_checked(
                 &levels[0].build.artifacts,
@@ -5307,7 +5340,8 @@ pub fn prove_block_levels_bound(
             )?;
             let stamp = Level1PointsTimes {
                 replay_from: from,
-                replay_to: to,
+                replay_to: replayed,
+                columns_to: checked,
                 level2_end: times.levels.last().map_or(0.0, |l| l.end),
                 check: t.elapsed().as_secs_f64(),
             };

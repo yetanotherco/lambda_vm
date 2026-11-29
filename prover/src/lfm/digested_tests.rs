@@ -25,9 +25,9 @@ use super::executor::execute;
 use super::levels::Level1Binding;
 use super::wlfm::{
     DIGESTED_COLUMNS_TAG, DIGESTED_TABLE_HEAD, DigestedTable, StackPlace, WlfmBuild, WlfmFamily,
-    WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, check_digested, digest_words,
-    digested_columns_digest, digested_columns_head, digested_table_head, evaluate_columns_at,
-    prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
+    WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, check_claims_against_columns, check_digested,
+    digest_words, digested_columns_digest, digested_columns_head, digested_table_head,
+    evaluate_columns_at, prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
 };
 use super::wlfm_leg::{
     DIGEST_PUBLIC_WORDS, WlfmChild, emit_wlfm_leg, faults, levels_leg_program,
@@ -304,6 +304,44 @@ fn a_forged_digested_level_passes_its_leg_and_only_the_hosts_check_refuses_it() 
     assert!(e.contains("the published columns digest differs"), "{e}");
 }
 
+/// ⛔ The prover's own check of a digested level's claims against its own
+/// columns: the honest proof's claims match the honest columns; a forged
+/// proof's (a program of the same shape, one constant changed, so a trace
+/// whose prefix is not the honest program's) are refused against the honest
+/// columns and match the forged program's own; claims for fewer tables, or a
+/// table's columns missing, are refused by their count.
+#[test]
+fn the_provers_own_columns_refuse_a_trace_whose_prefix_is_not_its_programs() {
+    let _small = test_format::set(Some(12));
+    let program = honest();
+    let build = digested(&program, WlfmRate::Two, STATEMENT);
+    let shape = build.artifacts.without_columns();
+    let proof = prove(&program, &build);
+    let claims = wlfm_reduced_claims(&shape, &proof).expect("the honest replay");
+    check_claims_against_columns(&shape, &build.artifacts.evaluated, &claims)
+        .unwrap_or_else(|e| panic!("the honest claims: {e}"));
+
+    let forged_program = forged();
+    let forged_build = digested(&forged_program, WlfmRate::Two, STATEMENT);
+    let forgery = prove(&forged_program, &forged_build);
+    let forged_claims = wlfm_reduced_claims(&shape, &forgery).expect("the forged replay");
+    let e = check_claims_against_columns(&shape, &build.artifacts.evaluated, &forged_claims)
+        .expect_err("a trace whose prefix is not the program's");
+    assert!(e.contains("is not its program's"), "{e}");
+    check_claims_against_columns(&shape, &forged_build.artifacts.evaluated, &forged_claims)
+        .unwrap_or_else(|e| panic!("the forged program's own columns: {e}"));
+
+    let e = check_claims_against_columns(&shape, &build.artifacts.evaluated, &claims[1..])
+        .expect_err("claims for fewer tables");
+    assert!(e.contains("reduced claims for"), "{e}");
+    let (table, _, _) = shape.digested_tables()[0];
+    let mut missing = build.artifacts.evaluated.clone();
+    missing[table].pop();
+    let e = check_claims_against_columns(&shape, &missing, &claims)
+        .expect_err("a table's column missing");
+    assert!(e.contains("the prover holds"), "{e}");
+}
+
 /// ⛔ A leg that leaves one column out of its digest (a test's fault)
 /// executes the honest arena, and the host's check, which covers every
 /// column, refuses what it publishes.
@@ -542,7 +580,9 @@ fn only_the_levels_call_the_digesting_leg_program() {
 /// - the digested body derives level 1 bound to the plan's id, runs the
 ///   host's check before it derives level 2, verifies the last proof against
 ///   level 2 and reads the block's claim off the words before the digest;
-/// - the switches that leave the host's check out, forge level 1 and fault
+/// - the prover checks level 1's replayed claims against its own level-1
+///   columns beside level 2, and their digest against level 2's words;
+/// - the switches that leave the host's check out, forge a level and fault
 ///   the leg's digest exist in tests only (each under `cfg(test)`);
 /// - no function on the path reads a knob.
 #[test]
@@ -615,6 +655,18 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         (
             "verify_levels_digested",
             "#[cfg(not(test))] let skip = false;",
+        ),
+        (
+            "prove_block_levels_bound",
+            "let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);",
+        ),
+        (
+            "prove_block_levels_bound",
+            "super::wlfm::check_claims_against_columns(&shape, &columns, &claims)",
+        ),
+        (
+            "prove_block_levels_bound",
+            "let points = level1_points_checked(",
         ),
     ] {
         assert!(

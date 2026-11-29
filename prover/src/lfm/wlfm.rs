@@ -2770,6 +2770,53 @@ pub fn check_digested(
     Ok(())
 }
 
+/// ★ The prover's own check of a digested level's proof against its program:
+/// each table's reduced claim ([`wlfm_reduced_claims`], in table order)
+/// against the prover's own instruction columns (`columns[t]`, derived from
+/// its program on the host, as the verifier derives its own) evaluated at the
+/// claim's point. The replay checks the proof against the level's shape and
+/// the digest self-check the replay against the leg; this one checks the
+/// prefix the proof committed (written from the records, on the card for some
+/// tables) against the program's, so a prover whose trace prefix is not its
+/// program's (a card fill fault, a prover bug) refuses before it writes a file
+/// every verifier refuses ([`check_digested`]).
+pub fn check_claims_against_columns(
+    a: &WlfmArtifacts,
+    columns: &[Vec<Mle<F>>],
+    claims: &[ReducedPrefix],
+) -> Result<(), String> {
+    let tables = a.digested_tables();
+    if claims.len() != tables.len() {
+        return Err(format!(
+            "{} reduced claims for {} tables with instruction columns",
+            claims.len(),
+            tables.len()
+        ));
+    }
+    for (&(table, _, count), (point, values)) in tables.iter().zip(claims) {
+        let own = columns
+            .get(table)
+            .filter(|cols| cols.len() == count && values.len() == count)
+            .ok_or_else(|| {
+                format!(
+                    "table {table}: {count} instruction columns, the prover holds {} and the \
+                     proof claims {}",
+                    columns.get(table).map_or(0, Vec::len),
+                    values.len()
+                )
+            })?;
+        let at = evaluate_columns_at(own, point)?;
+        if let Some(c) = (0..count).find(|&c| at[c] != values[c]) {
+            return Err(format!(
+                "level 1's proof claims table {table}'s instruction column {c} at its point as \
+                 another value than its program's column there: the proof's trace is not its \
+                 program's, and the file would be refused"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A Merkle cap policy as two bytes: a variant tag and its height.
 fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
     use crypto::merkle_tree::cap::CapPolicy;
