@@ -259,10 +259,84 @@ impl<F: IsField + 'static> Mle<F> {
         Ok(current.into_iter().next().expect("one value remains"))
     }
 
+    /// Every one of `columns` evaluated at `point` on the host, each value
+    /// [`evaluate_in_on_host`](Self::evaluate_in_on_host)'s: the point's
+    /// equality table is cut in a high half and a low half (at most 2^12
+    /// entries each), and each column is one pass over its values against
+    /// them, blocks of 2^12 values summed in parallel under the `parallel`
+    /// feature. No temporary of a column's size is made, and no device is
+    /// asked, in any build: a verifier's evaluation of the columns it holds
+    /// (`stark::multilinear_table`'s check of the preprocessed columns).
+    /// Refused, as `evaluate_in_on_host` refuses, for a column of another
+    /// number of variables than the point's.
+    pub fn evaluate_all_on_host<E>(
+        columns: &[Self],
+        point: &[FieldElement<E>],
+    ) -> Result<Vec<FieldElement<E>>, Error>
+    where
+        F: IsSubFieldOf<E>,
+        E: IsField + 'static,
+        FieldElement<F>: Send + Sync,
+        FieldElement<E>: Send + Sync,
+    {
+        let n = point.len();
+        if let Some(c) = columns.iter().find(|c| c.num_vars != n) {
+            return Err(Error::VariableCountMismatch {
+                expected: c.num_vars,
+                got: n,
+            });
+        }
+        let low = n.min(12);
+        let high = n - low;
+        let eq_high = equality_table(&point[..high]);
+        let eq_low = equality_table(&point[high..]);
+        let one = |column: &Self| -> FieldElement<E> {
+            let block = |a: usize| -> FieldElement<E> {
+                let mut acc = FieldElement::<E>::zero();
+                for (v, e) in column.evals[a << low..(a + 1) << low].iter().zip(&eq_low) {
+                    acc += v.clone() * e;
+                }
+                &eq_high[a] * &acc
+            };
+            #[cfg(feature = "parallel")]
+            {
+                (0..eq_high.len())
+                    .into_par_iter()
+                    .map(block)
+                    .reduce(FieldElement::<E>::zero, |a, b| a + b)
+            }
+            #[cfg(not(feature = "parallel"))]
+            {
+                (0..eq_high.len())
+                    .map(block)
+                    .fold(FieldElement::<E>::zero(), |a, b| a + b)
+            }
+        };
+        #[cfg(feature = "parallel")]
+        {
+            Ok(columns.par_iter().map(one).collect())
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            Ok(columns.iter().map(one).collect())
+        }
+    }
+
     /// The single remaining evaluation, once every variable has been fixed.
     pub fn as_constant(&self) -> Option<&FieldElement<F>> {
         (self.num_vars == 0).then(|| &self.evals[0])
     }
+}
+
+/// `eq(point, x)` for every `x` of the point's hypercube, `x`'s most
+/// significant bit against `point[0]` (this crate's order).
+fn equality_table<E: IsField>(point: &[FieldElement<E>]) -> Vec<FieldElement<E>> {
+    let mut table = vec![FieldElement::<E>::one()];
+    for r in point {
+        let one_minus = FieldElement::<E>::one() - r;
+        table = table.iter().flat_map(|x| [x * &one_minus, x * r]).collect();
+    }
+    table
 }
 
 #[cfg(test)]
@@ -274,6 +348,57 @@ mod tests {
 
     fn mle(vals: &[u64]) -> Mle<F> {
         Mle::new(vals.iter().map(|v| FE::from(*v)).collect()).unwrap()
+    }
+
+    /// ★ Every column evaluated at once on the host is each column's own
+    /// host evaluation, at heights below, at and above the equality table's
+    /// cut (12), at an extension point; a point of another length is refused
+    /// as the one-column evaluation refuses it; and the evaluation asks no
+    /// device (read from the source: no counter of card calls exists).
+    #[test]
+    fn every_column_at_once_on_the_host_is_each_columns_own_evaluation() {
+        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
+        type EE = FieldElement<Ext>;
+        for num_vars in [0usize, 1, 5, 12, 13, 15] {
+            let columns: Vec<Mle<F>> = (0..3u64)
+                .map(|c| {
+                    Mle::new(
+                        (0..1u64 << num_vars)
+                            .map(|i| FE::from(i.wrapping_mul(0x9E37_79B9) ^ (c << 40) ^ 5))
+                            .collect(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let point: Vec<EE> = (0..num_vars as u64)
+                .map(|k| EE::new([FE::from(3 + k), FE::from(11 * k + 1), FE::from(k * k + 2)]))
+                .collect();
+            let all = Mle::evaluate_all_on_host(&columns, &point).unwrap();
+            assert_eq!(all.len(), columns.len());
+            for (c, column) in columns.iter().enumerate() {
+                assert_eq!(
+                    all[c],
+                    column.evaluate_in_on_host(&point).unwrap(),
+                    "2^{num_vars} rows, column {c}"
+                );
+            }
+            if num_vars > 0 {
+                assert_eq!(
+                    Mle::evaluate_all_on_host(&columns, &point[1..]).unwrap_err(),
+                    columns[0].evaluate_in_on_host(&point[1..]).unwrap_err(),
+                    "a point of another length"
+                );
+            }
+        }
+        let src = include_str!("mle.rs");
+        let at = src
+            .find("pub fn evaluate_all_on_host<")
+            .expect("evaluate_all_on_host");
+        let body = &src[at..at + src[at..].find("\n    }\n").expect("its end")];
+        assert!(
+            !body.contains("gpu::") && !body.contains(".evaluate_in("),
+            "the host evaluation asks no device"
+        );
     }
 
     #[test]

@@ -2661,69 +2661,14 @@ pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
 }
 
 /// Each column's multilinear extension at `point`, `point[0]` its top
-/// variable ([`Mle::evaluate_in`]'s order): one pass a column over its
-/// values against the point's equality table, cut in a high half and a low
-/// half so no temporary of a column's size is made. Refuses a column of
-/// another height than the point's.
+/// variable ([`Mle::evaluate_in_on_host`]'s order), on the host, every column
+/// at once and in parallel ([`Mle::evaluate_all_on_host`]). Refuses a column
+/// of another height than the point's.
 pub fn evaluate_columns_at(
     columns: &[Mle<F>],
     point: &[FieldElement<E>],
 ) -> Result<Vec<FieldElement<E>>, String> {
-    let n = point.len();
-    if let Some(c) = columns.iter().find(|c| c.num_vars() != n) {
-        return Err(format!(
-            "a column of 2^{} rows at a point of {n} coordinates",
-            c.num_vars()
-        ));
-    }
-    let low = n.min(12);
-    let high = n - low;
-    let eq_high = equality_table(&point[..high]);
-    let eq_low = equality_table(&point[high..]);
-    let one = |col: &Mle<F>| -> FieldElement<E> {
-        let evals = col.evals();
-        let block = |a: usize| -> FieldElement<E> {
-            let mut acc = FieldElement::<E>::zero();
-            for (v, e) in evals[a << low..(a + 1) << low].iter().zip(&eq_low) {
-                acc += v * e;
-            }
-            &eq_high[a] * acc
-        };
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            (0..eq_high.len())
-                .into_par_iter()
-                .map(block)
-                .reduce(FieldElement::<E>::zero, |a, b| a + b)
-        }
-        #[cfg(not(feature = "parallel"))]
-        {
-            (0..eq_high.len())
-                .map(block)
-                .fold(FieldElement::<E>::zero(), |a, b| a + b)
-        }
-    };
-    #[cfg(feature = "parallel")]
-    {
-        use rayon::prelude::*;
-        Ok(columns.par_iter().map(one).collect())
-    }
-    #[cfg(not(feature = "parallel"))]
-    {
-        Ok(columns.iter().map(one).collect())
-    }
-}
-
-/// `eq(point, x)` for every `x` of the point's hypercube, `x`'s top bit
-/// against `point[0]`.
-fn equality_table(point: &[FieldElement<E>]) -> Vec<FieldElement<E>> {
-    let mut table = vec![FieldElement::<E>::one()];
-    for r in point {
-        let one_minus = FieldElement::<E>::one() - r;
-        table = table.iter().flat_map(|x| [x * &one_minus, x * r]).collect();
-    }
-    table
+    Mle::evaluate_all_on_host(columns, point).map_err(|e| format!("a column at a point: {e:?}"))
 }
 
 /// ★ THE DIGESTED CHECK, the host's half of a [`WlfmPrep::Digested`]

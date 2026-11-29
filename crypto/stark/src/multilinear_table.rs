@@ -1639,13 +1639,9 @@ pub type TableVerdict<E> = (
 /// Verifies the table and returns its bus output together with the claims its
 /// columns are left at, for the caller to sum and to settle against the shared
 /// stack.
-pub fn verify<E, T>(
+pub fn verify<F, E, T>(
     proof: &TableProof<E>,
-    statement: TableStatement<
-        '_,
-        impl IsFFTField + IsPrimeField + IsSubFieldOf<E> + Sync + 'static,
-        E,
-    >,
+    statement: TableStatement<'_, F, E>,
     z: &FieldElement<E>,
     alpha: &FieldElement<E>,
     beta: &FieldElement<E>,
@@ -1653,6 +1649,8 @@ pub fn verify<E, T>(
     settled_out_of_band: usize,
 ) -> Result<TableVerdict<E>, MlError>
 where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Sync + 'static,
+    FieldElement<F>: Send + Sync,
     E: IsField + Send + Sync + 'static,
     FieldElement<E>: AsBytes + Sync + Send,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E>,
@@ -1745,6 +1743,8 @@ pub(crate) fn check_preprocessed<F, E>(
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + 'static,
     E: IsField + 'static,
+    FieldElement<F>: Send + Sync,
+    FieldElement<E>: Send + Sync,
 {
     let count = statement.num_preprocessed;
     if settled_out_of_band > count {
@@ -1764,12 +1764,10 @@ where
             got: settled_out_of_band.max(statement.preprocessed.len()),
         });
     }
-    for (col, column) in statement
-        .preprocessed
-        .iter()
-        .enumerate()
-        .skip(settled_out_of_band)
-    {
+    // Each unsettled column's claimed value, read through its slot; then
+    // every one of them evaluated at once.
+    let mut claims = Vec::new();
+    for col in (0..statement.preprocessed.len()).skip(settled_out_of_band) {
         let factor = slot(statement.slot_of, col)?;
         // A preprocessed column is read unshifted by construction: `TableLayout`
         // registers every main column that way. Anything else means the two
@@ -1791,12 +1789,23 @@ where
                     index: source.column,
                     len: reduced.column_values.len(),
                 })?;
-        // On the host, never the card: this is the check that binds a
-        // proof to its program's columns, and a verifier takes no value from
-        // a device (nor reads the card's switches).
-        if column.evaluate_in_on_host(&reduced.point)? != *claimed {
-            return Err(MlError::EvaluationMismatch);
-        }
+        claims.push(claimed);
+    }
+    // On the host, never the card: this is the check that binds a proof to
+    // its program's columns, and a verifier takes no value from a device (nor
+    // reads the card's switches). Every column at once, in parallel, each
+    // value the one-column host evaluation's.
+    let unsettled = statement
+        .preprocessed
+        .get(settled_out_of_band..)
+        .unwrap_or(&[]);
+    let values = multilinear::mle::Mle::evaluate_all_on_host(unsettled, &reduced.point)?;
+    if values
+        .iter()
+        .zip(&claims)
+        .any(|(value, claimed)| value != *claimed)
+    {
+        return Err(MlError::EvaluationMismatch);
     }
     Ok(())
 }
@@ -2533,11 +2542,13 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 
     /// ★ The verifier evaluates a table's preprocessed columns on the host:
-    /// `check_preprocessed` calls `Mle::evaluate_in_on_host`, which asks no
-    /// device, and not `Mle::evaluate_in`, which a `cuda` build sends to the
-    /// card above its size threshold (and which reads the card's switch,
-    /// `LAMBDA_VM_NO_GPU_MLE_EVAL`). Read from the source: no counter of card
-    /// calls exists to observe it.
+    /// `check_preprocessed` calls `Mle::evaluate_all_on_host` (every column
+    /// at once, in parallel), which asks no device, and not `Mle::evaluate_in`,
+    /// which a `cuda` build sends to the card above its size threshold (and
+    /// which reads the card's switch, `LAMBDA_VM_NO_GPU_MLE_EVAL`). Read from
+    /// the source: no counter of card calls exists to observe it. That the
+    /// all-at-once host values are each column's own is the multilinear
+    /// crate's test (`every_column_at_once_on_the_host_is_each_columns_own_evaluation`).
     #[test]
     fn the_verifier_evaluates_the_preprocessed_columns_on_the_host() {
         let src = include_str!("multilinear_table.rs");
@@ -2546,7 +2557,7 @@ mod tests {
             .expect("check_preprocessed");
         let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
         assert!(
-            body.contains(".evaluate_in_on_host(&reduced.point)"),
+            body.contains("Mle::evaluate_all_on_host(unsettled, &reduced.point)"),
             "check_preprocessed evaluates on the host"
         );
         assert!(
