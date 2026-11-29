@@ -1307,7 +1307,7 @@ struct Change {
     /// binding's version.
     binding: Level1Binding,
     /// Level 1's program forged: its first zero-divisor assertion made a
-    /// multiply (`levels::set_level1_forgery_for_test`), its shape unchanged.
+    /// multiply (`levels::test_hooks::forge_level`), its shape unchanged.
     forge_level1: bool,
 }
 
@@ -1339,7 +1339,7 @@ enum Expect {
     /// one of these (the constant cannot move alone).
     ProverRefuses(&'static [&'static str]),
     /// Refused as [`Expect::Refused`], and accepted with the host's check of
-    /// level 1's columns left out (`levels::skip_digested_check_for_test`):
+    /// level 1's columns left out (`levels::test_hooks::skip_digested_check`):
     /// that check, and nothing else, refuses it.
     RefusedByTheDigestCheck(&'static [&'static str]),
 }
@@ -2193,7 +2193,7 @@ fn run_mutants(only: Option<Vec<String>>) {
         let forged_got = forged.exists().then(|| check(&forged));
         // With the host's check of level 1's columns left out.
         let unchecked = matches!(m.expect, Expect::RefusedByTheDigestCheck(_)).then(|| {
-            let _skip = super::levels::skip_digested_check_for_test();
+            let _skip = super::levels::test_hooks::skip_digested_check();
             check(&path)
         });
         let verify_secs = t.elapsed().as_secs_f64();
@@ -2278,7 +2278,7 @@ fn a_default_block_mutant_in_its_own_process() {
         .store(c.level_rate_four, std::sync::atomic::Ordering::Relaxed);
     let _forgery = c
         .forge_level1
-        .then(super::levels::set_level1_forgery_for_test);
+        .then(|| super::levels::test_hooks::forge_level(1));
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();

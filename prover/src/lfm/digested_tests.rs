@@ -37,14 +37,6 @@ use super::wlfm_leg::{
 use super::wlfm_tests::{HASHER, forged, honest, prove};
 use super::word::LfmWord;
 
-/// The digested tests that emit a leg share the process-wide digest fault
-/// ([`faults::set_digest`]): one at a time.
-static LEGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn legs() -> std::sync::MutexGuard<'static, ()> {
-    LEGS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// The statement a test's digested level is bound to.
 const STATEMENT: [u8; 32] = [7u8; 32];
 
@@ -166,7 +158,6 @@ fn every_column_is_evaluated_at_its_point_as_its_extension() {
 #[test]
 fn a_digested_levels_leg_publishes_the_hosts_digest_of_its_columns() {
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     assert!(build.artifacts.stacks.is_empty(), "no prepared stack");
@@ -228,7 +219,6 @@ fn a_digested_levels_leg_publishes_the_hosts_digest_of_its_columns() {
 #[test]
 fn the_digested_check_refuses_each_tamper_by_its_reason() {
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let proof = prove(&program, &build);
@@ -290,7 +280,6 @@ fn the_digested_check_refuses_each_tamper_by_its_reason() {
 #[test]
 fn a_forged_digested_level_passes_its_leg_and_only_the_hosts_check_refuses_it() {
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let honest_build = digested(&honest(), WlfmRate::Two, STATEMENT);
     let forged_program = forged();
     let forged_build = digested(&forged_program, WlfmRate::Two, STATEMENT);
@@ -321,7 +310,6 @@ fn a_forged_digested_level_passes_its_leg_and_only_the_hosts_check_refuses_it() 
 #[test]
 fn a_leg_that_leaves_a_column_out_of_its_digest_is_refused_by_the_host() {
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let proof = prove(&program, &build);
@@ -349,7 +337,6 @@ fn a_leg_that_leaves_a_column_out_of_its_digest_is_refused_by_the_host() {
 #[test]
 fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let mut unbound = child_of(&build, 4);
@@ -475,7 +462,6 @@ fn a_version_2_file_carries_the_points_and_each_reader_refuses_the_other() {
         read_last_level_file, read_last_level_file_with_points,
     };
     let _small = test_format::set(Some(12));
-    let _legs = legs();
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let proof = prove(&program, &build);
@@ -643,35 +629,36 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         check < level2,
         "the host's check runs before level 2 is derived"
     );
-    // ⛔ The test-only switches (the host's check left out, level 1 forged,
-    // the leg's digest fault) are compiled into tests alone: each definition
-    // and each use is under `cfg(test)`, and each name appears nowhere else.
+    // ⛔ The test-only switches (the host's check left out, a level forged,
+    // the leg's digest fault; thread-local, the prover's carried onto its
+    // threads) are compiled into tests alone: each definition and each use is
+    // under `cfg(test)`, and each name appears nowhere else.
     for (file, src, item, count) in [
-        ("levels.rs", src, "static SKIP_DIGESTED_CHECK_FOR_TEST", 1),
+        ("levels.rs", src, "pub(crate) mod test_hooks", 1),
+        ("levels.rs", src, "pub(crate) fn forged_for_test", 1),
         (
             "levels.rs",
             src,
-            "pub(crate) fn skip_digested_check_for_test",
-            1,
-        ),
-        ("levels.rs", src, "static LEVEL1_FORGERY_FOR_TEST", 1),
-        (
-            "levels.rs",
-            src,
-            "pub(crate) fn set_level1_forgery_for_test",
-            1,
-        ),
-        ("levels.rs", src, "pub(crate) fn level1_forgery_for_test", 1),
-        (
-            "levels.rs",
-            src,
-            "let skip = SKIP_DIGESTED_CHECK_FOR_TEST.load(",
+            "let skip = test_hooks::get().skip_digested_check;",
             1,
         ),
         (
             "levels.rs",
             src,
-            "let program = level1_forgery_for_test(",
+            "let carried = test_hooks::Carried::capture();",
+            1,
+        ),
+        ("levels.rs", src, "let _hooks = carried.install();", 2),
+        (
+            "levels.rs",
+            src,
+            "let program = match level1_program_fault_for_test(program)",
+            1,
+        ),
+        (
+            "levels.rs",
+            src,
+            "let program = match test_hooks::get().forge_level",
             1,
         ),
         ("wlfm_leg.rs", LEG, "pub(crate) mod faults", 1),

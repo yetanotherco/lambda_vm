@@ -998,33 +998,30 @@ pub(crate) mod faults {
         OmitColumn,
     }
 
-    /// Process wide, not thread-local: a level's program is emitted on the
-    /// levels' driver's threads as well as the test's. A test that sets it
-    /// runs alone.
-    static DIGEST_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    // Thread-local, as the faults above: the levels' prover carries its
+    // caller's onto the threads that emit its levels
+    // (`levels::test_hooks::Carried`).
+    std::thread_local! {
+        static DIGEST_FAULT: std::cell::Cell<DigestFault> =
+            const { std::cell::Cell::new(DigestFault::None) };
+    }
 
+    /// This thread's digest fault.
     pub(crate) fn get_digest() -> DigestFault {
-        match DIGEST_FAULT.load(std::sync::atomic::Ordering::Relaxed) {
-            1 => DigestFault::OmitColumn,
-            _ => DigestFault::None,
-        }
+        DIGEST_FAULT.with(std::cell::Cell::get)
     }
 
-    /// Sets the digest fault for the process until the guard drops.
+    /// Sets this thread's digest fault until the guard drops.
     pub(crate) fn set_digest(fault: DigestFault) -> DigestGuard {
-        let code = match fault {
-            DigestFault::None => 0,
-            DigestFault::OmitColumn => 1,
-        };
-        DigestGuard(DIGEST_FAULT.swap(code, std::sync::atomic::Ordering::Relaxed))
+        DigestGuard(DIGEST_FAULT.with(|c| c.replace(fault)))
     }
 
-    /// Restores the earlier digest fault when dropped.
-    pub(crate) struct DigestGuard(u8);
+    /// Restores the thread's earlier digest fault when dropped.
+    pub(crate) struct DigestGuard(DigestFault);
 
     impl Drop for DigestGuard {
         fn drop(&mut self) {
-            DIGEST_FAULT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+            DIGEST_FAULT.with(|c| c.set(self.0));
         }
     }
 

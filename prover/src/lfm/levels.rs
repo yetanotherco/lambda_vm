@@ -1356,44 +1356,113 @@ fn level1_program_fault_for_test(mut program: LfmProgram) -> LfmProgram {
     program
 }
 
-/// A test's forgery of level 1's emitted program (process wide): its first
-/// assertion against a zero constant (a divide by zero, base field first,
-/// then extension) turned into a multiply, which every input satisfies. One
-/// instruction changed, the shape unchanged, the program still admissible:
-/// a program that checks less ([`set_level1_forgery_for_test`]).
+/// Tests only: what a test changes in the levels' prover and verifier, set
+/// on the test's own thread, never process wide. The verifier reads it on
+/// the thread that calls it ([`verify_levels_digested`]); the prover reads it
+/// once at its entry, on its caller's thread, and carries it by value onto
+/// the driver's threads that emit and forge its levels
+/// ([`test_hooks::Carried`]), with the leg's digest fault
+/// ([`super::wlfm_leg::faults`]). So a test that sets one moves no other
+/// test's prove or verification, threaded or not.
 #[cfg(test)]
-static LEVEL1_FORGERY_FOR_TEST: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) mod test_hooks {
+    use super::super::wlfm_leg::faults::{self, DigestFault, DigestGuard};
+    use std::cell::Cell;
 
-/// Tests only: level 1's emitted program forged ([`LEVEL1_FORGERY_FOR_TEST`])
-/// until the guard drops. A test that sets it runs alone.
-#[cfg(test)]
-pub(crate) fn set_level1_forgery_for_test() -> Level1Forgery {
-    LEVEL1_FORGERY_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
-    Level1Forgery
-}
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Hooks {
+        /// Level `n`'s emitted program forged (1 or 2): its first
+        /// zero-divisor assertion a multiply ([`super::forged_for_test`]).
+        pub(crate) forge_level: Option<usize>,
+        /// The verifier's host check of level 1's columns left out
+        /// ([`super::verify_levels_digested`]).
+        pub(crate) skip_digested_check: bool,
+    }
 
-/// Restores level 1's honest program when dropped.
-#[cfg(test)]
-pub(crate) struct Level1Forgery;
+    std::thread_local! {
+        static HOOKS: Cell<Hooks> = const {
+            Cell::new(Hooks {
+                forge_level: None,
+                skip_digested_check: false,
+            })
+        };
+    }
 
-#[cfg(test)]
-impl Drop for Level1Forgery {
-    fn drop(&mut self) {
-        LEVEL1_FORGERY_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
+    /// This thread's hooks.
+    pub(crate) fn get() -> Hooks {
+        HOOKS.with(Cell::get)
+    }
+
+    /// Restores this thread's earlier hooks when dropped.
+    pub(crate) struct Guard(Hooks);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.with(|c| c.set(self.0));
+        }
+    }
+
+    fn set(hooks: Hooks) -> Guard {
+        Guard(HOOKS.with(|c| c.replace(hooks)))
+    }
+
+    /// Level `level`'s emitted program forged by the prover this thread
+    /// calls, until the guard drops.
+    pub(crate) fn forge_level(level: usize) -> Guard {
+        set(Hooks {
+            forge_level: Some(level),
+            ..get()
+        })
+    }
+
+    /// The host's check of level 1's columns left out of the verifier this
+    /// thread calls, until the guard drops.
+    pub(crate) fn skip_digested_check() -> Guard {
+        set(Hooks {
+            skip_digested_check: true,
+            ..get()
+        })
+    }
+
+    /// What the levels' prover carries from its caller's thread onto its
+    /// own: the caller's hooks and its leg digest fault.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Carried {
+        hooks: Hooks,
+        digest: DigestFault,
+    }
+
+    impl Carried {
+        /// The calling thread's, read once.
+        pub(crate) fn capture() -> Self {
+            Self {
+                hooks: get(),
+                digest: faults::get_digest(),
+            }
+        }
+
+        /// Whether level `level`'s program is forged.
+        pub(crate) fn forges(&self, level: usize) -> bool {
+            self.hooks.forge_level == Some(level)
+        }
+
+        /// Installed on the current thread (a driver's) until both guards
+        /// drop.
+        pub(crate) fn install(self) -> (Guard, DigestGuard) {
+            (set(self.hooks), faults::set_digest(self.digest))
+        }
     }
 }
 
-/// `program` with its first zero-divisor assertion made a multiply, and
-/// compiled again so its columns are the forged instruction's
-/// ([`LEVEL1_FORGERY_FOR_TEST`]); `program` itself when the test asked for
-/// none, or when it has no such assertion.
+/// Tests only: `program` with its first assertion against a zero constant (a
+/// divide by zero, base field first, then extension) turned into a multiply,
+/// which every input satisfies, and compiled again so its columns are the
+/// forged instruction's. One instruction changed, the shape unchanged, the
+/// program still admissible: a program that checks less. `program` itself
+/// when it has no such assertion.
 #[cfg(test)]
-pub(crate) fn level1_forgery_for_test(program: LfmProgram) -> LfmProgram {
+pub(crate) fn forged_for_test(program: LfmProgram) -> LfmProgram {
     use super::instr::{BaseOp, ExtOp, Instr};
-    if !LEVEL1_FORGERY_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
-        return program;
-    }
     let zeros: std::collections::BTreeSet<u64> = program
         .instrs
         .iter()
@@ -1733,7 +1802,15 @@ fn prepare_next(
 
 /// The level after `child`'s: its program and where its arena's pieces end.
 fn next_program(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
-    levels_leg_program_marked(child)
+    let (program, marks) = levels_leg_program_marked(child)?;
+    // A test's forgery of level 2, on the thread its prover's hooks were
+    // carried to.
+    #[cfg(test)]
+    let program = match test_hooks::get().forge_level {
+        Some(2) => forged_for_test(program),
+        _ => program,
+    };
+    Ok((program, marks))
 }
 
 /// `LAMBDA_VM_LEVELS_NEXT_BESIDE=1`: when level 2 executes beside level 1's
@@ -3542,32 +3619,6 @@ pub(crate) fn verify_levels_to(
     Ok(())
 }
 
-/// Tests only: the verifier's digested check left out
-/// ([`verify_levels_digested`]), process wide, so a test shows a forged
-/// level 1 is accepted without it: the check is what refuses it. A test that
-/// sets it runs alone.
-#[cfg(test)]
-static SKIP_DIGESTED_CHECK_FOR_TEST: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Tests only: [`SKIP_DIGESTED_CHECK_FOR_TEST`] set until the guard drops.
-#[cfg(test)]
-pub(crate) fn skip_digested_check_for_test() -> SkipDigestedCheck {
-    SKIP_DIGESTED_CHECK_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
-    SkipDigestedCheck
-}
-
-/// Restores the digested check when dropped.
-#[cfg(test)]
-pub(crate) struct SkipDigestedCheck;
-
-#[cfg(test)]
-impl Drop for SkipDigestedCheck {
-    fn drop(&mut self) {
-        SKIP_DIGESTED_CHECK_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 /// ★ The block's verifier over its last level with level 1 bound by
 /// evaluation ([`Level1Binding::Evaluated`]), against a plan the caller
 /// derived: level 1 derived on the host with its columns and no commit, the
@@ -3617,8 +3668,11 @@ pub(crate) fn verify_levels_digested(
     drop(level1_program);
     lap.stamp("free level 1's program");
     let published: Vec<LfmWord> = last.public_words[top..].iter().map(|(_, w)| *w).collect();
+    // A test's switch, read on this (the caller's) thread
+    // ([`test_hooks::skip_digested_check`]), so a test shows a forged level 1
+    // is accepted without the check: the check is what refuses it.
     #[cfg(test)]
-    let skip = SKIP_DIGESTED_CHECK_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed);
+    let skip = test_hooks::get().skip_digested_check;
     #[cfg(not(test))]
     let skip = false;
     if !skip {
@@ -4033,6 +4087,10 @@ pub fn prove_block_levels_bound(
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base, family)?;
     check_binding(binding, family, stop)?;
+    // A test's hooks, read on the caller's thread and carried by value onto
+    // the driver's threads ([`test_hooks`]).
+    #[cfg(test)]
+    let carried = test_hooks::Carried::capture();
     // The last level's own format, read once (the process's knobs over the
     // family's pinned format: what the public verifier names unless a knob
     // turns a lever off), and refused now, before the base proves, when the
@@ -4330,7 +4388,10 @@ pub fn prove_block_levels_bound(
                 compile_split,
             } = made;
             #[cfg(test)]
-            let program = level1_forgery_for_test(level1_program_fault_for_test(program));
+            let program = match level1_program_fault_for_test(program) {
+                program if carried.forges(1) => forged_for_test(program),
+                program => program,
+            };
             // Off the knob, validated before the execution, as always.
             let t = std::time::Instant::now();
             if !beside_check {
@@ -4849,8 +4910,13 @@ pub fn prove_block_levels_bound(
     std::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
             let child = child_of_build(&plan, build);
-            level_more(stop, count, build)
-                .then(|| scope.spawn(move || prepare_next(child, family, stop, count + 1, last)))
+            level_more(stop, count, build).then(|| {
+                scope.spawn(move || {
+                    #[cfg(test)]
+                    let _hooks = carried.install();
+                    prepare_next(child, family, stop, count + 1, last)
+                })
+            })
         };
         // Level `k + 1`'s stacks committed on a thread of their own: the build,
         // when the commit ended, and the card read after it.
@@ -4891,6 +4957,8 @@ pub fn prove_block_levels_bound(
             let early_tx = early_channel();
             let rx = piece_rx.take().ok_or("level 2's pieces")?;
             streamed = Some(scope.spawn(move || {
+                #[cfg(test)]
+                let _hooks = carried.install();
                 stream_next_level_beside(
                     child,
                     family,
