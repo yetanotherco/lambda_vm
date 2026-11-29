@@ -1517,6 +1517,11 @@ const MUTANTS: &[Mutant] = &[
         change: |c| c.format.zf.whir_blowup = 4,
         expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
+    // A base format whose level 1 keeps the honest shape (the rows marked
+    // `RefusedByTheDigestCheck`: leaf order, round-0 trees, the base's cap,
+    // the group size, the share form): level 1's identity and level 2 are the
+    // honest ones, so only the host's comparison of level 1's columns refuses
+    // the file, which is accepted with that comparison left out.
     Mutant {
         name: "leaves-natural",
         row: 4,
@@ -1527,7 +1532,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
             c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
         },
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "trees-each",
@@ -1536,7 +1541,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "first-fold-5",
@@ -1605,7 +1610,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
         change: |_| {},
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "base-final-off",
@@ -1623,7 +1628,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group_polys = 3,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "ladder-single",
@@ -1802,6 +1807,10 @@ const MUTANTS: &[Mutant] = &[
              trees are binary and its chains take the round form",
         ),
     },
+    // The share's division form with its inverse off leaves the share free: a
+    // level-1 program of the honest shape that checks less. Its level 1's
+    // identity and its level 2 are the honest ones, so the host's comparison
+    // of level 1's columns is all that refuses it.
     Mutant {
         name: "share-division",
         row: 14,
@@ -1809,7 +1818,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LFM_WHIR_SHARE_INVERSE", "0")],
         change: |_| {},
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "cap-plain",
@@ -1944,7 +1953,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "zf-cap-off",
