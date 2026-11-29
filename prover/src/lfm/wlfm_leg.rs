@@ -385,6 +385,13 @@ fn emit_wlfm_leg_digesting(
     });
     #[cfg(test)]
     let digest_fault = faults::get_digest();
+    // A test's fault: the digest's values read from an arena of their own,
+    // one word a value, not from the cells the walk checks.
+    #[cfg(test)]
+    let fresh_arena =
+        (digest_fault == faults::DigestFault::FreshValues).then(|| b.declare_arena(0));
+    #[cfg(test)]
+    let mut fresh_at = 0u32;
     let mut digested_at = 0usize;
 
     // ---- 3. every group, on its fork.
@@ -545,30 +552,53 @@ fn emit_wlfm_leg_digesting(
                 let (t, num_vars, count) = digested[digested_at];
                 let slot = t - start;
                 let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;
-                // A test's fault: the first table's last column left out.
-                #[cfg(test)]
-                let targets: Vec<usize> = match digest_fault {
-                    faults::DigestFault::OmitColumn if digested_at == 0 => {
-                        targets[..targets.len().saturating_sub(1)].to_vec()
-                    }
-                    faults::DigestFault::None => targets,
-                    faults::DigestFault::OmitColumn => targets,
-                };
-                d.absorb_const_bytes(&digested_table_head(t, num_vars, count));
-                // Every runtime value of the digest on a 4-byte boundary (the
-                // heads are multiples of four, each value 24 bytes): none is
-                // spliced byte by byte.
-                if !d.on_word_boundary() {
-                    return Err(format!(
-                        "the columns digest reaches table {t}'s point off a 4-byte boundary"
-                    ));
-                }
-                for coordinate in &walk.points[slot] {
-                    d.absorb_ext(b, *coordinate);
-                }
                 let column_at = walk.column_at(slot);
-                for target in targets {
-                    d.absorb_ext(b, walk.values[column_at + target]);
+                let point: Vec<Ext> = walk.points[slot].clone();
+                let values: Vec<Ext> = targets
+                    .iter()
+                    .map(|&target| walk.values[column_at + target])
+                    .collect();
+                // A test's fault in this table's entry (`faults::DigestFault`).
+                #[cfg(test)]
+                let (point, values, omitted) = {
+                    use faults::DigestFault as D;
+                    let (mut point, mut values) = (point, values);
+                    let k = digested_at;
+                    match digest_fault {
+                        D::OmitColumn(j) if j == k => {
+                            values.pop();
+                        }
+                        D::WrongPoint(j) if j == k => point.reverse(),
+                        D::SwapColumns(j) if j == k && values.len() >= 2 => values.swap(0, 1),
+                        D::FreshValues => {
+                            let arena = fresh_arena.ok_or("the fresh values' arena")?;
+                            for value in &mut values {
+                                *value = b.hint_word(arena, fresh_at).as_ext();
+                                fresh_at += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                    (point, values, digest_fault == D::OmitTable(k))
+                };
+                #[cfg(not(test))]
+                let omitted = false;
+                if !omitted {
+                    d.absorb_const_bytes(&digested_table_head(t, num_vars, count));
+                    // Every runtime value of the digest on a 4-byte boundary
+                    // (the heads are multiples of four, each value 24 bytes):
+                    // none is spliced byte by byte.
+                    if !d.on_word_boundary() {
+                        return Err(format!(
+                            "the columns digest reaches table {t}'s point off a 4-byte boundary"
+                        ));
+                    }
+                    for coordinate in point {
+                        d.absorb_ext(b, coordinate);
+                    }
+                    for value in values {
+                        d.absorb_ext(b, value);
+                    }
                 }
                 digested_at += 1;
             }
@@ -662,6 +692,10 @@ fn emit_wlfm_leg_digesting(
     }
     let digest = digest.as_mut().map(|d| d.state_digest(b));
     b.set_arena_len(arena, at);
+    #[cfg(test)]
+    if let Some(fresh) = fresh_arena {
+        b.set_arena_len(fresh, fresh_at);
+    }
     Ok((
         LegCells {
             publics,
@@ -989,13 +1023,24 @@ pub(crate) mod faults {
     }
 
     /// A digested child's columns digest, mutated: each fault a test must
-    /// see the host's check refuse.
+    /// see the host's check refuse. `k` counts the tables the digest takes,
+    /// in table order (`WlfmArtifacts::digested_tables`).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) enum DigestFault {
         #[default]
         None,
-        /// The first table's last instruction column left out of the digest.
-        OmitColumn,
+        /// Table `k`'s last instruction column left out of the digest.
+        OmitColumn(usize),
+        /// Table `k` left out of the digest whole (and counted as taken).
+        OmitTable(usize),
+        /// Table `k`'s point absorbed with its coordinates in reverse.
+        WrongPoint(usize),
+        /// Table `k`'s first two columns' values absorbed swapped.
+        SwapColumns(usize),
+        /// Every value read from an arena of its own (the leg's second
+        /// arena, one word a value in the digest's order), not from the cells
+        /// the walk checks: the leg digesting other cells than it checks.
+        FreshValues,
     }
 
     // Thread-local, as the faults above: the levels' prover carries its

@@ -7,16 +7,23 @@
 //!   level proves with no prepared stack and verifies on the host; its leg
 //!   executes the proof's arena and publishes the child's words, then the
 //!   digest the host computes from its own columns at the replayed points;
-//!   each tamper of the check's input is refused by the reason that owns it;
-//!   a forged program of the same shape executes in the leg (nothing in-guest
-//!   checks its columns) and only the host's check refuses it; a leg that
-//!   leaves a column out of its digest is refused by the host.
+//!   each tamper of the check's input is refused by the reason that owns it,
+//!   and so is one cell of any host column changed; a forged program of the
+//!   same shape executes in the leg (nothing in-guest checks its columns) and
+//!   only the host's check refuses it; each fault of the leg's digest (a
+//!   column or a table left out, a wrong point, two columns swapped, values
+//!   read from other cells than the walk checks) is refused by the host, and
+//!   a leg detached from the walk's cells would let a forgery through; the
+//!   prover's own columns refuse a forged proof's claims.
 //! - The file's points as untrusted input.
 //! - The default block under the evaluation binding is held by the default
 //!   block's own suites ([`super::default_block_tests`]): its accept and
-//!   tamper suite, and its mutants (level 1 under the prepared binding, and
+//!   tamper suite, and its mutants (level 1 under the prepared binding;
 //!   level 1 with one assertion turned into a multiply: refused by the host's
-//!   check, accepted with that check left out).
+//!   check, accepted with that check left out; level 2 forged the same way:
+//!   refused by the last proof's check; the prover's leg leaving a column out
+//!   of its digest: refused by the host's check, and by the last proof's
+//!   check with the host's check left out).
 
 use crate::tables::types::{FE, FEE};
 
@@ -35,7 +42,7 @@ use super::wlfm_leg::{
     wlfm_leg_program_marked, wlfm_leg_words,
 };
 use super::wlfm_tests::{HASHER, forged, honest, prove};
-use super::word::LfmWord;
+use super::word::{LfmWord, ext_word};
 
 /// The statement a test's digested level is bound to.
 const STATEMENT: [u8; 32] = [7u8; 32];
@@ -75,6 +82,30 @@ fn leg_words(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWord>, Strin
     let leg = levels_leg_program(child)?;
     let arena = wlfm_leg_arena(child, proof)?;
     Ok(runs(&leg, arena)?.into_iter().map(|(_, w)| w).collect())
+}
+
+/// The levels' leg over `child` emitted under the digest fault `fault`,
+/// executed on `proof`'s arena (and on `fresh` as its second arena, which
+/// [`faults::DigestFault::FreshValues`] reads): its two digest words.
+fn faulted_digest(
+    child: &WlfmChild,
+    proof: &WlfmProof,
+    fault: faults::DigestFault,
+    fresh: Option<Vec<LfmWord>>,
+) -> Result<Vec<LfmWord>, String> {
+    let leg = {
+        let _fault = faults::set_digest(fault);
+        levels_leg_program(child)?
+    };
+    let mut arenas = vec![wlfm_leg_arena(child, proof)?];
+    arenas.extend(fresh);
+    let words: Vec<LfmWord> = execute(&leg, &arenas, &HASHER)
+        .map_err(|e| format!("{e:?}"))?
+        .public_words
+        .into_iter()
+        .map(|(_, w)| w)
+        .collect();
+    Ok(words[proof.public_words.len()..].to_vec())
 }
 
 /// The replayed points of `proof` over `build`'s shape.
@@ -212,10 +243,11 @@ fn a_digested_levels_leg_publishes_the_hosts_digest_of_its_columns() {
 }
 
 /// ⛔ The host's check refuses each tamper of its input by its own reason:
-/// one coordinate changed, two points of one height swapped, a digest word
-/// changed (each: the digest differs), a point left out or added (the
-/// count), a coordinate added (the height); and artifacts bound to another
-/// statement (another identity, so another digest).
+/// one coordinate changed, a digest word changed (each: the digest differs),
+/// a point left out or added (the count), a coordinate added (the height);
+/// and artifacts bound to another statement (another identity, so another
+/// digest). Two points of one height swapped:
+/// [`two_tables_points_of_one_height_swapped_are_refused_by_the_digest`].
 #[test]
 fn the_digested_check_refuses_each_tamper_by_its_reason() {
     let _small = test_format::set(Some(12));
@@ -236,17 +268,6 @@ fn the_digested_check_refuses_each_tamper_by_its_reason() {
     let mut moved = points.clone();
     moved[0][0] += FEE::one();
     refused(&moved, digest, differs, "a changed coordinate");
-    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
-    if let Some((a, b)) = (0..points.len())
-        .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
-        .find(|&(a, b)| heights[a] == heights[b] && points[a] != points[b])
-    {
-        let mut swapped = points.clone();
-        swapped.swap(a, b);
-        refused(&swapped, digest, differs, "two tables' points swapped");
-    } else {
-        println!("DIGESTED SWAP: no two tables of one height at different points here");
-    }
     let mut word = digest.to_vec();
     word[1][2] += FE::one();
     refused(&points, &word, differs, "a changed digest word");
@@ -270,6 +291,83 @@ fn the_digested_check_refuses_each_tamper_by_its_reason() {
     );
     let e = check_digested(&other.artifacts, &points, digest).expect_err("another statement");
     assert!(e.contains(differs), "another statement: {e}");
+}
+
+/// ⛔ Two tables' points swapped where they differ: tables of one height in
+/// one group share their reduced point, so the swap is made over a level of
+/// one stacked polynomial a group (several groups, one fork each), where two
+/// tables of one height at different points must exist: the swap reaches the
+/// digest (the height check passes) and the digest refuses it. It cannot
+/// skip: the pair is asserted.
+#[test]
+fn two_tables_points_of_one_height_swapped_are_refused_by_the_digest() {
+    let _small = test_format::set(Some(12));
+    let _groups = test_format::set_group_polys(1);
+    let program = honest();
+    let build = digested(&program, WlfmRate::Two, STATEMENT);
+    assert!(build.artifacts.sizes.len() > 1, "several groups");
+    let proof = prove(&program, &build);
+    let child = child_of(&build, proof.public_words.len());
+    let words = leg_words(&child, &proof).expect("the leg");
+    let digest = &words[proof.public_words.len()..];
+    let points = points_of(&build, &proof);
+    check_digested(&build.artifacts, &points, digest).expect("the honest points");
+    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
+    let (a, b) = (0..points.len())
+        .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
+        .find(|&(a, b)| heights[a] == heights[b] && points[a] != points[b])
+        .expect("two tables of one height at different points");
+    let mut swapped = points.clone();
+    swapped.swap(a, b);
+    let e = check_digested(&build.artifacts, &swapped, digest).expect_err("the points swapped");
+    assert!(e.contains("the published columns digest differs"), "{e}");
+    println!(
+        "DIGESTED SWAP: tables {a} and {b} (2^{} rows) of {} groups",
+        heights[a],
+        build.artifacts.sizes.len()
+    );
+}
+
+/// ⛔ The host's check reads every instruction column of every table: one
+/// cell of any one of its derived columns changed (each table the digest
+/// takes, each of its columns, in turn), and the honest digest is refused.
+#[test]
+fn one_cell_of_any_hosts_column_changed_is_refused() {
+    use multilinear::mle::Mle;
+    let _small = test_format::set(Some(12));
+    let program = honest();
+    let build = digested(&program, WlfmRate::Two, STATEMENT);
+    let proof = prove(&program, &build);
+    let child = child_of(&build, proof.public_words.len());
+    let words = leg_words(&child, &proof).expect("the leg");
+    let digest = &words[proof.public_words.len()..];
+    let points = points_of(&build, &proof);
+    let tables = build.artifacts.digested_tables();
+    let mut a = build.artifacts.clone();
+    let mut columns = 0usize;
+    for (k, &(t, _, count)) in tables.iter().enumerate() {
+        for c in 0..count {
+            let honest = a.evaluated[t][c].clone();
+            let mut cells = honest.evals().to_vec();
+            let row = (7 * c + 3 * k) % cells.len();
+            cells[row] += FE::one();
+            a.evaluated[t][c] = Mle::new(cells).expect("a column");
+            let e =
+                check_digested(&a, &points, digest).expect_err("one cell of a host column changed");
+            assert!(
+                e.contains("the published columns digest differs"),
+                "table {t} column {c}: {e}"
+            );
+            a.evaluated[t][c] = honest;
+            columns += 1;
+        }
+    }
+    check_digested(&a, &points, digest).expect("every column restored");
+    assert!(columns > tables.len(), "tables of several columns");
+    println!(
+        "DIGESTED CELLS: {columns} columns over {} tables, each refused with one cell changed",
+        tables.len()
+    );
 }
 
 /// ★ THE CHECK IS LOAD-BEARING. A forged program of the honest one's shape
@@ -342,27 +440,104 @@ fn the_provers_own_columns_refuse_a_trace_whose_prefix_is_not_its_programs() {
     assert!(e.contains("the prover holds"), "{e}");
 }
 
-/// ⛔ A leg that leaves one column out of its digest (a test's fault)
-/// executes the honest arena, and the host's check, which covers every
-/// column, refuses what it publishes.
+/// ⛔ A leg whose digest is not the one the host computes (a test's fault)
+/// executes the honest arena, and the host's check, which covers every table
+/// and column at its point, refuses what it publishes: a table other than
+/// the first with its last column left out, a table left out whole, a
+/// table's point with its coordinates reversed, two columns of a table
+/// swapped, and every value read from cells other than the ones the walk
+/// checks (an arena of their own, holding values other than the walk's).
 #[test]
-fn a_leg_that_leaves_a_column_out_of_its_digest_is_refused_by_the_host() {
+fn every_fault_of_the_legs_digest_is_refused_by_the_host() {
+    use faults::DigestFault as D;
     let _small = test_format::set(Some(12));
     let program = honest();
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let proof = prove(&program, &build);
     let child = child_of(&build, proof.public_words.len());
-    let top = proof.public_words.len();
     let points = points_of(&build, &proof);
-    let words = leg_words(&child, &proof).expect("the honest leg");
-    check_digested(&build.artifacts, &points, &words[top..]).expect("the honest digest");
-    let short = {
-        let _fault = faults::set_digest(faults::DigestFault::OmitColumn);
-        leg_words(&child, &proof).expect("the faulted leg executes")
-    };
-    assert_ne!(short[top..], words[top..], "the fault moves the digest");
-    let e = check_digested(&build.artifacts, &points, &short[top..])
-        .expect_err("a column left out of the digest");
+    let honest_digest = faulted_digest(&child, &proof, D::None, None).expect("the honest leg");
+    check_digested(&build.artifacts, &points, &honest_digest).expect("the honest digest");
+    let tables = build.artifacts.digested_tables();
+    let last = tables.len() - 1;
+    assert!(last > 0, "a table other than the first");
+    let tall = points
+        .iter()
+        .position(|p| p.len() >= 2)
+        .expect("a point of two coordinates or more");
+    let wide = tables
+        .iter()
+        .position(|&(_, _, count)| count >= 2)
+        .expect("a table of two columns or more");
+    let claims = wlfm_reduced_claims(&build.artifacts.without_columns(), &proof).expect("replay");
+    let others: Vec<LfmWord> = claims
+        .iter()
+        .flat_map(|(_, values)| values.iter().map(|v| ext_word(&(*v + FEE::one()))))
+        .collect();
+    for (fault, fresh, what) in [
+        (
+            D::OmitColumn(last),
+            None,
+            "the last table's last column left out",
+        ),
+        (D::OmitTable(last), None, "the last table left out"),
+        (D::OmitTable(0), None, "the first table left out"),
+        (D::WrongPoint(tall), None, "a point's coordinates reversed"),
+        (D::SwapColumns(wide), None, "two columns swapped"),
+        (
+            D::FreshValues,
+            Some(others),
+            "values read from cells other than the walk's",
+        ),
+    ] {
+        let digest = faulted_digest(&child, &proof, fault, fresh)
+            .unwrap_or_else(|e| panic!("{what}: the faulted leg executes: {e}"));
+        assert_ne!(digest, honest_digest, "{what}: the fault moves the digest");
+        let e = check_digested(&build.artifacts, &points, &digest).expect_err(what);
+        assert!(
+            e.contains("the published columns digest differs"),
+            "{what}: {e}"
+        );
+    }
+}
+
+/// ★ Why the leg digests the cells its walk checks: under a fault that reads
+/// the digest's values from an arena of their own, a forged level (one
+/// constant changed, the honest shape) executes in the honest leg with that
+/// arena holding the HONEST columns' values at the points, and the host's
+/// check accepts the forgery. The leg as built digests the walk's own cells
+/// (the source pin in
+/// [`one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob`]
+/// holds those lines), and the same forgery is refused.
+#[test]
+fn a_leg_that_digests_other_cells_than_it_checks_would_let_a_forgery_through() {
+    use faults::DigestFault as D;
+    let _small = test_format::set(Some(12));
+    let honest_build = digested(&honest(), WlfmRate::Two, STATEMENT);
+    let forged_program = forged();
+    let forged_build = digested(&forged_program, WlfmRate::Two, STATEMENT);
+    let forgery = prove(&forged_program, &forged_build);
+    let child = child_of(&honest_build, forgery.public_words.len());
+    let points = points_of(&honest_build, &forgery);
+    let tables = honest_build.artifacts.digested_tables();
+    let honest_values: Vec<LfmWord> = tables
+        .iter()
+        .zip(&points)
+        .flat_map(|(&(t, _, _), point)| {
+            evaluate_columns_at(&honest_build.artifacts.evaluated[t], point)
+                .expect("the honest columns at a point")
+                .iter()
+                .map(ext_word)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let detached = faulted_digest(&child, &forgery, D::FreshValues, Some(honest_values))
+        .expect("the detached leg executes the forgery");
+    check_digested(&honest_build.artifacts, &points, &detached)
+        .expect("a digest detached from the walk lets the forgery through");
+    let built = faulted_digest(&child, &forgery, D::None, None).expect("the leg as built");
+    let e = check_digested(&honest_build.artifacts, &points, &built)
+        .expect_err("the leg as built digests the forged values");
     assert!(e.contains("the published columns digest differs"), "{e}");
 }
 
@@ -664,14 +839,32 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "prove_block_levels_bound",
             "super::wlfm::check_claims_against_columns(&shape, &columns, &claims)",
         ),
+        ("prove_block_levels_bound", "level1_points_checked("),
         (
             "prove_block_levels_bound",
-            "let points = level1_points_checked(",
+            "#[cfg(not(test))] let digest_checked = true;",
         ),
     ] {
         assert!(
             body(function).contains(call),
             "{function} must contain `{call}`"
+        );
+    }
+    // The leg digests the cells its walk checks: each table's point is the
+    // walk's, and each value the walk's cell at the column's target; only a
+    // test's fault, under `cfg(test)`, moves either.
+    let leg: String = LEG.split_whitespace().collect::<Vec<_>>().join(" ");
+    for line in [
+        "let point: Vec<Ext> = walk.points[slot].clone();",
+        ".map(|&target| walk.values[column_at + target])",
+        "for coordinate in point { d.absorb_ext(b, coordinate); }",
+        "for value in values { d.absorb_ext(b, value); }",
+        "#[cfg(not(test))] let omitted = false;",
+    ] {
+        assert_eq!(
+            leg.matches(line).count(),
+            1,
+            "wlfm_leg.rs holds `{line}` once"
         );
     }
     let digested = body("verify_levels_digested");
@@ -720,12 +913,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "let digest_fault = faults::get_digest();",
             1,
         ),
-        (
-            "wlfm_leg.rs",
-            LEG,
-            "let targets: Vec<usize> = match digest_fault",
-            1,
-        ),
+        ("wlfm_leg.rs", LEG, "let (point, values, omitted) = {", 1),
+        ("wlfm_leg.rs", LEG, "let fresh_arena =", 1),
     ] {
         let found: Vec<usize> = src.match_indices(item).map(|(at, _)| at).collect();
         assert_eq!(found.len(), count, "{file}: `{item}` {count} time(s)");

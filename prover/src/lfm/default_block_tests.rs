@@ -789,6 +789,10 @@ fn the_default_block_entry_in_its_own_process() {
         file.statement.table_num_vars.len(),
         file.last_level.len()
     );
+    // The prover's line for level 1's points and its own checks of them.
+    if let Some(points) = &run.times.level1_points {
+        println!("DEFAULT BLOCK {}", points.line());
+    }
     // Each level's program as the prover took it: its instructions and its
     // lean BLAKE3 compressions.
     println!(
@@ -1306,9 +1310,14 @@ struct Change {
     /// How level 1's columns are bound; its file is written in that
     /// binding's version.
     binding: Level1Binding,
-    /// Level 1's program forged: its first zero-divisor assertion made a
-    /// multiply (`levels::test_hooks::forge_level`), its shape unchanged.
-    forge_level1: bool,
+    /// A level's program forged (1 or 2): its first zero-divisor assertion
+    /// made a multiply (`levels::test_hooks::forge_level`), its shape
+    /// unchanged.
+    forge_level: Option<usize>,
+    /// The prover's leg digesting level 1's columns under a test's fault
+    /// (`wlfm_leg::faults::set_digest`); the prover's digest self-check is
+    /// left out under it, so its file reaches the verifier.
+    digest_fault: super::wlfm_leg::faults::DigestFault,
 }
 
 impl Change {
@@ -1319,7 +1328,8 @@ impl Change {
             last: DEFAULT_BLOCK_LAST,
             level_rate_four: false,
             binding: DEFAULT_BLOCK_BINDING,
-            forge_level1: false,
+            forge_level: None,
+            digest_fault: super::wlfm_leg::faults::DigestFault::None,
         }
     }
 }
@@ -1342,6 +1352,10 @@ enum Expect {
     /// level 1's columns left out (`levels::test_hooks::skip_digested_check`):
     /// that check, and nothing else, refuses it.
     RefusedByTheDigestCheck(&'static [&'static str]),
+    /// Refused as [`Expect::Refused`] with the first texts, and with the
+    /// host's check of level 1's columns left out refused again, its text
+    /// holding one of the second: two checks refuse it, each on its own.
+    RefusedWithAndWithoutTheDigestCheck(&'static [&'static str], &'static [&'static str]),
 }
 
 /// A guest's private input.
@@ -1427,7 +1441,8 @@ fn bins_25(c: &mut Change) {
 /// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
 /// share form, cap check and hash split, 15 chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
-/// prepared tables, 19 level 1's binding.
+/// prepared tables, 19 level 1's binding (its version, and a level or the
+/// leg's digest forged under it).
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -2068,7 +2083,7 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| c.forge_level1 = true,
+        change: |c| c.forge_level = Some(1),
         expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
     },
     Mutant {
@@ -2090,6 +2105,32 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.format.leaf_scale = super::whir_block::LeafScale::Fixed,
         expect: Expect::Inert("one leaf: the leaf scale partitions nothing"),
+    },
+    // Level 2 (the last level, bound to the block: its identity holds no
+    // column) with one assertion made a multiply: the columns digest is the
+    // honest one, and the host's evaluation of level 2's own columns in the
+    // last proof's check refuses it.
+    Mutant {
+        name: "level2-forged",
+        row: 19,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.forge_level = Some(2),
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    // The prover's leg leaving the second table's last column out of its
+    // digest: refused by the host's check of level 1's columns, and with that
+    // check left out by the last proof's check (the verifier's level 2 is
+    // the honest leg, not the prover's): two barriers, each on its own.
+    Mutant {
+        name: "leg-omits-a-column",
+        row: 19,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.digest_fault = super::wlfm_leg::faults::DigestFault::OmitColumn(1),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
 ];
 
@@ -2192,7 +2233,11 @@ fn run_mutants(only: Option<Vec<String>>) {
         let forged = path.with_extension("forged");
         let forged_got = forged.exists().then(|| check(&forged));
         // With the host's check of level 1's columns left out.
-        let unchecked = matches!(m.expect, Expect::RefusedByTheDigestCheck(_)).then(|| {
+        let unchecked = matches!(
+            m.expect,
+            Expect::RefusedByTheDigestCheck(_) | Expect::RefusedWithAndWithoutTheDigestCheck(..)
+        )
+        .then(|| {
             let _skip = super::levels::test_hooks::skip_digested_check();
             check(&path)
         });
@@ -2218,6 +2263,14 @@ fn run_mutants(only: Option<Vec<String>>) {
                 got.starts_with("REFUSED")
                     && texts.iter().any(|t| got.contains(t))
                     && unchecked.as_deref() == Some("ACCEPTED"),
+                "",
+            ),
+            Expect::RefusedWithAndWithoutTheDigestCheck(texts, without) => (
+                got.starts_with("REFUSED")
+                    && texts.iter().any(|t| got.contains(t))
+                    && unchecked.as_deref().is_some_and(|u| {
+                        u.starts_with("REFUSED") && without.iter().any(|t| u.contains(t))
+                    }),
                 "",
             ),
             Expect::RefusedAtProduction(..) => unreachable!("resolved above"),
@@ -2276,9 +2329,8 @@ fn a_default_block_mutant_in_its_own_process() {
     (m.change)(&mut c);
     super::levels::LEVEL_RATE_FOUR_FOR_TEST
         .store(c.level_rate_four, std::sync::atomic::Ordering::Relaxed);
-    let _forgery = c
-        .forge_level1
-        .then(|| super::levels::test_hooks::forge_level(1));
+    let _forgery = c.forge_level.map(super::levels::test_hooks::forge_level);
+    let _digest = super::wlfm_leg::faults::set_digest(c.digest_fault);
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();

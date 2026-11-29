@@ -1446,6 +1446,11 @@ pub(crate) mod test_hooks {
             self.hooks.forge_level == Some(level)
         }
 
+        /// Whether the caller faulted the leg's columns digest.
+        pub(crate) fn faults_the_digest(&self) -> bool {
+            self.digest != DigestFault::None
+        }
+
         /// Installed on the current thread (a driver's) until both guards
         /// drop.
         pub(crate) fn install(self) -> (Guard, DigestGuard) {
@@ -5332,12 +5337,28 @@ pub fn prove_block_levels_bound(
             // digest of the replayed claims (checked already against its own
             // columns, beside level 2) against level 2's words.
             let t = std::time::Instant::now();
-            let points = level1_points_checked(
-                &levels[0].build.artifacts,
-                claims.map_err(|e| format!("level 1's claims: {e}"))?,
-                proofs.last().ok_or("no last level")?,
-                plan.top_layout().total(),
-            )?;
+            let claims = claims.map_err(|e| format!("level 1's claims: {e}"))?;
+            // A test's leg digest fault makes level 2's digest wrong on
+            // purpose: then the self-check is left out, on the log, so the
+            // file reaches the verifier.
+            #[cfg(test)]
+            let digest_checked = !carried.faults_the_digest();
+            #[cfg(not(test))]
+            let digest_checked = true;
+            let points = if digest_checked {
+                level1_points_checked(
+                    &levels[0].build.artifacts,
+                    claims,
+                    proofs.last().ok_or("no last level")?,
+                    plan.top_layout().total(),
+                )?
+            } else {
+                eprintln!(
+                    "LEVELS LEVEL 1 POINTS: the digest self-check left out (a test's leg digest \
+                     fault)"
+                );
+                claims.into_iter().map(|(point, _)| point).collect()
+            };
             let stamp = Level1PointsTimes {
                 replay_from: from,
                 replay_to: replayed,
