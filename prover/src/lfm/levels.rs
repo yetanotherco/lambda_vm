@@ -2774,13 +2774,16 @@ pub fn derive_levels_last(
     Ok(levels)
 }
 
-/// [`derive_levels_last`] under `binding`: under [`Level1Binding::Evaluated`]
-/// (two levels, BLAKE3, [`check_binding`]) level 1 digested and bound to the
-/// plan's id, level 2 over its shape; under the prepared binding
-/// [`derive_levels_last`] itself. A prover's (`on_host = false`) and the
-/// tests' derivation; the verifier frees level 1 before it derives level 2
+/// Tests only: [`derive_levels_last`] under `binding`: under
+/// [`Level1Binding::Evaluated`] (two levels, BLAKE3, [`check_binding`]) level
+/// 1 digested and bound to the plan's id, level 2 over its shape; under the
+/// prepared binding [`derive_levels_last`] itself. ⛔ Not an entry: it hands
+/// out a digested chain's level 2 (the levels' leg program) with nothing that
+/// compares its digest words, so it exists in tests alone. The verifier
+/// derives its own and frees level 1 before level 2
 /// ([`verify_levels_digested`]).
-pub fn derive_levels_bound(
+#[cfg(test)]
+pub(crate) fn derive_levels_bound(
     plan: &WhirBlockPlan,
     family: WlfmFamily,
     stop: LevelStop,

@@ -727,12 +727,45 @@ fn a_version_2_file_carries_the_points_and_each_reader_refuses_the_other() {
 
 /// ⛔ The levels' leg program, the one entry that emits a digested child's
 /// leg (whose digest words bind nothing until a verifier compares them), is
-/// called by the levels' driver and verifier alone: outside the test files,
-/// no source file but `levels.rs` calls it (`wlfm_leg.rs` defines it).
+/// reached from the levels' driver and verifier alone, and the one function
+/// that handed its level out (`derive_levels_bound`) exists in tests only.
+/// Read from the source tree, comments left out:
+/// - the two entries are `pub(crate)`, and `derive_levels_bound` is
+///   `pub(crate)` under `cfg(test)`;
+/// - outside the test files, the bare names (a call, an import, an alias, a
+///   value: any mention) appear in `wlfm_leg.rs` (the definitions and the
+///   public entries' refusal text) and `levels.rs` (the import and four
+///   calls), and `derive_levels_bound` in `levels.rs` alone (its definition);
+/// - every test file that names them is a module declared under a test `cfg`.
 #[test]
 fn only_the_levels_call_the_digesting_leg_program() {
+    const LEG: &str = include_str!("wlfm_leg.rs");
+    const LEVELS: &str = include_str!("levels.rs");
+    const MOD: &str = include_str!("mod.rs");
+    for (file, src, item) in [
+        ("wlfm_leg.rs", LEG, "\npub(crate) fn levels_leg_program("),
+        (
+            "wlfm_leg.rs",
+            LEG,
+            "\npub(crate) fn levels_leg_program_marked(",
+        ),
+        (
+            "levels.rs",
+            LEVELS,
+            "\n#[cfg(test)]\npub(crate) fn derive_levels_bound(",
+        ),
+    ] {
+        assert_eq!(src.matches(item).count(), 1, "{file} holds `{item}` once");
+    }
+    let code = |src: &str, name: &str| -> usize {
+        src.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.matches(name).count())
+            .sum()
+    };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut callers: Vec<(String, usize)> = Vec::new();
+    let mut named: Vec<(String, usize, usize)> = Vec::new();
+    let mut tests: Vec<String> = Vec::new();
     let mut dirs = vec![root.clone()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir).expect("the source tree") {
@@ -742,27 +775,59 @@ fn only_the_levels_call_the_digesting_leg_program() {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+            if !name.ends_with(".rs") {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("a source file");
-            let calls = src.matches("levels_leg_program(").count()
-                + src.matches("levels_leg_program_marked(").count();
-            if calls > 0 {
-                let file = path.strip_prefix(&root).expect("under src").display();
-                callers.push((file.to_string(), calls));
+            let (leg, derive) = (
+                code(&src, "levels_leg_program"),
+                code(&src, "derive_levels_bound"),
+            );
+            if leg + derive == 0 {
+                continue;
+            }
+            let file = path
+                .strip_prefix(&root)
+                .expect("under src")
+                .display()
+                .to_string();
+            if name.ends_with("_tests.rs") || name == "tests.rs" {
+                tests.push(file);
+            } else {
+                named.push((file, leg, derive));
             }
         }
     }
-    callers.sort();
+    named.sort();
     assert_eq!(
-        callers,
+        named,
         [
-            ("lfm/levels.rs".to_string(), 4),
-            ("lfm/wlfm_leg.rs".to_string(), 2)
+            ("lfm/levels.rs".to_string(), 6, 1),
+            ("lfm/wlfm_leg.rs".to_string(), 3, 0)
         ],
-        "the digesting leg program's callers (each `(` a call or a definition)"
+        "outside the tests: (file, mentions of levels_leg_program*, of derive_levels_bound)"
     );
+    // Each test file that names them is an `lfm` module under a test cfg.
+    for file in &tests {
+        let module = file
+            .strip_prefix("lfm/")
+            .and_then(|f| f.strip_suffix(".rs"))
+            .unwrap_or_else(|| panic!("{file}: a test file outside lfm names them"));
+        let at = MOD
+            .find(&format!("mod {module};"))
+            .unwrap_or_else(|| panic!("lfm/mod.rs declares {module}"));
+        let previous = MOD[..at]
+            .trim_end_matches("pub(crate) ")
+            .trim_end()
+            .lines()
+            .last()
+            .unwrap_or("");
+        assert!(
+            previous.starts_with("#[cfg(") && previous.contains("test"),
+            "{module} is declared under a test cfg: `{previous}`"
+        );
+    }
+    assert!(!tests.is_empty(), "the tests that name them were seen");
 }
 
 /// ★ One constant selects the default entries' binding, and the evaluation
