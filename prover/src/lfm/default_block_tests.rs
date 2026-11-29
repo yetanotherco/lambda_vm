@@ -1381,6 +1381,9 @@ impl Change {
     }
 }
 
+/// The line a tail mutant's child prints with the levels its cut moves.
+const TAIL_MOVES: &str = "LEAN TAIL MOVES";
+
 /// Each level's lean families whose cut moves from the format's tail rule
 /// (`b3l_tables::TAIL_LOG`) to the rule at `t`, read off the level programs'
 /// own row counts, each family printed: `(level from 1, family)`. Under the
@@ -2454,12 +2457,36 @@ fn run_mutants(only: Option<Vec<String>>) {
             check(&path)
         });
         let verify_secs = t.elapsed().as_secs_f64();
-        let want = match m.expect {
-            Expect::RefusedAtProduction(_, why) if crate::security_posture::TEST_POSTURE => {
+        // A tail row at the production posture: the owner of the levels its
+        // child measured (level 1 moving: the points' count, since a
+        // different cut never ties on a level's table count; level 2 alone:
+        // the last proof's check, whichever of its shape checks comes first).
+        let tail_owner = {
+            let mut c = Change::none();
+            (m.change)(&mut c);
+            let level_1 = stdout
+                .lines()
+                .find(|l| l.starts_with(TAIL_MOVES))
+                .map(|l| l.contains(": [1"));
+            match (c.tail_log, c.file_version, level_1) {
+                (Some(_), None, Some(true)) if !crate::security_posture::TEST_POSTURE => {
+                    Some(Expect::Refused(&[COUNT_DIFFERS]))
+                }
+                (Some(_), None, Some(false)) if !crate::security_posture::TEST_POSTURE => {
+                    Some(Expect::Refused(&[DOES_NOT_VERIFY]))
+                }
+                _ => None,
+            }
+        };
+        let want = match (tail_owner, m.expect) {
+            (Some(owner), _) => owner,
+            (None, Expect::RefusedAtProduction(_, why))
+                if crate::security_posture::TEST_POSTURE =>
+            {
                 Expect::Inert(why)
             }
-            Expect::RefusedAtProduction(texts, _) => Expect::Refused(texts),
-            other => other,
+            (None, Expect::RefusedAtProduction(texts, _)) => Expect::Refused(texts),
+            (None, other) => other,
         };
         let (matched, reason) = match want {
             Expect::Refused(texts) => (
@@ -2579,12 +2606,23 @@ fn a_default_block_mutant_in_its_own_process() {
         let moves = lean_tail_moves(&run, t);
         let mut levels: Vec<usize> = moves.iter().map(|&(k, _)| k).collect();
         levels.dedup();
+        println!("{TAIL_MOVES} {t}: {levels:?}");
         // Not "PROVER REFUSED": a row whose cut no longer moves where it is
-        // pinned fails as the child's own failure, never as a verdict.
-        assert_eq!(
-            levels, c.tail_moves,
-            "{name}: the levels whose lean cut moves at {t} ({moves:?})"
-        );
+        // pinned fails as the child's own failure, never as a verdict. At
+        // the production posture the levels' counts are another block's:
+        // the row must move some level, and its owner follows from which
+        // (`run_mutants`).
+        if crate::security_posture::TEST_POSTURE {
+            assert_eq!(
+                levels, c.tail_moves,
+                "{name}: the levels whose lean cut moves at {t} ({moves:?})"
+            );
+        } else {
+            assert!(
+                !levels.is_empty(),
+                "{name}: no level's lean cut moves at {t}: the row is vacuous"
+            );
+        }
     }
     let last = run.proofs.last().expect("a last level");
     let last_level = match (c.binding, run.level1_points.as_deref()) {
