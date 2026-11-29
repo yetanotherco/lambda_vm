@@ -55,7 +55,7 @@ use super::wlfm::{
     WlfmRate, prepare_wlfm_rounds, prove_wlfm_traces_as, verify_wlfm,
 };
 use super::wlfm_leg::{
-    WlfmChild, wlfm_leg_arena, wlfm_leg_program, wlfm_leg_program_marked, wlfm_wrap_hash,
+    WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena, wlfm_wrap_hash,
 };
 use crate::block_whir::BlockWhirProof;
 use crate::hash_pin::{BlockFamily, ProofFamily};
@@ -1733,7 +1733,7 @@ fn prepare_next(
 
 /// The level after `child`'s: its program and where its arena's pieces end.
 fn next_program(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
-    wlfm_leg_program_marked(child)
+    levels_leg_program_marked(child)
 }
 
 /// `LAMBDA_VM_LEVELS_NEXT_BESIDE=1`: when level 2 executes beside level 1's
@@ -2675,7 +2675,7 @@ pub fn derive_levels_last(
         let child = child_of(plan, levels.last().expect("a level"));
         let rounds = child.artifacts.rounds;
         let index = levels.len() + 1;
-        let program = wlfm_leg_program(&child)?;
+        let program = levels_leg_program(&child)?;
         stamp_program(index, &mut lap);
         let level = build_level(program, family, rounds, on_host, (stop, index), last)?;
         stamp_build(index, &level.build, &mut lap);
@@ -2714,7 +2714,7 @@ pub fn derive_levels_bound(
     )?;
     let child = child_of(plan, &level1);
     let level2 = build_level_bound(
-        wlfm_leg_program(&child)?,
+        levels_leg_program(&child)?,
         family,
         child.artifacts.rounds,
         on_host,
@@ -3628,7 +3628,7 @@ pub(crate) fn verify_levels_digested(
     let child = child_of_build(plan, &level1);
     drop(level1);
     lap.stamp("free level 1");
-    let program = wlfm_leg_program(&child)?;
+    let program = levels_leg_program(&child)?;
     stamp_program(2, &mut lap);
     // Level 2's identity is bound to the same statement: the host evaluates
     // its columns itself.

@@ -232,20 +232,32 @@ pub fn emit_wlfm_leg(
 /// front ends and then where each group's words end.
 ///
 /// ⛔ Refuses a digested child ([`WlfmPrep::Digested`]): its leg's columns
-/// digest is what binds the child's columns, and only a program that
-/// publishes it may verify such a child ([`wlfm_leg_program`]).
+/// digest is what binds the child's columns, and only the levels' program,
+/// whose words the levels' verifier compares, may verify such a child
+/// ([`levels_leg_program`]).
 pub fn emit_wlfm_leg_marked(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
     marks: Option<&mut Vec<u32>>,
 ) -> Result<LegCells, String> {
+    refuse_digested(child)?;
+    emit_wlfm_leg_digesting(b, child, arena, marks).map(|(leg, _)| leg)
+}
+
+/// ⛔ A digested child ([`WlfmPrep::Digested`]) is verified by the levels'
+/// leg program alone ([`levels_leg_program`]): its two last words are the
+/// child's columns digest, which binds the child's instruction columns only
+/// once a verifier compares them with the columns it derived.
+fn refuse_digested(child: &WlfmChild) -> Result<(), String> {
     if child.artifacts.prep == WlfmPrep::Digested {
         return Err(
-            "a digested child's leg publishes its columns digest: emit it with its program".into(),
+            "a digested child's leg publishes its columns digest, which only the levels' \
+             verifier compares: emit it with levels_leg_program"
+                .into(),
         );
     }
-    emit_wlfm_leg_digesting(b, child, arena, marks).map(|(leg, _)| leg)
+    Ok(())
 }
 
 /// [`emit_wlfm_leg_marked`] for a child of either binding, with the columns
@@ -835,8 +847,23 @@ pub fn wlfm_leg_group(
 /// [`wlfm_leg_program`] with where its arena's parts end: the front, then each
 /// group's words in group order ([`wlfm_leg_front`], [`wlfm_leg_group`]), so a
 /// caller can land them as the child's prove opens its groups. The last mark is
-/// the arena's length.
+/// the arena's length. ⛔ Refuses a digested child ([`levels_leg_program_marked`]
+/// is the levels' entry).
 pub fn wlfm_leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
+    refuse_digested(child)?;
+    leg_program_marked(child)
+}
+
+/// ★ The levels' leg program over `child`, with its arena's marks
+/// ([`wlfm_leg_program_marked`]), for a child of either binding: the one entry
+/// that emits a digested child's leg ([`levels_leg_program`]).
+pub(crate) fn levels_leg_program_marked(
+    child: &WlfmChild,
+) -> Result<(LfmProgram, Vec<u32>), String> {
+    leg_program_marked(child)
+}
+
+fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
@@ -857,7 +884,26 @@ pub fn wlfm_leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32
 /// A program that runs one W-leg and republishes the child's words in order,
 /// each as a whole word: the second compression step's body
 /// ([`super::compress`]), and what a test executes a child's arena against.
+/// ⛔ Refuses a digested child ([`levels_leg_program`] is the levels' entry).
 pub fn wlfm_leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
+    refuse_digested(child)?;
+    leg_program(child)
+}
+
+/// ★ The levels' leg program over `child`, for a child of either binding: the
+/// one entry that emits a digested child's ([`WlfmPrep::Digested`]). That
+/// program publishes the child's words, then two more, the child's columns
+/// digest; nothing in it checks the child's instruction columns, so the
+/// binding of those columns is its reader's: the levels' verifier compares the
+/// two words with the columns it derived (`levels::verify_levels_digested`,
+/// [`super::wlfm::check_digested`]) and the levels' prover checks them before
+/// it writes a file. Called by the levels' driver and verifier alone (a source
+/// pin holds its callers); a stacked child's program is [`wlfm_leg_program`]'s.
+pub(crate) fn levels_leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
+    leg_program(child)
+}
+
+fn leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None)?;

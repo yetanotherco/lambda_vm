@@ -30,8 +30,9 @@ use super::wlfm::{
     prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
 };
 use super::wlfm_leg::{
-    DIGEST_PUBLIC_WORDS, WlfmChild, emit_wlfm_leg, faults, wlfm_leg_arena, wlfm_leg_builder,
-    wlfm_leg_program, wlfm_leg_words,
+    DIGEST_PUBLIC_WORDS, WlfmChild, emit_wlfm_leg, faults, levels_leg_program,
+    levels_leg_program_marked, wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program,
+    wlfm_leg_program_marked, wlfm_leg_words,
 };
 use super::wlfm_tests::{HASHER, forged, honest, prove};
 use super::word::LfmWord;
@@ -79,7 +80,7 @@ fn runs(program: &LfmProgram, arena: Vec<LfmWord>) -> Result<Vec<(u32, LfmWord)>
 
 /// The leg over `child` executed on `proof`'s arena: its published words.
 fn leg_words(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWord>, String> {
-    let leg = wlfm_leg_program(child)?;
+    let leg = levels_leg_program(child)?;
     let arena = wlfm_leg_arena(child, proof)?;
     Ok(runs(&leg, arena)?.into_iter().map(|(_, w)| w).collect())
 }
@@ -339,11 +340,12 @@ fn a_leg_that_leaves_a_column_out_of_its_digest_is_refused_by_the_host() {
     assert!(e.contains("the published columns digest differs"), "{e}");
 }
 
-/// ⛔ Who may verify a digested child: the leg refuses one bound to no
-/// statement, one under Poseidon1 and an evaluated one; the public emitters
-/// refuse a digested child (only a program that publishes its digest may
-/// verify one); the commit refuses an unbound digested prebuild, and a bound
-/// stacked one cannot exist.
+/// ⛔ Who may verify a digested child: the levels' leg refuses one bound to
+/// no statement, one under Poseidon1 and an evaluated one; every public
+/// emitter (the bare leg, the leg program, the marked leg program) refuses a
+/// digested child: only the levels' leg program, whose digest words the
+/// levels' verifier compares, may verify one; the commit refuses an unbound
+/// digested prebuild, and a bound stacked one cannot exist.
 #[test]
 fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
     let _small = test_format::set(Some(12));
@@ -352,23 +354,30 @@ fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
     let build = digested(&program, WlfmRate::Two, STATEMENT);
     let mut unbound = child_of(&build, 4);
     unbound.artifacts.bound = None;
-    let e = wlfm_leg_program(&unbound).expect_err("an unbound digested child");
+    let e = levels_leg_program(&unbound).expect_err("an unbound digested child");
     assert!(e.contains("bound to no statement"), "{e}");
     let mut p1 = child_of(&build, 4);
     p1.artifacts.family = WlfmFamily::P1;
-    let e = wlfm_leg_program(&p1).expect_err("a Poseidon1 digested child");
+    let e = levels_leg_program(&p1).expect_err("a Poseidon1 digested child");
     assert!(e.contains("BLAKE3 alone"), "{e}");
     let mut evaluated = child_of(&build, 4);
     evaluated.artifacts.prep = WlfmPrep::Evaluated;
     evaluated.artifacts.bound = None;
-    let e = wlfm_leg_program(&evaluated).expect_err("an evaluated child");
+    let e = levels_leg_program(&evaluated).expect_err("an evaluated child");
     assert!(e.contains("not evaluated"), "{e}");
     let mut b = wlfm_leg_builder(WlfmFamily::B3);
     let arena = b.declare_arena(0);
-    let e = emit_wlfm_leg(&mut b, &child_of(&build, 4), arena)
+    let child = child_of(&build, 4);
+    let e = emit_wlfm_leg(&mut b, &child, arena)
         .err()
         .expect("the bare emitter refuses a digested child");
-    assert!(e.contains("publishes its columns digest"), "{e}");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    let e = wlfm_leg_program(&child).expect_err("the public leg program");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    let e = wlfm_leg_program_marked(&child).expect_err("the public marked leg program");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    levels_leg_program(&child).expect("the levels' leg program");
+    levels_leg_program_marked(&child).expect("the levels' marked leg program");
 
     let pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, digested_levers()).expect("prepared");
     let e = pre
@@ -453,7 +462,7 @@ fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
         .err()
         .expect("an unbound prebuild");
     assert!(e.contains("bound to no statement"), "{e}");
-    let e = wlfm_leg_program(&child_of(&build, 4)).expect_err("a bound child");
+    let e = levels_leg_program(&child_of(&build, 4)).expect_err("a bound child");
     assert!(e.contains("not evaluated"), "{e}");
 }
 
@@ -492,6 +501,46 @@ fn a_version_2_file_carries_the_points_and_each_reader_refuses_the_other() {
     assert!(
         e.contains("last-level file version 1") && e.contains("reads 2"),
         "{e}"
+    );
+}
+
+/// ⛔ The levels' leg program, the one entry that emits a digested child's
+/// leg (whose digest words bind nothing until a verifier compares them), is
+/// called by the levels' driver and verifier alone: outside the test files,
+/// no source file but `levels.rs` calls it (`wlfm_leg.rs` defines it).
+#[test]
+fn only_the_levels_call_the_digesting_leg_program() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut callers: Vec<(String, usize)> = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("the source tree") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).expect("a source file");
+            let calls = src.matches("levels_leg_program(").count()
+                + src.matches("levels_leg_program_marked(").count();
+            if calls > 0 {
+                let file = path.strip_prefix(&root).expect("under src").display();
+                callers.push((file.to_string(), calls));
+            }
+        }
+    }
+    callers.sort();
+    assert_eq!(
+        callers,
+        [
+            ("lfm/levels.rs".to_string(), 4),
+            ("lfm/wlfm_leg.rs".to_string(), 2)
+        ],
+        "the digesting leg program's callers (each `(` a call or a definition)"
     );
 }
 
@@ -589,7 +638,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     }
     let digested = body("verify_levels_digested");
     let check = digested.find("check_digested(").expect("the check");
-    let level2 = digested.find("wlfm_leg_program(").expect("level 2");
+    let level2 = digested.find("levels_leg_program(").expect("level 2");
     assert!(
         check < level2,
         "the host's check runs before level 2 is derived"

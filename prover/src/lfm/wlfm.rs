@@ -778,10 +778,15 @@ pub struct WlfmArtifacts {
     /// with none). Empty otherwise, and empty in a child's shape-only copy
     /// ([`Self::without_columns`]).
     pub evaluated: Vec<Vec<Mle<F>>>,
-    /// Under [`WlfmPrep::Digested`]: the identity of the statement the program
-    /// was derived from (a block's id), which the program's identity folds in
-    /// place of its columns ([`WlfmPrebuild::bind`]). `None` otherwise.
+    /// Under [`WlfmPrep::Digested`] and [`WlfmPrep::EvaluatedBound`]: the
+    /// identity of the statement the program was derived from (a block's id),
+    /// which the program's identity folds in place of its columns
+    /// ([`WlfmPrebuild::bind`]). `None` otherwise.
     pub bound: Option<Commitment>,
+    /// The identity a parent holds and every transcript of this level absorbs
+    /// first ([`wlfm_program_id`]): the program's under the stacked and
+    /// evaluated bindings, a statement's and a shape's under the digested and
+    /// bound ones.
     pub program_id: Commitment,
 }
 
@@ -2775,12 +2780,6 @@ fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
     }
 }
 
-/// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
-/// machine version, the hasher and the chip set, the WHIR hash's name, the rate,
-/// every table's height and preprocessed count, the groups, every prepared
-/// stack (its group, its tables and its roots, which bind the instruction
-/// columns themselves), and the chain config's every word. Everything that
-/// makes the program this program under this format; nothing a proof states.
 /// The chain format's text a W-LFM program's identity hashes: its `Debug`
 /// form with the round form left out, which [`wlfm_program_id`] hashes on its
 /// own (and not at all under today's form), and with a batched argue's
@@ -2808,6 +2807,24 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
     text.replacen(field, "", 1).replacen(ladder, "", 1)
 }
 
+/// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
+/// machine version, the hasher and the chip set, the WHIR hash's name, the
+/// rate, every table's height and preprocessed count, the groups, every
+/// prepared stack (its group, its tables and its roots), the chain config's
+/// every word, and the binding's tail. Nothing a proof states. What it names
+/// depends on how the instruction columns are bound:
+/// - [`WlfmPrep::Stacked`]: the PROGRAM under this format: the prepared roots
+///   commit to its instruction columns.
+/// - [`WlfmPrep::Evaluated`]: the program's shape and format and a keccak of
+///   every instruction column, so the program too.
+/// - [`WlfmPrep::Digested`] and [`WlfmPrep::EvaluatedBound`]: a STATEMENT and
+///   a SHAPE, not a program: the shape and format, then the binding's tag and
+///   the statement it is bound to ([`WlfmArtifacts::bound`], a block's id),
+///   and no column. Two programs of one shape bound to one statement share it;
+///   what binds the columns is the host evaluating its own (the digested check
+///   for a digested level, the last proof's check for a bound one). Under a
+///   statement a verifier derives both programs from, the statement names the
+///   programs for that verifier.
 pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     let mut h = Keccak256::new();
     h.update(WLFM_PROGRAM_TAG);
