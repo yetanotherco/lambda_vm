@@ -2496,6 +2496,26 @@ pub(crate) fn build_level_bound(
     Ok(Level { program, build })
 }
 
+/// [`build_level_bound`] from a bound level's program rows alone
+/// ([`super::wlfm::prepare_wlfm_shape`]): the same artifacts without their
+/// columns, and the same identity, which holds no column. Refused for a level
+/// that is not bound.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn build_level_shape(
+    rows: &super::wlfm::ProgramRows,
+    family: WlfmFamily,
+    rounds: Option<u8>,
+    at: (LevelStop, usize),
+    last: LastLevel,
+    bound: Option<[u8; 32]>,
+) -> Result<WlfmBuild, String> {
+    let hasher = rows.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
+        super::wlfm::prepare_wlfm_shape(rows, hasher, level_rate(), levers, rounds)
+    })?
+    .commit(StackPlace::Host)
+}
+
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
 /// The most pieces a streamed execution lands (one bit a piece).
 const MAX_STREAM_PIECES: usize = 64;

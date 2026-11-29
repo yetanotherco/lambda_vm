@@ -2258,6 +2258,392 @@ pub(crate) fn prepare_wlfm_tiled(
     prepare_wlfm_built(program, hasher, rate, levers, rounds, build)
 }
 
+/// What a W-LFM program's shape is a function of: each chip's real rows and
+/// its instruction group's width, in [`super::compiler::LfmColumnGroups`]'
+/// order ([`super::compiler::chip`]), and its `LFM_HASH` split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramRows {
+    pub(crate) real: [usize; super::compiler::NUM_CHIPS],
+    pub(crate) width: [usize; super::compiler::NUM_CHIPS],
+    pub(crate) hash_chunking: super::chunking::HashChunking,
+    /// Whether the program's `LFM_HASH` rows are width-16 ([`LfmProgram::hash16`]).
+    pub(crate) hash16: bool,
+}
+
+impl ProgramRows {
+    /// A compiled program's.
+    pub(crate) fn of(program: &LfmProgram) -> Self {
+        let groups = program.groups.as_array();
+        Self {
+            real: groups.map(|g| g.real_rows),
+            width: groups.map(|g| g.width),
+            hash_chunking: program.hash_chunking,
+            hash16: program.hash16(),
+        }
+    }
+
+    /// The `LFM_HASH` permutation the program proves under, as
+    /// [`LfmProgram::hasher`] names it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn hasher(&self, default: HasherKind) -> HasherKind {
+        if self.hash16 {
+            HasherKind::Poseidon1W16
+        } else {
+            default
+        }
+    }
+
+    /// `LFM_HASH` instances, as [`LfmProgram::hash_chunk_count`] counts them.
+    fn hash_chunk_count(&self) -> usize {
+        self.hash_chunking
+            .chunk_count(self.real[super::compiler::chip::HASH])
+    }
+}
+
+/// One table of a W-LFM program as its shape lays it out: where its rows
+/// come from, its width and its padded height.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableRows {
+    pub(crate) source: TableSource,
+    pub(crate) width: usize,
+    pub(crate) padded: usize,
+}
+
+/// Where a table's rows come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TableSource {
+    /// Rows `[from, from + real)` of chip `chip`'s instruction rows, in the
+    /// chip's own numbering over the whole program; the rest padding.
+    Chip {
+        chip: usize,
+        from: usize,
+        real: usize,
+    },
+    /// `LFM_RANGE`'s fixed group ([`super::trace::range_group`]).
+    Range,
+    /// The lean round rows `[from, from + padded)` of a program of
+    /// `compressions` compressions (each row a function of the two).
+    Rounds { from: usize, compressions: usize },
+    /// The lean byte table's fixed columns.
+    Bytes,
+}
+
+/// [`program_prep_groups`] and [`b3l_prep_groups`]' tables from a program's
+/// rows alone, each LFM chip's cut at `2^cut` rows ([`chip_chunk_rows`]):
+/// the tables in table order, each LFM chip's chunks, and the lean shape.
+pub(crate) fn table_rows(
+    rows: &ProgramRows,
+    cut: u32,
+) -> (Vec<TableRows>, Vec<Vec<usize>>, B3lShape) {
+    use super::compiler::chip;
+    let padded = super::layout::padded_rows;
+    // The LFM chips' groups as `program_prep_groups` lists them: `(chip, first
+    // row)` (`None` for the fixed range group), real rows, width, padded.
+    type Group = (Option<(usize, usize)>, usize, usize, usize);
+    let mut lfm: Vec<Group> = Vec::new();
+    for c in [
+        chip::CONST,
+        chip::BALU,
+        chip::XALU,
+        chip::SELECT,
+        chip::BITDEC,
+    ] {
+        lfm.push((
+            Some((c, 0)),
+            rows.real[c],
+            rows.width[c],
+            padded(rows.real[c]),
+        ));
+    }
+    let hash = rows.real[chip::HASH];
+    let hash_chunks = rows.hash_chunk_count();
+    if hash_chunks > 1 {
+        for c in 0..hash_chunks {
+            let range = rows.hash_chunking.chunk_range(hash, c);
+            lfm.push((
+                Some((chip::HASH, range.start)),
+                range.len(),
+                rows.width[chip::HASH],
+                padded(range.len()),
+            ));
+        }
+    } else {
+        lfm.push((
+            Some((chip::HASH, 0)),
+            hash,
+            rows.width[chip::HASH],
+            padded(hash),
+        ));
+    }
+    for c in [chip::LANES, chip::HINT, chip::PUBLIC] {
+        lfm.push((
+            Some((c, 0)),
+            rows.real[c],
+            rows.width[c],
+            padded(rows.real[c]),
+        ));
+    }
+    let range = super::trace::range_group();
+    lfm.push((None, range.real_rows, range.width, range.padded_rows));
+    let mut tables = Vec::new();
+    let mut lfm_chunks = Vec::with_capacity(lfm.len());
+    for (source, real, width, padded_rows) in lfm {
+        let chunks = chip_chunk_rows(real, padded_rows, cut);
+        let mut start = 0usize;
+        for &rows in &chunks {
+            let end = (start + rows).min(real.max(start));
+            tables.push(TableRows {
+                source: match source {
+                    Some((chip, first)) => TableSource::Chip {
+                        chip,
+                        from: first + start,
+                        real: end - start,
+                    },
+                    None => TableSource::Range,
+                },
+                width,
+                padded: rows,
+            });
+            start += rows;
+        }
+        lfm_chunks.push(chunks);
+    }
+    let b3l = B3lShape::of_rows(
+        rows.real[chip::B3L],
+        rows.real[chip::MUX],
+        rows.real[chip::CAP],
+        rows.real[chip::CAP_READ],
+    );
+    if !b3l.is_empty() {
+        let compressions = rows.real[chip::B3L];
+        let mut start = 0usize;
+        for &padded_rows in &b3l.rounds {
+            tables.push(TableRows {
+                source: TableSource::Rounds {
+                    from: start,
+                    compressions,
+                },
+                width: super::blake3_lean::round::PREP_WIDTH,
+                padded: padded_rows,
+            });
+            start += padded_rows;
+        }
+        let chunked = |c: usize, chunks: &[usize], tables: &mut Vec<TableRows>| {
+            let mut start = 0usize;
+            for &padded_rows in chunks {
+                let end = (start + padded_rows).min(rows.real[c].max(start));
+                tables.push(TableRows {
+                    source: TableSource::Chip {
+                        chip: c,
+                        from: start,
+                        real: end - start,
+                    },
+                    width: rows.width[c],
+                    padded: padded_rows,
+                });
+                start += padded_rows;
+            }
+        };
+        chunked(chip::B3L, &b3l.heads, &mut tables);
+        tables.push(TableRows {
+            source: TableSource::Bytes,
+            width: super::blake3_lean::table::PREP_WIDTH,
+            padded: super::blake3_lean::table::ROWS,
+        });
+        chunked(chip::MUX, &b3l.muxes, &mut tables);
+        chunked(chip::CAP, &b3l.caps, &mut tables);
+        chunked(chip::CAP_READ, &b3l.cap_reads, &mut tables);
+    }
+    (tables, lfm_chunks, b3l)
+}
+
+/// A W-LFM program's shape: everything [`WlfmArtifacts`] holds that is not a
+/// column, a stack or an identity, with its tables' rows.
+pub(crate) struct WlfmShape {
+    pub(crate) chip_set: ChipSet,
+    pub(crate) hash_chunks: usize,
+    pub(crate) b3l: B3lShape,
+    pub(crate) lfm_chunks: Vec<Vec<usize>>,
+    pub(crate) tables: Vec<TableRows>,
+    pub(crate) table_num_vars: Vec<u8>,
+    pub(crate) counts: Vec<usize>,
+    pub(crate) sizes: Vec<usize>,
+    pub(crate) config: ChainConfig,
+    pub(crate) group_lists: Vec<Vec<u32>>,
+}
+
+/// ★ A W-LFM program's shape from its rows alone ([`ProgramRows`]), under
+/// `hasher`, `rate`, `levers` and the round form `rounds`, its LFM chips cut
+/// at `2^cut` rows: what [`prepare_wlfm_built`] derives before it reads a
+/// column, with the same refusals in the same order (the chip set, the AIR
+/// set against the tables, each table's width against its AIR's count and
+/// its height a power of two, the config, the groups).
+pub(crate) fn wlfm_shape(
+    rows: &ProgramRows,
+    hasher: HasherKind,
+    rate: WlfmRate,
+    levers: &WlfmLevers,
+    rounds: Option<u8>,
+    cut: u32,
+) -> Result<WlfmShape, String> {
+    use super::compiler::chip;
+    // The mask with `BITWISE` dropped where nothing sends it: the default, as a
+    // constant (`for_program_with_hasher` reads it from the environment).
+    let chip_set = ChipSet::for_rows_under(
+        rows.real[chip::KECCAK] > 0,
+        rows.real[chip::BLAKE3] > 0,
+        hasher,
+        true,
+    );
+    check_chip_set(chip_set)?;
+    let hash_chunks = rows.hash_chunk_count();
+    let (tables, lfm_chunks, b3l) = table_rows(rows, cut);
+    let lfm = whir_lfm_airs(hasher, chip_set, hash_chunks, &air_options());
+    let chip_count = lfm.air_refs().len();
+    if chip_count != lfm_chunks.len() {
+        return Err(format!(
+            "the AIR set has {chip_count} LFM tables and the program commits {} instruction \
+             groups",
+            lfm_chunks.len()
+        ));
+    }
+    let airs = WlfmAirs {
+        lfm,
+        lfm_chunks: lfm_chunks.clone(),
+        b3l: B3lAirs::new(&b3l, &air_options()),
+    };
+    let refs = airs.air_refs();
+    if refs.len() != tables.len() {
+        return Err(format!(
+            "the AIR set has {} tables and the program commits {} instruction groups",
+            refs.len(),
+            tables.len()
+        ));
+    }
+    let mut table_num_vars = Vec::with_capacity(refs.len());
+    let mut counts = Vec::with_capacity(refs.len());
+    for (air, table) in refs.iter().zip(&tables) {
+        let count = air.num_precomputed_columns();
+        if table.width != count {
+            return Err(format!(
+                "{}: the program commits {} preprocessed columns and the AIR declares {count}",
+                air.name(),
+                table.width
+            ));
+        }
+        if !table.padded.is_power_of_two() {
+            return Err(format!(
+                "{}: {} rows, which the hypercube cannot hold",
+                air.name(),
+                table.padded
+            ));
+        }
+        table_num_vars.push(table.padded.trailing_zeros() as u8);
+        counts.push(count);
+    }
+    let shapes = table_shapes(&refs, &table_num_vars);
+    let config = wlfm_config_levers(rate, levers, rounds, &shapes)?;
+    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
+        .map_err(|e| format!("{e:?}"))?;
+    let group_lists: Vec<Vec<u32>> = {
+        let mut at = 0u32;
+        sizes
+            .iter()
+            .map(|&size| {
+                let group = (at..at + size as u32).collect();
+                at += size as u32;
+                group
+            })
+            .collect()
+    };
+    Ok(WlfmShape {
+        chip_set,
+        hash_chunks,
+        b3l,
+        lfm_chunks,
+        tables,
+        table_num_vars,
+        counts,
+        sizes,
+        config,
+        group_lists,
+    })
+}
+
+/// ★ A bound level's prebuild from its program's rows alone
+/// ([`wlfm_shape`]): the artifacts [`prepare_wlfm_built`] derives, without
+/// columns (as [`WlfmArtifacts::without_columns`] holds them) and with no
+/// prepared stack. Only under a binding whose identity holds no column
+/// ([`WlfmPrep::is_bound`]): any other identity needs the columns.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn prepare_wlfm_shape(
+    rows: &ProgramRows,
+    hasher: HasherKind,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+    rounds: Option<u8>,
+) -> Result<WlfmPrebuild, String> {
+    let t = std::time::Instant::now();
+    let WlfmLevers {
+        prep,
+        final_poly,
+        fold,
+        first_fold,
+        grind,
+        family,
+    } = levers;
+    if !prep.is_bound() {
+        return Err(format!(
+            "a level's shape alone is a bound level's, not one under {prep:?}"
+        ));
+    }
+    let WlfmShape {
+        chip_set,
+        hash_chunks,
+        b3l,
+        lfm_chunks,
+        tables: _,
+        table_num_vars,
+        counts,
+        sizes,
+        config,
+        group_lists: _,
+    } = wlfm_shape(rows, hasher, rate, &levers, rounds, chunk_log())?;
+    let artifacts = WlfmArtifacts {
+        rate,
+        hasher,
+        chip_set,
+        hash_chunks,
+        table_num_vars,
+        counts,
+        sizes,
+        config,
+        prep,
+        final_poly,
+        fold,
+        first_fold,
+        grind,
+        family,
+        rounds,
+        lfm_chunks,
+        b3l,
+        stacks: Vec::new(),
+        evaluated: Vec::new(),
+        bound: None,
+        program_id: [0u8; 32],
+    };
+    let secs = t.elapsed().as_secs_f64();
+    Ok(WlfmPrebuild {
+        artifacts,
+        prove_layouts: None,
+        stacks: None,
+        secs,
+        split: [secs, 0.0, 0.0],
+        chip_prefixes: Vec::new(),
+        chip_prefix_secs: 0.0,
+    })
+}
+
 /// [`prepare_wlfm_rounds`] with its columns built as `build` says, read from
 /// no environment. The same prebuild under every `build`.
 pub(crate) fn prepare_wlfm_built(
@@ -2282,27 +2668,32 @@ pub(crate) fn prepare_wlfm_built(
         grind,
         family,
     } = levers;
-    // The mask with `BITWISE` dropped where nothing sends it: the default, as a
-    // constant (`for_program_with_hasher` reads it from the environment).
-    let chip_set = ChipSet::for_program_under(program, hasher, true);
-    check_chip_set(chip_set)?;
-    let hash_chunks = program.hash_chunk_count();
-    let b3l = B3lShape::of_program(program);
+    // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
+    // their heights and counts, the config and the groups.
+    let cut = chunk_log();
+    let WlfmShape {
+        chip_set,
+        hash_chunks,
+        b3l,
+        lfm_chunks,
+        tables,
+        table_num_vars,
+        counts,
+        sizes,
+        config,
+        group_lists,
+    } = wlfm_shape(
+        &ProgramRows::of(program),
+        hasher,
+        rate,
+        &levers,
+        rounds,
+        cut,
+    )?;
     let chip_groups = program_prep_groups(program);
-    let lfm = whir_lfm_airs(hasher, chip_set, hash_chunks, &air_options());
-    let chip_count = lfm.air_refs().len();
-    if chip_count != chip_groups.len() {
-        return Err(format!(
-            "the AIR set has {chip_count} LFM tables and the program commits {} instruction \
-             groups",
-            chip_groups.len()
-        ));
-    }
     // Each chip cut at the chunk cap: its groups' rows sliced as its tables'
     // (copied out, or under `tiled` read in place by their row ranges).
-    let cut = chunk_log();
-    let mut lfm_chunks: Vec<Vec<usize>> = Vec::with_capacity(chip_groups.len());
-    let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(chip_groups.len());
+    let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
     for group in chip_groups {
         let chunks = chip_chunk_rows(group.real_rows, group.padded_rows, cut);
         if chunks.len() == 1 {
@@ -2331,63 +2722,33 @@ pub(crate) fn prepare_wlfm_built(
                 start += rows;
             }
         }
-        lfm_chunks.push(chunks);
     }
     groups.extend(
         b3l_prep_groups(program)
             .into_iter()
             .map(|g| PrepTable::whole(Cow::Owned(g))),
     );
+    // The groups are the shape's tables, one for one.
+    if groups.len() != tables.len()
+        || groups
+            .iter()
+            .zip(&tables)
+            .any(|(g, t)| g.width() != t.width || g.padded_rows != t.padded)
+    {
+        return Err(format!(
+            "the program's {} instruction groups are not the {} tables its rows shape",
+            groups.len(),
+            tables.len()
+        ));
+    }
+    let groups_secs = t.elapsed().as_secs_f64();
     let airs = WlfmAirs {
-        lfm,
+        lfm: whir_lfm_airs(hasher, chip_set, hash_chunks, &air_options()),
         lfm_chunks: lfm_chunks.clone(),
         b3l: B3lAirs::new(&b3l, &air_options()),
     };
     let refs = airs.air_refs();
-    if refs.len() != groups.len() {
-        return Err(format!(
-            "the AIR set has {} tables and the program commits {} instruction groups",
-            refs.len(),
-            groups.len()
-        ));
-    }
-    let groups_secs = t.elapsed().as_secs_f64();
-    let mut table_num_vars = Vec::with_capacity(refs.len());
-    let mut counts = Vec::with_capacity(refs.len());
-    for (air, group) in refs.iter().zip(&groups) {
-        let count = air.num_precomputed_columns();
-        if group.width() != count {
-            return Err(format!(
-                "{}: the program commits {} preprocessed columns and the AIR declares {count}",
-                air.name(),
-                group.width()
-            ));
-        }
-        if !group.padded_rows.is_power_of_two() {
-            return Err(format!(
-                "{}: {} rows, which the hypercube cannot hold",
-                air.name(),
-                group.padded_rows
-            ));
-        }
-        table_num_vars.push(group.padded_rows.trailing_zeros() as u8);
-        counts.push(count);
-    }
     let shapes = table_shapes(&refs, &table_num_vars);
-    let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
-    let sizes = multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
-        .map_err(|e| format!("{e:?}"))?;
-    let group_lists: Vec<Vec<u32>> = {
-        let mut at = 0u32;
-        sizes
-            .iter()
-            .map(|&size| {
-                let group = (at..at + size as u32).collect();
-                at += size as u32;
-                group
-            })
-            .collect()
-    };
     let prove_layouts = if layouts {
         Some(
             refs.iter()

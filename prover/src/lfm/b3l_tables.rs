@@ -188,12 +188,25 @@ impl B3lShape {
     /// compressions) its selects, cap rows and cap reads, each family cut
     /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
-        let mut shape = Self::of(program.groups.b3l.real_rows);
+        let g = &program.groups;
+        Self::of_rows(
+            g.b3l.real_rows,
+            g.mux.real_rows,
+            g.cap.real_rows,
+            g.cap_read.real_rows,
+        )
+    }
+
+    /// A program's, from its `B3L_HEAD`, `LEAN_MUX`, `LEAN_CAP` and
+    /// `LEAN_CAP_READ` rows: the only four of its facts the shape reads,
+    /// each family cut by [`Self::cut`] and nothing else (a verifier
+    /// deriving a level in pieces builds its shape here).
+    pub fn of_rows(compressions: usize, muxes: usize, caps: usize, cap_reads: usize) -> Self {
+        let mut shape = Self::of(compressions);
         if !shape.is_empty() {
-            let g = &program.groups;
-            shape.muxes = Self::cut(LeanFamily::Muxes, g.mux.real_rows);
-            shape.caps = Self::cut(LeanFamily::Caps, g.cap.real_rows);
-            shape.cap_reads = Self::cut(LeanFamily::CapReads, g.cap_read.real_rows);
+            shape.muxes = Self::cut(LeanFamily::Muxes, muxes);
+            shape.caps = Self::cut(LeanFamily::Caps, caps);
+            shape.cap_reads = Self::cut(LeanFamily::CapReads, cap_reads);
         }
         shape
     }

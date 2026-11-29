@@ -1149,3 +1149,71 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         }
     }
 }
+
+/// ★ A bound level's shape from its program's rows alone is its build's:
+/// on the default fixture's two levels, the artifacts built from the rows
+/// equal the whole build's without its columns, field by field, identity
+/// included.
+#[test]
+fn a_bound_levels_shape_from_its_rows_is_its_builds() {
+    use super::levels::{
+        DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, build_level_shape, child_of, level_rounds,
+    };
+    use super::wlfm::{ProgramRows, WlfmFamily};
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let at = |index| (LevelStop::DEFAULT, index);
+    let program = plan.closed_block_program().expect("level 1");
+    let rows = ProgramRows::of(&program);
+    let rounds = level_rounds(&plan);
+    let bound = Some(*plan.id());
+    let shaped = build_level_shape(
+        &rows,
+        WlfmFamily::B3,
+        rounds,
+        at(1),
+        DEFAULT_BLOCK_LAST,
+        bound,
+    )
+    .expect("level 1's shape");
+    let level1 = build_level_bound(
+        program,
+        WlfmFamily::B3,
+        rounds,
+        true,
+        at(1),
+        DEFAULT_BLOCK_LAST,
+        bound,
+    )
+    .expect("level 1");
+    let whole = level1.build.artifacts.without_columns();
+    assert_eq!(format!("{whole:?}"), format!("{:?}", shaped.artifacts));
+    assert_eq!(whole.program_id, shaped.artifacts.program_id);
+    let child = child_of(&plan, &level1);
+    drop(level1);
+    let program = super::wlfm_leg::levels_leg_program(&child).expect("level 2");
+    let rows = ProgramRows::of(&program);
+    let rounds = child.artifacts.rounds;
+    let bound = child.artifacts.bound;
+    let shaped = build_level_shape(
+        &rows,
+        WlfmFamily::B3,
+        rounds,
+        at(2),
+        DEFAULT_BLOCK_LAST,
+        bound,
+    )
+    .expect("level 2's shape");
+    let level2 = build_level_bound(
+        program,
+        WlfmFamily::B3,
+        rounds,
+        true,
+        at(2),
+        DEFAULT_BLOCK_LAST,
+        bound,
+    )
+    .expect("level 2");
+    let whole = level2.build.artifacts.without_columns();
+    assert_eq!(format!("{whole:?}"), format!("{:?}", shaped.artifacts));
+    assert_eq!(whole.program_id, shaped.artifacts.program_id);
+}

@@ -148,6 +148,51 @@ pub struct LfmColumnGroups {
     pub cap_read: ColumnGroup,
 }
 
+/// The chips with an instruction group, in [`LfmColumnGroups`]' order.
+pub(crate) const NUM_CHIPS: usize = 15;
+
+/// Each chip's index in [`LfmColumnGroups`]' order ([`LfmColumnGroups::as_array`]).
+pub(crate) mod chip {
+    pub(crate) const CONST: usize = 0;
+    pub(crate) const BALU: usize = 1;
+    pub(crate) const XALU: usize = 2;
+    pub(crate) const SELECT: usize = 3;
+    pub(crate) const BITDEC: usize = 4;
+    pub(crate) const HASH: usize = 5;
+    pub(crate) const KECCAK: usize = 6;
+    pub(crate) const BLAKE3: usize = 7;
+    pub(crate) const LANES: usize = 8;
+    pub(crate) const HINT: usize = 9;
+    pub(crate) const PUBLIC: usize = 10;
+    pub(crate) const B3L: usize = 11;
+    pub(crate) const MUX: usize = 12;
+    pub(crate) const CAP: usize = 13;
+    pub(crate) const CAP_READ: usize = 14;
+}
+
+impl LfmColumnGroups {
+    /// The groups in their declared order ([`chip`]).
+    pub(crate) fn as_array(&self) -> [&ColumnGroup; NUM_CHIPS] {
+        [
+            &self.const_,
+            &self.balu,
+            &self.xalu,
+            &self.select,
+            &self.bitdec,
+            &self.hash,
+            &self.keccak,
+            &self.blake3,
+            &self.lanes,
+            &self.hint,
+            &self.public,
+            &self.b3l,
+            &self.mux,
+            &self.cap,
+            &self.cap_read,
+        ]
+    }
+}
+
 /// A compiled LFM program: multiplicity-backfilled instructions plus the
 /// emitted instruction column groups.
 #[derive(Debug)]

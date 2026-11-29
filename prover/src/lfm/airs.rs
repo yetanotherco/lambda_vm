@@ -281,9 +281,25 @@ impl ChipSet {
         hasher: HasherKind,
         drop_unused_bitwise: bool,
     ) -> Self {
+        Self::for_rows_under(
+            program.groups.keccak.real_rows > 0,
+            program.groups.blake3.real_rows > 0,
+            hasher,
+            drop_unused_bitwise,
+        )
+    }
+
+    /// [`Self::for_program_under`] from whether the program has keccak rows
+    /// and BLAKE3 rows, the only two of its facts the mask reads.
+    pub fn for_rows_under(
+        keccak: bool,
+        blake3: bool,
+        hasher: HasherKind,
+        drop_unused_bitwise: bool,
+    ) -> Self {
         let families = Self {
-            keccak: program.groups.keccak.real_rows > 0,
-            blake3: program.groups.blake3.real_rows > 0,
+            keccak,
+            blake3,
             bitwise: true,
         };
         Self {
