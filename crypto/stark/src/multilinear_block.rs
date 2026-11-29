@@ -6571,6 +6571,63 @@ where
         + Clone
         + Default,
 {
+    block_verify_observed::<F, E, T, H>(
+        proof,
+        commit_ood,
+        argues,
+        prepared_openings,
+        prepared,
+        statements,
+        layouts,
+        domains,
+        sizes,
+        expected,
+        config,
+        transcript,
+        skip_prepared,
+        checks,
+        local,
+        &mut |_, _| {},
+    )
+}
+
+/// [`block_verify_with`], calling `observe` with each table's reduced claim
+/// (its index in statement order, then its point and its columns' claimed
+/// values) as soon as its argument has settled it, before the group's
+/// opening is checked. The observer reads; the verdict is the same with any
+/// observer, and a claim it saw is the proof's only if the call returns
+/// `Ok`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn block_verify_observed<F, E, T, H>(
+    proof: &MultiProof<F, E>,
+    commit_ood: &[FieldElement<E>],
+    argues: &[BatchedArgue<E>],
+    prepared_openings: &[StackedProof<F, E>],
+    prepared: &[BlockPreparedCheck<'_, F>],
+    statements: &[TableStatement<'_, F, E>],
+    layouts: &[StackedLayout],
+    domains: &[Domain<F>],
+    sizes: &[usize],
+    expected: &FieldElement<E>,
+    config: &ChainConfig,
+    transcript: &mut T,
+    skip_prepared: bool,
+    checks: VerifierChecks,
+    local: Option<BlockLocalCheck<'_, E>>,
+    observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
+) -> Result<(), MlError>
+where
+    F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
+    E: IsField + Send + Sync + 'static,
+    H: WhirHash,
+    FieldElement<F>: AsBytes + Sync + Send,
+    FieldElement<E>: AsBytes + Sync + Send,
+    T: crypto::fiat_shamir::is_transcript::IsTranscript<E>
+        + crypto::fiat_shamir::transcript_hash::HasTranscriptHash<Hash = <H as WhirHash>::Transcript>
+        + Clone
+        + Default,
+{
     // The format is the verifier's config's, never the proof's: that format's
     // messages present in full, the other's absent.
     let (table_proofs, group_argues) = match config.format.argue {
@@ -6696,15 +6753,17 @@ where
         let group_settled = &settled[statement_at..statement_at + size];
         match config.format.argue {
             ArgueFormat::PerTable => {
-                for ((table, statement), &settled) in proof.tables
+                for (k, ((table, statement), &settled)) in proof.tables
                     [statement_at..statement_at + size]
                     .iter()
                     .zip(group_statements)
                     .zip(group_settled)
+                    .enumerate()
                 {
                     let (output, reduced) =
                         verify(table, *statement, &z, &alpha, &beta, &mut fork, settled)?;
                     balance += contribution(&output).ok_or(MlError::BusImbalance)?;
+                    observe(statement_at + k, &reduced);
                     for _ in 0..statement.slot_of.len() {
                         points.push(reduced.point.clone());
                     }
@@ -6792,12 +6851,16 @@ where
                 for output in &argue.bus_outputs {
                     balance += contribution(output).ok_or(MlError::BusImbalance)?;
                 }
-                for ((statement, reduced), &settled) in
-                    group_statements.iter().zip(reduced).zip(group_settled)
+                for (k, ((statement, reduced), &settled)) in group_statements
+                    .iter()
+                    .zip(reduced)
+                    .zip(group_settled)
+                    .enumerate()
                 {
                     if checks.preprocessed {
                         check_preprocessed(*statement, &reduced, settled)?;
                     }
+                    observe(statement_at + k, &reduced);
                     for _ in 0..statement.slot_of.len() {
                         points.push(reduced.point.clone());
                     }
