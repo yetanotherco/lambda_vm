@@ -256,10 +256,12 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // Level 1 bound by evaluation: the file's version 2 and its points' caps,
+    // Level 1 bound by evaluation: the file's version 3 (2 retired: the same
+    // layout before the lean tail rule) and its points' caps,
     // the columns digest's tag and its two published words (256 bits).
     assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
-    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 2);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 3);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS_GREEDY, 2);
     assert_eq!(super::last_level::MAX_FILE_POINTS, 4096);
     assert_eq!(super::last_level::MAX_POINT_COORDINATES, 64);
     assert_eq!(
@@ -740,7 +742,8 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 /// proof:
 /// - one value of the last level's proof changed (a public word, a root's
 ///   byte) and its bytes re-encoded, and one byte of its body flipped;
-/// - the last level's header: its magic, version 2, format 6, encoding 3, a
+/// - the last level's header: its magic, versions 0, 1, 2 and 4, format 6,
+///   encoding 3, a
 ///   trailing byte, every truncation of the header; the outer file's magic
 ///   and a truncated archive;
 /// - each statement field: an output byte, a height, a count, two groups
@@ -825,7 +828,7 @@ fn the_default_block_entry_in_its_own_process() {
         .verify(&other_elf)
         .expect("the default verifier accepts the second block");
 
-    // The last level's proof and level 1's points (a version-2 file: level 1
+    // The last level's proof and level 1's points (a version-3 file: level 1
     // bound by evaluation), decoded, one value changed, re-encoded.
     let (proof, points) = read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
         .expect("the honest proof");
@@ -938,17 +941,23 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "last-level file version 0, this verifier reads 2",
+            "last-level file version 0, this verifier reads 3",
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "last-level file version 1, this verifier reads 2",
+            "last-level file version 1, this verifier reads 3",
         ),
         (
-            "version 3",
-            v(&with_last_level(&file, |b| b[4] = 3)),
-            "last-level file version 3, this verifier reads 2",
+            "version 2",
+            v(&with_last_level(&file, |b| b[4] = 2)),
+            "last-level file version 2, this verifier reads 3 (version 2: level 1's points, \
+             its lean tables cut before the tail rule (retired)",
+        ),
+        (
+            "version 4",
+            v(&with_last_level(&file, |b| b[4] = 4)),
+            "last-level file version 4, this verifier reads 3",
         ),
         (
             "format 6",
@@ -1343,6 +1352,15 @@ struct Change {
     /// (`b3l_tables::TAIL_LOG`) in the prover alone (0: the greedy cut before
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
+    /// Under `tail_log`: the levels (from 1) whose lean cut moves, from the
+    /// level programs' own row counts ([`lean_tail_moves`]); the child
+    /// asserts them, so a tail row cannot go vacuous (its file honest) or
+    /// change owner (level 1 moving: the points' count; level 2 alone: the
+    /// last proof's check) unseen.
+    tail_moves: &'static [usize],
+    /// The last-level file's version byte written in place of the binding's
+    /// (`None`: the binding's own, which the child asserts).
+    file_version: Option<u8>,
 }
 
 impl Change {
@@ -1357,8 +1375,53 @@ impl Change {
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
             fault_level1_columns: false,
             tail_log: None,
+            tail_moves: &[],
+            file_version: None,
         }
     }
+}
+
+/// Each level's lean families whose cut moves from the format's tail rule
+/// (`b3l_tables::TAIL_LOG`) to the rule at `t`, read off the level programs'
+/// own row counts, each family printed: `(level from 1, family)`. Under the
+/// greedy cut (`t = 0`) a family moves when its rows under 2^12 are two or
+/// more greedy pieces; at 11 when its rows mod 2^12 are in 2,049..=4,095
+/// (two tables in place of one); at 13 when its rows mod 2^13 are in
+/// 4,097..=8,191 (one in place of two). Empty: the mutant's file is honest.
+fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'static str)> {
+    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
+    use super::blake3_lean::{ROUNDS, chunk_rows_tail};
+    let mut moves = Vec::new();
+    for (k, level) in run.levels.iter().enumerate() {
+        let g = &level.program.groups;
+        let n = g.b3l.real_rows;
+        if n == 0 {
+            continue;
+        }
+        for (family, rows, cap) in [
+            ("rounds", ROUNDS * n, CHUNK_LOG),
+            ("heads", n, CHUNK_LOG),
+            ("muxes", g.mux.real_rows, MUX_CHUNK_LOG),
+            ("caps", g.cap.real_rows, MUX_CHUNK_LOG),
+            ("cap reads", g.cap_read.real_rows, MUX_CHUNK_LOG),
+        ] {
+            let format = chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, TAIL_LOG);
+            let moved = chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, t);
+            println!(
+                "LEAN TAIL {t}: level {} {family}: {rows} rows ({} mod 2^12, {} mod 2^13), {} \
+                 tables at {TAIL_LOG}, {} at {t}",
+                k + 1,
+                rows % (1 << 12),
+                rows % (1 << 13),
+                format.len(),
+                moved.len()
+            );
+            if format != moved {
+                moves.push((k + 1, family));
+            }
+        }
+    }
+    moves
 }
 
 /// What the default verifier must do with a mutant's file.
@@ -2131,7 +2194,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.binding = Level1Binding::Prepared,
-        expect: Expect::Refused(&["last-level file version 1"]),
+        expect: Expect::Refused(&["last-level file version 1, this verifier reads 3"]),
     },
     Mutant {
         name: "level1-forged",
@@ -2175,22 +2238,26 @@ const MUTANTS: &[Mutant] = &[
         change: |c| c.forge_level = Some(2),
         expect: Expect::Refused(&[LAST_COLUMNS_DIFFER]),
     },
-    // One cell of the prover's own level-1 columns changed after level 1's
-    // prove (its columns and its trace's prefix disagree, as under a fill
-    // fault): the prover's check of level 1's claims against its own columns
-    // refuses beside level 2, and no file is written.
     // The lean tables cut by another tail rule in the prover: the greedy cut
-    // before the rule (0), and the rule one log under and over the format's.
-    // Level 1's lean tables move at 0 and 11, so its points' count refuses
-    // the file; at 13 this block's level 1 is cut as at 12 and its level 2 is
-    // not, so the last proof's check refuses its tables.
+    // before the rule (0), and the rule one log under the format's and one
+    // and two over, each file in today's version (3), so only its cut
+    // differs. The child asserts the levels whose cut moves (`tail_moves`,
+    // from the programs' row counts, each printed): level 1 moving, its
+    // points' count refuses the file; level 2 alone, the last proof's check
+    // refuses its tables. This guest's level 1 (26,628 round rows, 3,804
+    // heads, 9,881 selects) has its rounds' 2,052 mod 2^12 in 11's window
+    // (2,049..=4,095), no family in 13's (4,097..=8,191 mod 2^13: 2,052,
+    // 3,804, 1,689), and its rounds' 10,244 mod 2^14 in 14's.
     Mutant {
         name: "lean-tail-greedy",
         row: 20,
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| c.tail_log = Some(0),
+        change: |c| {
+            c.tail_log = Some(0);
+            c.tail_moves = &[1, 2];
+        },
         expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
@@ -2199,7 +2266,10 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| c.tail_log = Some(11),
+        change: |c| {
+            c.tail_log = Some(11);
+            c.tail_moves = &[1, 2];
+        },
         expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
@@ -2208,9 +2278,43 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| c.tail_log = Some(13),
+        change: |c| {
+            c.tail_log = Some(13);
+            c.tail_moves = &[2];
+        },
         expect: Expect::Refused(&[LAST_SHAPE_DIFFERS]),
     },
+    Mutant {
+        name: "lean-tail-14",
+        row: 20,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.tail_log = Some(14);
+            c.tail_moves = &[1, 2];
+        },
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
+    },
+    // A file as a prover before the tail rule writes it: the greedy cut in
+    // the retired version 2, refused by name before anything is derived.
+    Mutant {
+        name: "lean-tail-version-2",
+        row: 20,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.tail_log = Some(0);
+            c.tail_moves = &[1, 2];
+            c.file_version = Some(2);
+        },
+        expect: Expect::Refused(&["last-level file version 2, this verifier reads 3"]),
+    },
+    // One cell of the prover's own level-1 columns changed after level 1's
+    // prove (its columns and its trace's prefix disagree, as under a fill
+    // fault): the prover's check of level 1's claims against its own columns
+    // refuses beside level 2, and no file is written.
     Mutant {
         name: "level1-columns-fault",
         row: 19,
@@ -2319,6 +2423,10 @@ fn run_mutants(only: Option<Vec<String>>) {
             &env,
         );
         let prove_secs = t.elapsed().as_secs_f64();
+        // A tail row's lean row counts a level, as its child printed them.
+        for line in stdout.lines().filter(|l| l.starts_with("LEAN TAIL")) {
+            println!("DEFAULT BLOCK MUTANT {} {line}", m.name);
+        }
         let elf = crate::test_utils::asm_elf_bytes(m.guest);
         let check = |path: &std::path::Path| -> String {
             let bytes = std::fs::read(path).expect("the mutant's file");
@@ -2442,6 +2550,10 @@ fn a_default_block_mutant_in_its_own_process() {
         .fault_level1_columns
         .then(super::levels::test_hooks::fault_level1_columns);
     if let Some(t) = c.tail_log {
+        assert!(
+            !c.tail_moves.is_empty(),
+            "{name}: a tail row names its moving levels"
+        );
         super::b3l_tables::test_tail::set_in_a_mutant_process(t);
     }
     let _last = super::last_level::set_last_level_for_test(c.last);
@@ -2463,6 +2575,17 @@ fn a_default_block_mutant_in_its_own_process() {
             )
         })
         .unwrap_or_else(|e| panic!("PROVER REFUSED: {e}"));
+    if let Some(t) = c.tail_log {
+        let moves = lean_tail_moves(&run, t);
+        let mut levels: Vec<usize> = moves.iter().map(|&(k, _)| k).collect();
+        levels.dedup();
+        // Not "PROVER REFUSED": a row whose cut no longer moves where it is
+        // pinned fails as the child's own failure, never as a verdict.
+        assert_eq!(
+            levels, c.tail_moves,
+            "{name}: the levels whose lean cut moves at {t} ({moves:?})"
+        );
+    }
     let last = run.proofs.last().expect("a last level");
     let last_level = match (c.binding, run.level1_points.as_deref()) {
         (Level1Binding::Evaluated, Some(points)) => {
@@ -2476,6 +2599,19 @@ fn a_default_block_mutant_in_its_own_process() {
         statement: run.base_proof.statement().to_owned(),
         last_level: last_level.unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}")),
     };
+    // The binding's version byte (a tail row's file keeps today's version, so
+    // only its cut differs), or the row's own in its place.
+    let binding_version = match c.binding {
+        Level1Binding::Evaluated => super::last_level::LAST_FILE_VERSION_POINTS,
+        Level1Binding::Prepared => super::last_level::LAST_FILE_VERSION,
+    };
+    assert_eq!(
+        file.last_level[4], binding_version,
+        "{name}: the binding's version"
+    );
+    if let Some(v) = c.file_version {
+        file.last_level[4] = v;
+    }
     std::fs::write(&path, file.to_bytes().expect("bytes")).expect("write the mutant's file");
     if c.last != DEFAULT_BLOCK_LAST {
         file.last_level[5] = DEFAULT_BLOCK_LAST.code().expect("a code");

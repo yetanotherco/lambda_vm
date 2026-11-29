@@ -369,10 +369,18 @@ pub const LAST_FILE_VERSION: u8 = 1;
 /// The last-level file's version when level 1 is bound by evaluation
 /// (`levels::Level1Binding::Evaluated`): [`LAST_FILE_VERSION`]'s header, then
 /// level 1's points ([`last_level_file_with_points`]), then the same body. A
-/// reader reads one version alone, the one its binding names.
-pub const LAST_FILE_VERSION_POINTS: u8 = 2;
+/// reader reads one version alone, the one its binding names. Version 3: the
+/// lean BLAKE3 tables cut under their tail rule (`b3l_tables::TAIL_LOG`);
+/// the same layout made before it, [`LAST_FILE_VERSION_POINTS_GREEDY`], is
+/// refused by name before anything is derived.
+pub const LAST_FILE_VERSION_POINTS: u8 = 3;
 
-/// The most points a version-2 file may carry (one a level-1 table with
+/// The retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout,
+/// its level 1's lean tables cut greedily (before their tail rule). No
+/// reader reads it; it is named so that its refusal says what it holds.
+pub const LAST_FILE_VERSION_POINTS_GREEDY: u8 = 2;
+
+/// The most points a points file may carry (one a level-1 table with
 /// instruction columns): a reader refuses more before it allocates them.
 pub const MAX_FILE_POINTS: usize = 1 << 12;
 
@@ -450,7 +458,8 @@ fn file_of(
     Ok(file)
 }
 
-/// Level 1's points as a version-2 file carries them.
+/// Level 1's points as a points file ([`LAST_FILE_VERSION_POINTS`]) carries
+/// them.
 fn put_points(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
     use math::field::traits::IsPrimeField;
     if points.len() > MAX_FILE_POINTS {
@@ -540,9 +549,9 @@ pub fn read_last_level_file(
     read_file(bytes, format, LAST_FILE_VERSION).map(|(proof, _)| proof)
 }
 
-/// [`read_last_level_file`] for a version-2 file
+/// [`read_last_level_file`] for a file of [`LAST_FILE_VERSION_POINTS`]
 /// ([`last_level_file_with_points`]): the proof and level 1's points. A file
-/// of version 1 is refused by name. The points are untrusted: their count
+/// of any other version (1, or the retired 2) is refused by name. The points are untrusted: their count
 /// and their lengths are checked against level 1 by the caller
 /// (`wlfm::check_digested`), their values here.
 pub fn read_last_level_file_with_points(
@@ -557,7 +566,12 @@ pub fn read_last_level_file_with_points(
 fn version_holds(version: u8) -> &'static str {
     match version {
         LAST_FILE_VERSION => "level 1 bound by its prepared roots, no points",
-        LAST_FILE_VERSION_POINTS => "level 1's points: level 1 bound by evaluation",
+        LAST_FILE_VERSION_POINTS => {
+            "level 1's points: level 1 bound by evaluation, its lean tables' tails folded"
+        }
+        LAST_FILE_VERSION_POINTS_GREEDY => {
+            "level 1's points, its lean tables cut before the tail rule (retired)"
+        }
         _ => "a layout no verifier reads",
     }
 }
