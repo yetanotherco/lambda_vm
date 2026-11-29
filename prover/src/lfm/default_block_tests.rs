@@ -266,6 +266,9 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         super::wlfm::DIGESTED_COLUMNS_TAG,
         b"LAMBDAVM_LFM_DIGESTED_COLUMNS_V1/B3W"
     );
+    // Its heads: 76 bytes, then 20 a table (the height four bytes).
+    assert_eq!(super::wlfm::digested_columns_head(&[0; 32], 0).len(), 76);
+    assert_eq!(super::wlfm::DIGESTED_TABLE_HEAD, 20);
     assert_eq!(super::wlfm_leg::DIGEST_PUBLIC_WORDS, 2);
     assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK1");
     assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");

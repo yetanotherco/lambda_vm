@@ -2612,15 +2612,44 @@ pub struct DigestedTable<'a> {
     pub values: &'a [FieldElement<E>],
 }
 
+/// The columns digest's head, as the host and the in-guest leg absorb it: the
+/// tag ([`DIGESTED_COLUMNS_TAG`]), the child's identity and the number of
+/// tables (u64 LE). 76 bytes, a multiple of four, so the first table's head
+/// ends on a 4-byte boundary too ([`digested_table_head`]).
+pub fn digested_columns_head(program_id: &Commitment, tables: usize) -> Vec<u8> {
+    let mut head = Vec::with_capacity(DIGESTED_COLUMNS_TAG.len() + 32 + 8);
+    head.extend_from_slice(DIGESTED_COLUMNS_TAG);
+    head.extend_from_slice(program_id);
+    head.extend_from_slice(&(tables as u64).to_le_bytes());
+    head
+}
+
+/// The bytes of one table's head in the columns digest
+/// ([`digested_table_head`]).
+pub const DIGESTED_TABLE_HEAD: usize = 20;
+
+/// One table's head in the columns digest, as both sides absorb it: its index
+/// (u64 LE), its height (u32 LE) and its column count (u64 LE). 20 bytes, a
+/// multiple of four: every coordinate and value after it (24 bytes each)
+/// starts on a 4-byte boundary, where the in-guest absorb takes its halves as
+/// they stand and splices none of them byte by byte.
+pub fn digested_table_head(table: usize, num_vars: u8, count: usize) -> [u8; DIGESTED_TABLE_HEAD] {
+    let mut head = [0u8; DIGESTED_TABLE_HEAD];
+    head[..8].copy_from_slice(&(table as u64).to_le_bytes());
+    head[8..12].copy_from_slice(&u32::from(num_vars).to_le_bytes());
+    head[12..].copy_from_slice(&(count as u64).to_le_bytes());
+    head
+}
+
 /// ★ A [`WlfmPrep::Digested`] child's columns digest, as its parent publishes
-/// it: on a fresh transcript of the family's hash, the tag
-/// ([`DIGESTED_COLUMNS_TAG`]), the child's identity, the number of tables,
-/// then each table's index (u64 LE), height (one byte) and column count (u64
-/// LE), its point's coordinates and its columns' values (each an extension
-/// element as the transcript absorbs it); the digest is the transcript's
-/// state. Every table with instruction columns appears once, in table order
-/// ([`WlfmArtifacts::digested_tables`]), and the in-guest leg absorbs the same
-/// calls in the same order. The BLAKE3 family's alone.
+/// it: on a fresh transcript of the family's hash, the head
+/// ([`digested_columns_head`]: the tag, the child's identity, the number of
+/// tables), then each table's head ([`digested_table_head`]: its index,
+/// height and column count), its point's coordinates and its columns' values
+/// (each an extension element as the transcript absorbs it); the digest is
+/// the transcript's state. Every table with instruction columns appears once,
+/// in table order ([`WlfmArtifacts::digested_tables`]), and the in-guest leg
+/// absorbs the same bytes in the same order. The BLAKE3 family's alone.
 ///
 /// ⛔ 256 bits, the whole state: the prover influences both sides of the
 /// comparison (the points in the file, and level 1's proof, hence the values
@@ -2637,13 +2666,13 @@ pub fn digested_columns_digest(
         ));
     }
     let mut t = <WlfmB3Hash as WhirHash>::sponge();
-    t.append_bytes(DIGESTED_COLUMNS_TAG);
-    t.append_bytes(program_id);
-    t.append_bytes(&(tables.len() as u64).to_le_bytes());
+    t.append_bytes(&digested_columns_head(program_id, tables.len()));
     for table in tables {
-        t.append_bytes(&(table.table as u64).to_le_bytes());
-        t.append_bytes(&[table.num_vars]);
-        t.append_bytes(&(table.values.len() as u64).to_le_bytes());
+        t.append_bytes(&digested_table_head(
+            table.table,
+            table.num_vars,
+            table.values.len(),
+        ));
         for coordinate in table.point {
             t.append_field_element(coordinate);
         }

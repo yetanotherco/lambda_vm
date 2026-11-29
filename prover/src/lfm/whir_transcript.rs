@@ -444,6 +444,16 @@ impl WhirTranscript {
         WrapHash::Algebraic.leaf_hash(b, &felts)
     }
 
+    /// Whether a runtime absorb here starts on a 4-byte boundary of the
+    /// BLAKE3 segment, where its halves go in as they stand: off one, each is
+    /// spliced byte by byte ([`append_runtime_halves`]). Always under the
+    /// felt sponges, which take whole felts.
+    pub fn on_word_boundary(&self) -> bool {
+        self.bytes
+            .as_ref()
+            .is_none_or(|t| t.segment_len().is_multiple_of(4))
+    }
+
     /// Squeezes emitted so far.
     pub fn squeezes(&self) -> usize {
         self.squeezes

@@ -83,8 +83,8 @@ use super::whir_epoch::{
 use super::whir_stacked::{OodWires, StackedChainWires};
 use super::whir_transcript::WhirTranscript;
 use super::wlfm::{
-    DIGESTED_COLUMNS_TAG, WlfmArtifacts, WlfmFamily, WlfmPrep, WlfmProof, check_bound,
-    check_coverage, statement_head_for,
+    WlfmArtifacts, WlfmFamily, WlfmPrep, WlfmProof, check_bound, check_coverage,
+    digested_columns_head, digested_table_head, statement_head_for,
 };
 use super::word::{LfmWord, ext_word};
 use crate::hash_pin::{BlockFamily, ProofFamily};
@@ -362,15 +362,13 @@ fn emit_wlfm_leg_digesting(
         }
     }
     // A digested child's columns digest, on a transcript of its own
-    // (`wlfm::digested_columns_digest`): the tag, the child's identity, the
-    // number of tables with instruction columns, then each one as its group
-    // reaches it.
+    // (`wlfm::digested_columns_digest`): its head (the tag, the child's
+    // identity, the number of tables with instruction columns), then each
+    // table as its group reaches it.
     let digested = a.digested_tables();
     let mut digest = (a.prep == WlfmPrep::Digested).then(|| {
         let mut d = WhirTranscript::for_builder(b);
-        d.absorb_const_bytes(DIGESTED_COLUMNS_TAG);
-        d.absorb_const_bytes(&a.program_id);
-        d.absorb_const_bytes(&(digested.len() as u64).to_le_bytes());
+        d.absorb_const_bytes(&digested_columns_head(&a.program_id, digested.len()));
         d
     });
     #[cfg(test)]
@@ -544,9 +542,15 @@ fn emit_wlfm_leg_digesting(
                     faults::DigestFault::None => targets,
                     faults::DigestFault::OmitColumn => targets,
                 };
-                d.absorb_const_bytes(&(t as u64).to_le_bytes());
-                d.absorb_const_bytes(&[num_vars]);
-                d.absorb_const_bytes(&(count as u64).to_le_bytes());
+                d.absorb_const_bytes(&digested_table_head(t, num_vars, count));
+                // Every runtime value of the digest on a 4-byte boundary (the
+                // heads are multiples of four, each value 24 bytes): none is
+                // spliced byte by byte.
+                if !d.on_word_boundary() {
+                    return Err(format!(
+                        "the columns digest reaches table {t}'s point off a 4-byte boundary"
+                    ));
+                }
                 for coordinate in &walk.points[slot] {
                     d.absorb_ext(b, *coordinate);
                 }

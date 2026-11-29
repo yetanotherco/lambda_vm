@@ -24,9 +24,10 @@ use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::levels::Level1Binding;
 use super::wlfm::{
-    DigestedTable, StackPlace, WlfmBuild, WlfmFamily, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate,
-    check_digested, digest_words, digested_columns_digest, evaluate_columns_at, prepare_wlfm,
-    test_format, verify_wlfm, wlfm_reduced_claims,
+    DIGESTED_COLUMNS_TAG, DIGESTED_TABLE_HEAD, DigestedTable, StackPlace, WlfmBuild, WlfmFamily,
+    WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, check_digested, digest_words,
+    digested_columns_digest, digested_columns_head, digested_table_head, evaluate_columns_at,
+    prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
 };
 use super::wlfm_leg::{
     DIGEST_PUBLIC_WORDS, WlfmChild, emit_wlfm_leg, faults, wlfm_leg_arena, wlfm_leg_builder,
@@ -90,6 +91,33 @@ fn points_of(build: &WlfmBuild, proof: &WlfmProof) -> Vec<Vec<FEE>> {
         .into_iter()
         .map(|(point, _)| point)
         .collect()
+}
+
+/// ⛔ The columns digest's heads are multiples of four bytes: its head (the
+/// tag, the identity, the table count) and each table's (index, height,
+/// count; the height four bytes), so every coordinate and value after them,
+/// 24 bytes each, starts on a 4-byte boundary and the in-guest absorb splices
+/// none of them (the leg refuses at emit time otherwise). Each field where
+/// it is read.
+#[test]
+fn the_columns_digest_keeps_every_value_on_a_word_boundary() {
+    let id = [9u8; 32];
+    let head = digested_columns_head(&id, 5);
+    assert_eq!(head.len(), DIGESTED_COLUMNS_TAG.len() + 32 + 8);
+    assert!(head.len().is_multiple_of(4), "{} head bytes", head.len());
+    assert_eq!(&head[..DIGESTED_COLUMNS_TAG.len()], DIGESTED_COLUMNS_TAG);
+    assert_eq!(&head[DIGESTED_COLUMNS_TAG.len()..][..32], &id);
+    assert_eq!(&head[head.len() - 8..], &5u64.to_le_bytes());
+    let table = digested_table_head(0x0102_0304, 27, 0x0a0b);
+    assert_eq!(DIGESTED_TABLE_HEAD, 20);
+    assert!(DIGESTED_TABLE_HEAD.is_multiple_of(4));
+    assert_eq!(&table[..8], &0x0102_0304u64.to_le_bytes());
+    assert_eq!(
+        &table[8..12],
+        &27u32.to_le_bytes(),
+        "the height, four bytes"
+    );
+    assert_eq!(&table[12..], &0x0a0bu64.to_le_bytes());
 }
 
 /// Every column evaluated at a point by one pass against a split equality
