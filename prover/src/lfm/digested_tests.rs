@@ -479,13 +479,15 @@ fn a_version_2_file_carries_the_points_and_each_reader_refuses_the_other() {
 /// - the digested body derives level 1 bound to the plan's id, runs the
 ///   host's check before it derives level 2, verifies the last proof against
 ///   level 2 and reads the block's claim off the words before the digest;
-/// - the switch that leaves the host's check out exists in tests only;
+/// - the switches that leave the host's check out, forge level 1 and fault
+///   the leg's digest exist in tests only (each under `cfg(test)`);
 /// - no function on the path reads a knob.
 #[test]
 fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     use super::levels::DEFAULT_BLOCK_BINDING;
     assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
     let src = include_str!("levels.rs");
+    const LEG: &str = include_str!("wlfm_leg.rs");
     let body = |name: &str| -> String {
         let at = src
             .find(&format!("fn {name}("))
@@ -564,10 +566,69 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         check < level2,
         "the host's check runs before level 2 is derived"
     );
-    assert!(
-        src.contains("#[cfg(test)]\nstatic SKIP_DIGESTED_CHECK_FOR_TEST"),
-        "the check's switch is test-only"
-    );
+    // ⛔ The test-only switches (the host's check left out, level 1 forged,
+    // the leg's digest fault) are compiled into tests alone: each definition
+    // and each use is under `cfg(test)`, and each name appears nowhere else.
+    for (file, src, item, count) in [
+        ("levels.rs", src, "static SKIP_DIGESTED_CHECK_FOR_TEST", 1),
+        (
+            "levels.rs",
+            src,
+            "pub(crate) fn skip_digested_check_for_test",
+            1,
+        ),
+        ("levels.rs", src, "static LEVEL1_FORGERY_FOR_TEST", 1),
+        (
+            "levels.rs",
+            src,
+            "pub(crate) fn set_level1_forgery_for_test",
+            1,
+        ),
+        ("levels.rs", src, "pub(crate) fn level1_forgery_for_test", 1),
+        (
+            "levels.rs",
+            src,
+            "let skip = SKIP_DIGESTED_CHECK_FOR_TEST.load(",
+            1,
+        ),
+        (
+            "levels.rs",
+            src,
+            "let program = level1_forgery_for_test(",
+            1,
+        ),
+        ("wlfm_leg.rs", LEG, "pub(crate) mod faults", 1),
+        (
+            "wlfm_leg.rs",
+            LEG,
+            "let digest_fault = faults::get_digest();",
+            1,
+        ),
+        (
+            "wlfm_leg.rs",
+            LEG,
+            "let targets: Vec<usize> = match digest_fault",
+            1,
+        ),
+    ] {
+        let found: Vec<usize> = src.match_indices(item).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), count, "{file}: `{item}` {count} time(s)");
+        for at in found {
+            let before = src[..at].trim_end_matches([' ', '\t']);
+            let previous = before
+                .strip_suffix('\n')
+                .and_then(|b| b.lines().last())
+                .unwrap_or("");
+            assert_eq!(
+                previous.trim(),
+                "#[cfg(test)]",
+                "{file}: `{item}` is under cfg(test)"
+            );
+        }
+    }
+    // Any other use of a switch outside a test item would not compile: the
+    // definitions above exist only under `cfg(test)` (the lint's non-test
+    // passes build the lib without them).
     let knobs = [
         "share_inverse()",
         "cap_mux()",

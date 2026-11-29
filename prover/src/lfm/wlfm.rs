@@ -2621,6 +2621,11 @@ pub struct DigestedTable<'a> {
 /// state. Every table with instruction columns appears once, in table order
 /// ([`WlfmArtifacts::digested_tables`]), and the in-guest leg absorbs the same
 /// calls in the same order. The BLAKE3 family's alone.
+///
+/// ⛔ 256 bits, the whole state: the prover influences both sides of the
+/// comparison (the points in the file, and level 1's proof, hence the values
+/// the leg digests), so a wrong column is accepted only through a collision,
+/// and the digest is twice the 128-bit target.
 pub fn digested_columns_digest(
     family: WlfmFamily,
     program_id: &Commitment,

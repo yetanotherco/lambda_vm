@@ -886,7 +886,10 @@ pub fn wlfm_leg_words(child: &WlfmChild) -> usize {
 }
 
 /// The words a digested child's columns digest is published as: a BLAKE3
-/// digest's two words of `u32` lanes.
+/// digest's two words of four `u32` lanes, all 256 bits of the transcript's
+/// state. Not fewer: the prover influences both inputs the host compares, so
+/// the digest must resist collisions at twice the 128-bit target
+/// (`wlfm::digested_columns_digest`).
 pub const DIGEST_PUBLIC_WORDS: usize = 2;
 
 /// A W-LFM child's batched planning: its argue batched, its GKR ladder one
