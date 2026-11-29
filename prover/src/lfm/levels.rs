@@ -2860,16 +2860,21 @@ fn check_process_format(family: WlfmFamily, last_level: LastLevel) -> Result<(),
         crate::block_whir::B3_BASE_FINAL_ENV,
         crate::block_whir::b3_base_final_setting,
     )?;
-    let hash_split = knob_word(super::chunking::HASH_SPLIT_ENV, hash_split_word)?;
+    // Parsed for its refusal alone: the comparison below reads the cell.
+    knob_word(super::chunking::HASH_SPLIT_ENV, hash_split_word)?;
     let local = knob_word(
         crate::block_whir::B3_BASE_LOCAL_ENV,
         crate::block_whir::b3_base_local_setting,
     )?;
+    // The words above are parsed first, so a malformed one is an `Err` and
+    // the cells below never abort; the hash split is then compared on the
+    // cell the compiler reads (`chunking::hash_split_enabled`) under either
+    // family, not on the word.
     let (cap, final_poly, hash_split, local) = match family {
         WlfmFamily::B3 => (
             crate::block_whir::b3_base_cap(),
             crate::block_whir::b3_base_final(),
-            hash_split,
+            super::chunking::hash_split_enabled(),
             crate::block_whir::b3_base_local(),
         ),
         WlfmFamily::P1 => (
