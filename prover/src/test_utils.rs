@@ -1686,6 +1686,53 @@ pub fn create_global_memory_air(
 /// added or removed.
 pub const NUM_PRODUCTION_AIRS: usize = 31;
 
+/// TEST-ONLY: the environment word a test's own process carries, the name of
+/// the one test it runs ([`run_test_alone`]).
+#[cfg(test)]
+pub(crate) const OWN_PROCESS_ENV: &str = "LAMBDA_VM_TEST_OWN_PROCESS";
+
+/// TEST-ONLY: runs the ignored test `name` (its path in this crate's tests)
+/// alone in a process of its own: this test binary, `--exact --ignored
+/// --nocapture --test-threads=1`, with [`OWN_PROCESS_ENV`] set to `name`.
+/// Returns whether it passed and its output. For a test that moves state the
+/// whole process shares (a fault switch every walker reads, a log every prove
+/// resets), so that it neither leaks it into the tests running beside it nor
+/// takes theirs.
+#[cfg(test)]
+pub(crate) fn run_test_alone(name: &str) -> (bool, String) {
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "--exact",
+            name,
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(OWN_PROCESS_ENV, name)
+        .output()
+        .expect("the test binary runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        out.status.success() && text.contains("test result: ok. 1 passed"),
+        text,
+    )
+}
+
+/// TEST-ONLY: asserts this process is `name`'s own ([`run_test_alone`]), so
+/// the state it moves reaches no other test.
+#[cfg(test)]
+pub(crate) fn assert_own_process(name: &str) {
+    assert_eq!(
+        std::env::var(OWN_PROCESS_ENV).as_deref(),
+        Ok(name),
+        "{name} runs in a process of its own (`test_utils::run_test_alone`)"
+    );
+}
+
 #[cfg(test)]
 mod air_cache_tests {
     use super::*;

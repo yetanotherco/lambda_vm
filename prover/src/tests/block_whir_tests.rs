@@ -1322,8 +1322,26 @@ fn head_stamps(item: &str, prefixes: &[char]) -> Vec<f64> {
 /// card's early setup, by default with the card's kernels — and the proof is
 /// the one without it (its bytes too, under the deterministic grind), laid out
 /// inline and on workers. Off, nothing is stamped.
+///
+/// The head's log is the process's (`windowed::head_log::{ON, LOG}`) and every
+/// block prove resets it as it starts (`head_log::begin`), so a prove beside
+/// this one would clear its stamps: it runs in a process of its own
+/// ([`the_head_log_in_its_own_process`]).
 #[test]
 fn the_head_log_stamps_the_head_and_moves_no_byte() {
+    let (passed, out) = crate::test_utils::run_test_alone(HEAD_LOG_ALONE);
+    assert!(passed, "the head log's test in its own process:\n{out}");
+}
+
+/// The head log's own process ([`the_head_log_stamps_the_head_and_moves_no_byte`]).
+const HEAD_LOG_ALONE: &str = "tests::block_whir_tests::the_head_log_in_its_own_process";
+
+/// Run by [`the_head_log_stamps_the_head_and_moves_no_byte`] in a process of
+/// its own.
+#[test]
+#[ignore = "run in a process of its own by the_head_log_stamps_the_head_and_moves_no_byte"]
+fn the_head_log_in_its_own_process() {
+    crate::test_utils::assert_own_process(HEAD_LOG_ALONE);
     let elf = asm_elf_bytes("all_instructions_64");
     let format = many_groups();
     let bytes = |p: &BlockWhirProof| {

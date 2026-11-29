@@ -69,7 +69,10 @@ impl WordWindow {
 }
 
 /// A test's mutants of the walker's rule and the decode, one bit each (0:
-/// none); each must change a decoded row.
+/// none); each must change a decoded row. Every walker of the process reads
+/// it, so it is set only in a process of its own
+/// (`register_words_tests::words_mode_mutants_in_their_own_process`) or by a
+/// box test run alone by name (`card_rows_card_tests`).
 #[cfg(test)]
 pub(crate) static FAULT_WORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The walker sends an ECALL cycle's rows as words.

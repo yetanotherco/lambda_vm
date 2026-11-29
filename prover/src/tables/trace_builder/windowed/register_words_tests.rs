@@ -241,8 +241,34 @@ mod words_mode_matches_rows {
 /// Sending an ECALL cycle's rows as words and reading every write's old value
 /// must change a table or fail the build. A write before the window is the
 /// card's mutant. Report its effect on the host, too.
+///
+/// The mutants set `FAULT_WORDS`, which every walker of the process reads, so
+/// they run in a process of their own
+/// ([`words_mode_mutants_in_their_own_process`]): a words-mode test beside
+/// them (`words_mode_matches_rows`) would read the fault.
 #[test]
 fn words_mode_mutants_move_the_tables() {
+    let (passed, out) = crate::test_utils::run_test_alone(MUTANTS_ALONE);
+    for line in out
+        .lines()
+        .filter(|l| l.starts_with("REGISTER WORDS MUTANT"))
+    {
+        println!("{line}");
+    }
+    assert!(
+        passed,
+        "the words-mode mutants in their own process:\n{out}"
+    );
+}
+
+/// The words-mode mutants' own process ([`words_mode_mutants_move_the_tables`]).
+const MUTANTS_ALONE: &str = "tables::trace_builder::windowed::register_words_tests::words_mode_mutants_in_their_own_process";
+
+/// Run by [`words_mode_mutants_move_the_tables`] in a process of its own.
+#[test]
+#[ignore = "run in a process of its own by words_mode_mutants_move_the_tables"]
+fn words_mode_mutants_in_their_own_process() {
+    crate::test_utils::assert_own_process(MUTANTS_ALONE);
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
     for (mutant, bit, must) in [
