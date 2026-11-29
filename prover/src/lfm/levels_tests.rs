@@ -1505,7 +1505,7 @@ fn the_finish_starting_its_late_tables_first_proves_the_same_base_bytes() {
 /// program: the same instructions, addresses, arena schema, column groups and
 /// leaf marks, the same costs and partition, over two small BLAKE3 blocks;
 /// only its chip rows are empty. A prover's plan with prepared roots is lean
-/// by default. A verifier's plan always measures.
+/// by default. A verifier's plan never measures, whatever the knob says.
 #[test]
 #[ignore = "proves two small BLAKE3 blocks' bases; box tier"]
 fn a_lean_level_plan_emits_the_measured_plans_program() {
@@ -1577,16 +1577,28 @@ fn a_lean_level_plan_emits_the_measured_plans_program() {
             digest(format!("{b:?}")),
             "{name}: the program, instruction for instruction"
         );
-        // The knob on: a prover's plan (its roots in) is lean; a plan without
-        // roots and a verifier's measure.
+        // The knob off and on: a verifier's plan measures nothing, and emits
+        // the measured plan's program; with the knob on a prover's plan (its
+        // roots in) is lean and a plan without roots measures.
+        for knob in [Some(false), Some(true)] {
+            set_plan_lean_for_test(knob);
+            let verifier = verifier_level_plan_for_test(&elf, &opts, &format, proof.statement())
+                .expect("the verifier's plan");
+            assert!(
+                verifier.chip_loads().0.is_empty(),
+                "{name}: a verifier measures nothing (plan lean {knob:?})"
+            );
+            assert_eq!(verifier.costs(), measured.costs(), "{name}: the costs");
+            assert_eq!(
+                digest(format!(
+                    "{:?}",
+                    verifier.closed_block_program().expect("emits")
+                )),
+                digest(format!("{b:?}")),
+                "{name}: the verifier's program is the measured plan's"
+            );
+        }
         set_plan_lean_for_test(Some(true));
-        let verifier = verifier_level_plan_for_test(&elf, &opts, &format, proof.statement())
-            .expect("the verifier's plan");
-        assert_eq!(
-            verifier.chip_loads().0.len(),
-            proof.statement().groups.len(),
-            "{name}: a verifier measures with the knob on"
-        );
         let rootless = level_plan(
             &elf,
             &opts,
@@ -4653,8 +4665,9 @@ fn no_production_code_builds_weakened_verifier_checks() {
 /// - each link of the path: the pinned body refuses the process's format knobs
 ///   (`check_process_format`) and calls `verifier_level_plan`, which calls
 ///   `verifier_level_plan_with`, which calls `level_plan_with(.., None, true,
-///   Some(cap_mux), true)`: no prepared roots, the inverse share form, the
-///   named cap check and the chip rows measured, before anything is emitted;
+///   Some(cap_mux), false)`: no prepared roots, the inverse share form, the
+///   named cap check and no chip rows measured (one leaf reads none), before
+///   anything is emitted;
 /// - `level_plan_with` derives through the share-taking derivations only (not
 ///   `derive_blake3(`, which reads the share knob) and passes the cap check on;
 /// - every later level's child carries the plan's cap check;
@@ -4715,9 +4728,9 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ("verifier_level_plan", "verifier_level_plan_with("),
         ("verifier_level_plan_with", "level_plan_with("),
         ("verifier_level_plan_with", "None, true, Some(cap_mux)"),
-        // A verifier's plan measures its chip rows whatever the prover's
-        // lean-plan knob says.
-        ("verifier_level_plan_with", "Some(cap_mux), true, )"),
+        // A verifier's plan measures no chip rows, whatever the prover's
+        // lean-plan knob says: nothing on its path reads them.
+        ("verifier_level_plan_with", "Some(cap_mux), false, )"),
         ("level_plan_with", "measure, share_inverse, cap_mux, )"),
         ("level_plan_with", "derive_full("),
         ("level_plan_with", "derive_blake3_with_share("),

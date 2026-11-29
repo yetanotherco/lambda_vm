@@ -302,7 +302,7 @@ pub(crate) fn level_plan_measured(
 /// `whir_block::emit_share`) rather than the process's knob, and the
 /// programs' cap check named (`cap_mux`; `None` reads the process's knob)
 /// before the derivation emits anything; `measure` as
-/// [`level_plan_measured`]'s (a verifier always measures).
+/// [`level_plan_measured`]'s (a verifier never measures).
 #[allow(clippy::too_many_arguments)]
 fn level_plan_with(
     elf: &[u8],
@@ -2720,7 +2720,10 @@ pub(crate) fn verifier_level_plan_for_test(
 }
 
 /// [`verifier_level_plan`] under the caller's proof options: the fixture
-/// options a test proves its base under.
+/// options a test proves its base under. The plan is derived without
+/// measuring each group's chip rows: one leaf over every group bounds no
+/// chip, so nothing on the verifier's path reads them, and the programs are
+/// the measured plan's (`a_lean_level_plan_emits_the_measured_plans_program`).
 fn verifier_level_plan_with(
     elf: &[u8],
     proof_options: &crate::ProofOptions,
@@ -2738,7 +2741,7 @@ fn verifier_level_plan_with(
         None,
         true,
         Some(cap_mux),
-        true,
+        false,
     )
 }
 
