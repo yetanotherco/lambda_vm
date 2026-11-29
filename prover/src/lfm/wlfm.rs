@@ -4893,17 +4893,16 @@ pub(crate) mod test_format {
         config
     }
 
-    #[cfg(feature = "test-cuda-faults")]
     pub(crate) struct StackLog(Option<usize>);
 
-    #[cfg(feature = "test-cuda-faults")]
     impl Drop for StackLog {
         fn drop(&mut self) {
             STACK_LOG.with(|c| c.set(self.0));
         }
     }
 
-    #[cfg(feature = "test-cuda-faults")]
+    /// Every W-LFM build and verify on this thread stacks its columns under a
+    /// cap of `2^log` cells until the guard drops.
     pub(crate) fn set_stack_log(log: usize) -> StackLog {
         StackLog(STACK_LOG.with(|c| c.replace(Some(log))))
     }

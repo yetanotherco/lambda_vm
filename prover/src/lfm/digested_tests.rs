@@ -294,37 +294,59 @@ fn the_digested_check_refuses_each_tamper_by_its_reason() {
 }
 
 /// ⛔ Two tables' points swapped where they differ: tables of one height in
-/// one group share their reduced point, so the swap is made over a level of
-/// one stacked polynomial a group (several groups, one fork each), where two
-/// tables of one height at different points must exist: the swap reaches the
-/// digest (the height check passes) and the digest refuses it. It cannot
-/// skip: the pair is asserted.
+/// one group share their reduced point, so the swap is made over a level cut
+/// into several groups (one fork, so one point, each): every chip cut into
+/// tables of four rows, one stacked polynomial a group, under a small stack
+/// cap (the first of a few caps at which two tables of one height sit at
+/// different points). The swap reaches the digest (the height check passes)
+/// and the digest refuses it. It cannot skip: the pair is asserted.
 #[test]
 fn two_tables_points_of_one_height_swapped_are_refused_by_the_digest() {
     let _small = test_format::set(Some(12));
     let _groups = test_format::set_group_polys(1);
+    let _chunks = test_format::set_chunk_log(2);
     let program = honest();
-    let build = digested(&program, WlfmRate::Two, STATEMENT);
-    assert!(build.artifacts.sizes.len() > 1, "several groups");
-    let proof = prove(&program, &build);
-    let child = child_of(&build, proof.public_words.len());
-    let words = leg_words(&child, &proof).expect("the leg");
-    let digest = &words[proof.public_words.len()..];
-    let points = points_of(&build, &proof);
-    check_digested(&build.artifacts, &points, digest).expect("the honest points");
-    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
-    let (a, b) = (0..points.len())
-        .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
-        .find(|&(a, b)| heights[a] == heights[b] && points[a] != points[b])
-        .expect("two tables of one height at different points");
-    let mut swapped = points.clone();
-    swapped.swap(a, b);
-    let e = check_digested(&build.artifacts, &swapped, digest).expect_err("the points swapped");
-    assert!(e.contains("the published columns digest differs"), "{e}");
-    println!(
-        "DIGESTED SWAP: tables {a} and {b} (2^{} rows) of {} groups",
-        heights[a],
-        build.artifacts.sizes.len()
+    let mut tried = Vec::new();
+    for log in [8usize, 7, 9, 6, 10] {
+        let _stack = test_format::set_stack_log(log);
+        // A cap this program cannot be laid out under is passed over.
+        let Ok((build, proof)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let build = digested(&program, WlfmRate::Two, STATEMENT);
+            let proof = prove(&program, &build);
+            (build, proof)
+        })) else {
+            tried.push((log, 0, 0));
+            continue;
+        };
+        let groups = build.artifacts.sizes.len();
+        let points = points_of(&build, &proof);
+        let heights: Vec<usize> = points.iter().map(Vec::len).collect();
+        let Some((a, b)) = (0..points.len())
+            .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
+            .find(|&(a, b)| heights[a] == heights[b] && points[a] != points[b])
+        else {
+            tried.push((log, groups, points.len()));
+            continue;
+        };
+        let child = child_of(&build, proof.public_words.len());
+        let words = leg_words(&child, &proof).expect("the leg");
+        let digest = &words[proof.public_words.len()..];
+        check_digested(&build.artifacts, &points, digest).expect("the honest points");
+        let mut swapped = points.clone();
+        swapped.swap(a, b);
+        let e = check_digested(&build.artifacts, &swapped, digest).expect_err("the points swapped");
+        assert!(e.contains("the published columns digest differs"), "{e}");
+        println!(
+            "DIGESTED SWAP: tables {a} and {b} (2^{} rows) of {} tables in {groups} groups, \
+             stack cap 2^{log}",
+            heights[a],
+            points.len()
+        );
+        return;
+    }
+    panic!(
+        "no two tables of one height at different points at any cap tried (cap, groups, \
+         tables): {tried:?}"
     );
 }
 
