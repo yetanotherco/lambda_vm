@@ -664,6 +664,13 @@ fn ecrecover_case(recid: u8, r: [u8; 32], s: [u8; 32], z: [u8; 32]) -> Vec<u8> {
     case
 }
 
+/// `case` with its operands placed `shift` bytes past an 8-aligned address: the
+/// provider copies them to an aligned place before the ECREC call.
+fn shifted(mut case: Vec<u8>, shift: u8) -> Vec<u8> {
+    case[0] = shift;
+    case
+}
+
 /// A 32-byte big-endian value with `low` in its last byte.
 fn be_small(low: u8) -> [u8; 32] {
     let mut value = [0u8; 32];
@@ -718,11 +725,13 @@ fn not_a_curve_x_case() -> Vec<u8> {
 }
 
 /// The `ecrecover_cases` input of [`a_word_block_decides_every_ecrecover_in_software_or_by_ecrec`],
-/// the first seven cases of the executor's `test_ecrecover_cases` byte for byte
+/// the first nine cases of the executor's `test_ecrecover_cases` byte for byte
 /// (which checks each answer against ethrex's own software recovery): the valid
 /// signature, which the ECREC call recovers, then one input for each way it
 /// bails: `r` no curve point's x, `r = 0`, `r = N`, `s = 0`, `s = N`, and the
-/// valid signature over a hash of zero (`u1 = 0`).
+/// valid signature over a hash of zero (`u1 = 0`); then the valid signature and
+/// the bad `r` with their operands 3 bytes off an 8-aligned address, which the
+/// provider copies to an aligned place before the call.
 fn ethrex_ecrecover_input() -> Vec<u8> {
     let [r, s, z, ..] = VALID_SIGNATURE.map(hex32);
     let n = hex32(ORDER_BE);
@@ -734,6 +743,8 @@ fn ethrex_ecrecover_input() -> Vec<u8> {
         ecrecover_case(0, r, [0; 32], z),
         ecrecover_case(0, r, n, z),
         ecrecover_case(0, r, s, [0; 32]),
+        shifted(valid_signature_case(), 3),
+        shifted(not_a_curve_x_case(), 3),
     ]
     .concat()
 }
@@ -761,11 +772,11 @@ fn prove_with(
 /// ★ The ethrex guest's ecrecover (its own crypto provider, through the
 /// `ecrecover_cases` guest) proves and verifies under the word memory format
 /// on a valid signature and on every way the ECREC call bails
-/// ([`ethrex_ecrecover_input`]): one ECREC call a case and no HINT or ECSM
-/// call (no HINT or ECSM table), the valid signature's key recovered by the
-/// ECREC call, and each bailing case's answer the software path's
-/// (`RecoveryFailed` for `r = 5`, `InvalidSignature` for `r` or `s` at 0 or
-/// N, a key for the zero hash), the public output the run's.
+/// ([`ethrex_ecrecover_input`]), at aligned and unaligned operands: one ECREC
+/// call a case and no HINT or ECSM call (no HINT or ECSM table), the valid
+/// signature's key recovered by the ECREC call, and each bailing case's answer
+/// the software path's (`RecoveryFailed` for `r = 5`, `InvalidSignature` for
+/// `r` or `s` at 0 or N, a key for the zero hash), the public output the run's.
 #[test]
 fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     use executor::vm::instruction::decoding::Instruction;
@@ -798,14 +809,19 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
             ECSM_SYSCALL_NUMBER
         ]
         .map(calls),
-        [7, 0, 0],
+        [9, 0, 0],
         "one ECREC call a case, no HINT or ECSM call"
     );
     let output = &run.return_values.memory_values;
     let tags: Vec<u8> = output.chunks(33).map(|answer| answer[0]).collect();
-    assert_eq!(tags, [0, 2, 1, 1, 1, 1, 0], "the answers' kinds");
+    assert_eq!(tags, [0, 2, 1, 1, 1, 1, 0, 0, 2], "the answers' kinds");
     assert_eq!(output[1..33], valid_signature_address(), "the valid key");
-    assert_ne!(output[6 * 33 + 1..], [0u8; 32], "the zero hash's key");
+    assert_ne!(output[6 * 33 + 1..7 * 33], [0u8; 32], "the zero hash's key");
+    assert_eq!(
+        output[7 * 33..8 * 33],
+        output[..33],
+        "the valid key at unaligned operands"
+    );
 
     let words = format(MemoryFormat::Words);
     let proof = prove_with(&elf, &input, &words).expect("the word block proves");

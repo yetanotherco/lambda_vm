@@ -178,3 +178,99 @@ fn ecrec_syscall_rejects_an_unaligned_operand() {
     }
     run_at(&sig, &msg, parity, 0x1008, 0x2010, 0x3018).expect("aligned operands");
 }
+
+/// One input case of the `ecrecover_cases` guest: the operands' offset from an
+/// 8-aligned address, the recovery id, `r ‖ s` and the hash.
+fn ecrecover_case(shift: u8, recid: u8, sig: &[u8; 64], msg: &[u8; 32]) -> Vec<u8> {
+    let mut case = vec![shift, recid];
+    case.extend_from_slice(sig);
+    case.extend_from_slice(msg);
+    case
+}
+
+/// The `ecrecover_cases` guest (the ethrex guest's crypto provider) run on
+/// `input`: its public output and its ECREC calls.
+fn run_ecrecover_cases(input: &[u8]) -> (Vec<u8>, usize) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("program_artifacts/rust/ecrecover_cases.elf");
+    let bytes = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{} (make compile-programs-rust): {e}", path.display()));
+    let program = crate::elf::Elf::load(&bytes).unwrap();
+    let result = crate::vm::execution::Executor::new(&program, input.to_vec())
+        .unwrap()
+        .run()
+        .unwrap();
+    let ecrec = result
+        .logs
+        .iter()
+        .filter(|log| {
+            log.src1_val == ECREC_SYSCALL_NUMBER
+                && matches!(
+                    result.instructions.get(&log.current_pc),
+                    Some(Instruction::EcallEbreak)
+                )
+        })
+        .count();
+    (result.return_values.memory_values, ecrec)
+}
+
+/// ★ A prover that chooses to bail cannot change an answer: the ethrex guest's
+/// crypto provider (through the `ecrecover_cases` guest), run once against the
+/// honest ECREC call and once with every call bailing (status 1 on every call, as
+/// a prover may answer: a bail proves nothing), commits the same output byte for
+/// byte, on valid signatures at aligned and unaligned operands, with the wrong
+/// parity, at a high `s`, and on inputs the honest call bails on too. Every case
+/// still makes its one ECREC call; on a bail the provider recovers the key in
+/// software.
+#[test]
+fn a_chosen_bail_changes_no_recovered_key() {
+    use crate::vm::instruction::execution::ECREC_ALWAYS_BAILS;
+    let msg = [0x5Au8; 32];
+    let (sig, parity, _) = sign(0xC0FF_EE11, 0x0BAD_F00D, &msg);
+    let parity = parity as u8;
+    let (sig2, parity2, _) = sign(77, 99, &[0x3Cu8; 32]);
+    let mut high = sig2;
+    let s_be: [u8; 32] = sig2[32..].try_into().unwrap();
+    let s = Option::<Scalar>::from(Scalar::from_repr(s_be.into())).unwrap();
+    high[32..].copy_from_slice(&(-s).to_bytes());
+    let mut not_a_curve_x = [0u8; 64];
+    not_a_curve_x[31] = 5;
+    not_a_curve_x[63] = 1;
+    let cases = [
+        ecrecover_case(0, parity, &sig, &msg),
+        ecrecover_case(3, parity, &sig, &msg),
+        ecrecover_case(5, parity ^ 1, &sig, &msg),
+        ecrecover_case(0, parity2 as u8, &sig2, &[0x3C; 32]),
+        ecrecover_case(0, parity2 as u8 ^ 1, &high, &[0x3C; 32]),
+        ecrecover_case(0, parity, &sig, &[0u8; 32]),
+        ecrecover_case(0, 0, &not_a_curve_x, &msg),
+    ];
+    let input = cases.concat();
+    let (honest, honest_calls) = run_ecrecover_cases(&input);
+    ECREC_ALWAYS_BAILS.with(|bails| bails.set(true));
+    let bailed = std::panic::catch_unwind(|| run_ecrecover_cases(&input));
+    ECREC_ALWAYS_BAILS.with(|bails| bails.set(false));
+    let (bailed, bailed_calls) = bailed.expect("the run with every call bailing");
+    assert_eq!(
+        (honest_calls, bailed_calls),
+        (7, 7),
+        "one ECREC call a case"
+    );
+    assert_eq!(bailed, honest, "the same answers with every call bailing");
+    let tags: Vec<u8> = honest.chunks(33).map(|answer| answer[0]).collect();
+    assert_eq!(
+        tags,
+        [0, 0, 0, 0, 0, 0, 2],
+        "keys, then the bad r's failure"
+    );
+    assert_eq!(
+        honest[..33],
+        honest[33..66],
+        "unaligned operands, the same key"
+    );
+    assert_eq!(
+        honest[99..132],
+        honest[132..165],
+        "a high s recovers the low s's key with the other parity"
+    );
+}

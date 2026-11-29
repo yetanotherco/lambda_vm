@@ -285,6 +285,16 @@ pub const ECREC_SYSCALL_NUMBER: u64 = u64::MAX - 11;
 /// and the status doubleword (0 = key, 1 = bailed).
 pub const ECREC_OUT_BYTES: u64 = 72;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: every ECREC call on this thread bails (status 1, the key bytes
+    /// zero), as a prover that chooses to bail would answer. A bail proves nothing,
+    /// so the guest must recompute the same key itself; the executor's own unit
+    /// tests check that it does. Compiled into no other build.
+    pub(crate) static ECREC_ALWAYS_BAILS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// Syscall number for the copy accelerator, serving `memcpy` and `memmove`.
 ///
 /// The spec uses ECALL number `-30`, i.e. `u64::MAX - 29 = 0xFFFF_FFFF_FFFF_FFE2`,
@@ -543,10 +553,10 @@ fn store_u256_le<M: GuestMemory>(
 /// into memory writes, so the order is free to match the consumers.
 ///
 /// On a numeric failure (non-canonical input, no inverse/sqrt) returns zeros. This
-/// is NOT a loud failure and must not be treated as one: the guest's in-circuit
-/// verify rejects the value and recomputes it in software (see the `ethrex-crypto`
-/// crate), so a zero/garbage hint only costs the guest extra work — it can never
-/// change the guest's result. An *unknown* `hint_id` never reaches here: the ecall
+/// is NOT a loud failure and must not be treated as one: a guest that takes a hint
+/// must check it and recompute the value in software when the check fails, so a
+/// zero/garbage hint only costs it extra work — it can never change the guest's
+/// result. An *unknown* `hint_id` never reaches here: the ecall
 /// dispatch rejects it up front with [`ExecutionError::HintUnknownSelector`], so the
 /// `_` arm below is defensive only.
 ///
@@ -1203,7 +1213,10 @@ impl Instruction {
                                 .copy_from_slice(&dw.to_le_bytes());
                         }
                         let mut out = [0u8; ECREC_OUT_BYTES as usize];
-                        match ecsm::ecrecover(&sig, &msg, parity as u8) {
+                        let key = ecsm::ecrecover(&sig, &msg, parity as u8);
+                        #[cfg(test)]
+                        let key = key.filter(|_| !ECREC_ALWAYS_BAILS.with(std::cell::Cell::get));
+                        match key {
                             Some((x, y)) => {
                                 out[..32].copy_from_slice(&x);
                                 out[32..64].copy_from_slice(&y);

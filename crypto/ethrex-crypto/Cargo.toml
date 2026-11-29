@@ -33,3 +33,7 @@ lambda-vm-syscalls = { path = "../../syscalls" }
 [dev-dependencies]
 # Trusted software Keccak-f[1600] used to cross-check keccak256_with_permute in tests.
 keccak = "0.1"
+# k256's own ECDSA recovery (`VerifyingKey::recover_from_prehash`), the second
+# implementation the provider's recovery is checked against. Same crate and version
+# as above; the feature adds no package (ethrex-crypto already turns it on).
+k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa"] }

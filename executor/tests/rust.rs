@@ -742,10 +742,11 @@ const VALID: [&str; 5] = [
 /// whose answer only the software path gives: `r` not a curve point's x, `r` or `s`
 /// at zero or at the curve order, `z ≡ 0 (mod N)` twice (zero and N), and
 /// `x(u1·G) = x(u2·R)` with a key (`u1·G = u2·R`) and without one (the point at
-/// infinity). Then the valid signature with operands that are not 8-aligned, and a
-/// second valid signature, made here.
+/// infinity). The valid signature and the bad `r` also with operands that are not
+/// 8-aligned (copied to an aligned place before the call), and a second valid
+/// signature, made here.
 ///
-/// The first seven are, byte for byte, the cases the word-memory block test proves
+/// The first nine are, byte for byte, the cases the word-memory block test proves
 /// (`prover/src/tests/word_memory_block_tests.rs`, `ethrex_ecrecover_input`).
 fn recover_cases() -> Vec<RecoverCase> {
     use k256::elliptic_curve::ops::Reduce;
@@ -835,6 +836,14 @@ fn recover_cases() -> Vec<RecoverCase> {
         case("s = 0", 0, 0, sig_of(r1, [0; 32]), z1),
         case("s = N", 0, 0, sig_of(r1, N), z1),
         case("z = 0", 0, 0, valid, [0; 32]),
+        case("valid signature, operands off by 3", 3, 0, valid, z1),
+        case(
+            "r not a curve x, operands off by 3",
+            3,
+            0,
+            sig_of(small(5), small(1)),
+            small(0x42),
+        ),
         case("z = N", 0, 0, valid, N),
         case(
             "u1·G = u2·R",
@@ -850,7 +859,6 @@ fn recover_cases() -> Vec<RecoverCase> {
             sig_of(r2, scalar_be(&s2)),
             opposite_points,
         ),
-        case("valid signature, operands off by 3", 3, 0, valid, z1),
         case(
             "a second valid signature",
             0,
@@ -877,8 +885,8 @@ fn ecall_numbers(result: &ExecutionResult) -> Vec<u64> {
 }
 
 /// One case through the guest: its committed tag and hash, checked against the
-/// software recovery, and the run's ecalls.
-fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize) {
+/// software recovery, then the run's ecalls, its cycles and its public output.
+fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize, Vec<u8>) {
     let elf_data = std::fs::read(ECRECOVER_CASES_ELF).unwrap();
     let program = Elf::load(&elf_data).unwrap();
     let result = Executor::new(&program, case.input())
@@ -893,7 +901,11 @@ fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize) {
         "{}: the guest's answer is the software recovery's",
         case.name
     );
-    (ecall_numbers(&result), result.logs.len())
+    (
+        ecall_numbers(&result),
+        result.logs.len(),
+        result.return_values.memory_values,
+    )
 }
 
 /// ★ Every case recovers exactly what the software path decides (the key's address
@@ -916,7 +928,7 @@ fn test_ecrecover_cases() {
         "the software recovery finds the valid signature's key"
     );
     for case in &cases {
-        let (ecalls, cycles) = recover_one(case);
+        let (ecalls, cycles, _) = recover_one(case);
         let count = |number| ecalls.iter().filter(|&&n| n == number).count();
         let (ecrec, hint, ecsm) = (
             count(ECREC_SYSCALL_NUMBER),
@@ -953,4 +965,80 @@ fn test_ecrecover_cases() {
         ],
         "the ECREC call computes the valid signatures and bails on every other case"
     );
+}
+
+/// go-ethereum's ECRECOVER precompile vectors that reach the recovery (`v` is 27 or
+/// 28): name, input `hash ‖ v ‖ r ‖ s` (32 bytes each), and the expected output (the
+/// address left-padded to 32 bytes, or empty). Copied verbatim from
+/// `core/vm/testdata/precompiles/ecRecover.json` in github.com/ethereum/go-ethereum,
+/// as last changed by commit a3cd8a040a4ffe04a7b455f11a6c049a9b29b1c5 (file sha256
+/// 58c02c28fbe2739e13d77444fa6cd44b1109b3eed6a92926681bcbf032576e7d); the first
+/// input's 32 trailing bytes, which the precompile ignores, are dropped. The file's
+/// three other vectors set high bits of `v`, which the precompile refuses before
+/// any recovery (`crypto/ethrex-crypto`'s host tests run all five).
+const GETH_ECRECOVER_VECTORS: [(&str, &str, &str); 2] = [
+    (
+        "CallEcrecoverUnrecoverableKey",
+        "a8b53bdf3306a35a7103ab5504a0c9b492295564b6202b1942a84ef300107281000000000000000000000000000000000000000000000000000000000000001b30783565316530336635336365313862373732636362303039336666373166336635336635633735623734646362333161383561613862383839326234653862",
+        "",
+    ),
+    (
+        "ValidKey",
+        "18c547e4f7b0f325ad1e56f57e26c745b09a3e503d86e00e5255ff7f715d3d1c000000000000000000000000000000000000000000000000000000000000001c73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75feeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549",
+        "000000000000000000000000a94f5374fce5edbc8e2a8697c15331677e6ebf0b",
+    ),
+];
+
+/// ★ go-ethereum's ECRECOVER vectors through the guest's provider, at aligned and
+/// unaligned operands: the valid key's address, and no key where go-ethereum
+/// recovers none, each from one ECREC call and no HINT or ECSM call.
+#[test]
+fn test_ecrecover_geth_vectors() {
+    use executor::vm::instruction::execution::{
+        ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
+    };
+    let unhex = |s: &str| -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    };
+    for (name, input, expected) in GETH_ECRECOVER_VECTORS {
+        let input = unhex(input);
+        let expected = unhex(expected);
+        assert_eq!(input.len(), 128, "{name}");
+        assert!(
+            input[32..63] == [0u8; 31] && matches!(input[63], 27 | 28),
+            "{name}: v is 27 or 28"
+        );
+        for shift in [0u8, 5] {
+            let case = RecoverCase {
+                name,
+                shift,
+                recid: input[63] - 27,
+                sig: input[64..128].try_into().unwrap(),
+                msg: input[..32].try_into().unwrap(),
+            };
+            let (ecalls, cycles, output) = recover_one(&case);
+            let answer = if output[0] == 0 {
+                let mut padded = vec![0u8; 12];
+                padded.extend_from_slice(&output[13..33]);
+                padded
+            } else {
+                Vec::new()
+            };
+            assert_eq!(answer, expected, "{name} at shift {shift}");
+            let count = |number| ecalls.iter().filter(|&&n| n == number).count();
+            assert_eq!(
+                [
+                    ECREC_SYSCALL_NUMBER,
+                    HINT_SYSCALL_NUMBER,
+                    ECSM_SYSCALL_NUMBER
+                ]
+                .map(count),
+                [1, 0, 0],
+                "{name} at shift {shift}"
+            );
+            println!("GETH ECRECOVER {name} at shift {shift}: {cycles} cycles, answer {answer:x?}");
+        }
+    }
 }
