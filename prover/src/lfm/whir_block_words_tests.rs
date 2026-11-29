@@ -3415,6 +3415,119 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
     }
 }
 
+/// ★ The default block's level-1 program with the word chips, pinned: the
+/// format the CLI's default block names (`levels::blake3_block_format`: the
+/// 7-round BLAKE3 base under the round form, word memory, the two-layer
+/// ladder, local lookups) over a hand-built word statement holding one
+/// KECCAK_W, one KECCAK_RND (its group closed by a LOCAL_BYTES table), one
+/// ECREC_W and one ECDAS table beside the word families; the plan the default
+/// verifier derives (`levels::verifier_level_plan`, prepared roots on the
+/// host, the packed cap check), its closed level-1 program by digest. A change
+/// to one of those chips' constraints or bus interactions, or to how the
+/// program checks them, moves it. Not blind: every local fault, and the page
+/// leg taken out, move it. The digest is the build's posture's (its query
+/// counts): one for the production binary, one for the `test-security` one.
+#[test]
+fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
+    use super::local_faults::{self, Fault as LocalFault};
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    assert!(format.local_lookups(), "the default argues local lookups");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let one: &[(usize, usize)] = &[(1 << 4, 1)];
+    let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
+    let ecdas: &[(usize, usize)] = &[(1 << 9, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, one));
+    mix.push(("KECCAK_RND", rnd));
+    mix.push((crate::tables::ecrec_w::NAME, one));
+    mix.push(("ECDAS", ecdas));
+    let owned = mix_statement(elf, &opts, &format, &mix, 2, 1);
+    let c = &owned.table_counts;
+    assert!(
+        c.keccak == 1 && c.keccak_rnd == 1 && c.ecrec == 1 && c.ecdas == 1,
+        "one table of each word chip: {c:?}"
+    );
+    let plan = super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::wlfm::WlfmFamily::B3,
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the hand-built statement");
+    assert!(
+        (0..plan.num_groups()).any(|g| plan.local_classes(g).is_some()),
+        "the plan argues a local group"
+    );
+    let names: Vec<String> = plan
+        .frame
+        .airs
+        .air_refs()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    for chip in [
+        crate::tables::keccak_w::NAME,
+        "KECCAK_RND",
+        crate::tables::ecrec_w::NAME,
+        "ECDAS",
+        "LOCAL_BYTES",
+    ] {
+        assert!(
+            names.iter().any(|n| n.split('[').next() == Some(chip)),
+            "the plan's tables hold {chip}: {names:?}"
+        );
+    }
+    let program = || {
+        super::super::whir_chain_tests::program_digest(
+            &plan
+                .closed_block_program()
+                .expect("the level-1 program emits"),
+        )
+    };
+    let honest = program();
+    println!(
+        "DEFAULT LEVEL 1 PIN ({}): {} tables, {} groups, id {:02x?}, digest {honest}",
+        crate::security_posture::name(),
+        names.len(),
+        owned.groups.len(),
+        &plan.id()[..8]
+    );
+    // Re-bless with two builds (production and `test-security`) when the
+    // program changes on purpose.
+    const PIN_PRODUCTION: &str = "5ac3489a74fa3c5d22885d4822cc47ec894829ffb20a230ffe840ab5887106c2";
+    const PIN_TEST: &str = "045c210d131a2e4c5a9decf19e8beb257a876456e9d3b431c8465d83bcb84bd6";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(honest, pin, "the default level-1 program's digest");
+    for fault in [
+        LocalFault::NoLocalBalance,
+        LocalFault::NoLocalBytesRoute,
+        LocalFault::NoLocalRoots,
+        LocalFault::NoLocalAnswers,
+        LocalFault::NoLocalDigests,
+        LocalFault::LocalDrawsFirst,
+        LocalFault::NoLocalState,
+        LocalFault::LocalStateLast,
+        LocalFault::TodaysWeights,
+        LocalFault::LocalBytesXorAsOr,
+    ] {
+        assert_ne!(
+            local_faults::with(fault, program),
+            honest,
+            "{fault:?}: the default level-1 program's digest moves"
+        );
+    }
+    let moved = route_faults::with(Fault::NoPageLeg, || {
+        route_faults::with(Fault::NoCountCheck, program)
+    });
+    assert_ne!(moved, honest, "the pin sees the page leg");
+}
+
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE
 /// local-format AIR set the frame builds, not one chip's list. The static
 /// check holds receivers only, and a local sender of multiplicity −1 is a
