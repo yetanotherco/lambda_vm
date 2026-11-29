@@ -234,7 +234,7 @@ impl LfmBuilder {
     /// can run mid-emission.
     pub fn with_wrap_hash(mut self, wrap_hash: WrapHash) -> Self {
         assert!(
-            self.instrs.is_empty(),
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
             "the wrap hash is program shape and must be chosen before emission"
         );
         self.wrap_hash = wrap_hash;
@@ -251,7 +251,7 @@ impl LfmBuilder {
     /// (W-LFM) proves the lean rows.
     pub fn with_b3_lean(mut self, lean: bool) -> Self {
         assert!(
-            self.instrs.is_empty(),
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
             "the BLAKE3 chip is program shape and must be chosen before emission"
         );
         self.b3_lean = lean;
@@ -264,7 +264,7 @@ impl LfmBuilder {
     /// Program shape, so chosen before emission like the wrap hash.
     pub fn with_cap_mux(mut self, mode: super::merkle_cap::CapMux) -> Self {
         assert!(
-            self.instrs.is_empty(),
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
             "the cap check is program shape and must be chosen before emission"
         );
         self.cap_mux = Some(mode);
@@ -358,7 +358,7 @@ impl LfmBuilder {
     #[cfg(test)]
     pub fn with_p1w16_census(mut self) -> Self {
         assert!(
-            self.instrs.is_empty(),
+            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
             "the census geometry is program shape and must be chosen before emission"
         );
         let arena = self.declare_arena(1);

@@ -1035,7 +1035,8 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
         ),
         (
             PiecesFault::PanicInPiece,
-            "the verifier's derivation panicked on this statement",
+            "the verifier's derivation panicked on this statement (piece 1: a test's panic while \
+             a piece is checked)",
         ),
     ] {
         let (refused, _) = {

@@ -1162,6 +1162,21 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             );
         }
     }
+    // The one process cell the derivation in pieces reads: the `LFM_HASH`
+    // split, as `compile` reads it for the whole program; the public entries
+    // refuse a process whose split word is set (`check_process_format`).
+    assert_eq!(
+        body("level1_in_pieces")
+            .matches("super::chunking::HashChunking::for_process(")
+            .count(),
+        1,
+        "level1_in_pieces reads the hash split once"
+    );
+    assert!(
+        body("check_process_format").contains("LFM_HASH_SPLIT")
+            || body("check_process_format").contains("hash_split"),
+        "the public entries refuse a set hash split"
+    );
     // Any other use of a switch outside a test item would not compile: the
     // definitions above exist only under `cfg(test)` (the lint's non-test
     // passes build the lib without them).

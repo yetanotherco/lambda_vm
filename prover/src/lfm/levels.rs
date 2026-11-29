@@ -3940,23 +3940,38 @@ pub(crate) fn level1_in_pieces(
                     let Ok((k, piece, declared)) = job else {
                         return;
                     };
-                    #[cfg(test)]
-                    if fault == test_hooks::PiecesFault::PanicInPiece {
-                        panic!("a test's panic while a piece is checked");
-                    }
-                    let out = consume(piece, &pieces.starts[k], frame, &declared, &[])
-                        .map_err(|r| r.text())
-                        .and_then(|out| {
-                            if out.rows == pieces.rows[k] {
-                                Ok(out)
-                            } else {
-                                Err(format!(
-                                    "not admissible (level 1 in pieces): piece {k} has rows \
+                    // A panic while the piece is checked is a refusal that
+                    // names the piece, as the derivation's own panics are.
+                    let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        if fault == test_hooks::PiecesFault::PanicInPiece {
+                            panic!("a test's panic while a piece is checked");
+                        }
+                        consume(piece, &pieces.starts[k], frame, &declared, &[])
+                    }));
+                    let out = match checked {
+                        Ok(out) => out.map_err(|r| r.text()),
+                        Err(panic) => Err(format!(
+                            "the verifier's derivation panicked on this statement (piece {k}: \
+                             {}): refused",
+                            panic
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| panic.downcast_ref::<&str>().copied())
+                                .unwrap_or("no message")
+                        )),
+                    };
+                    let out = out.and_then(|out| {
+                        if out.rows == pieces.rows[k] {
+                            Ok(out)
+                        } else {
+                            Err(format!(
+                                "not admissible (level 1 in pieces): piece {k} has rows \
                                      {:?} and the count pass counted {:?}",
-                                    out.rows, pieces.rows[k]
-                                ))
-                            }
-                        });
+                                out.rows, pieces.rows[k]
+                            ))
+                        }
+                    });
                     if done.send((k, out)).is_err() {
                         return;
                     }

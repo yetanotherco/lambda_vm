@@ -2700,18 +2700,25 @@ pub(crate) fn prepare_wlfm_built(
         cut,
     )?;
     let chip_groups = program_prep_groups(program);
+    let origins = prep_group_origins(program);
     // Each chip cut at the chunk cap: its groups' rows sliced as its tables'
-    // (copied out, or under `tiled` read in place by their row ranges).
+    // (copied out, or under `tiled` read in place by their row ranges); and
+    // each table's rows as the build slices them: where its group's rows
+    // start in its chip (`None`: the fixed range group), its first row in
+    // the group, its real rows.
     let mut groups: Vec<PrepTable<'_>> = Vec::with_capacity(tables.len());
-    for group in chip_groups {
+    let mut sliced: Vec<(Option<usize>, usize, usize, usize)> = Vec::with_capacity(tables.len());
+    for (group, &(chip, first)) in chip_groups.into_iter().zip(&origins) {
         let chunks = chip_chunk_rows(group.real_rows, group.padded_rows, cut);
         if chunks.len() == 1 {
+            sliced.push((chip, first, 0, group.real_rows));
             groups.push(PrepTable::whole(group));
         } else {
             let group = std::sync::Arc::new(group);
             let mut start = 0usize;
             for &rows in &chunks {
                 let end = (start + rows).min(group.real_rows.max(start));
+                sliced.push((chip, first, start, end - start));
                 if tiled {
                     groups.push(PrepTable {
                         group: std::sync::Arc::clone(&group),
@@ -2737,12 +2744,34 @@ pub(crate) fn prepare_wlfm_built(
             .into_iter()
             .map(|g| PrepTable::whole(Cow::Owned(g))),
     );
-    // The groups are the shape's tables, one for one.
+    // The groups are the shape's tables, one for one: each one's width, its
+    // height, and its rows (an LFM chip's table the chip's rows the shape
+    // says, the range group's the range rows it says; a lean table its real
+    // rows).
+    let lfm_tables = sliced.len();
+    let same_rows = |k: usize, g: &PrepTable<'_>, t: &TableRows| -> bool {
+        match (sliced.get(k), t.source) {
+            (
+                Some(&(Some(chip), first, start, real)),
+                TableSource::Chip {
+                    chip: c,
+                    from,
+                    real: r,
+                },
+            ) => chip == c && first + start == from && real == r,
+            (Some(&(None, _, start, real)), TableSource::Range { from, real: r }) => {
+                start == from && real == r
+            }
+            (Some(_), _) => false,
+            (None, TableSource::Chip { real, .. }) => k >= lfm_tables && g.group.real_rows == real,
+            (None, TableSource::Rounds { .. } | TableSource::Bytes) => k >= lfm_tables,
+            (None, TableSource::Range { .. }) => false,
+        }
+    };
     if groups.len() != tables.len()
-        || groups
-            .iter()
-            .zip(&tables)
-            .any(|(g, t)| g.width() != t.width || g.padded_rows != t.padded)
+        || groups.iter().zip(&tables).enumerate().any(|(k, (g, t))| {
+            g.width() != t.width || g.padded_rows != t.padded || !same_rows(k, g, t)
+        })
     {
         return Err(format!(
             "the program's {} instruction groups are not the {} tables its rows shape",
@@ -3109,7 +3138,7 @@ pub fn check_digested(
 /// points' count and each point's height. Returns the tables with
 /// instruction columns, `(table, height, count)` in table order, one a point.
 /// Run before anything is derived from the points.
-pub fn check_digested_points(
+pub(crate) fn check_digested_points(
     a: &WlfmArtifacts,
     points: &[Vec<FieldElement<E>>],
 ) -> Result<Vec<(usize, u8, usize)>, String> {
@@ -3158,7 +3187,7 @@ fn check_digested_point_shapes(
 /// the parent digests them ([`digested_columns_digest`]) and compared with
 /// the two words its parent published. Refuses a value count other than the
 /// table's column count.
-pub fn compare_digested(
+pub(crate) fn compare_digested(
     a: &WlfmArtifacts,
     tables: &[(usize, u8, usize)],
     points: &[Vec<FieldElement<E>>],
@@ -4541,6 +4570,38 @@ pub(crate) fn program_prep_groups(program: &LfmProgram) -> Vec<Cow<'_, ColumnGro
     out.push(Cow::Borrowed(&g.hint));
     out.push(Cow::Borrowed(&g.public));
     out.push(Cow::Owned(range_group()));
+    out
+}
+
+/// Where each of [`program_prep_groups`]' groups starts in its chip's rows,
+/// in their order: `(chip, first row)`, `None` for the fixed range group
+/// (an `LFM_HASH` chunk starts where its split puts it, every other group
+/// at its chip's first row).
+fn prep_group_origins(program: &LfmProgram) -> Vec<(Option<usize>, usize)> {
+    use super::compiler::chip;
+    let mut out: Vec<(Option<usize>, usize)> = [
+        chip::CONST,
+        chip::BALU,
+        chip::XALU,
+        chip::SELECT,
+        chip::BITDEC,
+    ]
+    .map(|c| (Some(c), 0))
+    .to_vec();
+    let count = program.hash_chunk_count();
+    if count > 1 {
+        let rows = program.groups.hash.real_rows;
+        out.extend((0..count).map(|c| {
+            (
+                Some(chip::HASH),
+                program.hash_chunking.chunk_range(rows, c).start,
+            )
+        }));
+    } else {
+        out.push((Some(chip::HASH), 0));
+    }
+    out.extend([chip::LANES, chip::HINT, chip::PUBLIC].map(|c| (Some(c), 0)));
+    out.push((None, 0));
     out
 }
 
