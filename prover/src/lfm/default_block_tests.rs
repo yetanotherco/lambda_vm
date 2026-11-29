@@ -644,6 +644,15 @@ fn the_default_block_entry_in_its_own_process() {
         file.last_level.len()
     );
 
+    // A second honest block, for the swaps between two blocks.
+    let other_elf = crate::test_utils::asm_elf_bytes(SECOND_GUEST);
+    let other = super::levels::prove_blake3_block_levels(&other_elf, &[])
+        .and_then(|run| BlockLevelsFile::of_run(&run))
+        .unwrap_or_else(|e| panic!("the default prover proves {SECOND_GUEST}: {e}"));
+    other
+        .verify(&other_elf)
+        .expect("the default verifier accepts the second block");
+
     // The last level's proof, decoded, one value changed, re-encoded.
     let proof =
         read_last_level_file(&file.last_level, DEFAULT_BLOCK_LAST).expect("the honest proof");
@@ -656,186 +665,332 @@ fn the_default_block_entry_in_its_own_process() {
             ..file.clone()
         }
     };
-    let mut cases: Vec<(&str, BlockLevelsFile, &[&str])> = vec![
+    let in_wire = |wire: super::wire::WireFormat| BlockLevelsFile {
+        last_level: last_level_file(&proof, DEFAULT_BLOCK_LAST, wire).expect("re-encode"),
+        ..file.clone()
+    };
+    // Each row: what changed, the verdict, and the one text that names the
+    // check that owns it (or ACCEPTED).
+    let v = |f: &BlockLevelsFile| verdict(f.verify(&elf));
+    let body = file.last_level.len() - LAST_FILE_HEADER;
+    let mut cases: Vec<(&str, String, &str)> = vec![
+        // The proof's values.
         (
             "a public word",
-            reencoded(&|p| p.public_words[0].1[0] += FE::one()),
-            &[DOES_NOT_VERIFY][..],
+            v(&reencoded(&|p| p.public_words[0].1[0] += FE::one())),
+            DOES_NOT_VERIFY,
         ),
         (
             "a root's byte",
-            reencoded(&|p| p.proof.roots[0][0] ^= 1),
-            &[DOES_NOT_VERIFY][..],
+            v(&reencoded(&|p| p.proof.roots[0][0] ^= 1)),
+            DOES_NOT_VERIFY,
         ),
         (
             "a commit-time answer",
-            reencoded(&|p| p.commit_ood[0] += crate::tables::types::FEE::one()),
-            &[DOES_NOT_VERIFY][..],
+            v(&reencoded(&|p| {
+                p.commit_ood[0] += crate::tables::types::FEE::one()
+            })),
+            DOES_NOT_VERIFY,
         ),
-    ];
-    // One byte of the body flipped, at its middle and at its end: refused by
-    // the decoder or by the proof's check.
-    let body = file.last_level.len() - LAST_FILE_HEADER;
-    for (what, at) in [
         (
             "the body's middle byte flipped",
-            LAST_FILE_HEADER + body / 2,
+            v(&with_last_level(&file, |b| {
+                b[LAST_FILE_HEADER + body / 2] ^= 0x10
+            })),
+            DOES_NOT_VERIFY,
         ),
-        ("the body's last byte flipped", file.last_level.len() - 1),
-    ] {
-        cases.push((
-            what,
-            with_last_level(&file, |b| b[at] ^= 0x10),
-            &[DOES_NOT_VERIFY, "the last level's", "compact", "dedup"][..],
-        ));
-    }
-    // The last level's header and encoding.
-    cases.extend([
+        (
+            "the body's last byte flipped",
+            v(&with_last_level(&file, |b| {
+                let at = b.len() - 1;
+                b[at] ^= 0x10
+            })),
+            DOES_NOT_VERIFY,
+        ),
+        // The same proof in each encoding: the file picks its encoding.
+        (
+            "the proof re-encoded as rkyv",
+            v(&in_wire(super::wire::WireFormat::Rkyv)),
+            "ACCEPTED",
+        ),
+        (
+            "the proof re-encoded as compact",
+            v(&in_wire(super::wire::WireFormat::Compact)),
+            "ACCEPTED",
+        ),
+        // The last level's header and encoding.
         (
             "the header's magic",
-            with_last_level(&file, |b| b[0] ^= 1),
-            &["no LVLF header"][..],
+            v(&with_last_level(&file, |b| b[0] ^= 1)),
+            "not a last-level file: no LVLF header",
+        ),
+        (
+            "version 0",
+            v(&with_last_level(&file, |b| b[4] = 0)),
+            "last-level file version 0, this verifier reads 1",
         ),
         (
             "version 2",
-            with_last_level(&file, |b| b[4] = 2),
-            &["last-level file version 2"][..],
+            v(&with_last_level(&file, |b| b[4] = 2)),
+            "last-level file version 2, this verifier reads 1",
         ),
         (
             "format 6",
-            with_last_level(&file, |b| b[5] = 6),
-            &["is in format 6"][..],
+            v(&with_last_level(&file, |b| b[5] = 6)),
+            "the last-level file's proof is in format 6",
         ),
         (
             "encoding 3",
-            with_last_level(&file, |b| b[6] = 3),
-            &["encoding 3 is unknown"][..],
+            v(&with_last_level(&file, |b| b[6] = 3)),
+            "the last-level file's encoding 3 is unknown",
+        ),
+        (
+            "the compact code over the dedup body",
+            v(&with_last_level(&file, |b| b[6] = 1)),
+            DECODER,
+        ),
+        (
+            "the rkyv code over the dedup body",
+            v(&with_last_level(&file, |b| b[6] = 0)),
+            "the last level's archive:",
         ),
         (
             "a trailing byte after the dedup body",
-            with_last_level(&file, |b| b.push(0)),
-            &["trailing"][..],
+            v(&with_last_level(&file, |b| b.push(0))),
+            "1 trailing bytes",
         ),
         (
             "the body cut in half",
-            with_last_level(&file, |b| b.truncate(LAST_FILE_HEADER + body / 2)),
-            &["the last level's", "compact", "dedup", "short", "end"][..],
+            v(&with_last_level(&file, |b| {
+                b.truncate(LAST_FILE_HEADER + body / 2)
+            })),
+            "the encoding ends at byte",
         ),
-    ]);
+    ];
     for cut in 0..LAST_FILE_HEADER {
         cases.push((
             "the header truncated",
-            with_last_level(&file, |b| b.truncate(cut)),
-            &["shorter than its header"][..],
+            v(&with_last_level(&file, |b| b.truncate(cut))),
+            "not a last-level file: shorter than its header",
         ));
     }
-    // Each statement field.
-    let two_groups = file.statement.groups.len() >= 2;
+    // Each statement field. Group 0 holds at least two tables and the block
+    // states a page range, so every row below runs; a test-sized block is
+    // one group at the default format, so two groups cannot be swapped.
+    assert!(
+        file.statement.groups[0].len() >= 2,
+        "group 0 holds two tables"
+    );
+    assert!(
+        !file.statement.runtime_page_ranges.is_empty(),
+        "the block states a page range"
+    );
+    assert_eq!(
+        file.statement.groups.len(),
+        1,
+        "one group at the default format: the group partition rows stand for a swap"
+    );
+    let tables = file.statement.table_num_vars.len() as u32;
     cases.extend([
         (
             "an output byte",
-            with_statement(&file, |s| s.public_output[0] ^= 1),
-            &[DOES_NOT_VERIFY, "does not claim this block"][..],
+            v(&with_statement(&file, |s| s.public_output[0] ^= 1)),
+            DOES_NOT_VERIFY,
         ),
         (
             "a height",
-            with_statement(&file, |s| s.table_num_vars[0] += 1),
-            &[DOES_NOT_VERIFY, "rows", "height"][..],
+            v(&with_statement(&file, |s| s.table_num_vars[0] += 1)),
+            "states 2^21 rows — its table is 2^20 rows",
         ),
         (
             "a table count",
-            with_statement(&file, |s| s.table_counts.cpu += 1),
-            &["table", "count"][..],
+            v(&with_statement(&file, |s| s.table_counts.cpu += 1)),
+            "the statement implies 13 tables and states 12 heights",
         ),
-        // A private page and a word count each imply another table than
-        // the statement states heights for.
         (
             "the private input's page count",
-            with_statement(&file, |s| s.num_private_input_pages += 1),
-            &["the statement implies"][..],
+            v(&with_statement(&file, |s| s.num_private_input_pages += 1)),
+            "the statement implies 13 tables and states 12 heights",
         ),
         (
             "a word count",
-            with_statement(&file, |s| s.word_memory[0] += 1),
-            &["the statement implies"][..],
+            v(&with_statement(&file, |s| s.word_memory[0] += 1)),
+            "the statement implies 13 tables and states 12 heights",
         ),
         (
             "a non-zero fused pair",
-            with_statement(&file, |s| s.fused_memory = [1, 0]),
-            &["fused"][..],
+            v(&with_statement(&file, |s| s.fused_memory = [1, 0])),
+            "the word memory format states no fused table, not [1, 0]",
         ),
         (
             "1,025 groups",
-            with_statement(&file, |s| s.groups = vec![vec![0]; 1025]),
-            &["1025", "groups"][..],
+            v(&with_statement(&file, |s| s.groups = vec![vec![0]; 1025])),
+            "1025 groups — a block takes at most 1024",
         ),
-    ]);
-    if two_groups {
-        cases.push((
-            "two groups swapped",
-            with_statement(&file, |s| s.groups.swap(0, 1)),
-            &[DOES_NOT_VERIFY, "group"][..],
-        ));
-    }
-    // The partition: a group's tables reordered, and a group cut in two.
-    if file.statement.groups[0].len() >= 2 {
-        cases.push((
+        (
+            "a page range",
+            v(&with_statement(&file, |s| {
+                s.runtime_page_ranges[0].count += 1
+            })),
+            "MalformedPageLayout",
+        ),
+        (
             "a group's first two tables swapped",
-            with_statement(&file, |s| s.groups[0].swap(0, 1)),
-            &[DOES_NOT_VERIFY, "group"][..],
-        ));
-        cases.push((
+            v(&with_statement(&file, |s| s.groups[0].swap(0, 1))),
+            DOES_NOT_VERIFY,
+        ),
+        (
             "a group cut in two",
-            with_statement(&file, |s| {
+            v(&with_statement(&file, |s| {
                 let group = s.groups.remove(0);
                 let (a, b) = group.split_at(group.len() / 2);
                 s.groups.insert(0, b.to_vec());
                 s.groups.insert(0, a.to_vec());
+            })),
+            DOES_NOT_VERIFY,
+        ),
+        // Hostile statement shapes: refused, and none panics the verifier.
+        (
+            "no groups",
+            v(&with_statement(&file, |s| s.groups.clear())),
+            "the groups cover 0 of 12 tables",
+        ),
+        (
+            "an empty group",
+            v(&with_statement(&file, |s| s.groups.push(Vec::new()))),
+            "an empty group",
+        ),
+        (
+            "a table index past the end",
+            v(&with_statement(&file, |s| s.groups[0].push(tables))),
+            "group names table 12 of 12",
+        ),
+        (
+            "a table in two groups",
+            v(&with_statement(&file, |s| {
+                let t = s.groups[0][0];
+                s.groups.push(vec![t])
+            })),
+            "is in two groups",
+        ),
+        (
+            "a height of 28",
+            v(&with_statement(&file, |s| {
+                let last = s.table_num_vars.len() - 1;
+                s.table_num_vars[last] = 28
+            })),
+            "states 2^28 rows — a block table takes at most 2^27",
+        ),
+        (
+            "a count of u32::MAX",
+            v(&with_statement(&file, |s| {
+                s.table_counts.cpu = u32::MAX as usize
+            })),
+            "the statement's counts imply 4294967304 tables besides its pages",
+        ),
+        // The public claim is the ELF: another program's ELF, and a
+        // statement and a last level swapped between two blocks.
+        (
+            "another ELF",
+            verdict(file.verify(&other_elf)),
+            "its prepared columns are",
+        ),
+        (
+            "this statement with the other block's last level",
+            v(&BlockLevelsFile {
+                last_level: other.last_level.clone(),
+                ..file.clone()
             }),
-            &[DOES_NOT_VERIFY, "group"][..],
-        ));
-    }
-    if !file.statement.runtime_page_ranges.is_empty() {
-        cases.push((
-            "a page range",
-            with_statement(&file, |s| s.runtime_page_ranges[0].count += 1),
-            &["page"][..],
-        ));
-    }
-    let mut wrong = Vec::new();
-    for (what, tampered, expected) in &cases {
-        let got = verdict(tampered.verify(&elf));
-        println!("DEFAULT BLOCK TAMPER {what}: {got}");
-        if !got.starts_with("REFUSED") || !expected.iter().any(|e| got.contains(e)) {
-            wrong.push(format!("{what}: {got} (expected one of {expected:?})"));
-        }
-    }
-    // The outer file: its magic, a truncated archive.
+            DOES_NOT_VERIFY,
+        ),
+        (
+            "the other block's statement with this last level",
+            verdict(
+                BlockLevelsFile {
+                    last_level: file.last_level.clone(),
+                    ..other.clone()
+                }
+                .verify(&other_elf),
+            ),
+            DOES_NOT_VERIFY,
+        ),
+    ]);
+    // The outer file: its magic, a truncated archive, a byte after it and
+    // sixteen before it (rkyv reads its root from the buffer's end).
+    let outer = |b: &[u8]| match BlockLevelsFile::from_bytes(b) {
+        Ok(f) => verdict(f.verify(&elf)),
+        Err(e) => format!("REFUSED: {e}"),
+    };
     let mut magic = file.clone();
     magic.magic[7] ^= 1;
-    let outer = [
+    let mut trailing = bytes.clone();
+    trailing.push(0);
+    let mut prefixed = vec![0u8; 16];
+    prefixed.extend_from_slice(&bytes);
+    cases.extend([
         (
             "the outer magic",
-            BlockLevelsFile::from_bytes(&magic.to_bytes().expect("bytes")).err(),
-            "no BLAKE3 levels file header",
+            outer(&magic.to_bytes().expect("bytes")),
+            "the block proof has no BLAKE3 levels file header",
         ),
         (
             "the outer archive truncated",
-            BlockLevelsFile::from_bytes(&bytes[..bytes.len() - 1]).err(),
+            outer(&bytes[..bytes.len() - 1]),
             "Failed to read the block proof",
         ),
-    ];
-    for (what, got, expected) in outer {
-        println!("DEFAULT BLOCK TAMPER {what}: {got:?}");
-        if !got.as_deref().is_some_and(|e| e.contains(expected)) {
-            wrong.push(format!("{what}: {got:?} (expected {expected:?})"));
+        (
+            "a byte after the outer archive",
+            outer(&trailing),
+            "Failed to read the block proof",
+        ),
+        // rkyv reads the archive's root from the buffer's end, so bytes in
+        // front of it are bytes no pointer reaches: the file has no
+        // canonical encoding (a format tag and one encoding are open work),
+        // and these sixteen are accepted.
+        (
+            "sixteen bytes before the outer archive",
+            outer(&prefixed),
+            "ACCEPTED",
+        ),
+    ]);
+    let mut wrong = Vec::new();
+    for (what, got, expected) in &cases {
+        println!("DEFAULT BLOCK TAMPER {what}: {got}");
+        let matched = if *expected == "ACCEPTED" {
+            got == "ACCEPTED"
+        } else if *expected == DECODER {
+            // The decoder's message names the field the misread bytes broke,
+            // which moves with the proof's bytes: the owner is that it
+            // refused before the statement's frame and the proof's check.
+            got.starts_with("REFUSED")
+                && !got.contains(DOES_NOT_VERIFY)
+                && !got.contains("statement:")
+        } else {
+            got.starts_with("REFUSED") && got.contains(expected)
+        };
+        if !matched {
+            wrong.push(format!("{what}: {got} (expected {expected:?})"));
         }
+        assert!(
+            !got.contains("panicked"),
+            "{what}: the verifier's derivation panicked: {got}"
+        );
     }
     assert!(
         wrong.is_empty(),
         "tampers not refused as pinned: {wrong:#?}"
     );
 }
+
+/// A tamper row's owner when the last level's decoder refuses bytes read
+/// under another encoding: the decoder, whatever field its message names.
+#[cfg(feature = "test-security")]
+const DECODER: &str = "the decoder";
+
+/// The second block the accept test proves, for the swaps between two
+/// blocks.
+#[cfg(feature = "test-security")]
+const SECOND_GUEST: &str = "basic_program";
 
 // ======================= one constant moved by the prover ===================
 
