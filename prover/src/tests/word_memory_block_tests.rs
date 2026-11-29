@@ -653,6 +653,79 @@ fn assert_word_chip_block_verifies(name: &str) {
     );
 }
 
+/// One input case of the `ecrecover_cases` guest
+/// (`executor/programs/rust/ecrecover_cases`): its operands aligned, the
+/// recovery id, then `r`, `s` and the hash `z`, 32 bytes big-endian each.
+fn ecrecover_case(recid: u8, r: [u8; 32], s: [u8; 32], z: [u8; 32]) -> Vec<u8> {
+    let mut case = vec![0, recid];
+    for value in [r, s, z] {
+        case.extend_from_slice(&value);
+    }
+    case
+}
+
+/// A 32-byte big-endian value with `low` in its last byte.
+fn be_small(low: u8) -> [u8; 32] {
+    let mut value = [0u8; 32];
+    value[31] = low;
+    value
+}
+
+/// `r = 5`, no curve point's x (`5³ + 7` is a non-residue mod p, the smallest
+/// such x), with `s = 1`: the ECREC call bails, and the software path decides
+/// that the recovery fails.
+fn not_a_curve_x() -> Vec<u8> {
+    ecrecover_case(0, be_small(5), be_small(1), be_small(0x42))
+}
+
+/// `elf` given `private` input, proved as a streamed block under `format`.
+fn prove_with(
+    elf: &[u8],
+    private: &[u8],
+    format: &BlockFormat,
+) -> Result<BlockWhirProof, crate::Error> {
+    let options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
+    prove_block_whir_with(
+        elf,
+        private,
+        &ProofOptions::default_test_options(),
+        format,
+        &options,
+        &Deviations::default(),
+    )
+    .map(|(proof, _)| proof)
+}
+
+/// ★ The ethrex guest's ecrecover on a signature its ECREC call bails on (an
+/// `r` that is no curve point's x), through the guest's own crypto provider
+/// (`ecrecover_cases`): the run proves and verifies under split memory, with
+/// a HINT table (the software path asks the HINT call for R's root) and the
+/// answer `RecoveryFailed`; the word memory format's walk refuses it at that
+/// HINT call. A block the default format cannot prove.
+#[test]
+fn a_bailing_ecrecover_proves_under_split_memory_only() {
+    let elf = rust_elf_bytes("ecrecover_cases");
+    let input = not_a_curve_x();
+    let split = format(MemoryFormat::Split);
+    let proof = prove_with(&elf, &input, &split).expect("the split block proves");
+    assert!(verifies(&proof, &elf, &split), "the split block verifies");
+    assert!(proof.table_counts.hint > 0, "a HINT table");
+    let mut failed = vec![2u8];
+    failed.extend_from_slice(&[0u8; 32]);
+    assert_eq!(proof.public_output, failed, "the recovery fails");
+    let refused = prove_with(&elf, &input, &format(MemoryFormat::Words))
+        .map(|_| ())
+        .expect_err("the word block is refused");
+    let said = format!("{refused:?}");
+    let hint = executor::vm::instruction::execution::HINT_SYSCALL_NUMBER;
+    assert!(
+        said.contains("the word memory format proves no syscall but")
+            && said.contains(&format!("syscall {hint:#x} ")),
+        "the walk refuses the HINT call: {said}"
+    );
+    println!("BAILING ECRECOVER: split proves; words: {said}");
+}
+
 /// ★ The word memory format under the 32-bit register tokens, which the
 /// prover refuses (the walk and the prove's gate): a forger's walk skips the
 /// refusal (on this thread), and its block proves. The build states a MEMW_A

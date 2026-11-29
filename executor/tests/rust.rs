@@ -623,3 +623,298 @@ fn test_args_panics() {
 fn test_ckzg() {
     run_program_and_check_public_output("./program_artifacts/rust/ckzg.elf", vec![1, 1], vec![]);
 }
+
+// ── ecrecover through the ethrex guest's crypto provider ──────────────────────────
+
+/// The `ecrecover_cases` guest: `LambdaVmEcsmCrypto::secp256k1_ecrecover` on each case
+/// of its private input (`executor/programs/rust/ecrecover_cases`).
+const ECRECOVER_CASES_ELF: &str = "./program_artifacts/rust/ecrecover_cases.elf";
+
+/// One input case of the `ecrecover_cases` guest.
+struct RecoverCase {
+    name: &'static str,
+    /// The operands' offset from an 8-aligned address.
+    shift: u8,
+    recid: u8,
+    /// `r ‖ s`, big-endian.
+    sig: [u8; 64],
+    /// The message hash, big-endian.
+    msg: [u8; 32],
+}
+
+impl RecoverCase {
+    /// The case's bytes in the guest's input: `shift ‖ recid ‖ r ‖ s ‖ z`.
+    fn input(&self) -> Vec<u8> {
+        let mut bytes = vec![self.shift, self.recid];
+        bytes.extend_from_slice(&self.sig);
+        bytes.extend_from_slice(&self.msg);
+        bytes
+    }
+
+    /// Whether the honest executor's ECREC call computes this case's key (the
+    /// executor's own reference, `ecsm::ecrecover`), rather than bailing.
+    fn ecrec_computes(&self) -> bool {
+        ecsm::ecrecover(&self.sig, &self.msg, self.recid & 1).is_some()
+    }
+}
+
+/// Keccak-256 of `bytes`.
+fn keccak256(bytes: &[u8]) -> [u8; 32] {
+    use tiny_keccak::{Hasher, Keccak};
+    let mut keccak = Keccak::v256();
+    keccak.update(bytes);
+    let mut out = [0u8; 32];
+    keccak.finalize(&mut out);
+    out
+}
+
+/// ethrex's own recovery, its `Crypto` trait's default without libsecp256k1:
+/// `pk = r⁻¹·(s·R − z·G)` on k256, the software path that decides every signature
+/// the precompile cannot recover. The guest's tag (0 recovered, 1 invalid signature,
+/// 2 recovery failed) and the address hash (zeros on an error).
+fn software_recovery(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> (u8, [u8; 32]) {
+    use k256::elliptic_curve::PrimeField;
+    use k256::elliptic_curve::ops::{LinearCombination, Reduce};
+    use k256::elliptic_curve::point::DecompressPoint;
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, U256};
+
+    let r_bytes = FieldBytes::clone_from_slice(&sig[..32]);
+    let s_bytes = FieldBytes::clone_from_slice(&sig[32..]);
+    let r = Option::<Scalar>::from(Scalar::from_repr(r_bytes));
+    let s = Option::<Scalar>::from(Scalar::from_repr(s_bytes));
+    let (Some(r), Some(s)) = (r, s) else {
+        return (1, [0; 32]);
+    };
+    if bool::from(r.is_zero()) || bool::from(s.is_zero()) {
+        return (1, [0; 32]);
+    }
+    let Some(r_point) =
+        Option::<AffinePoint>::from(AffinePoint::decompress(&r_bytes, (recid & 1).into()))
+    else {
+        return (2, [0; 32]);
+    };
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::clone_from_slice(msg));
+    let r_inv = Option::<Scalar>::from(r.invert()).expect("r is nonzero");
+    let pk = ProjectivePoint::lincomb(
+        &ProjectivePoint::GENERATOR,
+        &-(r_inv * z),
+        &ProjectivePoint::from(r_point),
+        &(r_inv * s),
+    );
+    if pk == ProjectivePoint::IDENTITY {
+        return (2, [0; 32]);
+    }
+    (
+        0,
+        keccak256(&pk.to_affine().to_encoded_point(false).as_bytes()[1..]),
+    )
+}
+
+/// `x` as 32 bytes big-endian.
+fn be32(x: &k256::FieldBytes) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out.copy_from_slice(x);
+    out
+}
+
+/// The cases every ecrecover answer of the provider is checked on: a valid signature
+/// (which the ECREC call recovers), and one input for each way the ECREC call bails,
+/// whose answer only the software path gives: `r` not a curve point's x, `r` or `s`
+/// at zero or at the curve order, `z ≡ 0 (mod N)` twice (zero and N), and
+/// `x(u1·G) = x(u2·R)` with a key (`u1·G = u2·R`) and without one (the point at
+/// infinity). Then the valid signature with operands that are not 8-aligned.
+fn recover_cases() -> Vec<RecoverCase> {
+    use k256::elliptic_curve::ops::Reduce;
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    use k256::{FieldElement, ProjectivePoint, Scalar, U256};
+
+    const N: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
+    let scalar_be = |k: &Scalar| be32(&k.to_bytes());
+    // R = kk·G: its x as r (below N for these nonces) and its y's parity.
+    let nonce = |kk: Scalar| {
+        let point = (ProjectivePoint::GENERATOR * kk).to_affine();
+        let encoded = point.to_encoded_point(false);
+        let r = be32(encoded.x().unwrap());
+        let parity = encoded.y().unwrap()[31] & 1;
+        let reduced = <Scalar as Reduce<U256>>::reduce_bytes(encoded.x().unwrap());
+        assert_eq!(scalar_be(&reduced), r, "R.x is below N");
+        (r, reduced, parity)
+    };
+    let sig_of = |r: [u8; 32], s: [u8; 32]| {
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r);
+        sig[32..].copy_from_slice(&s);
+        sig
+    };
+
+    // A valid signature by d over msg: s = kk⁻¹·(z + r·d).
+    let d = Scalar::from(0x00c0_ffee_dead_beef_u64);
+    let kk = Scalar::from(0x0123_4567_89ab_cdef_u64);
+    let mut msg = [0u8; 32];
+    for (i, b) in msg.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    let (r, r_scalar, parity) = nonce(kk);
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(&msg.into());
+    let s = kk.invert().unwrap() * (z + r_scalar * d);
+    let valid = sig_of(r, scalar_be(&s));
+
+    // The smallest x with no curve point: x³ + 7 a non-residue.
+    let bad_x = (1u64..)
+        .find(|&x| {
+            let fx = FieldElement::from_u64(x);
+            bool::from(
+                (fx.square() * fx + FieldElement::from_u64(7))
+                    .sqrt()
+                    .is_none(),
+            )
+        })
+        .unwrap();
+    let mut bad_r = [0u8; 32];
+    bad_r[24..].copy_from_slice(&bad_x.to_be_bytes());
+    let mut one = [0u8; 32];
+    one[31] = 1;
+
+    // x(u1·G) = x(u2·R) for R = kk2·G: u1/u2 = −z/s, so z = ∓kk2·s gives u1·G = ±u2·R.
+    let kk2 = Scalar::from(0x0bad_f00d_1337_cafe_u64);
+    let (r2, _, parity2) = nonce(kk2);
+    let s2 = Scalar::from(0x1234_5678_9abc_def1_u64);
+    let same_point = scalar_be(&-(kk2 * s2));
+    let opposite_points = scalar_be(&(kk2 * s2));
+
+    let case = |name, shift, recid, sig, msg| RecoverCase {
+        name,
+        shift,
+        recid,
+        sig,
+        msg,
+    };
+    vec![
+        case("valid signature", 0, parity, valid, msg),
+        case("r not a curve x", 0, 0, sig_of(bad_r, one), msg),
+        case("r = 0", 0, 0, sig_of([0; 32], one), msg),
+        case("r = N", 0, 0, sig_of(N, one), msg),
+        case("s = 0", 0, parity, sig_of(r, [0; 32]), msg),
+        case("s = N", 0, parity, sig_of(r, N), msg),
+        case("z = 0", 0, parity, valid, [0; 32]),
+        case("z = N", 0, parity, valid, N),
+        case(
+            "u1·G = u2·R",
+            0,
+            parity2,
+            sig_of(r2, scalar_be(&s2)),
+            same_point,
+        ),
+        case(
+            "u1·G = −u2·R",
+            0,
+            parity2,
+            sig_of(r2, scalar_be(&s2)),
+            opposite_points,
+        ),
+        case("valid signature, operands off by 3", 3, parity, valid, msg),
+    ]
+}
+
+/// The syscall numbers of the run's ecalls, in order.
+fn ecall_numbers(result: &ExecutionResult) -> Vec<u64> {
+    result
+        .logs
+        .iter()
+        .filter(|log| {
+            matches!(
+                result.instructions.get(&log.current_pc),
+                Some(Instruction::EcallEbreak)
+            )
+        })
+        .map(|log| log.src1_val)
+        .collect()
+}
+
+/// One case through the guest: its committed tag and hash, checked against the
+/// software recovery, and the run's ecalls.
+fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize) {
+    let elf_data = std::fs::read(ECRECOVER_CASES_ELF).unwrap();
+    let program = Elf::load(&elf_data).unwrap();
+    let result = Executor::new(&program, case.input())
+        .unwrap()
+        .run()
+        .unwrap();
+    let (tag, hash) = software_recovery(&case.sig, case.recid, &case.msg);
+    let mut want = vec![tag];
+    want.extend_from_slice(&hash);
+    assert_eq!(
+        result.return_values.memory_values, want,
+        "{}: the guest's answer is the software recovery's",
+        case.name
+    );
+    (ecall_numbers(&result), result.logs.len())
+}
+
+/// ★ Every case recovers exactly what the software path decides (the key's address
+/// hash, `InvalidSignature` or `RecoveryFailed`), and the valid signature is
+/// recovered by the ECREC call whatever its operands' alignment. Prints each case's
+/// cycles and its ecalls (`ECRECOVER CASE` lines).
+///
+/// Documents today's fallback: when the ECREC call bails on an `r` and `s` in
+/// `[1, N)`, the provider's software path asks the HINT ecall for R's square root
+/// first, and an unaligned call never reaches ECREC, so its recovery runs through
+/// HINT and ECSM. The word memory format proves neither call.
+#[test]
+fn test_ecrecover_cases() {
+    use executor::vm::instruction::execution::{
+        ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
+    };
+    let cases = recover_cases();
+    for case in &cases {
+        let (ecalls, cycles) = recover_one(case);
+        let count = |number| ecalls.iter().filter(|&&n| n == number).count();
+        let (ecrec, hint, ecsm) = (
+            count(ECREC_SYSCALL_NUMBER),
+            count(HINT_SYSCALL_NUMBER),
+            count(ECSM_SYSCALL_NUMBER),
+        );
+        println!(
+            "ECRECOVER CASE {}: {cycles} cycles, {ecrec} ECREC, {hint} HINT, {ecsm} ECSM, ECREC {}",
+            case.name,
+            if case.ecrec_computes() {
+                "computes"
+            } else {
+                "bails"
+            }
+        );
+        let in_range = !matches!(case.name, "r = 0" | "r = N" | "s = 0" | "s = N");
+        if case.shift % 8 != 0 {
+            assert_eq!(ecrec, 0, "{}: an unaligned call skips ECREC", case.name);
+            assert!(
+                hint > 0 && ecsm > 0,
+                "{}: and recovers through HINT and ECSM",
+                case.name
+            );
+        } else if case.ecrec_computes() {
+            assert_eq!((ecrec, hint, ecsm), (1, 0, 0), "{}", case.name);
+        } else if in_range {
+            assert_eq!(ecrec, 1, "{}", case.name);
+            assert!(
+                ecalls.iter().position(|&n| n == ECREC_SYSCALL_NUMBER)
+                    < ecalls.iter().position(|&n| n == HINT_SYSCALL_NUMBER),
+                "{}: the bailing ECREC call is followed by a HINT call: {ecalls:x?}",
+                case.name
+            );
+        } else {
+            assert_eq!((ecrec, hint, ecsm), (1, 0, 0), "{}", case.name);
+        }
+    }
+    assert!(cases[0].ecrec_computes(), "the valid signature is ECREC's");
+    assert!(
+        cases[1..cases.len() - 1]
+            .iter()
+            .all(|c| !c.ecrec_computes()),
+        "every other case bails"
+    );
+}

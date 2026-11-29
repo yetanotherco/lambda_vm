@@ -1,0 +1,24 @@
+[workspace]
+
+# The ethrex guest's release profile, so the recovery runs the code shape the
+# block guest runs.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[package]
+name = "ecrecover_cases"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+lambda-vm-syscalls = { path = "../../../../syscalls" }
+# The ethrex guest's crypto provider, whose `secp256k1_ecrecover` this guest calls.
+lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
+# The `Crypto` trait the provider implements: the same rev, the same features and
+# the same patch as the ethrex guest (executor/programs/rust/ethrex/Cargo.toml), so
+# the provider is built against the trait the block guest links.
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
+
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
