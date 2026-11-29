@@ -1132,3 +1132,355 @@ fn a_felt_block_hashed_off_its_felt_is_refused_by_the_byte_pair_lookup() {
         "the byte-pair lookup refuses a felt block hashed off its felt, on the bus balance"
     );
 }
+
+/// ★ The lean tail rule (`blake3_lean::chunk_rows_tail`) on the levels'
+/// families of three blocks: level
+/// 2's round rows (`7·N`) and head rows (`N`) for N = 7,199, 86,873 and
+/// 163,322 compressions, at T = 0, 8, 10, 12, 14. At T = 0 (and any T at or
+/// under the smallest chunk's log) it is today's cut exactly; at every T each
+/// chunk is a power of two between the smallest and the cap, the chunks
+/// cover the rows, the chunks before the tail are today's, the tail is one
+/// chunk, it pads fewer than 2^T rows past the rows, and a larger T never
+/// gives more tables. Prints a `B3L TAIL` line a case (tables, padded rows).
+#[test]
+fn the_lean_tail_rule_folds_each_familys_tail_into_one_padded_chunk() {
+    use super::blake3_lean::{MAX_CHUNK_LOG, MIN_CHUNK_LOG, chunk_rows, chunk_rows_tail};
+    for n in [7_199usize, 86_873, 163_322] {
+        for (family, rows) in [("rounds", 7 * n), ("heads", n)] {
+            let today = chunk_rows(rows, MAX_CHUNK_LOG, MIN_CHUNK_LOG);
+            let mut last = usize::MAX;
+            let mut line = Vec::new();
+            for t in [0u32, 1, 3, 8, 10, 12, 14] {
+                let chunks = chunk_rows_tail(rows, MAX_CHUNK_LOG, MIN_CHUNK_LOG, t);
+                let padded: usize = chunks.iter().sum();
+                assert!(
+                    padded >= rows,
+                    "{family} N={n} T={t}: the chunks cover the rows"
+                );
+                for &c in &chunks {
+                    assert!(
+                        c.is_power_of_two()
+                            && (1 << MIN_CHUNK_LOG..=1 << MAX_CHUNK_LOG).contains(&c),
+                        "{family} N={n} T={t}: chunk {c}"
+                    );
+                }
+                if t <= MIN_CHUNK_LOG {
+                    assert_eq!(chunks, today, "{family} N={n} T={t}: today's cut");
+                } else {
+                    // Today's chunks up to the tail, then one chunk.
+                    let body = chunks.len() - 1;
+                    assert_eq!(chunks[..body], today[..body], "{family} N={n} T={t}");
+                    let left = rows - chunks[..body].iter().sum::<usize>();
+                    assert!(left < 1 << t || chunks.len() == today.len());
+                    assert!(
+                        padded - rows < (1usize << t).max(1 << MIN_CHUNK_LOG),
+                        "{family} N={n} T={t}: {} padding rows",
+                        padded - rows
+                    );
+                }
+                assert!(chunks.len() <= last, "{family} N={n}: T={t} adds tables");
+                last = chunks.len();
+                if matches!(t, 0 | 8 | 10 | 12 | 14) {
+                    line.push(format!(
+                        "T={t}: {} tables, {} padding rows",
+                        chunks.len(),
+                        padded - rows
+                    ));
+                }
+            }
+            println!(
+                "B3L TAIL N={n} {family} ({rows} rows): {}",
+                line.join(" · ")
+            );
+        }
+    }
+}
+
+/// ★ The lean shape is cut under the format's tail rule (`TAIL_LOG`, 12):
+/// its rounds and heads are `chunk_rows_tail`'s at that log for the counts of
+/// three blocks, every chunk at or under its family's cap, and its tables
+/// follow; the constant is pinned here (a moved value moves every lean
+/// program's tables and identity).
+#[test]
+fn the_lean_shape_is_cut_under_the_formats_tail_rule() {
+    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG};
+    use super::blake3_lean::chunk_rows_tail;
+    assert_eq!(TAIL_LOG, 12);
+    for n in [1usize, 7_199, 86_873, 163_322, 887_917] {
+        let shape = B3lShape::of(n);
+        assert_eq!(
+            shape.rounds,
+            chunk_rows_tail(7 * n, CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG),
+            "N={n}"
+        );
+        assert_eq!(
+            shape.heads,
+            chunk_rows_tail(n, CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG),
+            "N={n}"
+        );
+        assert!(
+            shape
+                .rounds
+                .iter()
+                .chain(&shape.heads)
+                .all(|&c| c <= 1 << CHUNK_LOG)
+        );
+        assert_eq!(shape.table_num_vars().len(), shape.num_tables());
+    }
+}
+
+/// ⛔ The tail at its bounds: the largest folded tail is 2^`TAIL_LOG` rows
+/// (rows left one past 2^(`TAIL_LOG`−1) fold to it, padding all but one past
+/// half), rows left at exactly 2^`TAIL_LOG` are one greedy chunk with no
+/// padding, and one more row is that chunk and a smallest chunk. A tail that
+/// would outgrow its family's cap is never made: the rule folds only a
+/// remainder whose next power of two is at or under the cap and cuts greedy
+/// pieces otherwise, so with a cap under the tail's log every chunk stays at
+/// or under the cap and there are never more tables than the greedy cut's.
+#[test]
+fn the_lean_tail_at_its_bounds_is_one_chunk_or_the_greedy_cut() {
+    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG};
+    use super::blake3_lean::{chunk_rows, chunk_rows_tail};
+    let top = 1usize << TAIL_LOG;
+    let cut = |rows| chunk_rows_tail(rows, CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG);
+    assert_eq!(cut(top / 2 + 1), vec![top], "the largest folded tail");
+    assert_eq!(cut(top - 1), vec![top]);
+    assert_eq!(
+        cut(top),
+        vec![top],
+        "exactly 2^T: one greedy chunk, no padding"
+    );
+    assert_eq!(cut(top + 1), vec![top, 1 << MIN_CHUNK_LOG]);
+    assert_eq!(
+        cut(top / 2),
+        vec![top / 2],
+        "a power of two under 2^T: itself"
+    );
+    // A whole family under 2^T is one chunk.
+    assert_eq!(cut(3), vec![1 << MIN_CHUNK_LOG]);
+    assert_eq!(cut(0), Vec::<usize>::new());
+    // The cap under the tail's log: greedy pieces at the cap until the rest's
+    // next power of two fits it, never a chunk past the cap.
+    assert_eq!(
+        chunk_rows_tail(4095, 10, MIN_CHUNK_LOG, TAIL_LOG),
+        vec![1 << 10; 4]
+    );
+    for rows in [3000usize, 4095, 5000, 70_000] {
+        for cap in [8u32, 10, 11] {
+            let chunks = chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, TAIL_LOG);
+            assert!(
+                chunks.iter().all(|&c| c <= 1 << cap),
+                "{rows} rows, cap 2^{cap}"
+            );
+            assert!(chunks.iter().sum::<usize>() >= rows);
+            assert_eq!(
+                chunks.len(),
+                chunk_rows(rows, cap, MIN_CHUNK_LOG).len().min(chunks.len()),
+                "{rows} rows, cap 2^{cap}"
+            );
+        }
+    }
+}
+
+/// A program whose lean families' tails are padded under the tail rule:
+/// 293 compressions (2,051 round rows: one round chunk of 2^12, 2,045 of its
+/// rows padding; 293 head rows: one head chunk of 2^9) and 2,049 one-output
+/// selects (one mux chunk of 2^12, 2,047 padding rows).
+fn padded_tails() -> LfmProgram {
+    let mut b = LfmBuilder::new()
+        .with_wrap_hash(super::edsl::WrapHash::Blake3)
+        .with_b3_lean(true);
+    let mut digests = Vec::new();
+    for i in 0..293u64 {
+        let words: [Cell; 4] = core::array::from_fn(|w| {
+            let lanes: LfmWord =
+                core::array::from_fn(|k| FE::from((i << 8) | ((w as u64) << 4) | k as u64));
+            b.digest_const(lanes).as_cell()
+        });
+        digests.push(b.b3_compress(B3Cv::Iv, B3Block::Lanes(words), 64, 11));
+    }
+    let x = b.felt_const(FE::from(0b1010_0101u64));
+    let bits = b.bit_dec(x, 8);
+    let (l, r) = (
+        b.felt_const(FE::from(3u64)).as_cell(),
+        b.felt_const(FE::from(9u64)).as_cell(),
+    );
+    let mut acc = b.felt_const(FE::zero());
+    for i in 0..2049usize {
+        let (chosen, _) = b.select(bits[i % 8], l, r);
+        acc = b.add(acc, super::builder::Felt(chosen.0));
+    }
+    b.public(acc.as_cell());
+    for d in digests.iter().rev().take(2) {
+        b.public(d[0]);
+    }
+    compile(b.finish())
+}
+
+/// ★ What a padding row of a padded lean tail may hold, at a tail of 2^12
+/// where half the rows are padding: the program's chunks are one round chunk
+/// of 2^12, one head chunk of 2^9 and one mux chunk of 2^12, the honest
+/// proof verifies, and one cell of one padding row is changed after the fill
+/// (the levels' columns evaluated on the host, so a preprocessed cell is
+/// refused by name). A padding row's selectors are its preprocessed prefix,
+/// 0, and they are every multiplicity of its table's bus interactions, so a
+/// padding row sends and receives nothing; its constraints are ungated and a
+/// zero row satisfies them. So:
+/// - a selector or multiplicity set (round `MU`, head `MU`, mux `IS_REAL`) is
+///   refused by the host's check of the preprocessed columns
+///   (`PreprocessedMismatch` naming the column);
+/// - a cell an ungated constraint reads (a round add's operand `A1`, a round
+///   `Z` byte, a mux's output) is refused by the constraint check
+///   (`BatchMismatch`): the round's and the mux's constraints hold on every
+///   row;
+/// - a cell only the row's gated lookups or gated constraints read (a head
+///   block byte or canonicity witness: every head constraint is gated by the
+///   row's `IVF` or `MFELTS`, both 0; a mux bit that keeps the select's
+///   identity) is free: the proof verifies, and carries nothing more, since
+///   the row sends no message and no gated constraint applies.
+///
+/// The same holds of today's padding of 2^3: the rule pads more rows, of the
+/// same kind. Prints a `B3L PADDING` line a case.
+#[test]
+fn a_padded_lean_rows_cells_are_bound_as_a_padding_rows_are() {
+    use super::b3l_tables::{B3lHold, test_hold};
+    use super::chips::mux::cols as mux;
+    use super::wlfm::{WlfmLevers, WlfmPrep, build_wlfm_under};
+    let _fast = test_format::set(Some(2));
+    let _wide = test_hold::set(B3lHold::Wide);
+    let program = padded_tails();
+    let shape = B3lShape::of_program(&program);
+    assert_eq!(
+        (
+            shape.rounds.clone(),
+            shape.heads.clone(),
+            shape.muxes.clone()
+        ),
+        (vec![1 << 12], vec![1 << 9], vec![1 << 12]),
+        "the tails"
+    );
+    let build = build_wlfm_under(
+        &program,
+        HASHER,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Evaluated),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("the W-LFM build: {e}"));
+    #[derive(Clone, Copy, Debug)]
+    enum Table {
+        Round,
+        Head,
+        Mux,
+    }
+    let verdict = |edit: Option<(Table, usize, usize)>| -> Result<(), String> {
+        let mut filled = execute_and_fill_unmerged(&program, &[], HASHER).expect("executes");
+        if let Some((table, row, col)) = edit {
+            let lean = filled.b3l_mut().expect("lean tables");
+            let held = match table {
+                Table::Round => &mut lean.rounds[0],
+                Table::Head => &mut lean.heads[0],
+                Table::Mux => &mut lean.muxes[0],
+            };
+            let t = held.wide_mut().expect("held wide");
+            let v = *t.main_table.get(row, col);
+            t.main_table.set(row, col, v + FE::one());
+        }
+        // The prover's own prefix check off: a prefix cell reaches the verifier.
+        let proof = prove_wlfm_traces(&build, filled, false).expect("the prover does not check");
+        verify_wlfm(&build.artifacts, &proof, &proof.public_words)
+    };
+    verdict(None).unwrap_or_else(|e| panic!("the honest padded tails verify: {e}"));
+    // A padding row of each chunk: past 2,051 round rows, 293 heads, 2,049 muxes.
+    let (round_row, head_row, mux_row) = (3_000, 400, 3_000);
+    let g = round::g_base(0);
+    let cases: [(&str, Table, usize, usize, Option<&str>); 9] = [
+        (
+            "round MU",
+            Table::Round,
+            round_row,
+            round::MU,
+            Some("PreprocessedMismatch { column: 0 }"),
+        ),
+        (
+            "round A1",
+            Table::Round,
+            round_row,
+            g + round::A1,
+            Some("BatchMismatch"),
+        ),
+        (
+            "round Z",
+            Table::Round,
+            round_row,
+            g + round::Z,
+            Some("BatchMismatch"),
+        ),
+        (
+            "head MU",
+            Table::Head,
+            head_row,
+            head::MU,
+            Some("PreprocessedMismatch { column: 0 }"),
+        ),
+        ("head block byte", Table::Head, head_row, head::MB, None),
+        (
+            "head canonicity witness",
+            Table::Head,
+            head_row,
+            head::CG,
+            None,
+        ),
+        (
+            "mux IS_REAL",
+            Table::Mux,
+            mux_row,
+            mux::IS_REAL,
+            Some("PreprocessedMismatch { column: 5 }"),
+        ),
+        (
+            "mux output",
+            Table::Mux,
+            mux_row,
+            mux::OUT0,
+            Some("BatchMismatch"),
+        ),
+        ("mux bit", Table::Mux, mux_row, mux::BIT, None),
+    ];
+    let mut wrong = Vec::new();
+    for (what, table, row, col, refused) in cases {
+        let got = verdict(Some((table, row, col)));
+        println!("B3L PADDING {what} (row {row}, column {col}): {got:?}");
+        let ok = match (refused, &got) {
+            (None, Ok(())) => true,
+            (Some(name), Err(e)) => e.contains(name),
+            _ => false,
+        };
+        if !ok {
+            wrong.push(what);
+        }
+    }
+    assert!(wrong.is_empty(), "padding cells not as pinned: {wrong:?}");
+}
+
+/// The greedy cut a probe fixture keeps (`test_tail::greedy_on_this_thread`)
+/// is its thread's alone: under it this thread cuts the greedy pieces, another
+/// thread at the same time cuts under the format's rule, and once its guard
+/// drops this thread is back on the rule.
+#[test]
+fn the_greedy_fixture_cut_is_this_threads_alone() {
+    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, test_tail};
+    use super::blake3_lean::chunk_rows;
+    let n = 7_199usize;
+    let rule = B3lShape::of(n);
+    {
+        let _greedy = test_tail::greedy_on_this_thread();
+        let here = B3lShape::of(n);
+        assert_eq!(here.rounds, chunk_rows(7 * n, CHUNK_LOG, MIN_CHUNK_LOG));
+        assert_ne!(here, rule);
+        let there =
+            std::thread::scope(|s| s.spawn(|| B3lShape::of(n)).join()).expect("another thread");
+        assert_eq!(there, rule, "another thread keeps the rule");
+    }
+    assert_eq!(B3lShape::of(n), rule, "the guard dropped");
+}

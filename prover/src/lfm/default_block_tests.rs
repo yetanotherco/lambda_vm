@@ -1306,6 +1306,10 @@ const COUNT_DIFFERS: &str = "points for level 1's";
 /// level's own instruction columns (`check_preprocessed`).
 const LAST_COLUMNS_DIFFER: &str = "a proof made in another is refused): PreprocessedMismatch";
 
+/// The last proof's check refusing a proof whose tables are not the last
+/// level's the verifier derives.
+const LAST_SHAPE_DIFFERS: &str = "a proof made in another is refused): ArgueShapeMismatch";
+
 /// The last proof's check refusing at the argue's GKR layers.
 const LAST_ARGUE_DIFFERS: &str = "a proof made in another is refused): LayerRelationMismatch";
 
@@ -1335,6 +1339,10 @@ struct Change {
     /// One cell of the prover's own level-1 columns changed before it checks
     /// level 1's claims against them (`levels::test_hooks::fault_level1_columns`).
     fault_level1_columns: bool,
+    /// The lean tables' tail rule cut at another log than the format's
+    /// (`b3l_tables::TAIL_LOG`) in the prover alone (0: the greedy cut before
+    /// the rule), `b3l_tables::test_tail`.
+    tail_log: Option<u32>,
 }
 
 impl Change {
@@ -1348,6 +1356,7 @@ impl Change {
             forge_level: None,
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
             fault_level1_columns: false,
+            tail_log: None,
         }
     }
 }
@@ -1460,7 +1469,8 @@ fn bins_25(c: &mut Change) {
 /// share form, cap check and hash split, 15 chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
 /// prepared tables, 19 level 1's binding (its version, and under it a level
-/// forged, the leg's digest faulted, or the prover's own level-1 columns).
+/// forged, the leg's digest faulted, or the prover's own level-1 columns),
+/// 20 the lean tables' tail rule.
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -2169,6 +2179,38 @@ const MUTANTS: &[Mutant] = &[
     // prove (its columns and its trace's prefix disagree, as under a fill
     // fault): the prover's check of level 1's claims against its own columns
     // refuses beside level 2, and no file is written.
+    // The lean tables cut by another tail rule in the prover: the greedy cut
+    // before the rule (0), and the rule one log under and over the format's.
+    // Level 1's lean tables move at 0 and 11, so its points' count refuses
+    // the file; at 13 this block's level 1 is cut as at 12 and its level 2 is
+    // not, so the last proof's check refuses its tables.
+    Mutant {
+        name: "lean-tail-greedy",
+        row: 20,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.tail_log = Some(0),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
+    },
+    Mutant {
+        name: "lean-tail-11",
+        row: 20,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.tail_log = Some(11),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
+    },
+    Mutant {
+        name: "lean-tail-13",
+        row: 20,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.tail_log = Some(13),
+        expect: Expect::Refused(&[LAST_SHAPE_DIFFERS]),
+    },
     Mutant {
         name: "level1-columns-fault",
         row: 19,
@@ -2399,6 +2441,9 @@ fn a_default_block_mutant_in_its_own_process() {
     let _columns = c
         .fault_level1_columns
         .then(super::levels::test_hooks::fault_level1_columns);
+    if let Some(t) = c.tail_log {
+        super::b3l_tables::test_tail::set_in_a_mutant_process(t);
+    }
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();

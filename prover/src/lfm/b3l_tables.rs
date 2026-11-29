@@ -89,8 +89,8 @@ pub const TAIL_LOG: u32 = 12;
 const _: () =
     assert!(TAIL_LOG > MIN_CHUNK_LOG && TAIL_LOG <= CHUNK_LOG && TAIL_LOG <= MUX_CHUNK_LOG);
 
-/// The tail rule's log a shape is cut with: [`TAIL_LOG`] (a test fixture's
-/// thread may keep the greedy cut, [`test_tail::greedy_on_this_thread`]).
+/// The tail rule's log a shape is cut with: [`TAIL_LOG`], or in a mutant's
+/// prover process another ([`test_tail::set_in_a_mutant_process`]).
 fn tail_log() -> u32 {
     #[cfg(test)]
     if let Some(t) = test_tail::get() {
@@ -1737,10 +1737,32 @@ pub fn build_b3l_traces_prefilled(
 }
 
 /// A TEST-ONLY override of the holding every lean fill on this thread takes.
-/// TEST-ONLY: a fixture's thread keeps the greedy cut
-/// ([`greedy_on_this_thread`]).
+/// TEST-ONLY overrides of the tail rule's log, two of them:
+/// - a mutant's prover cuts its lean tables at another log (a prover-side
+///   constant moved, so its file is refused by the default verifier, which
+///   keeps [`super::TAIL_LOG`]): process wide, because every thread that cuts
+///   a shape (the levels' builds, the fills, the card's) must see it, and so
+///   settable only in a mutant's prover process of its own
+///   (`DEFAULT_BLOCK_CHILD=mutant`), never in the shared test process;
+/// - a fixture's thread keeps the greedy cut ([`greedy_on_this_thread`]).
 #[cfg(test)]
 pub(crate) mod test_tail {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    const UNSET: u32 = u32::MAX;
+    static TAIL: AtomicU32 = AtomicU32::new(UNSET);
+
+    /// Sets the tail log for the rest of this process. Refuses unless the
+    /// process is a mutant's own.
+    pub(crate) fn set_in_a_mutant_process(t: u32) {
+        assert_eq!(
+            std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+            Ok("mutant"),
+            "the lean tail is moved in a mutant's process of its own"
+        );
+        TAIL.store(t, Ordering::Relaxed);
+    }
+
     std::thread_local! {
         static GREEDY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1764,7 +1786,13 @@ pub(crate) mod test_tail {
     }
 
     pub(super) fn get() -> Option<u32> {
-        GREEDY.with(std::cell::Cell::get).then_some(0)
+        if GREEDY.with(std::cell::Cell::get) {
+            return Some(0);
+        }
+        match TAIL.load(Ordering::Relaxed) {
+            UNSET => None,
+            t => Some(t),
+        }
     }
 }
 
