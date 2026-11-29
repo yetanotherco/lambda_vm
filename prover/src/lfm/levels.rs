@@ -2758,6 +2758,10 @@ pub(crate) fn verifier_level_plan(
     family: WlfmFamily,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
+    #[cfg(test)]
+    if DERIVATION_PANICS_FOR_TEST.with(std::cell::Cell::get) {
+        panic!("a test's derivation panic");
+    }
     let options = super::proof::block_base_options_under(&format.zf);
     verifier_level_plan_with(elf, &options, format, statement, family, cap_mux)
 }
@@ -2822,8 +2826,41 @@ fn verify_block_levels_pinned(
 ) -> Result<(), String> {
     check_process_format(family, last_level)?;
     check_last_level_family(last_level, family)?;
-    let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
-    verify_levels_to(&plan, family, stop, last_level, last)
+    // The derivation runs on the claimed statement before any proof byte is
+    // checked: a statement that makes an emitter panic is refused, not a
+    // crash of the verifier.
+    refuse_a_panic(|| {
+        let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
+        verify_levels_to(&plan, family, stop, last_level, last)
+    })
+}
+
+/// `derive`'s verdict, or a refusal naming its panic: what the public
+/// verifier answers for a statement on which a part of its derivation (a
+/// frame check, an emitter, a column build) panics.
+fn refuse_a_panic(derive: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(derive)) {
+        Ok(verdict) => verdict,
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("no message");
+            Err(format!(
+                "the verifier's derivation panicked on this statement ({why}): refused"
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: on this thread, the verifier's plan panics at its start,
+    /// as an emitter would on a hostile statement ([`refuse_a_panic`]'s
+    /// test).
+    pub(crate) static DERIVATION_PANICS_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// One binary, one format: the public entries refuse a process whose knobs

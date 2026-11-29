@@ -474,6 +474,81 @@ fn the_default_prover_refuses_the_shared_test_process() {
     );
 }
 
+/// ★ A panic in the default verifier's derivation (a frame check, an
+/// emitter, a column build: the work done on the claimed statement before
+/// any proof byte) is a refusal naming it, not a crash: with the test hook
+/// that panics at the plan's start, the entry returns an `Err` saying the
+/// derivation panicked; without it, the same input is refused by the frame
+/// and nothing panics. Nothing is proved.
+#[test]
+fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
+    use super::levels::{DERIVATION_PANICS_FOR_TEST, verify_blake3_block_levels_file};
+    let empty = super::wlfm::WlfmProof {
+        proof: stark::multilinear_table::MultiProof {
+            roots: Vec::new(),
+            tables: Vec::new(),
+            columns: Vec::new(),
+            preprocessed: None,
+        },
+        argues: Vec::new(),
+        prepared: Vec::new(),
+        commit_ood: Vec::new(),
+        public_words: Vec::new(),
+    };
+    let file = last_level_file(&empty, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT).expect("a file");
+    let counts = crate::TableCounts {
+        cpu: 0,
+        lt: 0,
+        memw: 0,
+        memw_aligned: 0,
+        load: 0,
+        mul: 0,
+        dvrm: 0,
+        shift: 0,
+        branch: 0,
+        memw_register: 0,
+        eq: 0,
+        bytewise: 0,
+        store: 0,
+        cpu32: 0,
+        keccak: 0,
+        keccak_rnd: 0,
+        ecsm: 0,
+        ecdas: 0,
+        hint: 0,
+        copy: 0,
+        blake3: 0,
+        is_wh: 0,
+        ecrec: 0,
+    };
+    let statement = crate::block_whir::OwnedBlockStatement {
+        table_num_vars: Vec::new(),
+        runtime_page_ranges: Vec::new(),
+        table_counts: counts,
+        public_output: Vec::new(),
+        num_private_input_pages: 0,
+        groups: Vec::new(),
+        fused_memory: [0, 0],
+        word_memory: [0; 7],
+    };
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    DERIVATION_PANICS_FOR_TEST.with(|c| c.set(true));
+    let panicked = verify_blake3_block_levels_file(&elf, statement.view(), &file);
+    DERIVATION_PANICS_FOR_TEST.with(|c| c.set(false));
+    let refused = panicked.expect_err("a panicking derivation is refused");
+    assert!(
+        refused.contains("the verifier's derivation panicked on this statement")
+            && refused.contains("a test's derivation panic"),
+        "{refused}"
+    );
+    let framed = verify_blake3_block_levels_file(&elf, statement.view(), &file)
+        .expect_err("an empty statement is refused");
+    assert!(
+        !framed.contains("panicked"),
+        "the frame's refusal: {framed}"
+    );
+}
+
 /// The timing harness's BLAKE3 setup (`rta_a_real_block_through_its_levels`):
 /// the environment's WHIR format moved onto the BLAKE3 levels' base and
 /// installed as the process format, the tree's configuration read for the
