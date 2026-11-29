@@ -1644,6 +1644,54 @@ impl WhirBlockPlan {
         finish(b)
     }
 
+    /// ★ [`Self::closed_block_program`]'s instructions emitted on `b` (a
+    /// builder of [`Self::closed_block_builder`]) part by part, the same
+    /// stream: `part` is called on the builder after the front, after each
+    /// group (with the cells its bus fractions sit in, the only cells of the
+    /// group a later part reads besides its constants), and after the tail.
+    /// The builder is not finished. Refused unless the plan is one leaf over
+    /// every group.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn emit_closed_block_parts(
+        &self,
+        b: &mut LfmBuilder,
+        mut part: impl FnMut(&mut LfmBuilder, ClosedPart<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.partition.num_leaves() != 1 {
+            return Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {} leaves",
+                self.partition.num_leaves()
+            ));
+        }
+        let mut at = 0u32;
+        let front = emit_leaf_front(b, self, &mut at)?;
+        part(b, ClosedPart::Front)?;
+        let mut outputs: Vec<(Ext, Ext)> = Vec::new();
+        for &g in self.partition.leaf(0) {
+            let group = emit_leaf_group(b, self, &front, g, LeafChecks::ALL, &mut at)?;
+            part(b, ClosedPart::Group { outputs: &group })?;
+            outputs.extend(group);
+        }
+        emit_leaf_tail(
+            b,
+            self,
+            &front,
+            &outputs,
+            true,
+            true,
+            LeafChecks::ALL,
+            at,
+            None,
+        );
+        part(b, ClosedPart::Tail)
+    }
+
+    /// The builder [`Self::closed_block_program`] emits on.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn closed_block_builder(&self) -> LfmBuilder {
+        self.leaf_builder()
+    }
+
     /// [`Self::closed_block_program`] with where its arena's parts end: the
     /// front, then each group's words in group order ([`block_leaf_arena`]'s
     /// layout for leaf 0), so a caller can land them as phase B finishes the
@@ -3649,6 +3697,17 @@ struct LeafMarks {
     /// The arena's position where the front ends, then where each group's
     /// words end.
     arena_ends: Vec<u32>,
+}
+
+/// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) enum ClosedPart<'a> {
+    /// The front: every group's roots and answers, the statement, `z, α, β`.
+    Front,
+    /// A group, with its bus fractions' cells.
+    Group { outputs: &'a [(Ext, Ext)] },
+    /// The shares, the closure and the publishes.
+    Tail,
 }
 
 /// What a leaf's front leaves every group and the tail: its cells

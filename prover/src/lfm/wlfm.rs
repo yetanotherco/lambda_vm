@@ -2319,8 +2319,9 @@ pub(crate) enum TableSource {
         from: usize,
         real: usize,
     },
-    /// `LFM_RANGE`'s fixed group ([`super::trace::range_group`]).
-    Range,
+    /// Rows `[from, from + real)` of `LFM_RANGE`'s fixed group
+    /// ([`super::trace::range_group`]); the rest padding.
+    Range { from: usize, real: usize },
     /// The lean round rows `[from, from + padded)` of a program of
     /// `compressions` compressions (each row a function of the two).
     Rounds { from: usize, compressions: usize },
@@ -2399,7 +2400,10 @@ pub(crate) fn table_rows(
                         from: first + start,
                         real: end - start,
                     },
-                    None => TableSource::Range,
+                    None => TableSource::Range {
+                        from: start,
+                        real: end - start,
+                    },
                 },
                 width,
                 padded: rows,
@@ -2642,6 +2646,14 @@ pub(crate) fn prepare_wlfm_shape(
         chip_prefixes: Vec::new(),
         chip_prefix_secs: 0.0,
     })
+}
+
+/// The chunk cap a W-LFM build cuts its chips at ([`WLFM_CHUNK_LOG`], or a
+/// test's override), for a caller that lays a level's tables out from its
+/// rows ([`table_rows`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn wlfm_chunk_log() -> u32 {
+    chunk_log()
 }
 
 /// [`prepare_wlfm_rounds`] with its columns built as `build` says, read from
@@ -3085,14 +3097,45 @@ pub fn check_digested(
     points: &[Vec<FieldElement<E>>],
     published: &[LfmWord],
 ) -> Result<(), String> {
+    check_digested_binding(a)?;
+    check_evaluated(&a.counts, &a.table_num_vars, &a.evaluated)?;
+    let tables = check_digested_point_shapes(a, points)?;
+    let values: Vec<Vec<FieldElement<E>>> = points
+        .iter()
+        .zip(&tables)
+        .map(|(point, &(table, _, _))| evaluate_columns_at(&a.evaluated[table], point))
+        .collect::<Result<_, _>>()?;
+    compare_digested(a, &tables, points, &values, published)
+}
+
+/// [`check_digested`]'s refusals that read no column: the binding, then the
+/// points' count and each point's height. Returns the tables with
+/// instruction columns, `(table, height, count)` in table order, one a point.
+/// Run before anything is derived from the points.
+pub fn check_digested_points(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+) -> Result<Vec<(usize, u8, usize)>, String> {
+    check_digested_binding(a)?;
+    check_digested_point_shapes(a, points)
+}
+
+/// A digested level, bound to a statement ([`check_bound`]).
+fn check_digested_binding(a: &WlfmArtifacts) -> Result<(), String> {
     if a.prep != WlfmPrep::Digested {
         return Err(format!(
             "the digested check is a digested level's, not one under {:?}",
             a.prep
         ));
     }
-    check_bound(a)?;
-    check_evaluated(&a.counts, &a.table_num_vars, &a.evaluated)?;
+    check_bound(a)
+}
+
+/// One point a table with instruction columns, each of its table's height.
+fn check_digested_point_shapes(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+) -> Result<Vec<(usize, u8, usize)>, String> {
     let tables = a.digested_tables();
     if points.len() != tables.len() {
         return Err(format!(
@@ -3110,15 +3153,37 @@ pub fn check_digested(
             ));
         }
     }
-    let values: Vec<Vec<FieldElement<E>>> = points
-        .iter()
-        .zip(&tables)
-        .map(|(point, &(table, _, _))| evaluate_columns_at(&a.evaluated[table], point))
-        .collect::<Result<_, _>>()?;
+    Ok(tables)
+}
+
+/// [`check_digested`]'s comparison: each table's `values` at its point (in
+/// `tables`' order, as [`check_digested_points`] returns them), digested as
+/// the parent digests them ([`digested_columns_digest`]) and compared with
+/// the two words its parent published. Refuses a value count other than the
+/// table's column count.
+pub fn compare_digested(
+    a: &WlfmArtifacts,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<FieldElement<E>>],
+    values: &[Vec<FieldElement<E>>],
+    published: &[LfmWord],
+) -> Result<(), String> {
+    if values.len() != tables.len()
+        || values
+            .iter()
+            .zip(tables)
+            .any(|(v, &(_, _, count))| v.len() != count)
+    {
+        return Err(format!(
+            "{} tables' values for level 1's {} tables with instruction columns",
+            values.len(),
+            tables.len()
+        ));
+    }
     let entries: Vec<DigestedTable<'_>> = tables
         .iter()
         .zip(points)
-        .zip(&values)
+        .zip(values)
         .map(|((&(table, num_vars, _), point), values)| DigestedTable {
             table,
             num_vars,

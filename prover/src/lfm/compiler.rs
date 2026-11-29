@@ -94,6 +94,18 @@ impl ColumnGroupBuilder {
         self.data[base + col] = v;
     }
 
+    /// The rows as a group of exactly its real rows, unpadded: a part of a
+    /// program's, whose padding no one makes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn unpadded(self) -> ColumnGroup {
+        ColumnGroup {
+            width: self.width,
+            real_rows: self.real_rows,
+            padded_rows: self.real_rows,
+            data: self.data,
+        }
+    }
+
     fn finish(mut self) -> ColumnGroup {
         let padded = padded_rows(self.real_rows);
         self.data.resize(padded * self.width, FE::zero());
@@ -171,6 +183,45 @@ pub(crate) mod chip {
 }
 
 impl LfmColumnGroups {
+    /// The groups from an array in their declared order ([`Self::as_array`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_array(groups: [ColumnGroup; NUM_CHIPS]) -> Self {
+        let [
+            const_,
+            balu,
+            xalu,
+            select,
+            bitdec,
+            hash,
+            keccak,
+            blake3,
+            lanes,
+            hint,
+            public,
+            b3l,
+            mux,
+            cap,
+            cap_read,
+        ] = groups;
+        Self {
+            const_,
+            balu,
+            xalu,
+            select,
+            bitdec,
+            hash,
+            keccak,
+            blake3,
+            lanes,
+            hint,
+            public,
+            b3l,
+            mux,
+            cap,
+            cap_read,
+        }
+    }
+
     /// The groups in their declared order ([`chip`]).
     pub(crate) fn as_array(&self) -> [&ColumnGroup; NUM_CHIPS] {
         [
@@ -190,6 +241,29 @@ impl LfmColumnGroups {
             &self.cap,
             &self.cap_read,
         ]
+    }
+}
+
+/// The chip `instr` takes rows in ([`chip`]) and how many: one, but a cap
+/// table's one a node.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
+    match instr {
+        Instr::Const { .. } => (chip::CONST, 1),
+        Instr::BaseAlu { .. } => (chip::BALU, 1),
+        Instr::ExtAlu { .. } => (chip::XALU, 1),
+        Instr::Select { .. } => (chip::SELECT, 1),
+        Instr::BitDec { .. } => (chip::BITDEC, 1),
+        Instr::Hash { .. } | Instr::Hash16(_) => (chip::HASH, 1),
+        Instr::KeccakF(_) => (chip::KECCAK, 1),
+        Instr::Blake3(_) => (chip::BLAKE3, 1),
+        Instr::Pack { .. } | Instr::Unpack { .. } => (chip::LANES, 1),
+        Instr::Hint { .. } | Instr::HintOn { .. } => (chip::HINT, 1),
+        Instr::Public { .. } => (chip::PUBLIC, 1),
+        Instr::B3l(_) => (chip::B3L, 1),
+        Instr::Mux { .. } => (chip::MUX, 1),
+        Instr::CapTable(t) => (chip::CAP, t.nodes.len()),
+        Instr::CapRead { .. } => (chip::CAP_READ, 1),
     }
 }
 

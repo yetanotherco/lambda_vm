@@ -746,7 +746,7 @@ impl B3lTraces {
 
 /// The round rows' instruction columns at round-table row `i` of `n`
 /// compressions: `(MU, TAG, RND)`, zero past the last round.
-fn round_prep(i: usize, n: usize) -> [u64; 3] {
+pub(crate) fn round_prep(i: usize, n: usize) -> [u64; 3] {
     if i < l::ROUNDS * n {
         [1, l::tag_for_row(i / l::ROUNDS), (i % l::ROUNDS) as u64]
     } else {

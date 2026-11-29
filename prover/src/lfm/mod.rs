@@ -71,6 +71,11 @@ pub mod p1w16_chip;
 pub mod p1w16_emit;
 pub mod p1w16_socket;
 pub mod per_table_aggregator;
+/// A level program checked and evaluated piece by piece.
+#[cfg(feature = "parallel")]
+pub(crate) mod pieces;
+#[cfg(all(test, feature = "parallel"))]
+mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;

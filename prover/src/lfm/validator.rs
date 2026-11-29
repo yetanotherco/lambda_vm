@@ -181,7 +181,7 @@ pub(crate) fn validate_split(program: &LfmProgram) -> Vec<(&'static str, f64)> {
 ///
 /// Padding rows are skipped: their `IS_REAL` is zero, so they emit no bus
 /// tokens and their all-zero tag binds nothing.
-fn check_keccak_tags(group: &ColumnGroup) -> Result<(), LfmViolation> {
+pub(crate) fn check_keccak_tags(group: &ColumnGroup) -> Result<(), LfmViolation> {
     let mut seen = HashSet::new();
     for row in 0..group.real_rows {
         let lo = GoldilocksField::canonical(group.at(row, layout::keccak::TAG_LO).value());
@@ -306,111 +306,125 @@ fn check_multiplicities_with(program: &LfmProgram, dense: bool) -> Result<(), Lf
         }
         Ok(())
     };
+    let mut check = check;
     for (idx, instr) in program.instrs.iter().enumerate() {
-        match instr {
-            Instr::Const { out, mult, .. }
-            | Instr::BaseAlu { out, mult, .. }
-            | Instr::ExtAlu { out, mult, .. }
-            | Instr::Hint { out, mult, .. }
-            | Instr::HintOn { out, mult, .. }
-            | Instr::Pack { out, mult, .. } => check(*out, *mult)?,
-            Instr::Unpack { outs, mults, .. } => {
-                for i in 0..4 {
-                    check(outs[i], mults[i])?;
-                }
+        check_instr_multiplicities(idx, instr, program.hash16(), &mut check)?;
+    }
+    Ok(())
+}
+
+/// Check 4 on one instruction (`instrs[idx]` of a program whose hash rows
+/// are width-16 when `hash16`): `check` on each written cell and its
+/// multiplicity, and a one-output hash row's spare slots and the hash widths.
+pub(crate) fn check_instr_multiplicities(
+    idx: usize,
+    instr: &Instr,
+    hash16: bool,
+    check: &mut impl FnMut(Addr, u64) -> Result<(), LfmViolation>,
+) -> Result<(), LfmViolation> {
+    match instr {
+        Instr::Const { out, mult, .. }
+        | Instr::BaseAlu { out, mult, .. }
+        | Instr::ExtAlu { out, mult, .. }
+        | Instr::Hint { out, mult, .. }
+        | Instr::HintOn { out, mult, .. }
+        | Instr::Pack { out, mult, .. } => check(*out, *mult)?,
+        Instr::Unpack { outs, mults, .. } => {
+            for i in 0..4 {
+                check(outs[i], mults[i])?;
             }
-            Instr::Select {
-                out_l,
-                out_r,
-                mult_l,
-                mult_r,
-                ..
-            } => {
-                check(*out_l, *mult_l)?;
-                check(*out_r, *mult_r)?;
-            }
-            Instr::Mux { out, mult, .. } | Instr::CapRead { out, mult, .. } => check(*out, *mult)?,
-            Instr::CapTable(t) => check(t.handle, t.handle_mult)?,
-            Instr::BitDec { bits, halves, .. } => {
-                for (addr, mult) in bits {
-                    check(*addr, *mult)?;
-                }
-                for (addr, mult) in halves.iter().flatten() {
-                    check(*addr, *mult)?;
-                }
-            }
-            Instr::Hash {
-                mode,
-                ins,
-                outs,
-                mults,
-            } => {
-                let num_outs = mode.num_output_cells();
-                for i in 0..num_outs {
-                    check(outs[i], mults[i])?;
-                }
-                // A one-output row's spare slots are outside `writes()` and so
-                // outside checks 1 and 4 — but they are inside the committed
-                // group and inside the bus. Pin them to the placeholders
-                // `instr.rs` documents, so "slot 0 only" is a checked property
-                // of the program and not a convention the emitter happens to
-                // follow.
-                if mode.num_output_cells() == 1
-                    && (mults[1] != 0 || mults[2] != 0 || outs[1] != Addr(0) || outs[2] != Addr(0))
-                {
-                    return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
-                }
-                // The same for the INPUT slots a mode does not read. A leaf row
-                // reads one cell, so its second and third slots reach the bus as
-                // addresses nothing receives; pinning them keeps "reads exactly
-                // `num_input_cells`" a checked property too.
-                if ins[mode.num_input_cells()..].iter().any(|a| *a != Addr(0)) {
-                    return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
-                }
-                if program.hash16() {
-                    return Err(LfmViolation::MixedHashWidths { instr: idx });
-                }
-            }
-            Instr::Hash16(h) => {
-                for i in 0..4 {
-                    check(h.outs[i], h.mults[i])?;
-                }
-                if !program.hash16() {
-                    return Err(LfmViolation::MixedHashWidths { instr: idx });
-                }
-            }
-            Instr::KeccakF(k) => {
-                for i in 0..layout::keccak::NUM_WORDS {
-                    check(k.outs[i], k.mults[i])?;
-                }
-                if let Some(rev) = &k.rev {
-                    for i in 0..layout::keccak::DIGEST_WORDS {
-                        check(rev.outs[i], rev.mults[i])?;
-                    }
-                }
-            }
-            Instr::Blake3(k) => {
-                for i in 0..layout::blake3::OUT_WORDS {
-                    check(k.outs[i], k.mults[i])?;
-                }
-                if let Some(rev) = &k.rev {
-                    for i in 0..layout::blake3::DIGEST_WORDS {
-                        check(rev.outs[i], rev.mults[i])?;
-                    }
-                }
-            }
-            Instr::B3l(k) => {
-                for i in 0..layout::b3l::DIGEST_WORDS {
-                    check(k.outs[i], k.mults[i])?;
-                }
-                if let Some(rev) = &k.rev {
-                    for i in 0..layout::b3l::DIGEST_WORDS {
-                        check(rev.outs[i], rev.mults[i])?;
-                    }
-                }
-            }
-            Instr::Public { .. } => {}
         }
+        Instr::Select {
+            out_l,
+            out_r,
+            mult_l,
+            mult_r,
+            ..
+        } => {
+            check(*out_l, *mult_l)?;
+            check(*out_r, *mult_r)?;
+        }
+        Instr::Mux { out, mult, .. } | Instr::CapRead { out, mult, .. } => check(*out, *mult)?,
+        Instr::CapTable(t) => check(t.handle, t.handle_mult)?,
+        Instr::BitDec { bits, halves, .. } => {
+            for (addr, mult) in bits {
+                check(*addr, *mult)?;
+            }
+            for (addr, mult) in halves.iter().flatten() {
+                check(*addr, *mult)?;
+            }
+        }
+        Instr::Hash {
+            mode,
+            ins,
+            outs,
+            mults,
+        } => {
+            let num_outs = mode.num_output_cells();
+            for i in 0..num_outs {
+                check(outs[i], mults[i])?;
+            }
+            // A one-output row's spare slots are outside `writes()` and so
+            // outside checks 1 and 4 — but they are inside the committed
+            // group and inside the bus. Pin them to the placeholders
+            // `instr.rs` documents, so "slot 0 only" is a checked property
+            // of the program and not a convention the emitter happens to
+            // follow.
+            if mode.num_output_cells() == 1
+                && (mults[1] != 0 || mults[2] != 0 || outs[1] != Addr(0) || outs[2] != Addr(0))
+            {
+                return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
+            }
+            // The same for the INPUT slots a mode does not read. A leaf row
+            // reads one cell, so its second and third slots reach the bus as
+            // addresses nothing receives; pinning them keeps "reads exactly
+            // `num_input_cells`" a checked property too.
+            if ins[mode.num_input_cells()..].iter().any(|a| *a != Addr(0)) {
+                return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
+            }
+            if hash16 {
+                return Err(LfmViolation::MixedHashWidths { instr: idx });
+            }
+        }
+        Instr::Hash16(h) => {
+            for i in 0..4 {
+                check(h.outs[i], h.mults[i])?;
+            }
+            if !hash16 {
+                return Err(LfmViolation::MixedHashWidths { instr: idx });
+            }
+        }
+        Instr::KeccakF(k) => {
+            for i in 0..layout::keccak::NUM_WORDS {
+                check(k.outs[i], k.mults[i])?;
+            }
+            if let Some(rev) = &k.rev {
+                for i in 0..layout::keccak::DIGEST_WORDS {
+                    check(rev.outs[i], rev.mults[i])?;
+                }
+            }
+        }
+        Instr::Blake3(k) => {
+            for i in 0..layout::blake3::OUT_WORDS {
+                check(k.outs[i], k.mults[i])?;
+            }
+            if let Some(rev) = &k.rev {
+                for i in 0..layout::blake3::DIGEST_WORDS {
+                    check(rev.outs[i], rev.mults[i])?;
+                }
+            }
+        }
+        Instr::B3l(k) => {
+            for i in 0..layout::b3l::DIGEST_WORDS {
+                check(k.outs[i], k.mults[i])?;
+            }
+            if let Some(rev) = &k.rev {
+                for i in 0..layout::b3l::DIGEST_WORDS {
+                    check(rev.outs[i], rev.mults[i])?;
+                }
+            }
+        }
+        Instr::Public { .. } => {}
     }
     Ok(())
 }
@@ -448,70 +462,8 @@ fn is_bool(v: &FE) -> bool {
 /// cross-check against the instruction partition.
 fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
     let g = &program.groups;
-
-    let chip_real = |chip: &'static str, group: &ColumnGroup, count: usize| {
-        if group.real_rows == count {
-            Ok(())
-        } else {
-            Err(LfmViolation::GroupShapeMismatch { chip })
-        }
-    };
-    let counts = partition_counts(&program.instrs);
-    chip_real("LFM_CONST", &g.const_, counts.const_)?;
-    chip_real("LFM_BALU", &g.balu, counts.balu)?;
-    chip_real("LFM_XALU", &g.xalu, counts.xalu)?;
-    chip_real("LFM_SELECT", &g.select, counts.select)?;
-    chip_real("LFM_BITDEC", &g.bitdec, counts.bitdec)?;
-    chip_real("LFM_HASH", &g.hash, counts.hash)?;
-    chip_real("LFM_KECCAK", &g.keccak, counts.keccak)?;
-    chip_real("LFM_BLAKE3", &g.blake3, counts.blake3)?;
-    chip_real("LFM_LANES", &g.lanes, counts.lanes)?;
-    chip_real("LFM_HINT", &g.hint, counts.hint)?;
-    chip_real("LFM_PUBLIC", &g.public, counts.public)?;
-    chip_real("B3L_HEAD", &g.b3l, counts.b3l)?;
-    chip_real("LEAN_MUX", &g.mux, counts.mux)?;
-    chip_real("LEAN_CAP", &g.cap, counts.cap)?;
-    chip_real("LEAN_CAP_READ", &g.cap_read, counts.cap_read)?;
-
-    // Selector one-hot / is_real flags on real rows.
-    one_hot(
-        &g.balu,
-        "LFM_BALU",
-        layout::balu::SEL_ADD,
-        layout::balu::NUM_SELECTORS,
-    )?;
-    one_hot(
-        &g.xalu,
-        "LFM_XALU",
-        layout::xalu::SEL_ADD,
-        layout::xalu::NUM_SELECTORS,
-    )?;
-    if program.hash16() {
-        // The width-16 socket has ONE mode, so its is-real flag is a flag.
-        flag_is_one(&g.hash, "LFM_HASH", super::p1w16_socket::cols::IS_REAL)?;
-    } else {
-        one_hot(
-            &g.hash,
-            "LFM_HASH",
-            layout::hash::MODE_C,
-            layout::hash::NUM_SELECTORS,
-        )?;
-    }
-    one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
-    one_hot(&g.keccak, "LFM_KECCAK", layout::keccak::MODE_PERM, 2)?;
-    // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
-    // one-hot run — the same shape `LFM_SELECT` and `LFM_BITDEC` have. The AIR
-    // keeps its own ungated `IS_BIT(MU)` belt-over-suspenders; this is what
-    // makes MU = 1 on every real row a checked property of the program.
-    flag_is_one(&g.blake3, "LFM_BLAKE3", layout::blake3::MU)?;
-    flag_is_one(&g.select, "LFM_SELECT", layout::select::IS_REAL)?;
-    flag_is_one(&g.bitdec, "LFM_BITDEC", layout::bitdec::IS_REAL)?;
-    flag_is_one(&g.public, "LFM_PUBLIC", layout::public::IS_REAL)?;
-    flag_is_one(&g.mux, "LEAN_MUX", layout::mux::IS_REAL)?;
-    flag_is_one(&g.cap, "LEAN_CAP", layout::cap::IS_REAL)?;
-    flag_is_one(&g.cap_read, "LEAN_CAP_READ", layout::cap_read::IS_REAL)?;
-    check_b3l_rows(&g.b3l)?;
-    check_cap_rows(g)?;
+    check_group_shapes(g, &program.instrs)?;
+    check_rows(g, program.hash16(), RowStarts::WHOLE, g.b3l.real_rows > 0)?;
 
     // Padding: everything beyond the real rows is zero.
     for (chip, group) in [
@@ -544,6 +496,109 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
     Ok(())
 }
 
+/// The cross-check of `g`'s real rows against the instruction partition of
+/// `instrs`, the instructions they were emitted from.
+pub(crate) fn check_group_shapes(
+    g: &LfmColumnGroups,
+    instrs: &[Instr],
+) -> Result<(), LfmViolation> {
+    let chip_real = |chip: &'static str, group: &ColumnGroup, count: usize| {
+        if group.real_rows == count {
+            Ok(())
+        } else {
+            Err(LfmViolation::GroupShapeMismatch { chip })
+        }
+    };
+    let counts = partition_counts(instrs);
+    chip_real("LFM_CONST", &g.const_, counts.const_)?;
+    chip_real("LFM_BALU", &g.balu, counts.balu)?;
+    chip_real("LFM_XALU", &g.xalu, counts.xalu)?;
+    chip_real("LFM_SELECT", &g.select, counts.select)?;
+    chip_real("LFM_BITDEC", &g.bitdec, counts.bitdec)?;
+    chip_real("LFM_HASH", &g.hash, counts.hash)?;
+    chip_real("LFM_KECCAK", &g.keccak, counts.keccak)?;
+    chip_real("LFM_BLAKE3", &g.blake3, counts.blake3)?;
+    chip_real("LFM_LANES", &g.lanes, counts.lanes)?;
+    chip_real("LFM_HINT", &g.hint, counts.hint)?;
+    chip_real("LFM_PUBLIC", &g.public, counts.public)?;
+    chip_real("B3L_HEAD", &g.b3l, counts.b3l)?;
+    chip_real("LEAN_MUX", &g.mux, counts.mux)?;
+    chip_real("LEAN_CAP", &g.cap, counts.cap)?;
+    chip_real("LEAN_CAP_READ", &g.cap_read, counts.cap_read)?;
+    Ok(())
+}
+
+/// Where a part of a program's rows start in the whole program's: the
+/// ordinal of its first `B3L_HEAD` row, and of its first `LEAN_CAP` row and
+/// the tag its first cap table takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RowStarts {
+    pub(crate) b3l: usize,
+    pub(crate) cap_row: usize,
+    pub(crate) cap_tag: u64,
+}
+
+impl RowStarts {
+    /// A whole program's: every row from the first.
+    pub(crate) const WHOLE: Self = Self {
+        b3l: 0,
+        cap_row: 0,
+        cap_tag: 0,
+    };
+}
+
+/// Check 5 (selectors one-hot, real flags 1) and checks 10 and 11 on the
+/// real rows of `g`, a whole program's or a part's whose rows start at
+/// `starts`, in a program whose hash rows are width-16 when `hash16` and
+/// that has lean compressions when `lean_tables`.
+pub(crate) fn check_rows(
+    g: &LfmColumnGroups,
+    hash16: bool,
+    starts: RowStarts,
+    lean_tables: bool,
+) -> Result<(), LfmViolation> {
+    // Selector one-hot / is_real flags on real rows.
+    one_hot(
+        &g.balu,
+        "LFM_BALU",
+        layout::balu::SEL_ADD,
+        layout::balu::NUM_SELECTORS,
+    )?;
+    one_hot(
+        &g.xalu,
+        "LFM_XALU",
+        layout::xalu::SEL_ADD,
+        layout::xalu::NUM_SELECTORS,
+    )?;
+    if hash16 {
+        // The width-16 socket has ONE mode, so its is-real flag is a flag.
+        flag_is_one(&g.hash, "LFM_HASH", super::p1w16_socket::cols::IS_REAL)?;
+    } else {
+        one_hot(
+            &g.hash,
+            "LFM_HASH",
+            layout::hash::MODE_C,
+            layout::hash::NUM_SELECTORS,
+        )?;
+    }
+    one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
+    one_hot(&g.keccak, "LFM_KECCAK", layout::keccak::MODE_PERM, 2)?;
+    // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
+    // one-hot run — the same shape `LFM_SELECT` and `LFM_BITDEC` have. The AIR
+    // keeps its own ungated `IS_BIT(MU)` belt-over-suspenders; this is what
+    // makes MU = 1 on every real row a checked property of the program.
+    flag_is_one(&g.blake3, "LFM_BLAKE3", layout::blake3::MU)?;
+    flag_is_one(&g.select, "LFM_SELECT", layout::select::IS_REAL)?;
+    flag_is_one(&g.bitdec, "LFM_BITDEC", layout::bitdec::IS_REAL)?;
+    flag_is_one(&g.public, "LFM_PUBLIC", layout::public::IS_REAL)?;
+    flag_is_one(&g.mux, "LEAN_MUX", layout::mux::IS_REAL)?;
+    flag_is_one(&g.cap, "LEAN_CAP", layout::cap::IS_REAL)?;
+    flag_is_one(&g.cap_read, "LEAN_CAP_READ", layout::cap_read::IS_REAL)?;
+    check_b3l_rows(&g.b3l, starts.b3l)?;
+    check_cap_rows(g, starts, lean_tables)?;
+    Ok(())
+}
+
 /// The hard ceiling on any multiplicity, independent of the per-chip
 /// accounting below and of how that accounting might drift: `2^32`, the same
 /// canonical-range shape check 8 uses on the keccak tags. Under it no
@@ -561,31 +616,38 @@ const MULT_HARD_CAP: u64 = 1 << 32;
 /// upper bound (safe), under-counting would reject honest programs, so where
 /// two receivers are mutually exclusive the count rounds up.
 fn mult_bound(g: &LfmColumnGroups, hash16: bool) -> u64 {
-    let receives_per_row: [(&ColumnGroup, u64); 15] = [
-        (&g.const_, 0),                        // reads nothing
-        (&g.balu, 3),                          // A, B, C
-        (&g.xalu, 3),                          // A, B, C
-        (&g.select, 3),                        // BIT, IN_L, IN_R
-        (&g.bitdec, 1),                        // IN
-        (&g.hash, if hash16 { 4 } else { 3 }), // IN0..IN2, or the socket's four cells
+    mult_bound_of_rows(&g.as_array().map(|group| group.real_rows), hash16)
+}
+
+/// [`mult_bound`] from each chip's real rows alone, in
+/// [`LfmColumnGroups::as_array`]'s order: all it reads.
+pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS], hash16: bool) -> u64 {
+    use super::compiler::chip;
+    let receives_per_row: [(usize, u64); 15] = [
+        (chip::CONST, 0),                         // reads nothing
+        (chip::BALU, 3),                          // A, B, C
+        (chip::XALU, 3),                          // A, B, C
+        (chip::SELECT, 3),                        // BIT, IN_L, IN_R
+        (chip::BITDEC, 1),                        // IN
+        (chip::HASH, if hash16 { 4 } else { 3 }), // IN0..IN2, or the socket's four cells
         (
-            &g.keccak,
+            chip::KECCAK,
             (layout::keccak::NUM_WORDS + layout::keccak::BLOCK_WORDS) as u64,
         ), // state + rate block
-        (&g.blake3, layout::blake3::IN_WORDS as u64), // h | m | params
-        (&g.lanes, 5),                         // the word (Unpack) or the four lanes (Pack)
-        (&g.hint, 0),                          // reads nothing
-        (&g.public, 1),                        // the published cell
+        (chip::BLAKE3, layout::blake3::IN_WORDS as u64), // h | m | params
+        (chip::LANES, 5),                         // the word (Unpack) or the four lanes (Pack)
+        (chip::HINT, 0),                          // reads nothing
+        (chip::PUBLIC, 1),                        // the published cell
         (
-            &g.b3l,
+            chip::B3L,
             (layout::b3l::DIGEST_WORDS + layout::b3l::LANE_WORDS) as u64,
         ), // h | the block
-        (&g.mux, 3),                           // BIT, IN_L, IN_R
-        (&g.cap, 1),                           // the node
-        (&g.cap_read, 2),                      // the handle, the index
+        (chip::MUX, 3),                           // BIT, IN_L, IN_R
+        (chip::CAP, 1),                           // the node
+        (chip::CAP_READ, 2),                      // the handle, the index
     ];
-    let reads = receives_per_row.iter().fold(0u64, |acc, (group, per_row)| {
-        acc.saturating_add((group.real_rows as u64).saturating_mul(*per_row))
+    let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
+        acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
     });
     reads.min(MULT_HARD_CAP - 1)
 }
@@ -597,7 +659,7 @@ fn mult_bound(g: &LfmColumnGroups, hash16: bool) -> u64 {
 /// check 5 pins to 1. Every other receive gate is likewise a selector already
 /// pinned to `{0,1}` on real rows by check 5 and to 0 on padding rows by
 /// check 6 — the send gates listed here are the only unbounded ones.
-fn mult_columns(
+pub(crate) fn mult_columns(
     g: &LfmColumnGroups,
     hash16: bool,
 ) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
@@ -675,15 +737,18 @@ fn mult_columns(
 /// chain, as `LFM_KECCAK`'s tag binds a request to its reply: two equal tags
 /// would let a prover swap two compressions' round rows. It is the row
 /// ordinal + 1 by construction ([`layout::b3l::tag_for_row`]); this is what
-/// makes that a checked property of the program.
-fn check_b3l_rows(group: &ColumnGroup) -> Result<(), LfmViolation> {
+/// makes that a checked property of the program. `group` holds the rows
+/// from the program's row `first` on.
+fn check_b3l_rows(group: &ColumnGroup, first: usize) -> Result<(), LfmViolation> {
     use layout::b3l as l;
     const CHIP: &str = "B3L_HEAD";
     let at = |row: usize, col: usize| GoldilocksField::canonical(group.at(row, col).value());
     flag_is_one(group, CHIP, l::MU)?;
     one_hot(group, CHIP, l::MLANES, 2)?;
-    for row in 0..group.real_rows {
+    for local in 0..group.real_rows {
+        let row = first + local;
         let bad = || LfmViolation::MalformedB3lRow { row };
+        let at = |_: usize, col: usize| at(local, col);
         if at(row, l::TAG) != l::tag_for_row(row) {
             return Err(bad());
         }
@@ -710,18 +775,26 @@ fn check_b3l_rows(group: &ColumnGroup) -> Result<(), LfmViolation> {
 /// (whatever the instruction list says): tables tagged `0, 1, …` in row order,
 /// each table's rows indexed `0, 1, …`, at most `2^32` nodes a table, the
 /// handle's write on a table's index-0 row only. So `(tag, index)` is unique
-/// to a row. And cap rows only beside lean compressions.
-fn check_cap_rows(g: &LfmColumnGroups) -> Result<(), LfmViolation> {
+/// to a row. And cap rows only beside lean compressions (`lean_tables`: the
+/// program has them). `g` holds the rows from `starts` on.
+fn check_cap_rows(
+    g: &LfmColumnGroups,
+    starts: RowStarts,
+    lean_tables: bool,
+) -> Result<(), LfmViolation> {
     use layout::cap as l;
-    if (g.cap.real_rows > 0 || g.cap_read.real_rows > 0) && g.b3l.real_rows == 0 {
+    if (g.cap.real_rows > 0 || g.cap_read.real_rows > 0) && !lean_tables {
         return Err(LfmViolation::CapWithoutLeanTables);
     }
     let at = |row: usize, col: usize| GoldilocksField::canonical(g.cap.at(row, col).value());
-    let (mut tag, mut index) = (0u64, 0u64);
-    for row in 0..g.cap.real_rows {
+    // A part's rows open on a table's first row, tagged by the tables before.
+    let (mut tag, mut index) = (starts.cap_tag, 0u64);
+    for local in 0..g.cap.real_rows {
+        let row = starts.cap_row + local;
         let bad = || LfmViolation::MalformedCapRow { row };
+        let at = |_: usize, col: usize| at(local, col);
         let (t, i) = (at(row, l::TAG), at(row, l::INDEX));
-        if row > 0 && i == 0 {
+        if local > 0 && i == 0 {
             // A new table: the next tag.
             tag += 1;
             index = 0;
@@ -752,7 +825,16 @@ fn check_cap_rows(g: &LfmColumnGroups) -> Result<(), LfmViolation> {
 ///
 /// Padding rows are skipped: check 6 already pins them to all-zero.
 fn check_mult_ranges(g: &LfmColumnGroups, hash16: bool) -> Result<(), LfmViolation> {
-    let bound = mult_bound(g, hash16);
+    check_mult_ranges_under(g, hash16, mult_bound(g, hash16))
+}
+
+/// [`check_mult_ranges`] under the bound `bound`, the whole program's
+/// ([`mult_bound`]), on `g`, the program's rows or a part's.
+pub(crate) fn check_mult_ranges_under(
+    g: &LfmColumnGroups,
+    hash16: bool,
+    bound: u64,
+) -> Result<(), LfmViolation> {
     for (chip, group, cols) in mult_columns(g, hash16) {
         for row in 0..group.real_rows {
             for &col in &cols {
@@ -805,7 +887,7 @@ fn flag_is_one(group: &ColumnGroup, chip: &'static str, col: usize) -> Result<()
     Ok(())
 }
 
-struct PartitionCounts {
+pub(crate) struct PartitionCounts {
     const_: usize,
     balu: usize,
     xalu: usize,

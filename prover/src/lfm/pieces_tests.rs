@@ -1,0 +1,811 @@
+//! Level 1 in pieces against the whole program ([`super::pieces`]).
+//!
+//! The default fixture's level-1 program is emitted part by part (the
+//! front, each group, the tail), cut into pieces at the parts, each piece's
+//! reads recounted from its instructions as one builder counts them; then
+//! - every digested table's columns folded from the pieces equal the whole
+//!   program's columns evaluated at the same points, at seeded random points
+//!   and with the chip cut lowered so pieces straddle tables;
+//! - every mutant the whole program's admission refuses, the pieces refuse
+//!   by the same check (by its kind: writes, reads, counts, rows, bounds,
+//!   arena), and the pieces' own rules refuse a wrong start, a misplaced
+//!   piece and an undeclared later read; a cross-piece count added at
+//!   another row is refused by the comparison alone.
+
+use std::collections::BTreeMap;
+
+use crate::tables::types::{FE, FEE, GoldilocksField};
+
+use super::builder::LfmProgramSource;
+use super::compiler::{LfmProgram, NUM_CHIPS, chip, chip_rows_of, compile};
+use super::instr::{Addr, Instr};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, level_rounds};
+use super::pieces::{
+    Joiner, LevelFrame, PieceStart, Refusal, SealedPiece, consume, row_faults::RowFault,
+};
+use super::validator::{LfmViolation, validate};
+use super::whir_block::{ClosedPart, WhirBlockPlan};
+use super::wlfm::{ProgramRows, WlfmFamily, table_rows, wlfm_chunk_log};
+
+/// The closed program emitted part by part: the whole program's source
+/// (finished: its select pass made), each part's instructions as emitted
+/// (before it), and each part's declared cells.
+struct Parts {
+    source: LfmProgramSource,
+    raw: Vec<Vec<Instr>>,
+    declared: Vec<Vec<u64>>,
+    b3_lean: bool,
+}
+
+fn parts_of(plan: &WhirBlockPlan) -> Parts {
+    let mut b = plan.closed_block_builder();
+    let b3_lean = b.b3_lean();
+    let mut raw = Vec::new();
+    let mut declared = Vec::new();
+    let mut at = 0usize;
+    plan.emit_closed_block_parts(&mut b, |b, part| {
+        raw.push(b.instrs()[at..].to_vec());
+        at = b.instrs().len();
+        declared.push(match part {
+            ClosedPart::Group { outputs, .. } => outputs
+                .iter()
+                .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+                .collect(),
+            ClosedPart::Front | ClosedPart::Tail => Vec::new(),
+        });
+        Ok(())
+    })
+    .expect("the parts emit");
+    Parts {
+        source: b.finish(),
+        raw,
+        declared,
+        b3_lean,
+    }
+}
+
+/// Pieces of the parts' instructions: each one's addresses (dense, in
+/// order), and its reads recounted as the builder counts them, its own by
+/// address and those below it by cell.
+fn split(raw: &[Vec<Instr>]) -> Vec<SealedPiece> {
+    let mut first = 0u64;
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    for instrs in raw {
+        let mut writes = 0u64;
+        for i in instrs {
+            buf.clear();
+            i.writes_into(&mut buf);
+            writes += buf.len() as u64;
+        }
+        let end = first + writes;
+        let mut reads = vec![0u64; writes as usize];
+        let mut outside: BTreeMap<u64, u64> = BTreeMap::new();
+        for i in instrs {
+            buf.clear();
+            i.reads_into(&mut buf);
+            for &Addr(r) in &buf {
+                if r >= first {
+                    reads[(r - first) as usize] += 1;
+                } else {
+                    *outside.entry(r).or_insert(0) += 1;
+                }
+            }
+        }
+        out.push(SealedPiece {
+            first_addr: first,
+            end_addr: end,
+            instrs: instrs.clone(),
+            reads,
+            outside: outside.into_iter().collect(),
+        });
+        first = end;
+    }
+    out
+}
+
+/// Each piece's start in the whole program (its select pass made).
+fn starts_of(program: &LfmProgram, raw: &[Vec<Instr>]) -> Vec<PieceStart> {
+    let mut start = PieceStart::default();
+    let mut at = 0usize;
+    let mut out = Vec::new();
+    for part in raw {
+        out.push(start);
+        for i in &program.instrs[at..at + part.len()] {
+            let (c, n) = chip_rows_of(i);
+            start.rows[c] += n;
+            if matches!(i, Instr::CapTable(_)) {
+                start.cap_tables += 1;
+            }
+        }
+        at += part.len();
+    }
+    out
+}
+
+/// Seeded points, one a table with instruction columns, of its height.
+fn points_for(num_vars: &[u8], counts: &[usize], seed: u64) -> Vec<Vec<FEE>> {
+    let mut state = seed | 1;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        FE::from(state >> 1)
+    };
+    num_vars
+        .iter()
+        .zip(counts)
+        .filter(|(_, c)| **c > 0)
+        .map(|(&n, _)| (0..n).map(|_| FEE::new([next(), next(), next()])).collect())
+        .collect()
+}
+
+/// The whole program, its pieces and what checking them needs.
+struct Fixture {
+    parts: Parts,
+    program: LfmProgram,
+    pieces: Vec<SealedPiece>,
+    starts: Vec<PieceStart>,
+    rows: ProgramRows,
+    counts: Vec<usize>,
+    num_vars: Vec<u8>,
+    evaluated: Vec<Vec<multilinear::mle::Mle<GoldilocksField>>>,
+}
+
+fn fixture() -> Fixture {
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let parts = parts_of(&plan);
+    let source = LfmProgramSource {
+        instrs: parts.source.instrs.clone(),
+        num_addrs: parts.source.num_addrs,
+        read_counts: parts.source.read_counts.clone(),
+        arena_schema: parts.source.arena_schema.clone(),
+        public_len: parts.source.public_len,
+    };
+    let program = compile(source);
+    validate(&program).expect("the whole program is admissible");
+    let closed = plan.closed_block_program().expect("the closed program");
+    assert_eq!(
+        super::whir_chain_tests::program_digest(&program),
+        super::whir_chain_tests::program_digest(&closed),
+        "the parts are the closed program's stream"
+    );
+    drop(closed);
+    let pieces = split(&parts.raw);
+    // The recount is the builder's: each cell's reads, its piece's and the
+    // later pieces', are the builder's count.
+    let mut total = vec![0u64; program.num_addrs as usize];
+    for p in &pieces {
+        for (k, &n) in p.reads.iter().enumerate() {
+            total[p.first_addr as usize + k] += n;
+        }
+        for &(a, n) in &p.outside {
+            total[a as usize] += n;
+        }
+    }
+    assert_eq!(
+        total, parts.source.read_counts,
+        "the recount is the builder's"
+    );
+    let starts = starts_of(&program, &parts.raw);
+    let rows = ProgramRows::of(&program);
+    let copy = compile(LfmProgramSource {
+        instrs: parts.source.instrs.clone(),
+        num_addrs: parts.source.num_addrs,
+        read_counts: parts.source.read_counts.clone(),
+        arena_schema: parts.source.arena_schema.clone(),
+        public_len: parts.source.public_len,
+    });
+    let level = build_level_bound(
+        copy,
+        WlfmFamily::B3,
+        level_rounds(&plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+    .expect("level 1 builds");
+    let a = level.build.artifacts;
+    Fixture {
+        parts,
+        program,
+        pieces,
+        starts,
+        rows,
+        counts: a.counts,
+        num_vars: a.table_num_vars,
+        evaluated: a.evaluated,
+    }
+}
+
+impl Fixture {
+    fn frame(&self, points: &[Vec<FEE>]) -> LevelFrame {
+        let (tables, _, _) = table_rows(&self.rows, wlfm_chunk_log());
+        LevelFrame::new(
+            tables,
+            &self.counts,
+            points,
+            self.rows.real,
+            self.program.hash16(),
+            self.parts.b3_lean,
+        )
+        .expect("the frame")
+    }
+
+    /// The pieces checked and joined: each table's column sums.
+    fn run(
+        &self,
+        pieces: &[SealedPiece],
+        starts: &[PieceStart],
+        declared: &[Vec<u64>],
+        frame: &LevelFrame,
+    ) -> Result<Vec<Vec<FEE>>, Refusal> {
+        self.run_tampered(pieces, starts, declared, frame, &|_, _| {})
+    }
+
+    /// [`Self::run`] with each piece's output passed through `tamper`
+    /// before the join takes it (a join that misreads a piece).
+    fn run_tampered(
+        &self,
+        pieces: &[SealedPiece],
+        starts: &[PieceStart],
+        declared: &[Vec<u64>],
+        frame: &LevelFrame,
+        tamper: &dyn Fn(usize, &mut super::pieces::PieceOut),
+    ) -> Result<Vec<Vec<FEE>>, Refusal> {
+        let mut join = Joiner::new();
+        for k in 1..pieces.len() {
+            let mut out = consume(pieces[k].clone(), &starts[k], frame, &declared[k], &[])?;
+            tamper(k, &mut out);
+            join.add(out, &starts[k])?;
+        }
+        join.finish(
+            pieces[0].clone(),
+            &starts[0],
+            frame,
+            self.program.num_addrs,
+            &self.program.arena_schema.lens,
+        )
+    }
+
+    /// The whole program's columns at `points`, one a table with columns.
+    fn whole(&self, points: &[Vec<FEE>]) -> Vec<Vec<FEE>> {
+        let mut points = points.iter();
+        self.counts
+            .iter()
+            .enumerate()
+            .map(|(t, &c)| {
+                if c == 0 {
+                    return Vec::new();
+                }
+                let point = points.next().expect("a point");
+                multilinear::mle::Mle::evaluate_all_on_host(&self.evaluated[t], point)
+                    .expect("the whole columns")
+            })
+            .collect()
+    }
+}
+
+/// ★ Test 1: every digested table's columns, folded from the pieces and
+/// joined, are the whole program's at three seeded random points a table,
+/// and again with the chip cut lowered to 2^12 rows (each large chip cut
+/// into many tables, pieces straddling them). The pieces' rows by chip are
+/// the whole program's.
+#[test]
+fn level_1_in_pieces_is_the_whole_program_at_every_point() {
+    let f = fixture();
+    assert!(f.pieces.len() >= 3, "a front, groups and a tail");
+    for seed in [1u64, 2, 3] {
+        let points = points_for(&f.num_vars, &f.counts, seed);
+        let frame = f.frame(&points);
+        let got = f
+            .run(&f.pieces, &f.starts, &f.parts.declared, &frame)
+            .expect("the honest pieces are admitted");
+        let want = f.whole(&points);
+        for (t, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "seed {seed}: table {t}'s columns");
+        }
+    }
+    // The chip cut lowered: the whole program rebuilt under it.
+    let _cut = super::wlfm::test_format::set_chunk_log(12);
+    let low = fixture();
+    assert!(
+        low.counts.len() > f.counts.len(),
+        "the lowered cut makes more tables ({} against {})",
+        low.counts.len(),
+        f.counts.len()
+    );
+    let points = points_for(&low.num_vars, &low.counts, 7);
+    let frame = low.frame(&points);
+    let got = low
+        .run(&low.pieces, &low.starts, &low.parts.declared, &frame)
+        .expect("the honest pieces are admitted under the lowered cut");
+    assert_eq!(got, low.whole(&points), "every table under the lowered cut");
+}
+
+/// The kind of check a refusal is: the validator's, by what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Write,
+    Read,
+    Count,
+    Rows,
+    Bound,
+    Arena,
+    /// A rule of the pieces alone (a start, a tiling, an undeclared read).
+    Join,
+}
+
+fn kind_of_violation(v: &LfmViolation) -> Kind {
+    use LfmViolation as V;
+    match v {
+        V::DoubleWrite { .. } => Kind::Write,
+        V::ReadOfUnwritten { .. } | V::AddressOutOfRange { .. } | V::CyclicRead { .. } => {
+            Kind::Read
+        }
+        V::MultMismatch { .. }
+        | V::CompressSlotNotPlaceholder { .. }
+        | V::MixedHashWidths { .. } => Kind::Count,
+        V::NonOneHotSelector { .. }
+        | V::DirtyPadding { .. }
+        | V::GroupShapeMismatch { .. }
+        | V::MalformedB3lRow { .. }
+        | V::MalformedCapRow { .. }
+        | V::CapWithoutLeanTables
+        | V::DuplicateKeccakTag { .. }
+        | V::MalformedKeccakTag { .. } => Kind::Rows,
+        V::MultOutOfRange { .. } => Kind::Bound,
+        V::ArenaOutOfBounds { .. } => Kind::Arena,
+    }
+}
+
+fn kind_of(r: &Refusal) -> Kind {
+    match r {
+        Refusal::Admission(v) => kind_of_violation(v),
+        Refusal::Piece(why) if why.contains("a write of address") => Kind::Write,
+        Refusal::Piece(why) if why.contains("a read of address") => Kind::Read,
+        Refusal::Piece(why) if why.contains("the builder's reads") => Kind::Count,
+        Refusal::Piece(_) => Kind::Join,
+    }
+}
+
+/// The whole program's verdict on `source`: the compiler's tripwires (a
+/// write twice, a read never written) or the validator's refusal, by kind.
+fn whole_verdict(
+    source: LfmProgramSource,
+    row: Option<(usize, usize, usize, u64)>,
+) -> Option<Kind> {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut program = compile(source);
+        if let Some((c, row, col, value)) = row {
+            let mut groups = program.groups.as_array().map(Clone::clone);
+            let g = &mut groups[c];
+            let w = g.width;
+            g.data[row * w + col] = FE::from(value);
+            program.groups = super::compiler::LfmColumnGroups::from_array(groups);
+        }
+        validate(&program)
+    }));
+    match r {
+        Ok(Ok(())) => None,
+        Ok(Err(v)) => Some(kind_of_violation(&v)),
+        Err(panic) => {
+            let why = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            Some(if why.contains("written twice") {
+                Kind::Write
+            } else {
+                Kind::Read
+            })
+        }
+    }
+}
+
+/// A change to the whole program's source.
+type SourceEdit = Box<dyn Fn(&mut LfmProgramSource)>;
+/// A change to the pieces.
+type PiecesEdit = Box<dyn Fn(&mut Vec<SealedPiece>)>;
+
+/// One mutant: its name, what it does to the whole program's source and
+/// rows, and to the pieces.
+struct Mutant {
+    name: &'static str,
+    source: SourceEdit,
+    pieces: PiecesEdit,
+    /// A row cell changed: `(piece, chip, the piece's row, column, value)`.
+    row: Option<(usize, usize, usize, usize, u64)>,
+}
+
+/// The `n`th instruction of piece `k` matching `pick`, by its index in the
+/// piece.
+fn nth(pieces: &[SealedPiece], k: usize, n: usize, pick: impl Fn(&Instr) -> bool) -> usize {
+    pieces[k]
+        .instrs
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| pick(i))
+        .nth(n)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("piece {k} has an instruction to mutate"))
+}
+
+fn is_balu(i: &Instr) -> bool {
+    matches!(i, Instr::BaseAlu { .. })
+}
+
+/// ★ Test 3: each mutant the whole program's admission refuses (or its
+/// compiler's tripwires), the pieces refuse by the same kind of check, and
+/// the honest program both admit. Then the pieces' own rules: a wrong start,
+/// a misplaced piece, an undeclared later read, each refused; and a
+/// cross-piece count added at another row is refused by the comparison
+/// alone (its sums are not the whole program's).
+#[test]
+fn each_admission_check_refuses_in_pieces_as_in_the_whole_program() {
+    let f = fixture();
+    let points = points_for(&f.num_vars, &f.counts, 11);
+    let frame = f.frame(&points);
+    let pieces = &f.pieces;
+    let k = 1usize;
+    let last_group = pieces.len() - 2;
+    let offset = |p: usize| -> usize { f.parts.raw[..p].iter().map(Vec::len).sum() };
+    let first = |p: usize| pieces[p].first_addr;
+    // Instructions to mutate, located once.
+    let b0 = nth(pieces, k, 0, is_balu);
+    let b1 = nth(pieces, k, 1, is_balu);
+    let out_of = |i: &Instr| -> u64 {
+        let mut w = Vec::new();
+        i.writes_into(&mut w);
+        w[0].0
+    };
+    // A cell of piece k read inside piece k and nowhere else.
+    let local_cell = (0..pieces[k].reads.len())
+        .find(|&j| {
+            let a = first(k) + j as u64;
+            pieces[k].reads[j] > 0
+                && pieces
+                    .iter()
+                    .all(|p| p.outside.iter().all(|&(b, _)| b != a))
+        })
+        .map(|j| first(k) + j as u64)
+        .expect("a local cell");
+    // A front cell read by piece k.
+    let front_cell = pieces[k]
+        .outside
+        .iter()
+        .find(|&&(a, _)| a < first(1))
+        .expect("a front read")
+        .0;
+    // A constant of piece k read by a later piece, and that piece.
+    let (const_cell, const_reader) = (k + 1..pieces.len())
+        .find_map(|r| {
+            pieces[r].outside.iter().find_map(|&(a, _)| {
+                ((first(k)..pieces[k].end_addr).contains(&a)
+                    && pieces[k]
+                        .instrs
+                        .iter()
+                        .any(|i| matches!(i, Instr::Const { out, .. } if out.0 == a)))
+                .then_some((a, r))
+            })
+        })
+        .expect("a constant read by a later piece");
+    let tail = pieces.len() - 1;
+    let declared_cell = f.parts.declared[k][0];
+    let first_hint = |p: usize| nth(pieces, p, 0, |i| matches!(i, Instr::Hint { .. }));
+    let arena_len = f.program.arena_schema.lens[0];
+
+    let set_operand_a = |i: &mut Instr, to: u64| {
+        if let Instr::BaseAlu { a, .. } = i {
+            *a = Addr(to);
+        }
+    };
+    let set_out = |i: &mut Instr, to: u64| {
+        if let Instr::BaseAlu { out, .. } = i {
+            *out = Addr(to);
+        }
+    };
+    let set_hint = |i: &mut Instr, to: u32| {
+        if let Instr::Hint { index, .. } = i {
+            *index = to;
+        }
+    };
+    let bump = |p: &mut SealedPiece, a: u64, d: i64| {
+        if a >= p.first_addr {
+            let r = &mut p.reads[(a - p.first_addr) as usize];
+            *r = r.checked_add_signed(d).expect("a count");
+        } else {
+            let e = p
+                .outside
+                .iter_mut()
+                .find(|e| e.0 == a)
+                .expect("an outside read");
+            e.1 = e.1.checked_add_signed(d).expect("a count");
+        }
+    };
+    let b0_out = out_of(&pieces[k].instrs[b0]);
+    let b1_out = out_of(&pieces[k].instrs[b1]);
+    let next_piece_cell = first(k + 1) + 1;
+    // A written cell of piece k before `b1`, other than its first operand.
+    let b1_a = match &pieces[k].instrs[b1] {
+        Instr::BaseAlu { a, .. } => a.0,
+        _ => unreachable!("a base ALU row"),
+    };
+    let moved_to = if first(k) != b1_a {
+        first(k)
+    } else {
+        first(k) + 1
+    };
+    assert!(
+        moved_to < b1_out,
+        "the moved read stays below its instruction"
+    );
+    let num_addrs = f.program.num_addrs;
+    let ok = offset(k);
+    let mut mutants: Vec<Mutant> = vec![
+        Mutant {
+            name: "a write twice inside a piece",
+            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], b0_out)),
+            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], b0_out)),
+            row: None,
+        },
+        Mutant {
+            name: "a write of a front cell from a group",
+            source: Box::new(move |s| set_out(&mut s.instrs[ok + b1], 0)),
+            pieces: Box::new(move |p| set_out(&mut p[k].instrs[b1], 0)),
+            row: None,
+        },
+        Mutant {
+            name: "a read of a never-written address",
+            source: Box::new(move |s| set_operand_a(&mut s.instrs[ok + b1], num_addrs + 10)),
+            pieces: Box::new(move |p| set_operand_a(&mut p[k].instrs[b1], num_addrs + 10)),
+            row: None,
+        },
+        Mutant {
+            name: "a read of a later piece's cell",
+            source: Box::new(move |s| set_operand_a(&mut s.instrs[ok + b1], next_piece_cell)),
+            pieces: Box::new(move |p| set_operand_a(&mut p[k].instrs[b1], next_piece_cell)),
+            row: None,
+        },
+        Mutant {
+            name: "an operand at its own output",
+            source: Box::new(move |s| set_operand_a(&mut s.instrs[ok + b1], b1_out)),
+            pieces: Box::new(move |p| set_operand_a(&mut p[k].instrs[b1], b1_out)),
+            row: None,
+        },
+        Mutant {
+            name: "a read moved to another cell",
+            source: Box::new(move |s| set_operand_a(&mut s.instrs[ok + b1], moved_to)),
+            pieces: Box::new(move |p| set_operand_a(&mut p[k].instrs[b1], moved_to)),
+            row: None,
+        },
+        Mutant {
+            name: "a local cell's count raised",
+            source: Box::new(move |s| s.read_counts[local_cell as usize] += 1),
+            pieces: Box::new(move |p| bump(&mut p[k], local_cell, 1)),
+            row: None,
+        },
+        Mutant {
+            name: "a local cell's count lowered",
+            source: Box::new(move |s| s.read_counts[local_cell as usize] -= 1),
+            pieces: Box::new(move |p| bump(&mut p[k], local_cell, -1)),
+            row: None,
+        },
+        Mutant {
+            name: "a front cell's count raised",
+            source: Box::new(move |s| s.read_counts[front_cell as usize] += 1),
+            pieces: Box::new(move |p| bump(&mut p[0], front_cell, 1)),
+            row: None,
+        },
+        Mutant {
+            name: "a front cell's count raised by a later piece's builder",
+            source: Box::new(move |s| s.read_counts[front_cell as usize] += 1),
+            pieces: Box::new(move |p| bump(&mut p[k], front_cell, 1)),
+            row: None,
+        },
+        Mutant {
+            name: "an earlier piece's constant's count raised",
+            source: Box::new(move |s| s.read_counts[const_cell as usize] += 1),
+            pieces: Box::new(move |p| bump(&mut p[k], const_cell, 1)),
+            row: None,
+        },
+        Mutant {
+            name: "an earlier piece's constant's count lowered by its reader's builder",
+            source: Box::new(move |s| s.read_counts[const_cell as usize] -= 1),
+            pieces: Box::new(move |p| bump(&mut p[const_reader], const_cell, -1)),
+            row: None,
+        },
+        Mutant {
+            name: "a declared cell's count raised by the tail's builder",
+            source: Box::new(move |s| s.read_counts[declared_cell as usize] += 1),
+            pieces: Box::new(move |p| bump(&mut p[tail], declared_cell, 1)),
+            row: None,
+        },
+        Mutant {
+            name: "a hint past the arena in the first group",
+            source: {
+                let at = offset(k) + first_hint(k);
+                Box::new(move |s| set_hint(&mut s.instrs[at], arena_len))
+            },
+            pieces: {
+                let at = first_hint(k);
+                Box::new(move |p| set_hint(&mut p[k].instrs[at], arena_len))
+            },
+            row: None,
+        },
+        Mutant {
+            name: "a hint past the arena in the last group",
+            source: {
+                let at = offset(last_group) + first_hint(last_group);
+                Box::new(move |s| set_hint(&mut s.instrs[at], arena_len))
+            },
+            pieces: {
+                let at = first_hint(last_group);
+                Box::new(move |p| set_hint(&mut p[last_group].instrs[at], arena_len))
+            },
+            row: None,
+        },
+        Mutant {
+            name: "a selector cell changed",
+            source: Box::new(|_| {}),
+            pieces: Box::new(|_| {}),
+            row: Some((k, chip::BALU, 0, super::layout::balu::SEL_ADD, 2)),
+        },
+        Mutant {
+            name: "a multiplicity of 2^32 in a row",
+            source: Box::new(|_| {}),
+            pieces: Box::new(|_| {}),
+            row: Some((k, chip::XALU, 0, super::layout::xalu::MULT, 1 << 32)),
+        },
+    ];
+    if f.starts[k + 1].rows[chip::B3L] < f.rows.real[chip::B3L] {
+        mutants.push(Mutant {
+            name: "a lean head tag wrong in a later piece",
+            source: Box::new(|_| {}),
+            pieces: Box::new(|_| {}),
+            row: Some((k + 1, chip::B3L, 0, super::layout::b3l::TAG, 0)),
+        });
+    }
+    if f.starts[k + 1].rows[chip::MUX] < f.rows.real[chip::MUX] {
+        mutants.push(Mutant {
+            name: "a real flag cleared",
+            source: Box::new(|_| {}),
+            pieces: Box::new(|_| {}),
+            row: Some((k + 1, chip::MUX, 0, super::layout::mux::IS_REAL, 0)),
+        });
+    }
+    let mut table = Vec::new();
+    for m in &mutants {
+        let mut source = LfmProgramSource {
+            instrs: f.parts.source.instrs.clone(),
+            num_addrs: f.parts.source.num_addrs,
+            read_counts: f.parts.source.read_counts.clone(),
+            arena_schema: f.parts.source.arena_schema.clone(),
+            public_len: f.parts.source.public_len,
+        };
+        (m.source)(&mut source);
+        let whole_row = m
+            .row
+            .map(|(p, c, r, col, v)| (c, f.starts[p].rows[c] + r, col, v));
+        let whole = whole_verdict(source, whole_row);
+        let mut mutated = pieces.clone();
+        (m.pieces)(&mut mutated);
+        let run = || f.run(&mutated, &f.starts, &f.parts.declared, &frame);
+        let got = match m.row {
+            Some((p, c, r, col, value)) => super::pieces::row_faults::with(
+                RowFault {
+                    first_addr: pieces[p].first_addr,
+                    chip: c,
+                    row: r,
+                    col,
+                    value,
+                },
+                run,
+            ),
+            None => run(),
+        };
+        let piece = got.as_ref().err().map(kind_of);
+        println!(
+            "PIECES MUTANT {}: whole {whole:?} · pieces {piece:?} ({})",
+            m.name,
+            got.as_ref()
+                .err()
+                .map_or("ADMITTED".to_string(), Refusal::text)
+        );
+        table.push((m.name, whole, piece));
+    }
+    for (name, whole, piece) in &table {
+        assert!(whole.is_some(), "{name}: the whole program refuses it");
+        assert_eq!(whole, piece, "{name}: refused by the same kind of check");
+    }
+
+    // The pieces' own rules.
+    let refused = |pieces: &[SealedPiece], starts: &[PieceStart], declared: &[Vec<u64>]| {
+        f.run(pieces, starts, declared, &frame)
+            .err()
+            .map(|r| (kind_of(&r), r.text()))
+    };
+    let mut starts = f.starts.clone();
+    starts[k].rows[chip::XALU] += 1;
+    let wrong_start = refused(pieces, &starts, &f.parts.declared);
+    println!("PIECES RULE a wrong start: {wrong_start:?}");
+    assert_eq!(wrong_start.map(|r| r.0), Some(Kind::Join), "a wrong start");
+    let mut starts = f.starts.clone();
+    starts.swap(k, k + 1);
+    let misplaced = refused(pieces, &starts, &f.parts.declared);
+    println!("PIECES RULE a piece checked from another's start: {misplaced:?}");
+    assert!(misplaced.is_some(), "a misplaced piece");
+    let mut shifted = pieces.clone();
+    shifted[k].first_addr += 1;
+    shifted[k].end_addr += 1;
+    let untiled = refused(&shifted, &f.starts, &f.parts.declared);
+    println!("PIECES RULE a piece at other addresses: {untiled:?}");
+    assert!(untiled.is_some(), "a piece at other addresses");
+    let mut declared = f.parts.declared.clone();
+    declared[k].remove(0);
+    let undeclared = refused(pieces, &f.starts, &declared);
+    println!("PIECES RULE a later read of an undeclared cell: {undeclared:?}");
+    assert!(
+        undeclared
+            .as_ref()
+            .is_some_and(|r| r.0 == Kind::Join && r.1.contains("neither a constant nor declared")),
+        "an undeclared later read"
+    );
+    // A cross-piece count added at another row: the comparison alone. The
+    // join reads piece k's declared cell's count one row down.
+    let honest = f
+        .run(pieces, &f.starts, &f.parts.declared, &frame)
+        .expect("honest");
+    let moved = f.run_tampered(pieces, &f.starts, &f.parts.declared, &frame, &|p, out| {
+        if p == k
+            && let Some((at, _)) = out.declared.get_mut(&declared_cell)
+        {
+            at.row += 1;
+        }
+    });
+    match moved {
+        Ok(sums) => {
+            println!("PIECES RULE a cross-piece count at another row: admitted, sums differ");
+            assert_ne!(sums, honest, "the comparison sees a count at another row");
+        }
+        Err(r) => panic!(
+            "a count at another row is the comparison's to refuse: {}",
+            r.text()
+        ),
+    }
+}
+
+/// The pieces' rows by chip add up to the whole program's.
+#[test]
+fn the_pieces_rows_are_the_whole_programs() {
+    let f = fixture();
+    let mut rows = [0usize; NUM_CHIPS];
+    let points = points_for(&f.num_vars, &f.counts, 5);
+    let frame = f.frame(&points);
+    for k in 1..f.pieces.len() {
+        let out = consume(
+            f.pieces[k].clone(),
+            &f.starts[k],
+            &frame,
+            &f.parts.declared[k],
+            &[],
+        )
+        .expect("a piece");
+        for (r, n) in rows.iter_mut().zip(out.rows) {
+            *r += n;
+        }
+        if k + 1 < f.starts.len() {
+            let next = f.starts[k + 1];
+            for c in 0..NUM_CHIPS {
+                assert_eq!(
+                    f.starts[k].rows[c] + out.rows[c],
+                    next.rows[c],
+                    "piece {k} chip {c}"
+                );
+            }
+        }
+    }
+    assert!(rows.iter().zip(f.rows.real).all(|(r, w)| *r <= w));
+}
