@@ -2,6 +2,7 @@
 //! `verify-block` refuse every format word in their environment
 //! (`prover::lfm::levels::default_block_refused_words`) by name, before they
 //! read a file. The tree pipeline's own refusals are `block_banner.rs`'s.
+//! Both commands run the block's production posture, as the tree's do.
 
 use prover::lfm::levels::default_block_refused_words;
 use std::process::Command;
@@ -57,5 +58,33 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
                 "{name} under {word}: refused before any file is read\n{stderr}"
             );
         }
+    }
+}
+
+/// The default block commands run the block's production posture (as the
+/// tree pipeline's do): the `BLOCK POSTURE SET` line is on stderr before the
+/// missing file fails the command.
+#[test]
+fn the_default_block_commands_run_the_posture() {
+    let dir = tempfile::tempdir().expect("a scratch directory");
+    let missing = dir.path().join("missing");
+    let missing = missing.to_str().expect("a UTF-8 path");
+    let proof = dir.path().join("block.proof");
+    let proof = proof.to_str().expect("a UTF-8 path");
+    for args in [
+        vec!["prove-block", missing, "-o", proof],
+        vec!["verify-block", missing, missing],
+    ] {
+        let (ok, stderr) = run(&args, &[]);
+        assert!(!ok, "{}: a missing file fails the command", args[0]);
+        let posture = stderr
+            .find("BLOCK POSTURE SET")
+            .unwrap_or_else(|| panic!("{}: the posture line\n{stderr}", args[0]));
+        let read = stderr.find("Failed to read").expect("the missing file");
+        assert!(
+            posture < read,
+            "{}: the posture comes first\n{stderr}",
+            args[0]
+        );
     }
 }

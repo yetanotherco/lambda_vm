@@ -685,16 +685,17 @@ fn main() -> ExitCode {
         eprintln!("{e}");
         return ExitCode::FAILURE;
     }
-    // Still single-threaded here: clap and env_logger spawn nothing.
+    // Still single-threaded here: clap and env_logger spawn nothing. Both
+    // block pipelines run the posture: on the default one it bounds a long
+    // process's memory (the precomputed-tree cache, the WHIR retention, the
+    // tables proved at once) and changes no format (a cache miss rebuilds the
+    // same tree; the grind words change how a nonce is searched for, not what
+    // is checked); measured, it moves no time.
     if matches!(
         cli.command,
-        Commands::ProveBlock {
-            pipeline: BlockPipeline::Tree,
-            ..
-        } | Commands::VerifyBlock {
-            pipeline: BlockPipeline::Tree,
-            ..
-        } | Commands::ProveBlockBase { .. }
+        Commands::ProveBlock { .. }
+            | Commands::VerifyBlock { .. }
+            | Commands::ProveBlockBase { .. }
     ) {
         // SAFETY: no thread but this one exists yet.
         for line in unsafe { apply_posture() } {

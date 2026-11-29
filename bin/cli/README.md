@@ -127,11 +127,13 @@ the heap (which ends at `0xC000_0000`) before hashing anything. A guest that has
 reach it once the input is larger than about 16 MiB (the input is mapped at `0xFF00_0000`); such a run needs
 `--pipeline tree`.
 
-With `--pipeline tree`, the command runs the tree's production posture. Every knob in `POSTURE`
+Both pipelines run the block's production posture. Every knob in `POSTURE`
 (`prover/src/lfm/whir_block_tree.rs`) that the
 environment leaves unset is set to its posture value: the table parallelism, the WHIR retention, the tree cache cap,
 the executor schedule and the grind search. The `BLOCK POSTURE` lines on stderr
-say what was set and what came from the environment. The binary compiles in jemalloc's never-purge posture. The tree's
+say what was set and what came from the environment. On the default pipeline the posture bounds a long process's
+memory (the precomputed-tree cache, the WHIR retention, the tables proved at once); it changes no format and,
+measured, no time. The binary compiles in jemalloc's never-purge posture. With `--pipeline tree`, the tree's
 leaf count, fan-in and argue format are the block verifier's; `W3_LEAVES`, `W3_FAN_IN` and `BLOCK_WHIR_ARGUE`
 (harness arms) are refused.
 
