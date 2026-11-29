@@ -679,7 +679,10 @@ pub(crate) fn mult_columns(
         (
             "LFM_BITDEC",
             &g.bitdec,
-            (0..bitdec::NUM_BITS).map(bitdec::bit_mult).collect(),
+            (0..bitdec::NUM_BITS)
+                .map(bitdec::bit_mult)
+                .chain([bitdec::HALF0_MULT, bitdec::HALF1_MULT])
+                .collect(),
         ),
         (
             "LFM_HASH",

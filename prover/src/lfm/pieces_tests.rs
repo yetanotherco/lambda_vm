@@ -1770,3 +1770,63 @@ fn the_emitters_count_alone_and_read_only_what_they_declare() {
     assert!(several.num_groups() >= 3, "{} groups", several.num_groups());
     check_emitter_properties(&several, "a block of several groups");
 }
+
+/// ★ Check 9 ranges a bit decomposition's halves' multiplicities: a half's
+/// count raised past the program's bound in the committed rows alone (the
+/// instruction list untouched, so check 4's recount agrees) is refused by
+/// the range check, the only check that reads it, whole and in pieces.
+#[test]
+fn a_halfs_multiplicity_past_the_bound_is_refused_by_the_range_check() {
+    let f = fixture();
+    // A bit decomposition with halves in the first group, and its row in
+    // the piece.
+    let k = 1usize;
+    let local = f.pieces[k]
+        .instrs
+        .iter()
+        .filter(|i| matches!(i, Instr::BitDec { .. }))
+        .position(|i| {
+            matches!(
+                i,
+                Instr::BitDec {
+                    halves: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("a bit decomposition with halves in the first group");
+    let col = super::layout::bitdec::HALF0_MULT;
+    let mut program = compile(LfmProgramSource {
+        instrs: f.parts.source.instrs.clone(),
+        num_addrs: f.parts.source.num_addrs,
+        read_counts: f.parts.source.read_counts.clone(),
+        arena_schema: f.parts.source.arena_schema.clone(),
+        public_len: f.parts.source.public_len,
+    });
+    let row = f.starts[k].rows[chip::BITDEC] + local;
+    let w = program.groups.bitdec.width;
+    program.groups.bitdec.data[row * w + col] = FE::from(1u64 << 32);
+    let whole = validate(&program);
+    println!("HALVES whole: {whole:?}");
+    assert!(
+        matches!(whole, Err(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. }) if c == col),
+        "{whole:?}"
+    );
+    let points = points_for(&f.num_vars, &f.counts, 17);
+    let frame = f.frame(&points);
+    let pieces = super::pieces::row_faults::with(
+        RowFault {
+            first_addr: f.pieces[k].first_addr,
+            chip: chip::BITDEC,
+            row: local,
+            col,
+            value: 1 << 32,
+        },
+        || f.run(&f.pieces, &f.starts, &f.parts.declared, &frame),
+    );
+    println!("HALVES pieces: {pieces:?}");
+    assert!(
+        matches!(pieces, Err(Refusal::Admission(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. })) if c == col),
+        "{pieces:?}"
+    );
+}

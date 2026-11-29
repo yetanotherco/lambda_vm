@@ -524,17 +524,9 @@ pub(crate) fn consume(
             )
         })
         .collect();
-    // Every multiplicity the rows hold: the validator's send gates, and a
-    // bit decomposition's two halves' (which check 9 does not range).
+    // Every multiplicity the rows hold: the validator's send gates.
     let mut mults_total = 0u64;
-    let halves = [
-        super::layout::bitdec::HALF0_MULT,
-        super::layout::bitdec::HALF1_MULT,
-    ];
-    for (_, group, mut cols) in validator::mult_columns(&groups, frame.hash16) {
-        if std::ptr::eq(group, &groups.bitdec) {
-            cols.extend(halves);
-        }
+    for (_, group, cols) in validator::mult_columns(&groups, frame.hash16) {
         for row in 0..group.real_rows {
             for &col in &cols {
                 mults_total += GoldilocksField::canonical(group.at(row, col).value());
