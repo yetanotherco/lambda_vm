@@ -218,6 +218,8 @@ mod levels_tests;
 #[cfg(test)]
 mod logup_tests;
 #[cfg(test)]
+pub(crate) mod loop_census;
+#[cfg(test)]
 mod machine_tests;
 #[cfg(test)]
 mod merge_tests;

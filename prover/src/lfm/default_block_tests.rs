@@ -2942,6 +2942,42 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
     println!("VERIFY WHOLE: {:.3}s", t.elapsed().as_secs_f64());
 }
 
+/// Instrument (box): the loop census of a real block's two levels
+/// ([`super::loop_census`]), from a default levels file
+/// (`LOOP_CENSUS_FILE`, as `prove-block` writes it) and its ELF
+/// (`BLOCK_WHIR_ELF`): the verifier's plan from the file's statement, then
+/// each level emitted as the verifier emits it. Prints `LOOP CENSUS` lines.
+/// Build it at the file's posture (a production file: no `test-security`).
+#[test]
+#[ignore = "instrument: a real block's file; box only, run alone with --exact"]
+fn the_loop_census_of_a_real_blocks_levels() {
+    let read = |word: &str| {
+        std::fs::read(std::env::var(word).unwrap_or_else(|_| panic!("{word}")))
+            .unwrap_or_else(|e| panic!("{word}: {e}"))
+    };
+    let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("LOOP_CENSUS_FILE"));
+    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    drop(bytes);
+    let t = std::time::Instant::now();
+    let plan = super::levels::verifier_level_plan(
+        &elf,
+        &blake3_block_format().expect("the default format"),
+        file.statement.view(),
+        WlfmFamily::B3,
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan");
+    println!(
+        "LOOP CENSUS plan: {:.3}s · {} groups · posture {}",
+        t.elapsed().as_secs_f64(),
+        plan.num_groups(),
+        crate::security_posture::name()
+    );
+    for (level, census) in super::loop_census::census_levels(&plan).expect("both levels") {
+        println!("{}", census.line(level));
+    }
+}
+
 // ============== the word chips through the default entry ====================
 
 /// Level 1's closed program over `proof` executed: its execution's verdict
