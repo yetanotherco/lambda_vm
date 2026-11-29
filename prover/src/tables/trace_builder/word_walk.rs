@@ -263,9 +263,12 @@ fn touched_words(
 
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
-/// nor keccak256:
+/// nor keccak256, nor ECREC:
 /// the other chips' memory messages have no receiver under it yet, and the
-/// verifier refuses their tables (`block_whir::chip_tables_under`).
+/// verifier refuses their tables (`block_whir::chip_tables_under`). The
+/// refusal says how to prove the run: the recursion tree's pipeline
+/// (`prove-block --pipeline tree`) proves it under its default, split
+/// memory, which takes every syscall.
 pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
     let halt = executor::vm::instruction::execution::SyscallNumbers::Halt as u64;
     let copy = op.ecall_commit() || op.ecall_dma_memcpy() || op.ecall_dma_memset();
@@ -277,7 +280,9 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256 and ECREC yet: syscall {:#x} at timestamp {}",
+             keccak256 and ECREC yet: syscall {:#x} at timestamp {}; the default \
+             `prove-block` pipeline cannot prove this run, re-run with \
+             `prove-block --pipeline tree` (split memory, its default)",
             op.rv1, op.timestamp
         )));
     }

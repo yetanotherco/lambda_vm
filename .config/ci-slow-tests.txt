@@ -535,5 +535,6 @@ lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::t
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_commit_split::split  # Pass 3: CPU 49.523 s, N12 CUDA 0.473 s
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_ecrec::fused  # Pass 3: CPU 42.040 s, N12 CUDA 0.580 s
 lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::test_ecrec::split  # Pass 3: CPU 47.167 s, N12 CUDA 0.609 s
+lambda-vm-prover tests::word_memory_block_tests::a_block_with_a_bailing_ecrecover_proves_through_the_default_entry  # 37 s on 16 threads: the default entry, both levels
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecrecover_in_software_or_by_ecrec  # 38 s on 16 threads: 1.7 M cycles, a recovery in software
 lambda-vm-prover tests::zf_vm_dp_tests::a_vm_proof_round_trips_at_fri_dp  # Pass 3: CPU 47.087 s, N12 CUDA 1.157 s

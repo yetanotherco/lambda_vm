@@ -825,6 +825,64 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     );
 }
 
+/// ★ The default block entry over the ethrex guest's ecrecover: one signature
+/// the ECREC call bails on (`r = 5`, no curve point's x) and one it recovers
+/// ([`VALID_SIGNATURE`]), through the guest's crypto provider
+/// (`ecrecover_cases`). `prove_blake3_block_levels`, what `prove-block` runs
+/// (the BLAKE3 base under the word memory format and its two levels), proves
+/// the block; `verify_blake3_block_levels_file`, what `verify-block` runs,
+/// accepts its last-level file; the public output is the software path's
+/// `RecoveryFailed`, then the valid key's address hash; the statement holds
+/// word tables and ECREC_W, no HINT or ECSM table. The same file is refused
+/// for a statement with another public output.
+#[cfg(feature = "test-security")]
+#[test]
+fn a_block_with_a_bailing_ecrecover_proves_through_the_default_entry() {
+    use crate::lfm::last_level::{LAST_WIRE_DEFAULT, last_level_file};
+    use crate::lfm::levels::{
+        DEFAULT_BLOCK_LAST, prove_blake3_block_levels, verify_blake3_block_levels_file,
+    };
+    let elf = rust_elf_bytes("ecrecover_cases");
+    let input = [not_a_curve_x_case(), valid_signature_case()].concat();
+    let run = prove_blake3_block_levels(&elf, &input).expect("the default entry proves the block");
+    let statement = run.base_proof.statement();
+    let mut output = vec![2u8];
+    output.extend_from_slice(&[0u8; 32]);
+    output.push(0);
+    output.extend_from_slice(&valid_signature_address());
+    assert_eq!(statement.public_output, output, "the answers");
+    let c = statement.table_counts;
+    assert!(
+        c.ecrec > 0 && c.hint == 0 && c.ecsm == 0,
+        "ECREC_W, no HINT or ECSM table: {c:?}"
+    );
+    assert!(
+        statement.word_memory.iter().any(|&n| n > 0),
+        "word tables: {:?}",
+        statement.word_memory
+    );
+    let last = run.proofs.last().expect("a last level");
+    let file = last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT).expect("the file");
+    verify_blake3_block_levels_file(&elf, statement, &file)
+        .expect("the default verifier accepts the block");
+    let mut other = output.clone();
+    other[0] = 1;
+    let claimed = crate::block_whir::BlockStatement {
+        public_output: &other,
+        ..statement
+    };
+    let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
+    assert!(refused.is_err(), "another public output is refused");
+    println!(
+        "DEFAULT ENTRY ECRECOVER BLOCK: {} levels, last-level file {} bytes, word tables {:?}; \
+         another output: {}",
+        run.proofs.len(),
+        file.len(),
+        statement.word_memory,
+        refused.unwrap_err()
+    );
+}
+
 /// ★ The word memory format under the 32-bit register tokens, which the
 /// prover refuses (the walk and the prove's gate): a forger's walk skips the
 /// refusal (on this thread), and its block proves. The build states a MEMW_A
