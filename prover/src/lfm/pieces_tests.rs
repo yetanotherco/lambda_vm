@@ -932,8 +932,10 @@ fn the_count_pass_is_the_same_on_any_number_of_threads() {
     let one = plan.count_closed_block_parts(1).expect("one thread");
     for workers in [2usize, 16] {
         assert_eq!(
-            plan.count_closed_block_parts(workers).expect("threads"),
-            one,
+            plan.count_closed_block_parts(workers)
+                .expect("threads")
+                .parts(),
+            one.parts(),
             "{workers} threads"
         );
     }
@@ -1124,12 +1126,12 @@ fn no_emitter_reads_the_instructions_it_emitted() {
     let allowed: std::collections::BTreeMap<(String, String, &str), usize> = [
         ("levels.rs", "level1_in_pieces", ".next_addr()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
-        ("whir_block.rs", "count_closed_block_parts", ".instrs()", 7),
+        ("whir_block.rs", "count_closed_block_parts", ".instrs()", 8),
         (
             "whir_block.rs",
             "count_closed_block_parts",
             ".next_addr()",
-            3,
+            4,
         ),
         (
             "whir_block.rs",

@@ -3869,7 +3869,7 @@ pub(crate) fn level1_in_pieces(
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
     let mut pieces = plan_pieces(&counts, b3_lean)?;
-    drop(counts);
+    let count_stats = counts.stats;
     #[cfg(test)]
     if fault == test_hooks::PiecesFault::CountOff
         && let Some(first) = pieces.first_addrs.get_mut(2)
@@ -3926,13 +3926,19 @@ pub(crate) fn level1_in_pieces(
     let workers = machine.saturating_sub(1).clamp(1, PIECE_WORKERS);
     let mut front = None;
     let mut sent = 0usize;
+    // A report only (`verify-block --time`): each piece's worker seconds,
+    // waiting for it and checking it, and the emitter's seconds emitting and
+    // blocked on a full queue.
+    let worked = std::sync::Mutex::new(Vec::<(usize, f64, f64)>::new());
+    let (mut emit_secs, mut blocked_secs) = (0.0f64, 0.0f64);
     let emitted: Result<(u64, Vec<u32>), String> = std::thread::scope(|scope| {
         for _ in 0..workers {
             let jobs = std::sync::Arc::clone(&jobs);
             let done = done_tx.clone();
-            let (pieces, frame) = (&pieces, &frame);
+            let (pieces, frame, worked) = (&pieces, &frame, &worked);
             scope.spawn(move || {
                 loop {
+                    let waited = std::time::Instant::now();
                     let job = match jobs.lock() {
                         Ok(rx) => rx.recv(),
                         Err(_) => return,
@@ -3940,6 +3946,8 @@ pub(crate) fn level1_in_pieces(
                     let Ok((k, piece, declared)) = job else {
                         return;
                     };
+                    let wait = waited.elapsed().as_secs_f64();
+                    let busy = std::time::Instant::now();
                     // A panic while the piece is checked is a refusal that
                     // names the piece, as the derivation's own panics are.
                     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3961,6 +3969,9 @@ pub(crate) fn level1_in_pieces(
                                 .unwrap_or("no message")
                         )),
                     };
+                    if let Ok(mut w) = worked.lock() {
+                        w.push((k, wait, busy.elapsed().as_secs_f64()));
+                    }
                     let out = out.and_then(|out| {
                         if out.rows == pieces.rows[k] {
                             Ok(out)
@@ -3982,8 +3993,10 @@ pub(crate) fn level1_in_pieces(
         drop(done_tx);
         let mut b = plan.closed_block_builder();
         let mut k = 0usize;
+        let mut part_from = std::time::Instant::now();
         plan.emit_closed_block_parts(&mut b, |b, part| {
             let piece = b.seal();
+            emit_secs += part_from.elapsed().as_secs_f64();
             let want = pieces.first_addrs.get(k).copied();
             let end = pieces
                 .first_addrs
@@ -4012,13 +4025,16 @@ pub(crate) fn level1_in_pieces(
             match part {
                 super::whir_block::ClosedPart::Front => front = Some(piece),
                 _ => {
+                    let t = std::time::Instant::now();
                     to_workers
                         .send((k, piece, declared))
                         .map_err(|_| "the pieces' workers stopped".to_string())?;
+                    blocked_secs += t.elapsed().as_secs_f64();
                     sent += 1;
                 }
             }
             k += 1;
+            part_from = std::time::Instant::now();
             Ok(())
         })?;
         drop(to_workers);
@@ -4026,6 +4042,39 @@ pub(crate) fn level1_in_pieces(
     });
     let (num_addrs, arena_lens) = emitted?;
     lap.stamp("level 1 pieces");
+    verify_stamps::census(|| {
+        let mut w = worked.lock().map(|w| w.clone()).unwrap_or_default();
+        w.sort_by(|a, b| a.2.total_cmp(&b.2));
+        let busy: f64 = w.iter().map(|x| x.2).sum();
+        let wait: f64 = w.iter().map(|x| x.1).sum();
+        let at = |q: usize| w.get(q).map_or(0.0, |x| x.2);
+        format!(
+            "level 1 fold pass: {workers} workers · emission {emit_secs:.3}s, blocked on a full \
+             queue {blocked_secs:.3}s · workers checking {busy:.3}s, waiting {wait:.3}s · a \
+             piece's check min {:.3}s median {:.3}s max {:.3}s",
+            at(0),
+            at(w.len() / 2),
+            at(w.len().saturating_sub(1))
+        )
+    });
+    verify_stamps::census(|| {
+        let stats = &count_stats;
+        let mut secs: Vec<f64> = stats.iter().map(|s| s.secs).collect();
+        secs.sort_by(f64::total_cmp);
+        let held = stats.iter().map(|s| s.instrs).max().unwrap_or(0);
+        format!(
+            "level 1 count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
+             threads (min {:.3}s median {:.3}s max {:.3}s) · the largest builder held {held} \
+             instructions ({} B of instructions) and {} addresses",
+            stats.len(),
+            secs.iter().sum::<f64>(),
+            secs.first().copied().unwrap_or(0.0),
+            secs.get(secs.len() / 2).copied().unwrap_or(0.0),
+            secs.last().copied().unwrap_or(0.0),
+            held * std::mem::size_of::<super::instr::Instr>(),
+            stats.iter().map(|s| s.addrs).max().unwrap_or(0)
+        )
+    });
     let mut outs: Vec<Done> = done_rx.into_iter().collect();
     if outs.len() != sent {
         return Err(format!("{} of {sent} pieces were checked", outs.len()));

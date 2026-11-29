@@ -1701,7 +1701,7 @@ impl WhirBlockPlan {
         &self,
         workers: usize,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        use super::pieces::{ClosedCounts, PartCount};
+        use super::pieces::{ClosedCounts, GroupCount, PartCount, PartStats};
         if self.partition.num_leaves() != 1 {
             return Err(format!(
                 "a closed block program covers every group in one leaf; the plan has {} leaves",
@@ -1796,25 +1796,25 @@ impl WhirBlockPlan {
         };
         drop(b);
         let groups = self.partition.leaf(0);
-        let count_group = |g: usize| -> Result<PartCount, String> {
+        let count_group = |g: usize| -> Result<GroupCount, String> {
+            let t = std::time::Instant::now();
             let (mut b, front, mut at) = front_only()?;
             let from = b.instrs().len();
             let before = b.read_counts().to_vec();
             let outputs = emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
-            Ok(part(
-                &b,
-                from,
-                front_end,
-                &before,
-                at - front_at,
-                outputs.len(),
-            ))
+            let count = part(&b, from, front_end, &before, at - front_at, outputs.len());
+            let stats = PartStats {
+                secs: t.elapsed().as_secs_f64(),
+                instrs: b.instrs().len(),
+                addrs: b.next_addr(),
+            };
+            Ok((count, stats))
         };
-        let counted: Vec<Result<PartCount, String>> = if workers <= 1 {
+        let counted: Vec<Result<GroupCount, String>> = if workers <= 1 {
             groups.iter().map(|&g| count_group(g)).collect()
         } else {
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let mut out: Vec<(usize, Result<PartCount, String>)> = std::thread::scope(|scope| {
+            let mut out: Vec<(usize, Result<GroupCount, String>)> = std::thread::scope(|scope| {
                 let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
                     .map(|_| {
                         scope.spawn(|| {
@@ -1844,7 +1844,11 @@ impl WhirBlockPlan {
             }
             out.into_iter().map(|(_, c)| c).collect()
         };
-        let groups: Vec<PartCount> = counted.into_iter().collect::<Result<_, _>>()?;
+        let (groups, stats): (Vec<PartCount>, Vec<PartStats>) = counted
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
         // The tail over stand-in fractions, after every group's words.
         let (mut b, leaf_front, _) = front_only()?;
         let outputs: usize = groups.iter().map(|g| g.outputs).sum();
@@ -1880,6 +1884,7 @@ impl WhirBlockPlan {
             front,
             groups,
             tail,
+            stats,
         })
     }
 

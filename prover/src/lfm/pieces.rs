@@ -1027,12 +1027,35 @@ pub(crate) struct PartCount {
     pub(crate) selects: Vec<(u64, u64)>,
 }
 
-/// A closed level program's parts counted: the front, each group, the tail.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A closed level program's parts counted: the front, each group, the tail;
+/// and, a report only, what counting each group took.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ClosedCounts {
     pub(crate) front: PartCount,
     pub(crate) groups: Vec<PartCount>,
     pub(crate) tail: PartCount,
+    pub(crate) stats: Vec<PartStats>,
+}
+
+/// A group's count and what counting it took.
+pub(crate) type GroupCount = (PartCount, PartStats);
+
+/// What counting one group alone took: its seconds (the front re-emitted,
+/// then the group), and the instructions and addresses its builder held
+/// at the end (front included).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PartStats {
+    pub(crate) secs: f64,
+    pub(crate) instrs: usize,
+    pub(crate) addrs: u64,
+}
+
+impl ClosedCounts {
+    /// The counts, without the report.
+    #[cfg(test)]
+    pub(crate) fn parts(&self) -> (&PartCount, &[PartCount], &PartCount) {
+        (&self.front, &self.groups, &self.tail)
+    }
 }
 
 /// What the count pass predicts of the pieces, in order (the front, each

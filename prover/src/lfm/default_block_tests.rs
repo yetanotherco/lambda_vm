@@ -3102,6 +3102,103 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     );
 }
 
+/// Instrument (box): what level 1 in pieces costs on a real block's file
+/// (`VERIFY_PIECES_FILE`, `BLOCK_WHIR_ELF`), in a process of its own a run:
+/// the count pass alone on `VP_COUNT_WORKERS` threads (its seconds and the
+/// process's resident set and peak before and after), then the fold pass's
+/// emission alone (one builder, sealed after each part, every piece
+/// dropped), then the whole derivation in pieces with its census (the fold
+/// pass's emission, queue, worker seconds). Prints `PIECES COST` lines.
+#[test]
+#[ignore = "instrument: a real block's file; box only, run alone with --exact"]
+fn level_1_in_pieces_costs_on_a_real_block() {
+    let read = |word: &str| {
+        std::fs::read(std::env::var(word).unwrap_or_else(|_| panic!("{word}")))
+            .unwrap_or_else(|e| panic!("{word}: {e}"))
+    };
+    let memory = || {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |f: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(f))
+                .map_or("n/a".to_string(), |v| v.trim().to_string())
+        };
+        format!("resident {} peak {}", field("VmRSS:"), field("VmHWM:"))
+    };
+    let workers: usize = std::env::var("VP_COUNT_WORKERS")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(8);
+    let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
+    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    drop(bytes);
+    let (_, points) =
+        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
+            .expect("a version-2 last level");
+    let plan = super::levels::verifier_level_plan(
+        &elf,
+        &blake3_block_format().expect("the default format"),
+        file.statement.view(),
+        WlfmFamily::B3,
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan");
+    println!("PIECES COST plan: {}", memory());
+    let t = std::time::Instant::now();
+    let counts = plan
+        .count_closed_block_parts(workers)
+        .expect("the count pass");
+    let secs = t.elapsed().as_secs_f64();
+    let mut each: Vec<f64> = counts.stats.iter().map(|s| s.secs).collect();
+    each.sort_by(f64::total_cmp);
+    println!(
+        "PIECES COST count pass on {workers} threads: {secs:.3}s · groups' seconds sum {:.3} max \
+         {:.3} · largest builder {} instructions, {} addresses · {}",
+        each.iter().sum::<f64>(),
+        each.last().copied().unwrap_or(0.0),
+        counts.stats.iter().map(|s| s.instrs).max().unwrap_or(0),
+        counts.stats.iter().map(|s| s.addrs).max().unwrap_or(0),
+        memory()
+    );
+    drop(counts);
+    let t = std::time::Instant::now();
+    let mut b = plan.closed_block_builder();
+    let mut parts = 0usize;
+    plan.emit_closed_block_parts(&mut b, |b, _| {
+        drop(b.seal());
+        parts += 1;
+        Ok(())
+    })
+    .expect("the emission");
+    println!(
+        "PIECES COST fold-pass emission alone (one builder, {parts} seals, pieces dropped): \
+         {:.3}s · {}",
+        t.elapsed().as_secs_f64(),
+        memory()
+    );
+    let ((), stamps, census) = super::verify_stamps::record_with_census(|| {
+        let mut lap = super::verify_stamps::Lap::start();
+        super::levels::level1_in_pieces(
+            &plan,
+            WlfmFamily::B3,
+            LevelStop::DEFAULT,
+            DEFAULT_BLOCK_LAST,
+            &points,
+            &mut lap,
+        )
+        .map(|_| ())
+        .expect("level 1 in pieces")
+    });
+    for s in stamps {
+        println!("PIECES COST step {} {:.3}s", s.step, s.secs);
+    }
+    for line in census {
+        println!("PIECES COST census {line}");
+    }
+    println!("PIECES COST end: {}", memory());
+}
+
 // ============== the word chips through the default entry ====================
 
 /// Level 1's closed program over `proof` executed: its execution's verdict
