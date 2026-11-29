@@ -1046,6 +1046,110 @@ pub(crate) struct PartCount {
     pub(crate) selects: Vec<(u64, u64)>,
 }
 
+/// A part's count made as it is emitted ([`super::builder::LfmBuilder::count_from_here`]):
+/// every chunk of instructions is counted when it is sealed and dropped, so
+/// the builder never holds more than a chunk. The same [`PartCount`] as the
+/// count of the part held whole: its rows by chip, its constants in
+/// first-use order, its cap tables and hash width, and its selects, each
+/// output's reads gathered from its own chunk's counts and the later
+/// chunks' reads from outside; its reads of the front's cells from every
+/// chunk's reads from outside.
+#[derive(Debug)]
+pub(crate) struct ChunkCounter {
+    every: usize,
+    front_end: u64,
+    first_addr: u64,
+    end_addr: u64,
+    count: PartCount,
+    /// Each select's two outputs' reads so far, by output.
+    select_reads: HashMap<u64, u64>,
+    selects: Vec<(u64, u64)>,
+    largest: usize,
+}
+
+impl ChunkCounter {
+    /// A counter of a part that starts at address `first_addr`, after a
+    /// front of `front_end` addresses, sealing every `every` instructions.
+    pub(crate) fn new(every: usize, front_end: u64, first_addr: u64) -> Self {
+        Self {
+            every: every.max(1),
+            front_end,
+            first_addr,
+            end_addr: first_addr,
+            count: PartCount {
+                front_reads: vec![0; front_end as usize],
+                ..PartCount::default()
+            },
+            select_reads: HashMap::new(),
+            selects: Vec::new(),
+            largest: 0,
+        }
+    }
+
+    pub(crate) fn every(&self) -> usize {
+        self.every
+    }
+
+    /// One sealed chunk counted.
+    pub(crate) fn absorb(&mut self, piece: SealedPiece) {
+        use math::field::traits::IsPrimeField;
+        let first = piece.first_addr;
+        self.largest = self.largest.max(piece.instrs.len());
+        for instr in &piece.instrs {
+            let (c, n) = chip_rows_of(instr);
+            self.count.rows[c] += n;
+            match instr {
+                Instr::Const { value, .. } => self.count.consts.push(core::array::from_fn(|i| {
+                    GoldilocksField::canonical(value[i].value())
+                })),
+                Instr::Select { out_l, out_r, .. } => {
+                    for out in [out_l.0, out_r.0] {
+                        let reads = out
+                            .checked_sub(first)
+                            .and_then(|k| piece.reads.get(k as usize))
+                            .copied()
+                            .unwrap_or(0);
+                        self.select_reads.insert(out, reads);
+                    }
+                    self.selects.push((out_l.0, out_r.0));
+                }
+                Instr::CapTable(_) => self.count.cap_tables += 1,
+                Instr::Hash16(_) => self.count.hash16 = true,
+                _ => {}
+            }
+        }
+        for &(a, n) in &piece.outside {
+            if a < self.front_end {
+                self.count.front_reads[a as usize] += n;
+            } else if let Some(reads) = self.select_reads.get_mut(&a) {
+                *reads += n;
+            }
+        }
+        self.end_addr = self.end_addr.max(piece.end_addr);
+    }
+
+    /// The part's count, its arena words and its bus fractions given; and
+    /// the most instructions one chunk held.
+    pub(crate) fn finish(self, arena_words: u32, outputs: usize) -> (PartCount, usize) {
+        let unread = |a: u64| self.select_reads.get(&a).is_none_or(|&n| n == 0);
+        let one_output_selects = self
+            .selects
+            .iter()
+            .filter(|&&(l, r)| unread(l) != unread(r))
+            .count();
+        (
+            PartCount {
+                allocs: self.end_addr - self.first_addr,
+                arena_words,
+                outputs,
+                one_output_selects,
+                ..self.count
+            },
+            self.largest,
+        )
+    }
+}
+
 /// A closed level program's parts counted: the front, each group, the tail;
 /// and, a report only, what counting each group took.
 #[derive(Clone, Debug, Default)]

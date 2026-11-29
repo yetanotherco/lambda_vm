@@ -1126,16 +1126,21 @@ fn no_emitter_reads_the_instructions_it_emitted() {
     let allowed: std::collections::BTreeMap<(String, String, &str), usize> = [
         ("levels.rs", "level1_in_pieces", ".next_addr()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
-        ("whir_block.rs", "count_closed_block_parts", ".instrs()", 8),
         (
             "whir_block.rs",
-            "count_closed_block_parts",
-            ".next_addr()",
-            4,
+            "count_closed_block_parts_chunked",
+            ".instrs()",
+            8,
         ),
         (
             "whir_block.rs",
-            "count_closed_block_parts",
+            "count_closed_block_parts_chunked",
+            ".next_addr()",
+            5,
+        ),
+        (
+            "whir_block.rs",
+            "count_closed_block_parts_chunked",
             ".read_counts()",
             4,
         ),
@@ -2023,5 +2028,53 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
         let (tables, _, b3l) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
         assert_eq!(b3l, whole);
         assert!(!tables.is_empty());
+    }
+}
+
+/// ★ The count pass counted a chunk at a time (its builders sealing and
+/// dropping what they emitted every few instructions) is the count pass
+/// over each part held whole: every part's addresses, rows by chip,
+/// constants in first-use order, one-output selects, cap tables, arena
+/// words, bus fractions, hash width and reads of the front's cells, so the
+/// same first addresses and starts; on the three default-format fixtures,
+/// at chunks of 64 k, 1,000 and 7 instructions, on one and four threads.
+#[test]
+fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
+    use super::whir_block::words_tests::{
+        default_level_1_fixture_plan, several_groups_default_plan, small_words_default_plan,
+    };
+    for (name, plan) in [
+        ("the pinned level-1 fixture", default_level_1_fixture_plan()),
+        ("the small word block", small_words_default_plan()),
+        ("a block of several groups", several_groups_default_plan()),
+    ] {
+        let whole = plan
+            .count_closed_block_parts_chunked(1, None)
+            .expect("held whole");
+        let b3_lean = plan.closed_block_builder().b3_lean();
+        let planned = super::pieces::plan_pieces(&whole, b3_lean).expect("the plan");
+        for chunk in [1usize << 16, 1000, 7] {
+            for workers in [1usize, 4] {
+                let chunked = plan
+                    .count_closed_block_parts_chunked(workers, Some(chunk))
+                    .expect("chunked");
+                assert_eq!(
+                    chunked.parts(),
+                    whole.parts(),
+                    "{name}: chunks of {chunk}, {workers} threads"
+                );
+                assert_eq!(
+                    super::pieces::plan_pieces(&chunked, b3_lean).expect("the plan"),
+                    planned,
+                    "{name}: the same starts"
+                );
+                if chunk == 7 {
+                    assert!(
+                        chunked.stats.iter().all(|s| s.instrs <= 7 + 1),
+                        "{name}: a builder held at most a chunk"
+                    );
+                }
+            }
+        }
     }
 }

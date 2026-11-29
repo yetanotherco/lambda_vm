@@ -181,6 +181,10 @@ pub struct LfmBuilder {
     outside: HashMap<u64, u64>,
     /// Instructions handed over by seals so far.
     sealed: usize,
+    /// A count pass's counter, when the builder counts instead of holding
+    /// ([`Self::count_from_here`]).
+    #[cfg(feature = "parallel")]
+    counting: Option<Box<super::pieces::ChunkCounter>>,
 }
 
 /// [`LfmBuilder::finish`]'s select pass over `instrs`, a whole program or a
@@ -294,6 +298,42 @@ impl LfmBuilder {
         &self.instrs
     }
 
+    /// Pushes one instruction; a counting builder ([`Self::count_from_here`])
+    /// seals and counts what it holds whenever it holds a chunk's worth.
+    fn push_instr(&mut self, instr: Instr) {
+        self.instrs.push(instr);
+        #[cfg(feature = "parallel")]
+        if self
+            .counting
+            .as_ref()
+            .is_some_and(|c| self.instrs.len() >= c.every())
+        {
+            let piece = self.seal();
+            if let Some(c) = self.counting.as_mut() {
+                c.absorb(piece);
+            }
+        }
+    }
+
+    /// From here on, counts what is emitted instead of holding it: every
+    /// chunk's worth of instructions is sealed and handed to `counter`
+    /// ([`super::pieces::ChunkCounter`]), which keeps only counts. The
+    /// emission is the same instruction for instruction (a seal only moves
+    /// buffers).
+    #[cfg(feature = "parallel")]
+    pub(crate) fn count_from_here(&mut self, counter: super::pieces::ChunkCounter) {
+        self.counting = Some(Box::new(counter));
+    }
+
+    /// The counter, with what is still held sealed and counted.
+    #[cfg(feature = "parallel")]
+    pub(crate) fn finish_counting(&mut self) -> Option<super::pieces::ChunkCounter> {
+        let mut counter = self.counting.take()?;
+        let piece = self.seal();
+        counter.absorb(piece);
+        Some(*counter)
+    }
+
     /// Every instruction emitted, sealed or not.
     pub fn emitted(&self) -> usize {
         self.sealed + self.instrs.len()
@@ -395,7 +435,7 @@ impl LfmBuilder {
             return addr;
         }
         let out = self.alloc();
-        self.instrs.push(Instr::Const {
+        self.push_instr(Instr::Const {
             out,
             value,
             mult: 0,
@@ -429,7 +469,7 @@ impl LfmBuilder {
             self.read(c.0);
         }
         let out = self.alloc();
-        self.instrs.push(Instr::BaseAlu {
+        self.push_instr(Instr::BaseAlu {
             op,
             out,
             a: a.0,
@@ -467,7 +507,7 @@ impl LfmBuilder {
             self.read(c);
         }
         let out = self.alloc();
-        self.instrs.push(Instr::ExtAlu {
+        self.push_instr(Instr::ExtAlu {
             op,
             out,
             a,
@@ -524,7 +564,7 @@ impl LfmBuilder {
         self.read(r.0);
         let out_l = self.alloc();
         let out_r = self.alloc();
-        self.instrs.push(Instr::Select {
+        self.push_instr(Instr::Select {
             bit: bit.0,
             out_l,
             out_r,
@@ -544,7 +584,7 @@ impl LfmBuilder {
         self.read(x.0);
         let bits: Vec<(Addr, u64)> = (0..nbits).map(|_| (self.alloc(), 0)).collect();
         let handles = bits.iter().map(|(a, _)| Bit(*a)).collect();
-        self.instrs.push(Instr::BitDec {
+        self.push_instr(Instr::BitDec {
             input: x.0,
             bits,
             halves: None,
@@ -561,7 +601,7 @@ impl LfmBuilder {
     pub fn bit_dec_be_halves(&mut self, x: Felt) -> [Felt; 2] {
         self.read(x.0);
         let halves = [(self.alloc(), 0), (self.alloc(), 0)];
-        self.instrs.push(Instr::BitDec {
+        self.push_instr(Instr::BitDec {
             input: x.0,
             bits: Vec::new(),
             halves: Some(halves),
@@ -594,7 +634,7 @@ impl LfmBuilder {
         self.read(acc.0);
         self.read(felts.0);
         let out = self.alloc();
-        self.instrs.push(Instr::Hash {
+        self.push_instr(Instr::Hash {
             mode: HashMode::Leaf,
             ins: [acc.0, felts.0, Addr(0)],
             outs: [out, Addr(0), Addr(0)],
@@ -621,7 +661,7 @@ impl LfmBuilder {
         self.read(a.0);
         self.read(b.0);
         let out = self.alloc();
-        self.instrs.push(Instr::Hash {
+        self.push_instr(Instr::Hash {
             mode,
             ins: [a.0, b.0, Addr(0)],
             outs: [out, Addr(0), Addr(0)],
@@ -636,7 +676,7 @@ impl LfmBuilder {
             self.read(c.0);
         }
         let outs = [self.alloc(), self.alloc(), self.alloc()];
-        self.instrs.push(Instr::Hash {
+        self.push_instr(Instr::Hash {
             mode: HashMode::Permute,
             ins: [state[0].0, state[1].0, state[2].0],
             outs,
@@ -654,12 +694,11 @@ impl LfmBuilder {
             self.read(c.0);
         }
         let outs = [self.alloc(), self.alloc(), self.alloc(), self.alloc()];
-        self.instrs
-            .push(Instr::Hash16(Box::new(super::instr::Hash16Operands {
-                ins: ins.map(|c| c.0),
-                outs,
-                mults: [0; 4],
-            })));
+        self.push_instr(Instr::Hash16(Box::new(super::instr::Hash16Operands {
+            ins: ins.map(|c| c.0),
+            outs,
+            mults: [0; 4],
+        })));
         outs.map(Cell)
     }
 
@@ -670,7 +709,7 @@ impl LfmBuilder {
     pub fn unpack(&mut self, c: Cell) -> [Felt; 4] {
         self.read(c.0);
         let outs = [self.alloc(), self.alloc(), self.alloc(), self.alloc()];
-        self.instrs.push(Instr::Unpack {
+        self.push_instr(Instr::Unpack {
             input: c.0,
             outs,
             mults: [0; 4],
@@ -684,7 +723,7 @@ impl LfmBuilder {
             self.read(l.0);
         }
         let out = self.alloc();
-        self.instrs.push(Instr::Pack {
+        self.push_instr(Instr::Pack {
             lanes: lanes.map(|f| f.0),
             out,
             mult: 0,
@@ -755,18 +794,17 @@ impl LfmBuilder {
         }
         let outs: [Addr; 13] = core::array::from_fn(|_| self.alloc());
         let rev_outs: Option<[Addr; 2]> = want_rev.then(|| core::array::from_fn(|_| self.alloc()));
-        self.instrs
-            .push(Instr::KeccakF(Box::new(super::instr::KeccakOperands {
-                mode,
-                ins: state.map(|c| c.0),
-                block: block.map(|c| c.0),
+        self.push_instr(Instr::KeccakF(Box::new(super::instr::KeccakOperands {
+            mode,
+            ins: state.map(|c| c.0),
+            block: block.map(|c| c.0),
+            outs,
+            mults: [0; 13],
+            rev: rev_outs.map(|outs| super::instr::KeccakReversedDigest {
                 outs,
-                mults: [0; 13],
-                rev: rev_outs.map(|outs| super::instr::KeccakReversedDigest {
-                    outs,
-                    mults: [0; 2],
-                }),
-            })));
+                mults: [0; 2],
+            }),
+        })));
         (outs.map(Cell), rev_outs.map(|r| r.map(Cell)))
     }
 
@@ -835,16 +873,15 @@ impl LfmBuilder {
         let outs: [Addr; layout::blake3::OUT_WORDS] = core::array::from_fn(|_| self.alloc());
         let rev_outs: Option<[Addr; layout::blake3::DIGEST_WORDS]> =
             want_rev.then(|| core::array::from_fn(|_| self.alloc()));
-        self.instrs
-            .push(Instr::Blake3(Box::new(super::instr::Blake3Operands {
-                ins,
+        self.push_instr(Instr::Blake3(Box::new(super::instr::Blake3Operands {
+            ins,
+            outs,
+            mults: [0; layout::blake3::OUT_WORDS],
+            rev: rev_outs.map(|outs| super::instr::Blake3ReversedDigest {
                 outs,
-                mults: [0; layout::blake3::OUT_WORDS],
-                rev: rev_outs.map(|outs| super::instr::Blake3ReversedDigest {
-                    outs,
-                    mults: [0; layout::blake3::DIGEST_WORDS],
-                }),
-            })));
+                mults: [0; layout::blake3::DIGEST_WORDS],
+            }),
+        })));
         (outs.map(Cell), rev_outs.map(|r| r.map(Cell)))
     }
 
@@ -939,7 +976,7 @@ impl LfmBuilder {
         }
         let outs = op.outs.map(Cell);
         let rev = op.rev.as_ref().map(|r| r.outs.map(Cell));
-        self.instrs.push(Instr::B3l(Box::new(op)));
+        self.push_instr(Instr::B3l(Box::new(op)));
         (outs, rev)
     }
 
@@ -967,7 +1004,7 @@ impl LfmBuilder {
     /// this sound.
     pub fn hint_word(&mut self, arena: ArenaId, index: u32) -> Cell {
         let out = self.alloc();
-        self.instrs.push(Instr::Hint {
+        self.push_instr(Instr::Hint {
             arena,
             index,
             out,
@@ -982,7 +1019,7 @@ impl LfmBuilder {
     /// (the validator checks).
     pub fn hint_word_on(&mut self, arena: ArenaId, index: u32, bit: Bit, alt: u32) -> Cell {
         let out = self.alloc();
-        self.instrs.push(Instr::HintOn {
+        self.push_instr(Instr::HintOn {
             arena,
             index,
             alt,
@@ -1002,7 +1039,7 @@ impl LfmBuilder {
         self.read(c.0);
         let index = self.public_len;
         self.public_len += 1;
-        self.instrs.push(Instr::Public { addr: c.0, index });
+        self.push_instr(Instr::Public { addr: c.0, index });
     }
 
     // ---- an authenticated cap read at a computed index (lean programs) ----
@@ -1032,13 +1069,12 @@ impl LfmBuilder {
         let handle = self.alloc();
         let tag = self.cap_tables;
         self.cap_tables += 1;
-        self.instrs
-            .push(Instr::CapTable(Box::new(super::instr::CapTableOperands {
-                tag,
-                nodes: nodes.iter().map(|n| n.0).collect(),
-                handle,
-                handle_mult: 0,
-            })));
+        self.push_instr(Instr::CapTable(Box::new(super::instr::CapTableOperands {
+            tag,
+            nodes: nodes.iter().map(|n| n.0).collect(),
+            handle,
+            handle_mult: 0,
+        })));
         CapHandle {
             cell: Felt(handle),
             nodes: nodes.len(),
@@ -1074,7 +1110,7 @@ impl LfmBuilder {
         self.read(handle.cell.0);
         self.read(index.0);
         let out = self.alloc();
-        self.instrs.push(Instr::CapRead {
+        self.push_instr(Instr::CapRead {
             handle: handle.cell.0,
             index: index.0,
             out,

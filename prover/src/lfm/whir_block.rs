@@ -1701,7 +1701,19 @@ impl WhirBlockPlan {
         &self,
         workers: usize,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        use super::pieces::{ClosedCounts, GroupCount, PartCount, PartStats};
+        self.count_closed_block_parts_chunked(workers, Some(COUNT_CHUNK))
+    }
+
+    /// [`Self::count_closed_block_parts`] with each group and the tail
+    /// counted as they are emitted, a chunk of `chunk` instructions at a
+    /// time ([`super::pieces::ChunkCounter`]), or held whole and counted at
+    /// the end (`None`): the same counts either way.
+    pub(crate) fn count_closed_block_parts_chunked(
+        &self,
+        workers: usize,
+        chunk: Option<usize>,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        use super::pieces::{ChunkCounter, ClosedCounts, GroupCount, PartCount, PartStats};
         if self.partition.num_leaves() != 1 {
             return Err(format!(
                 "a closed block program covers every group in one leaf; the plan has {} leaves",
@@ -1799,13 +1811,29 @@ impl WhirBlockPlan {
         let count_group = |g: usize| -> Result<GroupCount, String> {
             let t = std::time::Instant::now();
             let (mut b, front, mut at) = front_only()?;
-            let from = b.instrs().len();
-            let before = b.read_counts().to_vec();
-            let outputs = emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
-            let count = part(&b, from, front_end, &before, at - front_at, outputs.len());
+            let (count, held) = match chunk {
+                Some(every) => {
+                    // The front sealed and dropped (counted apart), then the
+                    // group counted a chunk at a time.
+                    drop(b.seal());
+                    b.count_from_here(ChunkCounter::new(every, front_end, front_end));
+                    let outputs =
+                        emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
+                    let counter = b.finish_counting().ok_or("the count pass's counter")?;
+                    counter.finish(at - front_at, outputs.len())
+                }
+                None => {
+                    let from = b.instrs().len();
+                    let before = b.read_counts().to_vec();
+                    let outputs =
+                        emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
+                    let count = part(&b, from, front_end, &before, at - front_at, outputs.len());
+                    (count, b.instrs().len())
+                }
+            };
             let stats = PartStats {
                 secs: t.elapsed().as_secs_f64(),
-                instrs: b.instrs().len(),
+                instrs: held,
                 addrs: b.next_addr(),
             };
             Ok((count, stats))
@@ -1861,25 +1889,48 @@ impl WhirBlockPlan {
                 )
             })
             .collect();
-        let (from, from_addr) = (b.instrs().len(), b.next_addr());
-        let before = b.read_counts()[..front_end as usize].to_vec();
         let at = groups
             .iter()
             .try_fold(front_at, |at, g| at.checked_add(g.arena_words))
             .ok_or("the arena's words overflow")?;
-        emit_leaf_tail(
-            &mut b,
-            self,
-            &leaf_front,
-            &stand_ins,
-            true,
-            true,
-            LeafChecks::ALL,
-            at,
-            None,
-        );
-        let mut tail = part(&b, from, from_addr, &before, 0, 0);
-        tail.front_reads.truncate(front_end as usize);
+        let tail = match chunk {
+            Some(every) => {
+                let from_addr = b.next_addr();
+                drop(b.seal());
+                b.count_from_here(ChunkCounter::new(every, front_end, from_addr));
+                emit_leaf_tail(
+                    &mut b,
+                    self,
+                    &leaf_front,
+                    &stand_ins,
+                    true,
+                    true,
+                    LeafChecks::ALL,
+                    at,
+                    None,
+                );
+                let counter = b.finish_counting().ok_or("the count pass's counter")?;
+                counter.finish(0, 0).0
+            }
+            None => {
+                let (from, from_addr) = (b.instrs().len(), b.next_addr());
+                let before = b.read_counts()[..front_end as usize].to_vec();
+                emit_leaf_tail(
+                    &mut b,
+                    self,
+                    &leaf_front,
+                    &stand_ins,
+                    true,
+                    true,
+                    LeafChecks::ALL,
+                    at,
+                    None,
+                );
+                let mut tail = part(&b, from, from_addr, &before, 0, 0);
+                tail.front_reads.truncate(front_end as usize);
+                tail
+            }
+        };
         Ok(ClosedCounts {
             front,
             groups,
@@ -3899,6 +3950,10 @@ struct LeafMarks {
     /// words end.
     arena_ends: Vec<u32>,
 }
+
+/// The instructions a count-pass builder holds at most before it counts and
+/// drops them ([`WhirBlockPlan::count_closed_block_parts`]).
+const COUNT_CHUNK: usize = 1 << 16;
 
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
 pub(crate) enum ClosedPart<'a> {
