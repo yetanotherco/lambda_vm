@@ -1842,3 +1842,212 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
         .expect("the default verifier accepts the block");
     println!("VERIFY WHOLE: {:.3}s", t.elapsed().as_secs_f64());
 }
+
+// ============== the word chips through the default entry ====================
+
+/// Level 1's closed program over `proof` executed: its execution's verdict
+/// (the in-guest verifier of the base).
+#[cfg(feature = "test-security")]
+fn level_1_runs<L: crate::block_whir::LocalPart>(
+    plan: &super::whir_block::WhirBlockPlan,
+    proof: &crate::block_whir::BlockWhirProof<L>,
+) -> Result<(), String> {
+    use crate::hash_pin::{BlockFamily, ProofFamily};
+    let program = plan.closed_block_program()?;
+    let arenas = super::whir_block::block_leaf_arena(plan, proof, 0)?;
+    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    super::executor::execute(&program, &arenas, &hasher)
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// The default verifier's level-1 plan of `statement`.
+#[cfg(feature = "test-security")]
+fn default_plan(
+    elf: &[u8],
+    statement: crate::block_whir::BlockStatement<'_>,
+) -> super::whir_block::WhirBlockPlan {
+    super::levels::verifier_level_plan(
+        elf,
+        &blake3_block_format().expect("the default format"),
+        statement,
+        WlfmFamily::B3,
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan")
+}
+
+/// The host verifier's verdict on a default-format base `proof` under
+/// `checks`.
+#[cfg(feature = "test-security")]
+fn base_verdict<L: crate::block_whir::LocalPart>(
+    proof: &crate::block_whir::BlockWhirProof<L>,
+    elf: &[u8],
+    checks: stark::multilinear_table::batched::VerifierChecks,
+) -> String {
+    let format = blake3_block_format().expect("the default format");
+    let opts = super::proof::block_base_options_under(&format.zf);
+    match crate::base_only::with_permit(|| {
+        crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, false, checks)
+    }) {
+        Ok(Ok(())) => "ACCEPTED".to_string(),
+        Ok(Err(refusal)) => format!("REFUSED: {refusal:?}"),
+        Err(e) => format!("REFUSED: {e:?}"),
+    }
+}
+
+/// ★ Box tier, at the test posture: the word chips at the default format,
+/// through the default entry, each in a process of its own
+/// ([`child`]):
+/// - `test_keccak256` (KECCAK_W, KECCAK_RND and its LOCAL_BYTES) and
+///   `test_ecrec` (ECREC_W and ECDAS) proved by
+///   [`super::levels::prove_blake3_block_levels`] and their CLI files
+///   accepted; level 1's program, as the default verifier derives it,
+///   executes over each honest base; one value of the chip's table in the base
+///   proof (its first committed factor's value at the argue's point) changed
+///   is refused by the host verifier at the argue's batch check and leaves
+///   level 1 no execution;
+/// - an ECREC_W table forged in the prover (the first call's chains with
+///   their scalars swapped, `trace_builder::FORGE_ECREC_SWAPPED_CHAINS`,
+///   every constraint holding) proves at the default format, and is refused
+///   by the host verifier on the bus balance alone (it verifies with that
+///   check off); level 1 has no execution over it, and the default entry
+///   does not prove the block.
+///
+/// Prints `DEFAULT BLOCK CHIP` lines. The GPU tier runs it alone
+/// (`.config/cuda-identity-tests.txt`).
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "proves the keccak256 and ecrec guests through the default entry; box tier"]
+fn the_word_chips_through_the_default_entry_are_held_by_the_base_and_level_1() {
+    for scenario in ["chips", "ecrec-forged"] {
+        let (ok, stdout, stderr) = child(
+            "lfm::default_block_tests::the_word_chips_in_their_own_process",
+            &[("DEFAULT_BLOCK_CHILD", scenario.to_string())],
+        );
+        for line in stdout.lines() {
+            if let Some(at) = line.find("DEFAULT BLOCK CHIP") {
+                println!("{}", &line[at..]);
+            }
+        }
+        assert!(ok, "the {scenario} child:\n{stdout}\n{stderr}");
+    }
+}
+
+/// Run by
+/// [`the_word_chips_through_the_default_entry_are_held_by_the_base_and_level_1`].
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "run in a process of its own by the_word_chips_through_the_default_entry_are_held_by_the_base_and_level_1"]
+fn the_word_chips_in_their_own_process() {
+    use stark::multilinear_table::batched::VerifierChecks;
+    let scenario = std::env::var("DEFAULT_BLOCK_CHILD").expect("run by its parent");
+    match scenario.as_str() {
+        "chips" => {
+            let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+            for (guest, chip) in [
+                ("test_keccak256", crate::tables::keccak_w::NAME),
+                ("test_ecrec", crate::tables::ecrec_w::NAME),
+            ] {
+                let elf = crate::test_utils::asm_elf_bytes(guest);
+                let run = super::levels::prove_blake3_block_levels(&elf, &[])
+                    .unwrap_or_else(|e| panic!("{guest}: the default entry proves: {e}"));
+                let bytes = BlockLevelsFile::of_run(&run)
+                    .and_then(|f| f.to_bytes())
+                    .expect("the file");
+                BlockLevelsFile::from_bytes(&bytes)
+                    .and_then(|f| f.verify(&elf))
+                    .unwrap_or_else(|e| panic!("{guest}: the default verifier accepts: {e}"));
+                let statement = run.base_proof.statement();
+                let plan = default_plan(&elf, statement);
+                let names = plan.table_names();
+                let table = names
+                    .iter()
+                    .position(|n| n.split('[').next() == Some(chip))
+                    .unwrap_or_else(|| panic!("{guest}: a {chip} table in {names:?}"));
+                let (group, at) = statement
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .find_map(|(g, list)| {
+                        list.iter()
+                            .position(|&t| t as usize == table)
+                            .map(|i| (g, i))
+                    })
+                    .expect("the chip's table is in a group");
+                assert_eq!(
+                    base_verdict(&run.base_proof, &elf, VerifierChecks::ALL),
+                    "ACCEPTED",
+                    "{guest}: the honest base"
+                );
+                level_1_runs(&plan, &run.base_proof)
+                    .unwrap_or_else(|e| panic!("{guest}: level 1 over the honest base: {e}"));
+                let mut forged = run.base_proof.clone();
+                forged.argues[group].factor_values[at][0] += crate::tables::types::FEE::one();
+                let host = base_verdict(&forged, &elf, VerifierChecks::ALL);
+                let level_1 = level_1_runs(&plan, &forged);
+                println!(
+                    "DEFAULT BLOCK CHIP {guest}: {} accepted; {chip} (table {table}, group \
+                     {group}) value changed: host {host} · level 1 {:?}",
+                    names.len(),
+                    level_1.as_ref().err()
+                );
+                assert_eq!(
+                    host, "REFUSED: Proof(BatchMismatch)",
+                    "{guest}: the host verifier refuses the changed value at the argue's batch"
+                );
+                assert!(level_1.is_err(), "{guest}: level 1 executed");
+            }
+        }
+        "ecrec-forged" => {
+            use crate::tables::trace_builder::{ECREC_FORGE_TEST_LOCK, FORGE_ECREC_SWAPPED_CHAINS};
+            use std::sync::atomic::Ordering;
+            let _alone = ECREC_FORGE_TEST_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let format = blake3_block_format().expect("the default format");
+            crate::zf_format::ZfFormat::install(format.zf).expect("install the format");
+            let opts = super::proof::block_base_options_under(&format.zf);
+            let elf = crate::test_utils::asm_elf_bytes("test_ecrec");
+            FORGE_ECREC_SWAPPED_CHAINS.store(true, Ordering::SeqCst);
+            let forged = crate::base_only::with_blake3_levels(|| {
+                crate::block_whir::prove_block_whir_local(
+                    &elf,
+                    &[],
+                    &opts,
+                    &format,
+                    &crate::block_whir::BlockOptions::production(),
+                )
+            })
+            .expect("the forged base proves")
+            .0;
+            let entry = super::levels::prove_blake3_block_levels(&elf, &[]).err();
+            FORGE_ECREC_SWAPPED_CHAINS.store(false, Ordering::SeqCst);
+            assert!(
+                forged.table_counts.ecrec > 0,
+                "an ECREC_W table: {:?}",
+                forged.table_counts
+            );
+            let all = base_verdict(&forged, &elf, VerifierChecks::ALL);
+            let off = base_verdict(
+                &forged,
+                &elf,
+                VerifierChecks {
+                    balance: false,
+                    ..VerifierChecks::ALL
+                },
+            );
+            let level_1 = level_1_runs(&default_plan(&elf, forged.statement()), &forged);
+            println!(
+                "DEFAULT BLOCK CHIP ECREC_W forged (chains swapped): host {all} · without the \
+                 balance {off} · level 1 {:?} · default entry {entry:?}",
+                level_1.as_ref().err()
+            );
+            assert_eq!(all, "REFUSED: Proof(BusImbalance)", "the host verifier");
+            assert_eq!(off, "ACCEPTED", "the balance is the one check");
+            assert!(level_1.is_err(), "level 1 executed over the forged base");
+            assert!(entry.is_some(), "the default entry proved the forged block");
+        }
+        other => panic!("no scenario {other}"),
+    }
+}
