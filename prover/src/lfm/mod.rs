@@ -173,6 +173,8 @@ mod commit_ood_leg_tests;
 mod constraint_tests;
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;
+#[cfg(all(test, feature = "parallel"))]
+mod digested_tests;
 #[cfg(test)]
 mod epoch_tests;
 #[cfg(test)]

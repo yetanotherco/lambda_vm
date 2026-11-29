@@ -76,7 +76,7 @@ pub(super) fn honest() -> LfmProgram {
     program(9)
 }
 
-fn forged() -> LfmProgram {
+pub(super) fn forged() -> LfmProgram {
     program(10)
 }
 

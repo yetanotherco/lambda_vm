@@ -30,6 +30,19 @@
 //! exactly ([`check_coverage`]). A child under [`WlfmPrep::Evaluated`] has no
 //! stacks at all and is refused: only the host can evaluate its columns.
 //!
+//! # A digested child
+//!
+//! A child under [`WlfmPrep::Digested`] has no stacks either, and its prefixes
+//! are checked nowhere in-guest: the leg absorbs, on a transcript of its own,
+//! every table with instruction columns (its index, height and column count,
+//! its reduced point, its prefix's claimed values, the cells the host's
+//! evaluated check reads) and the program publishes that transcript's state
+//! after the child's words ([`super::wlfm::digested_columns_digest`]). The host, which
+//! derived the child, evaluates its columns at the points the file carries
+//! and compares ([`super::wlfm::check_digested`]). Every such table is
+//! absorbed, in table order, with the child's identity first: the coverage
+//! the stacks' rule gives the stacked child.
+//!
 //! # ⛔ Today's chains only
 //!
 //! The in-guest chain verifier has no final-polynomial round and folds at the
@@ -70,7 +83,8 @@ use super::whir_epoch::{
 use super::whir_stacked::{OodWires, StackedChainWires};
 use super::whir_transcript::WhirTranscript;
 use super::wlfm::{
-    WlfmArtifacts, WlfmFamily, WlfmPrep, WlfmProof, check_coverage, statement_head_for,
+    DIGESTED_COLUMNS_TAG, WlfmArtifacts, WlfmFamily, WlfmPrep, WlfmProof, check_bound,
+    check_coverage, statement_head_for,
 };
 use super::word::{LfmWord, ext_word};
 use crate::hash_pin::{BlockFamily, ProofFamily};
@@ -161,8 +175,23 @@ fn child_frame(
     ),
     String,
 > {
-    if a.prep != WlfmPrep::Stacked {
-        return Err("a W-leg verifies a child whose columns are stacked, not evaluated".into());
+    match a.prep {
+        WlfmPrep::Stacked => {}
+        WlfmPrep::Digested => {
+            if a.family != WlfmFamily::B3 {
+                return Err(format!(
+                    "a W-leg digests a child's columns under BLAKE3 alone, not {:?}",
+                    a.family
+                ));
+            }
+            check_bound(a)?;
+        }
+        WlfmPrep::Evaluated => {
+            return Err(
+                "a W-leg verifies a child whose columns are stacked or digested, not evaluated"
+                    .into(),
+            );
+        }
     }
     if a.final_poly != FinalPoly::Off || a.fold.is_some() || a.first_fold.is_some() {
         return Err(format!(
@@ -170,12 +199,14 @@ fn child_frame(
             a.final_poly, a.fold, a.first_fold
         ));
     }
-    let plan: Vec<(usize, &[(usize, usize)])> = a
-        .stacks
-        .iter()
-        .map(|s| (s.group, s.tables.as_slice()))
-        .collect();
-    check_coverage(&a.counts, &a.sizes, &plan)?;
+    if a.prep == WlfmPrep::Stacked {
+        let plan: Vec<(usize, &[(usize, usize)])> = a
+            .stacks
+            .iter()
+            .map(|s| (s.group, s.tables.as_slice()))
+            .collect();
+        check_coverage(&a.counts, &a.sizes, &plan)?;
+    }
     let (layouts, domains) = stacks(shapes, &a.sizes, &a.config).map_err(|e| format!("{e:?}"))?;
     // No chain emitted under a round form the host refuses.
     super::wlfm::check_wlfm_round_form(a, &layouts)?;
@@ -199,12 +230,33 @@ pub fn emit_wlfm_leg(
 
 /// [`emit_wlfm_leg`], pushing onto `marks` the arena's position where its
 /// front ends and then where each group's words end.
+///
+/// ⛔ Refuses a digested child ([`WlfmPrep::Digested`]): its leg's columns
+/// digest is what binds the child's columns, and only a program that
+/// publishes it may verify such a child ([`wlfm_leg_program`]).
 pub fn emit_wlfm_leg_marked(
     b: &mut LfmBuilder,
     child: &WlfmChild,
     arena: ArenaId,
-    mut marks: Option<&mut Vec<u32>>,
+    marks: Option<&mut Vec<u32>>,
 ) -> Result<LegCells, String> {
+    if child.artifacts.prep == WlfmPrep::Digested {
+        return Err(
+            "a digested child's leg publishes its columns digest: emit it with its program".into(),
+        );
+    }
+    emit_wlfm_leg_digesting(b, child, arena, marks).map(|(leg, _)| leg)
+}
+
+/// [`emit_wlfm_leg_marked`] for a child of either binding, with the columns
+/// digest of a digested child (`None` for a stacked one), which the caller
+/// must publish after the child's words.
+fn emit_wlfm_leg_digesting(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+    mut marks: Option<&mut Vec<u32>>,
+) -> Result<(LegCells, Option<super::edsl::WrapDigest>), String> {
     let a = &child.artifacts;
     // ⛔ The in-guest walk replays the child's family's hash and no other: a
     // builder under another hash is refused, never walked under the wrong one.
@@ -309,6 +361,21 @@ pub fn emit_wlfm_leg_marked(
             transcript.absorb_ext(b, *answer);
         }
     }
+    // A digested child's columns digest, on a transcript of its own
+    // (`wlfm::digested_columns_digest`): the tag, the child's identity, the
+    // number of tables with instruction columns, then each one as its group
+    // reaches it.
+    let digested = a.digested_tables();
+    let mut digest = (a.prep == WlfmPrep::Digested).then(|| {
+        let mut d = WhirTranscript::for_builder(b);
+        d.absorb_const_bytes(DIGESTED_COLUMNS_TAG);
+        d.absorb_const_bytes(&a.program_id);
+        d.absorb_const_bytes(&(digested.len() as u64).to_le_bytes());
+        d
+    });
+    #[cfg(test)]
+    let digest_fault = faults::get_digest();
+    let mut digested_at = 0usize;
 
     // ---- 3. every group, on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
@@ -319,6 +386,8 @@ pub fn emit_wlfm_leg_marked(
         let table_shapes = owned.table_shapes();
         // ⛔ Each table's prefix: settled by its group's stack, exactly its
         // AIR's count (refused above otherwise), and checked nowhere else.
+        // A digested child's prefixes: settled by no stack, checked nowhere
+        // here, and every one absorbed into its columns digest below.
         let plans: Vec<PreprocessedPlan<'_>> = tables
             .iter()
             .map(|&t| {
@@ -329,6 +398,12 @@ pub fn emit_wlfm_leg_marked(
                     .flat_map(|s| s.tables.iter())
                     .find(|&&(table, _)| table == t)
                     .map_or(0, |&(_, n)| n);
+                if a.prep == WlfmPrep::Digested {
+                    return Ok(PreprocessedPlan {
+                        settled: 0,
+                        route: PreprocessedRoute::None,
+                    });
+                }
                 if settled != a.counts[t] {
                     return Err(format!(
                         "table {t} has {} preprocessed columns and its stack settles {settled}",
@@ -451,6 +526,38 @@ pub fn emit_wlfm_leg_marked(
             &walk,
         );
 
+        // A digested child: each of the group's tables with instruction
+        // columns into the columns digest, in table order: its index, height
+        // and count as constants, then its point and its prefix's values at
+        // it, each column read where the host's evaluated check reads it.
+        if let Some(d) = digest.as_mut() {
+            while digested_at < digested.len() && tables.contains(&digested[digested_at].0) {
+                let (t, num_vars, count) = digested[digested_at];
+                let slot = t - start;
+                let targets = super::wlfm::prefix_targets(&owned.layouts[slot], count)?;
+                // A test's fault: the first table's last column left out.
+                #[cfg(test)]
+                let targets: Vec<usize> = match digest_fault {
+                    faults::DigestFault::OmitColumn if digested_at == 0 => {
+                        targets[..targets.len().saturating_sub(1)].to_vec()
+                    }
+                    faults::DigestFault::None => targets,
+                    faults::DigestFault::OmitColumn => targets,
+                };
+                d.absorb_const_bytes(&(t as u64).to_le_bytes());
+                d.absorb_const_bytes(&[num_vars]);
+                d.absorb_const_bytes(&(count as u64).to_le_bytes());
+                for coordinate in &walk.points[slot] {
+                    d.absorb_ext(b, *coordinate);
+                }
+                let column_at = walk.column_at(slot);
+                for target in targets {
+                    d.absorb_ext(b, walk.values[column_at + target]);
+                }
+                digested_at += 1;
+            }
+        }
+
         // Its prepared stack, against the derived roots held as constants:
         // each table's prefix at that table's point. Prepared roots carry no
         // answers: the verifier derives them, so each is a codeword.
@@ -531,11 +638,21 @@ pub fn emit_wlfm_leg_marked(
     if closed {
         b.assert_eq_ext(sum, target);
     }
+    if digested_at != digested.len() && digest.is_some() {
+        return Err(format!(
+            "the columns digest took {digested_at} of the child's {} tables with instruction columns",
+            digested.len()
+        ));
+    }
+    let digest = digest.as_mut().map(|d| d.state_digest(b));
     b.set_arena_len(arena, at);
-    Ok(LegCells {
-        publics,
-        z_alpha: (z, alpha),
-    })
+    Ok((
+        LegCells {
+            publics,
+            z_alpha: (z, alpha),
+        },
+        digest,
+    ))
 }
 
 /// ★ A W-leg's arena from the child's proof — the witness — in
@@ -719,11 +836,8 @@ pub fn wlfm_leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
     let mut marks = Vec::new();
-    let leg = emit_wlfm_leg_marked(&mut b, child, arena, Some(&mut marks))?;
-    for word in &leg.publics {
-        let packed = b.pack_word([word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]]);
-        b.public(packed);
-    }
+    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
+    publish_leg(&mut b, &leg, digest);
     let program = finish_program(b)?;
     if marks.len() != child.artifacts.sizes.len() + 1
         || marks.last().copied() != program.arena_schema.lens.first().copied()
@@ -742,13 +856,38 @@ pub fn wlfm_leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32
 pub fn wlfm_leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
     let mut b = child_leg_builder(child);
     let arena = b.declare_arena(0);
-    let leg = emit_wlfm_leg(&mut b, child, arena)?;
+    let (leg, digest) = emit_wlfm_leg_digesting(&mut b, child, arena, None)?;
+    publish_leg(&mut b, &leg, digest);
+    finish_program(b)
+}
+
+/// A leg's program's publics: the child's words in order, each as a whole
+/// word, then, for a digested child, its columns digest's words.
+fn publish_leg(b: &mut LfmBuilder, leg: &LegCells, digest: Option<super::edsl::WrapDigest>) {
     for word in &leg.publics {
         let packed = b.pack_word([word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]]);
         b.public(packed);
     }
-    finish_program(b)
+    if let Some(digest) = digest {
+        for &cell in digest.cells() {
+            b.public(cell);
+        }
+    }
 }
+
+/// The words a leg's program publishes over `child`: the child's, and two
+/// more (its columns digest) for a digested child.
+pub fn wlfm_leg_words(child: &WlfmChild) -> usize {
+    child.num_public_words
+        + match child.artifacts.prep {
+            WlfmPrep::Digested => DIGEST_PUBLIC_WORDS,
+            _ => 0,
+        }
+}
+
+/// The words a digested child's columns digest is published as: a BLAKE3
+/// digest's two words of `u32` lanes.
+pub const DIGEST_PUBLIC_WORDS: usize = 2;
 
 /// A W-LFM child's batched planning: its argue batched, its GKR ladder one
 /// tree layer a step. The W-LFM levels prove under the pinned block format's
@@ -794,6 +933,46 @@ pub(crate) mod faults {
 
     pub(crate) fn get() -> Fault {
         FAULT.with(std::cell::Cell::get)
+    }
+
+    /// A digested child's columns digest, mutated: each fault a test must
+    /// see the host's check refuse.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum DigestFault {
+        #[default]
+        None,
+        /// The first table's last instruction column left out of the digest.
+        OmitColumn,
+    }
+
+    /// Process wide, not thread-local: a level's program is emitted on the
+    /// levels' driver's threads as well as the test's. A test that sets it
+    /// runs alone.
+    static DIGEST_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+    pub(crate) fn get_digest() -> DigestFault {
+        match DIGEST_FAULT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => DigestFault::OmitColumn,
+            _ => DigestFault::None,
+        }
+    }
+
+    /// Sets the digest fault for the process until the guard drops.
+    pub(crate) fn set_digest(fault: DigestFault) -> DigestGuard {
+        let code = match fault {
+            DigestFault::None => 0,
+            DigestFault::OmitColumn => 1,
+        };
+        DigestGuard(DIGEST_FAULT.swap(code, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// Restores the earlier digest fault when dropped.
+    pub(crate) struct DigestGuard(u8);
+
+    impl Drop for DigestGuard {
+        fn drop(&mut self) {
+            DIGEST_FAULT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Runs `f` under `fault`, restoring the previous one after.

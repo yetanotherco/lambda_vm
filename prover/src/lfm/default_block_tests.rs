@@ -356,9 +356,14 @@ fn the_default_entries_and_the_cli_name_one_format() {
     for (entry, calls) in [
         (
             "verify_blake3_block_levels_file",
+            &["verify_blake3_block_levels_file_as(elf, statement, file, DEFAULT_BLOCK_BINDING)"][..],
+        ),
+        (
+            "verify_blake3_block_levels_file_as",
             &[
                 "check_default_block_words()?;",
                 "read_last_level_file(file, DEFAULT_BLOCK_LAST)?",
+                "read_last_level_file_with_points(file, DEFAULT_BLOCK_LAST)?",
                 "&blake3_block_format()?",
                 "DEFAULT_BLOCK_FAMILY",
                 "LevelStop::DEFAULT",
@@ -368,11 +373,27 @@ fn the_default_entries_and_the_cli_name_one_format() {
         ),
         (
             "prove_blake3_block_levels",
+            &["prove_blake3_block_levels_as(elf, input, DEFAULT_BLOCK_BINDING)"][..],
+        ),
+        (
+            "prove_blake3_block_levels_as",
             &[
                 "check_default_block_words()?;",
                 "let format = blake3_block_format()?;",
                 "check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;",
                 "LevelStop::DEFAULT",
+                "binding,",
+            ][..],
+        ),
+        (
+            "blake3_block_last_level_file",
+            &["block_last_level_file(run, DEFAULT_BLOCK_BINDING)"][..],
+        ),
+        (
+            "block_last_level_file",
+            &[
+                "last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)",
+                "last_level_file_with_points(last, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)",
             ][..],
         ),
     ] {
@@ -383,9 +404,9 @@ fn the_default_entries_and_the_cli_name_one_format() {
     }
     let file = include_str!("levels_file.rs");
     assert!(
-        body(file, "of_run")
-            .contains("last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)?"),
-        "the file holds the default last level in the default encoding"
+        body(file, "of_run").contains("last_level: blake3_block_last_level_file(run)?"),
+        "the file holds the default last level in the default encoding, at the default \
+         binding's version"
     );
     let cli = include_str!("../../../bin/cli/src/main.rs");
     let prove = body(cli, "cmd_prove_block_levels");
@@ -2120,8 +2141,18 @@ fn the_verifiers_level_columns_read_no_word() {
     // The derivation's level build passes the verifier's column build on the
     // host, the process's on the card (read from the source).
     let levels = include_str!("levels.rs");
-    let at = levels.find("fn build_level(").expect("build_level");
-    let build_level = &levels[at..at + levels[at..].find("\n}\n").expect("its end")];
+    let body = |name: &str| -> &str {
+        let at = levels
+            .find(&format!("fn {name}("))
+            .unwrap_or_else(|| panic!("{name}"));
+        &levels[at..at + levels[at..].find("\n}\n").expect("its end")]
+    };
+    assert!(
+        body("build_level")
+            .contains("build_level_bound(program, family, rounds, on_host, at, last, None)"),
+        "build_level is the bound build with no statement"
+    );
+    let build_level = body("build_level_bound");
     for call in [
         "(StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)",
         "(StackPlace::Card, super::wlfm::ColumnBuild::process())",
@@ -2226,6 +2257,35 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
             hex(&a.program_id),
             roots.join(",")
         ));
+        // Level 1 digested (level 1 bound by evaluation): its identity holds
+        // no column, so its columns themselves, every value, are compared.
+        if index == 1 {
+            let digested = super::levels::build_level_bound(
+                super::b3l_wlfm_tests::honest(),
+                WlfmFamily::B3,
+                None,
+                true,
+                (LevelStop::DEFAULT, 1),
+                DEFAULT_BLOCK_LAST,
+                Some([5u8; 32]),
+            )
+            .unwrap_or_else(|e| panic!("{scenario}: the verifier's digested level 1: {e}"));
+            let d = &digested.build.artifacts;
+            let mut h = blake3::Hasher::new();
+            for column in d.evaluated.iter().flatten() {
+                for v in column.evals() {
+                    use math::field::traits::IsPrimeField;
+                    let v = crate::tables::types::GoldilocksField::canonical(v.value());
+                    h.update(&v.to_le_bytes());
+                }
+            }
+            line.push(format!(
+                "level 1 {:?} id {} columns {}",
+                d.prep,
+                hex(&d.program_id),
+                h.finalize().to_hex()
+            ));
+        }
         // The prover's build under this process's words: the same identity.
         let program = super::b3l_wlfm_tests::honest();
         let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);

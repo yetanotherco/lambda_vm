@@ -3088,6 +3088,11 @@ fn rta_a_real_block_through_its_levels() {
     let runs: usize = std::env::var("RTA_RUNS").map_or(1, |v| v.trim().parse().expect("RTA_RUNS"));
     // A misspelt RTA_VERIFY refuses here, before any prove.
     let verify = RtaVerify::from_word(std::env::var("RTA_VERIFY").ok().as_deref());
+    // How level 1's instruction columns are bound: the default block's
+    // constant unless `RTA_LEVEL1_BINDING` names the other (an A/B word of
+    // the harness alone; a misspelling refuses here).
+    let binding = rta_binding(std::env::var("RTA_LEVEL1_BINDING").ok().as_deref())
+        .unwrap_or_else(|e| panic!("{e}"));
     // A pricing probe: keep the process's memory between blocks (see
     // `KEEP_MEMORY_FOR_TEST`); off unless `RTA_KEEP_MEMORY=1`.
     let keep = std::env::var("RTA_KEEP_MEMORY").is_ok_and(|v| v.trim() == "1");
@@ -3107,7 +3112,7 @@ fn rta_a_real_block_through_its_levels() {
     }
     println!(
         "RTA CONFIG: base {:?} · tag {} · group polys {} · family {family:?} · levels {levels} · \
-         beside {beside} · build beside {build_beside} · runs {runs}",
+         beside {beside} · build beside {build_beside} · runs {runs} · level 1 bound {binding:?}",
         cfg.format.zf.base.hash,
         String::from_utf8_lossy(&crate::block_whir::block_format_tag(&cfg.format)),
         cfg.format.group_polys
@@ -3151,9 +3156,38 @@ fn rta_a_real_block_through_its_levels() {
             beside,
             build_beside,
             verify.for_run(k + 1 == runs.max(1)),
+            binding,
         );
     }
     println!("RTA DONE");
+}
+
+/// `RTA_LEVEL1_BINDING`: unset or empty is the default block's binding
+/// ([`super::levels::DEFAULT_BLOCK_BINDING`]), `prepared` and `evaluated`
+/// name theirs, and any other word is refused.
+fn rta_binding(word: Option<&str>) -> Result<super::levels::Level1Binding, String> {
+    use super::levels::{DEFAULT_BLOCK_BINDING, Level1Binding};
+    match word.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_BLOCK_BINDING),
+        Some("prepared") => Ok(Level1Binding::Prepared),
+        Some("evaluated") => Ok(Level1Binding::Evaluated),
+        Some(other) => Err(format!(
+            "RTA_LEVEL1_BINDING is prepared or evaluated, not {other:?}"
+        )),
+    }
+}
+
+/// `RTA_LEVEL1_BINDING` takes the default unset, either binding by name,
+/// and refuses anything else before the harness proves.
+#[test]
+fn the_rta_binding_word_names_a_binding_or_is_refused() {
+    use super::levels::{DEFAULT_BLOCK_BINDING, Level1Binding};
+    assert_eq!(rta_binding(None), Ok(DEFAULT_BLOCK_BINDING));
+    assert_eq!(rta_binding(Some(" ")), Ok(DEFAULT_BLOCK_BINDING));
+    assert_eq!(rta_binding(Some("prepared")), Ok(Level1Binding::Prepared));
+    assert_eq!(rta_binding(Some("evaluated")), Ok(Level1Binding::Evaluated));
+    assert!(rta_binding(Some("Evaluated")).is_err());
+    assert!(rta_binding(Some("digested")).is_err());
 }
 
 /// `RTA_POSTURE` against the build's posture: unset or empty takes the
@@ -3326,8 +3360,9 @@ fn rta_one_run(
     beside: bool,
     build_beside: bool,
     verify: RtaRunVerify,
+    binding: super::levels::Level1Binding,
 ) {
-    use super::levels::prove_block_levels;
+    use super::levels::{Level1Binding, prove_block_levels_bound};
     let (elf, input) = (elf.to_vec(), input.to_vec());
     let opts = opts.clone();
     let usage_before = self_usage();
@@ -3335,7 +3370,7 @@ fn rta_one_run(
     // has no fallback, say) is a refused block on its own line too, never a
     // run that just stops.
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        prove_block_levels(
+        prove_block_levels_bound(
             &elf,
             &input,
             &opts,
@@ -3345,6 +3380,7 @@ fn rta_one_run(
             LevelStop::Levels(levels),
             beside,
             build_beside,
+            binding,
         )
     }))
     .unwrap_or_else(|panic| {
@@ -3812,11 +3848,70 @@ fn rta_one_run(
         let t = std::time::Instant::now();
         let mut ok_levels = true;
         for (level, p) in run.levels.iter().zip(&run.proofs) {
-            ok_levels &= verify_wlfm(&level.build.artifacts, p, &p.public_words).is_ok();
+            // A digested level's prover keeps no column: its proof is
+            // replayed against its shape here, and its columns are checked
+            // by the block's check below.
+            ok_levels &= match level.build.artifacts.prep {
+                super::wlfm::WlfmPrep::Digested => {
+                    super::wlfm::wlfm_reduced_claims(&level.build.artifacts, p).is_ok()
+                }
+                _ => verify_wlfm(&level.build.artifacts, p, &p.public_words).is_ok(),
+            };
         }
         let levels_s = t.elapsed().as_secs_f64();
         let last = run.proofs.last().expect("a last level");
-        let (block, block_s, ok_standalone, file_s, skipped) = if verify == RtaRunVerify::Full {
+        let (block, block_s, ok_standalone, file_s, skipped) = if verify == RtaRunVerify::Full
+            && binding == Level1Binding::Evaluated
+        {
+            // The evaluation binding's block check: the verifier's own plan,
+            // level 1 evaluated at the run's points, the last level checked.
+            use super::last_level::{
+                last_level_file_with_points, last_wire, read_last_level_file_with_points,
+            };
+            use super::levels::{verifier_level_plan, verify_levels_digested};
+            let t = std::time::Instant::now();
+            let format = super::last_level::last_level(family).unwrap_or_else(|e| panic!("{e}"));
+            let plan = verifier_level_plan(
+                &elf,
+                &cfg.format,
+                run.base_proof.statement(),
+                family,
+                super::merkle_cap::cap_mux(),
+            )
+            .expect("derive the verifier's block plan");
+            let points = run.level1_points.clone().expect("the run's level-1 points");
+            let stop = LevelStop::Levels(levels);
+            let ok_last = verify_levels_digested(&plan, family, stop, format, last, &points)
+                .map_err(|e| println!("RTA BLOCK REFUSED: {e}"))
+                .is_ok();
+            let block_s = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            let wire = last_wire().unwrap_or_else(|e| panic!("{e}"));
+            let bytes = last_level_file_with_points(last, &points, format, wire)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let ok_file = match read_last_level_file_with_points(&bytes, format) {
+                Ok((back, back_points)) => {
+                    verify_levels_digested(&plan, family, stop, format, &back, &back_points).is_ok()
+                }
+                Err(e) => {
+                    println!("RTA LAST FILE REFUSED: {e}");
+                    false
+                }
+            };
+            println!(
+                "RTA LAST FILE: wire {wire:?} · {} B · {} level-1 points · read back and \
+                 verified {ok_file}",
+                bytes.len(),
+                points.len()
+            );
+            (
+                ok_last.to_string(),
+                block_s,
+                ok_last && ok_file,
+                t.elapsed().as_secs_f64(),
+                "",
+            )
+        } else if verify == RtaRunVerify::Full {
             use super::levels::{derive_levels_last, verifier_level_plan};
             let t = std::time::Instant::now();
             let format = super::last_level::last_level(family).unwrap_or_else(|e| panic!("{e}"));
@@ -3889,8 +3984,16 @@ fn rta_one_run(
         );
         let host = {
             let _host = super::levels::set_stacks_for_test(Some(StackPlace::Host));
-            super::levels::derive_levels_to(&run.plan, family, LevelStop::Levels(levels), false)
-                .expect("the levels derive on the host")
+            let last = super::last_level::last_level(family).unwrap_or_else(|e| panic!("{e}"));
+            super::levels::derive_levels_bound(
+                &run.plan,
+                family,
+                LevelStop::Levels(levels),
+                last,
+                false,
+                binding,
+            )
+            .expect("the levels derive on the host")
         };
         let (proofs, _) = super::levels::prove_levels(&run.plan, &host, &run.base_proof)
             .expect("the levels prove");

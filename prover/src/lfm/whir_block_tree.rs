@@ -4172,11 +4172,18 @@ pub const PIPELINE_WHIR_COMPRESSED: u8 = 2;
 /// compressed verifier refuses the other's tag before it reads anything else.
 pub const PIPELINE_WHIR_COMPRESSED_EVALUATED: u8 = 3;
 
+/// The tag of a compressed file no compressed verifier takes: C1 bound by a
+/// parent's digest ([`super::wlfm::WlfmPrep::Digested`]), which no
+/// compression step makes. Every compressed verifier refuses it, as any tag
+/// but its own.
+pub const PIPELINE_WHIR_COMPRESSED_NONE: u8 = u8::MAX;
+
 /// The compressed file's tag for C1 bound per `prep`.
 pub fn compressed_pipeline(prep: super::wlfm::WlfmPrep) -> u8 {
     match prep {
         super::wlfm::WlfmPrep::Stacked => PIPELINE_WHIR_COMPRESSED,
         super::wlfm::WlfmPrep::Evaluated => PIPELINE_WHIR_COMPRESSED_EVALUATED,
+        super::wlfm::WlfmPrep::Digested => PIPELINE_WHIR_COMPRESSED_NONE,
     }
 }
 
@@ -4194,12 +4201,14 @@ pub fn compressed_pipeline_of(levers: super::wlfm::WlfmLevers) -> Result<u8, Str
     use super::wlfm::WlfmPrep;
     use multilinear::whir_chain::FinalPoly;
     if levers == super::compress::folds_levers(levers.prep) {
-        return Ok(match levers.prep {
-            WlfmPrep::Stacked => PIPELINE_WHIR_COMPRESSED_FOLDS,
-            WlfmPrep::Evaluated => PIPELINE_WHIR_COMPRESSED_FOLDS_EVALUATED,
-        });
+        return match levers.prep {
+            WlfmPrep::Stacked => Ok(PIPELINE_WHIR_COMPRESSED_FOLDS),
+            WlfmPrep::Evaluated => Ok(PIPELINE_WHIR_COMPRESSED_FOLDS_EVALUATED),
+            WlfmPrep::Digested => Err("no compressed verifier takes a digested C1".into()),
+        };
     }
     match (levers.prep, levers.final_poly, levers.fold) {
+        (WlfmPrep::Digested, _, _) => Err("no compressed verifier takes a digested C1".into()),
         (prep, FinalPoly::Off, None) => Ok(compressed_pipeline(prep)),
         (WlfmPrep::Stacked, FinalPoly::Vars(super::compress::COMPRESS_FINAL_VARS), None) => {
             Ok(PIPELINE_WHIR_COMPRESSED_FINAL)

@@ -221,6 +221,23 @@ pub enum WlfmPrep {
     /// main opening gives: no prepared commit, no prepared opening. Only for a
     /// proof whose verifier is the host (the last proof of the pipeline).
     Evaluated,
+    /// No prepared commit, no prepared opening, and the identity holds no
+    /// column: the parent that verifies the proof in-guest publishes a digest
+    /// of each table's reduced point and its prefix's claimed values there
+    /// ([`DIGESTED_COLUMNS_TAG`]), and the host, which derived the program,
+    /// evaluates the columns at those points and compares
+    /// ([`check_digested`]). Natively the proof is verified as
+    /// [`Self::Evaluated`]. The identity is bound to the statement the
+    /// program was derived from instead ([`WlfmArtifacts::bound`]).
+    Digested,
+}
+
+impl WlfmPrep {
+    /// Whether the verifier holds the columns and checks them at the tables'
+    /// points ([`Self::Evaluated`], [`Self::Digested`]): no prepared stack.
+    pub const fn is_evaluated(self) -> bool {
+        matches!(self, Self::Evaluated | Self::Digested)
+    }
 }
 
 /// The format levers of a W-LFM proof beyond its rate: verifier constants,
@@ -741,9 +758,15 @@ pub struct WlfmArtifacts {
     pub b3l: B3lShape,
     /// Under [`WlfmPrep::Stacked`]: the prepared stacks. Empty otherwise.
     pub stacks: Vec<WlfmStack>,
-    /// Under [`WlfmPrep::Evaluated`]: each table's preprocessed prefix, as the
-    /// verifier evaluates it (empty for a table with none). Empty otherwise.
+    /// Under [`WlfmPrep::Evaluated`] and [`WlfmPrep::Digested`]: each table's
+    /// preprocessed prefix, as the verifier evaluates it (empty for a table
+    /// with none). Empty otherwise, and empty in a child's shape-only copy
+    /// ([`Self::without_columns`]).
     pub evaluated: Vec<Vec<Mle<F>>>,
+    /// Under [`WlfmPrep::Digested`]: the identity of the statement the program
+    /// was derived from (a block's id), which the program's identity folds in
+    /// place of its columns ([`WlfmPrebuild::bind`]). `None` otherwise.
+    pub bound: Option<Commitment>,
     pub program_id: Commitment,
 }
 
@@ -799,6 +822,69 @@ impl WlfmArtifacts {
         self.stacks
             .iter()
             .flat_map(|s| s.roots.iter().copied())
+            .collect()
+    }
+
+    /// These artifacts without the evaluated columns: what a parent's
+    /// emitter reads (shapes, format, identity), never the columns.
+    pub fn without_columns(&self) -> Self {
+        let WlfmArtifacts {
+            rate,
+            hasher,
+            chip_set,
+            hash_chunks,
+            table_num_vars,
+            counts,
+            sizes,
+            config,
+            prep,
+            final_poly,
+            fold,
+            first_fold,
+            grind,
+            family,
+            rounds,
+            lfm_chunks,
+            b3l,
+            stacks,
+            evaluated: _,
+            bound,
+            program_id,
+        } = self;
+        WlfmArtifacts {
+            rate: *rate,
+            hasher: *hasher,
+            chip_set: *chip_set,
+            hash_chunks: *hash_chunks,
+            table_num_vars: table_num_vars.clone(),
+            counts: counts.clone(),
+            sizes: sizes.clone(),
+            config: *config,
+            prep: *prep,
+            final_poly: *final_poly,
+            fold: *fold,
+            first_fold: *first_fold,
+            grind: *grind,
+            family: *family,
+            rounds: *rounds,
+            lfm_chunks: lfm_chunks.clone(),
+            b3l: b3l.clone(),
+            stacks: stacks.clone(),
+            evaluated: Vec::new(),
+            bound: *bound,
+            program_id: *program_id,
+        }
+    }
+
+    /// The tables with instruction columns, in table order: the ones a
+    /// [`WlfmPrep::Digested`] binding covers, each `(table, height, count)`.
+    pub fn digested_tables(&self) -> Vec<(usize, u8, usize)> {
+        self.counts
+            .iter()
+            .zip(&self.table_num_vars)
+            .enumerate()
+            .filter(|(_, (count, _))| **count > 0)
+            .map(|(t, (&count, &num_vars))| (t, num_vars, count))
             .collect()
     }
 }
@@ -1538,11 +1624,17 @@ impl WlfmBuild {
 
     /// The prover's half let go: the prepared stacks (their columns and
     /// commitments), the held chip prefixes and the proof's table layouts.
-    /// The artifacts stay, for the level above and the verifier.
+    /// The artifacts stay, for the level above and the verifier (a digested
+    /// level's without its columns).
     pub fn release_prover_half(&mut self) {
         self.stacks = WlfmStacks::empty(self.artifacts.family);
         self.chip_prefixes = Vec::new();
         self.prove_layouts = None;
+        // A digested level's columns are its prover's alone: the level above
+        // reads its shape, and the host derives its own.
+        if self.artifacts.prep == WlfmPrep::Digested {
+            self.artifacts.evaluated = Vec::new();
+        }
         self.released = true;
     }
 
@@ -1572,7 +1664,7 @@ fn table_prefix<'a, H: WhirHash>(
     stacks: &'a [WlfmPrepared<H>],
     t: usize,
 ) -> Option<Vec<&'a [FieldElement<F>]>> {
-    if artifacts.prep == WlfmPrep::Evaluated {
+    if artifacts.prep.is_evaluated() {
         let columns = artifacts.evaluated.get(t)?;
         return (!columns.is_empty()).then(|| columns.iter().map(|c| c.evals()).collect());
     }
@@ -1762,6 +1854,25 @@ impl WlfmPrebuild {
     /// settles (under [`WlfmPrep::Evaluated`] it is final here).
     pub fn artifacts(&self) -> &WlfmArtifacts {
         &self.artifacts
+    }
+
+    /// A [`WlfmPrep::Digested`] prebuild bound to the statement it was
+    /// derived from: `statement` (a block's id) is folded into the identity
+    /// in place of the columns, which the commit then settles. Refused for
+    /// any other binding, and for a prebuild bound already.
+    pub fn bind(&mut self, statement: Commitment) -> Result<(), String> {
+        if self.artifacts.prep != WlfmPrep::Digested {
+            return Err(format!(
+                "only a level whose columns its parent digests is bound to a statement, not one \
+                 under {:?}",
+                self.artifacts.prep
+            ));
+        }
+        if self.artifacts.bound.is_some() {
+            return Err("the prebuild is bound to a statement already".into());
+        }
+        self.artifacts.bound = Some(statement);
+        Ok(())
     }
 
     /// [`prepare_wlfm`]'s seconds by part: `[groups, columns, stacks]` (under
@@ -2008,6 +2119,7 @@ impl WlfmPrebuild {
                 committed
             }
         };
+        check_bound(&artifacts)?;
         if artifacts.prep == WlfmPrep::Evaluated && artifacts.stacks.is_empty() {
             // Settled by the preparation (no prepared root moves it).
             debug_assert_eq!(artifacts.program_id, wlfm_program_id(&artifacts));
@@ -2319,7 +2431,7 @@ pub(crate) fn prepare_wlfm_built(
             .collect()
     };
     let columns_secs = columns_from.elapsed().as_secs_f64();
-    if prep == WlfmPrep::Evaluated {
+    if prep.is_evaluated() {
         let mut evaluated: Vec<Vec<Mle<F>>> = vec![Vec::new(); counts.len()];
         for (table, cols) in columns {
             evaluated[table] = cols
@@ -2348,15 +2460,20 @@ pub(crate) fn prepare_wlfm_built(
             b3l,
             stacks: Vec::new(),
             evaluated,
+            bound: None,
             program_id: [0u8; 32],
         };
         // ★ The identity here, not at the commit: with no prepared stack
         // every input to it is known now, and its column digests (a hash of
         // every instruction value, ≈ 1.2 GB on a large block's last level)
         // are host work the levels' driver runs beside the level below's
-        // prove, where the commit is on the level's own critical path.
+        // prove, where the commit is on the level's own critical path. A
+        // digested level's identity holds no column: its commit settles it
+        // once the prebuild is bound ([`WlfmPrebuild::bind`]).
         let identity_from = std::time::Instant::now();
-        artifacts.program_id = wlfm_program_id(&artifacts);
+        if prep == WlfmPrep::Evaluated {
+            artifacts.program_id = wlfm_program_id(&artifacts);
+        }
         let identity_secs = identity_from.elapsed().as_secs_f64();
         return Ok(WlfmPrebuild {
             artifacts,
@@ -2391,6 +2508,7 @@ pub(crate) fn prepare_wlfm_built(
         b3l,
         stacks: Vec::new(),
         evaluated: Vec::new(),
+        bound: None,
         program_id: [0u8; 32],
     };
     Ok(WlfmPrebuild {
@@ -2436,6 +2554,215 @@ pub fn check_evaluated(
                 c.num_vars()
             ));
         }
+    }
+    Ok(())
+}
+
+/// ⛔ THE BOUND RULE: a [`WlfmPrep::Digested`] program's identity holds no
+/// column and no root, so it must be bound to the statement it was derived
+/// from ([`WlfmArtifacts::bound`]) and carry no prepared stack; no other
+/// binding carries a statement. One rule for the commit and the verifier.
+pub fn check_bound(a: &WlfmArtifacts) -> Result<(), String> {
+    match (a.prep, a.bound.is_some()) {
+        (WlfmPrep::Digested, false) => {
+            Err("a level whose columns its parent digests is bound to no statement".into())
+        }
+        (WlfmPrep::Digested, true) if !a.stacks.is_empty() => {
+            Err("a level whose columns its parent digests carries prepared stacks".into())
+        }
+        (WlfmPrep::Digested, true) => Ok(()),
+        (prep, true) => Err(format!(
+            "a level under {prep:?} is bound to a statement: only a digested level is"
+        )),
+        (_, false) => Ok(()),
+    }
+}
+
+/// The tag a [`WlfmPrep::Digested`] child's columns digest opens with: the
+/// parent's in-guest leg absorbs it first ([`super::wlfm_leg`]), the host's
+/// check too ([`digested_columns_digest`]).
+pub const DIGESTED_COLUMNS_TAG: &[u8] = b"LAMBDAVM_LFM_DIGESTED_COLUMNS_V1/B3W";
+
+/// One table's entry in a digested child's columns digest: its index, its
+/// height, its reduced point and its prefix's values there, in preprocessed
+/// column order.
+pub struct DigestedTable<'a> {
+    pub table: usize,
+    pub num_vars: u8,
+    pub point: &'a [FieldElement<E>],
+    pub values: &'a [FieldElement<E>],
+}
+
+/// ★ A [`WlfmPrep::Digested`] child's columns digest, as its parent publishes
+/// it: on a fresh transcript of the family's hash, the tag
+/// ([`DIGESTED_COLUMNS_TAG`]), the child's identity, the number of tables,
+/// then each table's index (u64 LE), height (one byte) and column count (u64
+/// LE), its point's coordinates and its columns' values (each an extension
+/// element as the transcript absorbs it); the digest is the transcript's
+/// state. Every table with instruction columns appears once, in table order
+/// ([`WlfmArtifacts::digested_tables`]), and the in-guest leg absorbs the same
+/// calls in the same order. The BLAKE3 family's alone.
+pub fn digested_columns_digest(
+    family: WlfmFamily,
+    program_id: &Commitment,
+    tables: &[DigestedTable<'_>],
+) -> Result<Commitment, String> {
+    if family != WlfmFamily::B3 {
+        return Err(format!(
+            "a digested level's columns digest is the BLAKE3 levels' alone, not {family:?}'s"
+        ));
+    }
+    let mut t = <WlfmB3Hash as WhirHash>::sponge();
+    t.append_bytes(DIGESTED_COLUMNS_TAG);
+    t.append_bytes(program_id);
+    t.append_bytes(&(tables.len() as u64).to_le_bytes());
+    for table in tables {
+        t.append_bytes(&(table.table as u64).to_le_bytes());
+        t.append_bytes(&[table.num_vars]);
+        t.append_bytes(&(table.values.len() as u64).to_le_bytes());
+        for coordinate in table.point {
+            t.append_field_element(coordinate);
+        }
+        for value in table.values {
+            t.append_field_element(value);
+        }
+    }
+    Ok(t.state())
+}
+
+/// The words a parent publishes a 32-byte digest as: two words of `u32`
+/// lanes under BLAKE3 ([`super::proof_arena::commitment_words_for`]).
+pub fn digest_words(digest: &Commitment) -> Vec<LfmWord> {
+    super::proof_arena::commitment_words_for(digest, super::edsl::WrapHash::Blake3)
+}
+
+/// Each column's multilinear extension at `point`, `point[0]` its top
+/// variable ([`Mle::evaluate_in`]'s order): one pass a column over its
+/// values against the point's equality table, cut in a high half and a low
+/// half so no temporary of a column's size is made. Refuses a column of
+/// another height than the point's.
+pub fn evaluate_columns_at(
+    columns: &[Mle<F>],
+    point: &[FieldElement<E>],
+) -> Result<Vec<FieldElement<E>>, String> {
+    let n = point.len();
+    if let Some(c) = columns.iter().find(|c| c.num_vars() != n) {
+        return Err(format!(
+            "a column of 2^{} rows at a point of {n} coordinates",
+            c.num_vars()
+        ));
+    }
+    let low = n.min(12);
+    let high = n - low;
+    let eq_high = equality_table(&point[..high]);
+    let eq_low = equality_table(&point[high..]);
+    let one = |col: &Mle<F>| -> FieldElement<E> {
+        let evals = col.evals();
+        let block = |a: usize| -> FieldElement<E> {
+            let mut acc = FieldElement::<E>::zero();
+            for (v, e) in evals[a << low..(a + 1) << low].iter().zip(&eq_low) {
+                acc += v * e;
+            }
+            &eq_high[a] * acc
+        };
+        #[cfg(feature = "parallel")]
+        {
+            use rayon::prelude::*;
+            (0..eq_high.len())
+                .into_par_iter()
+                .map(block)
+                .reduce(FieldElement::<E>::zero, |a, b| a + b)
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            (0..eq_high.len())
+                .map(block)
+                .fold(FieldElement::<E>::zero(), |a, b| a + b)
+        }
+    };
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        Ok(columns.par_iter().map(one).collect())
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        Ok(columns.iter().map(one).collect())
+    }
+}
+
+/// `eq(point, x)` for every `x` of the point's hypercube, `x`'s top bit
+/// against `point[0]`.
+fn equality_table(point: &[FieldElement<E>]) -> Vec<FieldElement<E>> {
+    let mut table = vec![FieldElement::<E>::one()];
+    for r in point {
+        let one_minus = FieldElement::<E>::one() - r;
+        table = table.iter().flat_map(|x| [x * &one_minus, x * r]).collect();
+    }
+    table
+}
+
+/// ★ THE DIGESTED CHECK, the host's half of a [`WlfmPrep::Digested`]
+/// binding: the child's derived artifacts (with their columns), the points
+/// the file carries (one a table with instruction columns, in table order),
+/// and the two words its parent published. Each point must have its table's
+/// height; each column is evaluated at its table's point
+/// ([`evaluate_columns_at`]), the digest computed as the parent computes it
+/// ([`digested_columns_digest`]) and compared with the words. Every
+/// refusal is an error: the points are untrusted.
+pub fn check_digested(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+    published: &[LfmWord],
+) -> Result<(), String> {
+    if a.prep != WlfmPrep::Digested {
+        return Err(format!(
+            "the digested check is a digested level's, not one under {:?}",
+            a.prep
+        ));
+    }
+    check_bound(a)?;
+    check_evaluated(&a.counts, &a.table_num_vars, &a.evaluated)?;
+    let tables = a.digested_tables();
+    if points.len() != tables.len() {
+        return Err(format!(
+            "the file carries {} points for level 1's {} tables with instruction columns",
+            points.len(),
+            tables.len()
+        ));
+    }
+    for (point, &(table, num_vars, _)) in points.iter().zip(&tables) {
+        if point.len() != num_vars as usize {
+            return Err(format!(
+                "the file's point for table {table} has {} coordinates; the table is 2^{num_vars} \
+                 rows",
+                point.len()
+            ));
+        }
+    }
+    let values: Vec<Vec<FieldElement<E>>> = points
+        .iter()
+        .zip(&tables)
+        .map(|(point, &(table, _, _))| evaluate_columns_at(&a.evaluated[table], point))
+        .collect::<Result<_, _>>()?;
+    let entries: Vec<DigestedTable<'_>> = tables
+        .iter()
+        .zip(points)
+        .zip(&values)
+        .map(|((&(table, num_vars, _), point), values)| DigestedTable {
+            table,
+            num_vars,
+            point,
+            values,
+        })
+        .collect();
+    let digest = digested_columns_digest(a.family, &a.program_id, &entries)?;
+    if digest_words(&digest).as_slice() != published {
+        return Err(
+            "level 1's instruction columns at the file's points are not the ones the last level \
+             verified: the published columns digest differs"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -2583,6 +2910,14 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
                 h.update(digest);
             }
         }
+    }
+    // Under the digested binding neither: the parent digests the columns at
+    // their points and the host compares ([`check_digested`]), so the
+    // identity folds the statement the program was derived from instead
+    // ([`check_bound`] refuses a digested level bound to none).
+    if a.prep == WlfmPrep::Digested {
+        h.update(b"DIGESTED BOUND");
+        h.update(a.bound.unwrap_or_default());
     }
     h.finalize().into()
 }
@@ -2906,7 +3241,7 @@ fn prove_traces_under<H: WhirHash>(
                 ));
             }
         }
-        if check_prefix && artifacts.prep == WlfmPrep::Evaluated && !table.is_records() {
+        if check_prefix && artifacts.prep.is_evaluated() && !table.is_records() {
             let pinned: Vec<&[FieldElement<F>]> = artifacts.evaluated[t]
                 .iter()
                 .map(|col| col.evals())
@@ -3306,6 +3641,19 @@ type VerifierFrame = (Vec<(usize, usize)>, Vec<StackedLayout>, Vec<Domain<F>>);
 /// the artifacts. Refuses artifacts that do not describe their own program's
 /// AIRs and format.
 fn verifier_frame(artifacts: &WlfmArtifacts, airs: &WlfmAirs) -> Result<VerifierFrame, String> {
+    verifier_frame_as(artifacts, airs, true)
+}
+
+/// [`verifier_frame`], with the binding's own rule (the stacks' coverage, or
+/// the evaluated columns' counts) checked only when `columns`: a shape-only
+/// copy of a digested level's artifacts ([`WlfmArtifacts::without_columns`])
+/// has no columns to count, and its reader ([`wlfm_reduced_claims`]) checks
+/// none.
+fn verifier_frame_as(
+    artifacts: &WlfmArtifacts,
+    airs: &WlfmAirs,
+    columns: bool,
+) -> Result<VerifierFrame, String> {
     let refs = airs.air_refs();
     if refs.len() != artifacts.table_num_vars.len() || refs.len() != artifacts.counts.len() {
         return Err(format!(
@@ -3344,6 +3692,7 @@ fn verifier_frame(artifacts: &WlfmArtifacts, airs: &WlfmAirs) -> Result<Verifier
         .iter()
         .map(|s| (s.group, s.tables.as_slice()))
         .collect();
+    check_bound(artifacts)?;
     match artifacts.prep {
         WlfmPrep::Stacked => {
             if !artifacts.evaluated.is_empty() {
@@ -3351,15 +3700,17 @@ fn verifier_frame(artifacts: &WlfmArtifacts, airs: &WlfmAirs) -> Result<Verifier
             }
             check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
         }
-        WlfmPrep::Evaluated => {
+        WlfmPrep::Evaluated | WlfmPrep::Digested => {
             if !artifacts.stacks.is_empty() {
                 return Err("evaluated artifacts carry prepared stacks".into());
             }
-            check_evaluated(
-                &artifacts.counts,
-                &artifacts.table_num_vars,
-                &artifacts.evaluated,
-            )?;
+            if columns {
+                check_evaluated(
+                    &artifacts.counts,
+                    &artifacts.table_num_vars,
+                    &artifacts.evaluated,
+                )?;
+            }
         }
     }
     let (layouts, domains) =
@@ -3418,7 +3769,9 @@ pub(crate) fn verify_wlfm_with(
             WlfmPrep::Stacked => layout.statement_with_prepared_prefix(count),
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
-            WlfmPrep::Evaluated => layout.statement_with_preprocessed(&artifacts.evaluated[t]),
+            WlfmPrep::Evaluated | WlfmPrep::Digested => {
+                layout.statement_with_preprocessed(&artifacts.evaluated[t])
+            }
         })
         .collect();
     let checks_of: Vec<BlockPreparedCheck<'_, F>> = artifacts
@@ -3444,7 +3797,111 @@ pub(crate) fn verify_wlfm_with(
         &domains,
         skip_prepared,
         checks,
+        &mut |_, _| {},
     ))
+}
+
+/// One table's reduced claim: its point and its prefix's claimed values.
+pub type ReducedPrefix = (Vec<FieldElement<E>>, Vec<FieldElement<E>>);
+
+/// ★ Each table's reduced claim in `proof`, for every table with
+/// instruction columns, in table order ([`WlfmArtifacts::digested_tables`]):
+/// its point, and its prefix's claimed values in preprocessed column order,
+/// each read through the table's slot indirection (the cell the host's
+/// evaluated check reads). The proof is replayed against `artifacts` (a
+/// shape-only copy will do, [`WlfmArtifacts::without_columns`]) with no
+/// column fixed and every other check run, so `Err` when it does not verify.
+/// What a digested level's prover puts in its file: the points a host
+/// evaluates the columns at ([`check_digested`]). Not a verifier: it fixes
+/// no column.
+pub fn wlfm_reduced_claims(
+    artifacts: &WlfmArtifacts,
+    proof: &WlfmProof,
+) -> Result<Vec<ReducedPrefix>, String> {
+    let claimed = &proof.public_words;
+    for (position, (index, _)) in claimed.iter().enumerate() {
+        if *index as usize != position {
+            return Err(format!("public word {position} claims index {index}"));
+        }
+    }
+    let airs = artifacts.airs();
+    let (shapes, layouts, domains) = verifier_frame_as(artifacts, &airs, false)?;
+    if !artifacts.stacks.is_empty() {
+        return Err("a level with prepared stacks binds its columns there".into());
+    }
+    let refs = airs.air_refs();
+    let table_layouts = refs
+        .iter()
+        .zip(&shapes)
+        .map(|(air, &(width, num_vars))| layout_of(*air, width, num_vars))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{e:?}"))?;
+    let statements: Vec<TableStatement<'_, F, E>> =
+        table_layouts.iter().map(TableLayout::statement).collect();
+    let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
+        vec![None; statements.len()];
+    with_wlfm_hash!(artifacts.family, |H| verify_block_under::<H>(
+        artifacts,
+        proof,
+        claimed,
+        &[],
+        &[],
+        &statements,
+        &layouts,
+        &domains,
+        false,
+        VerifierChecks::ALL,
+        &mut |t, reduced| {
+            if let Some(slot) = seen.get_mut(t) {
+                *slot = Some(reduced.clone());
+            }
+        },
+    ))?;
+    artifacts
+        .digested_tables()
+        .into_iter()
+        .map(|(t, _, count)| {
+            let reduced = seen[t]
+                .take()
+                .ok_or_else(|| format!("the replay settled no claim for table {t}"))?;
+            let values = prefix_targets(&table_layouts[t], count)?
+                .into_iter()
+                .map(|column| {
+                    reduced.column_values.get(column).cloned().ok_or_else(|| {
+                        format!("table {t}'s claim has no value for its column {column}")
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok((reduced.point, values))
+        })
+        .collect()
+}
+
+/// Where each of a table's `count` preprocessed columns is read among its
+/// committed columns: column `c`'s factor slot, that factor's unshifted
+/// source, as the host's evaluated check reads it
+/// (`multilinear_table::check_preprocessed`). Refused for a layout in which a
+/// preprocessed column has no slot or rides a shifted factor.
+pub fn prefix_targets(layout: &TableLayout<'_, F, E>, count: usize) -> Result<Vec<usize>, String> {
+    (0..count)
+        .map(|c| {
+            let factor = *layout
+                .slot_of()
+                .get(c)
+                .ok_or_else(|| format!("preprocessed column {c} has no factor slot"))?;
+            layout
+                .kinds()
+                .get(factor)
+                .and_then(multilinear::constraint_argument::FactorKind::source)
+                .filter(|source| source.offset == 0)
+                .map(|source| source.column)
+                .ok_or_else(|| {
+                    format!(
+                        "preprocessed column {c} rides factor {factor}, not an unshifted column"
+                    )
+                })
+        })
+        .collect()
 }
 
 /// [`verify_wlfm_with`]'s block check under the family's hash `H`: the
@@ -3462,6 +3919,7 @@ fn verify_block_under<H: WhirHash>(
     domains: &[Domain<F>],
     skip_prepared: bool,
     checks: VerifierChecks,
+    observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), String> {
     let mut transcript = H::sponge();
     absorb_wlfm_statement_for(
@@ -3484,7 +3942,7 @@ fn verify_block_under<H: WhirHash>(
     let alpha: FieldElement<E> = probe.sample_field_element();
     let expected = super::proof::expected_public_balance(claimed, &z, &alpha)
         .ok_or("a public word's fingerprint is zero")?;
-    multilinear_block::block_verify_with::<F, E, H::Sponge, H>(
+    multilinear_block::block_verify_observed::<F, E, H::Sponge, H>(
         &proof.proof,
         &proof.commit_ood,
         &proof.argues,
@@ -3500,6 +3958,7 @@ fn verify_block_under<H: WhirHash>(
         skip_prepared,
         checks,
         None,
+        observe,
     )
     .map_err(|e| format!("{e:?}"))
 }

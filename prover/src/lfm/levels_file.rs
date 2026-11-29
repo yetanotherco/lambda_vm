@@ -1,11 +1,12 @@
 //! The default block proof's file, as `prove-block` writes it and
 //! `verify-block` reads it: the claimed statement and the last level's file
-//! ([`super::last_level::last_level_file`]) in one rkyv archive under
-//! [`BlockLevelsFile::MAGIC`]. The file carries no format: the verifier
-//! checks it against its own ([`super::levels::verify_blake3_block_levels_file`]).
+//! ([`super::levels::blake3_block_last_level_file`]: the version the default
+//! block's binding names, with level 1's points under the evaluation
+//! binding) in one rkyv archive under [`BlockLevelsFile::MAGIC`]. The file
+//! carries no format: the verifier checks it against its own
+//! ([`super::levels::verify_blake3_block_levels_file`]).
 
-use super::last_level::{LAST_WIRE_DEFAULT, last_level_file};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelsRun, verify_blake3_block_levels_file};
+use super::levels::{LevelsRun, blake3_block_last_level_file, verify_blake3_block_levels_file};
 use crate::block_whir::OwnedBlockStatement;
 
 /// The default block proof's file.
@@ -25,14 +26,14 @@ impl BlockLevelsFile {
 
     /// The file of a block proved by
     /// [`super::levels::prove_blake3_block_levels`]: its base's statement and
-    /// its last level's proof in the default last-level format
-    /// ([`DEFAULT_BLOCK_LAST`]) and encoding ([`LAST_WIRE_DEFAULT`]).
+    /// its last level's file in the default last-level format and encoding,
+    /// at the version the default block's binding reads
+    /// ([`blake3_block_last_level_file`]).
     pub fn of_run(run: &LevelsRun) -> Result<Self, String> {
-        let last = run.proofs.last().ok_or("Block proof has no last level")?;
         Ok(Self {
             magic: Self::MAGIC,
             statement: run.base_proof.statement().to_owned(),
-            last_level: last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)?,
+            last_level: blake3_block_last_level_file(run)?,
         })
     }
 

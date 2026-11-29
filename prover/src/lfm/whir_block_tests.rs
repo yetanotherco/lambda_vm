@@ -5410,6 +5410,7 @@ fn compressed_block_case(levers: super::wlfm::WlfmLevers) {
                 "an added prepared opening"
             );
         }
+        WlfmPrep::Digested => unreachable!("no compression step digests C1"),
     }
     // Another final polynomial: the verifier's constant, never the proof's.
     if levers.final_poly != multilinear::whir_chain::FinalPoly::Off {
