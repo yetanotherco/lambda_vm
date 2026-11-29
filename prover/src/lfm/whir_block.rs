@@ -3684,6 +3684,7 @@ fn emit_leaf_over(
         m.front = b.instrs().len();
         m.arena_ends.push(at);
     }
+    super::verify_stamps::mark_part_end(b.instrs().len());
 
     // ---- 2. the leaf's groups, each on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
@@ -4005,6 +4006,7 @@ fn emit_leaf_over(
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
         }
+        super::verify_stamps::mark_part_end(b.instrs().len());
     }
 
     // ---- 3. the leaf's share of the bus: Σ p/q, less the COMMIT-bus target on
@@ -4420,7 +4422,7 @@ fn commit_prepared(
 
 #[cfg(test)]
 #[path = "whir_block_words_tests.rs"]
-mod words_tests;
+pub(crate) mod words_tests;
 
 /// The route checks' mutants ([`route_of`]), each of which a test must
 /// catch: thread-local, so a test that sets one moves no other test's

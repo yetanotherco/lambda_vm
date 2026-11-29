@@ -3415,6 +3415,80 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
     }
 }
 
+/// The default verifier's level-1 plan over the pinned program's statement
+/// ([`the_default_blocks_level_1_program_with_the_word_chips_is_pinned`]):
+/// every word chip, a local group, two zero pages and a private page.
+pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let one: &[(usize, usize)] = &[(1 << 4, 1)];
+    let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
+    let ecdas: &[(usize, usize)] = &[(1 << 9, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((crate::tables::keccak_w::NAME, one));
+    mix.push(("KECCAK_RND", rnd));
+    mix.push((crate::tables::ecrec_w::NAME, one));
+    mix.push(("ECDAS", ecdas));
+    let owned = mix_statement(elf, &opts, &format, &mix, 2, 1);
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::wlfm::WlfmFamily::B3,
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the hand-built statement")
+}
+
+/// `verify-block --time`'s census of level 1: the emitter marks its front and
+/// each group, in order, inside the program, and the census reports every
+/// part.
+#[test]
+fn the_census_cuts_level_1_at_its_front_and_each_group() {
+    use super::super::verify_stamps;
+    let plan = default_level_1_fixture_plan();
+    let ((program, ends), _, lines) = verify_stamps::record_with_census(|| {
+        let _ = verify_stamps::take_part_ends();
+        let program = plan.closed_block_program().expect("the level-1 program");
+        let ends = verify_stamps::take_part_ends();
+        // Marked again for the census itself, which takes the marks.
+        for &end in &ends {
+            verify_stamps::mark_part_end(end);
+        }
+        verify_stamps::census_program(1, &program);
+        (program, ends)
+    });
+    assert_eq!(
+        ends.len(),
+        plan.num_groups() + 1,
+        "the front, then each group"
+    );
+    assert!(
+        ends.windows(2).all(|w| w[0] < w[1]) && ends.last() < Some(&program.instrs.len()),
+        "the marks run inside the program, in order: {ends:?}"
+    );
+    let parts = lines
+        .iter()
+        .find(|l| l.starts_with("level 1 parts:"))
+        .expect("a parts line");
+    assert!(
+        parts.contains(&format!(" {} groups,", plan.num_groups())),
+        "{parts}"
+    );
+    let group_lines = lines
+        .iter()
+        .filter(|l| l.starts_with("level 1 groups"))
+        .count();
+    assert_eq!(group_lines, plan.num_groups().div_ceil(8));
+    for line in &lines {
+        println!("VERIFY CENSUS: {line}");
+    }
+    // Unarmed, nothing is marked and nothing is kept.
+    let _ = plan.closed_block_program().expect("the level-1 program");
+    assert!(verify_stamps::take_part_ends().is_empty());
+}
+
 /// ★ The default block's level-1 program with the word chips, pinned: the
 /// format the CLI's default block names (`levels::blake3_block_format`: the
 /// 7-round BLAKE3 base under the round form, word memory, the two-layer

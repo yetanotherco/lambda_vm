@@ -3705,8 +3705,10 @@ pub(crate) fn verify_levels_digested(
         ));
     }
     let mut lap = Lap::start();
+    let _ = verify_stamps::take_part_ends();
     let program = plan.closed_block_program()?;
     stamp_program(1, &mut lap);
+    verify_stamps::census_program(1, &program);
     let level1 = build_level_bound(
         program,
         family,
@@ -3741,8 +3743,10 @@ pub(crate) fn verify_levels_digested(
     let child = child_of_build(plan, &level1);
     drop(level1);
     lap.stamp("free level 1");
+    let _ = verify_stamps::take_part_ends();
     let program = levels_leg_program(&child)?;
     stamp_program(2, &mut lap);
+    verify_stamps::census_program(2, &program);
     // Level 2's identity is bound to the same statement: the host evaluates
     // its columns itself.
     let level2 = build_level_bound(

@@ -400,6 +400,8 @@ fn emit_wlfm_leg_digesting(
     let mut fresh_at = 0u32;
     let mut digested_at = 0usize;
 
+    super::verify_stamps::mark_part_end(b.instrs().len());
+
     // ---- 3. every group, on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     let (mut root_at, mut answer_at) = (0usize, 0usize);
@@ -677,6 +679,7 @@ fn emit_wlfm_leg_digesting(
         if let Some(m) = marks.as_deref_mut() {
             m.push(at);
         }
+        super::verify_stamps::mark_part_end(b.instrs().len());
     }
 
     // ---- 4. the closure, against the PUBLIC balance of the hinted words.

@@ -1202,8 +1202,11 @@ fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), S
     let start = Instant::now();
     let verify = || file.verify(&elf);
     let verdict = if time {
-        let (verdict, stamps) = verify_stamps::record(verify);
+        let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);
+        for line in &census {
+            println!("VERIFY CENSUS: {line}");
+        }
         verdict
     } else {
         verify()
