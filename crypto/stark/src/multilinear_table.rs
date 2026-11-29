@@ -1764,6 +1764,11 @@ where
             got: settled_out_of_band.max(statement.preprocessed.len()),
         });
     }
+    // Nothing left to check: every column the verifier holds was settled out
+    // of band (or the table has none).
+    if settled_out_of_band >= statement.preprocessed.len() {
+        return Ok(());
+    }
     // Each unsettled column's claimed value, read through its slot; then
     // every one of them evaluated at once.
     let mut claims = Vec::new();
@@ -1799,13 +1804,28 @@ where
         .preprocessed
         .get(settled_out_of_band..)
         .unwrap_or(&[]);
+    // One claim a column, or nothing is compared past the shorter side.
+    if claims.len() != unsettled.len() {
+        return Err(MlError::PreprocessedClaimCount {
+            columns: unsettled.len(),
+            claims: claims.len(),
+        });
+    }
     let values = multilinear::mle::Mle::evaluate_all_on_host(unsettled, &reduced.point)?;
-    if values
+    if values.len() != claims.len() {
+        return Err(MlError::PreprocessedClaimCount {
+            columns: values.len(),
+            claims: claims.len(),
+        });
+    }
+    if let Some(k) = values
         .iter()
         .zip(&claims)
-        .any(|(value, claimed)| value != *claimed)
+        .position(|(value, claimed)| value != *claimed)
     {
-        return Err(MlError::EvaluationMismatch);
+        return Err(MlError::PreprocessedMismatch {
+            column: settled_out_of_band + k,
+        });
     }
     Ok(())
 }
@@ -2565,6 +2585,82 @@ mod tests {
             "check_preprocessed asks no device"
         );
     }
+    /// ⛔ The host's column check compares every column it checks: a table of
+    /// four columns, three of them preprocessed and held by the verifier,
+    /// with nothing and then one column settled out of band. The honest
+    /// claims pass; each checked column's claim changed in turn (the last
+    /// included) is refused, naming that column; a settled column's claim is
+    /// not read; and with every held column settled nothing is evaluated.
+    #[test]
+    fn each_preprocessed_claim_changed_is_refused_by_the_column_check() {
+        let (_, add_air, _) = airs();
+        let columns = add_columns();
+        let num_vars = 2;
+        let layout = TableLayout::new(
+            add_air.constraint_program(),
+            add_air.constraints_meta(),
+            add_air.bus_interactions(),
+            columns.len(),
+            num_vars,
+            Uniforms::default(),
+        )
+        .expect("the ADD table's layout");
+        let held: Vec<Mle<Fp>> = columns[..3]
+            .iter()
+            .map(|c| Mle::new(c.clone()).expect("a column"))
+            .collect();
+        let statement = layout.statement_with_preprocessed(&held);
+        let point: Vec<ExtE> = vec![
+            ExtE::from(0x1234_u64) + ExtE::from(7_u64) * ExtE::from(0x2a_u64),
+            ExtE::from(0x9e37_u64),
+        ];
+        // Each column's claimed value sits where the column's slot reads it.
+        let at = |c: usize| -> usize {
+            statement.kinds[statement.slot_of[c]]
+                .source()
+                .expect("a committed column")
+                .column
+        };
+        let width = (0..columns.len()).map(at).max().expect("columns") + 1;
+        let mut honest = vec![ExtE::zero(); width];
+        for c in 0..columns.len() {
+            honest[at(c)] = Mle::new(columns[c].clone())
+                .expect("a column")
+                .evaluate_in_on_host(&point)
+                .expect("its value");
+        }
+        let claim = |values: Vec<ExtE>| claim_reduce::ReducedClaim {
+            point: point.clone(),
+            column_values: values,
+        };
+        for settled in [0usize, 1] {
+            check_preprocessed(statement, &claim(honest.clone()), settled)
+                .unwrap_or_else(|e| panic!("{settled} settled: the honest claims: {e:?}"));
+            for c in 0..held.len() {
+                let mut changed = honest.clone();
+                changed[at(c)] += ExtE::one();
+                let verdict = check_preprocessed(statement, &claim(changed), settled);
+                if c < settled {
+                    assert_eq!(verdict, Ok(()), "{settled} settled: column {c} is not read");
+                } else {
+                    assert_eq!(
+                        verdict,
+                        Err(MlError::PreprocessedMismatch { column: c }),
+                        "{settled} settled: column {c} changed"
+                    );
+                }
+            }
+        }
+        // Every held column settled: nothing is evaluated, so not even a point
+        // of another height is looked at.
+        let short = claim_reduce::ReducedClaim {
+            point: point[..1].to_vec(),
+            column_values: honest.clone(),
+        };
+        assert_eq!(check_preprocessed(statement, &short, held.len()), Ok(()));
+        assert!(check_preprocessed(statement, &short, 0).is_err());
+    }
+
     use math::field::{
         extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
         goldilocks::GoldilocksField as Fp,

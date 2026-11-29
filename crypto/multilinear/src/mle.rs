@@ -261,10 +261,10 @@ impl<F: IsField + 'static> Mle<F> {
 
     /// Every one of `columns` evaluated at `point` on the host, each value
     /// [`evaluate_in_on_host`](Self::evaluate_in_on_host)'s: the point's
-    /// equality table is cut in a high half and a low half (at most 2^12
-    /// entries each), and each column is one pass over its values against
-    /// them, blocks of 2^12 values summed in parallel under the `parallel`
-    /// feature. No temporary of a column's size is made, and no device is
+    /// equality table is cut in a low half of at most 2^12 entries and a high
+    /// half of the rest (2^(n−12) entries, 2^15 at 2^27 rows), and each
+    /// column is one pass over its values against them, blocks of 2^12 values
+    /// summed in parallel under the `parallel` feature. No temporary of a column's size is made, and no device is
     /// asked, in any build: a verifier's evaluation of the columns it holds
     /// (`stark::multilinear_table`'s check of the preprocessed columns).
     /// Refused, as `evaluate_in_on_host` refuses, for a column of another

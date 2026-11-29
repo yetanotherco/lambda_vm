@@ -794,7 +794,7 @@ fn the_verifier_checks_are_load_bearing_on_the_two_layer_ladder() {
     ];
     assert_eq!(
         verify_under(&committed, &statements, &proof, &cfg, VerifierChecks::ALL),
-        Err(MlError::EvaluationMismatch)
+        Err(MlError::PreprocessedMismatch { column: 0 })
     );
     assert_eq!(
         verify_under(

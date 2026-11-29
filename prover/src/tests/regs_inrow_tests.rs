@@ -361,12 +361,13 @@ enum Check {
 }
 
 impl Check {
-    /// The error the multilinear verifier refuses with at this check.
-    fn error(self) -> multilinear::Error {
+    /// Whether `e` is the error the multilinear verifier refuses with at this
+    /// check.
+    fn names(self, e: &multilinear::Error) -> bool {
         match self {
-            Check::Balance => multilinear::Error::BusImbalance,
-            Check::Constraint => multilinear::Error::BatchMismatch,
-            Check::Preprocessed => multilinear::Error::EvaluationMismatch,
+            Check::Balance => *e == multilinear::Error::BusImbalance,
+            Check::Constraint => *e == multilinear::Error::BatchMismatch,
+            Check::Preprocessed => matches!(e, multilinear::Error::PreprocessedMismatch { .. }),
         }
     }
 
@@ -415,7 +416,7 @@ fn refused_by(
     let off = verdict(check.off());
     let named = matches!(
         &all,
-        Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == check.error()
+        Ok(Err(block_whir::BlockRefusal::Proof(e))) if check.names(e)
     );
     let whole = matches!(&off, Ok(Ok(())));
     (!(named && whole)).then(|| format!("every check: {all:?} · without {check:?}: {off:?}"))

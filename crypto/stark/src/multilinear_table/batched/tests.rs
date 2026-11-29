@@ -780,7 +780,10 @@ fn a_wrong_preprocessed_column_is_refused() {
         verify_under(&committed, &statements, &proof, &cfg, VerifierChecks::ALL)
     };
     with(&right).expect("the right copy agrees");
-    assert_eq!(with(&wrong), Err(MlError::EvaluationMismatch));
+    assert_eq!(
+        with(&wrong),
+        Err(MlError::PreprocessedMismatch { column: 0 })
+    );
 }
 
 // ─── the format is the verifier's ────────────────────────────────────────

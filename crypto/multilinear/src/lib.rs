@@ -158,6 +158,15 @@ pub enum Error {
     FoldInconsistent { query: usize },
     #[error("the folded codeword and the sumcheck disagree on the evaluation")]
     EvaluationMismatch,
+    /// A table's preprocessed columns the verifier holds and checks, and the
+    /// claimed values it read for them, are not one a column.
+    #[error("{columns} preprocessed columns to check and {claims} claimed values")]
+    PreprocessedClaimCount { columns: usize, claims: usize },
+    /// A preprocessed column's claimed value at its table's reduced point is
+    /// not the value there of the column the verifier holds: the proof's
+    /// column is not the program's.
+    #[error("preprocessed column {column} at its table's reduced point is not the verifier's")]
+    PreprocessedMismatch { column: usize },
     #[error("eq(z, alpha) vanished, leaving the evaluation unconstrained")]
     DegenerateEvaluationPoint,
     #[error("the out-of-domain point landed inside the evaluation domain")]
