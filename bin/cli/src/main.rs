@@ -405,9 +405,11 @@ enum Commands {
 
         /// Print the proving time. On the default pipeline: the levels
         /// driver's clock, from its start (after the allocator's purge and the
-        /// card's settle) to the last level's end, so not the process's wall
-        /// time: reading the files, a first pinned-memory lock and writing the
-        /// file are outside it.
+        /// card's settle) to the last level's end. It includes the process's
+        /// first lock of the pinned-memory pool, which the base takes at its
+        /// entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED`
+        /// line gives them), and leaves out reading the files and writing the
+        /// proof, so it is not the process's wall time.
         #[arg(long)]
         time: bool,
 

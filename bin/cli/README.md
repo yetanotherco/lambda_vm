@@ -104,7 +104,7 @@ cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--dig
 |---|---|
 | `--input <FILE>` | The block's private input (the guest reads it with `get_private_input()`). |
 | `-o, --output <FILE>` | Output path for the block proof. Required. |
-| `--time` | Print the proving time: on the default pipeline the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. Reading the files, a first pinned-memory lock and writing the file are outside it, so it is not the process's wall time. |
+| `--time` | Print the proving time: on the default pipeline the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. It includes the process's first lock of the pinned-memory pool, which the base takes at its entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED` line on stderr gives them), and leaves out reading the files and writing the proof, so it is not the process's wall time. |
 | `--digest` | Print the BLAKE3 digest of the final proof's bytes (on the default pipeline the last level's file, not the statement). |
 | `--pipeline tree` | Use the recursion tree at the build's pinned base hash. |
 | `--tree-file` | With `--pipeline tree`, write the tree's uncompressed top proof. |
