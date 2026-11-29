@@ -1168,7 +1168,7 @@ fn the_default_block_entry_in_its_own_process() {
                 last_level: other.last_level.clone(),
                 ..file.clone()
             }),
-            DOES_NOT_VERIFY,
+            "the last level publishes",
         ),
         (
             "the other block's statement with this last level",
@@ -1179,7 +1179,7 @@ fn the_default_block_entry_in_its_own_process() {
                 }
                 .verify(&other_elf),
             ),
-            DOES_NOT_VERIFY,
+            "the last level publishes",
         ),
     ]);
     // The outer file: its magic, a truncated archive, a byte after it and
@@ -1271,11 +1271,9 @@ const DIGEST_DIFFERS: &str = "the published columns digest differs";
 
 /// The binding check's count of the file's points against level 1's tables
 /// with instruction columns.
-#[cfg(feature = "test-security")]
 const COUNT_DIFFERS: &str = "points for level 1's";
 
 /// The binding check's length of a point against its table's height.
-#[cfg(feature = "test-security")]
 const HEIGHT_DIFFERS: &str = "coordinates; the table is";
 
 /// What a prover moves off the default block: its format, the chain's stop,
@@ -1447,7 +1445,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::Fri,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
     },
     Mutant {
         name: "rounds-caps-by-base",
@@ -1461,7 +1459,7 @@ const MUTANTS: &[Mutant] = &[
                 caps_by_q: false,
             }
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "rounds-shrink-2",
@@ -1475,7 +1473,7 @@ const MUTANTS: &[Mutant] = &[
                 caps_by_q: true,
             }
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "blowup-4",
@@ -1484,7 +1482,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_blowup = 4,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "leaves-natural",
@@ -1496,7 +1494,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
             c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "trees-each",
@@ -1505,7 +1503,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "first-fold-5",
@@ -1518,7 +1516,7 @@ const MUTANTS: &[Mutant] = &[
                 multilinear::whir_chain::FirstFold::new(5).expect("a fold of 5"),
             )
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "folds-uniform",
@@ -1527,7 +1525,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_folds = multilinear::whir_chain::WhirFolds::Uniform,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "stack-26",
@@ -1552,7 +1550,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_grind = crate::zf_format::WhirGrind::All,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "grind-bits-20",
@@ -1574,7 +1572,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
         change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "base-final-off",
@@ -1583,7 +1581,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_FINAL", "off")],
         change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "group-3",
@@ -1592,7 +1590,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group_polys = 3,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY, "group"]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "ladder-single",
@@ -1606,7 +1604,7 @@ const MUTANTS: &[Mutant] = &[
                 .argue
                 .with_ladder(multilinear::whir_chain::GkrLadder::Single)
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "pack-off",
@@ -1672,7 +1670,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_21,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "bins-25-1m",
@@ -1681,7 +1679,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: bins_25,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "control-keccak256",
@@ -1717,7 +1715,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.ecdas = crate::tables::ecdas::EcdasForm::Bytes,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "control-page-runs",
@@ -1778,7 +1776,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LFM_WHIR_SHARE_INVERSE", "0")],
         change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "cap-plain",
@@ -1787,7 +1785,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_LFM_CAP_MUX", "plain")],
         change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "cap-indexed",
@@ -1796,7 +1794,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_LFM_CAP_MUX", "indexed")],
         change: |_| {},
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "stop-1",
@@ -1805,7 +1803,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.stop = LevelStop::Levels(1),
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::ProverRefuses(&["level 1 bound by evaluation runs the default two levels"]),
     },
     Mutant {
         name: "stop-3",
@@ -1814,7 +1812,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.stop = LevelStop::Levels(3),
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::ProverRefuses(&["level 1 bound by evaluation runs the default two levels"]),
     },
     Mutant {
         name: "last-off",
@@ -1904,7 +1902,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_stack =
                 multilinear::whir_chain::StackVars::new(22).expect("a stack of 22")
         },
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "group-per-poly",
@@ -1913,7 +1911,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "zf-cap-off",
@@ -2017,7 +2015,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_off,
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "control-page-runs-32",
