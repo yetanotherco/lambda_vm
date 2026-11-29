@@ -3591,16 +3591,25 @@ pub(crate) fn verify_levels_digested(
         bound_of(Level1Binding::Evaluated, plan),
     )?;
     stamp_build(1, &level1.build, &mut lap);
+    // Level 1's program (its instruction list and its column groups, each a
+    // few GB on a large block) is read by nothing after its build: the
+    // check reads the build's columns, level 2 its shape.
+    let Level {
+        program: level1_program,
+        build: level1,
+    } = level1;
+    drop(level1_program);
+    lap.stamp("free level 1's program");
     let published: Vec<LfmWord> = last.public_words[top..].iter().map(|(_, w)| *w).collect();
     #[cfg(test)]
     let skip = SKIP_DIGESTED_CHECK_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed);
     #[cfg(not(test))]
     let skip = false;
     if !skip {
-        super::wlfm::check_digested(&level1.build.artifacts, points, &published)?;
+        super::wlfm::check_digested(&level1.artifacts, points, &published)?;
     }
     lap.stamp("level 1 digested check");
-    let child = child_of(plan, &level1);
+    let child = child_of_build(plan, &level1);
     drop(level1);
     lap.stamp("free level 1");
     let program = wlfm_leg_program(&child)?;
@@ -3617,7 +3626,13 @@ pub(crate) fn verify_levels_digested(
         child.artifacts.bound,
     )?;
     stamp_build(2, &level2.build, &mut lap);
-    verify_wlfm(&level2.build.artifacts, last, &last.public_words).map_err(|e| {
+    let Level {
+        program: level2_program,
+        build: level2,
+    } = level2;
+    drop(level2_program);
+    lap.stamp("free level 2's program");
+    verify_wlfm(&level2.artifacts, last, &last.public_words).map_err(|e| {
         format!(
             "the last level does not verify (this verifier checks the last level's format: \
              {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"

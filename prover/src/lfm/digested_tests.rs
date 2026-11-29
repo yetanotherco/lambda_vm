@@ -539,11 +539,11 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ),
         (
             "verify_levels_digested",
-            "super::wlfm::check_digested(&level1.build.artifacts, points, &published)?;",
+            "super::wlfm::check_digested(&level1.artifacts, points, &published)?;",
         ),
         (
             "verify_levels_digested",
-            "verify_wlfm(&level2.build.artifacts, last, &last.public_words)",
+            "verify_wlfm(&level2.artifacts, last, &last.public_words)",
         ),
         (
             "verify_levels_digested",
