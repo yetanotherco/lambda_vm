@@ -18,7 +18,7 @@ edition = "2024"
 # The runtime's `memcpy`, `memmove` and `memset` are the copy accelerator's stubs
 # (syscalls/src/entrypoint.rs). The `fast-memcpy` feature would keep them in software.
 lambda-vm-syscalls = { path = "../../../../syscalls" }
-# LambdaVM crypto provider (keccak + ECSM-accelerated ecrecover), defined in the
+# LambdaVM crypto provider (keccak + ECREC-accelerated ecrecover), defined in the
 # lambda_vm repo and injected in src/main.rs — so crypto changes stay in our repo
 # and don't require an ethrex PR.
 lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }

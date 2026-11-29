@@ -199,7 +199,7 @@ jobs:
           cargo test --features dlmalloc-alloc
           cargo test --release --features dlmalloc-alloc
 
-      - name: Run ethrex-crypto host tests (hint verify-then-fallback + ecrecover)
+      - name: Run ethrex-crypto host tests (ecrecover + keccak)
         run: make test-ethrex-crypto
 
   # "Test" is a required check — keep this name to avoid branch protection changes.

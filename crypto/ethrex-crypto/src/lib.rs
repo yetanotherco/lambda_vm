@@ -80,7 +80,7 @@ impl Crypto for LambdaVmEcsmCrypto {
 /// outside `[1, N)` and on an `r` that is no curve point's x, which the software
 /// path refuses before any scalar multiplication, and on `z ≡ 0 (mod N)` and
 /// `x(u1·G) = x(u2·R)`, which cost it one two-term scalar multiplication (about
-/// 1.5 M guest cycles).
+/// 1.64 M guest cycles).
 fn recover_key(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Result<[u8; 64], CryptoError> {
     #[cfg(target_arch = "riscv64")]
     if let Some(pk) = ecrec_call(sig, recid, msg) {

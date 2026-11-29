@@ -17,6 +17,13 @@
 # fork_patches below. --show checks the fork's recorded base is the pin, and a re-pin
 # refuses while the fork sits on another rev.
 #
+# Before moving the pin, read the new rev's callers of `Crypto::secp256k1_ecrecover` and
+# `Crypto::recover_signer` (the ECRECOVER precompile, transaction senders, EIP-7702
+# authorities): each must still pass a recovery id of 0 or 1. The guest's provider
+# (crypto/ethrex-crypto) reads only the id's low bit, in its ECREC call and in its
+# software recovery alike, where native ethrex (libsecp256k1) reads 2 and 3 as
+# R.x = r + N and refuses 4 and above.
+#
 # `--guest-only` moves the crates the guest ELF is built from and leaves the
 # host-side fixture tooling where it is. That split is what lets a benchmark vary
 # the guest across two revs while holding the fixture constant: the fixture is
@@ -36,6 +43,7 @@ cd "$REPO_ROOT"
 # which is why a `--guest-only` run must come after the fixture already exists.
 GUEST_MANIFESTS=(
   executor/programs/rust/ethrex/Cargo.toml
+  executor/programs/rust/ecrecover_cases/Cargo.toml
   crypto/ethrex-crypto/Cargo.toml
 )
 

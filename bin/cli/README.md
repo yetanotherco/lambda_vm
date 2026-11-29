@@ -103,16 +103,19 @@ stdout carries the public output and the requested numbers; the run's progress l
 
 The default pipeline checks memory by aligned 8-byte words (the word memory format), which proves only these
 syscalls yet: the halt, `memcpy` / `memmove` / `memset` and the commit syscall (the copy accelerator), `keccak256`
-and ECREC. A guest that makes any other syscall (the Keccak permutation, the BLAKE3 compressions, ECSM, HINT, or
-print) cannot be proved by it: `prove-block` stops with an error naming the syscall, and the same run proves with
-`--pipeline tree`, whose split memory takes every syscall. Among this repository's Rust guests
-(`executor/programs/rust`) that is `keccak_precompile`, `keccak_transcript_pattern`, `ecsm`, `hint_min`,
-`hint_multi`, `print` and `commit`, and among the assembly programs every one that makes those calls. The ethrex
-guest makes none of them on its ecrecover path: when the ECREC call bails, the key is recovered in software. Its
-Keccak never takes the permutation either: the crypto provider takes it only for a buffer that crosses a 2^32
-address boundary or ends less than 136 bytes before one, and the ethrex guest copies its input onto the heap (which
-ends at `0xC000_0000`) before hashing anything. A guest that hashes its private input in place can reach it once
-the input is larger than about 16 MiB (the input is mapped at `0xFF00_0000`); such a run needs `--pipeline tree`.
+and ECREC. A guest that makes any other syscall cannot be proved by it: `prove-block` stops with an error naming
+the syscall. A run that calls the Keccak permutation, a BLAKE3 compression, ECSM or HINT proves with
+`--pipeline tree`, whose split memory takes those calls. The Print syscall proves under neither pipeline (no table
+receives it), which is why the runtime's `print_string` makes no call at all. Among this repository's Rust guests
+(`executor/programs/rust`) the default pipeline cannot prove `keccak_precompile` and `keccak_transcript_pattern`
+(the Keccak permutation), `ecsm` (ECSM), and `hint_min` and `hint_multi` (HINT); among the assembly programs, every
+one that makes those calls. A guest that panics proves under neither pipeline: the run stops at the panic. The
+ethrex guest makes none of these calls on its ecrecover path: when the ECREC call bails, the key is recovered in
+software. Its Keccak never takes the permutation either: the crypto provider takes it only for a buffer that
+crosses a 2^32 address boundary or ends less than 136 bytes before one, and the ethrex guest copies its input onto
+the heap (which ends at `0xC000_0000`) before hashing anything. A guest that hashes its private input in place can
+reach it once the input is larger than about 16 MiB (the input is mapped at `0xFF00_0000`); such a run needs
+`--pipeline tree`.
 
 With `--pipeline tree`, the command runs the tree's production posture. Every knob in `POSTURE`
 (`prover/src/lfm/whir_block_tree.rs`) that the
