@@ -270,6 +270,13 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::wlfm::digested_columns_head(&[0; 32], 0).len(), 76);
     assert_eq!(super::wlfm::DIGESTED_TABLE_HEAD, 20);
     assert_eq!(super::wlfm_leg::DIGEST_PUBLIC_WORDS, 2);
+    // The lean BLAKE3 tables' cut: chunks of at most 2^19 rows (2^22 for the
+    // one-output selects and the cap tables), at least 2^3, and a family's
+    // tail under 2^12 rows folded into one padded chunk.
+    assert_eq!(super::b3l_tables::TAIL_LOG, 12);
+    assert_eq!(super::b3l_tables::CHUNK_LOG, 19);
+    assert_eq!(super::b3l_tables::MUX_CHUNK_LOG, 22);
+    assert_eq!(super::b3l_tables::MIN_CHUNK_LOG, 3);
     assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK1");
     assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");
     assert_eq!(super::wlfm::WLFM_GROUP_POLYS, 4);
@@ -1489,7 +1496,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.b3_rounds = crate::block_whir::B3Rounds::Fri,
-        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
+        expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     Mutant {
         name: "rounds-caps-by-base",
@@ -1517,7 +1524,7 @@ const MUTANTS: &[Mutant] = &[
                 caps_by_q: true,
             }
         },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
     },
     Mutant {
         name: "blowup-4",
@@ -1526,7 +1533,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_blowup = 4,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
     },
     // A base format whose level 1 keeps the honest shape (the rows marked
     // `RefusedWithAndWithoutTheDigestCheck`: leaf order, round-0 trees, the
@@ -1573,7 +1580,7 @@ const MUTANTS: &[Mutant] = &[
                 multilinear::whir_chain::FirstFold::new(5).expect("a fold of 5"),
             )
         },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[HEIGHT_DIFFERS]),
     },
     Mutant {
         name: "folds-uniform",
@@ -1607,7 +1614,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_grind = crate::zf_format::WhirGrind::All,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "grind-bits-20",
@@ -1643,7 +1650,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_FINAL", "off")],
         change: |_| {},
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "group-3",
@@ -1735,7 +1742,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_21,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "bins-25-1m",
@@ -1780,7 +1787,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.ecdas = crate::tables::ecdas::EcdasForm::Bytes,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "control-page-runs",
@@ -2087,7 +2094,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_off,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(&[DIGEST_DIFFERS]),
     },
     Mutant {
         name: "control-page-runs-32",

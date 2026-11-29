@@ -1390,3 +1390,28 @@ pub fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
     }
     out
 }
+
+/// [`chunk_rows`] with its tail folded: once the rows left are under
+/// `2^tail_log`, ONE chunk of the next power of two at or above them (at
+/// least `2^min_log`, at most `2^max_log`), its rows past them padding, in
+/// place of the greedy pieces. So a family's tail is one table, at most
+/// `2^tail_log − 1` padding rows more than [`chunk_rows`] pads. A
+/// `tail_log` at or under `min_log` is [`chunk_rows`] exactly.
+pub fn chunk_rows_tail(rows: usize, max_log: u32, min_log: u32, tail_log: u32) -> Vec<usize> {
+    let mut left = rows;
+    let mut out = Vec::new();
+    while left > 0 {
+        if tail_log > min_log
+            && left < 1usize << tail_log
+            && left.next_power_of_two() <= 1usize << max_log
+        {
+            out.push(left.next_power_of_two().max(1 << min_log));
+            break;
+        }
+        let p = (usize::BITS - 1 - left.leading_zeros()).min(max_log);
+        let size = if p < min_log { 1 << min_log } else { 1 << p };
+        out.push(size);
+        left = left.saturating_sub(size);
+    }
+    out
+}

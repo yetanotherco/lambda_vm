@@ -131,10 +131,11 @@ fn cap_reads_round_trip_through_wlfm() {
     let program = program();
     let build = build(&program);
     let a = &build.artifacts;
-    // 12 table rows cut as 8 + 8 (the last chunk padded), 5 reads in one.
+    // 12 table rows in one chunk of 16 (a tail under 2^12 folded into the
+    // next power of two, `b3l_tables::TAIL_LOG`), 5 reads in one of 8.
     assert_eq!(
         (a.b3l.caps.as_slice(), a.b3l.cap_reads.as_slice()),
-        (&[8, 8][..], &[8][..])
+        (&[16][..], &[8][..])
     );
     let airs = a.airs();
     let names: Vec<&str> = airs.air_refs().iter().map(|r| r.name()).collect();

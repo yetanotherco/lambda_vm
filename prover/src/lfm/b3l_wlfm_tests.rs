@@ -444,9 +444,11 @@ fn wide_narrow_and_streamed_prove_the_same_bytes() {
 #[test]
 fn the_direct_narrow_fill_is_the_wide_fill() {
     use super::b3l_tables::{B3lHold, build_b3l_traces_held};
+    // 700 compressions: 4,900 round rows, two round chunks under the tail
+    // rule (2^12, then the 804 left folded into 2^10).
     let mut b = LfmBuilder::new();
     let mut cv = B3Cv::Iv;
-    for i in 0..100u64 {
+    for i in 0..700u64 {
         let w: [Cell; 4] = core::array::from_fn(|j| {
             let lanes: LfmWord = core::array::from_fn(|k| {
                 FE::from((i * 31 + j as u64 * 7 + k as u64) & 0xFFFF_FFFF)
@@ -464,7 +466,7 @@ fn the_direct_narrow_fill_is_the_wide_fill() {
             b.b3_compress(cv, block, (i % 65) as u8, (i % 16) as u8)
         };
         cv = if i % 7 == 0 { B3Cv::Iv } else { B3Cv::Words(d) };
-        if i == 99 {
+        if i == 699 {
             b.public(d[0]);
         }
     }
@@ -796,6 +798,9 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: every fixture spans several groups.
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let child_of = |build: &WlfmBuild, proof: &WlfmProof| WlfmChild {
         artifacts: build.artifacts.clone(),
         num_public_words: proof.public_words.len(),
@@ -863,6 +868,9 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
     use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_front, wlfm_leg_group};
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
@@ -948,6 +956,9 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     use crate::hash_pin::{BlockFamily, ProofFamily};
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
     let levers = super::wlfm::WlfmLevers::with_family(family);
@@ -966,7 +977,12 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     let (tx, rx) = std::sync::mpsc::channel();
     let t0 = std::time::Instant::now();
     let (proof, streamed) = std::thread::scope(|scope| {
-        let next = scope.spawn(|| stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0));
+        // The next level streams on a thread of its own: its fill keeps the
+        // probe's greedy cut too.
+        let next = scope.spawn(|| {
+            let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+            stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0)
+        });
         let front_sent = std::sync::atomic::AtomicBool::new(false);
         let proof = super::wlfm::prove_wlfm_traces_observed(
             &build,

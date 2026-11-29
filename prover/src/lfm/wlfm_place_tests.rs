@@ -332,6 +332,9 @@ fn the_planned_overlap_proves_the_same_bytes_in_every_place() {
     let _restore = OverlapRestore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
         let (program, arenas, held) = probe_placed(family, StackPlace::Card);
         let (want, _) = streamed_planned(&program, &held, &arenas, false, Default::default())
@@ -377,6 +380,9 @@ fn a_refused_planned_overlap_falls_back_to_the_same_bytes() {
     let _restore = OverlapRestore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
     let (want, groups) = streamed_planned(&program, &build, &arenas, true, Default::default())
         .expect("the retired build proves with the planned overlap");
@@ -472,6 +478,9 @@ fn streamed_once(
 fn assert_upload_once_moves_no_bytes(family: WlfmFamily) {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     let (program, arenas, held) = probe_placed(family, StackPlace::Card);
@@ -529,6 +538,9 @@ fn under_no_gpu_columns_the_upload_once_stamps_no_refusal() {
     );
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
         let (program, arenas, held) = probe_placed(family, StackPlace::Card);
@@ -558,6 +570,9 @@ fn a_refused_upload_once_copies_twice_with_the_same_bytes() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
     let (want, _) = streamed_once(&program, &build, &arenas, false, Default::default())
         .expect("the retired build proves");
@@ -594,6 +609,9 @@ fn an_upload_once_the_card_cannot_hold_copies_twice_with_the_same_bytes() {
     use stark::multilinear_block::OverlapFaults;
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
@@ -634,6 +652,9 @@ fn an_upload_once_the_card_cannot_hold_copies_twice_with_the_same_bytes() {
 fn the_overlap_priced_resident_proves_the_same_bytes_in_every_place() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
         let (program, arenas, held) = probe_placed(family, StackPlace::Card);
@@ -670,6 +691,9 @@ fn the_overlap_priced_resident_proves_the_same_bytes_in_every_place() {
 fn assert_next_columns_pricing_moves_no_bytes(family: WlfmFamily) {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     super::wlfm::set_overlap_resident_for_test(Some(true));
@@ -772,6 +796,9 @@ fn the_narrow_store_knob_is_named_and_on_by_default() {
 fn the_narrow_store_proves_the_same_bytes_in_every_place() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
@@ -881,6 +908,9 @@ fn assert_narrow_commit_moves_no_bytes(family: WlfmFamily, place: StackPlace) {
     let _restore = UploadOnceRestore;
     let _narrow = Restore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     let (program, arenas, held) = probe_placed(family, StackPlace::Card);
@@ -1037,6 +1067,9 @@ fn a_store_the_card_refuses_copies_twice_with_the_same_bytes() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let card = multilinear::gpu::reserve_budget() > 0;
     let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
     let (want, _) = streamed_once(&program, &build, &arenas, false, Default::default())
@@ -1085,6 +1118,9 @@ fn a_store_refused_inside_an_overlapped_opening_proves_the_same_bytes() {
     super::wlfm::set_overlap_next_columns_for_test(Some(true));
     for polys in [1, 2] {
         let _groups = test_format::set_group_polys(polys);
+        // The probe's groups as it was laid out: its lean tables under
+        // the greedy cut (the tail rule folds them into one group).
+        let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
         for family in [WlfmFamily::P1, WlfmFamily::B3] {
             let (program, arenas, held) = probe_placed(family, StackPlace::Card);
             let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
@@ -1142,6 +1178,9 @@ fn a_store_promise_refused_at_admission_opens_the_group_alone_with_the_same_byte
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let card = multilinear::gpu::reserve_budget() > 0;
     super::wlfm::set_overlap_resident_for_test(Some(true));
     super::wlfm::set_overlap_next_columns_for_test(Some(true));
@@ -1201,6 +1240,9 @@ fn a_store_promise_refused_at_admission_opens_the_group_alone_with_the_same_byte
 fn an_opening_handed_the_store_stages_nothing_from_the_host() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
+    // The probe's groups as it was laid out: its lean tables under
+    // the greedy cut (the tail rule folds them into one group).
+    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);

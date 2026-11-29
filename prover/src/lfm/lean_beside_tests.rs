@@ -32,7 +32,10 @@ use super::word::LfmWord;
 /// lane and felt blocks, IV and chained rows, plain and reversed digests;
 /// every chain's last digest word is published.
 const CHAINS: usize = 12;
-const STEPS: usize = 7;
+// 12 chains of 150 steps and 5 more: 1,805 compressions, 12,635 round rows,
+// three round chunks under the tail rule (2^13, 2^12, the 347 left folded
+// into 2^9), so compressions straddle chunks.
+const STEPS: usize = 150;
 const PIECES: usize = 4;
 
 fn program() -> LfmProgram {

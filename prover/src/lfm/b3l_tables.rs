@@ -71,6 +71,34 @@ pub const CAP_READ_NAME: &str = "LEAN_CAP_READ";
 /// `WLFM_CHUNK_LOG`).
 pub const MUX_CHUNK_LOG: u32 = 22;
 
+/// ★ The lean tables' tail rule, a constant of their format: once a lean
+/// family's rows left (round rows, head rows, the one-output selects, the
+/// cap tables, their reads) are under 2^`TAIL_LOG`, ONE chunk of the next
+/// power of two at or above them, padded, in place of the greedy pieces
+/// ([`lean::chunk_rows_tail`]). The greedy pieces under it were tables of
+/// a few rows each, each costing its full width in claimed values in the
+/// argue and a table's verification in the level above; the folded tail pads
+/// fewer than 2^`TAIL_LOG` rows a family. The prover and the verifier cut
+/// every W-LFM program's lean tables from the program's own counts with this
+/// one constant ([`B3lShape::of_program`]); nothing reads it from a proof or
+/// the environment.
+pub const TAIL_LOG: u32 = 12;
+
+// The tail is a chunk under each family's cap, and above the smallest chunk
+// (at or under it the rule is the greedy cut).
+const _: () =
+    assert!(TAIL_LOG > MIN_CHUNK_LOG && TAIL_LOG <= CHUNK_LOG && TAIL_LOG <= MUX_CHUNK_LOG);
+
+/// The tail rule's log a shape is cut with: [`TAIL_LOG`] (a test fixture's
+/// thread may keep the greedy cut, [`test_tail::greedy_on_this_thread`]).
+fn tail_log() -> u32 {
+    #[cfg(test)]
+    if let Some(t) = test_tail::get() {
+        return t;
+    }
+    TAIL_LOG
+}
+
 /// The lean tables' shape: the padded rows of every round chunk and every
 /// head chunk, in table order. Empty for a program with no compression, which
 /// then has no lean table at all, not even the byte table.
@@ -94,9 +122,10 @@ impl B3lShape {
         if compressions == 0 {
             return Self::default();
         }
+        let tail = tail_log();
         Self {
-            rounds: lean::chunk_rows(l::ROUNDS * compressions, CHUNK_LOG, MIN_CHUNK_LOG),
-            heads: lean::chunk_rows(compressions, CHUNK_LOG, MIN_CHUNK_LOG),
+            rounds: lean::chunk_rows_tail(l::ROUNDS * compressions, CHUNK_LOG, MIN_CHUNK_LOG, tail),
+            heads: lean::chunk_rows_tail(compressions, CHUNK_LOG, MIN_CHUNK_LOG, tail),
             muxes: Vec::new(),
             caps: Vec::new(),
             cap_reads: Vec::new(),
@@ -108,9 +137,11 @@ impl B3lShape {
         let mut shape = Self::of(program.groups.b3l.real_rows);
         if !shape.is_empty() {
             let g = &program.groups;
-            shape.muxes = lean::chunk_rows(g.mux.real_rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG);
-            shape.caps = lean::chunk_rows(g.cap.real_rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG);
-            shape.cap_reads = lean::chunk_rows(g.cap_read.real_rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG);
+            let tail = tail_log();
+            let cut = |rows| lean::chunk_rows_tail(rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG, tail);
+            shape.muxes = cut(g.mux.real_rows);
+            shape.caps = cut(g.cap.real_rows);
+            shape.cap_reads = cut(g.cap_read.real_rows);
         }
         shape
     }
@@ -1706,6 +1737,37 @@ pub fn build_b3l_traces_prefilled(
 }
 
 /// A TEST-ONLY override of the holding every lean fill on this thread takes.
+/// TEST-ONLY: a fixture's thread keeps the greedy cut
+/// ([`greedy_on_this_thread`]).
+#[cfg(test)]
+pub(crate) mod test_tail {
+    std::thread_local! {
+        static GREEDY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The greedy cut (no tail rule) for every shape cut on THIS thread until
+    /// the guard drops: for a test fixture whose groups were laid out under
+    /// it (a level-shaped probe of two groups at one polynomial a group, which
+    /// the rule folds into fewer tables and one group). Thread-local: a
+    /// verifier or a prover on another thread keeps the format's rule.
+    pub(crate) fn greedy_on_this_thread() -> Greedy {
+        Greedy(GREEDY.with(|c| c.replace(true)))
+    }
+
+    /// Restores this thread's cut when dropped.
+    pub(crate) struct Greedy(bool);
+
+    impl Drop for Greedy {
+        fn drop(&mut self) {
+            GREEDY.with(|c| c.set(self.0));
+        }
+    }
+
+    pub(super) fn get() -> Option<u32> {
+        GREEDY.with(std::cell::Cell::get).then_some(0)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_hold {
     use std::cell::Cell;
