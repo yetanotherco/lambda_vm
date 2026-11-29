@@ -729,15 +729,18 @@ pub fn b3_base_group_polys() -> usize {
 /// every tree.
 ///
 /// ★ A FORMAT VALUE. The prover and the verifier of one block take it from
-/// their [`BlockFormat`] (production: [`b3_base_rounds`], the base's knob;
-/// the pinned verifier: `Fri`); it reaches the proof through the chains'
+/// their [`BlockFormat`] (production: [`b3_base_rounds`], the base's knob,
+/// unset the round form [`B3Rounds::WHIR3`]; the CLI's default block:
+/// [`B3Rounds::WHIR3`], a constant; the earlier pinned levels verifier,
+/// `verify_block_levels`: `Fri`); it reaches the proof through the chains'
 /// config ([`BlockFormat::chain_config`], bound by the fold word) and the
 /// statement tag (`/W<shrink>` and the cap rule, `/Cq` for caps by Q, both
 /// from [`B3Rounds::tag_word`], [`block_format_tag`]). Never read from a
 /// proof. The BLAKE3 base's alone: a Poseidon1 format's chains are `Fri`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum B3Rounds {
-    /// Every query opens the successor. Today's.
+    /// Every query opens the successor: the form before the round form, and
+    /// its rollback (`LAMBDA_VM_B3_BASE_ROUNDS=fri`).
     #[default]
     Fri,
     /// The WHIR round form at this shrink (1 to 3); each tree's cap by its

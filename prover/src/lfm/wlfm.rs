@@ -3928,20 +3928,20 @@ fn prepare_parallel() -> bool {
 /// columns, where it otherwise reads the whole table once a column; and a chip
 /// cut at the chunk cap is read in place, by its chunks' row ranges, where it
 /// is otherwise copied chunk by chunk first. One thread, as today. The same
-/// columns, cell for cell. `0` off; unset (or any other word), on exactly
-/// where the process proves over two cards
-/// ([`super::wlfm_knobs::two_cards`]), the default. The word is read once a
-/// process.
+/// columns, cell for cell. `0` off; unset (or any other word), on. The word
+/// is read once a process, by a prover's column build alone
+/// ([`ColumnBuild::process`]); a verifier's derivation reads it nowhere.
 pub const COLUMNS_TILED_ENV: &str = "LAMBDA_VM_LEVELS_COLUMNS_TILED";
 
 /// A test's [`columns_tiled`], process wide (0 the knob, 1 off, 2 on).
+#[cfg(test)]
 static COLUMNS_TILED_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Tests only: [`columns_tiled`] forced for the whole process (`None`
 /// restores the knob): a level's prepare runs on threads of the driver's own.
 /// A test that sets it runs alone.
-#[doc(hidden)]
-pub fn set_columns_tiled_for_test(on: Option<bool>) {
+#[cfg(test)]
+pub(crate) fn set_columns_tiled_for_test(on: Option<bool>) {
     let v = match on {
         None => 0,
         Some(false) => 1,
@@ -3952,6 +3952,7 @@ pub fn set_columns_tiled_for_test(on: Option<bool>) {
 
 /// Whether [`COLUMNS_TILED_ENV`] is on (or a test's override).
 pub fn columns_tiled() -> bool {
+    #[cfg(test)]
     match COLUMNS_TILED_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed) {
         1 => return false,
         2 => return true,

@@ -376,8 +376,16 @@ enum Commands {
     /// Prove a block with a BLAKE3 WHIR base and two BLAKE3 recursion levels
     ///
     /// The file contains the block statement and the last recursion proof.
-    /// Use `--pipeline tree` for the recursion tree at the build's base hash
-    /// and its format flags. Proving on a GPU needs a `--features cuda` build.
+    /// The default pipeline checks RAM by aligned 8-byte words, which proves
+    /// only the halt, the copy accelerator (memcpy, memmove, memset and the
+    /// commit syscall), keccak256 and ECREC yet: a guest making any other
+    /// syscall (the Keccak permutation, a BLAKE3 compression, ECSM, HINT)
+    /// stops with an error naming it; prove it with `--pipeline tree`. Its
+    /// format is fixed: every format flag below needs `--pipeline tree`, and a
+    /// format word in the environment is refused. The command does not verify
+    /// the file it writes; run `verify-block` for that. Use `--pipeline tree`
+    /// for the recursion tree at the build's base hash and its format flags.
+    /// Proving on a GPU needs a `--features cuda` build.
     ProveBlock {
         /// Path to the guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
@@ -395,11 +403,16 @@ enum Commands {
         #[arg(long, value_enum, default_value = "levels")]
         pipeline: BlockPipeline,
 
-        /// Print the whole proving time
+        /// Print the proving time. On the default pipeline: the levels
+        /// driver's clock, from its start (after the allocator's purge and the
+        /// card's settle) to the last level's end, so not the process's wall
+        /// time: reading the files, a first pinned-memory lock and writing the
+        /// file are outside it.
         #[arg(long)]
         time: bool,
 
-        /// Print the blake3 digest of the final proof's bytes
+        /// Print the blake3 digest of the final proof's bytes (on the default
+        /// pipeline: the last level's file, not the statement)
         #[arg(long)]
         digest: bool,
 
@@ -411,74 +424,78 @@ enum Commands {
         #[arg(long)]
         tree_file: bool,
 
-        /// How each group's stacked polynomials are opened: one chain per run
-        /// of up to four (`indexed`, production) or one per polynomial
-        /// (`per-poly`). A format choice: `verify-block` must be given the
-        /// same one; the proof file does not carry it.
+        /// With `--pipeline tree`: how each group's stacked polynomials are
+        /// opened: one chain per run of up to four (`indexed`, the tree's
+        /// default) or one per polynomial (`per-poly`). A format choice:
+        /// `verify-block` must be given the same one; the proof file does not
+        /// carry it.
         #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
         group: String,
 
-        /// The WHIR base code's blowup: 2 (production) or 4 (the legacy rate),
-        /// its query count from the code's own rule. A format choice:
-        /// `verify-block` must be given the same one; the proof file does not
-        /// carry it.
+        /// With `--pipeline tree`: the WHIR base code's blowup: 2 (the tree's
+        /// default) or 4 (the legacy rate), its query count from the code's
+        /// own rule. A format choice: `verify-block` must be given the same
+        /// one; the proof file does not carry it.
         #[arg(long, value_parser = ["2", "4"], default_value = "2")]
         blowup: String,
 
-        /// Where the WHIR round-0 trees put their leaves: each query's coset
-        /// together (`coset`, production) or in the codeword's order
-        /// (`natural`). A format choice: `verify-block` must be given the same
-        /// one; the proof file does not carry it.
+        /// With `--pipeline tree`: where the WHIR round-0 trees put their
+        /// leaves: each query's coset together (`coset`, the tree's default)
+        /// or in the codeword's order (`natural`). A format choice:
+        /// `verify-block` must be given the same one; the proof file does not
+        /// carry it.
         #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
         leaves: String,
 
-        /// How many WHIR round-0 trees a group's chain commits: one a stacked
-        /// polynomial (`each`) or one for each run of them (`one`). Unset, the
-        /// format's default, or `each` under `--leaves natural`. A format
-        /// choice: `verify-block` must be given the same one; the proof file
-        /// does not carry it.
+        /// With `--pipeline tree`: how many WHIR round-0 trees a group's chain
+        /// commits: one a stacked polynomial (`each`) or one for each run of
+        /// them (`one`). Unset, the format's default, or `each` under
+        /// `--leaves natural`. A format choice: `verify-block` must be given
+        /// the same one; the proof file does not carry it.
         #[arg(long, value_parser = ["each", "one"])]
         trees: Option<String>,
 
-        /// The recursion's leaf scale: `one-top` (production) doubles every
-        /// leaf and puts at most three under one top; a count `T` doubles the
-        /// leaves' chip heights when the single heights take `T` leaves or
-        /// more; `off` keeps every leaf at the single heights. A format choice:
-        /// `verify-block` must be given the same one; the proof file does not
-        /// carry it.
+        /// With `--pipeline tree`: the recursion's leaf scale: `one-top` (the
+        /// tree's default) doubles every leaf and puts at most three under one
+        /// top; a count `T` doubles the leaves' chip heights when the single
+        /// heights take `T` leaves or more; `off` keeps every leaf at the
+        /// single heights. A format choice: `verify-block` must be given the
+        /// same one; the proof file does not carry it.
         #[arg(long, value_parser = leaf_double_from_word, default_value = "one-top")]
         leaf_double_from: String,
 
-        /// How the recursion's leaves check each chain's queries: `lean`
-        /// (production: round 0's values four to a word, paths walked on
-        /// rotated hints, and the tail rounds wholly in their caps checked at
-        /// every leaf once) or `v1` (every query opened and folded one by
-        /// one). A format choice: `verify-block` must be given the same one;
-        /// the proof file does not carry it.
+        /// With `--pipeline tree`: how the recursion's leaves check each
+        /// chain's queries: `lean` (the tree's default: round 0's values four
+        /// to a word, paths walked on rotated hints, and the tail rounds wholly
+        /// in their caps checked at every leaf once) or `v1` (every query
+        /// opened and folded one by one). A format choice: `verify-block` must
+        /// be given the same one; the proof file does not carry it.
         #[arg(long, value_parser = ["v1", "lean"], default_value = "lean")]
         leaf_query: String,
 
-        /// How the base's batched argue lays a table's interactions into GKR
-        /// trees: a price `τ` in 0..=40, a table cut into equal chunk trees
-        /// where that saves more input cells than the 2^τ each extra tree is
-        /// priced at (production: 22), or `off` (one tree a table). A format
-        /// choice: `verify-block` must be given the same one; the proof file
-        /// does not carry it.
+        /// With `--pipeline tree`: how the base's batched argue lays a table's
+        /// interactions into GKR trees: a price `τ` in 0..=40, a table cut into
+        /// equal chunk trees where that saves more input cells than the 2^τ
+        /// each extra tree is priced at (the tree's default: 22), or `off` (one
+        /// tree a table). A format choice: `verify-block` must be given the
+        /// same one; the proof file does not carry it.
         #[arg(long, value_parser = argue_pack_word, default_value = "22")]
         argue_pack: String,
 
-        /// How the base checks the CPU's loads and stores: `split` (the
-        /// default: byte tokens, the loads and stores in tables of their own),
-        /// `fused` (an aligned load or store in one row with its memory
-        /// tokens) or `words` (RAM by aligned 8-byte words). A format choice:
+        /// With `--pipeline tree`: how the base checks the CPU's loads and
+        /// stores: `split` (the tree's default: byte tokens, the loads and
+        /// stores in tables of their own), `fused` (an aligned load or store
+        /// in one row with its memory tokens) or `words` (RAM by aligned 8-byte
+        /// words, the default pipeline's fixed format). A format choice:
         /// `verify-block` must be given the same one; the proof file carries
         /// the format's table counts, never the format. A compressed file is
         /// proved at `split` alone (give `--tree-file` for another).
         #[arg(long, value_parser = ["split", "fused", "words"], default_value = "split")]
         memory: String,
 
-        /// How many pages a page table holds under `--memory words`: a count
-        /// `k` in 1..=6, each run of zero or private-input pages cut into
+        /// With `--pipeline tree`: how many pages a page table holds under
+        /// `--memory words`: a count `k` in 1..=6, each run of zero or
+        /// private-input pages cut into
         /// aligned blocks of up to 2^k pages, a table each (the default 4, runs
         /// of 16 pages), or `0`, one table a page. The split and fused formats
         /// cut no page whatever it says. A format choice: `verify-block` must
@@ -489,7 +506,11 @@ enum Commands {
 
     /// Verify a block proof produced by `prove-block`
     ///
-    /// The format flags apply to `--pipeline tree`.
+    /// The default pipeline checks the file at its fixed format: every format
+    /// flag below needs `--pipeline tree`, and a format word in the
+    /// environment is refused. It derives both recursion programs from the
+    /// trusted ELF and the claimed statement before it checks the proof, so
+    /// its time grows with the stated block.
     VerifyBlock {
         /// Path to the block proof
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
@@ -503,7 +524,8 @@ enum Commands {
         #[arg(long, value_enum, default_value = "levels")]
         pipeline: BlockPipeline,
 
-        /// Print verification time
+        /// Print the verifier's time: the verification alone, after the
+        /// file and the ELF are read
         #[arg(long)]
         time: bool,
 
@@ -514,52 +536,52 @@ enum Commands {
         #[arg(long)]
         tree_file: bool,
 
-        /// The group opening the block was proved with (`prove-block
-        /// --group`): the verifier's constant, never read from the proof.
+        /// With `--pipeline tree`: the group opening the block was proved
+        /// with (`prove-block --group`): the verifier's constant, never read from the proof.
         #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
         group: String,
 
-        /// The WHIR blowup the block was proved with (`prove-block
-        /// --blowup`): the verifier's constant, never read from the proof.
+        /// With `--pipeline tree`: the WHIR blowup the block was proved with
+        /// (`prove-block --blowup`): the verifier's constant, never read from the proof.
         #[arg(long, value_parser = ["2", "4"], default_value = "2")]
         blowup: String,
 
-        /// The round-0 leaf order the block was proved with (`prove-block
-        /// --leaves`): the verifier's constant, never read from the proof.
+        /// With `--pipeline tree`: the round-0 leaf order the block was
+        /// proved with (`prove-block --leaves`): the verifier's constant, never read from the proof.
         #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
         leaves: String,
 
-        /// The round-0 trees the block was proved with (`prove-block
-        /// --trees`; unset, as there): the verifier's constant, never read from
+        /// With `--pipeline tree`: the round-0 trees the block was proved
+        /// with (`prove-block --trees`; unset, as there): the verifier's constant, never read from
         /// the proof.
         #[arg(long, value_parser = ["each", "one"])]
         trees: Option<String>,
 
-        /// The leaf scale the block was proved with (`prove-block
-        /// --leaf-double-from`): the verifier's constant, never read from the
+        /// With `--pipeline tree`: the leaf scale the block was proved with
+        /// (`prove-block --leaf-double-from`): the verifier's constant, never read from the
         /// proof.
         #[arg(long, value_parser = leaf_double_from_word, default_value = "one-top")]
         leaf_double_from: String,
 
-        /// The leaves' query check the block was proved with (`prove-block
-        /// --leaf-query`): the verifier's constant, never read from the proof.
+        /// With `--pipeline tree`: the leaves' query check the block was
+        /// proved with (`prove-block --leaf-query`): the verifier's constant, never read from the proof.
         #[arg(long, value_parser = ["v1", "lean"], default_value = "lean")]
         leaf_query: String,
 
-        /// The GKR packing the block was proved with (`prove-block
-        /// --argue-pack`, production 22): the verifier's constant, never read
+        /// With `--pipeline tree`: the GKR packing the block was proved with
+        /// (`prove-block --argue-pack`, the tree's default 22): the verifier's constant, never read
         /// from the proof.
         #[arg(long, value_parser = argue_pack_word, default_value = "22")]
         argue_pack: String,
 
-        /// The memory format the block was proved with (`prove-block
-        /// --memory`, default `split`): the verifier's constant, never read
+        /// With `--pipeline tree`: the memory format the block was proved
+        /// with (`prove-block --memory`, the tree's default `split`): the verifier's constant, never read
         /// from the proof.
         #[arg(long, value_parser = ["split", "fused", "words"], default_value = "split")]
         memory: String,
 
-        /// The page runs the block was proved with (`prove-block --page-run`,
-        /// default 4): the verifier's constant, never read from the proof.
+        /// With `--pipeline tree`: the page runs the block was proved with
+        /// (`prove-block --page-run`, default 4): the verifier's constant, never read from the proof.
         #[arg(long, value_parser = page_run_word, default_value = "4")]
         page_run: String,
     },
@@ -569,7 +591,10 @@ enum Commands {
     ///
     /// The production base prover and posture, without the tree: the base
     /// under `--base p1` (the block family's Poseidon1, today's) or `--base b3`
-    /// (standard 7-round BLAKE3, binary trees under the format's binary cap).
+    /// (standard 7-round BLAKE3, binary trees under the format's binary cap,
+    /// its chains under the WHIR round form unless
+    /// `LAMBDA_VM_B3_BASE_ROUNDS=fri`, so its bytes differ from a base proved
+    /// before the round form became the default).
     /// The process declares itself base-only before anything is proved, so no
     /// recursion runs in it under either base. Prints the phase stamps, the
     /// base's seconds, its serialized bytes, the host verifier's seconds and
@@ -1118,9 +1143,12 @@ fn cmd_prove_block_levels(
     time: bool,
     digest: bool,
 ) -> Result<(), String> {
-    use prover::lfm::levels::prove_blake3_block_levels;
+    use prover::lfm::levels::{check_default_block_words, prove_blake3_block_levels};
     use prover::lfm::levels_file::BlockLevelsFile;
 
+    // The format is the default block's: a format word in the environment is
+    // refused before anything is read (the prover refuses it again).
+    check_default_block_words()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
     let run =
@@ -1143,14 +1171,19 @@ fn cmd_prove_block_levels(
             .levels
             .last()
             .map_or(run.times.base, |level| level.end);
-        println!("Proving time: {end:.3}s");
+        println!(
+            "Proving time: {end:.3}s (the levels driver's clock, base and both levels; not the \
+             process's wall time)"
+        );
     }
     Ok(())
 }
 
 fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), String> {
+    use prover::lfm::levels::check_default_block_words;
     use prover::lfm::levels_file::BlockLevelsFile;
 
+    check_default_block_words()?;
     let bytes = read_aligned_file(proof).map_err(|e| format!("Failed to read block proof: {e}"))?;
     let file = BlockLevelsFile::from_bytes(&bytes)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;

@@ -86,6 +86,16 @@ The first level verifies the base and the second verifies the first level.
 The output file contains the block statement and the second level's proof.
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
+The default pipeline's format is fixed: the 7-round BLAKE3 base at blowup 2 with the WHIR round form, RAM checked
+by aligned 8-byte words, and the levels' own constants. The format flags (`--group`, `--blowup`, `--leaves`,
+`--trees`, `--leaf-double-from`, `--leaf-query`, `--argue-pack`, `--memory`, `--page-run`, `--tree-file`) need
+`--pipeline tree`, and a format word in the environment (`LAMBDA_VM_ZF_*`, the format's `BLOCK_WHIR_*` words,
+`LAMBDA_VM_WHIR_GROUP`, the leaf words, `LAMBDA_VM_B3_BASE_GROUP`, `_ROUNDS`, `_GKR`) is refused by both commands.
+
+Which guests it can prove is below the flags.
+
+`prove-block` does not verify the file it writes; run `verify-block` on it.
+
 ```sh
 cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--digest]
 ```
@@ -94,8 +104,8 @@ cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--dig
 |---|---|
 | `--input <FILE>` | The block's private input (the guest reads it with `get_private_input()`). |
 | `-o, --output <FILE>` | Output path for the block proof. Required. |
-| `--time` | Print the wall time through the final proof. |
-| `--digest` | Print the BLAKE3 digest of the final proof's bytes. |
+| `--time` | Print the proving time: on the default pipeline the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. Reading the files, a first pinned-memory lock and writing the file are outside it, so it is not the process's wall time. |
+| `--digest` | Print the BLAKE3 digest of the final proof's bytes (on the default pipeline the last level's file, not the statement). |
 | `--pipeline tree` | Use the recursion tree at the build's pinned base hash. |
 | `--tree-file` | With `--pipeline tree`, write the tree's uncompressed top proof. |
 
@@ -156,6 +166,10 @@ statement under the CLI's fixed BLAKE3 format. It verifies the last proof
 against the derived program, checks the statement's claim, and prints the
 public output. Returns exit code `0` on success and `1` on failure.
 Use `--pipeline tree` for a proof made with the tree pipeline.
+
+The derivation runs before the proof is checked and its work grows with the block the statement states, so a
+large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
+file and the ELF are read.
 
 ### Count Elements
 

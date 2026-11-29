@@ -283,6 +283,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         (
             "verify_blake3_block_levels_file",
             &[
+                "check_default_block_words()?;",
                 "read_last_level_file(file, DEFAULT_BLOCK_LAST)?",
                 "&blake3_block_format()?",
                 "DEFAULT_BLOCK_FAMILY",
@@ -294,6 +295,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         (
             "prove_blake3_block_levels",
             &[
+                "check_default_block_words()?;",
                 "let format = blake3_block_format()?;",
                 "check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;",
                 "LevelStop::DEFAULT",
@@ -314,6 +316,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     let cli = include_str!("../../../bin/cli/src/main.rs");
     let prove = body(cli, "cmd_prove_block_levels");
     for call in [
+        "check_default_block_words()?;",
         "prove_blake3_block_levels(&elf, &input)",
         "BlockLevelsFile::of_run(&run)?",
         "file.to_bytes()?",
@@ -321,8 +324,59 @@ fn the_default_entries_and_the_cli_name_one_format() {
         assert!(prove.contains(call), "prove-block must contain `{call}`");
     }
     let verify = body(cli, "cmd_verify_block_levels");
-    for call in ["BlockLevelsFile::from_bytes(&bytes)?", "file.verify(&elf)"] {
+    for call in [
+        "check_default_block_words()?;",
+        "BlockLevelsFile::from_bytes(&bytes)?",
+        "file.verify(&elf)",
+    ] {
         assert!(verify.contains(call), "verify-block must contain `{call}`");
+    }
+}
+
+/// The default block refuses each format word it reads nowhere, by name,
+/// and nothing else: every `LAMBDA_VM_ZF_*` word, the harness's block-format
+/// words and the BLAKE3 base's group, round-form and ladder words; not the
+/// words it refuses by value (the base's cap, final polynomial and local
+/// lookups, the last level's, the hash split), nor the prover's scheduling
+/// words. The CLI's test (`bin/cli/tests/default_block_words.rs`) runs both
+/// commands under each word.
+#[test]
+fn the_default_block_refuses_the_format_words_it_does_not_read() {
+    use super::levels::{default_block_refused_words, refused_default_block_word};
+    assert_eq!(refused_default_block_word(|_| false), None);
+    let words = default_block_refused_words();
+    for knob in crate::zf_format::ENV_KNOBS {
+        assert!(words.contains(&knob), "{knob}");
+    }
+    for word in [
+        "LAMBDA_VM_WHIR_GROUP",
+        "BLOCK_WHIR_MEMORY",
+        "BLOCK_WHIR_PAGE_RUN",
+        "BLOCK_WHIR_ARGUE_PACK",
+        "LAMBDA_VM_WHIR_LEAF_QUERY",
+        "LAMBDA_VM_WHIR_LEAF_DOUBLE_FROM",
+        "LAMBDA_VM_B3_BASE_GROUP",
+        "LAMBDA_VM_B3_BASE_ROUNDS",
+        "LAMBDA_VM_B3_BASE_GKR",
+    ] {
+        let refusal = refused_default_block_word(|w| w == word).expect("refused");
+        assert!(
+            refusal.starts_with(word) && refusal.contains("the default block pins its format"),
+            "{refusal}"
+        );
+    }
+    for read in [
+        "LAMBDA_VM_B3_BASE_CAP",
+        "LAMBDA_VM_B3_BASE_FINAL",
+        "LAMBDA_VM_B3_BASE_LOCAL",
+        "LAMBDA_VM_LAST_LEVEL_EVALUATED",
+        "LAMBDA_VM_LFM_HASH_SPLIT",
+        "LAMBDA_VM_LFM_CAP_MUX",
+        "LFM_WHIR_SHARE_INVERSE",
+        "LAMBDA_VM_LEVELS_COLUMNS_TILED",
+        "BLOCK_WHIR_ELF",
+    ] {
+        assert!(!words.contains(&read), "{read} is not refused by presence");
     }
 }
 
@@ -1684,4 +1738,52 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         );
     }
     println!("VERIFIER LEVEL IDS: {}", line.join(" · "));
+}
+
+/// Instrument (box): the default verifier's level-1 plan on a real block
+/// (`BLOCK_WHIR_ELF`, `BLOCK_WHIR_INPUT`, proved once by the default prover),
+/// derived with and without measuring each group's chip rows (the verifier
+/// before and after it stopped measuring; the same programs either way), two
+/// rounds each, and the whole default verification of the block's file.
+/// Prints `VERIFY PLAN` and `VERIFY WHOLE` lines. Installs the process
+/// format: run alone.
+#[test]
+#[ignore = "instrument: a real block through the default entries; box only, run alone with --exact"]
+fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
+    let read = |word: &str| {
+        std::fs::read(std::env::var(word).unwrap_or_else(|_| panic!("{word}")))
+            .unwrap_or_else(|e| panic!("{word}: {e}"))
+    };
+    let (elf, input) = (read("BLOCK_WHIR_ELF"), read("BLOCK_WHIR_INPUT"));
+    let run = super::levels::prove_blake3_block_levels(&elf, &input).expect("the block proves");
+    let file = BlockLevelsFile::of_run(&run).expect("the block's file");
+    drop(run);
+    let format = blake3_block_format().expect("the default format");
+    let opts = super::proof::block_base_options_under(&format.zf);
+    for round in 1..=2 {
+        for measure in [true, false] {
+            let t = std::time::Instant::now();
+            let plan = super::levels::level_plan_measured(
+                &elf,
+                &opts,
+                &format,
+                file.statement.view(),
+                WlfmFamily::B3,
+                None,
+                measure,
+            )
+            .expect("the verifier's plan");
+            println!(
+                "VERIFY PLAN round {round} measure {measure}: {:.3}s · {} groups · chip rows of {} \
+                 groups",
+                t.elapsed().as_secs_f64(),
+                plan.costs().len(),
+                plan.chip_loads().0.len()
+            );
+        }
+    }
+    let t = std::time::Instant::now();
+    file.verify(&elf)
+        .expect("the default verifier accepts the block");
+    println!("VERIFY WHOLE: {:.3}s", t.elapsed().as_secs_f64());
 }

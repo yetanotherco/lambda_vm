@@ -2573,6 +2573,63 @@ pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, St
     pin_family(format, DEFAULT_BLOCK_FAMILY, B3Rounds::WHIR3)
 }
 
+/// The format words the default block reads nowhere, so refuses in its
+/// environment as the tree pipeline refuses its own: every `LAMBDA_VM_ZF_*`
+/// word ([`crate::zf_format::ENV_KNOBS`]), the block format's words of the
+/// harness (`LAMBDA_VM_WHIR_GROUP`, the format's `BLOCK_WHIR_*` words), the
+/// leaves' scale and query words, and the BLAKE3 base's group size, round
+/// form and GKR ladder. Each selects another format for
+/// `BlockFormat::production`; the default entries name
+/// [`blake3_block_format`] instead, so a word set here would otherwise be
+/// ignored without a word. The words the default path does read are refused
+/// off their pinned values instead ([`check_process_format`]).
+pub fn default_block_refused_words() -> Vec<&'static str> {
+    crate::zf_format::ENV_KNOBS
+        .iter()
+        .copied()
+        .chain([
+            "LAMBDA_VM_WHIR_GROUP",
+            "BLOCK_WHIR_ARGUE",
+            "BLOCK_WHIR_ARGUE_CAP",
+            "BLOCK_WHIR_ARGUE_PACK",
+            "BLOCK_WHIR_KECCAK_RND",
+            "BLOCK_WHIR_MEMW_A",
+            "BLOCK_WHIR_ECDAS",
+            "BLOCK_WHIR_REGISTERS",
+            "BLOCK_WHIR_MEMORY",
+            "BLOCK_WHIR_PAGE_RUN",
+            super::whir_block::LEAF_DOUBLE_FROM_ENV,
+            super::whir_block::LEAF_QUERY_ENV,
+            crate::block_whir::B3_BASE_GROUP_ENV,
+            crate::block_whir::B3_BASE_ROUNDS_ENV,
+            crate::block_whir::B3_BASE_GKR_ENV,
+        ])
+        .collect()
+}
+
+/// The refusal of the first of [`default_block_refused_words`] that `set`
+/// says is set, or `None`.
+pub fn refused_default_block_word(set: impl Fn(&str) -> bool) -> Option<String> {
+    default_block_refused_words()
+        .into_iter()
+        .find(|word| set(word))
+        .map(|word| {
+            format!(
+                "{word} is set: the default block pins its format and reads no such word; \
+                 unset it, or prove and verify with --pipeline tree"
+            )
+        })
+}
+
+/// Refuses a process whose environment sets one of
+/// [`default_block_refused_words`]; both default entries call it first.
+pub fn check_default_block_words() -> Result<(), String> {
+    match refused_default_block_word(|word| std::env::var_os(word).is_some()) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
 /// Verify the default BLAKE3 block's last-level file against the trusted ELF
 /// and the claimed statement.
 pub fn verify_blake3_block_levels_file(
@@ -2580,6 +2637,7 @@ pub fn verify_blake3_block_levels_file(
     statement: crate::block_whir::BlockStatement<'_>,
     file: &[u8],
 ) -> Result<(), String> {
+    check_default_block_words()?;
     let last = super::last_level::read_last_level_file(file, DEFAULT_BLOCK_LAST)?;
     verify_block_levels_pinned(
         elf,
@@ -3156,6 +3214,7 @@ pub struct LevelsRun {
 pub fn prove_blake3_block_levels(elf: &[u8], input: &[u8]) -> Result<LevelsRun, String> {
     use crate::block_whir::BlockOptions;
 
+    check_default_block_words()?;
     let format = blake3_block_format()?;
     check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;
     let cap_mux = knob_word(
