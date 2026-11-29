@@ -269,7 +269,74 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         let config = f.chain_config(&[(1, 27)]);
         assert_eq!((config.num_queries, config.grind.query), (229, 18));
     }
+
+    // The levels' own chain, by name: every level's levers and the last
+    // level's, as levers.
+    let levers = [
+        format!("{:?}", super::levels::level_levers(WlfmFamily::B3)),
+        format!("{:?}", DEFAULT_BLOCK_LAST.levers(WlfmFamily::B3)),
+    ];
+    println!("DEFAULT LEVERS PIN: {levers:?}");
+    // At production, the three chains of the default block at a 2^27 stack
+    // (the base's, level 1's, the last level's under the base's round form):
+    // each one's fold word, every round's query count, its grind and its cap.
+    if !crate::security_posture::TEST_POSTURE {
+        let shapes = [(1usize, 27usize)];
+        let rounds = Some(3u8);
+        let level = |levers: &super::wlfm::WlfmLevers| {
+            super::wlfm::wlfm_config_levers(super::levels::LEVEL_RATE, levers, rounds, &shapes)
+                .expect("a level's chain config")
+        };
+        let chains = [
+            ("base", f.chain_config(&shapes)),
+            (
+                "level 1",
+                level(&super::levels::level_levers(WlfmFamily::B3)),
+            ),
+            (
+                "last level",
+                level(&DEFAULT_BLOCK_LAST.levers(WlfmFamily::B3)),
+            ),
+        ];
+        let got: Vec<String> = chains
+            .iter()
+            .map(|(name, c)| {
+                format!(
+                    "{name}: fold word {:#x} · queries {:?} · grind {:?} · cap {:?}",
+                    c.fold_word(),
+                    c.round_queries(27),
+                    c.grind,
+                    c.format.cap
+                )
+            })
+            .collect();
+        println!("DEFAULT CHAINS PIN: {got:#?}");
+        assert_eq!(
+            got, CHAINS_AT_27,
+            "the default block's three chains at 2^27"
+        );
+    }
+    assert_eq!(levers[0], LEVEL_LEVERS, "every level's levers");
+    assert_eq!(levers[1], LAST_LEVEL_LEVERS, "the last level's levers");
 }
+
+/// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, grind: None, family: B3 }";
+
+/// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
+const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
+     first_fold: Some(4), grind: None, family: B3 }";
+
+/// At production, the base's, level 1's and the last level's chain configs at
+/// a 2^27 stack: fold word, per-round query counts, grind and cap.
+const CHAINS_AT_27: [&str; 3] = [
+    "base: fold word 0x8041fb9180070006 · queries [229, 57, 46, 39, 33, 29, 26] · grind \
+     GrindBits { folding: 0, ood: 0, query: 18 } · cap Fixed(8)",
+    "level 1: fold word 0x8041eb0180070006 · queries [229, 57, 46, 39, 33, 29, 26] · grind \
+     GrindBits { folding: 0, ood: 0, query: 18 } · cap Auto",
+    "last level: fold word 0x8000fb9180070004 · queries [229, 114, 76, 57, 46, 39, 33] · grind \
+     GrindBits { folding: 0, ood: 0, query: 18 } · cap Auto",
+];
 
 /// The CLI's prover and verifier name one format: both default entries take
 /// [`blake3_block_format`], the last level's format and encoding the file
