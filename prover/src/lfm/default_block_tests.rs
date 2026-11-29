@@ -989,7 +989,7 @@ fn the_default_block_entry_in_its_own_process() {
             v(&with_last_level(&file, |b| {
                 b.truncate(LAST_FILE_HEADER + points_len + body / 2)
             })),
-            "the encoding ends at byte",
+            TRUNCATED,
         ),
         // Level 1's points and the columns digest, each refused by the check
         // that owns it: the points' reader (bytes), the binding check's shape
@@ -1263,6 +1263,13 @@ fn the_default_block_entry_in_its_own_process() {
         println!("DEFAULT BLOCK TAMPER {what}: {got}");
         let matched = if *expected == "ACCEPTED" {
             got == "ACCEPTED"
+        } else if *expected == TRUNCATED {
+            // Where half the body ends falls on the proof's bytes, which move
+            // with the guest's build: inside a field (the bytes end) or right
+            // after a length that claims more elements than bytes are left.
+            got.starts_with("REFUSED")
+                && (got.contains("the encoding ends at byte")
+                    || (got.contains(" elements in ") && got.contains(" bytes")))
         } else if *expected == DECODER {
             // The decoder's message names the field the misread bytes broke,
             // which moves with the proof's bytes: the owner is that it
@@ -1292,6 +1299,13 @@ fn the_default_block_entry_in_its_own_process() {
 /// under another encoding: the decoder, whatever field its message names.
 #[cfg(feature = "test-security")]
 const DECODER: &str = "the decoder";
+
+/// A tamper row's owner when the last level's body is cut short: the
+/// decoder's refusal of a body that ends early, by either of its two texts
+/// (the bytes end inside a field, or a length claims more elements than
+/// bytes are left), whichever the cut meets first.
+#[cfg(feature = "test-security")]
+const TRUNCATED: &str = "the decoder, at a body cut short";
 
 /// The second block the accept test proves, for the swaps between two
 /// blocks.
