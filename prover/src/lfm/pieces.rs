@@ -286,6 +286,8 @@ pub(crate) fn consume(
         }
         piece.reads[(a - first) as usize] += n;
     }
+    #[cfg(test)]
+    let mut timing = consume_timing::Timer::start();
     // Check 1: every write inside the piece's addresses, once, on the
     // instructions as the builder emitted them (a select writes both its
     // outputs here, whatever the pass below makes of it).
@@ -380,6 +382,8 @@ pub(crate) fn consume(
         .map(|k| first + k as u64)
         .collect();
     drop(written);
+    #[cfg(test)]
+    timing.lap(0);
     // Check 4's recount: the piece's own reads, and its reads below it.
     let mut recount = vec![0u64; len];
     for &(a, n) in later {
@@ -412,6 +416,8 @@ pub(crate) fn consume(
     }
     drop(outside_recount);
 
+    #[cfg(test)]
+    timing.lap(1);
     // Pass 1: each write's multiplicity, its builder count.
     {
         let counts = &piece.reads;
@@ -456,6 +462,8 @@ pub(crate) fn consume(
     }
     drop(recount);
 
+    #[cfg(test)]
+    timing.lap(2);
     // The piece's constants and declared cells, where their counts sit.
     let mut rank = [0usize; NUM_CHIPS];
     let mut consts = HashMap::new();
@@ -492,6 +500,8 @@ pub(crate) fn consume(
         ));
     }
 
+    #[cfg(test)]
+    timing.lap(3);
     // Pass 2: the rows, from the piece's first row in each chip.
     let rows = emit_rows(
         &piece.instrs,
@@ -516,6 +526,8 @@ pub(crate) fn consume(
     };
     validator::check_group_shapes(&groups, &piece.instrs)?;
     drop(piece.instrs);
+    #[cfg(test)]
+    timing.lap(4);
     validator::check_rows(
         &groups,
         frame.hash16,
@@ -537,6 +549,8 @@ pub(crate) fn consume(
             )
         })
         .collect();
+    #[cfg(test)]
+    timing.lap(5);
     // Every multiplicity the rows hold: the validator's send gates.
     let mut mults_total = 0u64;
     for (_, group, cols) in validator::mult_columns(&groups, frame.hash16) {
@@ -552,6 +566,8 @@ pub(crate) fn consume(
         })
         .count() as u64;
 
+    #[cfg(test)]
+    timing.lap(6);
     // The fold: each chip's rows into the tables they sit in.
     let mut sums: HashMap<usize, Vec<FEE>> = HashMap::new();
     let mut real = [0usize; NUM_CHIPS];
@@ -559,6 +575,8 @@ pub(crate) fn consume(
         real[c] = group.real_rows;
         fold_chip(frame, c, start.rows[c], group, &mut sums)?;
     }
+    #[cfg(test)]
+    timing.lap(7);
     let mut sums: Vec<(usize, Vec<FEE>)> = sums.into_iter().collect();
     sums.sort_by_key(|(t, _)| *t);
     let mut outside_scheduled: Vec<u64> = scheduled.into_iter().collect();
@@ -1307,5 +1325,54 @@ pub(crate) mod row_faults {
         }
         let _restore = Restore(FAULT.with(|c| c.replace(Some(fault))));
         f()
+    }
+}
+
+/// Tests only: where a piece's check spends its time, by section, on this
+/// thread ([`consume`]): the written-once check, the select pass and the
+/// read checks; the recount; the backfill and the multiplicity check; the
+/// constants' and declared cells' counts; the row emission; the row checks
+/// (selectors, flags, tags, multiplicity ranges, keccak tags); the
+/// multiplicity sum; the fold.
+#[cfg(test)]
+pub(crate) mod consume_timing {
+    use std::cell::Cell;
+
+    pub(crate) const SECTIONS: [&str; 8] = [
+        "written once, select pass, reads",
+        "recount",
+        "backfill and multiplicities",
+        "constants' and declared cells' counts",
+        "rows (emit_rows)",
+        "row checks",
+        "multiplicity sum",
+        "fold",
+    ];
+
+    std::thread_local! {
+        static TOTALS: Cell<[f64; 8]> = const { Cell::new([0.0; 8]) };
+    }
+
+    pub(crate) struct Timer(std::time::Instant);
+
+    impl Timer {
+        pub(crate) fn start() -> Self {
+            Self(std::time::Instant::now())
+        }
+
+        pub(crate) fn lap(&mut self, section: usize) {
+            let secs = self.0.elapsed().as_secs_f64();
+            TOTALS.with(|t| {
+                let mut v = t.get();
+                v[section] += secs;
+                t.set(v);
+            });
+            self.0 = std::time::Instant::now();
+        }
+    }
+
+    /// This thread's totals, cleared.
+    pub(crate) fn take() -> [f64; 8] {
+        TOTALS.with(|t| t.replace([0.0; 8]))
     }
 }

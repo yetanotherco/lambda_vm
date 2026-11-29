@@ -3108,7 +3108,8 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
 /// process's resident set and peak before and after), then the fold pass's
 /// emission alone (one builder, sealed after each part, every piece
 /// dropped), then the whole derivation in pieces with its census (the fold
-/// pass's emission, queue, worker seconds). Prints `PIECES COST` lines.
+/// pass's emission, queue, worker seconds) on `VP_FOLD_WORKERS` workers
+/// (the verifier's count when unset). Prints `PIECES COST` lines.
 #[test]
 #[ignore = "instrument: a real block's file; box only, run alone with --exact"]
 fn level_1_in_pieces_costs_on_a_real_block() {
@@ -3116,6 +3117,40 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         std::fs::read(std::env::var(word).unwrap_or_else(|_| panic!("{word}")))
             .unwrap_or_else(|e| panic!("{word}: {e}"))
     };
+    let workers: usize = std::env::var("VP_COUNT_WORKERS")
+        .ok()
+        .and_then(|w| w.parse().ok())
+        .unwrap_or(8);
+    // The fold pass's workers (`VP_FOLD_WORKERS`; the verifier's own count
+    // otherwise), set on this thread for the derivation below.
+    let fold_workers: Option<usize> = std::env::var("VP_FOLD_WORKERS")
+        .ok()
+        .and_then(|w| w.parse().ok());
+    super::levels::FOLD_WORKERS_FOR_TEST.with(|c| c.set(fold_workers));
+    let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
+    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    drop(bytes);
+    let (_, points) =
+        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
+            .expect("a last level with points");
+    let plan = super::levels::verifier_level_plan(
+        &elf,
+        &blake3_block_format().expect("the default format"),
+        file.statement.view(),
+        WlfmFamily::B3,
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan");
+    pieces_costs(&plan, &points, workers);
+}
+
+/// [`level_1_in_pieces_costs_on_a_real_block`]'s measurements on `plan` at
+/// `points`, the count pass on `workers` threads.
+fn pieces_costs(
+    plan: &super::whir_block::WhirBlockPlan,
+    points: &[Vec<crate::tables::types::FEE>],
+    workers: usize,
+) {
     let memory = || {
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let field = |f: &str| {
@@ -3126,24 +3161,6 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         };
         format!("resident {} peak {}", field("VmRSS:"), field("VmHWM:"))
     };
-    let workers: usize = std::env::var("VP_COUNT_WORKERS")
-        .ok()
-        .and_then(|w| w.parse().ok())
-        .unwrap_or(8);
-    let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
-    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
-    drop(bytes);
-    let (_, points) =
-        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
-            .expect("a version-2 last level");
-    let plan = super::levels::verifier_level_plan(
-        &elf,
-        &blake3_block_format().expect("the default format"),
-        file.statement.view(),
-        WlfmFamily::B3,
-        super::merkle_cap::CapMux::Packed,
-    )
-    .expect("the default verifier's plan");
     println!("PIECES COST plan: {}", memory());
     let t = std::time::Instant::now();
     let counts = plan
@@ -3180,11 +3197,11 @@ fn level_1_in_pieces_costs_on_a_real_block() {
     let ((), stamps, census) = super::verify_stamps::record_with_census(|| {
         let mut lap = super::verify_stamps::Lap::start();
         super::levels::level1_in_pieces(
-            &plan,
+            plan,
             WlfmFamily::B3,
             LevelStop::DEFAULT,
             DEFAULT_BLOCK_LAST,
-            &points,
+            points,
             &mut lap,
         )
         .map(|_| ())
@@ -3196,7 +3213,115 @@ fn level_1_in_pieces_costs_on_a_real_block() {
     for line in census {
         println!("PIECES COST census {line}");
     }
+    // Where a piece's check spends its time: every piece checked once more
+    // on this thread, timed by section.
+    {
+        use super::pieces::consume_timing;
+        let counts = plan.count_closed_block_parts(8).expect("the count pass");
+        let b3_lean = plan.closed_block_builder().b3_lean();
+        let pieces = super::pieces::plan_pieces(&counts, b3_lean).expect("the plan");
+        let rows = super::wlfm::ProgramRows {
+            real: pieces.totals,
+            width: super::compiler::emit_rows(&[], 0, 0)
+                .into_array()
+                .map(|b| b.width),
+            hash_chunking: super::chunking::HashChunking::for_process(
+                pieces.totals[super::compiler::chip::HASH],
+            ),
+            hash16: pieces.hash16,
+        };
+        let (tables, _, _) = super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log());
+        let counts_of: Vec<usize> = {
+            let build = super::levels::build_level_shape(
+                &rows,
+                WlfmFamily::B3,
+                super::levels::level_rounds(plan),
+                (LevelStop::DEFAULT, 1),
+                DEFAULT_BLOCK_LAST,
+                Some(*plan.id()),
+            )
+            .expect("the shape");
+            build.artifacts.counts.clone()
+        };
+        let frame = super::pieces::LevelFrame::new(
+            tables,
+            &counts_of,
+            points,
+            pieces.totals,
+            pieces.hash16,
+            b3_lean,
+        )
+        .expect("the frame");
+        let _ = consume_timing::take();
+        let mut b = plan.closed_block_builder();
+        let (mut k, mut instrs) = (0usize, 0usize);
+        let t = std::time::Instant::now();
+        plan.emit_closed_block_parts(&mut b, |b, part| {
+            let piece = b.seal();
+            if let super::whir_block::ClosedPart::Group { outputs } = part {
+                instrs += piece.instrs.len();
+                let declared: Vec<u64> = outputs
+                    .iter()
+                    .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+                    .collect();
+                super::pieces::consume(piece, &pieces.starts[k], &frame, &declared, &[])
+                    .map_err(|r| r.text())?;
+            }
+            k += 1;
+            Ok(())
+        })
+        .expect("every group piece checks");
+        let totals = consume_timing::take();
+        let all: f64 = totals.iter().sum();
+        println!(
+            "PIECES COST a piece's check, every group on one thread: {all:.3} CPU-s for {instrs} \
+             instructions ({:.0} ns an instruction; emission included in the wall {:.3}s)",
+            1e9 * all / instrs.max(1) as f64,
+            t.elapsed().as_secs_f64()
+        );
+        for (name, secs) in consume_timing::SECTIONS.iter().zip(totals) {
+            println!(
+                "PIECES COST check section {name}: {secs:.3}s = {:.1}% ({:.0} ns an instruction)",
+                100.0 * secs / all.max(1e-9),
+                1e9 * secs / instrs.max(1) as f64
+            );
+        }
+    }
     println!("PIECES COST end: {}", memory());
+}
+
+/// [`pieces_costs`] on the pinned level-1 fixture at seeded points: the
+/// instrument's dry run.
+#[test]
+#[ignore = "instrument: the cost instrument's dry run on the fixture"]
+fn level_1_in_pieces_costs_on_the_fixture() {
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let level = super::levels::build_level_bound(
+        plan.closed_block_program().expect("level 1"),
+        WlfmFamily::B3,
+        super::levels::level_rounds(&plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+    .expect("level 1");
+    let points: Vec<Vec<crate::tables::types::FEE>> = level
+        .build
+        .artifacts
+        .digested_tables()
+        .iter()
+        .map(|&(_, n, _)| {
+            (0..n)
+                .map(|j| {
+                    let v = crate::tables::types::FE::from(j as u64 + 3);
+                    crate::tables::types::FEE::new([v, v + v, v * v])
+                })
+                .collect()
+        })
+        .collect();
+    drop(level);
+    pieces_costs(&plan, &points, 4);
 }
 
 // ============== the word chips through the default entry ====================

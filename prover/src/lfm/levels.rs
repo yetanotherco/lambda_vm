@@ -3405,6 +3405,14 @@ fn refuse_a_panic(derive: impl FnOnce() -> Result<(), String>) -> Result<(), Str
 
 #[cfg(test)]
 thread_local! {
+    /// Tests only: the fold pass's worker count on this thread, when an
+    /// instrument sets it ([`level1_in_pieces`]).
+    pub(crate) static FOLD_WORKERS_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
     /// Tests only: on this thread, the verifier's plan panics at its start,
     /// as an emitter would on a hostile statement ([`refuse_a_panic`]'s
     /// test).
@@ -3924,6 +3932,15 @@ pub(crate) fn level1_in_pieces(
     let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
     let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
     let workers = machine.saturating_sub(1).clamp(1, PIECE_WORKERS);
+    // A test instrument's worker count, set on this thread (never read
+    // from the environment by the verifier).
+    #[cfg(test)]
+    let workers = FOLD_WORKERS_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(workers);
+    // The report below is made only while a recorder is armed
+    // (`verify-block --time`): unarmed, nothing is timed.
+    let armed = verify_stamps::armed();
     let mut front = None;
     let mut sent = 0usize;
     // A report only (`verify-block --time`): each piece's worker seconds,
@@ -3938,7 +3955,7 @@ pub(crate) fn level1_in_pieces(
             let (pieces, frame, worked) = (&pieces, &frame, &worked);
             scope.spawn(move || {
                 loop {
-                    let waited = std::time::Instant::now();
+                    let waited = armed.then(std::time::Instant::now);
                     let job = match jobs.lock() {
                         Ok(rx) => rx.recv(),
                         Err(_) => return,
@@ -3946,8 +3963,8 @@ pub(crate) fn level1_in_pieces(
                     let Ok((k, piece, declared)) = job else {
                         return;
                     };
-                    let wait = waited.elapsed().as_secs_f64();
-                    let busy = std::time::Instant::now();
+                    let wait = waited.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                    let busy = armed.then(std::time::Instant::now);
                     // A panic while the piece is checked is a refusal that
                     // names the piece, as the derivation's own panics are.
                     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3969,7 +3986,9 @@ pub(crate) fn level1_in_pieces(
                                 .unwrap_or("no message")
                         )),
                     };
-                    if let Ok(mut w) = worked.lock() {
+                    if let Some(busy) = busy
+                        && let Ok(mut w) = worked.lock()
+                    {
                         w.push((k, wait, busy.elapsed().as_secs_f64()));
                     }
                     let out = out.and_then(|out| {
@@ -3993,10 +4012,10 @@ pub(crate) fn level1_in_pieces(
         drop(done_tx);
         let mut b = plan.closed_block_builder();
         let mut k = 0usize;
-        let mut part_from = std::time::Instant::now();
+        let mut part_from = armed.then(std::time::Instant::now);
         plan.emit_closed_block_parts(&mut b, |b, part| {
             let piece = b.seal();
-            emit_secs += part_from.elapsed().as_secs_f64();
+            emit_secs += part_from.map_or(0.0, |t| t.elapsed().as_secs_f64());
             let want = pieces.first_addrs.get(k).copied();
             let end = pieces
                 .first_addrs
@@ -4025,16 +4044,16 @@ pub(crate) fn level1_in_pieces(
             match part {
                 super::whir_block::ClosedPart::Front => front = Some(piece),
                 _ => {
-                    let t = std::time::Instant::now();
+                    let t = armed.then(std::time::Instant::now);
                     to_workers
                         .send((k, piece, declared))
                         .map_err(|_| "the pieces' workers stopped".to_string())?;
-                    blocked_secs += t.elapsed().as_secs_f64();
+                    blocked_secs += t.map_or(0.0, |t| t.elapsed().as_secs_f64());
                     sent += 1;
                 }
             }
             k += 1;
-            part_from = std::time::Instant::now();
+            part_from = armed.then(std::time::Instant::now);
             Ok(())
         })?;
         drop(to_workers);

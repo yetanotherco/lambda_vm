@@ -1714,6 +1714,9 @@ impl WhirBlockPlan {
         chunk: Option<usize>,
     ) -> Result<super::pieces::ClosedCounts, String> {
         use super::pieces::{ChunkCounter, ClosedCounts, GroupCount, PartCount, PartStats};
+        // Each group's report is timed only while the caller's recorder is
+        // armed (`verify-block --time`) or a test asks.
+        let report = cfg!(test) || super::verify_stamps::armed();
         if self.partition.num_leaves() != 1 {
             return Err(format!(
                 "a closed block program covers every group in one leaf; the plan has {} leaves",
@@ -1809,7 +1812,7 @@ impl WhirBlockPlan {
         drop(b);
         let groups = self.partition.leaf(0);
         let count_group = |g: usize| -> Result<GroupCount, String> {
-            let t = std::time::Instant::now();
+            let t = report.then(std::time::Instant::now);
             let (mut b, front, mut at) = front_only()?;
             let (count, held) = match chunk {
                 Some(every) => {
@@ -1832,7 +1835,7 @@ impl WhirBlockPlan {
                 }
             };
             let stats = PartStats {
-                secs: t.elapsed().as_secs_f64(),
+                secs: t.map_or(0.0, |t| t.elapsed().as_secs_f64()),
                 instrs: held,
                 addrs: b.next_addr(),
             };
