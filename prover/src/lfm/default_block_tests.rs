@@ -1041,6 +1041,10 @@ enum Input {
     None,
     /// Two pages and 300 bytes (`page_runs` reads both pages).
     TwoPages,
+    /// Thirty-two whole pages: one run of private-input pages, aligned to 32
+    /// pages where the input is mapped, so 16-page and 32-page runs cut it
+    /// differently.
+    ThirtyTwoPages,
 }
 
 impl Input {
@@ -1048,6 +1052,9 @@ impl Input {
         match self {
             Input::None => Vec::new(),
             Input::TwoPages => (0..(crate::tables::page::DEFAULT_PAGE_SIZE as u32 + 300))
+                .map(|i| (i * 7 + 3) as u8)
+                .collect(),
+            Input::ThirtyTwoPages => (0..(32 * crate::tables::page::DEFAULT_PAGE_SIZE as u32))
                 .map(|i| (i * 7 + 3) as u8)
                 .collect(),
         }
@@ -1074,6 +1081,10 @@ const FRAME_WORDS: &[&str] = &["the word memory format states no", "fused"];
 /// A guest big enough for the argue's packing and bins to bind: a CPU table
 /// of 2^20 rows.
 const BIG_GUEST: &str = "fib_iterative_1M";
+
+/// A guest whose CPU table is 2^21 rows, the block's cut: big enough for the
+/// default packing price of 22 to cut a table.
+const HUGE_GUEST: &str = "fib_iterative_2M";
 
 /// The argue's trees one a table.
 fn pack_off(c: &mut Change) {
@@ -1105,8 +1116,9 @@ fn bins_25(c: &mut Change) {
 /// round-0 trees, 5 fold schedule, 6 stack cap, 7 grind, 8 the BLAKE3 base's
 /// cap and final polynomial, 9 group size, 10 the argue's ladder, packing and
 /// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
-/// share form and cap check, 15 chain stop, 16 the last level's levers, 17
-/// the levels' rate.
+/// share form, cap check and hash split, 15 chain stop, 16 the last level's
+/// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
+/// prepared tables.
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -1235,9 +1247,9 @@ const MUTANTS: &[Mutant] = &[
                 multilinear::whir_chain::StackVars::new(26).expect("a stack of 26")
         },
         expect: Expect::Inert(
-            "the stack cap bounds each stated group's stack, which the verifier holds to its own \
-             cap of 27 (the widest a format takes, so no prover can raise it); a smaller cap only \
-             gives groups the verifier also admits, and this block's stacks are far below 2^26",
+            "every group of this block fits one polynomial under either cap, so its layout and \
+             its proof are the same; where a group needs more than one, the verifier lays it out \
+             under its own cap of 27 and refuses the proof (stack-22-1m)",
         ),
     },
     Mutant {
@@ -1588,6 +1600,149 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.format.registers = crate::tables::register::RegisterFormat::Tokens32,
         expect: Expect::ProverRefuses(&["the word memory format needs the in-row register format"]),
+    },
+    Mutant {
+        name: "stack-22-1m",
+        row: 6,
+        guest: BIG_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| {
+            c.format.zf.whir_stack =
+                multilinear::whir_chain::StackVars::new(22).expect("a stack of 22")
+        },
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "group-per-poly",
+        row: 9,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "zf-cap-off",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.cap = stark::proof::options::CapPolicy::Off,
+        expect: Expect::Inert(
+            "the univariate STARK trees' cap: the default block proves no STARK proof (a WHIR \
+             base and W-LFM levels)",
+        ),
+    },
+    Mutant {
+        name: "zf-whir-cap-off",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.whir_cap = stark::proof::options::CapPolicy::Off,
+        expect: Expect::Inert(
+            "the BLAKE3 base's chains take the base's own cap (`BlockFormat::chain_config` sets \
+             it over this field) and the levels build their chains from their own constants",
+        ),
+    },
+    Mutant {
+        name: "zf-fri-pair",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.fri = stark::proof::options::FriMode::Pair,
+        expect: Expect::Inert(
+            "the univariate STARK proofs' FRI folds: the default block proves no STARK proof",
+        ),
+    },
+    Mutant {
+        name: "zf-one-row-on",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.one_row = stark::proof::options::OneRowMode::On,
+        expect: Expect::ProverRefuses(&["the merged LFM tables have no one-row layout"]),
+    },
+    Mutant {
+        name: "zf-lfm-merge-off",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.zf.lfm_merge = false,
+        expect: Expect::Inert(
+            "the LFM proofs' merged chips: the default block's levels are W-LFM proofs, whose \
+             AIR set does not read it",
+        ),
+    },
+    Mutant {
+        name: "prepared-off",
+        row: 18,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.prepared = false,
+        expect: Expect::ProverRefuses(&["the block's recursion needs the prepared openings"]),
+    },
+    Mutant {
+        name: "argue-per-table",
+        row: 10,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.format.argue = multilinear::whir_chain::ArgueFormat::PerTable,
+        expect: Expect::ProverRefuses(&["ArgueFormatMismatch"]),
+    },
+    Mutant {
+        name: "hash-split-on",
+        row: 14,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[("LAMBDA_VM_LFM_HASH_SPLIT", "1")],
+        change: |_| {},
+        expect: Expect::Inert(
+            "a lean BLAKE3 level program has no hash row for the split to cut; the verifier \
+             refuses the word in its own process",
+        ),
+    },
+    Mutant {
+        name: "control-fib-2m",
+        row: 0,
+        guest: HUGE_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "pack-off-2m",
+        row: 10,
+        guest: HUGE_GUEST,
+        input: Input::None,
+        env: &[],
+        change: pack_off,
+        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+    },
+    Mutant {
+        name: "control-page-runs-32",
+        row: 0,
+        guest: "page_runs",
+        input: Input::ThirtyTwoPages,
+        env: &[],
+        change: |_| {},
+        expect: Expect::Inert("no change: the honest proof"),
+    },
+    Mutant {
+        name: "page-run-5-32",
+        row: 13,
+        guest: "page_runs",
+        input: Input::ThirtyTwoPages,
+        env: &[],
+        change: |c| c.format.page_run_log2 = 5,
+        expect: Expect::Refused(&["the statement implies 23 tables and states 22 heights"]),
     },
     Mutant {
         name: "memw-a-lt",
