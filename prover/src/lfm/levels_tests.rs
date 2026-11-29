@@ -4831,9 +4831,8 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
 /// One binary, one format: the public entries' refusal of the process's
 /// format knobs, on given values. The BLAKE3 base's cap height and final
 /// polynomial must be the pinned ones, and its local lookups on (unset or
-/// `keccak`; `off` refused by name); under the Poseidon1 base the `LFM_HASH`
-/// split must be off and local lookups not asked for; under BLAKE3 the split
-/// is inert and taken.
+/// `keccak`; `off` refused by name); under the Poseidon1 base local lookups
+/// not asked for; under either base the `LFM_HASH` split must be off.
 #[test]
 fn the_levels_verifier_refuses_format_knobs_off_their_pinned_values() {
     use super::levels::check_format_knobs;
@@ -4841,7 +4840,6 @@ fn the_levels_verifier_refuses_format_knobs_off_their_pinned_values() {
     let cap = crate::block_whir::B3_BASE_CAP;
     let on = FinalPoly::Vars(crate::block_whir::B3_BASE_FINAL_VARS);
     assert!(check_format_knobs(WlfmFamily::B3, cap, on, false, None).is_ok());
-    assert!(check_format_knobs(WlfmFamily::B3, cap, on, true, None).is_ok());
     assert!(check_format_knobs(WlfmFamily::B3, cap, on, false, Some(true)).is_ok());
     assert!(check_format_knobs(WlfmFamily::P1, cap, on, false, None).is_ok());
     assert!(check_format_knobs(WlfmFamily::P1, cap, on, false, Some(false)).is_ok());
@@ -4869,6 +4867,11 @@ fn the_levels_verifier_refuses_format_knobs_off_their_pinned_values() {
         (
             "the hash split",
             check_format_knobs(WlfmFamily::P1, cap, on, true, None),
+            "LAMBDA_VM_LFM_HASH_SPLIT",
+        ),
+        (
+            "the hash split under BLAKE3",
+            check_format_knobs(WlfmFamily::B3, cap, on, true, None),
             "LAMBDA_VM_LFM_HASH_SPLIT",
         ),
         (

@@ -538,6 +538,93 @@ fn a_tiled_prepare_is_the_prepare() {
     }
 }
 
+/// ★ PIN: every column build ([`super::wlfm::ColumnBuild`]: by tiles or
+/// not, on the pool or not, with prove layouts or not) is the verifier's
+/// ([`super::wlfm::ColumnBuild::VERIFIER`]), under both families and both
+/// bindings (the stacked one every level takes and the evaluated one the
+/// BLAKE3 last level takes), with chips cut into several chunks: the same
+/// stacks or evaluated columns, column for column, the same prepared cells,
+/// and the same committed identity and stack roots. So the scheduling words a
+/// prover reads move no column, and the verifier, which reads none, derives
+/// the prover's program.
+#[test]
+fn every_column_build_is_the_verifiers() {
+    use super::last_level::LastLevel;
+    use super::wlfm::{
+        ColumnBuild, StackPlace, WlfmFamily, WlfmLevers, WlfmRate, prepare_wlfm_built,
+    };
+    let _chunks = test_format::set_chunk_log(2);
+    let cases = [
+        (
+            "P1 stacked",
+            super::wlfm_tests::honest(),
+            WlfmLevers::with_family(WlfmFamily::P1),
+        ),
+        (
+            "B3 stacked",
+            super::b3l_wlfm_tests::honest(),
+            WlfmLevers::with_family(WlfmFamily::B3),
+        ),
+        (
+            "B3 evaluated last level",
+            super::b3l_wlfm_tests::honest(),
+            LastLevel::ON.levers(WlfmFamily::B3),
+        ),
+    ];
+    for (name, program, levers) in cases {
+        let prepare = |build: ColumnBuild| {
+            prepare_wlfm_built(&program, HASHER, WlfmRate::Two, levers, None, build)
+                .unwrap_or_else(|e| panic!("{name} {build:?}: prepares: {e}"))
+        };
+        let verifier = prepare(ColumnBuild::VERIFIER);
+        assert!(
+            verifier.artifacts().lfm_chunks.iter().any(|c| c.len() > 1),
+            "{name}: a chip cut into chunks"
+        );
+        let committed = prepare(ColumnBuild::VERIFIER)
+            .commit(StackPlace::Host)
+            .expect("commits");
+        let roots = |a: &super::wlfm::WlfmArtifacts| {
+            a.stacks.iter().map(|s| s.roots.clone()).collect::<Vec<_>>()
+        };
+        for tiled in [false, true] {
+            for par in [false, true] {
+                for layouts in [false, true] {
+                    let build = ColumnBuild {
+                        tiled,
+                        par,
+                        layouts,
+                    };
+                    let pre = prepare(build);
+                    assert!(
+                        pre.stack_columns_for_test() == verifier.stack_columns_for_test(),
+                        "{name} {build:?}: the verifier's stacks, column for column"
+                    );
+                    assert!(
+                        pre.artifacts().evaluated == verifier.artifacts().evaluated,
+                        "{name} {build:?}: the verifier's evaluated columns"
+                    );
+                    assert_eq!(
+                        pre.prepared_cells(),
+                        verifier.prepared_cells(),
+                        "{name} {build:?}"
+                    );
+                    let built = pre.commit(StackPlace::Host).expect("commits");
+                    assert_eq!(
+                        built.artifacts.program_id, committed.artifacts.program_id,
+                        "{name} {build:?}: the verifier's identity"
+                    );
+                    assert_eq!(
+                        roots(&built.artifacts),
+                        roots(&committed.artifacts),
+                        "{name} {build:?}: the verifier's stack roots"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// ★ PIN: the tiled columns on the pool (the builder on the whole pool once
 /// the base returned) are the tiled columns on one thread, cell for cell, for
 /// tables narrower and wider than a tile's rows, chunks read in place at an

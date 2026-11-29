@@ -2125,6 +2125,10 @@ pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
 /// `rounds` ([`level_rounds`]), its prepared stacks committed on the host
 /// when `on_host`: level `at.1` of a chain stopping at `at.0`, under every
 /// level's levers, or `last`'s when it is the last ([`prepare_as_level`]).
+/// On the host (a verifier's derivation) its columns are built as
+/// [`super::wlfm::ColumnBuild::VERIFIER`] says, whatever the process's
+/// scheduling words; on the card as the process's words say. The same
+/// columns either way.
 pub(crate) fn build_level(
     program: LfmProgram,
     family: WlfmFamily,
@@ -2134,13 +2138,13 @@ pub(crate) fn build_level(
     last: LastLevel,
 ) -> Result<Level, String> {
     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    let place = if on_host {
-        StackPlace::Host
+    let (place, columns) = if on_host {
+        (StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)
     } else {
-        StackPlace::Card
+        (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
     let build = prepare_as_level(at.0, at.1, last, family, |levers| {
-        prepare_wlfm_rounds(&program, hasher, level_rate(), levers, rounds)
+        super::wlfm::prepare_wlfm_built(&program, hasher, level_rate(), levers, rounds, columns)
     })?
     .commit(place)?;
     Ok(Level { program, build })
@@ -2771,11 +2775,10 @@ fn verify_block_levels_pinned(
 /// chains and its statement tag read) and its local lookups
 /// (`LAMBDA_VM_B3_BASE_LOCAL` off, which the prover's format reads; a word
 /// asking for them is refused under Poseidon1, whose format aborts on it),
-/// and under the Poseidon1 base the
-/// `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`, which every level program's
-/// identity reads). Under BLAKE3 the split is inert: a lean program has no
-/// hash row (pinned by `lean_mux_tests::the_blake3_w_leg_program_is_pinned`
-/// and `levels_tests::the_public_levels_verifier_accepts_at_the_pinned_format`).
+/// and under either base the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
+/// which every level program's compiler reads). Under BLAKE3 a lean program
+/// has no hash row for the split to cut, but that is pinned at one format
+/// only, so the split is refused there too rather than argued inert.
 ///
 /// The last level's own format (`LAMBDA_VM_LAST_LEVEL_EVALUATED`,
 /// `LAMBDA_VM_LAST_LEVEL_FIRST_FOLD`, `LAMBDA_VM_LAST_LEVEL_FINAL`,
@@ -2901,6 +2904,13 @@ pub(crate) fn check_format_knobs(
                     "{} asks for {final_poly:?}: the levels verifier checks the pinned \
                      {pinned_final:?}",
                     crate::block_whir::B3_BASE_FINAL_ENV
+                ));
+            }
+            if hash_split != super::chunking::HASH_SPLIT_DEFAULT {
+                return Err(format!(
+                    "{} asks for another LFM_HASH split: the levels verifier checks the \
+                     pinned one",
+                    super::chunking::HASH_SPLIT_ENV
                 ));
             }
         }

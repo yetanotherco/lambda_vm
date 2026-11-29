@@ -1525,3 +1525,163 @@ fn the_default_block_file_rejects_test_posture() {
     });
 }
 
+// ================== the verifier's derivation reads no word ==================
+
+/// The scheduling words a level's column build reads in a prover's process,
+/// and the `LFM_HASH` split, each in a child of
+/// [`the_verifiers_level_columns_read_no_word`]: its name and environment.
+const COLUMN_WORD_CHILDREN: [(&str, &[(&str, &str)]); 6] = [
+    ("default", &[]),
+    ("tiled-off", &[("LAMBDA_VM_LEVELS_COLUMNS_TILED", "0")]),
+    ("tiled-on", &[("LAMBDA_VM_LEVELS_COLUMNS_TILED", "1")]),
+    (
+        "par",
+        &[
+            ("LAMBDA_VM_LEVELS_PREPARE_PAR", "1"),
+            ("LAMBDA_VM_LEVELS_COLUMNS_TILED", "0"),
+        ],
+    ),
+    ("layouts-off", &[("LAMBDA_VM_LEVELS_PREPARE_PARALLEL", "0")]),
+    ("hash-split", &[("LAMBDA_VM_LFM_HASH_SPLIT", "1")]),
+];
+
+/// ★ The verifier's level derivation reads no scheduling word: in processes
+/// whose `LAMBDA_VM_LEVELS_COLUMNS_TILED`, `LAMBDA_VM_LEVELS_PREPARE_PAR` or
+/// `LAMBDA_VM_LEVELS_PREPARE_PARALLEL` is set off its default (each child
+/// checks the word took in the prover's column build), a verifier's levels
+/// built from one program (the stacked binding of level 1 and the evaluated
+/// one of the last level, chips cut into several chunks) have the default
+/// process's identities and stack roots, and the prover's build under the
+/// word has them too. A process asking for the `LFM_HASH` split is refused by
+/// the default entries' format check under BLAKE3.
+#[test]
+fn the_verifiers_level_columns_read_no_word() {
+    // The derivation's level build passes the verifier's column build on the
+    // host, the process's on the card (read from the source).
+    let levels = include_str!("levels.rs");
+    let at = levels.find("fn build_level(").expect("build_level");
+    let build_level = &levels[at..at + levels[at..].find("\n}\n").expect("its end")];
+    for call in [
+        "(StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)",
+        "(StackPlace::Card, super::wlfm::ColumnBuild::process())",
+        "prepare_wlfm_built(",
+    ] {
+        assert!(
+            build_level.contains(call),
+            "build_level must contain `{call}`"
+        );
+    }
+    assert!(
+        !build_level.contains("prepare_wlfm_rounds("),
+        "build_level builds through the process's words"
+    );
+    let mut ids: Vec<(&str, String)> = Vec::new();
+    for (scenario, words) in COLUMN_WORD_CHILDREN {
+        let mut env: Vec<(&str, String)> = words.iter().map(|&(w, v)| (w, v.to_string())).collect();
+        env.push(("DEFAULT_BLOCK_CHILD", "columns".to_string()));
+        env.push(("DEFAULT_BLOCK_COLUMNS", scenario.to_string()));
+        let (ok, stdout, stderr) = child(
+            "lfm::default_block_tests::the_verifiers_level_columns_in_a_process_of_its_own",
+            &env,
+        );
+        assert!(ok, "the {scenario} child:\n{stdout}\n{stderr}");
+        // The child's line may follow libtest's `test … ` on the same line.
+        const IDS: &str = "VERIFIER LEVEL IDS: ";
+        let line = stdout
+            .lines()
+            .find_map(|l| l.find(IDS).map(|at| &l[at + IDS.len()..]))
+            .unwrap_or_else(|| panic!("the {scenario} child prints its ids:\n{stdout}"));
+        println!("{scenario}: {line}");
+        ids.push((scenario, line.to_string()));
+    }
+    let default = &ids[0].1;
+    for (scenario, line) in &ids {
+        assert_eq!(line, default, "the verifier's levels under {scenario}");
+    }
+}
+
+/// Run by [`the_verifiers_level_columns_read_no_word`].
+#[test]
+#[ignore = "run in a process of its own by the_verifiers_level_columns_read_no_word"]
+fn the_verifiers_level_columns_in_a_process_of_its_own() {
+    use super::wlfm::ColumnBuild;
+    use crate::hash_pin::{BlockFamily, ProofFamily};
+    assert_eq!(
+        std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
+        Ok("columns"),
+        "run by its parent"
+    );
+    let scenario = std::env::var("DEFAULT_BLOCK_COLUMNS").expect("a scenario");
+    let process = ColumnBuild::process();
+    let took = match scenario.as_str() {
+        // Unset: by tiles on one thread, prove layouts made beside.
+        "default" | "hash-split" => {
+            process
+                == ColumnBuild {
+                    layouts: true,
+                    ..ColumnBuild::VERIFIER
+                }
+        }
+        "tiled-off" => !process.tiled,
+        "tiled-on" => process.tiled,
+        "par" => process.par && !process.tiled,
+        "layouts-off" => !process.layouts,
+        other => panic!("no scenario {other}"),
+    };
+    assert!(took, "{scenario}: the prover's column build {process:?}");
+    let refused = super::levels::check_process_format_for_tests(WlfmFamily::B3);
+    if scenario == "hash-split" {
+        let refused = refused.expect_err("the hash split under BLAKE3");
+        assert!(refused.contains("LAMBDA_VM_LFM_HASH_SPLIT"), "{refused}");
+    } else {
+        refused.expect("the default process format");
+    }
+    let _chunks = super::wlfm::test_format::set_chunk_log(2);
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let mut line = Vec::new();
+    for index in [1usize, 2] {
+        let level = super::levels::build_level(
+            super::b3l_wlfm_tests::honest(),
+            WlfmFamily::B3,
+            None,
+            true,
+            (LevelStop::DEFAULT, index),
+            DEFAULT_BLOCK_LAST,
+        )
+        .unwrap_or_else(|e| panic!("{scenario}: the verifier's level {index}: {e}"));
+        let a = &level.build.artifacts;
+        assert!(
+            a.lfm_chunks.iter().any(|c| c.len() > 1),
+            "{scenario}: a chip cut into chunks"
+        );
+        let roots: Vec<String> = a
+            .stacks
+            .iter()
+            .flat_map(|s| s.roots.iter().map(|r| hex(r)))
+            .collect();
+        line.push(format!(
+            "level {index} {:?} id {} roots [{}]",
+            a.prep,
+            hex(&a.program_id),
+            roots.join(",")
+        ));
+        // The prover's build under this process's words: the same identity.
+        let program = super::b3l_wlfm_tests::honest();
+        let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+        let levers = super::levels::levers_for(WlfmFamily::B3, DEFAULT_BLOCK_LAST, index == 2);
+        let prover = super::wlfm::prepare_wlfm_rounds(
+            &program,
+            hasher,
+            super::levels::LEVEL_RATE,
+            levers,
+            None,
+        )
+        .and_then(|pre| pre.commit(super::wlfm::StackPlace::Host))
+        .unwrap_or_else(|e| panic!("{scenario}: the prover's level {index}: {e}"));
+        assert_eq!(
+            prover.artifacts.program_id, a.program_id,
+            "{scenario}: level {index}: the prover's build under the words"
+        );
+    }
+    println!("VERIFIER LEVEL IDS: {}", line.join(" · "));
+}

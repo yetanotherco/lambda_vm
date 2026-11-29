@@ -2037,8 +2037,44 @@ pub fn prepare_wlfm(
     prepare_wlfm_rounds(program, hasher, rate, levers, None)
 }
 
+/// How a W-LFM build's host part makes its instruction columns: by tiles of
+/// rows, its chips' chunks read in place (`tiled`, [`COLUMNS_TILED_ENV`]),
+/// every table at once on the pool (`par`, [`PREPARE_PAR_ENV`], untiled
+/// only), and with its tables' prove layouts made beside (`layouts`,
+/// [`PREPARE_PARALLEL_ENV`]). Scheduling only: every choice gives the same
+/// columns, so the same prebuild and identity
+/// (`level_chain_tests::every_column_build_is_the_verifiers`). A prover takes
+/// its process's words ([`ColumnBuild::process`]); a verifier's derivation
+/// passes [`ColumnBuild::VERIFIER`] and reads none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnBuild {
+    pub tiled: bool,
+    pub par: bool,
+    pub layouts: bool,
+}
+
+impl ColumnBuild {
+    /// A verifier's column build: by tiles on one thread, as an unset
+    /// process builds, and no prove layouts, since it proves nothing.
+    pub const VERIFIER: Self = Self {
+        tiled: true,
+        par: false,
+        layouts: false,
+    };
+
+    /// This process's column build: its words (or a test's overrides).
+    pub fn process() -> Self {
+        Self {
+            tiled: columns_tiled(),
+            par: prepare_par(),
+            layouts: prepare_parallel(),
+        }
+    }
+}
+
 /// [`prepare_wlfm`] with the chains under the round form `rounds`
-/// ([`wlfm_config_rounds`]; `None` is [`prepare_wlfm`]).
+/// ([`wlfm_config_rounds`]; `None` is [`prepare_wlfm`]), its columns built as
+/// the process's words say ([`ColumnBuild::process`]).
 pub fn prepare_wlfm_rounds(
     program: &LfmProgram,
     hasher: HasherKind,
@@ -2046,11 +2082,20 @@ pub fn prepare_wlfm_rounds(
     levers: WlfmLevers,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_wlfm_tiled(program, hasher, rate, levers, rounds, columns_tiled())
+    prepare_wlfm_built(
+        program,
+        hasher,
+        rate,
+        levers,
+        rounds,
+        ColumnBuild::process(),
+    )
 }
 
 /// [`prepare_wlfm_rounds`] with its columns made by tiles, its chips' chunks
-/// read in place, when `tiled` ([`COLUMNS_TILED_ENV`]). The same prebuild.
+/// read in place, when `tiled`, the rest of the build the process's. The
+/// same prebuild.
+#[cfg(test)]
 pub(crate) fn prepare_wlfm_tiled(
     program: &LfmProgram,
     hasher: HasherKind,
@@ -2059,6 +2104,28 @@ pub(crate) fn prepare_wlfm_tiled(
     rounds: Option<u8>,
     tiled: bool,
 ) -> Result<WlfmPrebuild, String> {
+    let build = ColumnBuild {
+        tiled,
+        ..ColumnBuild::process()
+    };
+    prepare_wlfm_built(program, hasher, rate, levers, rounds, build)
+}
+
+/// [`prepare_wlfm_rounds`] with its columns built as `build` says, read from
+/// no environment. The same prebuild under every `build`.
+pub(crate) fn prepare_wlfm_built(
+    program: &LfmProgram,
+    hasher: HasherKind,
+    rate: WlfmRate,
+    levers: WlfmLevers,
+    rounds: Option<u8>,
+    build: ColumnBuild,
+) -> Result<WlfmPrebuild, String> {
+    let ColumnBuild {
+        tiled,
+        par,
+        layouts,
+    } = build;
     let t = std::time::Instant::now();
     let WlfmLevers {
         prep,
@@ -2174,7 +2241,7 @@ pub(crate) fn prepare_wlfm_tiled(
             })
             .collect()
     };
-    let prove_layouts = if prepare_parallel() {
+    let prove_layouts = if layouts {
         Some(
             refs.iter()
                 .zip(&shapes)
@@ -2188,7 +2255,7 @@ pub(crate) fn prepare_wlfm_tiled(
         None
     };
     let columns_from = std::time::Instant::now();
-    let columns: Vec<PreparedColumns> = if prepare_par() && !tiled {
+    let columns: Vec<PreparedColumns> = if par && !tiled {
         use rayon::prelude::*;
         groups
             .par_iter()
