@@ -1684,3 +1684,88 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
         "{pieces:?}"
     );
 }
+
+/// The two emitter properties the pieces' new rules rest on, on `plan`'s
+/// level 1, each failing with its name:
+/// - "a part counted alone has the count it has in the program": the count
+///   pass's prediction (each part's first address, start and rows, the
+///   totals) is the whole program's, cut at its parts;
+/// - "a later part reads only front cells, constants and declared bus
+///   fractions": every read a part makes below its addresses is of a front
+///   cell, of an earlier part's constant, or of a cell that part declared.
+fn check_emitter_properties(plan: &WhirBlockPlan, fixture: &str) {
+    const COUNTED: &str = "a part counted alone has the count it has in the program";
+    const READS: &str = "a later part reads only front cells, constants and declared bus fractions";
+    let parts = parts_of(plan);
+    let program = compile(LfmProgramSource {
+        instrs: parts.source.instrs.clone(),
+        num_addrs: parts.source.num_addrs,
+        read_counts: parts.source.read_counts.clone(),
+        arena_schema: parts.source.arena_schema.clone(),
+        public_len: parts.source.public_len,
+    });
+    let pieces = split(&parts.raw);
+    let starts = starts_of(&program, &parts.raw);
+    let counts = plan.count_closed_block_parts(1).expect("the count pass");
+    let predicted = super::pieces::plan_pieces(&counts, parts.b3_lean).expect("the plan");
+    let firsts: Vec<u64> = pieces.iter().map(|p| p.first_addr).collect();
+    let rows = ProgramRows::of(&program);
+    assert!(
+        predicted.first_addrs == firsts
+            && predicted.starts == starts
+            && predicted.totals == rows.real
+            && predicted.num_addrs == program.num_addrs,
+        "{fixture}: PROPERTY {COUNTED}: predicted {:?} / {:?} / {:?}, the program {:?} / {:?} / {:?}",
+        predicted.first_addrs,
+        predicted.totals,
+        predicted.num_addrs,
+        firsts,
+        rows.real,
+        program.num_addrs
+    );
+    let front_end = pieces[0].end_addr;
+    for (k, piece) in pieces.iter().enumerate().skip(1) {
+        for &(a, _) in &piece.outside {
+            if a < front_end {
+                continue;
+            }
+            let owner = pieces
+                .iter()
+                .position(|p| (p.first_addr..p.end_addr).contains(&a))
+                .expect("an owner");
+            let is_const = pieces[owner]
+                .instrs
+                .iter()
+                .any(|i| matches!(i, Instr::Const { out, .. } if out.0 == a));
+            assert!(
+                is_const || parts.declared[owner].contains(&a),
+                "{fixture}: PROPERTY {READS}: part {k} reads cell {a} of part {owner}"
+            );
+        }
+    }
+    println!(
+        "EMITTER PROPERTIES {fixture}: {} parts, {} addresses: both hold",
+        pieces.len(),
+        program.num_addrs
+    );
+}
+
+/// ★ The emitter properties behind the pieces' rules (that honest files
+/// are still accepted rests on them), on two default-format statements:
+/// the pinned level-1 program's (every word chip, a local group), the small
+/// word block's, and a block of several groups (where later groups read
+/// earlier groups' constants).
+#[test]
+fn the_emitters_count_alone_and_read_only_what_they_declare() {
+    check_emitter_properties(
+        &super::whir_block::words_tests::default_level_1_fixture_plan(),
+        "the pinned level-1 fixture (word chips)",
+    );
+    check_emitter_properties(
+        &super::whir_block::words_tests::small_words_default_plan(),
+        "the small word block",
+    );
+    let several = super::whir_block::words_tests::several_groups_default_plan();
+    assert!(several.num_groups() >= 3, "{} groups", several.num_groups());
+    check_emitter_properties(&several, "a block of several groups");
+}

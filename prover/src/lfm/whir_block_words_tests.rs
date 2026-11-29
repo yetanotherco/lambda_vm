@@ -3431,6 +3431,47 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
     .expect("the default verifier's plan derives from the hand-built statement")
 }
 
+/// The default verifier's level-1 plan over a second statement: the small
+/// word block's tables alone (no word chip, no local group of the word
+/// chips), two zero pages and a private page.
+pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let owned = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::wlfm::WlfmFamily::B3,
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the small word statement")
+}
+
+/// The default verifier's level-1 plan over a block of several groups:
+/// the small word block's tables with four CPU tables, each a group of its
+/// own.
+pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    let cpus: &[(usize, usize)] = &[(1 << 12, 4)];
+    mix.retain(|(family, _)| *family != "CPU");
+    mix.push(("CPU", cpus));
+    // Each CPU table a group of its own.
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"));
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::wlfm::WlfmFamily::B3,
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the several-group statement")
+}
+
 /// [`default_level_1_fixture_plan`]'s ELF and statement.
 pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
     let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
