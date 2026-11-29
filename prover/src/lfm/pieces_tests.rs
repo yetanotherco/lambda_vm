@@ -1234,15 +1234,35 @@ impl Hand {
         let mut declared = self.declared.clone();
         mutate(&mut pieces, &mut declared);
         let source = Self::whole(&pieces, self.b3_lean, &self.arena_lens);
-        // Each piece's start, from the whole program's instructions after
-        // the select pass.
+        // Each piece's start, from each piece's own select pass, as the
+        // count pass predicts it and the pieces make it (a group's on its
+        // own counts, the front's on every read of its cells): the frame
+        // follows the pieces, so a decision of theirs that differs from the
+        // whole program's is not hidden behind another start.
+        let lean = self.b3_lean && source.instrs.iter().any(|i| matches!(i, Instr::B3l(_)));
+        let mut front_counts = pieces.first().map(|p| p.reads.clone()).unwrap_or_default();
+        for p in pieces.iter().skip(1) {
+            for &(a, n) in &p.outside {
+                if let Some(c) = front_counts.get_mut(a as usize) {
+                    *c += n;
+                }
+            }
+        }
         let mut starts = Vec::new();
         let mut start = PieceStart::default();
-        let mut at = 0usize;
         let mut totals = [0usize; NUM_CHIPS];
-        for p in &pieces {
+        for (k, p) in pieces.iter().enumerate() {
             starts.push(start);
-            for i in &source.instrs[at..at + p.instrs.len()] {
+            let mut instrs = p.instrs.clone();
+            if lean {
+                let counts = if k == 0 { &front_counts } else { &p.reads };
+                super::builder::one_output_selects(&mut instrs, |a| {
+                    a.0.checked_sub(p.first_addr)
+                        .and_then(|j| counts.get(j as usize))
+                        .is_none_or(|&n| n == 0)
+                });
+            }
+            for i in &instrs {
                 let (c, n) = chip_rows_of(i);
                 start.rows[c] += n;
                 totals[c] += n;
@@ -1250,7 +1270,6 @@ impl Hand {
                     start.cap_tables += 1;
                 }
             }
-            at += p.instrs.len();
         }
         let whole_row = row.map(|(p, c, r, col, v)| (c, starts[p].rows[c] + r, col, v));
         let hash16 = source.instrs.iter().any(|i| matches!(i, Instr::Hash16(_)));
@@ -1829,6 +1848,91 @@ fn a_halfs_multiplicity_past_the_bound_is_refused_by_the_range_check() {
     println!("HALVES pieces: {pieces:?}");
     assert!(
         matches!(pieces, Err(Refusal::Admission(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. })) if c == col),
+        "{pieces:?}"
+    );
+}
+
+/// ★ Check 1 holds a select's outputs to "written once, inside the piece"
+/// as emitted, before the one-output select pass (which a piece decides
+/// on its own counts, the whole program on every count): the frame built
+/// from the pieces' own pass, as the count pass predicts it, so the
+/// pieces' decision is what is tested.
+/// - A constant and a select's output on one address, the output read
+///   only by a later piece: the piece's pass would drop that output (its
+///   own count is zero) and see one write; refused as a write twice, whole
+///   as in pieces.
+/// - A select's output set to a written and read address of another piece:
+///   refused, in pieces as a write outside the piece, whole as a write twice.
+#[test]
+fn a_selects_output_is_held_to_written_once_as_emitted() {
+    // (a) A constant and a select's output on one address.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(2);
+    let mut hand = Hand::new(&b);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let x = b.felt_const(FE::from(77u64)).as_cell();
+    let (_, out_r) = b.select(bit, l, r);
+    b.public(out_r);
+    hand.cut(&mut b, &[]);
+    b.public(x);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let onto_const = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        for i in &mut p[1].instrs {
+            if let Instr::Select { out_l, .. } = i {
+                *out_l = x.addr();
+            }
+        }
+    };
+    let (whole, pieces) = hand.verdicts(onto_const, None);
+    println!(
+        "HAND a constant and a select's output on one address: whole {whole:?} · pieces {pieces:?}"
+    );
+    assert_eq!(whole, Some(Kind::Write));
+    assert!(
+        matches!(pieces, Err(Refusal::Admission(LfmViolation::DoubleWrite { addr })) if addr == x.addr().0),
+        "{pieces:?}"
+    );
+
+    // (b) A select's output on a written and read cell of another piece.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(3);
+    let mut hand = Hand::new(&b);
+    let z = b.hint_word(arena, 2);
+    b.public(z);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(true);
+    let (out_l, _) = b.select(bit, l, r);
+    b.public(out_l);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let onto_other = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        for i in &mut p[1].instrs {
+            if let Instr::Select { out_r, .. } = i {
+                *out_r = z.addr();
+            }
+        }
+    };
+    let (whole, pieces) = hand.verdicts(onto_other, None);
+    println!("HAND a select's output on another piece's cell: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Write));
+    assert!(
+        matches!(&pieces, Err(Refusal::Piece(why)) if why.contains("a write of address")),
         "{pieces:?}"
     );
 }

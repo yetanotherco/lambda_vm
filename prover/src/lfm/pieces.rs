@@ -286,9 +286,34 @@ pub(crate) fn consume(
         }
         piece.reads[(a - first) as usize] += n;
     }
+    // Check 1: every write inside the piece's addresses, once, on the
+    // instructions as the builder emitted them (a select writes both its
+    // outputs here, whatever the pass below makes of it).
+    let mut writes = Vec::new();
+    {
+        let mut emitted = vec![false; len];
+        for instr in &piece.instrs {
+            writes.clear();
+            instr.writes_into(&mut writes);
+            for &Addr(w) in &writes {
+                if !own(w) {
+                    return piece_err(format!(
+                        "a write of address {w} outside the piece's addresses {first}..{end}"
+                    ));
+                }
+                let slot = &mut emitted[(w - first) as usize];
+                if *slot {
+                    return Err(LfmViolation::DoubleWrite { addr: w }.into());
+                }
+                *slot = true;
+            }
+        }
+    }
     // The one-output select pass, on the piece's counts (later reads
-    // included), first: as the whole program, every check below sees the
-    // instructions after it, so a select's dropped output is unwritten.
+    // included); then the written set again, from the instructions as they
+    // now stand, as the whole program takes it after its pass: a select's
+    // dropped output is unwritten for checks 2 and 3, the builder's counts
+    // and the join's list.
     if frame.lean_selects {
         let counts = &piece.reads;
         one_output_selects(&mut piece.instrs, |a| {
@@ -297,24 +322,12 @@ pub(crate) fn consume(
                 .is_none_or(|&n| n == 0)
         });
     }
-
-    // Check 1: every write inside the piece's addresses, once.
     let mut written = vec![false; len];
-    let mut writes = Vec::new();
     for instr in &piece.instrs {
         writes.clear();
         instr.writes_into(&mut writes);
         for &Addr(w) in &writes {
-            if !own(w) {
-                return piece_err(format!(
-                    "a write of address {w} outside the piece's addresses {first}..{end}"
-                ));
-            }
-            let slot = &mut written[(w - first) as usize];
-            if *slot {
-                return Err(LfmViolation::DoubleWrite { addr: w }.into());
-            }
-            *slot = true;
+            written[(w - first) as usize] = true;
         }
     }
     // Checks 2 and 3: every read of the piece's addresses written, every
