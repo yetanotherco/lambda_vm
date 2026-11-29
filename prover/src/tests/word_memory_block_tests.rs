@@ -850,7 +850,8 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
 /// accepts its last-level file; the public output is the software path's
 /// `RecoveryFailed`, then the valid key's address hash; the statement holds
 /// word tables and ECREC_W, no HINT or ECSM table. The same file is refused
-/// for a statement with another public output, at the last level's check.
+/// for a statement with another public output, at the level 1 columns digest
+/// check.
 /// The default prover installs the process format, so the block is proved
 /// in a process of its own
 /// ([`a_block_with_a_bailing_ecrecover_in_a_process_of_its_own`]).
@@ -877,9 +878,8 @@ fn a_block_with_a_bailing_ecrecover_proves_through_the_default_entry() {
 #[test]
 #[ignore = "run in a process of its own by a_block_with_a_bailing_ecrecover_proves_through_the_default_entry"]
 fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
-    use crate::lfm::last_level::{LAST_WIRE_DEFAULT, last_level_file};
     use crate::lfm::levels::{
-        DEFAULT_BLOCK_CHILD_ENV, DEFAULT_BLOCK_LAST, prove_blake3_block_levels,
+        DEFAULT_BLOCK_CHILD_ENV, blake3_block_last_level_file, prove_blake3_block_levels,
         verify_blake3_block_levels_file,
     };
     assert_eq!(
@@ -906,8 +906,7 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         "word tables: {:?}",
         statement.word_memory
     );
-    let last = run.proofs.last().expect("a last level");
-    let file = last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT).expect("the file");
+    let file = blake3_block_last_level_file(&run).expect("the file");
     verify_blake3_block_levels_file(&elf, statement, &file)
         .expect("the default verifier accepts the block");
     let mut other = output.clone();
@@ -920,8 +919,8 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.starts_with("the last level does not verify")),
-        "another public output is refused at the last level's check: {refused:?}"
+            .is_err_and(|e| e.starts_with("the published columns digest differs from the host's:")),
+        "another public output is refused by the level 1 columns digest check: {refused:?}"
     );
     println!(
         "DEFAULT ENTRY ECRECOVER BLOCK: {} levels, last-level file {} bytes, word tables {:?}; \
