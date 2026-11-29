@@ -5353,9 +5353,15 @@ fn the_pinned_blake3_base_and_both_levels_verify_at_test_security() {
         super::last_level::LAST_WIRE_DEFAULT,
     )
     .expect("the split-memory FRI proof has a last-level file");
-    let refused =
-        super::levels::verify_blake3_block_levels_file(&elf, run.base_proof.statement(), &file)
-            .expect_err("the CLI verifier refuses split-memory FRI");
+    // The CLI's format under the binding this prepared file was made for, so
+    // what refuses is the format, not the file's version.
+    let refused = super::levels::verify_blake3_block_levels_file_as(
+        &elf,
+        run.base_proof.statement(),
+        &file,
+        super::levels::Level1Binding::Prepared,
+    )
+    .expect_err("the CLI verifier refuses split-memory FRI");
     // A split-memory statement's tables are not the word format's: the
     // default verifier's frame refuses it (its first page table at the split
     // format's height, not PAGE_W's) before any proof byte is read.

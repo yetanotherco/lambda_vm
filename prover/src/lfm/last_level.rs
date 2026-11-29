@@ -578,7 +578,8 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
     let (version, code, wire) = (header[4], header[5], header[6]);
     if version != read {
         return Err(format!(
-            "last-level file version {version} ({}), this verifier reads {read} ({})",
+            "last-level file version {version}, this verifier reads {read} (version \
+             {version}: {}; version {read}: {})",
             version_holds(version),
             version_holds(read)
         ));

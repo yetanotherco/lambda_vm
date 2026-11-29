@@ -83,7 +83,9 @@ match the value used during proving.
 
 Prove a whole block with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
 The first level verifies the base and the second verifies the first level.
-The output file contains the block statement and the second level's proof.
+The output file contains the block statement, the second level's proof, and the
+points at which the verifier evaluates the first level's instruction columns (a
+version-2 last-level file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The default pipeline's format is fixed: the 7-round BLAKE3 base at blowup 2 with the WHIR round form, RAM checked
@@ -164,9 +166,14 @@ cli verify-block <block.proof> <PROGRAM.elf> [--time]
 ```
 
 Derives both recursion programs from the trusted ELF and the claimed block
-statement under the CLI's fixed BLAKE3 format. It verifies the last proof
-against the derived program, checks the statement's claim, and prints the
-public output. Returns exit code `0` on success and `1` on failure.
+statement under the CLI's fixed BLAKE3 format. It evaluates the first level's
+instruction columns at the file's points and compares them with the digest the
+last proof publishes (no commitment is recomputed), verifies the last proof
+against the derived second program, checks the statement's claim, and prints
+the public output. A file whose last level is version 1 (made before the first
+level was bound by evaluation) is refused by name. `--time` prints one
+`VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on
+failure.
 Use `--pipeline tree` for a proof made with the tree pipeline.
 
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a

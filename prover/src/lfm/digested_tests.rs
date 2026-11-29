@@ -12,12 +12,11 @@
 //!   checks its columns) and only the host's check refuses it; a leg that
 //!   leaves a column out of its digest is refused by the host.
 //! - The file's points as untrusted input.
-//! - At the test posture, the default block under the evaluation binding (in
-//!   a process of its own, since the default prover installs the process
-//!   format): accepted, every tamper refused by the check that owns it, the
-//!   other binding's file refused by name, and a level 1 with one assertion
-//!   turned into a multiply refused by the host's check — and accepted with
-//!   that check left out, so the check is what refuses it.
+//! - The default block under the evaluation binding is held by the default
+//!   block's own suites ([`super::default_block_tests`]): its accept and
+//!   tamper suite, and its mutants (level 1 under the prepared binding, and
+//!   level 1 with one assertion turned into a multiply: refused by the host's
+//!   check, accepted with that check left out).
 
 use crate::tables::types::{FE, FEE};
 
@@ -400,231 +399,11 @@ fn a_version_2_file_carries_the_points_and_each_reader_refuses_the_other() {
     );
 }
 
-/// ★ The default block under the evaluation binding, at the test posture,
-/// in a process of its own ([`the_evaluation_binding_in_its_own_process`]).
-#[cfg(feature = "test-security")]
-#[test]
-fn the_evaluation_binding_accepts_its_block_and_refuses_every_tamper() {
-    let (ok, stdout, stderr) = super::default_block_tests::child(
-        "lfm::digested_tests::the_evaluation_binding_in_its_own_process",
-        &[("DEFAULT_BLOCK_CHILD", "digested".to_string())],
-    );
-    for line in stdout.lines() {
-        if let Some(at) = line.find("DIGESTED BLOCK") {
-            println!("{}", &line[at..]);
-        }
-    }
-    assert!(ok, "the digested block's child:\n{stdout}\n{stderr}");
-}
-
-/// The verdict's text: `ACCEPTED`, or the refusal.
-#[cfg(feature = "test-security")]
-fn verdict(r: Result<(), String>) -> String {
-    match r {
-        Ok(()) => "ACCEPTED".to_string(),
-        Err(e) => e,
-    }
-}
-
-/// Run by [`the_evaluation_binding_accepts_its_block_and_refuses_every_tamper`]:
-/// a small block proved by the default prover under the evaluation binding,
-/// its file accepted by the default verifier under it; then, sharing that
-/// proof, each tamper refused, by its owner's text:
-/// - the prepared binding's verifier on the version-2 file, and the
-///   evaluation binding's on the proof as a version-1 file: the header;
-/// - a point's coordinate changed, two points of one height swapped: the
-///   host's check (the digest differs);
-/// - a point left out, a coordinate added: the host's check (count, height);
-/// - a coordinate at the modulus, a count above the cap, a point cut short:
-///   the file's reader;
-/// - a digest word changed: the host's check, and with that check left out
-///   the last level's own verification (its words are its statement);
-/// - the digest's words cut from the last proof: the word count.
-///
-/// Then level 1 forged (its first zero-divisor assertion made a multiply):
-/// the prover proves it, the verifier refuses it at the host's check, and
-/// accepts it with that check left out.
-#[cfg(feature = "test-security")]
-#[test]
-#[ignore = "run in a process of its own by the_evaluation_binding_accepts_its_block_and_refuses_every_tamper"]
-fn the_evaluation_binding_in_its_own_process() {
-    use super::last_level::{
-        LAST_WIRE_DEFAULT, last_level_file, last_level_file_with_points,
-        read_last_level_file_with_points,
-    };
-    use super::levels::{
-        DEFAULT_BLOCK_LAST, block_last_level_file, prove_blake3_block_levels_as,
-        set_level1_forgery_for_test, skip_digested_check_for_test,
-        verify_blake3_block_levels_file_as,
-    };
-    assert_eq!(
-        std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
-        Ok("digested"),
-        "run by its parent"
-    );
-    const GUEST: &str = "test_commit_4";
-    let elf = crate::test_utils::asm_elf_bytes(GUEST);
-    let t = std::time::Instant::now();
-    let run = prove_blake3_block_levels_as(&elf, &[], Level1Binding::Evaluated)
-        .unwrap_or_else(|e| panic!("the default prover proves {GUEST} digested: {e}"));
-    let prove_secs = t.elapsed().as_secs_f64();
-    assert!(
-        run.levels[0].build.artifacts.prep == WlfmPrep::Digested
-            && run.proofs[0].prepared.is_empty(),
-        "level 1 commits and opens no prepared stack"
-    );
-    let statement = run.base_proof.statement().to_owned();
-    let file = block_last_level_file(&run, Level1Binding::Evaluated).expect("the file");
-    assert!(
-        block_last_level_file(&run, Level1Binding::Prepared).is_err(),
-        "a digested run writes no version-1 file"
-    );
-    let verify = |file: &[u8]| {
-        verdict(verify_blake3_block_levels_file_as(
-            &elf,
-            statement.view(),
-            file,
-            Level1Binding::Evaluated,
-        ))
-    };
-    let t = std::time::Instant::now();
-    assert_eq!(verify(&file), "ACCEPTED", "the honest file");
-    let verify_secs = t.elapsed().as_secs_f64();
-    let (proof, points) =
-        read_last_level_file_with_points(&file, DEFAULT_BLOCK_LAST).expect("the file reads");
-    let top = proof.public_words.len() - DIGEST_PUBLIC_WORDS;
-    println!(
-        "DIGESTED BLOCK ACCEPTED: file {} bytes · {} points · {} coordinates · level 1 {} \
-         prepared openings · prove {prove_secs:.2} s · verify {verify_secs:.2} s",
-        file.len(),
-        points.len(),
-        points.iter().map(Vec::len).sum::<usize>(),
-        run.proofs[0].prepared.len()
-    );
-    let refused = |file: &[u8], why: &str, what: &str| {
-        let got = verify(file);
-        assert!(got.contains(why), "{what}: {got}");
-        println!("DIGESTED BLOCK REFUSED {what}: {got}");
-    };
-    let with = |proof: &WlfmProof, points: &[Vec<FEE>]| {
-        last_level_file_with_points(proof, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
-            .expect("a file")
-    };
-
-    // The headers: each binding's reader refuses the other's file.
-    let got = verdict(verify_blake3_block_levels_file_as(
-        &elf,
-        statement.view(),
-        &file,
-        Level1Binding::Prepared,
-    ));
-    assert!(got.contains("last-level file version 2"), "{got}");
-    let v1 = last_level_file(&proof, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT).expect("v1");
-    refused(&v1, "last-level file version 1", "the version-1 file");
-
-    // The host's check.
-    let differs = "the published columns digest differs";
-    let mut moved = points.clone();
-    moved[0][0] += FEE::one();
-    refused(&with(&proof, &moved), differs, "a changed coordinate");
-    // Two tables' points swapped: tables of one height share their point
-    // here, so the first two tables at different points (refused by the
-    // digest when their heights agree, by the height check when not).
-    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
-    let (a, b) = (0..points.len())
-        .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
-        .find(|&(a, b)| points[a] != points[b])
-        .expect("two level-1 tables at different points");
-    let why = if heights[a] == heights[b] {
-        differs
-    } else {
-        "coordinates; the table is"
-    };
-    let mut swapped = points.clone();
-    swapped.swap(a, b);
-    refused(&with(&proof, &swapped), why, "two tables' points swapped");
-    let shared = (0..points.len())
-        .flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)))
-        .filter(|&(a, b)| heights[a] == heights[b])
-        .all(|(a, b)| points[a] == points[b]);
-    println!("DIGESTED BLOCK POINTS: tables of one height share their point: {shared}");
-    refused(
-        &with(&proof, &points[1..]),
-        "points for level 1's",
-        "a point left out",
-    );
-    let mut longer = points.clone();
-    longer[0].push(FEE::one());
-    refused(&with(&proof, &longer), "coordinates", "a coordinate added");
-
-    // The reader: the points' bytes (header 7, count 4, first point's length 1).
-    let mut modulus = file.clone();
-    modulus[12..20].copy_from_slice(&0xFFFF_FFFF_0000_0001u64.to_le_bytes());
-    refused(
-        &modulus,
-        "at or above the modulus",
-        "a coordinate at the modulus",
-    );
-    let mut count = file.clone();
-    count[7..11].copy_from_slice(&u32::MAX.to_le_bytes());
-    refused(&count, "more than any level 1 has", "a count above the cap");
-    refused(&file[..12 + 24], "cut short", "a point cut short");
-
-    // A digest word: the host's check, which runs first, refuses it; and
-    // with that check left out the last level's own verification still
-    // does, since the words are its statement.
-    let mut word = proof.clone();
-    word.public_words[top].1[0] += FE::one();
-    refused(&with(&word, &points), differs, "a changed digest word");
-    {
-        let _skip = skip_digested_check_for_test();
-        refused(
-            &with(&word, &points),
-            "the last level does not verify",
-            "a changed digest word, the host's check left out",
-        );
-    }
-    let mut cut = proof.clone();
-    cut.public_words.truncate(top);
-    refused(
-        &with(&cut, &points),
-        "the last level publishes",
-        "the digest's words cut",
-    );
-
-    // ★ Level 1 forged: one assertion made a multiply, the shape unchanged.
-    let forged_run = {
-        let _forgery = set_level1_forgery_for_test();
-        prove_blake3_block_levels_as(&elf, &[], Level1Binding::Evaluated)
-            .unwrap_or_else(|e| panic!("the prover proves the forged level 1: {e}"))
-    };
-    assert_eq!(
-        forged_run.levels[0].build.artifacts.program_id, run.levels[0].build.artifacts.program_id,
-        "the forged level 1 has the honest digested identity"
-    );
-    let forged_file = block_last_level_file(&forged_run, Level1Binding::Evaluated).expect("a file");
-    refused(
-        &forged_file,
-        differs,
-        "a level 1 with one instruction changed",
-    );
-    {
-        let _skip = skip_digested_check_for_test();
-        assert_eq!(
-            verify(&forged_file),
-            "ACCEPTED",
-            "without the host's check the forged level 1 is accepted: the check is what refuses \
-             it"
-        );
-        println!("DIGESTED BLOCK FORGERY: accepted with the host's check left out");
-    }
-}
-
 /// ★ One constant selects the default entries' binding, and the evaluation
 /// binding's verifier path reads no knob. Read from the source, whitespace
 /// collapsed:
 /// - the default prover, the default verifier and the default file writer
-///   each pass [`super::levels::DEFAULT_BLOCK_BINDING`], today the prepared
+///   each pass [`super::levels::DEFAULT_BLOCK_BINDING`], the evaluation
 ///   binding;
 /// - the binding-taking verifier reads a version-2 file for the evaluation
 ///   binding, and its body refuses the process's format knobs, derives the
@@ -637,7 +416,7 @@ fn the_evaluation_binding_in_its_own_process() {
 #[test]
 fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     use super::levels::DEFAULT_BLOCK_BINDING;
-    assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Prepared);
+    assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
     let src = include_str!("levels.rs");
     let body = |name: &str| -> String {
         let at = src

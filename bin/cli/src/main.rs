@@ -375,7 +375,9 @@ enum Commands {
 
     /// Prove a block with a BLAKE3 WHIR base and two BLAKE3 recursion levels
     ///
-    /// The file contains the block statement and the last recursion proof.
+    /// The file contains the block statement, the last recursion proof and
+    /// the points at which the verifier evaluates the first level's
+    /// instruction columns.
     /// The default pipeline checks RAM by aligned 8-byte words, which proves
     /// only the halt, the copy accelerator (memcpy, memmove, memset and the
     /// commit syscall), keccak256 and ECREC yet: a guest making any other
@@ -511,8 +513,10 @@ enum Commands {
     /// The default pipeline checks the file at its fixed format: every format
     /// flag below needs `--pipeline tree`, and a format word in the
     /// environment is refused. It derives both recursion programs from the
-    /// trusted ELF and the claimed statement before it checks the proof, so
-    /// its time grows with the stated block.
+    /// trusted ELF and the claimed statement, evaluates the first level's
+    /// instruction columns at the file's points against the digest the last
+    /// proof publishes, and verifies the last proof, so its time grows with
+    /// the stated block.
     VerifyBlock {
         /// Path to the block proof
         #[arg(value_parser, value_hint = ValueHint::FilePath)]

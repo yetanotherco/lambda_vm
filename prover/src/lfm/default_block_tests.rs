@@ -17,8 +17,12 @@
 //! a parent test starts this binary again on one child test, under an
 //! environment scrubbed of the format words ([`child`]).
 
-use super::last_level::{LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, last_level_file};
-use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, blake3_block_format};
+use super::last_level::{
+    LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, last_level_file, last_level_file_with_points,
+};
+use super::levels::{
+    DEFAULT_BLOCK_BINDING, DEFAULT_BLOCK_LAST, Level1Binding, LevelStop, blake3_block_format,
+};
 use super::levels_file::BlockLevelsFile;
 use super::wlfm::WlfmFamily;
 use crate::block_whir::BlockFormat;
@@ -252,6 +256,17 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
+    // Level 1 bound by evaluation: the file's version 2 and its points' caps,
+    // the columns digest's tag and its two published words (256 bits).
+    assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 2);
+    assert_eq!(super::last_level::MAX_FILE_POINTS, 4096);
+    assert_eq!(super::last_level::MAX_POINT_COORDINATES, 64);
+    assert_eq!(
+        super::wlfm::DIGESTED_COLUMNS_TAG,
+        b"LAMBDAVM_LFM_DIGESTED_COLUMNS_V1/B3W"
+    );
+    assert_eq!(super::wlfm_leg::DIGEST_PUBLIC_WORDS, 2);
     assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK1");
     assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");
     assert_eq!(super::wlfm::WLFM_GROUP_POLYS, 4);
@@ -516,7 +531,10 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
         commit_ood: Vec::new(),
         public_words: Vec::new(),
     };
-    let file = last_level_file(&empty, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT).expect("a file");
+    // The default binding's version, so the version check does not refuse
+    // first.
+    let file = last_level_file_with_points(&empty, &[], DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
+        .expect("a file");
     let counts = crate::TableCounts {
         cpu: 0,
         lt: 0,
@@ -712,8 +730,8 @@ fn the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper() {
 #[test]
 #[ignore = "run in a process of its own by the_default_block_entry_accepts_its_own_file_and_refuses_every_tamper"]
 fn the_default_block_entry_in_its_own_process() {
-    use super::last_level::read_last_level_file;
-    use crate::tables::types::FE;
+    use super::last_level::read_last_level_file_with_points;
+    use crate::tables::types::{FE, FEE};
     assert_eq!(
         std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
         Ok("accept"),
@@ -749,26 +767,63 @@ fn the_default_block_entry_in_its_own_process() {
         .verify(&other_elf)
         .expect("the default verifier accepts the second block");
 
-    // The last level's proof, decoded, one value changed, re-encoded.
-    let proof =
-        read_last_level_file(&file.last_level, DEFAULT_BLOCK_LAST).expect("the honest proof");
-    let reencoded = |edit: &dyn Fn(&mut super::wlfm::WlfmProof)| -> BlockLevelsFile {
-        let mut p = proof.clone();
-        edit(&mut p);
+    // The last level's proof and level 1's points (a version-2 file: level 1
+    // bound by evaluation), decoded, one value changed, re-encoded.
+    let (proof, points) = read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
+        .expect("the honest proof");
+    let with = |p: &super::wlfm::WlfmProof,
+                points: &[Vec<FEE>],
+                wire: super::wire::WireFormat|
+     -> BlockLevelsFile {
         BlockLevelsFile {
-            last_level: last_level_file(&p, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
+            last_level: last_level_file_with_points(p, points, DEFAULT_BLOCK_LAST, wire)
                 .expect("re-encode"),
             ..file.clone()
         }
     };
-    let in_wire = |wire: super::wire::WireFormat| BlockLevelsFile {
-        last_level: last_level_file(&proof, DEFAULT_BLOCK_LAST, wire).expect("re-encode"),
-        ..file.clone()
+    let reencoded = |edit: &dyn Fn(&mut super::wlfm::WlfmProof)| -> BlockLevelsFile {
+        let mut p = proof.clone();
+        edit(&mut p);
+        with(&p, &points, LAST_WIRE_DEFAULT)
     };
+    let repointed = |edit: &dyn Fn(&mut Vec<Vec<FEE>>)| -> BlockLevelsFile {
+        let mut q = points.clone();
+        edit(&mut q);
+        with(&proof, &q, LAST_WIRE_DEFAULT)
+    };
+    let in_wire = |wire: super::wire::WireFormat| with(&proof, &points, wire);
     // Each row: what changed, the verdict, and the one text that names the
     // check that owns it (or ACCEPTED).
     let v = |f: &BlockLevelsFile| verdict(f.verify(&elf));
-    let body = file.last_level.len() - LAST_FILE_HEADER;
+    // The points' bytes after the header: a u32 count, then a byte and 24
+    // bytes a coordinate a point; the proof's body after them.
+    let points_len = 4 + points.iter().map(|p| 1 + 24 * p.len()).sum::<usize>();
+    let body = file.last_level.len() - LAST_FILE_HEADER - points_len;
+    let top = proof.public_words.len() - super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+    let heights: Vec<usize> = points.iter().map(Vec::len).collect();
+    let pairs = || (0..points.len()).flat_map(|a| (a + 1..points.len()).map(move |b| (a, b)));
+    // Tables of one height share their reduced point here, so any reorder
+    // that moves a value puts a point on a table of another height.
+    let shared = pairs()
+        .filter(|&(a, b)| heights[a] == heights[b])
+        .all(|(a, b)| points[a] == points[b]);
+    println!(
+        "DEFAULT BLOCK POINTS: {} points · {} coordinates · tables of one height share their \
+         point: {shared}",
+        points.len(),
+        heights.iter().sum::<usize>()
+    );
+    let (a, b) = pairs()
+        .find(|&(a, b)| points[a] != points[b])
+        .expect("two level-1 tables at different points");
+    let swap_owner = if heights[a] == heights[b] {
+        DIGEST_DIFFERS
+    } else {
+        HEIGHT_DIFFERS
+    };
+    let (taller, _) = pairs()
+        .find(|&(a, b)| heights[a] != heights[b])
+        .expect("two level-1 tables of different heights");
     let mut cases: Vec<(&str, String, &str)> = vec![
         // The proof's values.
         (
@@ -791,17 +846,19 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the body's middle byte flipped",
             v(&with_last_level(&file, |b| {
-                b[LAST_FILE_HEADER + body / 2] ^= 0x10
+                b[LAST_FILE_HEADER + points_len + body / 2] ^= 0x10
             })),
             DOES_NOT_VERIFY,
         ),
+        // The body's last bytes are the last public word: the columns
+        // digest's, which the host's comparison reads first.
         (
             "the body's last byte flipped",
             v(&with_last_level(&file, |b| {
                 let at = b.len() - 1;
                 b[at] ^= 0x10
             })),
-            DOES_NOT_VERIFY,
+            DIGEST_DIFFERS,
         ),
         // The same proof in each encoding: the file picks its encoding.
         (
@@ -823,12 +880,17 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "last-level file version 0, this verifier reads 1",
+            "last-level file version 0, this verifier reads 2",
         ),
         (
-            "version 2",
-            v(&with_last_level(&file, |b| b[4] = 2)),
-            "last-level file version 2, this verifier reads 1",
+            "version 1",
+            v(&with_last_level(&file, |b| b[4] = 1)),
+            "last-level file version 1, this verifier reads 2",
+        ),
+        (
+            "version 3",
+            v(&with_last_level(&file, |b| b[4] = 3)),
+            "last-level file version 3, this verifier reads 2",
         ),
         (
             "format 6",
@@ -858,9 +920,85 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "the body cut in half",
             v(&with_last_level(&file, |b| {
-                b.truncate(LAST_FILE_HEADER + body / 2)
+                b.truncate(LAST_FILE_HEADER + points_len + body / 2)
             })),
             "the encoding ends at byte",
+        ),
+        // Level 1's points and the columns digest, each refused by the check
+        // that owns it: the points' reader (bytes), the binding check's shape
+        // test (count, height: before anything is evaluated), the host's
+        // comparison (a value moved), or the last level's own words.
+        (
+            "a point's coordinate changed",
+            v(&repointed(&|q| q[0][0] += FEE::one())),
+            DIGEST_DIFFERS,
+        ),
+        (
+            "two tables' points swapped",
+            v(&repointed(&|q| q.swap(a, b))),
+            swap_owner,
+        ),
+        (
+            "the points in reverse order",
+            v(&repointed(&|q| q.reverse())),
+            HEIGHT_DIFFERS,
+        ),
+        (
+            "one table's point repeated for every table",
+            v(&repointed(&|q| {
+                let first = q[taller].clone();
+                q.iter_mut().for_each(|p| *p = first.clone());
+            })),
+            HEIGHT_DIFFERS,
+        ),
+        (
+            "a point left out",
+            v(&repointed(&|q| {
+                q.pop();
+            })),
+            COUNT_DIFFERS,
+        ),
+        (
+            "a point for a table with no instruction columns",
+            v(&repointed(&|q| q.push(q[0].clone()))),
+            COUNT_DIFFERS,
+        ),
+        (
+            "a coordinate added",
+            v(&repointed(&|q| q[0].push(FEE::one()))),
+            HEIGHT_DIFFERS,
+        ),
+        (
+            "a coordinate at the modulus",
+            v(&with_last_level(&file, |b| {
+                let at = LAST_FILE_HEADER + 5;
+                b[at..at + 8].copy_from_slice(&0xFFFF_FFFF_0000_0001u64.to_le_bytes());
+            })),
+            "at or above the modulus",
+        ),
+        (
+            "a point count above the cap",
+            v(&with_last_level(&file, |b| {
+                b[LAST_FILE_HEADER..LAST_FILE_HEADER + 4].copy_from_slice(&u32::MAX.to_le_bytes())
+            })),
+            "more than any level 1 has",
+        ),
+        (
+            "the points cut short",
+            v(&with_last_level(&file, |b| {
+                b.truncate(LAST_FILE_HEADER + 5 + 24)
+            })),
+            "cut short",
+        ),
+        (
+            "a digest word changed",
+            v(&reencoded(&|p| p.public_words[top].1[0] += FE::one())),
+            DIGEST_DIFFERS,
+        ),
+        (
+            "the digest's words cut",
+            v(&reencoded(&|p| p.public_words.truncate(top))),
+            "the last level publishes",
         ),
     ];
     for cut in 0..LAST_FILE_HEADER {
@@ -888,10 +1026,12 @@ fn the_default_block_entry_in_its_own_process() {
     );
     let tables = file.statement.table_num_vars.len() as u32;
     cases.extend([
+        // The output moves the block's id, so level 1's identity: the host's
+        // comparison, which runs before the last level's check, refuses it.
         (
             "an output byte",
             v(&with_statement(&file, |s| s.public_output[0] ^= 1)),
-            DOES_NOT_VERIFY,
+            DIGEST_DIFFERS,
         ),
         (
             "a height",
@@ -930,10 +1070,12 @@ fn the_default_block_entry_in_its_own_process() {
             })),
             "MalformedPageLayout",
         ),
+        // A partition moves level 1's program, so its columns (the host's
+        // comparison) or its table set (the points' count).
         (
             "a group's first two tables swapped",
             v(&with_statement(&file, |s| s.groups[0].swap(0, 1))),
-            DOES_NOT_VERIFY,
+            DIGEST_DIFFERS,
         ),
         (
             "a group cut in two",
@@ -943,7 +1085,7 @@ fn the_default_block_entry_in_its_own_process() {
                 s.groups.insert(0, b.to_vec());
                 s.groups.insert(0, a.to_vec());
             })),
-            DOES_NOT_VERIFY,
+            COUNT_DIFFERS,
         ),
         // Hostile statement shapes: refused, and none panics the verifier.
         (
@@ -1061,6 +1203,7 @@ fn the_default_block_entry_in_its_own_process() {
             got.starts_with("REFUSED")
                 && !got.contains(DOES_NOT_VERIFY)
                 && !got.contains("statement:")
+                && !got.contains(DIGEST_DIFFERS)
         } else {
             got.starts_with("REFUSED") && got.contains(expected)
         };
@@ -1093,6 +1236,19 @@ const SECOND_GUEST: &str = "basic_program";
 /// What the default verifier must say: the refusal's text holds one of these.
 const DOES_NOT_VERIFY: &str = "the last level does not verify";
 
+/// The host's comparison of level 1's columns at the file's points with the
+/// digest the last level published ([`super::wlfm::check_digested`]).
+const DIGEST_DIFFERS: &str = "the published columns digest differs";
+
+/// The binding check's count of the file's points against level 1's tables
+/// with instruction columns.
+#[cfg(feature = "test-security")]
+const COUNT_DIFFERS: &str = "points for level 1's";
+
+/// The binding check's length of a point against its table's height.
+#[cfg(feature = "test-security")]
+const HEIGHT_DIFFERS: &str = "coordinates; the table is";
+
 /// What a prover moves off the default block: its format, the chain's stop,
 /// the last level's format (written in the file under its own code, and a
 /// second file with the default's code forged), and the levels' rate.
@@ -1102,6 +1258,12 @@ struct Change {
     stop: LevelStop,
     last: LastLevel,
     level_rate_four: bool,
+    /// How level 1's columns are bound; its file is written in that
+    /// binding's version.
+    binding: Level1Binding,
+    /// Level 1's program forged: its first zero-divisor assertion made a
+    /// multiply (`levels::set_level1_forgery_for_test`), its shape unchanged.
+    forge_level1: bool,
 }
 
 impl Change {
@@ -1111,6 +1273,8 @@ impl Change {
             stop: LevelStop::DEFAULT,
             last: DEFAULT_BLOCK_LAST,
             level_rate_four: false,
+            binding: DEFAULT_BLOCK_BINDING,
+            forge_level1: false,
         }
     }
 }
@@ -1129,6 +1293,10 @@ enum Expect {
     /// Not a proof the prover makes: it refuses the change, its text holding
     /// one of these (the constant cannot move alone).
     ProverRefuses(&'static [&'static str]),
+    /// Refused as [`Expect::Refused`], and accepted with the host's check of
+    /// level 1's columns left out (`levels::skip_digested_check_for_test`):
+    /// that check, and nothing else, refuses it.
+    RefusedByTheDigestCheck(&'static [&'static str]),
 }
 
 /// A guest's private input.
@@ -1214,7 +1382,7 @@ fn bins_25(c: &mut Change) {
 /// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
 /// share form, cap check and hash split, 15 chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
-/// prepared tables.
+/// prepared tables, 19 level 1's binding.
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -1841,6 +2009,24 @@ const MUTANTS: &[Mutant] = &[
         expect: Expect::Refused(&["the statement implies 23 tables and states 22 heights"]),
     },
     Mutant {
+        name: "level1-prepared",
+        row: 19,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.binding = Level1Binding::Prepared,
+        expect: Expect::Refused(&["last-level file version 1"]),
+    },
+    Mutant {
+        name: "level1-forged",
+        row: 19,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.forge_level1 = true,
+        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+    },
+    Mutant {
         name: "memw-a-lt",
         row: 0,
         guest: ACCEPT_GUEST,
@@ -1960,6 +2146,11 @@ fn run_mutants(only: Option<Vec<String>>) {
         };
         let forged = path.with_extension("forged");
         let forged_got = forged.exists().then(|| check(&forged));
+        // With the host's check of level 1's columns left out.
+        let unchecked = matches!(m.expect, Expect::RefusedByTheDigestCheck(_)).then(|| {
+            let _skip = super::levels::skip_digested_check_for_test();
+            check(&path)
+        });
         let verify_secs = t.elapsed().as_secs_f64();
         let want = match m.expect {
             Expect::RefusedAtProduction(_, why) if crate::security_posture::TEST_POSTURE => {
@@ -1978,6 +2169,12 @@ fn run_mutants(only: Option<Vec<String>>) {
                 got.starts_with("PROVER REFUSED") && texts.iter().any(|t| got.contains(t)),
                 "",
             ),
+            Expect::RefusedByTheDigestCheck(texts) => (
+                got.starts_with("REFUSED")
+                    && texts.iter().any(|t| got.contains(t))
+                    && unchecked.as_deref() == Some("ACCEPTED"),
+                "",
+            ),
             Expect::RefusedAtProduction(..) => unreachable!("resolved above"),
         };
         let matched = matched
@@ -1992,7 +2189,10 @@ fn run_mutants(only: Option<Vec<String>>) {
             m.guest,
             forged_got
                 .as_ref()
-                .map_or(String::new(), |f| format!(" · code 7 forged: {f}")),
+                .map_or(String::new(), |f| format!(" · code 7 forged: {f}"))
+                + &unchecked.as_ref().map_or(String::new(), |u| {
+                    format!(" · the host's check left out: {u}")
+                }),
             if reason.is_empty() {
                 String::new()
             } else {
@@ -2031,12 +2231,15 @@ fn a_default_block_mutant_in_its_own_process() {
     (m.change)(&mut c);
     super::levels::LEVEL_RATE_FOUR_FOR_TEST
         .store(c.level_rate_four, std::sync::atomic::Ordering::Relaxed);
+    let _forgery = c
+        .forge_level1
+        .then(super::levels::set_level1_forgery_for_test);
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();
     let run = crate::zf_format::ZfFormat::install(c.format.zf)
         .and_then(|_| {
-            super::levels::prove_block_levels(
+            super::levels::prove_block_levels_bound(
                 &elf,
                 &input,
                 &super::proof::block_base_options_under(&c.format.zf),
@@ -2046,15 +2249,22 @@ fn a_default_block_mutant_in_its_own_process() {
                 c.stop,
                 true,
                 true,
+                c.binding,
             )
         })
         .unwrap_or_else(|e| panic!("PROVER REFUSED: {e}"));
     let last = run.proofs.last().expect("a last level");
+    let last_level = match (c.binding, run.level1_points.as_deref()) {
+        (Level1Binding::Evaluated, Some(points)) => {
+            last_level_file_with_points(last, points, c.last, LAST_WIRE_DEFAULT)
+        }
+        (Level1Binding::Evaluated, None) => Err("a digested run carries its points".into()),
+        (Level1Binding::Prepared, _) => last_level_file(last, c.last, LAST_WIRE_DEFAULT),
+    };
     let mut file = BlockLevelsFile {
         magic: BlockLevelsFile::MAGIC,
         statement: run.base_proof.statement().to_owned(),
-        last_level: last_level_file(last, c.last, LAST_WIRE_DEFAULT)
-            .unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}")),
+        last_level: last_level.unwrap_or_else(|e| panic!("PROVER REFUSED: the file: {e}")),
     };
     std::fs::write(&path, file.to_bytes().expect("bytes")).expect("write the mutant's file");
     if c.last != DEFAULT_BLOCK_LAST {
@@ -2075,7 +2285,7 @@ fn the_default_block_file_rejects_test_posture() {
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     let bytes = if crate::security_posture::TEST_POSTURE {
         let format = blake3_block_format().expect("the default format");
-        let run = super::levels::prove_block_levels(
+        let run = super::levels::prove_block_levels_bound(
             &elf,
             &[],
             &super::proof::block_base_options_under(&format.zf),
@@ -2085,6 +2295,7 @@ fn the_default_block_file_rejects_test_posture() {
             LevelStop::DEFAULT,
             true,
             true,
+            DEFAULT_BLOCK_BINDING,
         )
         .expect("the test build proves the default block");
         let bytes = BlockLevelsFile::of_run(&run)

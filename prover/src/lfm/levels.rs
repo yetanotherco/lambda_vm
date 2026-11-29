@@ -25,6 +25,15 @@
 //! checked by the one above it, in-guest. A proof is read only to fill the next
 //! level's arena — the witness.
 //!
+//! Level 1's instruction columns are bound one of two ways, a verifier
+//! constant ([`Level1Binding`]; the default block's is
+//! [`DEFAULT_BLOCK_BINDING`]): in prepared stacks whose roots level 2's
+//! program holds (the verifier then commits the columns to derive the
+//! roots), or by evaluation: level 2 publishes a digest of level 1's tables'
+//! points and claimed prefix values, the last level's file carries the
+//! points, and the verifier evaluates its own derived columns there and
+//! compares ([`verify_levels_digested`]), committing nothing.
+//!
 //! # The format is a constant
 //!
 //! Every level proves at [`LEVEL_RATE`] under today's levers and the family the
@@ -128,8 +137,9 @@ pub enum Level1Binding {
 /// ★ The binding the default block's entries name
 /// ([`prove_blake3_block_levels`], [`verify_blake3_block_levels_file`], the
 /// file [`blake3_block_last_level_file`] writes): the one place that selects
-/// it.
-pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Prepared;
+/// it. Level 1 bound by evaluation: the default verifier commits nothing,
+/// and reads a version-2 last-level file.
+pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
 
 /// Where `binding` is taken: [`Level1Binding::Evaluated`] under BLAKE3 at the
 /// default stop alone (its last level is the one publishing the digest, and
@@ -1330,17 +1340,17 @@ static LEVEL1_FORGERY_FOR_TEST: std::sync::atomic::AtomicBool =
 
 /// Tests only: level 1's emitted program forged ([`LEVEL1_FORGERY_FOR_TEST`])
 /// until the guard drops. A test that sets it runs alone.
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 pub(crate) fn set_level1_forgery_for_test() -> Level1Forgery {
     LEVEL1_FORGERY_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
     Level1Forgery
 }
 
 /// Restores level 1's honest program when dropped.
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 pub(crate) struct Level1Forgery;
 
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 impl Drop for Level1Forgery {
     fn drop(&mut self) {
         LEVEL1_FORGERY_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3505,17 +3515,17 @@ static SKIP_DIGESTED_CHECK_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Tests only: [`SKIP_DIGESTED_CHECK_FOR_TEST`] set until the guard drops.
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 pub(crate) fn skip_digested_check_for_test() -> SkipDigestedCheck {
     SKIP_DIGESTED_CHECK_FOR_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
     SkipDigestedCheck
 }
 
 /// Restores the digested check when dropped.
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 pub(crate) struct SkipDigestedCheck;
 
-#[cfg(all(test, feature = "test-security"))]
+#[cfg(test)]
 impl Drop for SkipDigestedCheck {
     fn drop(&mut self) {
         SKIP_DIGESTED_CHECK_FOR_TEST.store(false, std::sync::atomic::Ordering::Relaxed);
