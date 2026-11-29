@@ -1980,3 +1980,48 @@ fn a_sealed_builder_refuses_a_program_shape_change() {
     );
     assert!(cap.contains("the cap check is program shape"), "{cap:?}");
 }
+
+/// ★ The pieces' shape cuts each lean family as the build does: one cut
+/// ([`super::b3l_tables::B3lShape::cut`]). On programs whose lean rows sit
+/// on both sides of the tail's 2^12 in more than one family (round rows
+/// and one-output selects above it, heads below; then everything below,
+/// then heads above too), the shape from the row counts is the program's.
+#[test]
+fn the_lean_shape_from_row_counts_is_the_programs() {
+    use super::b3l_tables::B3lShape;
+    for (compressions, selects) in [(700usize, 5000usize), (100, 300), (5000, 4100)] {
+        let mut b = lean_builder();
+        let arena = b.declare_arena(2);
+        let l = b.hint_word(arena, 0);
+        let r = b.hint_word(arena, 1);
+        let bit = b.bit_const(true);
+        for _ in 0..selects {
+            let (out_l, _) = b.select(bit, l, r);
+            b.public(out_l);
+        }
+        for _ in 0..compressions {
+            one_compression(&mut b);
+        }
+        let program = compile(b.finish());
+        let g = &program.groups;
+        assert_eq!(g.b3l.real_rows, compressions);
+        assert_eq!(g.mux.real_rows, selects);
+        let whole = B3lShape::of_program(&program);
+        let rows = B3lShape::of_rows(
+            g.b3l.real_rows,
+            g.mux.real_rows,
+            g.cap.real_rows,
+            g.cap_read.real_rows,
+        );
+        println!("LEAN SHAPE {compressions} compressions, {selects} selects: {whole:?}");
+        assert_eq!(
+            rows, whole,
+            "{compressions} compressions, {selects} selects"
+        );
+        // And the shape's tables are the build's (prepare_wlfm_built checks
+        // its groups against the shape from the rows, row ranges included).
+        let (tables, _, b3l) = table_rows(&ProgramRows::of(&program), wlfm_chunk_log());
+        assert_eq!(b3l, whole);
+        assert!(!tables.is_empty());
+    }
+}
