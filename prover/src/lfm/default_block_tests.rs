@@ -786,6 +786,21 @@ fn the_default_block_entry_in_its_own_process() {
         file.statement.table_num_vars.len(),
         file.last_level.len()
     );
+    // Each level's program as the prover took it: its instructions and its
+    // lean BLAKE3 compressions.
+    println!(
+        "DEFAULT BLOCK LEVEL SIZES: {}",
+        run.times
+            .sizes
+            .iter()
+            .enumerate()
+            .map(|(i, (instrs, b3l))| format!(
+                "level {} {instrs} instructions {b3l} lean compressions",
+                i + 1
+            ))
+            .collect::<Vec<_>>()
+            .join(" · ")
+    );
 
     // A second honest block, for the swaps between two blocks.
     let other_elf = crate::test_utils::asm_elf_bytes(SECOND_GUEST);
