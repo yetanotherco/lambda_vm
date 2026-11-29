@@ -97,9 +97,6 @@ static POOL_GIB: OnceLock<usize> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static POOL_PREFAULT: OnceLock<bool> = OnceLock::new();
 #[cfg(target_os = "linux")]
-const PREFAULT_DEFAULT: bool = false;
-
-#[cfg(target_os = "linux")]
 fn pool_prefault() -> bool {
     *POOL_PREFAULT.get_or_init(|| {
         prefault_word(
@@ -112,7 +109,7 @@ fn pool_prefault() -> bool {
 
 #[cfg(target_os = "linux")]
 fn prefault_word(word: Option<&str>) -> bool {
-    word.map_or(PREFAULT_DEFAULT, |value| value.trim() == "1")
+    word.is_none_or(|value| value.trim() != "0")
 }
 
 /// Whether the pool is asked for.
@@ -355,8 +352,11 @@ pub struct PoolLocked {
 }
 
 /// Locks the pool, once: `LAMBDA_VM_PINNED_POOL_GIB` GiB of fresh memory,
-/// locked a [`PIECE`] at a time. On Linux, `LAMBDA_VM_PINNED_POOL_PREFAULT=1`
-/// advises huge pages and faults them in before the driver locks them.
+/// locked a [`PIECE`] at a time. On Linux the pool is advised onto huge pages
+/// and faulted in from several threads before the driver locks it, which
+/// roughly halves the lock's time (a 32 GiB pool: 3.2 s to 1.8 s, of which the
+/// driver's part 0.23 s); `LAMBDA_VM_PINNED_POOL_PREFAULT=0` leaves the
+/// faulting to the driver, as before.
 /// `None` when the pool is off, the card is not up, or the pool was locked
 /// already. Call it before any prove: while the driver locks the pool, every
 /// other thread's driver calls wait.
@@ -1279,12 +1279,14 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_prefault_knob_uses_its_default_when_unset_and_only_one_enables_it() {
+    fn the_prefault_knob_is_on_by_default_and_off_for_zero_alone() {
         for (word, on) in [
-            (None, PREFAULT_DEFAULT),
+            (None, true),
             (Some("0"), false),
+            (Some(" 0 "), false),
             (Some("1"), true),
-            (Some("junk"), false),
+            (Some(""), true),
+            (Some("junk"), true),
         ] {
             assert_eq!(prefault_word(word), on, "{word:?}");
         }
