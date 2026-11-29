@@ -39,6 +39,7 @@ use super::compiler::LfmProgram;
 use super::edsl::WrapHash;
 use super::last_level::LastLevel;
 use super::merkle_cap::CapMux;
+use super::verify_stamps::{self, Lap};
 use super::whir_block::{WhirBlockPlan, block_leaf_arena, top_claims};
 use super::wlfm::{
     StackPlace, WlfmBuild, WlfmFamily, WlfmLevers, WlfmPrebuild, WlfmProof, WlfmProving, WlfmRate,
@@ -2441,28 +2442,61 @@ pub fn derive_levels_last(
         return Err("a chain has at least one level".into());
     }
     let rounds = level_rounds(plan);
-    let mut levels = vec![build_level(
-        plan.closed_block_program()?,
-        family,
-        rounds,
-        on_host,
-        (stop, 1),
-        last,
-    )?];
+    let mut lap = Lap::start();
+    let program = plan.closed_block_program()?;
+    stamp_program(1, &mut lap);
+    let level = build_level(program, family, rounds, on_host, (stop, 1), last)?;
+    stamp_build(1, &level.build, &mut lap);
+    let mut levels = vec![level];
     while more(&levels)? {
         let child = child_of(plan, levels.last().expect("a level"));
         let rounds = child.artifacts.rounds;
         let index = levels.len() + 1;
-        levels.push(build_level(
-            wlfm_leg_program(&child)?,
-            family,
-            rounds,
-            on_host,
-            (stop, index),
-            last,
-        )?);
+        let program = wlfm_leg_program(&child)?;
+        stamp_program(index, &mut lap);
+        let level = build_level(program, family, rounds, on_host, (stop, index), last)?;
+        stamp_build(index, &level.build, &mut lap);
+        levels.push(level);
     }
     Ok(levels)
+}
+
+/// Level `index`'s program, just finished, stamped by part: its emission (the
+/// lap's seconds less the rest), its compile and its admission check
+/// ([`verify_stamps::take_finish`]).
+fn stamp_program(index: usize, lap: &mut Lap) {
+    let total = lap.take();
+    let [compile, validate] = verify_stamps::take_finish().unwrap_or_default();
+    verify_stamps::stamp_part(
+        &format!("level {index} emit"),
+        (total - compile - validate).max(0.0),
+    );
+    verify_stamps::stamp_part(&format!("level {index} compile"), compile);
+    verify_stamps::stamp(&format!("level {index} validate"), validate);
+}
+
+/// Level `index`'s build, just made, stamped by part: its host part's tables,
+/// columns and stacks (or, evaluated, identity), the rest of the host part,
+/// and its commit with the identity over its roots
+/// ([`super::wlfm::WlfmBuild::prepare_split`]). The parts are the build's own
+/// split, read once it returns, so the memory read after the whole build is
+/// on its last part alone.
+fn stamp_build(index: usize, build: &WlfmBuild, lap: &mut Lap) {
+    lap.take();
+    let (prepare, commit) = build.secs();
+    let [tables, columns, third] = build.prepare_split();
+    let third_name = match build.artifacts.prep {
+        super::wlfm::WlfmPrep::Stacked => "stacks",
+        super::wlfm::WlfmPrep::Evaluated => "identity",
+    };
+    verify_stamps::stamp_part(&format!("level {index} tables"), tables);
+    verify_stamps::stamp_part(&format!("level {index} columns"), columns);
+    verify_stamps::stamp_part(&format!("level {index} {third_name}"), third);
+    verify_stamps::stamp_part(
+        &format!("level {index} prepare rest"),
+        (prepare - tables - columns - third).max(0.0),
+    );
+    verify_stamps::stamp(&format!("level {index} commit"), commit);
 }
 
 /// One level's seconds, by part, as its prover measured them.
@@ -2638,7 +2672,9 @@ pub fn verify_blake3_block_levels_file(
     file: &[u8],
 ) -> Result<(), String> {
     check_default_block_words()?;
+    let mut lap = Lap::start();
     let last = super::last_level::read_last_level_file(file, DEFAULT_BLOCK_LAST)?;
+    lap.stamp("decode last level");
     verify_block_levels_pinned(
         elf,
         &blake3_block_format()?,
@@ -2824,14 +2860,21 @@ fn verify_block_levels_pinned(
     cap_mux: CapMux,
     last: &WlfmProof,
 ) -> Result<(), String> {
+    let mut lap = Lap::start();
     check_process_format(family, last_level)?;
     check_last_level_family(last_level, family)?;
+    lap.stamp("format check");
     // The derivation runs on the claimed statement before any proof byte is
     // checked: a statement that makes an emitter panic is refused, not a
     // crash of the verifier.
     refuse_a_panic(|| {
         let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
-        verify_levels_to(&plan, family, stop, last_level, last)
+        stamp_plan(lap.take());
+        let verdict = verify_levels_to(&plan, family, stop, last_level, last);
+        lap.take();
+        drop(plan);
+        lap.stamp("free plan");
+        verdict
     })
 }
 
@@ -2861,6 +2904,33 @@ thread_local! {
     /// test).
     pub(crate) static DERIVATION_PANICS_FOR_TEST: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+}
+
+/// The verifier's level plan, just derived in `secs`, stamped by part
+/// ([`super::whir_block::take_plan_split`]): its frame, its local lookups'
+/// plan, the base's fixed columns committed, its groups' costs, its local
+/// receivers' check, its chip-row probes, and the rest (the partition).
+fn stamp_plan(secs: f64) {
+    let split = super::whir_block::take_plan_split().unwrap_or_default();
+    // The parts are the plan's own split, read once it returns: the memory
+    // is read after the whole plan, on its last part. (A verifier's plan
+    // measures no chip rows, so the split's sixth part is in the rest.)
+    for (name, part) in [
+        "plan frame",
+        "plan local lookups",
+        "plan base fixed columns",
+        "plan group costs",
+        "plan local receivers",
+    ]
+    .iter()
+    .zip(split)
+    {
+        verify_stamps::stamp_part(name, part);
+    }
+    verify_stamps::stamp(
+        "plan rest",
+        (secs - split[..5].iter().sum::<f64>()).max(0.0),
+    );
 }
 
 /// One binary, one format: the public entries refuse a process whose knobs
@@ -3094,6 +3164,7 @@ pub(crate) fn verify_levels_to(
     last: &WlfmProof,
 ) -> Result<(), String> {
     let levels = derive_levels_last(plan, family, stop, last_level, true)?;
+    let mut lap = Lap::start();
     let top = levels.last().expect("a level");
     verify_wlfm(&top.build.artifacts, last, &last.public_words).map_err(|e| {
         format!(
@@ -3101,9 +3172,13 @@ pub(crate) fn verify_levels_to(
              {last_level}; a proof made in another is refused): {e}"
         )
     })?;
+    lap.stamp("last proof");
     if !top_claims(plan, &last.public_words) {
         return Err("the last level does not claim this block".to_string());
     }
+    lap.stamp("claims");
+    drop(levels);
+    lap.stamp("free levels");
     Ok(())
 }
 

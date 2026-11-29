@@ -527,7 +527,9 @@ enum Commands {
         pipeline: BlockPipeline,
 
         /// Print the verifier's time: the verification alone, after the
-        /// file and the ELF are read
+        /// file and the ELF are read; under the default pipeline also one
+        /// `VERIFY STEP:` line a step of the verifier's derivation, with its
+        /// seconds and the process's resident set and peak after it
         #[arg(long)]
         time: bool,
 
@@ -1185,20 +1187,57 @@ fn cmd_prove_block_levels(
 fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), String> {
     use prover::lfm::levels::check_default_block_words;
     use prover::lfm::levels_file::BlockLevelsFile;
+    use prover::lfm::verify_stamps;
 
     check_default_block_words()?;
+    let read = Instant::now();
     let bytes = read_aligned_file(proof).map_err(|e| format!("Failed to read block proof: {e}"))?;
     let file = BlockLevelsFile::from_bytes(&bytes)?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
+    let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    file.verify(&elf)
-        .map_err(|e| format!("Verification failed: {e}"))?;
+    let verify = || file.verify(&elf);
+    let verdict = if time {
+        let (verdict, stamps) = verify_stamps::record(verify);
+        print_verify_steps(read, &stamps);
+        verdict
+    } else {
+        verify()
+    };
+    verdict.map_err(|e| format!("Verification failed: {e}"))?;
     eprintln!("Verification succeeded!");
     println!("Output: {}", hex(&file.statement.public_output));
     if time {
         println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
     }
     Ok(())
+}
+
+/// `verify-block --time`'s step lines: the file and ELF read (before the
+/// verification time starts), then each step the verifier stamped, in order,
+/// with the process's resident set and peak after it, then their sum.
+fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifyStamp]) {
+    let gib = |bytes: Option<u64>| {
+        bytes.map_or_else(
+            || "n/a".to_string(),
+            |b| format!("{:.2} GiB", b as f64 / f64::from(1u32 << 30)),
+        )
+    };
+    println!("VERIFY STEP: read file and ELF {read:.3}s (before the verification time)");
+    for s in stamps {
+        // A part of a step reported when the step returned carries no
+        // memory reading: the step's last part carries the step's.
+        let memory = match (s.resident, s.peak) {
+            (None, None) => String::new(),
+            (resident, peak) => format!(" · resident {} · peak {}", gib(resident), gib(peak)),
+        };
+        println!("VERIFY STEP: {} {:.3}s{memory}", s.step, s.secs);
+    }
+    println!(
+        "VERIFY STEPS: {} stamped, {:.3}s in all",
+        stamps.len(),
+        stamps.iter().map(|s| s.secs).sum::<f64>()
+    );
 }
 
 fn cmd_prove_block(

@@ -92,6 +92,9 @@ pub mod trace;
 pub mod transcript_replay;
 pub(crate) mod tree_run;
 pub mod validator;
+/// The levels verifier's seconds by step (`verify-block --time`).
+#[cfg(feature = "parallel")]
+pub mod verify_stamps;
 pub mod whir_air;
 /// The batched argue as a machine leg (D-BATCH B-4a).
 pub mod whir_batch;

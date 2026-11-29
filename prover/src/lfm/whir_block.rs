@@ -2186,8 +2186,15 @@ pub(crate) fn derived_of(
 }
 
 fn finish(b: LfmBuilder) -> Result<LfmProgram, String> {
-    let program = compile(b.finish());
-    super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
+    let source = b.finish();
+    let t = std::time::Instant::now();
+    let program = compile(source);
+    let compiled = t.elapsed().as_secs_f64();
+    let t = std::time::Instant::now();
+    let admitted =
+        super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"));
+    super::verify_stamps::note_finish(compiled, t.elapsed().as_secs_f64());
+    admitted?;
     Ok(program)
 }
 

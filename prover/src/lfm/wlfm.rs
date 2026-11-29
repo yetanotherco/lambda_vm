@@ -1058,6 +1058,8 @@ pub struct WlfmBuild {
     /// host's part (the stacks' columns) and the commits'.
     place: StackPlace,
     secs: (f64, f64),
+    /// The host part's seconds by part ([`WlfmPrebuild::prepare_split`]).
+    prepare_split: [f64; 3],
     /// [`Self::release_prover_half`] ran.
     released: bool,
     /// Under [`chip_records`], each chip table's preprocessed prefix packed
@@ -1554,6 +1556,12 @@ impl WlfmBuild {
     pub fn secs(&self) -> (f64, f64) {
         self.secs
     }
+
+    /// The host part's seconds by part, as its prebuild measured them
+    /// ([`WlfmPrebuild::prepare_split`]).
+    pub fn prepare_split(&self) -> [f64; 3] {
+        self.prepare_split
+    }
 }
 
 /// Table `t`'s preprocessed prefix's columns as the prover's build holds them:
@@ -1965,7 +1973,7 @@ impl WlfmPrebuild {
             prove_layouts,
             stacks,
             secs,
-            split: _,
+            split,
             chip_prefixes,
             chip_prefix_secs,
         } = self;
@@ -2017,6 +2025,7 @@ impl WlfmPrebuild {
             stack_cards: cards.filter(|cards| cards.contains(&1)),
             place,
             secs: (secs, t.elapsed().as_secs_f64()),
+            prepare_split: split,
             released: false,
             chip_prefixes,
             chip_prefix_secs,
