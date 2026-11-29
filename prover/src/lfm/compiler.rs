@@ -45,14 +45,14 @@ pub struct ColumnGroup {
 ///
 /// Rows come out bit-identical: the same values are written at the same
 /// row-major offsets, and the tail is zero-padded to the same height.
-struct ColumnGroupBuilder {
-    width: usize,
+pub(crate) struct ColumnGroupBuilder {
+    pub(crate) width: usize,
     /// The ordinal of this builder's first row in the whole group: 0, or a
     /// later slice's start when a program's rows are laid out in slices
     /// ([`compile_parallel`]).
-    first: usize,
-    real_rows: usize,
-    data: Vec<FE>,
+    pub(crate) first: usize,
+    pub(crate) real_rows: usize,
+    pub(crate) data: Vec<FE>,
 }
 
 impl ColumnGroupBuilder {
@@ -351,7 +351,7 @@ impl LfmBackend for CircuitBackend {
 
 /// Pass 1 for one instruction: each written address's multiplicity, as
 /// `take` gives it.
-fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u64) {
+pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u64) {
     match instr {
         Instr::Const { out, mult, .. }
         | Instr::BaseAlu { out, mult, .. }
@@ -650,7 +650,7 @@ fn fe(v: u64) -> FE {
 
 /// Every chip's rows of one slice of a program, unfinished: what pass 2 lays
 /// out, slice by slice when [`compile_parallel`] cuts the program.
-struct GroupBuilders {
+pub(crate) struct GroupBuilders {
     const_: ColumnGroupBuilder,
     balu: ColumnGroupBuilder,
     xalu: ColumnGroupBuilder,
@@ -670,8 +670,7 @@ struct GroupBuilders {
 
 impl GroupBuilders {
     /// The chips' builders in [`LfmColumnGroups`]' order.
-    #[cfg(feature = "parallel")]
-    fn into_array(self) -> [ColumnGroupBuilder; 15] {
+    pub(crate) fn into_array(self) -> [ColumnGroupBuilder; 15] {
         [
             self.const_,
             self.balu,
@@ -745,7 +744,7 @@ fn emit_column_groups(instrs: &[Instr], _public_len: u32) -> LfmColumnGroups {
 /// Pass 2 over a slice of a program whose `LFM_KECCAK` rows start at the
 /// group's row `keccak_first` and whose lean head rows at `b3l_first` (the
 /// two groups whose rows bind their ordinal).
-fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize) -> GroupBuilders {
+pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize) -> GroupBuilders {
     let mut const_ = ColumnGroupBuilder::new(layout::const_::PREP_WIDTH);
     let mut balu = ColumnGroupBuilder::new(layout::balu::PREP_WIDTH);
     let mut xalu = ColumnGroupBuilder::new(layout::xalu::PREP_WIDTH);

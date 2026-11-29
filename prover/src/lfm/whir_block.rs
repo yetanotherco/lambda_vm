@@ -3651,9 +3651,18 @@ struct LeafMarks {
     arena_ends: Vec<u32>,
 }
 
+/// What a leaf's front leaves every group and the tail: its cells
+/// ([`Front`]), the leaf's arena and the first page's index.
+pub(crate) struct LeafFront {
+    front: Front,
+    arena: super::instr::ArenaId,
+    first_page: usize,
+}
+
 /// A leaf over `groups`, the carrier when `carrier`: [`emit_leaf`]'s body, which
 /// [`chip_loads_by_emission`] also runs over one group or none, marking where
-/// the parts end.
+/// the parts end. The front ([`emit_leaf_front`]), each group on its fork
+/// ([`emit_leaf_group`]), then the tail ([`emit_leaf_tail`]).
 fn emit_leaf_over(
     b: &mut LfmBuilder,
     plan: &WhirBlockPlan,
@@ -3663,249 +3672,339 @@ fn emit_leaf_over(
     checks: LeafChecks,
     mut marks: Option<&mut LeafMarks>,
 ) -> Result<(), String> {
-    let frame = &plan.frame;
-    let config = &frame.config;
-    let refs = frame.airs.air_refs();
-    let first_page = first_page_index(&frame.airs).map_err(|e| format!("{e:?}"))?;
-    let arena = b.declare_arena(0);
     let mut at = 0u32;
-
-    // ---- 1. the front.
-    let Front {
-        carried,
-        answers,
-        transcript,
-        z,
-        alpha,
-        beta,
-        state,
-    } = emit_front(b, plan, arena, &mut at);
+    let front = emit_leaf_front(b, plan, &mut at)?;
     if let Some(m) = marks.as_deref_mut() {
         m.front = b.instrs().len();
         m.arena_ends.push(at);
     }
     super::verify_stamps::mark_part_end(b.instrs().len());
-
-    // ---- 2. the leaf's groups, each on its fork.
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     for &g in groups {
-        let tables = &plan.groups[g];
-        let owned = Shapes::build(&refs, &frame.shapes, tables)?;
-        let shapes = owned.table_shapes();
-        let routes: Vec<Route> = tables
-            .iter()
-            .map(|&t| route_of(plan, refs[t], t, first_page))
-            .collect::<Result<_, _>>()?;
-        // BITWISE's closed form ([`super::preprocessed::emit_bitwise_preprocessed`])
-        // takes its fixed height alone. The frame refuses any other height
-        // first (`block_whir::check_bitwise_height`); this keeps the leaf's
-        // refusal an error, not the emitter's assertion, if that ever moves.
-        if let Some(shape) = routes
-            .iter()
-            .zip(&shapes)
-            .find(|(route, shape)| {
-                matches!(route, Route::Bitwise)
-                    && shape.num_vars != crate::tables::bitwise::NUM_VARS
-            })
-            .map(|(_, shape)| shape)
-        {
-            return Err(format!(
-                "group {g}: BITWISE at 2^{} rows — its table is 2^{}",
-                shape.num_vars,
-                crate::tables::bitwise::NUM_VARS
-            ));
+        outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
+        if let Some(m) = marks.as_deref_mut() {
+            m.arena_ends.push(at);
         }
-        if let Some(shape) = routes
-            .iter()
-            .zip(&shapes)
-            .find(|(route, shape)| {
-                matches!(route, Route::LocalBytes)
-                    && shape.num_vars != crate::tables::local_bytes::LOG_ROWS
-            })
-            .map(|(_, shape)| shape)
-        {
-            return Err(format!(
-                "group {g}: LOCAL_BYTES at 2^{} rows — its table is 2^{}",
-                shape.num_vars,
-                crate::tables::local_bytes::LOG_ROWS
-            ));
-        }
-        let views: Vec<Vec<&[FE]>> = routes.iter().map(Route::view).collect();
-        let plans: Vec<PreprocessedPlan<'_>> = routes
-            .iter()
-            .zip(&views)
-            .enumerate()
-            .map(|(index, (route, view))| preprocessed_plan(route, view, shapes[index].num_vars))
-            .collect();
-        let slots: Vec<&[usize]> = owned.layouts.iter().map(|l| l.slot_of()).collect();
-        let ladder_len = shapes
-            .iter()
-            .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
-            .max()
-            .unwrap_or(1);
-        let ladder = super::whir_poly::emit_challenge_powers(b, alpha, ladder_len);
+        super::verify_stamps::mark_part_end(b.instrs().len());
+    }
+    emit_leaf_tail(
+        b, plan, &front, &outputs, carrier, closed, checks, at, marks,
+    );
+    Ok(())
+}
 
-        let layout = &frame.stack_layouts[g];
-        let dw = plan.digest_words();
-        let root_at = plan.root_start(g);
-        let answer_at = plan.answer_start(g);
-        let trees = plan.trees(layout);
-        let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
-        // A group under local lookups argues its local class first, on its
-        // own transcript: its commit-time one, continued.
-        // (The plan derived each local group's classes, batched: a local
-        // format argued per table is refused at derive.)
-        let local = match (&plan.local, batched_cap(config)?, plan.local_classes(g)) {
-            (Some(local), Some(planning), Some(classes)) => Some(emit_local_argue(
+/// A leaf's front ([`emit_front`]) on the leaf's arena, its hints from `at`.
+fn emit_leaf_front(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    at: &mut u32,
+) -> Result<LeafFront, String> {
+    let first_page = first_page_index(&plan.frame.airs).map_err(|e| format!("{e:?}"))?;
+    let arena = b.declare_arena(0);
+    let front = emit_front(b, plan, arena, at);
+    Ok(LeafFront {
+        front,
+        arena,
+        first_page,
+    })
+}
+
+/// Group `g` of a leaf, on its fork of the front's transcript: its challenge
+/// powers, its local argue when it has one, its argue, its opening against
+/// its own carried roots and its prepared stack's; its hints from `at`.
+/// Returns its bus shares' fractions.
+fn emit_leaf_group(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    g: usize,
+    checks: LeafChecks,
+    at: &mut u32,
+) -> Result<Vec<(Ext, Ext)>, String> {
+    let frame = &plan.frame;
+    let config = &frame.config;
+    let refs = frame.airs.air_refs();
+    let first_page = front.first_page;
+    let arena = front.arena;
+    let Front {
+        carried,
+        answers,
+        z,
+        alpha,
+        beta,
+        ..
+    } = &front.front;
+    let (z, alpha, beta) = (*z, *alpha, *beta);
+    let tables = &plan.groups[g];
+    let owned = Shapes::build(&refs, &frame.shapes, tables)?;
+    let shapes = owned.table_shapes();
+    let routes: Vec<Route> = tables
+        .iter()
+        .map(|&t| route_of(plan, refs[t], t, first_page))
+        .collect::<Result<_, _>>()?;
+    // BITWISE's closed form ([`super::preprocessed::emit_bitwise_preprocessed`])
+    // takes its fixed height alone. The frame refuses any other height
+    // first (`block_whir::check_bitwise_height`); this keeps the leaf's
+    // refusal an error, not the emitter's assertion, if that ever moves.
+    if let Some(shape) = routes
+        .iter()
+        .zip(&shapes)
+        .find(|(route, shape)| {
+            matches!(route, Route::Bitwise) && shape.num_vars != crate::tables::bitwise::NUM_VARS
+        })
+        .map(|(_, shape)| shape)
+    {
+        return Err(format!(
+            "group {g}: BITWISE at 2^{} rows — its table is 2^{}",
+            shape.num_vars,
+            crate::tables::bitwise::NUM_VARS
+        ));
+    }
+    if let Some(shape) = routes
+        .iter()
+        .zip(&shapes)
+        .find(|(route, shape)| {
+            matches!(route, Route::LocalBytes)
+                && shape.num_vars != crate::tables::local_bytes::LOG_ROWS
+        })
+        .map(|(_, shape)| shape)
+    {
+        return Err(format!(
+            "group {g}: LOCAL_BYTES at 2^{} rows — its table is 2^{}",
+            shape.num_vars,
+            crate::tables::local_bytes::LOG_ROWS
+        ));
+    }
+    let views: Vec<Vec<&[FE]>> = routes.iter().map(Route::view).collect();
+    let plans: Vec<PreprocessedPlan<'_>> = routes
+        .iter()
+        .zip(&views)
+        .enumerate()
+        .map(|(index, (route, view))| preprocessed_plan(route, view, shapes[index].num_vars))
+        .collect();
+    let slots: Vec<&[usize]> = owned.layouts.iter().map(|l| l.slot_of()).collect();
+    let ladder_len = shapes
+        .iter()
+        .map(|shape| super::whir_bus::alpha_powers_read(shape.bus))
+        .max()
+        .unwrap_or(1);
+    let ladder = super::whir_poly::emit_challenge_powers(b, alpha, ladder_len);
+
+    let layout = &frame.stack_layouts[g];
+    let dw = plan.digest_words();
+    let root_at = plan.root_start(g);
+    let answer_at = plan.answer_start(g);
+    let trees = plan.trees(layout);
+    let group_roots = &carried[dw * root_at..dw * (root_at + trees.len())];
+    // A group under local lookups argues its local class first, on its
+    // own transcript: its commit-time one, continued.
+    // (The plan derived each local group's classes, batched: a local
+    // format argued per table is refused at derive.)
+    let local = match (&plan.local, batched_cap(config)?, plan.local_classes(g)) {
+        (Some(local), Some(planning), Some(classes)) => Some(emit_local_argue(
+            b,
+            plan,
+            g,
+            local,
+            classes.clone(),
+            planning,
+            group_roots,
+            &answers[answer_at..answer_at + layout.num_polys()],
+            arena,
+            at,
+        )?),
+        _ => None,
+    };
+
+    let mut fork = front.front.transcript.clone();
+    fork.absorb_const_bytes(&(g as u64).to_le_bytes());
+    // The local argue's state, before anything else on the fork: it binds
+    // the local argue into the group's global one.
+    let state_first = local_state_first();
+    if let Some(local) = &local
+        && state_first
+    {
+        fork.absorb_root(b, local.state);
+    }
+    let walk = match (batched_cap(config)?, &local) {
+        (Some(planning), Some(local)) => {
+            let argue_plan = owned.argue_plan(planning);
+            let store = super::whir_batch::hint_batched_classed(
                 b,
-                plan,
-                g,
-                local,
-                classes.clone(),
-                planning,
-                group_roots,
-                &answers[answer_at..answer_at + layout.num_polys()],
                 arena,
-                &mut at,
-            )?),
-            _ => None,
-        };
-
-        let mut fork = transcript.clone();
-        fork.absorb_const_bytes(&(g as u64).to_le_bytes());
-        // The local argue's state, before anything else on the fork: it binds
-        // the local argue into the group's global one.
-        let state_first = local_state_first();
-        if let Some(local) = &local
-            && state_first
-        {
-            fork.absorb_root(b, local.state);
-        }
-        let walk = match (batched_cap(config)?, &local) {
-            (Some(planning), Some(local)) => {
-                let argue_plan = owned.argue_plan(planning);
-                let store = super::whir_batch::hint_batched_classed(
-                    b,
-                    arena,
-                    &mut at,
-                    &shapes,
-                    &argue_plan,
-                    &local.classes.global.plan,
-                    planning.ladder(),
-                );
-                let alpha_powers = super::whir_poly::emit_challenge_powers(
-                    b,
-                    local.alpha,
-                    local
-                        .classes
-                        .local
-                        .buses
-                        .iter()
-                        .map(|bus| super::whir_bus::alpha_powers_read(bus))
-                        .max()
-                        .unwrap_or(1),
-                );
-                super::whir_batch::emit_batched_walk_classed(
-                    b,
-                    &mut fork,
-                    &store,
-                    &shapes,
-                    &argue_plan,
-                    &local.classes.global,
-                    &super::whir_batch::LocalPairs {
-                        claims: &local.claims,
-                        class: &local.classes.local,
-                        z: local.z,
-                        alpha_powers: &alpha_powers,
-                    },
-                    planning.ladder(),
-                    &plans,
-                    &slots,
-                    z,
-                    &ladder,
-                    beta,
-                )
-            }
-            (None, Some(_)) => unreachable!("a local group argues batched"),
-            (None, None) => {
-                let store: Vec<TableWires> = shapes
-                    .iter()
-                    .map(|shape| hint_table_wires_shaped(b, arena, &mut at, shape))
-                    .collect();
-                let wires: Vec<TableProofWires<'_>> =
-                    store.iter().map(TableWires::borrow).collect();
-                emit_table_walk(
-                    b, &mut fork, &wires, &shapes, &plans, &slots, z, &ladder, beta,
-                )
-            }
-            // The group's tables in one batched argue, its bins the host's.
-            (Some(planning), None) => {
-                let argue_plan = owned.argue_plan(planning);
-                let store = super::whir_batch::hint_batched_shaped(
-                    b,
-                    arena,
-                    &mut at,
-                    &shapes,
-                    &argue_plan,
-                    planning.ladder(),
-                );
-                super::whir_batch::emit_batched_walk(
-                    b,
-                    &mut fork,
-                    &store,
-                    &shapes,
-                    &argue_plan,
-                    planning.ladder(),
-                    &plans,
-                    &slots,
-                    z,
-                    &ladder,
-                    beta,
-                )
-            }
-        };
-
-        if let Some(local) = &local
-            && local_fault!(LocalStateLast)
-        {
-            fork.absorb_root(b, local.state);
-        }
-
-        // The group's opening, against its own carried roots, its answers
-        // carried at its own commit-time point — the front's root and answer
-        // cells, never a second copy. A local group drew its point before its
-        // local argue, from the same transcript.
-        let point = match local {
-            Some(local) => local.point,
-            None => emit_commit_ood_point(
+                at,
+                &shapes,
+                &argue_plan,
+                &local.classes.global.plan,
+                planning.ladder(),
+            );
+            let alpha_powers = super::whir_poly::emit_challenge_powers(
                 b,
-                &stark::multilinear_block::commit_ood_prefix(g, layout, config),
-                group_roots,
-                layout.n_stack(),
-                layout.n_stack() + config.log_blowup,
-            ),
-        };
-        #[cfg(test)]
-        let fresh: Vec<Ext> = match ood_faults::get() {
-            ood_faults::Fault::FreshAnswerHint => (0..layout.num_polys())
-                .map(|_| {
-                    let cell = b.hint_word(arena, at);
-                    at += 1;
-                    cell.as_ext()
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        #[cfg(test)]
-        let group_answers: &[Ext] = if fresh.is_empty() {
-            &answers[answer_at..answer_at + layout.num_polys()]
-        } else {
-            &fresh
-        };
-        #[cfg(not(test))]
-        let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
-        let chain = plan.chain_shape(layout.n_stack());
-        let held = hint_group_chains_shaped(b, arena, &mut at, layout.num_polys(), &chain);
+                local.alpha,
+                local
+                    .classes
+                    .local
+                    .buses
+                    .iter()
+                    .map(|bus| super::whir_bus::alpha_powers_read(bus))
+                    .max()
+                    .unwrap_or(1),
+            );
+            super::whir_batch::emit_batched_walk_classed(
+                b,
+                &mut fork,
+                &store,
+                &shapes,
+                &argue_plan,
+                &local.classes.global,
+                &super::whir_batch::LocalPairs {
+                    claims: &local.claims,
+                    class: &local.classes.local,
+                    z: local.z,
+                    alpha_powers: &alpha_powers,
+                },
+                planning.ladder(),
+                &plans,
+                &slots,
+                z,
+                &ladder,
+                beta,
+            )
+        }
+        (None, Some(_)) => unreachable!("a local group argues batched"),
+        (None, None) => {
+            let store: Vec<TableWires> = shapes
+                .iter()
+                .map(|shape| hint_table_wires_shaped(b, arena, at, shape))
+                .collect();
+            let wires: Vec<TableProofWires<'_>> = store.iter().map(TableWires::borrow).collect();
+            emit_table_walk(
+                b, &mut fork, &wires, &shapes, &plans, &slots, z, &ladder, beta,
+            )
+        }
+        // The group's tables in one batched argue, its bins the host's.
+        (Some(planning), None) => {
+            let argue_plan = owned.argue_plan(planning);
+            let store = super::whir_batch::hint_batched_shaped(
+                b,
+                arena,
+                at,
+                &shapes,
+                &argue_plan,
+                planning.ladder(),
+            );
+            super::whir_batch::emit_batched_walk(
+                b,
+                &mut fork,
+                &store,
+                &shapes,
+                &argue_plan,
+                planning.ladder(),
+                &plans,
+                &slots,
+                z,
+                &ladder,
+                beta,
+            )
+        }
+    };
+
+    if let Some(local) = &local
+        && local_fault!(LocalStateLast)
+    {
+        fork.absorb_root(b, local.state);
+    }
+
+    // The group's opening, against its own carried roots, its answers
+    // carried at its own commit-time point — the front's root and answer
+    // cells, never a second copy. A local group drew its point before its
+    // local argue, from the same transcript.
+    let point = match local {
+        Some(local) => local.point,
+        None => emit_commit_ood_point(
+            b,
+            &stark::multilinear_block::commit_ood_prefix(g, layout, config),
+            group_roots,
+            layout.n_stack(),
+            layout.n_stack() + config.log_blowup,
+        ),
+    };
+    #[cfg(test)]
+    let fresh: Vec<Ext> = match ood_faults::get() {
+        ood_faults::Fault::FreshAnswerHint => (0..layout.num_polys())
+            .map(|_| {
+                let cell = b.hint_word(arena, *at);
+                *at += 1;
+                cell.as_ext()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    #[cfg(test)]
+    let group_answers: &[Ext] = if fresh.is_empty() {
+        &answers[answer_at..answer_at + layout.num_polys()]
+    } else {
+        &fresh
+    };
+    #[cfg(not(test))]
+    let group_answers: &[Ext] = &answers[answer_at..answer_at + layout.num_polys()];
+    let chain = plan.chain_shape(layout.n_stack());
+    let held = hint_group_chains_shaped(b, arena, at, layout.num_polys(), &chain);
+    let openings: Vec<_> = held
+        .storage
+        .iter()
+        .map(super::whir_chain::RoundStorage::openings)
+        .collect();
+    let rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
+        .storage
+        .iter()
+        .zip(&openings)
+        .map(|(chain, (current, next))| chain.wires(current, next))
+        .collect();
+    // Each chain against its run's slice of the carried roots: tree `p` of
+    // a run is checked against the root at `root_at` plus the tree's
+    // index, a program constant — one root for a joint run.
+    let chains: Vec<StackedChainWires<'_>> = held
+        .runs
+        .iter()
+        .enumerate()
+        .map(|(i, run)| {
+            let at = run_trees(&trees, run);
+            StackedChainWires {
+                rounds: &rounds[i],
+                roots: &carried[dw * (root_at + at.start)..dw * (root_at + at.end)],
+                final_value: held.finals[i],
+            }
+        })
+        .collect();
+    emit_group_walk_chains(
+        b,
+        &mut fork,
+        &[GroupChainWires {
+            layout,
+            chains: &chains,
+            shape: &chain,
+            domain: &frame.domains[g],
+            ood: Some(OodWires {
+                point: &point,
+                answers: group_answers,
+            }),
+        }],
+        &[tables.len()],
+        &walk,
+    );
+
+    // Its prepared stack, against the derived roots: each table's block at
+    // that table's point.
+    for p in plan.prepared.iter().filter(|p| p.group == g) {
+        let shape = plan.chain_shape(p.layout.n_stack());
+        let held = hint_group_chains_shaped(b, arena, at, p.layout.num_polys(), &shape);
+        let roots: Vec<Cell> = p
+            .roots
+            .iter()
+            .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash))
+            .map(|word| b.digest_const(word).as_cell())
+            .collect();
         let openings: Vec<_> = held
             .storage
             .iter()
@@ -3917,103 +4016,64 @@ fn emit_leaf_over(
             .zip(&openings)
             .map(|(chain, (current, next))| chain.wires(current, next))
             .collect();
-        // Each chain against its run's slice of the carried roots: tree `p` of
-        // a run is checked against the root at `root_at` plus the tree's
-        // index, a program constant — one root for a joint run.
+        let prepared_trees = plan.trees(&p.layout);
         let chains: Vec<StackedChainWires<'_>> = held
             .runs
             .iter()
             .enumerate()
             .map(|(i, run)| {
-                let at = run_trees(&trees, run);
+                let at = run_trees(&prepared_trees, run);
                 StackedChainWires {
                     rounds: &rounds[i],
-                    roots: &carried[dw * (root_at + at.start)..dw * (root_at + at.end)],
+                    roots: &roots[dw * at.start..dw * at.end],
                     final_value: held.finals[i],
                 }
             })
             .collect();
-        emit_group_walk_chains(
-            b,
-            &mut fork,
-            &[GroupChainWires {
-                layout,
-                chains: &chains,
-                shape: &chain,
-                domain: &frame.domains[g],
-                ood: Some(OodWires {
-                    point: &point,
-                    answers: group_answers,
-                }),
-            }],
-            &[tables.len()],
-            &walk,
+        if !checks.prepared {
+            continue;
+        }
+        let mut points: Vec<&[Ext]> = Vec::new();
+        let mut values: Vec<Ext> = Vec::new();
+        for &(slot, _, n) in &p.tables {
+            let column_at = walk.column_at(slot);
+            points.extend(std::iter::repeat_n(walk.points[slot].as_slice(), n));
+            values.extend_from_slice(&walk.values[column_at..column_at + n]);
+        }
+        // Prepared roots carry no answers: the verifier derives them, so
+        // each is a codeword.
+        super::whir_stacked::emit_stacked_verify_chains(
+            b, &mut fork, &p.layout, &chains, &points, &values, None, &shape, &p.domain,
         );
-
-        // Its prepared stack, against the derived roots: each table's block at
-        // that table's point.
-        for p in plan.prepared.iter().filter(|p| p.group == g) {
-            let shape = plan.chain_shape(p.layout.n_stack());
-            let held = hint_group_chains_shaped(b, arena, &mut at, p.layout.num_polys(), &shape);
-            let roots: Vec<Cell> = p
-                .roots
-                .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash))
-                .map(|word| b.digest_const(word).as_cell())
-                .collect();
-            let openings: Vec<_> = held
-                .storage
-                .iter()
-                .map(super::whir_chain::RoundStorage::openings)
-                .collect();
-            let rounds: Vec<Vec<super::whir_chain::ChainRoundWires<'_>>> = held
-                .storage
-                .iter()
-                .zip(&openings)
-                .map(|(chain, (current, next))| chain.wires(current, next))
-                .collect();
-            let prepared_trees = plan.trees(&p.layout);
-            let chains: Vec<StackedChainWires<'_>> = held
-                .runs
-                .iter()
-                .enumerate()
-                .map(|(i, run)| {
-                    let at = run_trees(&prepared_trees, run);
-                    StackedChainWires {
-                        rounds: &rounds[i],
-                        roots: &roots[dw * at.start..dw * at.end],
-                        final_value: held.finals[i],
-                    }
-                })
-                .collect();
-            if !checks.prepared {
-                continue;
-            }
-            let mut points: Vec<&[Ext]> = Vec::new();
-            let mut values: Vec<Ext> = Vec::new();
-            for &(slot, _, n) in &p.tables {
-                let column_at = walk.column_at(slot);
-                points.extend(std::iter::repeat_n(walk.points[slot].as_slice(), n));
-                values.extend_from_slice(&walk.values[column_at..column_at + n]);
-            }
-            // Prepared roots carry no answers: the verifier derives them, so
-            // each is a codeword.
-            super::whir_stacked::emit_stacked_verify_chains(
-                b, &mut fork, &p.layout, &chains, &points, &values, None, &shape, &p.domain,
-            );
-        }
-        outputs.extend(walk.outputs.iter().copied());
-        if let Some(m) = marks.as_deref_mut() {
-            m.arena_ends.push(at);
-        }
-        super::verify_stamps::mark_part_end(b.instrs().len());
     }
+    Ok(walk.outputs.to_vec())
+}
 
+/// A leaf's tail after its groups: the sum of its shares `p · (1/q)`, less the
+/// COMMIT-bus target on the carrier, asserted zero when `closed`, then the
+/// publishes in `BlockLayout::child`'s order; the arena's length `at`.
+#[allow(clippy::too_many_arguments)]
+fn emit_leaf_tail(
+    b: &mut LfmBuilder,
+    plan: &WhirBlockPlan,
+    front: &LeafFront,
+    outputs: &[(Ext, Ext)],
+    carrier: bool,
+    closed: bool,
+    checks: LeafChecks,
+    at: u32,
+    marks: Option<&mut LeafMarks>,
+) {
+    let Front {
+        z, alpha, state, ..
+    } = &front.front;
+    let (z, alpha) = (*z, *alpha);
+    let arena = front.arena;
     // ---- 3. the leaf's share of the bus: Σ p/q, less the COMMIT-bus target on
     // the carrier (commits are indexed from 0 in a block).
     let mut sum: Option<Ext> = None;
     let inverse = plan.share_inverse;
-    for (p, q) in &outputs {
+    for (p, q) in outputs {
         let share = emit_share(b, *p, *q, inverse);
         sum = Some(match sum {
             None => share,
@@ -4052,7 +4112,6 @@ fn emit_leaf_over(
         b.public(sum.as_cell());
     }
     b.set_arena_len(arena, at);
-    Ok(())
 }
 
 // ================================ the arena ===============================

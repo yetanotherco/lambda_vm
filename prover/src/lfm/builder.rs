@@ -176,6 +176,43 @@ pub struct LfmBuilder {
     cap_tables: u32,
 }
 
+/// [`LfmBuilder::finish`]'s select pass over `instrs`, a whole program or a
+/// part of one: each select of which exactly one output is `unread` becomes
+/// the one-output select of the other ([`Instr::Mux`]). The caller decides
+/// that the pass applies (a lean program with lean compressions).
+pub(crate) fn one_output_selects(instrs: &mut [Instr], unread: impl Fn(Addr) -> bool) {
+    for instr in instrs {
+        if let Instr::Select {
+            bit,
+            out_l,
+            out_r,
+            in_l,
+            in_r,
+            ..
+        } = *instr
+        {
+            *instr = match (unread(out_l), unread(out_r)) {
+                (false, true) => Instr::Mux {
+                    bit,
+                    out: out_l,
+                    in_l,
+                    in_r,
+                    mult: 0,
+                },
+                // `out_r = bit ? in_l : in_r`: the same mux, arms swapped.
+                (true, false) => Instr::Mux {
+                    bit,
+                    out: out_r,
+                    in_l: in_r,
+                    in_r: in_l,
+                    mult: 0,
+                },
+                _ => continue,
+            };
+        }
+    }
+}
+
 impl LfmBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -989,37 +1026,9 @@ impl LfmBuilder {
         // program with lean compressions, whose lean tables carry it.
         if self.b3_lean() && self.instrs.iter().any(|i| matches!(i, Instr::B3l(_))) {
             let reads = &self.read_counts;
-            let unread = |a: Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
-            for instr in &mut self.instrs {
-                if let Instr::Select {
-                    bit,
-                    out_l,
-                    out_r,
-                    in_l,
-                    in_r,
-                    ..
-                } = *instr
-                {
-                    *instr = match (unread(out_l), unread(out_r)) {
-                        (false, true) => Instr::Mux {
-                            bit,
-                            out: out_l,
-                            in_l,
-                            in_r,
-                            mult: 0,
-                        },
-                        // `out_r = bit ? in_l : in_r`: the same mux, arms swapped.
-                        (true, false) => Instr::Mux {
-                            bit,
-                            out: out_r,
-                            in_l: in_r,
-                            in_r: in_l,
-                            mult: 0,
-                        },
-                        _ => continue,
-                    };
-                }
-            }
+            one_output_selects(&mut self.instrs, |a| {
+                reads.get(a.0 as usize).is_none_or(|&n| n == 0)
+            });
         }
         LfmProgramSource {
             instrs: self.instrs,
