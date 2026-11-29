@@ -2468,15 +2468,16 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
             hex(&a.program_id),
             roots.join(",")
         ));
-        // Level 1 digested (level 1 bound by evaluation): its identity holds
-        // no column, so its columns themselves, every value, are compared.
-        if index == 1 {
+        // Level 1 digested and the last level bound to the statement (level
+        // 1 bound by evaluation): their identities hold no column, so their
+        // columns themselves, every value, are compared.
+        {
             let digested = super::levels::build_level_bound(
                 super::b3l_wlfm_tests::honest(),
                 WlfmFamily::B3,
                 None,
                 true,
-                (LevelStop::DEFAULT, 1),
+                (LevelStop::DEFAULT, index),
                 DEFAULT_BLOCK_LAST,
                 Some([5u8; 32]),
             )
@@ -2491,7 +2492,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
                 }
             }
             line.push(format!(
-                "level 1 {:?} id {} columns {}",
+                "level {index} {:?} id {} columns {}",
                 d.prep,
                 hex(&d.program_id),
                 h.finalize().to_hex()

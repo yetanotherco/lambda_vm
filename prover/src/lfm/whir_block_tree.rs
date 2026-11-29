@@ -4183,7 +4183,9 @@ pub fn compressed_pipeline(prep: super::wlfm::WlfmPrep) -> u8 {
     match prep {
         super::wlfm::WlfmPrep::Stacked => PIPELINE_WHIR_COMPRESSED,
         super::wlfm::WlfmPrep::Evaluated => PIPELINE_WHIR_COMPRESSED_EVALUATED,
-        super::wlfm::WlfmPrep::Digested => PIPELINE_WHIR_COMPRESSED_NONE,
+        super::wlfm::WlfmPrep::Digested | super::wlfm::WlfmPrep::EvaluatedBound => {
+            PIPELINE_WHIR_COMPRESSED_NONE
+        }
     }
 }
 
@@ -4204,11 +4206,15 @@ pub fn compressed_pipeline_of(levers: super::wlfm::WlfmLevers) -> Result<u8, Str
         return match levers.prep {
             WlfmPrep::Stacked => Ok(PIPELINE_WHIR_COMPRESSED_FOLDS),
             WlfmPrep::Evaluated => Ok(PIPELINE_WHIR_COMPRESSED_FOLDS_EVALUATED),
-            WlfmPrep::Digested => Err("no compressed verifier takes a digested C1".into()),
+            WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
+                Err("no compressed verifier takes a bound C1".into())
+            }
         };
     }
     match (levers.prep, levers.final_poly, levers.fold) {
-        (WlfmPrep::Digested, _, _) => Err("no compressed verifier takes a digested C1".into()),
+        (WlfmPrep::Digested | WlfmPrep::EvaluatedBound, _, _) => {
+            Err("no compressed verifier takes a bound C1".into())
+        }
         (prep, FinalPoly::Off, None) => Ok(compressed_pipeline(prep)),
         (WlfmPrep::Stacked, FinalPoly::Vars(super::compress::COMPRESS_FINAL_VARS), None) => {
             Ok(PIPELINE_WHIR_COMPRESSED_FINAL)

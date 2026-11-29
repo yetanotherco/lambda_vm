@@ -186,7 +186,7 @@ fn child_frame(
             }
             check_bound(a)?;
         }
-        WlfmPrep::Evaluated => {
+        WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound => {
             return Err(
                 "a W-leg verifies a child whose columns are stacked or digested, not evaluated"
                     .into(),

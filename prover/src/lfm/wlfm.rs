@@ -230,13 +230,28 @@ pub enum WlfmPrep {
     /// [`Self::Evaluated`]. The identity is bound to the statement the
     /// program was derived from instead ([`WlfmArtifacts::bound`]).
     Digested,
+    /// [`Self::Evaluated`], its identity holding no column digest but the
+    /// statement the program was derived from ([`WlfmArtifacts::bound`]):
+    /// the host evaluates every column at its table's point itself, so the
+    /// identity need not hash them. Only for a proof whose verifier is the
+    /// host: the last level of a chain whose level 1 is digested.
+    EvaluatedBound,
 }
 
 impl WlfmPrep {
     /// Whether the verifier holds the columns and checks them at the tables'
     /// points ([`Self::Evaluated`], [`Self::Digested`]): no prepared stack.
     pub const fn is_evaluated(self) -> bool {
-        matches!(self, Self::Evaluated | Self::Digested)
+        matches!(
+            self,
+            Self::Evaluated | Self::Digested | Self::EvaluatedBound
+        )
+    }
+
+    /// Whether the identity is bound to a statement in place of the columns
+    /// ([`Self::Digested`], [`Self::EvaluatedBound`]).
+    pub const fn is_bound(self) -> bool {
+        matches!(self, Self::Digested | Self::EvaluatedBound)
     }
 }
 
@@ -1861,9 +1876,9 @@ impl WlfmPrebuild {
     /// in place of the columns, which the commit then settles. Refused for
     /// any other binding, and for a prebuild bound already.
     pub fn bind(&mut self, statement: Commitment) -> Result<(), String> {
-        if self.artifacts.prep != WlfmPrep::Digested {
+        if !self.artifacts.prep.is_bound() {
             return Err(format!(
-                "only a level whose columns its parent digests is bound to a statement, not one \
+                "only a level whose identity holds no column is bound to a statement, not one \
                  under {:?}",
                 self.artifacts.prep
             ));
@@ -2558,21 +2573,25 @@ pub fn check_evaluated(
     Ok(())
 }
 
-/// ⛔ THE BOUND RULE: a [`WlfmPrep::Digested`] program's identity holds no
-/// column and no root, so it must be bound to the statement it was derived
-/// from ([`WlfmArtifacts::bound`]) and carry no prepared stack; no other
-/// binding carries a statement. One rule for the commit and the verifier.
+/// ⛔ THE BOUND RULE: a [`WlfmPrep::Digested`] or [`WlfmPrep::EvaluatedBound`]
+/// program's identity holds no column and no root, so it must be bound to the
+/// statement it was derived from ([`WlfmArtifacts::bound`]) and carry no
+/// prepared stack; no other binding carries a statement. One rule for the
+/// commit and the verifier.
 pub fn check_bound(a: &WlfmArtifacts) -> Result<(), String> {
     match (a.prep, a.bound.is_some()) {
         (WlfmPrep::Digested, false) => {
             Err("a level whose columns its parent digests is bound to no statement".into())
         }
-        (WlfmPrep::Digested, true) if !a.stacks.is_empty() => {
-            Err("a level whose columns its parent digests carries prepared stacks".into())
+        (WlfmPrep::EvaluatedBound, false) => {
+            Err("a level whose identity holds no column is bound to no statement".into())
         }
-        (WlfmPrep::Digested, true) => Ok(()),
+        (prep, true) if prep.is_bound() && !a.stacks.is_empty() => {
+            Err("a level whose identity holds no column carries prepared stacks".into())
+        }
+        (prep, true) if prep.is_bound() => Ok(()),
         (prep, true) => Err(format!(
-            "a level under {prep:?} is bound to a statement: only a digested level is"
+            "a level under {prep:?} is bound to a statement: only a bound level is"
         )),
         (_, false) => Ok(()),
     }
@@ -2917,6 +2936,13 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     // ([`check_bound`] refuses a digested level bound to none).
     if a.prep == WlfmPrep::Digested {
         h.update(b"DIGESTED BOUND");
+        h.update(a.bound.unwrap_or_default());
+    }
+    // A last level the host evaluates whose level 1 is digested: no column
+    // digest either (the host evaluates every column at its point), the
+    // statement instead.
+    if a.prep == WlfmPrep::EvaluatedBound {
+        h.update(b"EVALUATED BOUND");
         h.update(a.bound.unwrap_or_default());
     }
     h.finalize().into()
@@ -3700,7 +3726,7 @@ fn verifier_frame_as(
             }
             check_coverage(&artifacts.counts, &artifacts.sizes, &plan)?;
         }
-        WlfmPrep::Evaluated | WlfmPrep::Digested => {
+        WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
             if !artifacts.stacks.is_empty() {
                 return Err("evaluated artifacts carry prepared stacks".into());
             }
@@ -3769,7 +3795,7 @@ pub(crate) fn verify_wlfm_with(
             WlfmPrep::Stacked => layout.statement_with_prepared_prefix(count),
             // The verifier's own columns: their count is the AIR's
             // (`check_evaluated`), and each is checked at the table's point.
-            WlfmPrep::Evaluated | WlfmPrep::Digested => {
+            WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => {
                 layout.statement_with_preprocessed(&artifacts.evaluated[t])
             }
         })

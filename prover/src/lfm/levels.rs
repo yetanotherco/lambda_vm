@@ -240,7 +240,7 @@ pub fn check_last_level_family(last: LastLevel, family: WlfmFamily) -> Result<()
 
 /// Whether level `index` is known to be the last before it is prepared:
 /// under [`LevelStop::Levels`] by its index; under [`LevelStop::Groups`] not
-/// until its group count is known ([`prepare_as_level`]).
+/// until its group count is known ([`prepare_as_level_bound`]).
 fn known_last(stop: LevelStop, index: usize) -> bool {
     match stop {
         LevelStop::Levels(_) => is_last_level(stop, index, usize::MAX),
@@ -248,13 +248,9 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
     }
 }
 
-/// Level `index`'s prebuild by `prepare` under the levers it proves at: as
-/// the last level when it is known to be ([`known_last`]), else every
-/// level's, prepared again under the last level's when its group count makes
-/// it the last ([`LevelStop::Groups`]; a group count does not depend on the
-/// levers, `block_groups` reads the shapes and the stack alone). Under
-/// [`LastLevel::OFF`] every level's levers are one, and nothing is
-/// prepared twice.
+/// Tests only: [`prepare_as_level_bound`] with no statement (the prepared
+/// binding).
+#[cfg(test)]
 pub(crate) fn prepare_as_level(
     stop: LevelStop,
     index: usize,
@@ -265,12 +261,22 @@ pub(crate) fn prepare_as_level(
     prepare_as_level_bound(stop, index, last, family, None, prepare)
 }
 
-/// [`prepare_as_level`], level 1 bound by evaluation when `bound` names the
-/// statement it is bound to (the plan's id, [`Level1Binding::Evaluated`]):
-/// level 1, when it is not the last, then proves under every level's levers
-/// with its columns digested ([`WlfmPrep::Digested`]), its prebuild bound to
-/// `bound` ([`WlfmPrebuild::bind`]). Every other level as
-/// [`prepare_as_level`].
+/// Level `index`'s prebuild by `prepare` under the levers it proves at: as
+/// the last level when it is known to be ([`known_last`]), else every
+/// level's, prepared again under the last level's when its group count makes
+/// it the last ([`LevelStop::Groups`]; a group count does not depend on the
+/// levers, `block_groups` reads the shapes and the stack alone). Under
+/// [`LastLevel::OFF`] every level's levers are one, and nothing is
+/// prepared twice.
+///
+/// When `bound` names a statement (the plan's id, under
+/// [`Level1Binding::Evaluated`]): level 1, when it is not the last, proves
+/// under every level's levers with its columns digested
+/// ([`WlfmPrep::Digested`]), and the last level, evaluated, has its identity
+/// bound to the statement in place of its columns
+/// ([`WlfmPrep::EvaluatedBound`]); each such prebuild is bound to `bound`
+/// ([`WlfmPrebuild::bind`]). With no statement, every level as the prepared
+/// binding proves it.
 pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
@@ -288,7 +294,16 @@ pub(crate) fn prepare_as_level_bound(
                 ..level_levers(family)
             }
         } else {
-            levers_for(family, last, is_last)
+            let levers = levers_for(family, last, is_last);
+            match levers.prep {
+                // The last level of a digested chain: the host evaluates its
+                // columns, and its identity is bound to the same statement.
+                WlfmPrep::Evaluated if bound.is_some() && is_last => WlfmLevers {
+                    prep: WlfmPrep::EvaluatedBound,
+                    ..levers
+                },
+                _ => levers,
+            }
         }
     };
     let pre = prepare(levers_at(known_last(stop, index)))?;
@@ -299,8 +314,8 @@ pub(crate) fn prepare_as_level_bound(
     } else {
         prepare(want)?
     };
-    if pre.artifacts().prep == WlfmPrep::Digested {
-        pre.bind(bound.ok_or("a digested level is bound to a statement")?)?;
+    if pre.artifacts().prep.is_bound() {
+        pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
     }
     Ok(pre)
 }
@@ -1696,7 +1711,9 @@ fn prepare_next(
 ) -> Result<PreparedNext, String> {
     let (program, marks) = next_program(&child)?;
     let rounds = child.artifacts.rounds;
-    let pre = prepare_as_level(stop, index, last, family, |levers| {
+    // A digested child's statement binds the next level's identity too.
+    let bound = child.artifacts.bound;
+    let pre = prepare_as_level_bound(stop, index, last, family, bound, |levers| {
         prepare_level_as(&program, levers, rounds)
     })?;
     Ok((program, pre, marks))
@@ -2301,7 +2318,7 @@ pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
 /// One level built from its program at [`LEVEL_RATE`], its chains under
 /// `rounds` ([`level_rounds`]), its prepared stacks committed on the host
 /// when `on_host`: level `at.1` of a chain stopping at `at.0`, under every
-/// level's levers, or `last`'s when it is the last ([`prepare_as_level`]).
+/// level's levers, or `last`'s when it is the last ([`prepare_as_level_bound`]).
 /// On the host (a verifier's derivation) its columns are built as
 /// [`super::wlfm::ColumnBuild::VERIFIER`] says, whatever the process's
 /// scheduling words; on the card as the process's words say. The same
@@ -2382,7 +2399,7 @@ fn stream_next_level(
 /// ([`next_beside`]): the program is made here, then the prebuild on a thread
 /// of its own while this one streams the execution ([`prepare_and_stream`]).
 /// The same program, prebuild and execution. Level `index` is prepared under
-/// the levers it proves at ([`prepare_as_level`]), as [`prepare_next`] does.
+/// the levers it proves at ([`prepare_as_level_bound`]), as [`prepare_next`] does.
 #[allow(clippy::too_many_arguments)]
 fn stream_next_level_beside(
     child: WlfmChild,
@@ -2397,8 +2414,10 @@ fn stream_next_level_beside(
 ) -> Result<StreamedNext, String> {
     let (program, marks) = next_program(&child)?;
     let rounds = child.artifacts.rounds;
+    // A digested child's statement binds the next level's identity too.
+    let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level(stop, index, last, family, |levers| {
+        prepare_as_level_bound(stop, index, last, family, bound, |levers| {
             prepare_level_as(&program, levers, rounds)
         })
     };
@@ -2682,13 +2701,14 @@ pub fn derive_levels_bound(
         bound_of(binding, plan),
     )?;
     let child = child_of(plan, &level1);
-    let level2 = build_level(
+    let level2 = build_level_bound(
         wlfm_leg_program(&child)?,
         family,
         child.artifacts.rounds,
         on_host,
         (stop, 2),
         last,
+        child.artifacts.bound,
     )?;
     Ok(vec![level1, level2])
 }
@@ -2719,7 +2739,7 @@ fn stamp_build(index: usize, build: &WlfmBuild, lap: &mut Lap) {
     let [tables, columns, third] = build.prepare_split();
     let third_name = match build.artifacts.prep {
         WlfmPrep::Stacked => "stacks",
-        WlfmPrep::Evaluated | WlfmPrep::Digested => "identity",
+        WlfmPrep::Evaluated | WlfmPrep::Digested | WlfmPrep::EvaluatedBound => "identity",
     };
     verify_stamps::stamp_part(&format!("level {index} tables"), tables);
     verify_stamps::stamp_part(&format!("level {index} columns"), columns);
@@ -3585,13 +3605,16 @@ pub(crate) fn verify_levels_digested(
     lap.stamp("free level 1");
     let program = wlfm_leg_program(&child)?;
     stamp_program(2, &mut lap);
-    let level2 = build_level(
+    // Level 2's identity is bound to the same statement: the host evaluates
+    // its columns itself.
+    let level2 = build_level_bound(
         program,
         family,
         child.artifacts.rounds,
         true,
         (stop, 2),
         last_level,
+        child.artifacts.bound,
     )?;
     stamp_build(2, &level2.build, &mut lap);
     verify_wlfm(&level2.build.artifacts, last, &last.public_words).map_err(|e| {

@@ -361,6 +361,74 @@ fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
     );
 }
 
+/// ★ A last level bound to a statement ([`WlfmPrep::EvaluatedBound`], the last
+/// level of a digested chain): its identity holds no column digest, so a
+/// forged program of the same shape bound to the same statement has the same
+/// identity, and the host's evaluation of its own columns at the tables'
+/// points is what refuses the forgery's proof. Its identity is another than
+/// the evaluated level's of the same program, and another statement gives
+/// another identity. Refused unbound, and refused by the leg as a child.
+#[test]
+fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
+    let _small = test_format::set(Some(12));
+    let bound_levers = WlfmLevers {
+        prep: WlfmPrep::EvaluatedBound,
+        ..WlfmLevers::with_family(WlfmFamily::B3)
+    };
+    let bound = |program: &LfmProgram, statement: [u8; 32]| -> WlfmBuild {
+        let mut pre = prepare_wlfm(program, HASHER, WlfmRate::Two, bound_levers)
+            .unwrap_or_else(|e| panic!("the bound prebuild: {e}"));
+        pre.bind(statement).expect("a bound prebuild binds");
+        pre.commit(StackPlace::Host)
+            .unwrap_or_else(|e| panic!("the bound build: {e}"))
+    };
+    let program = honest();
+    let build = bound(&program, STATEMENT);
+    assert!(build.artifacts.stacks.is_empty() && !build.artifacts.evaluated.is_empty());
+    let proof = prove(&program, &build);
+    verify_wlfm(&build.artifacts, &proof, &proof.public_words)
+        .unwrap_or_else(|e| panic!("the host verifies the bound level: {e}"));
+    let evaluated = prepare_wlfm(
+        &program,
+        HASHER,
+        WlfmRate::Two,
+        WlfmLevers {
+            prep: WlfmPrep::Evaluated,
+            ..WlfmLevers::with_family(WlfmFamily::B3)
+        },
+    )
+    .expect("prepared")
+    .commit(StackPlace::Host)
+    .expect("the evaluated build");
+    assert_ne!(evaluated.artifacts.program_id, build.artifacts.program_id);
+    assert_ne!(
+        bound(&program, [8u8; 32]).artifacts.program_id,
+        build.artifacts.program_id,
+        "the identity is the statement's"
+    );
+    let forged_program = forged();
+    let forged_build = bound(&forged_program, STATEMENT);
+    assert_eq!(
+        forged_build.artifacts.program_id, build.artifacts.program_id,
+        "a bound identity holds no column"
+    );
+    let forgery = prove(&forged_program, &forged_build);
+    verify_wlfm(&forged_build.artifacts, &forgery, &forgery.public_words)
+        .expect("the forgery verifies against its own columns");
+    let e = verify_wlfm(&build.artifacts, &forgery, &forgery.public_words)
+        .expect_err("the host's columns refuse the forgery");
+    println!("BOUND LAST LEVEL FORGERY REFUSED: {e}");
+
+    let pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, bound_levers).expect("prepared");
+    let e = pre
+        .commit(StackPlace::Host)
+        .err()
+        .expect("an unbound prebuild");
+    assert!(e.contains("bound to no statement"), "{e}");
+    let e = wlfm_leg_program(&child_of(&build, 4)).expect_err("a bound child");
+    assert!(e.contains("not evaluated"), "{e}");
+}
+
 /// ★ A version-2 last-level file round-trips its proof and its points; each
 /// binding's reader refuses the other's version by name.
 #[test]
