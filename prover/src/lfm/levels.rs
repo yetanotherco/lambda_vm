@@ -1385,6 +1385,12 @@ pub(crate) mod test_hooks {
         /// The verifier's host check of level 1's columns left out
         /// ([`super::verify_levels_digested`]).
         pub(crate) skip_digested_check: bool,
+        /// One cell of the prover's own level-1 columns changed before its
+        /// check of level 1's claims against them
+        /// ([`super::super::wlfm::check_claims_against_columns`]): the
+        /// prover's columns and its trace's prefix disagree, as under a fill
+        /// fault.
+        pub(crate) fault_level1_columns: bool,
     }
 
     std::thread_local! {
@@ -1392,6 +1398,7 @@ pub(crate) mod test_hooks {
             Cell::new(Hooks {
                 forge_level: None,
                 skip_digested_check: false,
+                fault_level1_columns: false,
             })
         };
     }
@@ -1432,6 +1439,16 @@ pub(crate) mod test_hooks {
         })
     }
 
+    /// One cell of level 1's columns changed in the prover this thread
+    /// calls, after level 1's prove and before the prover checks its claims
+    /// against them, until the guard drops.
+    pub(crate) fn fault_level1_columns() -> Guard {
+        set(Hooks {
+            fault_level1_columns: true,
+            ..get()
+        })
+    }
+
     /// What the levels' prover carries from its caller's thread onto its
     /// own: the caller's hooks and its leg digest fault.
     #[derive(Clone, Copy, Debug)]
@@ -1459,11 +1476,29 @@ pub(crate) mod test_hooks {
             self.digest != DigestFault::None
         }
 
+        /// Whether the caller faulted the prover's own level-1 columns.
+        pub(crate) fn faults_level1_columns(&self) -> bool {
+            self.hooks.fault_level1_columns
+        }
+
         /// Installed on the current thread (a driver's) until both guards
         /// drop.
         pub(crate) fn install(self) -> (Guard, DigestGuard) {
             (set(self.hooks), faults::set_digest(self.digest))
         }
+    }
+}
+
+/// Tests only: the first cell of the first non-empty column of `columns`
+/// moved by one.
+#[cfg(test)]
+fn corrupt_a_cell_for_test(
+    columns: &mut [Vec<multilinear::mle::Mle<crate::tables::types::GoldilocksField>>],
+) {
+    if let Some(column) = columns.iter_mut().flatten().next() {
+        let mut cells = column.evals().to_vec();
+        cells[0] += crate::tables::types::FE::one();
+        *column = multilinear::mle::Mle::new(cells).expect("a column of the same length");
     }
 }
 
@@ -5145,6 +5180,16 @@ pub fn prove_block_levels_bound(
         let claims = (binding == Level1Binding::Evaluated).then(|| {
             let shape = levels[0].build.artifacts.without_columns();
             let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);
+            // A test's fault in the prover's own columns, which the check
+            // must refuse.
+            #[cfg(test)]
+            let columns = match columns {
+                mut columns if carried.faults_level1_columns() => {
+                    corrupt_a_cell_for_test(&mut columns);
+                    columns
+                }
+                columns => columns,
+            };
             let proof = proved.clone();
             scope.spawn(move || {
                 let from = t0.elapsed().as_secs_f64();

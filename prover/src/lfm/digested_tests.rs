@@ -144,6 +144,87 @@ fn the_columns_digest_keeps_every_value_on_a_word_boundary() {
     assert_eq!(&table[12..], &0x0a0bu64.to_le_bytes());
 }
 
+/// ⛔ The emitter's alignment refusal: a BLAKE3 transcript stands on a 4-byte
+/// boundary after 0 and 4 constant bytes and off one after 3 (a felt
+/// sponge's always stands on one); a leg whose digest takes one constant
+/// byte more before its first table (a test's fault) is refused at emit time
+/// as reaching a point off a 4-byte boundary, and the leg as built emits.
+#[test]
+fn a_digest_reaching_a_point_off_a_word_boundary_is_refused_at_emit_time() {
+    use super::whir_transcript::WhirTranscript;
+    let mut b = wlfm_leg_builder(WlfmFamily::B3);
+    let mut t = WhirTranscript::for_builder(&mut b);
+    assert!(t.on_word_boundary(), "an empty segment");
+    t.absorb_const_bytes(&[1, 2, 3]);
+    assert!(!t.on_word_boundary(), "3 bytes in");
+    t.absorb_const_bytes(&[4]);
+    assert!(t.on_word_boundary(), "4 bytes in");
+    let mut p1 = wlfm_leg_builder(WlfmFamily::P1);
+    let mut felts = WhirTranscript::for_builder(&mut p1);
+    felts.absorb_const_bytes(&[1, 2, 3]);
+    assert!(felts.on_word_boundary(), "a felt sponge");
+
+    let _small = test_format::set(Some(12));
+    let build = digested(&honest(), WlfmRate::Two, STATEMENT);
+    let child = child_of(&build, 4);
+    let e = {
+        let _fault = faults::set_digest(faults::DigestFault::OddHead);
+        levels_leg_program(&child)
+    }
+    .expect_err("a digest off a word boundary");
+    assert!(e.contains("off a 4-byte boundary"), "{e}");
+    levels_leg_program(&child).expect("the leg as built");
+}
+
+/// ⛔ The test switches are thread-local: set on one thread (a level
+/// forged, the host's check left out, level 1's columns faulted, the leg's
+/// digest faulted), another thread sees none of them; the prover's carry
+/// installs the setting thread's on another and takes them away when its
+/// guards drop; and the setting thread's own go when theirs drop.
+#[test]
+fn the_test_switches_reach_no_other_thread_unless_carried() {
+    use super::levels::test_hooks::{self, Carried, Hooks};
+    let unset = || {
+        assert_eq!(test_hooks::get(), Hooks::default(), "hooks");
+        assert_eq!(faults::get_digest(), faults::DigestFault::None, "digest");
+    };
+    unset();
+    let carried = {
+        let _forge = test_hooks::forge_level(2);
+        let _skip = test_hooks::skip_digested_check();
+        let _columns = test_hooks::fault_level1_columns();
+        let _digest = faults::set_digest(faults::DigestFault::OmitColumn(1));
+        let set = Hooks {
+            forge_level: Some(2),
+            skip_digested_check: true,
+            fault_level1_columns: true,
+        };
+        assert_eq!(test_hooks::get(), set);
+        std::thread::scope(|scope| scope.spawn(unset).join()).expect("another thread");
+        let carried = Carried::capture();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    {
+                        let _on = carried.install();
+                        assert_eq!(test_hooks::get(), set, "carried hooks");
+                        assert_eq!(
+                            faults::get_digest(),
+                            faults::DigestFault::OmitColumn(1),
+                            "carried digest fault"
+                        );
+                    }
+                    unset();
+                })
+                .join()
+        })
+        .expect("a carried thread");
+        carried
+    };
+    unset();
+    assert!(carried.forges(2) && carried.faults_the_digest() && carried.faults_level1_columns());
+}
+
 /// Every column evaluated at a point by one pass against a split equality
 /// table is the column's multilinear extension there, at heights below,
 /// at and above the split.
@@ -993,6 +1074,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "let program = match test_hooks::get().forge_level",
             1,
         ),
+        ("levels.rs", src, "fn corrupt_a_cell_for_test(", 1),
+        ("levels.rs", src, "let columns = match columns {", 1),
         ("wlfm_leg.rs", LEG, "pub(crate) mod faults", 1),
         (
             "wlfm_leg.rs",

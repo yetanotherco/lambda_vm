@@ -1295,6 +1295,13 @@ const DIGEST_DIFFERS: &str = "the published columns digest differs";
 /// with instruction columns.
 const COUNT_DIFFERS: &str = "points for level 1's";
 
+/// The last proof's check refusing at the host's evaluation of the last
+/// level's own instruction columns (`check_preprocessed`).
+const LAST_COLUMNS_DIFFER: &str = "a proof made in another is refused): PreprocessedMismatch";
+
+/// The last proof's check refusing at the argue's GKR layers.
+const LAST_ARGUE_DIFFERS: &str = "a proof made in another is refused): LayerRelationMismatch";
+
 /// The binding check's length of a point against its table's height.
 const HEIGHT_DIFFERS: &str = "coordinates; the table is";
 
@@ -1318,6 +1325,9 @@ struct Change {
     /// (`wlfm_leg::faults::set_digest`); the prover's digest self-check is
     /// left out under it, so its file reaches the verifier.
     digest_fault: super::wlfm_leg::faults::DigestFault,
+    /// One cell of the prover's own level-1 columns changed before it checks
+    /// level 1's claims against them (`levels::test_hooks::fault_level1_columns`).
+    fault_level1_columns: bool,
 }
 
 impl Change {
@@ -1330,6 +1340,7 @@ impl Change {
             binding: DEFAULT_BLOCK_BINDING,
             forge_level: None,
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
+            fault_level1_columns: false,
         }
     }
 }
@@ -1441,8 +1452,8 @@ fn bins_25(c: &mut Change) {
 /// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
 /// share form, cap check and hash split, 15 chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
-/// prepared tables, 19 level 1's binding (its version, and a level or the
-/// leg's digest forged under it).
+/// prepared tables, 19 level 1's binding (its version, and under it a level
+/// forged, the leg's digest faulted, or the prover's own level-1 columns).
 const MUTANTS: &[Mutant] = &[
     Mutant {
         name: "control",
@@ -1521,8 +1532,8 @@ const MUTANTS: &[Mutant] = &[
     // `RefusedWithAndWithoutTheDigestCheck`: leaf order, round-0 trees, the
     // base's cap, the group size): refused first by the host's comparison of
     // level 1's columns, and with that comparison left out by the last
-    // proof's check (the prover's level 2 is not the one the verifier
-    // derives). The share form keeps level 2 too: the comparison alone
+    // proof's check, at the argue's GKR layers (the prover's level 2 is not
+    // the one the verifier derives). The share form keeps level 2 too: the comparison alone
     // refuses it (`share-division`).
     Mutant {
         name: "leaves-natural",
@@ -1534,7 +1545,10 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
             c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
         },
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_ARGUE_DIFFERS],
+        ),
     },
     Mutant {
         name: "trees-each",
@@ -1543,7 +1557,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_ARGUE_DIFFERS],
+        ),
     },
     Mutant {
         name: "first-fold-5",
@@ -1614,7 +1631,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
         change: |_| {},
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_ARGUE_DIFFERS],
+        ),
     },
     Mutant {
         name: "base-final-off",
@@ -1632,7 +1652,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group_polys = 3,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_ARGUE_DIFFERS],
+        ),
     },
     Mutant {
         name: "ladder-single",
@@ -1957,7 +1980,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_ARGUE_DIFFERS],
+        ),
     },
     Mutant {
         name: "zf-cap-off",
@@ -2130,7 +2156,20 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.forge_level = Some(2),
-        expect: Expect::Refused(&[DOES_NOT_VERIFY]),
+        expect: Expect::Refused(&[LAST_COLUMNS_DIFFER]),
+    },
+    // One cell of the prover's own level-1 columns changed after level 1's
+    // prove (its columns and its trace's prefix disagree, as under a fill
+    // fault): the prover's check of level 1's claims against its own columns
+    // refuses beside level 2, and no file is written.
+    Mutant {
+        name: "level1-columns-fault",
+        row: 19,
+        guest: ACCEPT_GUEST,
+        input: Input::None,
+        env: &[],
+        change: |c| c.fault_level1_columns = true,
+        expect: Expect::ProverRefuses(&["the proof's trace is not its program's"]),
     },
     // The prover's leg leaving the second table's last column out of its
     // digest: refused by the host's check of level 1's columns, and with that
@@ -2143,7 +2182,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.digest_fault = super::wlfm_leg::faults::DigestFault::OmitColumn(1),
-        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(
+            &[DIGEST_DIFFERS],
+            &[LAST_COLUMNS_DIFFER],
+        ),
     },
 ];
 
@@ -2268,8 +2310,11 @@ fn run_mutants(only: Option<Vec<String>>) {
                 "",
             ),
             Expect::Inert(why) => (got == "ACCEPTED", why),
+            // A prover that refuses writes no file.
             Expect::ProverRefuses(texts) => (
-                got.starts_with("PROVER REFUSED") && texts.iter().any(|t| got.contains(t)),
+                got.starts_with("PROVER REFUSED")
+                    && texts.iter().any(|t| got.contains(t))
+                    && !path.exists(),
                 "",
             ),
             Expect::RefusedByTheDigestCheck(texts) => (
@@ -2344,6 +2389,9 @@ fn a_default_block_mutant_in_its_own_process() {
         .store(c.level_rate_four, std::sync::atomic::Ordering::Relaxed);
     let _forgery = c.forge_level.map(super::levels::test_hooks::forge_level);
     let _digest = super::wlfm_leg::faults::set_digest(c.digest_fault);
+    let _columns = c
+        .fault_level1_columns
+        .then(super::levels::test_hooks::fault_level1_columns);
     let _last = super::last_level::set_last_level_for_test(c.last);
     let elf = crate::test_utils::asm_elf_bytes(m.guest);
     let input = m.input.bytes();

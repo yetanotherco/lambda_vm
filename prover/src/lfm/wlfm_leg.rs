@@ -575,6 +575,9 @@ fn emit_wlfm_leg_digesting(
                             values.pop();
                         }
                         D::WrongPoint(j) if j == k => point.reverse(),
+                        // One constant byte more before the first table's
+                        // head: every value after it off a 4-byte boundary.
+                        D::OddHead if k == 0 => d.absorb_const_bytes(&[0]),
                         D::SwapColumns(j) if j == k && values.len() >= 2 => values.swap(0, 1),
                         D::FreshValues => {
                             let arena = fresh_arena.ok_or("the fresh values' arena")?;
@@ -1047,6 +1050,10 @@ pub(crate) mod faults {
         /// arena, one word a value in the digest's order), not from the cells
         /// the walk checks: the leg digesting other cells than it checks.
         FreshValues,
+        /// One constant byte absorbed before the first table's head, so the
+        /// digest reaches its point off a 4-byte boundary (the emitter's
+        /// refusal).
+        OddHead,
     }
 
     // Thread-local, as the faults above: the levels' prover carries its
