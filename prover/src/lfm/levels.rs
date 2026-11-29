@@ -3649,9 +3649,46 @@ pub struct LevelClock {
     pub end: f64,
 }
 
+/// Under [`Level1Binding::Evaluated`], on the driver's clock: when the replay
+/// of level 1's proof that reads its points ran (beside level 2's prove),
+/// when level 2 ended, and the seconds of the prover's own check of the
+/// digest (after level 2, off the proving clock).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Level1PointsTimes {
+    pub replay_from: f64,
+    pub replay_to: f64,
+    pub level2_end: f64,
+    pub check: f64,
+}
+
+impl Level1PointsTimes {
+    /// The line the driver prints: both durations, and whether the replay
+    /// ended inside level 2's prove or past it (then on the run's wall).
+    pub fn line(&self) -> String {
+        let past = self.replay_to - self.level2_end;
+        format!(
+            "LEVELS LEVEL 1 POINTS: replay {:.3}s (from {:.3}s to {:.3}s) · level 2 ended at {:.3}s · \
+             replay {} · digest self-check {:.4}s after level 2 (off the proving clock)",
+            self.replay_to - self.replay_from,
+            self.replay_from,
+            self.replay_to,
+            self.level2_end,
+            if past <= 0.0 {
+                format!("ended {:.3}s inside level 2", -past)
+            } else {
+                format!("ended {past:.3}s PAST level 2's end")
+            },
+            self.check
+        )
+    }
+}
+
 /// What a levels run measured.
 #[derive(Clone, Debug, Default)]
 pub struct LevelsTimes {
+    /// Under [`Level1Binding::Evaluated`]: level 1's points' replay and the
+    /// prover's own digest check ([`Level1PointsTimes`]).
+    pub level1_points: Option<Level1PointsTimes>,
     /// Under [`STATEMENT_EARLY_ENV`], when the base's early statement came
     /// and what level 1 made of it ([`EarlyNote`]); `None` when none came.
     pub early: Option<EarlyNote>,
@@ -4774,7 +4811,8 @@ pub fn prove_block_levels_bound(
     let mut proofs: Vec<WlfmProof> = Vec::with_capacity(2);
     // Under the evaluation binding: each level-1 table's reduced claim, read
     // from level 1's proof beside level 2's prove.
-    let mut level1_claims: Option<Result<Vec<super::wlfm::ReducedPrefix>, String>> = None;
+    let mut level1_claims: Option<(Result<Vec<super::wlfm::ReducedPrefix>, String>, f64, f64)> =
+        None;
     // Read on the driver's thread (a test's override is that thread's).
     let stream_next_on = stream_next();
     std::thread::scope(|scope| -> Result<(), String> {
@@ -4960,7 +4998,11 @@ pub fn prove_block_levels_bound(
         let claims = (binding == Level1Binding::Evaluated).then(|| {
             let shape = levels[0].build.artifacts.without_columns();
             let proof = proved.clone();
-            scope.spawn(move || super::wlfm::wlfm_reduced_claims(&shape, &proof))
+            scope.spawn(move || {
+                let from = t0.elapsed().as_secs_f64();
+                let claims = super::wlfm::wlfm_reduced_claims(&shape, &proof);
+                (claims, from, t0.elapsed().as_secs_f64())
+            })
         });
         proofs.push(proved);
         times.levels.push(LevelClock {
@@ -5154,12 +5196,26 @@ pub fn prove_block_levels_bound(
     })?;
     let level1_points = match level1_claims {
         None => None,
-        Some(claims) => Some(level1_points_checked(
-            &levels[0].build.artifacts,
-            claims.map_err(|e| format!("level 1's claims: {e}"))?,
-            proofs.last().ok_or("no last level")?,
-            plan.top_layout().total(),
-        )?),
+        Some((claims, from, to)) => {
+            // After level 2's prove, off the proving clock: the prover's own
+            // digest of the replayed claims against level 2's words.
+            let t = std::time::Instant::now();
+            let points = level1_points_checked(
+                &levels[0].build.artifacts,
+                claims.map_err(|e| format!("level 1's claims: {e}"))?,
+                proofs.last().ok_or("no last level")?,
+                plan.top_layout().total(),
+            )?;
+            let stamp = Level1PointsTimes {
+                replay_from: from,
+                replay_to: to,
+                level2_end: times.levels.last().map_or(0.0, |l| l.end),
+                check: t.elapsed().as_secs_f64(),
+            };
+            eprintln!("{}", stamp.line());
+            times.level1_points = Some(stamp);
+            Some(points)
+        }
     };
     if let Some(r) = resident_now() {
         times.resident.push(("levels proved", r));
