@@ -6,6 +6,9 @@
 //! that decides every signature the call bails on in the guest.
 
 use crate::*;
+use k256::elliptic_curve::ops::{Invert, Reduce};
+use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, U256};
 
 /// `p`'s affine coordinates, big-endian (`p` is not the identity).
 fn affine_be(p: &AffinePoint) -> ([u8; 32], [u8; 32]) {

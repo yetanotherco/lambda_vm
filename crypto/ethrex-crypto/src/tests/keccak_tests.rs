@@ -2,6 +2,7 @@
 //! driving it with the trusted `keccak` crate's f1600 permutation and
 //! cross-checking against ethrex's reference `keccak_hash`.
 
+use crate::keccak256::keccak256_with_permute;
 use crate::*;
 
 /// Cross-check our sponge body against the trusted `keccak` crate's f1600.
