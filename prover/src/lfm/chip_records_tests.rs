@@ -457,3 +457,40 @@ fn a_forged_program_held_as_records_is_refused() {
     let proof = prove_wlfm_traces(&built, filled, false).expect("the forger's prover");
     assert!(verify_wlfm(&built.artifacts, &proof, &proof.public_words).is_err());
 }
+
+/// ★ Under chip records (the default holding), a forged program (another
+/// constant) proved against the honest EVALUATED build, the binding the last
+/// level takes, by a prover that does not check, is refused by the verifier;
+/// the honest program's records proof against the same build verifies. The
+/// stacked binding's refusals under records are
+/// [`a_forged_program_held_as_records_is_refused`] and
+/// [`a_forged_prefix_word_is_refused_by_the_prepared_opening`]; the proofs
+/// are the wide chips' bytes (`chips_as_records_prove_the_same_bytes`).
+#[test]
+fn a_forged_program_held_as_records_is_refused_by_the_evaluated_columns() {
+    use super::wlfm::{WlfmLevers, WlfmPrep, build_wlfm_under};
+    let _fast = test_format::set(Some(2));
+    let _on = test_format::set_chip_records(true);
+    let (honest, forged) = (every_chip(5, 9), every_chip(5, 10));
+    let records = |program: &LfmProgram| {
+        let filled = execute_and_fill_unmerged(program, &arenas(), HASHER).expect("executes");
+        assert!(filled.chips().is_some(), "the chips are held as records");
+        filled
+    };
+    let evaluated = build_wlfm_under(
+        &honest,
+        HASHER,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Evaluated),
+        false,
+    )
+    .expect("the evaluated build");
+    let good = prove_wlfm_traces(&evaluated, records(&honest), false).expect("the honest prove");
+    verify_wlfm(&evaluated.artifacts, &good, &good.public_words).expect("honest verifies");
+    let proof =
+        prove_wlfm_traces(&evaluated, records(&forged), false).expect("the forger's prover");
+    assert!(
+        verify_wlfm(&evaluated.artifacts, &proof, &proof.public_words).is_err(),
+        "the forged program's proof is refused against the evaluated build"
+    );
+}
