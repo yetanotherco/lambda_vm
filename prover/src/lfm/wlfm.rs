@@ -17,13 +17,19 @@
 //! - the **statement** ([`absorb_wlfm_statement`]), bound before any root;
 //! - the **identity** ([`wlfm_program_id`]), which folds every prepared root and
 //!   the chain format, so a parent that holds it as a constant pins the program
-//!   and the format it was proved under.
+//!   and the format it was proved under (under the digested and bound
+//!   bindings below it names a statement and a shape instead).
 //!
 //! A proof whose verifier is the host may bind the instruction columns by
 //! EVALUATION instead ([`WlfmPrep::Evaluated`]): the verifier holds the columns
 //! it derived and checks each prefix at its table's reduced point against the
 //! main opening, so no prepared stack is committed or opened. The prefix count
-//! is still the AIR's ([`check_evaluated`]).
+//! is still the AIR's ([`check_evaluated`]). Under [`WlfmPrep::Digested`] the
+//! proof's verifier is a parent level in-guest: it digests each table's point
+//! and claimed prefix values and publishes the digest, and the host compares
+//! it with its own columns at the points ([`check_digested`]). Either way the
+//! instruction columns are still committed and opened, as the leading columns
+//! of each table's trace; only the second, prepared commitment is gone.
 //!
 //! # ⛔ The preprocessed count comes from the AIR
 //!
@@ -2762,8 +2768,11 @@ pub fn check_digested(
     let digest = digested_columns_digest(a.family, &a.program_id, &entries)?;
     if digest_words(&digest).as_slice() != published {
         return Err(
-            "level 1's instruction columns at the file's points are not the ones the last level \
-             verified: the published columns digest differs"
+            "the published columns digest differs from the host's: level 1's instruction \
+             columns at the file's points, as this verifier derives them from the file's \
+             statement, are not the ones the last level verified (a level 1 other than the \
+             statement's program, or a statement other than the proved one: level 1's identity \
+             holds the statement's id, and this check runs before the last proof's)"
                 .into(),
         );
     }
@@ -3292,9 +3301,13 @@ fn prove_traces_under<H: WhirHash>(
         }
         // A table held as its records writes its prefix from them (a lean
         // round chunk's MU, TAG, RND, from each record's tag and the row): the
-        // check would fill it on the host, which the records exist to avoid,
-        // so the prepared opening is what binds it. (The host-against-card
-        // fill test and the proofs' byte equality check the fill.)
+        // check would fill it on the host, which the records exist to avoid.
+        // The verifier binds it (the prepared opening, or under the digested
+        // binding its host comparison at the table's point), and under the
+        // digested binding the levels' prover checks the proof's claimed
+        // values against its own columns after the prove
+        // ([`check_claims_against_columns`]). (The host-against-card fill test
+        // and the proofs' byte equality check the fill.)
         let t_check = std::time::Instant::now();
         if check_prefix
             && !table.is_records()
@@ -4056,8 +4069,11 @@ pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
 ///
 /// ★ The roots are all zero, and that is sound because the multilinear path
 /// never reads them: `TableLayout` takes the constraint program, the metadata
-/// and the bus interactions, and the preprocessed prefix is bound by the
-/// prepared stack instead. ⚠ So this set must never reach a STARK prover or
+/// and the bus interactions, and the preprocessed prefix is bound otherwise:
+/// by the prepared stack ([`WlfmPrep::Stacked`]), by the host's evaluation of
+/// its own columns ([`WlfmPrep::Evaluated`], [`WlfmPrep::EvaluatedBound`]), or
+/// by the host's comparison of its own columns with the parent's digest
+/// ([`WlfmPrep::Digested`], [`check_digested`]). ⚠ So this set must never reach a STARK prover or
 /// verifier, which is why it is built here and nowhere else. `options` is inert
 /// on this path (it only reaches the STARK context of each AIR).
 pub fn whir_lfm_airs(

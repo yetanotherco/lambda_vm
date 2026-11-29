@@ -92,9 +92,15 @@ pub const PREFIX_CHECK_ENV: &str = "LAMBDA_VM_LEVELS_PREFIX_CHECK";
 /// Whether the levels' prover runs its prefix self-check: in a debug build, or
 /// when [`PREFIX_CHECK_ENV`] says so; not in a release prove. It is the
 /// prover checking itself and nothing more. The verifier binds every table's
-/// preprocessed prefix through the prepared openings, so a prefix the check
-/// would have caught only makes a proof the verifier rejects, never one it
-/// accepts. Off, a release prove saves the check's pass over every prefix.
+/// preprocessed prefix itself: through the prepared openings under
+/// [`Level1Binding::Prepared`], through its host comparison of level 1's
+/// columns at their points ([`super::wlfm::check_digested`]) and its
+/// evaluation of the last level's own under [`Level1Binding::Evaluated`]. So a
+/// prefix the check would have caught only makes a proof the verifier
+/// rejects, never one it accepts. Off, a release prove saves the check's pass
+/// over every prefix; under the evaluation binding the prover still checks
+/// level 1's claimed prefix values against its own columns at their points,
+/// beside level 2 ([`super::wlfm::check_claims_against_columns`]).
 pub fn prefix_check() -> bool {
     if cfg!(debug_assertions) {
         return true;
@@ -125,20 +131,22 @@ pub enum Level1Binding {
     /// level 2 against the roots its program holds as constants, which the
     /// host recomputes by committing the columns itself.
     Prepared,
-    /// Level 1 commits no prepared stack ([`WlfmPrep::Digested`]): level 2
-    /// publishes a digest of each level-1 table's reduced point and its
-    /// prefix's claimed values after the block's words, the last level's file
-    /// carries the points, and the host evaluates its own derived columns at
-    /// them and compares ([`super::wlfm::check_digested`]). Two levels
-    /// ([`LevelStop::DEFAULT`]) under BLAKE3 alone ([`check_binding`]).
+    /// Level 1 commits no prepared stack ([`WlfmPrep::Digested`]); its
+    /// instruction columns are still committed, as the leading columns of
+    /// each table's trace, and opened in-guest by level 2 with the rest of the
+    /// trace. Level 2 publishes a digest of each level-1 table's reduced point
+    /// and its prefix's claimed values after the block's words, the last
+    /// level's file carries the points, and the host evaluates its own derived
+    /// columns at them and compares ([`super::wlfm::check_digested`]). Two
+    /// levels ([`LevelStop::DEFAULT`]) under BLAKE3 alone ([`check_binding`]).
     Evaluated,
 }
 
 /// ★ The binding the default block's entries name
 /// ([`prove_blake3_block_levels`], [`verify_blake3_block_levels_file`], the
 /// file [`blake3_block_last_level_file`] writes): the one place that selects
-/// it. Level 1 bound by evaluation: the default verifier commits nothing,
-/// and reads a version-2 last-level file.
+/// it. Level 1 bound by evaluation: the default verifier commits no prepared
+/// stack of its own, and reads a version-2 last-level file.
 pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
 
 /// Where `binding` is taken: [`Level1Binding::Evaluated`] under BLAKE3 at the
@@ -3626,12 +3634,19 @@ pub(crate) fn verify_levels_to(
 
 /// ★ The block's verifier over its last level with level 1 bound by
 /// evaluation ([`Level1Binding::Evaluated`]), against a plan the caller
-/// derived: level 1 derived on the host with its columns and no commit, the
-/// last proof's words cut into the block's and the columns digest, the
-/// digest checked against level 1's columns at the file's `points`
-/// ([`super::wlfm::check_digested`]), level 1 freed, then level 2 derived
-/// from level 1's shape, `last` verified against it and its words claiming
-/// the block. It trusts `plan`, so it is not a public entry.
+/// derived: level 1 derived on the host with its columns (and no prepared
+/// stack committed), the last proof's words cut into the block's and the
+/// columns digest, the digest checked against level 1's columns at the
+/// file's `points` ([`super::wlfm::check_digested`]), level 1 freed, then
+/// level 2 derived from level 1's shape, `last` verified against it and its
+/// words claiming the block. It trusts `plan`, so it is not a public entry.
+///
+/// ⚠ The order of the refusals: the comparison runs first, so that level 1's
+/// columns are freed before level 2 is derived. Level 1's identity holds the
+/// statement's id, so a file whose statement is not the proved one is
+/// refused by the comparison ("the published columns digest differs"),
+/// before the last proof's check or the claim check would see it; its text
+/// names both causes.
 pub(crate) fn verify_levels_digested(
     plan: &WhirBlockPlan,
     family: WlfmFamily,

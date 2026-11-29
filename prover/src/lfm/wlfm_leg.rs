@@ -24,24 +24,30 @@
 //! # ⛔ Every preprocessed prefix settled
 //!
 //! An in-guest table shape carries no preprocessed count, and the table walk's
-//! `PreprocessedRoute::None` checks nothing. So every LFM table's prefix is
-//! bound here only by its prepared stack's opening, and the leg refuses — at
-//! emit time — a child whose stacks do not settle each table's AIR count
-//! exactly ([`check_coverage`]). A child under [`WlfmPrep::Evaluated`] has no
-//! stacks at all and is refused: only the host can evaluate its columns.
+//! `PreprocessedRoute::None` checks nothing. So a stacked child's
+//! ([`WlfmPrep::Stacked`]) table prefixes are bound here only by their
+//! prepared stack's opening, and the leg refuses — at emit time — a child
+//! whose stacks do not settle each table's AIR count exactly
+//! ([`check_coverage`]). A digested child's are bound in-guest by nothing
+//! (below): only the host's comparison binds them. A child under
+//! [`WlfmPrep::Evaluated`] has no stacks at all and is refused: only the host
+//! can evaluate its columns.
 //!
 //! # A digested child
 //!
 //! A child under [`WlfmPrep::Digested`] has no stacks either, and its prefixes
-//! are checked nowhere in-guest: the leg absorbs, on a transcript of its own,
-//! every table with instruction columns (its index, height and column count,
-//! its reduced point, its prefix's claimed values, the cells the host's
-//! evaluated check reads) and the program publishes that transcript's state
-//! after the child's words ([`super::wlfm::digested_columns_digest`]). The host, which
-//! derived the child, evaluates its columns at the points the file carries
-//! and compares ([`super::wlfm::check_digested`]). Every such table is
+//! are checked nowhere in-guest (they are still committed and opened as the
+//! leading columns of each table's trace): the leg absorbs, on a transcript
+//! of its own, every table with instruction columns (its index, height and
+//! column count, its reduced point, its prefix's claimed values, the cells
+//! the walk checks) and the program publishes that transcript's state after
+//! the child's words ([`super::wlfm::digested_columns_digest`]). The host,
+//! which derived the child, evaluates its columns at the points the file
+//! carries and compares ([`super::wlfm::check_digested`]). Every such table is
 //! absorbed, in table order, with the child's identity first: the coverage
-//! the stacks' rule gives the stacked child.
+//! the stacks' rule gives the stacked child. Only the levels' leg program
+//! emits such a leg ([`levels_leg_program`]); every public entry refuses a
+//! digested child.
 //!
 //! # ⛔ Today's chains only
 //!

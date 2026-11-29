@@ -170,7 +170,8 @@ statement under the CLI's fixed BLAKE3 format. It evaluates the first level's
 instruction columns at the file's points and compares them with the digest the
 last proof publishes (no commitment is recomputed), verifies the last proof
 against the derived second program, checks the statement's claim, and prints
-the public output. A file whose last level is version 1 (made before the first
+the public output. The comparison runs first, so a file whose statement is not
+the one proved is refused there, as a columns digest that differs. A file whose last level is version 1 (made before the first
 level was bound by evaluation) is refused by name. `--time` prints one
 `VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on
 failure.
