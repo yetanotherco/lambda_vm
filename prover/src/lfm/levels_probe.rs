@@ -56,6 +56,32 @@ fn word(seed: u64, lanes_u32: bool) -> LfmWord {
     })
 }
 
+/// The stack cap a test lays the probe out under (`test_format::set_stack_log`)
+/// so that, at one stacked polynomial a group, it is two groups under the
+/// lean tables' cut (tables `[10, 3]`; one group `[13]` at two polynomials a
+/// group). At the default cap the probe fits one polynomial and is one group.
+/// The probe's helpers assert the count, so a change of shape cannot leave
+/// their tests on one group unseen ([`assert_probe_groups`]).
+pub(crate) const PROBE_STACK_LOG: usize = 21;
+
+/// ⛔ The probe's groups as its tests need them: two at one stacked
+/// polynomial a group (under [`PROBE_STACK_LOG`]), one at two.
+pub(crate) fn assert_probe_groups(sizes: &[usize]) {
+    match super::wlfm::test_format::group_polys() {
+        Some(1) => assert_eq!(
+            sizes.len(),
+            2,
+            "the probe at one polynomial a group: {sizes:?}"
+        ),
+        Some(2) => assert_eq!(
+            sizes.len(),
+            1,
+            "the probe at two polynomials a group: {sizes:?}"
+        ),
+        _ => {}
+    }
+}
+
 /// The program: `queries` queries, each a joint leaf (its values hinted, two
 /// felt words a block) and a path (each sibling hinted as two lane words),
 /// and `xalu` extension multiply-adds a compression over hinted extension

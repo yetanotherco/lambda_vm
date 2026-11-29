@@ -4921,7 +4921,7 @@ pub(crate) mod test_format {
         GroupPolysOverride(GROUP_POLYS.with(|c| c.replace(Some(polys))))
     }
 
-    pub(super) fn group_polys() -> Option<usize> {
+    pub(crate) fn group_polys() -> Option<usize> {
         GROUP_POLYS.with(Cell::get)
     }
 

@@ -6,8 +6,10 @@
 //! (`LfmAirs::air_refs` order), in this order:
 //!
 //! 1. `B3L_ROUND` chunks: the `7n` round rows (row `7k + r` is round `r` of
-//!    compression `k`) cut by [`super::blake3_lean::chunk_rows`] at
-//!    2^[`CHUNK_LOG`] rows, each chunk a power of two;
+//!    compression `k`) cut by [`super::blake3_lean::chunk_rows_tail`]: greedy
+//!    pieces of at most 2^[`CHUNK_LOG`] rows until fewer than 2^[`TAIL_LOG`]
+//!    are left, then one padded chunk of the next power of two (at least
+//!    2^[`MIN_CHUNK_LOG`]), each chunk a power of two;
 //! 2. `B3L_HEAD` chunks: the `n` head rows, cut the same way;
 //! 3. `B3L_XOR`, the fixed 2^16-row byte table every lookup closes against.
 //!
@@ -22,8 +24,9 @@
 //! (the program's `B3L_HEAD` group, [`super::layout::b3l`]), the round rows'
 //! `MU, TAG, RND` (a function of the compression count, derived here), and the
 //! byte table's five fixed columns (as `LFM_RANGE`'s fixed group is). The
-//! chunks are cut by a constant of the format ([`CHUNK_LOG`]), so a table's
-//! height is the verifier's, never a proof's.
+//! chunks are cut by constants of the format ([`CHUNK_LOG`],
+//! [`MUX_CHUNK_LOG`], [`MIN_CHUNK_LOG`], [`TAIL_LOG`]) from the program's own
+//! counts, so a table's height is the verifier's, never a proof's.
 //!
 //! The chain between a head row and its seven round rows is the round bus's
 //! `(tag, round)` tokens (`BusId::B3lRound`); rows meet only through them, so
@@ -78,7 +81,8 @@ pub const MUX_CHUNK_LOG: u32 = 22;
 /// ([`lean::chunk_rows_tail`]). The greedy pieces under it were tables of
 /// a few rows each, each costing its full width in claimed values in the
 /// argue and a table's verification in the level above; the folded tail pads
-/// fewer than 2^`TAIL_LOG` rows a family. The prover and the verifier cut
+/// at most 2^(`TAIL_LOG` − 1) − 1 rows a family (2,047; from 8 rows left up,
+/// fewer than it holds), and every chunk before it is full. The prover and the verifier cut
 /// every W-LFM program's lean tables from the program's own counts with this
 /// one constant ([`B3lShape::of_program`]); nothing reads it from a proof or
 /// the environment.
@@ -1736,15 +1740,16 @@ pub fn build_b3l_traces_prefilled(
     })
 }
 
-/// A TEST-ONLY override of the holding every lean fill on this thread takes.
-/// TEST-ONLY overrides of the tail rule's log, two of them:
-/// - a mutant's prover cuts its lean tables at another log (a prover-side
-///   constant moved, so its file is refused by the default verifier, which
-///   keeps [`super::TAIL_LOG`]): process wide, because every thread that cuts
-///   a shape (the levels' builds, the fills, the card's) must see it, and so
-///   settable only in a mutant's prover process of its own
-///   (`DEFAULT_BLOCK_CHILD=mutant`), never in the shared test process;
-/// - a fixture's thread keeps the greedy cut ([`greedy_on_this_thread`]).
+/// TEST-ONLY: the tail rule's log a mutant's prover cuts its lean tables
+/// with (a prover-side constant moved, so its file is refused by the default
+/// verifier, which keeps [`TAIL_LOG`]). Process wide, because every thread
+/// that cuts a shape (the levels' builds, the fills, the card's) must see it,
+/// and so settable only in a mutant's prover process of its own
+/// (`DEFAULT_BLOCK_CHILD=mutant`), never in the shared test process. Set by
+/// the mutant table's `tail_log` field through
+/// [`test_tail::set_in_a_mutant_process`]:
+/// no word, no argument; a production build has neither this module nor its
+/// read in [`tail_log`], which is the constant there.
 #[cfg(test)]
 pub(crate) mod test_tail {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1763,32 +1768,7 @@ pub(crate) mod test_tail {
         TAIL.store(t, Ordering::Relaxed);
     }
 
-    std::thread_local! {
-        static GREEDY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    }
-
-    /// The greedy cut (no tail rule) for every shape cut on THIS thread until
-    /// the guard drops: for a test fixture whose groups were laid out under
-    /// it (a level-shaped probe of two groups at one polynomial a group, which
-    /// the rule folds into fewer tables and one group). Thread-local: a
-    /// verifier or a prover on another thread keeps the format's rule.
-    pub(crate) fn greedy_on_this_thread() -> Greedy {
-        Greedy(GREEDY.with(|c| c.replace(true)))
-    }
-
-    /// Restores this thread's cut when dropped.
-    pub(crate) struct Greedy(bool);
-
-    impl Drop for Greedy {
-        fn drop(&mut self) {
-            GREEDY.with(|c| c.set(self.0));
-        }
-    }
-
     pub(super) fn get() -> Option<u32> {
-        if GREEDY.with(std::cell::Cell::get) {
-            return Some(0);
-        }
         match TAIL.load(Ordering::Relaxed) {
             UNSET => None,
             t => Some(t),
@@ -1796,6 +1776,7 @@ pub(crate) mod test_tail {
     }
 }
 
+/// A TEST-ONLY override of the holding every lean fill on this thread takes.
 #[cfg(test)]
 pub(crate) mod test_hold {
     use std::cell::Cell;

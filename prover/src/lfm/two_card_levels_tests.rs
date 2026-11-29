@@ -37,9 +37,9 @@ impl Drop for OnHost {
 fn proved(split_on_host: bool) -> (WlfmBuild, WlfmProof, Vec<(u8, usize)>) {
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     // Its prepared stacks retired, as level 1's are on a real block: a held
     // stack pins its group to card 0, a retired one does not.
     let built = build_wlfm_placed(
@@ -50,6 +50,7 @@ fn proved(split_on_host: bool) -> (WlfmBuild, WlfmProof, Vec<(u8, usize)>) {
         StackPlace::CardRetired,
     )
     .expect("the W-LFM build");
+    super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _on_host = OnHost;
     set_levels_split_on_host_for_test(split_on_host);
@@ -96,9 +97,9 @@ fn a_level_split_over_two_drivers_proves_the_same_bytes() {
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: a level of several groups to split.
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     // The second driver's count is the process's (a test beside this one may
     // split too): off is read from the stamps, on from the count's growth.
     let (_, one, one_groups) = proved(false);
@@ -130,9 +131,9 @@ fn a_level_group_from_the_second_driver_with_its_root_swapped_is_refused() {
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: a level of several groups to split.
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let (built, two, groups) = proved(true);
     let cards = cards(&groups);
     let first = first_roots(&built, &two, &groups);
@@ -172,9 +173,9 @@ fn a_level_proof_split_onto_the_second_card_with_a_root_swapped_is_refused() {
     let _restore = Restore;
     assert!(multilinear::gpu::reserve_budget() > 0, "needs a card");
     let _fast = test_format::set(Some(2));
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     // One stacked polynomial a group: a level of several groups to split.
     let _groups = test_format::set_group_polys(1);
     set_two_card_split_for_test(Some(TwoCardSplit::Off));
@@ -232,9 +233,9 @@ fn prove_split_on_host(
     }
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let built = build_wlfm_placed(
         &level,
         hasher,
@@ -243,6 +244,7 @@ fn prove_split_on_host(
         place,
     )
     .expect("the W-LFM build");
+    super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _restore = Restore;
     set_levels_split_on_host_for_test(true);
@@ -260,9 +262,9 @@ fn a_fault_on_either_driver_of_a_split_level_is_the_proves_error() {
     use stark::multilinear_block::OverlapFaults;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let (_, _, groups) = proved(true);
     let n = groups.len();
     assert!(
@@ -304,9 +306,9 @@ fn a_fault_on_either_driver_of_a_split_level_is_the_proves_error() {
 fn a_level_with_its_stacks_held_stays_on_card_0_under_the_split() {
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
     let built = build_wlfm_placed(
@@ -362,9 +364,9 @@ fn held_by_card(
 ) {
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let pre = super::wlfm::prepare_wlfm(
         &level,
         hasher,
@@ -376,6 +378,7 @@ fn held_by_card(
     let built = pre
         .commit_on(StackPlace::Card, cards.clone())
         .expect("the W-LFM build");
+    super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _on_host = OnHost;
     set_levels_split_on_host_for_test(split_on_host);
@@ -408,9 +411,9 @@ fn all_on_card_1(prices: &[u64]) -> Vec<u8> {
 fn stacks_held_by_card_split_the_level_with_the_same_bytes() {
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let (one_built, _, one, one_groups) = held_by_card(None, true);
     let one = one.expect("the held level proves");
     assert!(
@@ -443,9 +446,9 @@ fn stacks_held_by_card_split_the_level_with_the_same_bytes() {
 fn a_stack_held_on_card_1_without_the_split_is_a_clean_error() {
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let proved = std::panic::catch_unwind(|| held_by_card(Some(&by_price), false).2);
     match proved {
         Ok(Err(e)) => assert!(e.contains("second card"), "the error says why: {e}"),
@@ -471,9 +474,9 @@ fn a_second_card_fault_in_the_stack_commits_commits_them_on_card_0() {
     let _restore = Restore;
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let (one_built, _, one, _) = held_by_card(None, true);
     let one = one.expect("the held level proves");
     for at in [0usize, 1] {
@@ -535,9 +538,6 @@ fn assert_cuda_stack_fault_fallback(
 
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
     let prepare = || {
         prepare_wlfm(
             &level,
@@ -646,9 +646,9 @@ fn proved_on_lanes(
 ) -> (WlfmProof, Vec<(u8, u8)>) {
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let built = build_wlfm_placed(
         &level,
         hasher,
@@ -657,6 +657,7 @@ fn proved_on_lanes(
         place,
     )
     .expect("the W-LFM build");
+    super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _off = LanesOff;
     super::levels::set_commits_by_card_on_thread_for_test(lanes);
@@ -684,9 +685,9 @@ fn a_level_committed_on_two_lanes_proves_the_same_bytes() {
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: a level of several groups.
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     for place in [StackPlace::CardRetired, StackPlace::Card] {
         let (one, one_groups) = proved_on_lanes(place, None);
         let n = one_groups.len();
@@ -745,9 +746,9 @@ fn a_phase_a_fault_recovers_held_stacks_from_the_second_card() {
     let _restore = Restore;
     let _lanes = LanesOff;
     let _fast = test_format::set(Some(2));
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     assert!(crypto::grinding::deterministic());
     set_two_card_split_for_test(Some(TwoCardSplit::Off));

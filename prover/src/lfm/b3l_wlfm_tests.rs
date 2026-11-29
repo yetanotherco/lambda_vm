@@ -798,9 +798,9 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: every fixture spans several groups.
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let child_of = |build: &WlfmBuild, proof: &WlfmProof| WlfmChild {
         artifacts: build.artifacts.clone(),
         num_public_words: proof.public_words.len(),
@@ -868,9 +868,9 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
     use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_front, wlfm_leg_group};
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
     for family in [WlfmFamily::P1, WlfmFamily::B3] {
@@ -956,9 +956,9 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     use crate::hash_pin::{BlockFamily, ProofFamily};
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
-    // The probe's groups as it was laid out: its lean tables under
-    // the greedy cut (the tail rule folds them into one group).
-    let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+    // The probe at a stack of 2^21: two groups at one polynomial a group
+    // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
+    let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
     let levers = super::wlfm::WlfmLevers::with_family(family);
@@ -977,10 +977,10 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     let (tx, rx) = std::sync::mpsc::channel();
     let t0 = std::time::Instant::now();
     let (proof, streamed) = std::thread::scope(|scope| {
-        // The next level streams on a thread of its own: its fill keeps the
-        // probe's greedy cut too.
+        // The next level streams on a thread of its own, under the probe's
+        // stack too.
         let next = scope.spawn(|| {
-            let _greedy = super::b3l_tables::test_tail::greedy_on_this_thread();
+            let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
             stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0)
         });
         let front_sent = std::sync::atomic::AtomicBool::new(false);
@@ -1461,26 +1461,4 @@ fn a_padded_lean_rows_cells_are_bound_as_a_padding_rows_are() {
         }
     }
     assert!(wrong.is_empty(), "padding cells not as pinned: {wrong:?}");
-}
-
-/// The greedy cut a probe fixture keeps (`test_tail::greedy_on_this_thread`)
-/// is its thread's alone: under it this thread cuts the greedy pieces, another
-/// thread at the same time cuts under the format's rule, and once its guard
-/// drops this thread is back on the rule.
-#[test]
-fn the_greedy_fixture_cut_is_this_threads_alone() {
-    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, test_tail};
-    use super::blake3_lean::chunk_rows;
-    let n = 7_199usize;
-    let rule = B3lShape::of(n);
-    {
-        let _greedy = test_tail::greedy_on_this_thread();
-        let here = B3lShape::of(n);
-        assert_eq!(here.rounds, chunk_rows(7 * n, CHUNK_LOG, MIN_CHUNK_LOG));
-        assert_ne!(here, rule);
-        let there =
-            std::thread::scope(|s| s.spawn(|| B3lShape::of(n)).join()).expect("another thread");
-        assert_eq!(there, rule, "another thread keeps the rule");
-    }
-    assert_eq!(B3lShape::of(n), rule, "the guard dropped");
 }

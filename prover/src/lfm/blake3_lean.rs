@@ -1375,11 +1375,14 @@ pub fn invert_heads(rows: &mut [FE]) {
     }
 }
 
-/// Chunk sizes for `rows` round rows: the largest power of two at or under the
-/// remainder, capped at `2^max_log`; a remainder under `2^min_log` is padded up
-/// to it. So `7·N` rows split with no padding at all whenever `N`'s binary
-/// expansion allows (`7 · 2^k = 2^(k+2) + 2^(k+1) + 2^k`).
-pub fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
+/// TEST-ONLY (the probes and the tests of the tail rule): the greedy cut the
+/// tail rule replaced. Chunk sizes for `rows` round rows: the largest power
+/// of two at or under the remainder, capped at `2^max_log`; a remainder under
+/// `2^min_log` is padded up to it. No production code cuts a W-LFM program's
+/// lean tables with it: the format's cut is [`chunk_rows_tail`] under
+/// `b3l_tables::TAIL_LOG` (`b3l_tables::B3lShape`).
+#[cfg(test)]
+pub(crate) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
     let mut left = rows;
     let mut out = Vec::new();
     while left > 0 {
@@ -1391,12 +1394,14 @@ pub fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
     out
 }
 
-/// [`chunk_rows`] with its tail folded: once the rows left are under
-/// `2^tail_log`, ONE chunk of the next power of two at or above them (at
-/// least `2^min_log`, at most `2^max_log`), its rows past them padding, in
-/// place of the greedy pieces. So a family's tail is one table, at most
-/// `2^tail_log − 1` padding rows more than [`chunk_rows`] pads. A
-/// `tail_log` at or under `min_log` is [`chunk_rows`] exactly.
+/// The lean tables' cut: greedy pieces (the largest power of two at or under
+/// the rows left, capped at `2^max_log`) until the rows left are under
+/// `2^tail_log`, then ONE chunk of the next power of two at or above them (at
+/// least `2^min_log`, at most `2^max_log`), its rows past them padding. So a
+/// family's tail is one table; from 8 rows left up it pads fewer rows than it
+/// holds, at most `2^(tail_log − 1) − 1` (2,047 at a log of 12). A
+/// `tail_log` at or under `min_log` is the greedy cut exactly (a remainder
+/// under `2^min_log` padded to it).
 pub fn chunk_rows_tail(rows: usize, max_log: u32, min_log: u32, tail_log: u32) -> Vec<usize> {
     let mut left = rows;
     let mut out = Vec::new();
