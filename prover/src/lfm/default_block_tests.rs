@@ -2943,7 +2943,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
 }
 
 /// Instrument (box): the loop census of a real block's two levels
-/// ([`super::loop_census`]), from a default levels file
+/// ([`super::loop_census_tests`]), from a default levels file
 /// (`LOOP_CENSUS_FILE`, as `prove-block` writes it) and its ELF
 /// (`BLOCK_WHIR_ELF`): the verifier's plan from the file's statement, then
 /// each level emitted as the verifier emits it. Prints `LOOP CENSUS` lines.
@@ -2973,7 +2973,7 @@ fn the_loop_census_of_a_real_blocks_levels() {
         plan.num_groups(),
         crate::security_posture::name()
     );
-    for (level, census) in super::loop_census::census_levels(&plan).expect("both levels") {
+    for (level, census) in super::loop_census_tests::census_levels(&plan).expect("both levels") {
         println!("{}", census.line(level));
     }
 }

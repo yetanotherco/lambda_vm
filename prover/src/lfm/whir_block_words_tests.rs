@@ -3491,13 +3491,13 @@ fn the_census_cuts_level_1_at_its_front_and_each_group() {
 
 /// Instrument: the share of the fixture's level-1 and level-2 rows inside
 /// per-query loops and their distinct loop bodies
-/// ([`super::super::loop_census`]). Prints `LOOP CENSUS` lines; asserts only
+/// ([`super::super::loop_census_tests`]). Prints `LOOP CENSUS` lines; asserts only
 /// that the census is whole.
 #[test]
 #[ignore = "instrument: prints the loop census of the fixture's two levels"]
 fn the_fixtures_loop_census() {
     let plan = default_level_1_fixture_plan();
-    for census in super::super::loop_census::census_levels(&plan).expect("both levels") {
+    for census in super::super::loop_census_tests::census_levels(&plan).expect("both levels") {
         println!("{}", census.1.line(census.0));
     }
 }
