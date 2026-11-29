@@ -1076,14 +1076,21 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 }
 
 /// ★ Test 7: no emitter reads what it emitted. A part counted alone is its
-/// count in the whole program only if no emitter's output depends on the
-/// instructions before it; outside the test files, `instrs()` is read only
-/// where a part's rows are counted or a part's end is marked: the chip
-/// probe, the count pass, the leaf's marks and the chains' test marks.
+/// count in the whole program only if no emitter's output depends on what
+/// it emitted before; outside the test files, a builder's instructions,
+/// read counts, emitted count and next address are read only where a
+/// part's rows are counted or a part's end is marked: the chip probe, the
+/// count pass, the leaf's and the leg's marks, the chains' test marks and
+/// the fold pass's final address. Each use is counted per function, so a
+/// new one inside an allowed function moves the pin too.
+///
+/// A completeness aid, not a soundness check: every prediction the count
+/// pass makes is held to the fold pass before anything is accepted, so an
+/// emitter that broke this would refuse honest files, never accept others.
 #[test]
 fn no_emitter_reads_the_instructions_it_emitted() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lfm");
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found: std::collections::BTreeMap<(String, String, &str), usize> = Default::default();
     for entry in std::fs::read_dir(&root).expect("the lfm sources") {
         let path = entry.expect("an entry").path();
         let name = path
@@ -1095,37 +1102,52 @@ fn no_emitter_reads_the_instructions_it_emitted() {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("a source file");
-        for (at, _) in src.match_indices(".instrs()") {
-            // The function the read sits in: the last `fn ` before it.
-            let before = &src[..at];
-            let f = before
-                .rfind("fn ")
-                .map(|k| {
-                    before[k + 3..]
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .next()
-                        .unwrap_or("")
-                        .to_string()
-                })
-                .unwrap_or_default();
-            found.push((name.clone(), f));
+        for accessor in [".instrs()", ".read_counts()", ".emitted()", ".next_addr()"] {
+            for (at, _) in src.match_indices(accessor) {
+                // The function the use sits in: the last `fn ` before it.
+                let before = &src[..at];
+                let f = before
+                    .rfind("fn ")
+                    .map(|k| {
+                        before[k + 3..]
+                            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .next()
+                            .unwrap_or("")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                *found.entry((name.clone(), f, accessor)).or_insert(0) += 1;
+            }
         }
     }
-    found.sort();
-    found.dedup();
-    let allowed: Vec<(String, String)> = [
-        ("whir_block.rs", "chip_loads_by_emission"),
-        ("whir_block.rs", "count_closed_block_parts"),
-        ("whir_block.rs", "emit_leaf_over"),
-        ("whir_block.rs", "emit_leaf_tail"),
-        ("whir_chain.rs", "mark"),
+    let allowed: std::collections::BTreeMap<(String, String, &str), usize> = [
+        ("levels.rs", "level1_in_pieces", ".next_addr()", 1),
+        ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
+        ("whir_block.rs", "count_closed_block_parts", ".instrs()", 7),
+        (
+            "whir_block.rs",
+            "count_closed_block_parts",
+            ".next_addr()",
+            3,
+        ),
+        (
+            "whir_block.rs",
+            "count_closed_block_parts",
+            ".read_counts()",
+            4,
+        ),
+        ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
+        ("whir_block.rs", "emit_leaf_over", ".instrs()", 1),
+        ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
+        ("whir_chain.rs", "mark", ".instrs()", 1),
+        ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 2),
     ]
     .iter()
-    .map(|&(a, b)| (a.to_string(), b.to_string()))
+    .map(|&(file, f, a, n)| ((file.to_string(), f.to_string(), a), n))
     .collect();
     assert_eq!(
         found, allowed,
-        "the readers of `instrs()` outside the test files"
+        "the readers of a builder's emission outside the test files"
     );
 }
 
