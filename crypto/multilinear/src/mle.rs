@@ -216,8 +216,10 @@ impl<F: IsField + 'static> Mle<F> {
     }
 
     /// [`evaluate_in`](Self::evaluate_in) with the device never asked: the
-    /// oracle a device value is checked against, whatever the table's size.
-    pub(crate) fn evaluate_in_on_host<E>(
+    /// oracle a device value is checked against, whatever the table's size,
+    /// and a verifier's evaluation (`stark::multilinear_table`'s check of the
+    /// preprocessed columns), which takes no value from a card.
+    pub fn evaluate_in_on_host<E>(
         &self,
         point: &[FieldElement<E>],
     ) -> Result<FieldElement<E>, Error>

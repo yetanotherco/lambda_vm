@@ -1791,7 +1791,10 @@ where
                     index: source.column,
                     len: reduced.column_values.len(),
                 })?;
-        if column.evaluate_in(&reduced.point)? != *claimed {
+        // On the host, never the card: this is the check that binds a
+        // proof to its program's columns, and a verifier takes no value from
+        // a device (nor reads the card's switches).
+        if column.evaluate_in_on_host(&reduced.point)? != *claimed {
             return Err(MlError::EvaluationMismatch);
         }
     }
@@ -2528,6 +2531,29 @@ fn slot(slots: &[usize], column: usize) -> Result<usize, MlError> {
 mod tests {
     use super::*;
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+
+    /// ★ The verifier evaluates a table's preprocessed columns on the host:
+    /// `check_preprocessed` calls `Mle::evaluate_in_on_host`, which asks no
+    /// device, and not `Mle::evaluate_in`, which a `cuda` build sends to the
+    /// card above its size threshold (and which reads the card's switch,
+    /// `LAMBDA_VM_NO_GPU_MLE_EVAL`). Read from the source: no counter of card
+    /// calls exists to observe it.
+    #[test]
+    fn the_verifier_evaluates_the_preprocessed_columns_on_the_host() {
+        let src = include_str!("multilinear_table.rs");
+        let at = src
+            .find("pub(crate) fn check_preprocessed<")
+            .expect("check_preprocessed");
+        let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
+        assert!(
+            body.contains(".evaluate_in_on_host(&reduced.point)"),
+            "check_preprocessed evaluates on the host"
+        );
+        assert!(
+            !body.contains(".evaluate_in(&"),
+            "check_preprocessed asks no device"
+        );
+    }
     use math::field::{
         extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
         goldilocks::GoldilocksField as Fp,
