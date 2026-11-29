@@ -1315,15 +1315,24 @@ const COUNT_DIFFERS: &str = "points for level 1's";
 /// level's own instruction columns (`check_preprocessed`).
 const LAST_COLUMNS_DIFFER: &str = "a proof made in another is refused): PreprocessedMismatch";
 
-/// The last proof's check refusing a proof whose tables are not the last
-/// level's the verifier derives.
-const LAST_SHAPE_DIFFERS: &str = "a proof made in another is refused): ArgueShapeMismatch";
-
 /// The last proof's check refusing at the argue's GKR layers.
 const LAST_ARGUE_DIFFERS: &str = "a proof made in another is refused): LayerRelationMismatch";
 
 /// The binding check's length of a point against its table's height.
 const HEIGHT_DIFFERS: &str = "coordinates; the table is";
+
+/// The host's check of level 1 against the file's statement
+/// (`wlfm::check_digested`), by whichever of its three comparisons first
+/// sees a moved level 1: the count of points, a point's length, the digest.
+/// For a row on a guest whose trace moves with its build (its bytes depend
+/// on the directory it was compiled in): the same constant then changes
+/// level 1's table count on one build, a height or only its columns on
+/// another, so the row pins the check, not the comparison.
+const LEVEL1_HOST_CHECK: &[&str] = &[COUNT_DIFFERS, HEIGHT_DIFFERS, DIGEST_DIFFERS];
+
+/// The statement's own check of its table count against its heights, with
+/// no count named (they are the guest's).
+const STATEMENT_COUNTS_DIFFER: &str = "InvalidTableCounts(\"the statement implies ";
 
 /// What a prover moves off the default block: its format, the chain's stop,
 /// the last level's format (written in the file under its own code, and a
@@ -1352,12 +1361,6 @@ struct Change {
     /// (`b3l_tables::TAIL_LOG`) in the prover alone (0: the greedy cut before
     /// the rule), `b3l_tables::test_tail`.
     tail_log: Option<u32>,
-    /// Under `tail_log`: the levels (from 1) whose lean cut moves, from the
-    /// level programs' own row counts ([`lean_tail_moves`]); the child
-    /// asserts them, so a tail row cannot go vacuous (its file honest) or
-    /// change owner (level 1 moving: the points' count; level 2 alone: the
-    /// last proof's check) unseen.
-    tail_moves: &'static [usize],
     /// The last-level file's version byte written in place of the binding's
     /// (`None`: the binding's own, which the child asserts).
     file_version: Option<u8>,
@@ -1375,7 +1378,6 @@ impl Change {
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
             fault_level1_columns: false,
             tail_log: None,
-            tail_moves: &[],
             file_version: None,
         }
     }
@@ -1392,7 +1394,7 @@ const TAIL_MOVES: &str = "LEAN TAIL MOVES";
 /// (two tables in place of one); at 13 when its rows mod 2^13 are in
 /// 4,097..=8,191 (one in place of two). Empty: the mutant's file is honest.
 fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'static str)> {
-    use super::b3l_tables::{CHUNK_LOG, MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
+    use super::b3l_tables::{LeanFamily, MIN_CHUNK_LOG, TAIL_LOG};
     use super::blake3_lean::{ROUNDS, chunk_rows_tail};
     let mut moves = Vec::new();
     for (k, level) in run.levels.iter().enumerate() {
@@ -1401,17 +1403,20 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
         if n == 0 {
             continue;
         }
-        for (family, rows, cap) in [
-            ("rounds", ROUNDS * n, CHUNK_LOG),
-            ("heads", n, CHUNK_LOG),
-            ("muxes", g.mux.real_rows, MUX_CHUNK_LOG),
-            ("caps", g.cap.real_rows, MUX_CHUNK_LOG),
-            ("cap reads", g.cap_read.real_rows, MUX_CHUNK_LOG),
+        for (family, name, rows) in [
+            (LeanFamily::Rounds, "rounds", ROUNDS * n),
+            (LeanFamily::Heads, "heads", n),
+            (LeanFamily::Muxes, "muxes", g.mux.real_rows),
+            (LeanFamily::Caps, "caps", g.cap.real_rows),
+            (LeanFamily::CapReads, "cap reads", g.cap_read.real_rows),
         ] {
+            // Both cuts at explicit logs: in this process `B3lShape::cut`
+            // takes the mutant's.
+            let cap = family.chunk_log();
             let format = chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, TAIL_LOG);
             let moved = chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, t);
             println!(
-                "LEAN TAIL {t}: level {} {family}: {rows} rows ({} mod 2^12, {} mod 2^13), {} \
+                "LEAN TAIL {t}: level {} {name}: {rows} rows ({} mod 2^12, {} mod 2^13), {} \
                  tables at {TAIL_LOG}, {} at {t}",
                 k + 1,
                 rows % (1 << 12),
@@ -1420,7 +1425,7 @@ fn lean_tail_moves(run: &super::levels::LevelsRun, t: u32) -> Vec<(usize, &'stat
                 moved.len()
             );
             if format != moved {
-                moves.push((k + 1, family));
+                moves.push((k + 1, name));
             }
         }
     }
@@ -1449,6 +1454,12 @@ enum Expect {
     /// host's check of level 1's columns left out refused again, its text
     /// holding one of the second: two checks refuse it, each on its own.
     RefusedWithAndWithoutTheDigestCheck(&'static [&'static str], &'static [&'static str]),
+    /// A tail row: refused by the owner of the levels its child measured
+    /// moving (`TAIL_MOVES`): level 1 moving, the points' count (a different
+    /// cut never ties on a level's table count, and every lean table has
+    /// fixed columns); level 2 alone, the last proof's check (whichever of
+    /// its shape checks comes first). No measured line: never matched.
+    RefusedByTheMovedLevels,
 }
 
 /// A guest's private input.
@@ -1818,7 +1829,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_21,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(LEVEL1_HOST_CHECK),
     },
     Mutant {
         name: "bins-25-1m",
@@ -1827,7 +1838,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: bins_25,
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(LEVEL1_HOST_CHECK),
     },
     Mutant {
         name: "control-keccak256",
@@ -1863,7 +1874,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.ecdas = crate::tables::ecdas::EcdasForm::Bytes,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(LEVEL1_HOST_CHECK),
     },
     Mutant {
         name: "control-page-runs",
@@ -2054,7 +2065,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_stack =
                 multilinear::whir_chain::StackVars::new(22).expect("a stack of 22")
         },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        expect: Expect::Refused(LEVEL1_HOST_CHECK),
     },
     Mutant {
         name: "group-per-poly",
@@ -2170,7 +2181,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: pack_off,
-        expect: Expect::Refused(&[DIGEST_DIFFERS]),
+        expect: Expect::Refused(LEVEL1_HOST_CHECK),
     },
     Mutant {
         name: "control-page-runs-32",
@@ -2188,7 +2199,9 @@ const MUTANTS: &[Mutant] = &[
         input: Input::ThirtyTwoPages,
         env: &[],
         change: |c| c.format.page_run_log2 = 5,
-        expect: Expect::Refused(&["the statement implies 23 tables and states 22 heights"]),
+        // The statement's table count against its heights, whatever the
+        // counts: they are the guest's pages, which move with its build.
+        expect: Expect::Refused(&[STATEMENT_COUNTS_DIFFER]),
     },
     Mutant {
         name: "level1-prepared",
@@ -2244,24 +2257,22 @@ const MUTANTS: &[Mutant] = &[
     // The lean tables cut by another tail rule in the prover: the greedy cut
     // before the rule (0), and the rule one log under the format's and one
     // and two over, each file in today's version (3), so only its cut
-    // differs. The child asserts the levels whose cut moves (`tail_moves`,
-    // from the programs' row counts, each printed): level 1 moving, its
-    // points' count refuses the file; level 2 alone, the last proof's check
-    // refuses its tables. This guest's level 1 (26,628 round rows, 3,804
-    // heads, 9,881 selects) has its rounds' 2,052 mod 2^12 in 11's window
-    // (2,049..=4,095), no family in 13's (4,097..=8,191 mod 2^13: 2,052,
-    // 3,804, 1,689), and its rounds' 10,244 mod 2^14 in 14's.
+    // differs. The child measures, from the level programs' own row counts,
+    // the levels whose cut moves (each family printed) and refuses to hand
+    // over a vacuous row (no level moves: an honest file); the owner follows
+    // from them (`Expect::RefusedByTheMovedLevels`), so no row depends on
+    // the counts of one build of the guest. On the reference guest (level 1:
+    // 26,628 round rows, 3,804 heads, 9,881 selects) levels 1 and 2 move at
+    // 0, 11 and 14 (the points' count refuses) and level 2 alone at 13 (no
+    // level-1 family in 4,097..=8,191 mod 2^13: the last proof's check).
     Mutant {
         name: "lean-tail-greedy",
         row: 20,
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| {
-            c.tail_log = Some(0);
-            c.tail_moves = &[1, 2];
-        },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        change: |c| c.tail_log = Some(0),
+        expect: Expect::RefusedByTheMovedLevels,
     },
     Mutant {
         name: "lean-tail-11",
@@ -2269,11 +2280,8 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| {
-            c.tail_log = Some(11);
-            c.tail_moves = &[1, 2];
-        },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        change: |c| c.tail_log = Some(11),
+        expect: Expect::RefusedByTheMovedLevels,
     },
     Mutant {
         name: "lean-tail-13",
@@ -2281,11 +2289,8 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| {
-            c.tail_log = Some(13);
-            c.tail_moves = &[2];
-        },
-        expect: Expect::Refused(&[LAST_SHAPE_DIFFERS]),
+        change: |c| c.tail_log = Some(13),
+        expect: Expect::RefusedByTheMovedLevels,
     },
     Mutant {
         name: "lean-tail-14",
@@ -2293,11 +2298,8 @@ const MUTANTS: &[Mutant] = &[
         guest: ACCEPT_GUEST,
         input: Input::None,
         env: &[],
-        change: |c| {
-            c.tail_log = Some(14);
-            c.tail_moves = &[1, 2];
-        },
-        expect: Expect::Refused(&[COUNT_DIFFERS]),
+        change: |c| c.tail_log = Some(14),
+        expect: Expect::RefusedByTheMovedLevels,
     },
     // A file as a prover before the tail rule writes it: the greedy cut in
     // the retired version 2, refused by name before anything is derived.
@@ -2309,7 +2311,6 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| {
             c.tail_log = Some(0);
-            c.tail_moves = &[1, 2];
             c.file_version = Some(2);
         },
         expect: Expect::Refused(&["last-level file version 2, this verifier reads 3"]),
@@ -2457,36 +2458,22 @@ fn run_mutants(only: Option<Vec<String>>) {
             check(&path)
         });
         let verify_secs = t.elapsed().as_secs_f64();
-        // A tail row at the production posture: the owner of the levels its
-        // child measured (level 1 moving: the points' count, since a
-        // different cut never ties on a level's table count; level 2 alone:
-        // the last proof's check, whichever of its shape checks comes first).
-        let tail_owner = {
-            let mut c = Change::none();
-            (m.change)(&mut c);
-            let level_1 = stdout
-                .lines()
-                .find(|l| l.starts_with(TAIL_MOVES))
-                .map(|l| l.contains(": [1"));
-            match (c.tail_log, c.file_version, level_1) {
-                (Some(_), None, Some(true)) if !crate::security_posture::TEST_POSTURE => {
-                    Some(Expect::Refused(&[COUNT_DIFFERS]))
-                }
-                (Some(_), None, Some(false)) if !crate::security_posture::TEST_POSTURE => {
-                    Some(Expect::Refused(&[DOES_NOT_VERIFY]))
-                }
-                _ => None,
-            }
-        };
-        let want = match (tail_owner, m.expect) {
-            (Some(owner), _) => owner,
-            (None, Expect::RefusedAtProduction(_, why))
-                if crate::security_posture::TEST_POSTURE =>
-            {
+        // The levels a tail row's child measured moving: level 1 among them.
+        let level_1_moved = stdout
+            .lines()
+            .find(|l| l.starts_with(TAIL_MOVES))
+            .map(|l| l.contains(": [1"));
+        let want = match m.expect {
+            Expect::RefusedAtProduction(_, why) if crate::security_posture::TEST_POSTURE => {
                 Expect::Inert(why)
             }
-            (None, Expect::RefusedAtProduction(texts, _)) => Expect::Refused(texts),
-            (None, other) => other,
+            Expect::RefusedAtProduction(texts, _) => Expect::Refused(texts),
+            Expect::RefusedByTheMovedLevels => match level_1_moved {
+                Some(true) => Expect::Refused(&[COUNT_DIFFERS]),
+                Some(false) => Expect::Refused(&[DOES_NOT_VERIFY]),
+                None => Expect::Refused(&[]),
+            },
+            other => other,
         };
         let (matched, reason) = match want {
             Expect::Refused(texts) => (
@@ -2515,7 +2502,9 @@ fn run_mutants(only: Option<Vec<String>>) {
                     }),
                 "",
             ),
-            Expect::RefusedAtProduction(..) => unreachable!("resolved above"),
+            Expect::RefusedAtProduction(..) | Expect::RefusedByTheMovedLevels => {
+                unreachable!("resolved above")
+            }
         };
         let matched = matched
             && forged_got
@@ -2577,10 +2566,6 @@ fn a_default_block_mutant_in_its_own_process() {
         .fault_level1_columns
         .then(super::levels::test_hooks::fault_level1_columns);
     if let Some(t) = c.tail_log {
-        assert!(
-            !c.tail_moves.is_empty(),
-            "{name}: a tail row names its moving levels"
-        );
         super::b3l_tables::test_tail::set_in_a_mutant_process(t);
     }
     let _last = super::last_level::set_last_level_for_test(c.last);
@@ -2607,22 +2592,13 @@ fn a_default_block_mutant_in_its_own_process() {
         let mut levels: Vec<usize> = moves.iter().map(|&(k, _)| k).collect();
         levels.dedup();
         println!("{TAIL_MOVES} {t}: {levels:?}");
-        // Not "PROVER REFUSED": a row whose cut no longer moves where it is
-        // pinned fails as the child's own failure, never as a verdict. At
-        // the production posture the levels' counts are another block's:
-        // the row must move some level, and its owner follows from which
-        // (`run_mutants`).
-        if crate::security_posture::TEST_POSTURE {
-            assert_eq!(
-                levels, c.tail_moves,
-                "{name}: the levels whose lean cut moves at {t} ({moves:?})"
-            );
-        } else {
-            assert!(
-                !levels.is_empty(),
-                "{name}: no level's lean cut moves at {t}: the row is vacuous"
-            );
-        }
+        // Not "PROVER REFUSED": a vacuous row (no level's cut moves, so its
+        // file is an honest one) fails as the child's own failure, never as a
+        // verdict; the owner follows from the levels (`run_mutants`).
+        assert!(
+            !levels.is_empty(),
+            "{name}: no level's lean cut moves at {t}: the row is vacuous"
+        );
     }
     let last = run.proofs.last().expect("a last level");
     let last_level = match (c.binding, run.level1_points.as_deref()) {
