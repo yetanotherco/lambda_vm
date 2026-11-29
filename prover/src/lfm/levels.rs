@@ -248,6 +248,37 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
     }
 }
 
+/// The levers level `index` proves under, the last when `is_last`, when its
+/// chain is bound to a statement (`bound`, [`Level1Binding::Evaluated`]):
+/// level 1, when it is not the last, every level's levers with its columns
+/// digested ([`WlfmPrep::Digested`]); the last, evaluated, its identity bound
+/// in place of its columns ([`WlfmPrep::EvaluatedBound`]); otherwise
+/// [`levers_for`]'s. Unbound, [`levers_for`]'s.
+pub(crate) fn levers_bound(
+    family: WlfmFamily,
+    last: LastLevel,
+    bound: bool,
+    index: usize,
+    is_last: bool,
+) -> WlfmLevers {
+    if bound && index == 1 && !is_last {
+        return WlfmLevers {
+            prep: WlfmPrep::Digested,
+            ..level_levers(family)
+        };
+    }
+    let levers = levers_for(family, last, is_last);
+    match levers.prep {
+        // The last level of a digested chain: the host evaluates its
+        // columns, and its identity is bound to the same statement.
+        WlfmPrep::Evaluated if bound && is_last => WlfmLevers {
+            prep: WlfmPrep::EvaluatedBound,
+            ..levers
+        },
+        _ => levers,
+    }
+}
+
 /// Tests only: [`prepare_as_level_bound`] with no statement (the prepared
 /// binding).
 #[cfg(test)]
@@ -286,26 +317,7 @@ pub(crate) fn prepare_as_level_bound(
     prepare: impl Fn(WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_family(last, family)?;
-    let digested = bound.is_some() && index == 1;
-    let levers_at = |is_last: bool| {
-        if digested && !is_last {
-            WlfmLevers {
-                prep: WlfmPrep::Digested,
-                ..level_levers(family)
-            }
-        } else {
-            let levers = levers_for(family, last, is_last);
-            match levers.prep {
-                // The last level of a digested chain: the host evaluates its
-                // columns, and its identity is bound to the same statement.
-                WlfmPrep::Evaluated if bound.is_some() && is_last => WlfmLevers {
-                    prep: WlfmPrep::EvaluatedBound,
-                    ..levers
-                },
-                _ => levers,
-            }
-        }
-    };
+    let levers_at = |is_last: bool| levers_bound(family, last, bound.is_some(), index, is_last);
     let pre = prepare(levers_at(known_last(stop, index)))?;
     let a = pre.artifacts();
     let want = levers_at(is_last_level(stop, index, a.sizes.len()));
@@ -3241,13 +3253,17 @@ fn verify_block_levels_pinned_digested(
     check_last_level_family(last_level, family)?;
     check_binding(Level1Binding::Evaluated, family, stop)?;
     lap.stamp("format check");
-    let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
-    stamp_plan(lap.take());
-    let verdict = verify_levels_digested(&plan, family, stop, last_level, last, points);
-    lap.take();
-    drop(plan);
-    lap.stamp("free plan");
-    verdict
+    // As the prepared binding's body: a statement that makes the derivation
+    // panic is refused, not a crash of the verifier.
+    refuse_a_panic(|| {
+        let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
+        stamp_plan(lap.take());
+        let verdict = verify_levels_digested(&plan, family, stop, last_level, last, points);
+        lap.take();
+        drop(plan);
+        lap.stamp("free plan");
+        verdict
+    })
 }
 
 /// The verifier's level plan, just derived in `secs`, stamped by part

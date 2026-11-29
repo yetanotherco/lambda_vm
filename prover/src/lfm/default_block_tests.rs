@@ -333,10 +333,39 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     }
     assert_eq!(levers[0], LEVEL_LEVERS, "every level's levers");
     assert_eq!(levers[1], LAST_LEVEL_LEVERS, "the last level's levers");
+    // What the default block proves under its binding: level 1 digested, the
+    // last level's identity bound to the block (the chain configs are the
+    // ones above: a config reads no binding).
+    let bound = |index, is_last| {
+        format!(
+            "{:?}",
+            super::levels::levers_bound(
+                WlfmFamily::B3,
+                DEFAULT_BLOCK_LAST,
+                DEFAULT_BLOCK_BINDING == Level1Binding::Evaluated,
+                index,
+                is_last
+            )
+        )
+    };
+    assert_eq!(bound(1, false), LEVEL_1_BOUND_LEVERS, "level 1's levers");
+    assert_eq!(
+        bound(2, true),
+        LAST_LEVEL_BOUND_LEVERS,
+        "the last level's levers"
+    );
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
 const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, grind: None, family: B3 }";
+
+/// Level 1's levers under the default block's binding, as `Debug` prints them.
+const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
+     first_fold: None, grind: None, family: B3 }";
+
+/// The last level's levers under the default block's binding.
+const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
+     fold: None, first_fold: Some(4), grind: None, family: B3 }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
