@@ -671,20 +671,82 @@ fn be_small(low: u8) -> [u8; 32] {
     value
 }
 
+/// A 32-byte value from 64 hex digits.
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex");
+    }
+    out
+}
+
+/// The curve order N, big-endian.
+const ORDER_BE: &str = "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+
+/// A fixed valid signature (the first of [`super::ecrec_tests`]' vectors): `r`,
+/// `s`, the hash, and its key's x and y, big-endian, the parity of R's y 0.
+const VALID_SIGNATURE: [&str; 5] = [
+    "3284bae4a1b693dfbe8ac67400e4891f3b53681c5159a315561051f3d2c57139",
+    "97d4b2f2f728a54ed562a12237f6b11d32d626e7fcc24c3470b0729e095bd057",
+    "c0ffee0011223344556677889900aabbccddeeff00112233445566778899aabb",
+    "8733750fdf82edb525a2c9f9d201ad1b26e163b8093f3c8f6eb83377d157edb2",
+    "ce023840e38085bfcf2b27bd66be6a877f0ec281b073ca0f9ab31cfc0733b62a",
+];
+
+/// [`VALID_SIGNATURE`]'s address hash: keccak256 of its key `x ‖ y`.
+fn valid_signature_address() -> [u8; 32] {
+    use tiny_keccak::{Hasher, Keccak};
+    let mut keccak = Keccak::v256();
+    keccak.update(&hex32(VALID_SIGNATURE[3]));
+    keccak.update(&hex32(VALID_SIGNATURE[4]));
+    let mut out = [0u8; 32];
+    keccak.finalize(&mut out);
+    out
+}
+
+/// [`VALID_SIGNATURE`] as an `ecrecover_cases` case.
+fn valid_signature_case() -> Vec<u8> {
+    let [r, s, z, ..] = VALID_SIGNATURE.map(hex32);
+    ecrecover_case(0, r, s, z)
+}
+
 /// `r = 5`, no curve point's x (`5³ + 7` is a non-residue mod p, the smallest
 /// such x), with `s = 1`: the ECREC call bails, and the software path decides
 /// that the recovery fails.
-fn not_a_curve_x() -> Vec<u8> {
+fn not_a_curve_x_case() -> Vec<u8> {
     ecrecover_case(0, be_small(5), be_small(1), be_small(0x42))
 }
 
-/// `elf` given `private` input, proved as a streamed block under `format`.
+/// The `ecrecover_cases` input of [`a_word_block_decides_every_ecrecover_in_software_or_by_ecrec`],
+/// the first seven cases of the executor's `test_ecrecover_cases` byte for byte
+/// (which checks each answer against ethrex's own software recovery): the valid
+/// signature, which the ECREC call recovers, then one input for each way it
+/// bails: `r` no curve point's x, `r = 0`, `r = N`, `s = 0`, `s = N`, and the
+/// valid signature over a hash of zero (`u1 = 0`).
+fn ethrex_ecrecover_input() -> Vec<u8> {
+    let [r, s, z, ..] = VALID_SIGNATURE.map(hex32);
+    let n = hex32(ORDER_BE);
+    [
+        valid_signature_case(),
+        not_a_curve_x_case(),
+        ecrecover_case(0, [0; 32], be_small(1), z),
+        ecrecover_case(0, n, be_small(1), z),
+        ecrecover_case(0, r, [0; 32], z),
+        ecrecover_case(0, r, n, z),
+        ecrecover_case(0, r, s, [0; 32]),
+    ]
+    .concat()
+}
+
+/// `elf` given `private` input, proved as a streamed block under `format`,
+/// its tables at most 2^16 rows: a recovery in software is about 1.6 M
+/// cycles, more tables than a block states at the small heights.
 fn prove_with(
     elf: &[u8],
     private: &[u8],
     format: &BlockFormat,
 ) -> Result<BlockWhirProof, crate::Error> {
-    let options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
+    let options = super::block_whir_tests::streamed(MaxRowsConfig::uniform(1 << 16), 3, 12);
     prove_block_whir_with(
         elf,
         private,
@@ -696,34 +758,71 @@ fn prove_with(
     .map(|(proof, _)| proof)
 }
 
-/// ★ The ethrex guest's ecrecover on a signature its ECREC call bails on (an
-/// `r` that is no curve point's x), through the guest's own crypto provider
-/// (`ecrecover_cases`): the run proves and verifies under split memory, with
-/// a HINT table (the software path asks the HINT call for R's root) and the
-/// answer `RecoveryFailed`; the word memory format's walk refuses it at that
-/// HINT call. A block the default format cannot prove.
+/// ★ The ethrex guest's ecrecover (its own crypto provider, through the
+/// `ecrecover_cases` guest) proves and verifies under the word memory format
+/// on a valid signature and on every way the ECREC call bails
+/// ([`ethrex_ecrecover_input`]): one ECREC call a case and no HINT or ECSM
+/// call (no HINT or ECSM table), the valid signature's key recovered by the
+/// ECREC call, and each bailing case's answer the software path's
+/// (`RecoveryFailed` for `r = 5`, `InvalidSignature` for `r` or `s` at 0 or
+/// N, a key for the zero hash), the public output the run's.
 #[test]
-fn a_bailing_ecrecover_proves_under_split_memory_only() {
+fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
+    use executor::vm::instruction::decoding::Instruction;
+    use executor::vm::instruction::execution::{
+        ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
+    };
     let elf = rust_elf_bytes("ecrecover_cases");
-    let input = not_a_curve_x();
-    let split = format(MemoryFormat::Split);
-    let proof = prove_with(&elf, &input, &split).expect("the split block proves");
-    assert!(verifies(&proof, &elf, &split), "the split block verifies");
-    assert!(proof.table_counts.hint > 0, "a HINT table");
-    let mut failed = vec![2u8];
-    failed.extend_from_slice(&[0u8; 32]);
-    assert_eq!(proof.public_output, failed, "the recovery fails");
-    let refused = prove_with(&elf, &input, &format(MemoryFormat::Words))
-        .map(|_| ())
-        .expect_err("the word block is refused");
-    let said = format!("{refused:?}");
-    let hint = executor::vm::instruction::execution::HINT_SYSCALL_NUMBER;
-    assert!(
-        said.contains("the word memory format proves no syscall but")
-            && said.contains(&format!("syscall {hint:#x} ")),
-        "the walk refuses the HINT call: {said}"
+    let input = ethrex_ecrecover_input();
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let run = executor::vm::execution::Executor::new(&program, input.clone())
+        .expect("the executor")
+        .run()
+        .expect("the run");
+    let calls = |number| {
+        run.logs
+            .iter()
+            .filter(|log| {
+                log.src1_val == number
+                    && matches!(
+                        run.instructions.get(&log.current_pc),
+                        Some(Instruction::EcallEbreak)
+                    )
+            })
+            .count()
+    };
+    assert_eq!(
+        [
+            ECREC_SYSCALL_NUMBER,
+            HINT_SYSCALL_NUMBER,
+            ECSM_SYSCALL_NUMBER
+        ]
+        .map(calls),
+        [7, 0, 0],
+        "one ECREC call a case, no HINT or ECSM call"
     );
-    println!("BAILING ECRECOVER: split proves; words: {said}");
+    let output = &run.return_values.memory_values;
+    let tags: Vec<u8> = output.chunks(33).map(|answer| answer[0]).collect();
+    assert_eq!(tags, [0, 2, 1, 1, 1, 1, 0], "the answers' kinds");
+    assert_eq!(output[1..33], valid_signature_address(), "the valid key");
+    assert_ne!(output[6 * 33 + 1..], [0u8; 32], "the zero hash's key");
+
+    let words = format(MemoryFormat::Words);
+    let proof = prove_with(&elf, &input, &words).expect("the word block proves");
+    assert!(verifies(&proof, &elf, &words), "the word block verifies");
+    let c = &proof.table_counts;
+    assert!(
+        c.ecrec > 0 && c.hint == 0 && c.ecsm == 0,
+        "ECREC_W, no HINT or ECSM table: {c:?}"
+    );
+    assert_eq!(&proof.public_output, output, "the run's public output");
+    println!(
+        "WORD ECRECOVER BLOCK: {} cycles, ECREC_W {} ECDAS {}, word tables {:?}",
+        run.logs.len(),
+        c.ecrec,
+        c.ecdas,
+        proof.word_memory
+    );
 }
 
 /// ★ The word memory format under the 32-bit register tokens, which the

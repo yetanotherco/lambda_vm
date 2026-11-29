@@ -718,12 +718,35 @@ fn be32(x: &k256::FieldBytes) -> [u8; 32] {
     out
 }
 
+/// A 32-byte value from 64 hex digits.
+fn hex32(s: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+    }
+    out
+}
+
+/// A fixed valid signature (the first of the ECREC table tests' vectors,
+/// `prover/src/tests/ecrec_tests.rs`): `r`, `s`, the hash, and its key's x and y.
+const VALID: [&str; 5] = [
+    "3284bae4a1b693dfbe8ac67400e4891f3b53681c5159a315561051f3d2c57139",
+    "97d4b2f2f728a54ed562a12237f6b11d32d626e7fcc24c3470b0729e095bd057",
+    "c0ffee0011223344556677889900aabbccddeeff00112233445566778899aabb",
+    "8733750fdf82edb525a2c9f9d201ad1b26e163b8093f3c8f6eb83377d157edb2",
+    "ce023840e38085bfcf2b27bd66be6a877f0ec281b073ca0f9ab31cfc0733b62a",
+];
+
 /// The cases every ecrecover answer of the provider is checked on: a valid signature
 /// (which the ECREC call recovers), and one input for each way the ECREC call bails,
 /// whose answer only the software path gives: `r` not a curve point's x, `r` or `s`
 /// at zero or at the curve order, `z ≡ 0 (mod N)` twice (zero and N), and
 /// `x(u1·G) = x(u2·R)` with a key (`u1·G = u2·R`) and without one (the point at
-/// infinity). Then the valid signature with operands that are not 8-aligned.
+/// infinity). Then the valid signature with operands that are not 8-aligned, and a
+/// second valid signature, made here.
+///
+/// The first seven are, byte for byte, the cases the word-memory block test proves
+/// (`prover/src/tests/word_memory_block_tests.rs`, `ethrex_ecrecover_input`).
 fn recover_cases() -> Vec<RecoverCase> {
     use k256::elliptic_curve::ops::Reduce;
     use k256::elliptic_curve::sec1::ToEncodedPoint;
@@ -752,19 +775,10 @@ fn recover_cases() -> Vec<RecoverCase> {
         sig
     };
 
-    // A valid signature by d over msg: s = kk⁻¹·(z + r·d).
-    let d = Scalar::from(0x00c0_ffee_dead_beef_u64);
-    let kk = Scalar::from(0x0123_4567_89ab_cdef_u64);
-    let mut msg = [0u8; 32];
-    for (i, b) in msg.iter_mut().enumerate() {
-        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
-    }
-    let (r, r_scalar, parity) = nonce(kk);
-    let z = <Scalar as Reduce<U256>>::reduce_bytes(&msg.into());
-    let s = kk.invert().unwrap() * (z + r_scalar * d);
-    let valid = sig_of(r, scalar_be(&s));
+    let (r1, s1, z1) = (hex32(VALID[0]), hex32(VALID[1]), hex32(VALID[2]));
+    let valid = sig_of(r1, s1);
 
-    // The smallest x with no curve point: x³ + 7 a non-residue.
+    // The smallest x with no curve point: x³ + 7 a non-residue (5).
     let bad_x = (1u64..)
         .find(|&x| {
             let fx = FieldElement::from_u64(x);
@@ -775,10 +789,12 @@ fn recover_cases() -> Vec<RecoverCase> {
             )
         })
         .unwrap();
-    let mut bad_r = [0u8; 32];
-    bad_r[24..].copy_from_slice(&bad_x.to_be_bytes());
-    let mut one = [0u8; 32];
-    one[31] = 1;
+    assert_eq!(bad_x, 5);
+    let small = |low: u8| {
+        let mut value = [0u8; 32];
+        value[31] = low;
+        value
+    };
 
     // x(u1·G) = x(u2·R) for R = kk2·G: u1/u2 = −z/s, so z = ∓kk2·s gives u1·G = ±u2·R.
     let kk2 = Scalar::from(0x0bad_f00d_1337_cafe_u64);
@@ -786,6 +802,17 @@ fn recover_cases() -> Vec<RecoverCase> {
     let s2 = Scalar::from(0x1234_5678_9abc_def1_u64);
     let same_point = scalar_be(&-(kk2 * s2));
     let opposite_points = scalar_be(&(kk2 * s2));
+
+    // A second valid signature, by d over msg: s = kk⁻¹·(z + r·d).
+    let d = Scalar::from(0x00c0_ffee_dead_beef_u64);
+    let kk = Scalar::from(0x0123_4567_89ab_cdef_u64);
+    let mut msg = [0u8; 32];
+    for (i, b) in msg.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+    let (r, r_scalar, parity) = nonce(kk);
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(&msg.into());
+    let s = kk.invert().unwrap() * (z + r_scalar * d);
 
     let case = |name, shift, recid, sig, msg| RecoverCase {
         name,
@@ -795,14 +822,20 @@ fn recover_cases() -> Vec<RecoverCase> {
         msg,
     };
     vec![
-        case("valid signature", 0, parity, valid, msg),
-        case("r not a curve x", 0, 0, sig_of(bad_r, one), msg),
-        case("r = 0", 0, 0, sig_of([0; 32], one), msg),
-        case("r = N", 0, 0, sig_of(N, one), msg),
-        case("s = 0", 0, parity, sig_of(r, [0; 32]), msg),
-        case("s = N", 0, parity, sig_of(r, N), msg),
-        case("z = 0", 0, parity, valid, [0; 32]),
-        case("z = N", 0, parity, valid, N),
+        case("valid signature", 0, 0, valid, z1),
+        case(
+            "r not a curve x",
+            0,
+            0,
+            sig_of(small(5), small(1)),
+            small(0x42),
+        ),
+        case("r = 0", 0, 0, sig_of([0; 32], small(1)), z1),
+        case("r = N", 0, 0, sig_of(N, small(1)), z1),
+        case("s = 0", 0, 0, sig_of(r1, [0; 32]), z1),
+        case("s = N", 0, 0, sig_of(r1, N), z1),
+        case("z = 0", 0, 0, valid, [0; 32]),
+        case("z = N", 0, 0, valid, N),
         case(
             "u1·G = u2·R",
             0,
@@ -817,7 +850,14 @@ fn recover_cases() -> Vec<RecoverCase> {
             sig_of(r2, scalar_be(&s2)),
             opposite_points,
         ),
-        case("valid signature, operands off by 3", 3, parity, valid, msg),
+        case("valid signature, operands off by 3", 3, 0, valid, z1),
+        case(
+            "a second valid signature",
+            0,
+            parity,
+            sig_of(r, scalar_be(&s)),
+            msg,
+        ),
     ]
 }
 
@@ -857,20 +897,24 @@ fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize) {
 }
 
 /// ★ Every case recovers exactly what the software path decides (the key's address
-/// hash, `InvalidSignature` or `RecoveryFailed`), and the valid signature is
-/// recovered by the ECREC call whatever its operands' alignment. Prints each case's
-/// cycles and its ecalls (`ECRECOVER CASE` lines).
-///
-/// Documents today's fallback: when the ECREC call bails on an `r` and `s` in
-/// `[1, N)`, the provider's software path asks the HINT ecall for R's square root
-/// first, and an unaligned call never reaches ECREC, so its recovery runs through
-/// HINT and ECSM. The word memory format proves neither call.
+/// hash, `InvalidSignature` or `RecoveryFailed`) with one ECREC call and no HINT or
+/// ECSM call, which the word memory format does not prove: the valid signatures are
+/// the ECREC call's whatever their operands' alignment (unaligned operands are
+/// copied to an aligned place first), and every input it bails on is decided in
+/// software. Prints each case's cycles and calls (`ECRECOVER CASE` lines).
 #[test]
 fn test_ecrecover_cases() {
     use executor::vm::instruction::execution::{
         ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
     };
     let cases = recover_cases();
+    let mut key = hex32(VALID[3]).to_vec();
+    key.extend_from_slice(&hex32(VALID[4]));
+    assert_eq!(
+        software_recovery(&cases[0].sig, cases[0].recid, &cases[0].msg),
+        (0, keccak256(&key)),
+        "the software recovery finds the valid signature's key"
+    );
     for case in &cases {
         let (ecalls, cycles) = recover_one(case);
         let count = |number| ecalls.iter().filter(|&&n| n == number).count();
@@ -888,33 +932,25 @@ fn test_ecrecover_cases() {
                 "bails"
             }
         );
-        let in_range = !matches!(case.name, "r = 0" | "r = N" | "s = 0" | "s = N");
-        if case.shift % 8 != 0 {
-            assert_eq!(ecrec, 0, "{}: an unaligned call skips ECREC", case.name);
-            assert!(
-                hint > 0 && ecsm > 0,
-                "{}: and recovers through HINT and ECSM",
-                case.name
-            );
-        } else if case.ecrec_computes() {
-            assert_eq!((ecrec, hint, ecsm), (1, 0, 0), "{}", case.name);
-        } else if in_range {
-            assert_eq!(ecrec, 1, "{}", case.name);
-            assert!(
-                ecalls.iter().position(|&n| n == ECREC_SYSCALL_NUMBER)
-                    < ecalls.iter().position(|&n| n == HINT_SYSCALL_NUMBER),
-                "{}: the bailing ECREC call is followed by a HINT call: {ecalls:x?}",
-                case.name
-            );
-        } else {
-            assert_eq!((ecrec, hint, ecsm), (1, 0, 0), "{}", case.name);
-        }
+        assert_eq!(
+            (ecrec, hint, ecsm),
+            (1, 0, 0),
+            "{}: one ECREC call, no HINT or ECSM call: {ecalls:x?}",
+            case.name
+        );
     }
-    assert!(cases[0].ecrec_computes(), "the valid signature is ECREC's");
-    assert!(
-        cases[1..cases.len() - 1]
-            .iter()
-            .all(|c| !c.ecrec_computes()),
-        "every other case bails"
+    let computes: Vec<&str> = cases
+        .iter()
+        .filter(|c| c.ecrec_computes())
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        computes,
+        [
+            "valid signature",
+            "valid signature, operands off by 3",
+            "a second valid signature"
+        ],
+        "the ECREC call computes the valid signatures and bails on every other case"
     );
 }

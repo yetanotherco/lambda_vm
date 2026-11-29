@@ -26,10 +26,10 @@ which rev it was taken at; the synthetic column has not been re-measured since t
 | keccaks per ECSM call | 5.1 | **92** |
 
 The last row counts keccaks per **ECSM call**, which is the ratio of the two rows
-above it. One ecrecover issues four ECSM ecalls — `lincomb2_with_oracle` in
-`crypto/ethrex-crypto/src/lib.rs` makes four oracle queries, each an `ecsm_mul` — so
-per *ecrecover* the figures are 20.6 and 361, and the 80 and 116 above are 4x the 20
-synthetic and 29 real signature checks.
+above it. On the ELF measured here one ecrecover issued four ECSM ecalls (the crypto
+provider then rebuilt the key from four x-only `ecsm_mul` queries; it now makes one
+ECREC call) — so per *ecrecover* the figures are 20.6 and 361, and the 80 and 116
+above are 4x the 20 synthetic and 29 real signature checks.
 
 Note the real block uses ~5.8x the gas and costs ~5.8x the cycles here, and that it
 inverts the crypto mix: the synthetic block is ecrecover-bound, the real one keccak-

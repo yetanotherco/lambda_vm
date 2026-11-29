@@ -21,8 +21,8 @@ pub fn main() {
     let input = input::decode_input(input).unwrap();
     // LambdaVM crypto provider, defined in the lambda_vm repo and injected here
     // (so crypto changes don't require an ethrex PR — see `crypto/ethrex-crypto`).
-    // It accelerates trait-routed `keccak256` (via the keccak_permute precompile)
-    // and `secp256k1_ecrecover` (via the ECSM precompile); everything else uses
+    // It accelerates trait-routed `keccak256` (via the keccak256 precompile) and
+    // `secp256k1_ecrecover` (via the ECREC precompile); everything else uses
     // ethrex's pure-Rust trait defaults. ethrex's trie/RLP keccak that goes
     // through the free `keccak_hash` fn is still software. Unsupported, no backend
     // linked: KZG 0x0a (reverts) and BLS12-381 0x0b-0x11 (aborts on the unwrap below).

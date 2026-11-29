@@ -5,9 +5,9 @@
 //! deliberately not modelled) so we can get prove→verify to balance before scaling
 //! to ethrex.
 //!
-//! Buffers are 8-byte aligned so the writes land in the aligned MEMW table — the same
-//! choice the ethrex call site makes (`get_hint` in `crypto/ethrex-crypto` wraps its
-//! output in an `align(8)` buffer). Alignment is a preference rather than a
+//! Buffers are 8-byte aligned so the writes land in the aligned MEMW table (an
+//! `[u8; 32]` on the stack is only 1-aligned, which would put the four writes on the
+//! unaligned path). Alignment is a preference rather than a
 //! requirement — `classify_memw` routes unaligned accesses to the general MEMW table.
 
 use lambda_vm_syscalls as syscalls;

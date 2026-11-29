@@ -21,10 +21,10 @@ license = "MIT OR Apache-2.0"
 ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
 # Pinned to the exact 0.13.4 ethrex uses so the guest resolves a single k256
 # (a version split would make `FieldElement`/`Scalar` incompatible types).
-# `expose-field` is required by the x-only reconstruction.
+# `expose-field` makes `FieldElement` public, which the tests use.
 k256 = { version = "=0.13.4", default-features = false, features = ["arithmetic", "expose-field"] }
 
-# The ECSM / keccak ecalls only exist on the riscv64 guest target; on host the
+# The ECREC / keccak ecalls only exist on the riscv64 guest target; on host the
 # crypto methods fall back to pure-Rust k256 / software keccak, so this dep
 # (which pulls riscv-only allocator crates that don't link on host) is gated out.
 [target.'cfg(target_arch = "riscv64")'.dependencies]

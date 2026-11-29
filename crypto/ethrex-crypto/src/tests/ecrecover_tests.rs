@@ -1,16 +1,27 @@
-//! Known-answer tests for the full `ecsm_ecrecover` path (r/s parse,
-//! decompress + parity, z-reduction, u1/u2, final keccak(X‖Y) address).
+//! Known-answer tests for the full `recover_key` path (r/s parse,
+//! decompress + parity, z-reduction, u1/u2, final keccak(X‖Y) address), and the
+//! provider's answers against ethrex's own recovery on every edge.
 //!
-//! On host, `ecsm_lincomb2` returns `None`, so these exercise the recovery
-//! wiring through the pure-Rust `ProjectivePoint::lincomb` fallback.
+//! On host the ECREC call is not made, so these exercise the software recovery
+//! that decides every signature the call bails on in the guest.
 
 use crate::*;
+
+/// `p`'s affine coordinates, big-endian (`p` is not the identity).
+fn affine_be(p: &AffinePoint) -> ([u8; 32], [u8; 32]) {
+    let encoded = p.to_encoded_point(false);
+    let mut x = [0u8; 32];
+    let mut y = [0u8; 32];
+    x.copy_from_slice(encoded.x().expect("not the identity"));
+    y.copy_from_slice(encoded.y().expect("not the identity"));
+    (x, y)
+}
 
 /// Build a valid ECDSA/secp256k1 signature from (d, kk, msg) using only the
 /// k256 primitives already imported and return `(sig, recid, expected_addr)`.
 ///
 /// `expected_addr` = keccak(X‖Y) of the uncompressed public key, exactly as
-/// `ecsm_ecrecover` computes it.
+/// `recover_key` computes it.
 fn make_ecdsa_fixture(d: Scalar, kk: Scalar, msg: [u8; 32]) -> ([u8; 64], u8, [u8; 32]) {
     assert!(!bool::from(d.is_zero()), "private key must be nonzero");
     assert!(!bool::from(kk.is_zero()), "nonce must be nonzero");
@@ -22,21 +33,21 @@ fn make_ecdsa_fixture(d: Scalar, kk: Scalar, msg: [u8; 32]) -> ([u8; 64], u8, [u
 
     // R = kk·G; r = reduce(Rx); assert r ≠ 0.
     let r_point = (ProjectivePoint::GENERATOR * kk).to_affine();
-    let (rx, ry) = affine_xy(&r_point).expect("R is not identity");
-    let r = <Scalar as Reduce<U256>>::reduce_bytes(&rx.to_bytes());
+    let (rx, ry) = affine_be(&r_point);
+    let r = <Scalar as Reduce<U256>>::reduce_bytes(&rx.into());
     assert!(!bool::from(r.is_zero()), "r must be nonzero");
     // rx is in Fp; since n < p, rx >= n with probability ~2^{-128}. When that
     // happens r = rx-n and the signature requires the high-x recovery bit
-    // (recid >= 2, meaning R.x = r+n) which ecsm_ecrecover does not handle.
+    // (recid >= 2, meaning R.x = r+n) which recover_key does not handle.
     // Assert no reduction occurred so the low-x path is valid.
     assert_eq!(
-        r.to_bytes(),
-        rx.to_bytes(),
+        r.to_bytes()[..],
+        rx[..],
         "rx >= n: this kk needs high-x recovery (recid >= 2) — pick a different nonce"
     );
 
     // recid parity: low bit of Ry (big-endian, byte 31).
-    let recid = ry.normalize().to_bytes()[31] & 1;
+    let recid = ry[31] & 1;
 
     // z = reduce(msg).
     let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(msg));
@@ -125,123 +136,29 @@ fn ecrecover_rejects_zero_r() {
     );
 }
 
-/// Software stand-in for the ECSM precompile: `x(k·P)` for the point with
-/// x-coordinate `x` (parity-invariant, like the real ecall).
-fn soft_ecsm(x: &FieldElement, k: &Scalar) -> Option<FieldElement> {
-    let xn = x.normalize();
-    let y2 = (xn.square() * xn + FieldElement::from_u64(7)).normalize();
-    let y = Option::<FieldElement>::from(y2.sqrt())?;
-    let p = point_from_xy(&xn, &y.normalize())?;
-    Some(affine_xy(&(p * k).to_affine())?.0)
-}
-
-/// Software stand-in for the field square-root hint.
-fn soft_sqrt(rhs_be: &[u8; 32]) -> [u8; 32] {
-    let rhs = Option::<FieldElement>::from(FieldElement::from_bytes(&(*rhs_be).into()))
-        .expect("canonical");
-    match Option::<FieldElement>::from(rhs.sqrt()) {
-        Some(y) => y.to_bytes().into(),
-        None => [0u8; 32],
-    }
-}
-
-/// The accelerated recovery shape (R decompressed through the hint, the linear
-/// combination through x-only queries, all on affine coordinates) with software
-/// oracles, against the expected public key and against the software path
-/// `ecsm_ecrecover` takes on the host. Honest and lying hints, both parities.
-#[test]
-fn accelerated_shape_recovers_the_signing_key() {
-    let mut state = 0x9E37_79B9_7F4A_7C15u64;
-    let mut next = move || {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    };
-    let mut checked = 0;
-    while checked < 300 {
-        let d = Scalar::from(next()) * Scalar::from(next()) + Scalar::from(next());
-        let kk = Scalar::from(next()) * Scalar::from(next()) + Scalar::from(next());
-        let mut msg = [0u8; 32];
-        for chunk in msg.chunks_mut(8) {
-            chunk.copy_from_slice(&next().to_le_bytes());
-        }
-        if bool::from(d.is_zero()) || bool::from(kk.is_zero()) {
-            continue;
-        }
-        // Skip the ~2^-128 nonces whose R.x needs the high-x recovery id.
-        let r_point = (ProjectivePoint::GENERATOR * kk).to_affine();
-        let rx = affine_xy(&r_point).unwrap().0;
-        if <Scalar as Reduce<U256>>::reduce_bytes(&rx.to_bytes()).to_bytes() != rx.to_bytes() {
-            continue;
-        }
-        let (sig, recid, _) = make_ecdsa_fixture(d, kk, msg);
-        let q = (ProjectivePoint::GENERATOR * d).to_affine();
-        let mut want = [0u8; 64];
-        want.copy_from_slice(&q.to_encoded_point(false).as_bytes()[1..65]);
-
-        for (lie, parity_flip) in [(false, false), (true, false), (false, true)] {
-            let recid = recid ^ u8::from(parity_flip);
-            let got = ecrecover_with(
-                &sig,
-                recid,
-                &msg,
-                |r, odd| {
-                    if lie {
-                        decompress_r_xy_with_oracle(r, odd, |_| [0x11; 32])
-                    } else {
-                        decompress_r_xy_with_oracle(r, odd, soft_sqrt)
-                    }
-                },
-                |x1, y1, k1, x2, y2, k2| {
-                    lincomb2_xy_with_oracle(x1, y1, k1, x2, y2, k2, le_oracle(soft_ecsm))
-                },
-            );
-            let got = got.ok();
-            let software = ecsm_ecrecover(&sig, recid, &msg).ok();
-            assert_eq!(
-                got, software,
-                "round {checked} lie {lie} flip {parity_flip}"
-            );
-            if !parity_flip {
-                assert_eq!(got, Some(want), "round {checked} lie {lie}");
-            }
-        }
-        checked += 1;
-    }
-}
-
 /// ethrex's own recovery (the `Crypto` trait's default, pure Rust k256): the
-/// reference the accelerated path must match.
+/// reference every answer of the provider must match.
 #[derive(Debug)]
 struct TraitDefault;
 impl Crypto for TraitDefault {}
 
-/// The accelerated shape with software oracles, as the guest runs it.
-fn accelerated(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Result<[u8; 64], CryptoError> {
-    ecrecover_with(
-        sig,
-        recid,
-        msg,
-        |r, odd| decompress_r_xy_with_oracle(r, odd, soft_sqrt),
-        |x1, y1, k1, x2, y2, k2| {
-            lincomb2_xy_with_oracle(x1, y1, k1, x2, y2, k2, le_oracle(soft_ecsm))
-        },
-    )
+/// The provider's answer and ethrex's, as comparable values.
+fn both(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> [Result<[u8; 32], String>; 2] {
+    [
+        LambdaVmEcsmCrypto.secp256k1_ecrecover(sig, recid, msg),
+        TraitDefault.secp256k1_ecrecover(sig, recid, msg),
+    ]
+    .map(|answer| answer.map_err(|e| format!("{e:?}")))
 }
 
-/// The address a recovered key gives, or `None` for an error.
-fn address(pk: Option<[u8; 64]>) -> Option<[u8; 32]> {
-    pk.map(keccak_hash)
-}
-
-/// Edge inputs, each against the software path the host build takes and, for
-/// recovery ids 0 and 1, against ethrex's trait-default recovery: the high-s and
-/// low-s forms of every signature (which recover the same key with the opposite
-/// parity), recovery ids 2..=255, a result at the point at infinity, an `r` that
-/// is no curve point's x, and `r` or `s` at or above the curve order.
+/// Edge inputs, each against ethrex's trait-default recovery (the software path
+/// the guest takes whenever its ECREC call bails): the high-s and low-s forms of
+/// every signature (which recover the same key with the opposite parity), every
+/// recovery id, a hash of zero and of N (`u1 = 0`), `x(u1·G) = x(u2·R)` with a key
+/// and at infinity, an `r` that is no curve point's x, and `r` or `s` at zero or at
+/// or above the curve order.
 #[test]
-fn accelerated_shape_edge_cases() {
+fn the_provider_answers_as_ethrex_on_every_edge() {
     let mut state = 0x2545_F491_4F6C_DD1Du64;
     let mut next = move || {
         state ^= state >> 12;
@@ -249,6 +166,11 @@ fn accelerated_shape_edge_cases() {
         state ^= state >> 27;
         state.wrapping_mul(0x2545_F491_4F6C_DD1D)
     };
+    let n_bytes: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
     let mut cases = 0;
     while cases < 60 {
         let d = Scalar::from(next()) * Scalar::from(next()) + Scalar::ONE;
@@ -257,10 +179,8 @@ fn accelerated_shape_edge_cases() {
         for chunk in msg.chunks_mut(8) {
             chunk.copy_from_slice(&next().to_le_bytes());
         }
-        let rx = affine_xy(&(ProjectivePoint::GENERATOR * kk).to_affine())
-            .unwrap()
-            .0;
-        if <Scalar as Reduce<U256>>::reduce_bytes(&rx.to_bytes()).to_bytes() != rx.to_bytes() {
+        let rx = affine_be(&(ProjectivePoint::GENERATOR * kk).to_affine()).0;
+        if <Scalar as Reduce<U256>>::reduce_bytes(&rx.into()).to_bytes()[..] != rx[..] {
             continue;
         }
         let (sig, recid, want_addr) = make_ecdsa_fixture(d, kk, msg);
@@ -270,95 +190,91 @@ fn accelerated_shape_edge_cases() {
         let mut high = sig;
         high[32..].copy_from_slice(&(-s).to_bytes());
         for (form, recid) in [(sig, recid), (high, recid ^ 1)] {
-            let got = accelerated(&form, recid, &msg).ok();
-            assert_eq!(address(got), Some(want_addr), "case {cases}");
-            assert_eq!(got, ecsm_ecrecover(&form, recid, &msg).ok(), "case {cases}");
             assert_eq!(
-                TraitDefault.secp256k1_ecrecover(&form, recid, &msg).ok(),
-                Some(want_addr),
+                both(&form, recid, &msg),
+                [Ok(want_addr), Ok(want_addr)],
                 "case {cases}"
             );
         }
 
-        // Every recovery id, including the invalid ones, as the software path.
+        // Every recovery id, including the invalid ones; a hash of zero and of N.
         for recid in [0u8, 1, 2, 3, 4, 27, 28, 255] {
-            let got = accelerated(&sig, recid, &msg);
-            let soft = ecsm_ecrecover(&sig, recid, &msg);
-            assert_eq!(got.is_ok(), soft.is_ok(), "case {cases} recid {recid}");
-            assert_eq!(got.ok(), soft.ok(), "case {cases} recid {recid}");
+            let [ours, ethrex] = both(&sig, recid, &msg);
+            assert_eq!(ours, ethrex, "case {cases} recid {recid}");
+        }
+        for z in [[0u8; 32], n_bytes] {
+            let [ours, ethrex] = both(&sig, recid, &z);
+            assert!(ours.is_ok(), "case {cases}: a hash of zero recovers a key");
+            assert_eq!(ours, ethrex, "case {cases}: z {z:x?}");
         }
         cases += 1;
     }
 
-    // A signature whose recovered point is the point at infinity: with
-    // R = (z / s)·G, u1·G + u2·R = r⁻¹·(s·R − z·G) = 0.
-    let mut msg = [0u8; 32];
-    msg[31] = 0x2a;
-    let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(msg));
-    let s = Scalar::from(0x1234_5678u64);
-    let kk = z * s.invert_vartime().unwrap();
-    let (rx, ry) = affine_xy(&(ProjectivePoint::GENERATOR * kk).to_affine()).unwrap();
+    // x(u1·G) = x(u2·R) for R = kk·G: u1/u2 = −z/s, so z = −kk·s gives u1·G = u2·R
+    // (the key 2·u1·G) and z = kk·s gives u1·G = −u2·R (the point at infinity).
+    let kk = Scalar::from(0x0bad_f00d_1337_cafe_u64);
+    let (rx, ry) = affine_be(&(ProjectivePoint::GENERATOR * kk).to_affine());
+    let s = Scalar::from(0x1234_5678_9abc_def1_u64);
     let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&rx.to_bytes());
+    sig[..32].copy_from_slice(&rx);
     sig[32..].copy_from_slice(&s.to_bytes());
-    let recid = ry.normalize().to_bytes()[31] & 1;
+    let recid = ry[31] & 1;
+    let same: [u8; 32] = (-(kk * s)).to_bytes().into();
+    let opposite: [u8; 32] = (kk * s).to_bytes().into();
+    let [ours, ethrex] = both(&sig, recid, &same);
+    assert!(ours.is_ok(), "u1·G = u2·R recovers 2·u1·G");
+    assert_eq!(ours, ethrex);
     assert!(matches!(
-        accelerated(&sig, recid, &msg),
+        LambdaVmEcsmCrypto.secp256k1_ecrecover(&sig, recid, &opposite),
         Err(CryptoError::RecoveryFailed)
     ));
-    assert!(matches!(
-        ecsm_ecrecover(&sig, recid, &msg),
-        Err(CryptoError::RecoveryFailed)
-    ));
+    let [ours, ethrex] = both(&sig, recid, &opposite);
+    assert_eq!(ours, ethrex);
 
     // An r that is no curve point's x (x³ + 7 a non-residue): no R to decompress.
     let mut x = 1u64;
     let bad_x = loop {
-        let fx = FieldElement::from_u64(x);
+        let fx = k256::FieldElement::from_u64(x);
         if bool::from(
-            (fx.square() * fx + FieldElement::from_u64(7))
+            (fx.square() * fx + k256::FieldElement::from_u64(7))
                 .sqrt()
                 .is_none(),
         ) {
-            break fx;
+            break x;
         }
         x += 1;
     };
+    assert_eq!(bad_x, 5, "5 is the smallest x of no curve point");
     let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&bad_x.to_bytes());
+    sig[24..32].copy_from_slice(&bad_x.to_be_bytes());
     sig[63] = 1;
+    let msg = [0x42u8; 32];
     for recid in [0u8, 1] {
         assert!(matches!(
-            accelerated(&sig, recid, &msg),
+            LambdaVmEcsmCrypto.secp256k1_ecrecover(&sig, recid, &msg),
             Err(CryptoError::RecoveryFailed)
         ));
-        assert!(matches!(
-            ecsm_ecrecover(&sig, recid, &msg),
-            Err(CryptoError::RecoveryFailed)
-        ));
+        let [ours, ethrex] = both(&sig, recid, &msg);
+        assert_eq!(ours, ethrex);
     }
 
-    // r or s at or above the curve order n: rejected before any recovery.
-    let n_bytes: [u8; 32] = [
-        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
-        0x41, 0x41,
-    ];
+    // r or s at zero, at or above the curve order n: rejected before any recovery.
     for (r_half, s_half) in [
+        ([0u8; 32], [1u8; 32]),
+        ([1u8; 32], [0u8; 32]),
         (n_bytes, [1u8; 32]),
         ([1u8; 32], n_bytes),
         ([0xFF; 32], [1u8; 32]),
+        ([1u8; 32], [0xFF; 32]),
     ] {
         let mut sig = [0u8; 64];
         sig[..32].copy_from_slice(&r_half);
         sig[32..].copy_from_slice(&s_half);
         assert!(matches!(
-            accelerated(&sig, 0, &msg),
+            LambdaVmEcsmCrypto.secp256k1_ecrecover(&sig, 0, &msg),
             Err(CryptoError::InvalidSignature)
         ));
-        assert!(matches!(
-            ecsm_ecrecover(&sig, 0, &msg),
-            Err(CryptoError::InvalidSignature)
-        ));
+        let [ours, ethrex] = both(&sig, 0, &msg);
+        assert_eq!(ours, ethrex);
     }
 }
