@@ -1502,7 +1502,10 @@ fn the_joins_fences_refuse_what_they_hold() {
     assert!(
         matches!(
             over,
-            Err(Refusal::Admission(LfmViolation::MultOutOfRange { .. }))
+            Err(Refusal::Admission(LfmViolation::MultOutOfRange {
+                chip: "a cell read across pieces",
+                ..
+            }))
         ),
         "{over:?}"
     );
@@ -1793,7 +1796,8 @@ fn the_emitters_count_alone_and_read_only_what_they_declare() {
     check_emitter_properties(&several, "a block of several groups");
 }
 
-/// ★ Check 9 ranges a bit decomposition's halves' multiplicities: a half's
+/// ★ Check 9 ranges a bit decomposition's halves' multiplicities (each of
+/// the two): a half's
 /// count raised past the program's bound in the committed rows alone (the
 /// instruction list untouched, so check 4's recount agrees) is refused by
 /// the range check, the only check that reads it, whole and in pieces.
@@ -1817,40 +1821,44 @@ fn a_halfs_multiplicity_past_the_bound_is_refused_by_the_range_check() {
             )
         })
         .expect("a bit decomposition with halves in the first group");
-    let col = super::layout::bitdec::HALF0_MULT;
-    let mut program = compile(LfmProgramSource {
-        instrs: f.parts.source.instrs.clone(),
-        num_addrs: f.parts.source.num_addrs,
-        read_counts: f.parts.source.read_counts.clone(),
-        arena_schema: f.parts.source.arena_schema.clone(),
-        public_len: f.parts.source.public_len,
-    });
-    let row = f.starts[k].rows[chip::BITDEC] + local;
-    let w = program.groups.bitdec.width;
-    program.groups.bitdec.data[row * w + col] = FE::from(1u64 << 32);
-    let whole = validate(&program);
-    println!("HALVES whole: {whole:?}");
-    assert!(
-        matches!(whole, Err(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. }) if c == col),
-        "{whole:?}"
-    );
-    let points = points_for(&f.num_vars, &f.counts, 17);
-    let frame = f.frame(&points);
-    let pieces = super::pieces::row_faults::with(
-        RowFault {
-            first_addr: f.pieces[k].first_addr,
-            chip: chip::BITDEC,
-            row: local,
-            col,
-            value: 1 << 32,
-        },
-        || f.run(&f.pieces, &f.starts, &f.parts.declared, &frame),
-    );
-    println!("HALVES pieces: {pieces:?}");
-    assert!(
-        matches!(pieces, Err(Refusal::Admission(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. })) if c == col),
-        "{pieces:?}"
-    );
+    for col in [
+        super::layout::bitdec::HALF0_MULT,
+        super::layout::bitdec::HALF1_MULT,
+    ] {
+        let mut program = compile(LfmProgramSource {
+            instrs: f.parts.source.instrs.clone(),
+            num_addrs: f.parts.source.num_addrs,
+            read_counts: f.parts.source.read_counts.clone(),
+            arena_schema: f.parts.source.arena_schema.clone(),
+            public_len: f.parts.source.public_len,
+        });
+        let row = f.starts[k].rows[chip::BITDEC] + local;
+        let w = program.groups.bitdec.width;
+        program.groups.bitdec.data[row * w + col] = FE::from(1u64 << 32);
+        let whole = validate(&program);
+        println!("HALVES whole: {whole:?}");
+        assert!(
+            matches!(whole, Err(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. }) if c == col),
+            "{whole:?}"
+        );
+        let points = points_for(&f.num_vars, &f.counts, 17);
+        let frame = f.frame(&points);
+        let pieces = super::pieces::row_faults::with(
+            RowFault {
+                first_addr: f.pieces[k].first_addr,
+                chip: chip::BITDEC,
+                row: local,
+                col,
+                value: 1 << 32,
+            },
+            || f.run(&f.pieces, &f.starts, &f.parts.declared, &frame),
+        );
+        println!("HALVES pieces: {pieces:?}");
+        assert!(
+            matches!(pieces, Err(Refusal::Admission(LfmViolation::MultOutOfRange { chip: "LFM_BITDEC", col: c, .. })) if c == col),
+            "{pieces:?}"
+        );
+    }
 }
 
 /// ★ Check 1 holds a select's outputs to "written once, inside the piece"
@@ -1936,4 +1944,39 @@ fn a_selects_output_is_held_to_written_once_as_emitted() {
         matches!(&pieces, Err(Refusal::Piece(why)) if why.contains("a write of address")),
         "{pieces:?}"
     );
+}
+
+/// A builder's program-shape setters keep their rule after a seal: once
+/// anything was emitted, sealed or not, each refuses (an assert: a caller's
+/// bug, never input).
+#[test]
+fn a_sealed_builder_refuses_a_program_shape_change() {
+    let sealed = || {
+        let mut b = lean_builder();
+        one_compression(&mut b);
+        drop(b.seal());
+        assert!(b.instrs().is_empty(), "the seal took every instruction");
+        b
+    };
+    let refused = |f: fn(super::builder::LfmBuilder)| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(sealed())))
+            .err()
+            .and_then(|p| p.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+    };
+    let hash = refused(|b| {
+        let _ = b.with_wrap_hash(super::edsl::WrapHash::Blake3);
+    });
+    let lean = refused(|b| {
+        let _ = b.with_b3_lean(true);
+    });
+    let cap = refused(|b| {
+        let _ = b.with_cap_mux(super::merkle_cap::CapMux::Packed);
+    });
+    assert!(hash.contains("the wrap hash is program shape"), "{hash:?}");
+    assert!(
+        lean.contains("the BLAKE3 chip is program shape"),
+        "{lean:?}"
+    );
+    assert!(cap.contains("the cap check is program shape"), "{cap:?}");
 }

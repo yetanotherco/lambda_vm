@@ -968,7 +968,12 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
-        // Check 4b over all pieces: one hash width.
+        // Check 4b over all pieces: one hash width. Defensive: a checked
+        // piece holding a row of the other width than the frame's is refused
+        // in the piece already (check 4's width rule against the frame's
+        // width), so neither line below fires on pieces `consume` checked;
+        // they keep the join's own answer if a piece's output came from
+        // elsewhere.
         if self.has_hash && self.has_hash16 {
             return Err(LfmViolation::MixedHashWidths { instr: 0 }.into());
         }
