@@ -168,9 +168,24 @@ fn assert_tables_equal(what: &str, a: &B3lTraces, b: &B3lTraces) {
             (y.rows(), y.cols(), y.is_records()),
             "{what}: table {t} shape and holding"
         );
-        for c in 0..x.cols() {
-            assert_eq!(x.column(c), y.column(c), "{what}: table {t} column {c}");
+        let (x, y) = (columns(x), columns(y));
+        for (c, (x, y)) in x.iter().zip(&y).enumerate() {
+            assert_eq!(x, y, "{what}: table {t} column {c}");
         }
+    }
+}
+
+/// A lean table's columns, a records table's from ONE host fill (its
+/// `column` refills the whole table a column).
+fn columns(t: &super::b3l_tables::HeldTable) -> Vec<Vec<FE>> {
+    match t {
+        super::b3l_tables::HeldTable::Records(r) => {
+            let filled = r.host_fill().expect("a records table fills on the host");
+            (0..filled.cols())
+                .map(|c| filled.column(c).into_iter().map(FE::from).collect())
+                .collect()
+        }
+        other => (0..other.cols()).map(|c| other.column(c)).collect(),
     }
 }
 

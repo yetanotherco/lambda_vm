@@ -527,6 +527,180 @@ fn the_direct_narrow_fill_is_the_wide_fill() {
     }
 }
 
+/// `n` compressions over lane and felt blocks, IV and chained rows, the
+/// last digest published: [`the_direct_narrow_fill_is_the_wide_fill`]'s
+/// program at any size.
+fn chained_compressions(n: u64) -> LfmProgram {
+    let mut b = LfmBuilder::new();
+    let mut cv = B3Cv::Iv;
+    for i in 0..n {
+        let w: [Cell; 4] = core::array::from_fn(|j| {
+            let lanes: LfmWord = core::array::from_fn(|k| {
+                FE::from((i * 31 + j as u64 * 7 + k as u64) & 0xFFFF_FFFF)
+            });
+            b.digest_const(lanes).as_cell()
+        });
+        let block = if i % 3 == 0 {
+            B3Block::Felts([w[0], w[1]])
+        } else {
+            B3Block::Lanes(w)
+        };
+        let d = if i % 5 == 0 {
+            b.b3_compress_rev(cv, block, 64, (i % 16) as u8).0
+        } else {
+            b.b3_compress(cv, block, (i % 65) as u8, (i % 16) as u8)
+        };
+        cv = if i % 7 == 0 { B3Cv::Iv } else { B3Cv::Words(d) };
+        if i + 1 == n {
+            b.public(d[0]);
+        }
+    }
+    compile(b.finish())
+}
+
+/// A lean table's columns as field elements, a records table's from one
+/// host fill (not one a column).
+fn held_columns(t: &super::b3l_tables::HeldTable) -> Vec<Vec<FE>> {
+    match t {
+        super::b3l_tables::HeldTable::Records(r) => {
+            let filled = r.host_fill().expect("a records table fills on the host");
+            (0..filled.cols())
+                .map(|c| filled.column(c).into_iter().map(FE::from).collect())
+                .collect()
+        }
+        other => (0..other.cols()).map(|c| other.column(c)).collect(),
+    }
+}
+
+/// ★ Several chunks and padded tails, filled in every holding alike: the
+/// wide, narrow and records fills are the same tables, column for column,
+/// over (a) 4,389 compressions: round chunks 2^14, 2^13, 2^12 and a padded
+/// 2^12 tail (2,051 real rows, so its last three 512-row fill blocks are
+/// padding only), and TWO head chunks (2^12, then 293 heads in a padded
+/// 2^9: a later head chunk's start offset); (b) the padded program
+/// ([`padded_tails`]: a padded round tail of 2^12 with whole padding
+/// blocks). Then (a) proves and verifies with its rounds as records, the same
+/// bytes as wide.
+#[test]
+fn several_lean_chunks_and_padded_tails_fill_alike_in_every_holding() {
+    use super::b3l_tables::{B3lHold, build_b3l_traces_held, test_hold};
+    use super::wlfm::{WlfmProving, prove_wlfm_as};
+    let several = chained_compressions(4_389);
+    let shape = B3lShape::of_program(&several);
+    assert_eq!(
+        (shape.rounds.as_slice(), shape.heads.as_slice()),
+        (
+            &[1 << 14, 1 << 13, 1 << 12, 1 << 12][..],
+            &[1 << 12, 1 << 9][..]
+        ),
+        "several chunks, padded tails"
+    );
+    for (name, program) in [("several", &several), ("padded", &padded_tails())] {
+        super::validator::validate(program).expect("admissible");
+        let exec = execute(program, &[], &HASHER).expect("executes");
+        let held = |hold| {
+            build_b3l_traces_held(program, &exec.records.b3l, hold).expect("the lean tables")
+        };
+        let (wide, narrow, records) = (
+            held(B3lHold::Wide),
+            held(B3lHold::Narrow),
+            held(B3lHold::Records),
+        );
+        assert!(
+            records.rounds.iter().all(|t| t.is_records()),
+            "{name}: round chunks as records"
+        );
+        let families = [
+            ("round", &wide.rounds, &narrow.rounds, &records.rounds),
+            ("head", &wide.heads, &narrow.heads, &records.heads),
+        ];
+        for (family, w, n, r) in families {
+            assert_eq!(w.len(), n.len(), "{name}: {family} chunks");
+            assert_eq!(w.len(), r.len(), "{name}: {family} chunks");
+            for (k, ((w, n), r)) in w.iter().zip(n.iter()).zip(r.iter()).enumerate() {
+                let wide = held_columns(w);
+                assert_eq!(wide, held_columns(n), "{name}: {family} chunk {k} narrow");
+                assert_eq!(wide, held_columns(r), "{name}: {family} chunk {k} records");
+            }
+        }
+        assert_eq!(
+            held_columns(&wide.table),
+            held_columns(&records.table),
+            "{name}: the byte table"
+        );
+    }
+    let _fast = test_format::set(Some(2));
+    let build = build(&several);
+    let bytes = |hold: B3lHold| {
+        let _hold = test_hold::set(hold);
+        let proof = prove_wlfm_as(&several, &build, &[], WlfmProving::Held).expect("proves");
+        verify_wlfm(&build.artifacts, &proof, &proof.public_words).expect("verifies");
+        rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
+            .expect("serializes")
+            .to_vec()
+    };
+    assert_eq!(bytes(B3lHold::Wide), bytes(B3lHold::Records), "records");
+}
+
+/// ⛔ What the lean tables' cut reaches: a program has lean rows only when it
+/// is built with the lean switch under the BLAKE3 wrap hash, and the
+/// production builders that set the switch are the BLAKE3 W-leg's
+/// (`wlfm_leg_builder(B3)`: every level from 2 of the BLAKE3 levels) and the
+/// BLAKE3 block plan's leaves (level 1, `WhirBlockPlan::derive_blake3`). The
+/// compression steps (C1 under the block family's wrap hash, Poseidon1; C2 a
+/// Poseidon1 leg) and the tree pipeline (a Poseidon1 plan) build none, so
+/// their shapes and bytes do not move with the cut.
+#[test]
+fn only_blake3_programs_take_the_lean_tables() {
+    use super::edsl::WrapHash;
+    use super::wlfm::WlfmFamily;
+    use super::wlfm_leg::wlfm_leg_builder;
+    use crate::hash_pin::{BlockFamily, ProofFamily};
+    assert_eq!(<BlockFamily as ProofFamily>::WRAP, WrapHash::Poseidon1);
+    for wrap in [WrapHash::Poseidon1, WrapHash::Keccak, WrapHash::Algebraic] {
+        let b = LfmBuilder::new().with_wrap_hash(wrap).with_b3_lean(true);
+        assert!(!b.b3_lean(), "{wrap:?}: no lean rows");
+    }
+    assert!(
+        !wlfm_leg_builder(WlfmFamily::P1).b3_lean(),
+        "a Poseidon1 leg"
+    );
+    assert!(wlfm_leg_builder(WlfmFamily::B3).b3_lean(), "a BLAKE3 leg");
+}
+
+/// ★ The one-output selects and the cap tables and reads are cut under the
+/// tail rule at their own cap (2^`MUX_CHUNK_LOG`, 2^22): the padded
+/// program's 2,049 selects, 6,148 cap rows and 3 reads are the chunks the
+/// rule gives (one padded 2^12; a full 2^12 and a padded 2^12; one of 8),
+/// and at the cap a family is greedy pieces of 2^22 before its tail.
+#[test]
+fn the_select_and_cap_families_are_cut_under_the_tail_rule() {
+    use super::b3l_tables::{MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
+    use super::blake3_lean::chunk_rows_tail;
+    let program = padded_tails();
+    let g = &program.groups;
+    assert_eq!(
+        (g.mux.real_rows, g.cap.real_rows, g.cap_read.real_rows),
+        (2_049, 6_148, 3)
+    );
+    let shape = B3lShape::of_program(&program);
+    assert_padded_shape(&shape);
+    let cut = |rows| chunk_rows_tail(rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG);
+    assert_eq!(shape.muxes, cut(g.mux.real_rows));
+    assert_eq!(shape.caps, cut(g.cap.real_rows));
+    assert_eq!(shape.cap_reads, cut(g.cap_read.real_rows));
+    assert_eq!(
+        cut((1 << 22) + 5),
+        vec![1 << 22, 8],
+        "the cap, then the tail"
+    );
+    assert_eq!(
+        cut((2 << 22) + (1 << 12) + 1),
+        vec![1 << 22, 1 << 22, 1 << 12, 8],
+        "pieces at the cap, a full 2^12, then the tail"
+    );
+}
+
 // =============================================================================
 // Cut chips
 // =============================================================================
@@ -1284,8 +1458,11 @@ fn the_lean_tail_at_its_bounds_is_one_chunk_or_the_greedy_cut() {
 
 /// A program whose lean families' tails are padded under the tail rule:
 /// 293 compressions (2,051 round rows: one round chunk of 2^12, 2,045 of its
-/// rows padding; 293 head rows: one head chunk of 2^9) and 2,049 one-output
-/// selects (one mux chunk of 2^12, 2,047 padding rows).
+/// rows padding; 293 head rows: one head chunk of 2^9), 2,049 one-output
+/// selects (one mux chunk of 2^12, 2,047 padding rows), and three cap tables
+/// of 4,096, 2,048 and 4 nodes read once each (6,148 cap rows: a full chunk
+/// of 2^12, then the 2,052 left in one of 2^12, 2,044 of its rows padding;
+/// three reads in one chunk of 8).
 fn padded_tails() -> LfmProgram {
     let mut b = LfmBuilder::new()
         .with_wrap_hash(super::edsl::WrapHash::Blake3)
@@ -1314,51 +1491,178 @@ fn padded_tails() -> LfmProgram {
     for d in digests.iter().rev().take(2) {
         b.public(d[0]);
     }
+    for (tree, (nodes, index)) in [(4096u64, 4_000u64), (2048, 1_000), (4, 3)]
+        .into_iter()
+        .enumerate()
+    {
+        let cells: Vec<Cell> = (0..nodes)
+            .map(|v| {
+                b.digest_const([FE::from(((tree as u64) << 20) | v); 4])
+                    .as_cell()
+            })
+            .collect();
+        let handle = b.cap_table(&cells);
+        let x = b.felt_const(FE::from(index));
+        let bits = b.bit_dec(x, nodes.trailing_zeros() as usize);
+        let out = b.cap_read(handle, &bits);
+        b.public(out);
+    }
     compile(b.finish())
 }
 
-/// ★ What a padding row of a padded lean tail may hold, at a tail of 2^12
-/// where half the rows are padding: the program's chunks are one round chunk
-/// of 2^12, one head chunk of 2^9 and one mux chunk of 2^12, the honest
-/// proof verifies, and one cell of one padding row is changed after the fill
-/// (the levels' columns evaluated on the host, so a preprocessed cell is
-/// refused by name). A padding row's selectors are its preprocessed prefix,
-/// 0, and they are every multiplicity of its table's bus interactions, so a
-/// padding row sends and receives nothing; its constraints are ungated and a
+/// The padded program's lean tables, asserted: the tails of [`padded_tails`].
+fn assert_padded_shape(shape: &B3lShape) {
+    assert_eq!(
+        (
+            shape.rounds.as_slice(),
+            shape.heads.as_slice(),
+            shape.muxes.as_slice(),
+            shape.caps.as_slice(),
+            shape.cap_reads.as_slice()
+        ),
+        (
+            &[1 << 12][..],
+            &[1 << 9][..],
+            &[1 << 12][..],
+            &[1 << 12, 1 << 12][..],
+            &[8][..]
+        ),
+        "the tails"
+    );
+}
+
+/// A lean table of the padded program, for a padding-row case.
+#[derive(Clone, Copy, Debug)]
+enum PadTable {
+    Round,
+    Head,
+    Mux,
+    /// The second cap chunk (2,052 real rows of 4,096).
+    Cap,
+}
+
+/// What owns a padding row's cell.
+#[derive(Clone, Copy, Debug)]
+enum PadOwner {
+    /// A fixed column (its index in the table) that counts an interaction:
+    /// set on a padding row, the row sends or receives, so the bus no longer
+    /// balances; and the verifier's own columns differ.
+    Count(usize),
+    /// A fixed column (its index) that counts nothing: the verifier's own
+    /// columns alone.
+    Fixed(usize),
+    /// A cell an ungated constraint reads: the constraint check.
+    Constraint,
+    /// A cell nothing reads on a padding row (gated, or a value no message
+    /// carries): accepted.
+    Free,
+}
+
+/// Every padding-row case: `(what, table, row, column, owner)`, each row
+/// past its chunk's last real row (2,051 round rows, 293 heads, 2,049 muxes,
+/// 2,052 rows of the second cap chunk). A switch or count of each kind (round
+/// `MU`, head `MU` and `OCNT`, mux `IS_REAL` and `MULT`, cap `H_MULT`), a
+/// fixed cell that is neither (round `TAG`), a cell an ungated equation reads
+/// (round `A1` and `Z`, a mux output, the cap's witness count `M`, held to 0
+/// by `M · (1 − IS_REAL) = 0`), and free cells (a head block byte and
+/// canonicity witness under the head's gates, a mux bit, a cap word).
+fn padding_cases() -> Vec<(&'static str, PadTable, usize, usize, PadOwner)> {
+    use super::chips::cap::cols as cap;
+    use super::chips::mux::cols as mux;
+    use PadOwner::{Constraint, Count, Fixed, Free};
+    use PadTable::{Cap, Head, Mux, Round};
+    let g = round::g_base(0);
+    let (r, h, m, c) = (3_000, 400, 3_000, 3_000);
+    vec![
+        ("round MU", Round, r, round::MU, Count(round::MU)),
+        ("round TAG", Round, r, round::TAG, Fixed(round::TAG)),
+        ("round A1", Round, r, g + round::A1, Constraint),
+        ("round Z", Round, r, g + round::Z, Constraint),
+        ("head MU", Head, h, head::MU, Count(head::MU)),
+        ("head OCNT", Head, h, head::OCNT, Count(head::OCNT)),
+        ("head block byte", Head, h, head::MB, Free),
+        ("head canonicity witness", Head, h, head::CG, Free),
+        ("mux IS_REAL", Mux, m, mux::IS_REAL, Count(mux::IS_REAL)),
+        ("mux MULT", Mux, m, mux::MULT, Count(mux::MULT)),
+        ("mux output", Mux, m, mux::OUT0, Constraint),
+        ("mux bit", Mux, m, mux::BIT, Free),
+        ("cap H_MULT", Cap, c, cap::H_MULT, Count(cap::H_MULT)),
+        ("cap M", Cap, c, cap::M, Constraint),
+        ("cap word", Cap, c, cap::W0, Free),
+    ]
+}
+
+/// The padded program filled wide, one cell of one padding row changed by
+/// one when `edit` names it.
+fn padded_fill(
+    program: &LfmProgram,
+    edit: Option<(PadTable, usize, usize)>,
+) -> super::proof::LfmFilled {
+    let mut filled = execute_and_fill_unmerged(program, &[], HASHER).expect("executes");
+    if let Some((table, row, col)) = edit {
+        let lean = filled.b3l_mut().expect("lean tables");
+        let held = match table {
+            PadTable::Round => &mut lean.rounds[0],
+            PadTable::Head => &mut lean.heads[0],
+            PadTable::Mux => &mut lean.muxes[0],
+            PadTable::Cap => &mut lean.caps[1],
+        };
+        let t = held.wide_mut().expect("held wide");
+        let v = *t.main_table.get(row, col);
+        t.main_table.set(row, col, v + FE::one());
+    }
+    filled
+}
+
+/// Runs every case of [`padding_cases`] through `verdict` (the honest fill
+/// first, which must be accepted) and asserts each as `pinned` says, one
+/// `B3L PADDING <binding>` line a case.
+fn assert_padding_cases(
+    binding: &str,
+    verdict: impl Fn(Option<(PadTable, usize, usize)>) -> Result<(), String>,
+    pinned: impl Fn(PadOwner, &Result<(), String>) -> bool,
+) {
+    verdict(None).unwrap_or_else(|e| panic!("{binding}: the honest padded tails verify: {e}"));
+    let mut wrong = Vec::new();
+    for (what, table, row, col, owner) in padding_cases() {
+        let got = verdict(Some((table, row, col)));
+        println!("B3L PADDING {binding} {what} (row {row}, column {col}, {owner:?}): {got:?}");
+        if !pinned(owner, &got) {
+            wrong.push(what);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{binding}: padding cells not as pinned: {wrong:?}"
+    );
+}
+
+/// ★ What a padding row of a padded lean tail may hold, at tails of 2^12
+/// where up to half the rows are padding, under the last level's binding
+/// (the host evaluates the verifier's own fixed columns, so a fixed cell is
+/// refused by name). A padding row's fixed prefix is 0, and every count of
+/// its table's bus interactions is a fixed column (or the cap's witness `M`,
+/// held to 0 by its fixed `IS_REAL`), so a padding row sends and receives
+/// nothing; its constraints are ungated or gated by fixed switches, and a
 /// zero row satisfies them. So:
-/// - a selector or multiplicity set (round `MU`, head `MU`, mux `IS_REAL`) is
-///   refused by the host's check of the preprocessed columns
-///   (`PreprocessedMismatch` naming the column);
-/// - a cell an ungated constraint reads (a round add's operand `A1`, a round
-///   `Z` byte, a mux's output) is refused by the constraint check
-///   (`BatchMismatch`): the round's and the mux's constraints hold on every
-///   row;
-/// - a cell only the row's gated lookups or gated constraints read (a head
-///   block byte or canonicity witness: every head constraint is gated by the
-///   row's `IVF` or `MFELTS`, both 0; a mux bit that keeps the select's
-///   identity) is free: the proof verifies, and carries nothing more, since
-///   the row sends no message and no gated constraint applies.
+/// - a fixed cell (a switch, a count, a round `TAG`) is refused by the
+///   host's check of the fixed columns (`PreprocessedMismatch` naming it);
+/// - a cell an ungated constraint reads is refused by the constraint check
+///   (`BatchMismatch`);
+/// - a cell only the row's gated lookups or gated constraints read is free:
+///   the proof verifies, and carries nothing more.
 ///
-/// The same holds of today's padding of 2^3: the rule pads more rows, of the
-/// same kind. Prints a `B3L PADDING` line a case.
+/// The digested binding (level 1's) and the prepared one:
+/// [`a_padded_lean_rows_cells_are_bound_under_the_digested_binding`],
+/// [`a_padded_lean_rows_cells_are_bound_under_the_prepared_binding`].
 #[test]
 fn a_padded_lean_rows_cells_are_bound_as_a_padding_rows_are() {
     use super::b3l_tables::{B3lHold, test_hold};
-    use super::chips::mux::cols as mux;
     use super::wlfm::{WlfmLevers, WlfmPrep, build_wlfm_under};
     let _fast = test_format::set(Some(2));
     let _wide = test_hold::set(B3lHold::Wide);
     let program = padded_tails();
-    let shape = B3lShape::of_program(&program);
-    assert_eq!(
-        (
-            shape.rounds.clone(),
-            shape.heads.clone(),
-            shape.muxes.clone()
-        ),
-        (vec![1 << 12], vec![1 << 9], vec![1 << 12]),
-        "the tails"
-    );
+    assert_padded_shape(&B3lShape::of_program(&program));
     let build = build_wlfm_under(
         &program,
         HASHER,
@@ -1367,98 +1671,229 @@ fn a_padded_lean_rows_cells_are_bound_as_a_padding_rows_are() {
         false,
     )
     .unwrap_or_else(|e| panic!("the W-LFM build: {e}"));
-    #[derive(Clone, Copy, Debug)]
-    enum Table {
-        Round,
-        Head,
-        Mux,
-    }
-    let verdict = |edit: Option<(Table, usize, usize)>| -> Result<(), String> {
-        let mut filled = execute_and_fill_unmerged(&program, &[], HASHER).expect("executes");
-        if let Some((table, row, col)) = edit {
-            let lean = filled.b3l_mut().expect("lean tables");
-            let held = match table {
-                Table::Round => &mut lean.rounds[0],
-                Table::Head => &mut lean.heads[0],
-                Table::Mux => &mut lean.muxes[0],
-            };
-            let t = held.wide_mut().expect("held wide");
-            let v = *t.main_table.get(row, col);
-            t.main_table.set(row, col, v + FE::one());
-        }
-        // The prover's own prefix check off: a prefix cell reaches the verifier.
-        let proof = prove_wlfm_traces(&build, filled, false).expect("the prover does not check");
-        verify_wlfm(&build.artifacts, &proof, &proof.public_words)
-    };
-    verdict(None).unwrap_or_else(|e| panic!("the honest padded tails verify: {e}"));
-    // A padding row of each chunk: past 2,051 round rows, 293 heads, 2,049 muxes.
-    let (round_row, head_row, mux_row) = (3_000, 400, 3_000);
-    let g = round::g_base(0);
-    let cases: [(&str, Table, usize, usize, Option<&str>); 9] = [
-        (
-            "round MU",
-            Table::Round,
-            round_row,
-            round::MU,
-            Some("PreprocessedMismatch { column: 0 }"),
-        ),
-        (
-            "round A1",
-            Table::Round,
-            round_row,
-            g + round::A1,
-            Some("BatchMismatch"),
-        ),
-        (
-            "round Z",
-            Table::Round,
-            round_row,
-            g + round::Z,
-            Some("BatchMismatch"),
-        ),
-        (
-            "head MU",
-            Table::Head,
-            head_row,
-            head::MU,
-            Some("PreprocessedMismatch { column: 0 }"),
-        ),
-        ("head block byte", Table::Head, head_row, head::MB, None),
-        (
-            "head canonicity witness",
-            Table::Head,
-            head_row,
-            head::CG,
-            None,
-        ),
-        (
-            "mux IS_REAL",
-            Table::Mux,
-            mux_row,
-            mux::IS_REAL,
-            Some("PreprocessedMismatch { column: 5 }"),
-        ),
-        (
-            "mux output",
-            Table::Mux,
-            mux_row,
-            mux::OUT0,
-            Some("BatchMismatch"),
-        ),
-        ("mux bit", Table::Mux, mux_row, mux::BIT, None),
-    ];
-    let mut wrong = Vec::new();
-    for (what, table, row, col, refused) in cases {
-        let got = verdict(Some((table, row, col)));
-        println!("B3L PADDING {what} (row {row}, column {col}): {got:?}");
-        let ok = match (refused, &got) {
-            (None, Ok(())) => true,
-            (Some(name), Err(e)) => e.contains(name),
+    assert_padding_cases(
+        "evaluated",
+        |edit| {
+            // The prover's own prefix check off: a prefix cell reaches the
+            // verifier.
+            let proof = prove_wlfm_traces(&build, padded_fill(&program, edit), false)
+                .expect("the prover does not check");
+            verify_wlfm(&build.artifacts, &proof, &proof.public_words)
+        },
+        |owner, got| match (owner, got) {
+            (PadOwner::Count(c) | PadOwner::Fixed(c), Err(e)) => {
+                e.contains(&format!("PreprocessedMismatch {{ column: {c} }}"))
+            }
+            (PadOwner::Constraint, Err(e)) => e.contains("BatchMismatch"),
+            (PadOwner::Free, Ok(())) => true,
             _ => false,
-        };
-        if !ok {
-            wrong.push(what);
+        },
+    );
+}
+
+/// ★ The padding-row cases under level 1's binding, the digested one: the
+/// level's proof is verified in-guest by its parent's leg (which checks no
+/// fixed column) and the host compares the digest the leg publishes with its
+/// own columns evaluated at the file's points (`check_digested`). So a fixed
+/// cell of a padding row that counts nothing (round `TAG`) passes the leg
+/// and is refused by the host's comparison alone ("the published columns
+/// digest differs"): the comparison is its named owner. A count set on a
+/// padding row unbalances a bus, and a cell an ungated constraint reads
+/// breaks it: the leg refuses both (its execution fails). A free cell passes
+/// both.
+#[test]
+fn a_padded_lean_rows_cells_are_bound_under_the_digested_binding() {
+    use super::b3l_tables::{B3lHold, test_hold};
+    use super::wlfm::{StackPlace, WlfmFamily, WlfmLevers, WlfmPrep, check_digested, prepare_wlfm};
+    use super::wlfm_leg::{WlfmChild, levels_leg_program, wlfm_leg_arena};
+    let _fast = test_format::set(Some(2));
+    let _wide = test_hold::set(B3lHold::Wide);
+    let program = padded_tails();
+    let levers = WlfmLevers {
+        prep: WlfmPrep::Digested,
+        ..WlfmLevers::with_family(WlfmFamily::B3)
+    };
+    let mut pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, levers)
+        .unwrap_or_else(|e| panic!("the digested prebuild: {e}"));
+    pre.bind([7u8; 32]).expect("a digested prebuild binds");
+    let build = pre
+        .commit(StackPlace::Host)
+        .unwrap_or_else(|e| panic!("the digested build: {e}"));
+    assert_padded_shape(&build.artifacts.b3l);
+    let child = |proof: &WlfmProof| WlfmChild {
+        artifacts: build.artifacts.without_columns(),
+        num_public_words: proof.public_words.len(),
+        cap_mux: None,
+    };
+    let leg = levels_leg_program(&child(
+        &prove_wlfm_traces(&build, padded_fill(&program, None), false).expect("proves"),
+    ))
+    .unwrap_or_else(|e| panic!("the leg: {e}"));
+    const LEG_REFUSES: &str = "the leg refuses: ";
+    assert_padding_cases(
+        "digested",
+        |edit| {
+            let proof = prove_wlfm_traces(&build, padded_fill(&program, edit), false)
+                .expect("the prover does not check");
+            let arena = wlfm_leg_arena(&child(&proof), &proof)?;
+            let words: Vec<LfmWord> = execute(&leg, &[arena], &HASHER)
+                .map_err(|e| format!("{LEG_REFUSES}{e:?}"))?
+                .public_words
+                .into_iter()
+                .map(|(_, w)| w)
+                .collect();
+            let points: Vec<_> =
+                super::wlfm::wlfm_reduced_claims(&child(&proof).artifacts, &proof)?
+                    .into_iter()
+                    .map(|(point, _)| point)
+                    .collect();
+            check_digested(
+                &build.artifacts,
+                &points,
+                &words[proof.public_words.len()..],
+            )
+        },
+        |owner, got| match (owner, got) {
+            (PadOwner::Count(_), Err(e)) => e.starts_with(LEG_REFUSES),
+            (PadOwner::Fixed(_), Err(e)) => e.contains("the published columns digest differs"),
+            (PadOwner::Constraint, Err(e)) => e.starts_with(LEG_REFUSES),
+            (PadOwner::Free, Ok(())) => true,
+            _ => false,
+        },
+    );
+}
+
+/// ★ The padding-row cases under the prepared binding (a level verified
+/// in-guest whose fixed columns the parent cannot hold: one prepared stack a
+/// group, opened at each table's point): a fixed cell of a padding row is
+/// refused by the prepared opening (`ColumnOpeningRejected`), the rest as
+/// under the other bindings.
+#[test]
+fn a_padded_lean_rows_cells_are_bound_under_the_prepared_binding() {
+    use super::b3l_tables::{B3lHold, test_hold};
+    use super::wlfm::{WlfmLevers, WlfmPrep, build_wlfm_under};
+    let _fast = test_format::set(Some(2));
+    let _wide = test_hold::set(B3lHold::Wide);
+    let program = padded_tails();
+    let build = build_wlfm_under(
+        &program,
+        HASHER,
+        WlfmRate::Two,
+        WlfmLevers::with_prep(WlfmPrep::Stacked),
+        true,
+    )
+    .unwrap_or_else(|e| panic!("the W-LFM build: {e}"));
+    assert!(!build.artifacts.stacks.is_empty(), "prepared stacks");
+    assert_padding_cases(
+        "prepared",
+        |edit| {
+            let proof = prove_wlfm_traces(&build, padded_fill(&program, edit), false)
+                .expect("the prover does not check");
+            verify_wlfm(&build.artifacts, &proof, &proof.public_words)
+        },
+        |owner, got| match (owner, got) {
+            (PadOwner::Count(_) | PadOwner::Fixed(_), Err(e)) => {
+                e.contains("ColumnOpeningRejected")
+            }
+            (PadOwner::Constraint, Err(e)) => e.contains("BatchMismatch"),
+            (PadOwner::Free, Ok(())) => true,
+            _ => false,
+        },
+    );
+}
+
+/// ⛔ Which columns hold a lean table's counts, read off its interactions:
+/// with the table's fixed prefix zero (a padding row), every count of every
+/// interaction of every chunked lean table (rounds, heads, muxes, caps, cap
+/// reads) is zero whatever the free cells hold, and reads only fixed
+/// columns, but for two named exceptions: the cap's offer (`M`, a witness
+/// held to 0 on a padding row by `M · (1 − IS_REAL) = 0`) and the byte
+/// table's four counts (witnesses of a full 2^16-row table, never chunked or
+/// padded). A count moved onto a free cell fails here, where a sample of
+/// cells could miss it.
+#[test]
+fn every_lean_count_is_a_fixed_column_but_two_named_witnesses() {
+    use super::blake3_lean::{head_interactions, round_interactions, table, table_interactions};
+    use super::chips::{cap, cap_read, mux};
+    use stark::lookup::{LinearTerm, Multiplicity};
+    fn read(m: &Multiplicity) -> Vec<usize> {
+        match m {
+            Multiplicity::One => Vec::new(),
+            Multiplicity::Column(c) | Multiplicity::Negated(c) => vec![*c],
+            Multiplicity::Sum(a, b) | Multiplicity::Diff(a, b) => vec![*a, *b],
+            Multiplicity::Sum3(a, b, c) => vec![*a, *b, *c],
+            Multiplicity::Linear(terms) => terms
+                .iter()
+                .filter_map(|t| match t {
+                    LinearTerm::Column { column, .. }
+                    | LinearTerm::ColumnUnsigned { column, .. } => Some(*column),
+                    LinearTerm::Constant(_) => None,
+                })
+                .collect(),
         }
     }
-    assert!(wrong.is_empty(), "padding cells not as pinned: {wrong:?}");
+    let tables = [
+        ("round", round_interactions(), round::PREP_WIDTH, true),
+        ("head", head_interactions(), head::PREP_WIDTH, true),
+        ("byte table", table_interactions(), table::PREP_WIDTH, false),
+        ("mux", mux::bus_interactions(), mux::cols::PREP_WIDTH, true),
+        ("cap", cap::bus_interactions(), cap::cols::PREP_WIDTH, true),
+        (
+            "cap read",
+            cap_read::bus_interactions(),
+            cap_read::cols::PREP_WIDTH,
+            true,
+        ),
+    ];
+    let mut witnesses = Vec::new();
+    let mut counts = 0usize;
+    for (name, interactions, prep, chunked) in tables {
+        assert!(!interactions.is_empty(), "{name}: interactions");
+        for (k, i) in interactions.iter().enumerate() {
+            counts += 1;
+            let columns = read(&i.multiplicity);
+            assert!(
+                !columns.is_empty(),
+                "{name} interaction {k}: a count of no column"
+            );
+            let free: Vec<usize> = columns.iter().copied().filter(|&c| c >= prep).collect();
+            if !free.is_empty() {
+                witnesses.push((name, free));
+                continue;
+            }
+            if chunked {
+                // On a padding row: the prefix zero, every other cell its own
+                // nonzero value (two fillings, so no two cells cancel).
+                for salt in [1u64, 977] {
+                    let v = i.multiplicity.evaluate_with(|c| {
+                        if c < prep {
+                            FE::zero()
+                        } else {
+                            FE::from(salt + 31 * c as u64)
+                        }
+                    });
+                    assert_eq!(
+                        v,
+                        FE::zero(),
+                        "{name} interaction {k}: a padding row's count"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        witnesses,
+        [
+            ("byte table", vec![table::M_XOR]),
+            ("byte table", vec![table::M_SPLIT]),
+            ("byte table", vec![table::M_PAIR]),
+            ("byte table", vec![table::M_R16]),
+            ("cap", vec![cap::cols::M]),
+        ],
+        "the counts on cells the prover writes"
+    );
+    println!(
+        "LEAN COUNTS: {counts} interactions, {} on witnesses",
+        witnesses.len()
+    );
 }
