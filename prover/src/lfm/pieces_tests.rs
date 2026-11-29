@@ -1238,7 +1238,21 @@ impl Hand {
             hash_chunking: super::chunking::HashChunking::for_process(totals[chip::HASH]),
             hash16,
         };
-        let (tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        let (mut tables, _, _) = table_rows(&rows, wlfm_chunk_log());
+        // A level's tables hold no keccak rows (its chip set is refused
+        // first); a hand-built program's get one table, so their tags are
+        // checked as a piece's rows.
+        if totals[chip::KECCAK] > 0 {
+            tables.push(super::wlfm::TableRows {
+                source: super::wlfm::TableSource::Chip {
+                    chip: chip::KECCAK,
+                    from: 0,
+                    real: totals[chip::KECCAK],
+                },
+                width: rows.width[chip::KECCAK],
+                padded: super::layout::padded_rows(totals[chip::KECCAK]),
+            });
+        }
         let counts: Vec<usize> = tables.iter().map(|t| t.width).collect();
         let num_vars: Vec<u8> = tables
             .iter()
@@ -1412,4 +1426,239 @@ fn a_dropped_select_output_is_unwritten_in_pieces_as_in_the_whole_program() {
     let (whole, pieces) = hand.verdicts(lost_later, None);
     println!("HAND a later read the builder lost: whole {whole:?} · pieces {pieces:?}");
     assert!(whole.is_some() && pieces.is_err(), "both refuse");
+}
+
+/// ★ The join's own fences, each made to fire (on the fixture, a piece's
+/// output passed to the join altered as a broken piece checker would hand
+/// it): a cell read across pieces whose whole count passes the program's
+/// bound; a later read of a cell its piece left unwritten; and a declared
+/// cell written by a select, refused by the piece.
+#[test]
+fn the_joins_fences_refuse_what_they_hold() {
+    let f = fixture();
+    let points = points_for(&f.num_vars, &f.counts, 13);
+    let frame = f.frame(&points);
+    let k = 1usize;
+    let declared = f.parts.declared[k][0];
+    let bound = frame.mult_bound;
+    let over = f.run_tampered(
+        &f.pieces,
+        &f.starts,
+        &f.parts.declared,
+        &frame,
+        &|p, out| {
+            if p == k
+                && let Some((_, value)) = out.declared.get_mut(&declared)
+            {
+                *value = bound;
+            }
+        },
+    );
+    println!("PIECES FENCE a cross-piece count over the bound: {over:?}");
+    assert!(
+        matches!(
+            over,
+            Err(Refusal::Admission(LfmViolation::MultOutOfRange { .. }))
+        ),
+        "{over:?}"
+    );
+    let unwritten = f.run_tampered(
+        &f.pieces,
+        &f.starts,
+        &f.parts.declared,
+        &frame,
+        &|p, out| {
+            if p == k {
+                out.unwritten.push(declared);
+            }
+        },
+    );
+    println!("PIECES FENCE a later read of an unwritten cell: {unwritten:?}");
+    assert!(
+        matches!(unwritten, Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr })) if addr == declared),
+        "{unwritten:?}"
+    );
+    // A select's (or one-output select's) output of piece k declared.
+    let select_out = f.parts.source.instrs[f.parts.raw[..k].iter().map(Vec::len).sum::<usize>()..]
+        .iter()
+        .take(f.parts.raw[k].len())
+        .find_map(|i| match i {
+            Instr::Select { out_l, .. } => Some(out_l.0),
+            Instr::Mux { out, .. } => Some(out.0),
+            _ => None,
+        })
+        .expect("a select in the first group");
+    let mut declared_sel = f.parts.declared.clone();
+    declared_sel[k].push(select_out);
+    let by_select = f.run(&f.pieces, &f.starts, &declared_sel, &frame);
+    println!("PIECES FENCE a declared cell written by a select: {by_select:?}");
+    assert!(
+        matches!(&by_select, Err(Refusal::Piece(why)) if why.contains("written by a select")),
+        "{by_select:?}"
+    );
+}
+
+/// ★ The front's select pass is decided from every read of its cells, the
+/// later pieces' included: a front select whose one read output only a
+/// later piece reads becomes the same one-output select in pieces as in
+/// the whole program (from the front's own count it would stay a select,
+/// and the rows would not be the whole program's).
+#[test]
+fn the_fronts_select_pass_is_decided_from_its_whole_count() {
+    let mut b = lean_builder();
+    let arena = b.declare_arena(2);
+    let mut hand = Hand::new(&b);
+    let l = b.hint_word(arena, 0);
+    let r = b.hint_word(arena, 1);
+    let bit = b.bit_const(false);
+    let (_, out_r) = b.select(bit, l, r);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    b.public(out_r);
+    hand.cut(&mut b, &[]);
+    assert_eq!(
+        hand.pieces[0]
+            .reads
+            .get((out_r.addr().0 - hand.pieces[0].first_addr) as usize),
+        Some(&0),
+        "the front itself never reads the kept output"
+    );
+    let whole = Hand::whole(&hand.pieces, hand.b3_lean, &hand.arena_lens);
+    assert!(
+        whole
+            .instrs
+            .iter()
+            .any(|i| matches!(i, Instr::Mux { out, .. } if *out == out_r.addr())),
+        "the whole program keeps out_r as a one-output select"
+    );
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert_eq!(whole, None);
+    assert!(pieces.is_ok(), "{pieces:?}");
+}
+
+/// ★ The checks no level-1 fixture carries, on hand-built pieces against
+/// `validate` on the whole program: cap tables in two pieces (honest, a
+/// tag skipped at the boundary, a tag changed in the rows), `LFM_KECCAK`
+/// rows in two pieces (honest, a tag repeated across pieces), both hash
+/// widths in two pieces, and a compress row's spare output slot. Each
+/// refused in pieces as whole, by the same kind of check.
+#[test]
+fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
+    use super::instr::Instr;
+    // Cap tables, one a piece.
+    let mut b = lean_builder();
+    let arena = b.declare_arena(4);
+    let mut hand = Hand::new(&b);
+    let n: Vec<super::builder::Cell> = (0..4).map(|i| b.hint_word(arena, i)).collect();
+    let _ = b.cap_table(&n[..2]);
+    one_compression(&mut b);
+    hand.cut(&mut b, &[]);
+    let _ = b.cap_table(&n[2..]);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND cap tables in two pieces: whole {whole:?} · pieces {pieces:?}");
+    assert!(whole.is_none() && pieces.is_ok(), "honest");
+    let skipped = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        for i in &mut p[1].instrs {
+            if let Instr::CapTable(t) = i {
+                t.tag += 1;
+            }
+        }
+    };
+    let (whole, pieces) = hand.verdicts(skipped, None);
+    println!("HAND a cap tag skipped at the boundary: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Rows));
+    assert_eq!(
+        pieces.as_ref().err().map(kind_of),
+        Some(Kind::Rows),
+        "{pieces:?}"
+    );
+    let (whole, pieces) = hand.verdicts(
+        |_, _| {},
+        Some((1, chip::CAP, 0, super::layout::cap::TAG, 0)),
+    );
+    println!("HAND a cap tag changed in a later piece's rows: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Rows));
+    assert_eq!(
+        pieces.as_ref().err().map(kind_of),
+        Some(Kind::Rows),
+        "{pieces:?}"
+    );
+
+    // Keccak rows, one a piece.
+    let mut b = super::builder::LfmBuilder::new();
+    let arena = b.declare_arena(13);
+    let mut hand = Hand::new(&b);
+    let state: [super::builder::Cell; 13] = core::array::from_fn(|i| b.hint_word(arena, i as u32));
+    let out = b.keccak_f(state);
+    hand.cut(&mut b, &[]);
+    let _ = b.keccak_f(out);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND keccak rows in two pieces: whole {whole:?} · pieces {pieces:?}");
+    assert!(whole.is_none() && pieces.is_ok(), "honest");
+    let first_tag = 1u64; // the first row's tag half: its ordinal + 1.
+    let (whole, pieces) = hand.verdicts(
+        |_, _| {},
+        Some((1, chip::KECCAK, 0, super::layout::keccak::TAG_LO, first_tag)),
+    );
+    println!("HAND a keccak tag repeated across pieces: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Rows));
+    assert_eq!(
+        pieces.as_ref().err().map(kind_of),
+        Some(Kind::Rows),
+        "{pieces:?}"
+    );
+
+    // Both hash widths, one a piece; then a compress row's spare slot.
+    let mut b = super::builder::LfmBuilder::new();
+    let arena = b.declare_arena(8);
+    let mut hand = Hand::new(&b);
+    let d0 = b.hint_word(arena, 0).as_digest();
+    let d1 = b.hint_word(arena, 1).as_digest();
+    let c = b.compress(d0, d1);
+    b.public(c.as_cell());
+    hand.cut(&mut b, &[]);
+    let ins: [super::builder::Cell; 4] = core::array::from_fn(|i| b.hint_word(arena, 2 + i as u32));
+    let outs = b.hash16(ins);
+    b.public(outs[0]);
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    println!("HAND both hash widths: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Count));
+    assert_eq!(
+        pieces.as_ref().err().map(kind_of),
+        Some(Kind::Count),
+        "{pieces:?}"
+    );
+    let mut b = super::builder::LfmBuilder::new();
+    let arena = b.declare_arena(2);
+    let mut hand = Hand::new(&b);
+    let d0 = b.hint_word(arena, 0).as_digest();
+    let d1 = b.hint_word(arena, 1).as_digest();
+    hand.cut(&mut b, &[]);
+    let c = b.compress(d0, d1);
+    b.public(c.as_cell());
+    hand.cut(&mut b, &[]);
+    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
+    assert!(
+        whole.is_none() && pieces.is_ok(),
+        "honest: {whole:?} {pieces:?}"
+    );
+    let spare = |p: &mut Vec<SealedPiece>, _: &mut Vec<Vec<u64>>| {
+        for i in &mut p[1].instrs {
+            if let Instr::Hash { outs, .. } = i {
+                outs[1] = Addr(0);
+                outs[2] = Addr(1);
+            }
+        }
+    };
+    let (whole, pieces) = hand.verdicts(spare, None);
+    println!("HAND a compress row's spare slot: whole {whole:?} · pieces {pieces:?}");
+    assert_eq!(whole, Some(Kind::Count));
+    assert_eq!(
+        pieces.as_ref().err().map(kind_of),
+        Some(Kind::Count),
+        "{pieces:?}"
+    );
 }
