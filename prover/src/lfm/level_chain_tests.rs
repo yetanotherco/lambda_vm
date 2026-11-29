@@ -178,12 +178,10 @@ fn lean_shape(filled: &mut LfmFilled) -> Vec<(usize, usize, bool)> {
 // The knobs
 // =============================================================================
 
-/// The driver-read knobs are named; unset, each is on exactly where the
-/// process proves over two cards (`two_cards`, the default: off with one card
-/// and without a device build); `1` turns one on and `0` off; a test's
-/// override is this thread's alone.
+/// The driver-read knobs are named and on by default. `1` turns one on and
+/// `0` off, and a test's override is this thread's alone.
 #[test]
-fn the_chain_knobs_are_named_and_on_with_two_cards_by_default() {
+fn the_chain_knobs_are_named_and_on_by_default() {
     use super::levels::{
         COMMIT_NEXT_EARLY_ENV, FILL_PARTS_ENV, NEXT_BESIDE_ENV, WAVES_IN_ORDER_ENV,
         commit_next_early, fill_parts, next_beside, set_commit_next_early_for_test,
@@ -192,26 +190,25 @@ fn the_chain_knobs_are_named_and_on_with_two_cards_by_default() {
     };
     use super::wlfm::COLUMNS_TILED_ENV;
     use super::wlfm_knobs::{knob_word_two_card, two_cards};
-    let two = two_cards();
     if !cfg!(feature = "cuda") {
-        assert!(!two, "two cards without a device build");
+        assert!(!two_cards(), "two cards without a device build");
     }
     assert_eq!(FILL_PARTS_ENV, "LAMBDA_VM_LEVELS_FILL_PARTS");
     assert_eq!(COMMIT_NEXT_EARLY_ENV, "LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY");
     assert_eq!(COLUMNS_TILED_ENV, "LAMBDA_VM_LEVELS_COLUMNS_TILED");
     assert_eq!(NEXT_BESIDE_ENV, "LAMBDA_VM_LEVELS_NEXT_BESIDE");
     if std::env::var_os(NEXT_BESIDE_ENV).is_none() {
-        assert_eq!(next_beside(), two, "two cards by default");
+        assert!(next_beside(), "next beside is on by default");
     }
     assert_eq!(WAVES_IN_ORDER_ENV, "LAMBDA_VM_LEVELS_WAVES_IN_ORDER");
     if std::env::var_os(WAVES_IN_ORDER_ENV).is_none() {
-        assert_eq!(waves_in_order(), two, "two cards by default");
+        assert!(waves_in_order(), "waves in order is on by default");
     }
     if std::env::var_os(FILL_PARTS_ENV).is_none() {
-        assert_eq!(fill_parts(), two, "two cards by default");
+        assert!(fill_parts(), "fill parts is on by default");
     }
     if std::env::var_os(COMMIT_NEXT_EARLY_ENV).is_none() {
-        assert_eq!(commit_next_early(), two, "two cards by default");
+        assert!(commit_next_early(), "commit next early is on by default");
     }
     for (word, on) in [
         (None, None),
@@ -236,14 +233,22 @@ fn the_chain_knobs_are_named_and_on_with_two_cards_by_default() {
     ] {
         assert_eq!(knob_word_on(word), on, "{word:?}");
     }
-    set_fill_parts_for_test(Some(true));
-    set_commit_next_early_for_test(Some(true));
-    set_next_beside_for_test(Some(true));
-    set_waves_in_order_for_test(Some(true));
-    assert!(
-        fill_parts() && commit_next_early() && next_beside() && waves_in_order(),
-        "the overrides"
-    );
+    for on in [true, false] {
+        set_fill_parts_for_test(Some(on));
+        set_commit_next_early_for_test(Some(on));
+        set_next_beside_for_test(Some(on));
+        set_waves_in_order_for_test(Some(on));
+        assert_eq!(
+            (
+                fill_parts(),
+                commit_next_early(),
+                next_beside(),
+                waves_in_order(),
+            ),
+            (on, on, on, on),
+            "the overrides"
+        );
+    }
     let other = std::thread::spawn(|| {
         (
             fill_parts(),
@@ -269,7 +274,7 @@ fn the_chain_knobs_are_named_and_on_with_two_cards_by_default() {
     {
         assert_eq!(
             other,
-            (two, two, two, two),
+            (true, true, true, true),
             "another thread reads the knobs"
         );
     }
@@ -643,7 +648,7 @@ fn the_packs_at_once_are_the_packs_in_turn() {
     }
     assert_eq!(PACKS_BESIDE_ENV, "LAMBDA_VM_LEVELS_PACKS_BESIDE");
     if std::env::var_os(PACKS_BESIDE_ENV).is_none() {
-        assert!(!packs_beside(), "off by default");
+        assert!(packs_beside(), "on by default");
     }
     let _restore = Restore;
     let _records = test_format::set_chip_records(true);

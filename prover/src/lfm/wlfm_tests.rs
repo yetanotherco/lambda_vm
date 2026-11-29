@@ -420,6 +420,7 @@ fn a_stacked_proof_refuses_tampers() {
 #[test]
 fn a_forged_instruction_column_is_refused_by_the_prepared_opening() {
     let _unground = test_format::set(None);
+    let _wide_chips = test_format::set_chip_records(false);
     let build = build(&honest(), WlfmRate::Two);
     let proof = forge(&forged(), &build);
     assert!(
@@ -492,6 +493,7 @@ fn count_zero_verify(build: &WlfmBuild, proof: &WlfmProof) -> Result<(), String>
 #[test]
 fn the_count_trap_binds_nothing_at_count_zero_and_is_refused_at_the_airs_count() {
     let _unground = test_format::set(None);
+    let _wide_chips = test_format::set_chip_records(false);
     let honest_build = build(&honest(), WlfmRate::Two);
     let bare = build(&honest(), WlfmRate::Two).without_stacks();
     let proof = forge(&forged(), &bare);
@@ -654,6 +656,7 @@ fn an_evaluated_proof_refuses_a_tampered_answer_or_word(
 #[test]
 fn a_forged_instruction_column_is_refused_by_the_evaluated_columns() {
     let _unground = test_format::set(None);
+    let _wide_chips = test_format::set_chip_records(false);
     let build = evaluated(&honest(), WlfmRate::Two);
     assert!(
         prove_wlfm(&forged(), &build, &arenas()).is_err(),

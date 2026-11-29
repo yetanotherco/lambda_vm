@@ -10,18 +10,19 @@ use crate::block_whir::{
     POOL_EXEC_LOGS_ENV, pool_exec_logs, pool_exec_logs_word, set_pool_exec_logs_for_test,
 };
 
-/// The knob's name; off by default, and only `1` turns it on.
+/// The knob's name; on by default, and only `0` turns it off.
 #[test]
-fn the_pool_exec_logs_knob_is_named_and_off_by_default() {
+fn the_pool_exec_logs_knob_is_named_and_on_by_default() {
     assert_eq!(POOL_EXEC_LOGS_ENV, "LAMBDA_VM_POOL_EXEC_LOGS");
     if std::env::var_os(POOL_EXEC_LOGS_ENV).is_none() {
-        assert!(!pool_exec_logs());
+        assert!(pool_exec_logs());
     }
     for (word, on) in [
-        (None, false),
-        (Some(""), false),
+        (None, true),
+        (Some(""), true),
         (Some("0"), false),
-        (Some("on"), false),
+        (Some(" 0 "), false),
+        (Some("on"), true),
         (Some("1"), true),
         (Some(" 1 "), true),
     ] {
@@ -29,6 +30,8 @@ fn the_pool_exec_logs_knob_is_named_and_off_by_default() {
     }
     set_pool_exec_logs_for_test(Some(true));
     assert!(pool_exec_logs());
+    set_pool_exec_logs_for_test(Some(false));
+    assert!(!pool_exec_logs());
     set_pool_exec_logs_for_test(None);
 }
 
