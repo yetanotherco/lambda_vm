@@ -1513,7 +1513,8 @@ fn the_joins_fences_refuse_what_they_hold() {
         &frame,
         &|p, out| {
             if p == k {
-                out.unwritten.push(declared);
+                let at = out.unwritten.partition_point(|&a| a < declared);
+                out.unwritten.insert(at, declared);
             }
         },
     );

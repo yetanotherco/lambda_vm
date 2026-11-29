@@ -235,7 +235,7 @@ pub(crate) struct PieceOut {
     /// its value so far.
     pub(crate) consts: HashMap<u64, (usize, u64)>,
     pub(crate) declared: HashMap<u64, (CountAt, u64)>,
-    /// Its addresses no instruction writes.
+    /// Its addresses no instruction writes, ascending.
     pub(crate) unwritten: Vec<u64>,
     pub(crate) keccak_tags: Vec<(u64, u64)>,
     /// The largest arena index each arena's hints name.
@@ -727,7 +727,8 @@ struct Kept {
     cap_tables: u64,
     consts: HashMap<u64, (usize, u64)>,
     declared: HashMap<u64, (CountAt, u64)>,
-    unwritten: HashSet<u64>,
+    /// Ascending: each piece's list is made in address order.
+    unwritten: Vec<u64>,
 }
 
 /// ★ The join: the pieces' outputs added as they come (in any order), then
@@ -824,7 +825,7 @@ impl Joiner {
             cap_tables,
             consts,
             declared,
-            unwritten: unwritten.into_iter().collect(),
+            unwritten,
         });
         Ok(())
     }
@@ -905,7 +906,7 @@ impl Joiner {
         // Every read below a piece is of a written cell.
         for &a in self.scheduled.iter().chain(outside.keys()) {
             match owner(a) {
-                Some(k) if !k.unwritten.contains(&a) => {}
+                Some(k) if k.unwritten.binary_search(&a).is_err() => {}
                 _ => return Err(LfmViolation::ReadOfUnwritten { addr: a }.into()),
             }
         }
