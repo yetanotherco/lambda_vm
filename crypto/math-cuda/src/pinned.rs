@@ -94,6 +94,27 @@ fn host_memory_gib() -> Option<usize> {
 
 static POOL_GIB: OnceLock<usize> = OnceLock::new();
 
+#[cfg(target_os = "linux")]
+static POOL_PREFAULT: OnceLock<bool> = OnceLock::new();
+#[cfg(target_os = "linux")]
+const PREFAULT_DEFAULT: bool = false;
+
+#[cfg(target_os = "linux")]
+fn pool_prefault() -> bool {
+    *POOL_PREFAULT.get_or_init(|| {
+        prefault_word(
+            std::env::var("LAMBDA_VM_PINNED_POOL_PREFAULT")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prefault_word(word: Option<&str>) -> bool {
+    word.map_or(PREFAULT_DEFAULT, |value| value.trim() == "1")
+}
+
 /// Whether the pool is asked for.
 pub fn enabled() -> bool {
     pool_gib() > 0
@@ -320,15 +341,25 @@ pub struct PoolLocked {
     pub pieces: usize,
     /// Pieces the driver refused (left pageable).
     pub refused: usize,
-    /// Wall seconds, mapping and locking.
+    /// Wall seconds for the whole operation.
     pub seconds: f64,
+    /// Seconds mapping and advising, touching, reading smaps, and registering.
+    pub map_seconds: f64,
+    pub touch_seconds: f64,
+    pub smaps_seconds: f64,
+    pub register_seconds: f64,
+    /// First-touch workers (zero when the driver faults the pool in).
+    pub touch_threads: usize,
+    /// Anonymous huge-page bytes after first touch, when read from smaps.
+    pub huge_page_bytes: Option<u64>,
 }
 
 /// Locks the pool, once: `LAMBDA_VM_PINNED_POOL_GIB` GiB of fresh memory,
-/// locked a [`PIECE`] at a time (the driver faults the pages in as it locks
-/// them). `None` when the knob is off, the card is not up, or the pool was
-/// locked already. Call it before any prove: while it runs, every other
-/// thread's driver calls wait.
+/// locked a [`PIECE`] at a time. On Linux, `LAMBDA_VM_PINNED_POOL_PREFAULT=1`
+/// advises huge pages and faults them in before the driver locks them.
+/// `None` when the pool is off, the card is not up, or the pool was locked
+/// already. Call it before any prove: while the driver locks the pool, every
+/// other thread's driver calls wait.
 pub fn lock_pool() -> Option<PoolLocked> {
     let gib = pool_gib();
     if gib == 0 || POOL_TRIED.swap(true, Ordering::AcqRel) {
@@ -344,7 +375,57 @@ pub fn lock_pool() -> Option<PoolLocked> {
         CONTEXT.store(context, Ordering::Release);
     }
     let t = Instant::now();
-    let bytes = gib.checked_mul(1 << 30)?;
+    let bytes = gib.checked_mul(PIECE)?;
+    let (base, mut report) = lock_mapping(
+        bytes,
+        PIECE,
+        #[cfg(target_os = "linux")]
+        pool_prefault().then_some(advise_huge_pages),
+        |piece, len, locked| {
+            let k = NCHUNKS.fetch_add(1, Ordering::AcqRel);
+            if k < MAX_CHUNKS {
+                let chunk = &CHUNKS[k];
+                chunk.base.store(piece as usize, Ordering::Relaxed);
+                chunk.len.store(len, Ordering::Relaxed);
+                chunk.pinned.store(locked, Ordering::Relaxed);
+                chunk.pool.store(true, Ordering::Relaxed);
+                chunk.ready.store(true, Ordering::Release);
+            }
+        },
+    )?;
+    report.seconds = t.elapsed().as_secs_f64();
+    POOL_BASE.store(base as usize, Ordering::Relaxed);
+    POOL_LEN.store(bytes, Ordering::Relaxed);
+    POOL_LOCKED.store(report.locked, Ordering::Relaxed);
+    LOCK_NANOS.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    POOL_READY.store(true, Ordering::Release);
+    Some(report)
+}
+
+#[cfg(target_os = "linux")]
+const HUGE_PAGE: usize = 2 << 20;
+#[cfg(target_os = "linux")]
+const MAX_TOUCH_THREADS: usize = 16;
+
+#[cfg(target_os = "linux")]
+type PoolAdvice = fn(*mut u8, usize) -> std::io::Result<()>;
+
+fn lock_mapping(
+    bytes: usize,
+    piece_bytes: usize,
+    #[cfg(target_os = "linux")] advise: Option<PoolAdvice>,
+    mut record: impl FnMut(*mut u8, usize, bool),
+) -> Option<(*mut u8, PoolLocked)> {
+    let mapping = Instant::now();
+    let map_bytes = bytes;
+    #[cfg(target_os = "linux")]
+    let map_bytes = if advise.is_some() {
+        bytes
+            .checked_add(HUGE_PAGE)
+            .filter(|&n| n <= isize::MAX as usize)?
+    } else {
+        map_bytes
+    };
     // Mapped here, not taken from the global allocator, so the allocator's
     // own figures count only what the arenas hand out of it, as they would
     // count the same allocations without the pool.
@@ -353,7 +434,7 @@ pub fn lock_pool() -> Option<PoolLocked> {
     let base = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            bytes,
+            map_bytes,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
@@ -366,22 +447,37 @@ pub fn lock_pool() -> Option<PoolLocked> {
     let base = base.cast::<u8>();
     let mut report = PoolLocked {
         bytes: bytes as u64,
+        map_seconds: mapping.elapsed().as_secs_f64(),
         ..PoolLocked::default()
     };
-    for at in (0..bytes).step_by(PIECE) {
-        let len = PIECE.min(bytes - at);
+    #[cfg(target_os = "linux")]
+    let base = if let Some(advise) = advise {
+        // SAFETY: the extra 2 MiB leave room to align within the mapping.
+        let aligned = unsafe { base.add(base.align_offset(HUGE_PAGE)) };
+        if let Err(err) = advise(aligned, bytes) {
+            eprintln!("PINNED POOL MADV_HUGEPAGE refused: {err}");
+        }
+        report.map_seconds = mapping.elapsed().as_secs_f64();
+        let touch = Instant::now();
+        // SAFETY: the anonymous mapping is zeroed and exclusively ours. The
+        // aligned range lies inside it and fits in a slice.
+        report.touch_threads =
+            first_touch(unsafe { std::slice::from_raw_parts_mut(aligned, bytes) });
+        report.touch_seconds = touch.elapsed().as_secs_f64();
+        let smaps = Instant::now();
+        report.huge_page_bytes = huge_page_bytes(aligned, bytes, base, map_bytes);
+        report.smaps_seconds = smaps.elapsed().as_secs_f64();
+        aligned
+    } else {
+        base
+    };
+    let register = Instant::now();
+    for at in (0..bytes).step_by(piece_bytes) {
+        let len = piece_bytes.min(bytes - at);
         // SAFETY: inside the pool's allocation.
         let piece = unsafe { base.add(at) };
         let locked = lock(piece, len);
-        let k = NCHUNKS.fetch_add(1, Ordering::AcqRel);
-        if k < MAX_CHUNKS {
-            let chunk = &CHUNKS[k];
-            chunk.base.store(piece as usize, Ordering::Relaxed);
-            chunk.len.store(len, Ordering::Relaxed);
-            chunk.pinned.store(locked, Ordering::Relaxed);
-            chunk.pool.store(true, Ordering::Relaxed);
-            chunk.ready.store(true, Ordering::Release);
-        }
+        record(piece, len, locked);
         report.pieces += 1;
         if locked {
             report.locked += len as u64;
@@ -389,13 +485,64 @@ pub fn lock_pool() -> Option<PoolLocked> {
             report.refused += 1;
         }
     }
-    report.seconds = t.elapsed().as_secs_f64();
-    POOL_BASE.store(base as usize, Ordering::Relaxed);
-    POOL_LEN.store(bytes, Ordering::Relaxed);
-    POOL_LOCKED.store(report.locked, Ordering::Relaxed);
-    LOCK_NANOS.store(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    POOL_READY.store(true, Ordering::Release);
-    Some(report)
+    report.register_seconds = register.elapsed().as_secs_f64();
+    Some((base, report))
+}
+
+#[cfg(target_os = "linux")]
+fn advise_huge_pages(base: *mut u8, bytes: usize) -> std::io::Result<()> {
+    // SAFETY: the aligned pool is a live, private anonymous mapping.
+    if unsafe { libc::madvise(base.cast(), bytes, libc::MADV_HUGEPAGE) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn first_touch(pool: &mut [u8]) -> usize {
+    let huge_pages = pool.len().div_ceil(HUGE_PAGE);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = threads.min(MAX_TOUCH_THREADS).min(huge_pages);
+    let ranges = pool.chunks_mut(huge_pages.div_ceil(threads) * HUGE_PAGE);
+    let threads = ranges.len();
+    std::thread::scope(|scope| {
+        for range in ranges {
+            scope.spawn(move || {
+                for byte in range.iter_mut().step_by(4096) {
+                    // SAFETY: each worker owns its range. Keep the zero write
+                    // so the page faults in without changing what jemalloc sees.
+                    unsafe { std::ptr::write_volatile(byte, 0) };
+                }
+            });
+        }
+    });
+    threads
+}
+
+#[cfg(target_os = "linux")]
+fn huge_page_bytes(aligned: *mut u8, bytes: usize, base: *mut u8, map_bytes: usize) -> Option<u64> {
+    use std::io::{BufRead, BufReader};
+
+    let vma = |base: *mut u8, len| format!("{:x}-{:x} ", base.addr(), base.addr() + len);
+    let pool = vma(aligned, bytes);
+    // If the advice was refused, the VMA can include the untouched padding.
+    let mapped = vma(base, map_bytes);
+    let mut smaps = BufReader::new(std::fs::File::open("/proc/self/smaps").ok()?);
+    let mut line = String::new();
+    let mut found = false;
+    while smaps.read_line(&mut line).ok()? != 0 {
+        if found && let Some(kib) = line.strip_prefix("AnonHugePages:") {
+            return kib
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|n| n * 1024);
+        }
+        found |= line.starts_with(&pool) || line.starts_with(&mapped);
+        line.clear();
+    }
+    None
 }
 
 /// The pool's bytes no allocation holds: resident from the lock on (the driver
@@ -963,8 +1110,7 @@ unsafe extern "C" fn hook_alloc(
         && let Some(at) = carve(size, alignment)
     {
         // SAFETY: jemalloc's out-parameters. The pool's bytes are handed out
-        // once, as the driver left them when it faulted them in: zeroed and
-        // committed.
+        // once, zeroed and committed.
         unsafe {
             *zero = true;
             *commit = true;
@@ -1077,10 +1223,14 @@ mod tests {
         arena
     }
 
-    static LOCKED: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static LOCKED: std::cell::RefCell<Vec<(usize, usize)>> = const {
+            std::cell::RefCell::new(Vec::new())
+        };
+    }
 
-    fn fake_lock(_ptr: *mut u8, len: usize) -> bool {
-        LOCKED.fetch_add(len as u64, Ordering::Relaxed);
+    fn fake_lock(ptr: *mut u8, len: usize) -> bool {
+        LOCKED.with_borrow_mut(|pieces| pieces.push((ptr.addr(), len)));
         true
     }
 
@@ -1089,10 +1239,16 @@ mod tests {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             set_lock(fake_lock);
+            #[cfg(target_os = "linux")]
+            let _ = POOL_PREFAULT.set(false);
             assert_eq!(set_pool_gib_for_tests(2), 2);
             let locked = lock_pool().expect("the pool");
             assert_eq!((locked.pieces, locked.refused), (2, 0));
             assert_eq!(locked.locked, 2 << 30);
+            assert_eq!(
+                LOCKED.take().iter().map(|&(_, len)| len).sum::<usize>(),
+                2 << 30
+            );
         });
         arenas().expect("the arenas")
     }
@@ -1115,11 +1271,79 @@ mod tests {
     #[test]
     fn the_pool_is_locked_once_and_only_when_asked() {
         let _ = on();
-        assert_eq!(LOCKED.load(Ordering::Relaxed), 2 << 30);
         assert!(lock_pool().is_none(), "a second lock");
         assert!(!binds(1 << 30, false));
         assert!(!binds(MIN_BYTES - 1, true));
         assert!(binds(MIN_BYTES, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_prefault_knob_uses_its_default_when_unset_and_only_one_enables_it() {
+        for (word, on) in [
+            (None, PREFAULT_DEFAULT),
+            (Some("0"), false),
+            (Some("1"), true),
+            (Some("junk"), false),
+        ] {
+            assert_eq!(prefault_word(word), on, "{word:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_small_pool(advise: Option<PoolAdvice>) -> PoolLocked {
+        const BYTES: usize = 2 * HUGE_PAGE + (1 << 20);
+        set_lock(fake_lock);
+        let (base, report) =
+            lock_mapping(BYTES, HUGE_PAGE, advise, |_, _, _| {}).expect("the pool");
+        let start = base.addr();
+        let pieces = LOCKED.take();
+        assert_eq!(
+            pieces,
+            [
+                (start, HUGE_PAGE),
+                (start + HUGE_PAGE, HUGE_PAGE),
+                (start + 2 * HUGE_PAGE, 1 << 20)
+            ]
+        );
+        assert_eq!(report.refused, 0);
+        if advise.is_some() {
+            assert_eq!(start % HUGE_PAGE, 0);
+            assert!((1..=3).contains(&report.touch_threads));
+            // SAFETY: sysconf has no preconditions.
+            let page_bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(PAGE as _) as usize;
+            let mut residency = vec![0u8; BYTES / page_bytes];
+            // SAFETY: the range is inside the mapping and the vector has a
+            // byte for each page.
+            assert_eq!(
+                unsafe { libc::mincore(base.cast(), BYTES, residency.as_mut_ptr().cast()) },
+                0
+            );
+            assert!(residency.iter().all(|page| page & 1 != 0));
+        } else {
+            assert_eq!(report.touch_threads, 0);
+        }
+        report
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_locks_the_same_pieces_as_the_original_path() {
+        let old = lock_small_pool(None);
+        let new = lock_small_pool(Some(advise_huge_pages));
+        assert_eq!((old.pieces, old.locked), (new.pieces, new.locked));
+        assert_eq!(new.locked, new.bytes);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefault_locks_the_pool_even_if_huge_page_advice_is_refused() {
+        fn refuse(_base: *mut u8, _bytes: usize) -> std::io::Result<()> {
+            Err(std::io::Error::from_raw_os_error(libc::EINVAL))
+        }
+        let report = lock_small_pool(Some(refuse));
+        assert_eq!(report.pieces, 3);
+        assert_eq!(report.locked, report.bytes);
     }
 
     #[test]

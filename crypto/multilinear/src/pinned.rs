@@ -114,6 +114,15 @@ pub struct PoolLocked {
     /// Pieces the driver refused (left pageable).
     pub refused: usize,
     pub seconds: f64,
+    /// Seconds mapping and advising, touching, reading smaps, and registering.
+    pub map_seconds: f64,
+    pub touch_seconds: f64,
+    pub smaps_seconds: f64,
+    pub register_seconds: f64,
+    /// First-touch workers (zero when the driver faults the pool in).
+    pub touch_threads: usize,
+    /// Anonymous huge-page bytes after first touch, when measured.
+    pub huge_page_bytes: Option<u64>,
 }
 
 /// Locks the pool once, when `LAMBDA_VM_PINNED_POOL_GIB` asks for one; `None`
@@ -127,6 +136,12 @@ pub fn lock_pool() -> Option<PoolLocked> {
         pieces: p.pieces,
         refused: p.refused,
         seconds: p.seconds,
+        map_seconds: p.map_seconds,
+        touch_seconds: p.touch_seconds,
+        smaps_seconds: p.smaps_seconds,
+        register_seconds: p.register_seconds,
+        touch_threads: p.touch_threads,
+        huge_page_bytes: p.huge_page_bytes,
     });
     #[cfg(not(feature = "cuda"))]
     None

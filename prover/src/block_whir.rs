@@ -6561,8 +6561,17 @@ fn prove_block_whir_inner(
     // finds it locked; any other has it locked here, before the build.
     if let Some(pool) = multilinear::pinned::lock_pool() {
         eprintln!(
-            "BLOCK PINNED POOL LOCKED: {} of {} bytes in {:.3}s at the prove's entry",
-            pool.locked, pool.bytes, pool.seconds
+            "BLOCK PINNED POOL LOCKED: {} of {} bytes in {:.3}s at the prove's entry · map+advice {:.6}s · touch {:.6}s ({} threads) · register {:.6}s · AnonHugePages {} (smaps {:.6}s)",
+            pool.locked,
+            pool.bytes,
+            pool.seconds,
+            pool.map_seconds,
+            pool.touch_seconds,
+            pool.touch_threads,
+            pool.register_seconds,
+            pool.huge_page_bytes
+                .map_or("unread".to_string(), |bytes| format!("{bytes} bytes")),
+            pool.smaps_seconds,
         );
     }
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
