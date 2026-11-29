@@ -809,3 +809,41 @@ fn the_pieces_rows_are_the_whole_programs() {
     }
     assert!(rows.iter().zip(f.rows.real).all(|(r, w)| *r <= w));
 }
+
+/// ★ A builder that seals after each part hands over the pieces of the
+/// unsealed program: the same instructions, part by part, the same
+/// addresses, and each address's reads (its own piece's and the later
+/// pieces' from outside) the unsealed builder's count; they are the
+/// splitter's pieces exactly.
+#[test]
+fn sealed_pieces_are_the_unsealed_program() {
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let parts = parts_of(&plan);
+    let mut b = plan.closed_block_builder();
+    let mut sealed = Vec::new();
+    plan.emit_closed_block_parts(&mut b, |b, _| {
+        sealed.push(b.seal());
+        assert!(b.instrs().is_empty(), "a seal hands every instruction over");
+        Ok(())
+    })
+    .expect("the sealed parts emit");
+    assert_eq!(b.next_addr(), parts.source.num_addrs);
+    assert_eq!(b.emitted(), parts.source.instrs.len());
+    assert_eq!(b.arena_schema().lens, parts.source.arena_schema.lens);
+    let split = split(&parts.raw);
+    assert_eq!(sealed.len(), split.len());
+    for (k, (s, p)) in sealed.iter().zip(&split).enumerate() {
+        assert_eq!(
+            (s.first_addr, s.end_addr),
+            (p.first_addr, p.end_addr),
+            "piece {k}'s addresses"
+        );
+        assert_eq!(
+            format!("{:?}", s.instrs),
+            format!("{:?}", p.instrs),
+            "piece {k}'s instructions"
+        );
+        assert_eq!(s.reads, p.reads, "piece {k}'s own reads");
+        assert_eq!(s.outside, p.outside, "piece {k}'s reads from outside");
+    }
+}

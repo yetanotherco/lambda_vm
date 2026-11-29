@@ -174,6 +174,13 @@ pub struct LfmBuilder {
     cap_mux: Option<super::merkle_cap::CapMux>,
     /// Cap tables emitted so far ([`Self::cap_table`]): the next one's tag.
     cap_tables: u32,
+    /// The first address [`Self::read_counts`] counts: 0, or where the last
+    /// [`Self::seal`] left off. Reads below it are counted in `outside`.
+    base: u64,
+    /// Reads, since the last seal, of addresses below `base`, by address.
+    outside: HashMap<u64, u64>,
+    /// Instructions handed over by seals so far.
+    sealed: usize,
 }
 
 /// [`LfmBuilder::finish`]'s select pass over `instrs`, a whole program or a
@@ -280,10 +287,68 @@ impl LfmBuilder {
         self.wrap_hash
     }
 
-    /// The instructions emitted so far, in program order: what a part of the
-    /// program spends by chip is the slice it emitted.
+    /// The instructions emitted so far (since the last [`Self::seal`], when
+    /// the builder seals), in program order: what a part of the program
+    /// spends by chip is the slice it emitted.
     pub fn instrs(&self) -> &[Instr] {
         &self.instrs
+    }
+
+    /// Every instruction emitted, sealed or not.
+    pub fn emitted(&self) -> usize {
+        self.sealed + self.instrs.len()
+    }
+
+    /// The next address the builder hands out: the addresses so far.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "parallel")]
+    pub(crate) fn next_addr(&self) -> u64 {
+        self.next_addr
+    }
+
+    /// How often each address from the last seal on was read so far, by
+    /// address from there.
+    #[allow(dead_code)]
+    #[cfg(feature = "parallel")]
+    pub(crate) fn read_counts(&self) -> &[u64] {
+        &self.read_counts
+    }
+
+    /// The arenas declared so far, with their lengths.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "parallel")]
+    pub(crate) fn arena_schema(&self) -> &ArenaSchema {
+        &self.arena_schema
+    }
+
+    /// ★ Hands over what was emitted since the last seal (or since the
+    /// start) and keeps emitting: the instructions, the addresses they
+    /// allocated, how often each of those was read so far, and how often
+    /// each address below them was read since the last seal. Later reads of
+    /// the sealed addresses are counted as reads from outside by the next
+    /// seal. The pieces of one builder, in order, are the unsealed program:
+    /// the same instructions, and each address's reads, its own piece's and
+    /// the later pieces', are the unsealed builder's count. Constants stay
+    /// interned across seals. A sealing builder is never finished
+    /// ([`Self::finish`]).
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "parallel")]
+    pub(crate) fn seal(&mut self) -> super::pieces::SealedPiece {
+        let first = self.base;
+        let end = self.next_addr;
+        let instrs = std::mem::take(&mut self.instrs);
+        let reads = std::mem::take(&mut self.read_counts);
+        let mut outside: Vec<(u64, u64)> = self.outside.drain().collect();
+        outside.sort_unstable();
+        self.sealed += instrs.len();
+        self.base = end;
+        super::pieces::SealedPiece {
+            first_addr: first,
+            end_addr: end,
+            instrs,
+            reads,
+            outside,
+        }
     }
 
     /// ⚠ CENSUS ONLY — the emitted program is NOT executable. Emit the
@@ -320,7 +385,10 @@ impl LfmBuilder {
     }
 
     fn read(&mut self, addr: Addr) {
-        self.read_counts[addr.0 as usize] += 1;
+        match addr.0.checked_sub(self.base) {
+            Some(k) => self.read_counts[k as usize] += 1,
+            None => *self.outside.entry(addr.0).or_insert(0) += 1,
+        }
     }
 
     // ---- constants (interned; one LFM_CONST row per distinct word) ----
@@ -1020,6 +1088,10 @@ impl LfmBuilder {
     }
 
     pub fn finish(mut self) -> LfmProgramSource {
+        assert!(
+            self.base == 0 && self.sealed == 0,
+            "a builder that sealed pieces hands its program over by its seals"
+        );
         // A lean program's selects of which one output nothing reads become
         // one-output selects (`Instr::Mux`, the lean `LEAN_MUX` table): the
         // cap's and a slot's muxes keep one arm of each pair. Only in a

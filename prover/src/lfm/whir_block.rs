@@ -3737,14 +3737,14 @@ fn emit_leaf_over(
         m.front = b.instrs().len();
         m.arena_ends.push(at);
     }
-    super::verify_stamps::mark_part_end(b.instrs().len());
+    super::verify_stamps::mark_part_end(b.emitted());
     let mut outputs: Vec<(Ext, Ext)> = Vec::new();
     for &g in groups {
         outputs.extend(emit_leaf_group(b, plan, &front, g, checks, &mut at)?);
         if let Some(m) = marks.as_deref_mut() {
             m.arena_ends.push(at);
         }
-        super::verify_stamps::mark_part_end(b.instrs().len());
+        super::verify_stamps::mark_part_end(b.emitted());
     }
     emit_leaf_tail(
         b, plan, &front, &outputs, carrier, closed, checks, at, marks,
