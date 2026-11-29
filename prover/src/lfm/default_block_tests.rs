@@ -1518,10 +1518,12 @@ const MUTANTS: &[Mutant] = &[
         expect: Expect::Refused(&[COUNT_DIFFERS]),
     },
     // A base format whose level 1 keeps the honest shape (the rows marked
-    // `RefusedByTheDigestCheck`: leaf order, round-0 trees, the base's cap,
-    // the group size, the share form): level 1's identity and level 2 are the
-    // honest ones, so only the host's comparison of level 1's columns refuses
-    // the file, which is accepted with that comparison left out.
+    // `RefusedWithAndWithoutTheDigestCheck`: leaf order, round-0 trees, the
+    // base's cap, the group size): refused first by the host's comparison of
+    // level 1's columns, and with that comparison left out by the last
+    // proof's check (the prover's level 2 is not the one the verifier
+    // derives). The share form keeps level 2 too: the comparison alone
+    // refuses it (`share-division`).
     Mutant {
         name: "leaves-natural",
         row: 4,
@@ -1532,7 +1534,7 @@ const MUTANTS: &[Mutant] = &[
             c.format.zf.whir_leaves = crate::zf_format::LeafOrder::Natural;
             c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each;
         },
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "trees-each",
@@ -1541,7 +1543,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_trees = crate::zf_format::Round0Trees::Each,
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "first-fold-5",
@@ -1597,8 +1599,10 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.zf.whir_grind_bits = 20,
+        // At production a 20-bit grind moves level 1's tables: the points'
+        // count refuses it first.
         expect: Expect::RefusedAtProduction(
-            &[DOES_NOT_VERIFY],
+            &[COUNT_DIFFERS],
             "the test posture grinds at most 8 bits whatever the format says, so 18 and 20 \
              give one chain",
         ),
@@ -1610,7 +1614,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[("LAMBDA_VM_B3_BASE_CAP", "7")],
         change: |_| {},
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "base-final-off",
@@ -1628,7 +1632,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group_polys = 3,
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "ladder-single",
@@ -1953,7 +1957,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.format.group = multilinear::whir_chain::GroupFold::PerPoly,
-        expect: Expect::RefusedByTheDigestCheck(&[DIGEST_DIFFERS]),
+        expect: Expect::RefusedWithAndWithoutTheDigestCheck(&[DIGEST_DIFFERS], &[DOES_NOT_VERIFY]),
     },
     Mutant {
         name: "zf-cap-off",
@@ -2382,9 +2386,10 @@ fn a_default_block_mutant_in_its_own_process() {
 
 /// ★ Cross-posture (`make test-cross-posture`): the default block proved and
 /// accepted by the test build is refused by the production build's default
-/// verifier at the proof's check, its statement the same block's. The test
-/// build proves without installing the process format (the other exchanges
-/// share its process).
+/// verifier, its statement the same block's: by the first check under the
+/// evaluation binding, the points' count (the production build's level 1
+/// has other tables than the test build's). The test build proves without
+/// installing the process format (the other exchanges share its process).
 #[test]
 #[ignore = "proves a small default block in the test build; run make test-cross-posture"]
 fn the_default_block_file_rejects_test_posture() {
@@ -2420,7 +2425,7 @@ fn the_default_block_file_rejects_test_posture() {
             .verify(&elf)
             .expect_err("production accepted the TEST default block");
         println!("DEFAULT BLOCK CROSS POSTURE: {refused}");
-        assert!(refused.contains(DOES_NOT_VERIFY), "{refused}");
+        assert!(refused.contains(COUNT_DIFFERS), "{refused}");
     });
 }
 
