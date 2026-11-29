@@ -2978,6 +2978,130 @@ fn the_loop_census_of_a_real_blocks_levels() {
     }
 }
 
+/// Instrument (box): level 1 of a real block's levels file
+/// (`VERIFY_PIECES_FILE`, as `prove-block` writes it, and `BLOCK_WHIR_ELF`)
+/// derived both ways from the file's statement: the whole program built with
+/// its columns, and in pieces as the verifier derives it
+/// ([`super::levels::level1_in_pieces`]). The shape field by field, the
+/// identity, the tables and every column at the file's points and at seeded
+/// points must agree; then the file is verified. Prints `PIECES ORACLE`
+/// lines with each derivation's seconds and the process's peak resident set
+/// after each. Build it at the file's posture (a production file: no
+/// `test-security`).
+#[test]
+#[ignore = "instrument: a real block's file; box only, run alone with --exact"]
+fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
+    let read = |word: &str| {
+        std::fs::read(std::env::var(word).unwrap_or_else(|_| panic!("{word}")))
+            .unwrap_or_else(|e| panic!("{word}: {e}"))
+    };
+    let peak = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("VmHWM:"))
+                    .map(|v| v.trim().to_string())
+            })
+            .unwrap_or_else(|| "n/a".into())
+    };
+    let (elf, bytes) = (read("BLOCK_WHIR_ELF"), read("VERIFY_PIECES_FILE"));
+    let file = BlockLevelsFile::from_bytes(&bytes).expect("a levels file");
+    drop(bytes);
+    let (_, file_points) =
+        super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
+            .expect("a version-2 last level");
+    let plan = super::levels::verifier_level_plan(
+        &elf,
+        &blake3_block_format().expect("the default format"),
+        file.statement.view(),
+        WlfmFamily::B3,
+        super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan");
+    let t0 = std::time::Instant::now();
+    let mut lap = super::verify_stamps::Lap::start();
+    let seeded: Vec<Vec<crate::tables::types::FEE>> = file_points
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            (0..p.len())
+                .map(|j| {
+                    let v = |s: u64| {
+                        crate::tables::types::FE::from(s.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    };
+                    let base = (k as u64) << 32 | j as u64;
+                    crate::tables::types::FEE::new([v(base + 1), v(base + 2), v(base + 3)])
+                })
+                .collect()
+        })
+        .collect();
+    let mut pieces = Vec::new();
+    for points in [&file_points, &seeded] {
+        let t = std::time::Instant::now();
+        pieces.push(
+            super::levels::level1_in_pieces(
+                &plan,
+                WlfmFamily::B3,
+                LevelStop::DEFAULT,
+                DEFAULT_BLOCK_LAST,
+                points,
+                &mut lap,
+            )
+            .expect("level 1 in pieces"),
+        );
+        println!(
+            "PIECES ORACLE pieces: {:.3}s · peak {}",
+            t.elapsed().as_secs_f64(),
+            peak()
+        );
+    }
+    let t_whole = std::time::Instant::now();
+    let whole = super::levels::build_level_bound(
+        plan.closed_block_program().expect("level 1"),
+        WlfmFamily::B3,
+        super::levels::level_rounds(&plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+    .expect("level 1 whole")
+    .build
+    .artifacts;
+    println!(
+        "PIECES ORACLE whole: {:.3}s · peak {}",
+        t_whole.elapsed().as_secs_f64(),
+        peak()
+    );
+    let tables = whole.digested_tables();
+    for ((build, got_tables, values), points) in pieces.iter().zip([&file_points, &seeded]) {
+        assert_eq!(
+            format!("{:?}", whole.without_columns()),
+            format!("{:?}", build.artifacts),
+            "the shape"
+        );
+        assert_eq!(whole.program_id, build.artifacts.program_id, "the identity");
+        assert_eq!(&tables, got_tables, "the tables");
+        for ((&(t, _, _), point), got) in tables.iter().zip(points.iter()).zip(values) {
+            let want = super::wlfm::evaluate_columns_at(&whole.evaluated[t], point)
+                .expect("the whole columns");
+            assert_eq!(&want, got, "table {t}'s columns");
+        }
+    }
+    drop(whole);
+    let t = std::time::Instant::now();
+    file.verify(&elf)
+        .expect("the default verifier accepts the block");
+    println!(
+        "PIECES ORACLE: {} tables agree at the file's and seeded points · verify {:.3}s · all \
+         {:.3}s",
+        tables.len(),
+        t.elapsed().as_secs_f64(),
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 // ============== the word chips through the default entry ====================
 
 /// Level 1's closed program over `proof` executed: its execution's verdict

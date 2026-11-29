@@ -38,9 +38,6 @@
 //!
 //! A refusal is an error, never a panic.
 
-// The levels verifier's derivation takes these up; until then the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{HashMap, HashSet};
 
 use math::field::traits::IsPrimeField;
@@ -1003,6 +1000,130 @@ impl Joiner {
             })
             .collect())
     }
+}
+
+/// One part of a closed level program counted by emitting it alone after
+/// the front ([`super::whir_block::WhirBlockPlan::count_closed_block_parts`]):
+/// the addresses it allocates and its rows by chip (before the select pass;
+/// every constant it uses that the front does not counted as its own), those
+/// constants' words in first-use order, its selects of which exactly one
+/// output its own cells never read, its cap tables, its arena words, its bus
+/// fractions, whether it has width-16 hash rows, and its reads of each front
+/// cell. The front's count holds its own reads of its cells and its selects'
+/// outputs instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PartCount {
+    pub(crate) allocs: u64,
+    pub(crate) rows: [usize; NUM_CHIPS],
+    pub(crate) consts: Vec<[u64; 4]>,
+    pub(crate) one_output_selects: usize,
+    pub(crate) cap_tables: u64,
+    pub(crate) arena_words: u32,
+    pub(crate) outputs: usize,
+    pub(crate) hash16: bool,
+    pub(crate) front_reads: Vec<u64>,
+    pub(crate) selects: Vec<(u64, u64)>,
+}
+
+/// A closed level program's parts counted: the front, each group, the tail.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ClosedCounts {
+    pub(crate) front: PartCount,
+    pub(crate) groups: Vec<PartCount>,
+    pub(crate) tail: PartCount,
+}
+
+/// What the count pass predicts of the pieces, in order (the front, each
+/// group, the tail): each one's first address and its start, its rows by
+/// chip after the select pass; and the whole program's rows by chip, its
+/// address count, its hash width and whether its select pass applies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PiecesPlan {
+    pub(crate) first_addrs: Vec<u64>,
+    pub(crate) starts: Vec<PieceStart>,
+    pub(crate) rows: Vec<[usize; NUM_CHIPS]>,
+    pub(crate) totals: [usize; NUM_CHIPS],
+    pub(crate) num_addrs: u64,
+    pub(crate) hash16: bool,
+    pub(crate) lean_selects: bool,
+}
+
+/// ★ The pieces' starts from their counts, under a builder whose lean select
+/// pass is on when `b3_lean`: each constant is the first part's to use it
+/// (the front's when the front does), so a later part that uses it
+/// allocates no address and no row for it; a select becomes a one-output
+/// select when exactly one of its outputs is never read in the whole
+/// program (a group's or the tail's are read only inside it, the front's by
+/// every part). A prediction only: each piece is held to it as it is folded.
+pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<PiecesPlan, String> {
+    let parts: Vec<&PartCount> = std::iter::once(&counts.front)
+        .chain(&counts.groups)
+        .chain(std::iter::once(&counts.tail))
+        .collect();
+    let lean_tables = parts.iter().any(|p| p.rows[chip::B3L] > 0);
+    let lean_selects = b3_lean && lean_tables;
+    let front_end = counts.front.allocs;
+    let mut front_total = counts.front.front_reads.clone();
+    for p in parts.iter().skip(1) {
+        if p.front_reads.len() as u64 != front_end {
+            return Err("a part's count reads another front".into());
+        }
+        for (t, n) in front_total.iter_mut().zip(&p.front_reads) {
+            *t += n;
+        }
+    }
+    let unread = |a: u64| front_total.get(a as usize).is_none_or(|&n| n == 0);
+    let front_selects = counts
+        .front
+        .selects
+        .iter()
+        .filter(|&&(l, r)| unread(l) != unread(r))
+        .count();
+    let mut seen: HashSet<[u64; 4]> = HashSet::new();
+    let mut plan = PiecesPlan {
+        first_addrs: Vec::with_capacity(parts.len()),
+        starts: Vec::with_capacity(parts.len()),
+        rows: Vec::with_capacity(parts.len()),
+        totals: [0; NUM_CHIPS],
+        num_addrs: 0,
+        hash16: parts.iter().any(|p| p.hash16),
+        lean_selects,
+    };
+    let mut start = PieceStart::default();
+    for (k, p) in parts.iter().enumerate() {
+        let mut rows = p.rows;
+        let mut allocs = p.allocs;
+        if k > 0 {
+            let reused = p.consts.iter().filter(|&&v| !seen.insert(v)).count();
+            rows[chip::CONST] = rows[chip::CONST]
+                .checked_sub(reused)
+                .ok_or("a part reuses more constants than it counts")?;
+            allocs = allocs
+                .checked_sub(reused as u64)
+                .ok_or("a part reuses more constants than it allocates")?;
+        }
+        if lean_selects {
+            let one = if k == 0 {
+                front_selects
+            } else {
+                p.one_output_selects
+            };
+            rows[chip::SELECT] = rows[chip::SELECT]
+                .checked_sub(one)
+                .ok_or("a part converts more selects than it has")?;
+            rows[chip::MUX] += one;
+        }
+        plan.first_addrs.push(plan.num_addrs);
+        plan.starts.push(start);
+        for (s, n) in start.rows.iter_mut().zip(rows) {
+            *s += n;
+        }
+        start.cap_tables += p.cap_tables;
+        plan.num_addrs += allocs;
+        plan.rows.push(rows);
+    }
+    plan.totals = start.rows;
+    Ok(plan)
 }
 
 /// Tests only: one cell of one piece's rows changed after they are made,

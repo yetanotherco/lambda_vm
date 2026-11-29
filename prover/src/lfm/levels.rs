@@ -1392,6 +1392,27 @@ pub(crate) mod test_hooks {
         /// prover's columns and its trace's prefix disagree, as under a fill
         /// fault.
         pub(crate) fault_level1_columns: bool,
+        /// A fault in the verifier's derivation of level 1 in pieces
+        /// ([`super::level1_in_pieces`]).
+        pub(crate) pieces: PiecesFault,
+    }
+
+    /// A fault in the derivation of level 1 in pieces, each the mutant of
+    /// one of its rules.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum PiecesFault {
+        #[default]
+        None,
+        /// The count pass's addresses of the first group one more.
+        CountOff,
+        /// The first group's first declared cell left out.
+        DeclaredLeftOut,
+        /// One read from outside dropped from the tail's output.
+        OutsideReadDropped,
+        /// The first group's first declared cell's count read a row down.
+        CountMoved,
+        /// A panic while a piece is checked.
+        PanicInPiece,
     }
 
     std::thread_local! {
@@ -1400,6 +1421,7 @@ pub(crate) mod test_hooks {
                 forge_level: None,
                 skip_digested_check: false,
                 fault_level1_columns: false,
+                pieces: PiecesFault::None,
             })
         };
     }
@@ -1446,6 +1468,15 @@ pub(crate) mod test_hooks {
     pub(crate) fn fault_level1_columns() -> Guard {
         set(Hooks {
             fault_level1_columns: true,
+            ..get()
+        })
+    }
+
+    /// `fault` in the derivation of level 1 in pieces this thread calls,
+    /// until the guard drops.
+    pub(crate) fn pieces_fault(fault: PiecesFault) -> Guard {
+        set(Hooks {
+            pieces: fault,
             ..get()
         })
     }
@@ -2500,7 +2531,6 @@ pub(crate) fn build_level_bound(
 /// ([`super::wlfm::prepare_wlfm_shape`]): the same artifacts without their
 /// columns, and the same identity, which holds no column. Refused for a level
 /// that is not bound.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn build_level_shape(
     rows: &super::wlfm::ProgramRows,
     family: WlfmFamily,
@@ -3725,29 +3755,8 @@ pub(crate) fn verify_levels_digested(
         ));
     }
     let mut lap = Lap::start();
-    let _ = verify_stamps::take_part_ends();
-    let program = plan.closed_block_program()?;
-    stamp_program(1, &mut lap);
-    verify_stamps::census_program(1, &program);
-    let level1 = build_level_bound(
-        program,
-        family,
-        level_rounds(plan),
-        true,
-        (stop, 1),
-        last_level,
-        bound_of(Level1Binding::Evaluated, plan),
-    )?;
-    stamp_build(1, &level1.build, &mut lap);
-    // Level 1's program (its instruction list and its column groups, each a
-    // few GB on a large block) is read by nothing after its build: the
-    // check reads the build's columns, level 2 its shape.
-    let Level {
-        program: level1_program,
-        build: level1,
-    } = level1;
-    drop(level1_program);
-    lap.stamp("free level 1's program");
+    let (level1, tables, values) =
+        level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;
     let published: Vec<LfmWord> = last.public_words[top..].iter().map(|(_, w)| *w).collect();
     // A test's switch, read on this (the caller's) thread
     // ([`test_hooks::skip_digested_check`]), so a test shows a forged level 1
@@ -3757,7 +3766,7 @@ pub(crate) fn verify_levels_digested(
     #[cfg(not(test))]
     let skip = false;
     if !skip {
-        super::wlfm::check_digested(&level1.artifacts, points, &published)?;
+        super::wlfm::compare_digested(&level1.artifacts, &tables, points, &values, &published)?;
     }
     lap.stamp("level 1 digested check");
     let child = child_of_build(plan, &level1);
@@ -3799,6 +3808,246 @@ pub(crate) fn verify_levels_digested(
     drop(level2);
     lap.stamp("free levels");
     Ok(())
+}
+
+/// Level 1 derived in pieces ([`level1_in_pieces`]): its shape-only build,
+/// its tables with instruction columns and each one's column values at its
+/// point.
+pub(crate) type Level1Pieces = (
+    WlfmBuild,
+    Vec<(usize, u8, usize)>,
+    Vec<Vec<crate::tables::types::FEE>>,
+);
+
+/// The threads that count level 1's parts at most.
+#[cfg_attr(test, allow(dead_code))]
+const COUNT_WORKERS: usize = 8;
+/// The threads that check and fold level 1's pieces, and the pieces that
+/// may wait for one: what bounds the pieces in flight.
+const PIECE_WORKERS: usize = 4;
+const PIECES_WAITING: usize = 2;
+
+/// ★ Level 1 derived in pieces, for the verifier under the evaluation
+/// binding: never the whole program, never its columns.
+/// 1. The count pass ([`WhirBlockPlan::count_closed_block_parts`],
+///    [`super::pieces::plan_pieces`]): each part's addresses and rows, so
+///    the whole program's rows by chip, its shape and its identity
+///    ([`build_level_shape`], the same function of the rows the whole
+///    build takes its shape from), and each piece's start.
+/// 2. The file's points checked against the shape
+///    ([`super::wlfm::check_digested_points`]) before anything is folded.
+/// 3. The fold pass: the program emitted once more on one builder, sealed
+///    after the front, each group and the tail
+///    ([`WhirBlockPlan::emit_closed_block_parts`]); each piece held to its
+///    predicted addresses and rows, checked and folded at the points on a
+///    worker ([`super::pieces::consume`]), then the join
+///    ([`super::pieces::Joiner`]) with the front finished last.
+///
+/// Returns level 1's shape-only build, its tables with instruction columns
+/// and each one's column values at its point, in table order. Every refusal
+/// is an error.
+pub(crate) fn level1_in_pieces(
+    plan: &WhirBlockPlan,
+    family: WlfmFamily,
+    stop: LevelStop,
+    last_level: LastLevel,
+    points: &[Vec<crate::tables::types::FEE>],
+    lap: &mut Lap,
+) -> Result<Level1Pieces, String> {
+    use super::pieces::{Joiner, LevelFrame, consume, plan_pieces};
+    #[cfg(test)]
+    let fault = test_hooks::get().pieces;
+    let machine = std::thread::available_parallelism().map_or(1, |n| n.get());
+    // Under tests the count pass runs on the caller's thread, which holds a
+    // test's emitter faults (thread-local); the counts are the same on any
+    // number of threads (`the_count_pass_is_the_same_on_any_number_of_threads`).
+    #[cfg(test)]
+    let count_workers = 1;
+    #[cfg(not(test))]
+    let count_workers = machine.min(COUNT_WORKERS);
+    let counts = plan.count_closed_block_parts(count_workers)?;
+    let b3_lean = plan.closed_block_builder().b3_lean();
+    #[allow(unused_mut)]
+    let mut pieces = plan_pieces(&counts, b3_lean)?;
+    drop(counts);
+    #[cfg(test)]
+    if fault == test_hooks::PiecesFault::CountOff
+        && let Some(first) = pieces.first_addrs.get_mut(2)
+    {
+        *first += 1;
+    }
+    lap.stamp("level 1 count pass");
+    let widths = super::compiler::emit_rows(&[], 0, 0)
+        .into_array()
+        .map(|b| b.width);
+    let rows = super::wlfm::ProgramRows {
+        real: pieces.totals,
+        width: widths,
+        hash_chunking: super::chunking::HashChunking::for_process(
+            pieces.totals[super::compiler::chip::HASH],
+        ),
+        hash16: pieces.hash16,
+    };
+    let build = build_level_shape(
+        &rows,
+        family,
+        level_rounds(plan),
+        (stop, 1),
+        last_level,
+        bound_of(Level1Binding::Evaluated, plan),
+    )?;
+    let tables = super::wlfm::check_digested_points(&build.artifacts, points)?;
+    let frame = LevelFrame::new(
+        super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log()).0,
+        &build.artifacts.counts,
+        points,
+        pieces.totals,
+        pieces.hash16,
+        b3_lean,
+    )
+    .map_err(|r| r.text())?;
+    verify_stamps::census(|| {
+        format!(
+            "level 1 pieces: {} · {} addresses · rows by chip {:?} · first addresses {:?}",
+            pieces.rows.len(),
+            pieces.num_addrs,
+            pieces.totals,
+            pieces.first_addrs
+        )
+    });
+    lap.stamp("level 1 shape");
+
+    // The fold pass.
+    type Job = (usize, super::pieces::SealedPiece, Vec<u64>);
+    type Done = (usize, Result<super::pieces::PieceOut, String>);
+    let (to_workers, jobs) = std::sync::mpsc::sync_channel::<Job>(PIECES_WAITING);
+    let jobs = std::sync::Arc::new(std::sync::Mutex::new(jobs));
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<Done>();
+    let workers = machine.saturating_sub(1).clamp(1, PIECE_WORKERS);
+    let mut front = None;
+    let mut sent = 0usize;
+    let emitted: Result<(u64, Vec<u32>), String> = std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let jobs = std::sync::Arc::clone(&jobs);
+            let done = done_tx.clone();
+            let (pieces, frame) = (&pieces, &frame);
+            scope.spawn(move || {
+                loop {
+                    let job = match jobs.lock() {
+                        Ok(rx) => rx.recv(),
+                        Err(_) => return,
+                    };
+                    let Ok((k, piece, declared)) = job else {
+                        return;
+                    };
+                    #[cfg(test)]
+                    if fault == test_hooks::PiecesFault::PanicInPiece {
+                        panic!("a test's panic while a piece is checked");
+                    }
+                    let out = consume(piece, &pieces.starts[k], frame, &declared, &[])
+                        .map_err(|r| r.text())
+                        .and_then(|out| {
+                            if out.rows == pieces.rows[k] {
+                                Ok(out)
+                            } else {
+                                Err(format!(
+                                    "not admissible (level 1 in pieces): piece {k} has rows \
+                                     {:?} and the count pass counted {:?}",
+                                    out.rows, pieces.rows[k]
+                                ))
+                            }
+                        });
+                    if done.send((k, out)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(jobs);
+        drop(done_tx);
+        let mut b = plan.closed_block_builder();
+        let mut k = 0usize;
+        plan.emit_closed_block_parts(&mut b, |b, part| {
+            let piece = b.seal();
+            let want = pieces.first_addrs.get(k).copied();
+            let end = pieces
+                .first_addrs
+                .get(k + 1)
+                .copied()
+                .unwrap_or(pieces.num_addrs);
+            if want != Some(piece.first_addr) || piece.end_addr != end {
+                return Err(format!(
+                    "not admissible (level 1 in pieces): piece {k} holds addresses {}..{} and \
+                     the count pass counted {want:?}..{end}",
+                    piece.first_addr, piece.end_addr
+                ));
+            }
+            #[allow(unused_mut)]
+            let mut declared: Vec<u64> = match part {
+                super::whir_block::ClosedPart::Group { outputs } => outputs
+                    .iter()
+                    .flat_map(|(p, q)| [p.addr().0, q.addr().0])
+                    .collect(),
+                _ => Vec::new(),
+            };
+            #[cfg(test)]
+            if fault == test_hooks::PiecesFault::DeclaredLeftOut && k == 1 {
+                declared.remove(0);
+            }
+            match part {
+                super::whir_block::ClosedPart::Front => front = Some(piece),
+                _ => {
+                    to_workers
+                        .send((k, piece, declared))
+                        .map_err(|_| "the pieces' workers stopped".to_string())?;
+                    sent += 1;
+                }
+            }
+            k += 1;
+            Ok(())
+        })?;
+        drop(to_workers);
+        Ok((b.next_addr(), b.arena_schema().lens.clone()))
+    });
+    let (num_addrs, arena_lens) = emitted?;
+    lap.stamp("level 1 pieces");
+    let mut outs: Vec<Done> = done_rx.into_iter().collect();
+    if outs.len() != sent {
+        return Err(format!("{} of {sent} pieces were checked", outs.len()));
+    }
+    outs.sort_by_key(|(k, _)| *k);
+    let mut join = Joiner::new();
+    for (k, out) in outs {
+        #[allow(unused_mut)]
+        let mut out = out?;
+        #[cfg(test)]
+        match fault {
+            test_hooks::PiecesFault::OutsideReadDropped if k + 1 == pieces.rows.len() => {
+                out.outside.pop();
+            }
+            test_hooks::PiecesFault::CountMoved if k == 1 => {
+                if let Some((at, _)) = out.declared.values_mut().next() {
+                    at.row += 1;
+                }
+            }
+            _ => {}
+        }
+        join.add(out, &pieces.starts[k]).map_err(|r| r.text())?;
+    }
+    let front = front.ok_or("the fold pass sealed no front")?;
+    let sums = join
+        .finish(front, &pieces.starts[0], &frame, num_addrs, &arena_lens)
+        .map_err(|r| r.text())?;
+    if num_addrs != pieces.num_addrs {
+        return Err(format!(
+            "not admissible (level 1 in pieces): {num_addrs} addresses and the count pass \
+             counted {}",
+            pieces.num_addrs
+        ));
+    }
+    let values = tables.iter().map(|&(t, _, _)| sums[t].clone()).collect();
+    lap.stamp("level 1 join");
+    Ok((build, tables, values))
 }
 
 // ============================ the block's driver ===========================

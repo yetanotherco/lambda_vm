@@ -3419,7 +3419,21 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
 /// ([`the_default_blocks_level_1_program_with_the_word_chips_is_pinned`]):
 /// every word chip, a local group, two zero pages and a private page.
 pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let (elf, owned) = default_level_1_fixture_statement();
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::wlfm::WlfmFamily::B3,
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the hand-built statement")
+}
+
+/// [`default_level_1_fixture_plan`]'s ELF and statement.
+pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockStatement) {
+    let elf: &'static [u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = super::super::levels::blake3_block_format().expect("the default format");
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let one: &[(usize, usize)] = &[(1 << 4, 1)];
@@ -3430,15 +3444,7 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
     mix.push(("KECCAK_RND", rnd));
     mix.push((crate::tables::ecrec_w::NAME, one));
     mix.push(("ECDAS", ecdas));
-    let owned = mix_statement(elf, &opts, &format, &mix, 2, 1);
-    super::super::levels::verifier_level_plan(
-        elf,
-        &format,
-        owned.view(),
-        super::super::wlfm::WlfmFamily::B3,
-        super::super::merkle_cap::CapMux::Packed,
-    )
-    .expect("the default verifier's plan derives from the hand-built statement")
+    (elf, mix_statement(elf, &opts, &format, &mix, 2, 1))
 }
 
 /// `verify-block --time`'s census of level 1: the emitter marks its front and

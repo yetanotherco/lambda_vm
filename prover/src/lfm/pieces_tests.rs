@@ -847,3 +847,284 @@ fn sealed_pieces_are_the_unsealed_program() {
         assert_eq!(s.outside, p.outside, "piece {k}'s reads from outside");
     }
 }
+
+/// The whole derivation of the fixture's level 1 (its columns held), its
+/// digested tables, seeded points and each table's columns there.
+struct WholeLevel1 {
+    plan: WhirBlockPlan,
+    artifacts: super::wlfm::WlfmArtifacts,
+    tables: Vec<(usize, u8, usize)>,
+    points: Vec<Vec<FEE>>,
+    values: Vec<Vec<FEE>>,
+}
+
+fn whole_level1(seed: u64) -> WholeLevel1 {
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let level = build_level_bound(
+        plan.closed_block_program().expect("level 1"),
+        WlfmFamily::B3,
+        level_rounds(&plan),
+        true,
+        (LevelStop::DEFAULT, 1),
+        DEFAULT_BLOCK_LAST,
+        Some(*plan.id()),
+    )
+    .expect("level 1 builds");
+    let artifacts = level.build.artifacts;
+    let tables = artifacts.digested_tables();
+    let points = points_for(&artifacts.table_num_vars, &artifacts.counts, seed);
+    let values = tables
+        .iter()
+        .zip(&points)
+        .map(|(&(t, _, _), point)| {
+            multilinear::mle::Mle::evaluate_all_on_host(&artifacts.evaluated[t], point)
+                .expect("the whole columns")
+        })
+        .collect();
+    WholeLevel1 {
+        plan,
+        artifacts,
+        tables,
+        points,
+        values,
+    }
+}
+
+/// ★ Test 1 on the verifier's path: level 1 derived in pieces
+/// ([`super::levels::level1_in_pieces`]: the count pass, the shape from
+/// its rows, the fold pass and the join) has the whole build's shape field
+/// by field, its identity, its tables with instruction columns, and each
+/// one's columns at seeded points.
+#[test]
+fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
+    for seed in [21u64, 22] {
+        let w = whole_level1(seed);
+        let mut lap = super::verify_stamps::Lap::start();
+        let (build, tables, values) = super::levels::level1_in_pieces(
+            &w.plan,
+            WlfmFamily::B3,
+            LevelStop::DEFAULT,
+            DEFAULT_BLOCK_LAST,
+            &w.points,
+            &mut lap,
+        )
+        .expect("level 1 in pieces");
+        assert_eq!(
+            format!("{:?}", w.artifacts.without_columns()),
+            format!("{:?}", build.artifacts),
+            "the shape"
+        );
+        assert_eq!(
+            w.artifacts.program_id, build.artifacts.program_id,
+            "the identity"
+        );
+        assert_eq!(w.tables, tables, "the tables with instruction columns");
+        assert_eq!(w.values, values, "seed {seed}: every column at its point");
+    }
+}
+
+/// The count pass counts the same on one, two and sixteen threads, and
+/// its prediction is the whole program's: its rows by chip, its addresses
+/// and each part's start.
+#[test]
+fn the_count_pass_is_the_same_on_any_number_of_threads() {
+    let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
+    let one = plan.count_closed_block_parts(1).expect("one thread");
+    for workers in [2usize, 16] {
+        assert_eq!(
+            plan.count_closed_block_parts(workers).expect("threads"),
+            one,
+            "{workers} threads"
+        );
+    }
+    let f = fixture();
+    let predicted =
+        super::pieces::plan_pieces(&one, f.parts.b3_lean).expect("the count pass's plan");
+    assert_eq!(predicted.totals, f.rows.real, "the rows by chip");
+    assert_eq!(predicted.num_addrs, f.program.num_addrs, "the addresses");
+    assert_eq!(predicted.starts, f.starts, "each part's start");
+    let firsts: Vec<u64> = f.pieces.iter().map(|p| p.first_addr).collect();
+    assert_eq!(predicted.first_addrs, firsts, "each part's first address");
+    assert_eq!(predicted.hash16, f.program.hash16());
+}
+
+/// ★ Tests 4 and 5 through the default verifier's public entry, with no
+/// proof: a last level whose words carry the honest columns digest of the
+/// fixture's level 1 at seeded points (and nothing else true). Honest, level
+/// 1 passes and the last proof is refused; each rule's mutant is refused by
+/// its own rule: the count pass's addresses off (the piece's addresses
+/// against them), a declared cell left out (by name), a cross-piece read
+/// dropped (the integer balance), a cross-piece count read at another row
+/// (the comparison alone: with the comparison left out it passes level 1),
+/// a panic while a piece is checked (a refusal, not a crash); and the
+/// file's points wrong in count or height, refused before any piece is
+/// folded.
+#[test]
+fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
+    use super::last_level::{LAST_WIRE_DEFAULT, last_level_file_with_points};
+    use super::levels::test_hooks::{self, PiecesFault};
+    use super::levels::verify_blake3_block_levels_file;
+    let w = whole_level1(31);
+    let (elf, statement) = super::whir_block::words_tests::default_level_1_fixture_statement();
+    let entries: Vec<super::wlfm::DigestedTable<'_>> = w
+        .tables
+        .iter()
+        .zip(&w.points)
+        .zip(&w.values)
+        .map(
+            |((&(table, num_vars, _), point), values)| super::wlfm::DigestedTable {
+                table,
+                num_vars,
+                point,
+                values,
+            },
+        )
+        .collect();
+    let digest =
+        super::wlfm::digested_columns_digest(WlfmFamily::B3, &w.artifacts.program_id, &entries)
+            .expect("the digest");
+    let top = w.plan.top_layout().total();
+    let mut words: Vec<(u32, super::LfmWord)> = (0..top)
+        .map(|i| (i as u32, super::word::base_word(FE::zero())))
+        .collect();
+    for (k, word) in super::wlfm::digest_words(&digest).into_iter().enumerate() {
+        words.push(((top + k) as u32, word));
+    }
+    let proof = super::wlfm::WlfmProof {
+        proof: stark::multilinear_table::MultiProof {
+            roots: Vec::new(),
+            tables: Vec::new(),
+            columns: Vec::new(),
+            preprocessed: None,
+        },
+        argues: Vec::new(),
+        prepared: Vec::new(),
+        commit_ood: Vec::new(),
+        public_words: words,
+    };
+    let file_with = |points: &[Vec<FEE>]| {
+        last_level_file_with_points(&proof, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
+            .expect("a file")
+    };
+    let file = file_with(&w.points);
+    let verify = |file: &[u8]| -> (String, Vec<String>) {
+        let (verdict, stamps) = super::verify_stamps::record(|| {
+            verify_blake3_block_levels_file(elf, statement.view(), file)
+        });
+        let refused = verdict.expect_err("no proof is accepted");
+        (refused, stamps.into_iter().map(|s| s.step).collect())
+    };
+    const LAST_PROOF: &str = "the last level does not verify";
+    let (honest, steps) = verify(&file);
+    println!("PIECES ENTRY honest: {honest}");
+    assert!(honest.contains(LAST_PROOF), "{honest}");
+    assert!(
+        steps.iter().any(|s| s == "level 1 pieces") && steps.iter().any(|s| s == "level 1 join"),
+        "{steps:?}"
+    );
+    for (fault, want) in [
+        (PiecesFault::CountOff, "the count pass counted"),
+        (
+            PiecesFault::DeclaredLeftOut,
+            "is read by a later piece and is neither a constant nor declared",
+        ),
+        (PiecesFault::OutsideReadDropped, "reads recounted and"),
+        (
+            PiecesFault::CountMoved,
+            "the published columns digest differs from the host's",
+        ),
+        (
+            PiecesFault::PanicInPiece,
+            "the verifier's derivation panicked on this statement",
+        ),
+    ] {
+        let (refused, _) = {
+            let _fault = test_hooks::pieces_fault(fault);
+            verify(&file)
+        };
+        println!("PIECES ENTRY {fault:?}: {refused}");
+        assert!(refused.contains(want), "{fault:?}: {refused}");
+    }
+    // The count moved, the comparison left out: level 1 passes.
+    let (unchecked, _) = {
+        let _fault = test_hooks::pieces_fault(PiecesFault::CountMoved);
+        let _skip = test_hooks::skip_digested_check();
+        verify(&file)
+    };
+    assert!(unchecked.contains(LAST_PROOF), "{unchecked}");
+    // The points wrong: refused before any piece is folded.
+    let mut fewer = w.points.clone();
+    fewer.pop();
+    let mut shorter = w.points.clone();
+    shorter[0].pop();
+    for (name, points, want) in [
+        ("one point fewer", fewer, "points for level 1's"),
+        (
+            "a point one coordinate short",
+            shorter,
+            "coordinates; the table is",
+        ),
+    ] {
+        let (refused, steps) = verify(&file_with(&points));
+        println!("PIECES ENTRY {name}: {refused}");
+        assert!(refused.contains(want), "{name}: {refused}");
+        assert!(
+            !steps.iter().any(|s| s == "level 1 pieces"),
+            "{name}: no piece is folded: {steps:?}"
+        );
+    }
+}
+
+/// ★ Test 7: no emitter reads what it emitted. A part counted alone is its
+/// count in the whole program only if no emitter's output depends on the
+/// instructions before it; outside the test files, `instrs()` is read only
+/// where a part's rows are counted or a part's end is marked: the chip
+/// probe, the count pass, the leaf's marks and the chains' test marks.
+#[test]
+fn no_emitter_reads_the_instructions_it_emitted() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lfm");
+    let mut found: Vec<(String, String)> = Vec::new();
+    for entry in std::fs::read_dir(&root).expect("the lfm sources") {
+        let path = entry.expect("an entry").path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("a source file");
+        for (at, _) in src.match_indices(".instrs()") {
+            // The function the read sits in: the last `fn ` before it.
+            let before = &src[..at];
+            let f = before
+                .rfind("fn ")
+                .map(|k| {
+                    before[k + 3..]
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .unwrap_or_default();
+            found.push((name.clone(), f));
+        }
+    }
+    found.sort();
+    found.dedup();
+    let allowed: Vec<(String, String)> = [
+        ("whir_block.rs", "chip_loads_by_emission"),
+        ("whir_block.rs", "count_closed_block_parts"),
+        ("whir_block.rs", "emit_leaf_over"),
+        ("whir_block.rs", "emit_leaf_tail"),
+        ("whir_chain.rs", "mark"),
+    ]
+    .iter()
+    .map(|&(a, b)| (a.to_string(), b.to_string()))
+    .collect();
+    assert_eq!(
+        found, allowed,
+        "the readers of `instrs()` outside the test files"
+    );
+}

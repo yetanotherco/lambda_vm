@@ -300,7 +300,6 @@ impl LfmBuilder {
     }
 
     /// The next address the builder hands out: the addresses so far.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[cfg(feature = "parallel")]
     pub(crate) fn next_addr(&self) -> u64 {
         self.next_addr
@@ -308,14 +307,12 @@ impl LfmBuilder {
 
     /// How often each address from the last seal on was read so far, by
     /// address from there.
-    #[allow(dead_code)]
     #[cfg(feature = "parallel")]
     pub(crate) fn read_counts(&self) -> &[u64] {
         &self.read_counts
     }
 
     /// The arenas declared so far, with their lengths.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[cfg(feature = "parallel")]
     pub(crate) fn arena_schema(&self) -> &ArenaSchema {
         &self.arena_schema
@@ -331,7 +328,6 @@ impl LfmBuilder {
     /// the later pieces', are the unsealed builder's count. Constants stay
     /// interned across seals. A sealing builder is never finished
     /// ([`Self::finish`]).
-    #[cfg_attr(not(test), allow(dead_code))]
     #[cfg(feature = "parallel")]
     pub(crate) fn seal(&mut self) -> super::pieces::SealedPiece {
         let first = self.base;

@@ -2284,7 +2284,6 @@ impl ProgramRows {
 
     /// The `LFM_HASH` permutation the program proves under, as
     /// [`LfmProgram::hasher`] names it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn hasher(&self, default: HasherKind) -> HasherKind {
         if self.hash16 {
             HasherKind::Poseidon1W16
@@ -2579,7 +2578,6 @@ pub(crate) fn wlfm_shape(
 /// columns (as [`WlfmArtifacts::without_columns`] holds them) and with no
 /// prepared stack. Only under a binding whose identity holds no column
 /// ([`WlfmPrep::is_bound`]): any other identity needs the columns.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn prepare_wlfm_shape(
     rows: &ProgramRows,
     hasher: HasherKind,
@@ -2651,7 +2649,6 @@ pub(crate) fn prepare_wlfm_shape(
 /// The chunk cap a W-LFM build cuts its chips at ([`WLFM_CHUNK_LOG`], or a
 /// test's override), for a caller that lays a level's tables out from its
 /// rows ([`table_rows`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn wlfm_chunk_log() -> u32 {
     chunk_log()
 }

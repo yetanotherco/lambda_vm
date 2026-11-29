@@ -96,7 +96,7 @@ impl ColumnGroupBuilder {
 
     /// The rows as a group of exactly its real rows, unpadded: a part of a
     /// program's, whose padding no one makes.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "parallel")]
     pub(crate) fn unpadded(self) -> ColumnGroup {
         ColumnGroup {
             width: self.width,
@@ -184,7 +184,7 @@ pub(crate) mod chip {
 
 impl LfmColumnGroups {
     /// The groups from an array in their declared order ([`Self::as_array`]).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(feature = "parallel")]
     pub(crate) fn from_array(groups: [ColumnGroup; NUM_CHIPS]) -> Self {
         let [
             const_,
@@ -246,7 +246,7 @@ impl LfmColumnGroups {
 
 /// The chip `instr` takes rows in ([`chip`]) and how many: one, but a cap
 /// table's one a node.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(feature = "parallel")]
 pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
     match instr {
         Instr::Const { .. } => (chip::CONST, 1),

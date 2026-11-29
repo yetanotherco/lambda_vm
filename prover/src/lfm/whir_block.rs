@@ -1651,7 +1651,6 @@ impl WhirBlockPlan {
     /// group a later part reads besides its constants), and after the tail.
     /// The builder is not finished. Refused unless the plan is one leaf over
     /// every group.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn emit_closed_block_parts(
         &self,
         b: &mut LfmBuilder,
@@ -1686,8 +1685,205 @@ impl WhirBlockPlan {
         part(b, ClosedPart::Tail)
     }
 
+    /// ★ The count pass: each part of [`Self::closed_block_program`] counted
+    /// by emitting it alone after the front, on a builder of its own (the
+    /// front, then group `g`; the front, then the tail over stand-in bus
+    /// fractions), on up to `workers` threads (one: on this thread). What
+    /// each part allocates, its rows, the constants it uses, its arena words
+    /// and its reads of the front's cells ([`super::pieces::PartCount`]).
+    /// The emitters carry nothing from one group to the next but the
+    /// builder's addresses, its constants and its arena position, so a
+    /// part's count alone is its count in the whole program once the
+    /// constants an earlier part made are taken out
+    /// ([`super::pieces::plan_pieces`]); each piece is held to it as it is
+    /// folded.
+    pub(crate) fn count_closed_block_parts(
+        &self,
+        workers: usize,
+    ) -> Result<super::pieces::ClosedCounts, String> {
+        use super::pieces::{ClosedCounts, PartCount};
+        if self.partition.num_leaves() != 1 {
+            return Err(format!(
+                "a closed block program covers every group in one leaf; the plan has {} leaves",
+                self.partition.num_leaves()
+            ));
+        }
+        // The part emitted on `b` since instruction `from`, address
+        // `from_addr`, arena word `at_from`, against the front's reads
+        // `before` (its first `front_end` addresses).
+        let part = |b: &LfmBuilder,
+                    from: usize,
+                    from_addr: u64,
+                    before: &[u64],
+                    arena_words: u32,
+                    outputs: usize|
+         -> PartCount {
+            let mut count = PartCount {
+                allocs: b.next_addr() - from_addr,
+                arena_words,
+                outputs,
+                ..PartCount::default()
+            };
+            let reads = b.read_counts();
+            let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
+            for instr in &b.instrs()[from..] {
+                let (c, n) = super::compiler::chip_rows_of(instr);
+                count.rows[c] += n;
+                match instr {
+                    super::instr::Instr::Const { value, .. } => {
+                        count.consts.push(core::array::from_fn(|i| {
+                            <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
+                                value[i].value(),
+                            )
+                        }))
+                    }
+                    super::instr::Instr::Select { out_l, out_r, .. }
+                        if unread(*out_l) != unread(*out_r) =>
+                    {
+                        count.one_output_selects += 1;
+                    }
+                    super::instr::Instr::CapTable(_) => count.cap_tables += 1,
+                    super::instr::Instr::Hash16(_) => count.hash16 = true,
+                    _ => {}
+                }
+            }
+            count.front_reads = before
+                .iter()
+                .zip(reads)
+                .map(|(was, now)| now - was)
+                .collect();
+            count
+        };
+        // The front alone: its own reads of its cells, and its selects.
+        let front_only = || -> Result<(LfmBuilder, LeafFront, u32), String> {
+            let mut b = self.leaf_builder();
+            let mut at = 0u32;
+            let front = emit_leaf_front(&mut b, self, &mut at)?;
+            Ok((b, front, at))
+        };
+        let (b, _, front_at) = front_only()?;
+        let front_end = b.next_addr();
+        let front = PartCount {
+            allocs: front_end,
+            rows: {
+                let mut rows = [0usize; super::compiler::NUM_CHIPS];
+                for instr in b.instrs() {
+                    let (c, n) = super::compiler::chip_rows_of(instr);
+                    rows[c] += n;
+                }
+                rows
+            },
+            arena_words: front_at,
+            hash16: b
+                .instrs()
+                .iter()
+                .any(|i| matches!(i, super::instr::Instr::Hash16(_))),
+            cap_tables: b
+                .instrs()
+                .iter()
+                .filter(|i| matches!(i, super::instr::Instr::CapTable(_)))
+                .count() as u64,
+            front_reads: b.read_counts().to_vec(),
+            selects: b
+                .instrs()
+                .iter()
+                .filter_map(|i| match i {
+                    super::instr::Instr::Select { out_l, out_r, .. } => Some((out_l.0, out_r.0)),
+                    _ => None,
+                })
+                .collect(),
+            ..PartCount::default()
+        };
+        drop(b);
+        let groups = self.partition.leaf(0);
+        let count_group = |g: usize| -> Result<PartCount, String> {
+            let (mut b, front, mut at) = front_only()?;
+            let from = b.instrs().len();
+            let before = b.read_counts().to_vec();
+            let outputs = emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
+            Ok(part(
+                &b,
+                from,
+                front_end,
+                &before,
+                at - front_at,
+                outputs.len(),
+            ))
+        };
+        let counted: Vec<Result<PartCount, String>> = if workers <= 1 {
+            groups.iter().map(|&g| count_group(g)).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let mut out: Vec<(usize, Result<PartCount, String>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers.min(groups.len()).max(1))
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&g) = groups.get(k) else {
+                                    return out;
+                                };
+                                out.push((k, count_group(g)));
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                    .collect()
+            });
+            out.sort_by_key(|(k, _)| *k);
+            if out.len() != groups.len() {
+                return Err(format!(
+                    "the count pass counted {} of {} groups",
+                    out.len(),
+                    groups.len()
+                ));
+            }
+            out.into_iter().map(|(_, c)| c).collect()
+        };
+        let groups: Vec<PartCount> = counted.into_iter().collect::<Result<_, _>>()?;
+        // The tail over stand-in fractions, after every group's words.
+        let (mut b, leaf_front, _) = front_only()?;
+        let outputs: usize = groups.iter().map(|g| g.outputs).sum();
+        let scratch = b.declare_arena(0);
+        let stand_ins: Vec<(Ext, Ext)> = (0..outputs as u32)
+            .map(|k| {
+                (
+                    b.hint_word(scratch, 2 * k).as_ext(),
+                    b.hint_word(scratch, 2 * k + 1).as_ext(),
+                )
+            })
+            .collect();
+        let (from, from_addr) = (b.instrs().len(), b.next_addr());
+        let before = b.read_counts()[..front_end as usize].to_vec();
+        let at = groups
+            .iter()
+            .try_fold(front_at, |at, g| at.checked_add(g.arena_words))
+            .ok_or("the arena's words overflow")?;
+        emit_leaf_tail(
+            &mut b,
+            self,
+            &leaf_front,
+            &stand_ins,
+            true,
+            true,
+            LeafChecks::ALL,
+            at,
+            None,
+        );
+        let mut tail = part(&b, from, from_addr, &before, 0, 0);
+        tail.front_reads.truncate(front_end as usize);
+        Ok(ClosedCounts {
+            front,
+            groups,
+            tail,
+        })
+    }
+
     /// The builder [`Self::closed_block_program`] emits on.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn closed_block_builder(&self) -> LfmBuilder {
         self.leaf_builder()
     }
@@ -3700,7 +3896,6 @@ struct LeafMarks {
 }
 
 /// A part of the closed block program ([`WhirBlockPlan::emit_closed_block_parts`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) enum ClosedPart<'a> {
     /// The front: every group's roots and answers, the statement, `z, α, β`.
     Front,

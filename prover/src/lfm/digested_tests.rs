@@ -198,6 +198,7 @@ fn the_test_switches_reach_no_other_thread_unless_carried() {
             forge_level: Some(2),
             skip_digested_check: true,
             fault_level1_columns: true,
+            pieces: test_hooks::PiecesFault::None,
         };
         assert_eq!(test_hooks::get(), set);
         std::thread::scope(|scope| scope.spawn(unset).join()).expect("another thread");
@@ -934,13 +935,16 @@ fn only_the_levels_call_the_digesting_leg_program() {
 /// - the binding-taking verifier reads a version-3 file for the evaluation
 ///   binding, and its body refuses the process's format knobs, derives the
 ///   verifier's plan and calls the digested body with the file's points;
-/// - the digested body derives level 1 bound to the plan's id, runs the
-///   host's check before it derives level 2, verifies the last proof against
-///   level 2 and reads the block's claim off the words before the digest;
+/// - the digested body derives level 1 bound to the plan's id in pieces
+///   (never the whole program or its columns; the file's points checked
+///   before anything is folded), runs the host's comparison before it
+///   derives level 2, verifies the last proof against level 2 and reads the
+///   block's claim off the words before the digest;
 /// - the prover checks level 1's replayed claims against its own level-1
 ///   columns beside level 2, and their digest against level 2's words;
-/// - the switches that leave the host's check out, forge a level and fault
-///   the leg's digest exist in tests only (each under `cfg(test)`);
+/// - the switches that leave the host's check out, forge a level, fault
+///   the leg's digest or the derivation in pieces, and run the count pass on
+///   the caller's thread exist in tests only (each under `cfg(test)`);
 /// - no function on the path reads a knob.
 #[test]
 fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
@@ -995,11 +999,19 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ),
         (
             "verify_levels_digested",
+            "level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;",
+        ),
+        (
+            "level1_in_pieces",
             "bound_of(Level1Binding::Evaluated, plan)",
         ),
         (
+            "level1_in_pieces",
+            "super::wlfm::check_digested_points(&build.artifacts, points)?;",
+        ),
+        (
             "verify_levels_digested",
-            "super::wlfm::check_digested(&level1.artifacts, points, &published)?;",
+            "super::wlfm::compare_digested(&level1.artifacts, &tables, points, &values, &published)?;",
         ),
         (
             "verify_levels_digested",
@@ -1050,12 +1062,45 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         );
     }
     let digested = body("verify_levels_digested");
-    let check = digested.find("check_digested(").expect("the check");
+    let check = digested.find("compare_digested(").expect("the check");
     let level2 = digested.find("levels_leg_program(").expect("level 2");
     assert!(
         check < level2,
         "the host's check runs before level 2 is derived"
     );
+    // Level 1 is derived in pieces: the verifier's path holds neither the
+    // whole program nor its columns, and checks the file's points before it
+    // folds anything.
+    let pieces = body("level1_in_pieces");
+    for whole in [
+        "closed_block_program(",
+        "check_digested(",
+        "build_level_bound(",
+    ] {
+        assert!(
+            !pieces.contains(whole),
+            "the verifier's level 1 calls {whole}"
+        );
+    }
+    for whole in ["closed_block_program(", "check_digested("] {
+        assert!(
+            !digested.contains(whole),
+            "the verifier's level 1 calls {whole}"
+        );
+    }
+    // The whole build the digested body makes is level 2's, after its leg.
+    assert_eq!(digested.matches("build_level_bound(").count(), 1);
+    assert!(
+        digested.find("build_level_bound(") > Some(level2),
+        "the digested body builds level 2 alone whole"
+    );
+    let points = pieces
+        .find("check_digested_points(")
+        .expect("the points check");
+    let fold = pieces
+        .find("emit_closed_block_parts(")
+        .expect("the fold pass");
+    assert!(points < fold, "the points are checked before the fold pass");
     // ⛔ The test-only switches (the host's check left out, a level forged,
     // the leg's digest fault; thread-local, the prover's carried onto its
     // threads) are compiled into tests alone: each definition and each use is
@@ -1069,6 +1114,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "let skip = test_hooks::get().skip_digested_check;",
             1,
         ),
+        ("levels.rs", src, "let fault = test_hooks::get().pieces;", 1),
+        ("levels.rs", src, "let count_workers = 1;", 1),
         (
             "levels.rs",
             src,
@@ -1136,6 +1183,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         "verify_blake3_block_levels_file_as",
         "verify_block_levels_pinned_digested",
         "verify_levels_digested",
+        "level1_in_pieces",
+        "build_level_shape",
         "derive_levels_bound",
         "build_level_bound",
         "prepare_as_level_bound",
