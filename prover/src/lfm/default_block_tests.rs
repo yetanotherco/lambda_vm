@@ -1380,13 +1380,41 @@ const MUTANTS: &[Mutant] = &[
 /// code, and the same proof under the default's code forged is refused by
 /// the proof's check. A change the prover refuses is asserted refused there,
 /// by its text. `DEFAULT_BLOCK_MUTANTS=a,b` runs those alone. Prints a
-/// `DEFAULT BLOCK MUTANT` line a mutant.
+/// `DEFAULT BLOCK MUTANT` line a mutant. The GPU tier runs it alone
+/// (`.config/cuda-identity-tests.txt`); at production the posture-bound rows
+/// run in [`the_production_mutants_are_refused_by_the_default_verifier`].
+#[cfg(feature = "test-security")]
 #[test]
 #[ignore = "proves a small block once per prover-side constant; box tier"]
 fn a_proof_with_one_constant_moved_is_refused_by_the_default_verifier() {
     let only: Option<Vec<String>> = std::env::var("DEFAULT_BLOCK_MUTANTS")
         .ok()
         .map(|list| list.split(',').map(|n| n.trim().to_string()).collect());
+    run_mutants(only);
+}
+
+/// The mutants whose verdict differs by posture, with their control, run at
+/// production: `grind-bits-20` is inert at the test posture (its grind is
+/// capped at 8 bits either way) and refused here.
+#[cfg(not(feature = "test-security"))]
+const PRODUCTION_MUTANTS: [&str; 2] = ["control", "grind-bits-20"];
+
+/// ★ Box tier, at production (the production-posture list,
+/// `.config/production-posture-tests.txt`): [`PRODUCTION_MUTANTS`], each
+/// proved in a process of its own and verified here, as the test-posture
+/// suite does them.
+#[cfg(not(feature = "test-security"))]
+#[test]
+#[ignore = "proves a small block twice at production; box tier"]
+fn the_production_mutants_are_refused_by_the_default_verifier() {
+    run_mutants(Some(
+        PRODUCTION_MUTANTS.iter().map(|n| n.to_string()).collect(),
+    ));
+}
+
+/// Every mutant `only` names (every one when `None`), proved in a process of
+/// its own and verified in this one; asserts each verdict as pinned.
+fn run_mutants(only: Option<Vec<String>>) {
     if let Some(only) = &only {
         for name in only {
             assert!(
