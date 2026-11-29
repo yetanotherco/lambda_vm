@@ -339,6 +339,122 @@ fn equality_table<E: IsField>(point: &[FieldElement<E>]) -> Vec<FieldElement<E>>
     table
 }
 
+/// The row weights `eq(point, j)` of a table at `point`, held as
+/// [`Mle::evaluate_all_on_host`] holds them: the equality table of the
+/// point's first `n − low` coordinates and that of its last `low`, `low` at
+/// most 12, so row `j`'s weight is `eq_high[j >> low] · eq_low[j mod 2^low]`.
+/// A column's value at the point is the sum of its rows times their weights;
+/// [`Self::fold_rows`] adds any range of rows of a row-major matrix into
+/// per-column running sums, so a column can be evaluated from its rows in
+/// pieces, in any order, without being held. The same products as the
+/// whole column's evaluation, grouped by block of `2^low` rows, so the same
+/// value: the field is exact.
+#[derive(Clone, Debug)]
+pub struct PointWeights<E: IsField> {
+    low: usize,
+    eq_high: Vec<FieldElement<E>>,
+    eq_low: Vec<FieldElement<E>>,
+}
+
+impl<E: IsField> PointWeights<E> {
+    /// The weights of a `2^point.len()`-row table at `point`, `point[0]`
+    /// against the row index's most significant bit.
+    pub fn new(point: &[FieldElement<E>]) -> Self {
+        let n = point.len();
+        let low = n.min(12);
+        Self {
+            low,
+            eq_high: equality_table(&point[..n - low]),
+            eq_low: equality_table(&point[n - low..]),
+        }
+    }
+
+    /// The point's number of variables.
+    pub fn num_vars(&self) -> usize {
+        self.low + self.eq_high.len().trailing_zeros() as usize
+    }
+
+    /// The table's rows: `2^num_vars`.
+    pub fn rows(&self) -> usize {
+        self.eq_high.len() << self.low
+    }
+
+    /// Row `j`'s weight, zero past the table's last row.
+    pub fn weight(&self, j: usize) -> FieldElement<E> {
+        match self.eq_high.get(j >> self.low) {
+            Some(high) => high * &self.eq_low[j & ((1 << self.low) - 1)],
+            None => FieldElement::zero(),
+        }
+    }
+
+    /// Adds, for each of the `data.len() / width` rows of the row-major
+    /// `data`, the table's rows `first, first + 1, …`, each cell times its
+    /// row's weight into its column's running sum (`sums[c]` for column `c`).
+    /// Zero cells are skipped. Refused, with nothing added, when `data` is
+    /// not whole rows of `width == sums.len()` cells or its rows run past the
+    /// table's last.
+    pub fn fold_rows<F>(
+        &self,
+        first: usize,
+        data: &[FieldElement<F>],
+        width: usize,
+        sums: &mut [FieldElement<E>],
+    ) -> Result<(), Error>
+    where
+        F: IsSubFieldOf<E>,
+    {
+        if width != sums.len() || (width == 0 && !data.is_empty()) {
+            return Err(Error::VariableCountMismatch {
+                expected: sums.len(),
+                got: width,
+            });
+        }
+        if width == 0 {
+            return Ok(());
+        }
+        if !data.len().is_multiple_of(width) {
+            return Err(Error::VariableCountMismatch {
+                expected: width,
+                got: data.len() % width,
+            });
+        }
+        let count = data.len() / width;
+        let end = first
+            .checked_add(count)
+            .filter(|&end| end <= self.rows())
+            .ok_or(Error::VariableCountMismatch {
+                expected: self.rows(),
+                got: first.saturating_add(count),
+            })?;
+        let zero = FieldElement::<F>::zero();
+        let mask = (1usize << self.low) - 1;
+        let mut acc: Vec<FieldElement<E>> = vec![FieldElement::zero(); width];
+        let mut row = first;
+        while row < end {
+            let high = row >> self.low;
+            let block_end = end.min((high + 1) << self.low);
+            for a in acc.iter_mut() {
+                *a = FieldElement::zero();
+            }
+            for r in row..block_end {
+                let w = &self.eq_low[r & mask];
+                let at = (r - first) * width;
+                for (a, v) in acc.iter_mut().zip(&data[at..at + width]) {
+                    if *v != zero {
+                        *a += v.clone() * w;
+                    }
+                }
+            }
+            let h = &self.eq_high[high];
+            for (sum, a) in sums.iter_mut().zip(&acc) {
+                *sum += h * a;
+            }
+            row = block_end;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,6 +515,98 @@ mod tests {
             !body.contains("gpu::") && !body.contains(".evaluate_in("),
             "the host evaluation asks no device"
         );
+    }
+
+    /// ★ A table's columns folded from its rows in pieces (random splits,
+    /// in any order, each a row-major block of some real rows) equal every
+    /// column's evaluation at the point, at heights 0 to 15 (below, at and
+    /// above the weights' cut); the rows past the real ones, zero, are never
+    /// folded and change nothing. A piece running past the table, or not of
+    /// whole rows, is refused with nothing added.
+    #[test]
+    fn rows_folded_in_pieces_are_the_columns_at_the_point() {
+        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
+        type EE = FieldElement<Ext>;
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let width = 5usize;
+        for num_vars in 0..=15usize {
+            let rows = 1usize << num_vars;
+            // Real rows, then zero padding; one column all zero, one sparse.
+            let real = if num_vars == 0 {
+                1
+            } else {
+                rows - (next() as usize % (rows / 2 + 1))
+            };
+            let mut data = vec![FE::zero(); rows * width];
+            for r in 0..real {
+                for c in 0..width {
+                    data[r * width + c] = match c {
+                        0 => FE::zero(),
+                        1 if next() % 3 != 0 => FE::zero(),
+                        _ => FE::from(next()),
+                    };
+                }
+            }
+            let point: Vec<EE> = (0..num_vars)
+                .map(|_| EE::new([FE::from(next()), FE::from(next()), FE::from(next())]))
+                .collect();
+            let columns: Vec<Mle<F>> = (0..width)
+                .map(|c| Mle::new((0..rows).map(|r| data[r * width + c]).collect()).unwrap())
+                .collect();
+            let want = Mle::evaluate_all_on_host(&columns, &point).unwrap();
+            let weights = PointWeights::new(&point);
+            assert_eq!(weights.num_vars(), num_vars);
+            assert_eq!(weights.rows(), rows);
+            // Cut the real rows at random places, fold the pieces backwards.
+            let mut cuts = vec![0usize, real];
+            for _ in 0..(next() % 6) {
+                cuts.push(next() as usize % (real + 1));
+            }
+            cuts.sort_unstable();
+            let mut sums = vec![EE::zero(); width];
+            for w in cuts.windows(2).rev() {
+                weights
+                    .fold_rows(w[0], &data[w[0] * width..w[1] * width], width, &mut sums)
+                    .unwrap();
+            }
+            assert_eq!(sums, want, "2^{num_vars} rows, cuts {cuts:?}");
+            for (j, expected) in [(0usize, 0usize), (rows - 1, rows - 1), (rows, usize::MAX)] {
+                let one_hot: Vec<FE> = (0..rows)
+                    .map(|r| if r == expected { FE::one() } else { FE::zero() })
+                    .collect();
+                let at = Mle::new(one_hot)
+                    .unwrap()
+                    .evaluate_in_on_host(&point)
+                    .unwrap();
+                assert_eq!(weights.weight(j), at, "row {j}'s weight");
+            }
+            let before = sums.clone();
+            assert!(
+                weights
+                    .fold_rows(rows, &data[..width], width, &mut sums)
+                    .is_err(),
+                "past the table"
+            );
+            assert!(
+                weights
+                    .fold_rows(0, &data[..width - 1], width, &mut sums)
+                    .is_err(),
+                "not whole rows"
+            );
+            assert!(
+                weights
+                    .fold_rows(0, &data[..width], width - 1, &mut sums)
+                    .is_err(),
+                "a width other than the sums'"
+            );
+            assert_eq!(sums, before, "a refused fold adds nothing");
+        }
     }
 
     #[test]
