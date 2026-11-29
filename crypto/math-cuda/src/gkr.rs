@@ -148,6 +148,18 @@ impl DeviceFractionTree {
         q: CudaSlice<u64>,
         top: Option<TopLevels>,
     ) -> Result<Self> {
+        Self::from_device_top_with_room(stream, p, q, top, None)
+    }
+
+    /// Reuses the caller's whole-tree reservation when it checked admission
+    /// before writing the input. Other callers reserve here.
+    pub fn from_device_top_with_room(
+        stream: Arc<CudaStream>,
+        p: CudaSlice<u64>,
+        q: CudaSlice<u64>,
+        top: Option<TopLevels>,
+        room: Option<crate::device::DeviceReservation>,
+    ) -> Result<Self> {
         assert_eq!(p.len(), q.len(), "a layer's halves span one cube");
         assert!(p.len().is_multiple_of(3), "three u64 per ext3 element");
         let elements = p.len() / 3;
@@ -155,7 +167,8 @@ impl DeviceFractionTree {
 
         let be = backend()?;
         let bytes = carried_bytes(elements);
-        let Some(room) = be.reserve(bytes) else {
+        debug_assert!(room.as_ref().is_none_or(|room| room.bytes() == bytes));
+        let Some(room) = room.or_else(|| be.reserve(bytes)) else {
             crate::device::note_device_fallback();
             return Err(cudarc::driver::DriverError(
                 cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY,

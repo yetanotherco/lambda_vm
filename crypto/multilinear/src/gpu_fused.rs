@@ -600,13 +600,19 @@ pub(crate) fn worth_fused_rounds(vars: usize) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-thread_local! {
-    static OPENING_RELEASE: std::cell::RefCell<Option<std::sync::mpsc::Receiver<()>>> =
-        const { std::cell::RefCell::new(None) };
+struct OpeningRelease {
+    receiver: std::sync::mpsc::Receiver<()>,
+    tree_waited: bool,
 }
 
-/// During an argue beside an opening on the same card, a refused zerocheck
-/// reservation can wait for that opening to drop its working set, then retry.
+#[cfg(feature = "cuda")]
+thread_local! {
+    static OPENING_RELEASE: std::cell::Cell<Option<OpeningRelease>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// During an argue beside an opening on the same backend, refused device work
+/// can wait for that opening to drop its working set, then retry.
 /// The opening drops the sender even if it fails or panics.
 #[doc(hidden)]
 pub fn with_opening_release<R>(
@@ -615,17 +621,49 @@ pub fn with_opening_release<R>(
 ) -> R {
     #[cfg(feature = "cuda")]
     let _restore = {
-        struct Restore(Option<std::sync::mpsc::Receiver<()>>);
+        struct Restore(Option<OpeningRelease>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                OPENING_RELEASE.with(|slot| slot.replace(self.0.take()));
+                OPENING_RELEASE.with(|slot| slot.set(self.0.take()));
             }
         }
+        let release = release.map(|receiver| OpeningRelease {
+            receiver,
+            tree_waited: false,
+        });
         Restore(OPENING_RELEASE.with(|slot| slot.replace(release)))
     };
     #[cfg(not(feature = "cuda"))]
     drop(release);
     argue()
+}
+
+/// Wait for the neighboring opening to drop its working set. One tree can
+/// wait per argue. On timeout the zerocheck can still use the signal.
+#[cfg(feature = "cuda")]
+pub(crate) fn wait_for_opening_release(timeout: Option<std::time::Duration>) -> Option<bool> {
+    let mut release = OPENING_RELEASE.with(|slot| slot.take())?;
+    match timeout {
+        Some(_) if release.tree_waited => {
+            OPENING_RELEASE.with(|slot| slot.set(Some(release)));
+            None
+        }
+        Some(timeout) => {
+            let released = !matches!(
+                release.receiver.recv_timeout(timeout),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            if !released {
+                release.tree_waited = true;
+                OPENING_RELEASE.with(|slot| slot.set(Some(release)));
+            }
+            Some(released)
+        }
+        None => {
+            let _ = release.receiver.recv();
+            Some(true)
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -637,10 +675,7 @@ fn reserve_zerocheck<R>(
         Ok(room) => return Ok(room),
         Err(free) => free,
     };
-    if fits_budget()
-        && let Some(release) = OPENING_RELEASE.with(|slot| slot.take())
-    {
-        let _ = release.recv();
+    if fits_budget() && wait_for_opening_release(None).is_some() {
         return reserve();
     }
     Err(free)
@@ -1466,6 +1501,19 @@ mod tests {
             };
             assert_eq!(reserve_zerocheck(reserve, || true), Ok(20));
             assert_eq!(reserve_zerocheck::<()>(|| Err(10), || true), Err(10));
+        });
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_tree_timeout_leaves_the_opening_signal_for_the_zerocheck() {
+        let (done, release) = std::sync::mpsc::channel();
+        with_opening_release(Some(release), || {
+            let timeout = Some(std::time::Duration::ZERO);
+            assert_eq!(wait_for_opening_release(timeout), Some(false));
+            assert_eq!(wait_for_opening_release(timeout), None);
+            drop(done);
+            assert_eq!(wait_for_opening_release(None), Some(true));
         });
     }
 

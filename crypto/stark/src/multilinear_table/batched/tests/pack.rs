@@ -811,6 +811,128 @@ fn a_bin_that_hands_back_proves_the_carried_bytes() {
     }
 }
 
+/// The bin fits at planning time. One opening's promise arrives before its
+/// tree builds. Exercise a lighter build, a release during the wait, and a
+/// budget too small even for the lighter build, using the same proof.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs CUDA and changes the process-wide ledger budget; run alone"]
+fn a_batched_tree_recovers_room_after_the_bin_snapshot() {
+    use multilinear::gpu;
+    use std::{sync::mpsc, time::Duration};
+
+    let _switches = card_switches();
+    assert!(a_device(), "run on a CUDA device with multilinear/cuda");
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            gpu::set_reserve_budget(self.0);
+            gpu::set_hand_back_threshold_for_tests(None);
+            AFTER_TREE_PLAN.with(|hook| drop(hook.take()));
+            BEFORE_TREE_WAIT.with(|hook| drop(hook.take()));
+        }
+    }
+    let rows = 1 << 12;
+    let slots = 8;
+    let cells = rows * slots;
+    let carry = math_cuda::gkr::carried_bytes(cells);
+    let hand_back = math_cuda::gkr::padded_peak_bytes(cells, cells);
+    let air = fan_air(slots);
+    let cols = fan_columns(12, 1);
+    let cfg = unpacked(27);
+    let run = |pressure: &'static str| {
+        let committed = commit(vec![table(&air, &cols)], &cfg);
+        assert_eq!(plan_of(&committed, &cfg).bins, vec![vec![0]]);
+        assert!(committed.tables()[0].trace.reside_from_columns().is_some());
+        let restore = Restore(gpu::reserve_budget());
+        // Give this small fixture the wide-tree hand-back threshold.
+        gpu::set_hand_back_threshold_for_tests(Some(0));
+        let before = (
+            gpu::gkr_tree_host_builds(),
+            gpu::build_trims(),
+            gpu::handed_back_by_preference(),
+        );
+        let mut transcript = DefaultTranscript::<Ext>::new(SEED);
+        let mut prove = || {
+            prove_batched_on(
+                &committed,
+                &cfg,
+                &mut transcript,
+                None,
+                ProverFaults::default(),
+                Where::Device,
+            )
+            .expect("the proof is built")
+        };
+        let proof = match pressure {
+            "opening" => std::thread::scope(|scope| {
+                let (done, release) = mpsc::channel();
+                let (hold, room) = mpsc::channel();
+                let (waiting, wait) = mpsc::channel();
+                scope.spawn(move || {
+                    let room = room.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if wait.recv_timeout(Duration::from_secs(2)).is_ok() {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    drop(room);
+                    drop(done);
+                });
+                AFTER_TREE_PLAN.with(|hook| {
+                    hook.set(Some(Box::new(move |preferred| {
+                        assert!(!preferred, "the bin fits before the opening's promise");
+                        let bytes = gpu::reserve_budget() - gpu::ledger_reserved() - hand_back + 1;
+                        hold.send(gpu::reserve_room(bytes).unwrap()).unwrap();
+                    })));
+                });
+                BEFORE_TREE_WAIT.with(|hook| {
+                    hook.set(Some(Box::new(move || waiting.send(()).unwrap())));
+                });
+                let proof = multilinear::gpu_fused::with_opening_release(Some(release), prove);
+                BEFORE_TREE_WAIT.with(|hook| drop(hook.take()));
+                proof
+            }),
+            "trim" | "small budget" => {
+                AFTER_TREE_PLAN.with(|hook| {
+                    hook.set(Some(Box::new(move |preferred| {
+                        assert!(!preferred, "the bin fits at its snapshot");
+                        let budget = if pressure == "trim" {
+                            gpu::ledger_reserved() + carry - 1
+                        } else {
+                            hand_back - 1
+                        };
+                        gpu::set_reserve_budget(budget);
+                    })));
+                });
+                prove()
+            }
+            _ => prove(),
+        };
+        drop(restore);
+        verify(&committed, &proof, &cfg).expect("the proof verifies");
+        let host = gpu::gkr_tree_host_builds() - before.0;
+        let trims = gpu::build_trims() - before.1;
+        let handed = gpu::handed_back_by_preference() - before.2;
+        eprintln!("{pressure}: host trees {host} · build trims {trims} · handed back {handed}");
+        (
+            bincode::serialize(&proof).expect("proof bytes"),
+            host,
+            trims,
+            handed,
+        )
+    };
+    let carried = run("carry");
+    assert_eq!(carried.1, 0);
+    for pressure in ["trim", "opening"] {
+        let recovered = run(pressure);
+        assert_eq!(recovered.1, 0, "{pressure}");
+        assert!(recovered.2 > 0 && recovered.3 > 0, "{pressure}");
+        assert!(recovered.0 == carried.0, "{pressure}: proof bytes differ");
+    }
+    let fallback = run("small budget");
+    assert_eq!(fallback.1, 1);
+    assert!(fallback.0 == carried.0, "host fallback proof bytes differ");
+}
+
 /// ★ A card tree whose input layer cannot be written again for its last
 /// sumcheck (faulted here on every rewrite: the bins forced to hand back, and
 /// the padded chunks kept without their padding) has it written on the host

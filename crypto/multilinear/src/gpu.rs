@@ -930,18 +930,69 @@ pub fn gkr_tree_host_builds() -> u64 {
     GKR_TREE_HOST_BUILDS.load(Ordering::Relaxed)
 }
 
-/// Counts a GKR tree a batched argue built on the host because its card
-/// path declined it with no refusal of its own, and says so as it happens:
-/// `why` the card path gave none, `cells` the tree's input cells. Only with
-/// a device: without one every tree is the host's by design.
-pub fn note_gkr_tree_host_built(why: &str, table: usize, cells: usize) {
+/// Reports a batched argue's final fallback, after its card attempts.
+pub fn note_gkr_tree_host_built(
+    why: &str,
+    bin: usize,
+    table: usize,
+    rows: usize,
+    interactions: usize,
+    refused: Option<u64>,
+) {
     if math_cuda_backend_absent() {
         return;
     }
+    #[cfg(feature = "cuda")]
+    if refused.is_some() {
+        count_gkr_tree_refusal();
+    }
     let count = GKR_TREE_HOST_BUILDS.fetch_add(1, Ordering::Relaxed) + 1;
+    let cells = rows * interactions.next_power_of_two();
+    let held = ledger_reserved();
+    let budget = reserve_budget();
+    let asked = refused.map_or_else(|| "unavailable".to_string(), |bytes| format!("{bytes} B"));
     eprintln!(
-        "[gkr] tree built on the host: {why} · table {table} · {cells} cells · host-built trees {count}"
+        "BATCHED ARGUE TREE ON THE HOST: {why} · bin {bin} · table {table} · {rows} rows · \
+         {interactions} interactions · {cells} padded cells · refused promise {asked} · ledger \
+         {held} of {budget} B promised ({} B free) · host-built trees {count}",
+        budget.saturating_sub(held),
     );
+}
+
+/// Retries after the same-backend opening has freed its room. A tree larger
+/// than the whole budget in its smallest layout cannot benefit.
+pub fn wait_for_batched_tree_opening(rows: usize, interactions: usize) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        use std::time::{Duration, Instant};
+
+        let cells = rows * interactions.next_power_of_two();
+        let asked = math_cuda::gkr::padded_peak_bytes(rows * interactions, cells);
+        if asked > reserve_budget() {
+            return false;
+        }
+        let started = Instant::now();
+        if let Some(released) =
+            crate::gpu_fused::wait_for_opening_release(Some(Duration::from_millis(300)))
+        {
+            let outcome = if released {
+                "opening released"
+            } else {
+                "timed out"
+            };
+            eprintln!(
+                "BATCHED ARGUE TREE WAIT: {:.3}s · {outcome} · {cells} padded cells · \
+                 hand-back promise {asked} B · ledger {} of {} B promised",
+                started.elapsed().as_secs_f64(),
+                ledger_reserved(),
+                reserve_budget(),
+            );
+            return released;
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (rows, interactions);
+    false
 }
 
 #[cfg(feature = "cuda")]
@@ -2037,6 +2088,33 @@ pub fn prefer_hand_back<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore(HAND_BACK_PREFERRED.with(|c| c.replace(on)));
     f()
+}
+
+#[cfg(feature = "cuda")]
+std::thread_local! {
+    // None outside a batched build, zero until a promise is refused.
+    static BATCHED_TREE_REFUSAL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Builds with the bin's preferred layout and returns the refused promise
+/// (if any). A refusal here can still be recovered before the transcript
+/// moves, so the caller counts it only if the tree actually goes to the host.
+pub fn batched_tree_attempt<R>(hand_back: bool, build: impl FnOnce() -> R) -> (R, Option<u64>) {
+    #[cfg(feature = "cuda")]
+    {
+        struct Restore(Option<u64>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BATCHED_TREE_REFUSAL.with(|slot| slot.set(self.0));
+            }
+        }
+        let _restore = Restore(BATCHED_TREE_REFUSAL.with(|slot| slot.replace(Some(0))));
+        let result = prefer_hand_back(hand_back, build);
+        let refused = BATCHED_TREE_REFUSAL.with(|slot| slot.get().filter(|&bytes| bytes != 0));
+        (result, refused)
+    }
+    #[cfg(not(feature = "cuda"))]
+    (prefer_hand_back(hand_back, build), None)
 }
 
 /// Whether this thread's tree builds prefer to hand their layer back.
@@ -6677,8 +6755,8 @@ pub fn input_layer_tree_from_columns(
 /// [`input_layer_tree_from_columns`] with the output fraction left unread, so
 /// its kernels stay queued and the next tree's go in behind them
 /// (`LAMBDA_VM_ARGUE_ROUND_SLOT`: a bin's trees without a wait each). The
-/// output is read at the consume site, [`DeviceTree::output`]. A refused
-/// promise still falls to the host, counted, as the eager build's does.
+/// output is read at the consume site, [`DeviceTree::output`]. A refusal
+/// returns before a tree is queued, so the batched caller can retry it.
 #[cfg(feature = "cuda")]
 pub fn input_layer_tree_from_columns_deferred(
     resident: std::sync::Arc<ResidentColumns>,
@@ -6787,19 +6865,33 @@ where
     )
 }
 
-/// Count a GKR tree whose whole-tree promise the budget refused on the consume
-/// path — in [`GKR_TREE_REFUSALS`] and in the argue surface's
-/// `math_cuda::device::device_fallbacks` — and say so as it happens.
+/// Report a tree admission refusal. A batched attempt can still retry and
+/// defers counting and reporting until its host fallback. Other callers
+/// count the refusal here, together with the argue-side device fallbacks.
 #[cfg(feature = "cuda")]
 fn note_gkr_tree_refusal(bytes: u64, cells: usize) {
-    let count = GKR_TREE_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
-    math_cuda::device::note_device_fallback();
+    if BATCHED_TREE_REFUSAL.with(|slot| {
+        if slot.get().is_none() {
+            return false;
+        }
+        slot.set(Some(bytes));
+        true
+    }) {
+        return;
+    }
+    let count = count_gkr_tree_refusal();
     eprintln!(
         "[gkr] tree promise REFUSED: {} MiB for {cells} cells, {} — the host builds this \
          table's factors and tree; gkr tree refusals {count}",
         bytes >> 20,
         budget_headroom(),
     );
+}
+
+#[cfg(feature = "cuda")]
+fn count_gkr_tree_refusal() -> u64 {
+    math_cuda::device::note_device_fallback();
+    GKR_TREE_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// When a tree's output fraction is read, and whether a refusal is a host
@@ -6810,7 +6902,7 @@ enum Build {
     /// Read at the build: the eager consume path.
     Eager,
     /// Left for the consume site, so a bin's trees are queued without a wait
-    /// each (`LAMBDA_VM_ARGUE_ROUND_SLOT`); a refusal still falls to the host.
+    /// each (`LAMBDA_VM_ARGUE_ROUND_SLOT`). Admission happens before queuing.
     Deferred,
     /// Left for the consume site of a tree built ahead of its turn; a refusal
     /// only means no prefetch.
@@ -6978,8 +7070,16 @@ fn carried_or_handed_back(
         math_cuda::device::reserve(eager).filter(|_| !forced)
     };
     let hand_back = forced || preferred;
+    if !hand_back
+        && carried.is_none()
+        && BATCHED_TREE_REFUSAL.with(|slot| slot.get().is_some())
+        && bin_hand_back()
+    {
+        // The batched caller can retry with a trim and the smaller layout.
+        note_gkr_tree_refusal(eager, full);
+        return None;
+    }
     if !hand_back && (carried.is_some() || eager - lazy < worth_handing_back()) {
-        drop(carried);
         let t = crate::whir_split::tick();
         let ((p, q), top) = match write_top.as_ref() {
             Some(write_top) => {
@@ -6990,8 +7090,14 @@ fn carried_or_handed_back(
         };
         crate::whir_split::add_tick(&crate::whir_split::TREE_WRITE, t);
         let t = crate::whir_split::tick();
-        let tree =
-            math_cuda::gkr::DeviceFractionTree::from_device_top(stream.clone(), p, q, top).ok()?;
+        let tree = math_cuda::gkr::DeviceFractionTree::from_device_top_with_room(
+            stream.clone(),
+            p,
+            q,
+            top,
+            carried,
+        )
+        .ok()?;
         crate::whir_split::add_tick(&crate::whir_split::TREE_FOLD, t);
         let output = std::sync::OnceLock::new();
         if build == Build::Eager {
@@ -7017,11 +7123,9 @@ fn carried_or_handed_back(
     // One promise for the whole tree, held past it: the layer handed back for
     // the last sumcheck is part of the same structure.
     //
-    // ⛔ ITS REFUSAL IS A HOST FALLBACK on the consume path: `logup::resident_tree`
-    // gets `None` and the table's factors and whole tree are built on the host.
-    // So it is counted, here where it is refused, unless this is a prefetch: a
-    // prefetch that is refused only means no prefetch, and the consume site asks
-    // again.
+    // On refusal the batched caller can retry with the opening's room.
+    // Other consume paths count this as a host fallback. A refused prefetch
+    // leaves the consume path to make its own request.
     let promise = math_cuda::gkr::padded_peak_bytes(real, full);
     let Some(room) = math_cuda::device::reserve(promise) else {
         if build != Build::Prefetch {
@@ -11081,10 +11185,9 @@ mod tests {
 
     /// ⛔ THE GKR TREE'S REFUSAL IS COUNTED AT ITS ONE SITE, and only there —
     /// math-cuda's census of its own eight, extended to this file. The argue
-    /// surface's device-fallback counter is bumped here once, inside
-    /// `note_gkr_tree_refusal`, which the whole-tree promise's refusal calls once.
-    /// The carry's refusal (speculative) and the prefetch's (no prefetch) must
-    /// not reach it: removing the call, or adding one, reddens this test by name.
+    /// surface's device-fallback counter is bumped in one helper. The
+    /// whole-tree promise reports at one site. An unsuccessful batched
+    /// attempt defers the bump until its host fallback.
     /// The box test (`stark::multilinear_table`'s
     /// `a_refused_gkr_tree_is_counted_and_the_host_builds_the_same_tree`)
     /// drives the site.
@@ -11101,8 +11204,8 @@ mod tests {
             (bumps, notes),
             (1, 1),
             "the device-fallback counter must be bumped once in this file, in \
-             `note_gkr_tree_refusal`, and that called once, at the whole-tree \
-             promise's refusal (found {bumps} bumps, {notes} calls)"
+             `count_gkr_tree_refusal`, and the whole-tree promise's refusal \
+             reported once (found {bumps} bumps, {notes} calls)"
         );
     }
 

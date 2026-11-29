@@ -3366,6 +3366,7 @@ fn rta_one_run(
     let (elf, input) = (elf.to_vec(), input.to_vec());
     let opts = opts.clone();
     let usage_before = self_usage();
+    let host_trees_before = multilinear::gpu::gkr_tree_host_builds();
     // A panic anywhere under the driver (a card that ran out where a path
     // has no fallback, say) is a refused block on its own line too, never a
     // run that just stops.
@@ -3397,6 +3398,10 @@ fn rta_one_run(
         println!("RTA REFUSED: {e}");
         panic!("{e}")
     });
+    println!(
+        "RTA BATCHED ARGUE: {} trees built on the host",
+        multilinear::gpu::gkr_tree_host_builds() - host_trees_before
+    );
     if let (Some(a), Some(b)) = (usage_before, self_usage()) {
         println!(
             "RTA USAGE: minor faults {} · major faults {} · user {:.2}s · system {:.2}s (the driver's call, \
