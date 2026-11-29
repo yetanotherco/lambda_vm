@@ -850,14 +850,43 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
 /// accepts its last-level file; the public output is the software path's
 /// `RecoveryFailed`, then the valid key's address hash; the statement holds
 /// word tables and ECREC_W, no HINT or ECSM table. The same file is refused
-/// for a statement with another public output.
+/// for a statement with another public output, at the last level's check.
+/// The default prover installs the process format, so the block is proved
+/// in a process of its own
+/// ([`a_block_with_a_bailing_ecrecover_in_a_process_of_its_own`]).
 #[cfg(feature = "test-security")]
 #[test]
 fn a_block_with_a_bailing_ecrecover_proves_through_the_default_entry() {
+    let (ok, stdout, stderr) = crate::lfm::default_block_tests::child(
+        "tests::word_memory_block_tests::a_block_with_a_bailing_ecrecover_in_a_process_of_its_own",
+        &[(
+            crate::lfm::levels::DEFAULT_BLOCK_CHILD_ENV,
+            "ecrecover".to_string(),
+        )],
+    );
+    for line in stdout.lines() {
+        if let Some(at) = line.find("DEFAULT ENTRY ECRECOVER BLOCK") {
+            println!("{}", &line[at..]);
+        }
+    }
+    assert!(ok, "the ecrecover block's child:\n{stdout}\n{stderr}");
+}
+
+/// Run by [`a_block_with_a_bailing_ecrecover_proves_through_the_default_entry`].
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "run in a process of its own by a_block_with_a_bailing_ecrecover_proves_through_the_default_entry"]
+fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
     use crate::lfm::last_level::{LAST_WIRE_DEFAULT, last_level_file};
     use crate::lfm::levels::{
-        DEFAULT_BLOCK_LAST, prove_blake3_block_levels, verify_blake3_block_levels_file,
+        DEFAULT_BLOCK_CHILD_ENV, DEFAULT_BLOCK_LAST, prove_blake3_block_levels,
+        verify_blake3_block_levels_file,
     };
+    assert_eq!(
+        std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
+        Ok("ecrecover"),
+        "run by its parent"
+    );
     let elf = rust_elf_bytes("ecrecover_cases");
     let input = [not_a_curve_x_case(), valid_signature_case()].concat();
     let run = prove_blake3_block_levels(&elf, &input).expect("the default entry proves the block");
@@ -888,7 +917,12 @@ fn a_block_with_a_bailing_ecrecover_proves_through_the_default_entry() {
         ..statement
     };
     let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
-    assert!(refused.is_err(), "another public output is refused");
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.starts_with("the last level does not verify")),
+        "another public output is refused at the last level's check: {refused:?}"
+    );
     println!(
         "DEFAULT ENTRY ECRECOVER BLOCK: {} levels, last-level file {} bytes, word tables {:?}; \
          another output: {}",

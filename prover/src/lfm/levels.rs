@@ -3209,10 +3209,30 @@ pub struct LevelsRun {
     pub times: LevelsTimes,
 }
 
+/// Tests only: the environment word a test process carries when a parent
+/// test started it on one child test (`default_block_tests::child`). The
+/// default prover installs the process format, so a test calls it only in
+/// such a process, never in the shared test process
+/// ([`prove_blake3_block_levels`] refuses by name otherwise).
+#[cfg(test)]
+pub(crate) const DEFAULT_BLOCK_CHILD_ENV: &str = "DEFAULT_BLOCK_CHILD";
+
 /// Prove a block in the CLI's BLAKE3 format, with level 1's execution and
 /// preparation beside phase B and both levels on the default chain.
 pub fn prove_blake3_block_levels(elf: &[u8], input: &[u8]) -> Result<LevelsRun, String> {
     use crate::block_whir::BlockOptions;
+
+    // In the lib's tests, only a process of its own may install the process
+    // format: in the shared test process it would refuse or move every later
+    // test onto the BLAKE3 base.
+    #[cfg(test)]
+    if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
+        return Err(format!(
+            "prove_blake3_block_levels installs the process format: a test calls it in a \
+             process of its own ({DEFAULT_BLOCK_CHILD_ENV} set, default_block_tests::child), \
+             never in the shared test process"
+        ));
+    }
 
     check_default_block_words()?;
     let format = blake3_block_format()?;

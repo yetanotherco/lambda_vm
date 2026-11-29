@@ -41,8 +41,9 @@ const SCRUBBED_PREFIXES: [&str; 9] = [
 
 /// Run the child test `name` of this binary in a process of its own, its
 /// environment scrubbed ([`SCRUBBED_PREFIXES`]) and then `env` set. Returns
-/// whether it passed, and its stdout and stderr.
-fn child(name: &str, env: &[(&str, String)]) -> (bool, String, String) {
+/// whether it passed, and its stdout and stderr. A child that calls the
+/// default prover sets [`super::levels::DEFAULT_BLOCK_CHILD_ENV`] in `env`.
+pub(crate) fn child(name: &str, env: &[(&str, String)]) -> (bool, String, String) {
     let mut cmd = std::process::Command::new(std::env::current_exe().expect("the test binary"));
     cmd.args([
         "--exact",
@@ -384,6 +385,26 @@ fn the_default_block_refuses_the_format_words_it_does_not_read() {
     ] {
         assert!(!words.contains(&read), "{read} is not refused by presence");
     }
+}
+
+/// The default prover refuses, by name, to run in the shared test process
+/// (it would install the process format under every other test): a test
+/// calls it in a process of its own ([`child`]), which carries
+/// [`super::levels::DEFAULT_BLOCK_CHILD_ENV`]. Nothing is proved.
+#[test]
+fn the_default_prover_refuses_the_shared_test_process() {
+    if std::env::var_os(super::levels::DEFAULT_BLOCK_CHILD_ENV).is_some() {
+        println!("a child process: the guard does not apply");
+        return;
+    }
+    let refused = super::levels::prove_blake3_block_levels(&[], &[])
+        .err()
+        .expect("refused in the shared test process");
+    assert!(
+        refused.contains("installs the process format")
+            && refused.contains(super::levels::DEFAULT_BLOCK_CHILD_ENV),
+        "{refused}"
+    );
 }
 
 /// The timing harness's BLAKE3 setup (`rta_a_real_block_through_its_levels`):
@@ -1780,7 +1801,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
 /// before and after it stopped measuring; the same programs either way), two
 /// rounds each, and the whole default verification of the block's file.
 /// Prints `VERIFY PLAN` and `VERIFY WHOLE` lines. Installs the process
-/// format: run alone.
+/// format: run alone, with `DEFAULT_BLOCK_CHILD=instrument` set.
 #[test]
 #[ignore = "instrument: a real block through the default entries; box only, run alone with --exact"]
 fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
