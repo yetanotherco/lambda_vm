@@ -315,14 +315,26 @@ impl LfmBuilder {
         }
     }
 
-    /// From here on, counts what is emitted instead of holding it: every
-    /// chunk's worth of instructions is sealed and handed to `counter`
-    /// ([`super::pieces::ChunkCounter`]), which keeps only counts. The
-    /// emission is the same instruction for instruction (a seal only moves
-    /// buffers).
+    /// From here on, counts what is emitted instead of holding it: what is
+    /// held now (the front, counted apart) is sealed and dropped, then
+    /// every `every` instructions are sealed and handed to a counter of the
+    /// part from the next address on, after a front of `front_end`
+    /// addresses ([`super::pieces::ChunkCounter`]): it keeps the part's
+    /// counts and, a select, its outputs' reads so far, and drops the
+    /// instructions. The emission is the same instruction for instruction
+    /// (a seal only moves buffers). Once a builder.
     #[cfg(feature = "parallel")]
-    pub(crate) fn count_from_here(&mut self, counter: super::pieces::ChunkCounter) {
-        self.counting = Some(Box::new(counter));
+    pub(crate) fn count_from_here(&mut self, every: usize, front_end: u64) {
+        assert!(
+            self.counting.is_none(),
+            "a builder counts one part: its counter is set once"
+        );
+        drop(self.seal());
+        self.counting = Some(Box::new(super::pieces::ChunkCounter::new(
+            every,
+            front_end,
+            self.next_addr,
+        )));
     }
 
     /// The counter, with what is still held sealed and counted.
@@ -1123,6 +1135,11 @@ impl LfmBuilder {
         assert!(
             self.base == 0 && self.sealed == 0,
             "a builder that sealed pieces hands its program over by its seals"
+        );
+        #[cfg(feature = "parallel")]
+        assert!(
+            self.counting.is_none(),
+            "a counting builder hands its part over by its counter"
         );
         // A lean program's selects of which one output nothing reads become
         // one-output selects (`Instr::Mux`, the lean `LEAN_MUX` table): the

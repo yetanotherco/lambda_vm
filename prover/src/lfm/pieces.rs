@@ -1066,7 +1066,9 @@ pub(crate) struct PartCount {
 
 /// A part's count made as it is emitted ([`super::builder::LfmBuilder::count_from_here`]):
 /// every chunk of instructions is counted when it is sealed and dropped, so
-/// the builder never holds more than a chunk. The same [`PartCount`] as the
+/// the builder never holds more than a chunk of instructions; the counter
+/// keeps the part's counts and, for each select, its two outputs' reads so
+/// far (two map entries and a list entry). The same [`PartCount`] as the
 /// count of the part held whole: its rows by chip, its constants in
 /// first-use order, its cap tables and hash width, and its selects, each
 /// output's reads gathered from its own chunk's counts and the later
@@ -1110,7 +1112,6 @@ impl ChunkCounter {
 
     /// One sealed chunk counted.
     pub(crate) fn absorb(&mut self, piece: SealedPiece) {
-        use math::field::traits::IsPrimeField;
         let first = piece.first_addr;
         self.largest = self.largest.max(piece.instrs.len());
         for instr in &piece.instrs {
@@ -1176,14 +1177,18 @@ pub(crate) struct ClosedCounts {
     pub(crate) groups: Vec<PartCount>,
     pub(crate) tail: PartCount,
     pub(crate) stats: Vec<PartStats>,
+    /// The most instructions the tail's builder held at once (as
+    /// [`PartStats::instrs`]).
+    pub(crate) tail_held: usize,
 }
 
 /// A group's count and what counting it took.
 pub(crate) type GroupCount = (PartCount, PartStats);
 
 /// What counting one group alone took: its seconds (the front re-emitted,
-/// then the group), and the instructions and addresses its builder held
-/// at the end (front included).
+/// then the group), the most instructions its builder held at once (the
+/// largest chunk its counter was handed, the front not counted; held whole,
+/// every instruction, the front's included), and the addresses at the end.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PartStats {
     pub(crate) secs: f64,

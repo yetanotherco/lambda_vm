@@ -1084,8 +1084,10 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
 /// read counts, emitted count and next address are read only where a
 /// part's rows are counted or a part's end is marked: the chip probe, the
 /// count pass, the leaf's and the leg's marks, the chains' test marks and
-/// the fold pass's final address. Each use is counted per function, so a
-/// new one inside an allowed function moves the pin too.
+/// the fold pass's final address; and a builder is sealed, or set counting,
+/// only by the builder itself, the count pass and the fold pass. Each use
+/// is counted per function, so a new one inside an allowed function moves
+/// the pin too.
 ///
 /// A completeness aid, not a soundness check: every prediction the count
 /// pass makes is held to the fold pass before anything is accepted, so an
@@ -1105,7 +1107,15 @@ fn no_emitter_reads_the_instructions_it_emitted() {
             continue;
         }
         let src = std::fs::read_to_string(&path).expect("a source file");
-        for accessor in [".instrs()", ".read_counts()", ".emitted()", ".next_addr()"] {
+        for accessor in [
+            ".instrs()",
+            ".read_counts()",
+            ".emitted()",
+            ".next_addr()",
+            ".seal()",
+            ".count_from_here(",
+            ".finish_counting(",
+        ] {
             for (at, _) in src.match_indices(accessor) {
                 // The function the use sits in: the last `fn ` before it.
                 let before = &src[..at];
@@ -1124,8 +1134,24 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         }
     }
     let allowed: std::collections::BTreeMap<(String, String, &str), usize> = [
+        ("builder.rs", "count_from_here", ".seal()", 1),
+        ("builder.rs", "finish_counting", ".seal()", 1),
+        ("builder.rs", "push_instr", ".seal()", 1),
         ("levels.rs", "level1_in_pieces", ".next_addr()", 1),
+        ("levels.rs", "level1_in_pieces", ".seal()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
+        (
+            "whir_block.rs",
+            "count_closed_block_parts_chunked",
+            ".count_from_here(",
+            2,
+        ),
+        (
+            "whir_block.rs",
+            "count_closed_block_parts_chunked",
+            ".finish_counting(",
+            2,
+        ),
         (
             "whir_block.rs",
             "count_closed_block_parts_chunked",
@@ -1136,17 +1162,20 @@ fn no_emitter_reads_the_instructions_it_emitted() {
             "whir_block.rs",
             "count_closed_block_parts_chunked",
             ".next_addr()",
-            5,
+            3,
         ),
         (
             "whir_block.rs",
             "count_closed_block_parts_chunked",
             ".read_counts()",
-            4,
+            3,
         ),
         ("whir_block.rs", "emit_leaf_over", ".emitted()", 2),
         ("whir_block.rs", "emit_leaf_over", ".instrs()", 1),
         ("whir_block.rs", "emit_leaf_tail", ".instrs()", 1),
+        ("whir_block.rs", "held_part_count", ".instrs()", 1),
+        ("whir_block.rs", "held_part_count", ".next_addr()", 1),
+        ("whir_block.rs", "held_part_count", ".read_counts()", 1),
         ("whir_chain.rs", "mark", ".instrs()", 1),
         ("wlfm_leg.rs", "emit_wlfm_leg_digesting", ".emitted()", 2),
     ]
@@ -2037,7 +2066,12 @@ fn the_lean_shape_from_row_counts_is_the_programs() {
 /// constants in first-use order, one-output selects, cap tables, arena
 /// words, bus fractions, hash width and reads of the front's cells, so the
 /// same first addresses and starts; on the three default-format fixtures,
-/// at chunks of 64 k, 1,000 and 7 instructions, on one and four threads.
+/// at chunks of 64 k, 1,000, 7 and 1 instructions (at 1, every read is a
+/// later chunk's), on one and four threads. Each fixture has a group with a
+/// one-output select, a part reading the front and a part with constants of
+/// its own, and no builder holds more than a chunk, the tail's included.
+/// The cap tables and the width-16 hash, which no default-format program
+/// has, are [`a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count`]'s.
 #[test]
 fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
     use super::whir_block::words_tests::{
@@ -2051,9 +2085,23 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
         let whole = plan
             .count_closed_block_parts_chunked(1, None)
             .expect("held whole");
+        let parts: Vec<&super::pieces::PartCount> =
+            whole.groups.iter().chain([&whole.tail]).collect();
+        assert!(
+            whole.groups.iter().any(|g| g.one_output_selects > 0),
+            "{name}: a group with a one-output select"
+        );
+        assert!(
+            parts.iter().any(|p| p.front_reads.iter().any(|&n| n > 0)),
+            "{name}: a part reading the front"
+        );
+        assert!(
+            parts.iter().any(|p| !p.consts.is_empty()),
+            "{name}: a part with constants of its own"
+        );
         let b3_lean = plan.closed_block_builder().b3_lean();
         let planned = super::pieces::plan_pieces(&whole, b3_lean).expect("the plan");
-        for chunk in [1usize << 16, 1000, 7] {
+        for chunk in [1usize << 16, 1000, 7, 1] {
             for workers in [1usize, 4] {
                 let chunked = plan
                     .count_closed_block_parts_chunked(workers, Some(chunk))
@@ -2068,13 +2116,127 @@ fn the_count_pass_counted_a_chunk_at_a_time_is_the_whole_count() {
                     planned,
                     "{name}: the same starts"
                 );
-                if chunk == 7 {
+                assert!(
+                    chunked.stats.iter().all(|s| s.instrs <= chunk) && chunked.tail_held <= chunk,
+                    "{name}: a builder held at most a chunk of {chunk}"
+                );
+                if chunk <= 1000 {
                     assert!(
-                        chunked.stats.iter().all(|s| s.instrs <= 7 + 1),
-                        "{name}: a builder held at most a chunk"
+                        chunked.stats.iter().any(|s| s.instrs == chunk),
+                        "{name}: a group's builder held a whole chunk of {chunk}"
                     );
                 }
             }
         }
     }
+}
+
+/// A front for the hand-built part: four hint felts, four hint words, the
+/// constant 5 and a bit, then its end address.
+fn hand_front(
+    b: &mut super::builder::LfmBuilder,
+) -> (
+    [super::builder::Felt; 4],
+    [super::builder::Cell; 4],
+    super::builder::Bit,
+    u64,
+) {
+    let arena = b.declare_arena(8);
+    let felts = core::array::from_fn(|i| b.hint_felt(arena, i as u32));
+    let words = core::array::from_fn(|i| b.hint_word(arena, 4 + i as u32));
+    let five = b.felt_const(FE::from(5u64));
+    b.public(five.as_cell());
+    let bit = b.bit_const(true);
+    (felts, words, bit, b.next_addr())
+}
+
+/// The hand-built part: the front's constant reused and a constant of its
+/// own used twice; selects with no output read, one read at once, one read
+/// chunks later, both read later; two cap tables and their reads; a
+/// width-16 hash; reads of the front's cells throughout.
+fn hand_part(
+    b: &mut super::builder::LfmBuilder,
+    (f, w, bit): (
+        [super::builder::Felt; 4],
+        [super::builder::Cell; 4],
+        super::builder::Bit,
+    ),
+) {
+    let five = b.felt_const(FE::from(5u64));
+    let seven = b.felt_const(FE::from(7u64));
+    let t = b.add(f[0], five);
+    let u = b.mul(t, seven);
+    let seven_again = b.felt_const(FE::from(7u64));
+    let mut v = b.add(u, seven_again);
+    let _unread = b.select(bit, w[0], w[1]);
+    let read_now = b.select(bit, w[1], w[2]);
+    b.public(read_now.0);
+    let both_later = b.select(bit, w[2], w[3]);
+    let one_later = b.select(bit, w[0], w[3]);
+    for _ in 0..6 {
+        v = b.add(v, f[1]);
+    }
+    let cap = b.cap_table(&[w[0], w[1]]);
+    let cap_later = b.cap_table(&[w[2], w[3], both_later.0, both_later.1]);
+    let hashed = b.hash16([w[0], w[1], one_later.1, w[3]]);
+    let r1 = b.cap_read_at(cap, f[2]);
+    let r2 = b.cap_read_at(cap_later, f[3]);
+    b.public(r1);
+    b.public(r2);
+    b.public(hashed[0]);
+    b.public(v.as_cell());
+    let both_now = b.select(bit, r1, r2);
+    b.public(both_now.0);
+    b.public(both_now.1);
+}
+
+/// ★ A hand-built part (cap tables and a width-16 hash, constants reused
+/// across the front and within the part, selects with no, one and both
+/// outputs read, at once or chunks later, reads of the front) counted a
+/// chunk at a time is its count held whole, at every chunk size from one
+/// instruction to more than the part; the largest chunk is the chunk size
+/// or the part.
+#[test]
+fn a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count() {
+    let mut b = lean_builder();
+    let (f, w, bit, front_end) = hand_front(&mut b);
+    let (from, from_addr) = (b.instrs().len(), b.next_addr());
+    let before = b.read_counts().to_vec();
+    hand_part(&mut b, (f, w, bit));
+    let held = super::whir_block::held_part_count(&b, from, from_addr, &before, 3, 2);
+    let len = b.instrs().len() - from;
+    assert_eq!(held.cap_tables, 2);
+    assert!(held.hash16);
+    assert_eq!(held.consts.len(), 1, "seven, once");
+    assert_eq!(held.one_output_selects, 2);
+    assert!(held.front_reads.iter().any(|&n| n > 0));
+    assert_eq!(held.front_reads.len() as u64, front_end);
+    for every in 1..=len + 1 {
+        let mut b = lean_builder();
+        let (f, w, bit, end) = hand_front(&mut b);
+        b.count_from_here(every, end);
+        hand_part(&mut b, (f, w, bit));
+        let (count, largest) = b.finish_counting().expect("a counter").finish(3, 2);
+        assert_eq!(count, held, "chunks of {every}");
+        assert_eq!(largest, every.min(len), "chunks of {every}");
+    }
+}
+
+/// A builder counts one part: a second counter is refused.
+#[test]
+#[should_panic(expected = "its counter is set once")]
+fn a_builder_takes_one_counter() {
+    let mut b = lean_builder();
+    b.count_from_here(4, 0);
+    b.count_from_here(4, 0);
+}
+
+/// A counting builder is never finished as a program, even before its
+/// first chunk.
+#[test]
+#[should_panic(expected = "hands its part over by its counter")]
+fn a_counting_builder_is_not_finished() {
+    let mut b = lean_builder();
+    b.count_from_here(4, 0);
+    drop(b.finish());
 }

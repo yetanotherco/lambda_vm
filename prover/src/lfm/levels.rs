@@ -3877,7 +3877,7 @@ pub(crate) fn level1_in_pieces(
     let b3_lean = plan.closed_block_builder().b3_lean();
     #[allow(unused_mut)]
     let mut pieces = plan_pieces(&counts, b3_lean)?;
-    let count_stats = counts.stats;
+    let (count_stats, tail_held) = (counts.stats, counts.tail_held);
     #[cfg(test)]
     if fault == test_hooks::PiecesFault::CountOff
         && let Some(first) = pieces.first_addrs.get_mut(2)
@@ -4080,7 +4080,12 @@ pub(crate) fn level1_in_pieces(
         let stats = &count_stats;
         let mut secs: Vec<f64> = stats.iter().map(|s| s.secs).collect();
         secs.sort_by(f64::total_cmp);
-        let held = stats.iter().map(|s| s.instrs).max().unwrap_or(0);
+        let held = stats
+            .iter()
+            .map(|s| s.instrs)
+            .chain([tail_held])
+            .max()
+            .unwrap_or(0);
         format!(
             "level 1 count pass: {count_workers} workers · {} groups counted in {:.3}s of their \
              threads (min {:.3}s median {:.3}s max {:.3}s) · the largest builder held {held} \

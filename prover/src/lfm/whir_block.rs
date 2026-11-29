@@ -1707,13 +1707,14 @@ impl WhirBlockPlan {
     /// [`Self::count_closed_block_parts`] with each group and the tail
     /// counted as they are emitted, a chunk of `chunk` instructions at a
     /// time ([`super::pieces::ChunkCounter`]), or held whole and counted at
-    /// the end (`None`): the same counts either way.
+    /// the end (`None`): the same counts either way. The verifier always
+    /// passes a chunk; the held count is kept as the tests' oracle.
     pub(crate) fn count_closed_block_parts_chunked(
         &self,
         workers: usize,
         chunk: Option<usize>,
     ) -> Result<super::pieces::ClosedCounts, String> {
-        use super::pieces::{ChunkCounter, ClosedCounts, GroupCount, PartCount, PartStats};
+        use super::pieces::{ClosedCounts, GroupCount, PartCount, PartStats};
         // Each group's report is timed only while the caller's recorder is
         // armed (`verify-block --time`) or a test asks.
         let report = cfg!(test) || super::verify_stamps::armed();
@@ -1723,52 +1724,6 @@ impl WhirBlockPlan {
                 self.partition.num_leaves()
             ));
         }
-        // The part emitted on `b` since instruction `from`, address
-        // `from_addr`, arena word `at_from`, against the front's reads
-        // `before` (its first `front_end` addresses).
-        let part = |b: &LfmBuilder,
-                    from: usize,
-                    from_addr: u64,
-                    before: &[u64],
-                    arena_words: u32,
-                    outputs: usize|
-         -> PartCount {
-            let mut count = PartCount {
-                allocs: b.next_addr() - from_addr,
-                arena_words,
-                outputs,
-                ..PartCount::default()
-            };
-            let reads = b.read_counts();
-            let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
-            for instr in &b.instrs()[from..] {
-                let (c, n) = super::compiler::chip_rows_of(instr);
-                count.rows[c] += n;
-                match instr {
-                    super::instr::Instr::Const { value, .. } => {
-                        count.consts.push(core::array::from_fn(|i| {
-                            <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
-                                value[i].value(),
-                            )
-                        }))
-                    }
-                    super::instr::Instr::Select { out_l, out_r, .. }
-                        if unread(*out_l) != unread(*out_r) =>
-                    {
-                        count.one_output_selects += 1;
-                    }
-                    super::instr::Instr::CapTable(_) => count.cap_tables += 1,
-                    super::instr::Instr::Hash16(_) => count.hash16 = true,
-                    _ => {}
-                }
-            }
-            count.front_reads = before
-                .iter()
-                .zip(reads)
-                .map(|(was, now)| now - was)
-                .collect();
-            count
-        };
         // The front alone: its own reads of its cells, and its selects.
         let front_only = || -> Result<(LfmBuilder, LeafFront, u32), String> {
             let mut b = self.leaf_builder();
@@ -1818,8 +1773,7 @@ impl WhirBlockPlan {
                 Some(every) => {
                     // The front sealed and dropped (counted apart), then the
                     // group counted a chunk at a time.
-                    drop(b.seal());
-                    b.count_from_here(ChunkCounter::new(every, front_end, front_end));
+                    b.count_from_here(every, front_end);
                     let outputs =
                         emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
                     let counter = b.finish_counting().ok_or("the count pass's counter")?;
@@ -1830,7 +1784,8 @@ impl WhirBlockPlan {
                     let before = b.read_counts().to_vec();
                     let outputs =
                         emit_leaf_group(&mut b, self, &front, g, LeafChecks::ALL, &mut at)?;
-                    let count = part(&b, from, front_end, &before, at - front_at, outputs.len());
+                    let count =
+                        held_part_count(&b, from, front_end, &before, at - front_at, outputs.len());
                     (count, b.instrs().len())
                 }
             };
@@ -1898,9 +1853,7 @@ impl WhirBlockPlan {
             .ok_or("the arena's words overflow")?;
         let tail = match chunk {
             Some(every) => {
-                let from_addr = b.next_addr();
-                drop(b.seal());
-                b.count_from_here(ChunkCounter::new(every, front_end, from_addr));
+                b.count_from_here(every, front_end);
                 emit_leaf_tail(
                     &mut b,
                     self,
@@ -1913,7 +1866,7 @@ impl WhirBlockPlan {
                     None,
                 );
                 let counter = b.finish_counting().ok_or("the count pass's counter")?;
-                counter.finish(0, 0).0
+                counter.finish(0, 0)
             }
             None => {
                 let (from, from_addr) = (b.instrs().len(), b.next_addr());
@@ -1929,16 +1882,18 @@ impl WhirBlockPlan {
                     at,
                     None,
                 );
-                let mut tail = part(&b, from, from_addr, &before, 0, 0);
+                let mut tail = held_part_count(&b, from, from_addr, &before, 0, 0);
                 tail.front_reads.truncate(front_end as usize);
-                tail
+                (tail, b.instrs().len())
             }
         };
+        let (tail, tail_held) = tail;
         Ok(ClosedCounts {
             front,
             groups,
             tail,
             stats,
+            tail_held,
         })
     }
 
@@ -3952,6 +3907,56 @@ struct LeafMarks {
     /// The arena's position where the front ends, then where each group's
     /// words end.
     arena_ends: Vec<u32>,
+}
+
+/// The part emitted on `b` since instruction `from`, address `from_addr`,
+/// with `arena_words` arena words and `outputs` bus fractions, counted from
+/// the instructions held, against the front's reads `before` (its first
+/// addresses): the count pass's held count
+/// ([`WhirBlockPlan::count_closed_block_parts_chunked`]).
+pub(crate) fn held_part_count(
+    b: &LfmBuilder,
+    from: usize,
+    from_addr: u64,
+    before: &[u64],
+    arena_words: u32,
+    outputs: usize,
+) -> super::pieces::PartCount {
+    let mut count = super::pieces::PartCount {
+        allocs: b.next_addr() - from_addr,
+        arena_words,
+        outputs,
+        ..super::pieces::PartCount::default()
+    };
+    let reads = b.read_counts();
+    let unread = |a: super::instr::Addr| reads.get(a.0 as usize).is_none_or(|&n| n == 0);
+    for instr in &b.instrs()[from..] {
+        let (c, n) = super::compiler::chip_rows_of(instr);
+        count.rows[c] += n;
+        match instr {
+            super::instr::Instr::Const { value, .. } => {
+                count.consts.push(core::array::from_fn(|i| {
+                    <GoldilocksField as math::field::traits::IsPrimeField>::canonical(
+                        value[i].value(),
+                    )
+                }))
+            }
+            super::instr::Instr::Select { out_l, out_r, .. }
+                if unread(*out_l) != unread(*out_r) =>
+            {
+                count.one_output_selects += 1;
+            }
+            super::instr::Instr::CapTable(_) => count.cap_tables += 1,
+            super::instr::Instr::Hash16(_) => count.hash16 = true,
+            _ => {}
+        }
+    }
+    count.front_reads = before
+        .iter()
+        .zip(reads)
+        .map(|(was, now)| now - was)
+        .collect();
+    count
 }
 
 /// The instructions a count-pass builder holds at most before it counts and
