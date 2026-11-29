@@ -44,6 +44,22 @@
 //! the purges. The budget's default reading takes those pages off
 //! ([`crate::lfm::program_budget::READING_DEFAULT`]).
 
+/// ★ The jemalloc options every binary that proves compiles in, as the
+/// `_rjem_malloc_conf` export's NUL-terminated value: never purge (both decay
+/// timers off) and, on Linux, transparent huge pages for jemalloc's extents
+/// and its metadata. One constant for every site that exports it: the CLI
+/// (`bin/cli/src/main.rs`, which explains the words and their measurements),
+/// the prover's own lib-test harness (`lib.rs`, beside `TEST_ALLOC`), and the
+/// export's self-test (`tests/jemalloc_conf.rs`); so a timing run of the lib's
+/// harness and of the CLI run one allocator posture.
+#[cfg(target_os = "linux")]
+pub const NEVER_PURGE_CONF: &[u8] =
+    b"dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always\0";
+/// [`NEVER_PURGE_CONF`] off Linux: no transparent huge pages, the two decay
+/// words alone.
+#[cfg(not(target_os = "linux"))]
+pub const NEVER_PURGE_CONF: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
+
 /// The allocator's statistics, in bytes (jemalloc's `stats.*`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AllocStats {
@@ -727,6 +743,79 @@ fn jemalloc_purge_all() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ★ The lib's test harness runs the CLI's compiled allocator options
+    /// ([`NEVER_PURGE_CONF`], exported beside `TEST_ALLOC` in `lib.rs`): in a
+    /// child process whose environment has no `_RJEM_MALLOC_CONF` (which
+    /// would set the same options from outside, so a read-back could not tell
+    /// them apart), jemalloc reads back both decay timers off and, on Linux,
+    /// transparent huge pages for its extents and its metadata.
+    #[test]
+    fn the_lib_tests_run_the_clis_allocator_options() {
+        let name = "alloc_purge::tests::the_lib_tests_allocator_options_in_a_process_of_its_own";
+        let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                name,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env_remove("_RJEM_MALLOC_CONF")
+            .env_remove("MALLOC_CONF")
+            .env("ALLOC_OPTIONS_CHILD", "1")
+            .output()
+            .expect("the test binary runs");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "the allocator options child:\n{stdout}\n{stderr}"
+        );
+    }
+
+    /// Run by [`the_lib_tests_run_the_clis_allocator_options`].
+    #[test]
+    #[ignore = "run in a process of its own by the_lib_tests_run_the_clis_allocator_options"]
+    fn the_lib_tests_allocator_options_in_a_process_of_its_own() {
+        assert!(
+            std::env::var_os("ALLOC_OPTIONS_CHILD").is_some(),
+            "run by its parent"
+        );
+        assert!(
+            std::env::var_os("_RJEM_MALLOC_CONF").is_none(),
+            "the parent removes _RJEM_MALLOC_CONF"
+        );
+        // SAFETY: both names are NUL-terminated `ssize_t` options.
+        let decay: (isize, isize) = unsafe {
+            (
+                tikv_jemalloc_ctl::raw::read(b"opt.dirty_decay_ms\0").expect("readable"),
+                tikv_jemalloc_ctl::raw::read(b"opt.muzzy_decay_ms\0").expect("readable"),
+            )
+        };
+        assert_eq!(
+            decay,
+            (-1, -1),
+            "opt.dirty_decay_ms and opt.muzzy_decay_ms (jemalloc's defaults are 10000 and 0): \
+             the lib's `_rjem_malloc_conf` export is missing or was not read"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let read = |name: &[u8]| -> String {
+                // SAFETY: the name is NUL-terminated and the option is a
+                // `const char *` jemalloc keeps for the process's life.
+                let ptr: *const std::ffi::c_char =
+                    unsafe { tikv_jemalloc_ctl::raw::read(name) }.expect("readable");
+                assert!(!ptr.is_null(), "the option is set");
+                // SAFETY: a non-null option string is NUL-terminated.
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            assert_eq!(read(b"opt.thp\0"), "always", "opt.thp");
+            assert_eq!(read(b"opt.metadata_thp\0"), "always", "opt.metadata_thp");
+        }
+    }
 
     /// The knob names its boundaries: `all`, or a list split on commas or dots,
     /// spaces allowed.

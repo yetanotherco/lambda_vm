@@ -10,31 +10,24 @@
 //! compiles, links, runs — and quietly purges.
 //!
 //! This is its own test binary because the check needs a jemalloc process of
-//! its own: the prover's lib tests run under the platform allocator, where a
-//! `mallctl` read would say nothing. What it pins is the export pattern —
-//! symbol, type, initializer, edition spelling — in the copy below, which is
-//! byte-identical to the production site but not mechanically tied to it:
-//! delete that one and this still passes. It is a self-test of the pattern,
-//! not a regression guard on the site that ships it. That the shipped `cli`
-//! binary carries the symbol is a link-time property, read with `nm` rather
-//! than asserted here.
+//! its own, with nothing else in it. What it pins is the export pattern —
+//! symbol, type, initializer, edition spelling — over the value every site
+//! exports (`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`): the copy of the pattern
+//! below is not mechanically tied to the sites that ship it, so it is a
+//! self-test of the pattern, not a regression guard on them. Those are read
+//! back by their own tests: the CLI's `the_binary_runs_its_never_purge_posture`
+//! and the prover lib's `the_lib_tests_run_the_clis_allocator_options`.
 
 use tikv_jemalloc_ctl::raw;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The same string the production site exports, character for character, on
-/// each system.
-#[cfg(target_os = "linux")]
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always\0";
-#[cfg(not(target_os = "linux"))]
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
-
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*(NEVER_PURGE.as_ptr() as *const core::ffi::c_char) });
+pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
+    &*(lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char)
+});
 
 /// jemalloc's default `opt.dirty_decay_ms`, quoted in the failure message so a
 /// red test says which value it found and where that value comes from.

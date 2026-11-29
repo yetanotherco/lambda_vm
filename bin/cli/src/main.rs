@@ -63,15 +63,13 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // end −0.35 s, most of it in the base. The same bytes either way: only where
 // the pages come from moves. Other systems have no THP and keep the two
 // decay words.
-#[cfg(target_os = "linux")]
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always\0";
-#[cfg(not(target_os = "linux"))]
-const NEVER_PURGE: &[u8] = b"dirty_decay_ms:-1,muzzy_decay_ms:-1\0";
-
+//
+// The words are `prover::alloc_purge::NEVER_PURGE_CONF`, one constant with the
+// prover's lib-test harness, which exports the same symbol.
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: Option<&'static core::ffi::c_char> =
-    Some(unsafe { &*(NEVER_PURGE.as_ptr() as *const core::ffi::c_char) });
+    Some(unsafe { &*(prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char) });
 
 /// This binary's jemalloc, as the prover asks it (`prover::alloc_purge`): its
 /// statistics, and a purge of every arena's dirty pages. Installed at the top

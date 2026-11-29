@@ -45,10 +45,22 @@ pub mod zf_format;
 // Under the platform allocator the same proves read up to 13 GiB higher at the
 // wrap's q=41 rung: glibc kept freed arena chunks resident, and the run
 // measured the allocator, not the prover. Integration tests are separate
-// crates and install their own (`tests/calibration.rs` already does).
+// crates: each installs its own allocator or runs the platform's.
 #[cfg(test)]
 #[global_allocator]
 static TEST_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// And the options the shipped binary compiles in
+// ([`alloc_purge::NEVER_PURGE_CONF`]: never purge, and on Linux transparent
+// huge pages), so a timing run of this harness with no environment runs the
+// CLI's allocator posture rather than jemalloc's defaults.
+// `_RJEM_MALLOC_CONF` still overrides it. Read back by
+// `alloc_purge::tests::the_lib_tests_run_the_clis_allocator_options`.
+#[cfg(test)]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static malloc_conf: Option<&'static core::ffi::c_char> =
+    Some(unsafe { &*(alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char) });
 
 use std::fmt;
 use std::sync::Arc;
