@@ -6,7 +6,7 @@
 //! (`LfmAirs::air_refs` order), in this order:
 //!
 //! 1. `B3L_ROUND` chunks: the `7n` round rows (row `7k + r` is round `r` of
-//!    compression `k`) cut by [`super::blake3_lean::chunk_rows_tail`]: greedy
+//!    compression `k`) cut by [`B3lShape::cut`], the one lean cut: greedy
 //!    pieces of at most 2^[`CHUNK_LOG`] rows until fewer than 2^[`TAIL_LOG`]
 //!    are left, then one padded chunk of the next power of two (at least
 //!    2^[`MIN_CHUNK_LOG`]), each chunk a power of two;
@@ -78,14 +78,14 @@ pub const MUX_CHUNK_LOG: u32 = 22;
 /// family's rows left (round rows, head rows, the one-output selects, the
 /// cap tables, their reads) are under 2^`TAIL_LOG`, ONE chunk of the next
 /// power of two at or above them, padded, in place of the greedy pieces
-/// ([`lean::chunk_rows_tail`]). The greedy pieces under it were tables of
+/// ([`B3lShape::cut`]). The greedy pieces under it were tables of
 /// a few rows each, each costing its full width in claimed values in the
 /// argue and a table's verification in the level above; the folded tail pads
 /// at most 2^(`TAIL_LOG` − 1) − 1 rows a family (2,047; from 8 rows left up,
 /// fewer than it holds), and every chunk before it is full. The prover and the verifier cut
 /// every W-LFM program's lean tables from the program's own counts with this
-/// one constant ([`B3lShape::of_program`]); nothing reads it from a proof or
-/// the environment.
+/// one constant, in one function ([`B3lShape::cut`]); nothing reads it from a
+/// proof or the environment.
 pub const TAIL_LOG: u32 = 12;
 
 // The tail is a chunk under each family's cap, and above the smallest chunk
@@ -101,6 +101,42 @@ fn tail_log() -> u32 {
         return t;
     }
     TAIL_LOG
+}
+
+/// A family of lean tables: each is cut into chunks from its own row count
+/// ([`B3lShape::cut`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LeanFamily {
+    /// `B3L_ROUND`: seven rows a compression.
+    Rounds,
+    /// `B3L_HEAD`: one row a compression.
+    Heads,
+    /// `LEAN_MUX`: one row a one-output select.
+    Muxes,
+    /// `LEAN_CAP`: one row a cap table's node.
+    Caps,
+    /// `LEAN_CAP_READ`: one row a cap read.
+    CapReads,
+}
+
+impl LeanFamily {
+    /// Every family, in table order.
+    pub const ALL: [LeanFamily; 5] = [
+        LeanFamily::Rounds,
+        LeanFamily::Heads,
+        LeanFamily::Muxes,
+        LeanFamily::Caps,
+        LeanFamily::CapReads,
+    ];
+
+    /// The family's chunk cap, a log: [`CHUNK_LOG`] for the rounds and heads,
+    /// [`MUX_CHUNK_LOG`] for the selects and the cap tables and reads.
+    pub const fn chunk_log(self) -> u32 {
+        match self {
+            LeanFamily::Rounds | LeanFamily::Heads => CHUNK_LOG,
+            LeanFamily::Muxes | LeanFamily::Caps | LeanFamily::CapReads => MUX_CHUNK_LOG,
+        }
+    }
 }
 
 /// The lean tables' shape: the padded rows of every round chunk and every
@@ -121,31 +157,43 @@ pub struct B3lShape {
 }
 
 impl B3lShape {
+    /// ★ THE lean cut: `family`'s chunk heights for its `rows` real rows
+    /// (round rows for [`LeanFamily::Rounds`]: seven a compression), under
+    /// the format's constants (the family's cap [`LeanFamily::chunk_log`],
+    /// [`MIN_CHUNK_LOG`], [`TAIL_LOG`]): greedy pieces until fewer than
+    /// 2^`TAIL_LOG` rows are left, then one padded chunk. The one place a
+    /// lean family is cut: [`Self::of`] and [`Self::of_program`] call it,
+    /// and so must any caller that builds a shape from row counts (a
+    /// verifier deriving a level in pieces), so no caller cuts with
+    /// constants of its own. No rows: no chunk.
+    pub fn cut(family: LeanFamily, rows: usize) -> Vec<usize> {
+        lean::chunk_rows_tail(rows, family.chunk_log(), MIN_CHUNK_LOG, tail_log())
+    }
+
     /// The shape of `compressions` compressions and no one-output select.
     pub fn of(compressions: usize) -> Self {
         if compressions == 0 {
             return Self::default();
         }
-        let tail = tail_log();
         Self {
-            rounds: lean::chunk_rows_tail(l::ROUNDS * compressions, CHUNK_LOG, MIN_CHUNK_LOG, tail),
-            heads: lean::chunk_rows_tail(compressions, CHUNK_LOG, MIN_CHUNK_LOG, tail),
+            rounds: Self::cut(LeanFamily::Rounds, l::ROUNDS * compressions),
+            heads: Self::cut(LeanFamily::Heads, compressions),
             muxes: Vec::new(),
             caps: Vec::new(),
             cap_reads: Vec::new(),
         }
     }
 
-    /// A program's.
+    /// A program's: its compressions' rounds and heads, then (only with
+    /// compressions) its selects, cap rows and cap reads, each family cut
+    /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
         let mut shape = Self::of(program.groups.b3l.real_rows);
         if !shape.is_empty() {
             let g = &program.groups;
-            let tail = tail_log();
-            let cut = |rows| lean::chunk_rows_tail(rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG, tail);
-            shape.muxes = cut(g.mux.real_rows);
-            shape.caps = cut(g.cap.real_rows);
-            shape.cap_reads = cut(g.cap_read.real_rows);
+            shape.muxes = Self::cut(LeanFamily::Muxes, g.mux.real_rows);
+            shape.caps = Self::cut(LeanFamily::Caps, g.cap.real_rows);
+            shape.cap_reads = Self::cut(LeanFamily::CapReads, g.cap_read.real_rows);
         }
         shape
     }

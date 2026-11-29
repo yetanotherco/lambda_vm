@@ -701,6 +701,61 @@ fn the_select_and_cap_families_are_cut_under_the_tail_rule() {
     );
 }
 
+/// ★ The one lean cut (`B3lShape::cut`) is every family's: the rule at the
+/// family's cap (2^19 for the rounds and heads, 2^22 for the rest) and the
+/// format's tail log, over counts on both sides of every boundary; and the
+/// shapes `of` and `of_program` are its chunks, family by family.
+#[test]
+fn every_lean_family_is_cut_by_the_one_function() {
+    use super::b3l_tables::{CHUNK_LOG, LeanFamily, MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
+    use super::blake3_lean::chunk_rows_tail;
+    for family in LeanFamily::ALL {
+        let cap = match family {
+            LeanFamily::Rounds | LeanFamily::Heads => CHUNK_LOG,
+            _ => MUX_CHUNK_LOG,
+        };
+        assert_eq!(family.chunk_log(), cap, "{family:?}: its cap");
+        for rows in [
+            0usize,
+            1,
+            8,
+            9,
+            2_049,
+            4_095,
+            4_096,
+            4_097,
+            6_148,
+            1 << 19,
+            (1 << 19) + 3,
+        ]
+        .into_iter()
+        .chain([(1 << 22) + 5, (3 << 22) + 4_097])
+        {
+            assert_eq!(
+                B3lShape::cut(family, rows),
+                chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, TAIL_LOG),
+                "{family:?}, {rows} rows"
+            );
+        }
+    }
+    let program = padded_tails();
+    let g = &program.groups;
+    let shape = B3lShape::of_program(&program);
+    let n = g.b3l.real_rows;
+    assert_eq!(shape.rounds, B3lShape::cut(LeanFamily::Rounds, 7 * n));
+    assert_eq!(shape.heads, B3lShape::cut(LeanFamily::Heads, n));
+    assert_eq!(
+        shape.muxes,
+        B3lShape::cut(LeanFamily::Muxes, g.mux.real_rows)
+    );
+    assert_eq!(shape.caps, B3lShape::cut(LeanFamily::Caps, g.cap.real_rows));
+    assert_eq!(
+        shape.cap_reads,
+        B3lShape::cut(LeanFamily::CapReads, g.cap_read.real_rows)
+    );
+    assert_eq!(B3lShape::of(n).rounds, shape.rounds);
+}
+
 // =============================================================================
 // Cut chips
 // =============================================================================

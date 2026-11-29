@@ -1382,7 +1382,7 @@ pub fn invert_heads(rows: &mut [FE]) {
 /// lean tables with it: the format's cut is [`chunk_rows_tail`] under
 /// `b3l_tables::TAIL_LOG` (`b3l_tables::B3lShape`).
 #[cfg(test)]
-pub(crate) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
+pub(super) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
     let mut left = rows;
     let mut out = Vec::new();
     while left > 0 {
@@ -1401,8 +1401,15 @@ pub(crate) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> 
 /// family's tail is one table; from 8 rows left up it pads fewer rows than it
 /// holds, at most `2^(tail_log − 1) − 1` (2,047 at a log of 12). A
 /// `tail_log` at or under `min_log` is the greedy cut exactly (a remainder
-/// under `2^min_log` padded to it).
-pub fn chunk_rows_tail(rows: usize, max_log: u32, min_log: u32, tail_log: u32) -> Vec<usize> {
+/// under `2^min_log` padded to it). Called with the format's constants only
+/// through `b3l_tables::B3lShape::cut`, the one lean cut; tests call it with
+/// others.
+pub(super) fn chunk_rows_tail(
+    rows: usize,
+    max_log: u32,
+    min_log: u32,
+    tail_log: u32,
+) -> Vec<usize> {
     let mut left = rows;
     let mut out = Vec::new();
     while left > 0 {
