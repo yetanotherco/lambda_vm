@@ -101,12 +101,9 @@ const REAL_BLOCK_FIXTURE: &str = "ethrex_mainnet_25368371.bin";
 /// bytes deserialize and execute — which is why it reads the `.bin` rather
 /// than converting the cache itself.
 ///
-/// It is also, in practice, the check that the block needs no KZG: this crate's
-/// dependency graph links no KZG backend, so a block calling point evaluation
-/// (0x0a) diverges from consensus here and fails. That property is incidental to
-/// the dep graph rather than declared, so `no_kzg_backend_linked` below pins it.
-/// (`tooling/ethrex-block-converter`'s parity test does NOT cover 0x0a — it links
-/// `c-kzg` transitively via `ethrex-config`.)
+/// The reference links c-kzg (`kzg_backend_linked` below pins it), so a block
+/// calling point evaluation (0x0a), which the guest now runs in software, executes
+/// here as on chain.
 #[test]
 fn test_ethrex_real_block_native() {
     use ethrex_guest_program::crypto::NativeCrypto;
@@ -118,39 +115,52 @@ fn test_ethrex_real_block_native() {
     execution_program(input, Arc::new(NativeCrypto)).unwrap();
 }
 
-/// Pins the property the test above leans on: this crate's dependency graph must
-/// link no KZG backend, so a block calling point evaluation (0x0a) diverges from
-/// consensus and fails rather than passing on a surface the guest doesn't have.
-/// If a future dependency pulls `c-kzg` or `kzg-rs` in, this goes red instead of
-/// the screen silently disappearing.
-/// Detection is by error *text*, deliberately: zero input fails under a linked
-/// backend too (invalid G1 encoding), and both paths surface as
-/// `CryptoError::Other`, so the variant can't tell them apart. The string comes
-/// from `ethrex-crypto`'s `KzgError::Unimplemented`; if upstream rewords it this
-/// test goes red, which is the safe direction — and it has: the 4f658c2b rev bump
-/// dropped `openvm-kzg` from the sentence, so the expected text moved with it.
-///
-/// Worth knowing why this can regress: `ethrex-crypto`'s own default feature set
-/// is `["std", "kzg-rs", "secp256k1", "aws-lc-rs", "blst"]`, so any future
-/// dependency pulling it in with defaults on restores a backend and silently
-/// removes the screen.
+/// Pins that the native reference links a real KZG backend, c-kzg (ethrex's native
+/// one, through this crate's `ethrex-crypto` dev-dependency): the guest runs point
+/// evaluation (0x0a) in software, so the reference must run it too, and with a
+/// second implementation, or a block calling 0x0a would compare the guest's code
+/// with itself. A valid and an invalid proof of the consensus specs' vectors
+/// (`crypto/ethrex-crypto/testdata/kzg`): accepted and refused. This test once pinned
+/// the opposite (`no_kzg_backend_linked`), while the guest had no backend.
 #[test]
-fn no_kzg_backend_linked() {
+fn kzg_backend_linked() {
     use ethrex_guest_program::crypto::{Crypto, NativeCrypto};
-    let result = NativeCrypto.verify_kzg_proof(&[0u8; 32], &[0u8; 32], &[0u8; 48], &[0u8; 48]);
-    let message = match result {
-        Ok(()) => "verify_kzg_proof accepted zero input".to_string(),
-        Err(err) => format!("{err:?}"),
+    let text =
+        std::fs::read_to_string("../../crypto/ethrex-crypto/testdata/kzg/verify_kzg_proof.txt")
+            .unwrap();
+    let case = |name: &str| -> ([u8; 48], [u8; 32], [u8; 32], [u8; 48]) {
+        let line = text
+            .lines()
+            .find(|l| l.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name}"));
+        let f: Vec<Vec<u8>> = line.split(' ').skip(1).take(4).map(unhex).collect();
+        (
+            f[0].as_slice().try_into().unwrap(),
+            f[1].as_slice().try_into().unwrap(),
+            f[2].as_slice().try_into().unwrap(),
+            f[3].as_slice().try_into().unwrap(),
+        )
     };
+    let (c, z, y, p) = case("verify_kzg_proof_case_correct_proof_6_5");
+    let valid = NativeCrypto.verify_kzg_proof(&z, &y, &c, &p);
     assert!(
-        message.contains("One of features c-kzg or kzg-rs should be active"),
-        "a KZG backend is linked into ethrex-tests, so test_ethrex_real_block_native no \
-         longer screens precompile 0x0a: {message}"
+        valid.is_ok(),
+        "the reference has no working KZG backend: {valid:?}"
     );
+    let (c, z, y, p) = case("verify_kzg_proof_case_incorrect_proof_6_5");
+    assert!(NativeCrypto.verify_kzg_proof(&z, &y, &c, &p).is_err());
 }
 
-/// Same screen for EIP-2537 (0x0b-0x11), which the 797df554 bump moved behind the
-/// native-only `blst` feature. Unlike the KZG gap these do NOT revert: levm maps
+/// Bytes from hex digits.
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Pins that this crate links no EIP-2537 (0x0b-0x11) backend, which the 797df554
+/// bump moved behind the native-only `blst` feature. These do NOT revert: levm maps
 /// `CryptoError::Unsupported` to `InternalError`, which aborts the run. Goes red if a
 /// dependency restores a backend, or if upstream rewords the message.
 #[test]

@@ -296,9 +296,9 @@ benchmark input, read by no product code; it has to be right when it changes, no
 every commit, and running it per-PR put a network fetch and a cold build of ~335
 packages in the required gate.
 
-`no_kzg_backend_linked` is the exception and stays in the required gate
+`kzg_backend_linked` is the exception and stays in the required gate
 (`pr_main.yaml`): it is a pure unit test costing microseconds, and it is the property
-the usability screen depends on, so it should fail on the PR that breaks it rather
+the native reference depends on, so it should fail on the PR that breaks it rather
 than on some later, unrelated one.
 
 ## Prerequisites (for regeneration only)
@@ -475,10 +475,10 @@ make test-ethrex                        # the block is USABLE on the guest
 
 `make test-ethrex` is the one that matters here, and the converter's tests cannot
 replace it — they run against a different block. A new block is only
-usable if it needs no accelerator the guest lacks, and this crate cannot tell you
-that — its graph links a working c-kzg, so a block calling point evaluation (0x0a)
-passes here and fails in the guest. `test_ethrex_real_block_native` in
-`tooling/ethrex-tests` is the screen. See [Validation](#validation).
+usable if it needs no precompile the guest lacks, and this crate cannot tell you
+that — its graph links working native backends the guest does not have.
+`test_ethrex_real_block_native` in `tooling/ethrex-tests` is the screen. See
+[Validation](#validation).
 
 Benchmark comparability does not survive the swap, and that is intentional rather
 than a wrinkle to work around: `benchmark-pr.yml` records which block it measured
@@ -531,22 +531,15 @@ block through `LambdaVmEcsmCrypto`, the `Crypto` impl the guest injects, so it i
 exercised via the guest's own trait dispatch. Stateless re-execution ends in a
 post-state-root check, so any divergence from consensus fails here.
 
-**It does not screen KZG.** Declaring `ethrex-guest-program` with
-`default-features = false` (and no features, as the guest does) is necessary but not
-sufficient: the `ethrex-config` dependency (used only for
+**Its KZG is the guest's.** The `ethrex-config` dependency (used only for
 `Network::get_genesis()`) pulls `ethrex-p2p`, whose `default = ["c-kzg"]`
-propagates down to `ethrex-crypto/c-kzg` — and `default-features = false` cannot
-switch it off, because ethrex's own workspace declares `ethrex-p2p` with defaults
-on. Verify with `cargo tree -e features -i ethrex-crypto`. So point evaluation
-(0x0a) resolves to a working c-kzg here and to nothing in the guest.
-
-Scope of the gap: in `ethrex-crypto`, KZG is the **only** precompile whose
-*availability* is feature-gated. The other two gates swap between working
-implementations — `secp256k1` picks libsecp256k1 over k256, `std` picks malachite
-over num-bigint for modexp — so they change which code runs, not whether a block
-can execute. Dropping `ethrex-config` would therefore be a CI-time improvement
-(it also sheds `ethrex-p2p`, `ethrex-blockchain`, `ethrex-storage` and the c-kzg
-and secp256k1 C builds), not a correctness fix.
+propagates down to `ethrex-crypto/c-kzg` — `default-features = false` cannot switch
+it off, because ethrex's own workspace declares `ethrex-p2p` with defaults on
+(`cargo tree -e features -i ethrex-crypto`). It does not matter for point evaluation
+(0x0a): `LambdaVmEcsmCrypto` overrides `verify_kzg_proof` with its own software
+check, the one the guest runs. Dropping `ethrex-config` would be a CI-time
+improvement (it also sheds `ethrex-p2p`, `ethrex-blockchain`, `ethrex-storage` and
+the c-kzg and secp256k1 C builds), not a correctness fix.
 
 **`cargo test` here — `unmappable_network_is_rejected`.** Refuses a cache whose
 `network` cannot be mapped to real chain rules rather than converting it under
@@ -560,15 +553,16 @@ and rkyv's `big_endian` feature would byte-swap in place — neither changes the
 byte count. This is what catches an ethrex rev bump that moves the rkyv layout
 instead of silently producing a fixture the guest can't read.
 
-**`tooling/ethrex-tests` — `no_kzg_backend_linked`.** Asserts that crate links no
-KZG backend. That was incidental to its dependency graph, and it is the property
-the next check relies on, so it is pinned here rather than assumed.
+**`tooling/ethrex-tests` — `kzg_backend_linked`.** Asserts that crate's native
+reference links c-kzg (it once asserted the opposite, while the guest had no KZG):
+the guest runs point evaluation in software, so the reference runs it too, with a
+second implementation.
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_native`.** The one check that
 follows the BENCHMARK block. Checks the serialized `.bin` itself deserializes and
-executes. Since that crate links no KZG
-backend, this is also **what screens point evaluation (0x0a)**: a block reaching
-it diverges from consensus and fails here.
+executes. That crate's reference links c-kzg, as the guest now runs point
+evaluation (0x0a); it links no BLS12-381 backend, so a block calling 0x0b-0x11
+fails here (`no_bls_backend_linked`).
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_vm`** (`#[ignore]`, excluded
 from PR CI). The block through the guest ELF, comparing the VM's committed

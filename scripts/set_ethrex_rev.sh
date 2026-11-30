@@ -44,6 +44,7 @@ cd "$REPO_ROOT"
 GUEST_MANIFESTS=(
   executor/programs/rust/ethrex/Cargo.toml
   executor/programs/rust/ecrecover_cases/Cargo.toml
+  executor/programs/rust/kzg_bls_cases/Cargo.toml
   crypto/ethrex-crypto/Cargo.toml
 )
 

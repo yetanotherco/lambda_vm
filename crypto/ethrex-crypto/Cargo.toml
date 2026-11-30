@@ -23,6 +23,15 @@ ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797d
 # (a version split would make `FieldElement`/`Scalar` incompatible types).
 # `expose-field` makes `FieldElement` public, which the tests use.
 k256 = { version = "=0.13.4", default-features = false, features = ["arithmetic", "expose-field"] }
+# BLS12-381 in software for KZG point evaluation (0x0a) and the EIP-2537 precompiles
+# (0x0b-0x11): pure Rust, no_std, crates.io (arkworks, MIT OR Apache-2.0). ark-ec,
+# ark-ff and ark-serialize are the exact 0.5.0 the guest already links for ark-bn254
+# (ethrex's 0x06-0x08 trait defaults), so the guest gains one crate, the curve's
+# constants and parameters.
+ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
+ark-ec = { version = "=0.5.0", default-features = false }
+ark-ff = { version = "=0.5.0", default-features = false }
+ark-serialize = { version = "=0.5.0", default-features = false }
 
 # The ECREC / keccak ecalls only exist on the riscv64 guest target; on host the
 # crypto methods fall back to pure-Rust k256 / software keccak, so this dep
@@ -37,3 +46,35 @@ keccak = "0.1"
 # implementation the provider's recovery is checked against. Same crate and version
 # as above; the feature adds no package (ethrex-crypto already turns it on).
 k256 = { version = "=0.13.4", default-features = false, features = ["ecdsa"] }
+# The reference the KZG and BLS12-381 answers are checked against: ethrex's own
+# `NativeCrypto` with its canonical native backends, c-kzg (C, over blst) for 0x0a and
+# blst for 0x0b-0x11. Host tests only: the guest builds this crate without them.
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false, features = ["c-kzg", "blst"] }
+# c-kzg itself, the version ethrex-crypto pins, for building random valid proofs.
+c-kzg = { version = "=2.1.8", default-features = false, features = ["std", "ethereum_kzg_settings"] }
+# The precompiles themselves (input lengths, padding, gas, output encoding), so the
+# vectors run through exactly the code the guest runs.
+ethrex-levm = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-levm", default-features = false }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-common", default-features = false }
+# Reading the vector files (testdata/, gzipped JSON) and checking their upstream hashes.
+flate2 = "1"
+serde_json = "1"
+sha2 = "0.10"
+
+# Arkworks and the native backends optimised in test builds too: the vectors include
+# MSMs of up to 149 pairs, which take minutes unoptimised. Only dependencies: this
+# crate's own code keeps the debug checks, and k256 keeps `debug_assertions` (see the
+# Makefile's test-ethrex-crypto).
+[profile.dev.package."*"]
+opt-level = 3
+
+# The guest's ethrex crates (executor/programs/rust/ethrex/Cargo.toml), so the host tests
+# run the precompiles the guest links. Only this workspace's own builds (the host tests)
+# read this section; as a path dependency of the guest the guest's own patch applies.
+# ethrex-fork-base: 797df5540c7d35cafd69b6971a74b2a49c67d1dd
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
+ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
+ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
+ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }

@@ -476,7 +476,7 @@ test-ethrex: compile-programs-rust ethrex-real-block-fixture
 # test_ethrex_real_block` is a substring match, so it drops both real-block tests —
 # the `_vm` one and the `_native` one, which reads the fetched fixture and would
 # otherwise fail on a clean checkout. The committed synthetic fixtures and
-# `no_kzg_backend_linked` still run.
+# `kzg_backend_linked` still run.
 test-ethrex-offline: compile-programs-rust
 	cd tooling/ethrex-tests && cargo test --locked --release -- --include-ignored --skip test_ethrex_real_block
 

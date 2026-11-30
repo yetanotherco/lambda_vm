@@ -14,11 +14,15 @@
 //!   (riscv64). When it bails, the key is recovered in software with k256, as
 //!   ethrex's own trait default does, and on the host always so.
 //!
+//! In software here, with no VM call (arkworks BLS12-381, pure Rust):
+//! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`).
+//!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
-//! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …), except two families that
-//! error because no backend is linked: KZG `0x0a` (reverts) and BLS12-381
-//! `0x0b`-`0x11` (aborts). Pinned by `no_{kzg,bls}_backend_linked` in
-//! `tooling/ethrex-tests`.
+//! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …), except the BLS12-381
+//! family `0x0b`-`0x11`, which errors because no backend is linked (aborts).
+//! The host tests check the software KZG against c-kzg, ethrex's native backend
+//! (`src/tests`, `testdata/`), and the host reference in `tooling/ethrex-tests`
+//! links c-kzg (`kzg_backend_linked`) and no BLS12-381 (`no_bls_backend_linked`).
 
 // The host's software keccak; the guest hashes through the keccak256 call.
 #[cfg(not(target_arch = "riscv64"))]
@@ -46,6 +50,17 @@ impl Crypto for LambdaVmEcsmCrypto {
         Ok(self.keccak256(&pk_bytes))
     }
 
+    /// KZG point evaluation (`0x0a`) in software: [`kzg::verify_kzg_proof`].
+    fn verify_kzg_proof(
+        &self,
+        z: &[u8; 32],
+        y: &[u8; 32],
+        commitment: &[u8; 48],
+        proof: &[u8; 48],
+    ) -> Result<(), CryptoError> {
+        kzg::verify_kzg_proof(commitment, z, y, proof)
+    }
+
     fn keccak256(&self, input: &[u8]) -> [u8; 32] {
         // riscv64 guest: the keccak256 VM call (`keccak256_via_lambdavm`), behind a bounded
         // cache of the short inputs the guest hashes repeatedly (`keccak_cache`).
@@ -57,6 +72,8 @@ impl Crypto for LambdaVmEcsmCrypto {
         return keccak_hash(input);
     }
 }
+
+mod kzg;
 
 // ── ECDSA secp256k1 recovery via the ECREC precompile ───────────────────────
 
