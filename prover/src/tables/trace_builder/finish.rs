@@ -48,6 +48,12 @@ pub(crate) struct RestHeader {
     /// The word memory format's tables, family by family (none under any other
     /// format), counted apart as the fused ones.
     pub(crate) word_counts: [usize; 7],
+    /// The call tables the plan counts ([`Traces::call_counts`]: `[id,
+    /// tables]` a kind, in increasing order of id; none under any other
+    /// format than the word one), what a streamed rest builds its call
+    /// tables' AIRs from. The finish is refused when the tables it builds,
+    /// whole or streamed, are not these.
+    pub(crate) call_counts: Vec<[u64; 2]>,
     /// The page runs the plan cut its page tables at
     /// ([`StreamSkip::page_run_log2`]): one table a page at 0.
     pub(crate) page_run_log2: u8,
@@ -1593,6 +1599,9 @@ impl<'a> FinishPlan<'a> {
                 pages_first: false,
                 fused_counts,
                 word_counts,
+                // No call table's call is walked yet: each kind's count
+                // arrives with its table, as its finish does.
+                call_counts: Vec::new(),
                 page_run_log2: skip.page_run_log2,
             },
             cut_line,
@@ -1643,6 +1652,14 @@ impl<'a> FinishPlan<'a> {
     #[cfg(test)]
     pub(super) fn with_counts(mut self, table_counts: crate::TableCounts) -> Self {
         self.header.table_counts = table_counts;
+        self
+    }
+
+    /// The header's call-table counts replaced (a test's plan counting call
+    /// tables the finish does not build, which both finishes must refuse).
+    #[cfg(test)]
+    pub(super) fn with_call_counts(mut self, call_counts: Vec<[u64; 2]>) -> Self {
+        self.header.call_counts = call_counts;
         self
     }
 
@@ -2362,6 +2379,7 @@ impl<'a> FinishPlan<'a> {
             pages_first: _,
             fused_counts,
             word_counts,
+            call_counts,
             page_run_log2: _,
         } = header;
         let traces = Traces {
@@ -2424,6 +2442,12 @@ impl<'a> FinishPlan<'a> {
             return Err(Error::Prover(format!(
                 "the finish built {:?} word tables, its plan counted {word_counts:?}",
                 traces.word_counts()
+            )));
+        }
+        if traces.call_counts() != call_counts {
+            return Err(Error::Prover(format!(
+                "the finish built the call tables {:?}, its plan counted {call_counts:?}",
+                traces.call_counts()
             )));
         }
         Ok(traces)
@@ -3652,6 +3676,7 @@ impl<'a> FinishPlan<'a> {
             &header.table_counts,
             header.fused_counts,
             header.word_counts,
+            &header.call_counts,
         )?;
         if let Some(tables) = &from_tables {
             let adding = [family("LT"), family("BRANCH"), family("BYTEWISE")];
@@ -4022,7 +4047,16 @@ fn check_units(
     counts: &crate::TableCounts,
     fused: [usize; 2],
     words: [usize; 7],
+    calls: &[[u64; 2]],
 ) -> Result<(), Error> {
+    // The streamed finish has no unit of a call table: no kind's table has
+    // landed. A plan that counts one is refused here until its kind's units
+    // are cut, never streamed without them.
+    if !calls.is_empty() {
+        return Err(Error::Prover(format!(
+            "the streamed finish builds no call table, its plan counted {calls:?}"
+        )));
+    }
     let mut made = [0usize; FAMILIES.len()];
     for unit in units {
         let (Unit::Build { family, .. } | Unit::Streamed { family }) = unit;

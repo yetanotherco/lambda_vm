@@ -591,6 +591,45 @@ finish_cases!(the_header_is_the_tables_counts_and_a_wrong_one_is_refused;
     test_blake3,
 );
 
+/// ★ The plan counts the call tables the finish builds (none: no kind's
+/// table has landed), and a plan counting one the finish does not build is
+/// refused when the tables are built, as a miscounted family is: the
+/// streamed rest builds its call tables' AIRs from the header, so the header
+/// and the tables cannot part.
+#[test]
+fn a_plan_counting_a_call_table_the_finish_does_not_build_is_refused() {
+    let max_rows = MaxRowsConfig::small();
+    let (program, logs) = run("all_instructions_64");
+    let artifacts = DecodeArtifacts::from_elf(&program).expect("the artifacts");
+    let image = build_initial_image(&program, &[]);
+    let register_init = register::register_init_from_entry_point(program.entry_point);
+    let collect = || {
+        Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true).expect("collected")
+    };
+    let CollectedEpoch {
+        ops,
+        memory_state,
+        register_state,
+    } = collect();
+    let plan = plan_of(
+        ops,
+        &memory_state,
+        register_state,
+        &artifacts,
+        &image,
+        &register_init,
+        &max_rows,
+    );
+    assert_eq!(plan.header().call_counts, Vec::<[u64; 2]>::new());
+    let refused = plan.with_call_counts(vec![[5, 1]]).emit_all();
+    assert!(
+        matches!(&refused, Err(Error::Prover(why))
+            if why == "the finish built the call tables [], its plan counted [[5, 1]]"),
+        "{:?}",
+        refused.err()
+    );
+}
+
 /// The four families a block cuts at a fixed number of rows: each one's
 /// tables in a build and its bus interactions.
 fn cut_families(t: &Traces) -> [(&'static str, &[Table], Vec<stark::lookup::BusInteraction>); 5] {

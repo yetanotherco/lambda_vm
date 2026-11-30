@@ -1866,6 +1866,54 @@ fn a_miscounted_header_is_refused_by_the_stream() {
     }
 }
 
+/// ★ A plan counting a call table is refused by the streamed finish before
+/// a table is handed on: it has no unit of any call table yet, and the
+/// streamed rest builds its call tables' AIRs from the header.
+#[test]
+fn a_header_counting_a_call_table_is_refused_by_the_stream() {
+    let (program, logs) = run("test_keccak_multi");
+    let max_rows = MaxRowsConfig::small();
+    let artifacts = DecodeArtifacts::from_elf(&program).expect("the artifacts");
+    let image = build_initial_image(&program, &[]);
+    let register_init = register::register_init_from_entry_point(program.entry_point);
+    let CollectedEpoch {
+        ops,
+        memory_state,
+        register_state,
+    } = Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true)
+        .expect("collected");
+    let plan = super::FinishPlan::new(
+        ops,
+        Some(&image),
+        &memory_state,
+        &register_init,
+        artifacts.decode_trace.clone(),
+        &artifacts.decode,
+        register_state,
+        &max_rows,
+        &[],
+        true,
+        false,
+        &StreamSkip::default(),
+        None,
+    )
+    .expect("the plan")
+    .with_call_counts(vec![[5, 1]]);
+    let gate = ByteGate::new(usize::MAX);
+    let mut handed = 0usize;
+    let result = plan.emit_streamed(&gate, &mut |_| {
+        handed += 1;
+        Ok(())
+    });
+    assert!(
+        matches!(&result, Err(Error::Prover(why))
+            if why == "the streamed finish builds no call table, its plan counted [[5, 1]]"),
+        "{:?}",
+        result.err()
+    );
+    assert_eq!(handed, 0, "a table was handed on before the refusal");
+}
+
 /// A table's packed columns: widths and bytes.
 fn packed_bytes(t: &Table) -> Option<(Vec<u8>, Vec<u8>)> {
     t.narrow_main()

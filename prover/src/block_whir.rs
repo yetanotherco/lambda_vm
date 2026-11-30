@@ -9517,9 +9517,11 @@ fn lay_out_rest_streamed<'a>(
     let words = header.word_counts;
     let word_memory = words.map(|n| n as u64);
     word_counts_under(memory, word_memory)?;
-    // The streamed finish builds no call table: no kind's walk and finish has
-    // landed. Each kind's header count arrives with its table.
-    let call_tables: Vec<[u64; 2]> = Vec::new();
+    // The call tables the finish's plan counted, read as the verifier reads a
+    // statement's: the run's AIRs hold their tables, and a table streamed
+    // that is not one of them is refused at its place.
+    let call_tables = header.call_counts.clone();
+    let calls = crate::call_tables::call_tables_under(memory, &call_tables)?;
     let runtime_page_ranges = header.runtime_page_ranges();
     let num_private_input_pages = header
         .page_configs
@@ -9558,6 +9560,9 @@ fn lay_out_rest_streamed<'a>(
             airs.with_fused_memory(opts, fused);
             if memory == crate::tables::fused_memory::MemoryFormat::Words {
                 built = airs.with_word_memory_at(opts, words, &header.page_configs, page_run_log2);
+            }
+            if built.is_ok() {
+                built = airs.with_call_tables(opts, &calls);
             }
             parts = Some((tables_secs, t.elapsed().as_secs_f64()));
             airs
