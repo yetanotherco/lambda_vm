@@ -278,6 +278,11 @@ thread_local! {
     /// out, a control mutant.
     pub(crate) static CALL_TABLES_UNCHECKED: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Test only: on this thread, the stand-in AIR of a kind's `i`-th table
+    /// is named by this function instead of `<NAME>[i]`: a kind's AIR named
+    /// otherwise, which [`crate::VmAirs::with_call_tables`] refuses.
+    pub(crate) static STAND_IN_NAME: std::cell::Cell<Option<fn(CallTable, usize) -> String>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `kind`'s caps as the verifier reads them: [`CallTable::caps`], or under
@@ -471,5 +476,9 @@ pub(crate) fn stand_in_air(
     i: usize,
     opts: &stark::proof::options::ProofOptions,
 ) -> crate::test_utils::VmAir {
-    Box::new(crate::test_utils::create_hint_air(opts).with_name(&format!("{}[{i}]", kind.name())))
+    let name = match STAND_IN_NAME.with(std::cell::Cell::get) {
+        Some(named) => named(kind, i),
+        None => format!("{}[{i}]", kind.name()),
+    };
+    Box::new(crate::test_utils::create_hint_air(opts).with_name(&name))
 }

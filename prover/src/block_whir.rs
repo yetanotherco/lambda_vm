@@ -4807,23 +4807,36 @@ pub(crate) fn check_word_heights<'a>(
 
 /// Every call table (a stated kind's, `calls` as the verifier read them) at
 /// most its kind's cap in variables
-/// ([`crate::call_tables::CallCaps::max_vars`]), by name. `tables` pairs each
-/// table's name with its stated height.
+/// ([`crate::call_tables::CallCaps::max_vars`]), by name, and each stated
+/// kind named by exactly as many tables as it states: a kind's table that
+/// is not named `<NAME>[i]` is refused, never left out of its cap. `tables`
+/// pairs each table's name with its stated height.
 pub(crate) fn check_call_heights<'a>(
     calls: &[(crate::call_tables::CallTable, usize)],
     tables: impl IntoIterator<Item = (&'a str, u8)>,
 ) -> Result<(), Error> {
+    let mut named = vec![0usize; calls.len()];
     for (name, num_vars) in tables {
         let Some((family, _)) = name.split_once('[') else {
             continue;
         };
-        let Some(&(kind, _)) = calls.iter().find(|(kind, _)| kind.name() == family) else {
+        let Some(at) = calls.iter().position(|(kind, _)| kind.name() == family) else {
             continue;
         };
+        named[at] += 1;
+        let kind = calls[at].0;
         let max_vars = crate::call_tables::caps_of(kind).map_or(0, |caps| caps.max_vars);
         if usize::from(num_vars) > max_vars {
             return Err(Error::InvalidTableCounts(format!(
                 "{name} states 2^{num_vars} rows — a block takes at most 2^{max_vars}"
+            )));
+        }
+    }
+    for (&(kind, stated), &n) in calls.iter().zip(&named) {
+        if n != stated {
+            return Err(Error::InvalidTableCounts(format!(
+                "{name} tables: {stated} stated, {n} in the layout named {name}[i]",
+                name = kind.name()
             )));
         }
     }

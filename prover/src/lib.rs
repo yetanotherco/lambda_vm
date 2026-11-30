@@ -1797,7 +1797,9 @@ impl VmAirs {
     /// [`call_tables::call_tables_under`]: kinds in increasing order of id),
     /// each kind's tables named `<NAME>[i]`, after CPU32's in
     /// [`Self::air_refs`] order. Refuses a kind whose table has not landed in
-    /// this build, which the reading has already refused.
+    /// this build, which the reading has already refused, and a kind's AIR
+    /// not named `<NAME>[i]`: the per-kind checks find a kind's tables by
+    /// that name.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn with_call_tables(
         &mut self,
@@ -1807,7 +1809,16 @@ impl VmAirs {
         let mut airs = Vec::new();
         for &(kind, count) in tables {
             for i in 0..count {
-                airs.push(call_tables::call_table_air(kind, i, opts)?);
+                let air = call_tables::call_table_air(kind, i, opts)?;
+                let want = format!("{}[{i}]", kind.name());
+                if air.name() != want {
+                    return Err(Error::InvalidTableCounts(format!(
+                        "the {} table {i} is named {}, not {want}",
+                        kind.name(),
+                        air.name()
+                    )));
+                }
+                airs.push(air);
             }
         }
         self.call_tables = airs;

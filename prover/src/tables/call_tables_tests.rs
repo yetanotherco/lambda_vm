@@ -1,8 +1,8 @@
 //! The call tables' statement rule (`crate::call_tables`): the kinds and their
 //! ids, the verifier's reading of a stated list (one test a refusal), the
 //! encoding's canonical form (round trip and a reader fuzz), the rules between
-//! kinds, the frame's refusals, and the census's timestamp bound on a chip's
-//! word messages.
+//! kinds, the frame's refusals (a kind's tables found by their names among
+//! them), and the census's timestamp bound on a chip's word messages.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Packing};
 
@@ -14,7 +14,7 @@ use super::word_memory_tests::{
 use crate::block_whir::{self, OwnedBlockStatement};
 use crate::call_tables::{
     CALL_TABLES_UNCHECKED, CALL_TABLES_WORD, CallTable, KIND_RELATIONS, KindRelation,
-    bus_interactions_of, call_tables_under, check_kind_relations, parse_statement_bytes,
+    STAND_IN_NAME, bus_interactions_of, call_tables_under, check_kind_relations, parse_statement_bytes,
     parse_statement_words, stated_pairs, statement_bytes, statement_words,
 };
 
@@ -551,6 +551,67 @@ fn the_frame_refuses_a_bad_list_by_name() {
     );
     tall.table_num_vars[last] = 21;
     unchecked(|| frame_of(&tall, &format)).expect("at the cap it frames");
+}
+
+/// A kind's `i`-th stand-in named with a suffix on its kind's name.
+fn suffixed(kind: CallTable, i: usize) -> String {
+    format!("{}_STAND_IN[{i}]", kind.name())
+}
+
+/// A kind's `i`-th stand-in named as its `i + 1`-th.
+fn next_index(kind: CallTable, i: usize) -> String {
+    format!("{}[{}]", kind.name(), i + 1)
+}
+
+/// ★ A stated kind's tables are the ones named `<NAME>[i]`, as many as the
+/// kind states: a kind's table named otherwise is refused by name, never
+/// left out of its kind's height cap. The frame refuses a kind's AIR not
+/// named `<NAME>[i]` when it builds the AIR set (the stand-in renamed, under
+/// the control mutant so the kind is taken); the height check alone refuses
+/// a layout that names fewer or more of a kind's tables than it states, and
+/// takes one at its cap.
+#[test]
+fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
+    let format = words_format();
+    let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
+    let one = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let namings: [(fn(CallTable, usize) -> String, &str); 2] = [
+        (suffixed, "ARITH256_STAND_IN[0]"),
+        (next_index, "ARITH256[1]"),
+    ];
+    for (named, got) in namings {
+        STAND_IN_NAME.with(|c| c.set(Some(named)));
+        let refused = unchecked(|| frame_of(&one, &format));
+        STAND_IN_NAME.with(|c| c.set(None));
+        assert_eq!(
+            refusal(refused),
+            format!("the ARITH256 table 0 is named {got}, not ARITH256[0]")
+        );
+    }
+    unchecked(|| frame_of(&one, &format)).expect("named by its kind it frames");
+
+    let arith = [(CallTable::Arith256, 1)];
+    for (tables, n) in [
+        (vec![("ARITH256_STAND_IN[0]", 2u8)], 0),
+        (vec![("ARITH256", 2)], 0),
+        (vec![("CPU[0]", 2), ("ARITH256[0]", 2), ("ARITH256[1]", 2)], 2),
+    ] {
+        assert_eq!(
+            refusal(unchecked(move || block_whir::check_call_heights(
+                &arith, tables
+            ))),
+            format!("ARITH256 tables: 1 stated, {n} in the layout named ARITH256[i]")
+        );
+    }
+    assert_eq!(
+        refusal(unchecked(|| block_whir::check_call_heights(
+            &arith,
+            [("ARITH256[0]", 22)]
+        ))),
+        "ARITH256[0] states 2^22 rows — a block takes at most 2^21"
+    );
+    unchecked(|| block_whir::check_call_heights(&arith, [("CPU[0]", 2), ("ARITH256[0]", 21)]))
+        .expect("one table at its cap");
 }
 
 /// `value` plus `by`, as a linear form (a constant term added to, or merged
