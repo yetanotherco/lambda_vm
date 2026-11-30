@@ -270,6 +270,10 @@ const _: () = {
     }
 };
 
+/// Test only: how a stand-in names a kind's `i`-th table ([`STAND_IN_NAME`]).
+#[cfg(test)]
+pub(crate) type StandInName = fn(CallTable, usize) -> String;
+
 #[cfg(test)]
 thread_local! {
     /// Test only: on this thread, a kind whose table has not landed is taken
@@ -281,7 +285,7 @@ thread_local! {
     /// Test only: on this thread, the stand-in AIR of a kind's `i`-th table
     /// is named by this function instead of `<NAME>[i]`: a kind's AIR named
     /// otherwise, which [`crate::VmAirs::with_call_tables`] refuses.
-    pub(crate) static STAND_IN_NAME: std::cell::Cell<Option<fn(CallTable, usize) -> String>> =
+    pub(crate) static STAND_IN_NAME: std::cell::Cell<Option<StandInName>> =
         const { std::cell::Cell::new(None) };
 }
 

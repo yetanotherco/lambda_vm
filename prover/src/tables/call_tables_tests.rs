@@ -14,7 +14,7 @@ use super::word_memory_tests::{
 use crate::block_whir::{self, OwnedBlockStatement};
 use crate::call_tables::{
     CALL_TABLES_UNCHECKED, CALL_TABLES_WORD, CallTable, KIND_RELATIONS, KindRelation,
-    STAND_IN_NAME, bus_interactions_of, call_tables_under, check_kind_relations,
+    STAND_IN_NAME, StandInName, bus_interactions_of, call_tables_under, check_kind_relations,
     parse_statement_bytes, parse_statement_words, stated_pairs, statement_bytes, statement_words,
 };
 
@@ -698,7 +698,7 @@ fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     let one = with_kinds(&chip_free, &[CallTable::Arith256]);
-    let namings: [(fn(CallTable, usize) -> String, &str); 2] = [
+    let namings: [(StandInName, &str); 2] = [
         (suffixed, "ARITH256_STAND_IN[0]"),
         (next_index, "ARITH256[1]"),
     ];
