@@ -1309,6 +1309,7 @@ impl Hand {
         let hash16 = source.instrs.iter().any(|i| matches!(i, Instr::Hash16(_)));
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
+            greedy_lean_tail: false,
             real: totals,
             width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()

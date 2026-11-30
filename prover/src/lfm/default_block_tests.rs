@@ -3248,6 +3248,7 @@ fn pieces_costs(
         let b3_lean = plan.closed_block_builder().b3_lean();
         let pieces = super::pieces::plan_pieces(&counts, b3_lean).expect("the plan");
         let rows = super::wlfm::ProgramRows {
+            greedy_lean_tail: false,
             real: pieces.totals,
             width: super::compiler::emit_rows(&[], 0, 0)
                 .into_array()

@@ -299,9 +299,18 @@ pub struct LfmProgram {
     /// two widths. Private: only [`compile`] sets it, from the instructions
     /// (the socket review's A4); read it through [`LfmProgram::hash16`].
     hash16: bool,
+    /// The cluster's version 2 and mapless range reference use the original
+    /// greedy cuts for lean tables. The entry point fixes this policy.
+    pub(crate) greedy_lean_tail: bool,
 }
 
 impl LfmProgram {
+    #[cfg(feature = "parallel")]
+    pub(crate) fn with_greedy_lean_tail(mut self, greedy: bool) -> Self {
+        self.greedy_lean_tail = greedy;
+        self
+    }
+
     /// Whether this program's `LFM_HASH` rows are width-16 (`Instr::Hash16`).
     pub fn hash16(&self) -> bool {
         self.hash16
@@ -609,6 +618,7 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
 
     LfmProgram {
         hash16,
+        greedy_lean_tail: false,
         instrs,
         num_addrs,
         arena_schema,
@@ -752,6 +762,7 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
     LfmProgram {
         hash16,
+        greedy_lean_tail: false,
         instrs,
         num_addrs,
         arena_schema,

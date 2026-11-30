@@ -142,7 +142,9 @@ impl LeanFamily {
 /// The lean tables' shape: the padded rows of every round chunk and every
 /// head chunk, in table order. Empty for a program with no compression, which
 /// then has no lean table at all, not even the byte table.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
+)]
 pub struct B3lShape {
     pub rounds: Vec<usize>,
     pub heads: Vec<usize>,
@@ -167,7 +169,11 @@ impl B3lShape {
     /// verifier deriving a level in pieces), so no caller cuts with
     /// constants of its own. No rows: no chunk.
     pub fn cut(family: LeanFamily, rows: usize) -> Vec<usize> {
-        lean::chunk_rows_tail(rows, family.chunk_log(), MIN_CHUNK_LOG, tail_log())
+        Self::cut_at(family, rows, tail_log())
+    }
+
+    fn cut_at(family: LeanFamily, rows: usize, tail: u32) -> Vec<usize> {
+        lean::chunk_rows_tail(rows, family.chunk_log(), MIN_CHUNK_LOG, tail)
     }
 
     /// The shape of `compressions` compressions and no one-output select.
@@ -189,11 +195,12 @@ impl B3lShape {
     /// by [`Self::cut`].
     pub fn of_program(program: &LfmProgram) -> Self {
         let g = &program.groups;
-        Self::of_rows(
+        Self::of_rows_with_tail(
             g.b3l.real_rows,
             g.mux.real_rows,
             g.cap.real_rows,
             g.cap_read.real_rows,
+            program.greedy_lean_tail,
         )
     }
 
@@ -202,13 +209,37 @@ impl B3lShape {
     /// each family cut by [`Self::cut`] and nothing else (a verifier
     /// deriving a level in pieces builds its shape here).
     pub fn of_rows(compressions: usize, muxes: usize, caps: usize, cap_reads: usize) -> Self {
-        let mut shape = Self::of(compressions);
-        if !shape.is_empty() {
-            shape.muxes = Self::cut(LeanFamily::Muxes, muxes);
-            shape.caps = Self::cut(LeanFamily::Caps, caps);
-            shape.cap_reads = Self::cut(LeanFamily::CapReads, cap_reads);
+        Self::of_rows_at(compressions, muxes, caps, cap_reads, tail_log())
+    }
+
+    pub(super) fn of_rows_with_tail(
+        compressions: usize,
+        muxes: usize,
+        caps: usize,
+        cap_reads: usize,
+        greedy: bool,
+    ) -> Self {
+        let tail = if greedy { MIN_CHUNK_LOG } else { tail_log() };
+        Self::of_rows_at(compressions, muxes, caps, cap_reads, tail)
+    }
+
+    fn of_rows_at(
+        compressions: usize,
+        muxes: usize,
+        caps: usize,
+        cap_reads: usize,
+        tail: u32,
+    ) -> Self {
+        if compressions == 0 {
+            return Self::default();
         }
-        shape
+        Self {
+            rounds: Self::cut_at(LeanFamily::Rounds, l::ROUNDS * compressions, tail),
+            heads: Self::cut_at(LeanFamily::Heads, compressions, tail),
+            muxes: Self::cut_at(LeanFamily::Muxes, muxes, tail),
+            caps: Self::cut_at(LeanFamily::Caps, caps, tail),
+            cap_reads: Self::cut_at(LeanFamily::CapReads, cap_reads, tail),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1019,7 +1050,7 @@ pub fn build_b3l_traces_held(
     if n == 0 {
         return None;
     }
-    let shape = B3lShape::of(n);
+    let shape = B3lShape::of_program(program);
     let consts = |k: usize| head_consts(g, k);
     // The card's path: the round chunks held as their records (the card fills
     // them), the heads and the byte table narrow.
@@ -1784,7 +1815,7 @@ pub fn build_b3l_traces_prefilled(
     if n == 0 || records.len() != n || prefilled.ops.len() != n {
         return None;
     }
-    let shape = B3lShape::of(n);
+    let shape = B3lShape::of_program(program);
     let consts = |k: usize| head_consts(g, k);
     let LeanPrefilled { ops, hist } = prefilled;
     let ops = std::sync::Arc::new(ops);

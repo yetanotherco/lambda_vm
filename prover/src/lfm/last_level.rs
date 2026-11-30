@@ -45,8 +45,11 @@
 //! code of the format the proof was made in ([`LastLevel::code`]) and the
 //! encoding's code. A reader is given the one format it checks and refuses a
 //! file of another version or another format by name before decoding
-//! anything ([`read_last_level_file`]); the header never chooses what is
-//! checked, and the decoded proof is verified in full.
+//! anything ([`read_last_level_file`]). Version 2 carries a validated leaf map
+//! as a second statement input to the opt-in cluster verifier. After the
+//! common header come the map's little-endian u32 length, one byte per group,
+//! and a 32-byte checksum to detect corruption before decoding the proof.
+//! The join's program identity binds the validated map.
 
 use multilinear::whir_chain::FinalPoly;
 
@@ -399,6 +402,9 @@ pub const MAX_POINT_COORDINATES: usize = 64;
 /// The Goldilocks modulus: a coordinate's canonical value is below it.
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
+/// The opt-in file with the statement's cluster leaf map.
+pub const CLUSTER_LAST_FILE_VERSION: u8 = 2;
+
 /// The header's length: the magic, the version, the format's code and the
 /// encoding's code.
 pub const LAST_FILE_HEADER: usize = LAST_FILE_MAGIC.len() + 3;
@@ -421,7 +427,7 @@ pub fn last_level_file(
     format: LastLevel,
     wire: WireFormat,
 ) -> Result<Vec<u8>, String> {
-    file_of(proof, None, format, wire)
+    file_of(proof, FilePrefix::None, format, wire)
 }
 
 /// [`last_level_file`] in version [`LAST_FILE_VERSION_POINTS`]: the header,
@@ -435,12 +441,27 @@ pub fn last_level_file_with_points(
     format: LastLevel,
     wire: WireFormat,
 ) -> Result<Vec<u8>, String> {
-    file_of(proof, Some(points), format, wire)
+    file_of(proof, FilePrefix::Points(points), format, wire)
+}
+
+pub(crate) fn encode_file(
+    proof: &super::wlfm::WlfmProof,
+    format: LastLevel,
+    wire: WireFormat,
+    map: Option<&super::cluster_levels::LeafMap>,
+) -> Result<Vec<u8>, String> {
+    file_of(proof, map.map_or(FilePrefix::None, FilePrefix::LeafMap), format, wire)
+}
+
+enum FilePrefix<'a> {
+    None,
+    Points(&'a [Vec<FEE>]),
+    LeafMap(&'a super::cluster_levels::LeafMap),
 }
 
 fn file_of(
     proof: &super::wlfm::WlfmProof,
-    points: Option<&[Vec<FEE>]>,
+    prefix: FilePrefix<'_>,
     format: LastLevel,
     wire: WireFormat,
 ) -> Result<Vec<u8>, String> {
@@ -453,15 +474,24 @@ fn file_of(
             .map(|b| b.to_vec())
             .map_err(|e| format!("the last level's archive: {e}"))?,
     };
-    let version = match points {
-        None => LAST_FILE_VERSION,
-        Some(_) => LAST_FILE_VERSION_POINTS,
+    let version = match prefix {
+        FilePrefix::None => LAST_FILE_VERSION,
+        FilePrefix::Points(_) => LAST_FILE_VERSION_POINTS,
+        FilePrefix::LeafMap(_) => CLUSTER_LAST_FILE_VERSION,
     };
     let mut file = Vec::with_capacity(LAST_FILE_HEADER + body.len());
     file.extend_from_slice(&LAST_FILE_MAGIC);
     file.extend_from_slice(&[version, code, wire_code(wire)]);
-    if let Some(points) = points {
-        put_points(&mut file, points)?;
+    match prefix {
+        FilePrefix::None => {}
+        FilePrefix::Points(points) => put_points(&mut file, points)?,
+        FilePrefix::LeafMap(map) => {
+            let bytes = map.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| "leaf map length overflows u32")?;
+            file.extend_from_slice(&len.to_le_bytes());
+            file.extend_from_slice(bytes);
+            file.extend_from_slice(&leaf_map_checksum(bytes));
+        }
     }
     file.extend_from_slice(&body);
     Ok(file)
@@ -595,6 +625,55 @@ fn version_holds(version: u8) -> &'static str {
 type FileRead = (super::wlfm::WlfmProof, Option<Vec<Vec<FEE>>>);
 
 fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, String> {
+    let (_, wire, body) = file_header(bytes, format, read, false)?;
+    let (points, body) = if read == LAST_FILE_VERSION_POINTS {
+        let (points, body) = take_points(body)?;
+        (Some(points), body)
+    } else {
+        (None, body)
+    };
+    Ok((decode_body(wire, body)?, points))
+}
+
+/// V2 checks the map before handing any bytes to a proof decoder.
+pub(crate) fn cluster_file_parts(
+    bytes: &[u8],
+    format: LastLevel,
+    groups: usize,
+) -> Result<(Option<super::cluster_levels::LeafMap>, u8, &[u8]), String> {
+    let (version, wire, body) = file_header(bytes, format, LAST_FILE_VERSION, true)?;
+    if version == LAST_FILE_VERSION {
+        return Ok((None, wire, body));
+    }
+    let (len, remaining) = body
+        .split_at_checked(4)
+        .ok_or("truncated leaf map length")?;
+    let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+    if len != groups {
+        return Err(format!("leaf map length {len}, expected {groups} groups"));
+    }
+    let (map, remaining) = remaining
+        .split_at_checked(len)
+        .ok_or("truncated leaf map")?;
+    let (checksum, proof) = remaining
+        .split_at_checked(32)
+        .ok_or("truncated leaf map checksum")?;
+    if checksum != leaf_map_checksum(map) {
+        return Err("altered leaf map: checksum mismatch".into());
+    }
+    Ok((
+        Some(super::cluster_levels::LeafMap::decode(map, groups)?),
+        wire,
+        proof,
+    ))
+}
+
+fn leaf_map_checksum(bytes: &[u8]) -> [u8; 32] {
+    use digest::Digest;
+    crypto::hash::blake3::chain::Blake3Std::digest(bytes).into()
+}
+
+fn file_header(bytes: &[u8], format: LastLevel, read: u8, cluster: bool) -> Result<(u8, u8, &[u8]), String> {
     let want = format
         .code()
         .ok_or_else(|| format!("the verifier's last-level format ({format}) has no file code"))?;
@@ -605,7 +684,12 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
         return Err("not a last-level file: no LVLF header".into());
     }
     let (version, code, wire) = (header[4], header[5], header[6]);
-    if version != read {
+    if version != read && !(cluster && version == CLUSTER_LAST_FILE_VERSION) {
+        if cluster {
+            return Err(format!(
+                "last-level file version {version}, this verifier reads {LAST_FILE_VERSION}"
+            ));
+        }
         return Err(format!(
             "last-level file version {version}, this verifier reads {read} (version \
              {version}: {}; version {read}: {})",
@@ -621,14 +705,11 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
              format {want} ({format})"
         ));
     }
-    let (points, body) = match read {
-        LAST_FILE_VERSION_POINTS => {
-            let (points, body) = take_points(body)?;
-            (Some(points), body)
-        }
-        _ => (None, body),
-    };
-    let proof = match wire {
+    Ok((version, wire, body))
+}
+
+pub(crate) fn decode_body(wire: u8, body: &[u8]) -> Result<super::wlfm::WlfmProof, String> {
+    match wire {
         0 => {
             super::wire::check_wire_len(body)?;
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
@@ -639,8 +720,7 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
         1 => super::wire::decode(body),
         2 => super::wire::decode_dedup(body),
         other => Err(format!("the last-level file's encoding {other} is unknown")),
-    }?;
-    Ok((proof, points))
+    }
 }
 
 /// A test's last-level format for this thread until the guard drops.
