@@ -154,7 +154,8 @@ fn assert_split_or_fused_block(name: &str, memory: MemoryFormat) {
 }
 
 /// The split or fused proof appends 56 zero bytes of word counts to the
-/// previous wire format. Moving a group index changes the prefix.
+/// previous wire format, then the call tables' list head (none stated).
+/// Moving a group index changes the prefix.
 fn assert_split_or_fused_wire_bytes(name: &str, memory: MemoryFormat, proof: &BlockWhirProof) {
     if name != "fused_mem_cases" {
         let c = &proof.table_counts;
@@ -164,7 +165,9 @@ fn assert_split_or_fused_wire_bytes(name: &str, memory: MemoryFormat, proof: &Bl
         );
     }
     assert_eq!(proof.word_memory, [0; 7], "{memory:?}");
-    let now = rkyv::to_bytes::<rkyv::rancor::Error>(proof).expect("serialize");
+    let all = rkyv::to_bytes::<rkyv::rancor::Error>(proof).expect("serialize");
+    let now = crate::tests::block_whir_tests::before_call_tables(proof, &all)
+        .unwrap_or_else(|| panic!("{memory:?}: no call table stated"));
     let before = rkyv::to_bytes::<rkyv::rancor::Error>(&BeforeWords::of(proof)).expect("serialize");
     assert_eq!(now.len(), before.len() + 56, "{memory:?}: 56 bytes after");
     assert_eq!(
@@ -181,7 +184,9 @@ fn assert_split_or_fused_wire_bytes(name: &str, memory: MemoryFormat, proof: &Bl
     // counts is not the struct before them, the counts still zero.
     let mut moved = proof.clone();
     moved.groups[0][0] ^= 1;
-    let moved_now = rkyv::to_bytes::<rkyv::rancor::Error>(&moved).expect("serialize");
+    let moved_all = rkyv::to_bytes::<rkyv::rancor::Error>(&moved).expect("serialize");
+    let moved_now = crate::tests::block_whir_tests::before_call_tables(&moved, &moved_all)
+        .expect("no call table stated");
     assert_eq!(
         moved_now.len(),
         now.len(),
@@ -481,6 +486,108 @@ fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
     let control = verifies(&proof, &elf, &words);
     CHIP_COUNTS_UNCHECKED.with(|c| c.set(false));
     assert!(control, "without the chip rule the forged block verifies");
+}
+
+/// ★ A hand-built word block stating a call table whose kind has not landed
+/// is refused by the call-table rule alone: an honest chip-free build with
+/// one stand-in table of padding rows added as the SHA256 kind's (the
+/// stand-in AIR is HINT's under the kind's name, every interaction at
+/// multiplicity zero, so every bus still balances) proves with the rule
+/// taken out, and the verifier refuses it by name; with the rule taken out
+/// (the control mutant) it verifies. The verifier leaves no stated kind's
+/// table to the bus.
+#[test]
+fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
+    use crate::call_tables::{CALL_TABLES_UNCHECKED, CallTable};
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("fused_mem_cases");
+    let mut forged = word_build(&elf, &words);
+    forged.call_tables = vec![(
+        CallTable::Sha256,
+        vec![crate::tables::hint::generate_hint_trace(&[])],
+    )];
+    CALL_TABLES_UNCHECKED.with(|c| c.set(true));
+    let proof = prove_built(&elf, &mut forged, &words);
+    CALL_TABLES_UNCHECKED.with(|c| c.set(false));
+    let proof = proof.expect("the forged build proves under the mutant");
+    assert_eq!(proof.call_tables, vec![[CallTable::Sha256.id(), 1]]);
+    let refused = verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &words);
+    assert!(
+        matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
+            if why == "the word memory format takes no SHA256 call yet: no SHA256 table, not 1"),
+        "refused by the call-table rule: {refused:?}"
+    );
+    CALL_TABLES_UNCHECKED.with(|c| c.set(true));
+    let control = verifies(&proof, &elf, &words);
+    CALL_TABLES_UNCHECKED.with(|c| c.set(false));
+    assert!(
+        control,
+        "without the call-table rule the forged block verifies"
+    );
+}
+
+/// ★ A word block that makes no call-table call commits what it committed
+/// before the call tables: proved twice by this build from the same run, once
+/// under the statement before them (`STATEMENT_BEFORE_CALL_TABLES`: the
+/// `…_V2` tag, no call-table words) and once under today's, the two proofs
+/// state the same tables, heights, groups, counts and output and commit the
+/// same roots and the same commit-time answers (drawn from the roots alone);
+/// only the statement (the tag and the two words `[CALLTABS, 0]`) differs,
+/// and so the arguments, whose challenges follow it. Each verifies under its
+/// own statement and is refused under the other's.
+#[test]
+fn a_call_free_word_block_commits_what_it_did_before_the_call_tables() {
+    use crate::block_whir::STATEMENT_BEFORE_CALL_TABLES;
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("fused_mem_cases");
+    let old_statement = |on: bool| STATEMENT_BEFORE_CALL_TABLES.with(|c| c.set(on));
+    let now = prove_built(&elf, &mut word_build(&elf, &words), &words).expect("today's proves");
+    old_statement(true);
+    let old = prove_built(&elf, &mut word_build(&elf, &words), &words);
+    let old_verifies = old.as_ref().is_ok_and(|old| verifies(old, &elf, &words));
+    let now_under_old = verifies(&now, &elf, &words);
+    old_statement(false);
+    let old = old.expect("the old statement's proves");
+    assert!(verifies(&now, &elf, &words), "today's verifies");
+    assert!(old_verifies, "the old statement's verifies under it");
+    assert!(!now_under_old, "today's is refused under the old statement");
+    assert!(
+        !verifies(&old, &elf, &words),
+        "the old statement's is refused today"
+    );
+
+    assert!(now.call_tables.is_empty() && old.call_tables.is_empty());
+    assert_eq!(
+        old.table_num_vars, now.table_num_vars,
+        "the tables' heights"
+    );
+    assert_eq!(old.groups, now.groups, "the groups");
+    assert_eq!(
+        format!("{:?}", old.table_counts),
+        format!("{:?}", now.table_counts),
+        "the counts"
+    );
+    assert_eq!(old.word_memory, now.word_memory, "the word tables");
+    assert_eq!(old.fused_memory, now.fused_memory);
+    assert_eq!(old.public_output, now.public_output);
+    assert_eq!(old.proof.roots, now.proof.roots, "the committed roots");
+    // Each group's commit-time answers are drawn from its own roots alone
+    // (`stark::multilinear_block::commit_ood_point`), never the statement.
+    assert_eq!(old.commit_ood, now.commit_ood, "the commit-time answers");
+    let bytes = |p: &BlockWhirProof| {
+        rkyv::to_bytes::<rkyv::rancor::Error>(&p.argues)
+            .expect("serialize")
+            .to_vec()
+    };
+    assert!(
+        !now.argues.is_empty(),
+        "the production format argues by group"
+    );
+    assert_ne!(
+        bytes(&old),
+        bytes(&now),
+        "the arguments after the statement"
+    );
 }
 
 fn rust_elf_bytes(name: &str) -> Vec<u8> {

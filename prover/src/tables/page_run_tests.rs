@@ -1044,6 +1044,7 @@ fn statement_with_heap(format: &BlockFormat, heap: u64) -> (OwnedBlockStatement,
         num_private_input_pages: 2,
         fused_memory: [0, 0],
         word_memory: CPU_WORD_TABLES,
+        call_tables: Vec::new(),
     };
     (statement, tables)
 }

@@ -2402,6 +2402,9 @@ impl<'a> FinishPlan<'a> {
             mem_loads,
             mem_stores,
             word_tables: [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws],
+            // No call table's call is walked yet: each kind's finish arrives
+            // with its table.
+            call_tables: Vec::new(),
         };
         // The tables are the ones the header counted, or the build is refused: the
         // header is what a statement can be read from before the tables exist.

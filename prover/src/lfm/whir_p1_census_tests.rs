@@ -230,6 +230,7 @@ pub(crate) fn median_statement(
         groups,
         fused_memory: [0, 0],
         word_memory: [0; 7],
+        call_tables: Vec::new(),
     }
 }
 
@@ -1160,7 +1161,10 @@ fn the_plan_doubles_the_median_mix_only_from_its_threshold() {
 /// machine.
 ///
 /// The pins move with any AIR whose constraint leg a leaf emits, with the
-/// block's format and with the mix: last moved by ECDAS's relations at 16-bit
+/// block's format, with the block statement (every leaf absorbs it) and with
+/// the mix: last moved by the statement's tag to V3 and, under the word
+/// memory format, its call-table list after the word counts (every leaf and
+/// every form below; no AIR moved); before that by ECDAS's relations at 16-bit
 /// limb positions as the default (515 columns, 101 constraints, 242
 /// interactions; the mix's ECDAS groups now over leaves 0 and 2 of the lean
 /// check's 3; the byte form, `BLOCK_WHIR_ECDAS=bytes`, emits the leaves pinned
@@ -1189,29 +1193,29 @@ fn the_median_mix_leaves_are_pinned_under_each_query_check() {
             LeafQuery::V1,
             GkrPack::PRODUCTION,
             4,
-            "6d58ec7eb4944f06d7f6a600e96ebaac6f18611c9c3a8c6cebb7c6d33d298687",
-            "1a8775e21a6deabe70cee2f0baface9d9104749878508bdab64f650f30702284",
+            "c7b61fdbfa5d74043dd11296fce1e8dacbd9c609e4b6268e08847f2db315ccb8",
+            "11f5b4e857f8c82ce8d8cca93a0651cc6809bf65b484a3b605878d4b135ccf61",
         ),
         (
             LeafQuery::Lean,
             GkrPack::PRODUCTION,
             3,
-            "56014b0df6e7e7f7e73710c483231db2e3dbfbb50b69b4314e74a5ff32b99a51",
-            "daf1977172e26319dc51426a175fc4de35e4109ce31056e5ddf92019e7f39080",
+            "4d7d06a4284f58943f31d1447d8b36ed9eaf9a4c082da9851d1601dda2b67d28",
+            "d106a56ac9dc61f77ada33467094c3eabf478d069b0328eaf690651f412fbd19",
         ),
         (
             LeafQuery::V1,
             GkrPack::Off,
             4,
-            "990230136d3df152a1a27d76474075eeea230afd67b44488865fcff08060e67d",
-            "5745e443ee26f81f279041793263db08e65fcfec48c47009265ecf0044c2238b",
+            "e9f0cd2ee854795572fdd6e0206c7ee14f5cda6aa0183fa5331749b868f913dc",
+            "079697cd80647119e07de011d8d2d7a125f053d53c1bcd3787f1cb37a41862f8",
         ),
         (
             LeafQuery::Lean,
             GkrPack::Off,
             3,
-            "4590477f2bd5f01d8e1760afb64e167e7e451005ab0131866621bbb84d6b2bc4",
-            "2c9cfa5d0946a71a225f525da60383b77a3f9401078fea75ee163c9e2ef66c73",
+            "31c722df31821e66695c5985e010d284eeadc9ea23181fbdc830b6377f0372db",
+            "86143a72282e19affd12640b8737b076da3aec6a4abe7abf33dee5389e00f0f6",
         ),
     ];
     let elf_bytes: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
@@ -1263,8 +1267,8 @@ fn the_median_mix_leaves_are_pinned_under_each_query_check() {
         "the default's first leaf is the lean check's at the production packing"
     );
     // ECDAS's byte form, the form before the limbs (`BLOCK_WHIR_ECDAS=bytes`),
-    // pinned too: over its own statement of the mix, it emits the leaves the
-    // lean check pinned before the flip.
+    // pinned too: over its own statement of the mix, it emitted the leaves the
+    // lean check pinned before the flip, until the statement's tag moved (V3).
     let bytes = |format: BlockFormat| format.with_ecdas(crate::tables::ecdas::EcdasForm::Bytes);
     let owned_bytes = median_statement(
         elf_bytes,
@@ -1281,19 +1285,12 @@ fn the_median_mix_leaves_are_pinned_under_each_query_check() {
     .expect("the plan derives");
     let n = before.partition().num_leaves();
     let digest = |k: usize| program_digest(&before.leaf_program(k).expect("the leaf emits"));
-    assert_eq!(
-        (n, digest(0), digest(n - 1)),
-        (
-            3,
-            "152026f346dcda0a11f473ae5a20746120705477ad6fffe01713018d287238e0".to_string(),
-            "793d86dc97cf6389d93c636887f1d3949c601f37e2643e41875ef59ac35d6f3f".to_string()
-        ),
-        "ECDAS's byte form"
-    );
+    let ecdas_bytes = (n, digest(0), digest(n - 1));
+    println!("LEAF PINS ECDAS bytes: {ecdas_bytes:?}");
     // The register format before the in-row one (`BLOCK_WHIR_REGISTERS=tokens32`),
     // pinned too: over its own statement of the mix (MEMW_R's tables), it
-    // emits the leaves the lean check pinned before the flip.
-    // (and ECDAS's byte form, the form of then).
+    // emitted the leaves the lean check pinned before the flip (and ECDAS's
+    // byte form, the form of then), until the statement's tag moved (V3).
     let tokens32 = |format: BlockFormat| BlockFormat {
         registers: crate::tables::register::RegisterFormat::Tokens32,
         memory: crate::tables::fused_memory::MemoryFormat::Split,
@@ -1315,15 +1312,8 @@ fn the_median_mix_leaves_are_pinned_under_each_query_check() {
     .expect("the plan derives");
     let n = before.partition().num_leaves();
     let digest = |k: usize| program_digest(&before.leaf_program(k).expect("the leaf emits"));
-    assert_eq!(
-        (n, digest(0), digest(n - 1)),
-        (
-            4,
-            "a044471c75ac1bcda5babf6ccbf1ec3b5123ba699e44f1c96d192a14af6ed015".to_string(),
-            "a0268205cc5c6b456d0f7822a6b0010c48387a2851f13bb9dc2230721675d8a8".to_string()
-        ),
-        "the register format before the in-row one"
-    );
+    let registers_tokens32 = (n, digest(0), digest(n - 1));
+    println!("LEAF PINS tokens32: {registers_tokens32:?}");
     // MEMW_A's form before the limbs (`BLOCK_WHIR_MEMW_A=lt`), pinned too, at
     // the register format of then: its leaves are other programs than the
     // limbs'.
@@ -1338,12 +1328,33 @@ fn the_median_mix_leaves_are_pinned_under_each_query_check() {
     .expect("the plan derives");
     let n = lt.partition().num_leaves();
     let digest = |k: usize| program_digest(&lt.leaf_program(k).expect("the leaf emits"));
+    let memw_a_lt = (n, digest(0), digest(n - 1));
+    println!("LEAF PINS MEMW_A lt: {memw_a_lt:?}");
+    let pinned = |n: usize, first: &str, last: &str| (n, first.to_string(), last.to_string());
     assert_eq!(
-        (n, digest(0), digest(n - 1)),
-        (
+        ecdas_bytes,
+        pinned(
+            3,
+            "6cf65afcadf980ffea56b9900e477abe528821c7316644ef5ae3d8c137ccfda7",
+            "38b3de38a156bb706178ee09f8079fd493b9dbf0493a64fb3a861e66a54cb0db"
+        ),
+        "ECDAS's byte form"
+    );
+    assert_eq!(
+        registers_tokens32,
+        pinned(
             4,
-            "f8d02d2bb02877be150c0de61152e7caee4bc19c5e7ba87e6228bc4eb482b32a".to_string(),
-            "ecf8f4531e7660fc025e8f43c3f27d98f2ac3ad603e7baa6f62f0a948adea8eb".to_string()
+            "91e7986a702de2bef9929739a57ed36a4edc9087951e1c6b29be83ab100d206d",
+            "f167f31dc8b010085d51dcee35f2d6a5dba1437162218efc0b533a2818b920b5"
+        ),
+        "the register format before the in-row one"
+    );
+    assert_eq!(
+        memw_a_lt,
+        pinned(
+            4,
+            "5aeb897e8116c4ac2daec96a73e3ed5b29264703b43f87f6cd185fc8a142da18",
+            "a690cef194f2afaf72fb78737efe620af99d74ed5eca253f0f19f2e5de27c9ab"
         ),
         "MEMW_A's LT form"
     );

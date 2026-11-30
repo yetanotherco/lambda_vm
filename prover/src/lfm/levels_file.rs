@@ -20,9 +20,19 @@ pub struct BlockLevelsFile {
     pub last_level: Vec<u8>,
 }
 
+/// The bytes the statement's call tables (`OwnedBlockStatement::call_tables`,
+/// a `Vec<[u64; 2]>`) add to the file's root: their list head.
+const CALLS_BYTES: usize = size_of::<<Vec<[u64; 2]> as rkyv::Archive>::Archived>();
+
 impl BlockLevelsFile {
-    /// The file's first field.
-    pub const MAGIC: [u8; 8] = *b"LVBLOCK1";
+    /// The file's first field. `LVBLOCK2`: the statement states its call
+    /// tables (`crate::call_tables`).
+    pub const MAGIC: [u8; 8] = *b"LVBLOCK2";
+
+    /// The first field of the layout before the statement's call tables,
+    /// whose root is [`CALLS_BYTES`] shorter: a file of it is refused by name
+    /// ([`Self::from_bytes`]).
+    pub const MAGIC_BEFORE_CALLS: [u8; 8] = *b"LVBLOCK1";
 
     /// The file of a block proved by
     /// [`super::levels::prove_blake3_block_levels`]: its base's statement and
@@ -44,9 +54,28 @@ impl BlockLevelsFile {
             .map_err(|e| format!("Failed to serialize the block proof: {e}"))
     }
 
-    /// A file read from `bytes`, which need no alignment: rkyv validates the
-    /// archive before anything is deserialized, then the magic is checked.
+    /// A file read from `bytes`, which need no alignment: a file of the
+    /// layout before the call tables is refused by name first (its magic
+    /// opens a root [`CALLS_BYTES`] shorter than this layout's), then rkyv
+    /// validates the archive before anything is deserialized, then the magic
+    /// is checked.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let root = size_of::<<Self as rkyv::Archive>::Archived>();
+        let magic_at = |size: usize| {
+            let at = bytes.len().checked_sub(size)?;
+            bytes.get(at..at.checked_add(8)?)
+        };
+        if magic_at(root) != Some(&Self::MAGIC[..])
+            && root.checked_sub(CALLS_BYTES).and_then(magic_at)
+                == Some(&Self::MAGIC_BEFORE_CALLS[..])
+        {
+            return Err(format!(
+                "the block proof file is of layout {}, before the statement's call tables; \
+                 this build reads {}",
+                String::from_utf8_lossy(&Self::MAGIC_BEFORE_CALLS),
+                String::from_utf8_lossy(&Self::MAGIC)
+            ));
+        }
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
         aligned.extend_from_slice(bytes);
         let file = rkyv::from_bytes::<Self, rkyv::rancor::Error>(&aligned)
@@ -61,5 +90,131 @@ impl BlockLevelsFile {
     /// ([`verify_blake3_block_levels_file`]).
     pub fn verify(&self, elf: &[u8]) -> Result<(), String> {
         verify_blake3_block_levels_file(elf, self.statement.view(), &self.last_level)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockLevelsFile, CALLS_BYTES};
+    use crate::block_whir::OwnedBlockStatement;
+
+    /// [`OwnedBlockStatement`] before its call tables: every field but the
+    /// last, in their order.
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct StatementBeforeCalls {
+        table_num_vars: Vec<u8>,
+        runtime_page_ranges: Vec<crate::RuntimePageRange>,
+        table_counts: crate::TableCounts,
+        public_output: Vec<u8>,
+        num_private_input_pages: usize,
+        groups: Vec<Vec<u32>>,
+        fused_memory: [u64; 2],
+        word_memory: [u64; 7],
+    }
+
+    /// [`BlockLevelsFile`] of that layout.
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct FileBeforeCalls {
+        magic: [u8; 8],
+        statement: StatementBeforeCalls,
+        last_level: Vec<u8>,
+    }
+
+    fn statement() -> OwnedBlockStatement {
+        OwnedBlockStatement {
+            table_num_vars: vec![21, 16, 6],
+            runtime_page_ranges: vec![crate::RuntimePageRange {
+                base: 0x7000_0000,
+                count: 3,
+            }],
+            table_counts: crate::TableCounts {
+                cpu: 3,
+                lt: 1,
+                memw: 0,
+                memw_aligned: 0,
+                load: 0,
+                mul: 1,
+                dvrm: 1,
+                shift: 1,
+                branch: 1,
+                memw_register: 1,
+                eq: 1,
+                bytewise: 1,
+                store: 0,
+                cpu32: 1,
+                keccak: 0,
+                keccak_rnd: 0,
+                ecsm: 0,
+                ecdas: 0,
+                hint: 0,
+                copy: 1,
+                blake3: 0,
+                is_wh: 0,
+                ecrec: 0,
+            },
+            public_output: vec![1, 2, 3, 4, 5],
+            num_private_input_pages: 2,
+            groups: vec![vec![0, 2], vec![1]],
+            fused_memory: [0, 0],
+            word_memory: [1, 1, 1, 1, 1, 1, 2],
+            call_tables: vec![[1, 1], [4, 1]],
+        }
+    }
+
+    /// ★ The file reads back its statement, call tables included; a file of
+    /// the layout before the call tables (`LVBLOCK1`, its root
+    /// [`CALLS_BYTES`] shorter, pinned) is refused naming both layouts, before
+    /// the archive check would refuse it for its shape alone; and a file of
+    /// this layout under the old magic is refused by the archive's magic.
+    #[test]
+    fn a_file_before_the_call_tables_is_refused_naming_both_layouts() {
+        use std::mem::size_of;
+        assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK2");
+        let file = BlockLevelsFile {
+            magic: BlockLevelsFile::MAGIC,
+            statement: statement(),
+            last_level: vec![9; 13],
+        };
+        let back =
+            BlockLevelsFile::from_bytes(&file.to_bytes().expect("serializes")).expect("reads back");
+        assert_eq!(back.statement.call_tables, vec![[1, 1], [4, 1]]);
+        assert_eq!(back.last_level, file.last_level);
+
+        assert_eq!(
+            size_of::<ArchivedFileBeforeCalls>() + CALLS_BYTES,
+            size_of::<super::ArchivedBlockLevelsFile>(),
+            "the root grew by the call tables' head alone"
+        );
+        let s = statement();
+        let old = FileBeforeCalls {
+            magic: BlockLevelsFile::MAGIC_BEFORE_CALLS,
+            statement: StatementBeforeCalls {
+                table_num_vars: s.table_num_vars,
+                runtime_page_ranges: s.runtime_page_ranges,
+                table_counts: s.table_counts,
+                public_output: s.public_output,
+                num_private_input_pages: s.num_private_input_pages,
+                groups: s.groups,
+                fused_memory: s.fused_memory,
+                word_memory: s.word_memory,
+            },
+            last_level: vec![9; 13],
+        };
+        let old = rkyv::to_bytes::<rkyv::rancor::Error>(&old).expect("serializes");
+        assert_eq!(
+            BlockLevelsFile::from_bytes(&old).err().as_deref(),
+            Some(
+                "the block proof file is of layout LVBLOCK1, before the statement's call \
+                 tables; this build reads LVBLOCK2"
+            )
+        );
+        let mut renamed = file;
+        renamed.magic = BlockLevelsFile::MAGIC_BEFORE_CALLS;
+        assert_eq!(
+            BlockLevelsFile::from_bytes(&renamed.to_bytes().expect("serializes"))
+                .err()
+                .as_deref(),
+            Some("the block proof has no BLAKE3 levels file header")
+        );
     }
 }

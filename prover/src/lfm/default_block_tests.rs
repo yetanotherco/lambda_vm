@@ -216,7 +216,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert!(wrong.is_empty(), "the default format moved: {wrong:#?}");
     assert_eq!(
         String::from_utf8(crate::block_whir::block_format_tag(&f)).expect("an ASCII tag"),
-        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2/B3R7/C8/F9/G4/W3/Cq/L2/LL1",
+        "LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/B3R7/C8/F9/G4/W3/Cq/L2/LL1",
         "the default block's statement tag"
     );
     assert!(
@@ -279,7 +279,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::b3l_tables::CHUNK_LOG, 19);
     assert_eq!(super::b3l_tables::MUX_CHUNK_LOG, 22);
     assert_eq!(super::b3l_tables::MIN_CHUNK_LOG, 3);
-    assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK1");
+    assert_eq!(BlockLevelsFile::MAGIC, *b"LVBLOCK2");
     assert_eq!(format!("{:?}", super::levels::LEVEL_RATE), "Two");
     assert_eq!(super::wlfm::WLFM_GROUP_POLYS, 4);
     assert_eq!(super::wlfm::WLFM_CHUNK_LOG, 22);
@@ -610,6 +610,7 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
         groups: Vec::new(),
         fused_memory: [0, 0],
         word_memory: [0; 7],
+        call_tables: Vec::new(),
     };
     let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
     DERIVATION_PANICS_FOR_TEST.with(|c| c.set(true));

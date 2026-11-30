@@ -696,6 +696,7 @@ fn mix_statement_split(
         groups,
         fused_memory: [0, 0],
         word_memory: words.map(|n| n as u64),
+        call_tables: Vec::new(),
     }
 }
 
@@ -2410,24 +2411,35 @@ fn leaf_digests(
 
 /// ★ The split leaf programs with private-input pages, pinned: the small
 /// split block with one private-input page, its ELF pages on the sparse leg
-/// and on the prepared opening, at both leaf scales. The digests are the
-/// ones the same statements give at the word-tokens head this work started
-/// from (built there and here, equal), so the split format's leaves are
-/// unchanged on every page kind. Not blind: with a private page on an ELF
-/// page's route (its count check out), the leaf moves.
+/// and on the prepared opening, at both leaf scales. The digests were the
+/// ones the same statements gave at the word-tokens head that work started
+/// from (built there and here, equal), so the split format's leaves were
+/// unchanged on every page kind; re-pinned when the block statement's tag
+/// moved to V3 (every leaf absorbs the statement, the split one's bytes moved
+/// by the tag alone). Not blind: with a private page on an ELF page's route
+/// (its count check out), the leaf moves.
 #[cfg(not(feature = "test-security"))]
 #[test]
 fn the_split_leaves_with_a_private_page_are_pinned() {
-    const ID: [u8; 8] = [0x8d, 0x0b, 0x67, 0xfc, 0x2c, 0x1a, 0x33, 0x65];
-    const SPARSE: &str = "179d541abd410363f71e85372d945298d3bfef3ffce665f81efc79a9d0d6a6b4";
-    const PREPARED: &str = "d394a340579e07ff2085997f5b8ad09626e051726aff0930b7981227bbb4e4fa";
+    const ID: [u8; 8] = [0x26, 0x03, 0xb7, 0xe4, 0x40, 0x59, 0x40, 0x74];
+    const SPARSE: &str = "9561821520a8acbdf1d096131ce3f82095f47bd2f70423c0dd788b2ef4e3f6d8";
+    const PREPARED: &str = "64d77cf8b440b39179d0c2d951bc64cef07ad3aedf95df65368425898bb96877";
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
     for scale in [LeafScale::DoubledOneTop, LeafScale::Fixed] {
         let format = p1_format(MemoryFormat::Split, scale);
         let owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
-        for (dense, want) in [(false, SPARSE), (true, PREPARED)] {
-            let (digests, id) = leaf_digests(&format, &owned, dense);
+        let measured: Vec<_> = [(false, SPARSE), (true, PREPARED)]
+            .into_iter()
+            .map(|(dense, want)| {
+                let (digests, id) = leaf_digests(&format, &owned, dense);
+                println!(
+                    "SPLIT LEAF PINS {scale} dense {dense}: id {id:02x?} · digests {digests:?}"
+                );
+                (dense, want, digests, id)
+            })
+            .collect();
+        for (dense, want, digests, id) in measured {
             assert_eq!(id, ID, "{scale}: the plan's identity");
             assert_eq!(digests, vec![want.to_string()], "{scale}, dense {dense}");
         }
@@ -2454,12 +2466,12 @@ fn the_split_leaves_with_a_private_page_are_pinned() {
 #[cfg(not(feature = "test-security"))]
 #[test]
 fn the_word_and_fused_leaves_are_pinned() {
-    const WORD_ID: [u8; 8] = [0xe7, 0xf5, 0x5a, 0xc7, 0x00, 0x9a, 0x6e, 0x04];
+    const WORD_ID: [u8; 8] = [0x03, 0x6f, 0xd6, 0xd9, 0x95, 0x0a, 0x7b, 0x5b];
     const WORD_LEAVES: &[&str] =
-        &["c2a6da70844ff4ae56241bdc4c7e339102d35d79bd6eefdf76491af522ca85fe"];
-    const FUSED_ID: [u8; 8] = [0x3e, 0x9b, 0xfb, 0x43, 0xf6, 0xcd, 0x9a, 0x49];
+        &["e905d75a76a70a741f4ed2c87e6123ce19c08adf88df96c56f3e197bc6edc1c7"];
+    const FUSED_ID: [u8; 8] = [0x15, 0x66, 0x2f, 0x69, 0xd4, 0x43, 0xda, 0x67];
     const FUSED_LEAVES: &[&str] =
-        &["1fe8687986e96b6e132dbdea0ed95f5d6f2dca9a6974f2f1fb663bcf23f8e93f"];
+        &["a740b28fc0d3ac3ed86a64ab250230664b1bafa3c7428abedd0d3dad888c0ba5"];
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
     let opts = super::super::proof::block_base_options_under(&words.zf);
@@ -2467,6 +2479,8 @@ fn the_word_and_fused_leaves_are_pinned() {
     let (digests, id) = leaf_digests(&words, &owned, false);
     let fused_format = BlockFormat::pinned().with_memory(MemoryFormat::Fused);
     let (fused_digests, fused_id) = leaf_digests(&fused_format, &fused_statement(), false);
+    println!("WORD LEAF PINS: id {id:02x?} · digests {digests:?}");
+    println!("FUSED LEAF PINS: id {fused_id:02x?} · digests {fused_digests:?}");
     assert_eq!(id, WORD_ID, "the word plan's identity");
     assert_eq!(digests, WORD_LEAVES, "the word leaves");
     assert_eq!(fused_id, FUSED_ID, "the fused plan's identity");
@@ -3176,7 +3190,7 @@ fn a_local_leaf_is_pinned_without_a_proof() {
     );
     // A deleted or moved local check in the production emission moves it.
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "4988330484d8b0a145d8f3db83fe497b37f9f117e092081a6ed5c174640b10d7";
+    const PIN: &str = "e310ba244df1d36bf643f03d557c3db65a1ecf09a33607bcfc3aeac6b3efa2dc";
     assert_eq!(
         honest,
         vec![PIN.to_string()],
@@ -3316,7 +3330,7 @@ fn a_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "e4da2cfe70bd22a19ebc84f32dbcab0b37628db893b70eea677d459d58a5b761";
+    const PIN: &str = "6cee226b14a9e1b7789d6838c00f55ae47aad3a54cad6faea5d2918f264bbd9d";
     assert_eq!(honest, PIN, "the BLAKE3 local leaf's pinned digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -3393,7 +3407,7 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "3bb66c7e1358bb65b208628bf1393e96015539e6af15123c416b568eb91cd0fe";
+    const PIN: &str = "96c6f51a5ee4faa866c8469f8fd79347bbdf88bb6999afd94b080fafc7b8955c";
     assert_eq!(honest, PIN, "the pinned BLAKE3 local leaf's digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -3630,8 +3644,8 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "5ac3489a74fa3c5d22885d4822cc47ec894829ffb20a230ffe840ab5887106c2";
-    const PIN_TEST: &str = "045c210d131a2e4c5a9decf19e8beb257a876456e9d3b431c8465d83bcb84bd6";
+    const PIN_PRODUCTION: &str = "dafbb2f2cd2882bb4ae6c90c270a5acf5d9fb961ba5fa5130175e60d2d85b61e";
+    const PIN_TEST: &str = "d8d07cac0d942a47f6c90adb061d151212f1f8cb606c568ff7b4d6f4e0d56666";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {

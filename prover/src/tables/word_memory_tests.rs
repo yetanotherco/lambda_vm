@@ -3744,6 +3744,7 @@ pub(super) fn words_statement(
         num_private_input_pages: 1,
         fused_memory: [0, 0],
         word_memory: words,
+        call_tables: Vec::new(),
     }
 }
 
@@ -4577,10 +4578,22 @@ fn the_word_format_is_proved_under_the_in_row_registers_alone() {
     assert!(builder.memory_format(MemoryFormat::Words).is_ok());
     let regen = RegenBuilder::new(&program, &[], &max_rows).expect("a regenerator");
     assert!(regen.memory_format(MemoryFormat::Words).is_ok());
-    // Its statement words: its form word, then each family's count.
+    // Its statement words: its form word, then each family's count, then
+    // the call tables' word and their number (none here).
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Words, [0, 0], [1, 2, 3, 4, 5, 6, 7]),
-        vec![block_whir::WORD_MEMORY_WORD, 1, 2, 3, 4, 5, 6, 7]
+        block_whir::fused_statement_words(MemoryFormat::Words, [0, 0], [1, 2, 3, 4, 5, 6, 7], &[]),
+        vec![
+            block_whir::WORD_MEMORY_WORD,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            crate::call_tables::CALL_TABLES_WORD,
+            0
+        ]
     );
     assert_ne!(block_whir::WORD_MEMORY_WORD, block_whir::FUSED_MEMORY_WORD);
 }

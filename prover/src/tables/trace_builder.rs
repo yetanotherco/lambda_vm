@@ -8049,6 +8049,13 @@ pub struct Traces {
     /// `block_whir::WORD_TABLES`' order (chunks of their max_rows); empty
     /// under any other format.
     pub word_tables: [Vec<TraceTable<GoldilocksField, GoldilocksExtension>>; 7],
+    /// The call tables (`crate::call_tables`): each kind the run calls with
+    /// its tables, the kinds in increasing order of id, each with at least
+    /// one table; empty under any other format than the word memory format.
+    pub call_tables: Vec<(
+        crate::call_tables::CallTable,
+        Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
+    )>,
 }
 
 /// Intermediate state from Phase 2: all ops collected from CPU, ready for
@@ -10073,8 +10080,10 @@ impl Traces {
             mem_loads,
             mem_stores,
             word_tables,
+            call_tables,
         } = self;
         word_tables.iter().map(|ts| all(ts)).sum::<usize>()
+            + call_tables.iter().map(|(_, ts)| all(ts)).sum::<usize>()
             + [
                 cpus,
                 lts,
@@ -10276,6 +10285,7 @@ impl Traces {
             mem_loads,
             mem_stores,
             word_tables,
+            call_tables,
             page_configs: _,
             public_output_bytes: _,
             local_to_global: _,
@@ -10376,6 +10386,10 @@ impl Traces {
         for t in is_whs {
             total += (t.num_rows() * IS_WH_COLS) as u64;
         }
+        // A call table at its own table's width.
+        for t in call_tables.iter().flat_map(|(_, ts)| ts) {
+            total += (t.num_rows() * t.main_table.width) as u64;
+        }
         total
     }
 
@@ -10458,6 +10472,7 @@ impl Traces {
             mem_loads,
             mem_stores,
             word_tables,
+            call_tables,
             page_configs: _,
             public_output_bytes: _,
             local_to_global: _,
@@ -10554,6 +10569,12 @@ impl Traces {
         for t in is_whs {
             total += (t.num_rows() * n_is_wh) as u64;
         }
+        for (kind, ts) in call_tables {
+            let n = aux_cols(crate::call_tables::bus_interactions_of(*kind));
+            for t in ts {
+                total += (t.num_rows() * n) as u64;
+            }
+        }
         total
     }
 
@@ -10601,6 +10622,18 @@ impl Traces {
     /// from [`Self::table_counts`], as the fused ones.
     pub fn word_counts(&self) -> [usize; 7] {
         self.word_tables.each_ref().map(Vec::len)
+    }
+
+    /// The call tables the run built, as a block statement states them
+    /// (`crate::call_tables`): `[id, tables]` a kind, in increasing order of
+    /// id. Counted apart from [`Self::table_counts`], as the word ones.
+    pub fn call_counts(&self) -> Vec<[u64; 2]> {
+        let built: Vec<_> = self
+            .call_tables
+            .iter()
+            .map(|(kind, ts)| (*kind, ts.len()))
+            .collect();
+        crate::call_tables::stated_pairs(&built)
     }
 
     /// Extract page configurations from ELF only (deterministic from binary).

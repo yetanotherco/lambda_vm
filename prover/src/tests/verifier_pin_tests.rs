@@ -647,6 +647,7 @@ fn frame_counts(
             groups: &groups,
             fused_memory: fused,
             word_memory: [0; 7],
+            call_tables: &[],
         },
         elf,
         &ProofOptions::default_test_options(),

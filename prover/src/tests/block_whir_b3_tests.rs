@@ -78,7 +78,7 @@ fn the_default_base_is_poseidon1_and_dispatches_as_before() {
     assert!(!ZfFormat::DEFAULT.banner().contains("base="));
     assert_eq!(
         block_statement_tag(&BaseFormat::P1_WHIR),
-        b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2/P1W16/C2".to_vec()
+        b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/P1W16/C2".to_vec()
     );
     let p1 = std::any::type_name::<multilinear::whir_hash::P1Whir>();
     assert_eq!(dispatched(BaseFormat::P1_WHIR).expect("P1"), p1);

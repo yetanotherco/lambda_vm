@@ -505,7 +505,7 @@ const _: () = {
 };
 
 /// The block statement's leading tag under `base`'s geometry:
-/// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2/P1W16/C<h>`, the effective cap:
+/// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/P1W16/C<h>`, the effective cap:
 /// `C0` uncapped (`Off` and `Fixed(0)`), `C<h>` at a fixed height and `Cauto`
 /// under `Auto`, so no two geometries share a tag (REV-P1-JUDGE F2). The hash
 /// part is the block family's (`hash_pin::BLOCK_BASE`, Poseidon1 at width
@@ -514,14 +514,14 @@ const _: () = {
 pub fn block_statement_tag(base: &BaseFormat) -> Vec<u8> {
     #[cfg(test)]
     if P1_TAG_OMITTED.with(std::cell::Cell::get) {
-        return MULTILINEAR_BLOCK_TAG.to_vec();
+        return block_tag_prefix().to_vec();
     }
     // The 7-round BLAKE3 base's binary trees: their cap is the base's own,
     // [`b3_base_cap`], a verifier-side constant, and the tag names it so no
     // two BLAKE3 geometries share a tag either; then its final polynomial's
     // width ([`b3_base_final`], `F0` without one).
     if *base == BaseFormat::B3_WHIR {
-        let mut tag = MULTILINEAR_BLOCK_TAG.to_vec();
+        let mut tag = block_tag_prefix().to_vec();
         tag.extend_from_slice(B3_BASE_TAG_SUFFIX);
         tag.extend_from_slice(format!("/C{}", b3_base_cap()).as_bytes());
         let final_vars = match b3_base_final() {
@@ -536,13 +536,36 @@ pub fn block_statement_tag(base: &BaseFormat) -> Vec<u8> {
         CapPolicy::Fixed(c) => c.to_string(),
         CapPolicy::Auto => "auto".to_string(),
     };
-    let mut tag = MULTILINEAR_BLOCK_TAG.to_vec();
+    let mut tag = block_tag_prefix().to_vec();
     tag.extend_from_slice(format!("/P1W16/C{height}").as_bytes());
     tag
 }
 
+/// The block statement tag's leading part: [`MULTILINEAR_BLOCK_TAG`], or the
+/// tag before the call tables under the test-only
+/// [`STATEMENT_BEFORE_CALL_TABLES`].
+fn block_tag_prefix() -> &'static [u8] {
+    #[cfg(test)]
+    if STATEMENT_BEFORE_CALL_TABLES.with(std::cell::Cell::get) {
+        return b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2";
+    }
+    MULTILINEAR_BLOCK_TAG
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: on this thread, a block statement is the one before the call
+    /// tables: the tag `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2` and, under the
+    /// word memory format, no call-table words after the word counts. A block
+    /// that states no call table then absorbs what a build before them
+    /// absorbs, so it proves that build's bytes (the check across builds that
+    /// the call tables changed nothing else).
+    pub(crate) static STATEMENT_BEFORE_CALL_TABLES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 /// The 7-round BLAKE3 base's statement tag after
-/// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2` (see [`block_statement_tag`]),
+/// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3` (see [`block_statement_tag`]),
 /// before its cap height.
 pub const B3_BASE_TAG_SUFFIX: &[u8] = b"/B3R7";
 
@@ -1030,7 +1053,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// Test only: on this thread, a statement takes the untagged
-    /// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2` (the tag's mutation).
+    /// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3` (the tag's mutation).
     /// Thread-local, so a test that sets it moves no other test's statement.
     pub(crate) static P1_TAG_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -2809,6 +2832,14 @@ pub struct BlockWhirProof<L = ()> {
     /// ([`word_counts_under`]). The last field, so a split or fused proof
     /// archives as before it with these counts after.
     pub word_memory: [u64; 7],
+    /// The call tables the block holds ([`crate::call_tables`]): `[id,
+    /// tables]` a kind, in increasing order of id, after CPU32's tables in
+    /// [`VmAirs::air_refs`] order. Absorbed into the statement after the word
+    /// counts under
+    /// [`MemoryFormat::Words`](crate::tables::fused_memory::MemoryFormat::Words)
+    /// alone; under any other format the verifier refuses a non-empty list
+    /// ([`crate::call_tables::call_tables_under`]).
+    pub call_tables: Vec<[u64; 2]>,
     /// Local lookups' messages ([`LocalPart`]): `()` in today's format, which
     /// archives as nothing, so today's proof keeps its bytes.
     pub local: L,
@@ -4475,11 +4506,14 @@ pub use crate::tables::word_cpu::WORD_TABLES;
 /// was); under the fused format [`FUSED_MEMORY_WORD`] and the MEM_LOAD and
 /// MEM_STORE tables' counts (`fused`, [`BlockWhirProof::fused_memory`]);
 /// under the word format [`WORD_MEMORY_WORD`] and each word family's count
-/// (`words`, [`BlockWhirProof::word_memory`]).
+/// (`words`, [`BlockWhirProof::word_memory`]), then the call tables
+/// (`calls`, [`BlockWhirProof::call_tables`]:
+/// [`crate::call_tables::statement_words`], two words when there are none).
 pub(crate) fn fused_statement_words(
     memory: crate::tables::fused_memory::MemoryFormat,
     fused: [u64; 2],
     words: [u64; 7],
+    calls: &[[u64; 2]],
 ) -> Vec<u64> {
     match memory {
         crate::tables::fused_memory::MemoryFormat::Split => Vec::new(),
@@ -4487,7 +4521,14 @@ pub(crate) fn fused_statement_words(
             vec![FUSED_MEMORY_WORD, fused[0], fused[1]]
         }
         crate::tables::fused_memory::MemoryFormat::Words => {
-            std::iter::once(WORD_MEMORY_WORD).chain(words).collect()
+            #[cfg(test)]
+            if STATEMENT_BEFORE_CALL_TABLES.with(std::cell::Cell::get) {
+                return std::iter::once(WORD_MEMORY_WORD).chain(words).collect();
+            }
+            std::iter::once(WORD_MEMORY_WORD)
+                .chain(words)
+                .chain(crate::call_tables::statement_words(calls))
+                .collect()
         }
     }
 }
@@ -4762,6 +4803,31 @@ pub(crate) fn check_word_heights<'a>(
         ))),
         None => Ok(()),
     }
+}
+
+/// Every call table (a stated kind's, `calls` as the verifier read them) at
+/// most its kind's cap in variables
+/// ([`crate::call_tables::CallCaps::max_vars`]), by name. `tables` pairs each
+/// table's name with its stated height.
+pub(crate) fn check_call_heights<'a>(
+    calls: &[(crate::call_tables::CallTable, usize)],
+    tables: impl IntoIterator<Item = (&'a str, u8)>,
+) -> Result<(), Error> {
+    for (name, num_vars) in tables {
+        let Some((family, _)) = name.split_once('[') else {
+            continue;
+        };
+        let Some(&(kind, _)) = calls.iter().find(|(kind, _)| kind.name() == family) else {
+            continue;
+        };
+        let max_vars = crate::call_tables::caps_of(kind).map_or(0, |caps| caps.max_vars);
+        if usize::from(num_vars) > max_vars {
+            return Err(Error::InvalidTableCounts(format!(
+                "{name} states 2^{num_vars} rows — a block takes at most 2^{max_vars}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6972,6 +7038,8 @@ pub(crate) fn prove_traces(
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
     word_counts_under(format.memory, word_memory)?;
+    let call_tables = traces.call_counts();
+    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
     let runtime_page_ranges = traces.runtime_page_ranges();
     let num_private_input_pages = traces
         .page_configs
@@ -7006,6 +7074,7 @@ pub(crate) fn prove_traces(
             format.page_runs(),
         )?;
     }
+    airs.with_call_tables(proof_options, &calls)?;
     check_page_traces(&airs, traces.pages.len())?;
     check_table_count(airs.air_refs().len())?;
 
@@ -7054,7 +7123,7 @@ pub(crate) fn prove_traces(
             elf_bytes,
             &public_output,
             &table_counts,
-            &fused_statement_words(format.memory, fused_memory, word_memory),
+            &fused_statement_words(format.memory, fused_memory, word_memory, &call_tables),
             num_private_input_pages,
             &runtime_page_ranges,
             &table_num_vars,
@@ -7118,6 +7187,7 @@ pub(crate) fn prove_traces(
                 groups: &groups,
                 fused_memory,
                 word_memory,
+                call_tables: &call_tables,
             },
             &prepared_roots(&prepared),
         );
@@ -7229,6 +7299,7 @@ pub(crate) fn prove_traces(
         commit_ood: proof.3,
         fused_memory,
         word_memory,
+        call_tables,
         local: (),
     })
 }
@@ -8369,6 +8440,7 @@ struct EarlyRest {
     num_private_input_pages: usize,
     fused_memory: [u64; 2],
     word_memory: [u64; 7],
+    call_tables: Vec<[u64; 2]>,
     page_configs: Vec<crate::tables::page::PageConfig>,
 }
 
@@ -8554,6 +8626,7 @@ fn early_statement<H: multilinear::whir_hash::WhirHash>(input: EarlyIn<'_>) -> E
             groups,
             fused_memory: rest.fused_memory,
             word_memory: rest.word_memory,
+            call_tables: rest.call_tables,
         };
         let at = start.elapsed().as_secs_f64();
         observer(statement.view(), &roots);
@@ -8618,7 +8691,10 @@ pub(crate) fn early_differs(
     if early.num_private_input_pages != fin.num_private_input_pages {
         return Some("the private input pages".into());
     }
-    if early.fused_memory != fin.fused_memory || early.word_memory != fin.word_memory {
+    if early.fused_memory != fin.fused_memory
+        || early.word_memory != fin.word_memory
+        || early.call_tables != fin.call_tables
+    {
         return Some("the memory counts".into());
     }
     if early_roots != roots {
@@ -9071,6 +9147,8 @@ struct RestLaid<'a> {
     fused_memory: [u64; 2],
     /// [`BlockWhirProof::word_memory`].
     word_memory: [u64; 7],
+    /// [`BlockWhirProof::call_tables`].
+    call_tables: Vec<[u64; 2]>,
     runtime_page_ranges: Vec<RuntimePageRange>,
     num_private_input_pages: usize,
     public_output: Vec<u8>,
@@ -9121,6 +9199,8 @@ fn lay_out_rest<'a>(
     let words = traces.word_counts();
     let word_memory = words.map(|n| n as u64);
     word_counts_under(format.memory, word_memory)?;
+    let call_tables = traces.call_counts();
+    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
     let runtime_page_ranges = traces.runtime_page_ranges();
     let num_private_input_pages = traces
         .page_configs
@@ -9150,6 +9230,9 @@ fn lay_out_rest<'a>(
         airs.with_fused_memory(opts, fused);
         if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
             built = airs.with_word_memory_at(opts, words, &traces.page_configs, format.page_runs());
+        }
+        if built.is_ok() {
+            built = airs.with_call_tables(opts, &calls);
         }
         airs
     });
@@ -9304,6 +9387,7 @@ fn lay_out_rest<'a>(
         table_counts,
         fused_memory,
         word_memory,
+        call_tables,
         runtime_page_ranges,
         num_private_input_pages,
         public_output,
@@ -9420,6 +9504,9 @@ fn lay_out_rest_streamed<'a>(
     let words = header.word_counts;
     let word_memory = words.map(|n| n as u64);
     word_counts_under(memory, word_memory)?;
+    // The streamed finish builds no call table: no kind's walk and finish has
+    // landed. Each kind's header count arrives with its table.
+    let call_tables: Vec<[u64; 2]> = Vec::new();
     let runtime_page_ranges = header.runtime_page_ranges();
     let num_private_input_pages = header
         .page_configs
@@ -9657,6 +9744,7 @@ fn lay_out_rest_streamed<'a>(
             num_private_input_pages,
             fused_memory,
             word_memory,
+            call_tables: call_tables.clone(),
             page_configs: header.page_configs.clone(),
         });
         marks.push(("early sent", at()));
@@ -9727,6 +9815,7 @@ fn lay_out_rest_streamed<'a>(
         table_counts,
         fused_memory,
         word_memory,
+        call_tables,
         runtime_page_ranges,
         num_private_input_pages,
         public_output: public_output_bytes,
@@ -9773,6 +9862,8 @@ struct Laid {
     fused_memory: [u64; 2],
     /// [`BlockWhirProof::word_memory`].
     word_memory: [u64; 7],
+    /// [`BlockWhirProof::call_tables`].
+    call_tables: Vec<[u64; 2]>,
     runtime_page_ranges: Vec<RuntimePageRange>,
     num_private_input_pages: usize,
     public_output: Vec<u8>,
@@ -11280,6 +11371,7 @@ fn prove_streamed(
                     table_counts,
                     fused_memory,
                     word_memory,
+                    call_tables,
                     runtime_page_ranges,
                     num_private_input_pages,
                     public_output,
@@ -11400,6 +11492,7 @@ fn prove_streamed(
                     table_counts,
                     fused_memory,
                     word_memory,
+                    call_tables,
                     runtime_page_ranges,
                     num_private_input_pages,
                     public_output,
@@ -11770,7 +11863,12 @@ fn prove_streamed(
             elf_bytes,
             &laid.public_output,
             &laid.table_counts,
-            &fused_statement_words(format.memory, laid.fused_memory, laid.word_memory),
+            &fused_statement_words(
+                format.memory,
+                laid.fused_memory,
+                laid.word_memory,
+                &laid.call_tables,
+            ),
             laid.num_private_input_pages,
             &laid.runtime_page_ranges,
             &table_num_vars,
@@ -11792,6 +11890,7 @@ fn prove_streamed(
             groups: &laid.groups,
             fused_memory: laid.fused_memory,
             word_memory: laid.word_memory,
+            call_tables: &laid.call_tables,
         };
         let final_roots = prepared_roots(&prepared);
         if let Some(outcome) = early_outcome {
@@ -12290,6 +12389,7 @@ fn prove_streamed(
             commit_ood,
             fused_memory: laid.fused_memory,
             word_memory: laid.word_memory,
+            call_tables: laid.call_tables,
             local: local_argues,
         })
     })
@@ -12313,7 +12413,12 @@ pub(crate) fn block_statement_bytes(
     for count in statement::table_count_values(statement.table_counts) {
         bytes.extend_from_slice(&count.to_le_bytes());
     }
-    for word in fused_statement_words(memory, statement.fused_memory, statement.word_memory) {
+    for word in fused_statement_words(
+        memory,
+        statement.fused_memory,
+        statement.word_memory,
+        statement.call_tables,
+    ) {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
     bytes.extend_from_slice(&(statement.num_private_input_pages as u64).to_le_bytes());
@@ -12363,7 +12468,12 @@ pub(crate) fn block_statement_calls(
         elf_bytes,
         statement.public_output,
         statement.table_counts,
-        &fused_statement_words(memory, statement.fused_memory, statement.word_memory),
+        &fused_statement_words(
+            memory,
+            statement.fused_memory,
+            statement.word_memory,
+            statement.call_tables,
+        ),
         statement.num_private_input_pages,
         statement.runtime_page_ranges,
         statement.table_num_vars,
@@ -12422,6 +12532,8 @@ pub struct BlockStatement<'a> {
     pub fused_memory: [u64; 2],
     /// [`BlockWhirProof::word_memory`].
     pub word_memory: [u64; 7],
+    /// [`BlockWhirProof::call_tables`].
+    pub call_tables: &'a [[u64; 2]],
 }
 
 /// A [`BlockStatement`] owned: what a statement observer keeps
@@ -12436,6 +12548,7 @@ pub struct OwnedBlockStatement {
     pub groups: Vec<Vec<u32>>,
     pub fused_memory: [u64; 2],
     pub word_memory: [u64; 7],
+    pub call_tables: Vec<[u64; 2]>,
 }
 
 impl OwnedBlockStatement {
@@ -12449,6 +12562,7 @@ impl OwnedBlockStatement {
             groups: &self.groups,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: &self.call_tables,
         }
     }
 }
@@ -12464,6 +12578,7 @@ impl BlockStatement<'_> {
             groups: self.groups.to_vec(),
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: self.call_tables.to_vec(),
         }
     }
 }
@@ -12484,6 +12599,7 @@ impl<L> BlockWhirProof<L> {
             commit_ood: self.commit_ood,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: self.call_tables,
             local,
         }
     }
@@ -12499,6 +12615,7 @@ impl<L> BlockWhirProof<L> {
             groups: &self.groups,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: &self.call_tables,
         }
     }
 }
@@ -12567,6 +12684,10 @@ pub(crate) fn block_frame(
     // Under the word memory format no table of a chip it takes no call of
     // (IS_WH, BLAKE3, ECSM, HINT).
     chip_tables_under(format.memory, statement.table_counts, statement.word_memory)?;
+    // The call tables: under the word memory format only kinds this build
+    // knows and whose table has landed, in increasing order, each under its
+    // cap; under any other format none.
+    let calls = crate::call_tables::call_tables_under(format.memory, statement.call_tables)?;
     let num_tables = statement.table_num_vars.len();
     // Every table but the page tables, from the statement's counts.
     let Some(other_tables) = statement
@@ -12576,6 +12697,7 @@ pub(crate) fn block_frame(
         .and_then(|t| t.checked_add(fused[0]))
         .and_then(|t| t.checked_add(fused[1]))
         .and_then(|t| words.iter().try_fold(t, |t, &n| t.checked_add(n)))
+        .and_then(|t| calls.iter().try_fold(t, |t, &(_, n)| t.checked_add(n)))
     else {
         return Err(Error::InvalidTableCounts(
             "the table counts do not sum to a usize".to_string(),
@@ -12646,6 +12768,7 @@ pub(crate) fn block_frame(
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(proof_options, words, &page_configs, format.page_runs())?;
     }
+    airs.with_call_tables(proof_options, &calls)?;
     airs.with_local_bytes(proof_options, local_count);
     // The CPU heights were read at `cpu_proof_start`: the tables must be there.
     airs.check_cpu_position(statement.table_counts)?;
@@ -12672,6 +12795,14 @@ pub(crate) fn block_frame(
     }
     // Every word table at most the block's chunk.
     check_word_heights(
+        air_refs
+            .iter()
+            .zip(statement.table_num_vars)
+            .map(|(air, &num_vars)| (air.name(), num_vars)),
+    )?;
+    // Every call table at most its kind's cap.
+    check_call_heights(
+        &calls,
         air_refs
             .iter()
             .zip(statement.table_num_vars)
@@ -13007,7 +13138,12 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             elf_bytes,
             &proof.public_output,
             &proof.table_counts,
-            &fused_statement_words(format.memory, proof.fused_memory, proof.word_memory),
+            &fused_statement_words(
+                format.memory,
+                proof.fused_memory,
+                proof.word_memory,
+                &proof.call_tables,
+            ),
             proof.num_private_input_pages,
             &proof.runtime_page_ranges,
             &proof.table_num_vars,

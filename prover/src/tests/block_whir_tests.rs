@@ -137,14 +137,32 @@ pub(super) fn before_fused_pair<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> 
     Some(before)
 }
 
-/// A split or fused proof's archived bytes without its last field, the word
-/// counts: the 56 bytes of `[0; 7]` its archive ends with
-/// (`word_memory_block_tests` checks the rest is the archive of the proof
-/// before the field); `None` for a word proof.
+/// The bytes of a proof's archive its last field takes, the call tables'
+/// list head ([`BlockWhirProof::call_tables`]; a list's items sit before the
+/// root, and a proof that states no call table has none).
+pub(super) const CALL_HEAD_BYTES: usize =
+    std::mem::size_of::<<Vec<[u64; 2]> as rkyv::Archive>::Archived>();
+
+/// A proof's archived bytes without its last field, the call tables' list
+/// head, for a proof that states no call table; `None` for one that states
+/// some.
+pub(super) fn before_call_tables<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> Option<&'a [u8]> {
+    proof
+        .call_tables
+        .is_empty()
+        .then(|| &bytes[..bytes.len() - CALL_HEAD_BYTES])
+}
+
+/// A split or fused proof's archived bytes without its word counts and the
+/// call tables' head after them: the 56 bytes of `[0; 7]` its archive ends
+/// with before that head (`word_memory_block_tests` checks the rest is the
+/// archive of the proof before the field); `None` for a word proof or one
+/// that states a call table.
 pub(super) fn before_word_counts<'a>(proof: &BlockWhirProof, bytes: &'a [u8]) -> Option<&'a [u8]> {
     if proof.word_memory != [0; 7] {
         return None;
     }
+    let bytes = before_call_tables(proof, bytes)?;
     let (before, counts) = bytes.split_at(bytes.len() - 56);
     assert_eq!(counts, &[0u8; 56], "the archive ends with the word counts");
     Some(before)

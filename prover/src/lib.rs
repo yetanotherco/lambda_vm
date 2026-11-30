@@ -17,6 +17,7 @@ pub mod alloc_purge;
 pub mod base_only;
 #[cfg(feature = "parallel")]
 pub mod block_whir;
+pub mod call_tables;
 pub mod constraints;
 pub mod continuation;
 #[cfg(feature = "debug-checks")]
@@ -849,6 +850,11 @@ pub(crate) struct VmAirs {
     /// a family in [`crate::tables::word_cpu::WORD_TABLES`]' order; none under any
     /// other format, and none in any proof but a block's.
     pub word_tables: [Vec<VmAir>; 7],
+    /// The block's call tables ([`Self::with_call_tables`]): each stated kind's
+    /// tables, the kinds in increasing order of id, after CPU32's and before
+    /// the LOCAL_BYTES tables in [`Self::air_refs`] order; none outside the
+    /// word memory format.
+    pub call_tables: Vec<VmAir>,
 }
 
 /// What REGISTER is preprocessed against: the commitment **and** the two public
@@ -1099,7 +1105,8 @@ impl VmAirs {
                 self.cpu32s.len(),
                 self.mem_loads.len(),
                 self.mem_stores.len(),
-                self.word_tables.iter().map(Vec::len).sum::<usize>()
+                self.word_tables.iter().map(Vec::len).sum::<usize>(),
+                self.call_tables.len()
             ],
             [
                 traces.cpus.len(),
@@ -1127,7 +1134,12 @@ impl VmAirs {
                 traces.cpu32s.len(),
                 traces.mem_loads.len(),
                 traces.mem_stores.len(),
-                traces.word_tables.iter().map(Vec::len).sum::<usize>()
+                traces.word_tables.iter().map(Vec::len).sum::<usize>(),
+                traces
+                    .call_tables
+                    .iter()
+                    .map(|(_, t)| t.len())
+                    .sum::<usize>()
             ],
             "AIR set and traces disagree on table counts",
         );
@@ -1247,6 +1259,16 @@ impl VmAirs {
             }
         }
         for (air, trace) in self.cpu32s.iter().zip(traces.cpu32s.iter_mut()) {
+            pairs.push((air.as_ref(), trace, &()));
+        }
+        // The call tables after CPU32's, in both orders: each kind's tables, the
+        // kinds in increasing order of id (`Traces::call_tables` holds them so).
+        for (air, trace) in self.call_tables.iter().zip(
+            traces
+                .call_tables
+                .iter_mut()
+                .flat_map(|(_, t)| t.iter_mut()),
+        ) {
             pairs.push((air.as_ref(), trace, &()));
         }
 
@@ -1389,6 +1411,9 @@ impl VmAirs {
             refs.push(air.as_ref());
         }
         for air in &self.cpu32s {
+            refs.push(air.as_ref());
+        }
+        for air in &self.call_tables {
             refs.push(air.as_ref());
         }
         for air in &self.local_bytes {
@@ -1764,7 +1789,29 @@ impl VmAirs {
             mem_loads: Vec::new(),
             mem_stores: Vec::new(),
             word_tables: std::array::from_fn(|_| Vec::new()),
+            call_tables: Vec::new(),
         }
+    }
+
+    /// The call tables `tables` states (the verifier's reading of a statement,
+    /// [`call_tables::call_tables_under`]: kinds in increasing order of id),
+    /// each kind's tables named `<NAME>[i]`, after CPU32's in
+    /// [`Self::air_refs`] order. Refuses a kind whose table has not landed in
+    /// this build, which the reading has already refused.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn with_call_tables(
+        &mut self,
+        opts: &ProofOptions,
+        tables: &[(call_tables::CallTable, usize)],
+    ) -> Result<(), Error> {
+        let mut airs = Vec::new();
+        for &(kind, count) in tables {
+            for i in 0..count {
+                airs.push(call_tables::call_table_air(kind, i, opts)?);
+            }
+        }
+        self.call_tables = airs;
+        Ok(())
     }
 
     /// The block format's `count` LOCAL_BYTES tables, named `LOCAL_BYTES[j]`,

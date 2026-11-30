@@ -80,9 +80,9 @@ fn the_fused_pair_is_read_under_the_verifiers_format() {
 /// counts right after the table counts.
 #[test]
 fn only_the_fused_format_absorbs_its_pair() {
-    assert!(block_whir::fused_statement_words(MemoryFormat::Split, [3, 4], [0; 7]).is_empty());
+    assert!(block_whir::fused_statement_words(MemoryFormat::Split, [3, 4], [0; 7], &[]).is_empty());
     assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Fused, [3, 4], [0; 7]),
+        block_whir::fused_statement_words(MemoryFormat::Fused, [3, 4], [0; 7], &[]),
         vec![block_whir::FUSED_MEMORY_WORD, 3, 4]
     );
     assert_eq!(
@@ -417,8 +417,9 @@ impl BeforeFused {
 }
 
 /// ★ A split proof's bytes are the format's before the fused pair, then the
-/// pair, then the word counts: the struct before the pair archives to exactly
-/// the split proof's bytes but its last 72, the pair `[0, 0]` (sixteen bytes)
+/// pair, then the word counts, then the call tables' list head: the struct
+/// before the pair archives to exactly the split proof's bytes before that
+/// head but their last 72, the pair `[0, 0]` (sixteen bytes)
 /// and the word format's seven counts, zero (56). So the bytes a pre-format
 /// binary proves are compared as this prefix, and a byte moved in any earlier
 /// field moves the prefix (the check's mutant: one flipped byte of a group
@@ -429,7 +430,10 @@ fn a_split_proof_is_the_bytes_before_the_fused_pair_then_the_pair() {
     let proof = prove(&elf, &split());
     assert_eq!(proof.fused_memory, [0, 0]);
     assert_eq!(proof.word_memory, [0; 7]);
-    let now = rkyv::to_bytes::<rkyv::rancor::Error>(&proof).expect("serialize");
+    // The call tables' list head ends the archive after the word counts.
+    let all = rkyv::to_bytes::<rkyv::rancor::Error>(&proof).expect("serialize");
+    let now = crate::tests::block_whir_tests::before_call_tables(&proof, &all)
+        .expect("no call table stated");
     let before =
         rkyv::to_bytes::<rkyv::rancor::Error>(&BeforeFused::of(&proof)).expect("serialize");
     assert_eq!(

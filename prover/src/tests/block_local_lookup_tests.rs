@@ -271,6 +271,7 @@ struct BeforeLocal {
     commit_ood: Vec<math::field::element::FieldElement<crate::test_utils::E>>,
     fused_memory: [u64; 2],
     word_memory: [u64; 7],
+    call_tables: Vec<[u64; 2]>,
 }
 
 /// Today's proof (`local: ()`) archives byte for byte as the proof before
@@ -293,6 +294,7 @@ fn todays_proof_archives_as_before_the_local_field() {
         commit_ood: todays.commit_ood.clone(),
         fused_memory: todays.fused_memory,
         word_memory: todays.word_memory,
+        call_tables: todays.call_tables.clone(),
     };
     let now = rkyv::to_bytes::<rkyv::rancor::Error>(&todays).expect("serialize");
     let then = rkyv::to_bytes::<rkyv::rancor::Error>(&before).expect("serialize");

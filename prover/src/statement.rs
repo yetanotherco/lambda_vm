@@ -366,9 +366,12 @@ pub(crate) const MULTILINEAR_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_STATEMENT_V3";
 /// The block prover's statement tag (`crate::block_whir`): the monolithic
 /// multilinear statement, proved in groups on forks of one transcript. Distinct
 /// from [`MULTILINEAR_TAG`] so a block proof is never read as a monolithic one.
-/// V2: the count list gained `is_wh`.
+/// V2: the count list gained `is_wh`. V3: under the word memory format the
+/// statement states its call tables after the word counts
+/// (`crate::call_tables`); the tag moves under every memory format, so no
+/// statement of this encoding shares a prefix with one before it.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) const MULTILINEAR_BLOCK_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V2";
+pub(crate) const MULTILINEAR_BLOCK_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3";
 
 /// Continuation domain tags. Distinct from the monolithic `DOMAIN_TAG` so a
 /// monolithic proof and a continuation proof can never share a transcript prefix.

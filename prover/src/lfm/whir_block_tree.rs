@@ -4014,8 +4014,10 @@ const PROOF_MAGIC: [u8; 8] = *b"LVMBLKTR";
 /// carries its commitment-time answers. 4: every block proof file (the tree's
 /// top file, the compressed file and its compact and dedup twins) ends in the
 /// statement's fused and word tables' counts, under every memory format, the
-/// split one included; one constant names that layout for all of them.
-const PROOF_VERSION: u32 = 4;
+/// split one included; one constant names that layout for all of them. 5:
+/// every block proof file ends in the statement's call tables after them
+/// (`crate::call_tables`), empty under every format but the word one.
+const PROOF_VERSION: u32 = 5;
 
 /// The bytes version 4 added at the end of every block proof file's root: the
 /// memory counts, `fused_memory: [u64; 2]` then `word_memory: [u64; 7]`. A
@@ -4026,22 +4028,28 @@ const PROOF_VERSION: u32 = 4;
 /// opens with the magic and the archive check refuses such a file unnamed.
 const COUNTS_BYTES: usize = 72;
 
+/// The bytes version 5 added at the end of every block proof file's root: the
+/// call tables' list head, `call_tables: Vec<[u64; 2]>` (its pairs sit before
+/// the root, as every list's do). A version-4 file's root is this much
+/// shorter, and a version-3 file's [`COUNTS_BYTES`] shorter again.
+const CALLS_BYTES: usize = size_of::<<Vec<[u64; 2]> as rkyv::Archive>::Archived>();
+
 /// The layout version a block proof file states, read before the file is
 /// checked as this build's layout: the magic and the version word open its
-/// root, which ends the file and is `root` bytes long under this layout and
-/// [`COUNTS_BYTES`] fewer under the last version-3 layout. `None` when neither
-/// place opens with the magic (any other shape, an earlier version-3 tree
-/// file among them); the archive check then refuses the file.
+/// root, which ends the file and is `root` bytes long under this layout,
+/// [`CALLS_BYTES`] fewer under the version-4 layout and [`COUNTS_BYTES`] fewer
+/// again under the last version-3 layout. `None` when no such place opens with
+/// the magic (any other shape, an earlier version-3 tree file among them); the
+/// archive check then refuses the file.
 fn stated_version(bytes: &[u8], root: usize) -> Option<u32> {
-    [Some(root), root.checked_sub(COUNTS_BYTES)]
-        .into_iter()
-        .flatten()
-        .find_map(|size| {
-            let at = bytes.len().checked_sub(size)?;
-            let head = bytes.get(at..at.checked_add(12)?)?;
-            (head[..8] == PROOF_MAGIC)
-                .then(|| u32::from_le_bytes([head[8], head[9], head[10], head[11]]))
-        })
+    let v4 = root.checked_sub(CALLS_BYTES);
+    let v3 = v4.and_then(|r| r.checked_sub(COUNTS_BYTES));
+    [Some(root), v4, v3].into_iter().flatten().find_map(|size| {
+        let at = bytes.len().checked_sub(size)?;
+        let head = bytes.get(at..at.checked_add(12)?)?;
+        (head[..8] == PROOF_MAGIC)
+            .then(|| u32::from_le_bytes([head[8], head[9], head[10], head[11]]))
+    })
 }
 
 /// Refuses, naming both versions, a block proof file that states a layout
@@ -4090,6 +4098,7 @@ pub struct WhirBlockTreeProof {
     pub top_public_words: Vec<(u32, LfmWord)>,
     pub fused_memory: [u64; 2],
     pub word_memory: [u64; 7],
+    pub call_tables: Vec<[u64; 2]>,
 }
 
 impl WhirBlockTreeProof {
@@ -4109,6 +4118,7 @@ impl WhirBlockTreeProof {
             top_public_words: top.public_words,
             fused_memory: statement.fused_memory,
             word_memory: statement.word_memory,
+            call_tables: statement.call_tables,
         }
     }
 
@@ -4123,6 +4133,7 @@ impl WhirBlockTreeProof {
             groups: &self.groups,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: &self.call_tables,
         }
     }
 
@@ -4600,10 +4611,11 @@ pub struct WhirBlockCompressedProof {
     pub num_private_input_pages: usize,
     pub groups: Vec<Vec<u32>>,
     pub compressed: super::wlfm::WlfmProof,
-    /// The statement's fused and word tables' counts, as
+    /// The statement's fused and word tables' counts and its call tables, as
     /// [`WhirBlockTreeProof`]'s.
     pub fused_memory: [u64; 2],
     pub word_memory: [u64; 7],
+    pub call_tables: Vec<[u64; 2]>,
 }
 
 impl WhirBlockCompressedProof {
@@ -4632,6 +4644,7 @@ impl WhirBlockCompressedProof {
             compressed: c1,
             fused_memory: statement.fused_memory,
             word_memory: statement.word_memory,
+            call_tables: statement.call_tables,
         }
     }
 
@@ -4659,6 +4672,7 @@ impl WhirBlockCompressedProof {
             compressed: c2,
             fused_memory: statement.fused_memory,
             word_memory: statement.word_memory,
+            call_tables: statement.call_tables,
         })
     }
 
@@ -4682,6 +4696,7 @@ impl WhirBlockCompressedProof {
             compressed: c1,
             fused_memory: statement.fused_memory,
             word_memory: statement.word_memory,
+            call_tables: statement.call_tables,
         })
     }
 
@@ -4696,6 +4711,7 @@ impl WhirBlockCompressedProof {
             groups: &self.groups,
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: &self.call_tables,
         }
     }
 
@@ -4769,6 +4785,7 @@ impl WhirBlockCompressedProof {
             compact: super::wire::encode_as(&self.compressed, wire).unwrap_or_default(),
             fused_memory: self.fused_memory,
             word_memory: self.word_memory,
+            call_tables: self.call_tables.clone(),
         };
         rkyv::to_bytes::<rkyv::rancor::Error>(&file).map_err(|e| format!("serialize: {e}"))
     }
@@ -4816,6 +4833,7 @@ impl WhirBlockCompressedProof {
             },
             fused_memory: file.fused_memory,
             word_memory: file.word_memory,
+            call_tables: file.call_tables,
         })
     }
 }
@@ -4834,7 +4852,7 @@ pub const PIPELINE_WHIR_COMPRESSED_COMPACT_EVALUATED_FINAL: u8 = 9;
 
 /// The compact file: [`WhirBlockCompressedProof`]'s statement fields, rkyv as
 /// there, and C1's proof as [`super::wire`] bytes; the fused and word tables'
-/// counts last, as there.
+/// counts and the call tables last, as there.
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct WhirBlockCompactFile {
     magic: [u8; 8],
@@ -4849,6 +4867,7 @@ struct WhirBlockCompactFile {
     compact: Vec<u8>,
     fused_memory: [u64; 2],
     word_memory: [u64; 7],
+    call_tables: Vec<[u64; 2]>,
 }
 
 /// A compact compressed file verified under `levers` once it carries `tag`:
@@ -5574,6 +5593,7 @@ mod tests {
             groups: vec![vec![0, 2], vec![1]],
             fused_memory: [0, 0],
             word_memory: [0; 7],
+            call_tables: Vec::new(),
         };
         let words: Vec<(u32, LfmWord)> = (0..3u32)
             .map(|i| (i, [crate::tables::types::FE::from(u64::from(i) + 7); 4]))
@@ -5839,33 +5859,243 @@ mod tests {
         out
     }
 
+    /// [`WhirBlockTreeProof`] as it was before the call tables (version 4):
+    /// every field but the last, in their order.
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct TreeFileBeforeCalls {
+        magic: [u8; 8],
+        version: u32,
+        pipeline: u8,
+        table_num_vars: Vec<u8>,
+        runtime_page_ranges: Vec<crate::RuntimePageRange>,
+        table_counts: crate::TableCounts,
+        public_output: Vec<u8>,
+        num_private_input_pages: usize,
+        groups: Vec<Vec<u32>>,
+        top_proof: super::super::proof::LfmStarkProof,
+        top_public_words: Vec<(u32, LfmWord)>,
+        fused_memory: [u64; 2],
+        word_memory: [u64; 7],
+    }
+
+    /// [`WhirBlockCompressedProof`] as it was before the call tables.
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct CompressedFileBeforeCalls {
+        magic: [u8; 8],
+        version: u32,
+        pipeline: u8,
+        table_num_vars: Vec<u8>,
+        runtime_page_ranges: Vec<crate::RuntimePageRange>,
+        table_counts: crate::TableCounts,
+        public_output: Vec<u8>,
+        num_private_input_pages: usize,
+        groups: Vec<Vec<u32>>,
+        compressed: super::super::wlfm::WlfmProof,
+        fused_memory: [u64; 2],
+        word_memory: [u64; 7],
+    }
+
+    /// The compact twin's file as it was before the call tables.
+    #[derive(rkyv::Archive, rkyv::Serialize)]
+    struct CompactFileBeforeCalls {
+        magic: [u8; 8],
+        version: u32,
+        pipeline: u8,
+        table_num_vars: Vec<u8>,
+        runtime_page_ranges: Vec<crate::RuntimePageRange>,
+        table_counts: crate::TableCounts,
+        public_output: Vec<u8>,
+        num_private_input_pages: usize,
+        groups: Vec<Vec<u32>>,
+        compact: Vec<u8>,
+        fused_memory: [u64; 2],
+        word_memory: [u64; 7],
+    }
+
+    fn tree_before_calls(p: &WhirBlockTreeProof) -> Vec<u8> {
+        let before = TreeFileBeforeCalls {
+            magic: p.magic,
+            version: p.version,
+            pipeline: p.pipeline,
+            table_num_vars: p.table_num_vars.clone(),
+            runtime_page_ranges: p.runtime_page_ranges.clone(),
+            table_counts: p.table_counts.clone(),
+            public_output: p.public_output.clone(),
+            num_private_input_pages: p.num_private_input_pages,
+            groups: p.groups.clone(),
+            top_proof: p.top_proof.clone(),
+            top_public_words: p.top_public_words.clone(),
+            fused_memory: p.fused_memory,
+            word_memory: p.word_memory,
+        };
+        rkyv::to_bytes::<rkyv::rancor::Error>(&before)
+            .expect("serializes")
+            .to_vec()
+    }
+
+    fn compressed_before_calls(p: &WhirBlockCompressedProof) -> Vec<u8> {
+        let before = CompressedFileBeforeCalls {
+            magic: p.magic,
+            version: p.version,
+            pipeline: p.pipeline,
+            table_num_vars: p.table_num_vars.clone(),
+            runtime_page_ranges: p.runtime_page_ranges.clone(),
+            table_counts: p.table_counts.clone(),
+            public_output: p.public_output.clone(),
+            num_private_input_pages: p.num_private_input_pages,
+            groups: p.groups.clone(),
+            compressed: p.compressed.clone(),
+            fused_memory: p.fused_memory,
+            word_memory: p.word_memory,
+        };
+        rkyv::to_bytes::<rkyv::rancor::Error>(&before)
+            .expect("serializes")
+            .to_vec()
+    }
+
+    fn compact_before_calls(
+        p: &WhirBlockCompressedProof,
+        wire: super::super::wire::WireFormat,
+    ) -> Vec<u8> {
+        use super::super::wire::WireFormat;
+        let pipeline = match wire {
+            WireFormat::Compact => compact_twin(p.pipeline),
+            WireFormat::Dedup => dedup_twin(p.pipeline),
+            WireFormat::Rkyv => Some(p.pipeline),
+        }
+        .expect("a twin");
+        let before = CompactFileBeforeCalls {
+            magic: p.magic,
+            version: p.version,
+            pipeline,
+            table_num_vars: p.table_num_vars.clone(),
+            runtime_page_ranges: p.runtime_page_ranges.clone(),
+            table_counts: p.table_counts.clone(),
+            public_output: p.public_output.clone(),
+            num_private_input_pages: p.num_private_input_pages,
+            groups: p.groups.clone(),
+            compact: super::super::wire::encode_as(&p.compressed, wire).unwrap_or_default(),
+            fused_memory: p.fused_memory,
+            word_memory: p.word_memory,
+        };
+        rkyv::to_bytes::<rkyv::rancor::Error>(&before)
+            .expect("serializes")
+            .to_vec()
+    }
+
+    /// ★ A version-4 file (the layout before the call tables, stating version
+    /// 4) is refused by every reader of this build with an error that names
+    /// both versions, before the archive check would refuse it for its shape
+    /// alone: the tree's top file, the compressed file, and its compact and
+    /// dedup twins. The old layout's root is [`CALLS_BYTES`] shorter than this
+    /// one's (pinned here, per file).
+    #[test]
+    fn a_version_4_file_is_refused_naming_both_versions() {
+        use super::super::wire::WireFormat;
+        use std::mem::size_of;
+        assert_eq!(PROOF_VERSION, 5);
+        let want = "block proof file version 4, this build reads 5";
+        assert_eq!(
+            size_of::<ArchivedTreeFileBeforeCalls>() + CALLS_BYTES,
+            size_of::<ArchivedWhirBlockTreeProof>(),
+            "the tree file's root grew by the call tables' head alone"
+        );
+        assert_eq!(
+            size_of::<ArchivedCompressedFileBeforeCalls>() + CALLS_BYTES,
+            size_of::<ArchivedWhirBlockCompressedProof>(),
+            "the compressed file's root grew by the call tables' head alone"
+        );
+        assert_eq!(
+            size_of::<ArchivedCompactFileBeforeCalls>() + CALLS_BYTES,
+            size_of::<ArchivedWhirBlockCompactFile>(),
+            "the compact file's root grew by the call tables' head alone"
+        );
+
+        let root = size_of::<ArchivedWhirBlockTreeProof>();
+        let mut v4 = synthetic_proof();
+        v4.version = 4;
+        let old = aligned(&tree_before_calls(&v4));
+        assert_eq!(stated_version(&old, root), Some(4));
+        let why = WhirBlockTreeProof::from_bytes(&old)
+            .err()
+            .expect("a version-4 tree file");
+        assert_eq!(why, want, "the tree file");
+
+        let mut v4 = synthetic_compressed();
+        v4.version = 4;
+        let old = aligned(&compressed_before_calls(&v4));
+        let why = WhirBlockCompressedProof::from_bytes(&old)
+            .err()
+            .expect("a version-4 compressed file");
+        assert_eq!(why, want, "the compressed file");
+        for wire in [WireFormat::Compact, WireFormat::Dedup] {
+            let old = aligned(&compact_before_calls(&v4, wire));
+            let why = WhirBlockCompressedProof::from_compact_bytes(&old)
+                .err()
+                .unwrap_or_else(|| panic!("a version-4 {wire:?} file"));
+            assert_eq!(why, want, "the {wire:?} file");
+        }
+    }
+
+    /// ★ A block's call tables ride in every file and read back: the tree's
+    /// top file, the compressed file and its compact and dedup twins, each
+    /// with a stated list of two kinds. A file of a block that states none
+    /// carries the empty list.
+    #[test]
+    fn the_call_tables_ride_in_every_file() {
+        use super::super::wire::WireFormat;
+        let calls = vec![[1u64, 2], [5, 1]];
+        assert!(
+            synthetic_proof().call_tables.is_empty(),
+            "a block that states none"
+        );
+        let mut tree = synthetic_proof();
+        tree.call_tables = calls.clone();
+        let back = WhirBlockTreeProof::from_bytes(&tree.to_bytes().expect("serializes"))
+            .expect("reads back");
+        assert_eq!(back.statement().call_tables, &calls[..]);
+        let compressed = WhirBlockCompressedProof::new(
+            back.statement().to_owned(),
+            synthetic_compressed().compressed,
+        );
+        let back =
+            WhirBlockCompressedProof::from_bytes(&compressed.to_bytes().expect("serializes"))
+                .expect("reads back");
+        assert_eq!(back.statement().call_tables, &calls[..]);
+        for wire in [WireFormat::Compact, WireFormat::Dedup] {
+            let bytes = compressed.to_wire_bytes(wire).expect("serializes");
+            let back = WhirBlockCompressedProof::from_compact_bytes(&bytes).expect("reads back");
+            assert_eq!(back.statement().call_tables, &calls[..], "{wire:?}");
+        }
+    }
+
     /// ★ A version-3 file (the layout before the memory counts, stating
     /// version 3) is refused by every reader of this build with an error that
     /// names both versions, before the archive check would refuse it for its
     /// shape alone: the tree's top file, the compressed file, and its compact
-    /// and dedup twins. The old layout's root is [`COUNTS_BYTES`] shorter than
-    /// this one's (pinned here, per file), and a file this build writes states
-    /// [`PROOF_VERSION`] where its readers look.
+    /// and dedup twins. The old layout's root is [`COUNTS_BYTES`] and
+    /// [`CALLS_BYTES`] shorter than this one's (pinned here, per file), and a
+    /// file this build writes states [`PROOF_VERSION`] where its readers look.
     #[test]
     fn a_version_3_file_is_refused_naming_both_versions() {
         use super::super::wire::WireFormat;
         use std::mem::size_of;
-        assert_eq!(PROOF_VERSION, 4);
-        let want = "block proof file version 3, this build reads 4";
+        assert_eq!(PROOF_VERSION, 5);
+        let want = "block proof file version 3, this build reads 5";
         assert_eq!(
-            size_of::<ArchivedTreeFileBeforeCounts>() + COUNTS_BYTES,
+            size_of::<ArchivedTreeFileBeforeCounts>() + COUNTS_BYTES + CALLS_BYTES,
             size_of::<ArchivedWhirBlockTreeProof>(),
-            "the tree file's root grew by the counts alone"
+            "the tree file's root grew by the counts and the call tables' head alone"
         );
         assert_eq!(
-            size_of::<ArchivedCompressedFileBeforeCounts>() + COUNTS_BYTES,
+            size_of::<ArchivedCompressedFileBeforeCounts>() + COUNTS_BYTES + CALLS_BYTES,
             size_of::<ArchivedWhirBlockCompressedProof>(),
-            "the compressed file's root grew by the counts alone"
+            "the compressed file's root grew by the counts and the call tables' head alone"
         );
         assert_eq!(
-            size_of::<ArchivedCompactFileBeforeCounts>() + COUNTS_BYTES,
+            size_of::<ArchivedCompactFileBeforeCounts>() + COUNTS_BYTES + CALLS_BYTES,
             size_of::<ArchivedWhirBlockCompactFile>(),
-            "the compact file's root grew by the counts alone"
+            "the compact file's root grew by the counts and the call tables' head alone"
         );
 
         let tree = synthetic_proof();
@@ -5909,14 +6139,14 @@ mod tests {
 
     /// ★ A file of this layout that states another version is refused naming
     /// both, by the early check and not only by the one after the archive is
-    /// read: a version-4 tree file restated as version 3, and as version 5.
+    /// read: a version-5 tree file restated as version 4, and as version 6.
     /// The check reads the stated version only; a file it lets through is
     /// still checked whole as this layout.
     #[test]
     fn a_file_of_this_layout_stating_another_version_is_refused_naming_both() {
         use std::mem::size_of;
         let root = size_of::<ArchivedWhirBlockTreeProof>();
-        for other in [3u32, 5] {
+        for other in [4u32, 6] {
             let mut tree = synthetic_proof();
             tree.version = other;
             let bytes = tree.to_bytes().expect("serializes");
@@ -5924,12 +6154,12 @@ mod tests {
             assert_eq!(
                 check_stated_version(&bytes, root),
                 Err(format!(
-                    "block proof file version {other}, this build reads 4"
+                    "block proof file version {other}, this build reads 5"
                 ))
             );
             assert_eq!(
                 WhirBlockTreeProof::from_bytes(&bytes).err().as_deref(),
-                Some(format!("block proof file version {other}, this build reads 4").as_str())
+                Some(format!("block proof file version {other}, this build reads 5").as_str())
             );
         }
         // Bytes that open no root with the magic state no version; the
@@ -5938,20 +6168,21 @@ mod tests {
         assert_eq!(stated_version(&[], root), None);
     }
 
-    /// ★ The memory counts are each file's last 72 bytes. A split block's file
-    /// (the tree's top file, the compressed file, and its compact and dedup
-    /// twins) is the bytes the file was before the counts (every earlier
-    /// field, in its order), then 72 zero bytes; a byte moved in an earlier
-    /// field moves that prefix (the check's mutant: one flipped group index).
-    /// A word block's files end in its counts and read them back. A file
-    /// written before the counts (those bytes alone) is refused by its reader:
-    /// it is never read as a split file of the new layout.
+    /// ★ The memory counts are each version-4 file's last 72 bytes (version 5
+    /// puts the call tables after them). A split block's version-4 file (the
+    /// tree's top file, the compressed file, and its compact and dedup twins)
+    /// is the bytes the file was before the counts (every earlier field, in
+    /// its order), then 72 zero bytes; a byte moved in an earlier field moves
+    /// that prefix (the check's mutant: one flipped group index). A word
+    /// block's files end in its counts and read them back. A file written
+    /// before the counts (those bytes alone) is refused by its reader: it is
+    /// never read as a split file of the new layout.
     #[test]
     fn the_memory_counts_are_each_files_last_bytes() {
         use super::super::wire::WireFormat;
         let mut counts = [0u64; 9];
         let split = synthetic_proof();
-        let new = split.to_bytes().expect("serializes");
+        let new = tree_before_calls(&split);
         let old = tree_before(&split, false);
         holds_prefix_then_counts("tree file", &old, &new, &counts);
         assert_ne!(
@@ -5964,13 +6195,13 @@ mod tests {
             "a tree file written before the counts is refused"
         );
         let compressed = synthetic_compressed();
-        let new = compressed.to_bytes().expect("serializes");
+        let new = compressed_before_calls(&compressed);
         let old = compressed_before(&compressed, false);
         holds_prefix_then_counts("compressed file", &old, &new, &counts);
         assert_ne!(&new[..old.len()], &compressed_before(&compressed, true)[..]);
         assert!(WhirBlockCompressedProof::from_bytes(&aligned(&old)).is_err());
         for wire in [WireFormat::Compact, WireFormat::Dedup] {
-            let new = compressed.to_wire_bytes(wire).expect("serializes");
+            let new = compact_before_calls(&compressed, wire);
             let old = compact_before(&compressed, wire);
             holds_prefix_then_counts(&format!("{wire:?} file"), &old, &new, &counts);
             assert!(WhirBlockCompressedProof::from_compact_bytes(&aligned(&old)).is_err());
@@ -5982,22 +6213,28 @@ mod tests {
         counts[2..].copy_from_slice(&words);
         let mut tree = synthetic_proof();
         (tree.fused_memory, tree.word_memory) = (fused, words);
-        let new = tree.to_bytes().expect("serializes");
-        holds_prefix_then_counts("word tree file", &tree_before(&tree, false), &new, &counts);
-        let back = WhirBlockTreeProof::from_bytes(&new).expect("reads back");
+        holds_prefix_then_counts(
+            "word tree file",
+            &tree_before(&tree, false),
+            &tree_before_calls(&tree),
+            &counts,
+        );
+        let back = WhirBlockTreeProof::from_bytes(&tree.to_bytes().expect("serializes"))
+            .expect("reads back");
         assert_eq!(back.statement().word_memory, words);
         assert_eq!(back.statement().fused_memory, fused);
         let statement = back.statement().to_owned();
         let word_compressed =
             WhirBlockCompressedProof::new(statement, synthetic_compressed().compressed);
-        let new = word_compressed.to_bytes().expect("serializes");
         holds_prefix_then_counts(
             "word compressed file",
             &compressed_before(&word_compressed, false),
-            &new,
+            &compressed_before_calls(&word_compressed),
             &counts,
         );
-        let back = WhirBlockCompressedProof::from_bytes(&new).expect("reads back");
+        let back =
+            WhirBlockCompressedProof::from_bytes(&word_compressed.to_bytes().expect("serializes"))
+                .expect("reads back");
         assert_eq!(back.statement().word_memory, words);
         for wire in [WireFormat::Compact, WireFormat::Dedup] {
             let bytes = word_compressed.to_wire_bytes(wire).expect("serializes");
