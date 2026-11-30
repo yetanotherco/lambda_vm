@@ -14,8 +14,8 @@ use super::word_memory_tests::{
 use crate::block_whir::{self, OwnedBlockStatement};
 use crate::call_tables::{
     CALL_TABLES_UNCHECKED, CALL_TABLES_WORD, CallTable, KIND_RELATIONS, KindRelation,
-    STAND_IN_NAME, bus_interactions_of, call_tables_under, check_kind_relations, parse_statement_bytes,
-    parse_statement_words, stated_pairs, statement_bytes, statement_words,
+    STAND_IN_NAME, bus_interactions_of, call_tables_under, check_kind_relations,
+    parse_statement_bytes, parse_statement_words, stated_pairs, statement_bytes, statement_words,
 };
 
 /// The word memory format the frame tests read, one table a page.
@@ -717,7 +717,10 @@ fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
     for (tables, n) in [
         (vec![("ARITH256_STAND_IN[0]", 2u8)], 0),
         (vec![("ARITH256", 2)], 0),
-        (vec![("CPU[0]", 2), ("ARITH256[0]", 2), ("ARITH256[1]", 2)], 2),
+        (
+            vec![("CPU[0]", 2), ("ARITH256[0]", 2), ("ARITH256[1]", 2)],
+            2,
+        ),
     ] {
         assert_eq!(
             refusal(unchecked(move || block_whir::check_call_heights(

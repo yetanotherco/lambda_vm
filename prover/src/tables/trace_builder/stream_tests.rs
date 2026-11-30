@@ -1880,8 +1880,7 @@ fn a_header_counting_a_call_table_is_refused_by_the_stream() {
         ops,
         memory_state,
         register_state,
-    } = Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true)
-        .expect("collected");
+    } = Traces::collect_epoch(&artifacts, &image, &register_init, &logs, true).expect("collected");
     let plan = super::FinishPlan::new(
         ops,
         Some(&image),
