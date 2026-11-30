@@ -2829,8 +2829,9 @@ pub struct BlockWhirProof<L = ()> {
     /// [`VmAirs::air_refs`] order. Absorbed into the statement under
     /// [`MemoryFormat::Words`](crate::tables::fused_memory::MemoryFormat::Words)
     /// alone; under any other format the verifier refuses any but all zero
-    /// ([`word_counts_under`]). The last field, so a split or fused proof
-    /// archives as before it with these counts after.
+    /// ([`word_counts_under`]). After every field that came before it, so a
+    /// split or fused proof archives those as it did with these counts after
+    /// them; the call tables and the local part follow.
     pub word_memory: [u64; 7],
     /// The call tables the block holds ([`crate::call_tables`]): `[id,
     /// tables]` a kind, in increasing order of id, after CPU32's tables in
