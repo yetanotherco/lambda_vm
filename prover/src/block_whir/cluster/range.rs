@@ -1395,13 +1395,8 @@ mod tests {
     #[test]
     fn local_bytes_tables_of_two_ranges_meet_the_verifiers_group_rule() {
         let mut f = fixture_of("keccak256_calls_in_two_ranges");
-        f.format = crate::lfm::levels::pin_family(
-            BlockFormat::pinned_with(multilinear::whir_chain::GroupFold::Indexed),
-            crate::lfm::wlfm::WlfmFamily::B3,
-            crate::block_whir::B3Rounds::Fri,
-        )
-        .unwrap()
-        .with_memory(crate::tables::fused_memory::MemoryFormat::Words);
+        f.format = crate::lfm::cluster_levels::range_block_format(crate::lfm::wlfm::WlfmFamily::B3)
+            .unwrap();
         assert!(
             f.format.local_lookups(),
             "the cluster format's local lookups"

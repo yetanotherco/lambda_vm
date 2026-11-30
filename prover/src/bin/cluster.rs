@@ -43,7 +43,7 @@ use std::{
 
 use lambda_vm_prover::{
     block_whir::{
-        B3Rounds, BlockFormat, BlockOptions,
+        BlockFormat, BlockOptions,
         cluster_tcp::{Topology, local_fallbacks, serve_attempts},
     },
     lfm::{
@@ -51,13 +51,13 @@ use lambda_vm_prover::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
             prove_cluster_block_levels_unchecked, prove_range_levels_reference,
             prove_range_levels_reference_unchecked, prove_replica_levels_unchecked,
+            range_block_format, replica_block_format,
         },
-        levels::pin_family,
         proof::block_base_options_under,
         wlfm::WlfmFamily,
     },
+    zf_format::ZfFormat,
 };
-use multilinear::whir_chain::GroupFold;
 
 type RunError = Box<dyn std::error::Error>;
 
@@ -87,12 +87,14 @@ fn repetitions(args: &[OsString], flag: &str) -> Result<NonZeroUsize, RunError> 
     }
 }
 
-fn pinned_format(family: WlfmFamily) -> Result<BlockFormat, RunError> {
-    Ok(pin_family(
-        BlockFormat::pinned_with(GroupFold::Indexed),
-        family,
-        B3Rounds::Fri,
-    )?)
+/// The range format, installed as the process format before anything reads
+/// it: the production block options read the process format
+/// (`BlockOptions::production`'s tree drop), so a range command installs it
+/// first, as the default block prover does.
+fn install_range_format(family: WlfmFamily) -> Result<BlockFormat, RunError> {
+    let format = range_block_format(family)?;
+    ZfFormat::install(format.zf)?;
+    Ok(format)
 }
 
 fn run(args: &[OsString]) -> Result<(), RunError> {
@@ -124,14 +126,21 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
                     .exec()
                     .into());
             }
-            let format = pinned_format(family)?;
+            let format = if topology.range_cuts().is_some() {
+                install_range_format(family)?
+            } else {
+                replica_block_format(family)?
+            };
             let opts = block_base_options_under(&format.zf);
             serve_attempts(&topology, id, &opts, &format, attempts)?;
         }
         [mode, topology, elf, input, output, rest @ ..] if mode == "prove" => {
             let runs = repetitions(rest, "--runs")?;
-            let options = BlockOptions::production();
             let topology = Topology::read(Path::new(topology))?;
+            if topology.range_cuts().is_some() {
+                install_range_format(family)?;
+            }
+            let options = BlockOptions::production();
             let elf = fs::read(elf)?;
             let input = if input == OsStr::new("-") {
                 Vec::new()
@@ -157,6 +166,7 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
                     .map(str::parse)
                     .collect::<Result<Vec<usize>, _>>()?
             };
+            install_range_format(family)?;
             let elf = fs::read(elf)?;
             let input = if input == OsStr::new("-") {
                 Vec::new()
@@ -715,6 +725,9 @@ mod tests {
             ] {
                 assert_eq!(std::env::var(var).as_deref(), Ok("1"), "set {var}=1");
             }
+            // As the runner: the range format installed before the production
+            // options read the process format (the replica format's is the same).
+            install_range_format(WlfmFamily::B3).unwrap();
             let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
             let mut options = BlockOptions::production();
             if lambda_vm_prover::security_posture::TEST_POSTURE {
@@ -980,7 +993,16 @@ mod tests {
                             >= 0.0
                     );
                 } else {
-                    assert!(extra.is_empty(), "{line}");
+                    // A stage's own measurements follow as `key=value` words
+                    // (a level's `execute=` and `fill=`, its prove's phases).
+                    assert!(
+                        extra
+                            .iter()
+                            .all(|word| word.split_once('=').is_some_and(|(k, v)| {
+                                !k.is_empty() && !v.is_empty()
+                            })),
+                        "{line}"
+                    );
                 }
                 let role_stages = attempts
                     .entry(*attempt)

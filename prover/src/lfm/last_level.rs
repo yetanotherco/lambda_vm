@@ -45,10 +45,11 @@
 //! code of the format the proof was made in ([`LastLevel::code`]) and the
 //! encoding's code. A reader is given the one format it checks and refuses a
 //! file of another version or another format by name before decoding
-//! anything ([`read_last_level_file`]). Version 2 carries a validated leaf map
+//! anything ([`read_last_level_file`]). Version 4 carries an optional validated leaf map
 //! as a second statement input to the opt-in cluster verifier. After the
 //! common header come the map's little-endian u32 length, one byte per group,
 //! and a 32-byte checksum to detect corruption before decoding the proof.
+//! For a single leaf the map length is zero and the checksum is omitted.
 //! The join's program identity binds the validated map.
 
 use multilinear::whir_chain::FinalPoly;
@@ -403,7 +404,7 @@ pub const MAX_POINT_COORDINATES: usize = 64;
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
 /// The opt-in file with the statement's cluster leaf map.
-pub const CLUSTER_LAST_FILE_VERSION: u8 = 2;
+pub const CLUSTER_LAST_FILE_VERSION: u8 = 4;
 
 /// The header's length: the magic, the version, the format's code and the
 /// encoding's code.
@@ -450,13 +451,13 @@ pub(crate) fn encode_file(
     wire: WireFormat,
     map: Option<&super::cluster_levels::LeafMap>,
 ) -> Result<Vec<u8>, String> {
-    file_of(proof, map.map_or(FilePrefix::None, FilePrefix::LeafMap), format, wire)
+    file_of(proof, FilePrefix::LeafMap(map), format, wire)
 }
 
 enum FilePrefix<'a> {
     None,
     Points(&'a [Vec<FEE>]),
-    LeafMap(&'a super::cluster_levels::LeafMap),
+    LeafMap(Option<&'a super::cluster_levels::LeafMap>),
 }
 
 fn file_of(
@@ -485,7 +486,8 @@ fn file_of(
     match prefix {
         FilePrefix::None => {}
         FilePrefix::Points(points) => put_points(&mut file, points)?,
-        FilePrefix::LeafMap(map) => {
+        FilePrefix::LeafMap(None) => file.extend_from_slice(&0u32.to_le_bytes()),
+        FilePrefix::LeafMap(Some(map)) => {
             let bytes = map.as_bytes();
             let len = u32::try_from(bytes.len()).map_err(|_| "leaf map length overflows u32")?;
             file.extend_from_slice(&len.to_le_bytes());
@@ -617,6 +619,7 @@ fn version_holds(version: u8) -> &'static str {
         LAST_FILE_VERSION_POINTS_GREEDY => {
             "level 1's points, its lean tables cut before the tail rule (retired)"
         }
+        CLUSTER_LAST_FILE_VERSION => "range leaves bound by their prepared roots",
         _ => "a layout no verifier reads",
     }
 }
@@ -625,7 +628,7 @@ fn version_holds(version: u8) -> &'static str {
 type FileRead = (super::wlfm::WlfmProof, Option<Vec<Vec<FEE>>>);
 
 fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, String> {
-    let (_, wire, body) = file_header(bytes, format, read, false)?;
+    let (wire, body) = file_header(bytes, format, read)?;
     let (points, body) = if read == LAST_FILE_VERSION_POINTS {
         let (points, body) = take_points(body)?;
         (Some(points), body)
@@ -635,20 +638,20 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
     Ok((decode_body(wire, body)?, points))
 }
 
-/// V2 checks the map before handing any bytes to a proof decoder.
+/// The range file checks the map before handing any bytes to a proof decoder.
 pub(crate) fn cluster_file_parts(
     bytes: &[u8],
     format: LastLevel,
     groups: usize,
 ) -> Result<(Option<super::cluster_levels::LeafMap>, u8, &[u8]), String> {
-    let (version, wire, body) = file_header(bytes, format, LAST_FILE_VERSION, true)?;
-    if version == LAST_FILE_VERSION {
-        return Ok((None, wire, body));
-    }
+    let (wire, body) = file_header(bytes, format, CLUSTER_LAST_FILE_VERSION)?;
     let (len, remaining) = body
         .split_at_checked(4)
         .ok_or("truncated leaf map length")?;
     let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
+    if len == 0 {
+        return Ok((None, wire, remaining));
+    }
     if len != groups {
         return Err(format!("leaf map length {len}, expected {groups} groups"));
     }
@@ -673,7 +676,7 @@ fn leaf_map_checksum(bytes: &[u8]) -> [u8; 32] {
     crypto::hash::blake3::chain::Blake3Std::digest(bytes).into()
 }
 
-fn file_header(bytes: &[u8], format: LastLevel, read: u8, cluster: bool) -> Result<(u8, u8, &[u8]), String> {
+fn file_header(bytes: &[u8], format: LastLevel, read: u8) -> Result<(u8, &[u8]), String> {
     let want = format
         .code()
         .ok_or_else(|| format!("the verifier's last-level format ({format}) has no file code"))?;
@@ -684,12 +687,7 @@ fn file_header(bytes: &[u8], format: LastLevel, read: u8, cluster: bool) -> Resu
         return Err("not a last-level file: no LVLF header".into());
     }
     let (version, code, wire) = (header[4], header[5], header[6]);
-    if version != read && !(cluster && version == CLUSTER_LAST_FILE_VERSION) {
-        if cluster {
-            return Err(format!(
-                "last-level file version {version}, this verifier reads {LAST_FILE_VERSION}"
-            ));
-        }
+    if version != read {
         return Err(format!(
             "last-level file version {version}, this verifier reads {read} (version \
              {version}: {}; version {read}: {})",
@@ -705,7 +703,7 @@ fn file_header(bytes: &[u8], format: LastLevel, read: u8, cluster: bool) -> Resu
              format {want} ({format})"
         ));
     }
-    Ok((version, wire, body))
+    Ok((wire, body))
 }
 
 pub(crate) fn decode_body(wire: u8, body: &[u8]) -> Result<super::wlfm::WlfmProof, String> {

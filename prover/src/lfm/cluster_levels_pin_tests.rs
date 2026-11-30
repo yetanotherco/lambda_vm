@@ -19,7 +19,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     let family = WlfmFamily::B3;
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
     pin_process::check_pinned_elf(&elf);
-    let format = pinned_format(family).unwrap();
+    let format = range_block_format(family).unwrap();
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let mut options = super::super::whir_block_tests::small_block_options();
     options.window_log2 = Some(2);
@@ -64,9 +64,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         ids,
         [
-            "687b664d27e38dd80bf0994761f56723d7fcd00be4d46ccadc12fcef94f34b30",
-            "5338a3fa2baec57649cf5acd1f39d7531c65c28316b62a1b10f492e326aec3f1",
-            "e0ab2c9b1ba811fd69087e6c591cf1e4ac58747e7e94b0ccda37c9db5243880e",
+            "37d24bb2fa8dad9cbfe27e9d4020f19b274f7e67d82da5cefd18e721ff6d6a2e",
+            "aa0bc6cbd7ed7ec0ef89e470b5c01df2adeec08a699d8989db629dd8b07dcb84",
+            "0163c5f2e6d8b1f3114aeb2eda9153070f8d9590b35d732d95342d555ac51c61",
         ]
     );
 }
@@ -137,4 +137,139 @@ fn median_reference_card_artifacts_match_host() {
     let map = map.expect("two-leaf range reference");
     assert_eq!(map.partition.num_leaves(), 2);
     assert_card_artifacts_match_host(&elf, statement.view(), &map);
+}
+
+/// Capability instrument, not a gate: one block cut in ranges, proved through
+/// the range reference's steps in this process under the port's range format
+/// (split memory, FRI rounds, greedy lean tails) and under the range format
+/// (`range_block_format`), with each leaf's and the join's committed cells
+/// (main width × rows over every table), table count and proof bytes, and,
+/// under the range format, the file check's verdict. The block is
+/// `LV_CLFMT_ELF`, `LV_CLFMT_INPUT` and `LV_CLFMT_CUTS` (comma-separated
+/// windows) under the production block options, or the pin test's fixture.
+#[test]
+#[ignore = "capability: the range format's leaf and join cells and proof sizes"]
+fn capability_range_format_cells_and_sizes() {
+    let family = WlfmFamily::B3;
+    let last = LastLevel::pinned(family);
+    let (elf, input, cuts, options) = match std::env::var_os("LV_CLFMT_ELF") {
+        Some(path) => {
+            let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is unset"));
+            let cuts = var("LV_CLFMT_CUTS")
+                .to_str()
+                .unwrap()
+                .split(',')
+                .map(|cut| cut.parse().unwrap())
+                .collect::<Vec<usize>>();
+            (
+                std::fs::read(path).unwrap(),
+                std::fs::read(var("LV_CLFMT_INPUT")).unwrap(),
+                cuts,
+                crate::block_whir::BlockOptions::production(),
+            )
+        }
+        None => {
+            let mut options = super::super::whir_block_tests::small_block_options();
+            options.window_log2 = Some(2);
+            options.max_rows.cpu = 8;
+            options.drop_streamed_ops = true;
+            (
+                crate::test_utils::asm_elf_bytes("test_commit_split"),
+                vec![0x11],
+                vec![2, 4],
+                options,
+            )
+        }
+    };
+    let cost = |artifacts: &super::super::wlfm::WlfmArtifacts| {
+        let shapes = artifacts.shapes(&artifacts.airs());
+        let cells: u64 = shapes.iter().map(|&(w, h)| (w * h) as u64).sum();
+        (cells, shapes.len())
+    };
+    for (arm, format, greedy) in [
+        ("port", replica_block_format(family).unwrap(), true),
+        ("range", range_block_format(family).unwrap(), false),
+    ] {
+        let opts = super::super::proof::block_base_options_under(&format.zf);
+        let start = Instant::now();
+        let (base, prepared, (map, _)) = crate::block_whir::prove_range_reference(
+            &elf,
+            &input,
+            &opts,
+            &format,
+            &options,
+            &cuts,
+            Clock::default(),
+        )
+        .unwrap();
+        let map = map.expect("a range block with several leaves");
+        eprintln!(
+            "CLFMT {arm} base {:.3}s groups={} memory={:?} rounds={:?}",
+            start.elapsed().as_secs_f64(),
+            base.groups.len(),
+            format.memory,
+            format.b3_rounds
+        );
+        let mut plan = cluster_plan(
+            &elf,
+            &opts,
+            &format,
+            base.statement(),
+            Some(&prepared),
+            Some(&map),
+        )
+        .unwrap();
+        plan.greedy_lean_tail = greedy;
+        let mut leaves = Vec::new();
+        for leaf in 0..plan.partition().num_leaves() {
+            let start = Instant::now();
+            let arena = block_leaf_arena(&plan, &base, leaf).unwrap();
+            let (child, proof) = prove_leaf_staged(&plan, leaf, &arena, Clock::default()).unwrap();
+            let (cells, tables) = cost(&child.artifacts);
+            eprintln!(
+                "CLFMT {arm} leaf {leaf} groups={} cells={cells} tables={tables} bytes={} {:.3}s",
+                plan.partition().leaf(leaf).len(),
+                super::super::wire::encode(&proof).len(),
+                start.elapsed().as_secs_f64()
+            );
+            leaves.push((child, proof));
+        }
+        let start = Instant::now();
+        let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
+        let program = join_program(&children, &plan.child_layout())
+            .unwrap()
+            .with_greedy_lean_tail(greedy);
+        let level = build_level(
+            program,
+            family,
+            level_rounds(&plan),
+            false,
+            (LevelStop::DEFAULT, 2),
+            last,
+        )
+        .unwrap();
+        let arenas = join_arenas(&children, proofs).unwrap();
+        let join = prove_level_staged(&level, &arenas, Clock::default(), "join").unwrap();
+        let (cells, tables) = cost(&level.build.artifacts);
+        eprintln!(
+            "CLFMT {arm} join cells={cells} tables={tables} bytes={} {:.3}s",
+            super::super::wire::encode(&join).len(),
+            start.elapsed().as_secs_f64()
+        );
+        if arm == "range" {
+            let file = encode_file(&join, last, last_wire().unwrap(), Some(&map)).unwrap();
+            let start = Instant::now();
+            let verdict = verify_cluster_block_levels_file(&elf, base.statement(), family, &file);
+            eprintln!(
+                "CLFMT {arm} file bytes={} check {:.3}s: {}",
+                file.len(),
+                start.elapsed().as_secs_f64(),
+                match &verdict {
+                    Ok(()) => "ACCEPTED".to_string(),
+                    Err(e) => format!("REFUSED {e}"),
+                }
+            );
+            verdict.unwrap();
+        }
+    }
 }

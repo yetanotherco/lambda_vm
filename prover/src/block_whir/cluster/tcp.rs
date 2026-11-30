@@ -3566,12 +3566,7 @@ mod repeat_tests {
     #[ignore = "GPU tier: replay an earlier input on a repeated worker"]
     fn repeated_worker_discards_an_earlier_attempt_frame() {
         let topology = topology("windows 2");
-        let format = crate::lfm::levels::pin_family(
-            BlockFormat::pinned_with(GroupFold::Indexed),
-            WlfmFamily::B3,
-            B3Rounds::Fri,
-        )
-        .unwrap();
+        let format = cluster_levels::range_block_format(WlfmFamily::B3).unwrap();
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let mut options = BlockOptions::production();
         options.window_log2 = Some(2);

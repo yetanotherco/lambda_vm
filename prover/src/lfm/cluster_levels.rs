@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use super::{
     block_node::{BlockLayout, bind_and_publish},
     compiler::LfmProgram,
-    last_level::{LastLevel, cluster_file_parts, decode_body, encode_file, last_wire},
+    last_level::{
+        LastLevel, cluster_file_parts, decode_body, encode_file, last_level_file, last_wire,
+    },
     levels::{
         self, Level, LevelStop, build_level, check_process_format, is_last_level, level_rounds,
     },
@@ -34,14 +36,13 @@ use crate::{
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
 
-/// Maximum fan-in of the opt-in verifier. The pinned public file reader
-/// accepts only version 1, whose implicit map has one leaf.
+/// Maximum fan-in of the range verifier.
 pub const MAX_CLUSTER_LEAVES: usize = 8;
 
 pub(crate) type LeafOwners = (Option<LeafMap>, Vec<usize>);
 
-/// The canonical version-2 map. The byte at each group is that group's leaf,
-/// numbered in order of first occurrence. Version 1 represents one leaf.
+/// The canonical range map. The byte at each group is that group's leaf,
+/// numbered in order of first occurrence. A single leaf has no map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafMap {
     bytes: Vec<u8>,
@@ -76,7 +77,7 @@ impl LeafMap {
             leaves[leaf].push(group);
         }
         if leaves.len() < 2 {
-            return Err("one leaf uses version 1 without a leaf map".into());
+            return Err("one leaf uses an empty leaf map".into());
         }
         Ok(Self {
             bytes: bytes.to_vec(),
@@ -139,10 +140,16 @@ fn check_leaf_stop(stop: LevelStop, level_one_groups: usize) -> Result<(), Strin
     Ok(())
 }
 
-// Versions 1 (the range reference) and 2 predate the default block's folded tail.
-const RANGE_GREEDY_LEAN_TAIL: bool = true;
+/// The range coordinator, workers and verifier share the default BLAKE3 block format.
+pub fn range_block_format(family: WlfmFamily) -> Result<BlockFormat, String> {
+    check_cluster_family(family)?;
+    levels::check_default_block_words()?;
+    check_process_format(family, LastLevel::pinned(family))?;
+    levels::blake3_block_format()
+}
 
-fn pinned_format(family: WlfmFamily) -> Result<BlockFormat, String> {
+/// The replica prover and worker use the replica verifier's compatibility format.
+pub fn replica_block_format(family: WlfmFamily) -> Result<BlockFormat, String> {
     levels::pin_family(
         BlockFormat::pinned_with(GroupFold::Indexed),
         family,
@@ -159,7 +166,7 @@ pub(crate) fn cluster_plan(
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
-    let mut plan = WhirBlockPlan::derive_blake3_with_share(
+    let plan = WhirBlockPlan::derive_blake3_with_share(
         elf,
         options,
         format,
@@ -170,7 +177,6 @@ pub(crate) fn cluster_plan(
         true,
         Some(CapMux::Packed),
     )?;
-    plan.greedy_lean_tail = RANGE_GREEDY_LEAN_TAIL;
     match map {
         Some(map) => plan.with_cluster_leaf_map(map),
         None => Ok(plan),
@@ -210,7 +216,7 @@ fn emit_join(
         legs.push(emit_wlfm_leg(&mut b, child, arena)?);
     }
     bind(&mut b, &legs, layout);
-    Ok(finish_program(b)?.with_greedy_lean_tail(RANGE_GREEDY_LEAN_TAIL))
+    finish_program(b)
 }
 
 fn join_program(children: &[WlfmChild], layout: &BlockLayout) -> Result<LfmProgram, String> {
@@ -424,15 +430,6 @@ pub(crate) fn prebuild_weakened_leaf(
     )
 }
 
-#[cfg(all(test, feature = "test-security"))]
-pub(crate) fn prove_single(
-    plan: &WhirBlockPlan,
-    arena: &[Vec<super::LfmWord>],
-    last: LastLevel,
-) -> Result<WlfmProof, String> {
-    prove_single_staged(plan, arena, last, Clock::default())
-}
-
 pub(crate) fn prove_single_staged(
     plan: &WhirBlockPlan,
     arena: &[Vec<super::LfmWord>],
@@ -574,8 +571,7 @@ fn build_join_program(
     Ok(level)
 }
 
-/// Verify a version-2 file at the pinned BLAKE3 format. Version 1 is
-/// still read by the one-leaf verifier.
+/// Verify a range file at the pinned BLAKE3 format.
 pub fn verify_cluster_block_levels_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -592,9 +588,8 @@ pub fn verify_cluster_block_levels_file(
     )
 }
 
-/// Explicit choice of chain stop and last-level format. A version-1 file
-/// goes to the one-leaf verifier under both choices. A version-2 file takes
-/// only the default stop, the one its provers make. The map is validated and
+/// Check a range file at the supplied stop and last-level settings. Both must
+/// match the range prover's pins. The map is validated and
 /// the proof decoded before any program is derived. Every program is then
 /// derived from the ELF, statement and typed map, with its prepared stacks on
 /// the host.
@@ -640,32 +635,26 @@ fn check_cluster_file(
             (expected, on_host)
         }
     };
+    let format = range_block_format(family)?;
+    if stop != LevelStop::DEFAULT {
+        return Err(format!(
+            "a range file takes only the default chain stop ({:?}); refused {stop:?}",
+            LevelStop::DEFAULT
+        ));
+    }
+    if last != LastLevel::pinned(family) {
+        return Err("a range file requires the pinned last-level format".into());
+    }
+    let proof = decode_body(wire, body)?;
+    let start = Instant::now();
     let Some(map) = map else {
-        let format = pinned_format(family)?;
-        let proof = decode_body(wire, body)?;
-        check_process_format(family, last)?;
-        levels::check_last_level_family(last, family)?;
-        let start = Instant::now();
-        let mut plan = levels::verifier_level_plan(elf, &format, statement, family, CapMux::Packed)?;
-        plan.greedy_lean_tail = RANGE_GREEDY_LEAN_TAIL;
+        let plan = levels::verifier_level_plan(elf, &format, statement, family, CapMux::Packed)?;
         let levels = levels::derive_levels_last(&plan, family, stop, last, on_host)?;
         let top = levels.last().expect("a level");
         let derivation = start.elapsed();
         levels::verify_derived_level(&plan, last, &proof, &top.build.artifacts)?;
         return Ok(derivation);
     };
-    check_cluster_family(family)?;
-    if stop != LevelStop::DEFAULT {
-        return Err(format!(
-            "a file with several leaves takes only the default chain stop ({:?}); refused {stop:?}",
-            LevelStop::DEFAULT
-        ));
-    }
-    check_process_format(family, last)?;
-    levels::check_last_level_family(last, family)?;
-    let proof = decode_body(wire, body)?;
-    let start = Instant::now();
-    let format = pinned_format(family)?;
     let options = super::proof::block_base_options_under(&format.zf);
     let (plan, _, join) = derive_join(elf, &options, &format, statement, map, last, on_host)?;
     let derivation = start.elapsed();
@@ -785,11 +774,15 @@ impl<'elf> UncheckedClusterFile<'elf> {
         check: ShipmentCheck,
         clock: Clock,
     ) -> Result<Self, String> {
-        let (family, map) = match &check {
-            ShipmentCheck::Replica(family) => (*family, None),
-            ShipmentCheck::Range(map) => (WlfmFamily::B3, map.as_ref()),
+        let wire = last_wire()?;
+        let file = match &check {
+            ShipmentCheck::Replica(family) => {
+                last_level_file(proof, LastLevel::pinned(*family), wire)?
+            }
+            ShipmentCheck::Range(map) => {
+                encode_file(proof, LastLevel::pinned(WlfmFamily::B3), wire, map.as_ref())?
+            }
         };
-        let file = encode_file(proof, LastLevel::pinned(family), last_wire()?, map)?;
         clock.mark("inner-encode-done");
         Ok(Self {
             elf,
@@ -911,9 +904,10 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     family: WlfmFamily,
     topology: &Topology,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    check_cluster_family(family)?;
-    check_process_format(family, LastLevel::pinned(family))?;
-    let format = pinned_format(family)?;
+    let format = range_block_format(family)?;
+    // The shared test binary also exercises the Poseidon process defaults.
+    #[cfg(not(test))]
+    crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     crate::base_only::refuse_recursion()?;
     let ((statement, map, proof), clock) = match cluster_tcp::prove_range_levels(
@@ -946,7 +940,7 @@ pub fn prove_replica_levels_unchecked<'elf>(
     family: WlfmFamily,
     topology: Option<&Topology>,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let format = pinned_format(family)?;
+    let format = replica_block_format(family)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     let prove = || {
         levels::prove_block_levels(
@@ -1003,9 +997,10 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
     cuts: &[usize],
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
-    check_cluster_family(family)?;
-    check_process_format(family, LastLevel::pinned(family))?;
-    let format = pinned_format(family)?;
+    let format = range_block_format(family)?;
+    // The shared test binary also exercises the Poseidon process defaults.
+    #[cfg(not(test))]
+    crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     if cuts.is_empty() {
         let run = levels::prove_block_levels_with(
@@ -1019,7 +1014,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
             true,
             true,
             levels::Level1Binding::Prepared,
-            RANGE_GREEDY_LEAN_TAIL,
+            false,
         )?;
         return UncheckedClusterFile::encode(
             elf,
@@ -1082,7 +1077,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
 
 #[cfg(all(test, feature = "cuda"))]
 fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, map: &LeafMap) {
-    let format = pinned_format(WlfmFamily::B3).unwrap();
+    let format = range_block_format(WlfmFamily::B3).unwrap();
     let last = LastLevel::pinned(WlfmFamily::B3);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let derive = |on_host| {

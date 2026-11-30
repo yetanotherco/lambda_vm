@@ -5,7 +5,10 @@ use crate::lfm::{
     b3l_tables::B3lShape,
     block_node::{BlockBindings, bind_and_publish_with},
     executor::execute,
-    last_level::{CLUSTER_LAST_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_MAGIC, LAST_FILE_VERSION},
+    last_level::{
+        CLUSTER_LAST_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_MAGIC, LAST_FILE_VERSION,
+        last_level_file_with_points,
+    },
     whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with},
     wire::WireFormat,
     wlfm::LeafArtifacts,
@@ -118,7 +121,7 @@ fn fixture_block(name: &str, input: &[u8]) -> (Vec<u8>, AnyBlockWhirProof) {
 
 fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> (Vec<u8>, AnyBlockWhirProof) {
     let elf = crate::test_utils::asm_elf_bytes(name);
-    let format = pinned_format(FAMILY).unwrap();
+    let format = range_block_format(FAMILY).unwrap();
     assert!(format.local_lookups());
     assert!(matches!(
         format.argue,
@@ -142,7 +145,7 @@ fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> (Vec<u8>, AnyB
 }
 
 fn plan_for(elf: &[u8], base: &AnyBlockWhirProof, map: Option<&LeafMap>) -> WhirBlockPlan {
-    let format = pinned_format(FAMILY).unwrap();
+    let format = range_block_format(FAMILY).unwrap();
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     cluster_plan(elf, &opts, &format, base.statement(), None, map).unwrap()
 }
@@ -303,15 +306,15 @@ fn a_one_leaf_map_has_one_encoding() {
     assert!(
         cluster_file_parts(&file, LAST, 2)
             .unwrap_err()
-            .contains("version 1")
+            .contains("empty leaf map")
     );
     assert!(
         BlockPartition::new(vec![vec![0, 1]], 2).is_ok(),
         "coverage alone accepts"
     );
-    let mut v1 = file[..LAST_FILE_HEADER].to_vec();
-    v1[4] = crate::lfm::last_level::LAST_FILE_VERSION;
-    assert!(cluster_file_parts(&v1, LAST, 2).unwrap().0.is_none());
+    let mut empty = file[..LAST_FILE_HEADER].to_vec();
+    empty.extend_from_slice(&0u32.to_le_bytes());
+    assert!(cluster_file_parts(&empty, LAST, 2).unwrap().0.is_none());
 }
 
 #[test]
@@ -333,10 +336,9 @@ fn a_file_with_several_leaves_refuses_every_stop_but_the_default() {
                 && error.contains(&format!("refused {stop:?}")),
             "{stop:?}: {error}"
         );
-        // A version-1 file is the one-leaf verifier's, under any stop.
-        let mut v1 = file[..LAST_FILE_HEADER].to_vec();
-        v1[4] = LAST_FILE_VERSION;
-        assert!(!verify(stop, &v1).contains("chain stop"), "{stop:?}");
+        let mut single = file[..LAST_FILE_HEADER].to_vec();
+        single.extend_from_slice(&0u32.to_le_bytes());
+        assert!(verify(stop, &single).contains("chain stop"), "{stop:?}");
     }
     let error = verify(LevelStop::DEFAULT, &file);
     assert!(!error.contains("chain stop"), "the default stop: {error}");
@@ -836,7 +838,7 @@ fn ecrec_base_verdict(
     checks: &[VerifierChecks],
 ) -> Vec<Result<(), String>> {
     let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
-    let format = pinned_format(FAMILY).unwrap().with_memory(memory);
+    let format = range_block_format(FAMILY).unwrap().with_memory(memory);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
     let proved = prove_range_reference(
@@ -996,7 +998,7 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
     }
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
     super::pin_process::check_pinned_elf(&elf);
-    let format = pinned_format(FAMILY).unwrap();
+    let format = range_block_format(FAMILY).unwrap();
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let run = levels::prove_block_levels_with(
         &elf,
@@ -1009,7 +1011,7 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
         true,
         true,
         levels::Level1Binding::Prepared,
-        RANGE_GREEDY_LEAN_TAIL,
+        false,
     )
     .unwrap();
     let default = encode_file(&run.proofs[1], LAST, WireFormat::Dedup, None).unwrap();
@@ -1017,7 +1019,7 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
     let reference = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[]).unwrap();
     assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
     assert_eq!(reference.file, default);
-    assert_eq!(reference.file[4], crate::lfm::last_level::LAST_FILE_VERSION);
+    assert_eq!(reference.file[4], CLUSTER_LAST_FILE_VERSION);
     let mut observed = run
         .proofs
         .iter()
@@ -1027,9 +1029,9 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
     assert_eq!(
         observed,
         [
-            "85a8c12bec574d78a606018366dda3cec0ee16cb3fc2ceafaefbf88cbad12c5a",
-            "9979ad7a0939d8b3815bfff2ed35ea6aae82a3d58d4f00792472f4d69c1235fa",
-            "3c6ef0ba020dbf4f111aeb3b9099986bc16b90b1b909ff88c00979d32e8b55cf",
+            "f903401befbdab8bcf3d593aac5a0c5262601690cb5f9894b9721c5a9ec6b3ce",
+            "c9c6a9b1486b2da52639c60eeb7bdcbf2ad0504a44d1cf8329a9a73cb67b3e07",
+            "9b8480e6e0c2d0a00901556f12954c0358cbce3c494df2c1d696f6ee3dd608bd",
         ]
     );
 }
@@ -1066,9 +1068,9 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "353c00c462c0b4983c001c866a96665c1ac0bb60e82921f53c0dbf594b2ef55e",
-            "0326289ec24917f75885b3222348a7da70e28a63f68d5b0ab8241aaa6bdc2674",
-            "71a74a4f8a71c1fd904c7d0baba67911a87932214ced7d7045c788eb7134c243",
+            "ad940d49791ab0f173256fdd2a67c1cbbcdea38b728dae5f8747d97fe0df9bfc",
+            "bc28955867cd59b1717a639cbe5c36414e64cca2b4eb0383d16d23edcd3b3db6",
+            "d9dd2519e895aa8f4b3b8b8b1a16aa09a4a07885775696936ee6cffe996d270a",
         ]
     );
 }
@@ -1085,34 +1087,168 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLe
 }
 
 #[test]
-fn a_proof_under_the_other_versions_header_is_refused() {
+fn range_and_default_readers_refuse_other_versions_before_derivation() {
+    use crate::lfm::last_level::LAST_FILE_VERSION_POINTS;
+
     let f = fixture();
-    let verify_v1 =
-        |file: &[u8]| levels::verify_block_levels_file(&f.elf, f.base.statement(), FAMILY, file);
     let verify =
         |file: &[u8]| verify_cluster_block_levels_file(&f.elf, f.base.statement(), FAMILY, file);
-    // The join's proof under a version-1 header, at both entries.
-    let join_v1 = encode_file(join_proof(), LAST, WireFormat::Dedup, None).unwrap();
-    assert_eq!(join_v1[4], LAST_FILE_VERSION);
-    for error in [
-        verify_v1(&join_v1).unwrap_err(),
-        verify(&join_v1).unwrap_err(),
+    let file = join_file();
+    verify(&file).unwrap();
+    let default = last_level_file_with_points(join_proof(), &[], LAST, WireFormat::Dedup).unwrap();
+    for (version, other) in [
+        (LAST_FILE_VERSION_POINTS, default),
+        (2, {
+            let mut old = file.clone();
+            old[4] = 2;
+            old
+        }),
+        (LAST_FILE_VERSION, {
+            crate::lfm::last_level::last_level_file(join_proof(), LAST, WireFormat::Dedup).unwrap()
+        }),
+        (CLUSTER_LAST_FILE_VERSION + 1, {
+            let mut next = file.clone();
+            next[4] += 1;
+            next
+        }),
     ] {
+        let before = DERIVATIONS.with(std::cell::Cell::get);
+        let error = verify(&other).unwrap_err();
         assert!(
-            !error.contains("version"),
-            "refused past the header: {error}"
+            error.contains(&format!(
+                "file version {version}, this verifier reads {CLUSTER_LAST_FILE_VERSION}"
+            )),
+            "{error}"
         );
+        assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
-    verify(&join_file()).expect("the same proof under its own header");
-    // A one-leaf proof under a version-2 header with a valid map.
-    let plan = plan_for(&f.elf, &f.base, None);
-    let single = prove_single(&plan, &block_leaf_arena(&plan, &f.base, 0).unwrap(), LAST).unwrap();
-    let single_v1 = encode_file(&single, LAST, WireFormat::Dedup, None).unwrap();
-    verify_v1(&single_v1).expect("the one-leaf proof under its own header");
-    verify(&single_v1).expect("the cluster entry reads version 1 as one leaf");
-    let single_v2 = encode_file(&single, LAST, WireFormat::Dedup, Some(&f.map)).unwrap();
-    let error = verify(&single_v2).unwrap_err();
-    assert!(error.contains("does not verify"), "{error}");
+    let error =
+        levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err();
+    assert!(
+        error.contains("file version 4, this verifier reads 3"),
+        "{error}"
+    );
+    let mut other_last = file;
+    other_last[5] += 1;
+    let error = verify(&other_last).unwrap_err();
+    assert!(error.contains("this verifier checks format"), "{error}");
+}
+
+#[test]
+fn the_range_format_moves_only_memory_and_rounds() {
+    use crate::tables::fused_memory::MemoryFormat;
+
+    let old = replica_block_format(FAMILY).unwrap();
+    let mut new = range_block_format(FAMILY).unwrap();
+    assert_eq!(old.memory, MemoryFormat::Split);
+    assert_eq!(old.b3_rounds, B3Rounds::Fri);
+    assert_eq!(new.memory, MemoryFormat::Words);
+    assert_eq!(new.b3_rounds, B3Rounds::WHIR3);
+    new.memory = old.memory;
+    new.b3_rounds = old.b3_rounds;
+    assert_eq!(format!("{old:?}"), format!("{new:?}"));
+}
+
+#[test]
+fn a_join_with_either_format_pin_changed_is_refused() {
+    let f = fixture();
+    let old = replica_block_format(FAMILY).unwrap();
+    let new = range_block_format(FAMILY).unwrap();
+    let proof = join_proof();
+    let verdict = |format: &BlockFormat| {
+        let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+        derive_join(
+            &f.elf,
+            &opts,
+            format,
+            f.base.statement(),
+            &f.map,
+            LAST,
+            true,
+        )
+        .and_then(|(_, _, join)| {
+            verify_wlfm(&join, proof, &proof.public_words).map_err(|err| err.to_string())
+        })
+    };
+    verdict(&new).expect("the join verifies under the range format");
+    for format in [
+        BlockFormat {
+            memory: old.memory,
+            ..new
+        },
+        BlockFormat {
+            b3_rounds: old.b3_rounds,
+            ..new
+        },
+    ] {
+        assert!(verdict(&format).is_err(), "accepted under {format:?}");
+    }
+}
+
+/// The range path cuts its lean tables with the folded tail, in the leaves
+/// and in the join. Programs derived with the greedy cut in either place
+/// have other shapes, and the join's proof does not verify against them.
+#[test]
+fn a_join_derived_with_the_greedy_lean_tail_is_refused() {
+    let f = fixture();
+    let proof = join_proof();
+    let format = range_block_format(FAMILY).unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let plan_with = |greedy: bool| {
+        let mut plan = cluster_plan(
+            &f.elf,
+            &opts,
+            &format,
+            f.base.statement(),
+            None,
+            Some(&f.map),
+        )
+        .unwrap();
+        plan.greedy_lean_tail = greedy;
+        plan
+    };
+    let (folded, greedy) = (plan_with(false), plan_with(true));
+    let leaves = folded.partition().num_leaves();
+    let shapes = |plan: &WhirBlockPlan| {
+        (0..leaves)
+            .map(|leaf| B3lShape::of_program(&plan.leaf_program(leaf).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert_ne!(
+        shapes(&folded),
+        shapes(&greedy),
+        "the fixture's leaves meet the tail rule"
+    );
+    let children = |plan: &WhirBlockPlan| {
+        (0..leaves)
+            .map(|leaf| leaf_child(plan, &build_leaf(plan, leaf, true).unwrap().build))
+            .collect::<Vec<_>>()
+    };
+    let join_with = |children: &[WlfmChild], greedy: bool| {
+        let program = join_program(children, &folded.child_layout())
+            .unwrap()
+            .with_greedy_lean_tail(greedy);
+        let shape = B3lShape::of_program(&program);
+        let level = build_level(
+            program,
+            FAMILY,
+            level_rounds(&folded),
+            true,
+            (LevelStop::DEFAULT, 2),
+            LAST,
+        )
+        .unwrap();
+        let verdict = verify_wlfm(&level.build.artifacts, proof, &proof.public_words);
+        (shape, verdict.is_ok())
+    };
+    let honest = children(&folded);
+    let (folded_join, accepted) = join_with(&honest, false);
+    assert!(accepted, "the join verifies against its own derivation");
+    let (greedy_join, accepted) = join_with(&honest, true);
+    assert_ne!(folded_join, greedy_join, "the join meets the tail rule");
+    assert!(!accepted, "accepted under a greedy join");
+    let (_, accepted) = join_with(&children(&greedy), false);
+    assert!(!accepted, "accepted over greedy leaves");
 }
 
 #[test]
@@ -1243,7 +1379,7 @@ fn a_malformed_file_is_an_error_at_the_cluster_entry() {
 /// Range mode has no one-leaf file: the first range always owns its cycles'
 /// groups and the last range the finishing tables', so even a first range
 /// that runs every cycle ships two leaves. One active owner would ship
-/// version 1, with no map.
+/// version 4 with an empty map.
 #[test]
 fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
@@ -1554,7 +1690,6 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
     }
 }
 
-#[cfg(feature = "cuda")]
 mod tcp {
     use super::*;
     use crate::block_whir::cluster_tcp::{Topology, serve};
@@ -1655,8 +1790,8 @@ mod tcp {
                 .env_remove("LAMBDA_VM_CLUSTER_TEST_FAULT")
                 .stdout(Stdio::from(log.try_clone().unwrap()))
                 .stderr(Stdio::from(log));
-            if id == 0
-                && let Some(fault) = fault
+            if let Some(fault) = fault
+                && id == usize::from(fault.starts_with("boundary-"))
             {
                 command.env("LAMBDA_VM_CLUSTER_TEST_FAULT", fault);
             }
@@ -1685,9 +1820,34 @@ mod tcp {
         let path = std::env::var_os("LV_S5B_TOPOLOGY").unwrap();
         let topology = Topology::read(std::path::Path::new(&path)).unwrap();
         let id = std::env::var("LV_S5B_WORKER").unwrap().parse().unwrap();
-        let format = pinned_format(FAMILY).unwrap();
+        let format = range_block_format(FAMILY).unwrap();
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         serve(&topology, id, &opts, &format).unwrap();
+    }
+
+    #[test]
+    #[ignore = "two TCP workers and the one-process range fallback"]
+    fn altered_word_history_at_a_range_boundary_is_refused() {
+        let before = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
+        proof_of(
+            "test_commit_4",
+            &options(),
+            &[1, 2],
+            Some("boundary-memory"),
+            true,
+        )
+        .expect("the unmodified one-process fallback verifies");
+        FALLBACK_ERRORS.with(|errors| {
+            let errors = errors.borrow();
+            assert_eq!(errors.len(), before + 1);
+            // Both leaves prove; the join's memory-bus sum over the two
+            // leaves' shares does not close, and a failed `assert_eq` in a
+            // W-LFM program executes as a division by zero.
+            assert!(
+                errors[before].contains("the program does not execute: DivByZero"),
+                "{errors:?}"
+            );
+        });
     }
 
     fn identity(cuts: &[usize], leaves: usize) {
@@ -1735,7 +1895,7 @@ mod tcp {
 
     /// ★ test_ecrec cut so each of two ranges holds an ECREC call: over TCP
     /// and in one process the statement states two ECREC tables, the base,
-    /// both leaves, the join and the version-2 file prove and verify, and the
+    /// both leaves, the join and the version-4 file prove and verify, and the
     /// statement and file bytes are equal.
     ///
     /// Mutation: ECREC left at one table in a block and both runs refuse the
