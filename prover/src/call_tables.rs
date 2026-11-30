@@ -20,10 +20,27 @@
 //! landed in this build ([`CallTable::caps`]). Until a kind's table lands, a
 //! statement naming it is refused by name, before any AIR is built.
 //!
-//! A kind keeps its id for good: a later kind takes a new id, so a block that
-//! makes no call of it states exactly what it stated before the kind existed.
-//! Only the kinds a block names are in its statement, so adding a kind changes
-//! no statement of a block that does not use it.
+//! A kind keeps its id for good once a statement naming it has been accepted:
+//! a later kind takes the next free id (never one between two others, never a
+//! retired one), so a block that makes no call of it states exactly what it
+//! stated before the kind existed. Only the kinds a block names are in its
+//! statement, so adding a kind changes no statement of a block that does not
+//! use it. The order a statement lists kinds in is the order of their ids, not
+//! of their families.
+//!
+//! # The encoding is canonical
+//!
+//! The list is always present under the word memory format (`K = 0` is the one
+//! encoding of none), every field a little-endian `u64`, `K` at most the number
+//! of kinds this build knows, the kinds strictly increasing and every count at
+//! least one and at most its kind's cap. So one list has one encoding and two
+//! lists never share one: [`parse_statement_words`], the reference reader of the
+//! encoding, accepts exactly the encodings [`statement_words`] makes of the lists
+//! [`call_tables_under`] accepts, and refuses trailing or missing words. The
+//! verifier never parses statement bytes (it holds the list as the proof states
+//! it and absorbs its encoding); the reader pins that the encoding is
+//! injective. Rules between two kinds' counts ([`KIND_RELATIONS`]) are checked
+//! on every list.
 //!
 //! # Why a kind with no table is sound to leave out
 //!
@@ -71,6 +88,9 @@ pub enum CallTable {
     Blake2b = 11,
     /// BLAKE2b's rounds, one row a round.
     Blake2bRound = 12,
+    /// 512-by-256-bit division, `N_hi·2^256 + N_lo = Q·M + D`: one row a call
+    /// (ECALL -15).
+    Arith256Div = 13,
 }
 
 /// What a landed kind's tables may be, as the verifier holds it: at most
@@ -83,7 +103,7 @@ pub struct CallCaps {
 
 impl CallTable {
     /// Every kind, in increasing order of id.
-    pub const ALL: [CallTable; 12] = [
+    pub const ALL: [CallTable; 13] = [
         CallTable::Sha256,
         CallTable::Sha256Round,
         CallTable::Sha256Schedule,
@@ -96,6 +116,7 @@ impl CallTable {
         CallTable::P256Verify,
         CallTable::Blake2b,
         CallTable::Blake2bRound,
+        CallTable::Arith256Div,
     ];
 
     /// The id a statement names this kind with.
@@ -123,6 +144,7 @@ impl CallTable {
             CallTable::P256Verify => "P256V",
             CallTable::Blake2b => "BLAKE2B",
             CallTable::Blake2bRound => "BLAKE2B_ROUND",
+            CallTable::Arith256Div => "ARITH256_DIV",
         }
     }
 
@@ -142,9 +164,79 @@ impl CallTable {
             | CallTable::P256Steps
             | CallTable::P256Verify
             | CallTable::Blake2b
-            | CallTable::Blake2bRound => None,
+            | CallTable::Blake2bRound
+            | CallTable::Arith256Div => None,
         }
     }
+
+    /// Whether the kind's table has landed in this build: it has caps (and an
+    /// AIR, [`call_table_air`]).
+    pub const fn landed(self) -> bool {
+        self.caps().is_some()
+    }
+}
+
+/// A rule between two kinds' table counts, checked by the verifier on every
+/// list it takes ([`call_tables_under`]), after each kind's own rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KindRelation {
+    /// `table` holds exactly one table when `of` holds any, none otherwise:
+    /// a constant table the calls of `of` look up.
+    OneWhenAny { table: CallTable, of: CallTable },
+    /// `needs` holds a table whenever `table` holds one: a call table and the
+    /// step table its calls chain into. Only for a pair where every honest
+    /// call of `table` makes a row of `needs` (a block whose calls all make
+    /// none would otherwise be refused).
+    Needs { table: CallTable, needs: CallTable },
+}
+
+/// The rules between kinds' counts, the verifier's constants: SHA256_K, the
+/// round constants SHA256's rounds look up, is one table when SHA256 holds
+/// any and none otherwise. Each kind's wiring adds its own.
+pub const KIND_RELATIONS: &[KindRelation] = &[KindRelation::OneWhenAny {
+    table: CallTable::Sha256K,
+    of: CallTable::Sha256,
+}];
+
+/// Refuses, by name, a list (as [`call_tables_under`] read it) that breaks one
+/// of `relations`.
+pub(crate) fn check_kind_relations(
+    tables: &[(CallTable, usize)],
+    relations: &[KindRelation],
+) -> Result<(), Error> {
+    let count = |kind: CallTable| {
+        tables
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map_or(0, |&(_, n)| n)
+    };
+    for relation in relations {
+        match *relation {
+            KindRelation::OneWhenAny { table, of } => {
+                let want = usize::from(count(of) > 0);
+                if count(table) != want {
+                    return Err(Error::InvalidTableCounts(format!(
+                        "{} holds {want} table{} when {} holds {}, not {}",
+                        table.name(),
+                        if want == 1 { "" } else { "s" },
+                        of.name(),
+                        if want == 1 { "any" } else { "none" },
+                        count(table)
+                    )));
+                }
+            }
+            KindRelation::Needs { table, needs } => {
+                if count(table) > 0 && count(needs) == 0 {
+                    return Err(Error::InvalidTableCounts(format!(
+                        "{} is stated without {}: its calls chain into it",
+                        table.name(),
+                        needs.name()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How many bus interactions a table of `kind` has (its aux columns' count,
@@ -163,7 +255,8 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         | CallTable::P256Steps
         | CallTable::P256Verify
         | CallTable::Blake2b
-        | CallTable::Blake2bRound => 0,
+        | CallTable::Blake2bRound
+        | CallTable::Arith256Div => 0,
     }
 }
 
@@ -204,10 +297,11 @@ pub(crate) fn caps_of(kind: CallTable) -> Option<CallCaps> {
 /// `[id, tables]`, read under the verifier's `memory` format: under the word
 /// memory format each kind and its number of tables, in increasing order of
 /// id; under any other format none, and any stated kind is refused (the
-/// statement absorbs none there). Refuses, by name: an id this build does not
-/// know, a list out of increasing order or naming a kind twice, a kind stated
-/// with no table, a kind whose table has not landed, and more tables of a kind
-/// than its cap.
+/// statement absorbs none there). Refuses, by name: more kinds than this build
+/// knows, an id it does not know, a list out of increasing order or naming a
+/// kind twice, a kind stated with no table, a kind whose table has not landed,
+/// more tables of a kind than its cap, and a list that breaks a rule between
+/// kinds ([`KIND_RELATIONS`]).
 pub fn call_tables_under(
     memory: MemoryFormat,
     stated: &[[u64; 2]],
@@ -220,6 +314,13 @@ pub fn call_tables_under(
                 "the {memory:?} memory format states no call table, not {stated:?}"
             )))
         };
+    }
+    if stated.len() > CallTable::ALL.len() {
+        return Err(Error::InvalidTableCounts(format!(
+            "the statement states {} call-table kinds, this build knows {}",
+            stated.len(),
+            CallTable::ALL.len()
+        )));
     }
     let mut tables = Vec::with_capacity(stated.len());
     let mut last: Option<CallTable> = None;
@@ -259,6 +360,7 @@ pub fn call_tables_under(
             })?;
         tables.push((kind, count));
     }
+    check_kind_relations(&tables, KIND_RELATIONS)?;
     Ok(tables)
 }
 
@@ -269,6 +371,62 @@ pub fn statement_words(stated: &[[u64; 2]]) -> impl Iterator<Item = u64> + '_ {
     [CALL_TABLES_WORD, stated.len() as u64]
         .into_iter()
         .chain(stated.iter().flatten().copied())
+}
+
+/// [`statement_words`] as the bytes the transcript absorbs, little-endian.
+pub fn statement_bytes(stated: &[[u64; 2]]) -> Vec<u8> {
+    statement_words(stated).flat_map(u64::to_le_bytes).collect()
+}
+
+/// The reference reader of the encoding: the list `words` encodes (all of
+/// them, [`CALL_TABLES_WORD`] first), read as the word memory format's
+/// verifier reads a stated list ([`call_tables_under`]). Refuses, by name, a
+/// first word that is not [`CALL_TABLES_WORD`], more kinds than this build
+/// knows, and words missing or left over after the `K` pairs.
+pub fn parse_statement_words(words: &[u64]) -> Result<Vec<(CallTable, usize)>, Error> {
+    let refused = |why: String| Err(Error::InvalidTableCounts(why));
+    let [first, k, pairs @ ..] = words else {
+        return refused(format!(
+            "the call-table list is {} words: its word and its count come first",
+            words.len()
+        ));
+    };
+    if *first != CALL_TABLES_WORD {
+        return refused(format!(
+            "the call-table list opens with {first:#018x}, not CALLTABS"
+        ));
+    }
+    if *k > CallTable::ALL.len() as u64 {
+        return refused(format!(
+            "the statement states {k} call-table kinds, this build knows {}",
+            CallTable::ALL.len()
+        ));
+    }
+    let want = 2 * *k as usize;
+    if pairs.len() != want {
+        return refused(format!(
+            "the call-table list states {k} kinds in {} words after its count, not {want}",
+            pairs.len()
+        ));
+    }
+    let stated: Vec<[u64; 2]> = pairs.chunks_exact(2).map(|p| [p[0], p[1]]).collect();
+    call_tables_under(MemoryFormat::Words, &stated)
+}
+
+/// [`parse_statement_words`] over bytes: refuses a length that is no whole
+/// number of `u64` words.
+pub fn parse_statement_bytes(bytes: &[u8]) -> Result<Vec<(CallTable, usize)>, Error> {
+    if !bytes.len().is_multiple_of(8) {
+        return Err(Error::InvalidTableCounts(format!(
+            "the call-table list is {} bytes: no whole number of words",
+            bytes.len()
+        )));
+    }
+    let words: Vec<u64> = bytes
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().expect("eight bytes")))
+        .collect();
+    parse_statement_words(&words)
 }
 
 /// The statement's pairs for `tables` (kinds in increasing order, each with at

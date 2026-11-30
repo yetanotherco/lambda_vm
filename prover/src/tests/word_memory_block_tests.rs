@@ -490,7 +490,7 @@ fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
 
 /// ★ A hand-built word block stating a call table whose kind has not landed
 /// is refused by the call-table rule alone: an honest chip-free build with
-/// one stand-in table of padding rows added as the SHA256 kind's (the
+/// one stand-in table of padding rows added as the ARITH256 kind's (the
 /// stand-in AIR is HINT's under the kind's name, every interaction at
 /// multiplicity zero, so every bus still balances) proves with the rule
 /// taken out, and the verifier refuses it by name; with the rule taken out
@@ -503,18 +503,18 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
-        CallTable::Sha256,
+        CallTable::Arith256,
         vec![crate::tables::hint::generate_hint_trace(&[])],
     )];
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
     let proof = prove_built(&elf, &mut forged, &words);
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     let proof = proof.expect("the forged build proves under the mutant");
-    assert_eq!(proof.call_tables, vec![[CallTable::Sha256.id(), 1]]);
+    assert_eq!(proof.call_tables, vec![[CallTable::Arith256.id(), 1]]);
     let refused = verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &words);
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
-            if why == "the word memory format takes no SHA256 call yet: no SHA256 table, not 1"),
+            if why == "the word memory format takes no ARITH256 call yet: no ARITH256 table, not 1"),
         "refused by the call-table rule: {refused:?}"
     );
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
