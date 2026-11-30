@@ -242,7 +242,9 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
 
 /// ★ Under the split and fused formats any stated list is refused by name, the
 /// mutant or not: the statement absorbs no call-table word there. An empty
-/// list reads as none. (The other pipelines' statements have no list.)
+/// list reads as none. The refusal names the list's length, never its
+/// entries, so a long list makes no long message. (The other pipelines'
+/// statements have no list.)
 #[test]
 fn a_list_under_another_format_is_refused_by_name() {
     for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
@@ -253,9 +255,16 @@ fn a_list_under_another_format_is_refused_by_name() {
         ] {
             assert_eq!(
                 refusal(refused),
-                format!("the {memory:?} memory format states no call table, not [[5, 1]]")
+                format!("the {memory:?} memory format states no call table, not a list of 1")
             );
         }
+        // A list as long as a file is refused by its length alone: the
+        // message does not grow with the list.
+        let long = vec![[5u64, 1]; 1 << 16];
+        assert_eq!(
+            refusal(call_tables_under(memory, &long)),
+            format!("the {memory:?} memory format states no call table, not a list of 65536")
+        );
     }
 }
 
@@ -502,7 +511,7 @@ fn the_frame_refuses_every_kind_until_its_table_lands() {
     ] {
         assert_eq!(
             refusal(refused),
-            "the Split memory format states no call table, not [[5, 1]]"
+            "the Split memory format states no call table, not a list of 1"
         );
     }
 }

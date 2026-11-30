@@ -310,8 +310,11 @@ pub fn call_tables_under(
         return if stated.is_empty() {
             Ok(Vec::new())
         } else {
+            // The list's length, never the list: it is the proof's, as long
+            // as the proof is, and read here before any bound on it.
             Err(Error::InvalidTableCounts(format!(
-                "the {memory:?} memory format states no call table, not {stated:?}"
+                "the {memory:?} memory format states no call table, not a list of {}",
+                stated.len()
             )))
         };
     }
