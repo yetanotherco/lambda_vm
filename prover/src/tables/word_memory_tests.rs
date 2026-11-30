@@ -41,6 +41,7 @@ use super::word_memory::{
     access_message, checked_word, column, halves, step_less_one, step_limbs, term, write_message,
 };
 use crate::block_whir;
+use crate::call_tables::CallTable;
 use crate::tables::fused_memory::MemoryFormat;
 
 pub(super) type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
@@ -3680,14 +3681,26 @@ fn frame_with_chips(
 
 /// A block statement under `format` (its memory format the word one, or any
 /// other to show what that one refuses): `counts`, the fused pair `[0, 0]`,
-/// `words` word tables, one private-input page and the stack's zero page,
-/// every table at 2^2 rows but BITWISE (its 2^20) and PAGE_W (its 2^15), one
-/// group a table: what the verifier frames. The heights are read off the AIR
-/// set the verifier builds for the word format.
+/// `words` word tables, no call table, one private-input page and the
+/// stack's zero page, every table at 2^2 rows but BITWISE (its 2^20) and
+/// PAGE_W (its 2^15), one group a table: what the verifier frames. The
+/// heights are read off the AIR set the verifier builds for the word format.
 pub(super) fn words_statement(
     format: &block_whir::BlockFormat,
     counts: &crate::TableCounts,
     words: [u64; 7],
+) -> block_whir::OwnedBlockStatement {
+    words_statement_calling(format, counts, words, &[])
+}
+
+/// [`words_statement`] stating the call tables `calls` too (kinds in
+/// increasing order of id; under the word memory format only), each table at
+/// 2^2 rows.
+pub(super) fn words_statement_calling(
+    format: &block_whir::BlockFormat,
+    counts: &crate::TableCounts,
+    words: [u64; 7],
+    calls: &[(CallTable, usize)],
 ) -> block_whir::OwnedBlockStatement {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -3719,6 +3732,10 @@ pub(super) fn words_statement(
     if format.memory == MemoryFormat::Words {
         airs.with_word_memory(&opts, words.map(|n| n as usize), &pages)
             .expect("the word tables");
+        airs.with_call_tables(&opts, calls)
+            .expect("the call tables");
+    } else {
+        assert!(calls.is_empty(), "a call table outside the word format");
     }
     let table_num_vars: Vec<u8> = airs
         .air_refs()
@@ -3744,7 +3761,7 @@ pub(super) fn words_statement(
         num_private_input_pages: 1,
         fused_memory: [0, 0],
         word_memory: words,
-        call_tables: Vec::new(),
+        call_tables: crate::call_tables::stated_pairs(calls),
     }
 }
 
@@ -3762,22 +3779,53 @@ pub(super) fn frame_of(
     )
 }
 
+/// Every call kind whose table has landed in this build (under the control
+/// mutant `CALL_TABLES_UNCHECKED`, every kind), one table each, in
+/// increasing order of id: the call tables the census frame states.
+fn landed_calls() -> Vec<(CallTable, usize)> {
+    CallTable::ALL
+        .into_iter()
+        .filter(|&kind| crate::call_tables::caps_of(kind).is_some())
+        .map(|kind| (kind, 1))
+        .collect()
+}
+
 /// The block's AIR set under the word memory format, as the verifier builds it
 /// (`block_frame` of a word-format statement with one table of every family,
-/// the chips' included: [`frame_with_chips`]), under the census: no byte PAGE
-/// table, no cross-epoch table, no RAM token on the byte bus; the word bus
-/// PAGE_W's, MEMW_W's and the CPU word tables' alone; MEMW_W alone receiving
-/// word messages; every table's rules (c2–c12).
+/// the chips' and every landed call kind's included: [`frame_with_chips`],
+/// [`landed_calls`]), under the census: no byte PAGE table, no cross-epoch
+/// table, no RAM token on the byte bus; the word bus PAGE_W's, MEMW_W's and
+/// the CPU word tables' alone; MEMW_W alone receiving word messages; every
+/// table's rules (c2–c12).
 fn word_format_census(registers: crate::tables::register::RegisterFormat) -> Result<(), String> {
+    word_format_census_stating(registers, &landed_calls())
+}
+
+/// [`word_format_census`] over a frame stating the call tables `calls`; each
+/// landed kind's first table (`<NAME>[0]`) must be in the census's set,
+/// whatever `calls` states, so a kind that lands is under the census's rules
+/// (a chip's word messages at its call's `T..T+2`, c10) or the census fails.
+fn word_format_census_stating(
+    registers: crate::tables::register::RegisterFormat,
+    calls: &[(CallTable, usize)],
+) -> Result<(), String> {
     let format = block_whir::BlockFormat {
         registers,
         ..block_whir::BlockFormat::pinned()
             .with_memory(MemoryFormat::Words)
             .with_page_run(0)
     };
-    let statement = words_statement(&format, &words_counts(), [1; 7]);
+    let statement = words_statement_calling(&format, &words_counts(), [1; 7], calls);
     let frame = frame_with_chips(&statement, &format).map_err(|e| format!("the frame: {e:?}"))?;
     let set = frame.airs.air_refs();
+    for (kind, _) in landed_calls() {
+        let first = format!("{}[0]", kind.name());
+        if !set.iter().any(|air| air.name() == first) {
+            return Err(format!(
+                "{first}: a landed call kind's table is not in the census"
+            ));
+        }
+    }
     let mut on_words = BTreeSet::new();
     let mut message_receivers = BTreeSet::new();
     let mut chains = Vec::new();
@@ -3889,6 +3937,40 @@ fn the_word_format_air_set_passes_the_census() {
     ] {
         word_format_census(registers).unwrap_or_else(|e| panic!("{registers:?}: {e}"));
     }
+}
+
+/// ★ Every call kind whose table lands is under the census: the census
+/// frame states every landed kind ([`landed_calls`]; none today, so the
+/// census above is unchanged) and checks that each one's first table is in
+/// its set. Under the control mutant every kind counts as landed, with
+/// HINT's AIR as its stand-in: the census frame states all thirteen and
+/// passes with each kind's table in it, and a census frame that states none
+/// of them is refused naming the first kind's table. So a kind cannot land
+/// without its table going through the census's rules.
+#[test]
+fn every_landed_call_kind_is_in_the_census() {
+    use crate::call_tables::CALL_TABLES_UNCHECKED;
+    use crate::tables::register::RegisterFormat;
+    assert_eq!(
+        landed_calls(),
+        Vec::new(),
+        "no kind has landed: the census frame states none"
+    );
+    CALL_TABLES_UNCHECKED.with(|c| c.set(true));
+    let landed = landed_calls();
+    let all = word_format_census(RegisterFormat::InRow);
+    let none = word_format_census_stating(RegisterFormat::InRow, &[]);
+    CALL_TABLES_UNCHECKED.with(|c| c.set(false));
+    assert_eq!(
+        landed,
+        CallTable::ALL.map(|kind| (kind, 1)).to_vec(),
+        "under the mutant every kind"
+    );
+    all.unwrap_or_else(|e| panic!("every kind's stand-in passes the census: {e}"));
+    assert_eq!(
+        none,
+        Err("SHA256[0]: a landed call kind's table is not in the census".to_string())
+    );
 }
 
 /// Word-bus addresses packed into one element and a zero, `(lo + 2^32·hi, 0)`:
