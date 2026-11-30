@@ -44,6 +44,9 @@ with `pair_len` 160 (G1) or 288 (G2), gzipped with mtime 0.
 Local EIP-2537 regressions in the upstream JSON layout, with the precompile address in
 `Address`. One G1 input lies off the curve and must halt in addition, MSM and pairing.
 Sixteen field elements map through the G1 isogeny's kernel and must return infinity.
+Three MAP_FP_TO_G1 inputs hit the SWU map's exceptional case (u = 0 and the two square
+roots of -1/11). Four MSM inputs put a point outside the subgroup (G1 and G2) behind
+scalar 0 or scalar r and must halt.
 The host checks these against blst, and the same cases run in the guest.
 
 ## kzg/

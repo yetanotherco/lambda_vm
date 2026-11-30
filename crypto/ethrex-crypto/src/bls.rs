@@ -197,8 +197,10 @@ fn msm<P: SWCurveConfig<ScalarField = Fr>>(points: &[Affine<P>], scalars: &[Fr])
 /// The isogeny's image of the SWU point: the point at infinity when the SWU point is
 /// in the isogeny's kernel. arkworks' isogeny map divides by its denominators, which
 /// vanish exactly there, and then returns `(0, 0)`, a point of neither curve, instead
-/// of the point at infinity that RFC 9380's map (and blst) gives; field elements that
-/// reach the kernel exist (the host and guest tests have them).
+/// of the point at infinity that RFC 9380's map (and blst) gives. All 16 inputs that
+/// reach the G1 kernel are in the shared fixture. The G2 kernel point is not rational
+/// over Fp2. For each isogeny, both denominators are powers of the same polynomial
+/// and vanish together. Away from those roots the image is on the curve.
 pub(crate) fn kernel_to_identity<P: SWCurveConfig>(
     point: Affine<P>,
 ) -> Result<Affine<P>, CryptoError> {

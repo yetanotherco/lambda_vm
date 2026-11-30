@@ -395,7 +395,7 @@ fn pairings_match_blst() {
     assert!(holds >= 40 && fails > 0 && halts > 0);
 }
 
-/// Shared precompile regressions for point decoding and the G1 isogeny's kernel.
+/// Shared host and guest precompile regressions.
 fn edge_cases() -> Vec<(u8, vectors::Vector)> {
     let path = "bls_edge_cases.json";
     let cases: serde_json::Value =
@@ -416,12 +416,43 @@ fn off_curve_point_is_refused() {
     let mut refusals = 0;
     for (address, vector) in edge_cases()
         .into_iter()
-        .filter(|(address, _)| *address != MAP_G1)
+        .filter(|(_, vector)| vector.name.ends_with("_off_curve"))
     {
         assert_eq!(agree(address, &vector.input, &vector.name), Outcome::Halt);
         refusals += 1;
     }
     assert_eq!(refusals, 3);
+}
+
+#[test]
+fn msm_checks_subgroup_with_zero_scalar_mod_r() {
+    let mut refusals = 0;
+    for (address, vector) in edge_cases()
+        .into_iter()
+        .filter(|(_, vector)| vector.name.contains("_non_subgroup_scalar_"))
+    {
+        assert_eq!(agree(address, &vector.input, &vector.name), Outcome::Halt);
+        refusals += 1;
+    }
+    assert_eq!(refusals, 4);
+}
+
+#[test]
+fn map_to_g1_swu_exceptional_inputs() {
+    let mut cases = 0;
+    for (address, vector) in edge_cases()
+        .into_iter()
+        .filter(|(_, vector)| vector.name.starts_with("map_g1_swu_exceptional_"))
+    {
+        assert_eq!(
+            agree(address, &vector.input, &vector.name),
+            vector.outcome(),
+            "{}",
+            vector.name
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
 }
 
 /// Arkworks represents the image of a kernel point as the affine coordinates
@@ -431,7 +462,7 @@ fn map_to_g1_isogeny_kernel_is_infinity() {
     let mut cases = 0;
     for (_, vector) in edge_cases()
         .into_iter()
-        .filter(|(address, _)| *address == MAP_G1)
+        .filter(|(_, vector)| vector.name.starts_with("map_g1_kernel_"))
     {
         let u = Fq::from_be_bytes_mod_order(&vector.input[16..]);
         let raw = WBMap::<g1::Config>::map_to_curve(u).unwrap();

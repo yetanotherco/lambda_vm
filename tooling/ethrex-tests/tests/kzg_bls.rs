@@ -360,7 +360,7 @@ fn bls_edge_cases_in_the_guest() {
             )
         })
         .collect();
-    assert_eq!(calls.len(), 19);
+    assert_eq!(calls.len(), 26);
     check_all(&calls, 8);
 }
 
