@@ -562,6 +562,83 @@ pub(crate) fn prepare_range_leaf(
     clock: Clock,
     pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
 ) -> Result<(LeafPrebuild, LeafArena), String> {
+    let (program, marks) = range_leaf_program(plan, leaf, stream, validate_beside, clock)?;
+    let (pre, arena) = prepare_admitted(
+        &program,
+        (
+            level_rounds(plan),
+            1,
+            LastLevel::pinned(WlfmFamily::B3),
+            range_leaf_bound(plan, leaf)?,
+        ),
+        validate_beside,
+        clock,
+        Ok,
+        || fill_range_leaf(&program, &marks, stream, clock, pieces),
+    )?;
+    Ok((LeafPrebuild { program, pre }, arena))
+}
+
+/// A range leaf's bound statement: a leaf of several is bound by evaluation
+/// to its own ([`cluster_bounds`]); the closed program of a one-owner plan
+/// keeps the prepared binding.
+fn range_leaf_bound(plan: &WhirBlockPlan, leaf: usize) -> Result<Option<Commitment>, String> {
+    if plan.partition().num_leaves() == 1 {
+        return Ok(None);
+    }
+    Ok(Some(cluster_bounds(plan)?.leaves[leaf]))
+}
+
+pub(crate) struct MarkedLeaf {
+    prebuild: LeafPrebuild,
+    marks: Vec<u32>,
+}
+
+impl MarkedLeaf {
+    pub(crate) fn fill(
+        self,
+        stream: bool,
+        clock: Clock,
+        pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+    ) -> Result<(LeafPrebuild, LeafArena), String> {
+        let arena = fill_range_leaf(&self.prebuild.program, &self.marks, stream, clock, pieces)?;
+        Ok((self.prebuild, arena))
+    }
+}
+
+pub(crate) fn prebuild_range_leaf(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    validate_beside: bool,
+    clock: Clock,
+) -> Result<MarkedLeaf, String> {
+    let (program, marks) = range_leaf_program(plan, leaf, true, validate_beside, clock)?;
+    let (pre, ()) = prepare_admitted(
+        &program,
+        (
+            level_rounds(plan),
+            1,
+            LastLevel::pinned(WlfmFamily::B3),
+            range_leaf_bound(plan, leaf)?,
+        ),
+        validate_beside,
+        clock,
+        Ok,
+        || Ok(()),
+    )?;
+    Ok(MarkedLeaf {
+        prebuild: LeafPrebuild { program, pre },
+        marks,
+    })
+}
+
+fn range_leaf_program(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    stream: bool,
+    validate_beside: bool,
+    clock: Clock,
+) -> Result<(LfmProgram, Vec<u32>), String> {
     let (program, marks) = if plan.partition().num_leaves() == 1 {
         plan.closed_block_program_for_leaf(clock, stream, !validate_beside)?
     } else {
@@ -586,27 +663,7 @@ pub(crate) fn prepare_range_leaf(
     } else {
         program
     };
-    // A leaf of several is bound by evaluation to its statement; the closed
-    // program of a one-owner plan keeps the prepared binding.
-    let bound = if plan.partition().num_leaves() == 1 {
-        None
-    } else {
-        Some(cluster_bounds(plan)?.leaves[leaf])
-    };
-    let (pre, arena) = prepare_admitted(
-        &program,
-        (
-            level_rounds(plan),
-            1,
-            LastLevel::pinned(WlfmFamily::B3),
-            bound,
-        ),
-        validate_beside,
-        clock,
-        Ok,
-        || fill_range_leaf(&program, &marks, stream, clock, pieces),
-    )?;
-    Ok((LeafPrebuild { program, pre }, arena))
+    Ok((program, marks))
 }
 
 fn fill_range_leaf(

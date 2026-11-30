@@ -12248,6 +12248,74 @@ fn prove_streamed_on_host<'a>(
                 })
             };
             let block = match pass {
+                cluster::Pass::Range(range)
+                    if range.commits_streamed()
+                        && cluster::range::owner_groups()
+                        && range
+                            .worker
+                            .is_none_or(|worker| worker.owner_card().is_some()) =>
+                {
+                    let mut groups = Vec::new();
+                    let mut base = None;
+                    let mut commit = || {
+                        let jobs = take_witness().filter_map(|mut group| {
+                            let job = group
+                                .witness
+                                .iter()
+                                .any(cluster::WitnessTable::is_streamed)
+                                .then(|| {
+                                    range.check_cancelled()?;
+                                    let index_base =
+                                        base.map_or_else(|| range.stream_base(), Ok)?;
+                                    base = Some(index_base);
+                                    let index = index_base + group.index;
+                                    #[cfg(test)]
+                                    let index = if range.worker.is_some()
+                                        && cluster::tcp::fault_is("wrong-stream-base")
+                                    {
+                                        eprintln!(
+                                            "CLUSTER TEST streamed group {index} committed at {}",
+                                            index + 1
+                                        );
+                                        index + 1
+                                    } else {
+                                        index
+                                    };
+                                    Ok((
+                                        index,
+                                        CommitAssignment {
+                                            index: group.index,
+                                            tables: Vec::new(),
+                                            witness: std::mem::take(&mut group.witness),
+                                        },
+                                    ))
+                                });
+                            groups.push(group);
+                            job
+                        });
+                        cluster::range::commit_many::<H>(jobs, &commit_config, options, format)
+                    };
+                    let committed = if let Some(card) = range.worker.and_then(|w| w.owner_card()) {
+                        multilinear::gpu::in_indexed_card(card, commit)
+                    } else {
+                        commit()
+                    };
+                    StreamPhaseA::Range(committed.map(|committed| {
+                        range.clock.mark("streamed-commits-done");
+                        #[cfg(test)]
+                        let committed = if range.worker.is_some()
+                            && cluster::tcp::fault_is("wrong-stream-base")
+                        {
+                            committed
+                                .into_iter()
+                                .map(|(index, group)| (index - 1, group))
+                                .collect()
+                        } else {
+                            committed
+                        };
+                        (groups, committed)
+                    }))
+                }
                 cluster::Pass::Range(range) => {
                     let mut groups = Vec::new();
                     let mut committed = Vec::new();
@@ -12430,7 +12498,9 @@ fn prove_streamed_on_host<'a>(
             if !matches!(pass, cluster::Pass::Worker { tcp: Some(_), .. })
                 && matches!(
                     block,
-                    StreamPhaseA::Owned(Err(_)) | StreamPhaseA::Plan(Err(_))
+                    StreamPhaseA::Owned(Err(_))
+                        | StreamPhaseA::Plan(Err(_))
+                        | StreamPhaseA::Range(Err(_))
                 )
             {
                 for _ in take_witness() {}

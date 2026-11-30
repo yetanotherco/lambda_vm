@@ -2894,6 +2894,35 @@ where
         H: WhirHash,
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
+        Self::commit_indexed_probed::<H, T>(
+            groups.into_iter().enumerate(),
+            config,
+            drop_levels,
+            narrow,
+            upload_ahead,
+            mem,
+            spill,
+            probe,
+            local,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_indexed_probed<H, T>(
+        groups: impl IntoIterator<Item = (usize, Vec<CommittedTable<'a, F, E>>)>,
+        config: &ChainConfig,
+        drop_levels: multilinear::whir_commit::TreeDrop,
+        narrow: Narrowing,
+        upload_ahead: bool,
+        mem: Option<Arc<BlockMem>>,
+        spill: Option<BlockSpill>,
+        probe: CsProbe,
+        local: Option<LocalPhaseA>,
+    ) -> Result<Self, MlError>
+    where
+        H: WhirHash,
+        T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
+    {
         let local_lane = local.as_ref().filter(|local| local.lane);
         let lane = ((matches!(probe.mode, CsProbeMode::Lane(_)) || local_lane.is_some())
             && upload_ahead)
@@ -2901,7 +2930,7 @@ where
             .flatten();
         let Some(lane) = lane else {
             return Self::commit_groups_with::<H, T>(
-                groups.into_iter().enumerate(),
+                groups,
                 config,
                 drop_levels,
                 narrow,
@@ -2916,9 +2945,9 @@ where
             .map(|(block, _)| block);
         };
         let (block, close_wait) = std::thread::scope(|scope| {
-            let worker = scope.spawn(|| lane.run::<T>());
+            let worker = scope.spawn(multilinear::gpu::inherit_card(|| lane.run::<T>()));
             let block = Self::commit_groups_with::<H, T>(
-                groups.into_iter().enumerate(),
+                groups,
                 config,
                 drop_levels,
                 narrow,
@@ -2929,8 +2958,7 @@ where
                 Some(&lane),
                 local.as_ref(),
                 None,
-            )
-            .map(|(block, _)| block);
+            );
             // Phase A's loop ended: the job under way finishes, the rest go.
             let closing = Instant::now();
             lane.close();
@@ -2939,15 +2967,23 @@ where
             }
             (block, closing.elapsed().as_secs_f64())
         });
-        let mut block = block?;
+        let (mut block, indices) = block?;
         let (stamps, started, idle) = lane.into_parts();
         for (g, stamp) in stamps {
-            if let Some(stamps) = block.stamps.get_mut(g) {
+            if let Some(stamps) = indices
+                .binary_search(&g)
+                .ok()
+                .and_then(|slot| block.stamps.get_mut(slot))
+            {
                 stamps.zc_lane = stamp;
             }
         }
         for (g, started) in started {
-            if let Some(slot) = block.local_started.get_mut(g) {
+            if let Some(slot) = indices
+                .binary_search(&g)
+                .ok()
+                .and_then(|slot| block.local_started.get_mut(slot))
+            {
                 *slot = Some(started);
             }
         }
@@ -5499,7 +5535,7 @@ where
 {
     block_prove_with_front::<F, E, T, H>(
         committed, config, transcript, prepared, deviations, fork_of, argue, on_group, order,
-        reorder, None,
+        reorder, None, None,
     )
 }
 
@@ -5518,6 +5554,7 @@ fn block_prove_with_front<F, E, T, H>(
     order: &[usize],
     reorder: Option<&PhaseBReorder<'_>>,
     replica_challenges: Option<inproc::Challenges<E>>,
+    replica_card: Option<usize>,
 ) -> Result<BlockProved<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
@@ -5749,7 +5786,9 @@ where
 
     // Placement is computed after the canonical transcript front is bound.
     // Legacy split callers keep their old admission rule and placement.
-    let explicit = if two_card_split.is_some() && !split_on_host {
+    let explicit = if let Some(card) = replica_card {
+        Some(vec![card])
+    } else if two_card_split.is_some() && !split_on_host {
         multilinear::gpu::indexed_cards().map_err(|why| {
             eprintln!("[gpu] {why}");
             MlError::DeviceFailed {
@@ -7461,8 +7500,11 @@ where
             for output in &argue.bus_outputs {
                 balance += contribution(output).ok_or(MlError::BusImbalance)?;
             }
-            for (k, ((statement, reduced), &settled)) in
-                group_statements.iter().zip(reduced).zip(group_settled).enumerate()
+            for (k, ((statement, reduced), &settled)) in group_statements
+                .iter()
+                .zip(reduced)
+                .zip(group_settled)
+                .enumerate()
             {
                 if checks.preprocessed {
                     check_preprocessed(*statement, &reduced, settled)?;

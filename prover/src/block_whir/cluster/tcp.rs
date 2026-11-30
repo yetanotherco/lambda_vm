@@ -8,7 +8,7 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, HostAirs, Owned, Pass, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
     last_level::LastLevel,
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -47,6 +47,7 @@ const WATCHDOG_GRACE: Duration = Duration::from_secs(1);
 const STREAM_LEAF: &str = "LAMBDA_VM_CLUSTER_STREAM_LEAF";
 const STREAM_JOIN: &str = "LAMBDA_VM_CLUSTER_STREAM_JOIN";
 const VALIDATE_BESIDE: &str = "LAMBDA_VM_CLUSTER_VALIDATE_BESIDE";
+const LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_ASSIGN";
 const LEAF_AT_BIND: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_BIND";
 pub const EARLY_JOIN_ENV: &str = "LAMBDA_VM_CLUSTER_EARLY_JOIN";
 const COMPACT_COUNTS: &str = "LAMBDA_VM_CLUSTER_COMPACT_COUNTS";
@@ -578,6 +579,19 @@ struct CommitReply {
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct RangeAssignment {
+    plan: Plan,
+    leaf_statement: Option<OwnedBlockStatement>,
+}
+
+struct AssignedLeaf {
+    statement: OwnedBlockStatement,
+    plan: WhirBlockPlan,
+    leaf: usize,
+    prebuild: MarkedLeaf,
+}
+
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Bind {
     leaf_statement: Option<OwnedBlockStatement>,
     plan: SealedPlan<E>,
@@ -1050,6 +1064,85 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
     }
 }
 
+type OpenedGroup<'a> = dyn Fn(usize, Parts) + Sync + 'a;
+
+#[allow(clippy::too_many_arguments)]
+fn open_owner<H: multilinear::whir_hash::WhirHash>(
+    owned: Owned<'_>,
+    config: &ChainConfig,
+    post: &H::Sponge,
+    challenges: multilinear_block::replica::Challenges<E>,
+    prepared: &[multilinear_block::BlockPrepared<'_, F, H>],
+    clock: Clock,
+    card: Option<usize>,
+    deliver: Option<&OpenedGroup<'_>>,
+) -> Result<Vec<(usize, Parts)>, Error> {
+    let refusals_before = multilinear::gpu::room_turn_refusals();
+    let opened = Mutex::new(std::collections::BTreeMap::new());
+    let groups = BlockCommitted::open_replica_groups::<H, _>(
+        owned,
+        config,
+        post,
+        challenges,
+        prepared,
+        card,
+        &|group| {
+            if let Some(stamp) = clock.sample() {
+                opened.lock().unwrap().insert(group.group, stamp);
+            }
+            if let Some(deliver) = deliver {
+                deliver(
+                    group.group,
+                    Parts {
+                        tables: group.tables.to_vec(),
+                        argue: group.argue.cloned(),
+                        local: group.local.filter(|argue| !argue.is_empty()).cloned(),
+                        opening: group.opening.clone(),
+                        prepared: group.prepared.cloned(),
+                    },
+                );
+            }
+        },
+    )
+    .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
+    let opened = opened.into_inner().unwrap();
+    for (group, _, stamps) in &groups {
+        if let Some(&end) = opened.get(group) {
+            clock.opened_at(*group, end, stamps.end_b - stamps.start_b);
+        }
+    }
+    let lane_done = groups
+        .iter()
+        .filter(|(_, _, s)| s.zc_lane.state == multilinear_block::LaneState::Ran)
+        .count();
+    let overlaps = groups.iter().filter(|(_, _, s)| s.overlapped).count();
+    let peak = groups
+        .iter()
+        .map(|(_, _, s)| s.commit_reserved.max(s.open_reserved).max(s.argue_reserved))
+        .max()
+        .unwrap_or(0);
+    let budget = multilinear::gpu::reserve_budget();
+    let refusals = multilinear::gpu::room_turn_refusals().saturating_sub(refusals_before);
+    clock.mark_with("owner-groups", format_args!(
+        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget}",
+        groups.len(),
+    ));
+    Ok(groups
+        .into_iter()
+        .map(|(group, parts, _)| (group, parts))
+        .collect())
+}
+
+fn worker_group_parts(#[cfg_attr(not(test), allow(unused_mut))] mut parts: Parts) -> Parts {
+    #[cfg(test)]
+    if fault_is("group-verification") {
+        parts.opening.polys[0].rounds.clear();
+    } else if fault_is("group-shape") {
+        parts.tables.pop().expect("per-table fixture");
+    }
+    parts
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_as<H: multilinear::whir_hash::WhirHash>(
     coordinator: &Coordinator<'_>,
@@ -1241,6 +1334,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     if expected_witness.is_some() && !witnesses.iter().all(|&received| received) {
         return Err(fail("missing replica witness digest"));
     }
+    clock.mark("seal-start");
     let mut receipts = Vec::with_capacity(slots.len());
     for slot in &slots {
         match slot {
@@ -1282,8 +1376,66 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&bind).map_err(fail)?;
     clock.mark("bind-encode-done");
     let local_post = post.clone();
-    let open_local = |local_post, deliver: &mut dyn FnMut(GroupReply)| {
+    let open_local = |local_post, leaf_groups: Option<&LeafGroups>| {
         clock.mark("base-openings-start");
+        let reply = |group, parts| GroupReply {
+            group,
+            descriptor: descriptors[group],
+            plan: bind.digest,
+            parts,
+        };
+        let mut replies = Vec::new();
+        if range::owner_groups() && coordinator.start.cuts.is_some() {
+            let owned = local_owned.unwrap_or_default();
+            let borrowed: Vec<_> = prepared
+                .iter()
+                .map(|p| multilinear::stacking::borrow(&p.columns))
+                .collect();
+            let mut at = 0;
+            let mut openings = Vec::new();
+            for (slot, (group, _)) in owned.iter().enumerate() {
+                if let Some((p, columns)) = prepared
+                    .iter()
+                    .zip(&borrowed)
+                    .find(|(p, _)| p.group == *group)
+                {
+                    let start = shapes[*group].0.start;
+                    openings.push(multilinear_block::BlockPrepared {
+                        card: 0,
+                        group: slot,
+                        tables: p
+                            .tables
+                            .iter()
+                            .map(|&(index, len)| (at + index - start, len))
+                            .collect(),
+                        commitment: (&p.commitment).into(),
+                        columns,
+                        packed: None,
+                    });
+                }
+                at += frame.sizes[*group];
+            }
+            let deliver = |group, parts| {
+                if let Some(tx) = leaf_groups {
+                    let _ = tx.send((group, parts));
+                }
+            };
+            let groups = open_owner::<H>(
+                owned,
+                &frame.config,
+                &local_post,
+                bind.challenges,
+                &openings,
+                clock,
+                None,
+                leaf_groups.map(|_| &deliver as &OpenedGroup<'_>),
+            )?;
+            if leaf_groups.is_none() {
+                replies.extend(groups.into_iter().map(|(group, parts)| reply(group, parts)));
+            }
+            clock.mark("base-openings-end");
+            return Ok(replies);
+        }
         for (group, committed) in local_owned.into_iter().flatten() {
             let opened = Instant::now();
             let start = shapes[group].0.start;
@@ -1318,15 +1470,14 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 )
                 .map_err(|e| fail(format_args!("coordinator group {group}: {e:?}")))?;
             clock.opened(group, opened);
-            deliver(GroupReply {
-                group,
-                descriptor: descriptors[group],
-                plan: bind.digest,
-                parts,
-            });
+            if let Some(tx) = leaf_groups {
+                let _ = tx.send((group, parts));
+            } else {
+                replies.push(reply(group, parts));
+            }
         }
         clock.mark("base-openings-end");
-        Ok::<_, Error>(())
+        Ok::<_, Error>(replies)
     };
     if coordinator.start.range_levels {
         let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
@@ -1375,11 +1526,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             &bind,
             &sealed,
             early_deadline,
-            |tx| {
-                open_local(local_post, &mut |reply| {
-                    let _ = tx.send((reply.group, reply.parts));
-                })
-            },
+            |tx| open_local(local_post, Some(&tx)).map(drop),
         )?;
         return Ok(Proved::Levels((statement.to_owned(), map, proof, points)));
     }
@@ -1446,11 +1593,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         Ok(())
     };
     let local = std::thread::scope(|scope| {
-        let local = scope.spawn(move || {
-            let mut replies = Vec::new();
-            open_local(local_post, &mut |reply| replies.push(reply))?;
-            Ok::<_, Error>(replies)
-        });
+        let local = scope.spawn(move || open_local(local_post, None));
         let remote = open
             .run(
                 |id, socket, deadline| {
@@ -1553,13 +1696,20 @@ fn range_leaf_inputs(
     open: impl FnOnce(LeafGroups) -> Result<(), Error>,
     bind: &Bind,
     at_bind: bool,
+    assigned: Option<std::thread::ScopedJoinHandle<'_, Result<AssignedLeaf, Error>>>,
     clock: Clock,
 ) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
     let stream = setting(STREAM_LEAF).as_deref() != Some("0");
     let validate_beside = setting(VALIDATE_BESIDE).as_deref() != Some("0");
     let (tx, rx) = mpsc::channel::<(usize, Parts)>();
-    let build = move || {
-        let (plan, leaf) = derive()?;
+    let build = move |assigned: Option<AssignedLeaf>| {
+        let (plan, leaf, prebuild) = match assigned {
+            Some(early) => (early.plan, early.leaf, Some(early.prebuild)),
+            None => {
+                let (plan, leaf) = derive()?;
+                (plan, leaf, None)
+            }
+        };
         let (roots, answers) = bind.plan.front();
         let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
             .pop()
@@ -1604,16 +1754,63 @@ fn range_leaf_inputs(
             }
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
-        let (pre, arena) =
-            cluster_levels::prepare_range_leaf(&plan, leaf, stream, validate_beside, clock, pieces)
-                .map_err(fail)?;
+        let (pre, arena) = match prebuild {
+            Some(prebuild) => prebuild.fill(stream, clock, pieces),
+            None => cluster_levels::prepare_range_leaf(
+                &plan,
+                leaf,
+                stream,
+                validate_beside,
+                clock,
+                pieces,
+            ),
+        }
+        .map_err(fail)?;
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
+    };
+    let join_assign = move || {
+        assigned
+            .map(|assigned| {
+                let early = assigned
+                    .join()
+                    .map_err(|_| fail("worker leaf prebuild panicked"))??;
+                let sealed = bind
+                    .leaf_statement
+                    .as_ref()
+                    .ok_or_else(|| fail("missing leaf statement"))?;
+                let early_bytes =
+                    rkyv::to_bytes::<rkyv::rancor::Error>(&early.statement).map_err(fail)?;
+                let sealed_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(sealed).map_err(fail)?;
+                if early_bytes.as_slice() != sealed_bytes.as_slice()
+                    || !early
+                        .plan
+                        .prepared()
+                        .iter()
+                        .map(|p| (p.group, p.roots.as_slice()))
+                        .eq(bind
+                            .plan
+                            .groups
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, g)| !g.prepared_roots.is_empty())
+                            .map(|(g, reply)| (g, reply.prepared_roots.as_slice())))
+                {
+                    return Err(fail("Assign leaf front disagrees with Bind"));
+                }
+                clock.mark("leaf-assign-checked");
+                Ok(early)
+            })
+            .transpose()
     };
     if stream || at_bind {
         let settings = witness_settings();
         std::thread::scope(|scope| {
-            let host = scope.spawn(|| build_beside_openings(settings, build));
+            let host = scope.spawn(|| {
+                // Assign builds on this same lane. Join before taking the lane.
+                let assigned = join_assign()?;
+                build_beside_openings(settings, || build(assigned))
+            });
             let opened = open(tx);
             let result = host.join().map_err(|_| fail("leaf preparation panicked"));
             opened?;
@@ -1621,7 +1818,7 @@ fn range_leaf_inputs(
         })
     } else {
         open(tx)?;
-        build()
+        build(join_assign()?)
     }
 }
 
@@ -1900,6 +2097,7 @@ fn open_levels(
                     open_local,
                     bind,
                     at_bind,
+                    None,
                     clock,
                 )
             })?;
@@ -2232,6 +2430,10 @@ impl Worker<'_> {
             .map_err(fail)
     }
 
+    pub fn owner_card(&self) -> Option<usize> {
+        (self.cards.len() == 1).then(|| self.cards[0])
+    }
+
     pub fn range_card(&self, local_group: usize) -> usize {
         self.cards[local_group % self.cards.len()]
     }
@@ -2253,7 +2455,28 @@ impl Worker<'_> {
         groups: &[Vec<u32>],
         config: &multilinear::whir_chain::ChainConfig,
     ) -> Result<(), Error> {
-        self.open_as::<H>(plan, owned, witness, prepared, groups, config, None)
+        self.open_as::<H>(plan, owned, witness, prepared, groups, config, None, None)
+    }
+
+    fn leaf_plan(
+        &self,
+        (elf, opts, format): (&[u8], &ProofOptions, &BlockFormat),
+        owners: &[usize],
+        statement: BlockStatement<'_>,
+        roots: Option<&[PreparedRoots]>,
+    ) -> Result<(WhirBlockPlan, usize), Error> {
+        let (map, owners) = LeafMap::from_owners(owners, self.machines).map_err(fail)?;
+        let leaf = owners
+            .iter()
+            .position(|&id| id == self.id)
+            .ok_or_else(|| fail("worker has no leaf"))?;
+        let map = map
+            .as_ref()
+            .ok_or_else(|| fail("single active leaf must be terminal"))?;
+        let plan = cluster_levels::cluster_plan(elf, opts, format, statement, roots, Some(map))
+            .map_err(fail)?;
+        self.clock.mark("leaf-plan-done");
+        Ok((plan, leaf))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2266,6 +2489,7 @@ impl Worker<'_> {
         groups: &[Vec<u32>],
         config: &multilinear::whir_chain::ChainConfig,
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
+        assigned_leaf: Option<std::thread::ScopedJoinHandle<'_, Result<AssignedLeaf, Error>>>,
     ) -> Result<(), Error> {
         let mut stacks = group_stacks(prepared, groups)?.into_iter().peekable();
         let mut private = Vec::with_capacity(owned.len());
@@ -2412,6 +2636,39 @@ impl Worker<'_> {
         let has_leaf = level_inputs.is_some() && !private.is_empty();
         let open_groups = |leaf_groups: Option<LeafGroups>| {
             self.clock.mark("base-openings-start");
+            if has_leaf
+                && range::owner_groups()
+                && let Some(card) = self.owner_card()
+            {
+                let owned = private
+                    .into_iter()
+                    .map(|(group, prepared, _, reply)| {
+                        debug_assert!(prepared.is_none());
+                        (reply.group, group)
+                    })
+                    .collect();
+                let post = post.clone();
+                let challenges = bind.challenges;
+                let deliver = |group, parts| {
+                    if let Some(tx) = &leaf_groups {
+                        let _ = tx.send((group, worker_group_parts(parts)));
+                    }
+                };
+                multilinear::gpu::on_indexed_card(card, false, move || {
+                    open_owner::<H>(
+                        owned,
+                        config,
+                        &post,
+                        challenges,
+                        &[],
+                        self.clock,
+                        Some(card),
+                        Some(&deliver),
+                    )
+                })?;
+                self.clock.mark("base-openings-end");
+                return Ok(());
+            }
             for (
                 committed,
                 prepared,
@@ -2460,18 +2717,7 @@ impl Worker<'_> {
                 })
                 .map_err(|e| fail(format_args!("group {group}: {e:?}")))?;
                 self.clock.opened(group, opened);
-                #[cfg(test)]
-                let parts = if fault_is("group-verification") {
-                    let mut parts = parts;
-                    parts.opening.polys[0].rounds.clear();
-                    parts
-                } else if fault_is("group-shape") {
-                    let mut parts = parts;
-                    parts.tables.pop().expect("per-table fixture");
-                    parts
-                } else {
-                    parts
-                };
+                let parts = worker_group_parts(parts);
                 if level_inputs.is_some() {
                     if let Some(tx) = &leaf_groups {
                         let _ = tx.send((group, parts));
@@ -2497,14 +2743,6 @@ impl Worker<'_> {
         };
         let derive_plan = || {
             let (elf, opts, format) = level_inputs.ok_or_else(|| fail("missing leaf inputs"))?;
-            let (map, owners) = LeafMap::from_owners(&plan.owners, self.machines).map_err(fail)?;
-            let leaf = owners
-                .iter()
-                .position(|&id| id == self.id)
-                .ok_or_else(|| fail("worker has no leaf"))?;
-            let map = map
-                .as_ref()
-                .ok_or_else(|| fail("single active leaf must be terminal"))?;
             let statement = bind
                 .leaf_statement
                 .as_ref()
@@ -2518,11 +2756,7 @@ impl Worker<'_> {
                 .filter(|(_, group)| !group.prepared_roots.is_empty())
                 .map(|(index, group)| (index, group.prepared_roots.clone()))
                 .collect();
-            let plan =
-                cluster_levels::cluster_plan(elf, opts, format, statement, Some(&roots), Some(map))
-                    .map_err(fail)?;
-            self.clock.mark("leaf-plan-done");
-            Ok::<_, Error>((plan, leaf))
+            self.leaf_plan((elf, opts, format), &plan.owners, statement, Some(&roots))
         };
         if has_leaf {
             let (plan, leaf, pre, arena) = range_leaf_inputs(
@@ -2530,6 +2764,7 @@ impl Worker<'_> {
                 |tx| open_groups(Some(tx)),
                 &bind,
                 setting(LEAF_AT_BIND).as_deref() == Some("1"),
+                assigned_leaf,
                 self.clock,
             )?;
             let early_join = setting(EARLY_JOIN_ENV).as_deref() == Some("1");
@@ -3257,82 +3492,149 @@ fn prove_ranges_as(
         relayed?;
         Ok::<_, Error>((terminal?, remote?))
     })?;
-    let mut metas = Vec::with_capacity(id + 1);
-    for (metadata, counts) in remote {
-        if metadata.end != 0 {
-            terminal.add_counts(&counts).map_err(fail)?;
-        }
-        metas.push(metadata);
-    }
+    let (mut metas, counts): (Vec<_>, Vec<_>) = remote.into_iter().unzip();
     metas.push(terminal.describe(&job)?.0);
-    let (laid, plan) = range::assemble(
-        &metas,
-        cuts,
-        window,
-        &terminal.laid,
-        elf,
-        program,
-        opts,
-        format,
-    )
-    .map_err(fail)?;
-    let assignment = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).map_err(fail)?;
-    clock.mark("assign-encode-done");
-    for (id, peer) in coordinator.peers.iter().enumerate() {
-        peer.write_frame(deadline, Kind::Assign, attempt, &assignment)
-            .map_err(fail)?;
-        clock.mark(format_args!("assign-sent-W{id}"));
+    check_group_count(
+        metas.iter().map(|m| m.groups.len()).sum(),
+        format.max_groups,
+    )?;
+    if metas.iter().any(|m| m.streamed > m.groups.len()) {
+        return Err(fail("streamed group count exceeds the range's groups"));
     }
-    let config = format.chain_config(&laid.shapes);
-    let owned_indices = plan
-        .owners
-        .iter()
+    let indices: Vec<_> = range::order(&metas)
+        .into_iter()
         .enumerate()
-        .filter_map(|(group, &owner)| (owner == id).then_some(group));
+        .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
+        .collect();
+    let streamed = metas[id].streamed;
+    let local_streamed = std::mem::take(&mut terminal.committed);
+    if !local_streamed
+        .iter()
+        .map(|&(index, _)| index)
+        .eq(indices.iter().copied().take(streamed))
+    {
+        return Err(fail("coordinator index base disagrees with range order"));
+    }
+    let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
+    let first_global = terminal.first_global_group();
+    if first_global < streamed || terminal.groups.len() != indices.len() {
+        return Err(fail("coordinator groups disagree with range metadata"));
+    }
+    let global_indices = indices[first_global..].to_vec();
+    let finish_indices = indices[streamed..first_global].to_vec();
+    let globals = terminal.groups.split_off(first_global);
+    let finish = std::mem::replace(&mut terminal.groups, globals);
+    let (global_tx, global_rx) = mpsc::sync_channel(1);
+    let assemble_and_assign = move || {
+        for (metadata, counts) in metas[..id].iter().zip(counts) {
+            if metadata.end != 0 {
+                terminal.add_counts(&counts)?;
+            }
+        }
+        global_tx.send(terminal.groups).map_err(fail)?;
+        drop(global_tx);
+        let (laid, plan) = range::assemble(
+            &metas,
+            cuts,
+            window,
+            &terminal.laid,
+            elf,
+            program,
+            opts,
+            format,
+        )?;
+        if !plan
+            .owners
+            .iter()
+            .enumerate()
+            .filter_map(|(group, &owner)| (owner == id).then_some(group))
+            .eq(indices.iter().copied())
+        {
+            return Err(fail("coordinator range order disagrees with assignment"));
+        }
+        let leaf_statement = (coordinator.start.range_levels
+            && setting(LEAF_AT_ASSIGN).as_deref() != Some("0"))
+        .then(|| {
+            let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+            laid.statement(&heights).to_owned()
+        });
+        let assignment = RangeAssignment {
+            plan,
+            leaf_statement,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).map_err(fail)?;
+        clock.mark("assign-encode-done");
+        for (id, peer) in coordinator.peers.iter().enumerate() {
+            peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
+                .map_err(fail)?;
+            clock.mark(format_args!("assign-sent-W{id}"));
+        }
+        Ok::<_, Error>((laid, assignment.plan))
+    };
     crate::with_base_hash!(format.zf.base, |H| {
-        let streamed = metas[id].streamed;
-        let mut early = terminal.committed.into_iter();
+        // The commit-time config is shape-independent, just as it is for the
+        // streamed groups. Global witnesses wait for every range's counts.
+        let config = format.chain_config(&[]);
         let commit_local = || {
-            let local = owned_indices
-                .zip(terminal.groups)
-                .map(|(index, group)| {
-                    if group.index < streamed {
-                        let (assigned, committed) = early
-                            .next()
-                            .ok_or_else(|| fail("missing coordinator stream commitment"))?;
-                        if assigned != index {
-                            return Err(fail("coordinator index base disagrees with assignment"));
-                        }
-                        return Ok((index, committed));
-                    }
-                    Ok((
+            clock.mark("final-commits-start");
+            let global_jobs = global_rx
+                .into_iter()
+                .flatten()
+                .zip(global_indices.iter().copied());
+            let jobs = finish
+                .into_iter()
+                .skip(streamed)
+                .zip(finish_indices.iter().copied())
+                .chain(global_jobs)
+                .map(|(group, index)| Ok((index, group)));
+            let mut local = local_streamed;
+            if range::owner_groups() || early_commits {
+                local.extend(range::commit_many::<H>(jobs, &config, options, format)?);
+            } else {
+                for job in jobs {
+                    let (index, group) = job?;
+                    local.push((
                         index,
                         range::commit::<H>(group, index, &config, options, format)?,
-                    ))
-                })
-                .collect::<Result<Owned<'_>, Error>>()?;
+                    ));
+                }
+            }
             clock.mark("final-commits-done");
             Ok::<_, Error>(local)
         };
-        let (local, prepared) = if coordinator.start.range_levels
-            && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1")
-        {
-            let table_num_vars: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-            let statement = laid.statement(&table_num_vars);
+        let prepared_beside = coordinator.start.range_levels
+            && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
+        let derive = |laid: &Laid| {
+            let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+            crate::base_only::with_blake3_levels(|| {
+                PreparedFrame::<H>::derive(laid, laid.statement(&heights), elf, opts, format, clock)
+            })
+        };
+        let (laid, plan, local, prepared) = if early_commits {
             std::thread::scope(|scope| {
-                let prepared = scope.spawn(|| {
-                    crate::base_only::with_blake3_levels(|| {
-                        PreparedFrame::<H>::derive(&laid, statement, elf, opts, format, clock)
-                    })
-                });
-                let local = commit_local();
-                let prepared = prepared
+                let commits = scope.spawn(multilinear::gpu::inherit_card(commit_local));
+                let (laid, plan) = assemble_and_assign()?;
+                let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
+                let local = commits
                     .join()
-                    .map_err(|_| fail("prepared roots thread panicked"))?;
-                Ok::<_, Error>((local?, Some(prepared?)))
+                    .map_err(|_| fail("coordinator commits panicked"))??;
+                Ok::<_, Error>((laid, plan, local, prepared))
             })?
         } else {
-            (commit_local()?, None)
+            let (laid, plan) = assemble_and_assign()?;
+            let (local, prepared) = std::thread::scope(|scope| {
+                let prepared = prepared_beside.then(|| scope.spawn(|| derive(&laid)));
+                let local = commit_local();
+                let prepared = prepared
+                    .map(|thread| {
+                        thread
+                            .join()
+                            .map_err(|_| fail("prepared roots thread panicked"))?
+                    })
+                    .transpose()?;
+                Ok::<_, Error>((local?, prepared))
+            })?;
+            (laid, plan, local, prepared)
         };
         stamps.phase_a = start.elapsed().as_secs_f64();
         prove_as::<H>(
@@ -3367,6 +3669,11 @@ fn decode_assignment(
     format: &BlockFormat,
 ) -> Result<Plan, Error> {
     let plan: Plan = wire::decode(bytes).map_err(fail)?;
+    check_assignment(&plan, topology, format)?;
+    Ok(plan)
+}
+
+fn check_assignment(plan: &Plan, topology: &Topology, format: &BlockFormat) -> Result<(), Error> {
     let owners = topology.workers() + usize::from(topology.cuts.is_some());
     if plan.groups.is_empty()
         || plan.groups.len() > format.max_groups
@@ -3375,7 +3682,7 @@ fn decode_assignment(
     {
         return Err(fail("invalid assignment"));
     }
-    Ok(plan)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3471,7 +3778,14 @@ fn serve_range(
         .map_err(fail)?
         .map_err(fail)?;
     clock.mark("assign-received");
-    let plan = decode_assignment(&bytes, topology, format)?;
+    let RangeAssignment {
+        plan,
+        leaf_statement,
+    } = wire::decode(&bytes).map_err(fail)?;
+    check_assignment(&plan, topology, format)?;
+    if leaf_statement.is_some() && !worker.range_levels {
+        return Err(fail("unexpected Assign leaf statement"));
+    }
     let indices: Vec<_> = plan
         .owners
         .iter()
@@ -3499,52 +3813,137 @@ fn serve_range(
         .map(|table| table.shape)
         .collect::<Vec<_>>();
     let config = format.chain_config(&shapes);
+    if let Some(statement) = &leaf_statement
+        && block_statement_calls(
+            statement.view(),
+            &block_format_tag(format),
+            elf,
+            &config,
+            format.memory,
+        )
+        .map_err(fail)?
+            != plan.statement
+    {
+        return Err(fail("leaf statement disagrees with Assign"));
+    }
     let groups = plan
         .groups
         .iter()
         .map(|group| vec![0; group.len()])
         .collect::<Vec<_>>();
-    crate::with_base_hash!(format.zf.base, |H| {
-        let mut early = built.committed.into_iter();
-        let owned = indices
-            .into_iter()
-            .zip(built.groups)
-            .map(|(index, group)| {
-                if group.index < meta.streamed {
-                    let (assigned, committed) = early
-                        .next()
-                        .ok_or_else(|| fail("missing streamed commitment"))?;
-                    if assigned != index {
-                        return Err(fail("streamed index base disagrees with assignment"));
-                    }
-                    return Ok((index, committed));
-                }
-                let card = worker.card(&plan, index);
-                #[cfg(test)]
-                let base = if fault_is("wrong-index-base") {
-                    index + 1
-                } else {
-                    index
-                };
-                #[cfg(not(test))]
-                let base = index;
-                worker.check_cancelled()?;
-                multilinear::gpu::on_indexed_card(card, false, || {
-                    range::commit::<H>(group, base, &config, options, format)
+    std::thread::scope(|scope| {
+        #[cfg(test)]
+        let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
+        let assigned_leaf = leaf_statement
+            .filter(|_| !indices.is_empty())
+            .map(|statement| {
+                let settings = witness_settings();
+                let owners = &plan.owners;
+                scope.spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        build_beside_openings(settings, || {
+                            clock.mark("leaf-assign-start");
+                            let (plan, leaf) = worker.leaf_plan(
+                                (elf, opts, format),
+                                owners,
+                                statement.view(),
+                                None,
+                            )?;
+                            let prebuild = cluster_levels::prebuild_range_leaf(
+                                &plan,
+                                leaf,
+                                setting(VALIDATE_BESIDE).as_deref() != Some("0"),
+                                clock,
+                            )
+                            .map_err(fail)?;
+                            Ok(AssignedLeaf {
+                                statement,
+                                plan,
+                                leaf,
+                                prebuild,
+                            })
+                        })
+                    }))
+                    .unwrap_or_else(|_| Err(fail("worker leaf prebuild panicked")))
                 })
-                .map(|committed| (index, committed))
-            })
-            .collect::<Result<Owned<'_>, Error>>()?;
-        clock.mark("final-commits-done");
-        worker.open_as::<H>(
-            &plan,
-            owned,
-            None,
-            Vec::new(),
-            &groups,
-            &config,
-            worker.range_levels.then_some((elf, opts, format)),
-        )
+            });
+        crate::with_base_hash!(format.zf.base, |H| {
+            let owned = if range::owner_groups()
+                && let Some(card) = worker.owner_card()
+            {
+                let mut owned = built.committed;
+                if !owned
+                    .iter()
+                    .map(|&(index, _)| index)
+                    .eq(indices.iter().copied().take(meta.streamed))
+                {
+                    return Err(fail("streamed index base disagrees with assignment"));
+                }
+                let jobs = indices
+                    .into_iter()
+                    .zip(built.groups)
+                    .skip(meta.streamed)
+                    .map(|(index, group)| {
+                        worker.check_cancelled()?;
+                        #[cfg(test)]
+                        let index = index + usize::from(fault_is("wrong-index-base"));
+                        Ok((index, group))
+                    });
+                let mut final_groups = multilinear::gpu::on_indexed_card(card, false, || {
+                    range::commit_many::<H>(jobs, &config, options, format)
+                })?;
+                #[cfg(test)]
+                if fault_is("wrong-index-base") {
+                    for (index, _) in &mut final_groups {
+                        *index -= 1;
+                    }
+                }
+                owned.append(&mut final_groups);
+                owned
+            } else {
+                let mut early = built.committed.into_iter();
+                indices
+                    .into_iter()
+                    .zip(built.groups)
+                    .map(|(index, group)| {
+                        if group.index < meta.streamed {
+                            let (assigned, committed) = early
+                                .next()
+                                .ok_or_else(|| fail("missing streamed commitment"))?;
+                            if assigned != index {
+                                return Err(fail("streamed index base disagrees with assignment"));
+                            }
+                            return Ok((index, committed));
+                        }
+                        let card = worker.card(&plan, index);
+                        #[cfg(test)]
+                        let base = if fault_is("wrong-index-base") {
+                            index + 1
+                        } else {
+                            index
+                        };
+                        #[cfg(not(test))]
+                        let base = index;
+                        worker.check_cancelled()?;
+                        multilinear::gpu::on_indexed_card(card, false, || {
+                            range::commit::<H>(group, base, &config, options, format)
+                        })
+                        .map(|committed| (index, committed))
+                    })
+                    .collect::<Result<Owned<'_>, Error>>()?
+            };
+            clock.mark("final-commits-done");
+            worker.open_as::<H>(
+                &plan,
+                owned,
+                None,
+                Vec::new(),
+                &groups,
+                &config,
+                worker.range_levels.then_some((elf, opts, format)),
+                assigned_leaf,
+            )
+        })
     })
 }
 

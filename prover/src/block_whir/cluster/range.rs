@@ -387,7 +387,7 @@ fn multiplicity(trace: &TraceTable<F, E>, row: usize, col: usize) -> u64 {
 }
 
 impl Built<'_> {
-    fn first_global_group(&self) -> usize {
+    pub(super) fn first_global_group(&self) -> usize {
         self.groups
             .iter()
             .position(|group| group.witness.iter().any(WitnessTable::is_global))
@@ -893,6 +893,57 @@ pub(super) fn assemble(
     )
     .map_err(Error::Prover)?;
     Ok((laid, plan))
+}
+
+pub(in crate::block_whir) fn owner_groups() -> bool {
+    std::env::var("LAMBDA_VM_CLUSTER_OWNER_GROUPS").as_deref() != Ok("0")
+}
+
+pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash>(
+    groups: impl Iterator<Item = Result<(usize, CommitAssignment<'a>), Error>>,
+    config: &ChainConfig,
+    options: &BlockOptions,
+    format: &BlockFormat,
+) -> Result<Owned<'a>, Error> {
+    let local = format
+        .local_lookups()
+        .then(|| multilinear_block::LocalPhaseA {
+            buses: local_bytes::LOCAL_BUSES.to_vec(),
+            lane: true,
+            retry: true,
+            binding: stark::multilinear_table::batched::LocalBinding::ALL,
+        });
+    let mut error = None;
+    let groups = groups
+        .map_while(|group| {
+            let group = group.and_then(|(index, group)| {
+                let tables = group
+                    .witness
+                    .into_iter()
+                    .map(WitnessTable::materialize)
+                    .collect::<Result<_, _>>()?;
+                Ok((index, tables))
+            });
+            match group {
+                Ok(group) => Some(group),
+                Err(cause) => {
+                    error = Some(cause);
+                    None
+                }
+            }
+        })
+        .fuse();
+    let committed = BlockCommitted::commit_replica_groups::<H, H::Sponge>(
+        groups,
+        config,
+        options.drop_levels,
+        options.narrow,
+        local,
+    );
+    if let Some(error) = error {
+        return Err(error);
+    }
+    committed.map_err(|e| invalid(&format!("owner commits: {e:?}")))
 }
 
 pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(

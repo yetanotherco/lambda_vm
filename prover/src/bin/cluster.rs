@@ -887,7 +887,7 @@ mod tests {
             compare_runs(&[2], Refusal::None);
         }
 
-        /// The configuration that ships: early Bind on, the other cuts off.
+        /// Default scheduling with the opt-in overlap settings unset.
         #[test]
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
@@ -931,6 +931,16 @@ mod tests {
                 .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
                 .env_remove("LAMBDA_VM_CLUSTER_EARLY_BIND")
                 .env("RAYON_NUM_THREADS", "4");
+            for knob in [
+                "LAMBDA_VM_CLUSTER_OWNER_GROUPS",
+                "LAMBDA_VM_CLUSTER_EARLY_COMMITS",
+                "LAMBDA_VM_CLUSTER_LEAF_AT_ASSIGN",
+                "LAMBDA_VM_CLUSTER_STREAM_LEAF",
+                "LAMBDA_VM_CLUSTER_VALIDATE_BESIDE",
+                "LAMBDA_VM_CLUSTER_STREAM_JOIN",
+            ] {
+                command.env_remove(knob);
+            }
             for knob in knobs {
                 if cuts {
                     command.env(knob, "1");
@@ -1035,11 +1045,8 @@ mod tests {
                 "leaf-plan-done",
                 "leaf-emit-done",
                 "leaf-compile-done",
-                "leaf-validate-done",
-                "leaf-prebuild-done",
                 "leaf-prepare-done",
                 "leaf-build-done",
-                "leaf-fill-done",
                 "leaf-prove-start",
                 "leaf-prove-end",
             ];
@@ -1066,6 +1073,7 @@ mod tests {
                         "prepared-roots-done",
                         "wait-receipts",
                         "receipts-received",
+                        "seal-start",
                         "receipts-gathered",
                         "seal-done",
                         "bind-encode-done",
@@ -1088,7 +1096,12 @@ mod tests {
                 order(c, &["bind-sent-W0", "leaf-plan-done"]);
                 order(
                     c,
-                    &["assign-sent-W0", "final-commits-done", "wait-receipts"],
+                    &[
+                        "range-readers-done",
+                        "final-commits-start",
+                        "final-commits-done",
+                        "wait-receipts",
+                    ],
                 );
                 let early = [
                     "leaf-artifacts-local",
@@ -1124,7 +1137,6 @@ mod tests {
                             "prepared-roots-done",
                             "bind-sent-W0",
                             "leaf-plan-done",
-                            "base-openings-start",
                         ],
                     );
                     order(
@@ -1136,7 +1148,6 @@ mod tests {
                             "leaf-artifacts-ready",
                         ],
                     );
-                    order(w, &["base-openings-end", "leaf-plan-done"]);
                 }
                 order(
                     c,
@@ -1148,7 +1159,7 @@ mod tests {
                         "wait-finish-W0",
                         "finish-received-W0",
                         "finish-done",
-                        "join-fill-done",
+                        "join-prove-start",
                     ],
                 );
                 order(
@@ -1159,7 +1170,6 @@ mod tests {
                         "join-compile-end",
                         "join-build-start",
                         "join-build-end",
-                        "join-fill-done",
                         "join-prove-start",
                         "join-prove-end",
                         "inner-encode-done",
@@ -1223,6 +1233,10 @@ mod tests {
                 );
                 for stages in [c, w] {
                     order(stages, &leaf);
+                    for stage in ["leaf-validate-done", "leaf-prebuild-done"] {
+                        order(stages, &["leaf-compile-done", stage, "leaf-prepare-done"]);
+                    }
+                    order(stages, &["leaf-fill-done", "leaf-prove-start"]);
                     order(stages, &["leaf-arena-done", "leaf-prepare-done"]);
                     order(stages, &["base-openings-end", "leaf-prepare-done"]);
                     order(
@@ -1244,9 +1258,23 @@ mod tests {
                         order(stages, &["base-openings-start", group, "base-openings-end"]);
                     }
                 }
-                order(w, &["seal-checked", "leaf-plan-done"]);
+                order(
+                    w,
+                    &["assign-received", "leaf-assign-start", "leaf-plan-done"],
+                );
+                order(
+                    w,
+                    &[
+                        "leaf-prebuild-done",
+                        "leaf-assign-checked",
+                        "leaf-arena-done",
+                    ],
+                );
+                order(w, &["seal-checked", "leaf-assign-checked"]);
+                order(c, &["join-fill-done", "join-prove-start"]);
                 if cuts {
                     order(c, &["leaf-artifacts-received-W0", "leaf-artifacts-ready"]);
+                    order(c, &["leaf-received-W0", "join-fill-done"]);
                 }
             }
         }
