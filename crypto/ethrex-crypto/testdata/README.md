@@ -1,10 +1,10 @@
 # Test vectors for KZG point evaluation (0x0a) and the BLS12-381 precompiles (0x0b-0x11)
 
-The provider's host tests (`src/tests/`) and the guest tests (`executor/tests/kzg_bls.rs`) run
+The provider's host tests (`src/tests/`) and the guest tests (`tooling/ethrex-tests/tests/kzg_bls.rs`) run
 these through the precompiles, byte for byte: the output on success, an exceptional halt on
-failure, and the gas. Every file except the two go-ethereum MultiExp subsets is the upstream
-file byte for byte, gzipped (`gzip -9 -n`); `src/tests/vectors.rs` checks each decompressed
-file's sha256 against the upstream file's (table there).
+failure, and the gas. The EIP-2537 and go-ethereum JSON files are gzipped upstream files
+(`gzip -9 -n`), with two MultiExp subsets. `src/tests/vectors.rs` checks the upstream files'
+decompressed SHA-256 digests.
 
 ## eip-2537/
 
@@ -24,8 +24,9 @@ otherwise unchanged, every case of at most 128 pairs except the random `matter_g
 cases with `N >= 10` (90 a file, 16 pairs each): 59 of 154 G1 cases and 60 of 153 G2 cases. Left out: those, and
 `g1msm-{256,512,1024,2048,4877}-jwasinger` and `g2msm-{256,512,1024}-jwasinger`. The
 discount-table cases of `eip-2537/msm_G*_bls.json` cover every gas-relevant size (1 to 149
-pairs), and the random differential test covers large sizes. The full upstream files run on a
-build server through `GETH_MULTIEXP_DIR` (the BLS12-381 host tests).
+pairs), and the random differential test covers large sizes. Set `GETH_MULTIEXP_DIR` to the
+directory containing the two full upstream JSON files to run them on the host and in the
+guest. Both test suites check the full files' SHA-256 digests before running them.
 
 Subset rule, in Python, over the upstream file:
 
@@ -38,6 +39,13 @@ open(out, "w").write(json.dumps([x for x in cases if keep(x)], indent=2) + "\n")
 
 with `pair_len` 160 (G1) or 288 (G2), gzipped with mtime 0.
 
+## bls_edge_cases.json
+
+Local EIP-2537 regressions in the upstream JSON layout, with the precompile address in
+`Address`. One G1 input lies off the curve and must halt in addition, MSM and pairing.
+Sixteen field elements map through the G1 isogeny's kernel and must return infinity.
+The host checks these against blst, and the same cases run in the guest.
+
 ## kzg/
 
 `verify_kzg_proof.txt`: the consensus specs' `verify_kzg_proof` vectors (kzg-mainnet), all
@@ -46,3 +54,17 @@ with `pair_len` 160 (G1) or 288 (G2), gzipped with mtime 0.
 <case>/data.yaml`. One case a line: the case's directory name, then its `commitment`, `z`, `y`
 and `proof` (hex without `0x`) and its `output` (`true`, `false` or `null`), cases in name
 order.
+
+`point_evaluation_edge_cases.txt` uses the same layout for local encoding and subgroup
+regressions and their valid controls. Both the host differential against c-kzg and the
+guest vector test read this file.
+
+The opt-in `test_ethrex_real_block_vm_kzg` test uses the two mainnet witnesses in
+`KZG_BLOCK_FIXTURES`. It pins their digests and block hashes and compares the guest's
+committed output with native ethrex. Run it on the build server after building the ethrex
+guest.
+
+```sh
+cargo test --manifest-path tooling/ethrex-tests/Cargo.toml --locked --release \
+    --test kzg_mainnet -- --ignored --nocapture
+```

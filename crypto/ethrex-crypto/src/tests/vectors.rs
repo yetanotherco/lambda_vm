@@ -27,8 +27,11 @@ pub enum Outcome {
 
 /// The precompile at `0x00…00<address>` on `input`, under [`FORK`].
 pub fn call(address: u8, input: &[u8], crypto: &dyn Crypto) -> Outcome {
-    const GAS: u64 = 1 << 40;
-    let mut gas = GAS;
+    call_with_gas(address, input, crypto, 1 << 40)
+}
+
+pub fn call_with_gas(address: u8, input: &[u8], crypto: &dyn Crypto, start_gas: u64) -> Outcome {
+    let mut gas = start_gas;
     let mut bytes = [0u8; 20];
     bytes[19] = address;
     let result = execute_precompile(
@@ -43,7 +46,7 @@ pub fn call(address: u8, input: &[u8], crypto: &dyn Crypto) -> Outcome {
     match result {
         Ok(output) => Outcome::Success {
             output: output.to_vec(),
-            gas: GAS - gas,
+            gas: start_gas - gas,
         },
         Err(VMError::ExceptionalHalt(_)) => Outcome::Halt,
         Err(error) => Outcome::Internal(format!("{error:?}")),
@@ -298,30 +301,29 @@ pub fn parse_vectors(path: &str, json: &[u8]) -> Vec<Vector> {
     let cases = cases
         .as_array()
         .unwrap_or_else(|| panic!("{path}: not a list"));
-    cases
-        .iter()
-        .map(|case| {
-            let text = |key: &str| case.get(key).and_then(|v| v.as_str());
-            let name = text("Name").unwrap_or_else(|| panic!("{path}: a case has no Name"));
-            let input = unhex(text("Input").unwrap_or_else(|| panic!("{path}: {name}: no Input")));
-            let expected = match (text("Expected"), text("ExpectedError")) {
-                (Some(output), None) => {
-                    let gas = case
-                        .get("Gas")
-                        .and_then(|g| g.as_u64())
-                        .unwrap_or_else(|| panic!("{path}: {name}: no Gas"));
-                    Some((unhex(output), gas))
-                }
-                (None, Some(_)) => None,
-                _ => panic!("{path}: {name}: neither or both of Expected and ExpectedError"),
-            };
-            Vector {
-                name: name.to_string(),
-                input,
-                expected,
-            }
-        })
-        .collect()
+    cases.iter().map(|case| parse_vector(path, case)).collect()
+}
+
+pub fn parse_vector(path: &str, case: &serde_json::Value) -> Vector {
+    let text = |key: &str| case.get(key).and_then(|v| v.as_str());
+    let name = text("Name").unwrap_or_else(|| panic!("{path}: a case has no Name"));
+    let input = unhex(text("Input").unwrap_or_else(|| panic!("{path}: {name}: no Input")));
+    let expected = match (text("Expected"), text("ExpectedError")) {
+        (Some(output), None) => {
+            let gas = case
+                .get("Gas")
+                .and_then(|g| g.as_u64())
+                .unwrap_or_else(|| panic!("{path}: {name}: no Gas"));
+            Some((unhex(output), gas))
+        }
+        (None, Some(_)) => None,
+        _ => panic!("{path}: {name}: neither or both of Expected and ExpectedError"),
+    };
+    Vector {
+        name: name.to_string(),
+        input,
+        expected,
+    }
 }
 
 /// Bytes from hex digits (an optional `0x` prefix).

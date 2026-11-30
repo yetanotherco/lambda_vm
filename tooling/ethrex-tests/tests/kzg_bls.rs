@@ -1,7 +1,8 @@
-//! The guest's KZG point evaluation (`0x0a`), in the VM: the vectors of
-//! `crypto/ethrex-crypto/testdata` (provenance in its README) run through the
-//! `kzg_bls_cases` guest, which calls ethrex's precompile entry with the block
-//! guest's crypto provider, exactly as a block does. Each call's outcome is checked
+//! The guest's KZG point evaluation (`0x0a`) and BLS12-381 precompiles
+//! (`0x0b`-`0x11`), in the VM: the vectors of `crypto/ethrex-crypto/testdata`
+//! (provenance in its README) run through the `kzg_bls_cases` guest, which calls
+//! ethrex's precompile entry with the block guest's crypto provider, exactly as a
+//! block does. Each call's outcome is checked
 //! byte for byte (output and gas on success, an exceptional halt on failure), and
 //! the precompile's guest cycles a call are printed (`PRECOMPILE CYCLES` lines).
 //!
@@ -17,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 const CASES_ELF: &str = "../../executor/program_artifacts/rust/kzg_bls_cases.elf";
 const TESTDATA: &str = "../../crypto/ethrex-crypto/testdata";
+const START_GAS: u64 = 1 << 40;
 
 /// What a precompile call did: the output and the gas charged, an exceptional halt
 /// (the call fails, whatever the error), or any other error (the block aborts).
@@ -47,9 +49,13 @@ fn unhex(hex: &str) -> Vec<u8> {
 
 /// `calls` in one guest run: their outcomes, and the run's cycles.
 fn run(calls: &[&Call]) -> (Vec<Outcome>, u64) {
+    run_with_gas(calls, START_GAS)
+}
+
+fn run_with_gas(calls: &[&Call], start_gas: u64) -> (Vec<Outcome>, u64) {
     let elf = std::fs::read(CASES_ELF).expect("kzg_bls_cases.elf (make compile-programs-rust)");
     let program = Elf::load(&elf).unwrap();
-    let mut input = Vec::new();
+    let mut input = start_gas.to_le_bytes().to_vec();
     for call in calls {
         input.push(call.address);
         input.extend_from_slice(&(call.input.len() as u32).to_le_bytes());
@@ -75,8 +81,16 @@ fn decode(mut output: &[u8], calls: usize) -> Vec<Outcome> {
         output = &output[13 + len..];
         outcomes.push(match status {
             0 => Outcome::Success { output: body, gas },
-            1 => Outcome::Halt,
-            _ => Outcome::Internal,
+            1 | 2 => {
+                assert_eq!(gas, 0);
+                assert!(body.is_empty());
+                if status == 1 {
+                    Outcome::Halt
+                } else {
+                    Outcome::Internal
+                }
+            }
+            _ => panic!("unknown guest precompile status {status}"),
         });
     }
     assert_eq!(outcomes.len(), calls, "one record a call");
@@ -99,7 +113,11 @@ fn check_all(calls: &[Call], batch: usize) -> u64 {
 
 /// The guest cycles of one call: a run with only that call, less the empty run.
 fn cycles_of(call: &Call) -> u64 {
-    let (outcomes, cycles) = run(&[call]);
+    let gas = match call.want {
+        Outcome::Success { gas, .. } => gas,
+        _ => START_GAS,
+    };
+    let (outcomes, cycles) = run_with_gas(&[call], gas);
     assert_eq!(outcomes, std::slice::from_ref(&call.want), "{}", call.name);
     let (_, empty) = run(&[]);
     let cycles = cycles - empty;
@@ -118,30 +136,36 @@ fn json_calls(path: &str, address: u8) -> Vec<Call> {
     flate2::read::GzDecoder::new(&gz[..])
         .read_to_end(&mut json)
         .unwrap();
-    let cases: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    json_vector_calls(path, address, &json)
+}
+
+fn json_vector_calls(path: &str, address: u8, json: &[u8]) -> Vec<Call> {
+    let cases: serde_json::Value = serde_json::from_slice(json).unwrap();
     cases
         .as_array()
         .unwrap()
         .iter()
-        .map(|case| {
-            let text = |key: &str| case.get(key).and_then(|v| v.as_str());
-            let name = text("Name").unwrap().to_string();
-            let want = match (text("Expected"), text("ExpectedError")) {
-                (Some(output), None) => Outcome::Success {
-                    output: unhex(output),
-                    gas: case.get("Gas").and_then(|g| g.as_u64()).unwrap(),
-                },
-                (None, Some(_)) => Outcome::Halt,
-                _ => panic!("{path}: {name}: neither or both of Expected and ExpectedError"),
-            };
-            Call {
-                name: format!("{path}: {name}"),
-                address,
-                input: unhex(text("Input").unwrap()),
-                want,
-            }
-        })
+        .map(|case| json_call(path, address, case))
         .collect()
+}
+
+fn json_call(path: &str, address: u8, case: &serde_json::Value) -> Call {
+    let text = |key: &str| case.get(key).and_then(|v| v.as_str());
+    let name = text("Name").unwrap();
+    let want = match (text("Expected"), text("ExpectedError")) {
+        (Some(output), None) => Outcome::Success {
+            output: unhex(output),
+            gas: case.get("Gas").and_then(|g| g.as_u64()).unwrap(),
+        },
+        (None, Some(_)) => Outcome::Halt,
+        _ => panic!("{path}: {name}: neither or both of Expected and ExpectedError"),
+    };
+    Call {
+        name: format!("{path}: {name}"),
+        address,
+        input: unhex(text("Input").unwrap()),
+        want,
+    }
 }
 
 // ── KZG point evaluation (0x0a) ─────────────────────────────────────────────────
@@ -155,7 +179,11 @@ const POINT_EVALUATION_OUTPUT: &str = "00000000000000000000000000000000000000000
 /// success on a valid proof and an exceptional halt on an invalid proof or input
 /// (eight cases have a field of the wrong length, so a 191- or 193-byte input).
 fn kzg_spec_calls() -> Vec<Call> {
-    let text = std::fs::read_to_string(format!("{TESTDATA}/kzg/verify_kzg_proof.txt")).unwrap();
+    kzg_calls("verify_kzg_proof.txt")
+}
+
+fn kzg_calls(file: &str) -> Vec<Call> {
+    let text = std::fs::read_to_string(format!("{TESTDATA}/kzg/{file}")).unwrap();
     text.lines()
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
         .map(|line| {
@@ -199,6 +227,16 @@ fn point_evaluation_vectors_in_the_guest() {
     let cycles = check_all(&calls, 16);
     println!("PRECOMPILE CYCLES 0x0a all 122 spec vectors: {cycles}");
     check_all(&json_calls("go-ethereum/pointEvaluation.json.gz", 0x0a), 1);
+    let edge_cases = kzg_calls("point_evaluation_edge_cases.txt");
+    assert_eq!(edge_cases.len(), 17);
+    assert_eq!(
+        edge_cases
+            .iter()
+            .filter(|c| c.want == Outcome::Halt)
+            .count(),
+        14
+    );
+    check_all(&edge_cases, 16);
 
     let named = |name: &str| calls.iter().find(|c| c.name == name).unwrap();
     for name in [
@@ -208,5 +246,275 @@ fn point_evaluation_vectors_in_the_guest() {
         "verify_kzg_proof_case_invalid_proof_0",
     ] {
         cycles_of(named(name));
+    }
+    // Compare two successive calls with one to measure a steady-state call.
+    let valid_proof = named("verify_kzg_proof_case_correct_proof_6_5");
+    let (outcomes, two) = run(&[valid_proof, valid_proof]);
+    assert_eq!(
+        outcomes,
+        [valid_proof.want.clone(), valid_proof.want.clone()]
+    );
+    let (_, one) = run(&[valid_proof]);
+    println!("PRECOMPILE CYCLES 0x0a second valid proof: {}", two - one);
+}
+
+// ── BLS12-381 (0x0b-0x11) ───────────────────────────────────────────────────────
+
+/// Every BLS12-381 vector file (EIP-2537 and go-ethereum) and its precompile.
+const BLS_FILES: [(&str, u8); 36] = [
+    ("eip-2537/add_G1_bls.json.gz", 0x0b),
+    ("eip-2537/fail-add_G1_bls.json.gz", 0x0b),
+    ("eip-2537/mul_G1_bls.json.gz", 0x0c),
+    ("eip-2537/fail-mul_G1_bls.json.gz", 0x0c),
+    ("eip-2537/msm_G1_bls.json.gz", 0x0c),
+    ("eip-2537/fail-msm_G1_bls.json.gz", 0x0c),
+    ("eip-2537/add_G2_bls.json.gz", 0x0d),
+    ("eip-2537/fail-add_G2_bls.json.gz", 0x0d),
+    ("eip-2537/mul_G2_bls.json.gz", 0x0e),
+    ("eip-2537/fail-mul_G2_bls.json.gz", 0x0e),
+    ("eip-2537/msm_G2_bls.json.gz", 0x0e),
+    ("eip-2537/fail-msm_G2_bls.json.gz", 0x0e),
+    ("eip-2537/pairing_check_bls.json.gz", 0x0f),
+    ("eip-2537/fail-pairing_check_bls.json.gz", 0x0f),
+    ("eip-2537/map_fp_to_G1_bls.json.gz", 0x10),
+    ("eip-2537/fail-map_fp_to_G1_bls.json.gz", 0x10),
+    ("eip-2537/map_fp2_to_G2_bls.json.gz", 0x11),
+    ("eip-2537/fail-map_fp2_to_G2_bls.json.gz", 0x11),
+    ("go-ethereum/blsG1Add.json.gz", 0x0b),
+    ("go-ethereum/fail-blsG1Add.json.gz", 0x0b),
+    ("go-ethereum/blsG1Mul.json.gz", 0x0c),
+    ("go-ethereum/fail-blsG1Mul.json.gz", 0x0c),
+    ("go-ethereum/blsG1MultiExp-subset.json.gz", 0x0c),
+    ("go-ethereum/fail-blsG1MultiExp.json.gz", 0x0c),
+    ("go-ethereum/blsG2Add.json.gz", 0x0d),
+    ("go-ethereum/fail-blsG2Add.json.gz", 0x0d),
+    ("go-ethereum/blsG2Mul.json.gz", 0x0e),
+    ("go-ethereum/fail-blsG2Mul.json.gz", 0x0e),
+    ("go-ethereum/blsG2MultiExp-subset.json.gz", 0x0e),
+    ("go-ethereum/fail-blsG2MultiExp.json.gz", 0x0e),
+    ("go-ethereum/blsPairing.json.gz", 0x0f),
+    ("go-ethereum/fail-blsPairing.json.gz", 0x0f),
+    ("go-ethereum/blsMapG1.json.gz", 0x10),
+    ("go-ethereum/fail-blsMapG1.json.gz", 0x10),
+    ("go-ethereum/blsMapG2.json.gz", 0x11),
+    ("go-ethereum/fail-blsMapG2.json.gz", 0x11),
+];
+
+/// The MSM pairs of a call (0 for the other precompiles).
+fn msm_pairs(call: &Call) -> usize {
+    match call.address {
+        0x0c => call.input.len() / 160,
+        0x0e => call.input.len() / 288,
+        _ => 0,
+    }
+}
+
+/// The largest MSM the guest vector test runs: `KZG_BLS_GUEST_MSM_PAIRS`, default 8.
+/// Larger MSMs run on the host (the provider's tests run every vector) and here on
+/// request (the box job sets it to 1,000).
+fn max_guest_msm_pairs() -> usize {
+    std::env::var("KZG_BLS_GUEST_MSM_PAIRS")
+        .ok()
+        .map(|v| v.parse().expect("a pair count"))
+        .unwrap_or(8)
+}
+
+/// ★ The BLS12-381 vectors in the guest: every vector of every file, except MSMs
+/// above `KZG_BLS_GUEST_MSM_PAIRS` pairs, with its output and gas exactly or its
+/// exceptional halt.
+#[test]
+fn bls_vectors_in_the_guest() {
+    let max = max_guest_msm_pairs();
+    let (mut run_count, mut skipped) = (0, 0);
+    for (path, address) in BLS_FILES {
+        let (calls, big): (Vec<Call>, Vec<Call>) = json_calls(path, address)
+            .into_iter()
+            .partition(|c| msm_pairs(c) <= max);
+        let cycles = check_all(&calls, 8);
+        println!(
+            "PRECOMPILE CYCLES 0x{address:02x} {path}: {} vectors, {cycles} cycles",
+            calls.len()
+        );
+        run_count += calls.len();
+        skipped += big.len();
+    }
+    println!("BLS GUEST VECTORS: {run_count} run, {skipped} MSMs above {max} pairs left out");
+    assert_eq!(run_count + skipped, 1_213, "every vector file read whole");
+    assert!(run_count >= 850, "{run_count} vectors run");
+}
+
+#[test]
+fn bls_edge_cases_in_the_guest() {
+    let path = "bls_edge_cases.json";
+    let json = std::fs::read(format!("{TESTDATA}/{path}")).unwrap();
+    let cases: serde_json::Value = serde_json::from_slice(&json).unwrap();
+    let calls: Vec<_> = cases
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|case| {
+            json_call(
+                path,
+                case["Address"].as_u64().unwrap().try_into().unwrap(),
+                case,
+            )
+        })
+        .collect();
+    assert_eq!(calls.len(), 19);
+    check_all(&calls, 8);
+}
+
+#[test]
+fn bls_full_geth_multiexps_in_the_guest() {
+    let Ok(dir) = std::env::var("GETH_MULTIEXP_DIR") else {
+        println!("GETH GUEST MULTIEXP: skipped (GETH_MULTIEXP_DIR unset)");
+        return;
+    };
+    for (path, address, sha, count) in [
+        (
+            "blsG1MultiExp.json",
+            0x0c,
+            "b2603f681b9695e6ceb3cc7562c3c922b6db709882c26e84050774c0db7ce33a",
+            154,
+        ),
+        (
+            "blsG2MultiExp.json",
+            0x0e,
+            "f9b3fabe719b89883be935d7482805ac1fe734419e5ec77707dc262b0fdad926",
+            153,
+        ),
+    ] {
+        let json = std::fs::read(format!("{dir}/{path}")).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&json)), sha, "{path}");
+        let calls = json_vector_calls(path, address, &json);
+        assert_eq!(calls.len(), count, "{path}");
+        let cycles = check_all(&calls, 1);
+        println!("GETH GUEST MULTIEXP: {path}, {count} vectors, {cycles} cycles");
+    }
+}
+
+/// ★ The guest cycles of one call of each BLS12-381 precompile, on vectors: an
+/// addition of two subgroup points, one-pair MSMs (a random scalar), MSMs at the
+/// discount table's sizes, pairings of one to three pairs, and both maps.
+#[test]
+fn bls_cycles_a_call() {
+    let named = |path: &str, address: u8, name: &str| {
+        json_calls(path, address)
+            .into_iter()
+            .find(|c| c.name.ends_with(&format!(": {name}")))
+            .unwrap_or_else(|| panic!("{path}: {name}"))
+    };
+    let mut calls = vec![
+        named("eip-2537/add_G1_bls.json.gz", 0x0b, "bls_g1add_g1+p1"),
+        named("eip-2537/add_G2_bls.json.gz", 0x0d, "bls_g2add_g2+p2"),
+        named("eip-2537/mul_G1_bls.json.gz", 0x0c, "bls_g1mul_random*p1"),
+        named("eip-2537/mul_G2_bls.json.gz", 0x0e, "bls_g2mul_random*p2"),
+        named(
+            "eip-2537/pairing_check_bls.json.gz",
+            0x0f,
+            "bls_pairing_non-degeneracy_e(P,Q)!= 1",
+        ),
+        named(
+            "eip-2537/pairing_check_bls.json.gz",
+            0x0f,
+            "bls_pairing_e(aG1,bG2)=e(abG1,G2)",
+        ),
+        named(
+            "eip-2537/pairing_check_bls.json.gz",
+            0x0f,
+            "bls_pairing_bilinearity_e(G1,G2)*e(P1,G2)*e(P1+G1,-G2)=1",
+        ),
+        named(
+            "eip-2537/map_fp_to_G1_bls.json.gz",
+            0x10,
+            "bls_g1map_616263",
+        ),
+        named(
+            "eip-2537/map_fp2_to_G2_bls.json.gz",
+            0x11,
+            "bls_g2map_616263",
+        ),
+    ];
+    // Random multi-pair MSMs (go-ethereum's): 16 and 25 random pairs, 64 and 128; and
+    // pairings of 2 and 10 pairs.
+    for (path, address, name) in [
+        (
+            "go-ethereum/blsG1MultiExp-subset.json.gz",
+            0x0c,
+            "matter_g1_multiexp_0",
+        ),
+        (
+            "go-ethereum/blsG1MultiExp-subset.json.gz",
+            0x0c,
+            "bls_g1multiexp_larger",
+        ),
+        (
+            "go-ethereum/blsG1MultiExp-subset.json.gz",
+            0x0c,
+            "g1msm-64-jwasinger",
+        ),
+        (
+            "go-ethereum/blsG1MultiExp-subset.json.gz",
+            0x0c,
+            "g1msm-128-jwasinger",
+        ),
+        (
+            "go-ethereum/blsG2MultiExp-subset.json.gz",
+            0x0e,
+            "matter_g2_multiexp_0",
+        ),
+        (
+            "go-ethereum/blsG2MultiExp-subset.json.gz",
+            0x0e,
+            "bls_g2multiexp_larger",
+        ),
+        (
+            "go-ethereum/blsG2MultiExp-subset.json.gz",
+            0x0e,
+            "g2msm-64-jwasinger",
+        ),
+        (
+            "go-ethereum/blsG2MultiExp-subset.json.gz",
+            0x0e,
+            "g2msm-128-jwasinger",
+        ),
+        ("go-ethereum/blsPairing.json.gz", 0x0f, "matter_pairing_0"),
+        (
+            "go-ethereum/blsPairing.json.gz",
+            0x0f,
+            "bls_pairing_10paircheckstrue",
+        ),
+    ] {
+        calls.push(named(path, address, name));
+    }
+    for k in [2, 4, 8, 16, 32, 64, 128] {
+        calls.push(named(
+            "eip-2537/msm_G1_bls.json.gz",
+            0x0c,
+            &format!("bls_g1msm_discount_table_{k}"),
+        ));
+        calls.push(named(
+            "eip-2537/msm_G2_bls.json.gz",
+            0x0e,
+            &format!("bls_g2msm_discount_table_{k}"),
+        ));
+    }
+    for call in &calls {
+        let cycles = cycles_of(call);
+        if let Outcome::Success { gas, .. } = call.want {
+            let (underfunded, _) = run_with_gas(&[call], gas - 1);
+            assert_eq!(
+                underfunded,
+                [Outcome::Halt],
+                "{} with one less gas",
+                call.name
+            );
+            println!(
+                "PRECOMPILE CYCLES/GAS 0x{:02x} {}: {:.1}",
+                call.address,
+                call.name,
+                cycles as f64 / gas as f64
+            );
+        }
     }
 }

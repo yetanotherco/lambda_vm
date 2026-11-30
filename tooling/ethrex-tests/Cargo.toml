@@ -18,12 +18,13 @@ ethrex-guest-program = { git = "https://github.com/lambdaclass/ethrex.git", rev 
 # rkyv layout. Keep this in sync with tooling/ethrex-fixtures and
 # executor/programs/rust/ethrex/Cargo.toml.
 rkyv = { version = "=0.8.16", features = ["std", "unaligned"] }
-# The native reference's KZG backend: c-kzg, ethrex's native one. The guest runs point
-# evaluation (0x0a) in software since its provider does (crypto/ethrex-crypto), so the
-# reference must too, with a second implementation: a block calling 0x0a executes here as
-# on chain, and the guest's committed output on it is checked against c-kzg's answers,
-# not against the guest's own code. Same rev as ethrex-guest-program above (one crate).
-ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false, features = ["c-kzg"] }
+# The native reference's KZG and BLS12-381 backends: c-kzg and blst, ethrex's native ones.
+# The guest runs point evaluation (0x0a) and EIP-2537 (0x0b-0x11) in software since its
+# provider does (crypto/ethrex-crypto), so the reference must too, with a second
+# implementation: a block calling them executes here as on chain, and the guest's
+# committed output on it is checked against c-kzg's and blst's answers, not against the
+# guest's own code. Same rev as ethrex-guest-program above (one crate).
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false, features = ["c-kzg", "blst"] }
 # tests/kzg_bls.rs: reading the provider's vector files (crypto/ethrex-crypto/testdata,
 # gzipped JSON) and the point-evaluation inputs' versioned hashes.
 flate2 = "1"

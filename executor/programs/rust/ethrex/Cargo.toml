@@ -51,7 +51,7 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # actually removes is C libsecp256k1 (`secp256k1`, `secp256k1-sys`, `bitcoin_hashes`,
 # `bitcoin-io`, `hex-conservative` leave the lock); we inject our own ecrecover.
 #
-# 0x0a runs in software in the provider; 0x0b-0x11 are unsupported — see src/main.rs.
+# 0x0a and 0x0b-0x11 run in software in the provider — see src/main.rs.
 ethrex-guest-program = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-guest-program", default-features = false }
 # Exact pin: must match the fixture writer (tooling/ethrex-fixtures) and the
 # executor test reader so the rkyv ProgramInput layout stays consistent.

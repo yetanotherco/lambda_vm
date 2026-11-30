@@ -14,6 +14,7 @@ use ethrex_crypto::{Crypto, CryptoError, NativeCrypto};
 use sha2::{Digest, Sha256};
 
 const SPEC_VECTORS: &str = include_str!("../../testdata/kzg/verify_kzg_proof.txt");
+const EDGE_CASES: &str = include_str!("../../testdata/kzg/point_evaluation_edge_cases.txt");
 
 /// The G2 generator as the trusted setup file writes it (its 4,099th line,
 /// `KZG_SETUP_G2_MONOMIAL[0]`).
@@ -38,8 +39,11 @@ struct SpecCase {
 }
 
 fn spec_cases() -> Vec<SpecCase> {
-    SPEC_VECTORS
-        .lines()
+    parse_cases(SPEC_VECTORS)
+}
+
+fn parse_cases(text: &str) -> Vec<SpecCase> {
+    text.lines()
         .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
         .map(|line| {
             let fields: Vec<&str> = line.split(' ').collect();
@@ -80,11 +84,10 @@ fn fixed(case: &SpecCase) -> Option<([u8; 48], [u8; 32], [u8; 32], [u8; 48])> {
     ))
 }
 
-/// ★ `[τ]G2` is the trusted setup's: the setup file's compressed point, decoded with
-/// the subgroup check, is the constant the verification uses; and the file's G2
-/// generator decodes to arkworks' generator (the encoding is read the same way).
+/// Cross-check the coordinate and compressed literals for the setup points. The
+/// c-kzg differential below verifies proofs made with c-kzg's loaded setup.
 #[test]
-fn tau_g2_is_the_trusted_setup_point() {
+fn setup_point_literals_agree() {
     let decode = |hex: &str| {
         G2Affine::deserialize_compressed(&unhex(hex)[..]).expect("a compressed G2 point in G2")
     };
@@ -389,6 +392,27 @@ fn point_evaluation_matches_c_kzg() {
         x[47] += add;
         x[0] |= 0x80;
         assert!(!agree(&x, &zero, &zero, &infinity, "x >= p"));
+    }
+    let edge_cases = parse_cases(EDGE_CASES);
+    assert_eq!(edge_cases.len(), 17);
+    for case in edge_cases {
+        let (commitment, z, y, proof) = fixed(&case).expect("fixed-size edge case");
+        let verifies = case.output == Some(true);
+        assert_eq!(
+            agree(&commitment, &z, &y, &proof, &case.name),
+            verifies,
+            "{}",
+            case.name
+        );
+        if !verifies {
+            let input = point_evaluation_input(&commitment, &z, &y, &proof);
+            assert_eq!(
+                call(0x0a, &input, &LambdaVmEcsmCrypto),
+                Outcome::Halt,
+                "{}",
+                case.name
+            );
+        }
     }
     println!("KZG DIFFERENTIAL: {total} tamperings of random blobs, {verified} verified");
     assert_eq!(

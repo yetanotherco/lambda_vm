@@ -159,23 +159,31 @@ fn unhex(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// Pins that this crate links no EIP-2537 (0x0b-0x11) backend, which the 797df554
-/// bump moved behind the native-only `blst` feature. These do NOT revert: levm maps
-/// `CryptoError::Unsupported` to `InternalError`, which aborts the run. Goes red if a
-/// dependency restores a backend, or if upstream rewords the message.
+/// Pins that the native reference links a real EIP-2537 (0x0b-0x11) backend, blst
+/// (ethrex's native one, through this crate's `ethrex-crypto` dev-dependency), for the
+/// same reason as [`kzg_backend_linked`]: the guest runs the seven BLS12-381
+/// precompiles in software. `NATIVE_BLS_BACKEND` names the backend; the G1 generator
+/// plus the point at infinity is the generator. This test once pinned the opposite
+/// (`no_bls_backend_linked`), while the guest had no backend.
 #[test]
-fn no_bls_backend_linked() {
+fn bls_backend_linked() {
     use ethrex_guest_program::crypto::{Crypto, NativeCrypto};
-    let result = NativeCrypto.bls12_381_g1_add(([0u8; 48], [0u8; 48]), ([0u8; 48], [0u8; 48]));
-    let message = match result {
-        Ok(_) => "bls12_381_g1_add accepted zero input".to_string(),
-        Err(err) => format!("{err:?}"),
-    };
-    assert!(
-        message.contains("requires the `blst` feature"),
-        "a BLS12-381 backend is linked into ethrex-tests, so the native reference no \
-         longer matches the guest on 0x0b-0x11: {message}"
+    const _: () = assert!(
+        ethrex_crypto::NATIVE_BLS_BACKEND,
+        "the reference's BLS12-381 is blst"
     );
+    let x = unhex(
+        "17f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb",
+    );
+    let y = unhex(
+        "08b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1",
+    );
+    let g = (x.try_into().unwrap(), y.try_into().unwrap());
+    let sum = NativeCrypto.bls12_381_g1_add(g, ([0u8; 48], [0u8; 48]));
+    let sum =
+        sum.unwrap_or_else(|e| panic!("the reference has no working BLS12-381 backend: {e:?}"));
+    assert_eq!(sum[..48], g.0);
+    assert_eq!(sum[48..], g.1);
 }
 
 /// The same real block through the guest ELF, checking the VM's committed

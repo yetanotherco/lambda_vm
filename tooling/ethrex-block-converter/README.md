@@ -560,9 +560,9 @@ second implementation.
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_native`.** The one check that
 follows the BENCHMARK block. Checks the serialized `.bin` itself deserializes and
-executes. That crate's reference links c-kzg, as the guest now runs point
-evaluation (0x0a); it links no BLS12-381 backend, so a block calling 0x0b-0x11
-fails here (`no_bls_backend_linked`).
+executes. That crate's reference links c-kzg and blst (`kzg_backend_linked`,
+`bls_backend_linked`), as the guest now runs point evaluation (0x0a) and the
+BLS12-381 precompiles (0x0b-0x11) in software.
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_vm`** (`#[ignore]`, excluded
 from PR CI). The block through the guest ELF, comparing the VM's committed

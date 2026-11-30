@@ -15,14 +15,14 @@
 //!   ethrex's own trait default does, and on the host always so.
 //!
 //! In software here, with no VM call (arkworks BLS12-381, pure Rust):
-//! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`).
+//! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`);
+//! - the seven BLS12-381 precompiles of EIP-2537, `0x0b`-`0x11` (`bls`).
 //!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
-//! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …), except the BLS12-381
-//! family `0x0b`-`0x11`, which errors because no backend is linked (aborts).
-//! The host tests check the software KZG against c-kzg, ethrex's native backend
-//! (`src/tests`, `testdata/`), and the host reference in `tooling/ethrex-tests`
-//! links c-kzg (`kzg_backend_linked`) and no BLS12-381 (`no_bls_backend_linked`).
+//! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …). The host tests check both
+//! families against ethrex's native backends, c-kzg and blst (`src/tests`,
+//! `testdata/`), and the host reference in `tooling/ethrex-tests` links them
+//! (`kzg_backend_linked`, `bls_backend_linked`).
 
 // The host's software keccak; the guest hashes through the keccak256 call.
 #[cfg(not(target_arch = "riscv64"))]
@@ -61,6 +61,41 @@ impl Crypto for LambdaVmEcsmCrypto {
         kzg::verify_kzg_proof(commitment, z, y, proof)
     }
 
+    /// G1ADD (`0x0b`) in software: [`bls::g1_add`].
+    fn bls12_381_g1_add(&self, a: G1Bytes, b: G1Bytes) -> Result<[u8; 96], CryptoError> {
+        bls::g1_add(a, b)
+    }
+
+    /// G1MSM (`0x0c`) in software: [`bls::g1_msm`].
+    fn bls12_381_g1_msm(&self, pairs: &[(G1Bytes, [u8; 32])]) -> Result<[u8; 96], CryptoError> {
+        bls::g1_msm(pairs)
+    }
+
+    /// G2ADD (`0x0d`) in software: [`bls::g2_add`].
+    fn bls12_381_g2_add(&self, a: G2Bytes, b: G2Bytes) -> Result<[u8; 192], CryptoError> {
+        bls::g2_add(a, b)
+    }
+
+    /// G2MSM (`0x0e`) in software: [`bls::g2_msm`].
+    fn bls12_381_g2_msm(&self, pairs: &[(G2Bytes, [u8; 32])]) -> Result<[u8; 192], CryptoError> {
+        bls::g2_msm(pairs)
+    }
+
+    /// PAIRING_CHECK (`0x0f`) in software: [`bls::pairing_check`].
+    fn bls12_381_pairing_check(&self, pairs: &[(G1Bytes, G2Bytes)]) -> Result<bool, CryptoError> {
+        bls::pairing_check(pairs)
+    }
+
+    /// MAP_FP_TO_G1 (`0x10`) in software: [`bls::map_fp_to_g1`].
+    fn bls12_381_fp_to_g1(&self, fp: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
+        bls::map_fp_to_g1(fp)
+    }
+
+    /// MAP_FP2_TO_G2 (`0x11`) in software: [`bls::map_fp2_to_g2`].
+    fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
+        bls::map_fp2_to_g2(fp2)
+    }
+
     fn keccak256(&self, input: &[u8]) -> [u8; 32] {
         // riscv64 guest: the keccak256 VM call (`keccak256_via_lambdavm`), behind a bounded
         // cache of the short inputs the guest hashes repeatedly (`keccak_cache`).
@@ -73,7 +108,10 @@ impl Crypto for LambdaVmEcsmCrypto {
     }
 }
 
+mod bls;
 mod kzg;
+
+use bls::{G1Bytes, G2Bytes};
 
 // ── ECDSA secp256k1 recovery via the ECREC precompile ───────────────────────
 

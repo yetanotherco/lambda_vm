@@ -9,12 +9,17 @@
 //! before calling this, and turns every error and a failed verification alike into
 //! the same precompile failure; only `Ok(())` succeeds.
 
-use ark_bls12_381::{Bls12_381, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine};
-use ark_ec::pairing::Pairing;
+use ark_bls12_381::{Bls12_381, Config, Fq, Fq12, Fq2, Fr, G1Affine, G1Projective, G2Affine};
+use ark_ec::bls12::{Bls12Config, G2Prepared};
+use ark_ec::pairing::{MillerLoopOutput, Pairing};
 use ark_ec::{AffineRepr, CurveGroup};
-use ark_ff::{BigInt, One, PrimeField};
+use ark_ff::{BigInt, BitIteratorBE, CyclotomicMultSubgroup, Field, One, PrimeField};
 use ark_serialize::CanonicalDeserialize;
 use ethrex_crypto::CryptoError;
+use std::sync::OnceLock;
+
+type PreparedG2 = G2Prepared<Config>;
+static PREPARED_G2: OnceLock<Option<[PreparedG2; 2]>> = OnceLock::new();
 
 /// `[τ]G2` of the mainnet KZG trusted setup (`KZG_SETUP_G2_MONOMIAL[1]`), as
 /// affine coordinates `(x.c0, x.c1, y.c0, y.c1)`, each 48 bytes big-endian.
@@ -61,14 +66,14 @@ pub(crate) fn verify_kzg_proof(
     let y = scalar_from_be(y).ok_or(CryptoError::InvalidInput("y is not below r"))?;
     let proof = g1_from_compressed(proof)?;
 
-    let tau = tau_g2()?;
-
     // C − [y]G1 + [z]π, the products in projective form (GLV in G1).
     let lhs: G1Projective =
         commitment.into_group() - G1Affine::generator().into_group() * y + proof.into_group() * z;
-    let pairs_g1 = [lhs.into_affine(), proof];
-    let pairs_g2 = [-G2Affine::generator(), tau];
-    let product = Bls12_381::multi_miller_loop(pairs_g1, pairs_g2);
+    let prepared = PREPARED_G2
+        .get_or_init(|| tau_g2().map(|tau| [(-G2Affine::generator()).into(), tau.into()]))
+        .as_ref()
+        .ok_or_else(|| CryptoError::Other("the [tau]G2 constant is not a field point".into()))?;
+    let product = fixed_g2_miller_loop([lhs.into_affine(), proof], prepared);
     // `final_exponentiation` is `None` only when the Miller loop's product is zero,
     // which no pair of group elements produces; read it as a failed check, as the
     // product's exponentiation (zero) would be.
@@ -78,6 +83,43 @@ pub(crate) fn verify_kzg_proof(
     } else {
         Err(CryptoError::VerificationFailed)
     }
+}
+
+/// Arkworks' BLS12 Miller loop for the two fixed, nonzero G2 points. Borrow their
+/// line tables so each guest run prepares and allocates them only once. The
+/// general arkworks entry point takes ownership of its line tables.
+fn fixed_g2_miller_loop(
+    [lhs, proof]: [G1Affine; 2],
+    prepared: &[PreparedG2; 2],
+) -> MillerLoopOutput<Bls12_381> {
+    let pairs = [
+        lhs.xy().map(|xy| (xy, &prepared[0].ell_coeffs)),
+        proof.xy().map(|xy| (xy, &prepared[1].ell_coeffs)),
+    ];
+    let mut product = Fq12::one();
+    if pairs.iter().all(Option::is_none) {
+        return MillerLoopOutput(product);
+    }
+
+    let mut line = 0;
+    for bit in BitIteratorBE::without_leading_zeros(Config::X).skip(1) {
+        product.square_in_place();
+        // A doubling line, followed by an addition line when the bit is set.
+        for _ in 0..=usize::from(bit) {
+            for &((x, y), coefficients) in pairs.iter().flatten() {
+                let (c0, mut c1, mut c2) = coefficients[line];
+                // Line evaluation for BLS12-381's M-type twist.
+                c1.mul_assign_by_fp(&x);
+                c2.mul_assign_by_fp(&y);
+                product.mul_by_014(&c0, &c1, &c2);
+            }
+            line += 1;
+        }
+    }
+    if Config::X_IS_NEGATIVE {
+        product.cyclotomic_inverse_in_place();
+    }
+    MillerLoopOutput(product)
 }
 
 /// A compressed G1 point of a commitment or a proof (see [`verify_kzg_proof`]):
@@ -94,24 +136,13 @@ pub(crate) fn scalar_from_be(bytes: &[u8; 32]) -> Option<Fr> {
 }
 
 /// `[τ]G2` from [`TAU_G2`]. Each coordinate is below the field modulus (a host test
-/// checks the point), so the conversions never fail. Were one to fail, the call
-/// is an error (no proof verifies), never a substitute point: with the point at
-/// infinity in place of `[τ]G2` the check would accept any `C = [y]G1 − [z]π`.
-pub(crate) fn tau_g2() -> Result<G2Affine, CryptoError> {
+/// checks the point), so the conversions never fail. Any failure propagates to
+/// the precompile, since the pairing check requires the actual setup point.
+pub(crate) fn tau_g2() -> Option<G2Affine> {
     let fq = |bytes: &[u8; 48]| Fq::from_bigint(BigInt::new(be_limbs::<6>(bytes)));
-    match (
-        fq(&TAU_G2[0]),
-        fq(&TAU_G2[1]),
-        fq(&TAU_G2[2]),
-        fq(&TAU_G2[3]),
-    ) {
-        (Some(x0), Some(x1), Some(y0), Some(y1)) => {
-            Ok(G2Affine::new_unchecked(Fq2::new(x0, x1), Fq2::new(y0, y1)))
-        }
-        _ => Err(CryptoError::Other(
-            "the [tau]G2 constant is not a field point".into(),
-        )),
-    }
+    let x = Fq2::new(fq(&TAU_G2[0])?, fq(&TAU_G2[1])?);
+    let y = Fq2::new(fq(&TAU_G2[2])?, fq(&TAU_G2[3])?);
+    Some(G2Affine::new_unchecked(x, y))
 }
 
 /// `N` little-endian 64-bit limbs of a `8 * N`-byte big-endian integer.
@@ -142,5 +173,27 @@ const fn nibble(c: u8) -> u8 {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,
         _ => panic!("not a lowercase hex digit"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_g2_miller_loop_matches_arkworks() {
+        let g2 = [-G2Affine::generator(), tau_g2().unwrap()];
+        let prepared = g2.map(PreparedG2::from);
+        let identity = G1Affine::identity();
+        let generator = G1Affine::generator();
+        for lhs in [identity, generator] {
+            for proof in [identity, -generator] {
+                let g1 = [lhs, proof];
+                assert_eq!(
+                    fixed_g2_miller_loop(g1, &prepared).0,
+                    Bls12_381::multi_miller_loop(g1, g2).0
+                );
+            }
+        }
     }
 }

@@ -1,4 +1,6 @@
 #[cfg(test)]
+pub mod bls_tests;
+#[cfg(test)]
 pub mod ecrecover_tests;
 #[cfg(test)]
 pub mod keccak_cache_tests;

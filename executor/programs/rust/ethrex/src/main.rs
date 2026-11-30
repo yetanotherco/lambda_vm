@@ -25,8 +25,8 @@ pub fn main() {
     // `secp256k1_ecrecover` (via the ECREC precompile); everything else uses
     // ethrex's pure-Rust trait defaults. ethrex's trie/RLP keccak that goes
     // through the free `keccak_hash` fn is still software. KZG point evaluation
-    // (0x0a) runs in software in the provider (arkworks BLS12-381). Unsupported, no
-    // backend linked: BLS12-381 0x0b-0x11 (aborts on the unwrap below).
+    // (0x0a) and the BLS12-381 precompiles (0x0b-0x11) run in software in the
+    // provider (arkworks BLS12-381).
     let crypto = Arc::new(LambdaVmEcsmCrypto);
     let output = execution_program(input, crypto).unwrap();
     lambda_vm_syscalls::syscalls::commit(&output.encode());

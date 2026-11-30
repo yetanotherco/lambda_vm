@@ -766,6 +766,7 @@ dependencies = [
  "ark-bn254",
  "ark-ec",
  "ark-ff",
+ "blst",
  "c-kzg",
  "ethereum-types",
  "hex-literal",
