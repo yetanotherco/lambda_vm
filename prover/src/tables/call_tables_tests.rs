@@ -553,6 +553,129 @@ fn the_frame_refuses_a_bad_list_by_name() {
     unchecked(|| frame_of(&tall, &format)).expect("at the cap it frames");
 }
 
+/// ★ The frame refuses, by name, the list rules the reading refuses (each
+/// with the landed rule taken out, so the kinds are taken and the rule named
+/// is what refuses): a list out of increasing order or naming a kind twice,
+/// a kind stated with no table, and each form of SHA256_K's rule with
+/// SHA256. The two kinds together frame.
+#[test]
+fn the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name() {
+    let format = words_format();
+    let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
+    let (arith, wide) = (CallTable::Arith256, CallTable::Arith256Wide);
+    for (kinds, why) in [
+        (
+            [wide, arith],
+            "the call tables name ARITH256 after ARITH256_WIDE: each kind once, in increasing order",
+        ),
+        (
+            [arith, arith],
+            "the call tables name ARITH256 after ARITH256: each kind once, in increasing order",
+        ),
+    ] {
+        let stated = with_kinds(&chip_free, &kinds);
+        assert_eq!(
+            refusal(unchecked(|| frame_of(&stated, &format))),
+            why,
+            "{kinds:?}"
+        );
+    }
+    let mut zero = chip_free.clone();
+    zero.call_tables = vec![[arith.id(), 0]];
+    assert_eq!(
+        refusal(unchecked(|| frame_of(&zero, &format))),
+        "ARITH256 is stated with no table: a kind with none is left out"
+    );
+    for (kinds, why) in [
+        (
+            vec![CallTable::Sha256],
+            "SHA256_K holds 1 table when SHA256 holds any, not 0",
+        ),
+        (
+            vec![CallTable::Sha256K],
+            "SHA256_K holds 0 tables when SHA256 holds none, not 1",
+        ),
+    ] {
+        let stated = with_kinds(&chip_free, &kinds);
+        assert_eq!(
+            refusal(unchecked(|| frame_of(&stated, &format))),
+            why,
+            "{kinds:?}"
+        );
+    }
+    let both = with_kinds(&chip_free, &[CallTable::Sha256, CallTable::Sha256K]);
+    unchecked(|| frame_of(&both, &format)).expect("SHA256 with its constants frames");
+}
+
+/// ★ The recursion's plan derivation and the levels verifier's plan refuse a
+/// statement naming a kind whose table has not landed, by the frame's
+/// refusal, before any program is emitted: the block tree's plan
+/// (`WhirBlockPlan::derive`) under the word format, and the default
+/// verifier's level-1 plan (`levels::verifier_level_plan`, the default
+/// block's BLAKE3 word format).
+#[test]
+fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
+    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
+    let why = "the word memory format takes no ARITH256 call yet: no ARITH256 table, not 1";
+    let format = words_format();
+    let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
+    let stated = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let refused = crate::lfm::whir_block::WhirBlockPlan::derive(
+        &elf,
+        &stark::proof::options::ProofOptions::default_test_options(),
+        &format,
+        stated.view(),
+        None,
+    );
+    assert!(
+        matches!(&refused, Err(e) if e.contains(why)),
+        "{:?}",
+        refused.err()
+    );
+    let default = crate::lfm::levels::blake3_block_format().expect("the default format");
+    let chip_free = words_statement(&default, &chip_free_counts(), CPU_WORD_TABLES);
+    let stated = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let refused = crate::lfm::levels::verifier_level_plan(
+        &elf,
+        &default,
+        stated.view(),
+        crate::lfm::wlfm::WlfmFamily::B3,
+        crate::lfm::merkle_cap::CapMux::Packed,
+    );
+    assert!(
+        matches!(&refused, Err(e) if e.contains(why)),
+        "{:?}",
+        refused.err()
+    );
+}
+
+/// ★ The early statement (a streamed prover's, read before its tables are
+/// built) and the final one differ when their call tables differ, named as
+/// the call tables; the same statement does not differ.
+#[test]
+fn the_early_statement_differs_when_the_call_tables_differ() {
+    let format = words_format();
+    let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
+    assert_eq!(
+        block_whir::early_differs(chip_free.view(), &[], chip_free.view(), &[]),
+        None
+    );
+    let mut stated = chip_free.clone();
+    stated.call_tables = vec![[CallTable::Arith256.id(), 1]];
+    for (early, fin) in [(&chip_free, &stated), (&stated, &chip_free)] {
+        assert_eq!(
+            block_whir::early_differs(early.view(), &[], fin.view(), &[]),
+            Some("the call tables".to_string())
+        );
+    }
+    let mut more = stated.clone();
+    more.call_tables = vec![[CallTable::Arith256.id(), 2]];
+    assert_eq!(
+        block_whir::early_differs(stated.view(), &[], more.view(), &[]),
+        Some("the call tables".to_string())
+    );
+}
+
 /// A kind's `i`-th stand-in named with a suffix on its kind's name.
 fn suffixed(kind: CallTable, i: usize) -> String {
     format!("{}_STAND_IN[{i}]", kind.name())

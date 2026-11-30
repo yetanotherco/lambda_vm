@@ -8704,11 +8704,11 @@ pub(crate) fn early_differs(
     if early.num_private_input_pages != fin.num_private_input_pages {
         return Some("the private input pages".into());
     }
-    if early.fused_memory != fin.fused_memory
-        || early.word_memory != fin.word_memory
-        || early.call_tables != fin.call_tables
-    {
+    if early.fused_memory != fin.fused_memory || early.word_memory != fin.word_memory {
         return Some("the memory counts".into());
+    }
+    if early.call_tables != fin.call_tables {
+        return Some("the call tables".into());
     }
     if early_roots != roots {
         return Some("the prepared roots".into());
