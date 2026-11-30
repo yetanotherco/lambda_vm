@@ -1632,6 +1632,17 @@ impl WhirBlockPlan {
     }
 
     pub(crate) fn closed_block_program_staged(&self, clock: Clock) -> Result<LfmProgram, String> {
+        let (program, _) = self.closed_block_program_for_leaf(clock, false, true)?;
+        clock.mark("leaf-validate-done");
+        Ok(program)
+    }
+
+    pub(super) fn closed_block_program_for_leaf(
+        &self,
+        clock: Clock,
+        marked: bool,
+        validate: bool,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
         if self.partition.num_leaves() != 1 {
             return Err(format!(
                 "a closed block program covers every group in one leaf; the plan has {} leaves",
@@ -1639,6 +1650,7 @@ impl WhirBlockPlan {
             ));
         }
         let mut b = self.leaf_builder();
+        let mut marks = LeafMarks::default();
         emit_leaf_over(
             &mut b,
             self,
@@ -1646,11 +1658,11 @@ impl WhirBlockPlan {
             true,
             true,
             LeafChecks::ALL,
-            None,
+            marked.then_some(&mut marks),
         )?;
-        let program = finish_leaf(b, clock)?.with_greedy_lean_tail(self.greedy_lean_tail);
-        clock.mark("leaf-validate-done");
-        Ok(program)
+        let program =
+            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        Ok((program, marks.arena_ends))
     }
 
     /// ★ [`Self::closed_block_program`]'s instructions emitted on `b` (a
@@ -2072,6 +2084,17 @@ impl WhirBlockPlan {
         k: usize,
         clock: Clock,
     ) -> Result<(LfmProgram, Vec<u32>), String> {
+        let result = self.leaf_program_for_prover(k, clock, true)?;
+        clock.mark("leaf-validate-done");
+        Ok(result)
+    }
+
+    pub(super) fn leaf_program_for_prover(
+        &self,
+        k: usize,
+        clock: Clock,
+        validate: bool,
+    ) -> Result<(LfmProgram, Vec<u32>), String> {
         if k >= self.partition.num_leaves() {
             return Err(format!("no leaf {k}"));
         }
@@ -2086,7 +2109,8 @@ impl WhirBlockPlan {
             LeafChecks::ALL,
             Some(&mut marks),
         )?;
-        let program = finish_leaf(b, clock)?.with_greedy_lean_tail(self.greedy_lean_tail);
+        let program =
+            finish_leaf_program(b, clock, validate)?.with_greedy_lean_tail(self.greedy_lean_tail);
         if marks.arena_ends.len() != self.partition.leaf(k).len() + 1
             || marks.arena_ends.last().copied() != program.arena_schema.lens.first().copied()
         {
@@ -2108,7 +2132,6 @@ impl WhirBlockPlan {
                 ));
             }
         }
-        clock.mark("leaf-validate-done");
         Ok((program, marks.arena_ends))
     }
 
@@ -2477,12 +2500,19 @@ fn finish(b: LfmBuilder) -> Result<LfmProgram, String> {
 }
 
 fn finish_leaf(b: LfmBuilder, clock: Clock) -> Result<LfmProgram, String> {
+    finish_leaf_program(b, clock, true)
+}
+
+fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<LfmProgram, String> {
     let source = b.finish();
     clock.mark("leaf-emit-done");
     let t = std::time::Instant::now();
     let program = compile(source);
     let compiled = t.elapsed().as_secs_f64();
     clock.mark("leaf-compile-done");
+    if !validate {
+        return Ok(program);
+    }
     let t = std::time::Instant::now();
     let admitted =
         super::validator::validate(&program).map_err(|e| format!("not admissible: {e:?}"));

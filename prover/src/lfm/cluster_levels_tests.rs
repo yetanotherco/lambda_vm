@@ -74,6 +74,41 @@ fn range_levels_print_fill_and_prove_stamps() {
 }
 
 #[test]
+fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
+    const PIECES: usize = 65;
+    if deterministic_pin_process(
+        "lfm::cluster_levels::tests::sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes",
+    ) {
+        return;
+    }
+
+    let mut builder = wlfm_leg_builder(FAMILY);
+    let arena = builder.declare_arena(PIECES as u32);
+    let words: Vec<_> = (0..PIECES)
+        .map(|i| {
+            let word = builder.hint_word(arena, i as u32);
+            builder.public(word);
+            super::super::word::base_word(FE::from(i as u64))
+        })
+        .collect();
+    let level = build_leaf_program(finish_program(builder).unwrap(), None, true, None).unwrap();
+    let marks: Vec<_> = (1..=PIECES as u32).collect();
+    let control = prove_level(&level, std::slice::from_ref(&words)).unwrap();
+    let pieces = words
+        .into_iter()
+        .enumerate()
+        .map(|(i, word)| Ok((i, vec![word])));
+    let fallback =
+        fill_range_leaf(&level.program, &marks, true, Clock::reference(), pieces).unwrap();
+    assert!(matches!(fallback, LeafArena::Whole(_)));
+    let proof = fallback.prove(&level, Clock::default()).unwrap();
+    assert_eq!(
+        super::super::wire::encode(&control),
+        super::super::wire::encode(&proof)
+    );
+}
+
+#[test]
 fn range_leaf_uses_the_local_levels_stack_placement() {
     use crate::lfm::builder::{B3Block, B3Cv};
     use multilinear::gpu;
@@ -2050,6 +2085,12 @@ mod tcp {
         let result = prove_cluster_block_levels(&elf, &[], options, FAMILY, &topology);
         for (id, child) in workers.children.iter_mut().enumerate() {
             let status = child.wait().unwrap();
+            if id == 0 && fault == Some("invalid-leaf-program") {
+                let log = fs::read_to_string(workers.dir.join("worker-0.log")).unwrap();
+                assert!(log.contains("not admissible"), "{log}");
+                assert!(!log.contains(" leaf-artifacts-sent "), "{log}");
+                assert!(!log.contains(" leaf-sent "), "{log}");
+            }
             if !status.success() || result.is_err() {
                 let log = fs::read_to_string(workers.dir.join(format!("worker-{id}.log"))).unwrap();
                 eprintln!("STAGE 5B worker {id}: {status}\n{log}");
@@ -2347,6 +2388,13 @@ mod tcp {
     fn early_artifacts_above_the_shape_cap_never_reach_the_join() {
         assert_early_join();
         refused_above_the_shape_cap();
+    }
+
+    #[test]
+    #[ignore = "GPU tier: admission refusal before early artifacts"]
+    fn an_invalid_leaf_program_sends_no_artifacts() {
+        assert_early_join();
+        falls_back(Some("invalid-leaf-program"), "not admissible");
     }
 
     #[test]

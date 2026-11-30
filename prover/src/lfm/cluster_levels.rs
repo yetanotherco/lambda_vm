@@ -7,25 +7,29 @@
 //! check is the last level. The soundness ledger's per-proof convention applies to each proof;
 //! the optional union bound over the chain counts M + 2 proofs.
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use super::{
     block_node::{BlockLayout, bind_and_publish},
     compiler::LfmProgram,
+    executor::ArenaPiece,
     last_level::{
         LastLevel, cluster_file_parts, decode_body, encode_file, last_level_file, last_wire,
     },
     levels::{self, Level, LevelStop, check_process_format, is_last_level, level_rounds},
     merkle_cap::CapMux,
+    proof::LfmFilled,
     whir_block::{BlockPartition, WhirBlockPlan, block_leaf_arena, finish_program, top_claims},
     wlfm::{
-        WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
-        verify_wlfm,
+        StackPlace, WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmPrebuild, WlfmPrep, WlfmProof,
+        WlfmProving, verify_wlfm,
     },
     wlfm_leg::{
         WlfmChild, cluster_join_leg, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder,
-        wlfm_leg_program,
-    },
+        wlfm_leg_program,    },
 };
 use crate::{
     ProofOptions,
@@ -34,6 +38,7 @@ use crate::{
         cluster::stages::Clock,
         cluster_tcp::{self, Topology},
     },
+    hash_pin::{BlockFamily, ProofFamily},
 };
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
@@ -257,7 +262,7 @@ pub(crate) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
     }
 }
 
-fn emit_join(
+fn join_builder(
     children: &[WlfmChild],
     layout: &BlockLayout,
     bind: impl FnOnce(
@@ -265,7 +270,7 @@ fn emit_join(
         &[super::per_table_aggregator::LegCells],
         &BlockLayout,
     ),
-) -> Result<LfmProgram, String> {
+) -> Result<super::builder::LfmBuilder, String> {
     if !(2..=MAX_CLUSTER_LEAVES).contains(&children.len())
         || layout.state_words != 2
         || !layout.has_sum
@@ -300,8 +305,19 @@ fn emit_join(
             b.public(cell);
         }
     }
-    finish_program(b)
+    Ok(b)
 }
+
+fn emit_join(
+    children: &[WlfmChild],
+    layout: &BlockLayout,
+    bind: impl FnOnce(
+        &mut super::builder::LfmBuilder,
+        &[super::per_table_aggregator::LegCells],
+        &BlockLayout,
+    ),
+) -> Result<LfmProgram, String> {
+    finish_program(join_builder(children, layout, bind)?)}
 
 /// Whether the join's leaves are bound by evaluation (each
 /// [`WlfmPrep::Digested`]); a join of leaves bound two ways is refused.
@@ -408,11 +424,24 @@ fn prove_level_staged(
         arena,
         level.build.artifacts.hasher,
     )?;
+    mark_filled_level(&filled, clock, stage);
+    prove_filled_level(level, filled, clock, stage)
+}
+
+fn mark_filled_level(filled: &LfmFilled, clock: Clock, stage: &str) {
     let (execute, fill) = filled.execute_and_fill_secs();
     clock.mark_with(
         format_args!("{stage}-fill-done"),
         format_args!(" execute={execute:.6} fill={fill:.6}"),
     );
+}
+
+fn prove_filled_level(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    stage: &str,
+) -> Result<WlfmProof, String> {
     clock.mark(format_args!("{stage}-prove-start"));
     let proof =
         super::wlfm::prove_wlfm_traces_as(&level.build, filled, true, WlfmProving::Streamed)?;
@@ -473,6 +502,156 @@ impl LeafPrebuild {
     }
 }
 
+pub(crate) enum LeafArena {
+    Whole(Vec<Vec<super::LfmWord>>),
+    Streamed(Box<LfmFilled>),
+}
+
+impl LeafArena {
+    pub(crate) fn prove(self, level: &Level, clock: Clock) -> Result<WlfmProof, String> {
+        match self {
+            Self::Whole(arena) => prove_level_staged(level, &arena, clock, "leaf"),
+            Self::Streamed(filled) => prove_filled_level(level, *filled, clock, "leaf"),
+        }
+    }
+}
+
+fn prepare_admitted<T, B: Send>(
+    program: &LfmProgram,
+    at: (Option<u8>, usize, LastLevel, Option<Commitment>),
+    validate_beside: bool,
+    clock: Clock,
+    finish_build: impl FnOnce(WlfmPrebuild) -> Result<B, String> + Send,
+    execute: impl FnOnce() -> Result<T, String>,
+) -> Result<(B, T), String> {
+    let (rounds, index, last, bound) = at;
+    let stage = if index == 1 { "leaf" } else { "join" };
+    std::thread::scope(|scope| {
+        let prebuild = scope.spawn(move || {
+            let validator = validate_beside.then(|| levels::spawn_validation(scope, program));
+            let pre = levels::prepare_level_program(
+                program,
+                WlfmFamily::B3,
+                rounds,
+                (LevelStop::DEFAULT, index),
+                last,
+                bound,
+            );
+            if pre.is_ok() {
+                clock.mark(format_args!("{stage}-prebuild-done"));
+            }
+            if let Some(validator) = validator {
+                levels::joined_validation(validator)?;
+                clock.mark(format_args!("{stage}-validate-done"));
+            }
+            finish_build(pre?)
+        });
+        let witness = execute();
+        let pre = prebuild
+            .join()
+            .map_err(|_| format!("{stage} prebuild panicked"))??;
+        Ok((pre, witness?))
+    })
+}
+
+pub(crate) fn prepare_range_leaf(
+    plan: &WhirBlockPlan,
+    leaf: usize,
+    stream: bool,
+    validate_beside: bool,
+    clock: Clock,
+    pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<(LeafPrebuild, LeafArena), String> {
+    let (program, marks) = if plan.partition().num_leaves() == 1 {
+        plan.closed_block_program_for_leaf(clock, stream, !validate_beside)?
+    } else {
+        plan.leaf_program_for_prover(leaf, clock, !validate_beside)?
+    };
+    if !validate_beside {
+        clock.mark("leaf-validate-done");
+    }
+    #[cfg(test)]
+    let program = if validate_beside && cluster_tcp::fault_is("invalid-leaf-program") {
+        let mut program = program;
+        let count = program
+            .instrs
+            .iter_mut()
+            .find_map(|instr| match instr {
+                super::instr::Instr::Const { mult, .. } => Some(mult),
+                _ => None,
+            })
+            .expect("leaf constant");
+        *count += 1;
+        program
+    } else {
+        program
+    };
+    // A leaf of several is bound by evaluation to its statement; the closed
+    // program of a one-owner plan keeps the prepared binding.
+    let bound = if plan.partition().num_leaves() == 1 {
+        None
+    } else {
+        Some(cluster_bounds(plan)?.leaves[leaf])
+    };
+    let (pre, arena) = prepare_admitted(
+        &program,
+        (
+            level_rounds(plan),
+            1,
+            LastLevel::pinned(WlfmFamily::B3),
+            bound,
+        ),
+        validate_beside,
+        clock,
+        Ok,
+        || fill_range_leaf(&program, &marks, stream, clock, pieces),
+    )?;
+    Ok((LeafPrebuild { program, pre }, arena))
+}
+
+fn fill_range_leaf(
+    program: &LfmProgram,
+    marks: &[u32],
+    stream: bool,
+    clock: Clock,
+    mut pieces: impl Iterator<Item = Result<(usize, Vec<super::LfmWord>), String>>,
+) -> Result<LeafArena, String> {
+    if !stream || marks.len() > levels::MAX_STREAM_PIECES {
+        if stream {
+            clock.mark_with(
+                "leaf-stream-fallback",
+                format_args!(" pieces={}", marks.len()),
+            );
+        }
+        let mut words = Vec::new();
+        for piece in pieces {
+            words.extend(piece?.1);
+        }
+        return Ok(LeafArena::Whole(vec![words]));
+    }
+    let (filled, times) = levels::stream_level_over_arenas(
+        program,
+        levels::arena_pieces_from_marks(marks)?,
+        program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+        &mut pieces,
+        Instant::now(),
+        levels::StreamOpts::default(),
+    )?;
+    if let Some(extra) = pieces.next() {
+        extra?;
+        return Err("extra leaf arena piece".into());
+    }
+    clock.mark_with(
+        "leaf-stream-done",
+        format_args!(
+            " pieces={} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
+            times.pieces, times.first, times.last, times.executed, times.fill
+        ),
+    );
+    mark_filled_level(&filled, clock, "leaf");
+    Ok(LeafArena::Streamed(Box::new(filled)))
+}
+
 pub(crate) fn prebuild_leaf(
     plan: &WhirBlockPlan,
     leaf: usize,
@@ -524,21 +703,26 @@ pub(crate) fn prove_prebuilt_leaf(
     arena: &[Vec<super::LfmWord>],
     clock: Clock,
 ) -> Result<(WlfmChild, WlfmProof), String> {
-    prove_leaf_with_artifacts(plan, leaf, pre, arena, clock, |_| Ok(()))
+    pre.prove(leaf, clock, |level| {
+        Ok((
+            leaf_child(plan, &level.build),
+            prove_level_staged(level, arena, clock, "leaf")?,
+        ))
+    })
 }
 
 pub(crate) fn prove_leaf_with_artifacts(
     plan: &WhirBlockPlan,
     leaf: usize,
     pre: LeafPrebuild,
-    arena: &[Vec<super::LfmWord>],
+    arena: LeafArena,
     clock: Clock,
     built: impl FnOnce(&WlfmChild) -> Result<(), String>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
     pre.prove(leaf, clock, |level| {
         let child = leaf_child(plan, &level.build);
         built(&child)?;
-        Ok((child, prove_level_staged(level, arena, clock, "leaf")?))
+        Ok((child, arena.prove(level, clock)?))
     })
 }
 
@@ -589,11 +773,20 @@ pub(crate) fn prove_prebuilt_single(
     last: LastLevel,
     clock: Clock,
 ) -> Result<WlfmProof, String> {
+    prove_closed_leaf(plan, pre, last, clock, |level| {
+        prove_level_staged(level, arena, clock, "leaf")
+    })
+}
+
+pub(crate) fn prove_closed_leaf(
+    plan: &WhirBlockPlan,
+    pre: LeafPrebuild,
+    last: LastLevel,
+    clock: Clock,
+    prove: impl FnOnce(&Level) -> Result<WlfmProof, String>,
+) -> Result<WlfmProof, String> {
     let (child, proof) = pre.prove(0, clock, |level| {
-        Ok((
-            levels::child_of(plan, level),
-            prove_level_staged(level, arena, clock, "leaf")?,
-        ))
+        Ok((levels::child_of(plan, level), prove(level)?))
     })?;
     let arena = wlfm_leg_arena(&child, &proof)?;
     prove_join_program(
@@ -766,6 +959,130 @@ fn leaf_points(
             Ok(claims.into_iter().map(|(point, _)| point).collect())
         })
         .collect()
+}
+
+/// A join built from its leaves' artifacts before their proofs, its program
+/// executed over each leaf's leg as the proof arrives (`filled`), each
+/// digested leaf's reduced claims replayed on arrival (`claims`).
+pub(crate) struct BuiltJoin {
+    level: Level,
+    filled: Option<LfmFilled>,
+    children: Vec<WlfmChild>,
+    claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>>,
+}
+
+impl BuiltJoin {
+    pub(crate) fn prove_streamed(self, clock: Clock) -> Result<(WlfmProof, LeafPoints), String> {
+        let filled = self.filled.ok_or("missing streamed join execution")?;
+        let proof = prove_filled_level(&self.level, filled, clock, "join")?;
+        let claims = if joins_digested_leaves(&self.children)? {
+            self.claims
+                .into_iter()
+                .enumerate()
+                .map(|(leaf, claims)| claims.ok_or(format!("no replay of leaf {leaf}")))
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            Vec::new()
+        };
+        let points = leaf_points(&self.children, claims, &proof)?;
+        clock.mark("leaf-points-done");
+        Ok((proof, points))
+    }
+
+    pub(crate) fn prove_whole(
+        self,
+        children: &[WlfmChild],
+        proofs: Vec<WlfmProof>,
+        clock: Clock,
+    ) -> Result<(WlfmProof, LeafPoints), String> {
+        prove_built_join(self.level, children, proofs, clock)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_early_join(
+    children: &[WlfmChild],
+    layout: &BlockLayout,
+    rounds: Option<u8>,
+    last: LastLevel,
+    bound: Option<Commitment>,
+    clock: Clock,
+    validate_beside: bool,
+    proofs: Option<mpsc::Receiver<(usize, WlfmProof)>>,
+) -> Result<BuiltJoin, String> {
+    check_leaf_stop(
+        LevelStop::DEFAULT,
+        children.iter().map(|c| c.artifacts.sizes.len()).sum(),
+    )?;
+    let bound = join_bound(children, bound)?;
+    let digested = joins_digested_leaves(children)?;
+    clock.mark("join-compile-start");
+    let program = if validate_beside {
+        let builder = join_builder(children, layout, |b, legs, layout| {
+            bind_and_publish(b, legs, layout, true)
+        })?;
+        super::compiler::compile(builder.finish())
+    } else {
+        join_program(children, layout)?
+    };
+    clock.mark("join-compile-end");
+    clock.mark("join-build-start");
+    let (build, (filled, claims)) = prepare_admitted(
+        &program,
+        (rounds, 2, last, bound),
+        validate_beside,
+        clock,
+        |pre| {
+            let build = pre.commit(StackPlace::Card)?;
+            clock.mark("join-build-end");
+            Ok(build)
+        },
+        || {
+            let mut claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>> =
+                children.iter().map(|_| None).collect();
+            let Some(proofs) = proofs else {
+                return Ok((None, claims));
+            };
+            let arenas = program
+                .arena_schema
+                .lens
+                .iter()
+                .enumerate()
+                .map(|(group, &len)| ArenaPiece {
+                    arena: group as u32,
+                    start: 0,
+                    len,
+                    group,
+                })
+                .collect();
+            let pieces = proofs.into_iter().map(|(leaf, proof)| {
+                let child = children.get(leaf).ok_or("unknown join leaf")?;
+                let words = wlfm_leg_arena(child, &proof)?;
+                if digested {
+                    claims[leaf] = Some(super::wlfm::wlfm_reduced_claims(&child.artifacts, &proof)?);
+                }
+                clock.mark(format_args!("join-leg-ready-{leaf}"));
+                Ok((leaf, words))
+            });
+            let (filled, _) = levels::stream_level_over_arenas(
+                &program,
+                arenas,
+                program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+                pieces,
+                Instant::now(),
+                levels::StreamOpts::default(),
+            )?;
+            mark_filled_level(&filled, clock, "join");
+            Ok((Some(filled), claims))
+        },
+    )?;
+    let level = Level { program, build };
+    Ok(BuiltJoin {
+        level,
+        filled,
+        children: children.to_vec(),
+        claims,
+    })
 }
 
 fn prove_join_program(

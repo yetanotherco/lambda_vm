@@ -2802,7 +2802,7 @@ pub(super) fn prepare_level_program(
 
 /// Level `k + 1`'s view of level `k`: its artifacts and the top's word count.
 /// The most pieces a streamed execution lands (one bit a piece).
-const MAX_STREAM_PIECES: usize = 64;
+pub(super) const MAX_STREAM_PIECES: usize = 64;
 
 /// Level 2 beside level 1's prove ([`stream_next`]): its program and prebuild
 /// from `prepared` (joined here), and its execution streamed over the pieces
@@ -2941,25 +2941,54 @@ fn stream_level_over_pieces_parts(
     t0: std::time::Instant,
     opts: StreamOpts,
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
-    use super::executor::{ArenaPiece, StreamedExecution};
-    let now = || t0.elapsed().as_secs_f64();
-    if marks.is_empty() || marks.len() > MAX_STREAM_PIECES {
-        return Err(format!("{} pieces do not stream", marks.len()));
-    }
-    let from = now();
+    let arena_pieces = arena_pieces_from_marks(marks)?;
+    stream_level_over_arenas(
+        program,
+        arena_pieces,
+        hasher,
+        pieces.into_iter().map(Ok),
+        t0,
+        opts,
+    )
+}
+
+pub(super) fn arena_pieces_from_marks(
+    marks: &[u32],
+) -> Result<Vec<super::executor::ArenaPiece>, String> {
     let mut start = 0u32;
-    let mut arena_pieces = Vec::with_capacity(marks.len());
-    for (group, &end) in marks.iter().enumerate() {
-        let len = end
-            .checked_sub(start)
-            .ok_or("the arena's marks go backwards")?;
-        arena_pieces.push(ArenaPiece {
-            arena: 0,
-            start,
-            len,
-            group,
-        });
-        start = end;
+    marks
+        .iter()
+        .enumerate()
+        .map(|(group, &end)| {
+            let len = end
+                .checked_sub(start)
+                .ok_or("the arena's marks go backwards")?;
+            let piece = super::executor::ArenaPiece {
+                arena: 0,
+                start,
+                len,
+                group,
+            };
+            start = end;
+            Ok(piece)
+        })
+        .collect()
+}
+
+pub(super) fn stream_level_over_arenas(
+    program: &LfmProgram,
+    arena_pieces: Vec<super::executor::ArenaPiece>,
+    hasher: super::HasherKind,
+    pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
+    t0: std::time::Instant,
+    opts: StreamOpts,
+) -> Result<(super::proof::LfmFilled, NextStream), String> {
+    use super::executor::StreamedExecution;
+
+    let now = || t0.elapsed().as_secs_f64();
+    let from = now();
+    if arena_pieces.is_empty() || arena_pieces.len() > MAX_STREAM_PIECES {
+        return Err(format!("{} pieces do not stream", arena_pieces.len()));
     }
     let npieces = arena_pieces.len();
     let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
@@ -2981,18 +3010,12 @@ fn stream_level_over_pieces_parts(
         )
         .map_err(|e| format!("the streamed execution: {e:?}"))?;
         let mut landed = 0usize;
-        for (i, words) in pieces {
+        for piece in pieces {
+            let (i, words) = piece?;
             let slot = held.get(i).ok_or("a piece the arena does not have")?;
             slot.set(words)
                 .map_err(|_| "a piece landed twice".to_string())?;
             let words = slot.get().ok_or("the piece")?;
-            let want = marks[i] - if i == 0 { 0 } else { marks[i - 1] };
-            if words.len() != want as usize {
-                return Err(format!(
-                    "piece {i} has {} words, its mark {want}",
-                    words.len()
-                ));
-            }
             ex.land_piece(i, words)
                 .map_err(|e| format!("piece {i}: {e:?}"))?;
             landed += 1;

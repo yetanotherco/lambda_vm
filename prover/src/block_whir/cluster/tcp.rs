@@ -8,11 +8,11 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, HostAirs, Owned, Pass, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, LeafMap},
+    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild},
     last_level::LastLevel,
-    levels::{Level, level_rounds},
+    levels::level_rounds,
     merkle_cap::CapMux,
-    whir_block::{group_arena_words, leaf_arena_under},
+    whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
     wlfm::{LeafArtifacts, WlfmFamily, WlfmProof},
     wlfm_leg::WlfmChild,
 };
@@ -44,6 +44,9 @@ const INPUT_LIMIT: usize = 128 << 20;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
 const WATCHDOG_GRACE: Duration = Duration::from_secs(1);
+const STREAM_LEAF: &str = "LAMBDA_VM_CLUSTER_STREAM_LEAF";
+const STREAM_JOIN: &str = "LAMBDA_VM_CLUSTER_STREAM_JOIN";
+const VALIDATE_BESIDE: &str = "LAMBDA_VM_CLUSTER_VALIDATE_BESIDE";
 const LEAF_AT_BIND: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_BIND";
 pub const EARLY_JOIN_ENV: &str = "LAMBDA_VM_CLUSTER_EARLY_JOIN";
 const COMPACT_COUNTS: &str = "LAMBDA_VM_CLUSTER_COMPACT_COUNTS";
@@ -1279,9 +1282,8 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     let sealed = rkyv::to_bytes::<rkyv::rancor::Error>(&bind).map_err(fail)?;
     clock.mark("bind-encode-done");
     let local_post = post.clone();
-    let open_local = |local_post| {
+    let open_local = |local_post, deliver: &mut dyn FnMut(GroupReply)| {
         clock.mark("base-openings-start");
-        let mut replies = Vec::new();
         for (group, committed) in local_owned.into_iter().flatten() {
             let opened = Instant::now();
             let start = shapes[group].0.start;
@@ -1316,7 +1318,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 )
                 .map_err(|e| fail(format_args!("coordinator group {group}: {e:?}")))?;
             clock.opened(group, opened);
-            replies.push(GroupReply {
+            deliver(GroupReply {
                 group,
                 descriptor: descriptors[group],
                 plan: bind.digest,
@@ -1324,7 +1326,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             });
         }
         clock.mark("base-openings-end");
-        Ok::<_, Error>(replies)
+        Ok::<_, Error>(())
     };
     if coordinator.start.range_levels {
         let (map, owners) = LeafMap::from_owners(&plan.owners, peers.len() + 1).map_err(fail)?;
@@ -1373,7 +1375,11 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             &bind,
             &sealed,
             early_deadline,
-            || open_local(local_post),
+            |tx| {
+                open_local(local_post, &mut |reply| {
+                    let _ = tx.send((reply.group, reply.parts));
+                })
+            },
         )?;
         return Ok(Proved::Levels((statement.to_owned(), map, proof, points)));
     }
@@ -1440,7 +1446,11 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         Ok(())
     };
     let local = std::thread::scope(|scope| {
-        let local = scope.spawn(move || open_local(local_post));
+        let local = scope.spawn(move || {
+            let mut replies = Vec::new();
+            open_local(local_post, &mut |reply| replies.push(reply))?;
+            Ok::<_, Error>(replies)
+        });
         let remote = open
             .run(
                 |id, socket, deadline| {
@@ -1536,38 +1546,83 @@ fn finish_peers(coordinator: &Coordinator<'_>) {
     clock.mark("finish-done");
 }
 
-fn range_leaf_arena(
-    plan: &crate::lfm::whir_block::WhirBlockPlan,
-    leaf: usize,
+type LeafGroups = mpsc::Sender<(usize, Parts)>;
+
+fn range_leaf_inputs(
+    derive: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send,
+    open: impl FnOnce(LeafGroups) -> Result<(), Error>,
     bind: &Bind,
-    groups: Vec<(usize, Parts)>,
-) -> Result<Vec<Vec<crate::lfm::LfmWord>>, Error> {
-    if !groups
-        .iter()
-        .map(|(group, _)| *group)
-        .eq(plan.partition().leaf(leaf).iter().copied())
-    {
-        return Err(fail(
-            "base group openings disagree with the leaf assignment",
-        ));
-    }
-    let words = groups
-        .into_iter()
-        .map(|(g, parts)| {
-            group_arena_words(
-                plan,
-                g,
-                &parts.tables,
-                parts.argue.as_ref(),
-                parts.local.as_ref(),
-                &parts.opening,
-                parts.prepared.as_ref(),
+    at_bind: bool,
+    clock: Clock,
+) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
+    let stream = setting(STREAM_LEAF).as_deref() != Some("0");
+    let validate_beside = setting(VALIDATE_BESIDE).as_deref() != Some("0");
+    let (tx, rx) = mpsc::channel::<(usize, Parts)>();
+    let build = move || {
+        let (plan, leaf) = derive()?;
+        let (roots, answers) = bind.plan.front();
+        let front = leaf_arena_under(&roots, &answers, Vec::new(), plan.wrap_hash())
+            .pop()
+            .expect("one leaf arena");
+        let expected = plan.partition().leaf(leaf);
+        let mut groups = rx.into_iter();
+        let mut index = 0;
+        let ordered = std::iter::from_fn(|| {
+            let Some((group, parts)) = groups.next() else {
+                return (index < expected.len()).then(|| {
+                    index = expected.len();
+                    Err("missing base group opening".into())
+                });
+            };
+            let at = index;
+            index += 1;
+            if expected.get(at) != Some(&group) {
+                return Some(Err(
+                    "base group openings disagree with the leaf assignment".into()
+                ));
+            }
+            Some(
+                group_arena_words(
+                    &plan,
+                    group,
+                    &parts.tables,
+                    parts.argue.as_ref(),
+                    parts.local.as_ref(),
+                    &parts.opening,
+                    parts.prepared.as_ref(),
+                )
+                .map(|words| (index, words)),
             )
+        });
+        let pieces = std::iter::once(Ok((0, front))).chain(ordered);
+        #[cfg(test)]
+        if fault_is("weakened-leaf") {
+            let pre = cluster_levels::prebuild_weakened_leaf(&plan, leaf, clock).map_err(fail)?;
+            let mut arena = Vec::new();
+            for piece in pieces {
+                arena.extend(piece.map_err(fail)?.1);
+            }
+            return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
+        }
+        let (pre, arena) =
+            cluster_levels::prepare_range_leaf(&plan, leaf, stream, validate_beside, clock, pieces)
+                .map_err(fail)?;
+        clock.mark("leaf-arena-done");
+        Ok((plan, leaf, pre, arena))
+    };
+    if stream || at_bind {
+        let settings = witness_settings();
+        std::thread::scope(|scope| {
+            let host = scope.spawn(|| build_beside_openings(settings, build));
+            let opened = open(tx);
+            let result = host.join().map_err(|_| fail("leaf preparation panicked"));
+            opened?;
+            result?
         })
-        .collect::<Result<_, _>>()
-        .map_err(fail)?;
-    let (roots, answers) = bind.plan.front();
-    Ok(leaf_arena_under(&roots, &answers, words, plan.wrap_hash()))
+    } else {
+        open(tx)?;
+        build()
+    }
 }
 
 fn build_beside_openings<T: Send>(
@@ -1717,7 +1772,8 @@ fn build_join_from_artifacts(
     workers: usize,
     last: LastLevel,
     clock: Clock,
-) -> Result<(Vec<WlfmChild>, Level), Error> {
+    proofs: Option<mpsc::Receiver<(usize, WlfmProof)>>,
+) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
     for artifact in artifacts.iter().take(owners.len()) {
@@ -1750,9 +1806,17 @@ fn build_join_from_artifacts(
     // build does not commit a prepared stack while the leaves use the card.
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
-    let level =
-        cluster_levels::build_join(&children, &layout, rounds, last, Some(bounds.join), clock)
-            .map_err(fail)?;
+    let level = cluster_levels::build_early_join(
+        &children,
+        &layout,
+        rounds,
+        last,
+        Some(bounds.join),
+        clock,
+        setting(VALIDATE_BESIDE).as_deref() != Some("0"),
+        proofs,
+    )
+    .map_err(fail)?;
     Ok((children, level))
 }
 
@@ -1773,7 +1837,7 @@ fn open_levels(
     bind: &Bind,
     sealed: &[u8],
     early_deadline: Option<Instant>,
-    open_local: impl FnOnce() -> Result<Vec<GroupReply>, Error> + Send,
+    open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
 ) -> Result<(WlfmProof, cluster_levels::LeafPoints), Error> {
     let clock = coordinator.clock;
     let local = coordinator.peers.len();
@@ -1789,6 +1853,7 @@ fn open_levels(
     enum Local {
         Closed(WlfmProof),
         Leaf(Box<(WlfmChild, WlfmProof)>),
+        Streamed,
     }
     let phase = Phase {
         name: "leaf",
@@ -1799,69 +1864,57 @@ fn open_levels(
         attempt: coordinator.attempt,
     };
     let at_bind = early_deadline.is_some() && setting(LEAF_AT_BIND).as_deref() == Some("1");
-    let (early_plan, serial_plan) = if at_bind {
-        (Some(derive_plan), None)
-    } else {
-        (None, Some(derive_plan()?))
-    };
     let closed = owners.len() == 1;
     let early_join = !closed && setting(EARLY_JOIN_ENV).as_deref() == Some("1");
+    let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
+    let mut streamed_proofs = vec![None; coordinator.peers.len()];
     let (plan, local, built_join) = std::thread::scope(|scope| {
         let (artifacts_tx, artifacts_rx) = mpsc::channel();
         let artifacts_tx = early_join.then_some(artifacts_tx);
         let local_artifacts = artifacts_tx.clone();
+        let (proof_tx, proof_rx) = mpsc::channel();
+        let proof_tx = stream_join.then_some(proof_tx);
+        let local_proofs = proof_tx.clone();
         // A panic in the join build is an error of this attempt: the fallback
         // runs, the process does not unwind.
         let join = early_join.then(|| {
             scope.spawn(move || {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    build_join_from_artifacts(artifacts_rx, owners, local_leaf, local, last, clock)
+                    build_join_from_artifacts(
+                        artifacts_rx,
+                        owners,
+                        local_leaf,
+                        local,
+                        last,
+                        clock,
+                        stream_join.then_some(proof_rx),
+                    )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
             })
         });
         let local_proof = scope.spawn(move || {
-            let (plan, pre, groups) = match early_plan {
-                Some(derive) => std::thread::scope(|scope| {
-                    let host = scope.spawn(|| {
-                        build_beside_openings(Some(coordinator.settings()), || {
-                            let plan = derive()?;
-                            let pre =
-                                cluster_levels::prebuild_leaf(&plan, local_leaf, closed, clock)
-                                    .map_err(fail)?;
-                            Ok((plan, pre))
-                        })
-                    });
-                    let groups = open_local();
-                    let (plan, pre) = host
-                        .join()
-                        .map_err(|_| fail("coordinator leaf prebuild panicked"))??;
-                    Ok::<_, Error>((plan, Some(pre), groups?))
-                })?,
-                None => (serial_plan.expect("serial leaf plan"), None, open_local()?),
-            };
-            let groups = groups
-                .into_iter()
-                .map(|reply| (reply.group, reply.parts))
-                .collect();
-            let arena = range_leaf_arena(&plan, local_leaf, bind, groups)?;
-            clock.mark("leaf-arena-done");
-            let pre = match pre {
-                Some(pre) => pre,
-                None => {
-                    cluster_levels::prebuild_leaf(&plan, local_leaf, closed, clock).map_err(fail)?
-                }
-            };
+            let (plan, _, pre, arena) = with_settings(Some(coordinator.settings()), || {
+                range_leaf_inputs(
+                    || Ok((derive_plan()?, local_leaf)),
+                    open_local,
+                    bind,
+                    at_bind,
+                    clock,
+                )
+            })?;
             let proof = if closed {
-                cluster_levels::prove_prebuilt_single(&plan, pre, &arena, last, clock)
-                    .map(Local::Closed)
-                    .map_err(fail)
+                cluster_levels::prove_closed_leaf(&plan, pre, last, clock, |level| {
+                    arena.prove(level, clock)
+                })
+                .map(Local::Closed)
+                .map_err(fail)
             } else {
                 cluster_levels::prove_leaf_with_artifacts(
                     &plan,
                     local_leaf,
                     pre,
-                    &arena,
+                    arena,
                     clock,
                     |child| {
                         if let Some(tx) = local_artifacts.as_ref() {
@@ -1878,7 +1931,15 @@ fn open_levels(
                         Ok(())
                     },
                 )
-                .map(|leaf| Local::Leaf(Box::new(leaf)))
+                .map(|leaf| {
+                    if let Some(tx) = local_proofs {
+                        clock.mark("leaf-received-local");
+                        let _ = tx.send((local_leaf, leaf.1));
+                        Local::Streamed
+                    } else {
+                        Local::Leaf(Box::new(leaf))
+                    }
+                })
                 .map_err(fail)
             }?;
             clock.mark("wait-leaf-relay");
@@ -1921,6 +1982,23 @@ fn open_levels(
                             return Err(wire::invalid("leaf exceeds its combined byte limit"));
                         }
                         let reply: LeafProofReply = wire::decode(bytes)?;
+                        if let Some(tx) = &proof_tx {
+                            take_leaf_reply(
+                                &mut streamed_proofs,
+                                owners,
+                                &bind.digest,
+                                id,
+                                reply.plan,
+                                (),
+                            )?;
+                            let leaf = owners
+                                .iter()
+                                .position(|&owner| owner == id)
+                                .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
+                            clock.mark(format_args!("leaf-received-W{id}"));
+                            let _ = tx.send((leaf, reply.proof));
+                            return Ok(());
+                        }
                         take_leaf_reply(
                             &mut proofs,
                             owners,
@@ -1947,6 +2025,13 @@ fn open_levels(
             )
             .map_err(fail);
         drop(artifacts_tx);
+        drop(proof_tx);
+        let relayed = relayed.and_then(|()| {
+            if stream_join {
+                leaves_in_order(owners, local_leaf, (), &mut streamed_proofs, |_, ()| Ok(()))?;
+            }
+            Ok(())
+        });
         // Join both threads by hand on every path: the scope panics on exit if
         // a thread it joins for us panicked. Both end on their own: the join
         // build's last artifact sender is the leaf thread's, dropped with it.
@@ -1975,18 +2060,20 @@ fn open_levels(
             .transpose()?;
         Ok::<_, Error>((plan, local, join))
     })?;
-    let Local::Leaf(local) = local else {
-        let Local::Closed(proof) = local else {
-            unreachable!()
-        };
-        return Ok((proof, Vec::new()));
+    let local = match local {
+        Local::Closed(proof) => return Ok((proof, Vec::new())),
+        Local::Streamed => {
+            let (_, join) = built_join.ok_or_else(|| fail("missing early join"))?;
+            return join.prove_streamed(clock).map_err(fail);
+        }
+        Local::Leaf(local) => local,
     };
     let (local_child, local_proof) = *local;
     let proofs = leaves_in_order(owners, local_leaf, local_proof, &mut proofs, |_, proof| {
         Ok(proof)
     })?;
     if let Some((children, level)) = built_join {
-        return cluster_levels::prove_built_join(level, &children, proofs, clock).map_err(fail);
+        return level.prove_whole(&children, proofs, clock).map_err(fail);
     }
     let rounds = level_rounds(&plan);
     let layout = plan.child_layout();
@@ -2323,8 +2410,7 @@ impl Worker<'_> {
         #[cfg(test)]
         fault_pause("bind");
         let has_leaf = level_inputs.is_some() && !private.is_empty();
-        let open_groups = || {
-            let mut leaf_groups = Vec::new();
+        let open_groups = |leaf_groups: Option<LeafGroups>| {
             self.clock.mark("base-openings-start");
             for (
                 committed,
@@ -2387,7 +2473,9 @@ impl Worker<'_> {
                     parts
                 };
                 if level_inputs.is_some() {
-                    leaf_groups.push((group, parts));
+                    if let Some(tx) = &leaf_groups {
+                        let _ = tx.send((group, parts));
+                    }
                     continue;
                 }
                 self.socket
@@ -2405,7 +2493,7 @@ impl Worker<'_> {
                     .map_err(fail)?;
             }
             self.clock.mark("base-openings-end");
-            Ok::<_, Error>(leaf_groups)
+            Ok::<_, Error>(())
         };
         let derive_plan = || {
             let (elf, opts, format) = level_inputs.ok_or_else(|| fail("missing leaf inputs"))?;
@@ -2436,48 +2524,14 @@ impl Worker<'_> {
             self.clock.mark("leaf-plan-done");
             Ok::<_, Error>((plan, leaf))
         };
-        let prebuild = |plan: &crate::lfm::whir_block::WhirBlockPlan, leaf| {
-            #[cfg(test)]
-            if fault_is("weakened-leaf") {
-                return cluster_levels::prebuild_weakened_leaf(plan, leaf, self.clock)
-                    .map_err(fail);
-            }
-            cluster_levels::prebuild_leaf(plan, leaf, false, self.clock).map_err(fail)
-        };
-        let (leaf_groups, early_leaf) = if has_leaf && setting(LEAF_AT_BIND).as_deref() == Some("1")
-        {
-            let settings = witness_settings();
-            std::thread::scope(|scope| {
-                let host = scope.spawn(|| {
-                    build_beside_openings(settings, || {
-                        let (plan, leaf) = derive_plan()?;
-                        let pre = prebuild(&plan, leaf)?;
-                        Ok((plan, leaf, pre))
-                    })
-                });
-                let groups = open_groups();
-                let early = host
-                    .join()
-                    .map_err(|_| fail("worker leaf prebuild panicked"))?;
-                Ok::<_, Error>((groups?, Some(early?)))
-            })?
-        } else {
-            (open_groups()?, None)
-        };
         if has_leaf {
-            let (plan, leaf, pre) = match early_leaf {
-                Some((plan, leaf, pre)) => (plan, leaf, Some(pre)),
-                None => {
-                    let (plan, leaf) = derive_plan()?;
-                    (plan, leaf, None)
-                }
-            };
-            let arena = range_leaf_arena(&plan, leaf, &bind, leaf_groups)?;
-            self.clock.mark("leaf-arena-done");
-            let pre = match pre {
-                Some(pre) => pre,
-                None => prebuild(&plan, leaf)?,
-            };
+            let (plan, leaf, pre, arena) = range_leaf_inputs(
+                derive_plan,
+                |tx| open_groups(Some(tx)),
+                &bind,
+                setting(LEAF_AT_BIND).as_deref() == Some("1"),
+                self.clock,
+            )?;
             let early_join = setting(EARLY_JOIN_ENV).as_deref() == Some("1");
             // Test faults on the early frame (worker 0 only): it is sent unasked,
             // twice, after the proof, for another plan or program, alone, or just
@@ -2498,7 +2552,7 @@ impl Worker<'_> {
                 &plan,
                 leaf,
                 pre,
-                &arena,
+                arena,
                 self.clock,
                 |child| {
                     #[cfg(test)]
@@ -2590,6 +2644,8 @@ impl Worker<'_> {
                 send_artifacts(bind.digest, LeafArtifacts::from_build(&child.artifacts))
                     .map_err(fail)?;
             }
+        } else {
+            open_groups(None)?;
         }
         self.socket
             .write_frame(deadline, Kind::OpenedAll, self.attempt, &[])
@@ -2651,7 +2707,7 @@ fn faulted_shapes(
 }
 
 #[cfg(test)]
-pub(in crate::block_whir) fn fault_is(name: &str) -> bool {
+pub(crate) fn fault_is(name: &str) -> bool {
     std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() == Ok(name)
 }
 
