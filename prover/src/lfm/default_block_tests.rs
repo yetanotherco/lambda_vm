@@ -909,7 +909,7 @@ fn the_default_block_entry_in_its_own_process() {
             v(&with_last_level(&file, |b| {
                 b[LAST_FILE_HEADER + points_len + body / 2] ^= 0x10
             })),
-            DOES_NOT_VERIFY,
+            LAST_LEVEL,
         ),
         // The body's last bytes are the last public word: the columns
         // digest's, which the host's comparison reads first.
@@ -1270,6 +1270,15 @@ fn the_default_block_entry_in_its_own_process() {
             got.starts_with("REFUSED")
                 && (got.contains("the encoding ends at byte")
                     || (got.contains(" elements in ") && got.contains(" bytes")))
+        } else if *expected == LAST_LEVEL {
+            // A raw byte of the body: what it is (a value, a sibling, a
+            // length, a reference into the dedup table) falls on the proof's
+            // bytes, which move with the program and with the grind's nonces.
+            // Its owner is the last level's own reading: the decoder or the
+            // last proof's check, before the statement's frame and the digest.
+            got.starts_with("REFUSED")
+                && !got.contains("statement:")
+                && !got.contains(DIGEST_DIFFERS)
         } else if *expected == DECODER {
             // The decoder's message names the field the misread bytes broke,
             // which moves with the proof's bytes: the owner is that it
@@ -1299,6 +1308,12 @@ fn the_default_block_entry_in_its_own_process() {
 /// under another encoding: the decoder, whatever field its message names.
 #[cfg(feature = "test-security")]
 const DECODER: &str = "the decoder";
+
+/// A tamper row's owner when one raw byte of the last level's body is
+/// changed: the last level's own reading, its decoder or the last proof's
+/// check, whichever the byte's field meets.
+#[cfg(feature = "test-security")]
+const LAST_LEVEL: &str = "the last level's decoder or its check";
 
 /// A tamper row's owner when the last level's body is cut short: the
 /// decoder's refusal of a body that ends early, by either of its two texts
