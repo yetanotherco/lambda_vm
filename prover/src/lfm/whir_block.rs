@@ -2348,7 +2348,7 @@ impl WhirBlockPlan {
         map: &super::cluster_levels::LeafMap,
     ) -> Result<Self, String> {
         self.partition = map.partition(self.groups.len())?;
-        self.commit_labels = Some(range_labels(map.as_bytes())?);
+        self.commit_labels = Some(range_labels(Some(map), self.groups.len())?);
         self.leaf_bound = None;
         Ok(self)
     }
@@ -2411,17 +2411,30 @@ impl WhirBlockPlan {
     }
 }
 
-/// ★ Each group's commit-time label under a range map
-/// (`multilinear_block::group_label`), derived from the map alone: group `g`
-/// of leaf `map[g]` is that leaf's `k`-th group, `k` the count of groups
-/// before `g` in the same leaf. The map is the statement's input the leaf and
-/// join statements are bound to (`cluster_levels::cluster_bounds`); nothing
-/// else a prover sends enters a label. Every (leaf, k) pair is one group's,
-/// so no two groups of a block share a label; a range with no group has no
-/// leaf in the map and no label.
-pub(crate) fn range_labels(map: &[u8]) -> Result<Vec<usize>, String> {
+/// ★ Each of a block's `groups` groups' commit-time label
+/// (`multilinear_block::group_label`), derived from its range map alone:
+/// group `g` of leaf `map[g]` is that leaf's `k`-th group, `k` the count of
+/// groups before `g` in the same leaf. The map is the statement's input the
+/// leaf and join statements are bound to (`cluster_levels::cluster_bounds`);
+/// nothing else a prover sends enters a label. Only a decoded map is read
+/// ([`super::cluster_levels::LeafMap::decode`]: each leaf's groups one run),
+/// so every (leaf, k) pair is one group's and no two groups of a block share
+/// a label; a range with no group has no leaf in the map and no label. One
+/// leaf has no map: each group's label is its index.
+pub(crate) fn range_labels(
+    map: Option<&super::cluster_levels::LeafMap>,
+    groups: usize,
+) -> Result<Vec<usize>, String> {
+    let Some(map) = map else {
+        return Ok((0..groups).collect());
+    };
+    let bytes = map.as_bytes();
+    if bytes.len() != groups {
+        return Err("leaf map length disagrees with the statement".into());
+    }
     let mut counts = [0usize; 256];
-    map.iter()
+    bytes
+        .iter()
         .map(|&leaf| {
             let local = &mut counts[usize::from(leaf)];
             let label = stark::multilinear_block::group_label(usize::from(leaf), *local);

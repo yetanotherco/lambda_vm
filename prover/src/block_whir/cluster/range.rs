@@ -1474,13 +1474,10 @@ pub(in crate::block_whir) fn prove_local(
         Some(map) => {
             *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
                 .map_err(|e| invalid(&e))?;
-            match &map.0 {
-                // Each label as every verifier derives it from the map.
-                Some(leaves) => crate::lfm::whir_block::range_labels(leaves.as_bytes())
-                    .map_err(|e| invalid(&e))?,
-                // One leaf: each group's label is its index.
-                None => (0..plan.owners.len()).collect(),
-            }
+            // Each label as every verifier derives it from the map; one leaf
+            // (no map): each group's label is its index.
+            crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
+                .map_err(|e| invalid(&e))?
         }
         None => (0..plan.owners.len()).collect(),
     };

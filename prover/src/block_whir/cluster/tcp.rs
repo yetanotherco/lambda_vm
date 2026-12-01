@@ -1693,6 +1693,15 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         )
         .map_err(fail)?;
     #[cfg(test)]
+    if let Some(bytes) = HELD_ASSIGN.with(|held| held.borrow_mut().take()) {
+        for (id, peer) in peers.iter().enumerate() {
+            peer.write_frame(*commit_deadline, Kind::Assign, attempt, &bytes)
+                .map_err(fail)?;
+            clock.mark(format_args!("assign-sent-W{id}"));
+        }
+        HELD_ASSIGN_SENT.with(|sent| sent.set(peers.len()));
+    }
+    #[cfg(test)]
     if let Some(reversed) = held_order {
         held.sort_by_key(|&(id, _, _)| if reversed { usize::MAX - id } else { id });
         for (id, kind, bytes) in &held {
@@ -3583,6 +3592,16 @@ thread_local! {
     /// by owner, as it committed them.
     pub(crate) static OWNER_LABELS: RefCell<Vec<(usize, Vec<usize>)>> =
         const { RefCell::new(Vec::new()) };
+    /// Test only: on the coordinator's thread, hold Assign back until the
+    /// commit phase has read every worker's last receipt and its end of
+    /// receipts: a worker that needed Assign before them would stall the
+    /// phase until its deadline.
+    pub(crate) static HOLD_ASSIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test only: the held Assign, sent after the commit phase.
+    static HELD_ASSIGN: RefCell<Option<AlignedVec>> = const { RefCell::new(None) };
+    /// Test only: the workers the held Assign went to, after the commit phase.
+    pub(crate) static HELD_ASSIGN_SENT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -4294,6 +4313,11 @@ fn prove_ranges_as(
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).map_err(fail)?;
         clock.mark("assign-encode-done");
+        #[cfg(test)]
+        if HOLD_ASSIGN.with(std::cell::Cell::get) {
+            HELD_ASSIGN.with(|held| *held.borrow_mut() = Some(bytes));
+            return Ok::<_, Error>((laid, assignment.plan));
+        }
         for (id, peer) in coordinator.peers.iter().enumerate() {
             peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
                 .map_err(fail)?;

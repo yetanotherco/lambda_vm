@@ -907,7 +907,15 @@ CLUSTER_TCP_TESTS := two_leaf_tcp_matches_one_process_reference \
 	the_range_reference_checks_its_file_before_returning_it \
 	ecrec_in_two_ranges_tcp_matches_one_process_reference \
 	early_artifacts_are_refused_when_early_join_is_off \
-	a_worker_leaf_above_the_shape_cap_never_reaches_the_join
+	a_worker_leaf_above_the_shape_cap_never_reaches_the_join \
+	four_leaf_tcp_file_is_the_same_whatever_order_receipts_arrive_in \
+	every_worker_sends_its_receipts_with_assign_held_back \
+	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf \
+	four_leaves_with_one_empty_middle_range_label_by_their_leaves \
+	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \
+	a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf \
+	a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf \
+	a_worker_committing_under_another_label_falls_back_to_a_checked_reference
 # The four opt-in overhead cuts, all on: the two-leaf byte identity, a real
 # refusal through the early join, and the early leaf-artifacts frame's faults
 # (each refused, then the checked fallback equals the one-process reference).

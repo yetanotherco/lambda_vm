@@ -711,8 +711,8 @@ fn the_join_refuses_todays_closed_level_1_as_a_leaf() {
     let f = fixture();
     // Today's closed program, over a range base: its groups under the map's
     // labels, as the base committed them.
-    let plan =
-        plan_for(&f.elf, &f.base, None).with_commit_labels(range_labels(f.map.as_bytes()).unwrap());
+    let plan = plan_for(&f.elf, &f.base, None)
+        .with_commit_labels(range_labels(Some(&f.map), f.map.as_bytes().len()).unwrap());
     let program = plan.closed_block_program().unwrap();
     let level = build_leaf_program(program, level_rounds(&plan), false, None).unwrap();
     let proof = prove_level(&level, &block_leaf_arena(&plan, &f.base, 0).unwrap()).unwrap();
@@ -1041,8 +1041,9 @@ fn every_leaf_and_the_join_are_bound_to_their_own_statement() {
 fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
     use stark::multilinear_block::group_label;
     let label = |leaf, local| group_label(leaf, local).unwrap();
+    let decoded = |bytes: &[u8]| LeafMap::decode(bytes, bytes.len());
     assert_eq!(
-        range_labels(&[0, 0, 0, 1, 1, 2]).unwrap(),
+        range_labels(Some(&decoded(&[0, 0, 0, 1, 1, 2]).unwrap()), 6).unwrap(),
         [
             label(0, 0),
             label(0, 1),
@@ -1052,17 +1053,19 @@ fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
             label(2, 0)
         ]
     );
-    assert_eq!(range_labels(&[0; 5]).unwrap(), [0, 1, 2, 3, 4]);
-    for map in [
-        &[0u8, 0, 1, 1, 2, 3, 3, 3, 4, 5, 6, 7][..],
-        &[0, 1, 0, 2, 1, 0, 3, 2][..],
-    ] {
-        let labels = range_labels(map).unwrap();
-        let distinct: std::collections::BTreeSet<_> = labels.iter().collect();
-        assert_eq!(distinct.len(), labels.len(), "{map:?}");
-    }
+    // One leaf has no map: each label is the group's index.
+    assert_eq!(range_labels(None, 5).unwrap(), [0, 1, 2, 3, 4]);
+    let map = decoded(&[0u8, 0, 1, 1, 2, 3, 3, 3, 4, 5, 6, 7]).unwrap();
+    let labels = range_labels(Some(&map), 12).unwrap();
+    let distinct: std::collections::BTreeSet<_> = labels.iter().collect();
+    assert_eq!(distinct.len(), labels.len(), "{map:?}");
+    // Labels are derived from a decoded map only: an interleaved map (a leaf
+    // returning after another) is refused before any label, and a map of
+    // another length than the statement's groups yields none.
+    assert!(decoded(&[0, 1, 0, 2, 1, 0, 3, 2]).is_err());
+    assert!(range_labels(Some(&map), 11).is_err());
     let f = fixture();
-    let labels = range_labels(f.map.as_bytes()).unwrap();
+    let labels = range_labels(Some(&f.map), f.map.as_bytes().len()).unwrap();
     let groups = f.base.groups.len();
     assert!((0..groups).all(|g| f.plan.commit_label(g) == labels[g]));
     assert!(
@@ -1116,7 +1119,10 @@ fn mislabelled(fault: LabelFault) -> &'static AnyBlockWhirProof {
 fn mislabelled_plan(fault: LabelFault) -> WhirBlockPlan {
     let f = fixture();
     let owners: Vec<usize> = f.map.as_bytes().iter().map(|&b| usize::from(b)).collect();
-    let labels = fault.apply(&range_labels(f.map.as_bytes()).unwrap(), &owners);
+    let labels = fault.apply(
+        &range_labels(Some(&f.map), f.map.as_bytes().len()).unwrap(),
+        &owners,
+    );
     plan_for(&f.elf, mislabelled(fault), Some(&f.map)).with_commit_labels(labels)
 }
 
@@ -1629,9 +1635,11 @@ fn two_leaf_program_ids_are_pinned() {
         .map(|build| columns_digest(&build.artifacts))
         .collect();
     let owners: Vec<usize> = f.map.as_bytes().iter().map(|&b| usize::from(b)).collect();
-    let moved = plan_for(&f.elf, &f.base, Some(&f.map)).with_commit_labels(
-        LabelFault::MovedSlot.apply(&range_labels(f.map.as_bytes()).unwrap(), &owners),
-    );
+    let moved =
+        plan_for(&f.elf, &f.base, Some(&f.map)).with_commit_labels(LabelFault::MovedSlot.apply(
+            &range_labels(Some(&f.map), f.map.as_bytes().len()).unwrap(),
+            &owners,
+        ));
     assert_ne!(
         columns_digest(&build_leaf(&moved, 1, true).unwrap().build.artifacts),
         columns[1],
@@ -2549,8 +2557,9 @@ mod tcp {
     /// the file's map (`range_labels`: the machine's labels as it logged them
     /// at its commits, against the map's), the n-th machine with groups as
     /// leaf n; no machine waited for another's group count (no wait for a
-    /// relayed base since `base_waits`, no `wait-index-base` mark); each
-    /// worker sent its receipts before its Assign arrived.
+    /// relayed base since `base_waits`, no `wait-index-base` mark). That a
+    /// worker sends its receipts with no Assign is
+    /// `every_worker_sends_its_receipts_with_assign_held_back`'s.
     fn check_owner_labels(file: &[u8], groups: usize, base_waits: usize) -> Vec<Machine> {
         use crate::block_whir::cluster_tcp::OWNER_LABELS;
         assert_eq!(
@@ -2572,11 +2581,9 @@ mod tcp {
                 stage("wait-index-base").is_none(),
                 "worker {id} waited for an index base"
             );
-            let sent = stage("receipts-sent").unwrap_or_else(|| panic!("worker {id}: {log}"));
-            let assigned = stage("assign-received").unwrap_or_else(|| panic!("worker {id}: {log}"));
             assert!(
-                sent <= assigned,
-                "worker {id}: receipts sent at {sent}, Assign received at {assigned}"
+                stage("receipts-sent").is_some(),
+                "worker {id} sent no receipts: {log}"
             );
             let prefix = format!("CLUSTER TEST LABELS W{id} streamed=");
             let line = log
@@ -2598,8 +2605,8 @@ mod tcp {
         assert_eq!(id, logs.len(), "the coordinator owns the last range");
         machines.push((id, None, labels));
         let (map, _, _, _) = cluster_file_parts(file, LAST, groups).unwrap();
+        let derived = range_labels(map.as_ref(), groups).unwrap();
         let bytes = map.map_or_else(|| vec![0; groups], |map| map.as_bytes().to_vec());
-        let derived = range_labels(&bytes).unwrap();
         let active: Vec<_> = machines
             .iter()
             .filter(|(_, _, labels)| !labels.is_empty())
@@ -2841,11 +2848,41 @@ mod tcp {
         identity(&[2, 4, 40, 50, 60], 4);
     }
 
-    /// ★ A worker whose groups all wait for the finish (no streamed group, a
-    /// test's fault): each is committed under its leaf and its index in the
-    /// range, as its leaf derives them, and the file is the reference's.
-    /// Under the index order this worker's leaf would have followed the
-    /// ranges with streamed groups; by owner it keeps its range's place.
+    /// ★ A worker commits every group and sends every receipt, and its end
+    /// of receipts, with no Assign: the coordinator holds Assign back until
+    /// its commit phase has read all of them from every worker (a worker
+    /// waiting for Assign first would stall the phase to its deadline), then
+    /// sends it. Four leaves; the file is the reference's.
+    #[test]
+    #[ignore = "four prover processes and the serial range reference"]
+    fn every_worker_sends_its_receipts_with_assign_held_back() {
+        use crate::block_whir::cluster_tcp::{HELD_ASSIGN_SENT, HOLD_ASSIGN};
+        HELD_ASSIGN_SENT.with(|sent| sent.set(0));
+        HOLD_ASSIGN.with(|hold| hold.set(true));
+        let machines = std::panic::catch_unwind(|| identity_with(&[2, 4, 6], 4, None));
+        HOLD_ASSIGN.with(|hold| hold.set(false));
+        let machines = machines.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        assert_eq!(machines.len(), 4);
+        assert_eq!(
+            HELD_ASSIGN_SENT.with(std::cell::Cell::get),
+            3,
+            "Assign went to every worker after the commit phase"
+        );
+    }
+
+    /// ★ A worker whose groups all wait for the finish (no streamed group):
+    /// each is committed under its leaf and its index in the range, as its
+    /// leaf derives them, and the file is the reference's. Under the index
+    /// order this worker's leaf would have followed the ranges with streamed
+    /// groups; by owner it keeps its range's place.
+    ///
+    /// No non-empty range of today's tables has zero streamed groups (every
+    /// range streams its CPU table), so the `no-streamed` fault sets all
+    /// three of the worker's counts: none committed in the stream
+    /// (`range::Job::commits_streamed`), zero announced (`StreamClosed`,
+    /// `Worker::stream_closed`) and zero described (`RangeReady`,
+    /// `serve_range`). It covers how the coordinator and the labels take such
+    /// a range, not how the packer or `describe` would count one.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf() {
