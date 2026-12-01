@@ -227,11 +227,12 @@ def fit(obs, blocks, features):
     report, weights = [], {}
 
     def regress(name, picks, coordinator_side, prefix=False, target=None):
-        xs, ys = [], []
+        xs, ys, ids = [], [], []
         for o in obs:
             y = target(o)
             if y is None:
                 continue
+            ids.append((o["attempt"], o["block"], o["cut"]))
             n, cut = len(blocks[o["block"]]), o["cut"]
             a, b = (cut, n) if coordinator_side else (0, cut)
             x = [1.0] + sums(blocks[o["block"]], a, b, features)
@@ -244,6 +245,18 @@ def fit(obs, blocks, features):
             report.append(f"  {name:<20} too few observations ({len(ys)}; {skipped} lacked a mark)")
             return None
         coef = nnls(xs, ys)
+        if ARGS.drop_outliers:
+            # A point off the fit by more than K robust deviations (1.4826 MAD) is left out and the stage refitted;
+            # the attempts dropped are named.
+            res = [y - sum(c * x for c, x in zip(coef, row)) for row, y in zip(xs, ys)]
+            mad = statistics.median(abs(r - statistics.median(res)) for r in res) * 1.4826
+            keep = [i for i, r in enumerate(res) if mad == 0 or abs(r) <= ARGS.drop_outliers * mad]
+            if len(keep) < len(ys):
+                dropped = [i for i in range(len(ys)) if i not in keep]
+                report.append(f"  {name:<20} dropped {len(dropped)} outlier(s): " + ", ".join(
+                    f"{ids[i][0][:8]} (block {ids[i][1]}, cut {ids[i][2]}, off {res[i] * 1e3:+.0f} ms)" for i in dropped))
+                xs, ys, ids = [xs[i] for i in keep], [ys[i] for i in keep], [ids[i] for i in keep]
+                coef = nnls(xs, ys)
         report.append(residual_line(name, xs, ys, coef) + (f"  ({skipped} skipped: a mark missing)" if skipped else ""))
         return coef
 
@@ -375,7 +388,9 @@ def check(weights, obs, blocks, features, floor=16):
             got = f"{measured[c]:7.3f} s (n={len(published[c])})" if c in measured else "   not run       "
             lines.append(f"    cut {c:>4}: PUBLISHED {got}  model {model[c] + tail:7.3f} s")
         if best is not None and cut in measured:
-            lines.append(f"    the model's cut against the best: {measured[cut] - measured[best]:+.3f} s")
+            gap = measured[cut] - measured[best]
+            lines.append(f"    the model's cut against the best: {gap:+.3f} s "
+                         f"({'within' if gap <= ARGS.tolerance else 'MISSES'} {ARGS.tolerance:.2f} s)")
         elif best is not None:
             lines.append(f"    the model's cut {cut} was not run: no PUBLISHED to compare")
     return lines
@@ -389,6 +404,9 @@ def main():
     p.add_argument("--worker-leg", default="join-leg-ready-0")
     p.add_argument("--coordinator-leg", default="join-leg-ready-1")
     p.add_argument("--where", action="append", default=[], metavar="KEY=REGEX")
+    p.add_argument("--tolerance", type=float, default=0.08, help="seconds the model's cut may lose to the best")
+    p.add_argument("--drop-outliers", type=float, default=0.0, metavar="K",
+                   help="leave out of a stage's regression a point off its fit by more than K robust deviations")
     p.add_argument("--out-weights")
     p.add_argument("--out-json")
     p.add_argument("stages", nargs="+")
