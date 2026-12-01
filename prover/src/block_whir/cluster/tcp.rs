@@ -89,6 +89,11 @@ const LEAF_FILL_EARLY: &str = "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY";
 /// the join once every piece is in, and checks each piece against the leaf's
 /// proof before it reads the leaf's points. The same join, the same file.
 const LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_LEAF_PIECES";
+/// Opt-in (`=1`, coordinator; with [`LEAF_PIECES`]): the coordinator's own
+/// leaf reaches the join in pieces as it is proved, as a worker's does; the
+/// join proves only once that leaf's prove has returned and let the card go.
+/// The same join, the same file.
+const OWN_LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES";
 /// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
 /// program, prebuild) starts once Assign is out and its prepared roots exist,
 /// as a worker's does at Assign, instead of at Bind. Needs
@@ -2589,6 +2594,7 @@ fn build_join_from_artifacts(
     clock: Clock,
     proofs: Option<mpsc::Receiver<cluster_levels::JoinInput>>,
     pieces: bool,
+    local_free: Option<mpsc::Receiver<()>>,
 ) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
@@ -2637,6 +2643,13 @@ fn build_join_from_artifacts(
     // In pieces, the join is proved here once its execution is filled: the
     // last leaf's proof is read afterwards, for its points and its check.
     if pieces && streamed {
+        // The coordinator's own leaf in pieces: its prove holds the card
+        // until it returns.
+        if let Some(free) = local_free {
+            free.recv()
+                .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
+            clock.mark("join-local-card-free");
+        }
         level.prove_filled(clock).map_err(fail)?;
     }
     Ok((children, level))
@@ -2692,6 +2705,13 @@ fn open_levels(
     let early_join = !closed && setting(EARLY_JOIN_ENV).as_deref() == Some("1");
     let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
     let leaf_pieces = stream_join && setting(LEAF_PIECES).as_deref() == Some("1");
+    let own_pieces = leaf_pieces && setting(OWN_LEAF_PIECES).as_deref() == Some("1");
+    let (free_tx, free_rx) = mpsc::channel::<()>();
+    let (free_tx, free_rx) = if own_pieces {
+        (Some(free_tx), Some(free_rx))
+    } else {
+        (None, None)
+    };
     let mut piece_bytes = vec![0usize; coordinator.peers.len()];
     let mut streamed_proofs = vec![None; coordinator.peers.len()];
     let (plan, local, built_join) = std::thread::scope(|scope| {
@@ -2715,6 +2735,7 @@ fn open_levels(
                         clock,
                         stream_join.then_some(proof_rx),
                         leaf_pieces,
+                        free_rx,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
@@ -2738,10 +2759,19 @@ fn open_levels(
                 .map(Local::Closed)
                 .map_err(fail)
             } else {
-                // The coordinator's own leaf lands whole, from its proof: the
-                // join then proves only once this leaf's prove has let the
-                // card go.
-                cluster_levels::prove_leaf_with_artifacts(
+                // The coordinator's own leaf lands whole, from its proof, or
+                // ([`OWN_LEAF_PIECES`]) in pieces as it is proved; either way
+                // the join proves only once this leaf's prove has let the card
+                // go.
+                let own_sink = local_proofs.clone().filter(|_| own_pieces).map(|tx| {
+                    move |out: cluster_levels::LeafOut| {
+                        if let cluster_levels::LeafOut::Piece(index, words) = out {
+                            let _ =
+                                tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
+                        }
+                    }
+                });
+                let proved = cluster_levels::prove_leaf_with_artifacts(
                     &plan,
                     local_leaf,
                     pre,
@@ -2761,18 +2791,24 @@ fn open_levels(
                         }
                         Ok(())
                     },
-                    None,
-                )
-                .map(|leaf| {
-                    if let Some(tx) = local_proofs {
-                        clock.mark("leaf-received-local");
-                        let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, leaf.1));
-                        Local::Streamed
-                    } else {
-                        Local::Leaf(Box::new(leaf))
-                    }
-                })
-                .map_err(fail)
+                    own_sink
+                        .as_ref()
+                        .map(|sink| sink as cluster_levels::LeafSink<'_>),
+                );
+                if let Some(free) = free_tx {
+                    let _ = free.send(());
+                }
+                proved
+                    .map(|leaf| {
+                        if let Some(tx) = local_proofs {
+                            clock.mark("leaf-received-local");
+                            let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, leaf.1));
+                            Local::Streamed
+                        } else {
+                            Local::Leaf(Box::new(leaf))
+                        }
+                    })
+                    .map_err(fail)
             }?;
             clock.mark("wait-leaf-relay");
             Ok::<_, Error>((plan, proof))
