@@ -1241,6 +1241,22 @@ fn leaf_points(
         .collect()
 }
 
+/// Test only: the join's lander leaves a leaf's proof unread while it fills
+/// its execution when every piece of that leaf landed on its own, as if the
+/// proof arrived after the execution was filled; it reads it with the rest.
+#[cfg(test)]
+pub(crate) static DEFER_JOIN_PROOFS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Test only: the deferred proofs read with the rest, after the fill.
+#[cfg(test)]
+pub(crate) static DEFERRED_JOIN_PROOFS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// Test only: join proofs finished and then dropped, a leaf check after the
+/// fill having refused its leaf.
+#[cfg(test)]
+pub(crate) static DROPPED_JOIN_PROOFS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// A join built from its leaves' artifacts before their proofs, its program
 /// executed over each leaf's leg as the proof arrives (`filled`), each
 /// digested leaf's reduced claims replayed on arrival (`claims`).
@@ -1290,6 +1306,10 @@ impl BuiltJoin {
                 .and_then(|checked| checked);
             (proved, checked)
         });
+        #[cfg(test)]
+        if checked.is_err() && proved.is_ok() {
+            DROPPED_JOIN_PROOFS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         checked?;
         self.proved = Some(proved?);
         Ok(())
@@ -1305,7 +1325,12 @@ impl BuiltJoin {
         };
         let mut claims = self.claims;
         if let Some(rest) = self.rest {
-            rest.finish(&self.children, &mut claims, clock)?;
+            let checked = rest.finish(&self.children, &mut claims, clock);
+            #[cfg(test)]
+            if checked.is_err() {
+                DROPPED_JOIN_PROOFS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            checked?;
             clock.mark("join-leaves-checked");
         }
         let claims = if joins_digested_leaves(&self.children)? {
@@ -1358,6 +1383,9 @@ pub(crate) struct JoinLander {
     proved: Vec<bool>,
     digested: bool,
     queue: std::collections::VecDeque<(usize, Vec<super::LfmWord>)>,
+    /// Test only: proofs left unread during the fill ([`DEFER_JOIN_PROOFS`]).
+    #[cfg(test)]
+    deferred: Vec<JoinInput>,
 }
 
 #[derive(Clone)]
@@ -1408,6 +1436,8 @@ impl JoinLander {
             first,
             digested,
             queue: std::collections::VecDeque::new(),
+            #[cfg(test)]
+            deferred: Vec::new(),
         })
     }
 
@@ -1510,6 +1540,16 @@ impl JoinLander {
                 return Some(Ok(piece));
             }
             let input = self.inputs.recv().ok()?;
+            #[cfg(test)]
+            if let JoinInput::Proof(leaf, _) = &input
+                && DEFER_JOIN_PROOFS.load(std::sync::atomic::Ordering::SeqCst)
+                && self.landed.get(*leaf).is_some_and(|landed| {
+                    landed.iter().all(|piece| matches!(piece, Landed::Own(_)))
+                })
+            {
+                self.deferred.push(input);
+                continue;
+            }
             if let Err(e) = self.take(input, children, claims, clock) {
                 return Some(Err(e));
             }
@@ -1523,6 +1563,11 @@ impl JoinLander {
         claims: &mut [Option<Vec<super::wlfm::ReducedPrefix>>],
         clock: Clock,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        for input in std::mem::take(&mut self.deferred) {
+            DEFERRED_JOIN_PROOFS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.take(input, children, claims, clock)?;
+        }
         while self.proved.iter().any(|&p| !p) {
             let input = self
                 .inputs

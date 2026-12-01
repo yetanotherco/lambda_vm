@@ -3232,6 +3232,98 @@ mod tcp {
         falls_back(Some("leaf-proof-altered"), "disagrees with its proof");
     }
 
+    /// Holds the join's lander to reading each leaf's proof after the fill
+    /// when every piece of that leaf landed on its own, for one test.
+    struct DeferProofs;
+
+    impl DeferProofs {
+        fn set() -> Self {
+            use crate::lfm::cluster_levels::DEFER_JOIN_PROOFS;
+            DEFER_JOIN_PROOFS.store(true, std::sync::atomic::Ordering::SeqCst);
+            Self
+        }
+    }
+
+    impl Drop for DeferProofs {
+        fn drop(&mut self) {
+            use crate::lfm::cluster_levels::DEFER_JOIN_PROOFS;
+            DEFER_JOIN_PROOFS.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A worker's leaf proof read after the join's execution is filled (the
+    /// lander defers it, as if it landed after the leaf's last piece), with
+    /// `fault`: the attempt fails on the leaf check's own error, the join's
+    /// finished proof is dropped, no range file is checked or returned (only
+    /// the checked local proof's, the reference's). With the leaf checks
+    /// beside the join's prove (`LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN`)
+    /// or after it, alike.
+    fn a_late_bad_leaf_falls_back(fault: &str) {
+        use crate::lfm::cluster_levels::{DEFERRED_JOIN_PROOFS, DROPPED_JOIN_PROOFS};
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_early_join();
+        assert!(
+            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
+            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
+        );
+        let _defer = DeferProofs::set();
+        let deferred = DEFERRED_JOIN_PROOFS.load(SeqCst);
+        let dropped = DROPPED_JOIN_PROOFS.load(SeqCst);
+        falls_back(Some(fault), "disagrees with its proof");
+        assert!(
+            DEFERRED_JOIN_PROOFS.load(SeqCst) > deferred,
+            "a leaf's proof was read after the join's fill"
+        );
+        assert_eq!(
+            DROPPED_JOIN_PROOFS.load(SeqCst),
+            dropped + 1,
+            "the join's finished proof was dropped"
+        );
+    }
+
+    /// ★ [`a_late_bad_leaf_falls_back`], the worker's proof with one answer
+    /// moved; and its control, the honest proof read late: the file is the
+    /// reference's, byte for byte.
+    #[test]
+    #[ignore = "GPU tier (opt-in knobs): a leaf proof read after the join's fill"]
+    fn a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point() {
+        use crate::lfm::cluster_levels::DEFERRED_JOIN_PROOFS;
+        a_late_bad_leaf_falls_back("leaf-proof-altered");
+        let _defer = DeferProofs::set();
+        let deferred = DEFERRED_JOIN_PROOFS.load(std::sync::atomic::Ordering::SeqCst);
+        identity_with(&[2], 2, None);
+        assert!(
+            DEFERRED_JOIN_PROOFS.load(std::sync::atomic::Ordering::SeqCst) > deferred,
+            "the honest leaf's proof was read after the join's fill"
+        );
+    }
+
+    /// ★ A worker's piece altered after its leaf's prove made it, its proof
+    /// read late (as [`a_late_bad_leaf_falls_back`]): the join's own
+    /// execution of the piece refuses it during the fill, before any prove,
+    /// so no join proof exists to drop and the check after the fill is never
+    /// reached; with the leaf checks beside the join's prove or after it,
+    /// alike. The checked local proof replaces the attempt.
+    #[test]
+    #[ignore = "GPU tier (opt-in knobs): a leaf piece refused by the join's fill"]
+    fn a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill() {
+        use crate::lfm::cluster_levels::DROPPED_JOIN_PROOFS;
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_early_join();
+        assert!(
+            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
+            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
+        );
+        let _defer = DeferProofs::set();
+        let dropped = DROPPED_JOIN_PROOFS.load(SeqCst);
+        falls_back(Some("leaf-piece-altered"), "piece 1: ");
+        assert_eq!(
+            DROPPED_JOIN_PROOFS.load(SeqCst),
+            dropped,
+            "no join proof was made"
+        );
+    }
+
     #[test]
     #[ignore = "GPU tier (opt-in knobs): early artifacts and no proof"]
     fn a_worker_that_sends_artifacts_and_no_proof_falls_back_to_a_checked_reference() {
