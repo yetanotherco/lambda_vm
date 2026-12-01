@@ -1,8 +1,8 @@
 //! Runs EVM precompile calls the way the ethrex block guest runs them: ethrex's
 //! precompile entry (`ethrex_levm::precompiles::execute_precompile`, under Osaka)
 //! with the block guest's crypto provider (`LambdaVmEcsmCrypto`). For the KZG point
-//! evaluation (`0x0a`) and BLS12-381 (`0x0b`-`0x11`) precompiles, which the provider
-//! computes in software (`tooling/ethrex-tests/tests/kzg_bls.rs` feeds the vectors).
+//! evaluation (`0x0a`) and BLS12-381 (`0x0b`-`0x11`) precompiles. The vector driver
+//! is `tooling/ethrex-tests/tests/kzg_bls.rs`.
 //!
 //! The private input begins with the starting gas as a little-endian `u64`, then
 //! lists calls of the form `address u8 ‖ len u32 ‖ input` (little-endian length).

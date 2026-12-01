@@ -92,6 +92,11 @@ pub enum CallTable {
     /// 512-by-256-bit division, `N_hi·2^256 + N_lo = Q·M + D`: one row a call
     /// (ECALL -15).
     Arith256Div = 13,
+    /// One multiply, add or subtract in BLS12-381's base field: one row a call
+    /// (ECALL -19).
+    Fp381 = 14,
+    /// The same in the field's quadratic extension: one row a call (ECALL -20).
+    Fp2Bls381 = 15,
 }
 
 /// What a landed kind's tables may be, as the verifier holds it: at most
@@ -113,7 +118,7 @@ const ARITHMETIC_CAPS: CallCaps = CallCaps {
 
 impl CallTable {
     /// Every kind, in increasing order of id.
-    pub const ALL: [CallTable; 13] = [
+    pub const ALL: [CallTable; 15] = [
         CallTable::Sha256,
         CallTable::Sha256Round,
         CallTable::Sha256Schedule,
@@ -127,6 +132,8 @@ impl CallTable {
         CallTable::Blake2b,
         CallTable::Blake2bRound,
         CallTable::Arith256Div,
+        CallTable::Fp381,
+        CallTable::Fp2Bls381,
     ];
 
     /// The id a statement names this kind with.
@@ -155,6 +162,8 @@ impl CallTable {
             CallTable::Blake2b => "BLAKE2B",
             CallTable::Blake2bRound => "BLAKE2B_ROUND",
             CallTable::Arith256Div => "ARITH256_DIV",
+            CallTable::Fp381 => crate::tables::fp381::name(executor::fp381::Field::Fp),
+            CallTable::Fp2Bls381 => crate::tables::fp381::name(executor::fp381::Field::Fp2),
         }
     }
 
@@ -194,6 +203,30 @@ impl CallTable {
             | CallTable::P256Verify
             | CallTable::Blake2b
             | CallTable::Blake2bRound => None,
+            // A KZG point evaluation is about 14,700 base-field and 20,400
+            // extension calls; a block of nothing else at 60 M gas (1,200
+            // of them) is 17.6 M and 24.5 M rows.
+            CallTable::Fp381 | CallTable::Fp2Bls381 => Some(CallCaps {
+                max_tables: FIELD_CALL_MAX_TABLES,
+                max_vars: FIELD_CALL_MAX_VARS,
+            }),
+        }
+    }
+
+    /// The field a field-call kind computes in; `None` for any other kind.
+    pub const fn field(self) -> Option<executor::fp381::Field> {
+        match self {
+            CallTable::Fp381 => Some(executor::fp381::Field::Fp),
+            CallTable::Fp2Bls381 => Some(executor::fp381::Field::Fp2),
+            _ => None,
+        }
+    }
+
+    /// The kind of `field`'s calls.
+    pub const fn of_field(field: executor::fp381::Field) -> Self {
+        match field {
+            executor::fp381::Field::Fp => CallTable::Fp381,
+            executor::fp381::Field::Fp2 => CallTable::Fp2Bls381,
         }
     }
 
@@ -203,6 +236,13 @@ impl CallTable {
         self.caps().is_some()
     }
 }
+
+/// A field-call table (FP381, FP2_381) holds at most `2^18` rows: the wider
+/// one is then 116 M cells, inside one group of the block format.
+pub const FIELD_CALL_MAX_VARS: usize = 18;
+pub(crate) const FIELD_CALL_MAX_ROWS: usize = 1 << FIELD_CALL_MAX_VARS;
+/// A block holds at most 128 tables of each field-call kind: 33.5 M calls.
+pub const FIELD_CALL_MAX_TABLES: usize = 128;
 
 /// A rule between two kinds' table counts, checked by the verifier on every
 /// list it takes ([`call_tables_under`]), after each kind's own rules.
@@ -286,6 +326,13 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         | CallTable::P256Verify
         | CallTable::Blake2b
         | CallTable::Blake2bRound => 0,
+        CallTable::Fp381 | CallTable::Fp2Bls381 => {
+            let field = match kind {
+                CallTable::Fp381 => executor::fp381::Field::Fp,
+                _ => executor::fp381::Field::Fp2,
+            };
+            crate::tables::fp381::Layout::of(field).num_interactions()
+        }
     }
 }
 
@@ -510,6 +557,12 @@ pub(crate) fn call_table_air(
     use crate::test_utils::{
         create_arith256_air, create_arith256_div_air, create_arith256_wide_air,
     };
+    if let Some(field) = kind.field() {
+        return Ok(Box::new(
+            crate::test_utils::create_fp381_air(opts, field)
+                .with_name(&format!("{}[{i}]", kind.name())),
+        ));
+    }
     let name = kind.name();
     let indexed = format!("{name}[{i}]");
     match kind {

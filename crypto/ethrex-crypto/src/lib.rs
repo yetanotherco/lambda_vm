@@ -17,10 +17,10 @@
 //! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
 //! - `mulmod256` and `modexp`: arithmetic calls on riscv64, with the trait's
 //!   software defaults on the host and for buffers the calls cannot serve.
+//! - `verify_kzg_proof`: the KZG point evaluation precompile `0x0a` uses VM
+//!   BLS12-381 field calls on riscv64 and arkworks on the host or as a fallback.
 //!
-//! In software here, with no VM call (arkworks BLS12-381, pure Rust):
-//! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`);
-//! - the seven BLS12-381 precompiles of EIP-2537, `0x0b`-`0x11` (`bls`).
+//! The seven BLS12-381 precompiles of EIP-2537, `0x0b`-`0x11` (`bls`), use arkworks.
 //!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
 //! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …). The host tests check both
@@ -36,10 +36,17 @@ use ethrex_crypto::{Crypto, CryptoError};
 // One module a precompile family; the trait impl below delegates to them.
 #[cfg(any(target_arch = "riscv64", test))]
 mod arith;
+mod bls;
 mod ecrecover;
 mod keccak256;
 #[cfg(target_arch = "riscv64")]
 mod sha256;
+mod kzg;
+// The guest's KZG check on the VM's field calls; the host builds it for tests.
+#[cfg(any(target_arch = "riscv64", test))]
+mod kzg_fast;
+
+use bls::{G1Bytes, G2Bytes};
 
 #[cfg(any(target_arch = "riscv64", test))]
 mod keccak_cache;
@@ -59,7 +66,7 @@ impl Crypto for LambdaVmEcsmCrypto {
         Ok(self.keccak256(&pk_bytes))
     }
 
-    /// KZG point evaluation (`0x0a`) in software: [`kzg::verify_kzg_proof`].
+    /// KZG point evaluation (`0x0a`): [`kzg::verify_kzg_proof`].
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -134,11 +141,6 @@ impl Crypto for LambdaVmEcsmCrypto {
         sha256::sha256(input)
     }
 }
-
-mod bls;
-mod kzg;
-
-use bls::{G1Bytes, G2Bytes};
 
 #[cfg(test)]
 mod tests;

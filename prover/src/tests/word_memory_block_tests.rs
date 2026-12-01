@@ -238,6 +238,18 @@ fn word_build_with(
     format: &BlockFormat,
     private: &[u8],
 ) -> crate::tables::trace_builder::Traces {
+    word_build_rows(elf, format, private, &MaxRowsConfig::small(), 1000)
+}
+
+/// [`word_build_with`] with its tables at most `max_rows` rows, walked in
+/// windows of `window` cycles.
+fn word_build_rows(
+    elf: &[u8],
+    format: &BlockFormat,
+    private: &[u8],
+    max_rows: &MaxRowsConfig,
+    window: usize,
+) -> crate::tables::trace_builder::Traces {
     use crate::tables::trace_builder::WindowedTraceBuilder;
     use crate::tables::trace_builder::in_row_forgery_tests::with_verifier_files;
     let program = executor::elf::Elf::load(elf).expect("the ELF loads");
@@ -246,7 +258,7 @@ fn word_build_with(
         .run()
         .expect("the run")
         .logs;
-    let mut builder = WindowedTraceBuilder::new(&program, private, &MaxRowsConfig::small())
+    let mut builder = WindowedTraceBuilder::new(&program, private, max_rows)
         .and_then(|b| b.register_format(format.registers))
         .and_then(|b| b.memw_aligned_order(format.memw_aligned))
         .map(|b| b.keccak_rnd_form(format.keccak_rnd))
@@ -254,7 +266,6 @@ fn word_build_with(
         .and_then(|b| b.memory_format(format.memory))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
         .expect("the builder");
-    let window = 1000;
     let body = logs.len() - 1;
     let cut = body - body % window;
     let mut chunks = Vec::new();
@@ -277,8 +288,18 @@ fn prove_built(
     traces: &mut crate::tables::trace_builder::Traces,
     format: &BlockFormat,
 ) -> Result<BlockWhirProof, crate::Error> {
-    let program = executor::elf::Elf::load(elf).expect("the ELF loads");
     let options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9);
+    prove_built_with(elf, traces, format, &options)
+}
+
+/// [`prove_built`] under `options`.
+fn prove_built_with(
+    elf: &[u8],
+    traces: &mut crate::tables::trace_builder::Traces,
+    format: &BlockFormat,
+    options: &block_whir::BlockOptions,
+) -> Result<BlockWhirProof, crate::Error> {
+    let program = executor::elf::Elf::load(elf).expect("the ELF loads");
     let mut stamps = block_whir::BlockStamps::default();
     block_whir::prove_traces(
         &program,
@@ -286,7 +307,7 @@ fn prove_built(
         traces,
         &ProofOptions::default_test_options(),
         format,
-        &options,
+        options,
         &Deviations::default(),
         true,
         &|_, _| {},
@@ -1980,5 +2001,306 @@ fn an_arithmetic_block_in_its_own_process() {
         run.proofs.len(),
         file.len(),
         statement.call_tables
+    );
+}
+
+// =========================================================================
+// The BLS12-381 field calls (FP381, FP2_381)
+// =========================================================================
+
+/// What `test_fp381_calls` commits: its calls replayed on the reference
+/// (`executor::fp381`), the result's twelve doublewords.
+fn fp381_calls_output() -> Vec<u8> {
+    use executor::fp381::{Field, FieldOp, Value, field_op};
+    let mut x: Value = [
+        [
+            0xffff_ffff_ffff_fffa,
+            0x5555_5555_5555_5555,
+            99,
+            7,
+            11,
+            0x0fff_ffff_ffff_fffd,
+        ],
+        [3, 0, 0x1234, 0, 0, 0x0800_0000_0000_0000],
+    ];
+    let y: Value = [
+        [
+            0xdead_beef,
+            0xffff_ffff_ffff_ffff,
+            0xabcd,
+            0,
+            5,
+            0x0fff_ffff_ffff_fff0,
+        ],
+        [9, 8, 7, 6, 5, 4],
+    ];
+    let mut d: Value = [[0; 6]; 2];
+    // A base-field call reads and writes the first component only.
+    let fp = |op, a: &Value, b: &Value| field_op(Field::Fp, op, a, b).d[0];
+    let fp2 = |op, a: &Value, b: &Value| field_op(Field::Fp2, op, a, b).d;
+    d[0] = fp(FieldOp::Mul, &x, &y);
+    x[0] = fp(FieldOp::Add, &x, &y);
+    d[0] = fp(FieldOp::Sub, &x, &d);
+    d[0] = fp(FieldOp::Mul, &d, &d);
+    d = fp2(FieldOp::Mul, &d, &y);
+    x = fp2(FieldOp::Sub, &y, &x);
+    d = fp2(FieldOp::Add, &d, &x);
+    d = fp2(FieldOp::Mul, &d, &d);
+    // The last call writes one word along: words 1..7 of the twelve.
+    let mut flat: Vec<u64> = d.iter().flatten().copied().collect();
+    let shifted = fp(FieldOp::Mul, &d, &x);
+    flat[1..7].copy_from_slice(&shifted);
+    flat.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// ★ A word block that makes the BLS12-381 field calls proves and verifies:
+/// `test_fp381_calls` (multiply, add and subtract in both fields, with the
+/// result apart, over either operand, over both, and one word along) states
+/// one FP381 and one FP2_381 table through the call-table list, five and
+/// four rows, and MEMW_W rows for their words; its public output is the
+/// reference's; and the statement is refused under the split and fused
+/// formats.
+#[test]
+fn a_word_block_with_field_calls_proves_and_verifies() {
+    use crate::call_tables::CallTable;
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    let mut built = word_build(&elf, &words);
+    let kinds: Vec<(CallTable, usize)> = built
+        .call_tables
+        .iter()
+        .map(|(kind, tables)| (*kind, tables.len()))
+        .collect();
+    assert_eq!(
+        kinds,
+        vec![(CallTable::Fp381, 1), (CallTable::Fp2Bls381, 1)]
+    );
+    let mu = crate::tables::fp381::cols::MU;
+    let calls: Vec<usize> = built
+        .call_tables
+        .iter()
+        .map(|(_, tables)| {
+            let t = &tables[0];
+            (0..t.num_rows())
+                .filter(|&r| t.get_main(r, mu).canonical_u64() == 1)
+                .count()
+        })
+        .collect();
+    assert_eq!(calls, vec![5, 4], "calls a field");
+    let proof = prove_built(&elf, &mut built, &words).expect("the block proves");
+    assert_eq!(
+        proof.call_tables,
+        vec![[CallTable::Fp381.id(), 1], [CallTable::Fp2Bls381.id(), 1]]
+    );
+    assert!(verifies(&proof, &elf, &words), "the block verifies");
+    assert_eq!(proof.public_output, fp381_calls_output());
+    assert!(proof.word_memory[6] > 0, "MEMW_W tables");
+    let streamed = prove(&elf, &words);
+    assert_eq!(streamed.call_tables, proof.call_tables);
+    assert_eq!(streamed.public_output, proof.public_output);
+    assert!(
+        verifies(&streamed, &elf, &words),
+        "the streamed block verifies"
+    );
+    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
+        assert!(
+            !verifies(&proof, &elf, &format(other)),
+            "refused under {other:?}"
+        );
+    }
+}
+
+/// ★ A block that made a field call and states no table for it is refused by
+/// the bus balance alone (the CPU's call, the words' messages and the
+/// register reads then have no counterpart), for either kind left out; with
+/// that one check off it verifies. So a statement that leaves the kind out
+/// is sound: the call's own bus refuses it.
+#[test]
+fn a_field_call_table_left_out_is_refused_by_the_balance_alone() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    for left_out in 0..2 {
+        let mut forged = word_build(&elf, &words);
+        forged.call_tables.remove(left_out);
+        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        assert_eq!(proof.call_tables.len(), 1);
+        let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
+        let off = verdict(
+            &proof,
+            &elf,
+            &words,
+            VerifierChecks {
+                balance: false,
+                ..VerifierChecks::ALL
+            },
+        );
+        assert!(
+            matches!(
+                &all,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+            ),
+            "kind {left_out} left out, every check: {all:?}"
+        );
+        assert!(matches!(&off, Ok(Ok(()))), "without the balance: {off:?}");
+    }
+}
+
+/// ★ A field-call row moved four cycles later (its call, its register reads
+/// and its word messages then name no one's), proved from the built traces,
+/// is refused by the bus balance alone, in either table.
+#[test]
+fn a_moved_field_call_row_is_refused_by_the_balance_alone() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    for kind in 0..2 {
+        let mut forged = word_build(&elf, &words);
+        let ts = crate::tables::fp381::cols::TIMESTAMP_0;
+        let table = &mut forged.call_tables[kind].1[0];
+        let moved = table.get_main(1, ts).canonical_u64() + 16;
+        table
+            .main_table
+            .set(1, ts, crate::tables::types::FE::from(moved));
+        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
+        let off = verdict(
+            &proof,
+            &elf,
+            &words,
+            VerifierChecks {
+                balance: false,
+                ..VerifierChecks::ALL
+            },
+        );
+        assert!(
+            matches!(
+                &all,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+            ),
+            "kind {kind}, every check: {all:?}"
+        );
+        assert!(matches!(&off, Ok(Ok(()))), "without the balance: {off:?}");
+    }
+}
+
+/// ★ A field-call row with a wrong result (one limb of `D` moved, the word it
+/// writes with it) is refused: no row with another residue satisfies the
+/// table's constraints, whatever the buses say.
+#[test]
+fn a_field_call_row_with_a_wrong_result_is_refused() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    for kind in 0..2 {
+        let mut forged = word_build(&elf, &words);
+        let field = forged.call_tables[kind].0.field().expect("a field kind");
+        let d = crate::tables::fp381::Layout::of(field).d(0);
+        let table = &mut forged.call_tables[kind].1[0];
+        let moved = table.get_main(0, d).canonical_u64() ^ 1;
+        table
+            .main_table
+            .set(0, d, crate::tables::types::FE::from(moved));
+        let proof = prove_built(&elf, &mut forged, &words);
+        let refused = match &proof {
+            Err(_) => true,
+            Ok(proof) => !matches!(
+                verdict(proof, &elf, &words, VerifierChecks::ALL),
+                Ok(Ok(()))
+            ),
+        };
+        assert!(refused, "kind {kind}: a wrong result is refused");
+    }
+}
+
+/// The `kzg_bls_cases` guest's input for one point-evaluation call (`0x0a`):
+/// the consensus specs' vector `correct_proof_6_5` as the precompile takes it
+/// (versioned hash, z, y, commitment, proof).
+fn point_evaluation_input() -> Vec<u8> {
+    let hex = [
+        "01ad7666ef9d8f53b5adf54f029b13b6f171b1d0bd346a2ede315d3e243484ef",
+        "564c0a11a0f704f4fc3e8acfe0f8245f0ad1347b378fbf96e206da11a5d36306",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "93efc82d2017e9c57834a1246463e64774e56183bb247c8fc9dd98c56817e878",
+        "d97b05f5c8d900acf1fbbbca6f146556a256a681861974cdf6b116467044aa75",
+        "c85b01076423a92c3335b93d10bf2fcb99b943a53adc1ab8feb6b475c4688948",
+    ]
+    .concat();
+    let calldata: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    let mut input = 50_000u64.to_le_bytes().to_vec();
+    input.push(0x0a);
+    input.extend_from_slice(&(calldata.len() as u32).to_le_bytes());
+    input.extend(calldata);
+    input
+}
+
+/// ★ A KZG point evaluation proves and verifies with the field calls'
+/// tables: the `kzg_bls_cases` guest (ethrex's precompile entry with the
+/// block guest's crypto provider, as a block runs it) on a valid proof of the
+/// consensus specs' vectors, built under the word memory format and proved
+/// from its traces. The run makes the call's base-field and extension calls,
+/// the SHA-256 compressions of the commitment's versioned hash, and no HINT
+/// or ECSM call; the proof states the four SHA-256 kinds, FP381 and FP2_381
+/// through the call-table list and verifies; its public output is the run's: success,
+/// 50,000 gas, the precompile's 64 bytes. Run on a build server:
+///   cargo test -p lambda-vm-prover --release --features test-security --lib \
+///     a_kzg_point_evaluation_proves_with_the_field_call_tables -- --ignored --nocapture
+#[test]
+#[ignore = "a 0.3 M-cycle guest run proved whole; run explicitly on a build server"]
+fn a_kzg_point_evaluation_proves_with_the_field_call_tables() {
+    use crate::call_tables::CallTable;
+    let elf = rust_elf_bytes("kzg_bls_cases");
+    let input = point_evaluation_input();
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let run = executor::vm::execution::Executor::new(&program, input.clone())
+        .expect("the executor")
+        .run()
+        .expect("the run");
+    let output = &run.return_values.memory_values;
+    assert_eq!(output[0], 0, "the call succeeds");
+    assert_eq!(output[1..9], 50_000u64.to_le_bytes(), "its gas");
+    assert_eq!(output[9..13], 64u32.to_le_bytes(), "its output's length");
+
+    let words = format(MemoryFormat::Words);
+    let max_rows = MaxRowsConfig::uniform(1 << 16);
+    let start = std::time::Instant::now();
+    let mut built = word_build_rows(&elf, &words, &input, &max_rows, 1 << 12);
+    let rows: Vec<(CallTable, usize, usize)> = built
+        .call_tables
+        .iter()
+        .map(|(kind, tables)| {
+            (
+                *kind,
+                tables.len(),
+                tables.iter().map(|t| t.num_rows()).sum(),
+            )
+        })
+        .collect();
+    let built_in = start.elapsed();
+    let options = super::block_whir_tests::streamed(max_rows, 3, 12);
+    let proof = prove_built_with(&elf, &mut built, &words, &options).expect("the block proves");
+    let proved_in = start.elapsed() - built_in;
+    assert_eq!(
+        proof.call_tables,
+        [
+            CallTable::Sha256,
+            CallTable::Sha256Round,
+            CallTable::Sha256Schedule,
+            CallTable::Sha256K,
+            CallTable::Fp381,
+            CallTable::Fp2Bls381,
+        ]
+        .map(|kind| [kind.id(), 1])
+    );
+    let c = &proof.table_counts;
+    assert!(c.hint == 0 && c.ecsm == 0, "no HINT or ECSM table: {c:?}");
+    let start = std::time::Instant::now();
+    assert!(verifies(&proof, &elf, &words), "the block verifies");
+    assert_eq!(&proof.public_output, output, "the run's public output");
+    println!(
+        "KZG POINT EVALUATION BLOCK: {} cycles, call tables {rows:?}, word tables {:?}, \
+         built in {built_in:.1?}, proved in {proved_in:.1?}, verified in {:.1?}",
+        run.logs.len(),
+        proof.word_memory,
+        start.elapsed()
     );
 }

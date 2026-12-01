@@ -536,8 +536,9 @@ post-state-root check, so any divergence from consensus fails here.
 propagates down to `ethrex-crypto/c-kzg` — `default-features = false` cannot switch
 it off, because ethrex's own workspace declares `ethrex-p2p` with defaults on
 (`cargo tree -e features -i ethrex-crypto`). It does not matter for point evaluation
-(0x0a): `LambdaVmEcsmCrypto` overrides `verify_kzg_proof` with its own software
-check, the one the guest runs. Dropping `ethrex-config` would be a CI-time
+(0x0a): `LambdaVmEcsmCrypto` overrides `verify_kzg_proof` and uses arkworks on
+the host. The guest uses VM field calls when its work area fits the call ABI.
+Dropping `ethrex-config` would be a CI-time
 improvement (it also sheds `ethrex-p2p`, `ethrex-blockchain`, `ethrex-storage` and
 the c-kzg and secp256k1 C builds), not a correctness fix.
 
@@ -555,14 +556,14 @@ instead of silently producing a fixture the guest can't read.
 
 **`tooling/ethrex-tests` — `kzg_backend_linked`.** Asserts that crate's native
 reference links c-kzg (it once asserted the opposite, while the guest had no KZG):
-the guest runs point evaluation in software, so the reference runs it too, with a
+the guest handles point evaluation, so the reference runs it too, with a
 second implementation.
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_native`.** The one check that
 follows the BENCHMARK block. Checks the serialized `.bin` itself deserializes and
 executes. That crate's reference links c-kzg and blst (`kzg_backend_linked`,
-`bls_backend_linked`), as the guest now runs point evaluation (0x0a) and the
-BLS12-381 precompiles (0x0b-0x11) in software.
+`bls_backend_linked`) to independently run point evaluation (0x0a) and the
+BLS12-381 precompiles (0x0b-0x11).
 
 **`tooling/ethrex-tests` — `test_ethrex_real_block_vm`** (`#[ignore]`, excluded
 from PR CI). The block through the guest ELF, comparing the VM's committed

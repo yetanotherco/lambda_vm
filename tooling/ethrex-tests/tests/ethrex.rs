@@ -89,6 +89,45 @@ fn test_ethrex_empty_block() {
 
 const REAL_BLOCK_FIXTURE: &str = "ethrex_mainnet_25368371.bin";
 
+/// Block fixtures named by the environment, through the VM: each path of
+/// `ETHREX_BLOCK_FIXTURES` (separated by `:`) is executed by the host reference
+/// (which links c-kzg) and by the guest, whose committed output must be the
+/// reference's (state roots, the block's hash, chain id, transaction count).
+/// Prints each block's hash and guest cycles. With the variable unset it runs
+/// nothing. For blocks too large to keep in the repository:
+///   cd tooling/ethrex-tests && ETHREX_BLOCK_FIXTURES=/a.bin:/b.bin \
+///     cargo test --release test_ethrex_block_fixtures_from_env_vm -- --ignored --nocapture
+#[ignore = "blocks named by ETHREX_BLOCK_FIXTURES through the VM; run explicitly on a build server"]
+#[test]
+fn test_ethrex_block_fixtures_from_env_vm() {
+    use ethrex_guest_program::crypto::NativeCrypto;
+    use ethrex_guest_program::l1::{ProgramInput, execution_program};
+    use rkyv::rancor::Error;
+    use std::sync::Arc;
+    let Ok(list) = std::env::var("ETHREX_BLOCK_FIXTURES") else {
+        println!("ETHREX_BLOCK_FIXTURES is not set: nothing run");
+        return;
+    };
+    let elf = std::fs::read(ELF_PATH).unwrap();
+    let program = Elf::load(&elf).unwrap();
+    for path in list.split(':').filter(|p| !p.is_empty()) {
+        let inputs = std::fs::read(path).unwrap();
+        let input = rkyv::from_bytes::<ProgramInput, Error>(&inputs).unwrap();
+        let output = execution_program(input, Arc::new(NativeCrypto)).unwrap();
+        let mut executor = Executor::new(&program, inputs).unwrap();
+        let mut cycles = 0u64;
+        while let Some(logs) = executor.resume().unwrap() {
+            cycles += logs.len() as u64;
+        }
+        let result = executor.finish().unwrap();
+        assert_eq!(result.memory_values, output.encode(), "{path}");
+        println!(
+            "BLOCK FIXTURE {path}: block hash {:#x}, {cycles} guest cycles",
+            output.last_block_hash
+        );
+    }
+}
+
 /// Host-only acceptance gate for the real-block fixture that
 /// `make ethrex-real-block-fixture` fetches and checksums (produced offline by
 /// `tooling/ethrex-block-converter`): the block is
@@ -102,7 +141,7 @@ const REAL_BLOCK_FIXTURE: &str = "ethrex_mainnet_25368371.bin";
 /// than converting the cache itself.
 ///
 /// The reference links c-kzg (`kzg_backend_linked` below pins it), so a block
-/// calling point evaluation (0x0a), which the guest now runs in software, executes
+/// calling point evaluation (0x0a), which the guest provider handles, executes
 /// here as on chain.
 #[test]
 fn test_ethrex_real_block_native() {
@@ -117,7 +156,7 @@ fn test_ethrex_real_block_native() {
 
 /// Pins that the native reference links a real KZG backend, c-kzg (ethrex's native
 /// one, through this crate's `ethrex-crypto` dev-dependency): the guest runs point
-/// evaluation (0x0a) in software, so the reference must run it too, and with a
+/// evaluation (0x0a), so the reference must run it too, and with a
 /// second implementation, or a block calling 0x0a would compare the guest's code
 /// with itself. A valid and an invalid proof of the consensus specs' vectors
 /// (`crypto/ethrex-crypto/testdata/kzg`): accepted and refused. This test once pinned

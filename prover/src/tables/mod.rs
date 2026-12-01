@@ -52,6 +52,7 @@ pub mod ecrec_w;
 mod ecrec_w_tests;
 pub mod ecsm;
 pub mod eq;
+pub mod fp381;
 pub mod fused_memory;
 pub mod global_memory;
 pub mod halt;

@@ -1934,7 +1934,9 @@ pub(super) fn store2w_constraints(row: &[FE]) -> Vec<FE> {
 /// A table's constraints on one row and its width, for the census's bit
 /// checks: by name (a table's family, before its index).
 fn evaluator(name: &str) -> Option<(Eval, usize)> {
+    use super::fp381::{Layout, tests};
     use super::{mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8, mem_storew};
+    use executor::fp381::Field;
     let family = name.split('[').next().unwrap_or(name);
     match family {
         "MEMW_W" => Some((memw_w_constraints as Eval, mw::NUM_COLUMNS)),
@@ -1967,6 +1969,8 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             super::arith256_div::tests::div_constraints as Eval,
             super::arith256_div::cols::NUM_COLUMNS,
         )),
+        "FP381" => Some((tests::fp_constraints, Layout::of(Field::Fp).num_columns())),
+        "FP2_381" => Some((tests::fp2_constraints, Layout::of(Field::Fp2).num_columns())),
         _ => None,
     }
 }
@@ -2956,9 +2960,9 @@ fn tight(rule: Tightened) -> bool {
 }
 
 /// The honest rows of a chip's table, for the rules that read what a
-/// constraint holds on a row meeting every other one: COPY_W's, KECCAK_W's
-/// and ECREC_W's benches (`*_w_tests::census_rows`); none for another table.
+/// constraint holds on a row meeting every other one.
 fn chip_rows(name: &str) -> &'static [Vec<FE>] {
+    use executor::fp381::Field;
     use std::sync::OnceLock;
     static COPY: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static KECCAK: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
@@ -2966,6 +2970,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static ARITH256: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static ARITH256_WIDE: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static ARITH256_DIV: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static FP381: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static FP2_381: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     match name.split('[').next().unwrap_or(name) {
         f if f == super::copy_w::NAME => COPY.get_or_init(super::copy_w_tests::census_rows),
         f if f == super::keccak_w::NAME => KECCAK.get_or_init(super::keccak_w_tests::census_rows),
@@ -2973,6 +2979,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "ARITH256" => ARITH256.get_or_init(super::arith256::tests::census_rows),
         "ARITH256_WIDE" => ARITH256_WIDE.get_or_init(super::arith256_wide::tests::census_rows),
         "ARITH256_DIV" => ARITH256_DIV.get_or_init(super::arith256_div::tests::census_rows),
+        "FP381" => FP381.get_or_init(|| super::fp381::tests::census_rows(Field::Fp)),
+        "FP2_381" => FP2_381.get_or_init(|| super::fp381::tests::census_rows(Field::Fp2)),
         _ => &[],
     }
 }
@@ -3982,6 +3990,8 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Arith256, 1),
             (CallTable::Arith256Wide, 1),
             (CallTable::Arith256Div, 1),
+            (CallTable::Fp381, 1),
+            (CallTable::Fp2Bls381, 1),
         ],
         "the census states each landed kind's table"
     );
@@ -5701,17 +5711,23 @@ fn the_tightened_census_refuses_what_its_earlier_rules_took() {
 }
 
 /// ★ The word frame with the three word chips (COPY_W, KECCAK_W and its
-/// rounds, ECREC_W and ECDAS, MEMW_W), under both register formats: the
-/// CPU's syscall send has four receivers, HALT, COPY_W (memcpy, memset,
-/// commit), KECCAK_W (keccak256) and ECREC_W, and no other; no table sends a
-/// RAM byte message (every `Memw` send is a register's), and every `Memw`
-/// receive is a register's. So a word set cannot keep a byte-message chip
-/// beside or in place of a word chip.
+/// rounds, ECREC_W and ECDAS, MEMW_W) and one table of every landed call
+/// kind, under both register formats: the CPU's syscall send has as
+/// receivers HALT, COPY_W (memcpy, memset, commit), KECCAK_W (keccak256),
+/// ECREC_W and the call tables that take a call (SHA256, the three
+/// arithmetic tables, FP381 and FP2_381, each its own number), and no other;
+/// no table sends a RAM byte message (every `Memw` send is a register's), and
+/// every `Memw` receive is a register's. So a word set cannot keep a
+/// byte-message chip beside or in place of a word chip.
 #[test]
 fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
+    use executor::arith::{
+        ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
+    };
     use executor::vm::instruction::execution::{
         DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
-        KECCAK256_SYSCALL_NUMBER,
+        FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+        SHA256_SYSCALL_NUMBER,
     };
     for registers in [
         crate::tables::register::RegisterFormat::InRow,
@@ -5731,8 +5747,8 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         counts.ecdas = 1;
         let mut stated = CPU_WORD_TABLES;
         stated[6] = 1;
-        let frame = frame_of(&words_statement(&format, &counts, stated), &format)
-            .expect("the statement frames");
+        let statement = words_statement_calling(&format, &counts, stated, &landed_calls());
+        let frame = frame_of(&statement, &format).expect("the statement frames");
         let mut receivers: Vec<(String, BTreeSet<u64>)> = Vec::new();
         let mut ram_byte_senders = BTreeSet::new();
         let mut ram_byte_receivers = BTreeSet::new();
@@ -5779,7 +5795,18 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         let families: Vec<&str> = receivers.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(
             families,
-            ["COPY_W", "ECREC_W", "HALT", "KECCAK_W"],
+            [
+                "ARITH256",
+                "ARITH256_DIV",
+                "ARITH256_WIDE",
+                "COPY_W",
+                "ECREC_W",
+                "FP2_381",
+                "FP381",
+                "HALT",
+                "KECCAK_W",
+                "SHA256"
+            ],
             "{registers:?}"
         );
         let takes = |family: &str| -> &BTreeSet<u64> {
@@ -5794,6 +5821,16 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
         }
         assert!(takes("KECCAK_W").contains(&KECCAK256_SYSCALL_NUMBER));
         assert!(takes("ECREC_W").contains(&ECREC_SYSCALL_NUMBER));
+        for (family, number) in [
+            ("SHA256", SHA256_SYSCALL_NUMBER),
+            ("ARITH256", ARITH256_SYSCALL_NUMBER),
+            ("ARITH256_WIDE", ARITH256_WIDE_SYSCALL_NUMBER),
+            ("ARITH256_DIV", ARITH256_DIV_SYSCALL_NUMBER),
+            ("FP381", FP381_SYSCALL_NUMBER),
+            ("FP2_381", FP2_381_SYSCALL_NUMBER),
+        ] {
+            assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
+        }
         assert!(takes("HALT").contains(&93));
         assert!(
             ram_byte_senders.is_empty(),

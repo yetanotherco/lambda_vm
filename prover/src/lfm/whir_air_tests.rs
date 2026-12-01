@@ -186,6 +186,14 @@ pub(crate) fn word_airs() -> Vec<(&'static str, crate::VmAir)> {
         ("COPY_W", Box::new(t::create_copy_w_air(&opts))),
         ("KECCAK_W", Box::new(t::create_keccak_w_air(&opts))),
         ("ECREC_W", Box::new(t::create_ecrec_w_air(&opts))),
+        (
+            "FP381",
+            Box::new(t::create_fp381_air(&opts, executor::fp381::Field::Fp)),
+        ),
+        (
+            "FP2_381",
+            Box::new(t::create_fp381_air(&opts, executor::fp381::Field::Fp2)),
+        ),
     ]
 }
 
@@ -268,8 +276,9 @@ fn the_combine_leg_computes_what_the_host_computes() {
     let words = word_shapes();
     assert_eq!(
         words.len(),
-        2 * 10,
-        "every word table but PAGE_W carries constraints, at two heights"
+        2 * 12,
+        "every word table but PAGE_W carries constraints, at two heights \
+         (the two BLS12-381 field-call tables among them)"
     );
     for (name, shape) in shapes().into_iter().chain(words) {
         let values = factor_values(&shape, 0xC0FFEE);

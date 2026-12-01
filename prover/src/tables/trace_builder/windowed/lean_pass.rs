@@ -519,6 +519,20 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
             }
         }
     }
+    if let Some(field) = op.ecall_field() {
+        // A BLS12-381 field call: X's words read at T, Y's at T + 1, the
+        // result's written at T + 2, the registers as ECREC's.
+        let words = 6 * field.components() as u64;
+        let operation = regs.value(13);
+        for (reg, at) in [(11u8, ts), (12, ts + 1), (10, ts + 2)] {
+            let address = regs.value(reg);
+            regs.write(reg, address, at);
+            for i in 0..words {
+                memory.access(address.wrapping_add(8 * i), 8, Some(at));
+            }
+        }
+        regs.write(13, operation, ts + 1);
+    }
     if op.ecall_hint() {
         let (id, input, out) = (regs.value(10), regs.value(11), regs.value(12));
         for (reg, value) in [(10u8, id), (11, input), (12, out)] {

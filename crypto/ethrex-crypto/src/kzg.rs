@@ -55,7 +55,33 @@ pub(crate) const TAU_G2_COMPRESSED: &str = "b5bfd7dd8cdeb128843bc287230af3892618
 /// G1 (checked above), so the two forms agree on every input.
 ///
 /// A failed check is `VerificationFailed`.
+/// The guest uses VM field calls when the work area and constants fit the call ABI.
 pub(crate) fn verify_kzg_proof(
+    commitment: &[u8; 48],
+    z: &[u8; 32],
+    y: &[u8; 32],
+    proof: &[u8; 48],
+) -> Result<(), CryptoError> {
+    #[cfg(target_arch = "riscv64")]
+    if let Some(answer) = crate::kzg_fast::verify_kzg_proof(commitment, z, y, proof) {
+        return answer;
+    }
+    let answer = verify_in_software(commitment, z, y, proof);
+    #[cfg(all(test, not(target_arch = "riscv64")))]
+    {
+        let fast = crate::kzg_fast::verify_kzg_proof(commitment, z, y, proof)
+            .expect("the host's work area is inside one window");
+        assert_eq!(
+            format!("{fast:?}"),
+            format!("{answer:?}"),
+            "the field-call check and the software check disagree"
+        );
+    }
+    answer
+}
+
+/// KZG verification over arkworks with cached line coefficients for the two G2 points.
+pub(crate) fn verify_in_software(
     commitment: &[u8; 48],
     z: &[u8; 32],
     y: &[u8; 32],

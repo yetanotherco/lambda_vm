@@ -1722,6 +1722,20 @@ fn grid_production_airs() -> Vec<crate::test_utils::LabeledAir> {
         ("KECCAK_W", Box::new(create_keccak_w_air(&opts))),
         ("ECREC_W", Box::new(create_ecrec_w_air(&opts))),
         ("COPY_W", Box::new(create_copy_w_air(&opts))),
+        (
+            "FP381",
+            Box::new(crate::test_utils::create_fp381_air(
+                &opts,
+                executor::fp381::Field::Fp,
+            )),
+        ),
+        (
+            "FP2_381",
+            Box::new(crate::test_utils::create_fp381_air(
+                &opts,
+                executor::fp381::Field::Fp2,
+            )),
+        ),
     ];
     airs.extend(variants);
     airs
@@ -2059,7 +2073,7 @@ fn the_split_grid_matches_the_whole_grid_on_every_cubic_program() {
         eprintln!("{label}: split grid matches");
         tested += 1;
     }
-    assert_eq!(tested, 21);
+    assert_eq!(tested, 23);
 }
 
 #[cfg(feature = "cuda")]

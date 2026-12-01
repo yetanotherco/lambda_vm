@@ -3238,6 +3238,33 @@ fn walk_cpu_ops<const REST: bool>(
             )?;
         }
 
+        // Collect the BLS12-381 field calls (FP381, FP2_381): the call's
+        // register reads, its word accesses as MEMW_W rows, and its row. Only
+        // the word memory format proves them.
+        if let Some(field) = op.ecall_field() {
+            if !words {
+                return Err(Error::Prover(format!(
+                    "the {} call at timestamp {} proves under the word memory format only",
+                    super::fp381::name(field),
+                    op.timestamp
+                )));
+            }
+            if let Some((registers, ram, call)) =
+                collect_field_call_ops(field, op, memory_state, register_state)?
+            {
+                memw.extend_ops(registers);
+                word_walk::chip_words(
+                    super::fp381::name(field),
+                    &ram,
+                    word_rows,
+                    lookups.then_some(&mut *bitwise_ops),
+                )?;
+                if REST {
+                    word_rows.field_calls[field.components() - 1].push(call);
+                }
+            }
+        }
+
         // Collect Hint ecall operations (the 32-byte output write).
         if op.ecall_hint() {
             let (hint_memw, hint_op) = collect_hint_ops(op, memory_state, register_state);
@@ -3775,6 +3802,143 @@ fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [M
         MemwOperation::new(true, 2 * reg as u64, value, t, 2, true)
             .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
     })
+}
+
+/// One BLS12-381 field call (`executor::fp381`): its register reads (`x11` at
+/// `T`, `x12` and `x13` at `T + 1`, `x10` at `T + 2`), its word accesses as
+/// aligned doubleword MEMW operations (`X`'s words read at `T`, `Y`'s at
+/// `T + 1`, the result's written at `T + 2`, the state stamped in that order,
+/// so any aliasing reads the stamps the table's messages name), and the
+/// call's row. `None` when the state lacks an operand (marked missing). A
+/// call the executor refuses is an error: no run holds one.
+#[allow(clippy::type_complexity)]
+fn collect_field_call_ops(
+    field: executor::fp381::Field,
+    op: CpuOp<'_>,
+    memory_state: &mut MemoryState,
+    register_state: &mut RegisterState,
+) -> Result<
+    Option<(
+        Vec<MemwOperation>,
+        Vec<MemwOperation>,
+        super::fp381::Fp381Operation,
+    )>,
+    Error,
+> {
+    use executor::fp381::{FieldCall, FieldOp, operands_ok};
+    let t = op.timestamp;
+    let name = super::fp381::name(field);
+    let refused = |why: String| Error::Prover(format!("the {name} call at timestamp {t}: {why}"));
+    let addr_d = register_state.read(10).0;
+    let addr_x = register_state.read(11).0;
+    let addr_y = register_state.read(12).0;
+    let operation = register_state.read(13).0;
+    operands_ok(field, [addr_d, addr_x, addr_y]).map_err(|e| refused(e.to_string()))?;
+    let field_op = FieldOp::from_register(operation)
+        .ok_or_else(|| refused(format!("operation {operation}")))?;
+    let words = super::fp381::WORDS * field.components();
+    let word_of = |bytes: &[u32; 8]| {
+        bytes
+            .iter()
+            .enumerate()
+            .fold(0u64, |w, (i, &b)| w | (u64::from(b) & 0xFF) << (8 * i))
+    };
+    let mut load = |base: u64| {
+        let mut value = [[0u64; 6]; 2];
+        for i in 0..words {
+            let (bytes, _) = memory_state.read_bytes(base + 8 * i as u64, 8);
+            value[i / 6][i % 6] = word_of(&bytes);
+        }
+        value
+    };
+    let (x, y) = (load(addr_x), load(addr_y));
+    if memory_state.is_missing() {
+        return Ok(None);
+    }
+    let call = FieldCall::new(field, field_op, x, y);
+
+    let mut registers = Vec::with_capacity(4);
+    let mut reg_read = |reg: u8, at: u64, out: &mut Vec<MemwOperation>| {
+        let (val, old_ts) = register_state.read(reg);
+        let value = pack_register_value(val);
+        out.push(
+            MemwOperation::new(true, 2 * reg as u64, value, at, 2, true)
+                .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
+        );
+        register_state.write(reg, val, at);
+    };
+    let mut ram = Vec::with_capacity(3 * words);
+    let bytes_of = |word: u64| -> [u32; 8] { word.to_le_bytes().map(u32::from) };
+    reg_read(11, t, &mut registers);
+    reg_read(12, t + 1, &mut registers);
+    reg_read(13, t + 1, &mut registers);
+    reg_read(10, t + 2, &mut registers);
+    for (base, at, value) in [(addr_x, t, &x), (addr_y, t + 1, &y)] {
+        for i in 0..words {
+            let addr = base + 8 * i as u64;
+            let word = value[i / 6][i % 6];
+            let (_, old_ts) = memory_state.read_bytes(addr, 8);
+            ram.push(
+                MemwOperation::new(false, addr, bytes_of(word), at, 8, true)
+                    .with_old(bytes_of(word), old_ts),
+            );
+            memory_state.write_bytes(addr, word, 8, at);
+        }
+    }
+    for i in 0..words {
+        let addr = addr_d + 8 * i as u64;
+        let word = call.answer.d[i / 6][i % 6];
+        let (old, old_ts) = memory_state.read_bytes(addr, 8);
+        ram.push(
+            MemwOperation::new(false, addr, bytes_of(word), t + 2, 8, false).with_old(old, old_ts),
+        );
+        memory_state.write_bytes(addr, word, 8, t + 2);
+    }
+    if memory_state.is_missing() {
+        return Ok(None);
+    }
+    let row = super::fp381::Fp381Operation {
+        timestamp: t,
+        addr_d,
+        addr_x,
+        addr_y,
+        call,
+    };
+    Ok(Some((registers, ram, row)))
+}
+
+/// Call tables as [`Traces::call_tables`] holds them: a kind with its tables.
+pub(crate) type CallTableTraces = Vec<(
+    crate::call_tables::CallTable,
+    Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
+)>;
+
+/// The BLS12-381 field calls' tables as a block states them: each field's
+/// calls in call order, in tables of at most `2^FIELD_CALL_MAX_VARS` rows,
+/// the base field's kind first (the smaller id).
+pub(crate) fn field_call_tables(
+    calls: &[Vec<super::fp381::Fp381Operation>; 2],
+    pack: bool,
+    form: TraceForm,
+) -> Result<CallTableTraces, Error> {
+    use crate::call_tables::{CallTable, FIELD_CALL_MAX_ROWS};
+    let mut out = Vec::new();
+    for (field, of) in executor::fp381::Field::ALL.into_iter().zip(calls) {
+        if of.is_empty() {
+            continue;
+        }
+        let tables = of
+            .chunks(FIELD_CALL_MAX_ROWS)
+            .map(|chunk| {
+                let rows = chunk.len().next_power_of_two().max(4);
+                super::fp381::try_generate_fp381_trace_as(field, chunk, rows, form)
+                    .map(|table| packed_if(pack, table))
+                    .map_err(Error::Prover)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push((CallTable::of_field(field), tables));
+    }
+    Ok(out)
 }
 
 /// Collects all MEMW ops, the ECREC op and the ECDAS ops for one ECREC ecall;

@@ -380,15 +380,16 @@ enum Commands {
     /// instruction columns.
     /// The default pipeline checks RAM by aligned 8-byte words, which proves
     /// only the halt, the copy accelerator (memcpy, memmove, memset and the
-    /// commit syscall), keccak256, ECREC, the SHA-256 compression and the
-    /// 256-bit arithmetic calls (MULMOD and MODEXP) yet: a guest making any
-    /// other syscall (the Keccak permutation, a BLAKE3 compression, ECSM,
-    /// HINT) stops with an error naming it; prove it with `--pipeline tree`.
-    /// The SHA-256 and arithmetic calls are proven by call tables, which exist
-    /// under the word memory format only: with `--pipeline tree` a guest that
-    /// makes them (the block guest routes every SHA-256, MULMOD and MODEXP
-    /// through them) needs `--memory words`, and the split and fused formats
-    /// stop with an error naming the call. Its
+    /// commit syscall), keccak256, ECREC, the SHA-256 compression, the
+    /// 256-bit arithmetic calls (MULMOD and MODEXP) and the BLS12-381 base and
+    /// extension field calls yet: a guest making any other syscall (the Keccak
+    /// permutation, a BLAKE3 compression, ECSM, HINT) stops with an error
+    /// naming it; prove it with `--pipeline tree`. The SHA-256, arithmetic and
+    /// field calls are proven by call tables, which exist under the word
+    /// memory format only: with `--pipeline tree` a guest that makes them (the
+    /// block guest routes every SHA-256, MULMOD, MODEXP and KZG point
+    /// evaluation through them) needs `--memory words`, and the split and
+    /// fused formats stop with an error naming the call. Its
     /// format is fixed: every format flag below needs `--pipeline tree`, and a
     /// format word in the environment is refused. The command does not verify
     /// the file it writes; run `verify-block` for that. Use `--pipeline tree`
@@ -2173,6 +2174,9 @@ struct AccelCounts {
     ecrec: u64,
     /// SHA-256 compressions: one call each.
     sha256: u64,
+    /// BLS12-381 field calls: base field, and its quadratic extension.
+    fp381: u64,
+    fp2_381: u64,
     dma: u64,
     arith256: u64,
     arith256_wide: u64,
@@ -2209,6 +2213,8 @@ impl AccelCounts {
             Accelerator::Arith256 => self.arith256 += 1,
             Accelerator::Arith256Wide => self.arith256_wide += 1,
             Accelerator::Arith256Div => self.arith256_div += 1,
+            Accelerator::Fp381 => self.fp381 += 1,
+            Accelerator::Fp2Bls381 => self.fp2_381 += 1,
             Accelerator::Dma => {
                 self.dma += 1;
                 self.dma_bytes += dst_val;
@@ -2401,6 +2407,8 @@ fn cmd_execute(
             println!("Ecsm calls: {}", counts.ecsm);
             println!("Ecrec calls: {}", counts.ecrec);
             println!("Sha256 calls: {}", counts.sha256);
+            println!("Fp381 calls: {}", counts.fp381);
+            println!("Fp2_381 calls: {}", counts.fp2_381);
             println!("Dma calls: {}", counts.dma);
             println!("Dma bytes: {}", counts.dma_bytes);
             println!("Dma rows: {}", counts.dma_rows);
@@ -3855,6 +3863,8 @@ mod tests {
             Some(Accelerator::Arith256Wide),
         ),
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
+        (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
+        (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
         (SyscallNumbers::DmaMemcpy, Some(Accelerator::Dma)),
         (SyscallNumbers::DmaMemset, Some(Accelerator::Dma)),
         (SyscallNumbers::Print, None),
@@ -3923,7 +3933,9 @@ mod tests {
                     + counts.dma
                     + counts.arith256
                     + counts.arith256_wide
-                    + counts.arith256_div,
+                    + counts.arith256_div
+                    + counts.fp381
+                    + counts.fp2_381,
                 1,
                 "{accelerator:?} must increment exactly one counter"
             );
@@ -3934,6 +3946,8 @@ mod tests {
                 Accelerator::Ecsm => counts.ecsm,
                 Accelerator::Ecrec => counts.ecrec,
                 Accelerator::Sha256 => counts.sha256,
+                Accelerator::Fp381 => counts.fp381,
+                Accelerator::Fp2Bls381 => counts.fp2_381,
                 Accelerator::Dma => counts.dma,
                 Accelerator::Arith256 => counts.arith256,
                 Accelerator::Arith256Wide => counts.arith256_wide,

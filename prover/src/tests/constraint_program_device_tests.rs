@@ -178,3 +178,17 @@ fn all_table_programs_lower_and_match_folders() {
         check_air_device(&*air, air.name());
     }
 }
+
+/// The BLS12-381 field-call tables (FP381, FP2_381) are call tables, outside
+/// the production list above: their programs lower and match their folders
+/// too.
+#[test]
+fn the_field_call_programs_lower_and_match_folders() {
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    for field in executor::fp381::Field::ALL {
+        let air = create_fp381_air(&opts, field);
+        check_air_device(&air, crate::tables::fp381::name(field));
+    }
+}

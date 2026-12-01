@@ -39,8 +39,9 @@ use super::{
     instruction::execution::{
         BLAKE3_ABSORB_CV_OUT_DWORD, BLAKE3_ABSORB_MAX_BLOCKS, BLAKE3_ABSORB_SYSCALL_NUMBER,
         BLAKE3_BLOCK_BYTES, BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER,
-        DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-        KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
+        DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER,
+        FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER,
+        KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
     },
     logs::Log,
     memory::{
@@ -1047,7 +1048,10 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
             keep(cells, before, 12, ts + 1);
             keep(cells, before, 10, ts + 2);
         }
-        n if n == ECREC_SYSCALL_NUMBER => {
+        n if n == ECREC_SYSCALL_NUMBER
+            || n == FP381_SYSCALL_NUMBER
+            || n == FP2_381_SYSCALL_NUMBER =>
+        {
             keep(cells, before, 11, ts);
             keep(cells, before, 12, ts + 1);
             keep(cells, before, 10, ts + 2);
@@ -1162,6 +1166,15 @@ pub fn ecall_accesses(
             }
             for i in 0..4u64 {
                 access(state.wrapping_add(8 * i), 8, Some(ts + 1));
+            }
+        }
+        n if n == FP381_SYSCALL_NUMBER || n == FP2_381_SYSCALL_NUMBER => {
+            // X's words at T, Y's at T + 1, the result's at T + 2.
+            let words = if n == FP381_SYSCALL_NUMBER { 6u64 } else { 12 };
+            for (address, at) in [(r(11), ts), (r(12), ts + 1), (r(10), ts + 2)] {
+                for i in 0..words {
+                    access(address.wrapping_add(8 * i), 8, Some(at));
+                }
             }
         }
         n if n == HINT_SYSCALL_NUMBER => {

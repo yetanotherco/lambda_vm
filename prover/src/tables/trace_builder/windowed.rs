@@ -4106,6 +4106,7 @@ struct WordTails {
     copy: Vec<crate::tables::copy_w::CopyWordRow>,
     sha256: Vec<crate::tables::sha256::Operation>,
     arithmetic: super::arith_calls::ArithmeticRows,
+    field_calls: [Vec<crate::tables::fp381::Fp381Operation>; 2],
 }
 
 impl WordTails {
@@ -4122,6 +4123,7 @@ impl WordTails {
             mut copy,
             mut sha256,
             arithmetic,
+            field_calls,
         } = rows;
         self.load8.push(load8);
         self.store8.push(store8);
@@ -4133,6 +4135,9 @@ impl WordTails {
         self.copy.append(&mut copy);
         self.sha256.append(&mut sha256);
         self.arithmetic.append(arithmetic);
+        for (calls, mut incoming) in self.field_calls.iter_mut().zip(field_calls) {
+            calls.append(&mut incoming);
+        }
     }
 
     /// The rows not handed out, one list a family: the finish's.
@@ -4183,6 +4188,7 @@ impl WordTails {
             copy: self.copy,
             sha256: self.sha256,
             arithmetic: self.arithmetic,
+            field_calls: self.field_calls,
         }
     }
 
@@ -4197,6 +4203,11 @@ impl WordTails {
             + self.memw.heap_bytes()
             + super::vec_heap_bytes(&self.copy)
             + self.arithmetic.heap_bytes()
+            + self
+                .field_calls
+                .iter()
+                .map(super::vec_heap_bytes)
+                .sum::<usize>()
     }
 
     /// The bytes its largest single allocation takes: a window's list of one

@@ -12,7 +12,9 @@
 use super::super::{arith256, arith256_div, arith256_wide};
 use super::arith_calls::ArithmeticRows;
 use super::*;
-use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, CallTable};
+use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, CallTable, FIELD_CALL_MAX_ROWS};
+use crate::tables::fp381::{self, Fp381Operation};
+use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
 #[derive(Clone)]
@@ -256,6 +258,8 @@ struct P4Lists<'s> {
     /// The SHA-256 calls' records (the SHA256 tables' rows).
     sha256_ops: &'s [super::super::sha256::Operation],
     arithmetic: &'s ArithmeticRows,
+    /// The BLS12-381 field calls ([`super::WordRows::field_calls`]).
+    field_calls: [&'s [Fp381Operation]; 2],
     is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
@@ -349,6 +353,7 @@ fn count_bitwise(
         ecrec_ops,
         sha256_ops,
         arithmetic,
+        field_calls,
         is_wh_rows,
         max_rows,
         num_padding_rows,
@@ -568,7 +573,7 @@ fn count_bitwise(
     for part in copy_ops.parts() {
         collectors.push(Box::new(move |h| count_bitwise_from_copy(part, h)));
     }
-    for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "PADDING"]
+    for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "FIELD_CALLS", "PADDING"]
         .into_iter()
         .enumerate()
     {
@@ -587,6 +592,11 @@ fn count_bitwise(
         Box::new(|h| h.add_ops(&collect_bitwise_from_ecsm(&ecsm_ops.whole()))),
         Box::new(|h| h.add_ops(&collect_bitwise_from_hint(&hint_ops.whole()))),
         Box::new(|h| h.add_ops(&collect_bitwise_from_ecrec(&ecrec_ops.whole()))),
+        Box::new(|h| {
+            for op in field_calls.into_iter().flatten() {
+                h.add_ops(&fp381::bitwise_ops(op));
+            }
+        }),
         Box::new(|h| add_padding_byte_checks(h, num_padding_rows)),
     ]);
     // The SHA-256 tables' lookups (~1.7 k a call): a collector a block of
@@ -901,6 +911,7 @@ struct P4Shared {
     ecrec_ops: std::sync::Arc<BlockVec<ecrec::EcrecOperation>>,
     sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
     arithmetic: std::sync::Arc<ArithmeticRows>,
+    field_calls: [std::sync::Arc<Vec<Fp381Operation>>; 2],
     is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
@@ -935,6 +946,7 @@ impl P4Shared {
             ecrec_ops: &self.ecrec_ops,
             sha256_ops: &self.sha256_ops,
             arithmetic: &self.arithmetic,
+            field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
             is_wh_rows: &self.is_wh_rows,
             max_rows,
             num_padding_rows,
@@ -1349,6 +1361,7 @@ impl<'a> FinishPlan<'a> {
                 ecrec_ops: &ecrec_ops,
                 sha256_ops: &word_rows.sha256,
                 arithmetic: &word_rows.arithmetic,
+                field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                 is_wh_rows: &is_wh_rows,
                 max_rows,
                 num_padding_rows,
@@ -1553,6 +1566,15 @@ impl<'a> FinishPlan<'a> {
                 rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
             ),
         ]);
+        // Then the BLS12-381 field calls', each kind cut at its rows.
+        tables.extend(Field::ALL.map(|field| {
+            (
+                CallTable::of_field(field),
+                word_rows.field_calls[field.components() - 1]
+                    .len()
+                    .div_ceil(FIELD_CALL_MAX_ROWS),
+            )
+        }));
         let call_counts = crate::call_tables::stated_pairs(&tables);
         crate::call_tables::call_tables_under(skip.memory_format, &call_counts)?;
         if cpu_heights.len() != table_counts.cpu {
@@ -1803,6 +1825,7 @@ impl<'a> FinishPlan<'a> {
                     ecrec_ops: &ecrec_ops,
                     sha256_ops: &word_rows.sha256,
                     arithmetic: &word_rows.arithmetic,
+                    field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
                     is_wh_rows: &is_wh_rows,
                     max_rows,
                     num_padding_rows,
@@ -2452,7 +2475,7 @@ impl<'a> FinishPlan<'a> {
             page_run_log2: _,
         } = header;
         // The call tables: the SHA-256 calls' four kinds, each cut at its
-        // rows, then the arithmetic calls' three.
+        // rows, then the arithmetic calls' three, then the field calls' two.
         let mut call_tables = sha256_call_tables(&word_rows.sha256, pack);
         let rows = word_rows.arithmetic;
         for (kind, traces) in [
@@ -2488,6 +2511,8 @@ impl<'a> FinishPlan<'a> {
                 call_tables.push((kind, traces));
             }
         }
+        // Then the BLS12-381 field calls', from the walk's rows.
+        call_tables.extend(super::field_call_tables(&word_rows.field_calls, pack, form)?);
         let traces = Traces {
             cpus,
             bitwise,
@@ -2652,7 +2677,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 45] = [
+const FAMILIES: [(&str, usize); 47] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2699,6 +2724,14 @@ const FAMILIES: [(&str, usize); 45] = [
     (arith256::NAME, arith256::cols::NUM_COLUMNS),
     (arith256_wide::NAME, arith256_wide::cols::NUM_COLUMNS),
     (arith256_div::NAME, arith256_div::cols::NUM_COLUMNS),
+    (
+        fp381::name(Field::Fp),
+        fp381::Layout::of(Field::Fp).num_columns(),
+    ),
+    (
+        fp381::name(Field::Fp2),
+        fp381::Layout::of(Field::Fp2).num_columns(),
+    ),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -3148,6 +3181,7 @@ impl<'a> FinishPlan<'a> {
             ecrec_ops: Arc::new(ecrec_ops),
             sha256_ops: Arc::new(std::mem::take(&mut word_rows.sha256)),
             arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
+            field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
             is_wh_rows: Arc::new(is_wh_rows),
         };
 
@@ -3725,6 +3759,7 @@ impl<'a> FinishPlan<'a> {
                 copy: _,
                 sha256: _,
                 arithmetic: _,
+                field_calls: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3835,7 +3870,6 @@ impl<'a> FinishPlan<'a> {
                 packed_if(pack, cpu32::generate_cpu32_trace_as(ops, form))
             },
         )?);
-
         // The call tables: the SHA-256 calls' four kinds, each table a unit.
         units.extend(sha256_units(&shared.sha256_ops, pack));
         units.extend(arithmetic_units(
@@ -3859,6 +3893,30 @@ impl<'a> FinishPlan<'a> {
             (pack, form),
             arith256_div::try_generate_arith256_div_trace_as,
         )?);
+        // Then the BLS12-381 field calls' two kinds, each job one cut.
+        for (field, ops) in Field::ALL.into_iter().zip(&shared.field_calls) {
+            units.extend(chunked_units(
+                family(fp381::name(field)),
+                ops.len(),
+                FIELD_CALL_MAX_ROWS,
+                0,
+                false,
+                true,
+                |start, end| {
+                    let ops = Arc::clone(ops);
+                    Box::new(move || {
+                        fp381::try_generate_fp381_trace_as(
+                            field,
+                            &ops[start..end],
+                            rows_of(end - start),
+                            form,
+                        )
+                        .map(|table| packed_if(pack, table))
+                        .map_err(Error::Prover)
+                    })
+                },
+            )?);
+        }
 
         // The units are the tables the header counted, or the build is refused.
         check_units(

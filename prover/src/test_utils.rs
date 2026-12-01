@@ -1322,6 +1322,21 @@ pub fn create_arith256_div_air(
     )
 }
 
+/// The AIR of a BLS12-381 field-call table: FP381 or FP2_381.
+pub fn create_fp381_air(
+    proof_options: &ProofOptions,
+    field: executor::fp381::Field,
+) -> ConcreteVmAir<crate::tables::fp381::Fp381Constraints> {
+    build_air(
+        crate::tables::fp381::Layout::of(field).num_columns(),
+        crate::tables::fp381::bus_interactions(field),
+        proof_options,
+        1,
+        crate::tables::fp381::Fp381Constraints { field },
+        crate::tables::fp381::name(field),
+    )
+}
+
 pub fn create_ecrec_w_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::ecrec_w::EcrecWordConstraints> {
