@@ -1991,12 +1991,18 @@ impl WlfmBuild {
         self.narrow_commit.clone()
     }
 
+    /// Release the prepared commitments and the columns or packed stores
+    /// they hold. This part of teardown may release both host and card memory.
+    pub(super) fn release_prepared_stacks(&mut self) {
+        self.stacks = WlfmStacks::empty(self.artifacts.family);
+    }
+
     /// The prover's half let go: the prepared stacks (their columns and
     /// commitments), the held chip prefixes and the proof's table layouts.
     /// The artifacts stay, for the level above and the verifier (a digested
     /// level's without its columns).
     pub fn release_prover_half(&mut self) {
-        self.stacks = WlfmStacks::empty(self.artifacts.family);
+        self.release_prepared_stacks();
         self.chip_prefixes = Vec::new();
         self.prove_layouts = None;
         // A digested level's columns are its prover's alone: the level above

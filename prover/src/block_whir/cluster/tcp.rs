@@ -100,6 +100,14 @@ const OWN_LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES";
 /// beside the join's prove, instead of after it. Every check still ends
 /// before a leaf's points are read. The same join, the same file.
 const LEAF_CHECKS_BESIDE_JOIN: &str = "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN";
+/// Opt-in (`=1`): deliver the worker proof to the socket and the local
+/// proof to the streamed join before releasing their leaf levels.
+const LEAF_PROOF_FIRST: &str = "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST";
+/// Opt-in (`=1`): keep the join level through publication.
+pub(crate) const PUBLISH_FIRST: &str = "LAMBDA_VM_CLUSTER_PUBLISH_FIRST";
+/// Opt-in (`=1`, with leaf pieces): read the proof after the fill when all
+/// of the leaf's pieces landed on their own.
+const JOIN_PROOFS_AFTER_FILL: &str = "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL";
 /// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
 /// program, prebuild) starts once Assign is out and its prepared roots exist,
 /// as a worker's does at Assign, instead of at Bind. Needs
@@ -568,7 +576,12 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     executor::vm::engine::AOT_KNOB,
     PREPARED_ON_OWN_CARD,
     COUNTS_AT_FINISH,
+    // Optional suffix. Disabled words leave the original Start payload intact.
+    LEAF_PROOF_FIRST,
+    PUBLISH_FIRST,
+    JOIN_PROOFS_AFTER_FILL,
 ];
+const REQUIRED_BUILD_SETTINGS: usize = BUILD_SETTINGS.len() - 3;
 
 thread_local! {
     static SETTINGS: RefCell<Option<Arc<[Option<String>]>>> = const { RefCell::new(None) };
@@ -579,7 +592,7 @@ pub(crate) fn setting(name: &str) -> Option<String> {
         if let Some(settings) = slot.borrow().as_ref()
             && let Some(index) = BUILD_SETTINGS.iter().position(|&key| key == name)
         {
-            return settings[index].clone();
+            return settings.get(index).cloned().flatten();
         }
         std::env::var(name).ok()
     })
@@ -1282,6 +1295,14 @@ impl<'a> Coordinator<'a> {
             .position(|&name| name == "LAMBDA_VM_BLOCK_WALKERS")
             .unwrap();
         settings[walkers] = Some(block_walkers()?.to_string());
+        for value in &mut settings[REQUIRED_BUILD_SETTINGS..] {
+            if value.as_deref() != Some("1") {
+                *value = None;
+            }
+        }
+        while settings.len() > REQUIRED_BUILD_SETTINGS && settings.last() == Some(&None) {
+            settings.pop();
+        }
         if let Some(cuts) = &topology.cuts {
             range::validate_cuts(
                 cuts,
@@ -1450,12 +1471,13 @@ enum Slot {
 }
 
 /// The statement, its leaf map, the join's (or one leaf's) proof and each
-/// leaf's points (none for one leaf).
+/// leaf's points (none for one leaf), with a retained join level when opted in.
 type RangeLevels = (
     OwnedBlockStatement,
     Option<LeafMap>,
     WlfmProof,
     cluster_levels::LeafPoints,
+    Option<cluster_levels::JoinLevel>,
 );
 
 enum Proved {
@@ -1609,6 +1631,7 @@ fn open_owner<H: multilinear::whir_hash::WhirHash>(
 ) -> Result<Vec<(usize, Parts)>, Error> {
     let refusals_before = multilinear::gpu::room_turn_refusals();
     let opened = Mutex::new(std::collections::BTreeMap::new());
+    let mut tail = multilinear_block::OpeningTail::default();
     let groups = BlockCommitted::open_replica_groups::<H, _>(
         owned,
         config,
@@ -1633,8 +1656,10 @@ fn open_owner<H: multilinear::whir_hash::WhirHash>(
                 );
             }
         },
+        clock.sample().is_some().then_some(&mut tail),
     )
     .map_err(|e| fail(format_args!("owner openings: {e:?}")))?;
+    let returned = tail.since(None);
     let opened = opened.into_inner().unwrap();
     for (group, _, stamps) in &groups {
         if let Some(&end) = opened.get(group) {
@@ -1653,9 +1678,20 @@ fn open_owner<H: multilinear::whir_hash::WhirHash>(
         .unwrap_or(0);
     let budget = multilinear::gpu::reserve_budget();
     let refusals = multilinear::gpu::room_turn_refusals().saturating_sub(refusals_before);
+    let joins = tail
+        .driver_joins
+        .iter()
+        .map(|seconds| format!("{seconds:.6}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let joins = if joins.is_empty() { "none" } else { &joins };
+    let (callback, prepared_drop, group_release) = tail.last_group_times();
     clock.mark_with("owner-groups", format_args!(
-        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget}",
+        " groups={} lane-done={lane_done} overlaps={overlaps} refusals={refusals} ledger-peak={peak} budget={budget} tail={returned:.6} callback={callback:.6} tail-prepared-drop={prepared_drop:.6} tail-group-release={group_release:.6} tail-driver={:.6} tail-driver-joins={joins} tail-worker-join={:.6} tail-collector-join={:.6} tail-scope={:.6} tail-return={:.6} tail-memory-log={:.6} tail-assemble={:.6} tail-spill-drop={:.6} tail-table-drop={:.6}",
         groups.len(),
+        tail.driver, tail.worker_join, tail.collector_join,
+        tail.scope, tail.records, tail.memory_log, tail.assemble, tail.spill_drop, tail.table_drop,
+
     ));
     Ok(groups
         .into_iter()
@@ -2053,7 +2089,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
             let deliver = |group, parts| {
                 if let Some(tx) = leaf_groups {
-                    let _ = tx.send((group, parts));
+                    tx.send((group, parts));
                 }
             };
             let groups = open_owner::<H>(
@@ -2068,8 +2104,18 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             )?;
             if leaf_groups.is_none() {
                 replies.extend(groups.into_iter().map(|(group, parts)| reply(group, parts)));
+                clock.mark("base-openings-end");
+            } else {
+                clock.mark("base-openings-end");
+                // The results were already delivered by the callbacks.
+                // The unused return values still have their own allocations.
+                let start = Instant::now();
+                drop(groups);
+                clock.mark_with(
+                    "opened-parts-dropped",
+                    format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
+                );
             }
-            clock.mark("base-openings-end");
             return Ok(replies);
         }
         for (group, committed) in local_owned.into_iter().flatten() {
@@ -2107,7 +2153,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 .map_err(|e| fail(format_args!("coordinator group {group}: {e:?}")))?;
             clock.opened(group, opened);
             if let Some(tx) = leaf_groups {
-                let _ = tx.send((group, parts));
+                tx.send((group, parts));
             } else {
                 replies.push(reply(group, parts));
             }
@@ -2155,6 +2201,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             clock.mark("leaf-plan-done");
             Ok(plan)
         };
+        let mut join_level = None;
         let (proof, points) = open_levels(
             coordinator,
             derive_plan,
@@ -2164,8 +2211,15 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             early_deadline,
             |tx| open_local(local_post, Some(&tx)).map(drop),
             own_leaf,
+            &mut join_level,
         )?;
-        return Ok(Proved::Levels((statement.to_owned(), map, proof, points)));
+        return Ok(Proved::Levels((
+            statement.to_owned(),
+            map,
+            proof,
+            points,
+            join_level,
+        )));
     }
     let open = Phase {
         name: "open",
@@ -2326,7 +2380,22 @@ fn finish_peers(coordinator: &Coordinator<'_>) {
     clock.mark("finish-done");
 }
 
-type LeafGroups = mpsc::Sender<(usize, Parts)>;
+struct LeafGroups {
+    tx: mpsc::Sender<(usize, Parts)>,
+    clock: Clock,
+}
+
+impl LeafGroups {
+    fn send(&self, group: (usize, Parts)) {
+        let _ = self.tx.send(group);
+    }
+}
+
+impl Drop for LeafGroups {
+    fn drop(&mut self) {
+        self.clock.mark("leaf-group-sender-closing");
+    }
+}
 
 fn range_leaf_inputs(
     derive: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send,
@@ -2338,7 +2407,8 @@ fn range_leaf_inputs(
 ) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
     let stream = setting(STREAM_LEAF).as_deref() != Some("0");
     let validate_beside = setting(VALIDATE_BESIDE).as_deref() != Some("0");
-    let (tx, rx) = mpsc::channel::<(usize, Parts)>();
+    let (tx, rx) = mpsc::channel();
+    let tx = LeafGroups { tx, clock };
     let build = move |assigned: Option<(WhirBlockPlan, usize, Fill<'_>)>| {
         let (plan, leaf, fill) = match assigned {
             Some(early) => early,
@@ -2356,6 +2426,7 @@ fn range_leaf_inputs(
         let mut index = 0;
         let ordered = std::iter::from_fn(|| {
             let Some((group, parts)) = groups.next() else {
+                clock.mark("leaf-group-channel-closed");
                 return (index < expected.len()).then(|| {
                     index = expected.len();
                     Err("missing base group opening".into())
@@ -2367,6 +2438,9 @@ fn range_leaf_inputs(
                 return Some(Err(
                     "base group openings disagree with the leaf assignment".into()
                 ));
+            }
+            if index == expected.len() {
+                clock.mark("leaf-last-group");
             }
             Some(
                 group_arena_words(
@@ -2695,6 +2769,7 @@ fn build_join_from_artifacts(
     pieces: bool,
     local_free: Option<mpsc::Receiver<()>>,
     checks_beside: bool,
+    defer_proofs: bool,
 ) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
@@ -2737,7 +2812,7 @@ fn build_join_from_artifacts(
         Some(bounds.join),
         clock,
         setting(VALIDATE_BESIDE).as_deref() != Some("0"),
-        proofs.map(|proofs| (proofs, pieces)),
+        proofs.map(|proofs| (proofs, pieces, defer_proofs)),
     )
     .map_err(fail)?;
     // In pieces, the join is proved here once its execution is filled: the
@@ -2775,6 +2850,7 @@ fn open_levels(
     early_deadline: Option<Instant>,
     open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
     own_leaf: Option<Assigned<'_>>,
+    retained: &mut Option<cluster_levels::JoinLevel>,
 ) -> Result<(WlfmProof, cluster_levels::LeafPoints), Error> {
     let clock = coordinator.clock;
     let local = coordinator.peers.len();
@@ -2806,9 +2882,11 @@ fn open_levels(
     let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
     let leaf_pieces = stream_join && setting(LEAF_PIECES).as_deref() == Some("1");
     let own_pieces = leaf_pieces && setting(OWN_LEAF_PIECES).as_deref() == Some("1");
+    let proof_first = setting(LEAF_PROOF_FIRST).as_deref() == Some("1");
+    let defer_proofs = setting(JOIN_PROOFS_AFTER_FILL).as_deref() == Some("1");
     let checks_beside = leaf_pieces && setting(LEAF_CHECKS_BESIDE_JOIN).as_deref() == Some("1");
     let (free_tx, free_rx) = mpsc::channel::<()>();
-    let (free_tx, free_rx) = if own_pieces {
+    let (free_tx, free_rx) = if leaf_pieces && (own_pieces || proof_first) {
         (Some(free_tx), Some(free_rx))
     } else {
         (None, None)
@@ -2838,6 +2916,7 @@ fn open_levels(
                         leaf_pieces,
                         free_rx,
                         checks_beside,
+                        defer_proofs,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
@@ -2873,6 +2952,13 @@ fn open_levels(
                         }
                     }
                 });
+                let mut deliver = |_: &WlfmChild, proof| {
+                    if let Some(tx) = &local_proofs {
+                        clock.mark("leaf-received-local");
+                        let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
+                    }
+                    Ok(())
+                };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
                     &plan,
                     local_leaf,
@@ -2896,21 +2982,24 @@ fn open_levels(
                     own_sink
                         .as_ref()
                         .map(|sink| sink as cluster_levels::LeafSink<'_>),
+                    (proof_first && local_proofs.is_some())
+                        .then_some(&mut deliver as cluster_levels::LeafProofSink<'_>),
                 );
                 if let Some(free) = free_tx {
                     let _ = free.send(());
                 }
-                proved
-                    .map(|leaf| {
-                        if let Some(tx) = local_proofs {
-                            clock.mark("leaf-received-local");
-                            let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, leaf.1));
-                            Local::Streamed
-                        } else {
-                            Local::Leaf(Box::new(leaf))
-                        }
-                    })
-                    .map_err(fail)
+                let (child, proof) = proved.map_err(fail)?;
+                if local_proofs.is_some() {
+                    if let Some(proof) = proof {
+                        deliver(&child, proof).map_err(fail)?;
+                    }
+                    Ok::<_, Error>(Local::Streamed)
+                } else {
+                    Ok(Local::Leaf(Box::new((
+                        child,
+                        proof.expect("local leaf proof"),
+                    ))))
+                }
             }?;
             clock.mark("wait-leaf-relay");
             Ok::<_, Error>((plan, proof))
@@ -3055,7 +3144,7 @@ fn open_levels(
         Local::Closed(proof) => return Ok((proof, Vec::new())),
         Local::Streamed => {
             let (_, join) = built_join.ok_or_else(|| fail("missing early join"))?;
-            return join.prove_streamed(clock).map_err(fail);
+            return join.prove_streamed(clock, retained).map_err(fail);
         }
         Local::Leaf(local) => local,
     };
@@ -3064,7 +3153,9 @@ fn open_levels(
         Ok(proof)
     })?;
     if let Some((children, level)) = built_join {
-        return level.prove_whole(&children, proofs, clock).map_err(fail);
+        return level
+            .prove_whole(&children, proofs, clock, retained)
+            .map_err(fail);
     }
     let rounds = level_rounds(&plan);
     let layout = plan.child_layout();
@@ -3089,8 +3180,16 @@ fn open_levels(
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
     let leaves = children.into_iter().zip(proofs).collect();
-    cluster_levels::prove_join_staged(&layout, rounds, leaves, last, Some(bounds.join), clock)
-        .map_err(fail)
+    cluster_levels::prove_join_staged(
+        &layout,
+        rounds,
+        leaves,
+        last,
+        Some(bounds.join),
+        clock,
+        retained,
+    )
+    .map_err(fail)
 }
 
 /// The frame kinds a worker's range counts may arrive in: the compact kind
@@ -3545,10 +3644,10 @@ impl Worker<'_> {
                 let challenges = bind.challenges;
                 let deliver = |group, parts| {
                     if let Some(tx) = &leaf_groups {
-                        let _ = tx.send((group, worker_group_parts(parts)));
+                        tx.send((group, worker_group_parts(parts)));
                     }
                 };
-                multilinear::gpu::on_indexed_card(card, false, move || {
+                let groups = multilinear::gpu::on_indexed_card(card, false, move || {
                     open_owner::<H>(
                         owned,
                         config,
@@ -3560,9 +3659,17 @@ impl Worker<'_> {
                         Some(&deliver),
                     )
                 })?;
+                let start = Instant::now();
+                drop(groups);
+                self.clock.mark_with(
+                    "opened-parts-dropped",
+                    format_args!(" seconds={:.6}", start.elapsed().as_secs_f64()),
+                );
                 self.clock.mark("base-openings-end");
                 return Ok(());
             }
+            let mut delivered = None;
+            let mut delivered_groups = 0;
             for (
                 committed,
                 prepared,
@@ -3614,7 +3721,11 @@ impl Worker<'_> {
                 let parts = worker_group_parts(parts);
                 if level_inputs.is_some() {
                     if let Some(tx) = &leaf_groups {
-                        let _ = tx.send((group, parts));
+                        tx.send((group, parts));
+                        if let Some(stamp) = self.clock.sample() {
+                            delivered = Some(stamp);
+                            delivered_groups += 1;
+                        }
                     }
                     continue;
                 }
@@ -3631,6 +3742,15 @@ impl Worker<'_> {
                         },
                     )
                     .map_err(fail)?;
+            }
+            if let Some(last) = delivered {
+                self.clock.mark_with(
+                    "owner-groups",
+                    format_args!(
+                        " groups={delivered_groups} tail={:.6} mode=individual",
+                        last.elapsed()
+                    ),
+                );
             }
             self.clock.mark("base-openings-end");
             Ok::<_, Error>(())
@@ -3682,12 +3802,47 @@ impl Worker<'_> {
             #[cfg(not(test))]
             let skip_proof = false;
             // In pieces ([`LEAF_PIECES`]): the leg's pieces go out on a thread of
-            // their own as the prove opens its groups, then the proof, before
-            // the level is let go.
+            // their own as the prove opens its groups, followed by the proof.
+            // With proof-first, wait for the proof write before releasing the level.
             let pieces = early_join && setting(LEAF_PIECES).as_deref() == Some("1");
             let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
+            let send_proof = |child: &WlfmChild, proof| -> Result<(), Error> {
+                self.clock.mark("leaf-send-start");
+                if early_join {
+                    self.socket.send(
+                        deadline,
+                        self.attempt,
+                        Kind::Leaf,
+                        &LeafProofReply {
+                            plan: bind.digest,
+                            proof: LeafProofBytes::of(proof),
+                        },
+                    )
+                } else {
+                    self.socket.send(
+                        deadline,
+                        self.attempt,
+                        Kind::Leaf,
+                        &LeafReply {
+                            plan: bind.digest,
+                            artifacts: faulted_shapes(
+                                LeafArtifacts::from_build(&child.artifacts),
+                                level_rounds(&plan),
+                                child.artifacts.bound,
+                            )
+                            .map_err(fail)?,
+                            proof: LeafProofBytes::of(proof),
+                        },
+                    )
+                }
+                .map_err(fail)?;
+                self.clock.mark("leaf-sent");
+                Ok(())
+            };
+            let proof_first = setting(LEAF_PROOF_FIRST).as_deref() == Some("1");
             let (child, proof, proof_sent) = std::thread::scope(|scope| {
                 let (out_tx, out_rx) = mpsc::channel::<cluster_levels::LeafOut>();
+                let (sent_tx, sent_rx) = mpsc::channel();
                 let sender = pieces.then(|| {
                     let plan = bind.digest;
                     // The forwarded settings (the leaf's encoding) live on this
@@ -3717,9 +3872,6 @@ impl Worker<'_> {
                                     }
                                 }
                                 cluster_levels::LeafOut::Proof(proof) => {
-                                    if skip_proof {
-                                        continue;
-                                    }
                                     // A proof that is not the one its pieces
                                     // came from: one answer moved.
                                     #[cfg(test)]
@@ -3743,18 +3895,38 @@ impl Worker<'_> {
                                         )
                                         .map_err(fail)?;
                                     clock.mark("leaf-sent");
+                                    sent = true;
+                                    let _ = sent_tx.send(());
                                     eprintln!(
                                         "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
                                     );
-                                    sent = true;
                                 }
                             }
                         }
                         Ok(sent)
                     })
                 });
-                let sink = move |out: cluster_levels::LeafOut| {
+                let sink = |out: cluster_levels::LeafOut| {
                     let _ = out_tx.send(out);
+                };
+                let mut whole_proof_sent = false;
+                let mut deliver = |child: &WlfmChild, proof| {
+                    if skip_proof {
+                        return Ok(());
+                    }
+                    if pieces {
+                        out_tx
+                            .send(cluster_levels::LeafOut::Proof(Box::new(proof)))
+                            .map_err(|_| "leaf piece sender stopped")?;
+                        if proof_first {
+                            sent_rx.recv().map_err(|_| "the leaf proof was not sent")?;
+                        }
+                        Ok(())
+                    } else {
+                        send_proof(child, proof).map_err(|e| e.to_string())?;
+                        whole_proof_sent = true;
+                        Ok(())
+                    }
                 };
                 let proved = cluster_levels::prove_leaf_with_artifacts(
                     &plan,
@@ -3811,9 +3983,11 @@ impl Worker<'_> {
                         Ok(())
                     },
                     pieces.then_some(&sink as cluster_levels::LeafSink<'_>),
+                    (pieces || proof_first)
+                        .then_some(&mut deliver as cluster_levels::LeafProofSink<'_>),
                 )
                 .map_err(fail);
-                drop(sink);
+                drop(out_tx);
                 let sent = match sender {
                     Some(sender) => sender
                         .join()
@@ -3821,39 +3995,13 @@ impl Worker<'_> {
                     None => false,
                 };
                 let (child, proof) = proved?;
-                Ok::<_, Error>((child, proof, sent))
+                Ok::<_, Error>((child, proof, whole_proof_sent || sent))
             })?;
-            if !skip_proof && !proof_sent {
-                self.clock.mark("leaf-send-start");
-                if early_join {
-                    self.socket.send(
-                        deadline,
-                        self.attempt,
-                        Kind::Leaf,
-                        &LeafProofReply {
-                            plan: bind.digest,
-                            proof: LeafProofBytes::of(proof),
-                        },
-                    )
-                } else {
-                    self.socket.send(
-                        deadline,
-                        self.attempt,
-                        Kind::Leaf,
-                        &LeafReply {
-                            plan: bind.digest,
-                            artifacts: faulted_shapes(
-                                LeafArtifacts::from_build(&child.artifacts),
-                                level_rounds(&plan),
-                                child.artifacts.bound,
-                            )
-                            .map_err(fail)?,
-                            proof: LeafProofBytes::of(proof),
-                        },
-                    )
-                }
-                .map_err(fail)?;
-                self.clock.mark("leaf-sent");
+            if !skip_proof
+                && !proof_sent
+                && let Some(proof) = proof
+            {
+                send_proof(&child, proof)?;
             }
             #[cfg(test)]
             if fault_is("early-proof-first") {
@@ -5857,7 +6005,7 @@ fn receive_start(
     clock: Clock,
 ) -> Result<(Start, usize, Vec<u8>, Vec<u8>), Error> {
     let start: Start = wire::decode(bytes).map_err(fail)?;
-    if start.settings.len() != BUILD_SETTINGS.len() {
+    if !(REQUIRED_BUILD_SETTINGS..=BUILD_SETTINGS.len()).contains(&start.settings.len()) {
         return Err(fail("invalid build settings"));
     }
     let options = &start.options;

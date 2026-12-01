@@ -205,7 +205,7 @@ fn prove_runs(
     for number in 1..=runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
-        let shipment = if cuts.is_some() {
+        let mut shipment = if cuts.is_some() {
             prove_cluster_block_levels_unchecked(elf, input, options, family, topology)?
         } else {
             prove_replica_levels_unchecked(elf, input, options, family, Some(topology))?
@@ -223,6 +223,7 @@ fn prove_runs(
             )
         );
         clock.mark("PUBLISHED");
+        shipment.release_join_level();
 
         clock.mark("file-check-start");
         let check_start = Instant::now();
@@ -654,6 +655,8 @@ mod tests {
             /// This run's published file and its local replacement are
             /// both refused.
             Replacement(usize),
+            /// A worker's proof disagrees with its already-landed pieces.
+            Leaf,
         }
 
         #[derive(Default)]
@@ -787,7 +790,11 @@ mod tests {
                 ])
                 .env("LAMBDA_VM_TEST_REPEAT_TOPOLOGY", &path)
                 .env("LAMBDA_VM_CARDS", "0")
-                .env("RAYON_NUM_THREADS", "2");
+                .env("RAYON_NUM_THREADS", "2")
+                .env_remove("LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST");
+            if let Refusal::Leaf = refusal {
+                worker.env("LAMBDA_VM_CLUSTER_TEST_FAULT", "leaf-proof-altered");
+            }
             let worker_log = dir.join("worker.log");
             if lambda_vm_prover::security_posture::TEST_POSTURE {
                 // Keep the two processes' writes to stderr from interleaving
@@ -797,7 +804,7 @@ mod tests {
             let mut child = worker.spawn().unwrap();
             let runs = repetitions(&["--runs".into(), "2".into()], "--runs").unwrap();
             PROBE.with_borrow_mut(|probe| match refusal {
-                Refusal::None => {}
+                Refusal::None | Refusal::Leaf => {}
                 Refusal::Shipment(number) => probe.refuse = Some(number),
                 Refusal::Replacement(number) => {
                     probe.refuse = Some(number);
@@ -812,6 +819,18 @@ mod tests {
             let status = child.wait().unwrap();
             if lambda_vm_prover::security_posture::TEST_POSTURE {
                 eprint!("{}", fs::read_to_string(worker_log).unwrap());
+            }
+
+            if let Refusal::Leaf = refusal {
+                let error = result.expect_err("the altered leaf must fail before publication");
+                assert!(
+                    error.to_string().contains("disagrees with its proof"),
+                    "{error}"
+                );
+                assert!(probe.published.is_empty());
+                assert!(!output.exists());
+                fs::remove_dir_all(dir).unwrap();
+                return;
             }
 
             if let Refusal::Replacement(number) = refusal {
@@ -892,7 +911,7 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order() {
-            stage_order(false, Tail::Off);
+            stage_order(false, Tail::Off, false);
         }
 
         /// Every overhead cut on: prepared roots beside the last commits, the
@@ -901,7 +920,7 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order_with_every_cut() {
-            stage_order(true, Tail::Off);
+            stage_order(true, Tail::Off, false);
         }
 
         /// Every cut and the coordinator's tail words on: its commit chain
@@ -912,7 +931,7 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order_with_the_tail_words() {
-            stage_order(true, Tail::All);
+            stage_order(true, Tail::All, false);
         }
 
         /// As above with the counts added on the coordinator's own thread,
@@ -921,7 +940,27 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order_with_the_counts_after_assign() {
-            stage_order(true, Tail::CountsAfterAssign);
+            stage_order(true, Tail::CountsAfterAssign, false);
+        }
+
+        #[test]
+        #[cfg(not(feature = "cuda"))]
+        #[ignore = "runs the full TCP range proofs on the host"]
+        fn both_range_roles_log_their_stages_with_early_proof_and_publication() {
+            stage_order(true, Tail::Off, true);
+        }
+
+        #[test]
+        #[ignore = "faulted TCP worker and join proof before publication"]
+        fn an_altered_deferred_leaf_never_publishes() {
+            for word in [
+                "LAMBDA_VM_CLUSTER_EARLY_JOIN",
+                "LAMBDA_VM_CLUSTER_LEAF_PIECES",
+                "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL",
+            ] {
+                assert_eq!(std::env::var(word).as_deref(), Ok("1"), "set {word}=1");
+            }
+            compare_runs(&[2], Refusal::Leaf);
         }
 
         /// The coordinator's scheduling words between its build and the seal.
@@ -939,7 +978,7 @@ mod tests {
         }
 
         #[cfg(not(feature = "cuda"))]
-        fn stage_order(cuts: bool, tail: Tail) {
+        fn stage_order(cuts: bool, tail: Tail, drops: bool) {
             use lambda_vm_prover::block_whir::cluster_tcp::EARLY_JOIN_ENV;
             use std::collections::BTreeMap;
 
@@ -947,6 +986,8 @@ mod tests {
                 std::hint::black_box(lambda_vm_prover::security_posture::TEST_POSTURE),
                 "run this test in the prover lib-test binary with test-security"
             );
+            let counts_at_finish =
+                std::env::var("LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH").as_deref() == Ok("1");
             let knobs = [
                 "LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE",
                 "LAMBDA_VM_CLUSTER_LEAF_AT_BIND",
@@ -964,6 +1005,10 @@ mod tests {
                 .env("LAMBDA_VM_FIXED_TRACE_HASH", "1")
                 .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
                 .env_remove("LAMBDA_VM_CLUSTER_EARLY_BIND")
+                .env(
+                    "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH",
+                    if counts_at_finish { "1" } else { "0" },
+                )
                 .env("RAYON_NUM_THREADS", "4");
             for knob in [
                 "LAMBDA_VM_CLUSTER_OWNER_GROUPS",
@@ -980,6 +1025,22 @@ mod tests {
                     command.env(knob, "1");
                 } else {
                     command.env_remove(knob);
+                }
+            }
+            for word in [
+                "LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST",
+                "LAMBDA_VM_CLUSTER_PUBLISH_FIRST",
+                "LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL",
+                "LAMBDA_VM_CLUSTER_LEAF_PIECES",
+                "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES",
+                "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN",
+                "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY",
+                "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT",
+            ] {
+                if drops {
+                    command.env(word, "1");
+                } else {
+                    command.env_remove(word);
                 }
             }
             let tail_words = [
@@ -1010,6 +1071,17 @@ mod tests {
                 String::from_utf8_lossy(&output.stdout)
             );
 
+            if std::env::var_os("LAMBDA_VM_CLUSTER_TEST_LOGS").is_some() {
+                eprint!("{stderr}");
+            }
+
+            if drops {
+                let bytes_logged = stderr.lines().filter(|line| {
+                    line.starts_with("CLUSTER TCP: worker 0 leaf: ")
+                        && line.contains(" bytes, then the whole proof ")
+                });
+                assert_eq!(bytes_logged.count(), 2, "{stderr}");
+            }
             let mut lines = stderr.lines();
             for prefix in [
                 "CLUSTER PROVE RUN 1 PUBLISHED WALL ",
@@ -1168,10 +1240,28 @@ mod tests {
                         "input-sent-W0",
                         "stream-closed-received-W0",
                         "range-ready-received-W0",
-                        "range-counts-received-W0",
                         "range-readers-done",
                     ],
                 );
+                if counts_at_finish {
+                    order(
+                        c,
+                        &[
+                            "input-sent-W0",
+                            "range-counts-received-W0",
+                            "range-ready-received-W0",
+                        ],
+                    );
+                } else {
+                    order(
+                        c,
+                        &[
+                            "range-ready-received-W0",
+                            "range-counts-received-W0",
+                            "range-readers-done",
+                        ],
+                    );
+                }
                 order(c, &["bind-sent-W0", "leaf-plan-done"]);
                 order(
                     c,
@@ -1322,9 +1412,11 @@ mod tests {
                         "wait-finish-W0",
                         "finish-received-W0",
                         "finish-done",
-                        "join-prove-start",
                     ],
                 );
+                if !drops {
+                    order(c, &["finish-done", "join-prove-start"]);
+                }
                 order(
                     c,
                     &[
@@ -1335,6 +1427,7 @@ mod tests {
                         "join-build-end",
                         "join-prove-start",
                         "join-prove-end",
+                        "file-encode-start",
                         "inner-encode-done",
                         "outer-encode-done",
                         "PUBLISHED",
@@ -1342,6 +1435,47 @@ mod tests {
                         "file-check-end",
                     ],
                 );
+                order(
+                    c,
+                    &["join-leaves-checked", "file-encode-start", "PUBLISHED"],
+                );
+                if drops {
+                    order(c, &["PUBLISHED", "join-level-dropped", "file-check-start"]);
+                    order(
+                        c,
+                        &[
+                            "leaf-prove-end",
+                            "leaf-received-local",
+                            "leaf-level-dropped",
+                            "join-local-card-free",
+                            "join-prove-start",
+                        ],
+                    );
+                    order(
+                        w,
+                        &[
+                            "leaf-prove-end",
+                            "leaf-sent",
+                            "leaf-level-dropped",
+                            "opened-all-sent",
+                        ],
+                    );
+                    for stage in ["join-proof-read-0", "join-proof-read-1"] {
+                        order(c, &["join-fill-done", stage, "join-leaves-checked"]);
+                    }
+                } else {
+                    order(
+                        c,
+                        &["join-prove-end", "join-level-dropped", "file-encode-start"],
+                    );
+                    order(w, &["leaf-prove-end", "leaf-level-dropped", "leaf-sent"]);
+                    if cuts {
+                        order(c, &["leaf-level-dropped", "leaf-received-local"]);
+                    }
+                    for stage in ["join-proof-read-0", "join-proof-read-1"] {
+                        order(c, &[stage, "join-fill-done"]);
+                    }
+                }
                 order(
                     w,
                     &[
@@ -1354,7 +1488,6 @@ mod tests {
                         "execute-range-done",
                         "range-build-done",
                         "range-ready-sent",
-                        "range-counts-sent",
                         // Each group labelled by owner: every commit and
                         // receipt before Assign.
                         "final-commits-done",
@@ -1377,6 +1510,27 @@ mod tests {
                         "range-build-done",
                     ],
                 );
+                if counts_at_finish {
+                    order(
+                        w,
+                        &[
+                            "execute-start",
+                            "range-counts-early-sent",
+                            "range-build-done",
+                        ],
+                    );
+                    assert!(!w.contains_key("range-counts-sent"), "{w:?}");
+                } else {
+                    order(
+                        w,
+                        &[
+                            "range-ready-sent",
+                            "range-counts-sent",
+                            "final-commits-done",
+                        ],
+                    );
+                    assert!(!w.contains_key("range-counts-early-sent"), "{w:?}");
+                }
                 if cuts {
                     order(
                         w,
@@ -1398,6 +1552,45 @@ mod tests {
                 );
                 for stages in [c, w] {
                     order(stages, &leaf);
+                    order(
+                        stages,
+                        &["base-openings-start", "owner-groups", "base-openings-end"],
+                    );
+                    order(
+                        stages,
+                        &[
+                            "base-openings-end",
+                            "leaf-group-sender-closing",
+                            "leaf-group-channel-closed",
+                        ],
+                    );
+                    order(
+                        stages,
+                        &[
+                            "leaf-last-group",
+                            "leaf-group-channel-closed",
+                            "leaf-stream-done",
+                            "leaf-arena-done",
+                        ],
+                    );
+                    order(
+                        stages,
+                        &[
+                            "leaf-arena-done",
+                            "leaf-card-request",
+                            "leaf-card-acquired",
+                            "leaf-build-done",
+                        ],
+                    );
+                    order(
+                        stages,
+                        &[
+                            "leaf-last-group",
+                            "leaf-stream-filled",
+                            "leaf-group-channel-closed",
+                        ],
+                    );
+                    order(stages, &["leaf-prove-end", "leaf-level-dropped"]);
                     for stage in ["leaf-validate-done", "leaf-prebuild-done"] {
                         order(stages, &["leaf-compile-done", stage, "leaf-prepare-done"]);
                     }
@@ -1412,32 +1605,54 @@ mod tests {
                     for stage in ["wait-index-base", "index-base-received"] {
                         assert!(!stages.contains_key(stage), "{stage}: {stages:?}");
                     }
+                    order(
+                        stages,
+                        &[
+                            "owner-groups",
+                            "opened-parts-dropped",
+                            "leaf-group-sender-closing",
+                        ],
+                    );
                     let groups: Vec<_> = stages
                         .keys()
                         .filter(|name| name.starts_with("base-opening-group-"))
                         .collect();
                     assert!(!groups.is_empty());
                     for group in groups {
-                        order(stages, &["base-openings-start", group, "base-openings-end"]);
+                        order(stages, &["base-openings-start", group, "owner-groups"]);
                     }
                 }
                 order(
                     w,
                     &["assign-received", "leaf-assign-start", "leaf-plan-done"],
                 );
-                order(
-                    w,
-                    &[
-                        "leaf-prebuild-done",
-                        "leaf-assign-checked",
-                        "leaf-arena-done",
-                    ],
-                );
+                if drops {
+                    order(
+                        w,
+                        &[
+                            "leaf-prebuild-done",
+                            "leaf-prebuild-joined",
+                            "leaf-arena-done",
+                        ],
+                    );
+                    order(w, &["leaf-assign-checked", "leaf-arena-done"]);
+                } else {
+                    order(
+                        w,
+                        &[
+                            "leaf-prebuild-done",
+                            "leaf-assign-checked",
+                            "leaf-arena-done",
+                        ],
+                    );
+                }
                 order(w, &["seal-checked", "leaf-assign-checked"]);
                 order(c, &["join-fill-done", "join-prove-start"]);
                 if cuts {
                     order(c, &["leaf-artifacts-received-W0", "leaf-artifacts-ready"]);
-                    order(c, &["leaf-received-W0", "join-fill-done"]);
+                    if !drops {
+                        order(c, &["leaf-received-W0", "join-fill-done"]);
+                    }
                 }
             }
         }

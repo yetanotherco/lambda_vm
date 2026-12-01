@@ -295,7 +295,8 @@ fn capability_range_format_cells_and_sizes() {
         )
         .unwrap();
         let (cells, tables) = cost(&level.build.artifacts);
-        let (join, points) = prove_built_join(level, &children, proofs, Clock::default()).unwrap();
+        let (join, points) = prove_built_join(&level, &children, proofs, Clock::default()).unwrap();
+        drop(level);
         eprintln!(
             "CLFMT {arm} join cells={cells} tables={tables} bytes={} {:.3}s",
             super::super::wire::encode(&join).len(),

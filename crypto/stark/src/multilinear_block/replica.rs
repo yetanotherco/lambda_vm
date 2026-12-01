@@ -134,6 +134,7 @@ where
         prepared: &[BlockPrepared<'_, F, H>],
         card: Option<usize>,
         on_opened: &(dyn Fn(GroupOpened<'_, F, E>) + Sync),
+        tail: Option<&mut OpeningTail>,
     ) -> Result<Vec<ReplicaOpening<F, E>>, MlError>
     where
         H: WhirHash,
@@ -173,6 +174,7 @@ where
                 None,
                 Some(challenges),
                 card,
+                tail,
             )?;
         let mut tables = proof.tables.into_iter();
         let mut argues = argues.into_iter();
@@ -234,6 +236,7 @@ where
                 &[0],
                 None,
                 Some(challenges),
+                None,
                 None,
             )?;
         Ok((

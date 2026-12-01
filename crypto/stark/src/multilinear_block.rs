@@ -5577,8 +5577,60 @@ where
 {
     block_prove_with_front::<F, E, T, H>(
         committed, config, transcript, prepared, deviations, fork_of, argue, on_group, order,
-        reorder, None, None,
+        reorder, None, None, None,
     )
+}
+
+/// Phase B teardown after the last owner callback returned.
+#[derive(Default)]
+pub struct OpeningTail {
+    callback: std::sync::Mutex<Option<OpeningCallback>>,
+    pub driver: f64,
+    pub driver_joins: Vec<f64>,
+    pub worker_join: f64,
+    pub collector_join: f64,
+    pub scope: f64,
+    pub records: f64,
+    pub memory_log: f64,
+    pub assemble: f64,
+    pub spill_drop: f64,
+    pub table_drop: f64,
+}
+
+struct OpeningCallback {
+    group: usize,
+    started: Instant,
+    finished: Instant,
+    prepared_drop: f64,
+    group_release: f64,
+}
+
+impl OpeningTail {
+    /// Wall time from the last callback, counting only the part since `start`.
+    pub fn since(&self, start: Option<Instant>) -> f64 {
+        self.callback.lock().unwrap().as_ref().map_or(0.0, |last| {
+            last.finished
+                .max(start.unwrap_or(last.finished))
+                .elapsed()
+                .as_secs_f64()
+        })
+    }
+
+    /// Time inside the final callback, followed by its prepared scratch drop
+    /// and the release of its tables' resident columns and opening store.
+    pub fn last_group_times(&self) -> (f64, f64, f64) {
+        self.callback
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or((0.0, 0.0, 0.0), |last| {
+                (
+                    (last.finished - last.started).as_secs_f64(),
+                    last.prepared_drop,
+                    last.group_release,
+                )
+            })
+    }
 }
 
 // A replica already replayed the global front. The lane still uses the
@@ -5597,6 +5649,7 @@ fn block_prove_with_front<F, E, T, H>(
     reorder: Option<&PhaseBReorder<'_>>,
     replica_challenges: Option<inproc::Challenges<E>>,
     replica_card: Option<usize>,
+    tail: Option<&mut OpeningTail>,
 ) -> Result<BlockProved<F, E>, MlError>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
@@ -5611,6 +5664,31 @@ where
         + Default
         + 'static,
 {
+    let callback = tail.as_ref().map(|tail| &tail.callback);
+    let started = || callback.is_some().then(Instant::now);
+    let on_group = |opened: GroupOpened<'_, F, E>| {
+        let group = opened.group;
+        let start = started();
+        on_group(opened);
+        if let (Some(callback), Some(started)) = (callback, start) {
+            *callback.lock().unwrap() = Some(OpeningCallback {
+                group,
+                started,
+                finished: Instant::now(),
+                prepared_drop: 0.0,
+                group_release: 0.0,
+            });
+        }
+    };
+    let measured_release = |group, prepared_drop, release_start: Option<Instant>| {
+        if let (Some(callback), Some(release_start)) = (callback, release_start)
+            && let Some(last) = callback.lock().unwrap().as_mut()
+            && last.group == group
+        {
+            last.prepared_drop = prepared_drop;
+            last.group_release = release_start.elapsed().as_secs_f64();
+        }
+    };
     let BlockCommitted {
         mut tables,
         sizes,
@@ -6581,6 +6659,7 @@ where
                         prepared: opened.prepared,
                     },
                 )?;
+                let release_start = started();
                 stamps[h].records_released = release_group(
                     lane_mut(&mut lane_tables, h)?,
                     h,
@@ -6590,6 +6669,7 @@ where
                     returner.as_ref(),
                     mem.as_deref(),
                 );
+                measured_release(h, 0.0, release_start);
                 stamps[h].end_b = entered.elapsed().as_secs_f64();
                 ledger_most = ledger_most.max(multilinear::gpu::ledger_reserved());
                 // A transition in which the card refused a promise turns the rest
@@ -6744,7 +6824,10 @@ where
                     prepared: opened.prepared,
                 },
             )?;
+            let drop_start = started();
             drop(stacked);
+            let release_start = started();
+            let prepared_drop = drop_start.map_or(0.0, |start| start.elapsed().as_secs_f64());
             stamps[g].records_released = release_group(
                 lane_mut(&mut lane_tables, g)?,
                 g,
@@ -6754,6 +6837,7 @@ where
                 returner.as_ref(),
                 mem.as_deref(),
             );
+            measured_release(g, prepared_drop, release_start);
             stamps[g].end_b = entered.elapsed().as_secs_f64();
             ledger_most = ledger_most.max(multilinear::gpu::ledger_reserved());
         }
@@ -6810,6 +6894,20 @@ where
     if let Some(((statements, _), local)) = verification.as_ref().zip(local.as_ref()) {
         batched::check_local_receivers(statements, &local.buses)?;
     }
+    let mut driver_times = Vec::new();
+    let since = |start: Option<Instant>| {
+        callback.map_or(0.0, |callback| {
+            callback.lock().unwrap().as_ref().map_or(0.0, |last| {
+                last.finished
+                    .max(start.unwrap_or(last.finished))
+                    .elapsed()
+                    .as_secs_f64()
+            })
+        })
+    };
+    let mut driver = 0.0;
+    let mut worker_join = 0.0;
+    let mut collector_join = 0.0;
     let (results, worker_result, remote_parts) = std::thread::scope(|scope| {
         let mut remote_workers = remote_workers;
         let sender: Option<Arc<SendGroup<F, E>>> = remote_workers
@@ -6890,24 +6988,36 @@ where
                 scope.spawn(move || run(lane, input, sender))
             })
             .collect();
-        let lanes = std::iter::once(run(lane, first, sender))
-            .chain(
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().expect("driver panics are caught")),
-            )
+        let start = started();
+        let first = run(lane, first, sender);
+        driver = since(start);
+        let lanes = std::iter::once(first)
+            .chain(workers.into_iter().map(|worker| {
+                let start = started();
+                let result = worker.join().expect("driver panics are caught");
+                if callback.is_some() {
+                    driver_times.push(since(start));
+                }
+                result
+            }))
             .collect::<Vec<_>>();
+        let start = started();
         let workers = remote_workers
             .as_mut()
             .map_or(Ok(()), inproc::Workers::join);
+        worker_join = since(start);
+        let start = started();
         let groups = collector.map(|handle| {
             handle
                 .join()
                 .unwrap_or(Err(MlError::ClusterProtocol("group collector panicked")))
         });
+        collector_join = since(start);
         (lanes, workers, groups)
     });
 
+    let scope_tail = since(None);
+    let assemble_start = started();
     let mut outs = Vec::with_capacity(lanes);
     let mut errors = Vec::new();
     for (lane, result) in results.into_iter().enumerate() {
@@ -7040,13 +7150,19 @@ where
         );
     }
     // Every finished group's records handed back before phase B returns.
+    let assemble_before_return = since(assemble_start);
+    let start = started();
     if let Some(returner) = returner {
         returner.finish(&mut stamps);
     }
+    let records = since(start);
+    let start = started();
     // The tables go with this function: a memory log stops holding them.
     if let Some(mem) = &mem {
         mem.release(tables.iter());
     }
+    let memory_log = since(start);
+    let assemble_start = started();
     let group_parts = match remote_parts {
         Some(groups) => groups,
         None => group_parts.into_iter().collect::<Option<Vec<_>>>().ok_or(
@@ -7056,13 +7172,13 @@ where
             },
         )?,
     };
-    let mut tables = Vec::new();
+    let mut proof_tables = Vec::new();
     let mut columns = Vec::with_capacity(n);
     let mut argues = Vec::new();
     let mut prepared = Vec::new();
     let mut locals = Vec::new();
     for parts in group_parts {
-        tables.extend(parts.tables);
+        proof_tables.extend(parts.tables);
         columns.push(parts.opening);
         argues.extend(parts.argue);
         prepared.extend(parts.prepared);
@@ -7070,10 +7186,27 @@ where
             locals.push(parts.local.unwrap_or_default());
         }
     }
+    let assemble = assemble_before_return + since(assemble_start);
+    if let Some(tail) = tail {
+        let start = Instant::now();
+        drop(spilled);
+        tail.spill_drop = start.elapsed().as_secs_f64();
+        let start = Instant::now();
+        drop(tables);
+        tail.table_drop = start.elapsed().as_secs_f64();
+        tail.driver = driver;
+        tail.driver_joins = driver_times;
+        tail.worker_join = worker_join;
+        tail.collector_join = collector_join;
+        tail.scope = scope_tail;
+        tail.records = records;
+        tail.memory_log = memory_log;
+        tail.assemble = assemble;
+    }
     Ok((
         MultiProof {
             roots,
-            tables,
+            tables: proof_tables,
             columns,
             preprocessed: None,
         },

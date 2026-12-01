@@ -14,6 +14,12 @@ pub(crate) struct Stamp {
     unix_ms: u128,
 }
 
+impl Stamp {
+    pub(crate) fn elapsed(self) -> f64 {
+        self.at.elapsed().as_secs_f64()
+    }
+}
+
 #[derive(Clone, Copy)]
 struct AttemptClock {
     start: Instant,

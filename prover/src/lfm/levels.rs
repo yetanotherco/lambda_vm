@@ -2376,20 +2376,33 @@ fn range_leaf_card(leaf: usize, card: usize) -> Option<u64> {
 /// use the legacy driver.
 pub(super) fn with_range_leaf_memory<T>(
     leaf: usize,
+    clock: Clock,
     prove: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let _exclusive = LEVELS_LEDGER_EXCLUSIVE
+) -> Result<(T, f64), String> {
+    clock.mark("leaf-card-request");
+    let exclusive = LEVELS_LEDGER_EXCLUSIVE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let result;
+    let release;
     if multilinear::gpu::has_indexed_cards() {
         let mut memory = IndexedLevelsMemory::default();
         memory.activate(Some(leaf))?;
-        prove()
+        clock.mark("leaf-card-acquired");
+        result = prove();
+        release = std::time::Instant::now();
+        drop(memory);
     } else {
-        let (_pad, _budget) = (PadRelease, BudgetRelease);
+        let (pad, budget) = (PadRelease, BudgetRelease);
         activate_levels_memory(&mut None, range_leaf_card(leaf, 0))?;
-        prove()
+        clock.mark("leaf-card-acquired");
+        result = prove();
+        release = std::time::Instant::now();
+        drop(budget);
+        drop(pad);
     }
+    drop(exclusive);
+    result.map(|value| (value, release.elapsed().as_secs_f64()))
 }
 
 /// Drop level 1's filled program on the thread that hands the execution's

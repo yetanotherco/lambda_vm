@@ -757,7 +757,8 @@ fn mutant_join_file(plan: &WhirBlockPlan, leaves: [ProvedLeaf; 2], check: &str) 
     .unwrap();
     let artifacts = level.build.artifacts.clone();
     let proofs = leaves.map(|leaf| leaf.1).to_vec();
-    let (proof, points) = prove_built_join(level, &children, proofs, Clock::default()).unwrap();
+    let (proof, points) = prove_built_join(&level, &children, proofs, Clock::default()).unwrap();
+    drop(level);
     verify_wlfm(&artifacts, &proof, &proof.public_words).expect("mutant verifier accepts");
     let top = proof.public_words.len() - 2 * super::super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     assert!(top_claims(&f.plan, &proof.public_words[..top]));
