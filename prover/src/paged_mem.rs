@@ -635,6 +635,10 @@ mod tests {
             assert_eq!(whole[&0][DEFAULT_PAGE_SIZE - 1], 200);
             assert!(whole[&(4 * page)].iter().all(|&b| b == 0));
             assert_eq!(whole[&(u64::MAX - (page - 1))][DEFAULT_PAGE_SIZE - 1], 9);
+            // Moved out: the same pages, ascending, the unmarked one left out.
+            let mut sorted: Vec<(u64, Vec<u8>)> = whole.into_iter().collect();
+            sorted.sort_unstable_by_key(|&(base, _)| base);
+            assert_eq!(image.into_page_data(), sorted, "fill {fill}: moved out");
         }
     }
 }

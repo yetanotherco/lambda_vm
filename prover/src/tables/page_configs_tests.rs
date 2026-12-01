@@ -161,8 +161,8 @@ fn the_elf_pages_equal_the_byte_map_on_every_edge() {
             2,
         ),
         (
-            // The loader takes a segment whose end does not pass the top of
-            // the address space.
+            // Past what the loader takes (it keeps every byte below
+            // 0xFF00_0000); both builds list the page.
             "the address space's highest page",
             vec![(top, ramp(DEFAULT_PAGE_SIZE / 4 - 1))],
             1,
@@ -322,16 +322,21 @@ fn the_elf_pages_equal_the_byte_map_on_the_built_elfs() {
         root.display()
     );
     let mut compared = 0;
+    let mut refused = Vec::new();
     for path in &paths {
-        let Ok(program) = Elf::load(&std::fs::read(path).expect("an ELF")) else {
-            continue;
-        };
-        same(&path.display().to_string(), &program);
-        compared += 1;
+        match Elf::load(&std::fs::read(path).expect("an ELF")) {
+            Ok(program) => {
+                same(&path.display().to_string(), &program);
+                compared += 1;
+            }
+            Err(e) => refused.push(format!("{}: {e:?}", path.display())),
+        }
     }
     println!(
         "ELF PAGES compared {compared} ELFs ({built} built, {} named)",
         paths.len() - built
     );
-    assert!(compared > 0);
+    // An ELF that does not load is a failure, not a skip.
+    assert!(refused.is_empty(), "ELFs that did not load: {refused:?}");
+    assert_eq!(compared, paths.len());
 }
