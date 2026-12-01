@@ -1192,10 +1192,12 @@ mod tests {
                         "range-build-done",
                         "range-ready-sent",
                         "range-counts-sent",
-                        "wait-assign",
-                        "assign-received",
+                        // Each group labelled by owner: every commit and
+                        // receipt before Assign.
                         "final-commits-done",
                         "receipts-sent",
+                        "wait-assign",
+                        "assign-received",
                         "wait-bind",
                         "bind-received",
                         "seal-checked",
@@ -1241,14 +1243,12 @@ mod tests {
                     order(stages, &["base-openings-end", "leaf-prepare-done"]);
                     order(
                         stages,
-                        &[
-                            "execute-start",
-                            "wait-index-base",
-                            "index-base-received",
-                            "streamed-commits-done",
-                            "range-build-done",
-                        ],
+                        &["execute-start", "streamed-commits-done", "range-build-done"],
                     );
+                    // No machine waits for another's group count.
+                    for stage in ["wait-index-base", "index-base-received"] {
+                        assert!(!stages.contains_key(stage), "{stage}: {stages:?}");
+                    }
                     let groups: Vec<_> = stages
                         .keys()
                         .filter(|name| name.starts_with("base-opening-group-"))

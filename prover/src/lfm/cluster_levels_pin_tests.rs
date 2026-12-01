@@ -25,19 +25,18 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     options.window_log2 = Some(2);
     options.max_rows.cpu = 8;
     options.drop_streamed_ops = true;
-    let (base, _, _) = crate::block_whir::prove_range_reference(
+    // The fixture's cut: two ranges, each group labelled by its owner.
+    let (base, _, (map, _)) = crate::block_whir::prove_range_reference(
         &elf,
         &[0x11],
         &opts,
         &format,
         &options,
-        &[2, 4],
+        &[2],
         Clock::default(),
     )
     .unwrap();
-    let mut map = vec![0; base.groups.len()];
-    map[1] = 1;
-    let map = LeafMap::decode(&map, map.len()).unwrap();
+    let map = map.expect("two ranges with groups");
     let plan = cluster_plan(&elf, &opts, &format, base.statement(), None, Some(&map)).unwrap();
     let children = (0..2)
         .map(|leaf| leaf_child(&plan, &build_leaf(&plan, leaf, true).unwrap().build))
@@ -65,9 +64,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         ids,
         [
-            "4f7e9c2487c51cdf88d86efcc1700bdcf7e920b7401e7435d31500f9a2edd416",
-            "91d0c17b33862439cbda7b9a21fae5726347e770b26a4a31ed9b41cdab190aef",
-            "a19fd7633cfd4c41ae267aed95b676eac3448f155be2ed846db23ebf1de24bc3",
+            "ccbeceecba5cc164e7a7997083f4e1c2660125e30b2fdfda3a95f862d5357327",
+            "a3c663b09cd1986fb52c19d552af72891672bfe4556d0da204c3e7e187d339bc",
+            "d6fb529efb29bccb80bcfdf5ed06bf4d6885e1745c6ba5e9920d1eca60a7abf6",
         ]
     );
 }

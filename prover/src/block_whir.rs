@@ -63,6 +63,8 @@ use stark::proof::options::{BaseFormat, CapPolicy};
 pub(crate) mod cluster;
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) use cluster::range::{ECREC_TAMPER, EcrecTamper};
+#[cfg(all(test, feature = "test-security"))]
+pub(crate) use cluster::range::{LABEL_FAULT, LabelFault};
 pub use cluster::tcp as cluster_tcp;
 mod memlog;
 pub mod regen;
@@ -12275,10 +12277,9 @@ fn prove_streamed_on_host<'a>(
                                 .any(cluster::WitnessTable::is_streamed)
                                 .then(|| {
                                     range.check_cancelled()?;
-                                    let index_base =
-                                        base.map_or_else(|| range.stream_base(), Ok)?;
-                                    base = Some(index_base);
-                                    let index = index_base + group.index;
+                                    // By owner, or the relayed base plus
+                                    // the group's index in its range.
+                                    let index = range.streamed_label(&mut base, group.index)?;
                                     #[cfg(test)]
                                     let index = if range.worker.is_some()
                                         && cluster::tcp::fault_is("wrong-stream-base")
@@ -12337,12 +12338,10 @@ fn prove_streamed_on_host<'a>(
                             && error.is_ok()
                             && group.witness.iter().any(cluster::WitnessTable::is_streamed)
                         {
-                            let index_base = range
+                            let index = range
                                 .check_cancelled()
-                                .and_then(|()| base.map_or_else(|| range.stream_base(), Ok));
-                            error = index_base.and_then(|index_base| {
-                                base = Some(index_base);
-                                let index = index_base + group.index;
+                                .and_then(|()| range.streamed_label(&mut base, group.index));
+                            error = index.and_then(|index| {
                                 let payload = CommitAssignment {
                                     index: group.index,
                                     tables: Vec::new(),

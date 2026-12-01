@@ -17,6 +17,12 @@ pub(in crate::block_whir) struct Job<'a> {
     pub clock: Clock,
     coordinator_base: Option<(Mutex<mpsc::Receiver<usize>>, Instant)>,
     coordinator_failure: Option<&'a std::sync::OnceLock<String>>,
+    /// The coordinator commits its own streamed groups.
+    coordinator_commits: bool,
+    /// Labels by owner ([`Self::with_owner_labels`]), or `None`: a streamed
+    /// group's label is its place in the block, the relayed base plus its
+    /// index.
+    owner_labels: Option<OwnerLabels>,
     start_cycle: AtomicUsize,
     end_cycle: AtomicUsize,
     output: Mutex<Vec<u8>>,
@@ -79,16 +85,30 @@ impl LateCut {
     }
 }
 
+/// What a range needs to label its groups by owner: the first window of
+/// every range before it and the window's cycles.
+struct OwnerLabels {
+    window: usize,
+    earlier: Vec<usize>,
+}
+
+/// Range `id`'s first window under `cuts`.
+fn first_window(cuts: &[usize], id: usize) -> usize {
+    id.checked_sub(1).map_or(0, |previous| cuts[previous])
+}
+
 impl<'a> Job<'a> {
     pub fn new(cuts: &[usize], id: usize, worker: Option<&'a tcp::Worker<'a>>) -> Self {
         Self {
             id,
-            first: id.checked_sub(1).map_or(0, |previous| cuts[previous]),
+            first: first_window(cuts, id),
             end: cuts.get(id).copied().unwrap_or(usize::MAX),
             worker,
             clock: Clock::default(),
             coordinator_base: None,
             coordinator_failure: None,
+            coordinator_commits: false,
+            owner_labels: None,
             start_cycle: AtomicUsize::new(usize::MAX),
             end_cycle: AtomicUsize::new(0),
             output: Mutex::new(Vec::new()),
@@ -135,6 +155,26 @@ impl<'a> Job<'a> {
         }
     }
 
+    /// Labels by owner, the range levels' format: each group is committed
+    /// under its owner's leaf and its index among the owner's groups
+    /// (`multilinear_block::group_label`), so no group waits for another
+    /// range's count ([`Self::owner_leaf`]).
+    pub(super) fn with_owner_labels(mut self, cuts: &[usize], window: usize) -> Self {
+        self.owner_labels = Some(OwnerLabels {
+            window,
+            earlier: (0..self.id).map(|id| first_window(cuts, id)).collect(),
+        });
+        self
+    }
+
+    /// The coordinator commits its streamed groups under owner labels: no
+    /// base to wait for; `failure` cancels its build.
+    pub(super) fn with_own_commits(mut self, failure: &'a std::sync::OnceLock<String>) -> Self {
+        self.coordinator_commits = true;
+        self.coordinator_failure = Some(failure);
+        self
+    }
+
     pub(super) fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
@@ -147,8 +187,62 @@ impl<'a> Job<'a> {
         failure: &'a std::sync::OnceLock<String>,
     ) -> Self {
         self.coordinator_base = Some((Mutex::new(base), deadline));
+        self.coordinator_commits = true;
         self.coordinator_failure = Some(failure);
         self
+    }
+
+    /// Whether this range labels its groups by owner.
+    fn labels_by_owner(&self) -> bool {
+        self.owner_labels.is_some()
+    }
+
+    /// This range's leaf in the range map, known from its own run before it
+    /// forms any group: the map numbers the owners with groups in range
+    /// order, and the ranges before this one that own a window are those
+    /// whose first window starts before this range's first owned window.
+    /// For a worker that is every earlier range (its index); the last range
+    /// owns the halting window, so when the block ends before its cut the
+    /// ranges past the end hold no group and no leaf.
+    pub fn owner_leaf(&self) -> Result<usize, Error> {
+        let labels = self
+            .owner_labels
+            .as_ref()
+            .ok_or_else(|| invalid("a range labelled by index has no leaf"))?;
+        let start = self.start_cycle.load(Ordering::Relaxed);
+        if start == usize::MAX {
+            return Err(invalid("a range labels no group before its first window"));
+        }
+        Ok(labels
+            .earlier
+            .iter()
+            .filter(|&&first| first.saturating_mul(labels.window) < start)
+            .count())
+    }
+
+    /// The label of this range's `local`-th group under owner labels.
+    pub fn owner_label(&self, local: usize) -> Result<usize, Error> {
+        let label = multilinear_block::group_label(self.owner_leaf()?, local)
+            .ok_or_else(|| invalid("a range group's label overflows"))?;
+        // A test's fault: a worker commits each group under the next one's
+        // label.
+        #[cfg(test)]
+        let label = label + usize::from(self.worker.is_some() && tcp::fault_is("wrong-label"));
+        Ok(label)
+    }
+
+    /// A streamed group's label: by owner, or (labelled by index) the base
+    /// the coordinator relays, waited for once and kept in `base`, plus the
+    /// group's index.
+    pub fn streamed_label(&self, base: &mut Option<usize>, local: usize) -> Result<usize, Error> {
+        if self.labels_by_owner() {
+            return self.owner_label(local);
+        }
+        let index_base = match *base {
+            Some(index_base) => index_base,
+            None => *base.insert(self.stream_base()?),
+        };
+        Ok(index_base + local)
     }
 
     pub fn check_cancelled(&self) -> Result<(), Error> {
@@ -162,7 +256,7 @@ impl<'a> Job<'a> {
     }
 
     pub fn commits_streamed(&self) -> bool {
-        self.worker.is_some() || self.coordinator_base.is_some()
+        self.worker.is_some() || self.coordinator_commits
     }
 
     pub fn stream_base(&self) -> Result<usize, Error> {
@@ -294,6 +388,62 @@ thread_local! {
     /// Test only: on this thread, the range reference tampers its ECREC
     /// tables so ([`EcrecTamper`]) between the build and the commit.
     pub(crate) static ECREC_TAMPER: std::cell::Cell<Option<EcrecTamper>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: what the one-process range reference does wrong to its
+/// groups' labels, between the plan and the commits, for each verifier to
+/// refuse. The base proves and its seal holds; only the labels its points
+/// were drawn under are not the map's.
+#[cfg(all(test, feature = "test-security"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LabelFault {
+    /// The second owner's groups committed under the first owner's labels,
+    /// after its own: another range's labels, each still distinct.
+    OtherRange,
+    /// The first owner's first group and the second owner's first group
+    /// committed under each other's label.
+    Swapped,
+    /// Every group under its place in the block, the default format's
+    /// labels: a base the default block verifier reads, for the tests of
+    /// the base alone.
+    ByPlace,
+}
+
+#[cfg(all(test, feature = "test-security"))]
+impl LabelFault {
+    /// `labels` (each group's, in block order) as this fault commits them;
+    /// `owners` names each group's owner.
+    pub(crate) fn apply(self, labels: &[usize], owners: &[usize]) -> Vec<usize> {
+        if self == Self::ByPlace {
+            return (0..labels.len()).collect();
+        }
+        let mut faulted = labels.to_vec();
+        let second = owners
+            .iter()
+            .position(|&owner| owner != owners[0])
+            .expect("a label fault needs two owners");
+        match self {
+            Self::OtherRange => {
+                for (k, place) in (second..owners.len())
+                    .take_while(|&place| owners[place] == owners[second])
+                    .enumerate()
+                {
+                    faulted[place] = multilinear_block::group_label(0, second + k).unwrap();
+                }
+            }
+            Self::Swapped => faulted.swap(0, second),
+            Self::ByPlace => unreachable!("handled above"),
+        }
+        faulted
+    }
+}
+
+#[cfg(all(test, feature = "test-security"))]
+thread_local! {
+    /// Test only: on this thread, the range reference commits its groups
+    /// under faulted labels ([`LabelFault`]).
+    pub(crate) static LABEL_FAULT: std::cell::Cell<Option<LabelFault>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -737,7 +887,20 @@ pub(super) fn seed() -> Result<[u8; 16], Error> {
     }
 }
 
-pub(super) fn order(metas: &[Metadata]) -> Vec<(usize, usize)> {
+/// The block's group order, each group a (range, index in the range) pair.
+/// Labelled by owner (`by_owner`, the range levels' format) each range's
+/// groups are one run, in range order, so the map numbers the owners with
+/// groups in range order and a group's place among its owner's is its index
+/// in its range (its label's). Labelled by index, every range's streamed
+/// groups come first, then every range's finish groups.
+pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
+    if by_owner {
+        return metas
+            .iter()
+            .enumerate()
+            .flat_map(|(id, m)| (0..m.groups.len()).map(move |k| (id, k)))
+            .collect();
+    }
     let windows = metas
         .iter()
         .enumerate()
@@ -753,9 +916,9 @@ pub(super) fn order(metas: &[Metadata]) -> Vec<(usize, usize)> {
 /// range's in its own group order, put in the block's group order
 /// ([`order`]). Every group with a local sender ends with its own LOCAL_BYTES
 /// table, and the verifier takes the `j`-th such group's to be the `j`-th
-/// LOCAL_BYTES table (`check_local_groups`). The block takes every range's
-/// streamed groups before any range's finish groups, so a range's finish
-/// tables follow the next range's streamed ones.
+/// LOCAL_BYTES table (`check_local_groups`). Labelled by index, the block
+/// takes every range's streamed groups before any range's finish groups, so
+/// a range's finish tables follow the next range's streamed ones.
 fn local_bytes_in_block_order(
     metas: &[Metadata],
     order: &[(usize, usize)],
@@ -781,6 +944,23 @@ fn local_bytes_in_block_order(
     Ok(())
 }
 
+/// Range group `k`'s table descriptors as the plan states them: what the
+/// coordinator checks an owner's receipt for that group against.
+pub(super) fn descriptors(meta: &Metadata, k: usize) -> Vec<TableDescriptor> {
+    meta.groups[k]
+        .iter()
+        .map(|&i| {
+            let (name, shape) = &meta.tables[i as usize];
+            TableDescriptor {
+                key: Key::Air(i as usize),
+                name: name.clone(),
+                shape: *shape,
+                records: [0; 32],
+            }
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble(
     metas: &[Metadata],
@@ -791,6 +971,7 @@ pub(super) fn assemble(
     program: &Elf,
     opts: &ProofOptions,
     format: &BlockFormat,
+    by_owner: bool,
 ) -> Result<(Laid, Plan), Error> {
     if metas.len() != cuts.len() + 1 {
         return Err(invalid("missing range receipt"));
@@ -914,7 +1095,7 @@ pub(super) fn assemble(
     }
     let local_count = n("LOCAL_BYTES");
     airs.with_local_bytes(opts, local_count);
-    let order = order(metas);
+    let order = order(metas, by_owner);
     if let Some(locals) = tables.get_mut("LOCAL_BYTES") {
         local_bytes_in_block_order(metas, &order, locals)?;
     }
@@ -946,22 +1127,11 @@ pub(super) fn assemble(
         .into_iter()
         .map(|(id, k)| {
             plan.owners.push(id);
-            let group = &metas[id].groups[k];
-            plan.groups.push(
-                group
-                    .iter()
-                    .map(|&i| {
-                        let (name, shape) = &metas[id].tables[i as usize];
-                        TableDescriptor {
-                            key: Key::Air(i as usize),
-                            name: name.clone(),
-                            shape: *shape,
-                            records: [0; 32],
-                        }
-                    })
-                    .collect(),
-            );
-            group.iter().map(|&i| index[id][i as usize]).collect()
+            plan.groups.push(descriptors(&metas[id], k));
+            metas[id].groups[k]
+                .iter()
+                .map(|&i| index[id][i as usize])
+                .collect()
         })
         .collect();
     let laid = Laid {
@@ -1143,6 +1313,10 @@ pub(in crate::block_whir) fn prove_local(
     clock: Clock,
 ) -> Result<BlockWhirProof<LocalArgues>, Error> {
     validate_cuts(cuts, window, options.max_rows.cpu)?;
+    if cluster_map.is_some() && workers.is_some() {
+        // In-process workers check each group under its index.
+        return Err(invalid("range levels take no in-process workers"));
+    }
     let start = Instant::now();
     set_up_card();
     let seed = seed()?;
@@ -1219,6 +1393,10 @@ pub(in crate::block_whir) fn prove_local(
     for counts in &counts {
         terminal.add_counts(counts)?;
     }
+    // Range levels (a map asked for) label each group by owner, as the TCP
+    // owners do; the base alone keeps the default format's labels, the
+    // group indices.
+    let by_owner = cluster_map.is_some();
     let (laid, plan) = assemble(
         &metas,
         cuts,
@@ -1228,12 +1406,28 @@ pub(in crate::block_whir) fn prove_local(
         program,
         opts,
         format,
+        by_owner,
     )?;
-    let verify_base = cluster_map.is_none();
-    if let Some(map) = cluster_map {
-        *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
-            .map_err(|e| invalid(&e))?;
-    }
+    let verify_base = !by_owner;
+    let labels = match cluster_map {
+        Some(map) => {
+            *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
+                .map_err(|e| invalid(&e))?;
+            match &map.0 {
+                // Each label as every verifier derives it from the map.
+                Some(leaves) => crate::lfm::whir_block::range_labels(leaves.as_bytes())
+                    .map_err(|e| invalid(&e))?,
+                // One leaf: each group's label is its index.
+                None => (0..plan.owners.len()).collect(),
+            }
+        }
+        None => (0..plan.owners.len()).collect(),
+    };
+    #[cfg(all(test, feature = "test-security"))]
+    let labels = match LABEL_FAULT.with(std::cell::Cell::get) {
+        Some(fault) => fault.apply(&labels, &plan.owners),
+        None => labels,
+    };
     let mut pending: Vec<_> = built
         .into_iter()
         .map(|b| b.groups.into_iter().map(Some).collect::<Vec<_>>())
@@ -1247,13 +1441,13 @@ pub(in crate::block_whir) fn prove_local(
     let frame = block_frame(statement, elf, opts, format)?;
     crate::with_base_hash!(format.zf.base, |H| {
         let mut parts = Vec::with_capacity(laid.groups.len());
-        for (index, (id, k)) in order(&metas).into_iter().enumerate() {
+        for (index, (id, k)) in order(&metas, by_owner).into_iter().enumerate() {
             let group = pending[id][k]
                 .take()
                 .ok_or_else(|| invalid("duplicate group index"))?;
             parts.push(Some(commit::<H>(
                 group,
-                index,
+                labels[index],
                 &frame.config,
                 options,
                 format,
@@ -1475,7 +1669,9 @@ mod tests {
             terminal: &Laid,
             format: &BlockFormat,
         ) -> Result<(), String> {
-            assemble(
+            // Every refusal below holds under either label form: the
+            // receipts' checks come before the group order.
+            let by_index = assemble(
                 metas,
                 cuts,
                 1 << self.options.window_log2.unwrap(),
@@ -1484,9 +1680,28 @@ mod tests {
                 &self.program,
                 &self.opts,
                 format,
+                false,
             )
             .map(drop)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+            let by_owner = assemble(
+                metas,
+                cuts,
+                1 << self.options.window_log2.unwrap(),
+                terminal,
+                &self.elf,
+                &self.program,
+                &self.opts,
+                format,
+                true,
+            )
+            .map(drop)
+            .map_err(|e| e.to_string());
+            assert_eq!(
+                by_index, by_owner,
+                "the same verdict under either label form"
+            );
+            by_index
         }
 
         /// A fresh terminal range of `cuts`, refusing or accepting `counts`.
@@ -1513,10 +1728,11 @@ mod tests {
     }
 
     /// Two ranges whose LOCAL_BYTES tables close a streamed and a finish
-    /// group each: the block takes both streamed groups first, so range 0's
-    /// finish table comes after range 1's streamed one, and the canonical
-    /// LOCAL_BYTES order follows the groups, not the ranges. A table in no
-    /// group is refused.
+    /// group each: labelled by index the block takes both streamed groups
+    /// first, so range 0's finish table comes after range 1's streamed one,
+    /// and the canonical LOCAL_BYTES order follows the groups, not the
+    /// ranges. Labelled by owner each range's groups are one run, in range
+    /// order. A table in no group is refused.
     ///
     /// Mutation: the sort dropped and the ranges' order is kept.
     #[test]
@@ -1535,28 +1751,43 @@ mod tests {
             meta(vec![vec![0, 1], vec![2, 3]]),
             meta(vec![vec![0, 1], vec![2, 3]]),
         ];
-        let groups = order(&metas);
-        assert_eq!(groups, [(0, 0), (1, 0), (0, 1), (1, 1)]);
         let shape = (3, 16);
-        let mut locals: VecDeque<_> = [(0, 1, shape), (0, 3, shape), (1, 1, shape), (1, 3, shape)]
-            .into_iter()
-            .collect();
+        let all = || -> VecDeque<_> {
+            [(0, 1, shape), (1, 3, shape), (0, 3, shape), (1, 1, shape)]
+                .into_iter()
+                .collect()
+        };
+        let groups = order(&metas, false);
+        assert_eq!(groups, [(0, 0), (1, 0), (0, 1), (1, 1)]);
+        let mut locals = all();
         local_bytes_in_block_order(&metas, &groups, &mut locals).unwrap();
         assert_eq!(
             locals.iter().map(|&(id, i, _)| (id, i)).collect::<Vec<_>>(),
             [(0, 1), (1, 1), (0, 3), (1, 3)]
         );
-        // One range: its own order, unchanged.
-        let one = [meta(vec![vec![0, 1], vec![2, 3]])];
-        let mut locals: VecDeque<_> = [(0, 1, shape), (0, 3, shape)].into_iter().collect();
-        local_bytes_in_block_order(&one, &order(&one), &mut locals).unwrap();
+        let groups = order(&metas, true);
+        assert_eq!(groups, [(0, 0), (0, 1), (1, 0), (1, 1)]);
+        let mut locals = all();
+        local_bytes_in_block_order(&metas, &groups, &mut locals).unwrap();
         assert_eq!(
             locals.iter().map(|&(id, i, _)| (id, i)).collect::<Vec<_>>(),
-            [(0, 1), (0, 3)]
+            [(0, 1), (0, 3), (1, 1), (1, 3)]
         );
+        // One range: its own order, unchanged, under either form.
+        let one = [meta(vec![vec![0, 1], vec![2, 3]])];
+        for by_owner in [false, true] {
+            assert_eq!(order(&one, by_owner), [(0, 0), (0, 1)]);
+            let mut locals: VecDeque<_> = [(0, 3, shape), (0, 1, shape)].into_iter().collect();
+            local_bytes_in_block_order(&one, &order(&one, by_owner), &mut locals).unwrap();
+            assert_eq!(
+                locals.iter().map(|&(id, i, _)| (id, i)).collect::<Vec<_>>(),
+                [(0, 1), (0, 3)]
+            );
+        }
         let mut stray: VecDeque<_> = [(0, 5, shape)].into_iter().collect();
         refused(
-            local_bytes_in_block_order(&one, &order(&one), &mut stray).map_err(|e| e.to_string()),
+            local_bytes_in_block_order(&one, &order(&one, false), &mut stray)
+                .map_err(|e| e.to_string()),
             "missing range table",
         );
     }
@@ -1630,13 +1861,56 @@ mod tests {
             locals.iter().any(|&(id, _, streamed)| id == 1 && streamed),
             "range 1 closes a streamed group with LOCAL_BYTES: {locals:?}"
         );
-        let (laid, _) = assemble(
-            &metas, &cuts, window, &terminal, &f.elf, &f.program, &f.opts, &f.format,
-        )
-        .expect("honest receipts assemble");
-        let heights: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        crate::block_whir::block_frame(laid.statement(&heights), &f.elf, &f.opts, &f.format)
-            .expect("the verifier's frame accepts the assembled statement");
+        for by_owner in [false, true] {
+            let (laid, _) = assemble(
+                &metas, &cuts, window, &terminal, &f.elf, &f.program, &f.opts, &f.format, by_owner,
+            )
+            .expect("honest receipts assemble");
+            let heights: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+            crate::block_whir::block_frame(laid.statement(&heights), &f.elf, &f.opts, &f.format)
+                .expect("the verifier's frame accepts the assembled statement");
+        }
+    }
+
+    /// ★ A range's leaf, known from its own run before it forms a group: a
+    /// worker's is its index; the last range's counts the ranges whose first
+    /// window starts before its own first owned window, so when the block
+    /// ends before a cut the ranges past the end (no window, no group) take
+    /// no leaf. These are the ranges `assemble` keeps (start before end, its
+    /// own rule restated here), which the map numbers in range order. A range
+    /// has no label before its first window, and none by owner when it is
+    /// labelled by index.
+    #[test]
+    fn an_owner_leaf_counts_the_earlier_ranges_that_own_a_window() {
+        let cuts = [2, 4, 6];
+        let window = 4;
+        let job = |id: usize| Job::new(&cuts, id, None).with_owner_labels(&cuts, window);
+        for id in 0..3 {
+            let job = job(id);
+            assert!(job.owner_leaf().is_err(), "no window yet");
+            let first = first_window(&cuts, id) * window;
+            job.note_window(first, first + window);
+            assert_eq!(job.owner_leaf().unwrap(), id);
+            assert_eq!(
+                job.owner_label(5).unwrap(),
+                multilinear_block::group_label(id, 5).unwrap()
+            );
+        }
+        for halt in 0..9 {
+            let last = job(3);
+            let start = halt.min(cuts[2]) * window;
+            last.note_window(start, start + 1);
+            let terminal = halt * window;
+            let cut = |w: usize| (w * window).min(terminal);
+            let kept = (0..3usize)
+                .filter(|&i| i.checked_sub(1).map_or(0, |p| cut(cuts[p])) < cut(cuts[i]))
+                .count();
+            assert_eq!(last.owner_leaf().unwrap(), kept, "halted in window {halt}");
+        }
+        assert!(
+            Job::new(&cuts, 1, None).owner_leaf().is_err(),
+            "labelled by index"
+        );
     }
 
     #[test]

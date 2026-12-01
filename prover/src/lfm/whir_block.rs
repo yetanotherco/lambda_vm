@@ -778,6 +778,12 @@ pub struct WhirBlockPlan {
     loads: Vec<ChipRows>,
     front: ChipRows,
     partition: BlockPartition,
+    /// Each group's label in its commit-time transcript
+    /// (`multilinear_block::group_label`) under a range map: its leaf and its
+    /// index among that leaf's groups ([`Self::with_cluster_leaf_map`]).
+    /// `None`: each group's label is its index, as for a block of one prover,
+    /// whatever the partition its leaves are cut by.
+    commit_labels: Option<Vec<usize>>,
     /// What the partition held its leaves under (`None` under a fixed leaf
     /// count, which bounds no chip).
     leaf_bound: Option<LeafBound>,
@@ -1403,6 +1409,7 @@ impl WhirBlockPlan {
             loads: Vec::new(),
             front: ChipRows::default(),
             partition,
+            commit_labels: None,
             leaf_bound: None,
             leaf_query: format.leaf_query,
             memory: format.memory,
@@ -2333,14 +2340,34 @@ impl WhirBlockPlan {
         Err("no top".to_string())
     }
 
-    /// The range assignment is a statement input to the cluster levels.
+    /// The range assignment is a statement input to the cluster levels: the
+    /// map's leaves, and each group's commit-time label from the map and the
+    /// group's place ([`range_labels`]).
     pub(crate) fn with_cluster_leaf_map(
         mut self,
         map: &super::cluster_levels::LeafMap,
     ) -> Result<Self, String> {
         self.partition = map.partition(self.groups.len())?;
+        self.commit_labels = Some(range_labels(map.as_bytes())?);
         self.leaf_bound = None;
         Ok(self)
+    }
+
+    /// Group `g`'s label in its commit-time transcript
+    /// (`multilinear_block::group_label`): under a range map its leaf and its
+    /// index among that leaf's groups, otherwise its index. The leaves absorb
+    /// it as a program constant.
+    pub(crate) fn commit_label(&self, g: usize) -> usize {
+        self.commit_labels.as_ref().map_or(g, |labels| labels[g])
+    }
+
+    /// Test only: the plan with each group's label replaced, for the
+    /// programs of a prover that committed under other labels.
+    #[cfg(all(test, feature = "test-security"))]
+    pub(crate) fn with_commit_labels(mut self, labels: Vec<usize>) -> Self {
+        assert_eq!(labels.len(), self.groups.len());
+        self.commit_labels = Some(labels);
+        self
     }
 
     /// Replace the partition — another tree, test-only: what a prover may emit
@@ -2382,6 +2409,26 @@ impl WhirBlockPlan {
     fn trees(&self, layout: &StackedLayout) -> Vec<std::ops::Range<usize>> {
         multilinear::stacked_eval::round0_trees(layout.num_polys(), &self.frame.config)
     }
+}
+
+/// ★ Each group's commit-time label under a range map
+/// (`multilinear_block::group_label`), derived from the map alone: group `g`
+/// of leaf `map[g]` is that leaf's `k`-th group, `k` the count of groups
+/// before `g` in the same leaf. The map is the statement's input the leaf and
+/// join statements are bound to (`cluster_levels::cluster_bounds`); nothing
+/// else a prover sends enters a label. Every (leaf, k) pair is one group's,
+/// so no two groups of a block share a label; a range with no group has no
+/// leaf in the map and no label.
+pub(crate) fn range_labels(map: &[u8]) -> Result<Vec<usize>, String> {
+    let mut counts = [0usize; 256];
+    map.iter()
+        .map(|&leaf| {
+            let local = &mut counts[usize::from(leaf)];
+            let label = stark::multilinear_block::group_label(usize::from(leaf), *local);
+            *local += 1;
+            label.ok_or_else(|| "a range group's label overflows".to_string())
+        })
+        .collect()
 }
 
 /// The round-0 trees a run of polynomials (`run`) is committed under, as a
@@ -3626,7 +3673,11 @@ pub(crate) fn front_program(plan: &WhirBlockPlan, g: usize) -> LfmProgram {
     let root_at = plan.root_start(g);
     let point = emit_commit_ood_point(
         &mut b,
-        &stark::multilinear_block::commit_ood_prefix(g, layout, &plan.frame.config),
+        &stark::multilinear_block::commit_ood_prefix(
+            plan.commit_label(g),
+            layout,
+            &plan.frame.config,
+        ),
         &front.carried[dw * root_at..dw * (root_at + plan.trees(layout).len())],
         layout.n_stack(),
         layout.n_stack() + plan.frame.config.log_blowup,
@@ -3712,7 +3763,7 @@ fn emit_local_challenges(
 ) -> LocalChallenges {
     let config = &plan.frame.config;
     let layout = &plan.frame.stack_layouts[g];
-    let prefix = stark::multilinear_block::commit_ood_prefix(g, layout, config);
+    let prefix = stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config);
     let (point, mut own) = emit_commit_ood_transcript(
         b,
         &prefix,
@@ -4340,7 +4391,7 @@ fn emit_leaf_group(
         Some(local) => local.point,
         None => emit_commit_ood_point(
             b,
-            &stark::multilinear_block::commit_ood_prefix(g, layout, config),
+            &stark::multilinear_block::commit_ood_prefix(plan.commit_label(g), layout, config),
             group_roots,
             layout.n_stack(),
             layout.n_stack() + config.log_blowup,

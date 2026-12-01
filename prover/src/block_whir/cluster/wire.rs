@@ -21,7 +21,10 @@ use rkyv::{
 pub(super) const MAX_WORKERS: usize = 8;
 pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
-const VERSION: u16 = 6;
+/// The frame layout and the protocol it carries. 7: range levels send each
+/// receipt before Assign, under its group's index in its range, and relay no
+/// index base.
+const VERSION: u16 = 7;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 

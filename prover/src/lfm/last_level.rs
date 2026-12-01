@@ -412,7 +412,17 @@ pub const CLUSTER_LAST_FILE_VERSION: u8 = 4;
 /// leaf's points in leaf order (each block as a points file carries them,
 /// [`LAST_FILE_VERSION_POINTS`]; [`MAX_FILE_POINTS`] over all leaves), then
 /// the join's proof. A reader of one leaf's file refuses it, and the reverse.
-pub const CLUSTER_POINTS_FILE_VERSION: u8 = 5;
+/// Version 6: each base group's commit-time point is drawn under its label
+/// by owner (`multilinear_block::group_label`: its leaf in the map and its
+/// index among that leaf's groups), which every leaf derives from the map;
+/// the same layout made before it, [`CLUSTER_POINTS_FILE_VERSION_INDEXED`],
+/// is refused by name before anything is derived.
+pub const CLUSTER_POINTS_FILE_VERSION: u8 = 6;
+
+/// The retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout,
+/// each base group's commit-time point drawn under its place in the block.
+/// No reader reads it; it is named so that its refusal says what it holds.
+pub const CLUSTER_POINTS_FILE_VERSION_INDEXED: u8 = 5;
 
 /// The header's length: the magic, the version, the format's code and the
 /// encoding's code.
@@ -653,7 +663,12 @@ fn version_holds(version: u8) -> &'static str {
             "level 1's points, its lean tables cut before the tail rule (retired)"
         }
         CLUSTER_LAST_FILE_VERSION => "one range leaf bound by its prepared roots",
-        CLUSTER_POINTS_FILE_VERSION => "range leaves bound by evaluation, each leaf's points",
+        CLUSTER_POINTS_FILE_VERSION => {
+            "range leaves bound by evaluation, each leaf's points, groups labelled by owner"
+        }
+        CLUSTER_POINTS_FILE_VERSION_INDEXED => {
+            "range leaves bound by evaluation, groups labelled by their place (retired)"
+        }
         _ => "a layout no verifier reads",
     }
 }

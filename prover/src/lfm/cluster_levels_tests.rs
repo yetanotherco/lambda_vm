@@ -1,15 +1,16 @@
 use super::*;
-use crate::block_whir::{AnyBlockWhirProof, prove_range_reference};
+use crate::block_whir::{AnyBlockWhirProof, LABEL_FAULT, LabelFault, prove_range_reference};
 use crate::lfm::{
     LfmWord,
     b3l_tables::B3lShape,
     block_node::{BlockBindings, bind_and_publish_with},
     executor::execute,
     last_level::{
-        CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_MAGIC,
-        LAST_FILE_VERSION, last_level_file_with_points,
+        CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION,
+        CLUSTER_POINTS_FILE_VERSION_INDEXED, LAST_FILE_HEADER, LAST_FILE_MAGIC, LAST_FILE_VERSION,
+        last_level_file_with_points,
     },
-    whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with},
+    whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with, range_labels},
     wire::WireFormat,
     wlfm::LeafArtifacts,
 };
@@ -150,11 +151,17 @@ fn options() -> BlockOptions {
     options
 }
 
-fn fixture_block(name: &str, input: &[u8]) -> (Vec<u8>, AnyBlockWhirProof) {
-    fixture_block_cut(name, input, &[2, 4])
+/// A range block: the ELF, its base as the one-process range reference
+/// proves it (each group committed under its label by owner) and the map the
+/// owners number (none for one leaf). A base verifies only under its own map.
+type RangeBlock = (Vec<u8>, AnyBlockWhirProof, Option<LeafMap>);
+
+/// Program `name` cut at window 2: two ranges, two leaves.
+fn fixture_block(name: &str, input: &[u8]) -> RangeBlock {
+    fixture_block_cut(name, input, &[2])
 }
 
-fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> (Vec<u8>, AnyBlockWhirProof) {
+fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> RangeBlock {
     let elf = crate::test_utils::asm_elf_bytes(name);
     let format = range_block_format(FAMILY).unwrap();
     assert!(format.local_lookups());
@@ -166,7 +173,7 @@ fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> (Vec<u8>, AnyB
         }
     ));
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    let (proof, _, _) = prove_range_reference(
+    let (proof, _, (map, _)) = prove_range_reference(
         &elf,
         input,
         &opts,
@@ -176,7 +183,26 @@ fn fixture_block_cut(name: &str, input: &[u8], cuts: &[usize]) -> (Vec<u8>, AnyB
         Clock::default(),
     )
     .unwrap();
-    (elf, proof)
+    (elf, proof, map)
+}
+
+/// `map` with one group moved to another leaf, still a canonical map of as
+/// many leaves: the last group that can move, to the first leaf it can join.
+fn moved_map(map: &LeafMap) -> LeafMap {
+    let bytes = map.as_bytes();
+    for g in (0..bytes.len()).rev() {
+        for leaf in 0..map.num_leaves() as u8 {
+            let mut moved = bytes.to_vec();
+            moved[g] = leaf;
+            if leaf != bytes[g]
+                && let Ok(moved) = LeafMap::decode(&moved, moved.len())
+                && moved.num_leaves() == map.num_leaves()
+            {
+                return moved;
+            }
+        }
+    }
+    panic!("no group of {bytes:?} can move");
 }
 
 fn plan_for(elf: &[u8], base: &AnyBlockWhirProof, map: Option<&LeafMap>) -> WhirBlockPlan {
@@ -196,14 +222,13 @@ struct Fixture {
 fn fixture() -> &'static Fixture {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     FIXTURE.get_or_init(|| {
-        let (elf, base) = fixture_block("test_commit_split", &[0x11]);
+        let (elf, base, map) = fixture_block("test_commit_split", &[0x11]);
         assert!(
             base.groups.len() >= 3,
             "fixture needs a group that can move"
         );
-        let mut map = vec![0; base.groups.len()];
-        map[1] = 1;
-        let map = LeafMap::decode(&map, base.groups.len()).unwrap();
+        let map = map.expect("two ranges with groups");
+        assert_eq!(map.num_leaves(), 2);
         let plan = plan_for(&elf, &base, Some(&map));
         let (argue, _) = plan.group_stack(0);
         assert!(argue > 0);
@@ -280,7 +305,7 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
 
 fn headers(map: &[u8], body: &[u8]) -> Vec<u8> {
     let mut file = LAST_FILE_MAGIC.to_vec();
-    // A map is a file of several leaves (version 5); none, one leaf's.
+    // A map is a file of several leaves (version 6); none, one leaf's.
     let version = if map.is_empty() {
         CLUSTER_LAST_FILE_VERSION
     } else {
@@ -480,15 +505,19 @@ fn the_join_refuses_a_tamper_in_every_lane_of_the_state() {
     }
 }
 
-fn other_proof() -> &'static (Vec<u8>, AnyBlockWhirProof) {
-    static OTHER: OnceLock<(Vec<u8>, AnyBlockWhirProof)> = OnceLock::new();
-    OTHER.get_or_init(|| fixture_block("test_commit_split", &[0x22]))
+fn other_proof() -> &'static RangeBlock {
+    static OTHER: OnceLock<RangeBlock> = OnceLock::new();
+    OTHER.get_or_init(|| {
+        let other = fixture_block("test_commit_split", &[0x22]);
+        assert_eq!(other.2.as_ref(), Some(&fixture().map), "the same owners");
+        other
+    })
 }
 
 #[test]
 fn the_join_refuses_a_leaf_of_another_proof_of_the_same_block() {
     let f = fixture();
-    let (elf, base) = other_proof();
+    let (elf, base, _) = other_proof();
     let other = plan_for(elf, base, Some(&f.map));
     assert_eq!(other.id(), f.plan.id());
     assert_ne!(f.base.proof.roots, base.proof.roots);
@@ -516,14 +545,10 @@ fn the_join_refuses_a_leaf_of_another_proof_of_the_same_block() {
 #[test]
 fn the_join_refuses_a_leaf_of_another_block() {
     let f = fixture();
-    let (elf, base) = fixture_block("test_commit_4", &[0x11]);
-    let mut map = vec![0; base.groups.len()];
-    map[1] = 1;
-    let other = plan_for(
-        &elf,
-        &base,
-        Some(&LeafMap::decode(&map, map.len()).unwrap()),
-    );
+    let (elf, base, map) = fixture_block("test_commit_4", &[0x11]);
+    let map = map.expect("two ranges with groups");
+    assert_eq!(map.num_leaves(), 2);
+    let other = plan_for(&elf, &base, Some(&map));
     assert_ne!(other.id(), f.plan.id());
     let layout = f.plan.child_layout();
     let arena = block_leaf_arena(&other, &base, 1).unwrap();
@@ -555,7 +580,7 @@ fn the_join_refuses_a_leaf_of_another_block() {
 #[test]
 fn the_join_refuses_a_root_changed_in_another_leafs_group() {
     let f = fixture();
-    let (_, other) = other_proof();
+    let (_, other, _) = other_proof();
     let root = f
         .base
         .proof
@@ -659,7 +684,10 @@ fn the_join_refuses_leaf_proofs_in_another_order() {
 #[test]
 fn the_join_refuses_todays_closed_level_1_as_a_leaf() {
     let f = fixture();
-    let plan = plan_for(&f.elf, &f.base, None);
+    // Today's closed program, over a range base: its groups under the map's
+    // labels, as the base committed them.
+    let plan =
+        plan_for(&f.elf, &f.base, None).with_commit_labels(range_labels(f.map.as_bytes()).unwrap());
     let program = plan.closed_block_program().unwrap();
     let level = build_leaf_program(program, level_rounds(&plan), false, None).unwrap();
     let proof = prove_level(&level, &block_leaf_arena(&plan, &f.base, 0).unwrap()).unwrap();
@@ -715,9 +743,14 @@ fn refuse_coverage(duplicate: bool) {
     let f = fixture();
     let mut leaves = f.plan.partition().leaves().to_vec();
     if duplicate {
-        leaves[1].push(2);
+        let g = leaves[0][0];
+        leaves[1].push(g);
     } else {
-        leaves[0].retain(|&g| g != 2);
+        let leaf = leaves
+            .iter()
+            .position(|groups| groups.len() >= 2)
+            .expect("a leaf of two groups");
+        leaves[leaf].pop();
     }
     assert!(BlockPartition::new(leaves.clone(), f.map.as_bytes().len()).is_err());
     let mutation = BlockPartition::unvalidated(leaves, f.map.as_bytes().len());
@@ -797,9 +830,7 @@ fn a_file_is_refused_under_any_other_map() {
             .unwrap_err()
             .contains("version")
     );
-    let mut moved = f.map.as_bytes().to_vec();
-    moved[2] = 1;
-    let moved = LeafMap::decode(&moved, moved.len()).unwrap();
+    let moved = moved_map(&f.map);
     let altered = encode_file(proof, LAST, WireFormat::Dedup, Some(&moved), join_points()).unwrap();
     // Under another map each leaf is another program bound to another
     // statement: refused at the first leaf's check (its points' shapes or its
@@ -824,15 +855,17 @@ fn two_leaf_card_artifacts_match_host() {
     assert_card_artifacts_match_host(&f.elf, f.base.statement(), &f.map);
 }
 
+/// The worker's leaf (leaf 0: the first range's groups, none with a
+/// prepared stack) proved as a program with its openings unchecked.
 #[test]
 fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     let f = fixture();
-    let arena = block_leaf_arena(&f.plan, &f.base, 1).unwrap();
-    let weak = prebuild_weakened_leaf(&f.plan, 1, Clock::default()).unwrap();
-    let weak = prove_prebuilt_leaf(&f.plan, 1, weak, &arena, Clock::default()).unwrap();
+    let arena = block_leaf_arena(&f.plan, &f.base, 0).unwrap();
+    let weak = prebuild_weakened_leaf(&f.plan, 0, Clock::default()).unwrap();
+    let weak = prove_prebuilt_leaf(&f.plan, 0, weak, &arena, Clock::default()).unwrap();
     assert_ne!(
         weak.0.artifacts.program_id,
-        leaves()[1].0.artifacts.program_id
+        leaves()[0].0.artifacts.program_id
     );
     let from_worker = crate::lfm::wlfm::LeafArtifacts::from_build(&weak.0.artifacts);
     let worker = WlfmChild {
@@ -844,7 +877,7 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     let (proof, points) = prove_join(
         &f.plan.child_layout(),
         level_rounds(&f.plan),
-        vec![leaves()[0].clone(), (worker, weak.1)],
+        vec![(worker, weak.1), leaves()[1].clone()],
         LAST,
         Some(cluster_bounds(&f.plan).unwrap().join),
     )
@@ -858,10 +891,10 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     )
     .err()
     .expect("no publishable file");
-    // Its shape is another: refused at leaf 1's check (its points against
+    // Its shape is another: refused at leaf 0's check (its points against
     // the derived leaf's tables, or its columns digest).
     assert!(
-        err.contains("before publication") && err.contains("leaf 1: "),
+        err.contains("before publication") && err.contains("leaf 0: "),
         "{err}"
     );
 }
@@ -969,12 +1002,213 @@ fn every_leaf_and_the_join_are_bound_to_their_own_statement() {
         assert_eq!(child.artifacts.bound, Some(bounds.leaves[leaf]));
         assert!(child.artifacts.stacks.is_empty());
     }
-    let mut moved = f.map.as_bytes().to_vec();
-    moved[2] = 1;
-    let moved = LeafMap::decode(&moved, moved.len()).unwrap();
+    let moved = moved_map(&f.map);
     let other = cluster_bounds(&plan_for(&f.elf, &f.base, Some(&moved))).unwrap();
     assert!(other.leaves.iter().all(|b| !bounds.leaves.contains(b)));
     assert_ne!(other.join, bounds.join);
+}
+
+/// ★ Each group's commit-time label comes from the map alone: its leaf and
+/// its index among that leaf's groups. One leaf's labels are its group
+/// indices; a plan with no range map labels every group by its index,
+/// whatever partition cuts its leaves. No two groups of a map share a label.
+#[test]
+fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
+    use stark::multilinear_block::group_label;
+    let label = |leaf, local| group_label(leaf, local).unwrap();
+    assert_eq!(
+        range_labels(&[0, 0, 0, 1, 1, 2]).unwrap(),
+        [
+            label(0, 0),
+            label(0, 1),
+            label(0, 2),
+            label(1, 0),
+            label(1, 1),
+            label(2, 0)
+        ]
+    );
+    assert_eq!(range_labels(&[0; 5]).unwrap(), [0, 1, 2, 3, 4]);
+    for map in [
+        &[0u8, 0, 1, 1, 2, 3, 3, 3, 4, 5, 6, 7][..],
+        &[0, 1, 0, 2, 1, 0, 3, 2][..],
+    ] {
+        let labels = range_labels(map).unwrap();
+        let distinct: std::collections::BTreeSet<_> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "{map:?}");
+    }
+    let f = fixture();
+    let labels = range_labels(f.map.as_bytes()).unwrap();
+    let groups = f.base.groups.len();
+    assert!((0..groups).all(|g| f.plan.commit_label(g) == labels[g]));
+    assert!(
+        (0..groups).any(|g| f.plan.commit_label(g) != g),
+        "leaf 1's groups are labelled off their places"
+    );
+    let one = plan_for(&f.elf, &f.base, None);
+    assert!((0..groups).all(|g| one.commit_label(g) == g));
+}
+
+/// The fixture's block with its groups committed under `fault`'s labels by
+/// the one-process range reference: it proves and seals, and its statement
+/// is the fixture's; only the labels its commit-time points were drawn
+/// under are not the map's.
+fn mislabelled(fault: LabelFault) -> &'static AnyBlockWhirProof {
+    static BASES: [OnceLock<AnyBlockWhirProof>; 2] = [OnceLock::new(), OnceLock::new()];
+    BASES[usize::from(fault == LabelFault::Swapped)].get_or_init(|| {
+        let previous = LABEL_FAULT.with(|f| f.replace(Some(fault)));
+        let (elf, base, map) = fixture_block("test_commit_split", &[0x11]);
+        LABEL_FAULT.with(|f| f.set(previous));
+        let f = fixture();
+        assert_eq!(map.as_ref(), Some(&f.map), "the same owners");
+        assert_eq!(plan_for(&elf, &base, Some(&f.map)).id(), f.plan.id());
+        base
+    })
+}
+
+/// The fixture's plan with the labels `fault` committed its groups under:
+/// the programs of a prover that labelled them so.
+fn mislabelled_plan(fault: LabelFault) -> WhirBlockPlan {
+    let f = fixture();
+    let owners: Vec<usize> = f.map.as_bytes().iter().map(|&b| usize::from(b)).collect();
+    let labels = fault.apply(&range_labels(f.map.as_bytes()).unwrap(), &owners);
+    plan_for(&f.elf, mislabelled(fault), Some(&f.map)).with_commit_labels(labels)
+}
+
+/// ★ Labels, the leaf program: each leaf replays its groups' commit-time
+/// transcripts under the labels it derives from the map, as program
+/// constants. Groups of the second owner committed under the first owner's
+/// labels (another range's) are refused by leaf 1, whose groups they are,
+/// and run in leaf 0; one group of each owner under the other's label is
+/// refused by both leaves. Controls: the honest base runs in both, and each
+/// mislabelled base runs in every leaf of the programs of its own labels, so
+/// the labels alone refuse it.
+#[test]
+fn each_leaf_refuses_groups_committed_under_another_label() {
+    let f = fixture();
+    let run = |plan: &WhirBlockPlan, base: &AnyBlockWhirProof, leaf| {
+        execute(
+            &plan.leaf_program(leaf).unwrap(),
+            &block_leaf_arena(plan, base, leaf).unwrap(),
+            &crate::hash_pin::BLOCK_HASHER,
+        )
+        .map(drop)
+    };
+    for leaf in 0..2 {
+        run(&f.plan, &f.base, leaf).expect("the honest base");
+    }
+    for (fault, refused) in [
+        (LabelFault::OtherRange, [false, true]),
+        (LabelFault::Swapped, [true, true]),
+    ] {
+        let base = mislabelled(fault);
+        let own = mislabelled_plan(fault);
+        for (leaf, refused) in refused.into_iter().enumerate() {
+            assert_eq!(
+                run(&f.plan, base, leaf).is_err(),
+                refused,
+                "{fault:?}: leaf {leaf}"
+            );
+            run(&own, base, leaf)
+                .unwrap_or_else(|e| panic!("{fault:?}: leaf {leaf} under its own labels: {e:?}"));
+        }
+    }
+}
+
+/// ★ Labels, the host check: a leaf proved as the program of the labels its
+/// groups were committed under has the honest leaf's identity (its shape and
+/// bound statement), so the join over it proves; the file is refused at that
+/// leaf's columns digest, the host's leaf derived from the map's labels.
+/// With that one comparison left out the file is ACCEPTED: the comparison
+/// refuses a prover's own labels. Both faults, and the coordinator's
+/// shipment check refuses each the same way.
+#[test]
+fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
+    let f = fixture();
+    let bounds = cluster_bounds(&f.plan).unwrap();
+    for (fault, first) in [(LabelFault::OtherRange, 1), (LabelFault::Swapped, 0)] {
+        let base = mislabelled(fault);
+        let own = mislabelled_plan(fault);
+        let proved = proved_leaves(&own, base);
+        for (leaf, (child, _)) in proved.iter().enumerate() {
+            assert_eq!(
+                child.artifacts.program_id,
+                leaves()[leaf].0.artifacts.program_id,
+                "{fault:?}: the same shape and statement, the same identity"
+            );
+        }
+        let (join, points) = prove_join(
+            &f.plan.child_layout(),
+            level_rounds(&f.plan),
+            proved,
+            LAST,
+            Some(bounds.join),
+        )
+        .expect("the join proves over leaves of one base");
+        let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap();
+        let verify = || verify_cluster_block_levels_file(&f.elf, base.statement(), FAMILY, &file);
+        let error = verify().unwrap_err();
+        assert!(
+            error.contains(&format!("leaf {first}: the published columns digest")),
+            "{fault:?}: {error}"
+        );
+        let error = verify_shipment(
+            &f.elf,
+            base.statement().to_owned(),
+            &join,
+            Some(&f.map),
+            &points,
+        )
+        .err()
+        .expect("no publishable file");
+        assert!(
+            error.contains(&format!("leaf {first}: ")),
+            "{fault:?}: {error}"
+        );
+        SKIP_LEAF_CHECK.with(|skip| skip.set(Some(first)));
+        let skipped = verify();
+        SKIP_LEAF_CHECK.with(|skip| skip.set(None));
+        match fault {
+            LabelFault::OtherRange => {
+                skipped.expect("without leaf 1's comparison the file is accepted")
+            }
+            _ => {
+                let error = skipped.unwrap_err();
+                assert!(
+                    error.contains("leaf 1: the published columns digest"),
+                    "each leaf's own comparison: {error}"
+                );
+            }
+        }
+    }
+}
+
+/// Labels, the join: it reads no label, but it binds its leaves to one base
+/// (each leaf publishes the state after the block's front, every root and
+/// answer, and the answers were drawn under the labels). A leaf over a base
+/// committed under another range's labels beside a leaf over the honest base
+/// is refused by that binding alone; two leaves over the same mislabelled
+/// base pass every binding (the host check refuses their file, above).
+#[test]
+fn the_join_refuses_leaves_over_bases_of_other_labels() {
+    let f = fixture();
+    let layout = f.plan.child_layout();
+    let fault = LabelFault::OtherRange;
+    let base = mislabelled(fault);
+    let own = mislabelled_plan(fault);
+    let words: Vec<_> = (0..2)
+        .map(|leaf| {
+            leaf_words(
+                &own.leaf_program(leaf).unwrap(),
+                &block_leaf_arena(&own, base, leaf).unwrap(),
+            )
+        })
+        .collect();
+    bindings(&layout, &words, BlockBindings::ALL).expect("leaves of one base");
+    let mut mixed = vec![f.words[0].clone(), words[1].clone()];
+    // Isolate the state check: the other challenge set also moves the
+    // numeric bus share.
+    mixed[1][layout.sum()] = f.words[1][layout.sum()];
+    refused_binding(&layout, &mixed, "state");
 }
 
 /// The range join's digesting leg is reached from the join alone: outside
@@ -1072,6 +1306,9 @@ fn ecrec_base_verdict(
     let format = range_block_format(FAMILY).unwrap().with_memory(memory);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
+    // The default block verifier reads each group under its place: the base
+    // is committed so, not by owner as a range file's.
+    let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
     let proved = prove_range_reference(
         &elf,
         &[],
@@ -1081,6 +1318,7 @@ fn ecrec_base_verdict(
         &ECREC_CUTS,
         Clock::default(),
     );
+    LABEL_FAULT.with(|f| f.set(labels));
     crate::block_whir::ECREC_TAMPER.with(|t| t.set(previous));
     let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
     assert_eq!(base.table_counts.ecrec, 2, "an ECREC table in each range");
@@ -1300,16 +1538,11 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "5d7910ca0480b2ad92db93b5759803d7fe13c8ae9f9e0b67146d5a3d5fcaf551",
-            "503e5a9755abe607e406de92881418c96f9f5bbc965180503861749c074e258d",
-            "cb9a01aca37feab12808e0a48bb94f903c4071c58fc503e6c8630db623b1b905",
+            "cac2749acdd7c08d9a4469570f10d806725608093fcae5f44e03ad95c13d5738",
+            "a5f568d39680bd586780cb2e79a707124d87a66d58a1081bb5aa26089dce52ba",
+            "5ca4f4dfaeb30743a690c6e0447df50813865ac25be41cfbdc90b9742af08a4c",
         ]
     );
-}
-
-fn leaf_map(groups: usize, leaves: usize) -> LeafMap {
-    let bytes: Vec<u8> = (0..groups).map(|g| g.min(leaves - 1) as u8).collect();
-    LeafMap::decode(&bytes, groups).unwrap()
 }
 
 fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLeaf> {
@@ -1342,6 +1575,13 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
             let mut next = file.clone();
             next[4] = CLUSTER_POINTS_FILE_VERSION + 1;
             next
+        }),
+        // The same layout, its groups labelled by their place: refused by
+        // name before anything is derived.
+        (CLUSTER_POINTS_FILE_VERSION_INDEXED, {
+            let mut indexed = file.clone();
+            indexed[4] = CLUSTER_POINTS_FILE_VERSION_INDEXED;
+            indexed
         }),
     ] {
         let before = DERIVATIONS.with(std::cell::Cell::get);
@@ -1496,18 +1736,29 @@ fn a_join_derived_with_the_greedy_lean_tail_is_refused() {
     assert!(!accepted, "accepted over greedy leaves");
 }
 
+/// test_commit_split cut at windows 2 and 4 (three ranges, three leaves)
+/// with private input `input`.
+fn three_leaf_block(input: u8) -> &'static RangeBlock {
+    static BLOCKS: [OnceLock<RangeBlock>; 2] = [OnceLock::new(), OnceLock::new()];
+    BLOCKS[usize::from(input != 0x11)].get_or_init(|| {
+        let block = fixture_block_cut("test_commit_split", &[input], &[2, 4]);
+        assert_eq!(block.2.as_ref().map(LeafMap::num_leaves), Some(3));
+        block
+    })
+}
+
 #[test]
 fn three_leaves_refuse_a_tamper_in_the_last() {
-    let f = fixture();
-    let map = leaf_map(f.base.groups.len(), 3);
-    let plan = plan_for(&f.elf, &f.base, Some(&map));
+    let (elf, base, map) = three_leaf_block(0x11);
+    let map = map.clone().unwrap();
+    let plan = plan_for(elf, base, Some(&map));
     assert_eq!(plan.partition().num_leaves(), 3);
     let layout = plan.child_layout();
     let words: Vec<_> = (0..3)
         .map(|leaf| {
             leaf_words(
                 &plan.leaf_program(leaf).unwrap(),
-                &block_leaf_arena(&plan, &f.base, leaf).unwrap(),
+                &block_leaf_arena(&plan, base, leaf).unwrap(),
             )
         })
         .collect();
@@ -1530,11 +1781,12 @@ fn three_leaves_refuse_a_tamper_in_the_last() {
         refused_binding(&layout, &tampered, check);
     }
     // Whole proofs: the last leaf proved for another proof of the block.
-    let (elf, base) = other_proof();
-    let other = plan_for(elf, base, Some(&map));
+    let (other_elf, other_base, other_map) = three_leaf_block(0x22);
+    assert_eq!(other_map.as_ref(), Some(&map), "the same owners");
+    let other = plan_for(other_elf, other_base, Some(&map));
     assert_eq!(other.id(), plan.id());
-    let proved = proved_leaves(&plan, &f.base);
-    let foreign = prove_leaf(&other, 2, &block_leaf_arena(&other, base, 2).unwrap()).unwrap();
+    let proved = proved_leaves(&plan, base);
+    let foreign = prove_leaf(&other, 2, &block_leaf_arena(&other, other_base, 2).unwrap()).unwrap();
     let children: Vec<_> = proved.iter().map(|leaf| leaf.0.clone()).collect();
     let join = join_program(&children, &layout).unwrap();
     run_join(
@@ -1546,17 +1798,17 @@ fn three_leaves_refuse_a_tamper_in_the_last() {
     assert!(run_join(&children, &[&proved[0].1, &proved[1].1, &foreign.1], &join).is_err());
 }
 
-fn many_groups() -> &'static (Vec<u8>, AnyBlockWhirProof) {
-    static MANY: OnceLock<(Vec<u8>, AnyBlockWhirProof)> = OnceLock::new();
+fn many_groups() -> &'static RangeBlock {
+    static MANY: OnceLock<RangeBlock> = OnceLock::new();
     MANY.get_or_init(|| fixture_block_cut("all_instructions_64", &[], &[1, 2, 3, 4, 5, 6, 7]))
 }
 
 #[test]
 fn eight_leaves_are_accepted() {
-    let (elf, base) = many_groups();
+    let (elf, base, map) = many_groups();
     let groups = base.groups.len();
     assert!(groups >= MAX_CLUSTER_LEAVES, "{groups} groups");
-    let map = leaf_map(groups, MAX_CLUSTER_LEAVES);
+    let map = map.clone().expect("eight ranges with groups");
     let plan = plan_for(elf, base, Some(&map));
     assert_eq!(plan.partition().num_leaves(), MAX_CLUSTER_LEAVES);
     let (proof, points) = prove_join(
@@ -1569,9 +1821,7 @@ fn eight_leaves_are_accepted() {
     .unwrap();
     let file = encode_file(&proof, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
     verify_cluster_block_levels_file(elf, base.statement(), FAMILY, &file).unwrap();
-    let mut moved = map.as_bytes().to_vec();
-    moved[groups - 1] = 0;
-    let moved = LeafMap::decode(&moved, groups).unwrap();
+    let moved = moved_map(&map);
     let altered = encode_file(&proof, LAST, WireFormat::Dedup, Some(&moved), &points).unwrap();
     assert!(verify_cluster_block_levels_file(elf, base.statement(), FAMILY, &altered).is_err());
 }
@@ -2104,7 +2354,12 @@ mod tcp {
                 assert!(!log.contains(" leaf-artifacts-sent "), "{log}");
                 assert!(!log.contains(" leaf-sent "), "{log}");
             }
-            if !status.success() || result.is_err() {
+            // A failed run, or a run asked for its stage clocks, prints each
+            // worker's log.
+            if !status.success()
+                || result.is_err()
+                || std::env::var_os("LAMBDA_VM_CLUSTER_TEST_LOGS").is_some()
+            {
                 let log = fs::read_to_string(workers.dir.join(format!("worker-{id}.log"))).unwrap();
                 eprintln!("STAGE 5B worker {id}: {status}\n{log}");
             }
@@ -2154,6 +2409,12 @@ mod tcp {
     }
 
     fn identity(cuts: &[usize], leaves: usize) {
+        identity_with(cuts, leaves, None);
+    }
+
+    /// The TCP file equals the one-process reference's, with worker 0 under
+    /// `fault`.
+    fn identity_with(cuts: &[usize], leaves: usize, fault: Option<&str>) {
         assert_eq!(
             std::env::var("LAMBDA_VM_DETERMINISTIC_GRIND").as_deref(),
             Ok("1")
@@ -2163,7 +2424,7 @@ mod tcp {
             Ok("1")
         );
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
-        let actual = proof(cuts, None).unwrap();
+        let actual = proof(cuts, fault).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, cuts).unwrap();
@@ -2249,6 +2510,28 @@ mod tcp {
         identity(&[2, 4, 6], 4);
     }
 
+    /// ★ Receipts arrive as each owner commits, before Assign, under each
+    /// group's index in its range; the seal absorbs them in the plan's order.
+    /// Worker 0, whose groups come first in the block, sends its receipts 4 s
+    /// after its commits, so the coordinator admits them after the other
+    /// workers' (asserted, and marked `first-receipt-W{id}`); the file is
+    /// still the reference's byte for byte, as it is with no delay.
+    #[test]
+    #[ignore = "four prover processes and the serial range reference"]
+    fn four_leaf_tcp_file_is_the_same_whatever_order_receipts_arrive_in() {
+        use crate::block_whir::cluster_tcp::RECEIPT_ORDER;
+        RECEIPT_ORDER.with(|order| order.borrow_mut().clear());
+        identity_with(&[2, 4, 6], 4, Some("late-receipts"));
+        let order = RECEIPT_ORDER.with(|order| order.borrow().clone());
+        println!("RECEIPT ORDER {order:?}");
+        assert_eq!(order.len(), 3, "{order:?}");
+        assert_eq!(
+            order.last(),
+            Some(&0),
+            "worker 0's receipts last: {order:?}"
+        );
+    }
+
     /// ★ test_ecrec cut so each of two ranges holds an ECREC call: over TCP
     /// and in one process the statement states two ECREC tables, the base,
     /// both leaves, the join and the version-4 file prove and verify, and the
@@ -2331,6 +2614,16 @@ mod tcp {
         let (map, _, _, _) =
             cluster_file_parts(&fallback.file, LAST, fallback.statement.groups.len()).unwrap();
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
+    }
+
+    /// A worker that commits its finish groups under labels other than its
+    /// own (each one past it) still seals, but its own leaf, derived from
+    /// the map, refuses its groups: no leaf, no file from the attempt, and
+    /// the fallback's checked file is the reference's.
+    #[test]
+    #[ignore = "GPU tier: a faulted worker and the one-process fallback"]
+    fn a_worker_committing_under_another_label_falls_back_to_a_checked_reference() {
+        falls_back(Some("wrong-label"), "worker 0 leaf");
     }
 
     #[test]

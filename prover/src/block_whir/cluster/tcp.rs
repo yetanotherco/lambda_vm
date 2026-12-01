@@ -38,6 +38,14 @@ use std::{
 type WireResult<T> = io::Result<T>;
 type Receipt = Committed<E>;
 type Parts = GroupParts<F, E>;
+/// A group a worker sent its receipt for: its commitment, its prepared
+/// stack's, the card it opens on and the receipt as sent.
+type SentGroup<'a, H> = (
+    super::Committed<'a>,
+    Option<GroupPrepared<H>>,
+    usize,
+    CommitReply,
+);
 
 const ELF_LIMIT: usize = 64 << 20;
 const INPUT_LIMIT: usize = 128 << 20;
@@ -1565,6 +1573,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     clock.mark("descriptors-done");
     let mut slots: Vec<_> = plan.owners.iter().map(|_| Slot::Assigned).collect();
     let mut witnesses = vec![false; peers.len()];
+    let mut receipts_from = vec![false; peers.len()];
     let expected_witness = local_owned
         .is_none()
         .then(|| plan.witness_digest())
@@ -1576,6 +1585,28 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             ));
         }
         Ok(())
+    };
+    // Under range levels a worker sends each receipt before Assign, under its
+    // group's index in its range: the plan places it. The seal reads the
+    // slots in the plan's order, whatever order the receipts arrive in.
+    let by_owner = coordinator.start.range_levels;
+    let mut places: Vec<Vec<usize>> = vec![Vec::new(); peers.len()];
+    if by_owner {
+        for (group, &owner) in plan.owners.iter().enumerate() {
+            if let Some(owned) = places.get_mut(owner) {
+                owned.push(group);
+            }
+        }
+    }
+    let place = |id: usize, group: usize| -> WireResult<usize> {
+        if !by_owner {
+            return Ok(group);
+        }
+        places
+            .get(id)
+            .and_then(|owned| owned.get(group))
+            .copied()
+            .ok_or_else(|| wire::invalid("group disagrees with authenticated assignment"))
     };
     let assignment = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).map_err(fail)?;
     for (group, committed) in local_owned.iter().flatten() {
@@ -1624,7 +1655,13 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                     descriptor,
                     receipt,
                 } = wire::decode(bytes)?;
+                let group = place(id, group)?;
                 check_owner(id, group, descriptor)?;
+                if !std::mem::replace(&mut receipts_from[id], true) {
+                    clock.mark(format_args!("first-receipt-W{id}"));
+                    #[cfg(test)]
+                    RECEIPT_ORDER.with(|order| order.borrow_mut().push(id));
+                }
                 if !matches!(slots[group], Slot::Assigned) {
                     return Err(wire::invalid("duplicate commit reply"));
                 }
@@ -2927,42 +2964,25 @@ impl Worker<'_> {
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
         assigned_leaf: Option<Assigned<'_>>,
     ) -> Result<(), Error> {
+        let private = self.send_receipts::<H>(plan, owned, witness, prepared, groups, config)?;
+        self.open_sent::<H>(plan, private, groups, config, level_inputs, assigned_leaf)
+    }
+
+    /// Each owned group's receipt to the coordinator under its place in
+    /// `plan`, its prepared stack committed first when it has one; then
+    /// [`Kind::CommittedAll`].
+    fn send_receipts<'b, H: multilinear::whir_hash::WhirHash>(
+        &self,
+        plan: &Plan,
+        owned: Owned<'b>,
+        witness: Option<Digest32>,
+        prepared: Vec<PreparedColumns>,
+        groups: &[Vec<u32>],
+        config: &multilinear::whir_chain::ChainConfig,
+    ) -> Result<Vec<SentGroup<'b, H>>, Error> {
         let mut stacks = group_stacks(prepared, groups)?.into_iter().peekable();
         let mut private = Vec::with_capacity(owned.len());
-        let mut at = 0;
-        let starts: Vec<_> = groups
-            .iter()
-            .map(|tables| {
-                let start = at;
-                at += tables.len();
-                start
-            })
-            .collect();
-        #[cfg(test)]
-        {
-            fault_pause("commit");
-            if fault_is("panic") {
-                eprintln!(
-                    "CLUSTER TEST PANIC {:?}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                );
-                panic!("injected worker panic");
-            }
-            if fault_is("card-hang") {
-                // This runs on the card path and never returns to a cancellation check.
-                multilinear::gpu::on_indexed_card(self.card(plan, 0), false, || {
-                    fault_pause("card-hang")
-                });
-            }
-            if fault_is("timeout") {
-                while !self.cancelled.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
+        self.commit_faults(self.card(plan, 0));
         if let Some(witness) = witness {
             #[cfg(test)]
             let witness = if bypass_witness() {
@@ -2998,42 +3018,107 @@ impl Worker<'_> {
             let receipt = committed
                 .replica_receipt(prepared.as_ref().map_or_else(Vec::new, |p| p.roots.clone()));
             let descriptor = descriptor(plan, group).map_err(fail)?;
-            #[cfg_attr(not(test), allow(unused_mut))]
-            let mut reply = CommitReply {
+            let reply = self.send_receipt(CommitReply {
                 group,
                 descriptor,
                 receipt,
-            };
-            #[cfg(test)]
-            if fault_is("group-index") {
-                reply.group = usize::MAX;
-            }
-            #[cfg(test)]
-            if fault_is("receipt-shape") {
-                reply.receipt.answers.clear();
-            }
-            #[cfg(test)]
-            if fault_is("stale") {
-                self.socket
-                    .send(self.commit_deadline, [255; 16], Kind::Committed, &reply)
-                    .map_err(fail)?;
-            }
-            self.socket
-                .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
-                .map_err(fail)?;
-            #[cfg(test)]
-            if fault_is("duplicate") {
-                self.socket
-                    .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
-                    .map_err(fail)?;
-            }
+            })?;
             private.push((committed, prepared, card, reply));
         }
         drop(stacks);
+        self.receipts_sent()?;
+        Ok(private)
+    }
+
+    /// A test's faults before a worker's first receipt, on `card`.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    fn commit_faults(&self, card: usize) {
+        #[cfg(test)]
+        {
+            fault_pause("commit");
+            if fault_is("panic") {
+                eprintln!(
+                    "CLUSTER TEST PANIC {:?}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                );
+                panic!("injected worker panic");
+            }
+            if fault_is("card-hang") {
+                // This runs on the card path and never returns to a cancellation check.
+                multilinear::gpu::on_indexed_card(card, false, || fault_pause("card-hang"));
+            }
+            if fault_is("timeout") {
+                while !self.cancelled.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Sends one receipt, as a test's fault alters or repeats it; returns
+    /// what was sent.
+    fn send_receipt(&self, reply: CommitReply) -> Result<CommitReply, Error> {
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut reply = reply;
+        #[cfg(test)]
+        if fault_is("group-index") {
+            reply.group = usize::MAX;
+        }
+        #[cfg(test)]
+        if fault_is("receipt-shape") {
+            reply.receipt.answers.clear();
+        }
+        #[cfg(test)]
+        if fault_is("stale") {
+            self.socket
+                .send(self.commit_deadline, [255; 16], Kind::Committed, &reply)
+                .map_err(fail)?;
+        }
+        self.socket
+            .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
+            .map_err(fail)?;
+        #[cfg(test)]
+        if fault_is("duplicate") {
+            self.socket
+                .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
+                .map_err(fail)?;
+        }
+        Ok(reply)
+    }
+
+    /// The end of a worker's receipts.
+    fn receipts_sent(&self) -> Result<(), Error> {
         self.socket
             .write_frame(self.commit_deadline, Kind::CommittedAll, self.attempt, &[])
             .map_err(fail)?;
         self.clock.mark("receipts-sent");
+        Ok(())
+    }
+
+    /// Every receipt sent (`private`, each under its group's place in
+    /// `plan`): waits for Bind, checks the seal holds each of them at its
+    /// place, and opens.
+    fn open_sent<H: multilinear::whir_hash::WhirHash>(
+        &self,
+        plan: &Plan,
+        private: Vec<SentGroup<'_, H>>,
+        groups: &[Vec<u32>],
+        config: &multilinear::whir_chain::ChainConfig,
+        level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
+        assigned_leaf: Option<Assigned<'_>>,
+    ) -> Result<(), Error> {
+        let mut at = 0;
+        let starts: Vec<_> = groups
+            .iter()
+            .map(|tables| {
+                let start = at;
+                at += tables.len();
+                start
+            })
+            .collect();
         let bind_deadline = self.commit_deadline + self.startup;
         let _ = self.watchdog.send(("bind", bind_deadline));
         self.clock.mark("wait-bind");
@@ -3458,6 +3543,13 @@ fn faulted_shapes(
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Test only: on the coordinator's thread, the workers in the order their
+    /// first receipt was admitted.
+    pub(crate) static RECEIPT_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
 pub(crate) fn fault_is(name: &str) -> bool {
     std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() == Ok(name)
 }
@@ -3656,11 +3748,13 @@ fn serve_attempt(
         let (atx, assign) = mpsc::sync_channel(1);
         let (base_tx, stream_base) = mpsc::sync_channel(1);
         let is_range = start.cuts.is_some();
+        // Range levels label each group by owner: no base is relayed.
+        let relayed_base = is_range && !start.range_levels;
         let (btx, bind) = mpsc::sync_channel(1);
         let (ftx, finished) = mpsc::sync_channel(1);
         let cancelled = &cancelled;
         scope.spawn(move || {
-            if is_range {
+            if relayed_base {
                 let base = reader
                     .receive(commit_deadline, Some(attempt), &[Kind::IndexBase])
                     .and_then(|(_, _, bytes)| group_count(&bytes, format.max_groups));
@@ -3670,6 +3764,9 @@ fn serve_attempt(
                 if base_tx.send(base).is_err() || cancelled.load(Ordering::Relaxed) {
                     return;
                 }
+            }
+            drop(base_tx);
+            if is_range {
                 let message = reader
                     .receive(commit_deadline, Some(attempt), &[Kind::Assign])
                     .map(|(_, _, bytes)| bytes);
@@ -3927,13 +4024,22 @@ fn prove_ranges_as(
             drop(CloseOnDrop(&coordinator.peers));
         }
     };
+    // Range levels label each group by owner: the coordinator commits its
+    // streamed groups as they close, with no base to wait for. The base alone
+    // keeps the default format's labels, each group's place in the block.
+    let by_owner = coordinator.start.range_levels;
     let job = if auto {
         range::Job::last_late(id, range::LateCut::new(deadline))
     } else {
         range::Job::new(cuts, id, None)
     }
-    .with_clock(clock)
-    .with_stream_base(base_rx, deadline, &failure);
+    .with_clock(clock);
+    let job = if by_owner {
+        job.with_owner_labels(cuts, window)
+            .with_own_commits(&failure)
+    } else {
+        job.with_stream_base(base_rx, deadline, &failure)
+    };
     let airs = range::airs(
         &job,
         window,
@@ -3999,32 +4105,34 @@ fn prove_ranges_as(
             })
             .collect();
         drop(stream_tx);
-        let relay = scope.spawn(move || {
-            let relay = || {
-                let mut seen = vec![None; id];
-                let mut base = 0;
-                for (next, route) in coordinator.peers.iter().enumerate() {
-                    route
-                        .write_frame(
-                            deadline,
-                            Kind::IndexBase,
-                            attempt,
-                            &(base as u64).to_le_bytes(),
-                        )
-                        .map_err(fail)?;
-                    while seen[next].is_none() {
-                        let (owner, count) = stream_rx
-                            .recv_timeout(wire::remaining(deadline).map_err(fail)?)
+        let relay = (!by_owner).then(|| {
+            scope.spawn(move || {
+                let relay = || {
+                    let mut seen = vec![None; id];
+                    let mut base = 0;
+                    for (next, route) in coordinator.peers.iter().enumerate() {
+                        route
+                            .write_frame(
+                                deadline,
+                                Kind::IndexBase,
+                                attempt,
+                                &(base as u64).to_le_bytes(),
+                            )
                             .map_err(fail)?;
-                        seen[owner] = Some(count);
+                        while seen[next].is_none() {
+                            let (owner, count) = stream_rx
+                                .recv_timeout(wire::remaining(deadline).map_err(fail)?)
+                                .map_err(fail)?;
+                            seen[owner] = Some(count);
+                        }
+                        base += seen[next].take().unwrap();
+                        check_group_count(base, format.max_groups)?;
                     }
-                    base += seen[next].take().unwrap();
-                    check_group_count(base, format.max_groups)?;
-                }
-                let _ = local_base.send(base);
-                Ok::<_, Error>(())
-            };
-            relay().inspect_err(cancel)
+                    let _ = local_base.send(base);
+                    Ok::<_, Error>(())
+                };
+                relay().inspect_err(cancel)
+            })
         });
         let terminal = with_settings(Some(coordinator.settings()), || {
             range::build(
@@ -4041,8 +4149,10 @@ fn prove_ranges_as(
             .map(|reader| reader.join().map_err(|_| fail("range reader panicked"))?)
             .collect::<Result<Vec<_>, Error>>();
         let relayed = relay
-            .join()
-            .map_err(|_| fail("range index relay panicked"))?;
+            .map(|relay| relay.join())
+            .transpose()
+            .map_err(|_| fail("range index relay panicked"))?
+            .unwrap_or(Ok(()));
         if let Some(cause) = failure.get() {
             return Err(Error::Prover(cause.clone()));
         }
@@ -4060,17 +4170,26 @@ fn prove_ranges_as(
     if metas.iter().any(|m| m.streamed > m.groups.len()) {
         return Err(fail("streamed group count exceeds the range's groups"));
     }
-    let indices: Vec<_> = range::order(&metas)
+    let indices: Vec<_> = range::order(&metas, by_owner)
         .into_iter()
         .enumerate()
         .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
         .collect();
+    // Each of the coordinator's groups is committed under its label: by
+    // owner, its leaf and its index in the range; otherwise its place.
+    let labels = if by_owner {
+        (0..indices.len())
+            .map(|k| job.owner_label(k))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        indices.clone()
+    };
     let streamed = metas[id].streamed;
     let local_streamed = std::mem::take(&mut terminal.committed);
     if !local_streamed
         .iter()
         .map(|&(index, _)| index)
-        .eq(indices.iter().copied().take(streamed))
+        .eq(labels.iter().copied().take(streamed))
     {
         return Err(fail("coordinator index base disagrees with range order"));
     }
@@ -4079,8 +4198,10 @@ fn prove_ranges_as(
     if first_global < streamed || terminal.groups.len() != indices.len() {
         return Err(fail("coordinator groups disagree with range metadata"));
     }
-    let global_indices = indices[first_global..].to_vec();
-    let finish_indices = indices[streamed..first_global].to_vec();
+    let global_indices = labels[first_global..].to_vec();
+    let finish_indices = labels[streamed..first_global].to_vec();
+    let own_leaf = by_owner.then(|| job.owner_leaf()).transpose()?;
+    let places = indices.clone();
     let globals = terminal.groups.split_off(first_global);
     let finish = std::mem::replace(&mut terminal.groups, globals);
     let (global_tx, global_rx) = mpsc::sync_channel(1);
@@ -4101,6 +4222,7 @@ fn prove_ranges_as(
             program,
             opts,
             format,
+            by_owner,
         )?;
         if !plan
             .owners
@@ -4110,6 +4232,15 @@ fn prove_ranges_as(
             .eq(indices.iter().copied())
         {
             return Err(fail("coordinator range order disagrees with assignment"));
+        }
+        if let Some(own_leaf) = own_leaf {
+            // The plan's map numbers the coordinator as its labels did.
+            let (_, leaves) = LeafMap::from_owners(&plan.owners, id + 1).map_err(fail)?;
+            if leaves.iter().position(|&owner| owner == id) != Some(own_leaf) {
+                return Err(fail(
+                    "the plan's leaf disagrees with the coordinator's labels",
+                ));
+            }
         }
         let leaf_statement = (coordinator.start.range_levels
             && setting(LEAF_AT_ASSIGN).as_deref() != Some("0"))
@@ -4209,6 +4340,24 @@ fn prove_ranges_as(
                     Ok::<_, Error>((local?, prepared, own))
                 })?;
                 (laid, plan, local, prepared, own)
+            };
+            // Labelled by owner, each commitment goes to its group's place in
+            // the plan.
+            let local = if by_owner {
+                if !local
+                    .iter()
+                    .map(|&(label, _)| label)
+                    .eq(labels.iter().copied())
+                {
+                    return Err(fail("coordinator commitments disagree with its labels"));
+                }
+                local
+                    .into_iter()
+                    .zip(&places)
+                    .map(|((_, committed), &place)| (place, committed))
+                    .collect()
+            } else {
+                local
             };
             stamps.phase_a = start.elapsed().as_secs_f64();
             prove_as::<H>(
@@ -4323,17 +4472,36 @@ fn serve_range(
     let clock = worker.clock;
     // `windows auto`: the first range starts at once and takes its end from
     // the count pass running beside it; a later range needs its start first.
+    // Range levels label each group by owner; the base alone by its place.
+    fn labelled<'j>(
+        job: range::Job<'j>,
+        owner: bool,
+        cuts: &[usize],
+        window: usize,
+    ) -> range::Job<'j> {
+        if owner {
+            job.with_owner_labels(cuts, window)
+        } else {
+            job
+        }
+    }
+    let owner = worker.range_levels;
     let placed;
     let (job, late) = match (cuts.is_empty(), worker.id) {
-        (false, _) => (range::Job::new(cuts, worker.id, Some(worker)), false),
+        (false, _) => (labelled(range::Job::new(cuts, worker.id, Some(worker)), owner, cuts, window), false),
         (true, 0) => (
-            range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline)),
+            labelled(
+                range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline)),
+                owner,
+                &[],
+                window,
+            ),
             true,
         ),
         (true, id) => {
             placed = super::cut::rule_cuts(program, input, window, topology.workers())?;
             clock.mark("cut-placed");
-            (range::Job::new(&placed, id, Some(worker)), false)
+            (labelled(range::Job::new(&placed, id, Some(worker)), owner, &placed, window), false)
         }
     };
     let job = job.with_clock(clock);
@@ -4430,6 +4598,120 @@ fn serve_range(
     );
     drop(bytes);
     drop(counts);
+    crate::with_base_hash!(format.zf.base, |H| {
+        serve_assigned::<H>(
+            worker,
+            &job,
+            built,
+            meta,
+            assign,
+            topology,
+            (elf, opts, format, options),
+        )
+    })
+}
+
+/// Range levels label each group by owner: a worker's groups committed
+/// under its labels (`range::Job::owner_label`; the streamed ones in its
+/// build, the rest now, on the commit-time config, which reads no shape) and
+/// each receipt sent under the group's index in the range, all before Assign.
+/// The coordinator places a receipt by the plan, and the seal absorbs them in
+/// the plan's order whatever their arrival.
+fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
+    worker: &Worker<'_>,
+    job: &range::Job<'_>,
+    built: &mut range::Built<'a>,
+    meta: &range::Metadata,
+    format: &BlockFormat,
+    options: &BlockOptions,
+) -> Result<Vec<SentGroup<'a, H>>, Error> {
+    let label = |k: usize| job.owner_label(k);
+    let mut owned = std::mem::take(&mut built.committed);
+    if owned.len() != meta.streamed
+        || owned
+            .iter()
+            .enumerate()
+            .any(|(k, &(committed, _))| label(k).ok() != Some(committed))
+    {
+        return Err(fail("streamed groups disagree with the range's own labels"));
+    }
+    let config = format.chain_config(&[]);
+    let finish = std::mem::take(&mut built.groups)
+        .into_iter()
+        .enumerate()
+        .skip(meta.streamed)
+        .map(|(k, group)| {
+            worker.check_cancelled()?;
+            if group.index != k {
+                return Err(fail("range groups out of order"));
+            }
+            Ok((label(k)?, group))
+        });
+    if range::owner_groups()
+        && let Some(card) = worker.owner_card()
+    {
+        owned.extend(multilinear::gpu::on_indexed_card(card, false, || {
+            range::commit_many::<H>(finish, &config, options, format)
+        })?);
+    } else {
+        for job in finish {
+            let (committed, group) = job?;
+            let card = worker.range_card(group.index);
+            owned.push((
+                committed,
+                multilinear::gpu::on_indexed_card(card, false, || {
+                    range::commit::<H>(group, committed, &config, options, format)
+                })?,
+            ));
+        }
+    }
+    worker.clock.mark("final-commits-done");
+    worker.commit_faults(worker.range_card(0));
+    #[cfg(test)]
+    if fault_is("late-receipts") {
+        // This worker's receipts reach the coordinator after it has admitted
+        // the others'.
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    let mut sent = Vec::with_capacity(owned.len());
+    for (k, (committed_under, committed)) in owned.into_iter().enumerate() {
+        worker.check_cancelled()?;
+        if committed_under != label(k)? {
+            return Err(fail("a range group committed under another label"));
+        }
+        let tables = range::descriptors(meta, k);
+        let descriptor = rkyv::to_bytes::<rkyv::rancor::Error>(&tables)
+            .map(|bytes| hash(&bytes))
+            .map_err(fail)?;
+        let receipt = committed.replica_receipt(Vec::new());
+        let reply = worker.send_receipt(CommitReply {
+            group: k,
+            descriptor,
+            receipt,
+        })?;
+        sent.push((committed, None, worker.range_card(k), reply));
+    }
+    worker.receipts_sent()?;
+    Ok(sent)
+}
+
+/// A range worker's part from its counts on: under range levels every
+/// receipt first ([`owner_receipts`]); then Assign, the leaf chain beside the
+/// openings, and the openings.
+fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
+    worker: &Worker<'_>,
+    job: &range::Job<'_>,
+    mut built: range::Built<'_>,
+    meta: range::Metadata,
+    assign: &mpsc::Receiver<WireResult<AlignedVec>>,
+    topology: &Topology,
+    (elf, opts, format, options): (&[u8], &ProofOptions, &BlockFormat, &BlockOptions),
+) -> Result<(), Error> {
+    let clock = worker.clock;
+    let sent = worker
+        .range_levels
+        .then(|| owner_receipts::<H>(worker, job, &mut built, &meta, format, options))
+        .transpose()?;
     clock.mark("wait-assign");
     let bytes = assign
         .recv_timeout(wire::remaining(worker.commit_deadline).map_err(fail)?)
@@ -4463,6 +4745,13 @@ fn serve_range(
         })
     {
         return Err(fail("index base assignment disagrees with range receipt"));
+    }
+    if sent.is_some() && !indices.is_empty() {
+        // The plan's map numbers this worker as its labels did.
+        let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
+        if leaves.iter().position(|&id| id == worker.id) != Some(job.owner_leaf()?) {
+            return Err(fail("the plan's leaf disagrees with the range's labels"));
+        }
     }
     let shapes = plan
         .groups
@@ -4501,83 +4790,103 @@ fn serve_range(
                     worker.leaf_plan((elf, opts, format), owners, view.view(), None)
                 })
             });
-        crate::with_base_hash!(format.zf.base, |H| {
-            let owned = if range::owner_groups()
-                && let Some(card) = worker.owner_card()
-            {
-                let mut owned = built.committed;
-                if !owned
-                    .iter()
-                    .map(|&(index, _)| index)
-                    .eq(indices.iter().copied().take(meta.streamed))
-                {
-                    return Err(fail("streamed index base disagrees with assignment"));
-                }
-                let jobs = indices
-                    .into_iter()
-                    .zip(built.groups)
-                    .skip(meta.streamed)
-                    .map(|(index, group)| {
-                        worker.check_cancelled()?;
-                        #[cfg(test)]
-                        let index = index + usize::from(fault_is("wrong-index-base"));
-                        Ok((index, group))
-                    });
-                let mut final_groups = multilinear::gpu::on_indexed_card(card, false, || {
-                    range::commit_many::<H>(jobs, &config, options, format)
-                })?;
-                #[cfg(test)]
-                if fault_is("wrong-index-base") {
-                    for (index, _) in &mut final_groups {
-                        *index -= 1;
-                    }
-                }
-                owned.append(&mut final_groups);
-                owned
-            } else {
-                let mut early = built.committed.into_iter();
-                indices
-                    .into_iter()
-                    .zip(built.groups)
-                    .map(|(index, group)| {
-                        if group.index < meta.streamed {
-                            let (assigned, committed) = early
-                                .next()
-                                .ok_or_else(|| fail("missing streamed commitment"))?;
-                            if assigned != index {
-                                return Err(fail("streamed index base disagrees with assignment"));
-                            }
-                            return Ok((index, committed));
-                        }
-                        let card = worker.card(&plan, index);
-                        #[cfg(test)]
-                        let base = if fault_is("wrong-index-base") {
-                            index + 1
-                        } else {
-                            index
-                        };
-                        #[cfg(not(test))]
-                        let base = index;
-                        worker.check_cancelled()?;
-                        multilinear::gpu::on_indexed_card(card, false, || {
-                            range::commit::<H>(group, base, &config, options, format)
-                        })
-                        .map(|committed| (index, committed))
-                    })
-                    .collect::<Result<Owned<'_>, Error>>()?
-            };
-            clock.mark("final-commits-done");
-            worker.open_as::<H>(
+        let level_inputs = worker.range_levels.then_some((elf, opts, format));
+        if let Some(sent) = sent {
+            // Each receipt was sent under its group's index in the range:
+            // its place in the block is the plan's.
+            let private = sent
+                .into_iter()
+                .map(|(committed, prepared, card, mut reply)| {
+                    reply.group = *indices
+                        .get(reply.group)
+                        .ok_or_else(|| fail("a receipt past the range's groups"))?;
+                    Ok((committed, prepared, card, reply))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+            return worker.open_sent::<H>(
                 &plan,
-                owned,
-                None,
-                Vec::new(),
+                private,
                 &groups,
                 &config,
-                worker.range_levels.then_some((elf, opts, format)),
+                level_inputs,
                 assigned_leaf,
-            )
-        })
+            );
+        }
+        let owned = if range::owner_groups()
+            && let Some(card) = worker.owner_card()
+        {
+            let mut owned = built.committed;
+            if !owned
+                .iter()
+                .map(|&(index, _)| index)
+                .eq(indices.iter().copied().take(meta.streamed))
+            {
+                return Err(fail("streamed index base disagrees with assignment"));
+            }
+            let jobs = indices
+                .into_iter()
+                .zip(built.groups)
+                .skip(meta.streamed)
+                .map(|(index, group)| {
+                    worker.check_cancelled()?;
+                    #[cfg(test)]
+                    let index = index + usize::from(fault_is("wrong-index-base"));
+                    Ok((index, group))
+                });
+            let mut final_groups = multilinear::gpu::on_indexed_card(card, false, || {
+                range::commit_many::<H>(jobs, &config, options, format)
+            })?;
+            #[cfg(test)]
+            if fault_is("wrong-index-base") {
+                for (index, _) in &mut final_groups {
+                    *index -= 1;
+                }
+            }
+            owned.append(&mut final_groups);
+            owned
+        } else {
+            let mut early = built.committed.into_iter();
+            indices
+                .into_iter()
+                .zip(built.groups)
+                .map(|(index, group)| {
+                    if group.index < meta.streamed {
+                        let (assigned, committed) = early
+                            .next()
+                            .ok_or_else(|| fail("missing streamed commitment"))?;
+                        if assigned != index {
+                            return Err(fail("streamed index base disagrees with assignment"));
+                        }
+                        return Ok((index, committed));
+                    }
+                    let card = worker.card(&plan, index);
+                    #[cfg(test)]
+                    let base = if fault_is("wrong-index-base") {
+                        index + 1
+                    } else {
+                        index
+                    };
+                    #[cfg(not(test))]
+                    let base = index;
+                    worker.check_cancelled()?;
+                    multilinear::gpu::on_indexed_card(card, false, || {
+                        range::commit::<H>(group, base, &config, options, format)
+                    })
+                    .map(|committed| (index, committed))
+                })
+                .collect::<Result<Owned<'_>, Error>>()?
+        };
+        clock.mark("final-commits-done");
+        worker.open_as::<H>(
+            &plan,
+            owned,
+            None,
+            Vec::new(),
+            &groups,
+            &config,
+            level_inputs,
+            assigned_leaf,
+        )
     })
 }
 

@@ -1072,7 +1072,8 @@ pub(crate) fn prove_join(
 }
 
 /// Each leaf's points in leaf order, one a table with instruction columns:
-/// what a version-5 range file carries. Empty for stacked leaves.
+/// what a range file of several leaves carries
+/// (`last_level::CLUSTER_POINTS_FILE_VERSION`). Empty for stacked leaves.
 pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
 
 pub(crate) fn prove_join_staged(
