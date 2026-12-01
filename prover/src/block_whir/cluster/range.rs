@@ -806,83 +806,90 @@ impl Built<'_> {
     }
 
     pub(super) fn add_counts(&mut self, counts: &Counts) -> Result<(), Error> {
-        use crate::tables::{decode, keccak_rc};
         let first = self.first_global_group();
-        let mut found = [false; 3];
-        for table in self.groups[first..]
-            .iter_mut()
-            .flat_map(|group| &mut group.witness)
-        {
-            match (table.air.name(), &mut table.data) {
-                ("BITWISE", WitnessData::Bitwise(witness)) => {
-                    witness.add_range_counts(&counts.bitwise)?;
-                    found[0] = true;
-                }
-                ("DECODE", WitnessData::Trace(trace, _)) => {
-                    let rows = trace.num_rows();
-                    let own: Vec<_> = (0..rows)
-                        .map(|row| multiplicity(trace, row, decode::cols::MU))
-                        .collect();
-                    let mut sums = own;
-                    let mut previous = None;
-                    for &(row, count) in &counts.decode {
-                        if previous.is_some_and(|previous| row <= previous) {
-                            return Err(invalid("unordered DECODE count rows"));
-                        }
-                        previous = Some(row);
-                        let slot = sums
-                            .get_mut(row)
-                            .ok_or_else(|| invalid("invalid DECODE row"))?;
-                        *slot = slot
-                            .checked_add(count)
-                            .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS)
-                            .ok_or_else(|| invalid("invalid DECODE count"))?;
-                    }
-                    // The fixed columns are the same ones the existing finish built.
-                    let mut out = TraceTable::new_main(
-                        crate::tables::types::zeroed_fe_vec(rows * decode::cols::NUM_COLUMNS),
-                        decode::cols::NUM_COLUMNS,
-                        1,
-                    );
-                    for (row, count) in sums.into_iter().enumerate() {
-                        for col in 0..decode::cols::NUM_COLUMNS {
-                            let value = if col == decode::cols::MU {
-                                count
-                            } else {
-                                multiplicity(trace, row, col)
-                            };
-                            out.main_table.set_u64(row, col, value);
-                        }
-                    }
-                    if trace.narrow_main().is_some() {
-                        out.pack_main_narrow();
-                    }
-                    *trace = out;
-                    found[1] = true;
-                }
-                ("KECCAK_RC", WitnessData::Trace(trace, _)) => {
-                    let count = (multiplicity(trace, 0, keccak_rc::cols::MU) as usize)
-                        .checked_add(counts.keccak)
-                        .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS as usize)
-                        .ok_or_else(|| invalid("invalid KECCAK_RC count"))?;
-                    let mut out = keccak_rc::generate_keccak_rc_trace();
-                    keccak_rc::update_multiplicities(&mut out, count);
-                    if trace.narrow_main().is_some() {
-                        out.pack_main_narrow();
-                    }
-                    *trace = out;
-                    found[2] = true;
-                }
-                ("HALT" | "REGISTER", _) => {}
-                (name, _) if name.starts_with("PAGE") => {}
-                (name, _) => return Err(invalid(&format!("unexpected range count table {name}"))),
-            }
-        }
-        if found != [true; 3] {
-            return Err(invalid("missing BITWISE, DECODE or KECCAK_RC count table"));
-        }
-        Ok(())
+        add_global_counts(&mut self.groups[first..], counts)
     }
+}
+
+/// A range's `counts` added into the global groups' witnesses (`groups`,
+/// the terminal range's groups from its first global one): BITWISE, DECODE
+/// and KECCAK_RC multiplicities. The tables' shapes do not move.
+pub(super) fn add_global_counts(
+    groups: &mut [CommitAssignment<'_>],
+    counts: &Counts,
+) -> Result<(), Error> {
+    use crate::tables::{decode, keccak_rc};
+    let mut found = [false; 3];
+    for table in groups.iter_mut().flat_map(|group| &mut group.witness) {
+        match (table.air.name(), &mut table.data) {
+            ("BITWISE", WitnessData::Bitwise(witness)) => {
+                witness.add_range_counts(&counts.bitwise)?;
+                found[0] = true;
+            }
+            ("DECODE", WitnessData::Trace(trace, _)) => {
+                let rows = trace.num_rows();
+                let own: Vec<_> = (0..rows)
+                    .map(|row| multiplicity(trace, row, decode::cols::MU))
+                    .collect();
+                let mut sums = own;
+                let mut previous = None;
+                for &(row, count) in &counts.decode {
+                    if previous.is_some_and(|previous| row <= previous) {
+                        return Err(invalid("unordered DECODE count rows"));
+                    }
+                    previous = Some(row);
+                    let slot = sums
+                        .get_mut(row)
+                        .ok_or_else(|| invalid("invalid DECODE row"))?;
+                    *slot = slot
+                        .checked_add(count)
+                        .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS)
+                        .ok_or_else(|| invalid("invalid DECODE count"))?;
+                }
+                // The fixed columns are the same ones the existing finish built.
+                let mut out = TraceTable::new_main(
+                    crate::tables::types::zeroed_fe_vec(rows * decode::cols::NUM_COLUMNS),
+                    decode::cols::NUM_COLUMNS,
+                    1,
+                );
+                for (row, count) in sums.into_iter().enumerate() {
+                    for col in 0..decode::cols::NUM_COLUMNS {
+                        let value = if col == decode::cols::MU {
+                            count
+                        } else {
+                            multiplicity(trace, row, col)
+                        };
+                        out.main_table.set_u64(row, col, value);
+                    }
+                }
+                if trace.narrow_main().is_some() {
+                    out.pack_main_narrow();
+                }
+                *trace = out;
+                found[1] = true;
+            }
+            ("KECCAK_RC", WitnessData::Trace(trace, _)) => {
+                let count = (multiplicity(trace, 0, keccak_rc::cols::MU) as usize)
+                    .checked_add(counts.keccak)
+                    .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS as usize)
+                    .ok_or_else(|| invalid("invalid KECCAK_RC count"))?;
+                let mut out = keccak_rc::generate_keccak_rc_trace();
+                keccak_rc::update_multiplicities(&mut out, count);
+                if trace.narrow_main().is_some() {
+                    out.pack_main_narrow();
+                }
+                *trace = out;
+                found[2] = true;
+            }
+            ("HALT" | "REGISTER", _) => {}
+            (name, _) if name.starts_with("PAGE") => {}
+            (name, _) => return Err(invalid(&format!("unexpected range count table {name}"))),
+        }
+    }
+    if found != [true; 3] {
+        return Err(invalid("missing BITWISE, DECODE or KECCAK_RC count table"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

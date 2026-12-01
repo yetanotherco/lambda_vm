@@ -94,6 +94,57 @@ const LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_LEAF_PIECES";
 /// as a worker's does at Assign, instead of at Bind. Needs
 /// `LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE=1`.
 const OWN_LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_AT_ASSIGN";
+/// Opt-in (`=1`, coordinator; range levels): the coordinator's commit chain
+/// starts once its own range is built. Its groups are labelled by owner, so
+/// its finish groups need no other range's data: they commit while the
+/// readers still wait for the workers' ranges and counts; the global groups
+/// follow once every range's counts are in. Otherwise the chain starts once
+/// every reader is done.
+const FINISH_COMMITS_AT_BUILD: &str = "LAMBDA_VM_CLUSTER_FINISH_COMMITS_AT_BUILD";
+/// Opt-in (`=1`, coordinator; range levels): the plan is assembled and
+/// Assign sent once every range is described (`RangeReady`), before the
+/// workers' counts arrive; the counts enter the global groups afterwards.
+/// Neither the plan nor the statement reads a count. Otherwise Assign waits
+/// for every range's counts.
+const ASSIGN_AT_RANGE_READY: &str = "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY";
+/// Opt-in (`=1`, coordinator; range levels): the prepared roots and the
+/// receipts' preparation (each table's layout and fixed columns, the local
+/// digests, each group's descriptor) start once Assign is out, from the
+/// plan, while the coordinator's commits run on their thread; the commits
+/// are joined only when the preparation is done. Otherwise the preparation
+/// starts once the commits are done.
+const RECEIPT_PREP_BESIDE: &str = "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE";
+/// Opt-in (`=1`, coordinator; range levels, with [`ASSIGN_AT_RANGE_READY`]):
+/// the workers' counts are added and the global groups handed to the commit
+/// chain on a thread of their own as the last counts arrive, beside the
+/// plan's assembly and Assign, instead of after them.
+const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS";
+
+/// The coordinator's scheduling words for the steps between its range build
+/// and the seal. Each is a schedule only: the same commitments, plan,
+/// statement and proof bytes in any combination.
+#[derive(Clone, Copy, Default)]
+struct TailWords {
+    finish_commits_at_build: bool,
+    assign_at_range_ready: bool,
+    receipt_prep_beside: bool,
+    global_commits_at_counts: bool,
+}
+
+impl TailWords {
+    /// The words as set, under range levels with the early commits (`on`);
+    /// otherwise every one off.
+    fn read(on: bool) -> Self {
+        let word = |name| on && setting(name).as_deref() == Some("1");
+        let assign_at_range_ready = word(ASSIGN_AT_RANGE_READY);
+        Self {
+            finish_commits_at_build: word(FINISH_COMMITS_AT_BUILD),
+            assign_at_range_ready,
+            receipt_prep_beside: word(RECEIPT_PREP_BESIDE),
+            global_commits_at_counts: assign_at_range_ready && word(GLOBAL_COMMITS_AT_COUNTS),
+        }
+    }
+}
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cluster prove` runner proves the join, publishes the file and checks it;
@@ -1334,12 +1385,22 @@ pub(in crate::block_whir) fn prove<H: multilinear::whir_hash::WhirHash>(
         on_statement,
         on_group,
         stamps,
-        local_owned,
+        local_owned.map_or(OwnCommits::None, OwnCommits::Ready),
         None,
         None,
     )
     .and_then(Proved::base)
     .inspect_err(|_| mark_failed())
+}
+
+/// The coordinator's own commitments, for [`prove_as`]: none (a replica
+/// coordinator's), in hand, or still committing on their thread, joined
+/// once the receipts' preparation is done, just before its own slots are
+/// filled ([`RECEIPT_PREP_BESIDE`]).
+enum OwnCommits<'a, 'f> {
+    None,
+    Ready(Owned<'a>),
+    Pending(Box<dyn FnOnce() -> Result<Owned<'a>, Error> + 'f>),
 }
 
 struct PreparedFrame<H: multilinear::whir_hash::WhirHash> {
@@ -1465,7 +1526,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     on_statement: StatementObserver<'_>,
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
-    local_owned: Option<Owned<'_>>,
+    own_commits: OwnCommits<'_, '_>,
     prepared_frame: Option<PreparedFrame<H>>,
     own_leaf: Option<Assigned<'_>>,
 ) -> Result<Proved, Error> {
@@ -1574,8 +1635,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     let mut slots: Vec<_> = plan.owners.iter().map(|_| Slot::Assigned).collect();
     let mut witnesses = vec![false; peers.len()];
     let mut receipts_from = vec![false; peers.len()];
-    let expected_witness = local_owned
-        .is_none()
+    let expected_witness = matches!(own_commits, OwnCommits::None)
         .then(|| plan.witness_digest())
         .transpose()?;
     let check_owner = |id, group, digest| {
@@ -1609,6 +1669,15 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             .ok_or_else(|| wire::invalid("group disagrees with authenticated assignment"))
     };
     let assignment = rkyv::to_bytes::<rkyv::rancor::Error>(&plan).map_err(fail)?;
+    let local_owned = match own_commits {
+        OwnCommits::None => None,
+        OwnCommits::Ready(owned) => Some(owned),
+        OwnCommits::Pending(join) => {
+            let owned = join()?;
+            clock.mark("own-commits-joined");
+            Some(owned)
+        }
+    };
     for (group, committed) in local_owned.iter().flatten() {
         let (_, roots, answers, prepared, _) = &shapes[*group];
         let receipt =
@@ -4057,6 +4126,227 @@ fn prove_ranges_as(
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
 ) -> Result<Proved, Error> {
+    crate::with_base_hash!(format.zf.base, |H| {
+        prove_ranges_with::<H>(
+            coordinator,
+            cuts,
+            program,
+            elf,
+            input,
+            window,
+            opts,
+            format,
+            options,
+            on_statement,
+            on_group,
+            stamps,
+        )
+    })
+}
+
+/// The coordinator's own groups after its range build, for its commit
+/// chain: its streamed commitments, its finish groups with their labels and
+/// its global groups' labels (the global groups wait for every range's
+/// counts).
+struct OwnChain<'a> {
+    streamed: Owned<'a>,
+    finish: Vec<(usize, CommitAssignment<'a>)>,
+    global_labels: Vec<usize>,
+}
+
+/// Splits the coordinator's built range by `labels` (one a group, the first
+/// `streamed` already committed in its build): its commit chain and its
+/// global groups.
+fn own_chain<'a>(
+    terminal: &mut range::Built<'a>,
+    labels: &[usize],
+    streamed: usize,
+) -> Result<(OwnChain<'a>, Vec<CommitAssignment<'a>>), Error> {
+    let local_streamed = std::mem::take(&mut terminal.committed);
+    if !local_streamed
+        .iter()
+        .map(|&(index, _)| index)
+        .eq(labels.iter().copied().take(streamed))
+    {
+        return Err(fail("coordinator index base disagrees with range order"));
+    }
+    let first_global = terminal.first_global_group();
+    if first_global < streamed || terminal.groups.len() != labels.len() {
+        return Err(fail("coordinator groups disagree with range metadata"));
+    }
+    let globals = terminal.groups.split_off(first_global);
+    let finish = std::mem::take(&mut terminal.groups)
+        .into_iter()
+        .skip(streamed)
+        .zip(&labels[streamed..first_global])
+        .map(|(group, &label)| (label, group))
+        .collect();
+    Ok((
+        OwnChain {
+            streamed: local_streamed,
+            finish,
+            global_labels: labels[first_global..].to_vec(),
+        },
+        globals,
+    ))
+}
+
+/// The coordinator's commit chain: its finish groups, then its global
+/// groups once they arrive on `globals` (every range's counts added).
+#[allow(clippy::too_many_arguments)]
+fn commit_own_chain<'a, H: multilinear::whir_hash::WhirHash>(
+    chain: OwnChain<'a>,
+    globals: mpsc::Receiver<Vec<CommitAssignment<'a>>>,
+    config: &ChainConfig,
+    options: &BlockOptions,
+    format: &BlockFormat,
+    early_commits: bool,
+    clock: Clock,
+) -> Result<Owned<'a>, Error> {
+    clock.mark("final-commits-start");
+    let global_jobs = globals
+        .into_iter()
+        .inspect(|_| clock.mark("global-groups-received"))
+        .flatten()
+        .zip(chain.global_labels)
+        .map(|(group, label)| (label, group));
+    let jobs = chain.finish.into_iter().chain(global_jobs).map(Ok);
+    let mut local = chain.streamed;
+    if range::owner_groups() || early_commits {
+        local.extend(range::commit_many::<H>(jobs, config, options, format)?);
+    } else {
+        for job in jobs {
+            let (index, group) = job?;
+            local.push((
+                index,
+                range::commit::<H>(group, index, config, options, format)?,
+            ));
+        }
+    }
+    clock.mark("final-commits-done");
+    Ok(local)
+}
+
+/// Every worker's range counts (`(end, counts)` a worker, in range order)
+/// added into the coordinator's global groups, which then go to its commit
+/// chain. An empty range has no counts.
+fn add_counts_and_hand<'a>(
+    mut globals: Vec<CommitAssignment<'a>>,
+    counts: Vec<(usize, range::Counts)>,
+    chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
+) -> Result<(), Error> {
+    for (end, counts) in counts {
+        if end != 0 {
+            range::add_global_counts(&mut globals, &counts)?;
+        }
+    }
+    chain.send(globals).map_err(fail)
+}
+
+/// Each worker's range description, in range order, as the readers hand
+/// them over; `None` when a reader stopped first or the deadline passed.
+fn range_metas(
+    metas: &mpsc::Receiver<(usize, range::Metadata)>,
+    workers: usize,
+    deadline: Instant,
+) -> Option<Vec<range::Metadata>> {
+    let mut got: Vec<Option<range::Metadata>> = (0..workers).map(|_| None).collect();
+    let mut left = workers;
+    while left > 0 {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let Ok((id, meta)) = metas.recv_timeout(wait) else {
+            break;
+        };
+        if let Some(slot) = got.get_mut(id)
+            && slot.replace(meta).is_none()
+        {
+            left -= 1;
+        }
+    }
+    got.into_iter().collect()
+}
+
+type RangeReader<'scope> =
+    std::thread::ScopedJoinHandle<'scope, Result<(usize, range::Counts), Error>>;
+type IndexRelay<'scope> = std::thread::ScopedJoinHandle<'scope, Result<(), Error>>;
+
+/// Every range reader, then the index relay: each worker's range `(end,
+/// counts)` in range order; the attempt's first failure if any.
+fn join_readers(
+    readers: Vec<RangeReader<'_>>,
+    relay: Option<IndexRelay<'_>>,
+    failure: &OnceLock<String>,
+    clock: Clock,
+) -> Result<Vec<(usize, range::Counts)>, Error> {
+    let remote = readers
+        .into_iter()
+        .map(|reader| reader.join().map_err(|_| fail("range reader panicked"))?)
+        .collect::<Result<Vec<_>, Error>>();
+    let relayed = relay
+        .map(|relay| relay.join())
+        .transpose()
+        .map_err(|_| fail("range index relay panicked"))?
+        .unwrap_or(Ok(()));
+    if let Some(cause) = failure.get() {
+        return Err(Error::Prover(cause.clone()));
+    }
+    clock.mark("range-readers-done");
+    relayed?;
+    remote
+}
+
+/// The coordinator's commit chain: running on its thread, or waiting to run
+/// on the coordinator's own after Assign (the early commits off).
+enum Chain<'scope, 'a> {
+    Running(std::thread::ScopedJoinHandle<'scope, Result<Owned<'a>, Error>>),
+    Waiting(OwnChain<'a>, mpsc::Receiver<Vec<CommitAssignment<'a>>>),
+}
+
+/// The coordinator's commitments under their labels, each moved to its
+/// group's place in the plan when labelled by owner.
+fn to_places<'a>(
+    local: Owned<'a>,
+    labels: &[usize],
+    places: &[usize],
+    by_owner: bool,
+) -> Result<Owned<'a>, Error> {
+    if !by_owner {
+        return Ok(local);
+    }
+    if !local
+        .iter()
+        .map(|&(label, _)| label)
+        .eq(labels.iter().copied())
+    {
+        return Err(fail("coordinator commitments disagree with its labels"));
+    }
+    Ok(local
+        .into_iter()
+        .zip(places)
+        .map(|((_, committed), &place)| (place, committed))
+        .collect())
+}
+
+/// [`prove_ranges_as`] under the base's hash `H`: the coordinator's range
+/// build beside its readers of the workers' ranges, then its commit chain,
+/// the plan and Assign, every range's counts into its global groups, and
+/// the seal and openings ([`prove_as`]). [`TailWords`] set when each step
+/// after the build starts; every order commits, plans and seals the same.
+#[allow(clippy::too_many_arguments)]
+fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
+    coordinator: &Coordinator<'_>,
+    cuts: &[usize],
+    program: &Elf,
+    elf: &[u8],
+    input: &[u8],
+    window: usize,
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    on_statement: StatementObserver<'_>,
+    on_group: GroupObserver<'_>,
+    stamps: &mut BlockStamps,
+) -> Result<Proved, Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
     set_up_card();
@@ -4078,6 +4368,14 @@ fn prove_ranges_as(
         if failure.set(cause).is_ok() {
             drop(CloseOnDrop(&coordinator.peers));
         }
+    };
+    // An error while the readers may still run: cancel them; the first
+    // failure is the attempt's.
+    let stop = |error: Error| {
+        cancel(&error);
+        failure
+            .get()
+            .map_or(error, |cause| Error::Prover(cause.clone()))
     };
     // Range levels label each group by owner: the coordinator commits its
     // streamed groups as they close, with no base to wait for. The base alone
@@ -4105,7 +4403,32 @@ fn prove_ranges_as(
     );
     let attempt = coordinator.attempt;
     let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
-    let (mut terminal, remote, placed) = std::thread::scope(|scope| {
+    let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
+    let tail = TailWords::read(by_owner && early_commits);
+    // The commit-time config is shape-independent, just as it is for the
+    // streamed groups. Global witnesses wait for every range's counts.
+    let config = format.chain_config(&[]);
+    let prepared_beside =
+        by_owner && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
+    let derive = |laid: &Laid| {
+        let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+        crate::base_only::with_blake3_levels(|| {
+            PreparedFrame::<H>::derive(laid, laid.statement(&heights), elf, opts, format, clock)
+        })
+    };
+    let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
+    let commit_chain = |chain, globals| {
+        commit_own_chain::<H>(
+            chain,
+            globals,
+            &config,
+            options,
+            format,
+            early_commits,
+            clock,
+        )
+    };
+    std::thread::scope(|scope| {
         let pass = auto.then(|| {
             scope.spawn(|| {
                 let late = job.late().expect("a late start");
@@ -4125,12 +4448,16 @@ fn prove_ranges_as(
             })
         });
         let (stream_tx, stream_rx) = mpsc::channel();
-        let readers: Vec<_> = coordinator
+        // Each reader hands its range's description over as it arrives
+        // (`RangeReady`), then reads the range's counts.
+        let (meta_tx, meta_rx) = mpsc::channel();
+        let readers: Vec<RangeReader<'_>> = coordinator
             .peers
             .iter()
             .enumerate()
             .map(|(id, peer)| {
                 let stream_tx = stream_tx.clone();
+                let meta_tx = meta_tx.clone();
                 scope.spawn(move || {
                     let read = || {
                         let mut reader = peer.reader();
@@ -4148,18 +4475,22 @@ fn prove_ranges_as(
                         if metadata.streamed != streamed {
                             return Err(fail("streamed group count disagrees with range receipt"));
                         }
+                        let end = metadata.end;
+                        let _ = meta_tx.send((id, metadata));
+                        drop(meta_tx);
                         let (_, kind, bytes) = reader
                             .receive(deadline, Some(attempt), count_kinds)
                             .map_err(fail)?;
                         clock.mark(format_args!("range-counts-received-W{id}"));
-                        let counts = range_counts(kind, &bytes, metadata.end)?;
-                        Ok((metadata, counts))
+                        let counts = range_counts(kind, &bytes, end)?;
+                        Ok((end, counts))
                     };
                     read().inspect_err(cancel)
                 })
             })
             .collect();
         drop(stream_tx);
+        drop(meta_tx);
         let relay = (!by_owner).then(|| {
             scope.spawn(move || {
                 let relay = || {
@@ -4194,205 +4525,223 @@ fn prove_ranges_as(
                 &job, &airs, program, elf, input, window, opts, format, options,
             )
         });
-        let terminal = terminal.inspect_err(cancel);
+        let mut terminal = terminal.map_err(stop)?;
         let placed = pass
             .map(|pass| pass.join().map_err(|_| fail("the count pass panicked"))?)
-            .transpose();
-        clock.mark("wait-range-readers");
-        let remote = readers
-            .into_iter()
-            .map(|reader| reader.join().map_err(|_| fail("range reader panicked"))?)
-            .collect::<Result<Vec<_>, Error>>();
-        let relayed = relay
-            .map(|relay| relay.join())
             .transpose()
-            .map_err(|_| fail("range index relay panicked"))?
-            .unwrap_or(Ok(()));
-        if let Some(cause) = failure.get() {
-            return Err(Error::Prover(cause.clone()));
-        }
-        clock.mark("range-readers-done");
-        relayed?;
-        Ok::<_, Error>((terminal?, remote?, placed?))
-    })?;
-    let cuts = placed.as_deref().unwrap_or(cuts);
-    let (mut metas, counts): (Vec<_>, Vec<_>) = remote.into_iter().unzip();
-    metas.push(terminal.describe(&job)?.0);
-    check_group_count(
-        metas.iter().map(|m| m.groups.len()).sum(),
-        format.max_groups,
-    )?;
-    if metas.iter().any(|m| m.streamed > m.groups.len()) {
-        return Err(fail("streamed group count exceeds the range's groups"));
-    }
-    let indices: Vec<_> = range::order(&metas, by_owner)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
-        .collect();
-    // Each of the coordinator's groups is committed under its label: by
-    // owner, its leaf and its index in the range; otherwise its place.
-    let labels = if by_owner {
-        (0..indices.len())
-            .map(|k| job.owner_label(k))
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        indices.clone()
-    };
-    let streamed = metas[id].streamed;
-    let local_streamed = std::mem::take(&mut terminal.committed);
-    if !local_streamed
-        .iter()
-        .map(|&(index, _)| index)
-        .eq(labels.iter().copied().take(streamed))
-    {
-        return Err(fail("coordinator index base disagrees with range order"));
-    }
-    let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
-    let first_global = terminal.first_global_group();
-    if first_global < streamed || terminal.groups.len() != indices.len() {
-        return Err(fail("coordinator groups disagree with range metadata"));
-    }
-    #[cfg(test)]
-    if by_owner {
-        OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
-    }
-    let global_indices = labels[first_global..].to_vec();
-    let finish_indices = labels[streamed..first_global].to_vec();
-    let own_leaf = by_owner.then(|| job.owner_leaf()).transpose()?;
-    let places = indices.clone();
-    let globals = terminal.groups.split_off(first_global);
-    let finish = std::mem::replace(&mut terminal.groups, globals);
-    let (global_tx, global_rx) = mpsc::sync_channel(1);
-    let assemble_and_assign = move || {
-        for (metadata, counts) in metas[..id].iter().zip(counts) {
-            if metadata.end != 0 {
-                terminal.add_counts(&counts)?;
+            .map_err(stop)?;
+        let cuts = placed.as_deref().unwrap_or(cuts);
+        let own_meta = terminal.describe(&job).map_err(stop)?.0;
+        let streamed = own_meta.streamed;
+        let (global_tx, global_rx) = mpsc::sync_channel(1);
+        let mut global_rx = Some(global_rx);
+        // [`FINISH_COMMITS_AT_BUILD`]: labelled by owner, the coordinator's
+        // groups need no other range to start their commit chain.
+        let early = tail
+            .finish_commits_at_build
+            .then(|| {
+                let labels = (0..terminal.groups.len())
+                    .map(|k| job.owner_label(k))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let (chain, globals) = own_chain(&mut terminal, &labels, streamed)?;
+                let globals_rx = global_rx.take().expect("one commit chain");
+                clock.mark("own-commits-spawned");
+                let commits = scope.spawn(multilinear::gpu::inherit_card(move || {
+                    commit_chain(chain, globals_rx)
+                }));
+                Ok::<_, Error>((labels, Chain::Running(commits), globals))
+            })
+            .transpose()
+            .map_err(stop)?;
+        // [`ASSIGN_AT_RANGE_READY`]: the plan once every range is described,
+        // the counts after; otherwise both once every reader is done.
+        let mut readers = Some((readers, relay));
+        let (mut metas, mut counts) = if tail.assign_at_range_ready {
+            clock.mark("wait-range-metas");
+            let metas = range_metas(&meta_rx, id, deadline);
+            if let Some(cause) = failure.get() {
+                return Err(Error::Prover(cause.clone()));
             }
-        }
-        global_tx.send(terminal.groups).map_err(fail)?;
-        drop(global_tx);
-        let (laid, plan) = range::assemble(
-            &metas,
-            cuts,
-            window,
-            &terminal.laid,
-            elf,
-            program,
-            opts,
-            format,
-            by_owner,
-        )?;
-        if !plan
-            .owners
-            .iter()
-            .enumerate()
-            .filter_map(|(group, &owner)| (owner == id).then_some(group))
-            .eq(indices.iter().copied())
-        {
-            return Err(fail("coordinator range order disagrees with assignment"));
-        }
-        if let Some(own_leaf) = own_leaf {
-            // The plan's map numbers the coordinator as its labels did.
-            let (_, leaves) = LeafMap::from_owners(&plan.owners, id + 1).map_err(fail)?;
-            if leaves.iter().position(|&owner| owner == id) != Some(own_leaf) {
-                return Err(fail(
-                    "the plan's leaf disagrees with the coordinator's labels",
-                ));
-            }
-        }
-        let leaf_statement = (coordinator.start.range_levels
-            && setting(LEAF_AT_ASSIGN).as_deref() != Some("0"))
-        .then(|| {
-            let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-            laid.statement(&heights).to_owned()
-        });
-        let assignment = RangeAssignment {
-            plan,
-            leaf_statement,
+            let metas = metas
+                .ok_or_else(|| fail("missing range receipt"))
+                .map_err(stop)?;
+            clock.mark("range-metas-done");
+            (metas, None)
+        } else {
+            clock.mark("wait-range-readers");
+            let (readers, relay) = readers.take().expect("the readers");
+            let counts = join_readers(readers, relay, &failure, clock)?;
+            let metas =
+                range_metas(&meta_rx, id, deadline).ok_or_else(|| fail("missing range receipt"))?;
+            (metas, Some(counts))
         };
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).map_err(fail)?;
-        clock.mark("assign-encode-done");
-        #[cfg(test)]
-        if HOLD_ASSIGN.with(std::cell::Cell::get) {
-            HELD_ASSIGN.with(|held| *held.borrow_mut() = Some(bytes));
-            return Ok::<_, Error>((laid, assignment.plan));
-        }
-        for (id, peer) in coordinator.peers.iter().enumerate() {
-            peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
-                .map_err(fail)?;
-            clock.mark(format_args!("assign-sent-W{id}"));
-        }
-        Ok::<_, Error>((laid, assignment.plan))
-    };
-    crate::with_base_hash!(format.zf.base, |H| {
-        // The commit-time config is shape-independent, just as it is for the
-        // streamed groups. Global witnesses wait for every range's counts.
-        let config = format.chain_config(&[]);
-        let commit_local = || {
-            clock.mark("final-commits-start");
-            let global_jobs = global_rx
-                .into_iter()
-                .flatten()
-                .zip(global_indices.iter().copied());
-            let jobs = finish
-                .into_iter()
-                .skip(streamed)
-                .zip(finish_indices.iter().copied())
-                .chain(global_jobs)
-                .map(|(group, index)| Ok((index, group)));
-            let mut local = local_streamed;
-            if range::owner_groups() || early_commits {
-                local.extend(range::commit_many::<H>(jobs, &config, options, format)?);
+        // Until Assign is out the readers may still run: an error stops them.
+        let early_error = |error: Error| {
+            if tail.assign_at_range_ready {
+                stop(error)
             } else {
-                for job in jobs {
-                    let (index, group) = job?;
-                    local.push((
-                        index,
-                        range::commit::<H>(group, index, &config, options, format)?,
+                error
+            }
+        };
+        metas.push(own_meta);
+        check_group_count(
+            metas.iter().map(|m| m.groups.len()).sum(),
+            format.max_groups,
+        )
+        .map_err(early_error)?;
+        if metas.iter().any(|m| m.streamed > m.groups.len()) {
+            return Err(early_error(fail(
+                "streamed group count exceeds the range's groups",
+            )));
+        }
+        let indices: Vec<_> = range::order(&metas, by_owner)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (owner, _))| (owner == id).then_some(index))
+            .collect();
+        // Each of the coordinator's groups is committed under its label: by
+        // owner, its leaf and its index in the range; otherwise its place.
+        let (labels, chain, globals) = match early {
+            Some((labels, chain, globals)) => {
+                if labels.len() != indices.len() {
+                    return Err(early_error(fail(
+                        "coordinator groups disagree with range metadata",
+                    )));
+                }
+                (labels, chain, globals)
+            }
+            None => {
+                let labels = if by_owner {
+                    (0..indices.len())
+                        .map(|k| job.owner_label(k))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(early_error)?
+                } else {
+                    indices.clone()
+                };
+                let (chain, globals) =
+                    own_chain(&mut terminal, &labels, streamed).map_err(early_error)?;
+                let globals_rx = global_rx.take().expect("one commit chain");
+                let chain = if early_commits {
+                    clock.mark("own-commits-spawned");
+                    Chain::Running(scope.spawn(multilinear::gpu::inherit_card(move || {
+                        commit_chain(chain, globals_rx)
+                    })))
+                } else {
+                    Chain::Waiting(chain, globals_rx)
+                };
+                (labels, chain, globals)
+            }
+        };
+        #[cfg(test)]
+        if by_owner {
+            OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
+        }
+        let own_leaf = by_owner
+            .then(|| job.owner_leaf())
+            .transpose()
+            .map_err(early_error)?;
+        let places = indices.clone();
+        let mut globals = Some((globals, global_tx));
+        if let Some(counts) = counts.take() {
+            let (globals, global_tx) = globals.take().expect("the global groups");
+            add_counts_and_hand(globals, counts, global_tx)?;
+        }
+        // [`GLOBAL_COMMITS_AT_COUNTS`]: the counts on a thread of their own,
+        // beside the plan.
+        let failure = &failure;
+        let counts_thread = (tail.global_commits_at_counts && readers.is_some()).then(|| {
+            let (readers, relay) = readers.take().expect("the readers");
+            let (globals, global_tx) = globals.take().expect("the global groups");
+            scope.spawn(move || {
+                let counts = join_readers(readers, relay, failure, clock).inspect_err(cancel)?;
+                add_counts_and_hand(globals, counts, global_tx).inspect_err(cancel)?;
+                clock.mark("range-counts-added");
+                Ok::<_, Error>(())
+            })
+        });
+        let assigned = (|| {
+            let (laid, plan) = range::assemble(
+                &metas,
+                cuts,
+                window,
+                &terminal.laid,
+                elf,
+                program,
+                opts,
+                format,
+                by_owner,
+            )?;
+            if !plan
+                .owners
+                .iter()
+                .enumerate()
+                .filter_map(|(group, &owner)| (owner == id).then_some(group))
+                .eq(indices.iter().copied())
+            {
+                return Err(fail("coordinator range order disagrees with assignment"));
+            }
+            if let Some(own_leaf) = own_leaf {
+                // The plan's map numbers the coordinator as its labels did.
+                let (_, leaves) = LeafMap::from_owners(&plan.owners, id + 1).map_err(fail)?;
+                if leaves.iter().position(|&owner| owner == id) != Some(own_leaf) {
+                    return Err(fail(
+                        "the plan's leaf disagrees with the coordinator's labels",
                     ));
                 }
             }
-            clock.mark("final-commits-done");
-            Ok::<_, Error>(local)
-        };
-        let prepared_beside = coordinator.start.range_levels
-            && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
-        let derive = |laid: &Laid| {
-            let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-            crate::base_only::with_blake3_levels(|| {
-                PreparedFrame::<H>::derive(laid, laid.statement(&heights), elf, opts, format, clock)
-            })
-        };
-        let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
-        std::thread::scope(|outer| {
-            let own_leaf = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame<H>>| {
-                let prepared = prepared.filter(|_| own_at_assign)?;
-                coordinator_leaf_chain(
-                    outer,
-                    coordinator,
-                    laid,
-                    &plan.owners,
-                    &prepared.roots,
-                    (elf, opts, format),
-                )
+            let leaf_statement = (coordinator.start.range_levels
+                && setting(LEAF_AT_ASSIGN).as_deref() != Some("0"))
+            .then(|| {
+                let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+                laid.statement(&heights).to_owned()
+            });
+            let assignment = RangeAssignment {
+                plan,
+                leaf_statement,
             };
-            let (laid, plan, local, prepared, own) = if early_commits {
-                std::thread::scope(|scope| {
-                    let commits = scope.spawn(multilinear::gpu::inherit_card(commit_local));
-                    let (laid, plan) = assemble_and_assign()?;
-                    let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
-                    let own = own_leaf(&laid, &plan, prepared.as_ref());
-                    let local = commits
-                        .join()
-                        .map_err(|_| fail("coordinator commits panicked"))??;
-                    Ok::<_, Error>((laid, plan, local, prepared, own))
-                })?
-            } else {
-                let (laid, plan) = assemble_and_assign()?;
-                let (local, prepared, own) = std::thread::scope(|scope| {
-                    let prepared = prepared_beside.then(|| scope.spawn(|| derive(&laid)));
-                    let local = commit_local();
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).map_err(fail)?;
+            clock.mark("assign-encode-done");
+            #[cfg(test)]
+            if HOLD_ASSIGN.with(std::cell::Cell::get) {
+                HELD_ASSIGN.with(|held| *held.borrow_mut() = Some(bytes));
+                return Ok::<_, Error>((laid, assignment.plan));
+            }
+            for (id, peer) in coordinator.peers.iter().enumerate() {
+                peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
+                    .map_err(fail)?;
+                clock.mark(format_args!("assign-sent-W{id}"));
+            }
+            Ok::<_, Error>((laid, assignment.plan))
+        })();
+        let (laid, plan) = assigned.map_err(early_error)?;
+        // [`ASSIGN_AT_RANGE_READY`] alone: the counts once Assign is out.
+        if let Some((readers, relay)) = readers.take() {
+            let counts = join_readers(readers, relay, failure, clock)?;
+            let (globals, global_tx) = globals.take().expect("the global groups");
+            add_counts_and_hand(globals, counts, global_tx)?;
+            clock.mark("range-counts-added");
+        }
+        drop(globals);
+        let own_leaf_chain = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame<H>>| {
+            let prepared = prepared.filter(|_| own_at_assign)?;
+            coordinator_leaf_chain(
+                scope,
+                coordinator,
+                laid,
+                &plan.owners,
+                &prepared.roots,
+                (elf, opts, format),
+            )
+        };
+        let commits = match chain {
+            Chain::Running(commits) => commits,
+            Chain::Waiting(chain, globals_rx) => {
+                // The early commits off: the chain on this thread, after
+                // Assign, the prepared roots beside it.
+                let (local, prepared, own) = std::thread::scope(|inner| {
+                    let prepared = prepared_beside.then(|| inner.spawn(|| derive(&laid)));
+                    let local = commit_chain(chain, globals_rx);
                     let prepared = prepared
                         .map(|thread| {
                             thread
@@ -4400,45 +4749,69 @@ fn prove_ranges_as(
                                 .map_err(|_| fail("prepared roots thread panicked"))?
                         })
                         .transpose()?;
-                    let own = own_leaf(&laid, &plan, prepared.as_ref());
+                    let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
                     Ok::<_, Error>((local?, prepared, own))
                 })?;
-                (laid, plan, local, prepared, own)
-            };
-            // Labelled by owner, each commitment goes to its group's place in
-            // the plan.
-            let local = if by_owner {
-                if !local
-                    .iter()
-                    .map(|&(label, _)| label)
-                    .eq(labels.iter().copied())
-                {
-                    return Err(fail("coordinator commitments disagree with its labels"));
-                }
-                local
-                    .into_iter()
-                    .zip(&places)
-                    .map(|((_, committed), &place)| (place, committed))
-                    .collect()
-            } else {
-                local
-            };
-            stamps.phase_a = start.elapsed().as_secs_f64();
-            prove_as::<H>(
-                coordinator,
-                plan,
-                laid,
-                elf,
-                opts,
-                format,
-                on_statement,
-                on_group,
-                stamps,
-                Some(local),
-                prepared,
-                own,
-            )
-        })
+                let local = to_places(local, &labels, &places, by_owner)?;
+                stamps.phase_a = start.elapsed().as_secs_f64();
+                return prove_as::<H>(
+                    coordinator,
+                    plan,
+                    laid,
+                    elf,
+                    opts,
+                    format,
+                    on_statement,
+                    on_group,
+                    stamps,
+                    OwnCommits::Ready(local),
+                    prepared,
+                    own,
+                );
+            }
+        };
+        // The coordinator's commitments at their places: the counts first
+        // (their thread hands the chain its global groups), then the chain.
+        let join_commits = move || {
+            if let Some(thread) = counts_thread {
+                thread
+                    .join()
+                    .map_err(|_| fail("range counts thread panicked"))??;
+            }
+            let local = commits
+                .join()
+                .map_err(|_| fail("coordinator commits panicked"))??;
+            to_places(local, &labels, &places, by_owner)
+        };
+        // [`RECEIPT_PREP_BESIDE`]: the prepared roots and the receipts'
+        // preparation now, in `prove_as`, the commits joined after them;
+        // otherwise the commits first.
+        let (own_commits, prepared, own) = if tail.receipt_prep_beside {
+            let prepared = own_at_assign.then(|| derive(&laid)).transpose()?;
+            let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
+            (OwnCommits::Pending(Box::new(join_commits)), prepared, own)
+        } else {
+            let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
+            let own = own_leaf_chain(&laid, &plan, prepared.as_ref());
+            let local = join_commits()?;
+            clock.mark("own-commits-joined");
+            (OwnCommits::Ready(local), prepared, own)
+        };
+        stamps.phase_a = start.elapsed().as_secs_f64();
+        prove_as::<H>(
+            coordinator,
+            plan,
+            laid,
+            elf,
+            opts,
+            format,
+            on_statement,
+            on_group,
+            stamps,
+            own_commits,
+            prepared,
+            own,
+        )
     })
 }
 

@@ -892,7 +892,7 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order() {
-            stage_order(false);
+            stage_order(false, Tail::Off);
         }
 
         /// Every overhead cut on: prepared roots beside the last commits, the
@@ -901,11 +901,45 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
         fn both_range_roles_log_their_stages_in_order_with_every_cut() {
-            stage_order(true);
+            stage_order(true, Tail::Off);
+        }
+
+        /// Every cut and the coordinator's tail words on: its commit chain
+        /// from its own build, Assign once every range is described, the
+        /// receipts' preparation before its commits are joined, and the
+        /// counts added on a thread of their own.
+        #[test]
+        #[cfg(not(feature = "cuda"))]
+        #[ignore = "runs the full TCP range proofs and reference on the host"]
+        fn both_range_roles_log_their_stages_in_order_with_the_tail_words() {
+            stage_order(true, Tail::All);
+        }
+
+        /// As above with the counts added on the coordinator's own thread,
+        /// once Assign is out.
+        #[test]
+        #[cfg(not(feature = "cuda"))]
+        #[ignore = "runs the full TCP range proofs and reference on the host"]
+        fn both_range_roles_log_their_stages_in_order_with_the_counts_after_assign() {
+            stage_order(true, Tail::CountsAfterAssign);
+        }
+
+        /// The coordinator's scheduling words between its build and the seal.
+        #[cfg(not(feature = "cuda"))]
+        #[derive(Clone, Copy, PartialEq)]
+        enum Tail {
+            /// Every word off: the commit chain, Assign and the counts after
+            /// every reader is done.
+            Off,
+            /// The first three words: the counts after Assign, on the
+            /// coordinator's thread.
+            CountsAfterAssign,
+            /// All four.
+            All,
         }
 
         #[cfg(not(feature = "cuda"))]
-        fn stage_order(cuts: bool) {
+        fn stage_order(cuts: bool, tail: Tail) {
             use lambda_vm_prover::block_whir::cluster_tcp::EARLY_JOIN_ENV;
             use std::collections::BTreeMap;
 
@@ -946,6 +980,24 @@ mod tests {
                     command.env(knob, "1");
                 } else {
                     command.env_remove(knob);
+                }
+            }
+            let tail_words = [
+                "LAMBDA_VM_CLUSTER_FINISH_COMMITS_AT_BUILD",
+                "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
+                "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE",
+                "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS",
+            ];
+            for (k, word) in tail_words.into_iter().enumerate() {
+                let on = match tail {
+                    Tail::Off => false,
+                    Tail::CountsAfterAssign => k < 3,
+                    Tail::All => true,
+                };
+                if on {
+                    command.env(word, "1");
+                } else {
+                    command.env_remove(word);
                 }
             }
             let output = command.output().unwrap();
@@ -1053,36 +1105,56 @@ mod tests {
             for roles in tcp {
                 let c = &roles["C"];
                 let w = &roles["W0"];
-                order(
-                    c,
+                // The coordinator's own thread, from its build to Assign: by
+                // default it waits for every reader (ranges and counts),
+                // then starts its commit chain; under the tail words the
+                // chain starts at its build and Assign once every range is
+                // described.
+                let to_assign: &[&str] = if tail == Tail::Off {
                     &[
-                        "attempt-start",
-                        "input-checked",
-                        "wait-worker-connect-W0",
-                        "worker-connected-W0",
-                        "start-sent-W0",
-                        "input-sent-W0",
-                        "execute-start",
-                        "execute-prefix-done",
-                        "execute-range-done",
-                        "range-build-done",
                         "wait-range-readers",
                         "range-readers-done",
+                        "own-commits-spawned",
                         "assign-encode-done",
-                        "assign-sent-W0",
-                        "prepared-roots-done",
-                        "wait-receipts",
-                        "receipts-received",
-                        "seal-start",
-                        "receipts-gathered",
-                        "seal-done",
-                        "bind-encode-done",
-                        "bind-sent-W0",
-                        "base-openings-start",
-                        "base-openings-end",
-                        "leaf-arena-done",
-                    ],
-                );
+                    ]
+                } else {
+                    &[
+                        "own-commits-spawned",
+                        "wait-range-metas",
+                        "range-metas-done",
+                        "assign-encode-done",
+                    ]
+                };
+                let main: Vec<&str> = [
+                    "attempt-start",
+                    "input-checked",
+                    "wait-worker-connect-W0",
+                    "worker-connected-W0",
+                    "start-sent-W0",
+                    "input-sent-W0",
+                    "execute-start",
+                    "execute-prefix-done",
+                    "execute-range-done",
+                    "range-build-done",
+                ]
+                .into_iter()
+                .chain(to_assign.iter().copied())
+                .chain([
+                    "assign-sent-W0",
+                    "prepared-roots-done",
+                    "wait-receipts",
+                    "receipts-received",
+                    "seal-start",
+                    "receipts-gathered",
+                    "seal-done",
+                    "bind-encode-done",
+                    "bind-sent-W0",
+                    "base-openings-start",
+                    "base-openings-end",
+                    "leaf-arena-done",
+                ])
+                .collect();
+                order(c, &main);
                 order(
                     c,
                     &[
@@ -1094,15 +1166,68 @@ mod tests {
                     ],
                 );
                 order(c, &["bind-sent-W0", "leaf-plan-done"]);
+                // The commit chain: finish groups, then the global groups
+                // once every range's counts are in; joined before the
+                // receipts' wait.
                 order(
                     c,
                     &[
-                        "range-readers-done",
+                        "own-commits-spawned",
                         "final-commits-start",
+                        "global-groups-received",
                         "final-commits-done",
+                        "own-commits-joined",
                         "wait-receipts",
                     ],
                 );
+                match tail {
+                    Tail::Off => {
+                        order(c, &["range-readers-done", "final-commits-start"]);
+                        for stage in ["wait-range-metas", "range-metas-done", "range-counts-added"]
+                        {
+                            assert!(!c.contains_key(stage), "{stage}: {c:?}");
+                        }
+                    }
+                    Tail::CountsAfterAssign | Tail::All => {
+                        order(c, &["range-build-done", "own-commits-spawned"]);
+                        order(c, &["range-ready-received-W0", "range-metas-done"]);
+                        // The receipts' preparation from the plan, before
+                        // the commits are joined.
+                        order(
+                            c,
+                            &[
+                                "assign-sent-W0",
+                                "prepared-roots-done",
+                                "receipt-layouts-done",
+                                "local-digests-done",
+                                "descriptors-done",
+                                "own-commits-joined",
+                                "wait-receipts",
+                            ],
+                        );
+                        order(
+                            c,
+                            &[
+                                "range-counts-received-W0",
+                                "range-readers-done",
+                                "range-counts-added",
+                                "own-commits-joined",
+                            ],
+                        );
+                        if tail == Tail::CountsAfterAssign {
+                            // The counts on this thread, once Assign is out.
+                            order(
+                                c,
+                                &[
+                                    "assign-sent-W0",
+                                    "range-readers-done",
+                                    "range-counts-added",
+                                    "prepared-roots-done",
+                                ],
+                            );
+                        }
+                    }
+                }
                 let early = [
                     "leaf-artifacts-local",
                     "leaf-artifacts-received-W0",
