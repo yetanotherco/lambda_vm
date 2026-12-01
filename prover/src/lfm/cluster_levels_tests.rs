@@ -2081,6 +2081,13 @@ mod tcp {
             {
                 command.env("LAMBDA_VM_CLUSTER_TEST_FAULT", fault);
             }
+            // Words the workers must not see in their own environment, so a
+            // run shows what the coordinator's forwarded settings carry.
+            if let Ok(names) = std::env::var("LV_WORKER_ENV_REMOVE") {
+                for name in names.split(',').filter(|name| !name.is_empty()) {
+                    command.env_remove(name);
+                }
+            }
             workers.children.push(command.spawn().unwrap());
         }
         let elf = crate::test_utils::asm_elf_bytes(name);

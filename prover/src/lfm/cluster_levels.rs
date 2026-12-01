@@ -482,10 +482,17 @@ fn prove_filled_level_observed(
 /// (the leaf) or before the last leaf arrives (the join), as the default
 /// driver packs them in its level's build; otherwise the prove packs them
 /// itself, on the path. The same prefixes, so the same proof bytes.
-fn hold_prefixes_in_prebuild(pre: &mut WlfmPrebuild) -> Result<(), String> {
-    if cluster_tcp::setting(cluster_tcp::PREFIXES_PREBUILT).as_deref() == Some("1")
+///
+/// A worker takes the word from the coordinator's forwarded settings, which
+/// live on the thread that installed them: [`prefixes_prebuilt`] is read
+/// there, before any thread of the prebuild is spawned.
+fn prefixes_prebuilt() -> bool {
+    cluster_tcp::setting(cluster_tcp::PREFIXES_PREBUILT).as_deref() == Some("1")
         && super::wlfm::chip_records()
-    {
+}
+
+fn hold_prefixes_in_prebuild(pre: &mut WlfmPrebuild, hold: bool) -> Result<(), String> {
+    if hold {
         pre.hold_chip_prefixes()?;
     }
     Ok(())
@@ -512,7 +519,7 @@ impl LeafPrebuild {
             last,
             bound,
         )?;
-        hold_prefixes_in_prebuild(&mut pre)?;
+        hold_prefixes_in_prebuild(&mut pre, prefixes_prebuilt())?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
     }
@@ -637,6 +644,7 @@ fn prepare_admitted<T, B: Send>(
 ) -> Result<(B, T), String> {
     let (rounds, index, last, bound) = at;
     let stage = if index == 1 { "leaf" } else { "join" };
+    let hold = prefixes_prebuilt();
     std::thread::scope(|scope| {
         let prebuild = scope.spawn(move || {
             let validator = validate_beside.then(|| levels::spawn_validation(scope, program));
@@ -649,7 +657,7 @@ fn prepare_admitted<T, B: Send>(
                 bound,
             )
             .and_then(|mut pre| {
-                hold_prefixes_in_prebuild(&mut pre)?;
+                hold_prefixes_in_prebuild(&mut pre, hold)?;
                 Ok(pre)
             });
             if pre.is_ok() {

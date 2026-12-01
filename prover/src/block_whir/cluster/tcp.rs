@@ -412,6 +412,21 @@ pub(crate) fn witness_settings() -> Option<Arc<[Option<String>]>> {
     SETTINGS.with(|slot| slot.borrow().clone())
 }
 
+/// Installs forwarded settings on this thread until dropped.
+struct SettingsGuard(Option<Arc<[Option<String>]>>);
+
+impl SettingsGuard {
+    fn install(settings: Option<Arc<[Option<String>]>>) -> Option<Self> {
+        settings.map(|settings| Self(SETTINGS.with(|slot| slot.replace(Some(settings)))))
+    }
+}
+
+impl Drop for SettingsGuard {
+    fn drop(&mut self) {
+        SETTINGS.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
 pub(crate) fn with_settings<T>(
     settings: Option<Arc<[Option<String>]>>,
     run: impl FnOnce() -> T,
@@ -3195,7 +3210,11 @@ impl Worker<'_> {
                 let (out_tx, out_rx) = mpsc::channel::<cluster_levels::LeafOut>();
                 let sender = pieces.then(|| {
                     let plan = bind.digest;
+                    // The forwarded settings (the leaf's encoding) live on this
+                    // thread; the sender runs under them.
+                    let settings = witness_settings();
                     scope.spawn(move || -> Result<bool, Error> {
+                        let _settings = SettingsGuard::install(settings);
                         let mut sent = false;
                         for out in out_rx {
                             match out {
