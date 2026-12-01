@@ -94,6 +94,12 @@ const LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_LEAF_PIECES";
 /// join proves only once that leaf's prove has returned and let the card go.
 /// The same join, the same file.
 const OWN_LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES";
+/// Opt-in (`=1`, coordinator; with [`LEAF_PIECES`]): the leaf proofs the
+/// join reads after its execution is filled (each checked against the pieces
+/// it landed, and its claims replayed) are read on a thread of their own
+/// beside the join's prove, instead of after it. Every check still ends
+/// before a leaf's points are read. The same join, the same file.
+const LEAF_CHECKS_BESIDE_JOIN: &str = "LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN";
 /// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
 /// program, prebuild) starts once Assign is out and its prepared roots exist,
 /// as a worker's does at Assign, instead of at Bind. Needs
@@ -2595,6 +2601,7 @@ fn build_join_from_artifacts(
     proofs: Option<mpsc::Receiver<cluster_levels::JoinInput>>,
     pieces: bool,
     local_free: Option<mpsc::Receiver<()>>,
+    checks_beside: bool,
 ) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
@@ -2650,7 +2657,7 @@ fn build_join_from_artifacts(
                 .map_err(|_| fail("the coordinator's leaf ended before its prove returned"))?;
             clock.mark("join-local-card-free");
         }
-        level.prove_filled(clock).map_err(fail)?;
+        level.prove_filled(clock, checks_beside).map_err(fail)?;
     }
     Ok((children, level))
 }
@@ -2706,6 +2713,7 @@ fn open_levels(
     let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
     let leaf_pieces = stream_join && setting(LEAF_PIECES).as_deref() == Some("1");
     let own_pieces = leaf_pieces && setting(OWN_LEAF_PIECES).as_deref() == Some("1");
+    let checks_beside = leaf_pieces && setting(LEAF_CHECKS_BESIDE_JOIN).as_deref() == Some("1");
     let (free_tx, free_rx) = mpsc::channel::<()>();
     let (free_tx, free_rx) = if own_pieces {
         (Some(free_tx), Some(free_rx))
@@ -2736,6 +2744,7 @@ fn open_levels(
                         stream_join.then_some(proof_rx),
                         leaf_pieces,
                         free_rx,
+                        checks_beside,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))

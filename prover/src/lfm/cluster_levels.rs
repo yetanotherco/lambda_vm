@@ -1259,12 +1259,39 @@ impl BuiltJoin {
     /// Proves the join now, on this thread, before its leaves' proofs are all
     /// in: the leaves landed in pieces, and their proofs are only read for
     /// their points and checked against their pieces afterwards.
-    pub(crate) fn prove_filled(&mut self, clock: Clock) -> Result<(), String> {
+    pub(crate) fn prove_filled(&mut self, clock: Clock, checks_beside: bool) -> Result<(), String> {
         let filled = self
             .filled
             .take()
             .ok_or("missing streamed join execution")?;
-        self.proved = Some(prove_filled_level(&self.level, filled, clock, "join")?);
+        // The proofs still to come, read beside the prove (`checks_beside`):
+        // each checked against its pieces and its claims replayed, all before
+        // any point is read.
+        let rest = if checks_beside {
+            self.rest.take()
+        } else {
+            None
+        };
+        let Some(rest) = rest else {
+            self.proved = Some(prove_filled_level(&self.level, filled, clock, "join")?);
+            return Ok(());
+        };
+        let (level, children, claims) = (&self.level, &self.children, &mut self.claims);
+        let (proved, checked) = std::thread::scope(|scope| {
+            let checks = scope.spawn(move || {
+                rest.finish(children, claims, clock)?;
+                clock.mark("join-leaves-checked");
+                Ok::<_, String>(())
+            });
+            let proved = prove_filled_level(level, filled, clock, "join");
+            let checked = checks
+                .join()
+                .map_err(|_| "the join's leaf checks panicked".to_string())
+                .and_then(|checked| checked);
+            (proved, checked)
+        });
+        checked?;
+        self.proved = Some(proved?);
         Ok(())
     }
 
