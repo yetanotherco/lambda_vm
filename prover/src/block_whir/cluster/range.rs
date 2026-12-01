@@ -20,21 +20,22 @@ pub(in crate::block_whir) struct Job<'a> {
     start_cycle: AtomicUsize,
     end_cycle: AtomicUsize,
     output: Mutex<Vec<u8>>,
-    /// The first range's end when the count pass places it
-    /// ([`super::cut`]): known late, while the range already runs.
-    late: Option<LateEnd>,
+    /// The cut when the count pass places it ([`super::cut`]): known late,
+    /// while the range already runs. The first range's end, or the last
+    /// range's start.
+    late: Option<(super::cut::LateSide, LateCut)>,
 }
 
-/// A range end the count pass sets while the range runs. Below `lower` a
-/// window is the range's whatever the cut; at or past it the range waits for
-/// the cut.
-pub(in crate::block_whir) struct LateEnd {
+/// A cut the count pass sets while the range runs. Every cut is at least
+/// `lower` windows in, so a window below it is on the same side whatever the
+/// cut; at or past it the range waits for the cut.
+pub(in crate::block_whir) struct LateCut {
     state: Mutex<(usize, Option<Result<usize, String>>)>,
     changed: std::sync::Condvar,
     deadline: Instant,
 }
 
-impl LateEnd {
+impl LateCut {
     pub fn new(deadline: Instant) -> Self {
         Self {
             state: Mutex::new((0, None)),
@@ -57,9 +58,10 @@ impl LateEnd {
         self.changed.notify_all();
     }
 
-    /// The end to compare window `window` with: the cut once known; before,
-    /// `usize::MAX` below the lower bound, else the wait for the cut.
-    fn end_at(&self, window: usize) -> Result<usize, Error> {
+    /// The cut to compare window `window` with: the cut once known; before,
+    /// `usize::MAX` below the lower bound (the window is before the cut),
+    /// else the wait for the cut.
+    fn at(&self, window: usize) -> Result<usize, Error> {
         let mut state = self.state.lock().unwrap();
         loop {
             match &state.1 {
@@ -94,24 +96,42 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// The first range, its end set later by the count pass ([`LateEnd`]).
-    pub fn first_late(worker: Option<&'a tcp::Worker<'a>>, end: LateEnd) -> Self {
+    /// The first range, its end set later by the count pass ([`LateCut`]).
+    pub fn first_late(worker: Option<&'a tcp::Worker<'a>>, end: LateCut) -> Self {
         Self {
-            late: Some(end),
+            late: Some((super::cut::LateSide::End, end)),
             ..Self::new(&[], 0, worker)
         }
     }
 
-    pub fn late(&self) -> Option<&LateEnd> {
-        self.late.as_ref()
+    /// The last range (`id`, the coordinator's), its start set later by the
+    /// count pass ([`LateCut`]); its prefix runs meanwhile.
+    pub fn last_late(id: usize, start: LateCut) -> Self {
+        Self {
+            id,
+            first: usize::MAX,
+            late: Some((super::cut::LateSide::Start, start)),
+            ..Self::new(&[], 0, None)
+        }
     }
 
-    /// The end to compare window `window` with ([`LateEnd::end_at`] for a
-    /// late end).
+    pub fn late(&self) -> Option<&LateCut> {
+        self.late.as_ref().map(|(_, late)| late)
+    }
+
+    /// The end to compare window `window` with.
     pub fn end_at(&self, window: usize) -> Result<usize, Error> {
         match &self.late {
-            Some(late) => late.end_at(window),
-            None => Ok(self.end),
+            Some((super::cut::LateSide::End, late)) => late.at(window),
+            _ => Ok(self.end),
+        }
+    }
+
+    /// The start to compare window `window` with.
+    pub fn first_at(&self, window: usize) -> Result<usize, Error> {
+        match &self.late {
+            Some((super::cut::LateSide::Start, late)) => late.at(window),
+            _ => Ok(self.first),
         }
     }
 
@@ -164,7 +184,8 @@ impl<'a> Job<'a> {
     }
 
     pub fn terminal(&self) -> bool {
-        self.late.is_none() && self.end == usize::MAX
+        self.end == usize::MAX
+            && !matches!(self.late, Some((super::cut::LateSide::End, _)))
     }
 
     pub fn note_window(&self, first: usize, end: usize) {
@@ -698,7 +719,11 @@ pub(super) fn airs(
     options: &BlockOptions,
 ) -> HostAirs {
     let mut airs = HostAirs::new(opts, format, options);
-    airs.stream.cpu_start = job.first * window;
+    // A late start (`windows auto`) sets it when the cut is known, before the
+    // range's first window: the CPU AIRs read it only when a chunk is laid out.
+    if job.late().is_none() || job.first != usize::MAX {
+        airs.stream.set_cpu_start(job.first * window);
+    }
     airs.stream.trace_seed = Some(seed);
     airs.stream.hash_witness = false;
     airs

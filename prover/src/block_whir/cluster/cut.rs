@@ -55,34 +55,33 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    /// Fitted on N11 two-machine cut sweeps, blocks 25475471 / 25481021,
-    /// jobs cl15, cl18 and cl19 (the stack without the early fill): the
-    /// sweep's best cut 44 / 84 against this pass's counts of those blocks.
-    /// A window's term is the sweep's slope: two windows moved across the cut
-    /// move the two sides' leaf ends about 0.2 s apart. The worker's term is
-    /// the leaf's measured transfer (cl16: 0.37 / 0.42 s); the coordinator's
-    /// is what the sweep leaves once the windows' terms are in.
+    /// Fitted on N11 two-machine cut sweeps of blocks 25475471 / 25481021
+    /// on the stack with the early leaf fill (cl22: cuts 48 / 96 down to
+    /// 40 / 72) and the leaf in pieces (cl23, at 46 / 90), against this
+    /// pass's counts of those blocks (`.cluster-head-check/cut1.txt`, fitted
+    /// by `fit-cut2.py 48 90 0.04 0.001` there).
     ///
-    /// How they were fitted (the script is the four equations below): with
-    /// this pass's counts of the two blocks, solve for `window`, `keccak256`,
-    /// `ecrec` and the coordinator's term so that (a) on each block the
-    /// sweep's best cut (44 and 84) balances the two sides, and (b) the two
-    /// sides' costs add up to the time both machines spend after Bind
-    /// (about 3.7 s a machine on the median block, 7.3 s on the large, cl19's
-    /// stage lines). Keccak permutations, scalar multiplications and the copy
-    /// accelerator are left at 0: the blocks hold none of the first two, and
-    /// copies follow cycles closely. The fit is exact on its two blocks; it
-    /// says nothing yet about a third, and the early leaf fill moves the
-    /// balance (cl22's sweep re-fits it).
+    /// The balance the rule looks for: the moment each leaf's leg is ready in
+    /// the join. On cl22 the two arrive together near 48 / 88-90; with the
+    /// pieces the worker's leg is ready 0.36 s after its leaf ends against
+    /// the coordinator's 0.22 s (cl23), which keeps the balance at 48 / 90.
+    /// So: (a) at windows 48 / 90 the two sides' costs balance; (b) a window
+    /// near the cut moves each side's leaf end by 0.04 s (cl22's
+    /// leaf-prove-end against the cut); (c) a signature recovery is held at
+    /// 1 ms (it is not separable from the keccak calls on two blocks: both
+    /// sit early). The fixed terms are each side's time from its leaf's end
+    /// to its leg being ready in the join (cl23 with the pieces: worker 0.36 /
+    /// 0.70 s, coordinator 0.22 / 0.34 s on the two blocks): the worker's at
+    /// 0.45 s, the coordinator's what the balance then leaves.
     pub const FITTED: Self = Self {
-        window: 25_300,
+        window: 35_140,
         keccak: 0,
-        keccak256: 128,
-        ecrec: 3_080,
+        keccak256: 179,
+        ecrec: 1_000,
         ecsm: 0,
         memcpy: 0,
-        worker: 400_000,
-        coordinator: 743_000,
+        worker: 450_000,
+        coordinator: 419_000,
         prefix: 0,
     };
 }
@@ -99,10 +98,11 @@ impl Counts {
         self.cycles.len()
     }
 
-    /// Window `i`'s cost under `w`.
+    /// Window `i`'s cost under `w`: at least 1, so every window moves a cut
+    /// (the late bounds of [`Lower`] count on it).
     pub fn cost(&self, i: usize, window: usize, w: &Weights) -> u64 {
         let calls = &self.calls[i];
-        w.window * self.cycles[i] / window as u64
+        1 + w.window * self.cycles[i] / window as u64
             + w.keccak * calls.of(KECCAK)
             + w.keccak256 * calls.of(KECCAK256)
             + w.ecrec * calls.of(ECREC)
@@ -132,7 +132,7 @@ pub(super) fn count(
     program: &Elf,
     input: &[u8],
     window: usize,
-    mut on_window: impl FnMut(usize),
+    mut on_window: impl FnMut(&Counts),
 ) -> Result<Counts, Error> {
     let failed = |e: executor::vm::execution::ExecutorError| {
         Error::Prover(format!("the cut's count pass: {e}"))
@@ -157,7 +157,7 @@ pub(super) fn count(
         before = now;
         counts.cycles.push(cycles as u64);
         counts.calls.push(window_calls);
-        on_window(counts.windows());
+        on_window(&counts);
         if vm.pc() == 0 {
             break;
         }
@@ -312,21 +312,75 @@ pub(crate) fn rule_cuts(
     Ok(placed.cuts)
 }
 
-/// [`rule_cuts`] for the first range's late end: the lower bound as soon as
-/// the pass has seen enough of the block, then the cut (or the pass's error).
+/// What a range started before its cut is known waits for: the first
+/// range's end, or the last range's start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LateSide {
+    End,
+    Start,
+}
+
+/// A bound under every cut [`place`] can take, from the windows counted so
+/// far: the floor once the block is known to be long enough for it, and on
+/// two machines every window `c` whose side can only gain from moving the cut
+/// past it. That is when the worker's time up to `c` is no more than the
+/// coordinator's from `c` with the windows seen so far alone: the rest of
+/// the block only adds to the coordinator's side, and every window costs at
+/// least 1, so a cut at or before `c` leaves a larger largest time.
+struct Lower {
+    prefix: Vec<u64>,
+    bound: usize,
+}
+
+impl Lower {
+    fn new() -> Self {
+        Self {
+            prefix: vec![0],
+            bound: 0,
+        }
+    }
+
+    fn advance(&mut self, counts: &Counts, window: usize, workers: usize, w: &Weights) -> usize {
+        while self.prefix.len() <= counts.windows() {
+            let i = self.prefix.len() - 1;
+            let next = self.prefix[i] + counts.cost(i, window, w);
+            self.prefix.push(next);
+        }
+        let seen = counts.windows();
+        let floor = floor_windows(window);
+        if seen > 2 * floor {
+            self.bound = self.bound.max(floor);
+        }
+        if workers == 1 && seen >= 2 {
+            let total = self.prefix[seen];
+            let fits = |c: usize| {
+                self.prefix[c] + w.worker
+                    <= total - self.prefix[c] + w.coordinator + w.prefix * c as u64
+            };
+            while self.bound + 1 < seen && fits(self.bound + 1) {
+                self.bound += 1;
+            }
+        }
+        self.bound
+    }
+}
+
+/// [`rule_cuts`] for a range that runs before its cut is known
+/// ([`super::range::LateCut`]): the bound as the pass goes, then the cut that
+/// range waits for (`side`), after `before` has seen it. Returns every cut.
 pub(super) fn place_late(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
-    late: &super::range::LateEnd,
-) -> Result<usize, Error> {
+    side: LateSide,
+    late: &super::range::LateCut,
+    before: impl FnOnce(usize),
+) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    let floor = floor_windows(window);
-    let counts = count(program, input, window, |seen| {
-        if seen == 2 * floor + 1 {
-            late.set_lower(floor);
-        }
+    let mut lower = Lower::new();
+    let counts = count(program, input, window, |counts| {
+        late.set_lower(lower.advance(counts, window, workers, &Weights::FITTED));
     });
     let counts = match counts {
         Ok(counts) => counts,
@@ -337,17 +391,21 @@ pub(super) fn place_late(
     };
     let placed = place(&counts, workers, window, &Weights::FITTED);
     eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
-    let cut = placed.cuts[0];
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cuts = placed.cuts;
     // A worker that ends its range one window short of the cut: the
     // coordinator's assembly refuses it.
     #[cfg(test)]
-    let cut = if super::tcp::fault_is("auto-cut-short") {
-        cut.saturating_sub(1).max(1)
-    } else {
-        cut
+    if super::tcp::fault_is("auto-cut-short") {
+        cuts[0] = cuts[0].saturating_sub(1).max(1);
+    }
+    let cut = match side {
+        LateSide::End => cuts[0],
+        LateSide::Start => *cuts.last().expect("a cut a worker"),
     };
+    before(cut);
     late.set(Ok(cut));
-    Ok(cut)
+    Ok(cuts)
 }
 
 /// The log line a read-out compares with a sweep's best cut.
@@ -396,7 +454,8 @@ mod tests {
         };
         let placed = place(&flat(100, 1 << 20), 1, 1 << 20, &w);
         assert_eq!(placed.cuts, vec![50]);
-        assert_eq!(placed.times, vec![5000, 5000]);
+        // Each window costs its cycles' 100 and the 1 every window carries.
+        assert_eq!(placed.times, vec![5050, 5050]);
         // A coordinator's fixed term moves the cut toward it by half the term.
         let w = Weights {
             coordinator: 1000,
@@ -419,8 +478,8 @@ mod tests {
             bump(calls, ECREC);
             bump(calls, ECREC);
         }
-        // 10 windows at 200 each: the worker's first 10 cost 2000, so it
-        // takes 5 windows fewer than half.
+        // 10 windows at 201 each against 101: the worker's first 10 cost
+        // 2010, so it takes 5 windows fewer than half.
         assert_eq!(place(&counts, 1, 1 << 20, &w).cuts, vec![45]);
     }
 
@@ -459,7 +518,7 @@ mod tests {
         };
         let placed = place(&flat(120, 4), 3, 4, &w);
         assert_eq!(placed.cuts.len(), 3);
-        assert!(placed.times.iter().all(|&t| t == 3000), "{placed:?}");
+        assert!(placed.times.iter().all(|&t| t == 3030), "{placed:?}");
     }
 
     #[test]
@@ -476,6 +535,49 @@ mod tests {
         let a = place(&counts, 1, 1 << 20, &Weights::FITTED);
         let b = place(&counts.clone(), 1, 1 << 20, &Weights::FITTED);
         assert_eq!(a, b);
+    }
+
+    /// The bound a late range runs ahead by never passes the cut the rule
+    /// takes at the end, whatever the block: windows of random cost, with
+    /// and without fixed terms, a short block and a long one.
+    #[test]
+    fn the_late_bound_never_passes_the_final_cut() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..200 {
+            let n = 1 + (next() % 300) as usize;
+            let mut counts = Counts::default();
+            for _ in 0..n {
+                let mut calls = EcallCounts::default();
+                for _ in 0..next() % 40 {
+                    bump(&mut calls, KECCAK256);
+                }
+                if next() % 9 == 0 {
+                    bump(&mut calls, ECREC);
+                }
+                counts.cycles.push(1 + next() % (1 << 20));
+                counts.calls.push(calls);
+            }
+            let w = Weights {
+                worker: next() % 2_000_000,
+                coordinator: next() % 2_000_000,
+                ..Weights::FITTED
+            };
+            let cut = place(&counts, 1, 1 << 20, &w).cuts[0];
+            let mut lower = Lower::new();
+            let mut partial = Counts::default();
+            for i in 0..n {
+                partial.cycles.push(counts.cycles[i]);
+                partial.calls.push(counts.calls[i].clone());
+                let bound = lower.advance(&partial, 1 << 20, 1, &w);
+                assert!(bound <= cut, "case {case}: bound {bound} past cut {cut} at {i} of {n}");
+            }
+        }
     }
 
     /// The pass over a test program, twice: the same counts both times, its

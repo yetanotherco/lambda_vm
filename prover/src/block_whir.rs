@@ -7477,7 +7477,9 @@ struct StreamAirs {
     cpus: Vec<std::sync::OnceLock<Box<[std::sync::OnceLock<crate::VmAir>]>>>,
     /// The CPU chunk height (`MaxRowsConfig::cpu`).
     cpu_rows: usize,
-    cpu_start: usize,
+    /// The first CPU row of the range ([`Self::set_cpu_start`]): set before
+    /// the first chunk is laid out, late under a count pass's cut.
+    cpu_start: std::sync::atomic::AtomicUsize,
     /// The run's register format: under
     /// [`RegisterFormat::InRow`](crate::tables::register::RegisterFormat::InRow)
     /// a CPU chunk is laid out with the in-row CPU AIR and MEMW_R's chunks
@@ -7531,7 +7533,7 @@ impl StreamAirs {
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
             cpu_rows,
-            cpu_start: 0,
+            cpu_start: std::sync::atomic::AtomicUsize::new(0),
             registers,
             opts: opts.clone(),
             memw_register: match registers {
@@ -7561,6 +7563,12 @@ impl StreamAirs {
         }
     }
 
+    /// The range's first CPU row: before its first CPU chunk is laid out.
+    pub(super) fn set_cpu_start(&self, row: usize) {
+        self.cpu_start
+            .store(row, std::sync::atomic::Ordering::Release);
+    }
+
     /// A laid-out table's local sends counted ([`local_bytes::local_counts_of`]),
     /// on the thread that laid it out; `None` outside local lookups or for a
     /// table with none.
@@ -7584,8 +7592,9 @@ impl StreamAirs {
         });
         Ok(page[index % CPU_AIR_PAGE]
             .get_or_init(|| {
+                let cpu_start = self.cpu_start.load(std::sync::atomic::Ordering::Acquire);
                 let ts_base = crate::tables::cpu::TIMESTAMP_STRIDE
-                    * (self.cpu_start + index * self.cpu_rows) as u64;
+                    * (cpu_start + index * self.cpu_rows) as u64;
                 let opts = &self.opts;
                 let name = format!("CPU[{index}]");
                 let commitment = crate::tables::cpu::lazy_timestamp_commitment(opts, height);
@@ -11218,7 +11227,8 @@ fn prove_streamed_on_host<'a>(
                         if own.windows >= range.end_at(own.windows)? {
                             break;
                         }
-                        if range.first > 0 && own.windows == range.first {
+                        let first = range.first_at(own.windows)?;
+                        if first != usize::MAX && first > 0 && own.windows == first {
                             range.clock.mark("execute-prefix-done");
                         }
                     }
@@ -11306,7 +11316,7 @@ fn prove_streamed_on_host<'a>(
                     }
                     if let Some(range) = range {
                         let halts = executor.pc() == 0;
-                        let owns = own.windows >= range.first;
+                        let owns = own.windows >= range.first_at(own.windows)?;
                         own.windows += 1;
                         if halts && !terminal {
                             break;
@@ -11316,7 +11326,7 @@ fn prove_streamed_on_host<'a>(
                         }
                         own.windows -= 1;
                         #[cfg(test)]
-                        if range.worker.is_some() && own.windows == range.first {
+                        if range.worker.is_some() && own.windows == range.first_at(own.windows)? {
                             cluster::tcp::fault_pause("range-build");
                             cluster::range::tamper_boundary(&mut logs, &mut window_history);
                         }

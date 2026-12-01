@@ -3909,16 +3909,9 @@ fn prove_ranges_as(
     let clock = coordinator.clock;
     set_up_card();
     let id = coordinator.workers();
-    // `windows auto`: the coordinator's range starts at the cut, so it runs
-    // the count pass before its range.
-    let placed;
-    let cuts = if cuts.is_empty() {
-        placed = super::cut::rule_cuts(program, input, window, id)?;
-        clock.mark("cut-placed");
-        &placed[..]
-    } else {
-        cuts
-    };
+    // `windows auto`: the coordinator's range starts at the cut, which the
+    // count pass places while its prefix runs ([`range::LateCut`]).
+    let auto = cuts.is_empty();
     let deadline = coordinator.commit_deadline;
     let (local_base, base_rx) = mpsc::sync_channel(1);
     // The first failure of a reader, the index relay or the coordinator's own
@@ -3934,9 +3927,13 @@ fn prove_ranges_as(
             drop(CloseOnDrop(&coordinator.peers));
         }
     };
-    let job = range::Job::new(cuts, id, None)
-        .with_clock(clock)
-        .with_stream_base(base_rx, deadline, &failure);
+    let job = if auto {
+        range::Job::last_late(id, range::LateCut::new(deadline))
+    } else {
+        range::Job::new(cuts, id, None)
+    }
+    .with_clock(clock)
+    .with_stream_base(base_rx, deadline, &failure);
     let airs = range::airs(
         &job,
         window,
@@ -3947,7 +3944,25 @@ fn prove_ranges_as(
     );
     let attempt = coordinator.attempt;
     let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
-    let (mut terminal, remote) = std::thread::scope(|scope| {
+    let (mut terminal, remote, placed) = std::thread::scope(|scope| {
+        let pass = auto.then(|| {
+            scope.spawn(|| {
+                let late = job.late().expect("a late start");
+                let placed = super::cut::place_late(
+                    program,
+                    input,
+                    window,
+                    id,
+                    super::cut::LateSide::Start,
+                    late,
+                    |cut| airs.stream.set_cpu_start(cut * window),
+                );
+                if placed.is_ok() {
+                    clock.mark("cut-placed");
+                }
+                placed
+            })
+        });
         let (stream_tx, stream_rx) = mpsc::channel();
         let readers: Vec<_> = coordinator
             .peers
@@ -4017,6 +4032,9 @@ fn prove_ranges_as(
             )
         });
         let terminal = terminal.inspect_err(cancel);
+        let placed = pass
+            .map(|pass| pass.join().map_err(|_| fail("the count pass panicked"))?)
+            .transpose();
         clock.mark("wait-range-readers");
         let remote = readers
             .into_iter()
@@ -4030,8 +4048,9 @@ fn prove_ranges_as(
         }
         clock.mark("range-readers-done");
         relayed?;
-        Ok::<_, Error>((terminal?, remote?))
+        Ok::<_, Error>((terminal?, remote?, placed?))
     })?;
+    let cuts = placed.as_deref().unwrap_or(cuts);
     let (mut metas, counts): (Vec<_>, Vec<_>) = remote.into_iter().unzip();
     metas.push(terminal.describe(&job)?.0);
     check_group_count(
@@ -4308,7 +4327,7 @@ fn serve_range(
     let (job, late) = match (cuts.is_empty(), worker.id) {
         (false, _) => (range::Job::new(cuts, worker.id, Some(worker)), false),
         (true, 0) => (
-            range::Job::first_late(Some(worker), range::LateEnd::new(worker.commit_deadline)),
+            range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline)),
             true,
         ),
         (true, id) => {
@@ -4324,7 +4343,15 @@ fn serve_range(
         std::thread::scope(|scope| {
             let pass = scope.spawn(|| {
                 let late = job.late().expect("a late end");
-                let placed = super::cut::place_late(program, input, window, topology.workers(), late);
+                let placed = super::cut::place_late(
+                    program,
+                    input,
+                    window,
+                    topology.workers(),
+                    super::cut::LateSide::End,
+                    late,
+                    |_| {},
+                );
                 if placed.is_ok() {
                     clock.mark("cut-placed");
                 }
