@@ -8,7 +8,7 @@ use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, HostAirs, Owned, Pass, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
-    cluster_levels::{self, BuiltJoin, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
+    cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
     last_level::LastLevel,
     levels::level_rounds,
     merkle_cap::CapMux,
@@ -68,6 +68,17 @@ const LEAF_DEDUP: &str = "LAMBDA_VM_CLUSTER_LEAF_DEDUP";
 /// Opt-in (`=1`, forwarded to workers): the leaves' and the join's chip
 /// prefixes packed in their prebuild ([`cluster_levels`]).
 pub(crate) const PREFIXES_PREBUILT: &str = "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT";
+/// Opt-in (`=1`, forwarded to workers): a leaf chain started at Assign hands
+/// its compiled program and arena marks to the streamed fill as soon as they
+/// exist, and the fill runs on a lane of its own while the prebuild finishes;
+/// otherwise the fill waits for the prebuild. The same program and prebuild,
+/// so the same proof bytes.
+const LEAF_FILL_EARLY: &str = "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY";
+/// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
+/// program, prebuild) starts once Assign is out and its prepared roots exist,
+/// as a worker's does at Assign, instead of at Bind. Needs
+/// `LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE=1`.
+const OWN_LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_OWN_LEAF_AT_ASSIGN";
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cluster prove` runner proves the join, publishes the file and checks it;
@@ -371,6 +382,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     COMPACT_COUNTS,
     LEAF_DEDUP,
     PREFIXES_PREBUILT,
+    LEAF_FILL_EARLY,
 ];
 
 thread_local! {
@@ -611,6 +623,104 @@ struct AssignedLeaf {
     plan: WhirBlockPlan,
     leaf: usize,
     prebuild: MarkedLeaf,
+}
+
+/// What a leaf chain started at Assign ends with: the whole prebuilt leaf, or
+/// (with [`LEAF_FILL_EARLY`]) only the prebuild, its program already handed
+/// to the fill as an [`EarlyLeaf`].
+enum LeafChain {
+    Marked(Box<AssignedLeaf>),
+    Compiled(Box<cluster_levels::LeafPrebuilt>),
+}
+
+/// A leaf chain's compiled program, handed to the fill before the prebuild.
+struct EarlyLeaf {
+    statement: OwnedBlockStatement,
+    plan: WhirBlockPlan,
+    leaf: usize,
+    compiled: CompiledLeaf,
+}
+
+/// A leaf chain started at Assign: its thread, and the program it hands over
+/// early when [`LEAF_FILL_EARLY`] is on.
+struct Assigned<'scope> {
+    chain: std::thread::ScopedJoinHandle<'scope, Result<LeafChain, Error>>,
+    early: Option<mpsc::Receiver<EarlyLeaf>>,
+}
+
+/// The fill's source in [`range_leaf_inputs`].
+enum Fill<'scope> {
+    Derive,
+    Marked(Box<MarkedLeaf>),
+    Compiled(
+        CompiledLeaf,
+        std::thread::ScopedJoinHandle<'scope, Result<LeafChain, Error>>,
+    ),
+}
+
+/// A leaf chain from Assign: the leaf's plan, then its program and prebuild.
+/// With `early`, the compiled program goes out on it before the prebuild.
+fn assigned_leaf_chain(
+    statement: OwnedBlockStatement,
+    early: Option<mpsc::Sender<EarlyLeaf>>,
+    clock: Clock,
+    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error>,
+) -> Result<LeafChain, Error> {
+    clock.mark("leaf-assign-start");
+    let (plan, leaf) = plan_leaf()?;
+    let validate = setting(VALIDATE_BESIDE).as_deref() != Some("0");
+    let Some(early) = early else {
+        let prebuild =
+            cluster_levels::prebuild_range_leaf(&plan, leaf, validate, clock).map_err(fail)?;
+        return Ok(LeafChain::Marked(Box::new(AssignedLeaf {
+            statement,
+            plan,
+            leaf,
+            prebuild,
+        })));
+    };
+    let compiled =
+        cluster_levels::compile_range_leaf(&plan, leaf, validate, clock).map_err(fail)?;
+    early
+        .send(EarlyLeaf {
+            statement,
+            plan,
+            leaf,
+            compiled: compiled.clone(),
+        })
+        .map_err(|_| fail("the leaf fill stopped before its program arrived"))?;
+    compiled
+        .prebuild(validate, clock)
+        .map(|pre| LeafChain::Compiled(Box::new(pre)))
+        .map_err(fail)
+}
+
+/// Spawns a leaf chain from Assign on the host lane, panics caught.
+fn spawn_leaf_chain<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    settings: Option<Arc<[Option<String>]>>,
+    statement: OwnedBlockStatement,
+    clock: Clock,
+    plan_leaf: impl FnOnce() -> Result<(WhirBlockPlan, usize), Error> + Send + 'scope,
+) -> Assigned<'scope> {
+    let fill_early = with_settings(settings.clone(), || {
+        setting(LEAF_FILL_EARLY).as_deref() == Some("1")
+    });
+    let (early_tx, early) = if fill_early {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let chain = scope.spawn(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_beside_openings(settings, || {
+                assigned_leaf_chain(statement, early_tx, clock, plan_leaf)
+            })
+        }))
+        .unwrap_or_else(|_| Err(fail("leaf prebuild panicked")))
+    });
+    Assigned { chain, early }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -1129,6 +1239,7 @@ pub(in crate::block_whir) fn prove<H: multilinear::whir_hash::WhirHash>(
         stamps,
         local_owned,
         None,
+        None,
     )
     .and_then(Proved::base)
     .inspect_err(|_| mark_failed())
@@ -1259,6 +1370,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     stamps: &mut BlockStamps,
     local_owned: Option<Owned<'_>>,
     prepared_frame: Option<PreparedFrame<H>>,
+    own_leaf: Option<Assigned<'_>>,
 ) -> Result<Proved, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
@@ -1639,6 +1751,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             &sealed,
             early_deadline,
             |tx| open_local(local_post, Some(&tx)).map(drop),
+            own_leaf,
         )?;
         return Ok(Proved::Levels((statement.to_owned(), map, proof, points)));
     }
@@ -1808,18 +1921,18 @@ fn range_leaf_inputs(
     open: impl FnOnce(LeafGroups) -> Result<(), Error>,
     bind: &Bind,
     at_bind: bool,
-    assigned: Option<std::thread::ScopedJoinHandle<'_, Result<AssignedLeaf, Error>>>,
+    assigned: Option<Assigned<'_>>,
     clock: Clock,
 ) -> Result<(WhirBlockPlan, usize, LeafPrebuild, LeafArena), Error> {
     let stream = setting(STREAM_LEAF).as_deref() != Some("0");
     let validate_beside = setting(VALIDATE_BESIDE).as_deref() != Some("0");
     let (tx, rx) = mpsc::channel::<(usize, Parts)>();
-    let build = move |assigned: Option<AssignedLeaf>| {
-        let (plan, leaf, prebuild) = match assigned {
-            Some(early) => (early.plan, early.leaf, Some(early.prebuild)),
+    let build = move |assigned: Option<(WhirBlockPlan, usize, Fill<'_>)>| {
+        let (plan, leaf, fill) = match assigned {
+            Some(early) => early,
             None => {
                 let (plan, leaf) = derive()?;
-                (plan, leaf, None)
+                (plan, leaf, Fill::Derive)
             }
         };
         let (roots, answers) = bind.plan.front();
@@ -1866,62 +1979,105 @@ fn range_leaf_inputs(
             }
             return Ok((plan, leaf, pre, LeafArena::Whole(vec![arena])));
         }
-        let (pre, arena) = match prebuild {
-            Some(prebuild) => prebuild.fill(stream, clock, pieces),
-            None => cluster_levels::prepare_range_leaf(
+        let (pre, arena) = match fill {
+            Fill::Marked(prebuild) => prebuild.fill(stream, clock, pieces).map_err(fail)?,
+            Fill::Derive => cluster_levels::prepare_range_leaf(
                 &plan,
                 leaf,
                 stream,
                 validate_beside,
                 clock,
                 pieces,
-            ),
-        }
-        .map_err(fail)?;
+            )
+            .map_err(fail)?,
+            Fill::Compiled(compiled, chain) => {
+                let arena = compiled.fill(stream, clock, pieces).map_err(fail)?;
+                let LeafChain::Compiled(pre) =
+                    chain.join().map_err(|_| fail("leaf prebuild panicked"))??
+                else {
+                    return Err(fail("the leaf chain ended without its prebuild"));
+                };
+                clock.mark("leaf-prebuild-joined");
+                (compiled.join(*pre).map_err(fail)?, arena)
+            }
+        };
         clock.mark("leaf-arena-done");
         Ok((plan, leaf, pre, arena))
     };
-    let join_assign = move || {
-        assigned
-            .map(|assigned| {
-                let early = assigned
-                    .join()
-                    .map_err(|_| fail("worker leaf prebuild panicked"))??;
-                let sealed = bind
-                    .leaf_statement
-                    .as_ref()
-                    .ok_or_else(|| fail("missing leaf statement"))?;
-                let early_bytes =
-                    rkyv::to_bytes::<rkyv::rancor::Error>(&early.statement).map_err(fail)?;
-                let sealed_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(sealed).map_err(fail)?;
-                if early_bytes.as_slice() != sealed_bytes.as_slice()
-                    || !early
-                        .plan
-                        .prepared()
-                        .iter()
-                        .map(|p| (p.group, p.roots.as_slice()))
-                        .eq(bind
-                            .plan
-                            .groups
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, g)| !g.prepared_roots.is_empty())
-                            .map(|(g, reply)| (g, reply.prepared_roots.as_slice())))
-                {
-                    return Err(fail("Assign leaf front disagrees with Bind"));
+    // The chain's plan is checked against Bind before its fill starts: after
+    // the prebuild, or (early) as soon as the program is handed over.
+    let take_assigned = move || -> Result<Option<(WhirBlockPlan, usize, Fill<'_>)>, Error> {
+        let Some(Assigned { chain, early }) = assigned else {
+            return Ok(None);
+        };
+        let (statement, plan, leaf, fill) = match early {
+            Some(early) => match early.recv() {
+                Ok(EarlyLeaf {
+                    statement,
+                    plan,
+                    leaf,
+                    compiled,
+                }) => (statement, plan, leaf, Fill::Compiled(compiled, chain)),
+                Err(_) => {
+                    chain.join().map_err(|_| fail("leaf prebuild panicked"))??;
+                    return Err(fail("the leaf chain ended without its program"));
                 }
-                clock.mark("leaf-assign-checked");
-                Ok(early)
-            })
-            .transpose()
+            },
+            None => match chain
+                .join()
+                .map_err(|_| fail("worker leaf prebuild panicked"))??
+            {
+                LeafChain::Marked(early) => {
+                    let AssignedLeaf {
+                        statement,
+                        plan,
+                        leaf,
+                        prebuild,
+                    } = *early;
+                    (statement, plan, leaf, Fill::Marked(Box::new(prebuild)))
+                }
+                LeafChain::Compiled(_) => {
+                    return Err(fail("the leaf chain handed over no program"));
+                }
+            },
+        };
+        let sealed = bind
+            .leaf_statement
+            .as_ref()
+            .ok_or_else(|| fail("missing leaf statement"))?;
+        let early_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&statement).map_err(fail)?;
+        let sealed_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(sealed).map_err(fail)?;
+        if early_bytes.as_slice() != sealed_bytes.as_slice()
+            || !plan
+                .prepared()
+                .iter()
+                .map(|p| (p.group, p.roots.as_slice()))
+                .eq(bind
+                    .plan
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| !g.prepared_roots.is_empty())
+                    .map(|(g, reply)| (g, reply.prepared_roots.as_slice())))
+        {
+            return Err(fail("Assign leaf front disagrees with Bind"));
+        }
+        clock.mark("leaf-assign-checked");
+        Ok(Some((plan, leaf, fill)))
     };
     if stream || at_bind {
         let settings = witness_settings();
         std::thread::scope(|scope| {
             let host = scope.spawn(|| {
-                // Assign builds on this same lane. Join before taking the lane.
-                let assigned = join_assign()?;
-                build_beside_openings(settings, || build(assigned))
+                // Assign builds on the host lane. Without an early program the
+                // chain is joined before the fill takes the lane; with one,
+                // the fill runs on its own lane beside the prebuild.
+                let assigned = take_assigned()?;
+                let lane = match &assigned {
+                    Some((_, _, Fill::Compiled(..))) => Lane::Stream,
+                    _ => Lane::Host,
+                };
+                on_lane(lane, settings, || build(assigned))
             });
             let opened = open(tx);
             let result = host.join().map_err(|_| fail("leaf preparation panicked"));
@@ -1930,11 +2086,29 @@ fn range_leaf_inputs(
         })
     } else {
         open(tx)?;
-        build(join_assign()?)
+        build(take_assigned()?)
     }
 }
 
 fn build_beside_openings<T: Send>(
+    settings: Option<Arc<[Option<String>]>>,
+    build: impl FnOnce() -> Result<T, Error> + Send,
+) -> Result<T, Error> {
+    on_lane(Lane::Host, settings, build)
+}
+
+/// The host lanes a leaf runs on beside the base openings.
+#[derive(Clone, Copy)]
+enum Lane {
+    /// The leaf chain: plan, emit, compile, prebuild, validation, and the
+    /// streamed fill unless [`Lane::Stream`] takes it.
+    Host,
+    /// The streamed fill of a program handed over early ([`LEAF_FILL_EARLY`]).
+    Stream,
+}
+
+fn on_lane<T: Send>(
+    lane: Lane,
     settings: Option<Arc<[Option<String>]>>,
     build: impl FnOnce() -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
@@ -1946,24 +2120,34 @@ fn build_beside_openings<T: Send>(
     // per attempt. Two callers at once take turns on the lane.
     #[cfg(feature = "parallel")]
     {
-        static HOST_LANE: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
-        HOST_LANE
-            .get_or_init(|| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(leaf_lane_threads())
-                    .thread_name(|_| "cluster-host-lane".into())
-                    .start_handler(|_| {
+        type Pool = OnceLock<Result<rayon::ThreadPool, String>>;
+        static HOST_LANE: Pool = OnceLock::new();
+        static STREAM_LANE: Pool = OnceLock::new();
+        let (pool, name) = match lane {
+            Lane::Host => (&HOST_LANE, "cluster-host-lane"),
+            Lane::Stream => (&STREAM_LANE, "cluster-stream-lane"),
+        };
+        pool.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(leaf_lane_threads())
+                .thread_name(move |_| name.into())
+                .start_handler(move |_| {
+                    if matches!(lane, Lane::Host) {
                         HOST_LANE_THREADS.fetch_add(1, Ordering::Relaxed);
-                    })
-                    .build()
-                    .map_err(|e| e.to_string())
-            })
-            .as_ref()
-            .map_err(|e| fail(format!("host lane pool: {e}")))?
-            .install(build)
+                    }
+                })
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| fail(format!("host lane pool: {e}")))?
+        .install(build)
     }
     #[cfg(not(feature = "parallel"))]
-    build()
+    {
+        let _ = lane;
+        build()
+    }
 }
 
 /// `LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS=n` (1 to 16, read once a process):
@@ -2152,6 +2336,7 @@ pub(crate) const JOIN_BUILD_PANICS: u8 = 1;
 #[cfg(test)]
 pub(crate) const JOIN_BUILD_FAILS: u8 = 2;
 
+#[allow(clippy::too_many_arguments)]
 fn open_levels(
     coordinator: &Coordinator<'_>,
     derive_plan: impl FnOnce() -> Result<crate::lfm::whir_block::WhirBlockPlan, Error> + Send,
@@ -2160,6 +2345,7 @@ fn open_levels(
     sealed: &[u8],
     early_deadline: Option<Instant>,
     open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
+    own_leaf: Option<Assigned<'_>>,
 ) -> Result<(WlfmProof, cluster_levels::LeafPoints), Error> {
     let clock = coordinator.clock;
     let local = coordinator.peers.len();
@@ -2222,7 +2408,7 @@ fn open_levels(
                     open_local,
                     bind,
                     at_bind,
-                    None,
+                    own_leaf,
                     clock,
                 )
             })?;
@@ -2602,7 +2788,7 @@ impl Worker<'_> {
         groups: &[Vec<u32>],
         config: &multilinear::whir_chain::ChainConfig,
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
-        assigned_leaf: Option<std::thread::ScopedJoinHandle<'_, Result<AssignedLeaf, Error>>>,
+        assigned_leaf: Option<Assigned<'_>>,
     ) -> Result<(), Error> {
         let mut stacks = group_stacks(prepared, groups)?.into_iter().peekable();
         let mut private = Vec::with_capacity(owned.len());
@@ -3738,47 +3924,108 @@ fn prove_ranges_as(
                 PreparedFrame::<H>::derive(laid, laid.statement(&heights), elf, opts, format, clock)
             })
         };
-        let (laid, plan, local, prepared) = if early_commits {
-            std::thread::scope(|scope| {
-                let commits = scope.spawn(multilinear::gpu::inherit_card(commit_local));
+        let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
+        std::thread::scope(|outer| {
+            let own_leaf = |laid: &Laid, plan: &Plan, prepared: Option<&PreparedFrame<H>>| {
+                let prepared = prepared.filter(|_| own_at_assign)?;
+                coordinator_leaf_chain(
+                    outer,
+                    coordinator,
+                    laid,
+                    &plan.owners,
+                    &prepared.roots,
+                    (elf, opts, format),
+                )
+            };
+            let (laid, plan, local, prepared, own) = if early_commits {
+                std::thread::scope(|scope| {
+                    let commits = scope.spawn(multilinear::gpu::inherit_card(commit_local));
+                    let (laid, plan) = assemble_and_assign()?;
+                    let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
+                    let own = own_leaf(&laid, &plan, prepared.as_ref());
+                    let local = commits
+                        .join()
+                        .map_err(|_| fail("coordinator commits panicked"))??;
+                    Ok::<_, Error>((laid, plan, local, prepared, own))
+                })?
+            } else {
                 let (laid, plan) = assemble_and_assign()?;
-                let prepared = prepared_beside.then(|| derive(&laid)).transpose()?;
-                let local = commits
-                    .join()
-                    .map_err(|_| fail("coordinator commits panicked"))??;
-                Ok::<_, Error>((laid, plan, local, prepared))
-            })?
-        } else {
-            let (laid, plan) = assemble_and_assign()?;
-            let (local, prepared) = std::thread::scope(|scope| {
-                let prepared = prepared_beside.then(|| scope.spawn(|| derive(&laid)));
-                let local = commit_local();
-                let prepared = prepared
-                    .map(|thread| {
-                        thread
-                            .join()
-                            .map_err(|_| fail("prepared roots thread panicked"))?
-                    })
-                    .transpose()?;
-                Ok::<_, Error>((local?, prepared))
-            })?;
-            (laid, plan, local, prepared)
-        };
-        stamps.phase_a = start.elapsed().as_secs_f64();
-        prove_as::<H>(
-            coordinator,
-            plan,
-            laid,
-            elf,
-            opts,
-            format,
-            on_statement,
-            on_group,
-            stamps,
-            Some(local),
-            prepared,
-        )
+                let (local, prepared, own) = std::thread::scope(|scope| {
+                    let prepared = prepared_beside.then(|| scope.spawn(|| derive(&laid)));
+                    let local = commit_local();
+                    let prepared = prepared
+                        .map(|thread| {
+                            thread
+                                .join()
+                                .map_err(|_| fail("prepared roots thread panicked"))?
+                        })
+                        .transpose()?;
+                    let own = own_leaf(&laid, &plan, prepared.as_ref());
+                    Ok::<_, Error>((local?, prepared, own))
+                })?;
+                (laid, plan, local, prepared, own)
+            };
+            stamps.phase_a = start.elapsed().as_secs_f64();
+            prove_as::<H>(
+                coordinator,
+                plan,
+                laid,
+                elf,
+                opts,
+                format,
+                on_statement,
+                on_group,
+                stamps,
+                Some(local),
+                prepared,
+                own,
+            )
+        })
     })
+}
+
+/// The coordinator's own leaf chain from Assign ([`OWN_LEAF_AT_ASSIGN`]):
+/// its plan from the statement and the prepared roots it has derived, then
+/// its program and prebuild, as a worker's from Assign. `None` (the chain
+/// then starts at Bind) for one leaf or a map it cannot place itself in.
+fn coordinator_leaf_chain<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    coordinator: &Coordinator<'_>,
+    laid: &Laid,
+    owners: &[usize],
+    roots: &[PreparedRoots],
+    (elf, opts, format): (&'scope [u8], &'scope ProofOptions, &'scope BlockFormat),
+) -> Option<Assigned<'scope>> {
+    let local = coordinator.peers.len();
+    let (map, leaves) = LeafMap::from_owners(owners, local + 1).ok()?;
+    if leaves.len() < 2 {
+        return None;
+    }
+    let leaf = leaves.iter().position(|&id| id == local)?;
+    let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
+    let statement = laid.statement(&heights).to_owned();
+    let view = statement.clone();
+    let roots = roots.to_vec();
+    let clock = coordinator.clock;
+    Some(spawn_leaf_chain(
+        scope,
+        Some(coordinator.settings()),
+        statement,
+        clock,
+        move || {
+            let plan = cluster_levels::cluster_plan(
+                elf,
+                opts,
+                format,
+                view.view(),
+                Some(&roots),
+                map.as_ref(),
+            )
+            .map_err(fail)?;
+            clock.mark("leaf-plan-done");
+            Ok((plan, leaf))
+        },
+    ))
 }
 
 fn group_count(bytes: &[u8], max: usize) -> WireResult<usize> {
@@ -3965,34 +4212,10 @@ fn serve_range(
         let assigned_leaf = leaf_statement
             .filter(|_| !indices.is_empty())
             .map(|statement| {
-                let settings = witness_settings();
                 let owners = &plan.owners;
-                scope.spawn(move || {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        build_beside_openings(settings, || {
-                            clock.mark("leaf-assign-start");
-                            let (plan, leaf) = worker.leaf_plan(
-                                (elf, opts, format),
-                                owners,
-                                statement.view(),
-                                None,
-                            )?;
-                            let prebuild = cluster_levels::prebuild_range_leaf(
-                                &plan,
-                                leaf,
-                                setting(VALIDATE_BESIDE).as_deref() != Some("0"),
-                                clock,
-                            )
-                            .map_err(fail)?;
-                            Ok(AssignedLeaf {
-                                statement,
-                                plan,
-                                leaf,
-                                prebuild,
-                            })
-                        })
-                    }))
-                    .unwrap_or_else(|_| Err(fail("worker leaf prebuild panicked")))
+                let view = statement.clone();
+                spawn_leaf_chain(scope, witness_settings(), statement, clock, move || {
+                    worker.leaf_plan((elf, opts, format), owners, view.view(), None)
                 })
             });
         crate::with_base_hash!(format.zf.base, |H| {

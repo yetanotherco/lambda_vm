@@ -952,7 +952,8 @@ pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash
         .iter()
         .flat_map(|(_, group)| group.stamps().iter())
         .collect();
-    let sum = |f: fn(&multilinear_block::GroupStamps) -> f64| stamps.iter().map(|s| f(s)).sum::<f64>();
+    let sum =
+        |f: fn(&multilinear_block::GroupStamps) -> f64| stamps.iter().map(|s| f(s)).sum::<f64>();
     let done = |pick: fn(f64, f64) -> f64| {
         stamps
             .iter()
