@@ -430,6 +430,25 @@ impl ImageSource for PagedMem<u8> {
     }
 }
 
+impl PagedMem<u8> {
+    /// [`ImageSource::init_page_data`] consumed: each page that holds a `set`
+    /// cell, in ascending base order, its buffer moved out rather than
+    /// copied, the store dropped page by page. With `fill` 0 the same bytes
+    /// as `init_page_data`; any other `fill` takes its byte-at-a-time path.
+    pub(crate) fn into_page_data(self) -> Vec<(u64, Vec<u8>)> {
+        if self.fill != 0 {
+            let mut pages: Vec<_> = init_page_data_by_byte(&self).into_iter().collect();
+            pages.sort_unstable_by_key(|&(base, _)| base);
+            return pages;
+        }
+        self.pages
+            .into_iter()
+            .filter(|(_, page)| page.occupied.iter().any(|&bits| bits != 0))
+            .map(|(base, page)| (base, page.data.into_vec()))
+            .collect()
+    }
+}
+
 /// Marks offsets `start..end` of a page's occupancy bitmap.
 fn mark_run(occupied: &mut [u64], start: usize, end: usize) {
     let mut off = start;

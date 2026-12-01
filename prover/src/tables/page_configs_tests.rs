@@ -50,6 +50,25 @@ fn same(what: &str, program: &Elf) -> usize {
             .collect()
     };
     let (fast, by_byte) = (view(&fast), view(&by_byte));
+    // Checked on each build alone, not only against the other: the two share
+    // no code past the image, but a page list out of order or a page marked
+    // private would pass a comparison of two lists built alike.
+    for (build, pages) in [("fast", &fast), ("by byte", &by_byte)] {
+        assert!(
+            pages.windows(2).all(|w| w[0].0 < w[1].0),
+            "{what}: the {build} build's bases are not strictly ascending"
+        );
+        assert!(
+            pages.iter().all(|p| !p.2 && p.0 % PAGE == 0),
+            "{what}: the {build} build lists a private or unaligned page"
+        );
+        assert!(
+            pages
+                .iter()
+                .all(|p| p.1.as_ref().is_some_and(|v| v.len() == DEFAULT_PAGE_SIZE)),
+            "{what}: the {build} build lists a page without its whole bytes"
+        );
+    }
     assert_eq!(
         fast.iter().map(|p| p.0).collect::<Vec<_>>(),
         by_byte.iter().map(|p| p.0).collect::<Vec<_>>(),
@@ -158,6 +177,71 @@ fn the_elf_pages_equal_the_byte_map_on_every_edge() {
     for (what, segments, pages) in cases {
         assert_eq!(same(what, &elf(segments)), pages, "{what}: the page count");
     }
+    // The bases themselves, in order, where segments come out of order.
+    let bases = |segments: Layout| -> Vec<u64> {
+        Traces::page_configs_from_elf(&elf(segments))
+            .iter()
+            .map(|p| p.page_base)
+            .collect()
+    };
+    assert_eq!(
+        bases(vec![
+            (0x30_0000, ramp(8)),
+            (0x10_0000, ramp(8)),
+            (0x30_0000 + 4, words(2, 7)),
+        ]),
+        [0x10_0000, 0x30_0000]
+    );
+}
+
+/// Layouts the random seed does not produce: three segments overlapping in
+/// every order, two at the same base, and two non-empty segments exactly
+/// adjacent (inside a page, and at a page boundary).
+#[test]
+fn the_elf_pages_equal_the_byte_map_on_overlaps_and_adjacent_runs() {
+    let base = 0x10_0000;
+    let three = [
+        (base, vec![0x1111_1111u32; 300]),
+        (base + 400, vec![0x2222_2222; 300]),
+        (base + 800, vec![0x3333_3333; 300]),
+    ];
+    for order in [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ] {
+        let segments = order.iter().map(|&i| three[i].clone()).collect();
+        let what = format!("three overlapping segments in the order {order:?}");
+        assert_eq!(same(&what, &elf(segments)), 1, "{what}");
+        // The last written wins: its value at the middle segment's start.
+        let segments: Layout = order.iter().map(|&i| three[i].clone()).collect();
+        let last = order
+            .iter()
+            .rev()
+            .find(|&&i| three[i].0 <= base + 400 && base + 400 < three[i].0 + 1200)
+            .unwrap();
+        let page = &Traces::page_configs_from_elf(&elf(segments))[0];
+        let byte = page.init_values.as_ref().unwrap()[(base + 400 - base) as usize];
+        assert_eq!(
+            byte, three[*last].1[0] as u8,
+            "{what}: the later write wins"
+        );
+    }
+    let same_base = vec![(base, vec![5u32; 64]), (base, vec![9u32; 16])];
+    assert_eq!(same("two segments at the same base", &elf(same_base)), 1);
+    let inside = vec![(base, vec![1u32; 100]), (base + 400, vec![2u32; 100])];
+    assert_eq!(same("adjacent segments inside a page", &elf(inside)), 1);
+    let boundary = vec![
+        (base + PAGE - 400, vec![3u32; 100]),
+        (base + PAGE, vec![4u32; 100]),
+    ];
+    assert_eq!(
+        same("adjacent segments at a page boundary", &elf(boundary)),
+        2
+    );
 }
 
 /// A seeded generator of small segment layouts (bases on a few nearby pages,
