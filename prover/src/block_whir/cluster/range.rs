@@ -30,6 +30,8 @@ pub(in crate::block_whir) struct Job<'a> {
     /// while the range already runs. The first range's end, or the last
     /// range's start.
     late: Option<(super::cut::LateSide, LateCut)>,
+    /// A worker's counts sent at its finish ([`EarlyCounts`]), or `None`.
+    counts_at_finish: Option<EarlyCounts>,
 }
 
 /// A cut the count pass sets while the range runs. Every cut is at least
@@ -170,6 +172,7 @@ impl<'a> Job<'a> {
             end_cycle: AtomicUsize::new(0),
             output: Mutex::new(Vec::new()),
             late: None,
+            counts_at_finish: None,
         }
     }
 
@@ -246,6 +249,56 @@ impl<'a> Job<'a> {
     pub(super) fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// A worker's range sends its counts from its build, at its finish
+    /// ([`EarlyCounts`]), in the compact frame when `compact`.
+    pub(super) fn with_counts_at_finish(mut self, on: bool, compact: bool) -> Self {
+        self.counts_at_finish = (on && self.worker.is_some()).then(|| EarlyCounts::new(compact));
+        self
+    }
+
+    /// [`EarlyCounts`] while they may still be sent: a worker's range that
+    /// does not own the halting window.
+    pub(in crate::block_whir) fn counts_at_finish(&self) -> Option<&EarlyCounts> {
+        self.counts_at_finish.as_ref().filter(|_| !self.terminal())
+    }
+
+    /// Sends the counts gathered at the finish ([`EarlyCounts`]), once the
+    /// rest is laid out: only for a range that ran a cycle and whose BITWISE
+    /// histogram is in. Otherwise they go after the build, as without the
+    /// word.
+    pub(in crate::block_whir) fn send_counts_at_finish(&self) -> Result<(), Error> {
+        let (Some(early), Some(worker)) = (self.counts_at_finish(), self.worker) else {
+            return Ok(());
+        };
+        if self.actual_end() == 0 || early.sent.get().is_some() {
+            return Ok(());
+        }
+        let state = early.counts.lock().unwrap();
+        if !state.1 {
+            return Ok(());
+        }
+        let digest = tcp::counts_digest(&state.0)?;
+        worker.send_counts(&state.0, early.compact, " at its finish")?;
+        drop(state);
+        let _ = early.sent.set(digest);
+        self.clock.mark("range-counts-early-sent");
+        Ok(())
+    }
+
+    /// Whether the counts were sent at the finish; if so, `counts` (the
+    /// range's own description at its end) must be what was sent.
+    pub(super) fn check_counts_at_finish(&self, counts: &Counts) -> Result<bool, Error> {
+        let Some(sent) = self.counts_at_finish.as_ref().and_then(EarlyCounts::sent) else {
+            return Ok(false);
+        };
+        if tcp::counts_digest(counts)? != sent {
+            return Err(invalid(
+                "range counts changed after they were sent at the finish",
+            ));
+        }
+        Ok(true)
     }
 
     pub(super) fn with_stream_base(
@@ -739,6 +792,70 @@ impl CompactCounts {
     }
 }
 
+/// A global table's part of its range's counts ([`Counts`]): BITWISE's
+/// histogram, DECODE's multiplicities, KECCAK_RC's count; HALT and REGISTER
+/// add none. Any other table is refused.
+fn add_global(counts: &mut Counts, table: &WitnessTable<'_>) -> Result<(), Error> {
+    match (table.air.name(), &table.data) {
+        ("BITWISE", WitnessData::Bitwise(witness)) => counts.bitwise = witness.counts().to_vec(),
+        ("DECODE", WitnessData::Trace(trace, _)) => {
+            counts.decode = (0..trace.num_rows())
+                .filter_map(|row| {
+                    let count = multiplicity(trace, row, crate::tables::decode::cols::MU);
+                    (count != 0).then_some((row, count))
+                })
+                .collect();
+        }
+        ("KECCAK_RC", WitnessData::Trace(trace, _)) => {
+            counts.keccak = multiplicity(trace, 0, crate::tables::keccak_rc::cols::MU) as usize;
+        }
+        ("HALT" | "REGISTER", _) => {}
+        _ => return Err(invalid("unexpected global table from a prefix")),
+    }
+    Ok(())
+}
+
+/// [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH): a worker's range
+/// counts gathered from its global tables as its finish lays them out
+/// ([`Self::note`]) and sent from its build once the rest is laid out
+/// ([`Job::send_counts_at_finish`]), while its streamed commits still drain.
+/// What was sent is kept as a digest: the counts the range describes at its
+/// end must be the same ([`Job::check_counts_at_finish`]), or the attempt
+/// fails.
+pub(in crate::block_whir) struct EarlyCounts {
+    compact: bool,
+    /// The counts so far, and whether BITWISE's histogram is in them.
+    counts: Mutex<(Counts, bool)>,
+    sent: std::sync::OnceLock<super::wire::Digest32>,
+}
+
+impl EarlyCounts {
+    pub fn new(compact: bool) -> Self {
+        Self {
+            compact,
+            counts: Mutex::new((Counts::default(), false)),
+            sent: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A table the finish laid out: a global one adds its part. A table this
+    /// cannot read is left to the range's own description, which refuses it.
+    pub fn note(&self, table: &WitnessTable<'_>) {
+        if !table.is_global() {
+            return;
+        }
+        let mut state = self.counts.lock().unwrap();
+        if add_global(&mut state.0, table).is_ok() && table.air.name() == "BITWISE" {
+            state.1 = true;
+        }
+    }
+
+    /// The digest of the counts sent, if they were.
+    pub fn sent(&self) -> Option<super::wire::Digest32> {
+        self.sent.get().copied()
+    }
+}
+
 fn multiplicity(trace: &TraceTable<F, E>, row: usize, col: usize) -> u64 {
     trace.narrow_main().map_or_else(
         || trace.get_main(row, col).to_raw(),
@@ -786,27 +903,7 @@ impl Built<'_> {
         if !job.terminal() {
             for group in self.groups.drain(finish..) {
                 for table in group.witness {
-                    match (table.air.name(), table.data) {
-                        ("BITWISE", WitnessData::Bitwise(witness)) => {
-                            counts.bitwise = witness.counts().to_vec()
-                        }
-                        ("DECODE", WitnessData::Trace(trace, _)) => {
-                            counts.decode = (0..trace.num_rows())
-                                .filter_map(|row| {
-                                    let count =
-                                        multiplicity(&trace, row, crate::tables::decode::cols::MU);
-                                    (count != 0).then_some((row, count))
-                                })
-                                .collect();
-                        }
-                        ("KECCAK_RC", WitnessData::Trace(trace, _)) => {
-                            counts.keccak =
-                                multiplicity(&trace, 0, crate::tables::keccak_rc::cols::MU)
-                                    as usize;
-                        }
-                        ("HALT" | "REGISTER", _) => {}
-                        _ => return Err(invalid("unexpected global table from a prefix")),
-                    }
+                    add_global(&mut counts, &table)?;
                 }
             }
         }

@@ -9547,6 +9547,7 @@ fn lay_out_rest<'a>(
     replicated: bool,
     bitwise_slot: Option<&crate::tables::trace_builder::BitwiseSlot>,
     cpu_start: Option<usize>,
+    finish_counts: Option<&cluster::range::EarlyCounts>,
 ) -> Result<RestLaid<'a>, Error> {
     let t = Instant::now();
     let at = || start.elapsed().as_secs_f64();
@@ -9651,6 +9652,7 @@ fn lay_out_rest<'a>(
                     (i, shape, table, counts)
                 })
             }
+            .inspect(|(_, _, table, _)| cluster::note_finish_counts(finish_counts, table))
         } else {
             if let Some(records) = trace.records_main() {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -9857,6 +9859,7 @@ fn lay_out_rest_streamed<'a>(
     replicated: bool,
     bitwise_slot: Option<&crate::tables::trace_builder::BitwiseSlot>,
     cpu_start: Option<usize>,
+    finish_counts: Option<&cluster::range::EarlyCounts>,
 ) -> Result<RestLaid<'a>, Error> {
     use std::sync::atomic::Ordering::Relaxed;
     let sink =
@@ -9972,6 +9975,7 @@ fn lay_out_rest_streamed<'a>(
                     (position, shape, table, counts)
                 })
             }
+            .inspect(|(_, _, table, _)| cluster::note_finish_counts(finish_counts, table))
         } else {
             let table = if let Some(records) = trace.records_main() {
                 // Never dropped, so never one phase B builds again.
@@ -12007,48 +12011,58 @@ fn prove_streamed_on_host<'a>(
                 // Off the inline path, the prepared columns wait until the
                 // groups are sent.
                 let inline = options.layout_workers == 0;
-                let rest_of = |rest: RestIn, sink| match rest {
-                    RestIn::Whole(traces) => lay_out_rest(
-                        traces,
-                        program,
-                        opts,
-                        format,
-                        run_airs,
-                        start,
-                        inline && build_prepared,
-                        sink,
-                        options.rest_layout_bytes,
-                        ledger,
-                        options.max_rows.cpu,
-                        replicated,
-                        bitwise_slot,
-                        range.map(cluster::range::Job::actual_start),
-                    ),
-                    RestIn::Stream(stream) => lay_out_rest_streamed(
-                        stream,
-                        program,
-                        opts,
-                        run_airs,
-                        airs_beside.then_some(EarlyAirs {
-                            airs: rest_keccak_airs,
-                            misnamed,
-                        }),
-                        start,
-                        sink,
-                        ledger,
-                        live_recorder,
-                        format.keccak_rnd,
-                        format.memw_aligned,
-                        format.registers,
-                        format.memory,
-                        format.ecdas,
-                        format.page_runs(),
-                        close_ahead.clone(),
-                        early_rest_tx,
-                        replicated,
-                        bitwise_slot,
-                        range.map(cluster::range::Job::actual_start),
-                    ),
+                // [`cluster::range::EarlyCounts`]: a worker's counts go out
+                // once its rest is laid out, its global tables with it.
+                let rest_of = |rest: RestIn, sink| {
+                    let laid = match rest {
+                        RestIn::Whole(traces) => lay_out_rest(
+                            traces,
+                            program,
+                            opts,
+                            format,
+                            run_airs,
+                            start,
+                            inline && build_prepared,
+                            sink,
+                            options.rest_layout_bytes,
+                            ledger,
+                            options.max_rows.cpu,
+                            replicated,
+                            bitwise_slot,
+                            range.map(cluster::range::Job::actual_start),
+                            range.and_then(cluster::range::Job::counts_at_finish),
+                        ),
+                        RestIn::Stream(stream) => lay_out_rest_streamed(
+                            stream,
+                            program,
+                            opts,
+                            run_airs,
+                            airs_beside.then_some(EarlyAirs {
+                                airs: rest_keccak_airs,
+                                misnamed,
+                            }),
+                            start,
+                            sink,
+                            ledger,
+                            live_recorder,
+                            format.keccak_rnd,
+                            format.memw_aligned,
+                            format.registers,
+                            format.memory,
+                            format.ecdas,
+                            format.page_runs(),
+                            close_ahead.clone(),
+                            early_rest_tx,
+                            replicated,
+                            bitwise_slot,
+                            range.map(cluster::range::Job::actual_start),
+                            range.and_then(cluster::range::Job::counts_at_finish),
+                        ),
+                    }?;
+                    if let Some(range) = range {
+                        range.send_counts_at_finish()?;
+                    }
+                    Ok::<_, Error>(laid)
                 };
                 let (streamed, rest) = if inline {
                     let (streamed, traces) = stream_inline(brx, stream_airs, packer, recorder)?;

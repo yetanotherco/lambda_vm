@@ -964,6 +964,11 @@ CLUSTER_PIECES_TESTS := two_leaf_tcp_matches_one_process_reference \
 	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
 CLUSTER_PIECES_LATE_TESTS := a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
 	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
+# A worker's counts sent at its finish, on the cuts' knobs: the identities,
+# and a count that moves after they went out refused by name.
+CLUSTER_COUNTS_AT_FINISH_TESTS := counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count \
+	two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
@@ -1006,6 +1011,12 @@ test-cluster-cuda: compile-programs-asm
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	cat "$$output"; \
 	grep -Fq 'test result: ok. $(words $(CLUSTER_PIECES_LATE_TESTS)) passed;' "$$output"; \
+	env $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 $(GPU_TEST_TIMEOUT) \
+	    "$$binary" --ignored --exact --test-threads=1 \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_COUNTS_AT_FINISH_TESTS)) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. $(words $(CLUSTER_COUNTS_AT_FINISH_TESTS)) passed;' "$$output"; \
 	$(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
 	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)) \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \

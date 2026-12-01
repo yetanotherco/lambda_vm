@@ -130,6 +130,15 @@ const RECEIPT_PREP_BESIDE: &str = "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE";
 /// chain on a thread of their own as the last counts arrive, beside the
 /// plan's assembly and Assign, instead of after them.
 const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS";
+/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker sends
+/// its range counts from its build as soon as its finish has laid out its
+/// global tables ([`range::EarlyCounts`]), while its streamed commits still
+/// drain, instead of after its range is built; the coordinator takes the
+/// counts frame before or after the stream's close and the range's
+/// description. At the build's end the worker checks that its counts are
+/// still the ones it sent, and fails the attempt if not. The same counts,
+/// the same file.
+pub(super) const COUNTS_AT_FINISH: &str = "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH";
 /// Opt-in (`=1`, coordinator; range levels): Assign is encoded and sent on
 /// a thread of its own once the plan is assembled, while the coordinator
 /// goes on to the prepared roots and the receipts' preparation, which need
@@ -558,6 +567,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     // stack; neither changes a worker's own build.
     executor::vm::engine::AOT_KNOB,
     PREPARED_ON_OWN_CARD,
+    COUNTS_AT_FINISH,
 ];
 
 thread_local! {
@@ -3112,6 +3122,35 @@ fn range_counts(kind: Kind, bytes: &AlignedVec, end: usize) -> Result<range::Cou
     Ok(counts)
 }
 
+/// A worker's range counts as a frame: the compact kind when `compact` and
+/// the counts admit it ([`range::Counts::compact`]), else the dense one.
+pub(super) fn counts_frame(
+    counts: &range::Counts,
+    compact: bool,
+) -> Result<(Kind, AlignedVec), Error> {
+    let compact = compact.then(|| counts.compact()).flatten();
+    let (kind, bytes) = if let Some(compact) = compact {
+        (
+            Kind::CompactRangeCounts,
+            rkyv::to_bytes::<rkyv::rancor::Error>(&compact),
+        )
+    } else {
+        (
+            Kind::RangeCounts,
+            rkyv::to_bytes::<rkyv::rancor::Error>(counts),
+        )
+    };
+    Ok((kind, bytes.map_err(fail)?))
+}
+
+/// A digest of a range's counts, over their dense encoding: what a worker
+/// that sent its counts at its finish compares its final counts with.
+pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
+    Ok(hash(
+        &rkyv::to_bytes::<rkyv::rancor::Error>(counts).map_err(fail)?,
+    ))
+}
+
 /// Takes a worker's leaf once, from a machine that owns a leaf, for the plan
 /// this attempt bound. Anything else is refused before it is kept.
 fn take_leaf_reply<R>(
@@ -3185,6 +3224,25 @@ impl Worker<'_> {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Sends this range's counts (`when` names the point, for the log).
+    pub(super) fn send_counts(
+        &self,
+        counts: &range::Counts,
+        compact: bool,
+        when: &str,
+    ) -> Result<(), Error> {
+        let (kind, bytes) = counts_frame(counts, compact)?;
+        self.socket
+            .write_frame(self.commit_deadline, kind, self.attempt, &bytes)
+            .map_err(fail)?;
+        eprintln!(
+            "CLUSTER TCP: worker {} sent {kind:?} ({} bytes){when}",
+            self.id,
+            bytes.len()
+        );
+        Ok(())
     }
 
     pub fn stream_closed(&self, count: usize) -> Result<(), Error> {
@@ -4540,8 +4598,13 @@ fn commit_own_chain<'a, H: multilinear::whir_hash::WhirHash>(
     clock: Clock,
 ) -> Result<Owned<'a>, Error> {
     clock.mark("final-commits-start");
-    let global_jobs = globals
-        .into_iter()
+    // `wait-global-groups` where the chain first asks for its global groups,
+    // once it has taken its finish groups: `global-groups-received` at the
+    // same time means the global groups were ready before the chain got to
+    // them.
+    let mut globals = Some(globals);
+    let global_jobs = std::iter::once_with(|| clock.mark("wait-global-groups"))
+        .flat_map(move |()| globals.take().into_iter().flatten())
         .inspect(|_| clock.mark("global-groups-received"))
         .flatten()
         .zip(chain.global_labels)
@@ -4740,6 +4803,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     );
     let attempt = coordinator.attempt;
     let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
+    let counts_at_finish = setting(COUNTS_AT_FINISH).as_deref() == Some("1");
     let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
     let tail = TailWords::read(by_owner && early_commits);
     // The stack words the cut's weights must match, read on this thread.
@@ -4821,15 +4885,30 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 scope.spawn(move || {
                     let read = || {
                         let mut reader = peer.reader();
-                        let streamed = reader
-                            .receive(deadline, Some(attempt), &[Kind::StreamClosed])
-                            .and_then(|(_, _, bytes)| group_count(&bytes, format.max_groups))
-                            .map_err(fail)?;
+                        // [`COUNTS_AT_FINISH`]: the counts frame may come
+                        // before the stream's close or the range's
+                        // description; it is kept until the description
+                        // gives the range's end.
+                        let mut early = None;
+                        let mut next = |reader: &mut Reader<'_>, want: Kind| loop {
+                            let mut kinds = vec![want];
+                            if counts_at_finish && early.is_none() {
+                                kinds.extend_from_slice(count_kinds);
+                            }
+                            let (_, kind, bytes) = reader
+                                .receive(deadline, Some(attempt), &kinds)
+                                .map_err(fail)?;
+                            if kind == want {
+                                return Ok::<_, Error>(bytes);
+                            }
+                            clock.mark(format_args!("range-counts-received-W{id}"));
+                            early = Some((kind, bytes));
+                        };
+                        let bytes = next(&mut reader, Kind::StreamClosed)?;
+                        let streamed = group_count(&bytes, format.max_groups).map_err(fail)?;
                         clock.mark(format_args!("stream-closed-received-W{id}"));
                         let _ = stream_tx.send((id, streamed));
-                        let (_, _, bytes) = reader
-                            .receive(deadline, Some(attempt), &[Kind::RangeReady])
-                            .map_err(fail)?;
+                        let bytes = next(&mut reader, Kind::RangeReady)?;
                         clock.mark(format_args!("range-ready-received-W{id}"));
                         let metadata: range::Metadata = wire::decode(&bytes).map_err(fail)?;
                         if metadata.streamed != streamed {
@@ -4838,10 +4917,16 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                         let end = metadata.end;
                         let _ = meta_tx.send((id, metadata));
                         drop(meta_tx);
-                        let (_, kind, bytes) = reader
-                            .receive(deadline, Some(attempt), count_kinds)
-                            .map_err(fail)?;
-                        clock.mark(format_args!("range-counts-received-W{id}"));
+                        let (kind, bytes) = match early {
+                            Some(early) => early,
+                            None => {
+                                let (_, kind, bytes) = reader
+                                    .receive(deadline, Some(attempt), count_kinds)
+                                    .map_err(fail)?;
+                                clock.mark(format_args!("range-counts-received-W{id}"));
+                                (kind, bytes)
+                            }
+                        };
                         let counts = range_counts(kind, &bytes, end)?;
                         Ok((end, counts))
                     };
@@ -5364,7 +5449,11 @@ fn serve_range(
             )
         }
     };
-    let job = job.with_clock(clock);
+    // Read on this thread, where the forwarded settings are installed.
+    let job = job.with_clock(clock).with_counts_at_finish(
+        setting(COUNTS_AT_FINISH).as_deref() == Some("1"),
+        setting(COMPACT_COUNTS).as_deref() == Some("1"),
+    );
     let airs = range::airs(&job, window, trace_seed, opts, format, options);
     let build = || {
         range::build(
@@ -5432,8 +5521,14 @@ fn serve_range(
         Ok("decode-unordered") => counts.decode.swap(0, 1),
         Ok("decode-out-of-range") => counts.decode = vec![(usize::MAX, 1)],
         Ok("keccak-increment") => counts.keccak += 1,
+        // A count that moves after the counts went out at the finish.
+        Ok("late-count") => counts.bitwise[0] += 1,
         _ => {}
     }
+    // [`COUNTS_AT_FINISH`]: sent from the build; checked, not sent again.
+    let sent_at_finish = job
+        .check_counts_at_finish(&counts)
+        .inspect_err(|_| clock.mark("range-counts-changed"))?;
     worker
         .socket
         .send(
@@ -5444,33 +5539,11 @@ fn serve_range(
         )
         .map_err(fail)?;
     clock.mark("range-ready-sent");
-    let compact = (setting(COMPACT_COUNTS).as_deref() == Some("1"))
-        .then(|| counts.compact())
-        .flatten();
-    let (kind, bytes) = if let Some(compact) = compact {
-        (
-            Kind::CompactRangeCounts,
-            rkyv::to_bytes::<rkyv::rancor::Error>(&compact),
-        )
-    } else {
-        (
-            Kind::RangeCounts,
-            rkyv::to_bytes::<rkyv::rancor::Error>(&counts),
-        )
-    };
-    let bytes = bytes.map_err(fail)?;
-    worker
-        .socket
-        .write_frame(worker.commit_deadline, kind, worker.attempt, &bytes)
-        .map_err(fail)?;
-    clock.mark("range-counts-sent");
-    eprintln!(
-        "CLUSTER TCP: worker {} sent {:?} ({} bytes)",
-        worker.id,
-        kind,
-        bytes.len()
-    );
-    drop(bytes);
+    if !sent_at_finish {
+        let compact = setting(COMPACT_COUNTS).as_deref() == Some("1");
+        worker.send_counts(&counts, compact, "")?;
+        clock.mark("range-counts-sent");
+    }
     drop(counts);
     crate::with_base_hash!(format.zf.base, |H| {
         serve_assigned::<H>(

@@ -2900,6 +2900,49 @@ mod tcp {
         assert_eq!(file.file, expected.file);
     }
 
+    /// ★ `LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1` (set by the caller, for both
+    /// processes): the worker sends its counts from its build at its finish,
+    /// once, and not again after its range; the file is the reference's. A
+    /// count that moves after they went out (`late-count`) fails the worker's
+    /// attempt by name, and the coordinator falls back to its local proof,
+    /// the reference's file.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count() {
+        use crate::block_whir::cluster_tcp::local_fallbacks;
+        assert_eq!(
+            std::env::var("LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH").as_deref(),
+            Ok("1"),
+            "run with the word on"
+        );
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        let actual = proof(&[2], None).unwrap();
+        assert_eq!(actual.file, expected.file);
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        let marks = |stage: &str| {
+            log.lines()
+                .filter(|line| {
+                    let words: Vec<_> = line.split_whitespace().collect();
+                    words.starts_with(&["CLUSTER", "STAGE"]) && words.get(4) == Some(&stage)
+                })
+                .count()
+        };
+        assert_eq!(marks("range-counts-early-sent"), 1, "{log}");
+        assert_eq!(marks("range-counts-sent"), 0, "{log}");
+        assert!(log.contains("at its finish"), "{log}");
+
+        let fallbacks = local_fallbacks();
+        let file = proof_with(&[2], Some("late-count"), true).unwrap();
+        assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        assert!(
+            log.contains("range counts changed after they were sent at the finish"),
+            "{log}"
+        );
+        assert_eq!(file.file, expected.file);
+    }
+
     #[test]
     #[ignore = "four prover processes and the serial range reference"]
     fn four_leaf_tcp_matches_one_process_reference() {
