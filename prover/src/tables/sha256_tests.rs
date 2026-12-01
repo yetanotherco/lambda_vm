@@ -1698,8 +1698,11 @@ fn a_round_byte_that_is_no_byte_forges_maj() {
 }
 
 /// ★ The round and schedule chips' own constraints (upstream's mutations):
-/// a byte of a result that is no byte, a round output off, a bit of `a` or
-/// of `w[i−15]` that is 2: each breaks its table's constraints.
+/// a core result byte moved to 256 (it breaks the feed-forward identity; the
+/// byte check itself is a lookup this per-table evaluator does not see, see
+/// `a_result_byte_that_is_no_byte_writes_a_wrong_word`), a round output off,
+/// a bit of `a` or of `w[i−15]` that is 2: each breaks its table's
+/// constraints.
 #[test]
 fn round_and_schedule_mutations_break_their_constraints() {
     fn holds(eval: fn(&[FE]) -> Vec<FE>, t: &Table) -> bool {
