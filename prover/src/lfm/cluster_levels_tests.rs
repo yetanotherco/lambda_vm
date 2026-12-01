@@ -2819,7 +2819,11 @@ mod tcp {
     /// ★ A halt in the first window: under windows of 256 cycles the block's
     /// one window is the coordinator's (the last range owns the halting
     /// window), the worker's range owns none, and the file is one leaf's
-    /// (version 4, no map), each label the group's index.
+    /// (version 4, no map), each label the group's index. With the
+    /// empty-middle-range tests it covers the two facts the owner labels'
+    /// first-use check (`range::Job::owner_leaf`) leaves to the executor: a
+    /// worker never records the halting window (its range stops before it),
+    /// and no range after an empty one owns a window.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf() {
@@ -2846,6 +2850,34 @@ mod tcp {
     #[ignore = "six prover processes and the serial range reference"]
     fn four_leaves_with_two_empty_middle_ranges_label_by_their_leaves() {
         identity(&[2, 4, 40, 50, 60], 4);
+    }
+
+    /// ★ Assign carries the plan and the statement only (no commitment root,
+    /// no challenge, no count): its encoded bytes are the same whether it
+    /// leaves once every range is described, before any worker's counts are
+    /// joined (the coordinator's tail words on), or once every reader is done
+    /// (off). Four leaves; both files the reference's.
+    #[test]
+    #[ignore = "four prover processes and the serial range reference"]
+    fn assign_is_the_same_before_and_after_the_workers_counts() {
+        use crate::block_whir::cluster_tcp::{ASSIGN_DIGESTS, TAIL_ALL};
+        let mut runs = Vec::new();
+        for all in [false, true] {
+            ASSIGN_DIGESTS.with(|digests| digests.borrow_mut().clear());
+            TAIL_ALL.with(|tail| tail.set(Some(all)));
+            let result = std::panic::catch_unwind(|| identity_with(&[2, 4, 6], 4, None));
+            TAIL_ALL.with(|tail| tail.set(None));
+            result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let digests = ASSIGN_DIGESTS.with(|digests| digests.borrow().clone());
+            assert_eq!(digests.len(), 1, "one Assign an attempt: {digests:?}");
+            assert_eq!(
+                digests[0].1, all,
+                "Assign leaves before the counts are joined only with the words on"
+            );
+            println!("ASSIGN DIGEST words={all} {}", digest(&digests[0].0));
+            runs.push(digests[0].0);
+        }
+        assert_eq!(runs[0], runs[1], "the same Assign bytes");
     }
 
     /// ★ A worker commits every group and sends every receipt, and its end

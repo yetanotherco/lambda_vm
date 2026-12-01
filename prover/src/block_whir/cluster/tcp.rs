@@ -140,6 +140,16 @@ impl TailWords {
     /// The words as set, under range levels with the early commits (`on`);
     /// otherwise every one off.
     fn read(on: bool) -> Self {
+        #[cfg(test)]
+        if let Some(all) = TAIL_ALL.with(std::cell::Cell::get) {
+            let all = on && all;
+            return Self {
+                finish_commits_at_build: all,
+                assign_at_range_ready: all,
+                receipt_prep_beside: all,
+                global_commits_at_counts: all,
+            };
+        }
         let word = |name| on && setting(name).as_deref() == Some("1");
         let assign_at_range_ready = word(ASSIGN_AT_RANGE_READY);
         Self {
@@ -3741,6 +3751,12 @@ thread_local! {
     pub(crate) static HOLD_ASSIGN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test only: the held Assign, sent after the commit phase.
     static HELD_ASSIGN: RefCell<Option<AlignedVec>> = const { RefCell::new(None) };
+    /// Test only: on the coordinator's thread, every tail word on (`true`)
+    /// or off (`false`) whatever the environment says ([`TailWords`]).
+    pub(crate) static TAIL_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Test only: on the coordinator's thread, each encoded Assign's digest
+    /// and whether it left before the workers' counts were joined.
+    pub(crate) static ASSIGN_DIGESTS: RefCell<Vec<(Digest32, bool)>> = const { RefCell::new(Vec::new()) };
     /// Test only: the workers the held Assign went to, after the commit phase.
     pub(crate) static HELD_ASSIGN_SENT: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
@@ -4791,7 +4807,24 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 leaf_statement,
             };
             let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&assignment).map_err(fail)?;
-            clock.mark("assign-encode-done");
+            // Assign's bytes, whenever it leaves: the plan and the statement.
+            let digest = hash(&bytes);
+            clock.mark_with(
+                "assign-encode-done",
+                format_args!(
+                    " digest={}",
+                    digest[..8]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ),
+            );
+            #[cfg(test)]
+            ASSIGN_DIGESTS.with(|digests| {
+                digests
+                    .borrow_mut()
+                    .push((digest, tail.assign_at_range_ready))
+            });
             #[cfg(test)]
             if HOLD_ASSIGN.with(std::cell::Cell::get) {
                 HELD_ASSIGN.with(|held| *held.borrow_mut() = Some(bytes));
