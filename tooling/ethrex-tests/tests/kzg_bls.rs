@@ -53,16 +53,15 @@ fn run(calls: &[&Call]) -> (Vec<Outcome>, u64) {
 }
 
 fn run_with_gas(calls: &[&Call], start_gas: u64) -> (Vec<Outcome>, u64) {
-    let (outcomes, cycles, _) = run_guest(calls, start_gas, false);
+    let (outcomes, cycles, _) = run_guest(calls, start_gas, None);
     (outcomes, cycles)
 }
 
 fn run_guest(
     calls: &[&Call],
     start_gas: u64,
-    count_bn254: bool,
+    count_fields: Option<[u64; 2]>,
 ) -> (Vec<Outcome>, u64, [usize; 2]) {
-    use executor::fp381::{FP2_254_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER};
     use executor::vm::instruction::decoding::Instruction;
 
     let elf = std::fs::read(CASES_ELF).expect("kzg_bls_cases.elf (make compile-programs-rust)");
@@ -79,11 +78,11 @@ fn run_guest(
     let mut candidates = Vec::new();
     while let Some(logs) = executor.resume().unwrap() {
         cycles += logs.len() as u64;
-        if count_bn254 {
+        if let Some([base, extension]) = count_fields {
             candidates.extend(logs.iter().filter_map(|log| {
                 let index = match log.src1_val {
-                    FP254_SYSCALL_NUMBER => 0,
-                    FP2_254_SYSCALL_NUMBER => 1,
+                    v if v == base => 0,
+                    v if v == extension => 1,
                     _ => return None,
                 };
                 Some((log.current_pc, index))
@@ -531,6 +530,19 @@ fn bls_cycles_a_call() {
             &format!("bls_g2msm_discount_table_{k}"),
         ));
     }
+    let mut four = named(
+        "eip-2537/pairing_check_bls.json.gz",
+        0x0f,
+        "bls_pairing_e(aG1,bG2)=e(abG1,G2)",
+    );
+    four.input = four.input.repeat(2);
+    four.name.push_str(" twice (four nonidentity pairs)");
+    let Outcome::Success { gas, output } = &mut four.want else {
+        panic!("successful identity product")
+    };
+    assert_eq!(output.last(), Some(&1));
+    *gas = 37_700 + 4 * 32_600;
+    calls.push(four);
     for call in &calls {
         let cycles = cycles_of(call);
         if let Outcome::Success { gas, .. } = call.want {
@@ -593,6 +605,7 @@ fn bn254_vectors_and_random_differential_in_the_guest() {
 /// Also guards against a stale software-only ELF passing all answer comparisons.
 #[test]
 fn bn254_costs_in_the_guest() {
+    use executor::fp381::{FP2_254_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER};
     let (_, empty) = run(&[]);
     for (address, file, name, repeat) in [
         (6, "bn256Add", "chfast2", 1),
@@ -613,7 +626,11 @@ fn bn254_costs_in_the_guest() {
             assert_eq!(output.last(), Some(&1));
             *gas = bn254_cases::gas(address, call.input.len());
         }
-        let (got, total, [fp, fp2]) = run_guest(&[&call], START_GAS, true);
+        let (got, total, [fp, fp2]) = run_guest(
+            &[&call],
+            START_GAS,
+            Some([FP254_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER]),
+        );
         assert_eq!(got, [call.want]);
         assert!(fp > 0);
         assert_eq!(fp2 > 0, address == 8);
@@ -622,4 +639,110 @@ fn bn254_costs_in_the_guest() {
             total - empty
         );
     }
+}
+
+/// Compare generated guest calls against native blst. Random maps supply fresh
+/// subgroup points for ADD, MSM and pairing, so inputs get past validation.
+#[test]
+fn bls_random_differential_in_the_guest() {
+    use ethrex_crypto::{Crypto, NativeCrypto};
+    fn padded(raw: &[u8]) -> Vec<u8> {
+        raw.chunks_exact(48)
+            .flat_map(|c| [&[0u8; 16][..], c].concat())
+            .collect()
+    }
+    let mut calls = Vec::new();
+    for seed in 0u8..12 {
+        let field = |i: u8| {
+            let mut out = [0u8; 48];
+            out[..32].copy_from_slice(&Sha256::digest([seed, i, 0]));
+            out[32..].copy_from_slice(&Sha256::digest([seed, i, 1])[..16]);
+            out[0] &= 15;
+            out
+        };
+        let make_g1 = |i| NativeCrypto.bls12_381_fp_to_g1(&field(i)).unwrap();
+        let make_g2 = |i| {
+            NativeCrypto
+                .bls12_381_fp2_to_g2((field(i), field(i + 1)))
+                .unwrap()
+        };
+        let p = make_g1(0);
+        let q = make_g2(1);
+        let p2 = make_g1(3);
+        let q2 = make_g2(4);
+        let g1 = |p: &[u8; 96]| (p[..48].try_into().unwrap(), p[48..].try_into().unwrap());
+        let g2 = |p: &[u8; 192]| {
+            (
+                p[..48].try_into().unwrap(),
+                p[48..96].try_into().unwrap(),
+                p[96..144].try_into().unwrap(),
+                p[144..].try_into().unwrap(),
+            )
+        };
+        let scalar: [u8; 32] = Sha256::digest([seed, 6]).into();
+        let mut push = |address, input, gas, output| {
+            calls.push(Call {
+                name: format!("blst differential {seed}/{address}"),
+                address,
+                input,
+                want: Outcome::Success { gas, output },
+            })
+        };
+        push(0x10, padded(&field(0)), 5500, padded(&p));
+        push(
+            0x11,
+            [padded(&field(1)), padded(&field(2))].concat(),
+            23800,
+            padded(&q),
+        );
+        push(
+            0x0b,
+            [padded(&p), padded(&p2)].concat(),
+            375,
+            padded(&NativeCrypto.bls12_381_g1_add(g1(&p), g1(&p2)).unwrap()),
+        );
+        push(
+            0x0d,
+            [padded(&q), padded(&q2)].concat(),
+            600,
+            padded(&NativeCrypto.bls12_381_g2_add(g2(&q), g2(&q2)).unwrap()),
+        );
+        push(
+            0x0c,
+            [padded(&p), scalar.to_vec()].concat(),
+            12000,
+            padded(&NativeCrypto.bls12_381_g1_msm(&[(g1(&p), scalar)]).unwrap()),
+        );
+        push(
+            0x0e,
+            [padded(&q), scalar.to_vec()].concat(),
+            22500,
+            padded(&NativeCrypto.bls12_381_g2_msm(&[(g2(&q), scalar)]).unwrap()),
+        );
+        let mut boolean = vec![0; 32];
+        boolean[31] = NativeCrypto
+            .bls12_381_pairing_check(&[(g1(&p), g2(&q))])
+            .unwrap()
+            .into();
+        push(0x0f, [padded(&p), padded(&q)].concat(), 70300, boolean);
+    }
+    use executor::fp381::{FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER};
+    // A stale software-only ELF also passes output comparisons. Check actual
+    // ECALL instructions individually for the first generated input per kind.
+    for call in &calls[..7] {
+        let (out, _, [base, extension]) = run_guest(
+            &[call],
+            START_GAS,
+            Some([FP381_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER]),
+        );
+        assert_eq!(out, std::slice::from_ref(&call.want), "{}", call.name);
+        assert!(base + extension > 0, "{}", call.name);
+        assert_eq!(
+            extension != 0,
+            matches!(call.address, 0x0d..=0x0f | 0x11),
+            "{}",
+            call.name
+        );
+    }
+    check_all(&calls[7..], 7);
 }

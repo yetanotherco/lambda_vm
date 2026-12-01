@@ -10,36 +10,7 @@ pub(super) struct Fp(pub [u64; 4]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Fp2(pub Fp, pub Fp);
 
-pub(super) trait Field: Copy + Eq {
-    const ZERO: Self;
-    const ONE: Self;
-    fn op<const OP: u64>(&self, rhs: &Self) -> Self;
-
-    #[inline(always)]
-    fn mul(&self, rhs: &Self) -> Self {
-        self.op::<0>(rhs)
-    }
-    #[inline(always)]
-    fn add(&self, rhs: &Self) -> Self {
-        self.op::<1>(rhs)
-    }
-    #[inline(always)]
-    fn sub(&self, rhs: &Self) -> Self {
-        self.op::<2>(rhs)
-    }
-    #[inline(always)]
-    fn square(&self) -> Self {
-        self.mul(self)
-    }
-    #[inline(always)]
-    fn double(&self) -> Self {
-        self.add(self)
-    }
-    #[inline(always)]
-    fn neg(&self) -> Self {
-        Self::ZERO.sub(self)
-    }
-}
+use crate::curve::Field;
 
 macro_rules! field_impl {
     ($ty:ty, $zero:expr, $one:expr, $raw:ident) => {

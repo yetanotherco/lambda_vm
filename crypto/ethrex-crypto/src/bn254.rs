@@ -5,24 +5,10 @@ mod field;
 mod pairing;
 mod tower;
 
+use crate::curve::{Affine, Field, Jacobian};
 use constants::{FROB, SIX_X_SQUARED, TWIST_B};
 use ethrex_crypto::CryptoError;
-use field::{Field, Fp, Fp2};
-
-#[derive(Clone, Copy)]
-struct Affine<F> {
-    x: F,
-    y: F,
-}
-
-impl<F: Field> Affine<F> {
-    fn infinity(&self) -> bool {
-        self.x == F::ZERO && self.y == F::ZERO
-    }
-    fn on_curve(&self, b: &F) -> bool {
-        self.infinity() || self.y.square() == self.x.square().mul(&self.x).add(b)
-    }
-}
+use field::{Fp, Fp2};
 
 impl Affine<Fp2> {
     /// Untwist, apply p-Frobenius, and twist back.
@@ -31,92 +17,6 @@ impl Affine<Fp2> {
             x: self.x.conjugate().mul(&FROB[1]),
             y: self.y.conjugate().mul(&FROB[2]),
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Jacobian<F> {
-    x: F,
-    y: F,
-    z: F,
-}
-
-impl<F: Field> Jacobian<F> {
-    fn from_affine(p: &Affine<F>) -> Self {
-        Self {
-            x: p.x,
-            y: p.y,
-            z: if p.infinity() { F::ZERO } else { F::ONE },
-        }
-    }
-    fn double(&self) -> Self {
-        // dbl-2009-l, a=0. Z=0 and Y=0 both yield infinity.
-        let a = self.x.square();
-        let b = self.y.square();
-        let c = b.square();
-        let d = self.x.add(&b).square().sub(&a).sub(&c).double();
-        let e = a.double().add(&a);
-        let x = e.square().sub(&d.double());
-        Self {
-            x,
-            y: e.mul(&d.sub(&x)).sub(&c.double().double().double()),
-            z: self.y.mul(&self.z).double(),
-        }
-    }
-    fn add_mixed(&self, q: &Affine<F>) -> Self {
-        if q.infinity() {
-            return *self;
-        }
-        if self.z == F::ZERO {
-            return Self::from_affine(q);
-        }
-        let zz = self.z.square();
-        let h = q.x.mul(&zz).sub(&self.x);
-        let r = q.y.mul(&zz).mul(&self.z).sub(&self.y);
-        if h == F::ZERO && r == F::ZERO {
-            return self.double();
-        }
-        // h=0, r!=0 gives Z=0 (opposite points).
-        let hh = h.square();
-        let hhh = hh.mul(&h);
-        let v = self.x.mul(&hh);
-        let x = r.square().sub(&hhh).sub(&v.double());
-        Self {
-            x,
-            y: r.mul(&v.sub(&x)).sub(&self.y.mul(&hhh)),
-            z: self.z.mul(&h),
-        }
-    }
-
-    fn mul(p: &Affine<F>, scalar: &[u8]) -> Self {
-        let mut acc = Self {
-            x: F::ZERO,
-            y: F::ONE,
-            z: F::ZERO,
-        };
-        if p.infinity() {
-            return acc;
-        }
-        if let Some(start) = scalar.iter().position(|&v| v != 0) {
-            let first = scalar[start];
-            let rest = &scalar[start + 1..];
-            acc = Self::from_affine(p);
-            for i in (0..7 - first.leading_zeros()).rev() {
-                acc = acc.double();
-                if first & (1 << i) != 0 {
-                    acc = acc.add_mixed(p);
-                }
-            }
-            for byte in rest {
-                for i in (0..8).rev() {
-                    acc = acc.double();
-                    if byte & (1 << i) != 0 {
-                        acc = acc.add_mixed(p);
-                    }
-                }
-            }
-        }
-        acc
     }
 }
 

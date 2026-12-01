@@ -1,7 +1,8 @@
 //! Fp6 = Fp2[v]/(v³−ξ), Fp12 = Fp6[w]/(w²−v), ξ = 9+u.
 //! All coefficients are ordinary residues and every Fp2 operation is a single call.
 use super::constants::{FROB, X};
-use super::field::{Field, Fp, Fp2};
+use super::field::{Fp, Fp2};
+use crate::curve::Field;
 
 const XI: Fp2 = Fp2(Fp::small(9), Fp::ONE);
 

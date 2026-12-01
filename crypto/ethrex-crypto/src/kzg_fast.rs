@@ -44,7 +44,8 @@
 #[rustfmt::skip]
 mod consts;
 
-use consts::{HALF_P, INV_EXP, K, P, R, SQRT_EXP, X_ABS, X_SQUARED};
+use consts::{HALF_P, K, R};
+pub(crate) use consts::{INV_EXP, P, SQRT_EXP, X_ABS, X_SQUARED};
 use ethrex_crypto::CryptoError;
 
 /// An element of the base field: six little-endian limbs of the integer.
@@ -201,6 +202,77 @@ struct Work {
     fp: [Fp; FP_SLOTS],
     fp2: [Fp2; FP2_SLOTS],
     fp12: [Fp12; FP12_SLOTS],
+}
+
+impl Work {
+    fn new() -> Self {
+        Self {
+            fp: [[0; 6]; FP_SLOTS],
+            fp2: [[[0; 6]; 2]; FP2_SLOTS],
+            fp12: [[[[0; 6]; 2]; 6]; FP12_SLOTS],
+        }
+    }
+    fn fits(&self) -> bool {
+        within_one_window(
+            core::ptr::from_ref(self) as u64,
+            core::mem::size_of::<Work>() as u64,
+        ) && within_one_window(
+            &raw const K as u64,
+            core::mem::size_of::<consts::Consts>() as u64,
+        )
+    }
+}
+
+/// Run the variable-G2 Miller loop and KZG's computed final exponentiation.
+/// `line` returns the three coefficients in powers 0, 2 and 3 of w.
+pub(crate) fn multi_pairing<T>(
+    pairs: &mut [T],
+    mut line: impl FnMut(&mut T, bool) -> [Fp2; 3],
+) -> Option<bool> {
+    let mut work = Work::new();
+    if !work.fits() {
+        return None;
+    }
+    work.fp12[0][0] = K.one;
+    let slots = work.fp12.as_mut_ptr();
+    let buf = |i: usize| slots.wrapping_add(i).cast::<Fp2>();
+    let (mut f, mut dst) = (buf(0), buf(1));
+    let s = work.fp2.as_mut_ptr();
+    let t = s.wrapping_add(4);
+    for i in (0..63).rev() {
+        if i != 62 {
+            sqr12(dst, f, t);
+            core::mem::swap(&mut f, &mut dst);
+        }
+        for pair in &mut *pairs {
+            for add in 0..=((X_ABS >> i) & 1) {
+                let coeffs = line(pair, add != 0);
+                // Keep the scratch accesses on the same raw pointer throughout.
+                unsafe { s.cast::<[Fp2; 3]>().write(coeffs) };
+                m2(s.wrapping_add(3), s.wrapping_add(2), xi());
+                mul_line(
+                    dst,
+                    f,
+                    s,
+                    s.wrapping_add(1),
+                    s.wrapping_add(2),
+                    s.wrapping_add(3),
+                    t,
+                );
+                core::mem::swap(&mut f, &mut dst);
+            }
+        }
+    }
+    conj12(f);
+    let fp = work.fp.as_mut_ptr();
+    let ws = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
+    Some(is_one12(final_exponentiation(
+        f,
+        ws,
+        s,
+        fp,
+        fp.wrapping_add(4),
+    )))
 }
 
 /// Whether the `len` bytes at `address` stay inside one `2^32` window of the
@@ -852,15 +924,8 @@ pub(crate) fn verify_kzg_proof(
     y: &[u8; 32],
     proof: &[u8; 48],
 ) -> Option<Result<(), CryptoError>> {
-    let mut work = Work {
-        fp: [[0; 6]; FP_SLOTS],
-        fp2: [[[0; 6]; 2]; FP2_SLOTS],
-        fp12: [[[[0; 6]; 2]; 6]; FP12_SLOTS],
-    };
-    let fits = |address: u64, len: usize| within_one_window(address, len as u64);
-    if !fits(&raw const work as u64, core::mem::size_of::<Work>())
-        || !fits(&raw const K as u64, core::mem::size_of::<consts::Consts>())
-    {
+    let mut work = Work::new();
+    if !work.fits() {
         return None;
     }
     Some(verify_in(&mut work, commitment, z, y, proof))
@@ -933,6 +998,11 @@ fn verify_in(
     } else {
         Err(CryptoError::VerificationFailed)
     }
+}
+
+/// Canonical G1 endomorphism coefficient, shared with the EIP-2537 check.
+pub(crate) fn beta() -> Fp {
+    K.beta
 }
 
 #[cfg(test)]

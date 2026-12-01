@@ -337,16 +337,16 @@ pub(super) static K: Consts = Consts {
 };
 
 /// The base field's modulus `p`.
-pub(super) const P: Fp = [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a];
+pub(crate) const P: Fp = [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a];
 /// `(p − 1)/2`: a `y` above it is the larger of the two roots.
 pub(super) const HALF_P: Fp = [0xdcff7fffffffd555, 0x0f55ffff58a9ffff, 0xb39869507b587b12, 0xb23ba5c279c2895f, 0x258dd3db21a5d66b, 0x0d0088f51cbff34d];
 /// `(p + 1)/4`: the power that takes a square to its root.
-pub(super) const SQRT_EXP: Fp = [0xee7fbfffffffeaab, 0x07aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x0680447a8e5ff9a6];
+pub(crate) const SQRT_EXP: Fp = [0xee7fbfffffffeaab, 0x07aaffffac54ffff, 0xd9cc34a83dac3d89, 0xd91dd2e13ce144af, 0x92c6e9ed90d2eb35, 0x0680447a8e5ff9a6];
 /// `p − 2`: the power that inverts.
-pub(super) const INV_EXP: Fp = [0xb9feffffffffaaa9, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a];
+pub(crate) const INV_EXP: Fp = [0xb9feffffffffaaa9, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a];
 /// The group order `r`.
 pub(super) const R: [u64; 4] = [0xffffffff00000001, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48];
 /// `|x|`, the curve parameter's size (the parameter is negative).
-pub(super) const X_ABS: u64 = 0xd201000000010000;
+pub(crate) const X_ABS: u64 = 0xd201000000010000;
 /// `x²`.
-pub(super) const X_SQUARED: u128 = 0xac45a4010001a4020000000100000000;
+pub(crate) const X_SQUARED: u128 = 0xac45a4010001a4020000000100000000;

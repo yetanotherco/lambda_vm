@@ -17,11 +17,12 @@
 //! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
 //! - `mulmod256` and `modexp`: arithmetic calls on riscv64, with the trait's
 //!   software defaults on the host and for buffers the calls cannot serve.
-//! - BN254 G1 add, G1 mul and the pairing check use the VM's BN254 field calls.
+//! - BN254 G1 add, G1 mul and the pairing check (`0x06`-`0x08`) use the VM's
+//!   BN254 field calls.
 //! - `verify_kzg_proof`: the KZG point evaluation precompile `0x0a` uses VM
 //!   BLS12-381 field calls on riscv64 and arkworks on the host or as a fallback.
-//!
-//! The seven BLS12-381 precompiles of EIP-2537, `0x0b`-`0x11` (`bls`), use arkworks.
+//! - The seven EIP-2537 precompiles (`0x0b`-`0x11`) use BLS12-381 field calls in
+//!   the guest. Host tests cross-check them with the arkworks provider.
 //!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
 //! crates: `p256`, `sha2`, `ripemd`, …). The host tests check both
@@ -39,7 +40,11 @@ use ethrex_crypto::{Crypto, CryptoError};
 mod arith;
 mod bls;
 #[cfg(any(target_arch = "riscv64", test))]
+mod bls_fast;
+#[cfg(any(target_arch = "riscv64", test))]
 mod bn254;
+#[cfg(any(target_arch = "riscv64", test))]
+mod curve;
 mod ecrecover;
 mod keccak256;
 #[cfg(target_arch = "riscv64")]
@@ -53,6 +58,27 @@ use bls::{G1Bytes, G2Bytes};
 
 #[cfg(any(target_arch = "riscv64", test))]
 mod keccak_cache;
+
+/// Unit tests run the exact guest algorithm against the original software
+/// entry on the same decoded input, including the error kind and reason.
+macro_rules! bls_call {
+    ($op:ident, $($arg:expr),+) => {{
+        #[cfg(any(target_arch = "riscv64", test))]
+        {
+            let result = bls_fast::$op($($arg),+);
+            #[cfg(test)]
+            assert_eq!(
+                result.as_ref().map_err(ToString::to_string),
+                bls::$op($($arg),+).as_ref().map_err(ToString::to_string)
+            );
+            result
+        }
+        #[cfg(not(any(target_arch = "riscv64", test)))]
+        {
+            bls::$op($($arg),+)
+        }
+    }};
+}
 
 /// LambdaVM crypto provider — inject via `Arc::new(LambdaVmEcsmCrypto)`.
 #[derive(Debug)]
@@ -95,39 +121,39 @@ impl Crypto for LambdaVmEcsmCrypto {
         kzg::verify_kzg_proof(commitment, z, y, proof)
     }
 
-    /// G1ADD (`0x0b`) in software: [`bls::g1_add`].
+    /// G1ADD (`0x0b`).
     fn bls12_381_g1_add(&self, a: G1Bytes, b: G1Bytes) -> Result<[u8; 96], CryptoError> {
-        bls::g1_add(a, b)
+        bls_call!(g1_add, a, b)
     }
 
-    /// G1MSM (`0x0c`) in software: [`bls::g1_msm`].
+    /// G1MSM (`0x0c`).
     fn bls12_381_g1_msm(&self, pairs: &[(G1Bytes, [u8; 32])]) -> Result<[u8; 96], CryptoError> {
-        bls::g1_msm(pairs)
+        bls_call!(g1_msm, pairs)
     }
 
-    /// G2ADD (`0x0d`) in software: [`bls::g2_add`].
+    /// G2ADD (`0x0d`).
     fn bls12_381_g2_add(&self, a: G2Bytes, b: G2Bytes) -> Result<[u8; 192], CryptoError> {
-        bls::g2_add(a, b)
+        bls_call!(g2_add, a, b)
     }
 
-    /// G2MSM (`0x0e`) in software: [`bls::g2_msm`].
+    /// G2MSM (`0x0e`).
     fn bls12_381_g2_msm(&self, pairs: &[(G2Bytes, [u8; 32])]) -> Result<[u8; 192], CryptoError> {
-        bls::g2_msm(pairs)
+        bls_call!(g2_msm, pairs)
     }
 
-    /// PAIRING_CHECK (`0x0f`) in software: [`bls::pairing_check`].
+    /// PAIRING_CHECK (`0x0f`).
     fn bls12_381_pairing_check(&self, pairs: &[(G1Bytes, G2Bytes)]) -> Result<bool, CryptoError> {
-        bls::pairing_check(pairs)
+        bls_call!(pairing_check, pairs)
     }
 
-    /// MAP_FP_TO_G1 (`0x10`) in software: [`bls::map_fp_to_g1`].
+    /// MAP_FP_TO_G1 (`0x10`).
     fn bls12_381_fp_to_g1(&self, fp: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
-        bls::map_fp_to_g1(fp)
+        bls_call!(map_fp_to_g1, fp)
     }
 
-    /// MAP_FP2_TO_G2 (`0x11`) in software: [`bls::map_fp2_to_g2`].
+    /// MAP_FP2_TO_G2 (`0x11`).
     fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
-        bls::map_fp2_to_g2(fp2)
+        bls_call!(map_fp2_to_g2, fp2)
     }
 
     // riscv64 guest: the MULMOD opcode's 256-bit multiply-mod through one or two
