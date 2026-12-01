@@ -1047,6 +1047,11 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     // The limb form's μ (`ecdas::halves_cols::MU`), IS_BIT in its constraints.
     ("ECDAS", "Column(514)", "a bit column"),
     ("ECREC", "Column(10)", "a bit column"),
+    (
+        "ECREC",
+        "Sum(10, 1546)",
+        "OK + NQR: OK and NQR are bits (IS_BIT) and OK·NQR = 0, so a bit",
+    ),
     ("ECSM", "Column(666)", "a bit column"),
     ("EQ", "Column(11)", "a bit column"),
     ("IS_WH", "Column(3)", "μ, 20 bits by IS_B20 at weight 1"),
@@ -1168,6 +1173,11 @@ const PINNED_WORD_FORMAT_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
         "ECREC_W",
         "Column(10)",
         "OK, a bit column (ECREC's constraints, which ECREC_W runs)",
+    ),
+    (
+        "ECREC_W",
+        "Sum(10, 1546)",
+        "OK + NQR, a bit (ECREC's IS_BIT on each and OK·NQR = 0, which ECREC_W runs)",
     ),
     ("KECCAK_W", "Column(402)", "μ, a bit column"),
     ("KECCAK_W", "Column(404)", "LAST, a bit column"),
@@ -1634,9 +1644,9 @@ const PINNED_MEMW_SEND_CLOCKS: &[&str] = &[
     "CPU32 ts c0 (c0 from Cpu32 at c37) at c5",
     "CPU32 ts c0 + 1 (c0 from Cpu32 at c37) at c13",
     "CPU32 ts c0 + 2 (c0 from Cpu32 at c37) at c28",
-    "ECREC ts c0 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10) at c9",
-    "ECREC ts c0 + 1 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10) at c9",
-    "ECREC ts c0 + 2 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10) at c9",
+    "ECREC ts c0 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
+    "ECREC ts c0 + 1 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
+    "ECREC ts c0 + 2 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
     "ECSM ts c0 (c0 from Bit ×256 + Ecall at c666 + Ecdas at c666) at c666",
     "ECSM ts c0 + 1 (c0 from Bit ×256 + Ecall at c666 + Ecdas at c666) at c666",
     "ECSM ts c0 + 2 (c0 from Bit ×256 + Ecall at c666 + Ecdas at c666) at c666",
@@ -1957,10 +1967,13 @@ const RAM_VALUES_WITHOUT_A_BYTE_CHECK: &[(&str, &str, &str)] = &[
     ),
     (
         "ECREC",
-        "columns 1327..=1390 from Ecdas; 0 [(9, 1), (10, 18446744069414584320)]",
-        "the key XQ, YQ: the reply of the call's one ECDAS add row (whose XR, YR are \
-         byte-checked there), or zero on a bail; the status MU − OK, a difference of two bits \
-         with OK ≤ MU",
+        "columns 1327..=1390 from Ecdas; 0 [(9, 1), (10, 18446744069414584320), (1545, 2), (1546, 1)]",
+        "the key XQ, YQ: the reply of the call's finishing ECDAS row (whose XR, YR are \
+         byte-checked there), or under Z0 equal to B byte for byte (Z0·(Q − B), B the reply \
+         of the second chain's last ECDAS row, byte-checked there), or zero on a bail, NQR or \
+         INF row ((MU − OK + INF)·Q); the status MU − OK + NQR + 2·INF, all four bits with \
+         OK ≤ MU, OK·NQR = 0 and INF only on a computed row (INF·(1 − OK + Z0), Z0 zero off \
+         one), so 2·INF on a computed row and 1 + NQR on a written bail row: 0, 1 or 2",
     ),
     (
         "ECSM",
