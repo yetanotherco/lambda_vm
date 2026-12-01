@@ -961,7 +961,14 @@ enum Slot {
     Opened(Parts),
 }
 
-type RangeLevels = (OwnedBlockStatement, Option<LeafMap>, WlfmProof);
+/// The statement, its leaf map, the join's (or one leaf's) proof and each
+/// leaf's points (none for one leaf).
+type RangeLevels = (
+    OwnedBlockStatement,
+    Option<LeafMap>,
+    WlfmProof,
+    cluster_levels::LeafPoints,
+);
 
 enum Proved {
     Base(BlockWhirProof<LocalArgues>),
@@ -1359,7 +1366,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             clock.mark("leaf-plan-done");
             Ok(plan)
         };
-        let proof = open_levels(
+        let (proof, points) = open_levels(
             coordinator,
             derive_plan,
             &owners,
@@ -1368,7 +1375,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             early_deadline,
             || open_local(local_post),
         )?;
-        return Ok(Proved::Levels((statement.to_owned(), map, proof)));
+        return Ok(Proved::Levels((statement.to_owned(), map, proof, points)));
     }
     let open = Phase {
         name: "open",
@@ -1600,7 +1607,13 @@ fn build_beside_openings<T: Send>(
 static HOST_LANE_THREADS: AtomicU64 = AtomicU64::new(0);
 
 enum JoinArtifact {
-    Local(Box<WlfmChild>, BlockLayout, Option<u8>, Vec<usize>),
+    Local(
+        Box<WlfmChild>,
+        BlockLayout,
+        Option<u8>,
+        Vec<usize>,
+        cluster_levels::ClusterBounds,
+    ),
     Worker(usize, LeafArtifacts),
 }
 
@@ -1645,18 +1658,23 @@ fn max_worker_leaf_tables(groups: usize) -> usize {
 /// ([`LeafArtifacts::within_format_heights`]), or more tables than
 /// [`max_worker_leaf_tables`] for the leaf's group count in the plan. Every
 /// worker leaf reaches the join through here, early or with its proof.
+/// `bound`: the leaf's statement as the coordinator derives it from its own
+/// plan ([`cluster_levels::cluster_bounds`]), never the worker's.
 fn worker_child(
     artifacts: LeafArtifacts,
     groups: usize,
     layout: &BlockLayout,
     rounds: Option<u8>,
+    bound: stark::config::Commitment,
 ) -> Result<WlfmChild, Error> {
     if !artifacts.within_format_heights() {
         return Err(fail(
             "worker leaf shapes above the cap: a table taller than the format cuts its kind",
         ));
     }
-    let artifacts = artifacts.into_artifacts(rounds).map_err(fail)?;
+    let artifacts = artifacts
+        .into_artifacts(rounds, Some(bound))
+        .map_err(fail)?;
     let tables = artifacts.table_num_vars.len();
     if !within_worker_leaf_cap(tables, groups) {
         return Err(fail(format!(
@@ -1704,16 +1722,22 @@ fn build_join_from_artifacts(
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
     for artifact in artifacts.iter().take(owners.len()) {
         match artifact {
-            JoinArtifact::Local(child, layout, rounds, groups) => {
-                local = Some((*child, layout, rounds, groups))
+            JoinArtifact::Local(child, layout, rounds, groups, bounds) => {
+                local = Some((*child, layout, rounds, groups, bounds))
             }
             JoinArtifact::Worker(id, artifacts) => remote[id] = Some(artifacts),
         }
     }
-    let (local, layout, rounds, groups) =
+    let (local, layout, rounds, groups, bounds) =
         local.ok_or_else(|| fail("missing local leaf artifacts"))?;
     let children = leaves_in_order(owners, local_leaf, local, &mut remote, |leaf, artifacts| {
-        worker_child(artifacts, groups[leaf], &layout, rounds)
+        worker_child(
+            artifacts,
+            groups[leaf],
+            &layout,
+            rounds,
+            bounds.leaves[leaf],
+        )
     })?;
     clock.mark("leaf-artifacts-ready");
     #[cfg(test)]
@@ -1727,7 +1751,8 @@ fn build_join_from_artifacts(
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
     let level =
-        cluster_levels::build_join(&children, &layout, rounds, last, clock).map_err(fail)?;
+        cluster_levels::build_join(&children, &layout, rounds, last, Some(bounds.join), clock)
+            .map_err(fail)?;
     Ok((children, level))
 }
 
@@ -1749,7 +1774,7 @@ fn open_levels(
     sealed: &[u8],
     early_deadline: Option<Instant>,
     open_local: impl FnOnce() -> Result<Vec<GroupReply>, Error> + Send,
-) -> Result<WlfmProof, Error> {
+) -> Result<(WlfmProof, cluster_levels::LeafPoints), Error> {
     let clock = coordinator.clock;
     let local = coordinator.peers.len();
     let local_leaf = owners
@@ -1846,6 +1871,7 @@ fn open_levels(
                                 plan.child_layout(),
                                 level_rounds(&plan),
                                 leaf_group_counts(&plan, owners.len()),
+                                cluster_levels::cluster_bounds(&plan)?,
                             ))
                             .map_err(|_| "join artifact receiver stopped")?;
                         }
@@ -1953,7 +1979,7 @@ fn open_levels(
         let Local::Closed(proof) = local else {
             unreachable!()
         };
-        return Ok(proof);
+        return Ok((proof, Vec::new()));
     };
     let (local_child, local_proof) = *local;
     let proofs = leaves_in_order(owners, local_leaf, local_proof, &mut proofs, |_, proof| {
@@ -1965,18 +1991,28 @@ fn open_levels(
     let rounds = level_rounds(&plan);
     let layout = plan.child_layout();
     let groups = leaf_group_counts(&plan, owners.len());
+    let bounds = cluster_levels::cluster_bounds(&plan).map_err(fail)?;
     let children = leaves_in_order(
         owners,
         local_leaf,
         local_child,
         &mut legacy_artifacts,
-        |leaf, artifacts| worker_child(artifacts, groups[leaf], &layout, rounds),
+        |leaf, artifacts| {
+            worker_child(
+                artifacts,
+                groups[leaf],
+                &layout,
+                rounds,
+                bounds.leaves[leaf],
+            )
+        },
     )?;
     clock.mark("leaf-artifacts-ready");
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
     let leaves = children.into_iter().zip(proofs).collect();
-    cluster_levels::prove_join_staged(&layout, rounds, leaves, last, clock).map_err(fail)
+    cluster_levels::prove_join_staged(&layout, rounds, leaves, last, Some(bounds.join), clock)
+        .map_err(fail)
 }
 
 /// The frame kinds a worker's range counts may arrive in: the compact kind
@@ -2479,10 +2515,21 @@ impl Worker<'_> {
                         let artifacts = faulted_shapes(
                             LeafArtifacts::from_build(&child.artifacts),
                             level_rounds(&plan),
+                            child.artifacts.bound,
                         )?;
                         #[cfg(all(test, feature = "test-security"))]
                         let artifacts = if fault_is("early-other-program") {
-                            artifacts.self_consistent(level_rounds(&plan), |_, _, _, _| {})?
+                            // A leaf bound by evaluation has no prepared root:
+                            // another program is another shape (its first
+                            // chip table halved or doubled), self-consistent.
+                            artifacts.self_consistent(
+                                level_rounds(&plan),
+                                child.artifacts.bound,
+                                |_, _, chunks, _| {
+                                    let rows = &mut chunks[0][0];
+                                    *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
+                                },
+                            )?
                         } else {
                             artifacts
                         };
@@ -2528,6 +2575,7 @@ impl Worker<'_> {
                             artifacts: faulted_shapes(
                                 LeafArtifacts::from_build(&child.artifacts),
                                 level_rounds(&plan),
+                                child.artifacts.bound,
                             )
                             .map_err(fail)?,
                             proof,
@@ -2573,16 +2621,20 @@ impl Worker<'_> {
 /// proof: one table a variable above the cap, or more tables than the cap.
 /// Both are self-consistent, so only the cap refuses them before the join.
 #[cfg(all(test, feature = "test-security"))]
-fn faulted_shapes(artifacts: LeafArtifacts, rounds: Option<u8>) -> Result<LeafArtifacts, String> {
+fn faulted_shapes(
+    artifacts: LeafArtifacts,
+    rounds: Option<u8>,
+    bound: Option<stark::config::Commitment>,
+) -> Result<LeafArtifacts, String> {
     if fault_is("oversized-leaf") {
         // One chip table a variable above the format's chip cut.
-        return artifacts.self_consistent(rounds, |_, _, chunks, _| {
+        return artifacts.self_consistent(rounds, bound, |_, _, chunks, _| {
             chunks[0][0] = 1 << (crate::lfm::wlfm::WLFM_CHUNK_LOG + 1);
         });
     }
     if fault_is("too-many-tables-leaf") {
         // Above the ceiling, whatever the leaf's group count.
-        return artifacts.self_consistent(rounds, |_, _, chunks, _| {
+        return artifacts.self_consistent(rounds, bound, |_, _, chunks, _| {
             chunks[0].extend(std::iter::repeat_n(2, MAX_WORKER_LEAF_TABLES + 1));
         });
     }
@@ -2590,7 +2642,11 @@ fn faulted_shapes(artifacts: LeafArtifacts, rounds: Option<u8>) -> Result<LeafAr
 }
 
 #[cfg(not(all(test, feature = "test-security")))]
-fn faulted_shapes(artifacts: LeafArtifacts, _: Option<u8>) -> Result<LeafArtifacts, String> {
+fn faulted_shapes(
+    artifacts: LeafArtifacts,
+    _: Option<u8>,
+    _: Option<stark::config::Commitment>,
+) -> Result<LeafArtifacts, String> {
     Ok(artifacts)
 }
 

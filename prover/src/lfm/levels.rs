@@ -2784,15 +2784,18 @@ pub(crate) fn build_level_shape(
     .commit(StackPlace::Host)
 }
 
+/// A level's prebuild by its program, bound to `bound` when it names a
+/// statement ([`prepare_as_level_bound`]): the range cluster's leaves.
 pub(super) fn prepare_level_program(
     program: &LfmProgram,
     family: WlfmFamily,
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
+    bound: Option<[u8; 32]>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    prepare_as_level_bound(at.0, at.1, last, family, None, |levers| {
+    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
         prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)
     })
 }

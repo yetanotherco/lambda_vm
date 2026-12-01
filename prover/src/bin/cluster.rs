@@ -996,11 +996,9 @@ mod tests {
                     // A stage's own measurements follow as `key=value` words
                     // (a level's `execute=` and `fill=`, its prove's phases).
                     assert!(
-                        extra
-                            .iter()
-                            .all(|word| word.split_once('=').is_some_and(|(k, v)| {
-                                !k.is_empty() && !v.is_empty()
-                            })),
+                        extra.iter().all(|word| word
+                            .split_once('=')
+                            .is_some_and(|(k, v)| { !k.is_empty() && !v.is_empty() })),
                         "{line}"
                     );
                 }

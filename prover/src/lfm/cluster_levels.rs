@@ -15,15 +15,17 @@ use super::{
     last_level::{
         LastLevel, cluster_file_parts, decode_body, encode_file, last_level_file, last_wire,
     },
-    levels::{
-        self, Level, LevelStop, build_level, check_process_format, is_last_level, level_rounds,
-    },
+    levels::{self, Level, LevelStop, check_process_format, is_last_level, level_rounds},
     merkle_cap::CapMux,
     whir_block::{BlockPartition, WhirBlockPlan, block_leaf_arena, finish_program, top_claims},
     wlfm::{
-        WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmPrebuild, WlfmProof, WlfmProving, verify_wlfm,
+        WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
+        verify_wlfm,
     },
-    wlfm_leg::{WlfmChild, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program},
+    wlfm_leg::{
+        WlfmChild, cluster_join_leg, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder,
+        wlfm_leg_program,
+    },
 };
 use crate::{
     ProofOptions,
@@ -89,6 +91,11 @@ impl LeafMap {
         &self.bytes
     }
 
+    /// The map's leaves: two to [`MAX_CLUSTER_LEAVES`].
+    pub fn num_leaves(&self) -> usize {
+        self.partition.num_leaves()
+    }
+
     pub(crate) fn partition(&self, groups: usize) -> Result<BlockPartition, String> {
         if self.partition.num_units() != groups {
             return Err("leaf map length disagrees with the statement".into());
@@ -140,6 +147,64 @@ fn check_leaf_stop(stop: LevelStop, level_one_groups: usize) -> Result<(), Strin
     Ok(())
 }
 
+/// The tag a range leaf's bound statement opens with ([`cluster_bounds`]).
+pub const CLUSTER_LEAF_BOUND_TAG: &[u8] = b"LAMBDAVM_CLUSTER_LEAF_BOUND_V1";
+/// The tag the range join's bound statement opens with ([`cluster_bounds`]).
+pub const CLUSTER_JOIN_BOUND_TAG: &[u8] = b"LAMBDAVM_CLUSTER_JOIN_BOUND_V1";
+
+/// The statements a range plan's leaves and join are bound to under the
+/// evaluation binding: leaf `k`'s is `Keccak256(CLUSTER_LEAF_BOUND_TAG ‖
+/// plan id ‖ map length (u32 LE) ‖ map bytes ‖ k (u32 LE))`, the join's
+/// `Keccak256(CLUSTER_JOIN_BOUND_TAG ‖ plan id ‖ map length ‖ map bytes)`.
+/// A leaf's program is derived from the statement, the map and its index,
+/// and its identity holds no column (`WlfmPrep::Digested`), so the identity
+/// is bound to all three before its points are drawn: a map chosen after the
+/// leaf proof exists, or a leaf's proof filed as another leaf of an equal
+/// shape, names another statement.
+pub(crate) struct ClusterBounds {
+    pub(crate) leaves: Vec<Commitment>,
+    pub(crate) join: Commitment,
+}
+
+/// [`ClusterBounds`] of `plan`, its map read off its partition (the canonical
+/// map: each group's byte its leaf). Refused unless it has two to
+/// [`MAX_CLUSTER_LEAVES`] leaves.
+pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, String> {
+    use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
+    use digest::Digest;
+    let partition = plan.partition();
+    let leaves = partition.num_leaves();
+    if !(2..=MAX_CLUSTER_LEAVES).contains(&leaves) {
+        return Err(format!(
+            "range bounds take two to {MAX_CLUSTER_LEAVES} leaves, not {leaves}"
+        ));
+    }
+    let mut map = vec![0u8; partition.num_units()];
+    for leaf in 0..leaves {
+        for &group in partition.leaf(leaf) {
+            map[group] = leaf as u8;
+        }
+    }
+    let len = u32::try_from(map.len()).map_err(|_| "leaf map length overflows u32")?;
+    let bound = |tag: &[u8], leaf: Option<u32>| -> Commitment {
+        let mut h = Keccak256::new();
+        h.update(tag);
+        h.update(plan.id());
+        h.update(len.to_le_bytes());
+        h.update(&map);
+        if let Some(leaf) = leaf {
+            h.update(leaf.to_le_bytes());
+        }
+        h.finalize().into()
+    };
+    Ok(ClusterBounds {
+        leaves: (0..leaves as u32)
+            .map(|leaf| bound(CLUSTER_LEAF_BOUND_TAG, Some(leaf)))
+            .collect(),
+        join: bound(CLUSTER_JOIN_BOUND_TAG, None),
+    })
+}
+
 /// The range coordinator, workers and verifier share the default BLAKE3 block format.
 pub fn range_block_format(family: WlfmFamily) -> Result<BlockFormat, String> {
     check_cluster_family(family)?;
@@ -185,7 +250,8 @@ pub(crate) fn cluster_plan(
 
 pub(crate) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
     WlfmChild {
-        artifacts: build.artifacts.clone(),
+        // The shape, never a digested leaf's columns: the join reads none.
+        artifacts: build.artifacts.without_columns(),
         num_public_words: plan.child_layout().total(),
         cap_mux: Some(CapMux::Packed),
     }
@@ -206,17 +272,65 @@ fn emit_join(
     {
         return Err("the join requires several BLAKE3 leaves with bus shares".into());
     }
+    if children
+        .iter()
+        .any(|child| child.num_public_words != layout.total())
+    {
+        return Err("the join's leaf word count disagrees with the child layout".into());
+    }
+    let digested = joins_digested_leaves(children)?;
     let mut b = wlfm_leg_builder(WlfmFamily::B3).with_cap_mux(CapMux::Packed);
     let mut legs = Vec::with_capacity(children.len());
+    let mut digests = Vec::new();
     for child in children {
-        if child.num_public_words != layout.total() {
-            return Err("the join's leaf word count disagrees with the child layout".into());
-        }
         let arena = b.declare_arena(0);
-        legs.push(emit_wlfm_leg(&mut b, child, arena)?);
+        if digested {
+            let (leg, digest) = cluster_join_leg(&mut b, child, arena)?;
+            legs.push(leg);
+            digests.push(digest);
+        } else {
+            legs.push(emit_wlfm_leg(&mut b, child, arena)?);
+        }
     }
     bind(&mut b, &legs, layout);
+    // After the block's words, each leaf's columns digest in leaf order: the
+    // words the range file check compares with its own derived leaves'.
+    for digest in &digests {
+        for &cell in digest.cells() {
+            b.public(cell);
+        }
+    }
     finish_program(b)
+}
+
+/// Whether the join's leaves are bound by evaluation (each
+/// [`WlfmPrep::Digested`]); a join of leaves bound two ways is refused.
+fn joins_digested_leaves(children: &[WlfmChild]) -> Result<bool, String> {
+    let digested = children
+        .first()
+        .is_some_and(|c| c.artifacts.prep == WlfmPrep::Digested);
+    if children
+        .iter()
+        .any(|c| (c.artifacts.prep == WlfmPrep::Digested) != digested)
+    {
+        return Err("the join's leaves are bound one way: all by evaluation or none".into());
+    }
+    Ok(digested)
+}
+
+/// The join's bound statement: required for leaves bound by evaluation (the
+/// join then proves as `WlfmPrep::EvaluatedBound`), refused for stacked ones.
+fn join_bound(
+    children: &[WlfmChild],
+    bound: Option<Commitment>,
+) -> Result<Option<Commitment>, String> {
+    match (joins_digested_leaves(children)?, bound) {
+        (true, None) => {
+            Err("a join over leaves bound by evaluation is bound to a statement".into())
+        }
+        (false, Some(_)) => Err("a join over stacked leaves is bound to no statement".into()),
+        (_, bound) => Ok(bound),
+    }
 }
 
 fn join_program(children: &[WlfmChild], layout: &BlockLayout) -> Result<LfmProgram, String> {
@@ -234,34 +348,47 @@ fn join_level(
     last: LastLevel,
     rounds: Option<u8>,
     on_host: bool,
+    bound: Option<Commitment>,
 ) -> Result<Level, String> {
     check_leaf_stop(stop, children.iter().map(|c| c.artifacts.sizes.len()).sum())?;
-    build_level(
+    let bound = join_bound(children, bound)?;
+    levels::build_level_bound(
         join_program(children, layout)?,
         WlfmFamily::B3,
         rounds,
         on_host,
         (stop, 2),
         last,
+        bound,
     )
 }
 
+/// Leaf `leaf` of a plan of several leaves, bound by evaluation to its
+/// statement ([`cluster_bounds`]).
 fn build_leaf(plan: &WhirBlockPlan, leaf: usize, on_host: bool) -> Result<Level, String> {
-    build_leaf_program(plan.leaf_program(leaf)?, level_rounds(plan), on_host)
+    let bound = cluster_bounds(plan)?.leaves[leaf];
+    build_leaf_program(
+        plan.leaf_program(leaf)?,
+        level_rounds(plan),
+        on_host,
+        Some(bound),
+    )
 }
 
 fn build_leaf_program(
     program: LfmProgram,
     rounds: Option<u8>,
     on_host: bool,
+    bound: Option<Commitment>,
 ) -> Result<Level, String> {
-    build_level(
+    levels::build_level_bound(
         program,
         WlfmFamily::B3,
         rounds,
         on_host,
         (LevelStop::DEFAULT, 1),
         LastLevel::pinned(WlfmFamily::B3),
+        bound,
     )
 }
 
@@ -314,6 +441,7 @@ impl LeafPrebuild {
         program: LfmProgram,
         rounds: Option<u8>,
         last: LastLevel,
+        bound: Option<Commitment>,
         clock: Clock,
     ) -> Result<Self, String> {
         let pre = levels::prepare_level_program(
@@ -322,6 +450,7 @@ impl LeafPrebuild {
             rounds,
             (LevelStop::DEFAULT, 1),
             last,
+            bound,
         )?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
@@ -350,15 +479,21 @@ pub(crate) fn prebuild_leaf(
     closed: bool,
     clock: Clock,
 ) -> Result<LeafPrebuild, String> {
-    let program = if closed {
-        plan.closed_block_program_staged(clock)?
+    // The closed program of a one-owner plan keeps the prepared binding (a
+    // version-4 file); a leaf of several is bound by evaluation.
+    let (program, bound) = if closed {
+        (plan.closed_block_program_staged(clock)?, None)
     } else {
-        plan.leaf_program_marked_staged(leaf, clock)?.0
+        (
+            plan.leaf_program_marked_staged(leaf, clock)?.0,
+            Some(cluster_bounds(plan)?.leaves[leaf]),
+        )
     };
     LeafPrebuild::new(
         program,
         level_rounds(plan),
         LastLevel::pinned(WlfmFamily::B3),
+        bound,
         clock,
     )
 }
@@ -426,6 +561,7 @@ pub(crate) fn prebuild_weakened_leaf(
         program,
         level_rounds(plan),
         LastLevel::pinned(WlfmFamily::B3),
+        Some(cluster_bounds(plan)?.leaves[leaf]),
         clock,
     )
 }
@@ -440,6 +576,7 @@ pub(crate) fn prove_single_staged(
         plan.closed_block_program_staged(clock)?,
         level_rounds(plan),
         last,
+        None,
         clock,
     )?;
     prove_prebuilt_single(plan, pre, arena, last, clock)
@@ -475,21 +612,26 @@ pub(crate) fn prove_join(
     rounds: Option<u8>,
     leaves: Vec<(WlfmChild, WlfmProof)>,
     last: LastLevel,
-) -> Result<WlfmProof, String> {
-    prove_join_staged(layout, rounds, leaves, last, Clock::default())
+    bound: Option<Commitment>,
+) -> Result<(WlfmProof, LeafPoints), String> {
+    prove_join_staged(layout, rounds, leaves, last, bound, Clock::default())
 }
+
+/// Each leaf's points in leaf order, one a table with instruction columns:
+/// what a version-5 range file carries. Empty for stacked leaves.
+pub(crate) type LeafPoints = Vec<Vec<Vec<crate::tables::types::FEE>>>;
 
 pub(crate) fn prove_join_staged(
     layout: &BlockLayout,
     rounds: Option<u8>,
     leaves: Vec<(WlfmChild, WlfmProof)>,
     last: LastLevel,
+    bound: Option<Commitment>,
     clock: Clock,
-) -> Result<WlfmProof, String> {
+) -> Result<(WlfmProof, LeafPoints), String> {
     let (children, proofs): (Vec<_>, Vec<_>) = leaves.into_iter().unzip();
-    let arenas = join_arenas(&children, proofs)?;
-    let level = build_join(&children, layout, rounds, last, clock)?;
-    prove_level_staged(&level, &arenas, clock, "join")
+    let level = build_join(&children, layout, rounds, last, bound, clock)?;
+    prove_built_join(level, &children, proofs, clock)
 }
 
 pub(crate) fn build_join(
@@ -497,43 +639,133 @@ pub(crate) fn build_join(
     layout: &BlockLayout,
     rounds: Option<u8>,
     last: LastLevel,
+    bound: Option<Commitment>,
     clock: Clock,
 ) -> Result<Level, String> {
     check_leaf_stop(
         LevelStop::DEFAULT,
         children.iter().map(|c| c.artifacts.sizes.len()).sum(),
     )?;
+    let bound = join_bound(children, bound)?;
     build_join_program(
         || join_program(children, layout),
         WlfmFamily::B3,
         rounds,
         last,
+        bound,
         clock,
     )
 }
 
 fn join_arenas(
     children: &[WlfmChild],
-    proofs: Vec<WlfmProof>,
+    proofs: &[WlfmProof],
 ) -> Result<Vec<Vec<super::LfmWord>>, String> {
     if children.len() != proofs.len() {
         return Err("the join requires one proof for each leaf".into());
     }
     children
         .iter()
-        .zip(&proofs)
+        .zip(proofs)
         .map(|(child, proof)| wlfm_leg_arena(child, proof))
         .collect()
 }
 
+/// The join proved over its leaves' proofs, and each leaf's points. Beside
+/// the join's prove, each digested leaf's proof is replayed for its reduced
+/// claims ([`super::wlfm::wlfm_reduced_claims`]); once the join is proved,
+/// each leaf's claims are digested as the join's leg digests them and held
+/// to the words the join published for that leaf ([`leaf_points`]), so a
+/// prover whose halves disagree refuses before it writes a file.
 pub(crate) fn prove_built_join(
     level: Level,
     children: &[WlfmChild],
     proofs: Vec<WlfmProof>,
     clock: Clock,
-) -> Result<WlfmProof, String> {
-    let arenas = join_arenas(children, proofs)?;
-    prove_level_staged(&level, &arenas, clock, "join")
+) -> Result<(WlfmProof, LeafPoints), String> {
+    let arenas = join_arenas(children, &proofs)?;
+    let digested = joins_digested_leaves(children)?;
+    let (proof, claims) = std::thread::scope(|scope| {
+        let claims = scope.spawn(|| {
+            if !digested {
+                return Ok(Vec::new());
+            }
+            children
+                .iter()
+                .zip(&proofs)
+                .map(|(child, proof)| super::wlfm::wlfm_reduced_claims(&child.artifacts, proof))
+                .collect::<Result<Vec<_>, String>>()
+        });
+        let proof = prove_level_staged(&level, &arenas, clock, "join");
+        let claims = claims
+            .join()
+            .unwrap_or_else(|_| Err("a leaf's replay panicked".into()));
+        (proof, claims)
+    });
+    let proof = proof?;
+    let points = leaf_points(children, claims?, &proof)?;
+    clock.mark("leaf-points-done");
+    Ok((proof, points))
+}
+
+/// Each digested leaf's points from its reduced claims, once the claims'
+/// columns digest (as the join's leg digests them) is the one the join
+/// published for that leaf: the last `2·N` words, leaf `k`'s at `2k`.
+fn leaf_points(
+    children: &[WlfmChild],
+    claims: Vec<Vec<super::wlfm::ReducedPrefix>>,
+    join: &WlfmProof,
+) -> Result<LeafPoints, String> {
+    use super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+    if claims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let words = &join.public_words;
+    let top = words
+        .len()
+        .checked_sub(DIGEST_PUBLIC_WORDS * children.len())
+        .ok_or("the join publishes fewer words than its leaves' digests")?;
+    children
+        .iter()
+        .zip(claims)
+        .enumerate()
+        .map(|(k, (child, claims))| {
+            let a = &child.artifacts;
+            let tables = a.digested_tables();
+            if claims.len() != tables.len() {
+                return Err(format!(
+                    "leaf {k}'s replay settled {} claims for {} tables",
+                    claims.len(),
+                    tables.len()
+                ));
+            }
+            let entries: Vec<super::wlfm::DigestedTable<'_>> = tables
+                .iter()
+                .zip(&claims)
+                .map(
+                    |(&(table, num_vars, _), (point, values))| super::wlfm::DigestedTable {
+                        table,
+                        num_vars,
+                        point,
+                        values,
+                    },
+                )
+                .collect();
+            let digest = super::wlfm::digested_columns_digest(a.family, &a.program_id, &entries)?;
+            let at = top + DIGEST_PUBLIC_WORDS * k;
+            let published: Vec<super::LfmWord> = words[at..at + DIGEST_PUBLIC_WORDS]
+                .iter()
+                .map(|(_, w)| *w)
+                .collect();
+            if super::wlfm::digest_words(&digest) != published {
+                return Err(format!(
+                    "the join's columns digest for leaf {k} is not the one its proof gives: the \
+                     file would be refused"
+                ));
+            }
+            Ok(claims.into_iter().map(|(point, _)| point).collect())
+        })
+        .collect()
 }
 
 fn prove_join_program(
@@ -544,7 +776,7 @@ fn prove_join_program(
     last: LastLevel,
     clock: Clock,
 ) -> Result<WlfmProof, String> {
-    let level = build_join_program(program, family, rounds, last, clock)?;
+    let level = build_join_program(program, family, rounds, last, None, clock)?;
     prove_level_staged(&level, arenas, clock, "join")
 }
 
@@ -553,19 +785,21 @@ fn build_join_program(
     family: WlfmFamily,
     rounds: Option<u8>,
     last: LastLevel,
+    bound: Option<Commitment>,
     clock: Clock,
 ) -> Result<Level, String> {
     clock.mark("join-compile-start");
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let level = build_level(
+    let level = levels::build_level_bound(
         program,
         family,
         rounds,
         false,
         (LevelStop::DEFAULT, 2),
         last,
+        bound,
     )?;
     clock.mark("join-build-end");
     Ok(level)
@@ -622,7 +856,7 @@ fn check_cluster_file(
     file: &[u8],
     check: FileCheck<'_>,
 ) -> Result<Duration, String> {
-    let (map, wire, body) = cluster_file_parts(file, last, statement.groups.len())?;
+    let (map, points, wire, body) = cluster_file_parts(file, last, statement.groups.len())?;
     let (map, on_host) = match check {
         FileCheck::Public => (map.as_ref(), true),
         FileCheck::Shipment {
@@ -656,14 +890,67 @@ fn check_cluster_file(
         return Ok(derivation);
     };
     let options = super::proof::block_base_options_under(&format.zf);
-    let (plan, _, join) = derive_join(elf, &options, &format, statement, map, last, on_host)?;
+    let words = &proof.public_words;
+    let published = |plan: &WhirBlockPlan| -> Result<(usize, Vec<super::LfmWord>), String> {
+        let top = plan.top_layout().total();
+        let digests = super::wlfm_leg::DIGEST_PUBLIC_WORDS * map.num_leaves();
+        if words.len() != top + digests {
+            return Err(format!(
+                "the join publishes {} words; with {} leaves bound by evaluation it publishes \
+                 the block's {top} and each leaf's columns digest ({digests})",
+                words.len(),
+                map.num_leaves()
+            ));
+        }
+        Ok((top, words[top..].iter().map(|(_, w)| *w).collect()))
+    };
+    let mut top = 0;
+    let (plan, _, join) = derive_join(
+        elf,
+        &options,
+        &format,
+        statement,
+        map,
+        last,
+        on_host,
+        |plan, leaf, artifacts| {
+            // ★ Each leaf's instruction columns, derived here from the
+            // statement, the map and its index, evaluated at the file's
+            // points for that leaf and digested as the join's leg digests
+            // them, against the two words the join published for that leaf.
+            let (at, digests) = published(plan)?;
+            top = at;
+            let point_set = points
+                .get(leaf)
+                .ok_or_else(|| format!("the file carries no points for leaf {leaf}"))?;
+            let step = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+            #[cfg(test)]
+            if SKIP_LEAF_CHECK.with(|skip| skip.get() == Some(leaf)) {
+                return Ok(());
+            }
+            super::wlfm::check_digested(
+                artifacts,
+                point_set,
+                &digests[step * leaf..step * (leaf + 1)],
+            )
+            .map_err(|e| format!("leaf {leaf}: {e}"))
+        },
+    )?;
     let derivation = start.elapsed();
-    verify_wlfm(&join, &proof, &proof.public_words)
+    verify_wlfm(&join, &proof, words)
         .map_err(|e| format!("the cluster last level does not verify: {e}"))?;
-    if !top_claims(&plan, &proof.public_words) {
+    if !top_claims(&plan, &words[..top]) {
         return Err("the last level does not claim this block".into());
     }
     Ok(derivation)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's switch: the range file check leaves one leaf's comparison
+    /// out, so a test shows a forged leaf is accepted without it.
+    pub(crate) static SKIP_LEAF_CHECK: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -672,9 +959,13 @@ thread_local! {
     pub(crate) static DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The shared plan and the leaf and join artifacts derived from it. Only the
-/// level stacks use the selected placement. The base plan independently
-/// commits its own prepared columns from the ELF, statement and pinned format.
+/// The shared plan and the leaf and join artifacts derived from it. Every
+/// leaf is derived on the host bound by evaluation to its statement
+/// ([`cluster_bounds`]), its whole artifacts (with its columns) handed to
+/// `leaf` before only its shape is kept; the join, bound to the join's
+/// statement, in the selected placement. The base plan independently commits
+/// its own prepared columns from the ELF, statement and pinned format.
+#[allow(clippy::too_many_arguments)]
 fn derive_join(
     elf: &[u8],
     options: &ProofOptions,
@@ -683,13 +974,19 @@ fn derive_join(
     map: &LeafMap,
     last: LastLevel,
     on_host: bool,
+    mut leaf: impl FnMut(&WhirBlockPlan, usize, &WlfmArtifacts) -> Result<(), String>,
 ) -> Result<(WhirBlockPlan, Vec<WlfmChild>, WlfmArtifacts), String> {
     #[cfg(test)]
     DERIVATIONS.with(|count| count.set(count.get() + 1));
     let plan = cluster_plan(elf, options, format, statement, None, Some(map))?;
+    let bounds = cluster_bounds(&plan)?;
     let children = (0..plan.partition().num_leaves())
-        .map(|i| build_leaf(&plan, i, on_host).map(|level| leaf_child(&plan, &level.build)))
-        .collect::<Result<Vec<_>, _>>()?;
+        .map(|i| {
+            let level = build_leaf(&plan, i, true)?;
+            leaf(&plan, i, &level.build.artifacts)?;
+            Ok(leaf_child(&plan, &level.build))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let join = join_level(
         &children,
         &plan.child_layout(),
@@ -697,6 +994,7 @@ fn derive_join(
         last,
         level_rounds(&plan),
         on_host,
+        Some(bounds.join),
     )?;
     Ok((plan, children, join.build.artifacts))
 }
@@ -772,6 +1070,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         statement: OwnedBlockStatement,
         proof: &WlfmProof,
         check: ShipmentCheck,
+        points: &[Vec<Vec<crate::tables::types::FEE>>],
         clock: Clock,
     ) -> Result<Self, String> {
         let wire = last_wire()?;
@@ -779,9 +1078,13 @@ impl<'elf> UncheckedClusterFile<'elf> {
             ShipmentCheck::Replica(family) => {
                 last_level_file(proof, LastLevel::pinned(*family), wire)?
             }
-            ShipmentCheck::Range(map) => {
-                encode_file(proof, LastLevel::pinned(WlfmFamily::B3), wire, map.as_ref())?
-            }
+            ShipmentCheck::Range(map) => encode_file(
+                proof,
+                LastLevel::pinned(WlfmFamily::B3),
+                wire,
+                map.as_ref(),
+                points,
+            )?,
         };
         clock.mark("inner-encode-done");
         Ok(Self {
@@ -863,12 +1166,14 @@ fn verify_shipment(
     statement: OwnedBlockStatement,
     proof: &WlfmProof,
     map: Option<&LeafMap>,
+    points: &[Vec<Vec<crate::tables::types::FEE>>],
 ) -> Result<VerifiedClusterFile, String> {
     check_before_return(UncheckedClusterFile::encode(
         elf,
         statement,
         proof,
         ShipmentCheck::Range(map.cloned()),
+        points,
         Clock::default(),
     )?)
 }
@@ -910,7 +1215,7 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     crate::base_only::refuse_recursion()?;
-    let ((statement, map, proof), clock) = match cluster_tcp::prove_range_levels(
+    let ((statement, map, proof, points), clock) = match cluster_tcp::prove_range_levels(
         topology, elf, input, &opts, &format, options,
     ) {
         Ok(result) => result,
@@ -928,7 +1233,14 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
         }
         Err(error) => return Err(error),
     };
-    UncheckedClusterFile::encode(elf, statement, &proof, ShipmentCheck::Range(map), clock)
+    UncheckedClusterFile::encode(
+        elf,
+        statement,
+        &proof,
+        ShipmentCheck::Range(map),
+        &points,
+        clock,
+    )
 }
 
 /// Assemble a one-leaf shipment with TCP replica proving or, with no topology,
@@ -968,6 +1280,7 @@ pub fn prove_replica_levels_unchecked<'elf>(
         run.base_proof.statement().to_owned(),
         last,
         ShipmentCheck::Replica(family),
+        &[],
         Clock::default(),
     )
 }
@@ -1021,6 +1334,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
             run.base_proof.statement().to_owned(),
             &run.proofs[1],
             ShipmentCheck::Range(None),
+            &[],
             Clock::default(),
         );
     }
@@ -1038,7 +1352,8 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
         map.as_ref(),
     )?;
     clock.mark("leaf-plan-done");
-    let proof = if map.is_some() {
+    let (proof, points) = if map.is_some() {
+        let bounds = cluster_bounds(&plan)?;
         let leaves = owners
             .into_iter()
             .enumerate()
@@ -1059,18 +1374,23 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
             level_rounds(&plan),
             leaves,
             LastLevel::pinned(family),
+            Some(bounds.join),
             clock,
         )?
     } else {
         let arena = block_leaf_arena(&plan, &base, 0)?;
         clock.mark("leaf-arena-done");
-        prove_single_staged(&plan, &arena, LastLevel::pinned(family), clock)?
+        (
+            prove_single_staged(&plan, &arena, LastLevel::pinned(family), clock)?,
+            Vec::new(),
+        )
     };
     UncheckedClusterFile::encode(
         elf,
         statement.to_owned(),
         &proof,
         ShipmentCheck::Range(map),
+        &points,
         clock,
     )
 }
@@ -1081,8 +1401,17 @@ fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, m
     let last = LastLevel::pinned(WlfmFamily::B3);
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let derive = |on_host| {
-        let (plan, leaves, join) =
-            derive_join(elf, &opts, &format, statement, map, last, on_host).unwrap();
+        let (plan, leaves, join) = derive_join(
+            elf,
+            &opts,
+            &format,
+            statement,
+            map,
+            last,
+            on_host,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
         let base_roots = plan
             .prepared()
             .iter()

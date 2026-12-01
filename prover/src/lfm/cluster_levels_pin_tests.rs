@@ -49,6 +49,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
         LastLevel::pinned(family),
         level_rounds(&plan),
         true,
+        Some(cluster_bounds(&plan).unwrap().join),
     )
     .unwrap();
     let ids = children
@@ -64,9 +65,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         ids,
         [
-            "37d24bb2fa8dad9cbfe27e9d4020f19b274f7e67d82da5cefd18e721ff6d6a2e",
-            "aa0bc6cbd7ed7ec0ef89e470b5c01df2adeec08a699d8989db629dd8b07dcb84",
-            "0163c5f2e6d8b1f3114aeb2eda9153070f8d9590b35d732d95342d555ac51c61",
+            "4f7e9c2487c51cdf88d86efcc1700bdcf7e920b7401e7435d31500f9a2edd416",
+            "91d0c17b33862439cbda7b9a21fae5726347e770b26a4a31ed9b41cdab190aef",
+            "a19fd7633cfd4c41ae267aed95b676eac3448f155be2ed846db23ebf1de24bc3",
         ]
     );
 }
@@ -98,7 +99,8 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
         start.elapsed().as_secs_f64(),
         file.len()
     );
-    let (map, wire, body) = cluster_file_parts(&file, last, statement.groups.len()).unwrap();
+    let (map, points, wire, body) =
+        cluster_file_parts(&file, last, statement.groups.len()).unwrap();
     let map = map.expect("a file with several leaves");
     let leaves = map.partition(statement.groups.len()).unwrap().num_leaves();
     let mut moved = map.as_bytes().to_vec();
@@ -115,6 +117,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
         last,
         wire,
         Some(&moved),
+        &points,
     )
     .unwrap();
     let start = std::time::Instant::now();
@@ -124,7 +127,9 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
         "CLUSTER MOVED MAP REFUSED {:.3}s: {leaves} leaves, group {group} moved: {error}",
         start.elapsed().as_secs_f64()
     );
-    assert!(error.contains("does not verify"), "{error}");
+    // Under the moved map each leaf is another program bound to another
+    // statement: refused at a leaf's check, before the join's proof.
+    assert!(error.starts_with("leaf "), "{error}");
 }
 
 #[cfg(feature = "cuda")]
@@ -133,7 +138,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
 fn median_reference_card_artifacts_match_host() {
     let (elf, statement, file) = read_shipped_cluster_file();
     let last = LastLevel::pinned(WlfmFamily::B3);
-    let (map, _, _) = cluster_file_parts(&file, last, statement.groups.len()).unwrap();
+    let (map, _, _, _) = cluster_file_parts(&file, last, statement.groups.len()).unwrap();
     let map = map.expect("two-leaf range reference");
     assert_eq!(map.partition.num_leaves(), 2);
     assert_card_artifacts_match_host(&elf, statement.view(), &map);
@@ -187,7 +192,8 @@ fn capability_range_format_cells_and_sizes() {
         (cells, shapes.len())
     };
     for (arm, format, greedy) in [
-        ("port", replica_block_format(family).unwrap(), true),
+        // Leaves bound as this tree binds them under both formats.
+        ("old-format", replica_block_format(family).unwrap(), true),
         ("range", range_block_format(family).unwrap(), false),
     ] {
         let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -239,25 +245,25 @@ fn capability_range_format_cells_and_sizes() {
         let program = join_program(&children, &plan.child_layout())
             .unwrap()
             .with_greedy_lean_tail(greedy);
-        let level = build_level(
+        let level = levels::build_level_bound(
             program,
             family,
             level_rounds(&plan),
             false,
             (LevelStop::DEFAULT, 2),
             last,
+            Some(cluster_bounds(&plan).unwrap().join),
         )
         .unwrap();
-        let arenas = join_arenas(&children, proofs).unwrap();
-        let join = prove_level_staged(&level, &arenas, Clock::default(), "join").unwrap();
         let (cells, tables) = cost(&level.build.artifacts);
+        let (join, points) = prove_built_join(level, &children, proofs, Clock::default()).unwrap();
         eprintln!(
             "CLFMT {arm} join cells={cells} tables={tables} bytes={} {:.3}s",
             super::super::wire::encode(&join).len(),
             start.elapsed().as_secs_f64()
         );
         if arm == "range" {
-            let file = encode_file(&join, last, last_wire().unwrap(), Some(&map)).unwrap();
+            let file = encode_file(&join, last, last_wire().unwrap(), Some(&map), &points).unwrap();
             let start = Instant::now();
             let verdict = verify_cluster_block_levels_file(&elf, base.statement(), family, &file);
             eprintln!(

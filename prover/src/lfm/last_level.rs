@@ -403,8 +403,16 @@ pub const MAX_POINT_COORDINATES: usize = 64;
 /// The Goldilocks modulus: a coordinate's canonical value is below it.
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// The opt-in file with the statement's cluster leaf map.
+/// The range file of one leaf, bound by its prepared roots: the header, a
+/// zero leaf-map length, the proof.
 pub const CLUSTER_LAST_FILE_VERSION: u8 = 4;
+
+/// The range file of several leaves, each bound by evaluation: the header,
+/// the statement's leaf map (its length, its bytes, its checksum), then each
+/// leaf's points in leaf order (each block as a points file carries them,
+/// [`LAST_FILE_VERSION_POINTS`]; [`MAX_FILE_POINTS`] over all leaves), then
+/// the join's proof. A reader of one leaf's file refuses it, and the reverse.
+pub const CLUSTER_POINTS_FILE_VERSION: u8 = 5;
 
 /// The header's length: the magic, the version, the format's code and the
 /// encoding's code.
@@ -445,19 +453,34 @@ pub fn last_level_file_with_points(
     file_of(proof, FilePrefix::Points(points), format, wire)
 }
 
+/// A range file: one leaf's ([`CLUSTER_LAST_FILE_VERSION`], no map and no
+/// points), or several leaves' ([`CLUSTER_POINTS_FILE_VERSION`], the map and
+/// one points block a leaf).
 pub(crate) fn encode_file(
     proof: &super::wlfm::WlfmProof,
     format: LastLevel,
     wire: WireFormat,
     map: Option<&super::cluster_levels::LeafMap>,
+    points: &[Vec<Vec<FEE>>],
 ) -> Result<Vec<u8>, String> {
-    file_of(proof, FilePrefix::LeafMap(map), format, wire)
+    match map {
+        None if !points.is_empty() => Err("a range file of one leaf carries no points".into()),
+        Some(map) if points.len() != map.num_leaves() => Err(format!(
+            "a range file of {} leaves carries {} points blocks",
+            map.num_leaves(),
+            points.len()
+        )),
+        _ => file_of(proof, FilePrefix::LeafMap(map, points), format, wire),
+    }
 }
 
 enum FilePrefix<'a> {
     None,
     Points(&'a [Vec<FEE>]),
-    LeafMap(Option<&'a super::cluster_levels::LeafMap>),
+    LeafMap(
+        Option<&'a super::cluster_levels::LeafMap>,
+        &'a [Vec<Vec<FEE>>],
+    ),
 }
 
 fn file_of(
@@ -478,7 +501,8 @@ fn file_of(
     let version = match prefix {
         FilePrefix::None => LAST_FILE_VERSION,
         FilePrefix::Points(_) => LAST_FILE_VERSION_POINTS,
-        FilePrefix::LeafMap(_) => CLUSTER_LAST_FILE_VERSION,
+        FilePrefix::LeafMap(None, _) => CLUSTER_LAST_FILE_VERSION,
+        FilePrefix::LeafMap(Some(_), _) => CLUSTER_POINTS_FILE_VERSION,
     };
     let mut file = Vec::with_capacity(LAST_FILE_HEADER + body.len());
     file.extend_from_slice(&LAST_FILE_MAGIC);
@@ -486,13 +510,22 @@ fn file_of(
     match prefix {
         FilePrefix::None => {}
         FilePrefix::Points(points) => put_points(&mut file, points)?,
-        FilePrefix::LeafMap(None) => file.extend_from_slice(&0u32.to_le_bytes()),
-        FilePrefix::LeafMap(Some(map)) => {
+        FilePrefix::LeafMap(None, _) => file.extend_from_slice(&0u32.to_le_bytes()),
+        FilePrefix::LeafMap(Some(map), points) => {
             let bytes = map.as_bytes();
             let len = u32::try_from(bytes.len()).map_err(|_| "leaf map length overflows u32")?;
             file.extend_from_slice(&len.to_le_bytes());
             file.extend_from_slice(bytes);
             file.extend_from_slice(&leaf_map_checksum(bytes));
+            let total: usize = points.iter().map(Vec::len).sum();
+            if total > MAX_FILE_POINTS {
+                return Err(format!(
+                    "{total} points over the leaves, more than a file carries ({MAX_FILE_POINTS})"
+                ));
+            }
+            for leaf in points {
+                put_points(&mut file, leaf)?;
+            }
         }
     }
     file.extend_from_slice(&body);
@@ -619,7 +652,8 @@ fn version_holds(version: u8) -> &'static str {
         LAST_FILE_VERSION_POINTS_GREEDY => {
             "level 1's points, its lean tables cut before the tail rule (retired)"
         }
-        CLUSTER_LAST_FILE_VERSION => "range leaves bound by their prepared roots",
+        CLUSTER_LAST_FILE_VERSION => "one range leaf bound by its prepared roots",
+        CLUSTER_POINTS_FILE_VERSION => "range leaves bound by evaluation, each leaf's points",
         _ => "a layout no verifier reads",
     }
 }
@@ -638,19 +672,43 @@ fn read_file(bytes: &[u8], format: LastLevel, read: u8) -> Result<FileRead, Stri
     Ok((decode_body(wire, body)?, points))
 }
 
-/// The range file checks the map before handing any bytes to a proof decoder.
+/// A range file's parts before its proof: the leaf map (none for one leaf),
+/// each leaf's points in leaf order (none for one leaf), the encoding's code
+/// and the proof's bytes.
+pub(crate) type ClusterFileParts<'a> = (
+    Option<super::cluster_levels::LeafMap>,
+    Vec<Vec<Vec<FEE>>>,
+    u8,
+    &'a [u8],
+);
+
+/// The range file checks the version, the map and the points before handing
+/// any bytes to a proof decoder. One leaf: [`CLUSTER_LAST_FILE_VERSION`] with
+/// a zero map length. Several: [`CLUSTER_POINTS_FILE_VERSION`] with the map,
+/// its checksum and one points block a leaf of the map. Every other version is
+/// refused by name.
 pub(crate) fn cluster_file_parts(
     bytes: &[u8],
     format: LastLevel,
     groups: usize,
-) -> Result<(Option<super::cluster_levels::LeafMap>, u8, &[u8]), String> {
-    let (wire, body) = file_header(bytes, format, CLUSTER_LAST_FILE_VERSION)?;
+) -> Result<ClusterFileParts<'_>, String> {
+    let read = match bytes.get(4) {
+        Some(&CLUSTER_POINTS_FILE_VERSION) => CLUSTER_POINTS_FILE_VERSION,
+        _ => CLUSTER_LAST_FILE_VERSION,
+    };
+    let (wire, body) = file_header(bytes, format, read)?;
     let (len, remaining) = body
         .split_at_checked(4)
         .ok_or("truncated leaf map length")?;
     let len = u32::from_le_bytes(len.try_into().expect("four bytes")) as usize;
-    if len == 0 {
-        return Ok((None, wire, remaining));
+    if read == CLUSTER_LAST_FILE_VERSION {
+        if len != 0 {
+            return Err(format!(
+                "a version-{CLUSTER_LAST_FILE_VERSION} range file is one leaf's, with no leaf map; \
+                 several leaves are version {CLUSTER_POINTS_FILE_VERSION}"
+            ));
+        }
+        return Ok((None, Vec::new(), wire, remaining));
     }
     if len != groups {
         return Err(format!("leaf map length {len}, expected {groups} groups"));
@@ -658,17 +716,28 @@ pub(crate) fn cluster_file_parts(
     let (map, remaining) = remaining
         .split_at_checked(len)
         .ok_or("truncated leaf map")?;
-    let (checksum, proof) = remaining
+    let (checksum, mut rest) = remaining
         .split_at_checked(32)
         .ok_or("truncated leaf map checksum")?;
     if checksum != leaf_map_checksum(map) {
         return Err("altered leaf map: checksum mismatch".into());
     }
-    Ok((
-        Some(super::cluster_levels::LeafMap::decode(map, groups)?),
-        wire,
-        proof,
-    ))
+    let map = super::cluster_levels::LeafMap::decode(map, groups)?;
+    let mut points = Vec::with_capacity(map.num_leaves());
+    let mut total = 0usize;
+    for leaf in 0..map.num_leaves() {
+        let (block, after) = take_points(rest)
+            .map_err(|e| format!("leaf {leaf}'s points truncated or malformed: {e}"))?;
+        total += block.len();
+        if total > MAX_FILE_POINTS {
+            return Err(format!(
+                "the range file carries more than {MAX_FILE_POINTS} points over its leaves"
+            ));
+        }
+        points.push(block);
+        rest = after;
+    }
+    Ok((Some(map), points, wire, rest))
 }
 
 fn leaf_map_checksum(bytes: &[u8]) -> [u8; 32] {

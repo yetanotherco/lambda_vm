@@ -945,6 +945,32 @@ fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), Strin
     Ok((program, marks))
 }
 
+/// ★ The range join's leg over one digested leaf ([`WlfmPrep::Digested`]):
+/// the second entry that emits a digested child's leg, beside
+/// [`levels_leg_program`]. It refuses a child of any other binding and
+/// returns the leaf's columns digest, which the join publishes after the
+/// block's words, one digest a leaf in leaf order; nothing in the join checks
+/// the leaf's instruction columns, so the range file check compares each
+/// digest with the columns it derived for that leaf. Called by the range join
+/// alone (a source pin holds its callers).
+pub(crate) fn cluster_join_leg(
+    b: &mut LfmBuilder,
+    child: &WlfmChild,
+    arena: ArenaId,
+) -> Result<(LegCells, super::edsl::WrapDigest), String> {
+    if child.artifacts.prep != WlfmPrep::Digested {
+        return Err(format!(
+            "the range join's digesting leg takes a digested leaf, not one under {:?}",
+            child.artifacts.prep
+        ));
+    }
+    let (leg, digest) = emit_wlfm_leg_digesting(b, child, arena, None)?;
+    Ok((
+        leg,
+        digest.ok_or("a digested leaf's leg yields its columns digest")?,
+    ))
+}
+
 /// A program that runs one W-leg and republishes the child's words in order,
 /// each as a whole word: the second compression step's body
 /// ([`super::compress`]), and what a test executes a child's arena against.

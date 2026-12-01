@@ -891,9 +891,18 @@ impl LeafArtifacts {
         stated_heights_within_format(&self.lfm_chunks, &self.b3l)
     }
 
-    pub(crate) fn into_artifacts(mut self, rounds: Option<u8>) -> Result<WlfmArtifacts, String> {
+    /// The artifacts these stated shapes give. `bound`: the statement the
+    /// coordinator derived for this leaf ([`super::cluster_levels::cluster_bounds`]),
+    /// for a leaf bound by evaluation ([`WlfmPrep::Digested`], no prepared
+    /// stack, the identity bound to it), or `None` for a stacked leaf. Never
+    /// read from the worker.
+    pub(crate) fn into_artifacts(
+        mut self,
+        rounds: Option<u8>,
+        bound: Option<Commitment>,
+    ) -> Result<WlfmArtifacts, String> {
         let mut prepared = std::mem::take(&mut self.prepared).into_iter();
-        let artifacts = self.shaped(rounds, |count| {
+        let artifacts = self.shaped(rounds, bound, |count| {
             let roots = prepared
                 .next()
                 .ok_or("worker leaf is missing a prepared stack")?;
@@ -919,6 +928,7 @@ impl LeafArtifacts {
     pub(crate) fn self_consistent(
         mut self,
         rounds: Option<u8>,
+        bound: Option<Commitment>,
         reshape: impl FnOnce(&mut usize, &mut [bool; 3], &mut Vec<Vec<usize>>, &mut B3lShape),
     ) -> Result<Self, String> {
         reshape(
@@ -936,7 +946,7 @@ impl LeafArtifacts {
             b3l: self.b3l.clone(),
             prepared: Vec::new(),
         }
-        .shaped(rounds, |count| {
+        .shaped(rounds, bound, |count| {
             let roots = (0..count).map(|i| [i as u8; 32]).collect::<Vec<_>>();
             prepared.push(roots.clone());
             Ok(roots)
@@ -952,6 +962,7 @@ impl LeafArtifacts {
     fn shaped(
         self,
         rounds: Option<u8>,
+        bound: Option<Commitment>,
         mut stack_roots: impl FnMut(usize) -> Result<Vec<Commitment>, String>,
     ) -> Result<WlfmArtifacts, String> {
         let [keccak, blake3, bitwise] = self.chips;
@@ -1009,7 +1020,12 @@ impl LeafArtifacts {
         let counts: Vec<_> = refs.iter().map(|a| a.num_precomputed_columns()).collect();
         let shapes = table_shapes(&refs, &table_num_vars);
         let rate = super::levels::LEVEL_RATE;
-        let levers = super::levels::level_levers(WlfmFamily::B3);
+        let mut levers = super::levels::level_levers(WlfmFamily::B3);
+        if bound.is_some() {
+            // A leaf bound by evaluation: its columns digested by the join,
+            // no prepared stack ([`super::levels::levers_bound`]'s level 1).
+            levers.prep = WlfmPrep::Digested;
+        }
         let config = wlfm_config_levers(rate, &levers, rounds, &shapes)?;
         let sizes =
             multilinear_block::block_groups(&shapes, config.format.stack, wlfm_group_polys())
@@ -1021,7 +1037,7 @@ impl LeafArtifacts {
                 .filter_map(|t| (counts[t] != 0).then_some((t, counts[t])))
                 .collect();
             start += size;
-            if tables.is_empty() {
+            if tables.is_empty() || levers.prep == WlfmPrep::Digested {
                 continue;
             }
             let shapes: Vec<_> = tables
@@ -1063,7 +1079,7 @@ impl LeafArtifacts {
             b3l: self.b3l,
             stacks,
             evaluated: Vec::new(),
-            bound: None,
+            bound,
             program_id: self.program_id,
         })
     }
