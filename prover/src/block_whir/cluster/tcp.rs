@@ -1312,11 +1312,13 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
         }
     }
+    clock.mark("receipt-layouts-done");
     let digests = if format.local_lookups() {
         local_digests::<H::Sponge>(&laid.groups, &frame.shapes, |i| airs.get(i).copied())?
     } else {
         Vec::new()
     };
+    clock.mark("local-digests-done");
     let buses = format
         .local_lookups()
         .then_some(&local_bytes::LOCAL_BUSES[..]);
@@ -1349,6 +1351,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         .map(|g| descriptor(&plan, g))
         .collect::<WireResult<Vec<_>>>()
         .map_err(fail)?;
+    clock.mark("descriptors-done");
     let mut slots: Vec<_> = plan.owners.iter().map(|_| Slot::Assigned).collect();
     let mut witnesses = vec![false; peers.len()];
     let expected_witness = local_owned

@@ -12618,6 +12618,22 @@ fn prove_streamed_on_host<'a>(
                     stamps.windows.walk,
                     start.elapsed().as_secs_f64(),
                 );
+                // Where the range's build goes after its execution: the
+                // walkers' catch-up, then the finish (the tables built from
+                // the run's end state).
+                let p = &stamps.producer;
+                eprintln!(
+                    "BLOCK CLUSTER RANGE {} SPLIT: windows collected at {:.3}s · run built at {:.3}s · finish {:.3}s · executor send-blocked {:.2}s · walker recv-wait {:.2}s · accumulator recv-wait {:.2}s · workers permit-wait {:.2}s recv-wait {:.2}s (summed)",
+                    range.id,
+                    stamps.streamed.0,
+                    stamps.build,
+                    stamps.build - stamps.streamed.0,
+                    p.executor_send,
+                    p.walker_recv,
+                    p.accumulator_recv,
+                    p.worker_permit,
+                    p.worker_recv,
+                );
                 return Ok(cluster::Run::Range(cluster::range::Built {
                     laid,
                     groups,
