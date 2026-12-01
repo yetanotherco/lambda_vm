@@ -130,6 +130,12 @@ const RECEIPT_PREP_BESIDE: &str = "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE";
 /// chain on a thread of their own as the last counts arrive, beside the
 /// plan's assembly and Assign, instead of after them.
 const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS";
+/// Opt-in (`=1`, coordinator; range levels): Assign is encoded and sent on
+/// a thread of its own once the plan is assembled, while the coordinator
+/// goes on to the prepared roots and the receipts' preparation, which need
+/// the plan only; the thread is joined before the coordinator's commits are.
+/// The same Assign bytes.
+const ASSIGN_SENT_BESIDE: &str = "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE";
 /// Opt-in (`=<card>`, coordinator; range levels): the coordinator commits
 /// its prepared groups (the ELF's DECODE columns and dense data pages) on
 /// that card, as the one-card prover does, instead of on the host (the
@@ -145,6 +151,7 @@ struct TailWords {
     assign_at_range_ready: bool,
     receipt_prep_beside: bool,
     global_commits_at_counts: bool,
+    assign_sent_beside: bool,
 }
 
 impl TailWords {
@@ -159,6 +166,7 @@ impl TailWords {
                 assign_at_range_ready: all,
                 receipt_prep_beside: all,
                 global_commits_at_counts: all,
+                assign_sent_beside: all,
             };
         }
         let word = |name| on && setting(name).as_deref() == Some("1");
@@ -168,6 +176,7 @@ impl TailWords {
             assign_at_range_ready,
             receipt_prep_beside: word(RECEIPT_PREP_BESIDE),
             global_commits_at_counts: assign_at_range_ready && word(GLOBAL_COMMITS_AT_COUNTS),
+            assign_sent_beside: word(ASSIGN_SENT_BESIDE),
         }
     }
 }
@@ -1465,8 +1474,14 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
         format: &BlockFormat,
         clock: Clock,
     ) -> Result<(BlockFrame, Vec<GroupStack>), Error> {
-        let frame = block_frame(statement, elf, opts, format)?;
-        clock.mark("prepared-frame-done");
+        let mut laps = Vec::new();
+        let frame = block_frame_laps(statement, elf, opts, format, Some(&mut laps))?;
+        clock.mark_with(
+            "prepared-frame-done",
+            laps.iter()
+                .map(|(name, secs)| format!(" {name}={secs:.4}"))
+                .collect::<String>(),
+        );
         let stacks = group_stacks(
             prepared_tables(&frame.airs, &frame.page_configs, format)?,
             &laid.groups,
@@ -4811,7 +4826,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 Ok::<_, Error>(())
             })
         });
-        let assigned = (|| {
+        let assembled = (|| {
             let (laid, plan) = range::assemble(
                 &metas,
                 cuts,
@@ -4847,6 +4862,17 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
                 laid.statement(&heights).to_owned()
             });
+            Ok::<_, Error>((laid, plan, leaf_statement))
+        })();
+        let (laid, plan, leaf_statement) = assembled.map_err(early_error)?;
+        clock.mark("plan-assembled");
+        #[cfg(test)]
+        let hold = HOLD_ASSIGN.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let hold = false;
+        // Assign: the plan and the statement, nothing else. Returns the plan,
+        // the frame's digest and (a test's hold) the frame kept back.
+        let send_assign = move |plan: Plan| {
             let assignment = RangeAssignment {
                 plan,
                 leaf_statement,
@@ -4857,32 +4883,51 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             clock.mark_with(
                 "assign-encode-done",
                 format_args!(
-                    " digest={}",
+                    " digest={} bytes={}",
                     digest[..8]
                         .iter()
                         .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>()
+                        .collect::<String>(),
+                    bytes.len()
                 ),
             );
-            #[cfg(test)]
-            ASSIGN_DIGESTS.with(|digests| {
-                digests
-                    .borrow_mut()
-                    .push((digest, tail.assign_at_range_ready))
-            });
-            #[cfg(test)]
-            if HOLD_ASSIGN.with(std::cell::Cell::get) {
-                HELD_ASSIGN.with(|held| *held.borrow_mut() = Some(bytes));
-                return Ok::<_, Error>((laid, assignment.plan));
+            if hold {
+                return Ok::<_, Error>((assignment.plan, digest, Some(bytes)));
             }
             for (id, peer) in coordinator.peers.iter().enumerate() {
                 peer.write_frame(deadline, Kind::Assign, attempt, &bytes)
                     .map_err(fail)?;
                 clock.mark(format_args!("assign-sent-W{id}"));
             }
-            Ok::<_, Error>((laid, assignment.plan))
-        })();
-        let (laid, plan) = assigned.map_err(early_error)?;
+            Ok::<_, Error>((assignment.plan, digest, None))
+        };
+        // What the coordinator keeps of an Assign once it is out: its digest
+        // and (a test's hold) its frame, on this thread.
+        let assign_left = move |digest: Digest32, held: Option<AlignedVec>| {
+            #[cfg(test)]
+            {
+                ASSIGN_DIGESTS.with(|digests| {
+                    digests
+                        .borrow_mut()
+                        .push((digest, tail.assign_at_range_ready))
+                });
+                if let Some(bytes) = held {
+                    HELD_ASSIGN.with(|kept| *kept.borrow_mut() = Some(bytes));
+                }
+            }
+            #[cfg(not(test))]
+            let _ = (digest, held);
+        };
+        // [`ASSIGN_SENT_BESIDE`]: Assign on its own thread, a copy of the
+        // plan; otherwise here, before anything else.
+        let (plan, assign_thread) = if tail.assign_sent_beside {
+            let copy = plan.clone();
+            (plan, Some(scope.spawn(move || send_assign(copy))))
+        } else {
+            let (plan, digest, held) = send_assign(plan).map_err(early_error)?;
+            assign_left(digest, held);
+            (plan, None)
+        };
         // [`ASSIGN_AT_RANGE_READY`] alone: the counts once Assign is out.
         if let Some((readers, relay)) = readers.take() {
             let counts = join_readers(readers, relay, failure, clock)?;
@@ -4942,6 +4987,12 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         // The coordinator's commitments at their places: the counts first
         // (their thread hands the chain its global groups), then the chain.
         let join_commits = move || {
+            if let Some(thread) = assign_thread {
+                let (_, digest, held) = thread
+                    .join()
+                    .map_err(|_| fail("Assign thread panicked"))??;
+                assign_left(digest, held);
+            }
             if let Some(thread) = counts_thread {
                 thread
                     .join()

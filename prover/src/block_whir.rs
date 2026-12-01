@@ -13853,10 +13853,31 @@ pub(crate) fn block_frame(
     proof_options: &ProofOptions,
     format: &BlockFormat,
 ) -> Result<BlockFrame, Error> {
+    block_frame_laps(statement, elf_bytes, proof_options, format, None)
+}
+
+/// [`block_frame`], with the seconds of its parts pushed onto `laps` when
+/// given: the ELF, the pages, the AIRs, the statement's checks and config,
+/// the groups' stacks.
+pub(crate) fn block_frame_laps(
+    statement: BlockStatement<'_>,
+    elf_bytes: &[u8],
+    proof_options: &ProofOptions,
+    format: &BlockFormat,
+    mut laps: Option<&mut Vec<(&'static str, f64)>>,
+) -> Result<BlockFrame, Error> {
+    let mut at = Instant::now();
+    let mut lap = |name: &'static str| {
+        if let Some(laps) = laps.as_deref_mut() {
+            laps.push((name, at.elapsed().as_secs_f64()));
+            at = Instant::now();
+        }
+    };
     check_memory_format(format)?;
     // At most the tables a block states, before anything is built from them.
     check_table_count(statement.table_num_vars.len())?;
     let program = Elf::load(elf_bytes).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+    lap("elf");
 
     validate_block_counts(statement.table_counts)?;
     let max_pages = crate::tables::page::max_private_input_pages();
@@ -13915,6 +13936,7 @@ pub(crate) fn block_frame(
     // The page tables: cut by the verifier from its own page list, at its own
     // page runs.
     let page_tables = block_page_tables(&page_configs, format)?;
+    lap("pages");
     let Some(expected) = other_tables.checked_add(page_tables.len()) else {
         return Err(Error::InvalidTableCounts(
             "the table counts do not sum to a usize".to_string(),
@@ -13966,6 +13988,7 @@ pub(crate) fn block_frame(
     }
     airs.with_call_tables(proof_options, &calls)?;
     airs.with_local_bytes(proof_options, local_count);
+    lap("airs");
     // The CPU heights were read at `cpu_proof_start`: the tables must be there.
     airs.check_cpu_position(statement.table_counts)?;
     let air_refs = airs.air_refs();
@@ -14048,6 +14071,7 @@ pub(crate) fn block_frame(
         .collect();
     let config = format.chain_config(&shapes);
     drop(air_refs);
+    lap("checks");
 
     // The groups are the statement's; their stacks are built here, from the
     // shapes and the verifier's stack cap.
@@ -14089,6 +14113,7 @@ pub(crate) fn block_frame(
             )));
         }
     }
+    lap("stacks");
     Ok(BlockFrame {
         page_configs,
         page_tables,

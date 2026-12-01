@@ -906,8 +906,8 @@ mod tests {
 
         /// Every cut and the coordinator's tail words on: its commit chain
         /// from its own build, Assign once every range is described, the
-        /// receipts' preparation before its commits are joined, and the
-        /// counts added on a thread of their own.
+        /// receipts' preparation before its commits are joined, the counts
+        /// added on a thread of their own, and Assign sent on another.
         #[test]
         #[cfg(not(feature = "cuda"))]
         #[ignore = "runs the full TCP range proofs and reference on the host"]
@@ -934,7 +934,7 @@ mod tests {
             /// The first three words: the counts after Assign, on the
             /// coordinator's thread.
             CountsAfterAssign,
-            /// All four.
+            /// All four, and Assign sent on a thread of its own.
             All,
         }
 
@@ -987,6 +987,7 @@ mod tests {
                 "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
                 "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE",
                 "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS",
+                "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE",
             ];
             for (k, word) in tail_words.into_iter().enumerate() {
                 let on = match tail {
@@ -1115,15 +1116,21 @@ mod tests {
                         "wait-range-readers",
                         "range-readers-done",
                         "own-commits-spawned",
-                        "assign-encode-done",
+                        "plan-assembled",
                     ]
                 } else {
                     &[
                         "own-commits-spawned",
                         "wait-range-metas",
                         "range-metas-done",
-                        "assign-encode-done",
+                        "plan-assembled",
                     ]
+                };
+                // Assign on this thread, unless sent beside (all the words).
+                let assign_here: &[&str] = if tail == Tail::All {
+                    &[]
+                } else {
+                    &["assign-encode-done", "assign-sent-W0"]
                 };
                 let main: Vec<&str> = [
                     "attempt-start",
@@ -1139,8 +1146,8 @@ mod tests {
                 ]
                 .into_iter()
                 .chain(to_assign.iter().copied())
+                .chain(assign_here.iter().copied())
                 .chain([
-                    "assign-sent-W0",
                     "prepared-roots-done",
                     "wait-receipts",
                     "receipts-received",
@@ -1205,7 +1212,7 @@ mod tests {
                         order(
                             c,
                             &[
-                                "assign-sent-W0",
+                                "plan-assembled",
                                 "prepared-frame-done",
                                 "prepared-stacks-done",
                                 "receipt-layouts-done",
@@ -1232,6 +1239,19 @@ mod tests {
                                 "own-commits-joined",
                             ],
                         );
+                        if tail == Tail::All {
+                            // Assign on its own thread, joined before the
+                            // coordinator's commits.
+                            order(
+                                c,
+                                &[
+                                    "plan-assembled",
+                                    "assign-encode-done",
+                                    "assign-sent-W0",
+                                    "own-commits-joined",
+                                ],
+                            );
+                        }
                         if tail == Tail::CountsAfterAssign {
                             // The counts on this thread, once Assign is out.
                             order(

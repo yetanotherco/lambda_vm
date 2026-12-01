@@ -71,7 +71,7 @@ pub(super) enum Run<'a> {
     Served,
 }
 
-#[derive(Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct TableDescriptor {
     key: Key,
     name: String,
@@ -336,7 +336,7 @@ pub(super) fn local_counts(
     local_bytes::local_counts_from_trace(trace, air.bus_interactions(), form).map_err(Error::Prover)
 }
 
-#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(super) struct Plan {
     groups: Vec<Vec<TableDescriptor>>,
     pub owners: Vec<usize>,
