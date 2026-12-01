@@ -64,7 +64,8 @@ there $"DBL" = 0$. Neither may be left to the $y$ sum below: off a computed row
 $y_A$, $y_B$ are no chain's answer and nothing checks their bytes, and
 $"INF" = -1$, $"DBL" = 1$ would write status 0 with a key of the prover's
 choice. $"NQR"$ (no curve $x$) is a bit by a constraint, and
-$"OK" dot "NQR" = 0$, so the status is 0, 1 or 2.
+$"NQR" (1 - mu + "OK") = 0$ puts it only on a written row that did not compute
+the key, so the status is 0, 1 or 2 and a padding row holds $"NQR" = 0$.
 
 == Memory
 

@@ -1050,7 +1050,8 @@ const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     (
         "ECREC",
         "Sum(10, 1546)",
-        "OK + NQR: OK and NQR are bits (IS_BIT) and OK·NQR = 0, so a bit",
+        "OK + NQR, a bit: OK and NQR are bits (IS_BIT) and NQR·(1 − MU + OK) = 0, whose \
+         factor is 1 when OK = 1, so never both",
     ),
     ("ECSM", "Column(666)", "a bit column"),
     ("EQ", "Column(11)", "a bit column"),
@@ -1177,7 +1178,7 @@ const PINNED_WORD_FORMAT_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
     (
         "ECREC_W",
         "Sum(10, 1546)",
-        "OK + NQR, a bit (ECREC's IS_BIT on each and OK·NQR = 0, which ECREC_W runs)",
+        "OK + NQR, a bit (ECREC's IS_BIT on each and NQR·(1 − MU + OK) = 0, which ECREC_W runs)",
     ),
     ("KECCAK_W", "Column(402)", "μ, a bit column"),
     ("KECCAK_W", "Column(404)", "LAST, a bit column"),
@@ -1644,6 +1645,9 @@ const PINNED_MEMW_SEND_CLOCKS: &[&str] = &[
     "CPU32 ts c0 (c0 from Cpu32 at c37) at c5",
     "CPU32 ts c0 + 1 (c0 from Cpu32 at c37) at c13",
     "CPU32 ts c0 + 2 (c0 from Cpu32 at c37) at c28",
+    // ECREC's MEMW sends are at MU (every written call: a key, a bail, either
+    // "no key"), the clock received from Ecall at MU; the first chain's seed
+    // carries it at OK − Z0, a bit (Z0 only on a computed row).
     "ECREC ts c0 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
     "ECREC ts c0 + 1 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
     "ECREC ts c0 + 2 (c0 from Bit ×256 + Ecall at c9 + Ecdas at c10 − c1543) at c9",
@@ -1972,8 +1976,9 @@ const RAM_VALUES_WITHOUT_A_BYTE_CHECK: &[(&str, &str, &str)] = &[
          byte-checked there), or under Z0 equal to B byte for byte (Z0·(Q − B), B the reply \
          of the second chain's last ECDAS row, byte-checked there), or zero on a bail, NQR or \
          INF row ((MU − OK + INF)·Q); the status MU − OK + NQR + 2·INF, all four bits with \
-         OK ≤ MU, OK·NQR = 0 and INF only on a computed row (INF·(1 − OK + Z0), Z0 zero off \
-         one), so 2·INF on a computed row and 1 + NQR on a written bail row: 0, 1 or 2",
+         OK ≤ MU, NQR only on a written row without OK (NQR·(1 − MU + OK)) and INF only on a \
+         computed row (INF·(1 − OK + Z0), Z0 zero off one), so 2·INF on a computed row and \
+         1 + NQR on a written row without OK: 0, 1 or 2",
     ),
     (
         "ECSM",

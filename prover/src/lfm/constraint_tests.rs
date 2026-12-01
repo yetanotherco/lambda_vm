@@ -393,8 +393,9 @@ const DESIGN_INSTR: &[(&str, usize)] = &[
     // flags, 129 constraints). 43_493 → 43_742: the two proven "no key"
     // answers (two flags, 41 constraints, the curve relations' sign switches).
     // 43_742 → 43_746: `INF` a bit and only on a computed row without `Z0`.
-    // 43_746 → 43_747: `OK·NQR`.
-    ("ECREC", 43_747),
+    // 43_746 → 43_747: `OK·NQR`. 43_747 → 43_748: that constraint became
+    // `NQR·(1 − MU + OK)` (no `NQR` on a padding row either).
+    ("ECREC", 43_748),
     // main's new receiver AIR for the `hint` ecall; 418 → 419 when its syscall
     // number moved from `-31` to `-32` (#984), a constant in its Ecall receive.
     ("HINT", 419),

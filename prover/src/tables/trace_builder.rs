@@ -3721,7 +3721,7 @@ pub(crate) fn swap_ecrec_chains(w: &mut ::ecsm::EcrecWitness) {
 /// second at `T + 1`, the final addition at `T + 2`.
 ///
 /// With `defer` (and the `parallel` feature) the walk recovers the key itself
-/// (`ecsm::ecrecover`, what it writes) and hands the rest of the witness to the
+/// (`ecsm::ecrec_answer_and_chains`, what it writes) and hands the rest of the witness to the
 /// pool ([`ecrec::DeferredEcrec`]): the ECREC op then holds it pending and the
 /// ECDAS ops are one row that stands for the call's
 /// ([`ecdas::EcdasOperation::deferred_ecrec`]), until
@@ -3785,7 +3785,8 @@ fn collect_ecrec_ops(
     reads(addr_msg, &msg, t + 1, &mut memw_ops);
     reg_read(10, t + 2, &mut memw_ops);
 
-    // The written bytes: the key big-endian (zero on a bail), then the status doubleword.
+    // The written bytes: the key big-endian (zero on a bail and on no key), then the
+    // status doubleword.
     let mut out = [0u8; 72];
     for i in 0..32 {
         out[i] = witness.x_q[31 - i];

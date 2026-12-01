@@ -281,6 +281,43 @@ fn an_r_that_is_no_curve_x_has_no_key() {
     assert!(found > 100, "about half of all x: {found}");
 }
 
+/// Every witness keeps the parity's low bit only, as the row's `PAR` column
+/// (a bit) and the call (passed `recid & 1`) read it: a key, no key because
+/// `r` is no curve x (`r = 5`), and a bail (`r = 0`), each asked with
+/// parity 2 and 3, hold the witness of parity 0 and 1.
+#[test]
+fn every_witness_keeps_the_paritys_low_bit() {
+    let mut next = rng(11);
+    let (d, k) = (scalar(&mut next), scalar(&mut next));
+    let msg = [0x5Au8; 32];
+    let (key_sig, _) = sign(d, k, &msg).expect("a valid signature");
+    let mut five = [0u8; 64];
+    five[31] = 5;
+    five[63] = 1;
+    let mut zero_r = key_sig;
+    zero_r[..32].fill(0);
+    for (sig, what) in [(key_sig, "key"), (five, "no curve x"), (zero_r, "bail")] {
+        for parity in [2u8, 3] {
+            let wide = compute_ecrec_witness(&sig, &msg, parity);
+            let low = compute_ecrec_witness(&sig, &msg, parity & 1);
+            assert_eq!(wide.parity, parity & 1, "{what}, parity {parity}");
+            assert_eq!(
+                (wide.status(), wide.y_r, wide.x_q, wide.y_q),
+                (low.status(), low.y_r, low.x_q, low.y_q),
+                "{what}, parity {parity}"
+            );
+        }
+    }
+    assert!(
+        compute_ecrec_witness(&five, &msg, 2).nqr,
+        "r = 5 is no curve x"
+    );
+    assert_eq!(
+        compute_ecrec_witness(&zero_r, &msg, 3).status(),
+        ECREC_STATUS_BAIL
+    );
+}
+
 /// A hash of zero or N (`u1 = 0`): the key is `u2·R`, the second chain's point.
 /// The witness has no first chain and no finishing row, `u1` and `A` zero.
 #[test]

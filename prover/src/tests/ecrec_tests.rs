@@ -113,7 +113,8 @@ fn set_bytes(main: &mut [FE], col: usize, bytes: &[u8]) {
 /// 1110 → 1151: the two proven "no key" answers (`NQR` a bit, `xA = xB` and the
 /// eight word carries of `yA + yB = p` under `INF`: 1 + 32 + 8).
 /// 1151 → 1153: `INF` a bit, and only on a computed row without `Z0`.
-/// 1153 → 1154: `OK·NQR`, so the status is 0, 1 or 2.
+/// 1153 → 1154: `NQR·(1 − MU + OK)`, so the status is 0, 1 or 2 and a padding
+/// row holds `NQR = 0`.
 #[test]
 fn constraint_count() {
     assert_eq!(EcrecConstraints.meta().len(), NUM_CONSTRAINTS);
@@ -1317,8 +1318,9 @@ const Y_SUM: usize = 1143;
 /// `IS_BIT(INF)` and `INF·(1 − OK + Z0)`.
 const INF_BIT: usize = 1151;
 const INF_GATE: usize = 1152;
-/// `OK·NQR`.
-const OK_NQR: usize = 1153;
+/// `NQR·(1 − MU + OK)`: `NQR` only on a written row that did not compute the
+/// key.
+const NQR_GATE: usize = 1153;
 /// The X2 and Yr relations' carry constraints (65 each, after W, U1 and U2).
 const CURVE_RELATIONS: std::ops::Range<usize> = 712..842;
 
@@ -1831,10 +1833,11 @@ fn each_inf_constraint_refuses_a_row_alone() {
 /// the bounds' witnesses, `H` and `PAR` for its root, distinct canonical `xA`,
 /// `xB` with their inverse, and a key of the prover's choice). The curve
 /// relations hold under `NQR`'s signs, so every other constraint holds and the
-/// row would write status `1 − 1 + 1 = 1` with a key; only `OK·NQR` refuses
-/// it, which keeps the status 0, 1 or 2.
+/// row would write status `1 − 1 + 1 = 1` with a key; only
+/// `NQR·(1 − MU + OK)` refuses it (its factor is 1 on a computed row), which
+/// keeps the status 0, 1 or 2.
 #[test]
-fn ok_with_nqr_is_refused_only_by_their_product() {
+fn ok_with_nqr_is_refused_only_by_the_nqr_gate() {
     use num_bigint::BigUint;
     let n = BigUint::from_bytes_le(&N_BYTES);
     let msg = vectors()[0].1;
@@ -1899,7 +1902,33 @@ fn ok_with_nqr_is_refused_only_by_their_product() {
     set_coord(&mut main, cols::XQ, cols::XQ_SUB_P, &le_of(&qx));
     set_coord(&mut main, cols::YQ, cols::YQ_SUB_P, &le_of(&qy));
     assert_eq!(status_of(&main), 1, "a key under status 1");
-    assert_eq!(failing(main), vec![OK_NQR]);
+    assert_eq!(failing(main), vec![NQR_GATE]);
+}
+
+/// ★ `NQR` on a padding row: the `r = 5` row (no curve x, status 2) with its
+/// valid curve-relation cells, `MU` set to 0. With `OK = 0` every other
+/// constraint still holds (the curve relations and their range checks run at
+/// `OK + NQR`, the zero key at `MU − OK + INF`), so the row would run the
+/// curve relations and send range lookups from a row no call wrote, and make
+/// ECREC_W's status read 1 there; only `NQR·(1 − MU + OK)` refuses it. The
+/// control, the same cells with `MU = 1`, is the honest "no key" row.
+#[test]
+fn nqr_on_a_padding_row_is_refused_only_by_its_gate() {
+    let msg = vectors()[0].1;
+    let control = row_of(&[op(&no_x_sig(), &msg, 0)], 0);
+    assert_eq!(
+        (control[cols::MU], control[cols::OK], control[cols::NQR]),
+        (FE::one(), FE::zero(), FE::one())
+    );
+    assert_eq!(status_of(&control), 2);
+    assert!(failing(control.clone()).is_empty(), "the control holds");
+    let mut padding = control;
+    padding[cols::MU] = FE::zero();
+    assert_eq!(
+        failing(padding),
+        vec![NQR_GATE],
+        "MU = 0, OK = 0, NQR = 1: only 1153 refuses it"
+    );
 }
 
 /// ★ A doubling finishing row that asks for a next bit, then an add at the

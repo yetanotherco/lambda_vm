@@ -368,9 +368,18 @@ pub fn ecrecover_addresses_ok(out: u64, sig: u64, msg: u64) -> bool {
 /// `sig` is `r ‖ s` and `msg` the message hash, each value 32-byte big-endian (as
 /// Ethereum carries them); `parity` is the parity of `R`'s y (the recovery id's low
 /// bit, 0 or 1). Writes `out = Q.x ‖ Q.y ‖ status`: the key's coordinates, 32-byte
-/// big-endian each, and a little-endian status doubleword, 0 when the call computed the
-/// key and 1 when it bailed (the key bytes are then zero and the caller must recover
-/// the key another way). `sig` and `msg` must not overlap; `out` may alias either.
+/// big-endian each, and a little-endian status doubleword: 0 when the call computed
+/// the key; 2 when it proved that no key exists (the key bytes are then zero); 1 when
+/// it bailed (the key bytes are then zero and the caller must recover the key another
+/// way). `sig` and `msg` must not overlap; `out` may alias either.
+///
+/// Status 2 is proven from one of two facts only: `r` is no curve point's x, or the
+/// recovery's two points `u1·G` and `u2·R` are opposite (the key would be the point at
+/// infinity). The call does not check that `r` and `s` are in `[1, N)`: a prover may
+/// answer 2 for an `r` or `s` out of range (for instance `r = 0`). A caller that
+/// tells an out-of-range scalar apart from a failed recovery (an invalid signature
+/// from no key) must range-check `r` and `s` before the call, as `ethrex-crypto`
+/// does; for `r`, `s` in `[1, N)`, status 2 means exactly that no key exists.
 ///
 /// Status 1 means "not computed, recompute in software". It NEVER means "invalid
 /// signature": nothing proves a bail, so a prover may answer 1 for any call, a

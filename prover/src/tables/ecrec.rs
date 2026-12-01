@@ -38,8 +38,8 @@
 //!   and `yA + yB = p` over the integers: both are below p, and `yA ≠ 0`, so
 //!   `B = −A`), sends no finishing row, and writes status 2.
 //!
-//! Under `NQR` (`OK·NQR = 0`: never on a computed row) the row proves that
-//! `r` is no curve point's x:
+//! Under `NQR` (`NQR·(1 − MU + OK) = 0`: only on a written row that did not
+//! compute the key) the row proves that `r` is no curve point's x:
 //! ECSM's two relations on `(r, yR)` with two signs switched, `r² + x2 − q0·p =
 //! 0` and `yR² + p² − r·x2 + 7 − q1·p = 0`, so `yR² ≡ −(r³ + 7)`. p is 3 mod 4,
 //! so −1 is no square, and `r³ + 7` is never 0 (no point has y = 0: the group
@@ -108,7 +108,8 @@ pub mod cols {
     /// The `x13` value: the requested parity of `R`'s y.
     pub const PAR: usize = 8;
     pub const MU: usize = 9;
-    /// The row computed the key (status 0); `MU − OK` is the bail status.
+    /// The row computed the scalars and the chains: the key (status 0), or no
+    /// key under `INF` (status 2). The status is `MU − OK + NQR + 2·INF`.
     pub const OK: usize = 10;
     /// `yR[0] = 2·H + PAR`.
     pub const H: usize = 11;
@@ -723,7 +724,8 @@ pub fn generate_ecrec_rows_as(
             table.set_bytes(row, cols::XQ, &w.x_q);
             table.set_bytes(row, cols::YQ, &w.y_q);
             // A chord: one nonzero word difference gets its inverse; the sum
-            // Σ d·inv is then 1. Under `Z0` or `DBL` the sum must be 0: no inverse.
+            // Σ d·inv is then 1. Under `Z0`, `DBL` or `INF` the sum must be 0: no
+            // inverse.
             if w.chord() {
                 let d = word_differences(w);
                 let c = d
@@ -1396,7 +1398,7 @@ pub enum Relation {
 ///               eight 32-bit words
 ///   1151      : IS_BIT(INF)
 ///   1152      : INF·(1 − OK + Z0)
-///   1153      : OK·NQR
+///   1153      : NQR·(1 − MU + OK)
 ///
 /// `Z0` and `DBL` are bits without a constraint of their own. On a computed
 /// row `Z0` is what the `Zero` lookup of `u1`'s bytes returns, and
@@ -1637,8 +1639,9 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
             emit(b, e);
         }
 
-        // A chord needs xA ≠ xB: Σ_c (xB − xA)_c · DINV_c = OK − Z0 − DBL over the
-        // eight 32-bit word differences. Under `Z0` or `DBL` the sum is zero.
+        // A chord needs xA ≠ xB: Σ_c (xB − xA)_c · DINV_c = OK − Z0 − DBL − INF
+        // over the eight 32-bit word differences. Under `Z0`, `DBL` or `INF` the
+        // sum is zero.
         let mut sum = b.zero();
         for c in 0..8 {
             let mut d = b.zero();
@@ -1663,7 +1666,10 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
         }
 
         // `Z0` only on a computed row: elsewhere `OK − Z0` would send the first
-        // chain's messages at a nonzero multiplicity.
+        // chain's messages at a nonzero multiplicity. Load-bearing, not
+        // redundant: 1152 (`INF·(1 − OK + Z0)`) relies on `Z0` being zero off a
+        // computed row; without this, `OK = 0, Z0 = −1, INF = 1` satisfies 1152
+        // and sends the first chain at multiplicity `OK − Z0 = +1`.
         let e = main(b, cols::Z0) * (b.one() - main(b, cols::OK));
         emit(b, e);
 
@@ -1713,9 +1719,12 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
         let e = inf * (b.one() - main(b, cols::OK) + main(b, cols::Z0));
         emit(b, e);
 
-        // A computed row is no "no curve x" row: the status
-        // `MU − OK + NQR + 2·INF` is 0, 1 or 2.
-        let e = main(b, cols::OK) * main(b, cols::NQR);
+        // `NQR` only on a written row that did not compute the key: `MU`, `OK`
+        // are bits with `OK ≤ MU`, so `1 − MU + OK` is 0 exactly at `MU = 1,
+        // OK = 0`. A computed row is no "no curve x" row (the status
+        // `MU − OK + NQR + 2·INF` is 0, 1 or 2), and a padding row holds
+        // `NQR = 0` (no curve relations, no lookups, status 0).
+        let e = main(b, cols::NQR) * (b.one() - main(b, cols::MU) + main(b, cols::OK));
         emit(b, e);
 
         debug_assert_eq!(idx, NUM_CONSTRAINTS);

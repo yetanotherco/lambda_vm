@@ -719,10 +719,10 @@ fn the_keccak_and_word_chip_constraint_programs_are_pinned() {
         // (two flags, 41 constraints, the curve relations at OK + NQR, the
         // status MU − OK + NQR + 2·INF), then gave `INF` its own two
         // constraints (a bit, and only on a computed row without `Z0`) and
-        // `OK·NQR`.
+        // `NQR·(1 − MU + OK)` (no `NQR` on a computed or a padding row).
         (
             super::ecrec_w::NAME,
-            "76761cbf30d17af1124d86472cb30ba1da35ca53c7ba8f57cb66a2b73ea408d7",
+            "a2b8d18bf78359de52257c468a4b4c82b4a40779046ac2733689fb4fbe1eb417",
         ),
     ];
     for (name, digest) in &got {

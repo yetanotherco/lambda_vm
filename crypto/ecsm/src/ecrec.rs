@@ -216,8 +216,9 @@ pub fn ecrecover(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Option<([u
 }
 
 /// Full ECREC-chip witness for one call (one ECREC row) plus its ECDAS rows.
-/// Every 256-bit quantity is 32 little-endian bytes. On a bail (`ok == false`) only
-/// the inputs are set; every other field is zero and every list empty.
+/// Every 256-bit quantity is 32 little-endian bytes. On a bail (`ok == false`, `nqr ==
+/// false`) only the inputs are set; every other field is zero and every list empty.
+/// Under `nqr` the inputs and the two curve relations are set (see `nqr`).
 #[derive(Debug, Clone)]
 pub struct EcrecWitness {
     /// `r`, `s` and `z` as read from memory, little-endian limbs.
@@ -288,7 +289,7 @@ pub struct EcrecWitness {
     pub y_q_sub_p: [u8; 32],
     /// ECDAS rows: the first chain (timestamp `T`, none when `u1 = 0`), the second
     /// (`T + 1`), the finishing row (`T + 2`: a chord, or a doubling when `A = B`;
-    /// none when `u1 = 0`).
+    /// none when `u1 = 0` or under `inf`).
     pub chain1: Vec<EcdasStep>,
     pub chain2: Vec<EcdasStep>,
     pub add: Option<EcdasStep>,
@@ -300,7 +301,7 @@ impl EcrecWitness {
             r,
             s,
             z,
-            parity,
+            parity: parity & 1,
             ok: false,
             z0: false,
             dbl: false,
