@@ -172,6 +172,9 @@ pub mod register_tests;
 pub mod regs_inrow_tests;
 #[cfg(test)]
 pub mod rpx_two_implementations;
+#[cfg(test)]
+#[cfg(feature = "parallel")]
+pub mod sha256_block_tests;
 pub mod transcript_counts;
 #[cfg(test)]
 #[cfg(feature = "parallel")]

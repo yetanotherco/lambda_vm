@@ -1866,9 +1866,8 @@ fn a_miscounted_header_is_refused_by_the_stream() {
     }
 }
 
-/// ★ A plan counting a call table is refused by the streamed finish before
-/// a table is handed on: it has no unit of any call table yet, and the
-/// streamed rest builds its call tables' AIRs from the header.
+/// ★ A plan counting a call table it would not build is refused by the
+/// streamed finish before a table is handed on.
 #[test]
 fn a_header_counting_a_call_table_is_refused_by_the_stream() {
     let (program, logs) = run("test_keccak_multi");
@@ -1906,7 +1905,7 @@ fn a_header_counting_a_call_table_is_refused_by_the_stream() {
     });
     assert!(
         matches!(&result, Err(Error::Prover(why))
-            if why == "the streamed finish builds no call table, its plan counted [[5, 1]]"),
+            if why == "the streamed finish would build the call tables [], its plan counted [[5, 1]]"),
         "{:?}",
         result.err()
     );

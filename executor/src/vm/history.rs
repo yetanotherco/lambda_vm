@@ -40,7 +40,7 @@ use super::{
         BLAKE3_ABSORB_CV_OUT_DWORD, BLAKE3_ABSORB_MAX_BLOCKS, BLAKE3_ABSORB_SYSCALL_NUMBER,
         BLAKE3_BLOCK_BYTES, BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_MAX_BYTES, DMA_MEMCPY_SYSCALL_NUMBER,
         DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-        KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, copy_row_width,
+        KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER, SHA256_SYSCALL_NUMBER, copy_row_width,
     },
     logs::Log,
     memory::{
@@ -1047,6 +1047,10 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
             keep(cells, before, 10, ts + 2);
             keep(cells, before, 13, ts + 1);
         }
+        n if n == SHA256_SYSCALL_NUMBER => {
+            keep(cells, before, 10, ts);
+            keep(cells, before, 11, ts);
+        }
         _ => {}
     }
 }
@@ -1137,6 +1141,15 @@ pub fn ecall_accesses(
                 for i in 0..dwords {
                     access(address.wrapping_add(8 * i), 8, Some(at));
                 }
+            }
+        }
+        n if n == SHA256_SYSCALL_NUMBER => {
+            let (state, block) = (r(10), r(11));
+            for i in 0..8u64 {
+                access(block.wrapping_add(8 * i), 8, Some(ts));
+            }
+            for i in 0..4u64 {
+                access(state.wrapping_add(8 * i), 8, Some(ts + 1));
             }
         }
         n if n == HINT_SYSCALL_NUMBER => {

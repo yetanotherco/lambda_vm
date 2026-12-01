@@ -1954,6 +1954,7 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             ecrec_w_constraints as Eval,
             super::ecrec_w::cols::NUM_COLUMNS,
         )),
+        "SHA256" => Some((sha256_constraints as Eval, super::sha256::WIDTH)),
         _ => None,
     }
 }
@@ -1968,6 +1969,10 @@ pub(super) fn keccak_w_constraints(row: &[FE]) -> Vec<FE> {
 
 pub(super) fn ecrec_w_constraints(row: &[FE]) -> Vec<FE> {
     constraint_values(&super::ecrec_w::EcrecWordConstraints, row)
+}
+
+pub(super) fn sha256_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&super::sha256::Constraints, row)
 }
 
 /// Rule c11, a CPU word table's key: the dispatch's timestamp's high word the
@@ -3747,6 +3752,8 @@ pub(super) fn words_statement_calling(
                 page_w::NUM_VARS as u8
             } else if air.name().starts_with("PAGE:") {
                 crate::continuation::PAGE_NUM_VARS as u8
+            } else if air.name() == "SHA256_K[0]" {
+                super::sha256_k::NUM_ROWS.trailing_zeros() as u8
             } else {
                 2
             }
@@ -3940,33 +3947,34 @@ fn the_word_format_air_set_passes_the_census() {
 }
 
 /// ★ Every call kind whose table lands is under the census: the census
-/// frame states every landed kind ([`landed_calls`]; none today, so the
-/// census above is unchanged) and checks that each one's first table is in
-/// its set. Under the control mutant every kind counts as landed, with
-/// HINT's AIR as its stand-in: the census frame states all thirteen and
-/// passes with each kind's table in it, and a census frame that states none
-/// of them is refused naming the first kind's table. So a kind cannot land
-/// without its table going through the census's rules.
+/// frame states every landed kind ([`landed_calls`]) and checks that each
+/// one's first table is in its set. The control mutant adds stand-ins for
+/// the remaining kinds. A frame that omits the landed kinds is refused.
 #[test]
 fn every_landed_call_kind_is_in_the_census() {
     use crate::call_tables::CALL_TABLES_UNCHECKED;
     use crate::tables::register::RegisterFormat;
     assert_eq!(
         landed_calls(),
-        Vec::new(),
-        "no kind has landed: the census frame states none"
+        [
+            CallTable::Sha256,
+            CallTable::Sha256Round,
+            CallTable::Sha256Schedule,
+            CallTable::Sha256K,
+        ]
+        .map(|kind| (kind, 1))
     );
+    let none = word_format_census_stating(RegisterFormat::InRow, &[]);
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
     let landed = landed_calls();
     let all = word_format_census(RegisterFormat::InRow);
-    let none = word_format_census_stating(RegisterFormat::InRow, &[]);
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     assert_eq!(
         landed,
         CallTable::ALL.map(|kind| (kind, 1)).to_vec(),
         "under the mutant every kind"
     );
-    all.unwrap_or_else(|e| panic!("every kind's stand-in passes the census: {e}"));
+    all.unwrap_or_else(|e| panic!("the landed kinds and stand-ins pass the census: {e}"));
     assert_eq!(
         none,
         Err("SHA256[0]: a landed call kind's table is not in the census".to_string())

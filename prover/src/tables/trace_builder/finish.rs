@@ -250,6 +250,8 @@ struct P4Lists<'s> {
     ecsm_ops: &'s BlockVec<ecsm::EcsmOperation>,
     hint_ops: &'s BlockVec<hint::HintOperation>,
     ecrec_ops: &'s BlockVec<ecrec::EcrecOperation>,
+    /// The SHA-256 calls' records (the SHA256 tables' rows).
+    sha256_ops: &'s [super::super::sha256::Operation],
     is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
@@ -307,6 +309,9 @@ fn lt_count_merge(skip: &StreamSkip) -> bool {
 /// PAGE's BITWISE lookups, from the initial image and the memory state.
 type PageCount<'a> = Box<dyn Fn(&mut bitwise::BitwiseHistogram) + Send + Sync + 'a>;
 
+/// The SHA-256 calls a BITWISE collector counts the tables' lookups of.
+const SHA256_COUNT_CALLS: usize = 1024;
+
 /// Phase 4: the BITWISE histogram of every source, the in-walk lookups
 /// (`bitwise_ops`) and PAGE's (`page`) with them, on top of what the windows
 /// counted (`pre`). With `own_threads`, the buckets run on threads of their
@@ -338,6 +343,7 @@ fn count_bitwise(
         ecsm_ops,
         hint_ops,
         ecrec_ops,
+        sha256_ops,
         is_wh_rows,
         max_rows,
         num_padding_rows,
@@ -578,6 +584,14 @@ fn count_bitwise(
         Box::new(|h| h.add_ops(&collect_bitwise_from_ecrec(&ecrec_ops.whole()))),
         Box::new(|h| add_padding_byte_checks(h, num_padding_rows)),
     ]);
+    // The SHA-256 tables' lookups (~1.7 k a call): a collector a block of
+    // calls.
+    starts.push(("SHA256", collectors.len()));
+    for slice in sha256_ops.chunks(SHA256_COUNT_CALLS) {
+        collectors.push(Box::new(move |h| {
+            h.add_ops(&super::super::sha256::bitwise_ops(slice))
+        }));
+    }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks
     // SHIFT's and KECCAK_RND's padding rows send, over exactly the tables
@@ -856,6 +870,7 @@ struct P4Shared {
     ecsm_ops: std::sync::Arc<BlockVec<ecsm::EcsmOperation>>,
     hint_ops: std::sync::Arc<BlockVec<hint::HintOperation>>,
     ecrec_ops: std::sync::Arc<BlockVec<ecrec::EcrecOperation>>,
+    sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
     is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
@@ -888,6 +903,7 @@ impl P4Shared {
             ecsm_ops: &self.ecsm_ops,
             hint_ops: &self.hint_ops,
             ecrec_ops: &self.ecrec_ops,
+            sha256_ops: &self.sha256_ops,
             is_wh_rows: &self.is_wh_rows,
             max_rows,
             num_padding_rows,
@@ -1300,6 +1316,7 @@ impl<'a> FinishPlan<'a> {
                 ecsm_ops: &ecsm_ops,
                 hint_ops: &hint_ops,
                 ecrec_ops: &ecrec_ops,
+                sha256_ops: &word_rows.sha256,
                 is_wh_rows: &is_wh_rows,
                 max_rows,
                 num_padding_rows,
@@ -1486,6 +1503,10 @@ impl<'a> FinishPlan<'a> {
             skip.words,
             tails,
         )?;
+        // The SHA-256 calls' four kinds of table, each cut at its rows.
+        let call_counts = crate::call_tables::stated_pairs(&crate::call_tables::sha256_tables(
+            word_rows.sha256.len(),
+        ));
         if cpu_heights.len() != table_counts.cpu {
             return Err(Error::InvalidTableCounts(format!(
                 "{} CPU heights for {} CPU tables",
@@ -1599,9 +1620,7 @@ impl<'a> FinishPlan<'a> {
                 pages_first: false,
                 fused_counts,
                 word_counts,
-                // No call table's call is walked yet: each kind's count
-                // arrives with its table, as its finish does.
-                call_counts: Vec::new(),
+                call_counts,
                 page_run_log2: skip.page_run_log2,
             },
             cut_line,
@@ -1734,6 +1753,7 @@ impl<'a> FinishPlan<'a> {
                     ecsm_ops: &ecsm_ops,
                     hint_ops: &hint_ops,
                     ecrec_ops: &ecrec_ops,
+                    sha256_ops: &word_rows.sha256,
                     is_wh_rows: &is_wh_rows,
                     max_rows,
                     num_padding_rows,
@@ -2382,6 +2402,8 @@ impl<'a> FinishPlan<'a> {
             call_counts,
             page_run_log2: _,
         } = header;
+        // The call tables: the SHA-256 calls' four kinds, each cut at its rows.
+        let call_tables = sha256_call_tables(&word_rows.sha256, pack);
         let traces = Traces {
             cpus,
             bitwise,
@@ -2420,9 +2442,7 @@ impl<'a> FinishPlan<'a> {
             mem_loads,
             mem_stores,
             word_tables: [load8s, store8s, loadws, storews, load2ws, store2ws, memw_ws],
-            // No call table's call is walked yet: each kind's finish arrives
-            // with its table.
-            call_tables: Vec::new(),
+            call_tables,
         };
         // The tables are the ones the header counted, or the build is refused: the
         // header is what a statement can be read from before the tables exist.
@@ -2452,6 +2472,32 @@ impl<'a> FinishPlan<'a> {
         }
         Ok(traces)
     }
+}
+
+/// The call tables of the SHA-256 calls `ops`: each kind with tables
+/// ([`crate::tables::sha256::tables`]), in increasing order of id, packed
+/// when `pack`.
+fn sha256_call_tables(
+    ops: &[super::super::sha256::Operation],
+    pack: bool,
+) -> Vec<(crate::call_tables::CallTable, Vec<Table>)> {
+    use crate::call_tables::CallTable;
+    let [core, round, schedule, k] = super::super::sha256::tables(ops);
+    [
+        (CallTable::Sha256, core),
+        (CallTable::Sha256Round, round),
+        (CallTable::Sha256Schedule, schedule),
+        (CallTable::Sha256K, k),
+    ]
+    .into_iter()
+    .filter(|(_, tables)| !tables.is_empty())
+    .map(|(kind, tables)| {
+        (
+            kind,
+            tables.into_iter().map(|t| packed_if(pack, t)).collect(),
+        )
+    })
+    .collect()
 }
 
 type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
@@ -2498,7 +2544,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 38] = [
+const FAMILIES: [(&str, usize); 42] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2537,6 +2583,11 @@ const FAMILIES: [(&str, usize); 38] = [
     ("MEM_STORE2W", super::super::mem_store2w::cols::NUM_COLUMNS),
     ("MEMW_W", super::super::memw_w::cols::NUM_COLUMNS),
     ("CPU32", cpu32::cols::NUM_COLUMNS),
+    // The call tables, after CPU32's (`VmAirs::air_refs`).
+    ("SHA256", super::super::sha256::WIDTH),
+    ("SHA256_ROUND", super::super::sha256_round::WIDTH),
+    ("SHA256_SCHEDULE", super::super::sha256_schedule::WIDTH),
+    ("SHA256_K", super::super::sha256_k::WIDTH),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -2984,6 +3035,7 @@ impl<'a> FinishPlan<'a> {
             ecsm_ops: Arc::new(ecsm_ops),
             hint_ops: Arc::new(hint_ops),
             ecrec_ops: Arc::new(ecrec_ops),
+            sha256_ops: Arc::new(std::mem::take(&mut word_rows.sha256)),
             is_wh_rows: Arc::new(is_wh_rows),
         };
 
@@ -3559,6 +3611,7 @@ impl<'a> FinishPlan<'a> {
                 store2w,
                 memw,
                 copy: _,
+                sha256: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3670,6 +3723,8 @@ impl<'a> FinishPlan<'a> {
             },
         )?);
 
+        // The call tables: the SHA-256 calls' four kinds, each table a unit.
+        units.extend(sha256_units(&shared.sha256_ops, pack));
         // The units are the tables the header counted, or the build is refused.
         check_units(
             &units,
@@ -3692,6 +3747,53 @@ impl<'a> FinishPlan<'a> {
         }
         Ok((units, regen, side))
     }
+}
+
+/// The SHA-256 calls' tables as units ([`sha256_call_tables`]' tables, in
+/// order): each counted kind's cuts, then the constant table.
+fn sha256_units<'a>(
+    ops: &std::sync::Arc<Vec<super::super::sha256::Operation>>,
+    pack: bool,
+) -> Vec<Unit<'a>> {
+    use super::super::{sha256, sha256_k, sha256_round, sha256_schedule};
+    type GenerateTable = fn(&[sha256::Operation]) -> Table;
+
+    let mut units = Vec::new();
+    let kinds: [(&str, usize, usize, GenerateTable); 3] = [
+        ("SHA256", sha256::CORE_CALLS_PER_TABLE, 1, sha256::generate),
+        (
+            "SHA256_ROUND",
+            sha256::ROUND_CALLS_PER_TABLE,
+            64,
+            sha256_round::generate,
+        ),
+        (
+            "SHA256_SCHEDULE",
+            sha256::SCHEDULE_CALLS_PER_TABLE,
+            48,
+            sha256_schedule::generate,
+        ),
+    ];
+    for (name, per, rows_a_call, generate) in kinds {
+        for start in (0..ops.len()).step_by(per) {
+            let end = (start + per).min(ops.len());
+            let ops = std::sync::Arc::clone(ops);
+            units.push(Unit::Build {
+                family: family(name),
+                rows: rows_of(rows_a_call * (end - start)),
+                job: Box::new(move || Ok(packed_if(pack, generate(&ops[start..end])))),
+            });
+        }
+    }
+    if !ops.is_empty() {
+        let n = ops.len();
+        units.push(Unit::Build {
+            family: family("SHA256_K"),
+            rows: sha256_k::NUM_ROWS,
+            job: Box::new(move || Ok(packed_if(pack, sha256_k::generate(n)))),
+        });
+    }
+    units
 }
 
 /// LT's real rows and ops the finish's LT units built (phase B's rebuilds
@@ -4049,20 +4151,24 @@ fn check_units(
     words: [usize; 7],
     calls: &[[u64; 2]],
 ) -> Result<(), Error> {
-    // The streamed finish has no unit of a call table: no kind's table has
-    // landed. A plan that counts one is refused here until its kind's units
-    // are cut, never streamed without them.
-    if !calls.is_empty() {
-        return Err(Error::Prover(format!(
-            "the streamed finish builds no call table, its plan counted {calls:?}"
-        )));
-    }
     let mut made = [0usize; FAMILIES.len()];
     for unit in units {
         let (Unit::Build { family, .. } | Unit::Streamed { family }) = unit;
         if let Some(n) = made.get_mut(*family) {
             *n += 1;
         }
+    }
+    let call_counts: Vec<[u64; 2]> = crate::call_tables::CallTable::ALL
+        .into_iter()
+        .filter_map(|kind| {
+            let &count = made.get(family(kind.name()))?;
+            (count > 0).then_some([kind.id(), count as u64])
+        })
+        .collect();
+    if call_counts != calls {
+        return Err(Error::Prover(format!(
+            "the streamed finish would build the call tables {call_counts:?}, its plan counted {calls:?}"
+        )));
     }
     let of = |name: &str| made[family(name)];
     let units_counts = crate::TableCounts {

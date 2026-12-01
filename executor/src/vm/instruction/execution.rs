@@ -56,7 +56,24 @@ syscall_numbers! {
     Keccak256 = 98,
     /// Placeholder discriminant. The actual syscall value is `ECREC_SYSCALL_NUMBER`.
     Ecrec = 99,
+    /// Placeholder discriminant. The actual syscall value is
+    /// `SHA256_SYSCALL_NUMBER`: one SHA-256 compression, proven by the SHA256
+    /// table and its round, schedule and constant tables.
+    Sha256 = 100,
 }
+
+/// Syscall number for the SHA-256 compression accelerator (`-1`, `u64::MAX`).
+///
+/// `x10` points at the state (32 bytes, eight big-endian words), replaced by
+/// its compression with the 64-byte block at `x11` (sixteen big-endian
+/// words); both are read before the state is written, so the operands may
+/// overlap. Both pointers are 8-aligned and each operand stays below one
+/// `2^32` boundary of its low address word, or the call is refused: a prover
+/// that checks memory by aligned words takes each operand as whole words. This
+/// is a rule on the guest (its wrapper copies an operand that is not so to an
+/// aligned buffer), never what a proof's soundness rests on. Must match
+/// `syscalls/src/sha256.rs`.
+pub const SHA256_SYSCALL_NUMBER: u64 = u64::MAX;
 
 /// Syscall number for KeccakPermute (u64::MAX - 1 = 0xFFFF_FFFF_FFFF_FFFE).
 ///
@@ -454,6 +471,7 @@ impl TryFrom<u64> for SyscallNumbers {
             v if v == BLAKE3_ABSORB_SYSCALL_NUMBER => Ok(SyscallNumbers::Blake3Absorb),
             v if v == ECSM_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecsm),
             v if v == ECREC_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecrec),
+            v if v == SHA256_SYSCALL_NUMBER => Ok(SyscallNumbers::Sha256),
             v if v == DMA_MEMCPY_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemcpy),
             v if v == DMA_MEMSET_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemset),
             v if v == HINT_SYSCALL_NUMBER => Ok(SyscallNumbers::Hint),
@@ -473,6 +491,9 @@ pub enum Accelerator {
     Ecsm,
     Ecrec,
     Dma,
+    /// One SHA-256 compression: one SHA256 row, 64 round rows, 48 schedule
+    /// rows.
+    Sha256,
 }
 
 impl SyscallNumbers {
@@ -486,6 +507,7 @@ impl SyscallNumbers {
             SyscallNumbers::Blake3Absorb => BLAKE3_ABSORB_SYSCALL_NUMBER,
             SyscallNumbers::Ecsm => ECSM_SYSCALL_NUMBER,
             SyscallNumbers::Ecrec => ECREC_SYSCALL_NUMBER,
+            SyscallNumbers::Sha256 => SHA256_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemcpy => DMA_MEMCPY_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemset => DMA_MEMSET_SYSCALL_NUMBER,
             SyscallNumbers::Hint => HINT_SYSCALL_NUMBER,
@@ -512,6 +534,7 @@ impl SyscallNumbers {
             SyscallNumbers::Blake3Absorb => Some(Accelerator::Blake3),
             SyscallNumbers::Ecsm => Some(Accelerator::Ecsm),
             SyscallNumbers::Ecrec => Some(Accelerator::Ecrec),
+            SyscallNumbers::Sha256 => Some(Accelerator::Sha256),
             SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => Some(Accelerator::Dma),
             SyscallNumbers::Print
             | SyscallNumbers::Panic
@@ -1232,6 +1255,37 @@ impl Instruction {
                             memory.store_doubleword(addr_out + 8 * i, u64::from_le_bytes(dw))?;
                         }
                     }
+                    SyscallNumbers::Sha256 => {
+                        // SHA256(-1): x10 = the state (32 bytes, replaced), x11 = one
+                        // 64-byte block; both read before the state is written. See
+                        // SHA256_SYSCALL_NUMBER for the ABI and the operand rules.
+                        let state_addr = registers.read(10)?;
+                        let block_addr = registers.read(11)?;
+                        if !addr_limb_ok(state_addr, 31) || !addr_limb_ok(block_addr, 63) {
+                            return Err(ExecutionError::Sha256AddressOverflow);
+                        }
+                        if !state_addr.is_multiple_of(8) || !block_addr.is_multiple_of(8) {
+                            return Err(ExecutionError::Sha256Misaligned);
+                        }
+                        let mut block = [0u8; 64];
+                        for i in 0..8u64 {
+                            let dw = memory.load_doubleword(block_addr + 8 * i)?;
+                            block[8 * i as usize..8 * i as usize + 8]
+                                .copy_from_slice(&dw.to_le_bytes());
+                        }
+                        let mut state = [0u8; 32];
+                        for i in 0..4u64 {
+                            let dw = memory.load_doubleword(state_addr + 8 * i)?;
+                            state[8 * i as usize..8 * i as usize + 8]
+                                .copy_from_slice(&dw.to_le_bytes());
+                        }
+                        crate::sha256::compress(&mut state, &block);
+                        for i in 0..4u64 {
+                            let mut dw = [0u8; 8];
+                            dw.copy_from_slice(&state[8 * i as usize..8 * i as usize + 8]);
+                            memory.store_doubleword(state_addr + 8 * i, u64::from_le_bytes(dw))?;
+                        }
+                    }
                     SyscallNumbers::DmaMemcpy => {
                         // memcpy(dst = x10, src = x11, n = x12). Snapshot the input
                         // before writing, which also gives this ecall well-defined
@@ -1406,6 +1460,7 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         SyscallNumbers::Keccak256 => (keccak256_blocks(r(11)), r(10), None),
         SyscallNumbers::Blake3Absorb => (r(10), r(11), None),
         SyscallNumbers::Ecsm | SyscallNumbers::Ecrec | SyscallNumbers::Hint => (r(11), r(12), None),
+        SyscallNumbers::Sha256 => (r(10), r(11), None),
         SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => {
             let n = r(12);
             if n > DMA_MEMCPY_MAX_BYTES {
@@ -1600,6 +1655,10 @@ pub enum ExecutionError {
     EcrecParityOutOfRange(u64),
     #[error("ECREC operands must be 8-aligned")]
     EcrecMisaligned,
+    #[error("SHA256 operand range overflows the lower 32-bit limb")]
+    Sha256AddressOverflow,
+    #[error("SHA256 operands must be 8-aligned")]
+    Sha256Misaligned,
     #[error("DMA chunk has {0} bytes; maximum per ecall is {DMA_MEMCPY_MAX_BYTES}")]
     DmaChunkTooLarge(u64),
     #[error("DMA memset needs dst == src + {DMA_MEMSET_GAP}; got src {src:#x}, dst {dst:#x}")]

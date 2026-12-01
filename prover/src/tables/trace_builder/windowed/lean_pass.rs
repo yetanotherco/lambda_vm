@@ -490,6 +490,24 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         }
         regs.write(13, parity, ts + 1);
     }
+    // SHA-256 (`word_walk::sha256_call`): x10 and x11 read back at T, the
+    // block's eight words read at T, the state's four replaced at T + 1.
+    if op.ecall_sha256() {
+        let (state, block) = (regs.value(10), regs.value(11));
+        for (reg, value) in [(10u8, state), (11, block)] {
+            regs.write(reg, value, ts);
+        }
+        if words {
+            covering(memory, block, 64);
+            covering(memory, state, 32);
+        }
+        for i in 0..8u64 {
+            memory.access(block.wrapping_add(8 * i), 8, Some(ts));
+        }
+        for i in 0..4u64 {
+            memory.access(state.wrapping_add(8 * i), 8, Some(ts + 1));
+        }
+    }
     if op.ecall_hint() {
         let (id, input, out) = (regs.value(10), regs.value(11), regs.value(12));
         for (reg, value) in [(10u8, id), (11, input), (12, out)] {

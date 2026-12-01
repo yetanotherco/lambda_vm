@@ -3261,6 +3261,9 @@ fn page_table_columns(
     page_w::page_table_preprocessed_columns(page, configs)
 }
 
+/// The SHA-256 constant table's name in a block: its kind's only table.
+const SHA256_K_NAME: &str = "SHA256_K[0]";
+
 /// Table `table`'s route ([`route_for`]), held to the AIR
 /// ([`check_route_columns`]): the route checks exactly as many preprocessed
 /// columns as the table declares. A route that checked fewer would leave a
@@ -3376,6 +3379,9 @@ fn route_for(
     match air.name() {
         BITWISE_NAME => Ok(Route::Bitwise),
         KECCAK_RC_NAME | REGISTER_NAME => Ok(Route::ConstMle(columns)),
+        // SHA-256's round constants: one table a block at most (its cap), so
+        // its only name is the first.
+        SHA256_K_NAME => Ok(Route::ConstMle(columns)),
         DECODE_NAME => Err("DECODE is not prepared".to_string()),
         other => Err(format!(
             "table {table} ({other}) carries {} preprocessed columns and no route covers them",

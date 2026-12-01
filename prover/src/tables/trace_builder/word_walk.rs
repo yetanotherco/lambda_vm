@@ -13,8 +13,10 @@
 //!
 //! The chips' calls the format proves (the COPY chip's: memcpy and memmove,
 //! memset, the commit syscall) are COPY_W rows and MEMW_W rows
-//! ([`copy_call`]); any other ECALL but the halt is refused
-//! ([`refuse_syscall`]), as the verifier refuses every other chip's table.
+//! ([`copy_call`]); a SHA-256 compression is MEMW_W rows and one SHA256
+//! record ([`sha256_call`]); any other ECALL but the halt, keccak256 and
+//! ECREC is refused ([`refuse_syscall`]), as the verifier refuses every other
+//! chip's table.
 
 use super::super::bitwise::{BitwiseHistogram, BitwiseOperation};
 use super::super::copy::Functionality;
@@ -54,6 +56,9 @@ pub(crate) struct WordRows {
     pub(crate) memw: Vec<MemwWordRow>,
     /// COPY_W's rows.
     pub(crate) copy: Vec<CopyWordRow>,
+    /// The SHA-256 compressions' records (the SHA256 tables' calls), kept by
+    /// a walk that keeps the rest; their word accesses are `memw`'s.
+    pub(crate) sha256: Vec<crate::tables::sha256::Operation>,
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -119,6 +124,7 @@ impl WordRows {
             + vec_heap_bytes(&self.store2w)
             + vec_heap_bytes(&self.memw)
             + vec_heap_bytes(&self.copy)
+            + vec_heap_bytes(&self.sha256)
     }
 
     /// `other`'s rows after this one's, family by family.
@@ -131,6 +137,7 @@ impl WordRows {
         self.store2w.append(&mut other.store2w);
         self.memw.append(&mut other.memw);
         self.copy.append(&mut other.copy);
+        self.sha256.append(&mut other.sha256);
     }
 
     /// `parts`' rows one after another, family by family.
@@ -158,6 +165,7 @@ impl WordRows {
             store2w: Vec::with_capacity(lens[5]),
             memw: Vec::with_capacity(lens[6]),
             copy: Vec::with_capacity(lens[7]),
+            sha256: Vec::new(),
         }
     }
 
@@ -278,10 +286,11 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && !copy
         && !op.ecall_keccak256()
         && !op.ecall_ecrec()
+        && !op.ecall_sha256()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256 and ECREC yet: syscall {:#x} at timestamp {}; the default \
+             keccak256, ECREC and SHA-256 yet: syscall {:#x} at timestamp {}; the default \
              `prove-block` pipeline cannot prove this run. A HINT, ECSM, BLAKE3 or \
              Keccak permutation call proves with `prove-block --pipeline tree` \
              (split memory, its default); a Print call proves under no pipeline",
@@ -398,6 +407,99 @@ pub(super) fn copy_call(
     rows.memw.extend(memw);
     if rest {
         rows.copy.extend(call);
+    }
+    Ok(())
+}
+
+/// A SHA-256 compression call at `timestamp` (`state` from x10, `block` from
+/// x11, both 8-aligned: the executor refuses any other call) under the word
+/// memory format: the block's eight words read at `timestamp` and the
+/// state's four replaced at `timestamp + 1` by their compression, each one
+/// MEMW_W row (an access message, old to new), the words read from
+/// `memory_state` (their old timestamps the largest of their bytes') and the
+/// bytes stamped there; with `rest` its SHA256 record; the rows' lookups
+/// appended to `lookups`. A word the state lacks makes no row: the state is
+/// marked missing and the window is refused.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sha256_call(
+    timestamp: u64,
+    state: u64,
+    block: u64,
+    memory_state: &mut MemoryState,
+    rows: &mut WordRows,
+    rest: bool,
+    lookups: Option<&mut Vec<BitwiseOperation>>,
+) -> Result<(), Error> {
+    use super::super::memw_w::MessageKind;
+    use crate::tables::sha256::{MSG_WORDS, Operation, STATE_WORDS};
+    let refused = |why: String| Error::Prover(format!("SHA256: {why}"));
+    if !state.is_multiple_of(WORD_BYTES) || !block.is_multiple_of(WORD_BYTES) {
+        return Err(refused(format!(
+            "operands at {state:#x} and {block:#x}: the word memory format takes them by \
+             aligned words (the executor refuses this call)"
+        )));
+    }
+    let key = |base: u64, i: usize| base.wrapping_add(WORD_BYTES * i as u64);
+    let mut made = Vec::with_capacity(MSG_WORDS + STATE_WORDS);
+    let mut message = [0u8; 64];
+    for i in 0..MSG_WORDS {
+        let (word, old_ts) = read_word(memory_state, key(block, i));
+        if old_ts == ABSENT {
+            return Ok(());
+        }
+        message[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+        made.push(
+            MemwWordRow::new(
+                MessageKind::Access,
+                key(block, i),
+                timestamp,
+                old_ts,
+                word,
+                word,
+            )
+            .map_err(refused)?,
+        );
+        memory_state.write_bytes(key(block, i), word, WORD_BYTES as usize, timestamp);
+    }
+    let mut old = [(0u64, 0u64); STATE_WORDS];
+    let mut bytes = [0u8; 32];
+    for (i, slot) in old.iter_mut().enumerate() {
+        let (word, old_ts) = read_word(memory_state, key(state, i));
+        if old_ts == ABSENT {
+            return Ok(());
+        }
+        bytes[8 * i..8 * i + 8].copy_from_slice(&word.to_le_bytes());
+        *slot = (word, old_ts);
+    }
+    let op = Operation {
+        timestamp,
+        state_addr: state,
+        message_addr: block,
+        state: bytes,
+        message,
+    };
+    let out = op.result();
+    for (i, &(word, old_ts)) in old.iter().enumerate() {
+        let new = u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().expect("eight bytes"));
+        made.push(
+            MemwWordRow::new(
+                MessageKind::Access,
+                key(state, i),
+                timestamp + 1,
+                old_ts,
+                word,
+                new,
+            )
+            .map_err(refused)?,
+        );
+        memory_state.write_bytes(key(state, i), new, WORD_BYTES as usize, timestamp + 1);
+    }
+    if let Some(out) = lookups {
+        out.extend(made.iter().flat_map(MemwWordRow::bitwise_ops));
+    }
+    rows.memw.extend(made);
+    if rest {
+        rows.sha256.push(op);
     }
     Ok(())
 }

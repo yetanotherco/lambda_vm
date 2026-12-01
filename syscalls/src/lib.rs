@@ -14,4 +14,5 @@ mod memcmp_model;
 #[cfg(test)]
 mod memcpy_model;
 pub mod random;
+pub mod sha256;
 pub mod syscalls;

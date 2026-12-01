@@ -40,15 +40,19 @@ fn unchecked<T>(body: impl FnOnce() -> T) -> T {
     out
 }
 
-/// `statement` stating one table of 2^2 rows of each of `kinds` (in
-/// increasing order), after every other table (the format holds no
-/// LOCAL_BYTES table here), each a group of its own.
+/// `statement` stating one table of each of `kinds`, at 2^2 rows or its fixed
+/// height, after every other table. Each table has its own group.
 fn with_kinds(statement: &OwnedBlockStatement, kinds: &[CallTable]) -> OwnedBlockStatement {
     let mut stated = statement.clone();
     stated.call_tables = kinds.iter().map(|k| [k.id(), 1]).collect();
-    for _ in kinds {
+    for &kind in kinds {
         let at = stated.table_num_vars.len() as u32;
-        stated.table_num_vars.push(2);
+        let height = if kind == CallTable::Sha256K {
+            crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as u8
+        } else {
+            2
+        };
+        stated.table_num_vars.push(height);
         stated.groups.push(vec![at]);
     }
     stated
@@ -82,13 +86,19 @@ fn refusal<T>(result: Result<T, crate::Error>) -> String {
     }
 }
 
+const SHA256_KINDS: [CallTable; 4] = [
+    CallTable::Sha256,
+    CallTable::Sha256Round,
+    CallTable::Sha256Schedule,
+    CallTable::Sha256K,
+];
+
 /// ★ The kinds are the format's constants: ids 1 to 13 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
-/// other id is a kind; the list's word reads as its name; and no kind's table
-/// has landed in this build, so every kind is refused until its own wiring
-/// sets its caps.
+/// other id is a kind and the list's word reads as its name. Only the four
+/// SHA-256 kinds have caps and interactions.
 #[test]
-fn the_kinds_are_the_formats_constants_and_none_has_landed() {
+fn the_kinds_are_the_formats_constants() {
     let names = [
         "SHA256",
         "SHA256_ROUND",
@@ -109,10 +119,24 @@ fn the_kinds_are_the_formats_constants_and_none_has_landed() {
         assert_eq!(kind.id(), k as u64 + 1, "{name}");
         assert_eq!(kind.name(), name);
         assert_eq!(CallTable::from_id(kind.id()), Some(kind));
+        if SHA256_KINDS.contains(&kind) {
+            assert!(kind.landed(), "{name}");
+            continue;
+        }
         assert_eq!(kind.caps(), None, "{name} has not landed");
         assert!(!kind.landed(), "{name}");
         assert_eq!(bus_interactions_of(kind), 0, "{name}");
     }
+    assert_eq!(SHA256_KINDS.map(bus_interactions_of), [97, 29, 8, 1]);
+    assert_eq!(
+        SHA256_KINDS.map(|kind| kind.caps().map(|c| (c.max_tables, c.max_vars))),
+        [
+            Some((64, 17)),
+            Some((4096, 17)),
+            Some((4096, 17)),
+            Some((1, 6))
+        ]
+    );
     for id in [0u64, 14, 255, u64::MAX] {
         assert_eq!(CallTable::from_id(id), None, "{id}");
     }
@@ -128,14 +152,13 @@ fn the_kinds_are_the_formats_constants_and_none_has_landed() {
     );
 }
 
-/// ★ Every kind whose table has not landed is refused by name, each of the
-/// thirteen, alone and after a kind the mutant takes; the control mutant
-/// takes each (with the kinds a rule between kinds needs beside it).
+/// ★ Every unlanded kind is refused by name. The control mutant takes it
+/// with the kinds its relations require.
 #[test]
 fn a_kind_that_has_not_landed_is_refused_by_name() {
     let words = MemoryFormat::Words;
     assert_eq!(call_tables_under(words, &[]).expect("none"), vec![]);
-    for kind in CallTable::ALL {
+    for kind in CallTable::ALL.into_iter().filter(|kind| !kind.landed()) {
         let name = kind.name();
         let why =
             format!("the word memory format takes no {name} call yet: no {name} table, not 1");
@@ -242,9 +265,8 @@ fn a_count_over_its_kinds_cap_is_refused_by_name() {
 
 /// ★ Under the split and fused formats any stated list is refused by name, the
 /// mutant or not: the statement absorbs no call-table word there. An empty
-/// list reads as none. The refusal names the list's length, never its
-/// entries, so a long list makes no long message. (The other pipelines'
-/// statements have no list.)
+/// list reads as none. The refusal reports the list's length, so its size
+/// stays bounded even for a long list.
 #[test]
 fn a_list_under_another_format_is_refused_by_name() {
     for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
@@ -466,18 +488,15 @@ fn every_string_the_reader_takes_re_encodes_to_itself() {
     );
 }
 
-/// ★ The frame refuses a word statement stating any kind's table, by name, for
-/// each of the thirteen kinds; with the landed rule taken out (the control
-/// mutant: each kind's AIR a stand-in) the same statement, with the kinds a
-/// rule between kinds needs beside it, frames, so the rule is what refuses
-/// it. A split statement stating a call table is refused under the mutant
-/// too (the format absorbs no call-table word).
+/// ★ The frame refuses each unlanded kind by name. The control mutant frames
+/// the same statement using stand-in AIRs for unlanded kinds. The split
+/// format refuses call tables in both cases.
 #[test]
 fn the_frame_refuses_every_kind_until_its_table_lands() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     frame_of(&chip_free, &format).expect("the call-free statement frames");
-    for kind in CallTable::ALL {
+    for kind in CallTable::ALL.into_iter().filter(|kind| !kind.landed()) {
         let name = kind.name();
         let kinds = with_partners(kind);
         let stated = with_kinds(&chip_free, &kinds);

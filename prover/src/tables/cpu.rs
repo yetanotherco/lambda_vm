@@ -548,6 +548,13 @@ impl<'a> CpuOp<'a> {
         self.ecall_of(executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER)
     }
 
+    /// Whether this ECALL is a SHA-256 compression syscall. Its operands (x10,
+    /// x11) are recovered from the register state in the trace builder.
+    #[inline]
+    pub fn ecall_sha256(&self) -> bool {
+        self.ecall_of(executor::vm::instruction::execution::SHA256_SYSCALL_NUMBER)
+    }
+
     /// Whether this ECALL is a non-constraining Hint syscall. The hint operand
     /// addresses (x10/x11/x12) are recovered from the register state in the
     /// trace builder, exactly like ECSM.

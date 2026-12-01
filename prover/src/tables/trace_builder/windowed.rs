@@ -4104,6 +4104,7 @@ struct WordTails {
     store2w: Tail<mem_store2w::Store2WRow>,
     memw: Tail<memw_w::MemwWordRow>,
     copy: Vec<crate::tables::copy_w::CopyWordRow>,
+    sha256: Vec<crate::tables::sha256::Operation>,
 }
 
 impl WordTails {
@@ -4118,6 +4119,7 @@ impl WordTails {
             store2w,
             memw,
             mut copy,
+            mut sha256,
         } = rows;
         self.load8.push(load8);
         self.store8.push(store8);
@@ -4127,6 +4129,7 @@ impl WordTails {
         self.store2w.push(store2w);
         self.memw.push(memw);
         self.copy.append(&mut copy);
+        self.sha256.append(&mut sha256);
     }
 
     /// The rows not handed out, one list a family: the finish's.
@@ -4175,6 +4178,7 @@ impl WordTails {
             store2w,
             memw,
             copy: self.copy,
+            sha256: self.sha256,
         }
     }
 

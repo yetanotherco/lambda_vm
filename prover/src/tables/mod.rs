@@ -90,6 +90,13 @@ mod page_run_tests;
 pub mod page_w;
 pub mod register;
 pub mod register_residual;
+pub mod sha256;
+pub mod sha256_common;
+pub mod sha256_k;
+pub mod sha256_round;
+pub mod sha256_schedule;
+#[cfg(test)]
+mod sha256_tests;
 pub mod shift;
 pub mod store;
 pub mod trace_builder;

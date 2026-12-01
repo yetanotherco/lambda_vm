@@ -1,0 +1,1591 @@
+//! ★ SHA256 (`tables::sha256`) and its round, schedule and constant tables on
+//! hand-built traces with no proof, on the word format's bench
+//! (`tables::word_memory_tests`): the pages, MEMW_W, the four SHA-256 tables,
+//! a stand-in CPU (its calls the verifier's) and a stand-in register file
+//! (its values the verifier's).
+//!
+//! An honest call, chained calls and overlapping operands are accepted. Each
+//! forgery is a malicious prover's edit of an honest bench; each one a check
+//! refuses also runs with that one check taken out (a mutant), and is then
+//! accepted, so the check is what refuses it.
+//!
+//! The bench answers `BYTE_ALU` lookups (AND and XOR) and the range checks by
+//! value, as BITWISE's preprocessed rows do; every other bus must balance.
+
+use std::collections::HashMap;
+
+use stark::lookup::{BusInteraction, BusValue, Multiplicity};
+
+use super::gpack::TraceForm;
+use super::memw_w::{self, MemwWordConstraints, MemwWordRow, MessageKind, cols as mw};
+use super::page::{DEFAULT_PAGE_SIZE, PageConfig};
+use super::page_w::{self, FinalWordMap, FinalWordState, cols as pw};
+use super::sha256::{self, Operation};
+use super::types::{BusId, FE, alu_op};
+use super::word_memory::{WORD_BYTES, column};
+use super::word_memory_tests::{
+    Bench, P, Piece, Table, Verdict, census_table, constraint_values, multiplicity, page_name,
+    page_piece, sha256_constraints as core_constraints, table, verdict,
+};
+use super::{sha256_k, sha256_round, sha256_schedule};
+use executor::vm::instruction::execution::SHA256_SYSCALL_NUMBER;
+
+// ---- the tables' constraints, honest and mutant ----
+
+/// The core's constraints with indices `range` taken out.
+fn core_without(row: &[FE], range: std::ops::Range<usize>) -> Vec<FE> {
+    let mut v = core_constraints(row);
+    for k in range {
+        v[k] = FE::zero();
+    }
+    v
+}
+
+/// Mutant: the eight carries' bit checks taken out.
+fn core_without_carry_bits(row: &[FE]) -> Vec<FE> {
+    core_without(row, 0..8)
+}
+
+/// Mutant: `MU`'s bit check taken out.
+fn core_without_mu_bit(row: &[FE]) -> Vec<FE> {
+    core_without(row, 8..9)
+}
+
+/// Mutant: the eight feed-forward identities taken out.
+fn core_without_feed_forward(row: &[FE]) -> Vec<FE> {
+    core_without(row, 9..17)
+}
+
+fn round_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&sha256_round::Constraints, row)
+}
+
+fn schedule_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&sha256_schedule::Constraints, row)
+}
+
+fn memw_w_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&MemwWordConstraints, row)
+}
+
+// ---- memory and calls ----
+
+const TS: u64 = 40;
+/// The data page: its bytes are [`data`].
+const DATA: u64 = 0x40000;
+/// The stack page's base: its low address word ends at `2^32`.
+const STACK: u64 = 0xFFFF_FFFF_FFFC_0000;
+const STATE: u64 = DATA + 0x100;
+const BLOCK: u64 = DATA + 0x200;
+
+fn data() -> Vec<u8> {
+    (0..4096u32).map(|i| (i * 37 + 11) as u8).collect()
+}
+
+fn pages() -> Vec<PageConfig> {
+    pages_with(data())
+}
+
+/// The bench's pages with `data` as the data page's bytes.
+fn pages_with(data: Vec<u8>) -> Vec<PageConfig> {
+    vec![
+        PageConfig::zero_init(0),
+        PageConfig::with_data(DATA, data),
+        PageConfig::zero_init(STACK),
+    ]
+}
+
+/// The page holding `address`, if any.
+fn page_of(pages: &[PageConfig], address: u64) -> Option<&PageConfig> {
+    pages.iter().find(|p| {
+        address
+            .checked_sub(p.page_base)
+            .is_some_and(|d| d < DEFAULT_PAGE_SIZE as u64)
+    })
+}
+
+/// A call as the verifier's stand-ins know it: its timestamp and the two
+/// registers' values.
+#[derive(Clone, Copy, Debug)]
+struct Call {
+    ts: u64,
+    state: u64,
+    block: u64,
+}
+
+/// Memory's bytes before any call, then as `ops` leave them.
+struct Memory {
+    written: HashMap<u64, u8>,
+    data: Vec<u8>,
+}
+
+impl Memory {
+    fn new() -> Self {
+        Self::with(data())
+    }
+
+    fn with(data: Vec<u8>) -> Self {
+        Self {
+            written: HashMap::new(),
+            data,
+        }
+    }
+
+    fn byte(&self, address: u64) -> u8 {
+        if let Some(&b) = self.written.get(&address) {
+            return b;
+        }
+        match address.checked_sub(DATA) {
+            Some(d) if d < self.data.len() as u64 => self.data[d as usize],
+            _ => 0,
+        }
+    }
+
+    fn bytes<const N: usize>(&self, address: u64) -> [u8; N] {
+        std::array::from_fn(|i| self.byte(address.wrapping_add(i as u64)))
+    }
+
+    /// The honest operation of `call` on this memory, its result then
+    /// written.
+    fn run(&mut self, call: Call) -> Operation {
+        let op = Operation {
+            timestamp: call.ts,
+            state_addr: call.state,
+            message_addr: call.block,
+            state: self.bytes(call.state),
+            message: self.bytes(call.block),
+        };
+        for (i, b) in op.result().into_iter().enumerate() {
+            self.written.insert(call.state + i as u64, b);
+        }
+        op
+    }
+}
+
+fn honest_ops(calls: &[Call]) -> Vec<Operation> {
+    let mut m = Memory::new();
+    calls.iter().map(|&c| m.run(c)).collect()
+}
+
+/// The four SHA-256 tables of a bench, as a forger may edit them.
+#[derive(Clone)]
+struct Tables {
+    core: Table,
+    round: Table,
+    schedule: Table,
+    k: Table,
+}
+
+fn tables_of(ops: &[Operation]) -> Tables {
+    Tables {
+        core: sha256::generate(ops),
+        round: sha256_round::generate(ops),
+        schedule: sha256_schedule::generate(ops),
+        k: sha256_k::generate(ops.len()),
+    }
+}
+
+/// A message on `MemWordMsg`: `(kind, key_lo, key_hi, timestamp, old, new)`
+/// (a write's old is memory's).
+type Message = (MessageKind, u64, u64, u64, u64, u64);
+
+/// The word messages `interactions` send from every row of `core`.
+fn messages(core: &Table, interactions: &[BusInteraction]) -> Vec<Message> {
+    let mut out = Vec::new();
+    for r in 0..core.num_rows() {
+        let g = |c: usize| *core.get_main(r, c);
+        for bi in interactions {
+            if bi.bus_id != u64::from(BusId::MemWordMsg)
+                || multiplicity(&bi.multiplicity, &g) == FE::zero()
+            {
+                continue;
+            }
+            let v: Vec<u64> = bi
+                .values
+                .iter()
+                .flat_map(|v| v.combine_from(g))
+                .map(|x: FE| x.canonical_u64())
+                .collect();
+            let word = |lo: u64, hi: u64| lo | hi << 32;
+            out.push(if v[0] == 1 {
+                (MessageKind::Write, v[1], v[2], v[3], 0, word(v[4], v[5]))
+            } else {
+                (
+                    MessageKind::Access,
+                    v[1],
+                    v[2],
+                    v[3],
+                    word(v[4], v[5]),
+                    word(v[6], v[7]),
+                )
+            });
+        }
+    }
+    out
+}
+
+/// `(STEP_0, STEP_1)` of `timestamp − old_timestamp − 1` as field elements:
+/// the limbs when it is a step, else the field value in the low limb.
+fn step_columns(old_ts: u64, ts: u64) -> (FE, FE) {
+    if old_ts < ts && ts - old_ts - 1 < 1 << 32 {
+        let s = ts - old_ts - 1;
+        (FE::from(s & 0xFFFF), FE::from(s >> 16))
+    } else {
+        (FE::from(ts) - FE::from(old_ts) - FE::one(), FE::zero())
+    }
+}
+
+/// The bench of `tables` against `calls`, the core sending `interactions`
+/// and checked by `constraints`: the core's word messages replayed on the
+/// pages (a key that is not an aligned word of a page starts from the
+/// message's own old word at 0), PAGE_W's finals, the CPU's calls and the
+/// register file's reads of x10 and x11 at each call's timestamp.
+fn bench_of(
+    calls: &[Call],
+    tables: Tables,
+    interactions: Vec<BusInteraction>,
+    constraints: fn(&[FE]) -> Vec<FE>,
+) -> Bench {
+    bench_on(data(), calls, tables, interactions, constraints)
+}
+
+/// [`bench_of`] with `data` as the data page's bytes.
+fn bench_on(
+    data: Vec<u8>,
+    calls: &[Call],
+    tables: Tables,
+    interactions: Vec<BusInteraction>,
+    constraints: fn(&[FE]) -> Vec<FE>,
+) -> Bench {
+    let pages = pages_with(data);
+    let mut msgs = messages(&tables.core, &interactions);
+    msgs.sort_by_key(|m| m.3);
+    let mut state: HashMap<(u64, u64), (u64, u64)> = HashMap::new();
+    let mut rows = Vec::new();
+    let mut keys = Vec::new();
+    for (kind, lo, hi, ts, old, new) in msgs {
+        let address = (lo < 1 << 32).then_some(lo | hi << 32);
+        let minted =
+            address.filter(|a| a.is_multiple_of(WORD_BYTES) && page_of(&pages, *a).is_some());
+        let (cur, cur_ts) = *state.entry((lo, hi)).or_insert_with(|| match minted {
+            Some(a) => {
+                let page = page_of(&pages, a).expect("a page");
+                (
+                    page_w::init_word(page, ((a - page.page_base) / WORD_BYTES) as usize),
+                    0,
+                )
+            }
+            None => (old, 0),
+        });
+        let old = if kind == MessageKind::Write { cur } else { old };
+        let row = MemwWordRow::new(kind, 0, ts.max(1), ts.max(1) - 1, old, new)
+            .expect("a placeholder access");
+        rows.push(row);
+        keys.push((lo, hi, step_columns(cur_ts, ts), ts));
+        state.insert((lo, hi), (new, ts));
+    }
+    let finals: FinalWordMap = state
+        .into_iter()
+        .filter_map(|((lo, hi), (value, timestamp))| {
+            let a = (lo < 1 << 32).then_some(lo | hi << 32)?;
+            (a.is_multiple_of(WORD_BYTES) && page_of(&pages, a).is_some())
+                .then_some((a, FinalWordState { timestamp, value }))
+        })
+        .collect();
+    let mut pieces: Vec<Piece> = pages.iter().map(|c| page_piece(c, &finals)).collect();
+    let mut trace = memw_w::generate_memw_w_trace_segments_as(&[&rows], TraceForm::Wide);
+    for (i, &(lo, hi, (s0, s1), ts)) in keys.iter().enumerate() {
+        trace.main_table.set(i, mw::ADDRESS_LO, FE::from(lo));
+        trace.main_table.set(i, mw::ADDRESS_HI, FE::from(hi));
+        trace.main_table.set(i, mw::TIMESTAMP, FE::from(ts));
+        trace.main_table.set(i, mw::STEP_0, s0);
+        trace.main_table.set(i, mw::STEP_1, s1);
+    }
+    pieces.push(Piece {
+        name: "MEMW_W".into(),
+        interactions: memw_w::bus_interactions(),
+        trace,
+        preprocessed: Vec::new(),
+        constraints: Some(memw_w_constraints),
+    });
+    pieces.push(Piece {
+        name: sha256::NAME.into(),
+        interactions,
+        trace: tables.core,
+        preprocessed: Vec::new(),
+        constraints: Some(constraints),
+    });
+    pieces.push(Piece {
+        name: sha256::ROUND_NAME.into(),
+        interactions: sha256_round::bus_interactions(),
+        trace: tables.round,
+        preprocessed: Vec::new(),
+        constraints: Some(round_constraints),
+    });
+    pieces.push(Piece {
+        name: sha256::SCHEDULE_NAME.into(),
+        interactions: sha256_schedule::bus_interactions(),
+        trace: tables.schedule,
+        preprocessed: Vec::new(),
+        constraints: Some(schedule_constraints),
+    });
+    pieces.push(Piece {
+        name: sha256_k::NAME.into(),
+        interactions: sha256_k::bus_interactions(),
+        trace: tables.k,
+        preprocessed: sha256_k::preprocessed_columns(),
+        constraints: None,
+    });
+    pieces.push(cpu_piece(calls));
+    pieces.push(regs_piece(calls));
+    Bench { pieces }
+}
+
+mod cpu {
+    pub const TS: usize = 0;
+    pub const MU: usize = 1;
+    pub const NUM_COLUMNS: usize = 2;
+}
+
+mod regs {
+    pub const REG2: usize = 0;
+    pub const LO: usize = 1;
+    pub const HI: usize = 2;
+    pub const TS: usize = 3;
+    pub const MU: usize = 4;
+    pub const NUM_COLUMNS: usize = 5;
+}
+
+/// A table whose first `kept` columns are the verifier's.
+fn truth_piece(name: &str, interactions: Vec<BusInteraction>, trace: Table, kept: usize) -> Piece {
+    let preprocessed = (0..kept)
+        .map(|c| {
+            (0..trace.num_rows())
+                .map(|r| *trace.get_main(r, c))
+                .collect()
+        })
+        .collect();
+    Piece {
+        name: name.into(),
+        interactions,
+        trace,
+        preprocessed,
+        constraints: None,
+    }
+}
+
+/// The CPU's ECALLs: one SHA-256 call at each call's timestamp.
+fn cpu_piece(calls: &[Call]) -> Piece {
+    let t = table(calls.len(), cpu::NUM_COLUMNS, |t, row| {
+        t.main_table.set(row, cpu::TS, FE::from(calls[row].ts));
+        t.main_table.set(row, cpu::MU, FE::one());
+    });
+    truth_piece(
+        "CPU",
+        vec![BusInteraction::sender(
+            BusId::Ecall,
+            Multiplicity::Column(cpu::MU),
+            vec![
+                column(cpu::TS),
+                BusValue::constant(0),
+                BusValue::constant(SHA256_SYSCALL_NUMBER & 0xFFFF_FFFF),
+                BusValue::constant(SHA256_SYSCALL_NUMBER >> 32),
+            ],
+        )],
+        t,
+        cpu::NUM_COLUMNS,
+    )
+}
+
+/// The register file's answers: x10 and x11 at each call's timestamp, their
+/// values the verifier's (only the multiplicity is the prover's).
+fn regs_piece(calls: &[Call]) -> Piece {
+    let reads: Vec<(u64, u64, u64)> = calls
+        .iter()
+        .flat_map(|c| [(10, c.state, c.ts), (11, c.block, c.ts)])
+        .collect();
+    let t = table(reads.len(), regs::NUM_COLUMNS, |t, row| {
+        let (reg, value, ts) = reads[row];
+        t.main_table.set(row, regs::REG2, FE::from(2 * reg));
+        t.main_table
+            .set(row, regs::LO, FE::from(value & 0xFFFF_FFFF));
+        t.main_table.set(row, regs::HI, FE::from(value >> 32));
+        t.main_table.set(row, regs::TS, FE::from(ts));
+        t.main_table.set(row, regs::MU, FE::one());
+    });
+    let zeros = || std::iter::repeat_n(BusValue::constant(0), 6);
+    let mut tuple = vec![column(regs::LO), column(regs::HI)];
+    tuple.extend(zeros());
+    tuple.extend([
+        BusValue::constant(1),
+        column(regs::REG2),
+        BusValue::constant(0),
+        column(regs::LO),
+        column(regs::HI),
+    ]);
+    tuple.extend(zeros());
+    tuple.extend([
+        column(regs::TS),
+        BusValue::constant(0),
+        BusValue::constant(1),
+        BusValue::constant(0),
+        BusValue::constant(0),
+    ]);
+    truth_piece(
+        "REGS",
+        vec![BusInteraction::receiver(
+            BusId::Memw,
+            Multiplicity::Column(regs::MU),
+            tuple,
+        )],
+        t,
+        regs::MU,
+    )
+}
+
+/// The bench's verdict, `BYTE_ALU` AND lookups answered by value too (the
+/// shared bench answers XOR only).
+fn judge(bench: &Bench) -> Verdict {
+    let mut v = verdict(bench);
+    v.unanswered.retain(|(bus, tuple)| {
+        let at = |i: usize| tuple.get(i).copied().unwrap_or(0);
+        let and = *bus == u64::from(BusId::ByteAlu)
+            && tuple.len() <= 4
+            && at(0) == u64::from(alu_op::AND)
+            && at(1) < 256
+            && at(2) < 256
+            && at(3) == at(1) & at(2);
+        !and
+    });
+    v
+}
+
+fn honest_bench(calls: &[Call]) -> Bench {
+    bench_of(
+        calls,
+        tables_of(&honest_ops(calls)),
+        sha256::bus_interactions(),
+        core_constraints,
+    )
+}
+
+const ONE: Call = Call {
+    ts: TS,
+    state: STATE,
+    block: BLOCK,
+};
+
+/// Memory's word at `address` as the bench leaves it: the page's final.
+fn final_word(b: &Bench, address: u64) -> u64 {
+    let page = page_of(&pages(), address).expect("a page").page_base;
+    let row = ((address - page) / WORD_BYTES) as usize;
+    let name = page_name(page);
+    let lo = b.get(&name, row, pw::FINI_LO).canonical_u64();
+    let hi = b.get(&name, row, pw::FINI_HI).canonical_u64();
+    lo | hi << 32
+}
+
+/// The state's 32 bytes as the bench leaves them at `address`.
+fn final_state(b: &Bench, address: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    for i in 0..4 {
+        out[8 * i..8 * i + 8].copy_from_slice(&final_word(b, address + 8 * i as u64).to_le_bytes());
+    }
+    out
+}
+
+/// The core's interactions without those `drop` picks out.
+fn core_interactions_without(drop: impl Fn(usize, &BusInteraction) -> bool) -> Vec<BusInteraction> {
+    sha256::bus_interactions()
+        .into_iter()
+        .enumerate()
+        .filter(|(i, bi)| !drop(*i, bi))
+        .map(|(_, bi)| bi)
+        .collect()
+}
+
+/// Whether `bi` is an `ARE_BYTES` pair on two of the columns `start..start+n`.
+fn pair_on(bi: &BusInteraction, start: usize, n: usize) -> bool {
+    bi.bus_id == u64::from(BusId::AreBytes)
+        && bi.values.len() == 2
+        && (start..start + n).any(|c| bi.values[0] == column(c))
+}
+
+fn set(t: &mut Table, row: usize, col: usize, v: FE) {
+    t.main_table.set(row, col, v);
+}
+
+fn get(t: &Table, row: usize, col: usize) -> FE {
+    *t.get_main(row, col)
+}
+
+fn add(t: &mut Table, row: usize, col: usize, k: u64) {
+    let v = get(t, row, col) + FE::from(k);
+    set(t, row, col, v);
+}
+
+const TWO_32: u64 = 1 << 32;
+
+// ---- honest benches ----
+
+/// ★ One call at aligned operands is accepted: its 12 word messages (the
+/// block's eight reads at `T`, the state's four replacements at `T + 1`)
+/// balance against MEMW_W and the pages, its 128 bytes are checked, its
+/// registers answered, its rounds and schedule chained; memory ends holding
+/// the compression.
+#[test]
+fn an_aligned_sha256_call_is_accepted() {
+    let b = honest_bench(&[ONE]);
+    let v = judge(&b);
+    assert!(v.accepted(), "{v:?}");
+    let messages = (0..b.piece("MEMW_W").trace.num_rows())
+        .filter(|&r| {
+            b.get("MEMW_W", r, mw::MU_WRITE) != FE::zero()
+                || b.get("MEMW_W", r, mw::MU_ACCESS) != FE::zero()
+        })
+        .count();
+    assert_eq!(messages, 12);
+    let op = &honest_ops(&[ONE])[0];
+    assert_eq!(final_state(&b, STATE), op.result());
+}
+
+/// ★ A one-block message hashed through the bench (the IV at the state, the
+/// padded block at the block, both in memory) ends with `sha2`'s digest in
+/// memory.
+#[test]
+fn a_one_block_hash_through_the_bench_is_sha2s() {
+    use sha2::Digest;
+    let message = b"the quick brown fox jumps over the lazy dog";
+    let mut block = [0u8; 64];
+    block[..message.len()].copy_from_slice(message);
+    block[message.len()] = 0x80;
+    block[56..].copy_from_slice(&((message.len() as u64) * 8).to_be_bytes());
+    let mut iv = [0u8; 32];
+    for (i, w) in executor::sha256::IV.iter().enumerate() {
+        iv[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    let mut bytes = data();
+    bytes[(STATE - DATA) as usize..][..32].copy_from_slice(&iv);
+    bytes[(BLOCK - DATA) as usize..][..64].copy_from_slice(&block);
+    let op = Memory::with(bytes.clone()).run(ONE);
+    let b = bench_on(
+        bytes,
+        &[ONE],
+        tables_of(std::slice::from_ref(&op)),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(v.accepted(), "{v:?}");
+    let digest: [u8; 32] = sha2::Sha256::digest(message).into();
+    assert_eq!(final_state(&b, STATE), digest);
+}
+
+/// ★ Two calls chained (a two-block message: the second call's state is the
+/// first's result, its timestamp the next ECALL's) and two calls whose
+/// operands overlap (the block is the state; the block's last four words are
+/// the state) are each accepted.
+#[test]
+fn chained_calls_and_overlapping_operands_are_accepted() {
+    let chained = [
+        ONE,
+        Call {
+            ts: TS + 4,
+            state: STATE,
+            block: BLOCK + 64,
+        },
+    ];
+    let b = honest_bench(&chained);
+    let v = judge(&b);
+    assert!(v.accepted(), "chained: {v:?}");
+    let ops = honest_ops(&chained);
+    assert_eq!(ops[1].state, ops[0].result());
+    assert_eq!(final_state(&b, STATE), ops[1].result());
+
+    for block in [STATE, STATE - 32] {
+        let call = Call {
+            ts: TS,
+            state: STATE,
+            block,
+        };
+        let b = honest_bench(&[call]);
+        let v = judge(&b);
+        assert!(v.accepted(), "block at {block:#x}: {v:?}");
+        let op = &honest_ops(&[call])[0];
+        assert_eq!(final_state(&b, STATE), op.result(), "block at {block:#x}");
+    }
+}
+
+/// ★ The census of the word format's set takes SHA256's interactions: every
+/// word a message carries is a sum of checked bytes, every written half
+/// fixed.
+#[test]
+fn the_word_format_census_takes_sha256() {
+    census_table("SHA256[0]", &sha256::bus_interactions(), 0).unwrap_or_else(|e| panic!("{e}"));
+}
+
+// ---- forgeries on the core row ----
+
+/// ★ A result that is not the compression (one output byte off, memory
+/// written with it) breaks the feed-forward identity of its word and
+/// nothing else. Mutant: the eight identities taken out, accepted.
+#[test]
+fn a_forged_result_breaks_the_feed_forward() {
+    let ops = honest_ops(&[ONE]);
+    let mut t = tables_of(&ops);
+    let byte = get(&t.core, 0, sha256::OUT + 2).canonical_u64();
+    set(&mut t.core, 0, sha256::OUT + 2, FE::from(byte ^ 1));
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(v.broken, vec![(sha256::NAME.to_string(), 0, 9)], "{v:?}");
+    assert_ne!(final_state(&b, STATE), ops[0].result());
+
+    let b = bench_of(
+        &[ONE],
+        t,
+        sha256::bus_interactions(),
+        core_without_feed_forward,
+    );
+    let v = judge(&b);
+    assert!(v.accepted(), "mutant: {v:?}");
+}
+
+/// ★ A carry that is no bit lets any result through the feed-forward: the
+/// result one above the true word, the carry the field element that
+/// balances the identity. Refused by the carry's bit check alone. Mutant:
+/// the carries' bit checks taken out, accepted.
+#[test]
+fn a_carry_that_is_no_bit_forges_a_result() {
+    let ops = honest_ops(&[ONE]);
+    let mut t = tables_of(&ops);
+    let i = (0..8)
+        .find(|&i| get(&t.core, 0, sha256::OUT + 4 * i + 3).canonical_u64() < 255)
+        .expect("a word whose low byte is not 255");
+    add(&mut t.core, 0, sha256::OUT + 4 * i + 3, 1);
+    let be = |t: &Table, c: usize| {
+        (0..4).fold(FE::zero(), |acc, j| {
+            acc + get(t, 0, c + j) * FE::from(1u64 << (8 * (3 - j)))
+        })
+    };
+    let carry = (be(&t.core, sha256::H + 4 * i) + get(&t.core, 0, sha256::LAST + i)
+        - be(&t.core, sha256::OUT + 4 * i))
+        * FE::from(TWO_32).inv().expect("2^32 is invertible");
+    set(&mut t.core, 0, sha256::CARRY + i, carry);
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(v.broken, vec![(sha256::NAME.to_string(), 0, i)], "{v:?}");
+    assert_ne!(final_state(&b, STATE), ops[0].result());
+
+    let b = bench_of(
+        &[ONE],
+        t,
+        sha256::bus_interactions(),
+        core_without_carry_bits,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+}
+
+/// ★ `MU` that is no bit: the call's row twice, at multiplicities 2 and
+/// −1, nets one call and balances every bus; the bit check refuses both
+/// rows. Mutant: the check taken out, accepted. (No wrong result was found
+/// this way: every partner of the row counts its tokens at bits, so the two
+/// rows must agree; the check keeps the trace canonical.)
+#[test]
+fn mu_that_is_no_bit_is_refused() {
+    let ops = honest_ops(&[ONE]);
+    let honest = honest_bench(&[ONE]);
+    let mut doubled = sha256::generate(&[ops[0].clone(), ops[0].clone()]);
+    set(&mut doubled, 0, sha256::MU, FE::from(2u64));
+    set(&mut doubled, 1, sha256::MU, FE::zero() - FE::one());
+    let mut b = honest.clone();
+    b.piece_mut(sha256::NAME).trace = doubled;
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(
+        v.broken,
+        vec![
+            (sha256::NAME.to_string(), 0, 8),
+            (sha256::NAME.to_string(), 1, 8)
+        ],
+        "{v:?}"
+    );
+    b.piece_mut(sha256::NAME).constraints = Some(core_without_mu_bit);
+    assert!(judge(&b).accepted(), "mutant");
+}
+
+/// ★ A pointer that is not the register's: the forger compresses the 32
+/// bytes 64 past the state x10 names (and writes there), or a block 64 past
+/// the one x11 names. Refused on the register reads alone. Mutant: that
+/// register's read taken out (the register file's answer left unused),
+/// accepted.
+#[test]
+fn a_pointer_that_is_not_its_register_is_refused() {
+    for (register, forged) in [
+        (
+            10u64,
+            Call {
+                ts: TS,
+                state: STATE + 64,
+                block: BLOCK,
+            },
+        ),
+        (
+            11,
+            Call {
+                ts: TS,
+                state: STATE,
+                block: BLOCK + 64,
+            },
+        ),
+    ] {
+        let t = tables_of(&honest_ops(&[forged]));
+        let b = bench_of(
+            &[ONE],
+            t.clone(),
+            sha256::bus_interactions(),
+            core_constraints,
+        );
+        let v = judge(&b);
+        assert!(v.refused_only_on(BusId::Memw), "x{register}: {v:?}");
+
+        let read = sha256::bus_interactions()
+            .iter()
+            .position(|bi| {
+                bi.bus_id == u64::from(BusId::Memw)
+                    && bi.values[9] == BusValue::constant(2 * register)
+            })
+            .expect("the register read");
+        let mut b = bench_of(
+            &[ONE],
+            t,
+            core_interactions_without(|i, _| i == read),
+            core_constraints,
+        );
+        let row = if register == 10 { 0 } else { 1 };
+        b.set("REGS", row, regs::MU, FE::zero());
+        let v = judge(&b);
+        assert!(v.accepted(), "x{register} mutant: {v:?}");
+    }
+}
+
+/// ★ A compression no ECALL made (the CPU calls nothing at its timestamp;
+/// the registers hold its pointers): refused on the `Ecall` bus alone.
+/// Mutant: the core's ECALL receive taken out, accepted.
+#[test]
+fn a_compression_without_its_call_is_refused() {
+    let t = tables_of(&honest_ops(&[ONE]));
+    let mut b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    b.set("CPU", 0, cpu::MU, FE::zero());
+    b.piece_mut("CPU").preprocessed.clear();
+    let v = judge(&b);
+    assert!(v.refused_only_on(BusId::Ecall), "{v:?}");
+
+    let mut b = bench_of(
+        &[ONE],
+        t,
+        core_interactions_without(|_, bi| bi.bus_id == u64::from(BusId::Ecall)),
+        core_constraints,
+    );
+    b.set("CPU", 0, cpu::MU, FE::zero());
+    b.piece_mut("CPU").preprocessed.clear();
+    assert!(judge(&b).accepted(), "mutant");
+}
+
+/// ★ A block that is not memory's (one byte flipped, the rounds and the
+/// schedule the forged block's): refused on the word bus alone. Mutant: the
+/// block's eight reads taken out, accepted.
+#[test]
+fn a_block_that_is_not_memorys_is_refused() {
+    let mut ops = honest_ops(&[ONE]);
+    ops[0].message[5] ^= 1;
+    let t = tables_of(&ops);
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(v.refused_only_on(BusId::MemWord), "{v:?}");
+
+    let reads = |_: usize, bi: &BusInteraction| {
+        bi.bus_id == u64::from(BusId::MemWordMsg) && bi.values[3] == column(sha256::TS)
+    };
+    assert_eq!(
+        sha256::bus_interactions()
+            .iter()
+            .enumerate()
+            .filter(|(i, bi)| reads(*i, bi))
+            .count(),
+        8
+    );
+    let b = bench_of(
+        &[ONE],
+        t,
+        core_interactions_without(reads),
+        core_constraints,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+}
+
+/// ★ A state that is not memory's (one byte flipped, the rounds the forged
+/// state's): refused on the word bus alone. Mutant: the state's four
+/// accesses taken out (nothing then writes the result either), accepted.
+#[test]
+fn a_state_that_is_not_memorys_is_refused() {
+    let mut ops = honest_ops(&[ONE]);
+    ops[0].state[5] ^= 1;
+    let t = tables_of(&ops);
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(v.refused_only_on(BusId::MemWord), "{v:?}");
+
+    let accesses = |_: usize, bi: &BusInteraction| {
+        bi.bus_id == u64::from(BusId::MemWordMsg) && bi.values[3] != column(sha256::TS)
+    };
+    let b = bench_of(
+        &[ONE],
+        t,
+        core_interactions_without(accesses),
+        core_constraints,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+}
+
+/// ★ A block byte held as `256 + b`, its neighbour as `b' − 1`: the word
+/// message carries memory's word (the little-endian sum is unchanged) while
+/// the big-endian word the rounds and the schedule take is `2^32 − 2^16`
+/// higher, which their carries absorb, so the call compresses a block whose
+/// first word is `2^16` lower than memory's. Refused by that byte pair's
+/// `ARE_BYTES` alone. Mutant: the block's byte pairs taken out, accepted,
+/// with a wrong result in memory.
+#[test]
+fn a_block_byte_that_is_no_byte_forges_the_block() {
+    let honest = honest_ops(&[ONE]);
+    let (b0, b1) = (honest[0].message[0], honest[0].message[1]);
+    assert!(b1 >= 1, "the forgery borrows from byte 1");
+    let mut eff = honest.clone();
+    eff[0].message[1] = b1 - 1;
+    let mut t = tables_of(&eff);
+    set(&mut t.core, 0, sha256::M, FE::from(u64::from(b0) + 256));
+    // Round 0 and schedule row 16 take word 0 as 2^32 more than the
+    // effective block's; their carries absorb it.
+    add(&mut t.round, 0, sha256_round::W, TWO_32);
+    add(&mut t.round, 0, sha256_round::CARRY_A, 1);
+    add(&mut t.round, 0, sha256_round::CARRY_E, 1);
+    add(&mut t.schedule, 0, sha256_schedule::BACK16, TWO_32);
+    add(&mut t.schedule, 0, sha256_schedule::CARRY, 1);
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(
+        v.unanswered,
+        vec![(
+            u64::from(BusId::AreBytes),
+            vec![u64::from(b0) + 256, u64::from(b1) - 1]
+        )],
+        "{v:?}"
+    );
+
+    let b = bench_of(
+        &[ONE],
+        t,
+        core_interactions_without(|_, bi| pair_on(bi, sha256::M, 64)),
+        core_constraints,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+    assert_eq!(final_state(&b, STATE), eff[0].result());
+    assert_ne!(final_state(&b, STATE), honest[0].result());
+}
+
+/// ★ A state byte held as `256 + b`, its neighbour as `b' − 1`, in word 7
+/// (`h`, which the round chip takes as one column): memory's word is read,
+/// the rounds start from an `h` `2^16` lower and the feed-forward adds the
+/// forged word. Refused by that byte pair's `ARE_BYTES` alone. Mutant: the
+/// state's byte pairs taken out, accepted, with a wrong result in memory.
+#[test]
+fn a_state_byte_that_is_no_byte_forges_the_state() {
+    // A state whose word 7 can borrow and whose feed-forward does not carry
+    // once the borrow is taken.
+    let (call, honest, eff) = (0..64u64)
+        .map(|k| Call {
+            ts: TS,
+            state: STATE + 32 * k,
+            block: BLOCK + 0x400,
+        })
+        .find_map(|call| {
+            let honest = honest_ops(&[call]);
+            if honest[0].state[29] == 0 {
+                return None;
+            }
+            let mut eff = honest.clone();
+            eff[0].state[29] -= 1;
+            let core = sha256::generate(&eff);
+            (get(&core, 0, sha256::CARRY + 7) == FE::zero()).then_some((call, honest, eff))
+        })
+        .expect("a state that fits");
+    let b28 = honest[0].state[28];
+    let mut t = tables_of(&eff);
+    set(
+        &mut t.core,
+        0,
+        sha256::H + 28,
+        FE::from(u64::from(b28) + 256),
+    );
+    set(&mut t.core, 0, sha256::CARRY + 7, FE::one());
+    add(&mut t.round, 0, sha256_round::H, TWO_32);
+    add(&mut t.round, 0, sha256_round::CARRY_A, 1);
+    add(&mut t.round, 0, sha256_round::CARRY_E, 1);
+    let b = bench_of(
+        &[call],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(
+        v.unanswered,
+        vec![(
+            u64::from(BusId::AreBytes),
+            vec![u64::from(b28) + 256, u64::from(honest[0].state[29]) - 1]
+        )],
+        "{v:?}"
+    );
+
+    let b = bench_of(
+        &[call],
+        t,
+        core_interactions_without(|_, bi| pair_on(bi, sha256::H, 32)),
+        core_constraints,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+    assert_ne!(final_state(&b, call.state), honest[0].result());
+}
+
+/// ★ A result byte held as `b − 1`, its neighbour as `b' + 256`: the
+/// big-endian word the feed-forward checks is the true result's, while the
+/// little-endian word written to memory is `2^16 − 1` higher. Refused by
+/// that byte pair's `ARE_BYTES` alone. Mutant: the result's byte pairs taken
+/// out, accepted, with a wrong word in memory.
+#[test]
+fn a_result_byte_that_is_no_byte_writes_a_wrong_word() {
+    let ops = honest_ops(&[ONE]);
+    let out = ops[0].result();
+    let i = (0..8)
+        .find(|&i| out[4 * i] >= 1 && out[4 * i + 1] < 255)
+        .expect("a word that borrows");
+    let mut t = tables_of(&ops);
+    set(
+        &mut t.core,
+        0,
+        sha256::OUT + 4 * i,
+        FE::from(u64::from(out[4 * i]) - 1),
+    );
+    set(
+        &mut t.core,
+        0,
+        sha256::OUT + 4 * i + 1,
+        FE::from(u64::from(out[4 * i + 1]) + 256),
+    );
+    let b = bench_of(
+        &[ONE],
+        t.clone(),
+        sha256::bus_interactions(),
+        core_constraints,
+    );
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(
+        v.unanswered,
+        vec![(
+            u64::from(BusId::AreBytes),
+            vec![u64::from(out[4 * i]) - 1, u64::from(out[4 * i + 1]) + 256]
+        )],
+        "{v:?}"
+    );
+
+    let b = bench_of(
+        &[ONE],
+        t,
+        core_interactions_without(|_, bi| pair_on(bi, sha256::OUT, 32)),
+        core_constraints,
+    );
+    assert!(judge(&b).accepted(), "mutant");
+    assert_ne!(final_state(&b, STATE), out);
+}
+
+/// MEMW_W's interactions with the consumed token's timestamp missing its
+/// `−1`: `TIMESTAMP − STEP_0 − 2^16·STEP_1`.
+fn memw_w_without_the_minus_one() -> Vec<BusInteraction> {
+    use stark::lookup::LinearTerm;
+    let mut out = memw_w::bus_interactions();
+    out[2].values[2] = BusValue::linear(vec![
+        super::word_memory::term(1, mw::TIMESTAMP),
+        super::word_memory::term(-1, mw::STEP_0),
+        LinearTerm::Column {
+            coefficient: -(1 << 16),
+            column: mw::STEP_1,
+        },
+    ]);
+    out
+}
+
+/// ★ A block at `8k + 4`, which the executor refuses and a forger lays out
+/// by hand (x11 holds it): its eight reads name keys no page mints, refused
+/// on the word bus alone. Controls, each taking out one condition the
+/// refusal rests on: (a) the zero page's `OFFSET` the forger's (`k + i +
+/// 1/2`), which mints the eight keys; (b) the step without its `−1`, each
+/// forged read consuming the token it produces. Both accepted.
+#[test]
+fn an_unaligned_block_reads_words_nothing_minted() {
+    let k = 0x1000u64 / WORD_BYTES;
+    let call = Call {
+        ts: TS,
+        state: STATE,
+        block: 8 * k + 4,
+    };
+    let forged = honest_bench(&[call]);
+    let v = judge(&forged);
+    assert!(v.refused_only_on(BusId::MemWord), "{v:?}");
+    let left = v.left_on(BusId::MemWord);
+    assert!(
+        !left.is_empty() && left.iter().all(|(t, _)| t[0] % 8 == 4),
+        "{v:?}"
+    );
+
+    // (a) The zero page's rows k..k+8 at OFFSET + 1/2: they mint at
+    // 8k + 4 + 8i (a zero word) and close it at the read.
+    let mut a = forged.clone();
+    let name = page_name(0);
+    let half = FE::from(2u64).inv().expect("2 is invertible");
+    for i in 0..8u64 {
+        let r = (k + i) as usize;
+        a.set(&name, r, pw::OFFSET, FE::from(k + i) + half);
+        a.set(&name, r, pw::TIMESTAMP, FE::from(TS));
+    }
+    let t = &a.piece(&name).trace;
+    let offsets = (0..t.num_rows())
+        .map(|r| *t.get_main(r, pw::OFFSET))
+        .collect();
+    a.piece_mut(&name).preprocessed[pw::OFFSET] = offsets;
+    let v = judge(&a);
+    assert!(v.accepted(), "control (a): {v:?}");
+
+    // (b) No `−1`: every row's step one higher, the forged rows at step 0
+    // consuming their own token.
+    let mut b = forged.with_interactions("MEMW_W", memw_w_without_the_minus_one());
+    let n = b.piece("MEMW_W").trace.num_rows();
+    for r in 0..n {
+        let active = b.get("MEMW_W", r, mw::MU_WRITE) != FE::zero()
+            || b.get("MEMW_W", r, mw::MU_ACCESS) != FE::zero();
+        if !active {
+            continue;
+        }
+        let address = b.get("MEMW_W", r, mw::ADDRESS_LO).canonical_u64();
+        if address % 8 == 4 {
+            b.set("MEMW_W", r, mw::STEP_0, FE::zero());
+            b.set("MEMW_W", r, mw::STEP_1, FE::zero());
+        } else {
+            let s = b.get("MEMW_W", r, mw::STEP_0) + FE::one();
+            b.set("MEMW_W", r, mw::STEP_0, s);
+        }
+    }
+    let v = judge(&b);
+    assert!(v.accepted(), "control (b): {v:?}");
+}
+
+/// ★ A state at `8k + 4`, and a state whose 32 bytes cross the `2^32`
+/// boundary of the stack page's low address word (`x10` names them; the
+/// executor refuses both calls): each names keys no page mints, refused on
+/// the word bus alone.
+#[test]
+fn an_unaligned_or_crossing_state_reads_words_nothing_minted() {
+    for state in [0x1004, STACK + 0x3_FFF0] {
+        let call = Call {
+            ts: TS,
+            state,
+            block: BLOCK,
+        };
+        let v = judge(&honest_bench(&[call]));
+        assert!(v.refused_only_on(BusId::MemWord), "{state:#x}: {v:?}");
+    }
+}
+
+/// The core's interactions with the state's four accesses at `T`, not
+/// `T + 1`.
+fn core_with_state_at_t() -> Vec<BusInteraction> {
+    sha256::bus_interactions()
+        .into_iter()
+        .map(|mut bi| {
+            if bi.bus_id == u64::from(BusId::MemWordMsg) && bi.values[3] != column(sha256::TS) {
+                bi.values[3] = column(sha256::TS);
+            }
+            bi
+        })
+        .collect()
+}
+
+/// ★ Why the state is replaced at `T + 1`: with the block equal to the state
+/// (each state word also a block word), a chip that replaced the state at
+/// `T` would access each such word twice at one timestamp, and the strict
+/// step refuses the second access (its step `−1` is no half). The real chip
+/// takes the same call (`chained_calls_and_overlapping_operands_are_accepted`).
+#[test]
+fn a_state_replaced_at_t_cannot_take_an_overlapping_block() {
+    let call = Call {
+        ts: TS,
+        state: STATE,
+        block: STATE,
+    };
+    let t = tables_of(&honest_ops(&[call]));
+    let b = bench_of(&[call], t, core_with_state_at_t(), core_constraints);
+    let v = judge(&b);
+    assert!(!v.accepted(), "{v:?}");
+    assert!(
+        v.unanswered
+            .iter()
+            .any(|(bus, _)| *bus == u64::from(BusId::IsHalfword)),
+        "{v:?}"
+    );
+}
+
+// ---- forgeries on the round constants and the helper tables ----
+
+/// ★ The constant table: omitted, refused on `ShaK` alone; one of its
+/// constants the forger's (and the rounds left honest), refused as a
+/// preprocessed column and on `ShaK`; a round's constant the forger's (the
+/// table honest), refused on `ShaK` alone. Stated twice with its counts
+/// split, the bus balances: both copies are the verifier's constants, so a
+/// second copy proves nothing new (the statement's count rule refuses it).
+#[test]
+fn the_round_constants_are_the_verifiers() {
+    let honest = honest_bench(&[ONE]);
+
+    let mut omitted = honest.clone();
+    omitted.pieces.retain(|p| p.name != sha256_k::NAME);
+    let v = judge(&omitted);
+    assert!(v.refused_only_on(BusId::ShaK), "omitted: {v:?}");
+
+    let mut forged = honest.clone();
+    let k5 = forged.get(sha256_k::NAME, 5, 1) + FE::one();
+    forged.set(sha256_k::NAME, 5, 1, k5);
+    let v = judge(&forged);
+    assert_eq!(
+        v.preprocessed,
+        vec![(sha256_k::NAME.to_string(), 5, 1)],
+        "forged constant: {v:?}"
+    );
+    assert!(!v.left_on(BusId::ShaK).is_empty(), "forged constant: {v:?}");
+
+    let mut round = honest.clone();
+    let k = round.get(sha256::ROUND_NAME, 5, sha256_round::K) + FE::one();
+    round.set(sha256::ROUND_NAME, 5, sha256_round::K, k);
+    let v = judge(&round);
+    // The round's own arithmetic breaks too: the constant enters temp1.
+    assert!(
+        !v.left_on(BusId::ShaK).is_empty(),
+        "forged round constant: {v:?}"
+    );
+
+    let mut twice = honest.clone();
+    let mut second = twice.piece(sha256_k::NAME).clone();
+    second.name = format!("{}#2", sha256_k::NAME);
+    for r in 0..sha256_k::NUM_ROWS {
+        twice.set(sha256_k::NAME, r, sha256_k::MU, FE::zero());
+        second.trace.main_table.set(r, sha256_k::MU, FE::one());
+    }
+    twice.pieces.push(second);
+    let v = judge(&twice);
+    assert!(v.accepted(), "twice: {v:?}");
+}
+
+/// ★ A schedule row that looks back at a wrong earlier word (`w[i−7]`
+/// off by one, its output recomputed so its own identity holds): refused on
+/// `ShaM` alone.
+#[test]
+fn a_schedule_dependency_is_the_earlier_words() {
+    let mut b = honest_bench(&[ONE]);
+    let name = sha256::SCHEDULE_NAME;
+    let back7 = b.get(name, 0, sha256_schedule::BACK7) + FE::one();
+    b.set(name, 0, sha256_schedule::BACK7, back7);
+    // out + 1 within its low half (its carry unchanged when it does not wrap).
+    let lo = b.get(name, 0, sha256_schedule::OUT).canonical_u64();
+    assert!(lo < 0xFFFF, "the low half does not wrap");
+    b.set(name, 0, sha256_schedule::OUT, FE::from(lo + 1));
+    let v = judge(&b);
+    assert!(v.broken.is_empty(), "{v:?}");
+    assert!(!v.left_on(BusId::ShaM).is_empty(), "{v:?}");
+}
+
+/// ★ The round and schedule chips' own constraints (upstream's mutations):
+/// a byte of a result that is no byte, a round output off, a bit of `a` or
+/// of `w[i−15]` that is 2: each breaks its table's constraints.
+#[test]
+fn round_and_schedule_mutations_break_their_constraints() {
+    fn holds(eval: fn(&[FE]) -> Vec<FE>, t: &Table) -> bool {
+        (0..t.num_rows()).all(|r| {
+            let row: Vec<FE> = (0..t.main_table.width).map(|c| get(t, r, c)).collect();
+            eval(&row).iter().all(|x| *x == FE::zero())
+        })
+    }
+    let ops: Vec<Operation> = (0..3u64)
+        .map(|i| Operation {
+            timestamp: 400 + 4 * i,
+            state_addr: 0x1000,
+            message_addr: 0x2000,
+            state: std::array::from_fn(|j| (j * 17 + i as usize) as u8),
+            message: std::array::from_fn(|j| (j * 23 + i as usize) as u8),
+        })
+        .collect();
+    let mut core = sha256::generate(&ops);
+    assert!(holds(core_constraints, &core));
+    set(&mut core, 0, sha256::OUT, FE::from(256u64));
+    assert!(!holds(core_constraints, &core));
+    let mut rounds = sha256_round::generate(&ops);
+    assert!(holds(round_constraints, &rounds));
+    set(&mut rounds, 0, sha256_round::OUT_A, FE::from(2u64));
+    assert!(!holds(round_constraints, &rounds));
+    let mut schedule = sha256_schedule::generate(&ops);
+    assert!(holds(schedule_constraints, &schedule));
+    set(&mut schedule, 0, sha256_schedule::B15, FE::from(2u64));
+    assert!(!holds(schedule_constraints, &schedule));
+    let mut round_bits = sha256_round::generate(&ops);
+    set(&mut round_bits, 0, sha256_round::A, FE::from(2u64));
+    assert!(!holds(round_constraints, &round_bits));
+}
+
+// ---- the reference ----
+
+/// ★ The executor's compression, padded, is `sha2`'s SHA-256 on 600 inputs
+/// of every length from 0 to 299 bytes (two of each length).
+#[test]
+fn the_executors_compression_is_sha2s() {
+    use sha2::Digest;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for len in 0..300usize {
+        for _ in 0..2 {
+            let input: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut padded = input.clone();
+            padded.push(0x80);
+            while padded.len() % 64 != 56 {
+                padded.push(0);
+            }
+            padded.extend_from_slice(&((len as u64) * 8).to_be_bytes());
+            let mut state = [0u8; 32];
+            for (i, w) in executor::sha256::IV.iter().enumerate() {
+                state[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+            }
+            for block in padded.chunks_exact(64) {
+                executor::sha256::compress(&mut state, block.try_into().unwrap());
+            }
+            let digest: [u8; 32] = sha2::Sha256::digest(&input).into();
+            assert_eq!(state, digest, "len {len}");
+        }
+    }
+}
+
+/// The bitwise lookups the three counted tables declare for a call are the
+/// ones their rows send, as a multiset: what BITWISE's multiplicities are
+/// counted from.
+#[test]
+fn the_declared_bitwise_lookups_are_the_sent_ones() {
+    use super::bitwise::BitwiseOperationType as Ty;
+    let ops = honest_ops(&[
+        ONE,
+        Call {
+            ts: TS + 4,
+            state: STATE,
+            block: BLOCK + 64,
+        },
+    ]);
+    let mut declared: HashMap<(u64, Vec<u64>), i64> = HashMap::new();
+    for op in sha256::bitwise_ops(&ops) {
+        let (bus, tuple) = match op.lookup_type {
+            Ty::AreBytes => (BusId::AreBytes, vec![op.x as u64, op.y as u64]),
+            Ty::IsHalf => (BusId::IsHalfword, vec![op.x as u64 | (op.y as u64) << 8]),
+            Ty::ByteAluAnd => (
+                BusId::ByteAlu,
+                vec![
+                    u64::from(alu_op::AND),
+                    op.x as u64,
+                    op.y as u64,
+                    (op.x & op.y) as u64,
+                ],
+            ),
+            Ty::ByteAluXor => (
+                BusId::ByteAlu,
+                vec![
+                    u64::from(alu_op::XOR),
+                    op.x as u64,
+                    op.y as u64,
+                    (op.x ^ op.y) as u64,
+                ],
+            ),
+            other => panic!("an unexpected lookup {other:?}"),
+        };
+        let mut tuple = tuple;
+        while tuple.last() == Some(&0) {
+            tuple.pop();
+        }
+        *declared.entry((u64::from(bus), tuple)).or_default() += 1;
+    }
+    let t = tables_of(&ops);
+    let mut sent: HashMap<(u64, Vec<u64>), i64> = HashMap::new();
+    for (table, interactions) in [
+        (&t.core, sha256::bus_interactions()),
+        (&t.round, sha256_round::bus_interactions()),
+        (&t.schedule, sha256_schedule::bus_interactions()),
+    ] {
+        for r in 0..table.num_rows() {
+            let g = |c: usize| *table.get_main(r, c);
+            for bi in &interactions {
+                let lookup = [BusId::AreBytes, BusId::IsHalfword, BusId::ByteAlu]
+                    .iter()
+                    .any(|&b| bi.bus_id == u64::from(b));
+                if !lookup {
+                    continue;
+                }
+                let m = multiplicity(&bi.multiplicity, &g);
+                if m == FE::zero() {
+                    continue;
+                }
+                assert_eq!(m, FE::one());
+                let mut tuple: Vec<u64> = bi
+                    .values
+                    .iter()
+                    .flat_map(|v| v.combine_from(g))
+                    .map(|x: FE| x.canonical_u64())
+                    .collect();
+                while tuple.last() == Some(&0) {
+                    tuple.pop();
+                }
+                *sent.entry((bi.bus_id, tuple)).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(declared, sent);
+    let _ = P;
+}
+
+// ---- the card ----
+
+/// ★ Each of the four tables' constraint programs, lowered to the card's
+/// flat form, evaluates bit for bit as the prover's compiled folder on
+/// random frames (the parity oracle the card's constraint kernel is checked
+/// by).
+#[test]
+fn sha256_table_programs_lower_and_match_folders() {
+    use math::field::element::FieldElement;
+    use stark::constraint_ir::{DeviceProgram, eval_device_program};
+    use stark::frame::Frame;
+    use stark::proof::options::GoldilocksCubicProofOptions;
+    use stark::table::TableView;
+    use stark::traits::TransitionEvaluationContext;
+    type Gl = super::types::GoldilocksField;
+    type Ext3 = super::types::GoldilocksExtension;
+    type Fp3 = FieldElement<Ext3>;
+
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    let airs: Vec<crate::test_utils::LabeledAir> = vec![
+        (sha256::NAME, Box::new(sha256::air(&opts))),
+        (sha256::ROUND_NAME, Box::new(sha256::round_air(&opts))),
+        (sha256::SCHEDULE_NAME, Box::new(sha256::schedule_air(&opts))),
+        (sha256_k::NAME, Box::new(sha256::k_air(&opts))),
+    ];
+    /// SplitMix64.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn fp3(&mut self) -> Fp3 {
+            Fp3::new([
+                FE::from(self.next()),
+                FE::from(self.next()),
+                FE::from(self.next()),
+            ])
+        }
+    }
+    let mut rng = Rng(0xDECA_FBAD);
+    let enc = |x: &Fp3| {
+        let limbs = x.value();
+        [*limbs[0].value(), *limbs[1].value(), *limbs[2].value()]
+    };
+    for (label, air) in &airs {
+        let n = air.context().num_transition_constraints;
+        let num_base = air.num_base_transition_constraints();
+        let (n_main, n_aux) = air.trace_layout();
+        let dev = DeviceProgram::lower(air.constraint_program());
+        assert_eq!(dev.roots.len(), n, "[{label}] one root per constraint");
+        assert_eq!(dev.num_base as usize, num_base, "[{label}] num_base");
+        for trial in 0..50 {
+            let step = |rng: &mut Rng| {
+                let main: Vec<FE> = (0..n_main).map(|_| FE::from(rng.next())).collect();
+                let aux: Vec<Fp3> = (0..n_aux).map(|_| rng.fp3()).collect();
+                TableView::new(vec![main], vec![aux])
+            };
+            let frame = Frame::<Gl, Ext3>::new(vec![step(&mut rng), step(&mut rng)]);
+            let challenges = vec![rng.fp3(), rng.fp3()];
+            let alphas: Vec<Fp3> = (0..air.max_bus_elements() + 2).map(|_| rng.fp3()).collect();
+            let offset = rng.fp3();
+            let main_raw: Vec<Vec<u64>> = (0..2)
+                .map(|off| {
+                    let s = frame.get_evaluation_step(off);
+                    (0..n_main)
+                        .map(|c| *s.get_main_evaluation_element(0, c).value())
+                        .collect()
+                })
+                .collect();
+            let aux_raw: Vec<Vec<[u64; 3]>> = (0..2)
+                .map(|off| {
+                    let s = frame.get_evaluation_step(off);
+                    (0..n_aux)
+                        .map(|c| enc(s.get_aux_evaluation_element(0, c)))
+                        .collect()
+                })
+                .collect();
+            let rap_raw: Vec<[u64; 3]> = challenges.iter().map(enc).collect();
+            let alpha_raw: Vec<[u64; 3]> = alphas.iter().map(enc).collect();
+            let ctx = TransitionEvaluationContext::new_prover(
+                frame.as_row_frame(),
+                &challenges,
+                &alphas,
+                &offset,
+            );
+            let mut f_base = vec![FE::zero(); num_base];
+            let mut f_ext = vec![Fp3::zero(); n];
+            air.compute_transition_prover(&ctx, &mut f_base, &mut f_ext);
+            let mut d_base = vec![0u64; num_base];
+            let mut d_ext = vec![[0u64; 3]; n];
+            eval_device_program(
+                &dev,
+                &main_raw,
+                &aux_raw,
+                &rap_raw,
+                &alpha_raw,
+                enc(&offset),
+                &mut d_base,
+                &mut d_ext,
+            );
+            for c in 0..num_base {
+                assert_eq!(
+                    d_base[c],
+                    *f_base[c].value(),
+                    "[{label}] base {c}, trial {trial}"
+                );
+            }
+            for c in num_base..n {
+                assert_eq!(d_ext[c], enc(&f_ext[c]), "[{label}] ext {c}, trial {trial}");
+            }
+        }
+    }
+}
+
+/// The counted tables' cuts: a SHA256 table holds 2^17 calls, a
+/// SHA256_ROUND table 2,048 (64 rows each), a SHA256_SCHEDULE table 2,730
+/// (48 rows each, 131,040 rows), each at most 2^17 rows; one SHA256_K table
+/// when there is a call, its 64 rows looked up once a call each.
+#[test]
+fn the_tables_are_cut_at_their_rows() {
+    for (n, expected) in [
+        (0usize, [0usize, 0, 0, 0]),
+        (1, [1, 1, 1, 1]),
+        (2048, [1, 1, 1, 1]),
+        (2049, [1, 2, 1, 1]),
+        (2730, [1, 2, 1, 1]),
+        (2731, [1, 2, 2, 1]),
+        (1 << 17, [1, 64, 49, 1]),
+        ((1 << 17) + 1, [2, 65, 49, 1]),
+    ] {
+        assert_eq!(sha256::table_counts(n), expected, "{n} calls");
+    }
+    const {
+        assert!(64 * sha256::ROUND_CALLS_PER_TABLE <= sha256::CUT_ROWS);
+        assert!(48 * sha256::SCHEDULE_CALLS_PER_TABLE <= sha256::CUT_ROWS);
+    }
+    let ops = honest_ops(&[
+        ONE,
+        Call {
+            ts: TS + 4,
+            state: STATE,
+            block: BLOCK + 64,
+        },
+        Call {
+            ts: TS + 8,
+            state: STATE,
+            block: BLOCK + 128,
+        },
+    ]);
+    let tables = sha256::tables(&ops);
+    let heights: Vec<Vec<usize>> = tables
+        .iter()
+        .map(|ts| ts.iter().map(|t| t.num_rows()).collect())
+        .collect();
+    assert_eq!(heights, vec![vec![4], vec![256], vec![256], vec![64]]);
+    assert_eq!(
+        tables.each_ref().map(Vec::len),
+        sha256::table_counts(ops.len())
+    );
+    let k = &tables[3][0];
+    for r in 0..sha256_k::NUM_ROWS {
+        assert_eq!(get(k, r, sha256_k::MU), FE::from(3u64));
+    }
+}

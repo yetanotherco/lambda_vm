@@ -152,12 +152,30 @@ impl CallTable {
     /// then, and a statement naming it is refused ([`call_tables_under`]).
     /// Each kind's table sets its own when it lands.
     pub const fn caps(self) -> Option<CallCaps> {
+        use crate::tables::sha256::{
+            CUT_LOG2, MAX_CORE_TABLES, MAX_ROUND_TABLES, MAX_SCHEDULE_TABLES,
+        };
         match self {
-            CallTable::Sha256
-            | CallTable::Sha256Round
-            | CallTable::Sha256Schedule
-            | CallTable::Sha256K
-            | CallTable::Arith256
+            // SHA-256: each of its three counted tables cut at 2^17 rows, as
+            // many as a block of 8.4 M compressions makes; the constant
+            // table once, 64 rows.
+            CallTable::Sha256 => Some(CallCaps {
+                max_tables: MAX_CORE_TABLES,
+                max_vars: CUT_LOG2,
+            }),
+            CallTable::Sha256Round => Some(CallCaps {
+                max_tables: MAX_ROUND_TABLES,
+                max_vars: CUT_LOG2,
+            }),
+            CallTable::Sha256Schedule => Some(CallCaps {
+                max_tables: MAX_SCHEDULE_TABLES,
+                max_vars: CUT_LOG2,
+            }),
+            CallTable::Sha256K => Some(CallCaps {
+                max_tables: 1,
+                max_vars: crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
+            }),
+            CallTable::Arith256
             | CallTable::Arith256Wide
             | CallTable::Bn254Steps
             | CallTable::Bn254
@@ -243,12 +261,13 @@ pub(crate) fn check_kind_relations(
 /// for the trace-size accounting): none for a kind whose table has not landed,
 /// which no trace holds.
 pub fn bus_interactions_of(kind: CallTable) -> usize {
+    use crate::tables::{sha256, sha256_k, sha256_round, sha256_schedule};
     match kind {
-        CallTable::Sha256
-        | CallTable::Sha256Round
-        | CallTable::Sha256Schedule
-        | CallTable::Sha256K
-        | CallTable::Arith256
+        CallTable::Sha256 => sha256::bus_interactions().len(),
+        CallTable::Sha256Round => sha256_round::bus_interactions().len(),
+        CallTable::Sha256Schedule => sha256_schedule::bus_interactions().len(),
+        CallTable::Sha256K => sha256_k::bus_interactions().len(),
+        CallTable::Arith256
         | CallTable::Arith256Wide
         | CallTable::Bn254Steps
         | CallTable::Bn254
@@ -319,8 +338,7 @@ pub fn call_tables_under(
         return if stated.is_empty() {
             Ok(Vec::new())
         } else {
-            // The list's length, never the list: it is the proof's, as long
-            // as the proof is, and read here before any bound on it.
+            // Before any bound on the proof's list, report only its length.
             Err(Error::InvalidTableCounts(format!(
                 "the {memory:?} memory format states no call table, not a list of {}",
                 stated.len()
@@ -441,6 +459,20 @@ pub fn parse_statement_bytes(bytes: &[u8]) -> Result<Vec<(CallTable, usize)>, Er
     parse_statement_words(&words)
 }
 
+/// The call tables made by `calls` SHA-256 compressions, in kind order.
+pub(crate) fn sha256_tables(calls: usize) -> Vec<(CallTable, usize)> {
+    [
+        CallTable::Sha256,
+        CallTable::Sha256Round,
+        CallTable::Sha256Schedule,
+        CallTable::Sha256K,
+    ]
+    .into_iter()
+    .zip(crate::tables::sha256::table_counts(calls))
+    .filter(|&(_, count)| count > 0)
+    .collect()
+}
+
 /// The statement's pairs for `tables` (kinds in increasing order, each with at
 /// least one table): what a prover states for the call tables it built.
 pub fn stated_pairs(tables: &[(CallTable, usize)]) -> Vec<[u64; 2]> {
@@ -464,7 +496,17 @@ pub(crate) fn call_table_air(
     if kind.caps().is_none() && CALL_TABLES_UNCHECKED.with(std::cell::Cell::get) {
         return Ok(stand_in_air(kind, i, opts));
     }
-    let _ = (i, opts);
+    use crate::tables::sha256;
+    let name = format!("{}[{i}]", kind.name());
+    match kind {
+        CallTable::Sha256 => return Ok(Box::new(sha256::air(opts).with_name(&name))),
+        CallTable::Sha256Round => return Ok(Box::new(sha256::round_air(opts).with_name(&name))),
+        CallTable::Sha256Schedule => {
+            return Ok(Box::new(sha256::schedule_air(opts).with_name(&name)));
+        }
+        CallTable::Sha256K => return Ok(Box::new(sha256::k_air(opts).with_name(&name))),
+        _ => {}
+    }
     let name = kind.name();
     Err(Error::InvalidTableCounts(format!(
         "the word memory format takes no {name} call yet: this build has no {name} table"

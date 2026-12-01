@@ -14,6 +14,7 @@
 //!   proves that there is none (riscv64), after `r` and `s` are checked in
 //!   range. When it bails, the key is recovered in software with k256, as
 //!   ethrex's own trait default does, and on the host always so.
+//! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
 //!
 //! In software here, with no VM call (arkworks BLS12-381, pure Rust):
 //! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`);
@@ -33,6 +34,8 @@ use ethrex_crypto::{Crypto, CryptoError};
 // One module a precompile family; the trait impl below delegates to them.
 mod ecrecover;
 mod keccak256;
+#[cfg(target_arch = "riscv64")]
+mod sha256;
 
 #[cfg(any(target_arch = "riscv64", test))]
 mod keccak_cache;
@@ -107,6 +110,11 @@ impl Crypto for LambdaVmEcsmCrypto {
         // isn't available off-target.
         #[cfg(not(target_arch = "riscv64"))]
         return keccak_hash(input);
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn sha256(&self, input: &[u8]) -> [u8; 32] {
+        sha256::sha256(input)
     }
 }
 

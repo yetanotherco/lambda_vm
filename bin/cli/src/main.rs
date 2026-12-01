@@ -2165,6 +2165,8 @@ struct AccelCounts {
     blake3: u64,
     ecsm: u64,
     ecrec: u64,
+    /// SHA-256 compressions: one call each.
+    sha256: u64,
     dma: u64,
     /// Bytes copied and DMA table rows those copies consume. Keccak and ECSM
     /// cost the same per call, so DMA is the only accelerator whose report needs
@@ -2194,6 +2196,7 @@ impl AccelCounts {
             Accelerator::Blake3 => self.blake3 += 1,
             Accelerator::Ecsm => self.ecsm += 1,
             Accelerator::Ecrec => self.ecrec += 1,
+            Accelerator::Sha256 => self.sha256 += 1,
             Accelerator::Dma => {
                 self.dma += 1;
                 self.dma_bytes += dst_val;
@@ -2385,6 +2388,7 @@ fn cmd_execute(
             println!("Blake3 calls: {}", counts.blake3);
             println!("Ecsm calls: {}", counts.ecsm);
             println!("Ecrec calls: {}", counts.ecrec);
+            println!("Sha256 calls: {}", counts.sha256);
             println!("Dma calls: {}", counts.dma);
             println!("Dma bytes: {}", counts.dma_bytes);
             println!("Dma rows: {}", counts.dma_rows);
@@ -3829,6 +3833,7 @@ mod tests {
         (SyscallNumbers::Blake3Absorb, Some(Accelerator::Blake3)),
         (SyscallNumbers::Ecsm, Some(Accelerator::Ecsm)),
         (SyscallNumbers::Ecrec, Some(Accelerator::Ecrec)),
+        (SyscallNumbers::Sha256, Some(Accelerator::Sha256)),
         (SyscallNumbers::DmaMemcpy, Some(Accelerator::Dma)),
         (SyscallNumbers::DmaMemset, Some(Accelerator::Dma)),
         (SyscallNumbers::Print, None),
@@ -3893,6 +3898,7 @@ mod tests {
                     + counts.blake3
                     + counts.ecsm
                     + counts.ecrec
+                    + counts.sha256
                     + counts.dma,
                 1,
                 "{accelerator:?} must increment exactly one counter"
@@ -3903,6 +3909,7 @@ mod tests {
                 Accelerator::Blake3 => counts.blake3,
                 Accelerator::Ecsm => counts.ecsm,
                 Accelerator::Ecrec => counts.ecrec,
+                Accelerator::Sha256 => counts.sha256,
                 Accelerator::Dma => counts.dma,
             };
             assert_eq!(

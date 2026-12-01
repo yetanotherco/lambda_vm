@@ -470,6 +470,18 @@ pub enum BusId {
     /// A byte operation `(op, x, y, z)`, as `ByteAlu` (AND, XOR), received by
     /// LOCAL_BYTES.
     LocalByteAlu = 47,
+
+    // =========================================================================
+    // SHA-256 compression (`tables::sha256`)
+    // =========================================================================
+    /// The round chain: `(T, 0, round, a, b, c, d, e, f, g, h)` from the core
+    /// row (round 0) through SHA256_ROUND's rows and back (round 64).
+    ShaRound = 48,
+    /// The schedule's words: `(T, 0, i, w[i])`, received by the core row
+    /// (`i < 16`) and SHA256_SCHEDULE (`i ≥ 16`) as often as they are read.
+    ShaM = 49,
+    /// The round constants: `(round, K[round])`, received by SHA256_K.
+    ShaK = 50,
 }
 
 impl BusId {
@@ -514,6 +526,9 @@ impl BusId {
             BusId::CapLookup => "CapLookup",
             BusId::LocalAreBytes => "LocalAreBytes",
             BusId::LocalByteAlu => "LocalByteAlu",
+            BusId::ShaRound => "ShaRound",
+            BusId::ShaM => "ShaM",
+            BusId::ShaK => "ShaK",
         }
     }
 }
@@ -561,6 +576,9 @@ impl TryFrom<u64> for BusId {
             45 => Ok(BusId::CapLookup),
             46 => Ok(BusId::LocalAreBytes),
             47 => Ok(BusId::LocalByteAlu),
+            48 => Ok(BusId::ShaRound),
+            49 => Ok(BusId::ShaM),
+            50 => Ok(BusId::ShaK),
             other => Err(other),
         }
     }

@@ -3183,6 +3183,31 @@ fn walk_cpu_ops<const REST: bool>(
             }
         }
 
+        // SHA-256 compression: x10 and x11 read back at T; under the word
+        // memory format the block's words read at T and the state's replaced at
+        // T + 1 (MEMW_W rows) and one SHA256 record. No other format has its
+        // tables: refused there.
+        if op.ecall_sha256() {
+            if !words {
+                return Err(Error::Prover(format!(
+                    "the SHA-256 call at timestamp {} is proven under the word memory \
+                     format only",
+                    op.timestamp
+                )));
+            }
+            let (state, block) = (register_state.read(10).0, register_state.read(11).0);
+            memw.extend_ops(collect_sha256_register_ops(op.timestamp, register_state));
+            word_walk::sha256_call(
+                op.timestamp,
+                state,
+                block,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+        }
+
         // Collect Hint ecall operations (the 32-byte output write).
         if op.ecall_hint() {
             let (hint_memw, hint_op) = collect_hint_ops(op, memory_state, register_state);
@@ -3708,6 +3733,18 @@ pub(crate) fn swap_ecrec_chains(w: &mut ::ecsm::EcrecWitness) {
     w.y_q_sub_p = sub_p(&add.y_r);
     (w.len1, w.len2) = (w.len2, w.len1);
     (w.chain1, w.chain2, w.add) = (c1, c2, Some(add));
+}
+
+/// The SHA-256 call's register reads: x10 (the state) and x11 (the block)
+/// at the call's timestamp `t`, read back unchanged.
+fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [MemwOperation; 2] {
+    [10u8, 11].map(|reg| {
+        let (val, old_ts) = register_state.read(reg);
+        let value = pack_register_value(val);
+        register_state.write(reg, val, t);
+        MemwOperation::new(true, 2 * reg as u64, value, t, 2, true)
+            .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0])
+    })
 }
 
 /// Collects all MEMW ops, the ECREC op and the ECDAS ops for one ECREC ecall;
