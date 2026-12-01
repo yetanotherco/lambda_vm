@@ -326,10 +326,14 @@ fn put_words(digest: &mut Blake3Std, words: impl IntoIterator<Item = u64>) {
 }
 
 /// A table the finish laid out, for a worker's counts at its finish
-/// ([`range::EarlyCounts::note`]), when they are on.
-pub(super) fn note_finish_counts(early: Option<&range::EarlyCounts>, table: &HandoutTable<'_>) {
-    if let (Some(early), HandoutTable::Witness(witness)) = (early, table) {
-        early.note(witness);
+/// ([`range::Job::note_finish_table`]), when they are on.
+pub(super) fn note_finish_counts(
+    range: Option<&range::Job<'_>>,
+    table: &HandoutTable<'_>,
+) -> Result<(), Error> {
+    match (range, table) {
+        (Some(range), HandoutTable::Witness(witness)) => range.note_finish_table(witness),
+        _ => Ok(()),
     }
 }
 

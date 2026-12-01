@@ -264,41 +264,50 @@ impl<'a> Job<'a> {
         self.counts_at_finish.as_ref().filter(|_| !self.terminal())
     }
 
-    /// Sends the counts gathered at the finish ([`EarlyCounts`]), once the
-    /// rest is laid out: only for a range that ran a cycle and whose BITWISE
-    /// histogram is in. Otherwise they go after the build, as without the
-    /// word.
+    /// A table the finish laid out ([`EarlyCounts::note`]); the counts go
+    /// out as soon as BITWISE, DECODE and KECCAK_RC are all in.
+    pub(in crate::block_whir) fn note_finish_table(
+        &self,
+        table: &WitnessTable<'_>,
+    ) -> Result<(), Error> {
+        if let Some(early) = self.counts_at_finish()
+            && early.note(table)
+        {
+            self.clock.mark("range-counts-final");
+            self.send_counts_at_finish()?;
+        }
+        Ok(())
+    }
+
+    /// Sends the counts gathered at the finish ([`EarlyCounts`]) once,
+    /// written before their digest is taken: at the last of the three global
+    /// tables, or else once the rest is laid out, for a range that ran a
+    /// cycle and whose BITWISE histogram is in. Otherwise they go after the
+    /// build, as without the word.
     pub(in crate::block_whir) fn send_counts_at_finish(&self) -> Result<(), Error> {
         let (Some(early), Some(worker)) = (self.counts_at_finish(), self.worker) else {
             return Ok(());
         };
-        if self.actual_end() == 0 || early.sent.get().is_some() {
+        if self.actual_end() == 0 {
             return Ok(());
         }
-        let state = early.counts.lock().unwrap();
-        if !state.1 {
+        // Held while sending: the two callers send once between them.
+        let mut state = early.state.lock().unwrap();
+        if state.sent.is_some() || state.seen & BITWISE_SEEN == 0 {
             return Ok(());
         }
-        let digest = tcp::counts_digest(&state.0)?;
-        worker.send_counts(&state.0, early.compact, " at its finish")?;
-        drop(state);
-        let _ = early.sent.set(digest);
+        worker.send_counts(&state.counts, early.compact, " at its finish")?;
         self.clock.mark("range-counts-early-sent");
+        state.sent = Some(tcp::counts_digest(&state.counts)?);
         Ok(())
     }
 
-    /// Whether the counts were sent at the finish; if so, `counts` (the
-    /// range's own description at its end) must be what was sent.
-    pub(super) fn check_counts_at_finish(&self, counts: &Counts) -> Result<bool, Error> {
-        let Some(sent) = self.counts_at_finish.as_ref().and_then(EarlyCounts::sent) else {
-            return Ok(false);
-        };
-        if tcp::counts_digest(counts)? != sent {
-            return Err(invalid(
-                "range counts changed after they were sent at the finish",
-            ));
-        }
-        Ok(true)
+    /// The digest of the counts sent at the finish, if they were: the
+    /// range's own counts at its end must have it ([`counts_unchanged`]).
+    pub(super) fn counts_sent_at_finish(&self) -> Option<super::wire::Digest32> {
+        self.counts_at_finish
+            .as_ref()
+            .and_then(|early| early.state.lock().unwrap().sent)
     }
 
     pub(super) fn with_stream_base(
@@ -815,44 +824,72 @@ fn add_global(counts: &mut Counts, table: &WitnessTable<'_>) -> Result<(), Error
     Ok(())
 }
 
+/// The range's own counts at its end against the digest of those sent at
+/// its finish ([`Job::counts_sent_at_finish`]): the attempt fails if they
+/// differ.
+pub(super) fn counts_unchanged(counts: &Counts, sent: super::wire::Digest32) -> Result<(), Error> {
+    if tcp::counts_digest(counts)? != sent {
+        return Err(invalid(
+            "range counts changed after they were sent at the finish",
+        ));
+    }
+    Ok(())
+}
+
+const BITWISE_SEEN: u8 = 1;
+const DECODE_SEEN: u8 = 2;
+const KECCAK_RC_SEEN: u8 = 4;
+const ALL_SEEN: u8 = BITWISE_SEEN | DECODE_SEEN | KECCAK_RC_SEEN;
+
 /// [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH): a worker's range
 /// counts gathered from its global tables as its finish lays them out
-/// ([`Self::note`]) and sent from its build once the rest is laid out
+/// ([`Self::note`]) and sent from its build as soon as BITWISE, DECODE and
+/// KECCAK_RC are in, or once the rest is laid out
 /// ([`Job::send_counts_at_finish`]), while its streamed commits still drain.
 /// What was sent is kept as a digest: the counts the range describes at its
-/// end must be the same ([`Job::check_counts_at_finish`]), or the attempt
-/// fails.
+/// end must be the same ([`counts_unchanged`]), or the attempt fails.
 pub(in crate::block_whir) struct EarlyCounts {
     compact: bool,
-    /// The counts so far, and whether BITWISE's histogram is in them.
-    counts: Mutex<(Counts, bool)>,
-    sent: std::sync::OnceLock<super::wire::Digest32>,
+    state: Mutex<EarlyState>,
+}
+
+#[derive(Default)]
+struct EarlyState {
+    counts: Counts,
+    /// Which of the counted global tables are in ([`BITWISE_SEEN`]...).
+    seen: u8,
+    /// The digest of the counts sent.
+    sent: Option<super::wire::Digest32>,
 }
 
 impl EarlyCounts {
     pub fn new(compact: bool) -> Self {
         Self {
             compact,
-            counts: Mutex::new((Counts::default(), false)),
-            sent: std::sync::OnceLock::new(),
+            state: Mutex::new(EarlyState::default()),
         }
     }
 
     /// A table the finish laid out: a global one adds its part. A table this
     /// cannot read is left to the range's own description, which refuses it.
-    pub fn note(&self, table: &WitnessTable<'_>) {
+    /// True once, for the table that completes BITWISE, DECODE and
+    /// KECCAK_RC.
+    pub fn note(&self, table: &WitnessTable<'_>) -> bool {
         if !table.is_global() {
-            return;
+            return false;
         }
-        let mut state = self.counts.lock().unwrap();
-        if add_global(&mut state.0, table).is_ok() && table.air.name() == "BITWISE" {
-            state.1 = true;
+        let mut state = self.state.lock().unwrap();
+        if add_global(&mut state.counts, table).is_err() {
+            return false;
         }
-    }
-
-    /// The digest of the counts sent, if they were.
-    pub fn sent(&self) -> Option<super::wire::Digest32> {
-        self.sent.get().copied()
+        let seen = state.seen;
+        state.seen |= match table.air.name() {
+            "BITWISE" => BITWISE_SEEN,
+            "DECODE" => DECODE_SEEN,
+            "KECCAK_RC" => KECCAK_RC_SEEN,
+            _ => 0,
+        };
+        seen != ALL_SEEN && state.seen == ALL_SEEN
     }
 }
 

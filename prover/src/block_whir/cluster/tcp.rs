@@ -3308,12 +3308,36 @@ pub(super) fn counts_frame(
     Ok((kind, bytes.map_err(fail)?))
 }
 
-/// A digest of a range's counts, over their dense encoding: what a worker
-/// that sent its counts at its finish compares its final counts with.
+/// A digest of a range's counts: what a worker that sent its counts at its
+/// finish compares its final counts with. Over the non-zero BITWISE entries
+/// with their indices (the histogram is mostly zero), each list behind its
+/// length, so two different counts never share an encoding.
 pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
-    Ok(hash(
-        &rkyv::to_bytes::<rkyv::rancor::Error>(counts).map_err(fail)?,
-    ))
+    let mut digest = Blake3Std::new();
+    let mut buffer = Vec::with_capacity(1 << 16);
+    let mut flush = |buffer: &mut Vec<u8>, force: bool| {
+        if force || buffer.len() >= 1 << 16 {
+            digest.update(&buffer[..]);
+            buffer.clear();
+        }
+    };
+    buffer.extend_from_slice(&(counts.bitwise.len() as u64).to_le_bytes());
+    for (index, &count) in counts.bitwise.iter().enumerate() {
+        if count != 0 {
+            buffer.extend_from_slice(&(index as u64).to_le_bytes());
+            buffer.extend_from_slice(&count.to_le_bytes());
+            flush(&mut buffer, false);
+        }
+    }
+    buffer.extend_from_slice(&(counts.decode.len() as u64).to_le_bytes());
+    for &(row, count) in &counts.decode {
+        buffer.extend_from_slice(&(row as u64).to_le_bytes());
+        buffer.extend_from_slice(&count.to_le_bytes());
+        flush(&mut buffer, false);
+    }
+    buffer.extend_from_slice(&(counts.keccak as u64).to_le_bytes());
+    flush(&mut buffer, true);
+    Ok(digest.finalize().into())
 }
 
 /// Takes a worker's leaf once, from a machine that owns a leaf, for the plan
@@ -3556,7 +3580,7 @@ impl Worker<'_> {
             let receipt = committed
                 .replica_receipt(prepared.as_ref().map_or_else(Vec::new, |p| p.roots.clone()));
             let descriptor = descriptor(plan, group).map_err(fail)?;
-            let reply = self.send_receipt(CommitReply {
+            let (reply, _) = self.send_receipt(CommitReply {
                 group,
                 descriptor,
                 receipt,
@@ -3598,7 +3622,7 @@ impl Worker<'_> {
 
     /// Sends one receipt, as a test's fault alters or repeats it; returns
     /// what was sent.
-    fn send_receipt(&self, reply: CommitReply) -> Result<CommitReply, Error> {
+    fn send_receipt(&self, reply: CommitReply) -> Result<(CommitReply, usize), Error> {
         #[cfg_attr(not(test), allow(unused_mut))]
         let mut reply = reply;
         #[cfg(test)]
@@ -3615,8 +3639,9 @@ impl Worker<'_> {
                 .send(self.commit_deadline, [255; 16], Kind::Committed, &reply)
                 .map_err(fail)?;
         }
-        self.socket
-            .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
+        let size = self
+            .socket
+            .send_sized(self.commit_deadline, self.attempt, Kind::Committed, &reply)
             .map_err(fail)?;
         #[cfg(test)]
         if fault_is("duplicate") {
@@ -3624,7 +3649,7 @@ impl Worker<'_> {
                 .send(self.commit_deadline, self.attempt, Kind::Committed, &reply)
                 .map_err(fail)?;
         }
-        Ok(reply)
+        Ok((reply, size))
     }
 
     /// The end of a worker's receipts.
@@ -5826,10 +5851,9 @@ fn serve_range(
         Ok("late-count") => counts.bitwise[0] += 1,
         _ => {}
     }
-    // [`COUNTS_AT_FINISH`]: sent from the build; checked, not sent again.
-    let sent_at_finish = job
-        .check_counts_at_finish(&counts)
-        .inspect_err(|_| clock.mark("range-counts-changed"))?;
+    // [`COUNTS_AT_FINISH`]: sent from the build, not sent again; checked
+    // beside the final commits, the check joined before the receipts go out.
+    let sent_at_finish = job.counts_sent_at_finish();
     worker
         .socket
         .send(
@@ -5840,23 +5864,48 @@ fn serve_range(
         )
         .map_err(fail)?;
     clock.mark("range-ready-sent");
-    if !sent_at_finish {
+    if sent_at_finish.is_none() {
         let compact = setting(COMPACT_COUNTS).as_deref() == Some("1");
         worker.send_counts(&counts, compact, "")?;
         clock.mark("range-counts-sent");
     }
-    drop(counts);
-    crate::with_base_hash!(format.zf.base, |H| {
-        serve_assigned::<H>(
-            worker,
-            &job,
-            built,
-            meta,
-            assign,
-            topology,
-            (elf, opts, format, options),
-        )
+    std::thread::scope(|scope| {
+        let mut counts = Some(counts);
+        let check = sent_at_finish.map(|sent| {
+            let counts = counts.take().expect("the range's counts");
+            scope.spawn(move || {
+                range::counts_unchanged(&counts, sent)
+                    .inspect_err(|_| clock.mark("range-counts-changed"))
+            })
+        });
+        drop(counts);
+        crate::with_base_hash!(format.zf.base, |H| {
+            serve_assigned::<H>(
+                worker,
+                &job,
+                built,
+                meta,
+                assign,
+                topology,
+                (elf, opts, format, options),
+                check,
+            )
+        })
     })
+}
+
+/// The check of the counts sent at the finish ([`COUNTS_AT_FINISH`]), run
+/// beside the final commits; joined before any receipt goes out.
+type CountsCheck<'scope> = std::thread::ScopedJoinHandle<'scope, Result<(), Error>>;
+
+fn join_counts_check(check: Option<CountsCheck<'_>>, clock: Clock) -> Result<(), Error> {
+    if let Some(check) = check {
+        check
+            .join()
+            .map_err(|_| fail("the counts check panicked"))??;
+        clock.mark("range-counts-checked");
+    }
+    Ok(())
 }
 
 /// Range levels label each group by owner: a worker's groups committed
@@ -5872,6 +5921,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
     meta: &range::Metadata,
     format: &BlockFormat,
     options: &BlockOptions,
+    counts_check: Option<CountsCheck<'_>>,
 ) -> Result<Vec<SentGroup<'a, H>>, Error> {
     let label = |k: usize| job.owner_label(k);
     let mut owned = std::mem::take(&mut built.committed);
@@ -5923,7 +5973,10 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
         owned.iter().map(|&(label, _)| label).collect::<Vec<_>>()
     );
     worker.commit_faults(worker.range_card(0));
+    join_counts_check(counts_check, worker.clock)?;
     let mut sent = Vec::with_capacity(owned.len());
+    // The receipts' bytes, the streamed groups' apart (one log line).
+    let (mut bytes, mut streamed_bytes) = (0usize, 0usize);
     for (k, (committed_under, committed)) in owned.into_iter().enumerate() {
         worker.check_cancelled()?;
         if committed_under != label(k)? {
@@ -5934,20 +5987,31 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
             .map(|bytes| hash(&bytes))
             .map_err(fail)?;
         let receipt = committed.replica_receipt(Vec::new());
-        let reply = worker.send_receipt(CommitReply {
+        let (reply, size) = worker.send_receipt(CommitReply {
             group: k,
             descriptor,
             receipt,
         })?;
+        bytes += size;
+        if k < meta.streamed {
+            streamed_bytes += size;
+        }
         sent.push((committed, None, worker.range_card(k), reply));
     }
     worker.receipts_sent()?;
+    eprintln!(
+        "CLUSTER TCP: worker {} receipts: {} frames {bytes} bytes, of which the {} streamed groups' {streamed_bytes} bytes",
+        worker.id,
+        sent.len(),
+        meta.streamed
+    );
     Ok(sent)
 }
 
 /// A range worker's part from its counts on: under range levels every
 /// receipt first ([`owner_receipts`]); then Assign, the leaf chain beside the
 /// openings, and the openings.
+#[allow(clippy::too_many_arguments)]
 fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     worker: &Worker<'_>,
     job: &range::Job<'_>,
@@ -5956,12 +6020,25 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     assign: &mpsc::Receiver<WireResult<AlignedVec>>,
     topology: &Topology,
     (elf, opts, format, options): (&[u8], &ProofOptions, &BlockFormat, &BlockOptions),
+    counts_check: Option<CountsCheck<'_>>,
 ) -> Result<(), Error> {
     let clock = worker.clock;
+    let mut counts_check = counts_check;
     let sent = worker
         .range_levels
-        .then(|| owner_receipts::<H>(worker, job, &mut built, &meta, format, options))
+        .then(|| {
+            owner_receipts::<H>(
+                worker,
+                job,
+                &mut built,
+                &meta,
+                format,
+                options,
+                counts_check.take(),
+            )
+        })
         .transpose()?;
+    join_counts_check(counts_check, clock)?;
     clock.mark("wait-assign");
     let bytes = assign
         .recv_timeout(wire::remaining(worker.commit_deadline).map_err(fail)?)

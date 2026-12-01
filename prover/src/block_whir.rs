@@ -9547,7 +9547,7 @@ fn lay_out_rest<'a>(
     replicated: bool,
     bitwise_slot: Option<&crate::tables::trace_builder::BitwiseSlot>,
     cpu_start: Option<usize>,
-    finish_counts: Option<&cluster::range::EarlyCounts>,
+    finish_counts: Option<&cluster::range::Job<'_>>,
 ) -> Result<RestLaid<'a>, Error> {
     let t = Instant::now();
     let at = || start.elapsed().as_secs_f64();
@@ -9652,7 +9652,7 @@ fn lay_out_rest<'a>(
                     (i, shape, table, counts)
                 })
             }
-            .inspect(|(_, _, table, _)| cluster::note_finish_counts(finish_counts, table))
+            .and_then(|laid| cluster::note_finish_counts(finish_counts, &laid.2).map(|()| laid))
         } else {
             if let Some(records) = trace.records_main() {
                 use std::sync::atomic::Ordering::Relaxed;
@@ -9859,7 +9859,7 @@ fn lay_out_rest_streamed<'a>(
     replicated: bool,
     bitwise_slot: Option<&crate::tables::trace_builder::BitwiseSlot>,
     cpu_start: Option<usize>,
-    finish_counts: Option<&cluster::range::EarlyCounts>,
+    finish_counts: Option<&cluster::range::Job<'_>>,
 ) -> Result<RestLaid<'a>, Error> {
     use std::sync::atomic::Ordering::Relaxed;
     let sink =
@@ -9975,7 +9975,7 @@ fn lay_out_rest_streamed<'a>(
                     (position, shape, table, counts)
                 })
             }
-            .inspect(|(_, _, table, _)| cluster::note_finish_counts(finish_counts, table))
+            .and_then(|laid| cluster::note_finish_counts(finish_counts, &laid.2).map(|()| laid))
         } else {
             let table = if let Some(records) = trace.records_main() {
                 // Never dropped, so never one phase B builds again.
@@ -12030,7 +12030,7 @@ fn prove_streamed_on_host<'a>(
                             replicated,
                             bitwise_slot,
                             range.map(cluster::range::Job::actual_start),
-                            range.and_then(cluster::range::Job::counts_at_finish),
+                            range,
                         ),
                         RestIn::Stream(stream) => lay_out_rest_streamed(
                             stream,
@@ -12056,7 +12056,7 @@ fn prove_streamed_on_host<'a>(
                             replicated,
                             bitwise_slot,
                             range.map(cluster::range::Job::actual_start),
-                            range.and_then(cluster::range::Job::counts_at_finish),
+                            range,
                         ),
                     }?;
                     if let Some(range) = range {
