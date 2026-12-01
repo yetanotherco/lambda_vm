@@ -64,7 +64,7 @@ pub(crate) mod cluster;
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) use cluster::range::{ECREC_TAMPER, EcrecTamper};
 #[cfg(all(test, feature = "test-security"))]
-pub(crate) use cluster::range::{LABEL_FAULT, LabelFault};
+pub(crate) use cluster::range::{LABEL_FAULT, LabelFault, STREAM_BASE_WAITS};
 pub use cluster::tcp as cluster_tcp;
 mod memlog;
 pub mod regen;

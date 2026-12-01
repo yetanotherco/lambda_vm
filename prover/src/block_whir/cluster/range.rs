@@ -85,6 +85,10 @@ impl LateCut {
     }
 }
 
+/// Test only: every wait for a relayed index base in this process.
+#[cfg(test)]
+pub(crate) static STREAM_BASE_WAITS: AtomicUsize = AtomicUsize::new(0);
+
 /// What a range needs to label its groups by owner: the first window of
 /// every range before it and the window's cycles.
 struct OwnerLabels {
@@ -256,10 +260,18 @@ impl<'a> Job<'a> {
     }
 
     pub fn commits_streamed(&self) -> bool {
+        // A test's fault: a worker whose groups all wait for the finish, as a
+        // range with no streamed group's would.
+        #[cfg(test)]
+        if self.worker.is_some() && tcp::fault_is("no-streamed") {
+            return false;
+        }
         self.worker.is_some() || self.coordinator_commits
     }
 
     pub fn stream_base(&self) -> Result<usize, Error> {
+        #[cfg(test)]
+        STREAM_BASE_WAITS.fetch_add(1, Ordering::Relaxed);
         self.clock.mark("wait-index-base");
         let index = if let Some(worker) = self.worker {
             worker.stream_base()?
@@ -398,9 +410,13 @@ thread_local! {
 #[cfg(all(test, feature = "test-security"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LabelFault {
-    /// The second owner's groups committed under the first owner's labels,
-    /// after its own: another range's labels, each still distinct.
-    OtherRange,
+    /// The second owner's first group committed under the first owner's next
+    /// local slot (leaf 0, its group count): a group moved to another leaf's
+    /// slot, every label still distinct.
+    MovedSlot,
+    /// The first two owners' groups committed under each other's leaf index,
+    /// each at its own local index: two ranges' leaves swapped.
+    SwappedLeaves,
     /// The first owner's first group and the second owner's first group
     /// committed under each other's label.
     Swapped,
@@ -423,13 +439,20 @@ impl LabelFault {
             .iter()
             .position(|&owner| owner != owners[0])
             .expect("a label fault needs two owners");
+        let leaf = |label: usize| label >> multilinear_block::GROUP_LABEL_LOCAL_BITS;
+        let local = |label: usize| label & ((1 << multilinear_block::GROUP_LABEL_LOCAL_BITS) - 1);
         match self {
-            Self::OtherRange => {
-                for (k, place) in (second..owners.len())
-                    .take_while(|&place| owners[place] == owners[second])
-                    .enumerate()
-                {
-                    faulted[place] = multilinear_block::group_label(0, second + k).unwrap();
+            Self::MovedSlot => {
+                faulted[second] = multilinear_block::group_label(0, second).unwrap();
+            }
+            Self::SwappedLeaves => {
+                for label in &mut faulted {
+                    let to = match leaf(*label) {
+                        0 => 1,
+                        1 => 0,
+                        other => other,
+                    };
+                    *label = multilinear_block::group_label(to, local(*label)).unwrap();
                 }
             }
             Self::Swapped => faulted.swap(0, second),
@@ -1870,6 +1893,34 @@ mod tests {
             crate::block_whir::block_frame(laid.statement(&heights), &f.elf, &f.opts, &f.format)
                 .expect("the verifier's frame accepts the assembled statement");
         }
+    }
+
+    /// A range with finish groups and no streamed group keeps its range's
+    /// place in the map under the owner order, which numbers the owners with
+    /// groups in range order. Under the index order (every range's streamed
+    /// groups first) the range after it, which streams, would be leaf 0.
+    #[test]
+    fn owner_order_numbers_a_range_without_streamed_groups_by_its_range() {
+        let meta = |streamed| Metadata {
+            start: 0,
+            end: 0,
+            tables: Vec::new(),
+            groups: vec![vec![0], vec![1]],
+            streamed,
+            finish: 2,
+        };
+        let metas = [meta(0), meta(1)];
+        let leaves = |by_owner| {
+            let owners: Vec<_> = order(&metas, by_owner)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            crate::lfm::cluster_levels::LeafMap::from_owners(&owners, 2)
+                .unwrap()
+                .1
+        };
+        assert_eq!(leaves(true), [0, 1]);
+        assert_eq!(leaves(false), [1, 0], "by index, range 1 takes leaf 0");
     }
 
     /// ★ A range's leaf, known from its own run before it forms a group: a

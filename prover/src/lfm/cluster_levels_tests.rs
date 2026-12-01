@@ -1048,13 +1048,34 @@ fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
     assert!((0..groups).all(|g| one.commit_label(g) == g));
 }
 
+/// The label faults the refusal tests run, each with the leaves that hold a
+/// mislabelled group (so refuse the base) and the first leaf the host check
+/// meets refusing it.
+const LABEL_FAULTS: [(LabelFault, [bool; 2], usize); 3] = [
+    (LabelFault::MovedSlot, [false, true], 1),
+    (LabelFault::SwappedLeaves, [true, true], 0),
+    (LabelFault::Swapped, [true, true], 0),
+];
+
 /// The fixture's block with its groups committed under `fault`'s labels by
 /// the one-process range reference: it proves and seals, and its statement
 /// is the fixture's; only the labels its commit-time points were drawn
-/// under are not the map's.
+/// under are not the map's (`ByPlace`: each group's place, the default
+/// format's labels).
 fn mislabelled(fault: LabelFault) -> &'static AnyBlockWhirProof {
-    static BASES: [OnceLock<AnyBlockWhirProof>; 2] = [OnceLock::new(), OnceLock::new()];
-    BASES[usize::from(fault == LabelFault::Swapped)].get_or_init(|| {
+    static BASES: [OnceLock<AnyBlockWhirProof>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let slot = match fault {
+        LabelFault::MovedSlot => 0,
+        LabelFault::SwappedLeaves => 1,
+        LabelFault::Swapped => 2,
+        LabelFault::ByPlace => 3,
+    };
+    BASES[slot].get_or_init(|| {
         let previous = LABEL_FAULT.with(|f| f.replace(Some(fault)));
         let (elf, base, map) = fixture_block("test_commit_split", &[0x11]);
         LABEL_FAULT.with(|f| f.set(previous));
@@ -1074,41 +1095,43 @@ fn mislabelled_plan(fault: LabelFault) -> WhirBlockPlan {
     plan_for(&f.elf, mislabelled(fault), Some(&f.map)).with_commit_labels(labels)
 }
 
+fn run_leaf(
+    plan: &WhirBlockPlan,
+    base: &AnyBlockWhirProof,
+    leaf: usize,
+) -> Result<(), crate::lfm::executor::LfmExecError> {
+    execute(
+        &plan.leaf_program(leaf).unwrap(),
+        &block_leaf_arena(plan, base, leaf).unwrap(),
+        &crate::hash_pin::BLOCK_HASHER,
+    )
+    .map(drop)
+}
+
 /// ★ Labels, the leaf program: each leaf replays its groups' commit-time
 /// transcripts under the labels it derives from the map, as program
-/// constants. Groups of the second owner committed under the first owner's
-/// labels (another range's) are refused by leaf 1, whose groups they are,
-/// and run in leaf 0; one group of each owner under the other's label is
-/// refused by both leaves. Controls: the honest base runs in both, and each
-/// mislabelled base runs in every leaf of the programs of its own labels, so
-/// the labels alone refuse it.
+/// constants. A group of the second owner moved to the first owner's next
+/// local slot is refused by leaf 1, whose group it is, and leaf 0 runs; the
+/// two owners' leaf indices swapped, or one group of each under the other's
+/// label, are refused by both leaves. Controls: the honest base runs in both,
+/// and each mislabelled base runs in every leaf of the programs of its own
+/// labels, so the labels alone refuse it.
 #[test]
 fn each_leaf_refuses_groups_committed_under_another_label() {
     let f = fixture();
-    let run = |plan: &WhirBlockPlan, base: &AnyBlockWhirProof, leaf| {
-        execute(
-            &plan.leaf_program(leaf).unwrap(),
-            &block_leaf_arena(plan, base, leaf).unwrap(),
-            &crate::hash_pin::BLOCK_HASHER,
-        )
-        .map(drop)
-    };
     for leaf in 0..2 {
-        run(&f.plan, &f.base, leaf).expect("the honest base");
+        run_leaf(&f.plan, &f.base, leaf).expect("the honest base");
     }
-    for (fault, refused) in [
-        (LabelFault::OtherRange, [false, true]),
-        (LabelFault::Swapped, [true, true]),
-    ] {
+    for (fault, refused, _) in LABEL_FAULTS {
         let base = mislabelled(fault);
         let own = mislabelled_plan(fault);
         for (leaf, refused) in refused.into_iter().enumerate() {
             assert_eq!(
-                run(&f.plan, base, leaf).is_err(),
+                run_leaf(&f.plan, base, leaf).is_err(),
                 refused,
                 "{fault:?}: leaf {leaf}"
             );
-            run(&own, base, leaf)
+            run_leaf(&own, base, leaf)
                 .unwrap_or_else(|e| panic!("{fault:?}: leaf {leaf} under its own labels: {e:?}"));
         }
     }
@@ -1117,15 +1140,17 @@ fn each_leaf_refuses_groups_committed_under_another_label() {
 /// ★ Labels, the host check: a leaf proved as the program of the labels its
 /// groups were committed under has the honest leaf's identity (its shape and
 /// bound statement), so the join over it proves; the file is refused at that
-/// leaf's columns digest, the host's leaf derived from the map's labels.
-/// With that one comparison left out the file is ACCEPTED: the comparison
-/// refuses a prover's own labels. Both faults, and the coordinator's
-/// shipment check refuses each the same way.
+/// leaf's columns digest, the host's leaf derived from the map's labels. With
+/// the first refusing leaf's comparison left out, a file whose only
+/// mislabelled leaf it is (a moved slot) is ACCEPTED: the comparison refuses
+/// a prover's own labels; with two mislabelled leaves the other leaf's own
+/// comparison refuses. Every fault, and the coordinator's shipment check
+/// refuses each the same way.
 #[test]
 fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
     let f = fixture();
     let bounds = cluster_bounds(&f.plan).unwrap();
-    for (fault, first) in [(LabelFault::OtherRange, 1), (LabelFault::Swapped, 0)] {
+    for (fault, refused, first) in LABEL_FAULTS {
         let base = mislabelled(fault);
         let own = mislabelled_plan(fault);
         let proved = proved_leaves(&own, base);
@@ -1167,48 +1192,89 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
         SKIP_LEAF_CHECK.with(|skip| skip.set(Some(first)));
         let skipped = verify();
         SKIP_LEAF_CHECK.with(|skip| skip.set(None));
-        match fault {
-            LabelFault::OtherRange => {
-                skipped.expect("without leaf 1's comparison the file is accepted")
-            }
-            _ => {
-                let error = skipped.unwrap_err();
-                assert!(
-                    error.contains("leaf 1: the published columns digest"),
-                    "each leaf's own comparison: {error}"
-                );
-            }
+        if refused == [false, true] {
+            skipped.unwrap_or_else(|e| {
+                panic!("{fault:?}: without leaf 1's comparison the file is accepted: {e}")
+            });
+        } else {
+            let error = skipped.unwrap_err();
+            assert!(
+                error.contains("leaf 1: the published columns digest"),
+                "{fault:?}: each leaf's own comparison: {error}"
+            );
         }
     }
 }
 
 /// Labels, the join: it reads no label, but it binds its leaves to one base
 /// (each leaf publishes the state after the block's front, every root and
-/// answer, and the answers were drawn under the labels). A leaf over a base
-/// committed under another range's labels beside a leaf over the honest base
-/// is refused by that binding alone; two leaves over the same mislabelled
-/// base pass every binding (the host check refuses their file, above).
+/// answer, and the answers were drawn under the labels). For every fault, a
+/// leaf over the mislabelled base beside a leaf over the honest base is
+/// refused by that binding alone; two leaves over the same mislabelled base
+/// pass every binding (the host check refuses their file, above).
 #[test]
 fn the_join_refuses_leaves_over_bases_of_other_labels() {
     let f = fixture();
     let layout = f.plan.child_layout();
-    let fault = LabelFault::OtherRange;
-    let base = mislabelled(fault);
-    let own = mislabelled_plan(fault);
-    let words: Vec<_> = (0..2)
-        .map(|leaf| {
-            leaf_words(
-                &own.leaf_program(leaf).unwrap(),
-                &block_leaf_arena(&own, base, leaf).unwrap(),
+    for (fault, _, _) in LABEL_FAULTS {
+        let base = mislabelled(fault);
+        let own = mislabelled_plan(fault);
+        let words: Vec<_> = (0..2)
+            .map(|leaf| {
+                leaf_words(
+                    &own.leaf_program(leaf).unwrap(),
+                    &block_leaf_arena(&own, base, leaf).unwrap(),
+                )
+            })
+            .collect();
+        bindings(&layout, &words, BlockBindings::ALL)
+            .unwrap_or_else(|e| panic!("{fault:?}: leaves of one base: {e}"));
+        let mut mixed = vec![f.words[0].clone(), words[1].clone()];
+        // Isolate the state check: the other challenge set also moves the
+        // numeric bus share.
+        mixed[1][layout.sum()] = f.words[1][layout.sum()];
+        refused_binding(&layout, &mixed, "state");
+    }
+}
+
+/// ★ A base labelled by place (a range proof of the base alone: the default
+/// format, each group's label its place) and one labelled by owner (range
+/// levels) are not read as each other. The default block verifier refuses
+/// the owner-labelled range base and accepts the same block labelled by
+/// place (the control); the range leaves refuse the place-labelled base at
+/// leaf 1, whose labels differ from its places, and run the owner-labelled
+/// one. Their files are told apart by version
+/// (`range_and_default_readers_refuse_other_versions_before_derivation`).
+#[test]
+fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other() {
+    let f = fixture();
+    let format = range_block_format(FAMILY).unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let verdict = |base: &AnyBlockWhirProof| {
+        crate::base_only::with_blake3_levels(|| {
+            crate::block_whir::verify_block_whir_traced(
+                base,
+                &f.elf,
+                &opts,
+                &format,
+                false,
+                VerifierChecks::ALL,
             )
         })
-        .collect();
-    bindings(&layout, &words, BlockBindings::ALL).expect("leaves of one base");
-    let mut mixed = vec![f.words[0].clone(), words[1].clone()];
-    // Isolate the state check: the other challenge set also moves the
-    // numeric bus share.
-    mixed[1][layout.sum()] = f.words[1][layout.sum()];
-    refused_binding(&layout, &mixed, "state");
+        .map_err(|e| format!("error: {e}"))?
+        .map_err(|refusal| format!("refused: {refusal:?}"))
+    };
+    let by_place = mislabelled(LabelFault::ByPlace);
+    verdict(by_place).expect("the default verifier reads a base labelled by place");
+    assert!(
+        verdict(&f.base).is_err(),
+        "the default verifier refuses a base labelled by owner"
+    );
+    run_leaf(&f.plan, by_place, 0).expect("leaf 0's labels are its places");
+    assert!(
+        run_leaf(&f.plan, by_place, 1).is_err(),
+        "leaf 1 refuses groups labelled by place"
+    );
 }
 
 /// The range join's digesting leg is reached from the join alone: outside
@@ -2369,7 +2435,104 @@ mod tcp {
                 result.as_ref().err()
             );
         }
+        WORKER_LOGS.with(|logs| {
+            *logs.borrow_mut() = (0..workers.children.len())
+                .map(|id| {
+                    fs::read_to_string(workers.dir.join(format!("worker-{id}.log")))
+                        .unwrap_or_default()
+                })
+                .collect();
+        });
         result
+    }
+
+    thread_local! {
+        /// Each worker's log from the last [`proof_of`] on this thread.
+        static WORKER_LOGS: std::cell::RefCell<Vec<String>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A machine of a range-levels run over TCP, as its log tells it: its
+    /// id, its streamed group count (`None`: the coordinator's, not logged)
+    /// and each of its groups' labels as committed.
+    type Machine = (usize, Option<usize>, Vec<usize>);
+
+    /// ★ The labels and the mechanism of the last range-levels run over TCP
+    /// on this thread, whose `file` states `groups` groups: each machine with
+    /// groups committed each one under the label every verifier derives from
+    /// the file's map (`range_labels`: the machine's labels as it logged them
+    /// at its commits, against the map's), the n-th machine with groups as
+    /// leaf n; no machine waited for another's group count (no wait for a
+    /// relayed base since `base_waits`, no `wait-index-base` mark); each
+    /// worker sent its receipts before its Assign arrived.
+    fn check_owner_labels(file: &[u8], groups: usize, base_waits: usize) -> Vec<Machine> {
+        use crate::block_whir::cluster_tcp::OWNER_LABELS;
+        assert_eq!(
+            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed),
+            base_waits,
+            "no machine waits for a relayed index base"
+        );
+        let logs = WORKER_LOGS.with(|logs| logs.borrow().clone());
+        let mut machines: Vec<Machine> = Vec::new();
+        for (id, log) in logs.iter().enumerate() {
+            let stage = |name: &str| -> Option<f64> {
+                log.lines().find_map(|line| {
+                    let words: Vec<_> = line.split_whitespace().collect();
+                    (words.starts_with(&["CLUSTER", "STAGE"]) && words.get(4) == Some(&name))
+                        .then(|| words[5].strip_prefix("t=").unwrap().parse().unwrap())
+                })
+            };
+            assert!(
+                stage("wait-index-base").is_none(),
+                "worker {id} waited for an index base"
+            );
+            let sent = stage("receipts-sent").unwrap_or_else(|| panic!("worker {id}: {log}"));
+            let assigned = stage("assign-received").unwrap_or_else(|| panic!("worker {id}: {log}"));
+            assert!(
+                sent <= assigned,
+                "worker {id}: receipts sent at {sent}, Assign received at {assigned}"
+            );
+            let prefix = format!("CLUSTER TEST LABELS W{id} streamed=");
+            let line = log
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix.as_str()))
+                .unwrap_or_else(|| panic!("worker {id} logged no labels: {log}"));
+            let (streamed, labels) = line.split_once(' ').unwrap();
+            let labels = labels
+                .trim_matches(|c| c == '[' || c == ']')
+                .split(", ")
+                .filter(|word| !word.is_empty())
+                .map(|word| word.parse().unwrap())
+                .collect();
+            machines.push((id, Some(streamed.parse().unwrap()), labels));
+        }
+        let (id, labels) = OWNER_LABELS
+            .with(|owned| owned.borrow_mut().pop())
+            .expect("the coordinator's labels");
+        assert_eq!(id, logs.len(), "the coordinator owns the last range");
+        machines.push((id, None, labels));
+        let (map, _, _, _) = cluster_file_parts(file, LAST, groups).unwrap();
+        let bytes = map.map_or_else(|| vec![0; groups], |map| map.as_bytes().to_vec());
+        let derived = range_labels(&bytes).unwrap();
+        let active: Vec<_> = machines
+            .iter()
+            .filter(|(_, _, labels)| !labels.is_empty())
+            .collect();
+        assert_eq!(
+            active.len(),
+            usize::from(*bytes.iter().max().unwrap()) + 1,
+            "one leaf a machine with groups: {machines:?}"
+        );
+        for (leaf, (id, _, labels)) in active.into_iter().enumerate() {
+            let expected: Vec<usize> = bytes
+                .iter()
+                .zip(&derived)
+                .filter(|&(&byte, _)| usize::from(byte) == leaf)
+                .map(|(_, &label)| label)
+                .collect();
+            assert_eq!(*labels, expected, "machine {id}, leaf {leaf}");
+        }
+        machines
     }
 
     #[test]
@@ -2413,8 +2576,8 @@ mod tcp {
     }
 
     /// The TCP file equals the one-process reference's, with worker 0 under
-    /// `fault`.
-    fn identity_with(cuts: &[usize], leaves: usize, fault: Option<&str>) {
+    /// `fault`, and its labels and mechanism hold ([`check_owner_labels`]).
+    fn identity_with(cuts: &[usize], leaves: usize, fault: Option<&str>) -> Vec<Machine> {
         assert_eq!(
             std::env::var("LAMBDA_VM_DETERMINISTIC_GRIND").as_deref(),
             Ok("1")
@@ -2424,8 +2587,12 @@ mod tcp {
             Ok("1")
         );
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
+        let base_waits =
+            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
         let actual = proof(cuts, fault).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
+        let machines = check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, cuts).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 2);
@@ -2443,6 +2610,9 @@ mod tcp {
         let (map, _, _, _) =
             cluster_file_parts(&actual.file, LAST, actual.statement.groups.len()).unwrap();
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), leaves);
+        verify_cluster_block_levels_file(&elf, actual.statement.view(), FAMILY, &actual.file)
+            .expect("the file verifies");
+        machines
     }
 
     #[test]
@@ -2521,6 +2691,37 @@ mod tcp {
         identity(&[2, 40, 50], 3);
     }
 
+    /// ★ Four leaves from five ranges, the block ending before the fourth
+    /// range's cut: range 3 owns no window, the coordinator (range 4) is
+    /// leaf 3. Every machine's labels, logged as it committed, are the map's.
+    #[test]
+    #[ignore = "five prover processes and the serial range reference"]
+    fn four_leaves_with_one_empty_middle_range_label_by_their_leaves() {
+        identity(&[2, 4, 40, 50], 4);
+    }
+
+    /// ★ Four leaves from six ranges, two of them past the block's end: the
+    /// coordinator (range 5) is leaf 3.
+    #[test]
+    #[ignore = "six prover processes and the serial range reference"]
+    fn four_leaves_with_two_empty_middle_ranges_label_by_their_leaves() {
+        identity(&[2, 4, 40, 50, 60], 4);
+    }
+
+    /// ★ A worker whose groups all wait for the finish (no streamed group, a
+    /// test's fault): each is committed under its leaf and its index in the
+    /// range, as its leaf derives them, and the file is the reference's.
+    /// Under the index order this worker's leaf would have followed the
+    /// ranges with streamed groups; by owner it keeps its range's place.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn a_worker_with_finish_groups_and_no_streamed_group_labels_them_by_its_leaf() {
+        let machines = identity_with(&[2], 2, Some("no-streamed"));
+        let (_, streamed, labels) = &machines[0];
+        assert_eq!(*streamed, Some(0), "{machines:?}");
+        assert!(!labels.is_empty(), "{machines:?}");
+    }
+
     /// ★ Receipts arrive as each owner commits, before Assign, under each
     /// group's index in its range; the seal absorbs them in the plan's order.
     /// Worker 0, whose groups come first in the block, sends its receipts 4 s
@@ -2561,8 +2762,12 @@ mod tcp {
             assert_eq!(std::env::var(var).as_deref(), Ok("1"), "{var}");
         }
         let checks = FILE_CHECKS.with(std::cell::Cell::get);
+        let base_waits =
+            crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
+        crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
         let actual = proof_of(ECREC_PROGRAM, &ecrec_options(), &ECREC_CUTS, None, false).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
+        check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
         let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
         let expected =
             prove_range_levels_reference(&elf, &[], &ecrec_options(), FAMILY, &ECREC_CUTS).unwrap();

@@ -414,9 +414,15 @@ pub const CLUSTER_LAST_FILE_VERSION: u8 = 4;
 /// the join's proof. A reader of one leaf's file refuses it, and the reverse.
 /// Version 6: each base group's commit-time point is drawn under its label
 /// by owner (`multilinear_block::group_label`: its leaf in the map and its
-/// index among that leaf's groups), which every leaf derives from the map;
-/// the same layout made before it, [`CLUSTER_POINTS_FILE_VERSION_INDEXED`],
-/// is refused by name before anything is derived.
+/// index among that leaf's groups), which every leaf derives from the map,
+/// and the base takes each owner's groups together, in range order; the same
+/// layout made before it, [`CLUSTER_POINTS_FILE_VERSION_INDEXED`], is refused
+/// by name before anything is derived. A range proof of the base alone keeps
+/// the default format (each group labelled by its place, its index relayed
+/// between machines): it is a default block proof, and the default levels
+/// over it ship [`LAST_FILE_VERSION`] or [`LAST_FILE_VERSION_POINTS`] files,
+/// which a range reader refuses by version, as a default reader refuses this
+/// one.
 pub const CLUSTER_POINTS_FILE_VERSION: u8 = 6;
 
 /// The retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout,

@@ -2881,6 +2881,8 @@ impl Worker<'_> {
         #[cfg(test)]
         let count = if fault_is("stream-count-cap") {
             BLOCK_MAX_GROUPS
+        } else if fault_is("no-streamed") {
+            0
         } else {
             count
         };
@@ -3547,6 +3549,10 @@ thread_local! {
     /// Test only: on the coordinator's thread, the workers in the order their
     /// first receipt was admitted.
     pub(crate) static RECEIPT_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Test only: on the coordinator's thread, its id and its groups' labels
+    /// by owner, as it committed them.
+    pub(crate) static OWNER_LABELS: RefCell<Vec<(usize, Vec<usize>)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -4198,6 +4204,10 @@ fn prove_ranges_as(
     if first_global < streamed || terminal.groups.len() != indices.len() {
         return Err(fail("coordinator groups disagree with range metadata"));
     }
+    #[cfg(test)]
+    if by_owner {
+        OWNER_LABELS.with(|owned| owned.borrow_mut().push((id, labels.clone())));
+    }
     let global_indices = labels[first_global..].to_vec();
     let finish_indices = labels[streamed..first_global].to_vec();
     let own_leaf = by_owner.then(|| job.owner_leaf()).transpose()?;
@@ -4541,6 +4551,7 @@ fn serve_range(
     #[cfg(test)]
     match std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() {
         Ok("stream-count-mismatch") => meta.streamed += 1,
+        Ok("no-streamed") => meta.streamed = 0,
         Ok("stream-count-cap") => meta.streamed = BLOCK_MAX_GROUPS,
         Ok("bitwise-increment") => counts.bitwise[0] += 1,
         Ok("bitwise-multiple-rows") => {
@@ -4666,6 +4677,14 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
         }
     }
     worker.clock.mark("final-commits-done");
+    // A test reads each group's label as committed, against the file's map.
+    #[cfg(test)]
+    eprintln!(
+        "CLUSTER TEST LABELS W{} streamed={} {:?}",
+        worker.id,
+        meta.streamed,
+        owned.iter().map(|&(label, _)| label).collect::<Vec<_>>()
+    );
     worker.commit_faults(worker.range_card(0));
     #[cfg(test)]
     if fault_is("late-receipts") {
