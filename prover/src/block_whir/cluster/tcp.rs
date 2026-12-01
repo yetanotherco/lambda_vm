@@ -62,6 +62,9 @@ const INPUT_BESIDE: &str = "LAMBDA_VM_CLUSTER_INPUT_BESIDE";
 const INPUT_ON_WORKER: &str = "LAMBDA_VM_CLUSTER_INPUT_ON_WORKER";
 const WORKER_ELF: &str = "LAMBDA_VM_CLUSTER_WORKER_ELF";
 const WORKER_INPUT: &str = "LAMBDA_VM_CLUSTER_WORKER_INPUT";
+/// Opt-in (`=1`): a worker sends its leaf proof in the deduplicated encoding
+/// ([`LeafProofBytes::Dedup`]) instead of archived.
+const LEAF_DEDUP: &str = "LAMBDA_VM_CLUSTER_LEAF_DEDUP";
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cluster prove` runner proves the join, publishes the file and checks it;
@@ -363,6 +366,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     LEAF_AT_BIND,
     EARLY_JOIN_ENV,
     COMPACT_COUNTS,
+    LEAF_DEDUP,
 ];
 
 thread_local! {
@@ -625,7 +629,33 @@ struct GroupReply {
 struct LeafReply {
     plan: Digest32,
     artifacts: LeafArtifacts,
-    proof: WlfmProof,
+    proof: LeafProofBytes,
+}
+
+/// A leaf proof on the wire: archived as is, or in the last-level file's
+/// deduplicated encoding ([`LEAF_DEDUP`]: repeated Merkle siblings sent
+/// once), decoded and refused on receipt like any other frame.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+enum LeafProofBytes {
+    Archived(WlfmProof),
+    Dedup(Vec<u8>),
+}
+
+impl LeafProofBytes {
+    fn of(proof: WlfmProof) -> Self {
+        if setting(LEAF_DEDUP).as_deref() == Some("1") {
+            Self::Dedup(crate::lfm::wire::encode_dedup(&proof))
+        } else {
+            Self::Archived(proof)
+        }
+    }
+
+    fn into_proof(self) -> WireResult<WlfmProof> {
+        match self {
+            Self::Archived(proof) => Ok(proof),
+            Self::Dedup(bytes) => crate::lfm::wire::decode_dedup(&bytes).map_err(wire::invalid),
+        }
+    }
 }
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -637,7 +667,7 @@ struct LeafArtifactsReply {
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct LeafProofReply {
     plan: Digest32,
-    proof: WlfmProof,
+    proof: LeafProofBytes,
 }
 
 pub(in crate::block_whir) fn mark_failed() {
@@ -2249,13 +2279,14 @@ fn open_levels(
                             return Err(wire::invalid("leaf exceeds its combined byte limit"));
                         }
                         let reply: LeafProofReply = wire::decode(bytes)?;
+                        let (plan, proof) = (reply.plan, reply.proof.into_proof()?);
                         if let Some(tx) = &proof_tx {
                             take_leaf_reply(
                                 &mut streamed_proofs,
                                 owners,
                                 &bind.digest,
                                 id,
-                                reply.plan,
+                                plan,
                                 (),
                             )?;
                             let leaf = owners
@@ -2263,27 +2294,14 @@ fn open_levels(
                                 .position(|&owner| owner == id)
                                 .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                             clock.mark(format_args!("leaf-received-W{id}"));
-                            let _ = tx.send((leaf, reply.proof));
+                            let _ = tx.send((leaf, proof));
                             return Ok(());
                         }
-                        take_leaf_reply(
-                            &mut proofs,
-                            owners,
-                            &bind.digest,
-                            id,
-                            reply.plan,
-                            reply.proof,
-                        )?;
+                        take_leaf_reply(&mut proofs, owners, &bind.digest, id, plan, proof)?;
                     } else {
                         let reply: LeafReply = wire::decode(bytes)?;
-                        take_leaf_reply(
-                            &mut proofs,
-                            owners,
-                            &bind.digest,
-                            id,
-                            reply.plan,
-                            reply.proof,
-                        )?;
+                        let proof = reply.proof.into_proof()?;
+                        take_leaf_reply(&mut proofs, owners, &bind.digest, id, reply.plan, proof)?;
                         legacy_artifacts[id] = Some(reply.artifacts);
                     }
                     clock.mark(format_args!("leaf-received-W{id}"));
@@ -2920,7 +2938,7 @@ impl Worker<'_> {
                         Kind::Leaf,
                         &LeafProofReply {
                             plan: bind.digest,
-                            proof,
+                            proof: LeafProofBytes::of(proof),
                         },
                     )
                 } else {
@@ -2936,7 +2954,7 @@ impl Worker<'_> {
                                 child.artifacts.bound,
                             )
                             .map_err(fail)?,
-                            proof,
+                            proof: LeafProofBytes::of(proof),
                         },
                     )
                 }
