@@ -573,7 +573,7 @@ fn count_bitwise(
     for part in copy_ops.parts() {
         collectors.push(Box::new(move |h| count_bitwise_from_copy(part, h)));
     }
-    for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "FIELD_CALLS", "PADDING"]
+    for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "PADDING"]
         .into_iter()
         .enumerate()
     {
@@ -592,11 +592,6 @@ fn count_bitwise(
         Box::new(|h| h.add_ops(&collect_bitwise_from_ecsm(&ecsm_ops.whole()))),
         Box::new(|h| h.add_ops(&collect_bitwise_from_hint(&hint_ops.whole()))),
         Box::new(|h| h.add_ops(&collect_bitwise_from_ecrec(&ecrec_ops.whole()))),
-        Box::new(|h| {
-            for op in field_calls.into_iter().flatten() {
-                h.add_ops(&fp381::bitwise_ops(op));
-            }
-        }),
         Box::new(|h| add_padding_byte_checks(h, num_padding_rows)),
     ]);
     // The SHA-256 tables' lookups (~1.7 k a call): a collector a block of
@@ -630,6 +625,18 @@ fn count_bitwise(
                 h.add_ops(&arith256_div::bitwise_ops(op));
             }
         }));
+    }
+    // The field calls' tables' lookups (up to ~380 a call): a collector a
+    // block of calls, kind by kind.
+    starts.push(("FIELD_CALLS", collectors.len()));
+    for calls in field_calls {
+        for slice in calls.chunks(1024) {
+            collectors.push(Box::new(move |h| {
+                for op in slice {
+                    h.add_ops(&fp381::bitwise_ops(op));
+                }
+            }));
+        }
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks

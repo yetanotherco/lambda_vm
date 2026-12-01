@@ -5950,6 +5950,10 @@ pub(crate) struct Deviations {
     /// of committing it, and the prove stops after the trace with
     /// [`HOST_ONLY`] ([`trace_block_host_only`]).
     pub host_only: bool,
+    /// A smaller field-call cap for the streamed walk's budget, `(rows a
+    /// table, tables)`, instead of the statement's: a test reaches the
+    /// over-cap refusal with a few calls.
+    pub field_call_cap: Option<(usize, usize)>,
 }
 
 /// What a host-only build ([`Deviations::host_only`]) drained: its groups,
@@ -10781,6 +10785,9 @@ fn prove_streamed(
                 if let Some(on) = deviations.handout_count_thread {
                     builder = builder.count_handout_on_thread(on);
                 }
+                if let Some((rows, tables)) = deviations.field_call_cap {
+                    builder = builder.field_call_cap(rows, tables);
+                }
                 if options.drop_streamed_ops {
                     builder = builder.drop_streamed_ops()?;
                 }
@@ -10912,6 +10919,8 @@ fn prove_streamed(
                                 }
                                 None => accumulator.absorb(walked),
                             };
+                            // A field-call kind over its cap stops the run here.
+                            accumulator.refusal()?;
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {
@@ -11008,6 +11017,8 @@ fn prove_streamed(
                                 }
                                 None => accumulator.absorb(walked),
                             };
+                            // A field-call kind over its cap stops the run here.
+                            accumulator.refusal()?;
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {

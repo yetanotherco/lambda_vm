@@ -347,6 +347,8 @@ pub struct WindowedTraceBuilder<'a> {
     made_counts: Vec<WalkCounts>,
     /// The rows of each table its walkers counted ([`Self::count_where_made`]).
     walked_rows: WalkedRows,
+    /// The field calls' rows the absorbed windows held, against their cap.
+    field_budget: FieldCallBudget,
     /// The last walked window's list lengths, to size the next window's lists
     /// ([`walk_sized`]).
     walk_sizes: WalkSizes,
@@ -666,6 +668,7 @@ impl<'a> WindowedTraceBuilder<'a> {
             own_counts: WalkCounts::default(),
             made_counts: Vec::new(),
             walked_rows: WalkedRows::default(),
+            field_budget: FieldCallBudget::default(),
             walk_sizes: WalkSizes::default(),
             setup: SetupStamps {
                 image: image_secs,
@@ -977,7 +980,9 @@ impl<'a> WindowedTraceBuilder<'a> {
         } else {
             walker.walk(logs)?
         };
-        Ok(accumulator.absorb(walked))
+        let jobs = accumulator.absorb(walked);
+        accumulator.refusal()?;
+        Ok(jobs)
     }
 
     /// Cut KECCAK_RND into tables of `rows` rows — the split a block proof makes
@@ -1234,6 +1239,14 @@ impl<'a> WindowedTraceBuilder<'a> {
         })?;
         kept.word_tails.get_or_insert_with(WordTails::default);
         Ok(self)
+    }
+
+    /// A smaller field-call cap for the streamed run's budget
+    /// ([`FieldCallBudget`]): `tables` tables of `rows` rows a kind (a
+    /// test's, through `Deviations::field_call_cap`).
+    pub(crate) fn field_call_cap(mut self, rows: usize, tables: usize) -> Self {
+        self.field_budget.cap = Some((rows, tables));
+        self
     }
 
     /// A test's fault ([`StreamSkip::card_fill_fault`]): with
@@ -1758,7 +1771,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         self.segments
             .store_ops
             .extend(std::mem::take(&mut walk.store_ops));
-        let last = WalkedWindow {
+        let mut last = WalkedWindow {
             cycles: cpu_ops.len(),
             cpu_ops,
             first,
@@ -1768,6 +1781,12 @@ impl<'a> WindowedTraceBuilder<'a> {
             routed: None,
             times: WalkTimes::default(),
         };
+        // The last window's field calls against their cap, as every absorbed
+        // window's were ([`FieldCallBudget`]).
+        self.field_budget.take(&mut last.walk.word_rows.field_calls);
+        if let Some(why) = self.field_budget.refusal.take() {
+            return Err(Error::InvalidTableCounts(why));
+        }
         super::build_stamps::mark("p0 last window");
         let Self {
             decode,
@@ -2046,6 +2065,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                 card_stamps: &mut self.stamps.card_fill,
                 count: &mut self.count,
                 walked: &mut self.walked_rows,
+                field_budget: &mut self.field_budget,
             },
             &self.image,
         )
@@ -2103,6 +2123,7 @@ impl<'a> WindowedTraceBuilder<'a> {
                 card_stamps: &mut self.stamps.card_fill,
                 count: &mut self.count,
                 walked: &mut self.walked_rows,
+                field_budget: &mut self.field_budget,
             },
         )
     }
@@ -3186,6 +3207,50 @@ struct WalkedRows {
     routed: usize,
 }
 
+/// The field calls' rows a kind the absorbed windows held, against the
+/// statement's cap ([`crate::call_tables::FIELD_CALL_MAX_TABLES`] tables of
+/// [`crate::call_tables::FIELD_CALL_MAX_ROWS`] rows). A run over it is
+/// refused as its windows arrive ([`Accumulator::refusal`]), with the plan's
+/// message, before its records grow past the cap; the plan's own check
+/// ([`crate::call_tables::call_tables_under`]) comes only at the finish.
+/// Under the cap the records stay until the finish: a kind at its cap holds
+/// about 33.5 M of them (at least 432 bytes each, so at least 13.5 GiB);
+/// releasing completed tables' records earlier is not built.
+#[derive(Debug, Default)]
+struct FieldCallBudget {
+    rows: [usize; executor::fp381::Field::ALL.len()],
+    /// A test's smaller cap: rows a table, tables.
+    cap: Option<(usize, usize)>,
+    refusal: Option<String>,
+}
+
+impl FieldCallBudget {
+    /// Takes a window's field calls into the count; a kind they would take
+    /// over its cap is refused (the first such kind named), and the window's
+    /// calls of it dropped: the refused run holds no more of them.
+    fn take(&mut self, calls: &mut [Vec<crate::tables::fp381::Fp381Operation>]) {
+        use crate::call_tables::{CallTable, FIELD_CALL_MAX_ROWS, FIELD_CALL_MAX_TABLES};
+        let (per_table, tables) = self
+            .cap
+            .unwrap_or((FIELD_CALL_MAX_ROWS, FIELD_CALL_MAX_TABLES));
+        for (field, calls) in executor::fp381::Field::ALL.into_iter().zip(calls) {
+            let rows = self.rows[field.index()] + calls.len();
+            let count = rows.div_ceil(per_table);
+            if count > tables {
+                if self.refusal.is_none() {
+                    self.refusal = Some(format!(
+                        "{} count is {count} — a block takes at most {tables}",
+                        CallTable::of_field(field).name()
+                    ));
+                }
+                *calls = Vec::new();
+            } else {
+                self.rows[field.index()] = rows;
+            }
+        }
+    }
+}
+
 /// The accumulating half of a split builder ([`WindowedTraceBuilder::split`]).
 pub struct Accumulator<'b> {
     /// The lean parts the builder uses: with `lookups` the walker left each
@@ -3210,6 +3275,8 @@ pub struct Accumulator<'b> {
     count: &'b mut CountMode,
     /// [`WindowedTraceBuilder::walked_rows`].
     walked: &'b mut WalkedRows,
+    /// [`FieldCallBudget`].
+    field_budget: &'b mut FieldCallBudget,
 }
 
 impl Accumulator<'_> {
@@ -3228,6 +3295,15 @@ impl Accumulator<'_> {
     /// list, in [`StreamTable::ALL`] order without KECCAK_RND (the MEMW-derived
     /// LT ops of [`WindowedTraceBuilder::stream_memw_lt`] aside): CPU, MEMW_R,
     /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE, MEM_LOAD, MEM_STORE.
+    /// The run's refusal so far: a field-call kind whose absorbed windows
+    /// took it over its cap ([`FieldCallBudget`]). The caller stops the run.
+    pub fn refusal(&self) -> Result<(), Error> {
+        match &self.field_budget.refusal {
+            Some(why) => Err(Error::InvalidTableCounts(why.clone())),
+            None => Ok(()),
+        }
+    }
+
     pub fn absorb_counted(&mut self, window: WalkedWindow) -> (Vec<ChunkJob>, [usize; 10]) {
         let walk = &window.walk;
         let mut added = [
@@ -3261,6 +3337,8 @@ impl Accumulator<'_> {
     /// Routes a walked window, keeps it, and hands out the chunks the run's
     /// lists now complete. Windows must come in run order.
     pub fn absorb(&mut self, mut window: WalkedWindow) -> Vec<ChunkJob> {
+        self.field_budget
+            .take(&mut window.walk.word_rows.field_calls);
         let t = std::time::Instant::now();
         keccak_rnd_arrivals::note(window.walk.keccak_ops.len());
         if self.stream_memw_lt {

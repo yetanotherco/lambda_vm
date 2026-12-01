@@ -12140,13 +12140,66 @@ mod cut_tests {
 
 #[cfg(test)]
 mod ecrec_ops_tests {
-    use super::{CpuOperation, MemoryState, RegisterState, collect_ecrec_ops};
+    use super::{
+        CpuOperation, MemoryState, RegisterState, collect_ecrec_ops, collect_field_call_ops,
+    };
 
     /// An ECREC call's ECDAS rows are its witness's first chain at `T`, second chain
     /// at `T + 1` and final addition at `T + 2`; the ECREC op keeps none. Its MEMW
     /// ops are the 25 the table sends (four register reads, eight signature reads,
     /// four hash reads, nine output writes), and the written bytes are the key
     /// big-endian, then status 0.
+    /// ★ The walk refuses an inversion of zero by name, as the executor does
+    /// (it never holds one in a run), before any register or word is stamped:
+    /// an FP381 inversion of `Y = p` gives the call's error and leaves both
+    /// states as they were.
+    #[test]
+    fn the_walk_refuses_an_inversion_of_zero_by_name() {
+        use executor::fp381::{Field, P};
+        let (addr_d, addr_x, addr_y) = (0x1000u64, 0x2000u64, 0x3000u64);
+        let mut memory_state = MemoryState::new();
+        let mut register_state = RegisterState::new(0);
+        for (reg, value) in [(10u8, addr_d), (11, addr_x), (12, addr_y), (13, 3)] {
+            register_state.write(reg, value, 1);
+        }
+        for i in 0..6u64 {
+            memory_state.write_bytes(addr_x + 8 * i, u64::from(i == 0), 8, 1);
+            memory_state.write_bytes(addr_y + 8 * i, P[i as usize], 8, 1);
+            memory_state.write_bytes(addr_d + 8 * i, 7, 8, 1);
+        }
+        let decode = crate::tables::types::DecodeEntry::default();
+        let op = CpuOperation {
+            timestamp: 400,
+            ..Default::default()
+        };
+        let refused = collect_field_call_ops(
+            Field::Fp,
+            super::CpuOp::new(&decode, &op),
+            &mut memory_state,
+            &mut register_state,
+        );
+        let why = match refused {
+            Err(crate::Error::Prover(why)) => why,
+            Err(e) => panic!("another refusal: {e:?}"),
+            Ok(_) => panic!("an inversion of zero was collected"),
+        };
+        assert_eq!(
+            why,
+            "the FP381 call at timestamp 400: field inversion requires a nonzero residue"
+        );
+        for reg in [10u8, 11, 12, 13] {
+            assert_eq!(register_state.read(reg).1, 1, "x{reg} not stamped");
+        }
+        for base in [addr_d, addr_x, addr_y] {
+            let (_, stamps) = memory_state.read_bytes(base, 8);
+            assert!(stamps.iter().all(|&t| t == 1), "{base:#x} not stamped");
+        }
+        assert_eq!(
+            memory_state.read_bytes(addr_d, 8).0,
+            [7, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
     #[test]
     fn an_ecrec_calls_rows_are_keyed_at_t_t1_t2() {
         let hex = |s: &str| -> Vec<u8> {

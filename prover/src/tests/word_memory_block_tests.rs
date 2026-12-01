@@ -2117,6 +2117,55 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
     }
 }
 
+/// ★ The streamed walk refuses a field-call kind over its cap as the windows
+/// arrive, with the plan's message, instead of holding its calls to the
+/// finish: under a cap of 2 tables of 2 rows a kind (4 calls),
+/// `test_fp381_calls` (6, 5, 6 and 5 calls a kind, in windows of 8 cycles) is
+/// refused naming a kind and that cap, whichever way the word chunks leave.
+/// (The finish's plan holds the statement's cap of 128, so "at most 2" is the
+/// walk's refusal.) At 2 tables of 3 rows (6 calls, exactly its largest
+/// kinds') the same run proves and verifies.
+#[test]
+fn a_field_call_kind_over_its_cap_is_refused_as_the_windows_arrive() {
+    use crate::block_whir::WordChunks;
+    let elf = asm_elf_bytes("test_fp381_calls");
+    let words = format(MemoryFormat::Words);
+    let run = |cap: (usize, usize), in_place: bool| {
+        let mut options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 3);
+        options.drop_streamed_ops = in_place;
+        prove_block_whir_with(
+            &elf,
+            &[],
+            &ProofOptions::default_test_options(),
+            &words,
+            &options,
+            &Deviations {
+                field_call_cap: Some(cap),
+                word_stream: Some(true),
+                word_chunks: Some(if in_place {
+                    WordChunks::Parts
+                } else {
+                    WordChunks::Copy
+                }),
+                ..Deviations::default()
+            },
+        )
+    };
+    for in_place in [false, true] {
+        let why = match run((2, 2), in_place) {
+            Err(e) => format!("{e:?}"),
+            Ok(_) => panic!("in place {in_place}: a kind over its cap proved"),
+        };
+        assert!(
+            why.contains(" count is ") && why.contains(" — a block takes at most 2"),
+            "in place {in_place}: {why}"
+        );
+        let (proof, _) = run((3, 2), in_place)
+            .unwrap_or_else(|e| panic!("in place {in_place}: at the cap: {e:?}"));
+        assert!(verifies(&proof, &elf, &words), "in place {in_place}");
+    }
+}
+
 /// ★ A block that made a field call and states no table for it is refused by
 /// the bus balance alone (the CPU's call, the words' messages and the
 /// register reads then have no counterpart), for any one kind left out; with

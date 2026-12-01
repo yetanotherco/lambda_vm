@@ -614,6 +614,13 @@ fn an_inverse_binds_y_and_the_result() {
     }
 }
 
+/// ★ An inversion of a `Y` that is zero modulo `p` (each multiple of `p`
+/// that fits the width, as either component): the executor refuses it, and
+/// three candidate results (`0`, `1`, a sample residue), each with its exact
+/// integer quotients and carries, are refused by the identity's unit term
+/// alone. That no result at all passes rests on the integer argument, not on
+/// these candidates: `D·Y` is then a multiple of `p` in each component, so
+/// `D·Y − 1 = Q·p` has no integer solution. A `Y` one above `p` inverts to 1.
 #[test]
 fn inversion_agrees_with_the_executor_on_residue_classes() {
     use executor::fp381::FieldRefusal;
@@ -749,12 +756,15 @@ fn the_counted_lookups_are_the_tables_sends() {
 }
 
 /// ★ The carry bound, computed over every limb value and every flag: at each
-/// position the term `S_k` is within `±2^39`, every carry a row can have lies
-/// within `±2^22.33` (inside the checks' `[−2^23, 2^23)`), and every
-/// constraint's terms stay below `2^41`, far below half the field: each
-/// identity is an equality over the integers.
+/// position the term `S_k` is within `±2^39`, every carry an honest row can
+/// have lies within `±2^22.33` (inside the checks' `[−2^23, 2^23)`), and every
+/// constraint's terms stay below `2^40` even with both its carries anywhere
+/// in the checked range a forger may choose (`2^16·2^23 + 2^23 + |S_k|`), far
+/// below half the field: each identity is an equality over the integers, for
+/// any row the checks accept.
 #[test]
 fn the_carry_bound_is_computed() {
+    const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
     let top = (1i64 << 16) - 1;
     for field in Field::ALL {
         // Products of two limbs a position, by sign, for the widest component.
@@ -792,6 +802,13 @@ fn the_carry_bound_is_computed() {
                     + i128::from(s_max.max(-s_min));
                 assert!(size < 1 << 41);
             }
+            // A forger's carries: anywhere in the checked [−2^23, 2^23).
+            let forged = (1i128 << 39) + (1i128 << 23) + i128::from(s_max.max(-s_min));
+            assert!(
+                forged < 1 << 40,
+                "{field:?} position {k}: {forged} with the checks' extreme carries"
+            );
+            assert!(forged < i128::from((GOLDILOCKS - 1) / 2));
         }
     }
 }
