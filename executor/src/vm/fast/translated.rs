@@ -835,10 +835,7 @@ impl NativeBlocks {
             // read before the cycle runs.
             if let Some(counts) = vm.ecall_counts.as_deref_mut()
                 && op.kind == Kind::Step
-                && matches!(
-                    vm.instructions.get(vm.pc),
-                    Some(Instruction::EcallEbreak)
-                )
+                && matches!(vm.instructions.get(vm.pc), Some(Instruction::EcallEbreak))
             {
                 counts.add(vm.regs[17]);
             }

@@ -241,7 +241,13 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
         bounds.extend(cuts.iter().copied());
         bounds.push(n);
         let times = (0..machines)
-            .map(|k| time(k, bounds[k].min(n), bounds[k + 1].min(n).max(bounds[k].min(n))))
+            .map(|k| {
+                time(
+                    k,
+                    bounds[k].min(n),
+                    bounds[k + 1].min(n).max(bounds[k].min(n)),
+                )
+            })
             .collect();
         return Placed { cuts, times };
     }
@@ -421,11 +427,7 @@ pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64) -> String
         counts.total(|c| c.of(DMA_MEMCPY)),
         counts.total(|c| c.other),
         placed.cuts,
-        placed
-            .times
-            .iter()
-            .map(|&t| t / 1000)
-            .collect::<Vec<_>>(),
+        placed.times.iter().map(|&t| t / 1000).collect::<Vec<_>>(),
     )
 }
 
@@ -575,7 +577,10 @@ mod tests {
                 partial.cycles.push(counts.cycles[i]);
                 partial.calls.push(counts.calls[i].clone());
                 let bound = lower.advance(&partial, 1 << 20, 1, &w);
-                assert!(bound <= cut, "case {case}: bound {bound} past cut {cut} at {i} of {n}");
+                assert!(
+                    bound <= cut,
+                    "case {case}: bound {bound} past cut {cut} at {i} of {n}"
+                );
             }
         }
     }
