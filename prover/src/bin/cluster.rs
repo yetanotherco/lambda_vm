@@ -1166,6 +1166,14 @@ mod tests {
                     ],
                 );
                 order(c, &["bind-sent-W0", "leaf-plan-done"]);
+                order(
+                    c,
+                    &[
+                        "prepared-frame-done",
+                        "prepared-stacks-done",
+                        "prepared-roots-done",
+                    ],
+                );
                 // The commit chain: finish groups, then the global groups
                 // once every range's counts are in; joined before the
                 // receipts' wait.
@@ -1191,18 +1199,28 @@ mod tests {
                     Tail::CountsAfterAssign | Tail::All => {
                         order(c, &["range-build-done", "own-commits-spawned"]);
                         order(c, &["range-ready-received-W0", "range-metas-done"]);
-                        // The receipts' preparation from the plan, before
-                        // the commits are joined.
+                        // The receipts' preparation from the plan, beside
+                        // the prepared groups' commit, before the commits
+                        // are joined.
                         order(
                             c,
                             &[
                                 "assign-sent-W0",
-                                "prepared-roots-done",
+                                "prepared-frame-done",
+                                "prepared-stacks-done",
                                 "receipt-layouts-done",
                                 "local-digests-done",
                                 "descriptors-done",
                                 "own-commits-joined",
                                 "wait-receipts",
+                            ],
+                        );
+                        order(
+                            c,
+                            &[
+                                "prepared-stacks-done",
+                                "prepared-roots-done",
+                                "own-commits-joined",
                             ],
                         );
                         order(
@@ -1222,7 +1240,7 @@ mod tests {
                                     "assign-sent-W0",
                                     "range-readers-done",
                                     "range-counts-added",
-                                    "prepared-roots-done",
+                                    "prepared-frame-done",
                                 ],
                             );
                         }

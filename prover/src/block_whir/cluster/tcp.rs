@@ -119,6 +119,11 @@ const RECEIPT_PREP_BESIDE: &str = "LAMBDA_VM_CLUSTER_RECEIPT_PREP_BESIDE";
 /// chain on a thread of their own as the last counts arrive, beside the
 /// plan's assembly and Assign, instead of after them.
 const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUNTS";
+/// Opt-in (`=<card>`, coordinator; range levels): the coordinator commits
+/// its prepared groups (the ELF's DECODE columns and dense data pages) on
+/// that card, as the one-card prover does, instead of on the host (the
+/// verifier's way). The same commitments and roots.
+const PREPARED_ON_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_CARD";
 
 /// The coordinator's scheduling words for the steps between its range build
 /// and the seal. Each is a schedule only: the same commitments, plan,
@@ -1388,6 +1393,7 @@ pub(in crate::block_whir) fn prove<H: multilinear::whir_hash::WhirHash>(
         local_owned.map_or(OwnCommits::None, OwnCommits::Ready),
         None,
         None,
+        ReceiptPrep::default(),
     )
     .and_then(Proved::base)
     .inspect_err(|_| mark_failed())
@@ -1417,23 +1423,64 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
         opts: &ProofOptions,
         format: &BlockFormat,
         clock: Clock,
+        card: Option<usize>,
     ) -> Result<Self, Error> {
-        let frame = block_frame(statement, elf, opts, format)?;
-        let groups = commit_groups_on_host::<H>(
-            group_stacks(
-                prepared_tables(&frame.airs, &frame.page_configs, format)?,
-                &laid.groups,
-            )?,
-            &frame.config,
-        )?;
-        let roots = prepared_roots(&groups);
-        clock.mark("prepared-roots-done");
+        let (frame, stacks) = Self::stacks(laid, statement, elf, opts, format, clock)?;
+        let (groups, roots) = Self::commit(stacks, &frame.config, clock, card)?;
         Ok(Self {
             frame,
             groups,
             roots,
         })
     }
+
+    /// The block's frame and its prepared groups' stacks (the ELF's DECODE
+    /// columns and dense data pages, grouped as the plan groups them).
+    fn stacks(
+        laid: &Laid,
+        statement: BlockStatement<'_>,
+        elf: &[u8],
+        opts: &ProofOptions,
+        format: &BlockFormat,
+        clock: Clock,
+    ) -> Result<(BlockFrame, Vec<GroupStack>), Error> {
+        let frame = block_frame(statement, elf, opts, format)?;
+        clock.mark("prepared-frame-done");
+        let stacks = group_stacks(
+            prepared_tables(&frame.airs, &frame.page_configs, format)?,
+            &laid.groups,
+        )?;
+        clock.mark("prepared-stacks-done");
+        Ok((frame, stacks))
+    }
+
+    /// The prepared groups committed, on the host (the verifier's way) or,
+    /// with `card` ([`PREPARED_ON_CARD`]), on that card: the same roots.
+    fn commit(
+        stacks: Vec<GroupStack>,
+        config: &ChainConfig,
+        clock: Clock,
+        card: Option<usize>,
+    ) -> Result<(Vec<GroupPrepared<H>>, Vec<PreparedRoots>), Error> {
+        let groups = match card {
+            None => commit_groups_on_host::<H>(stacks, config)?,
+            Some(card) => multilinear::gpu::on_indexed_card(card, false, || {
+                commit_groups::<H>(stacks, config)
+            })?,
+        };
+        let roots = prepared_roots(&groups);
+        clock.mark("prepared-roots-done");
+        Ok((groups, roots))
+    }
+}
+
+/// How [`prove_as`] prepares the receipts when it derives the prepared
+/// commitments itself: on which card they are committed (`None`: the host),
+/// and whether the receipts' preparation runs beside that commit.
+#[derive(Clone, Copy, Default)]
+struct ReceiptPrep {
+    card: Option<usize>,
+    beside: bool,
 }
 
 type OpenedGroup<'a> = dyn Fn(usize, Parts) + Sync + 'a;
@@ -1529,6 +1576,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     own_commits: OwnCommits<'_, '_>,
     prepared_frame: Option<PreparedFrame<H>>,
     own_leaf: Option<Assigned<'_>>,
+    receipt_prep: ReceiptPrep,
 ) -> Result<Proved, Error> {
     let begin = Instant::now();
     let clock = coordinator.clock;
@@ -1542,28 +1590,24 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
     let attempt = *attempt;
     let table_num_vars: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
     let statement = laid.statement(&table_num_vars);
-    let PreparedFrame {
-        frame,
-        groups: prepared,
-        roots: prepared_roots,
-    } = match prepared_frame {
-        Some(frame) => frame,
-        None => PreparedFrame::derive(&laid, statement, elf, opts, format, clock)?,
+    // The frame, and the prepared commitments: given, or derived here (their
+    // commit beside the receipts' preparation under `receipt_prep.beside`).
+    let (frame, given, stacks) = match prepared_frame {
+        Some(PreparedFrame {
+            frame,
+            groups,
+            roots,
+        }) => (frame, Some((groups, roots)), None),
+        None => {
+            let (frame, stacks) =
+                PreparedFrame::<H>::stacks(&laid, statement, elf, opts, format, clock)?;
+            (frame, None, Some(stacks))
+        }
     };
     let airs = frame.airs.air_refs();
-    let mut settled = Vec::with_capacity(prepared.len());
-    for p in &prepared {
-        settled.push(multilinear_block::BlockPreparedCheck {
-            group: p.group,
-            tables: p.tables.clone(),
-            roots: &p.roots,
-            layout: p.commitment.layout(),
-            domain: p.commitment.domain(),
-        });
-    }
-    // Each table's layout and fixed columns, one table a task: these sit
-    // between the prepared roots and the receipts' wait on the coordinator.
-    let (layouts, fixed) = {
+    // Each table's layout and fixed columns, one table a task, the local
+    // digests and each group's descriptor: from the frame and the plan.
+    let prelude = || {
         use rayon::prelude::*;
         let layouts = frame
             .order
@@ -1578,8 +1622,49 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             .par_iter()
             .map(|&i| preprocessed_mles(airs[i]))
             .collect::<Result<Vec<_>, _>>()?;
-        (layouts, fixed)
+        clock.mark("receipt-layouts-done");
+        let digests = if format.local_lookups() {
+            local_digests::<H::Sponge>(&laid.groups, &frame.shapes, |i| airs.get(i).copied())?
+        } else {
+            Vec::new()
+        };
+        clock.mark("local-digests-done");
+        let descriptors = (0..plan.owners.len())
+            .map(|g| descriptor(&plan, g))
+            .collect::<WireResult<Vec<_>>>()
+            .map_err(fail)?;
+        clock.mark("descriptors-done");
+        Ok::<_, Error>((layouts, fixed, digests, descriptors))
     };
+    let commit_prepared =
+        |stacks| PreparedFrame::<H>::commit(stacks, &frame.config, clock, receipt_prep.card);
+    let ready = match (given, stacks) {
+        (Some(given), _) => (given, prelude()?),
+        (None, Some(stacks)) if receipt_prep.beside => std::thread::scope(|scope| {
+            let committed = scope.spawn(move || commit_prepared(stacks));
+            let prelude = prelude();
+            let committed = committed
+                .join()
+                .map_err(|_| fail("prepared commit thread panicked"))?;
+            Ok::<_, Error>((committed?, prelude?))
+        })?,
+        (None, Some(stacks)) => {
+            let committed = commit_prepared(stacks)?;
+            (committed, prelude()?)
+        }
+        (None, None) => unreachable!("a frame comes with its prepared commitments or stacks"),
+    };
+    let ((prepared, prepared_roots), (layouts, fixed, digests, descriptors)) = ready;
+    let mut settled = Vec::with_capacity(prepared.len());
+    for p in &prepared {
+        settled.push(multilinear_block::BlockPreparedCheck {
+            group: p.group,
+            tables: p.tables.clone(),
+            roots: &p.roots,
+            layout: p.commitment.layout(),
+            domain: p.commitment.domain(),
+        });
+    }
     let mut statements: Vec<_> = layouts
         .iter()
         .zip(&fixed)
@@ -1592,13 +1677,6 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             }
         }
     }
-    clock.mark("receipt-layouts-done");
-    let digests = if format.local_lookups() {
-        local_digests::<H::Sponge>(&laid.groups, &frame.shapes, |i| airs.get(i).copied())?
-    } else {
-        Vec::new()
-    };
-    clock.mark("local-digests-done");
     let buses = format
         .local_lookups()
         .then_some(&local_bytes::LOCAL_BUSES[..]);
@@ -1627,11 +1705,6 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         ));
         at += size;
     }
-    let descriptors = (0..plan.owners.len())
-        .map(|g| descriptor(&plan, g))
-        .collect::<WireResult<Vec<_>>>()
-        .map_err(fail)?;
-    clock.mark("descriptors-done");
     let mut slots: Vec<_> = plan.owners.iter().map(|_| Slot::Assigned).collect();
     let mut witnesses = vec![false; peers.len()];
     let mut receipts_from = vec![false; peers.len()];
@@ -4410,10 +4483,27 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     let config = format.chain_config(&[]);
     let prepared_beside =
         by_owner && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
+    let receipt_prep = ReceiptPrep {
+        card: by_owner
+            .then(|| setting(PREPARED_ON_CARD))
+            .flatten()
+            .map(|card| card.trim().parse())
+            .transpose()
+            .map_err(|_| fail(format_args!("{PREPARED_ON_CARD} names no card")))?,
+        beside: tail.receipt_prep_beside,
+    };
     let derive = |laid: &Laid| {
         let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
         crate::base_only::with_blake3_levels(|| {
-            PreparedFrame::<H>::derive(laid, laid.statement(&heights), elf, opts, format, clock)
+            PreparedFrame::<H>::derive(
+                laid,
+                laid.statement(&heights),
+                elf,
+                opts,
+                format,
+                clock,
+                receipt_prep.card,
+            )
         })
     };
     let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
@@ -4767,6 +4857,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     OwnCommits::Ready(local),
                     prepared,
                     own,
+                    receipt_prep,
                 );
             }
         };
@@ -4811,6 +4902,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             own_commits,
             prepared,
             own,
+            receipt_prep,
         )
     })
 }
