@@ -977,12 +977,18 @@ impl TranscriptReplay {
 /// hinted and nothing to verify. It is the same assert-via-division mechanism
 /// `LfmBuilder::assert_eq` is built from.
 ///
-/// Both halves must be canonical `u32`s for the derivation to hold. They are:
-/// they come from `Unpack` of a hash chip's output word, and both chips
-/// recompose each `u32` from four BITWISE-range-checked byte columns —
-/// `LFM_KECCAK` (`keccak_rejects_non_u32_half`) and `LFM_BLAKE3` alike. A
-/// half that reached here through a `Select` is one of those values by the
-/// select chip's own semantics.
+/// Both halves must be canonical `u32`s for the derivation to hold. A squeeze's
+/// candidates are: they come from `Unpack` of a hash chip's output word, and
+/// every hash chip recomposes each `u32` from four range-checked byte columns —
+/// `LFM_KECCAK` (`keccak_rejects_non_u32_half`) and `LFM_BLAKE3` through
+/// BITWISE, the lean head `B3L_HEAD` through `B3L_XOR`'s feed-forward lookups.
+/// A half that reached here through a `Select` or a lean `LEAN_MUX` is one of
+/// those values by the select's own semantics. A HINTED half is not range-
+/// checked by anything here: whoever consumes it must force it below `2^32`
+/// (`hint_public_words`' halves are, where the statement transcript absorbs
+/// them: by the hash chip's input check on the byte arms, by
+/// `cells_from_halves_be`'s recomposition on the Poseidon1 and algebraic
+/// arms).
 pub fn assert_canonical(b: &mut LfmBuilder, c: Candidate) {
     let hi_max = b.felt_const(FE::from(HI_MAX));
     let g = b.sub(hi_max, c.hi);
@@ -1275,9 +1281,12 @@ pub fn felt_be_halves(b: &mut LfmBuilder, v: Felt) -> [Felt; 2] {
 ///
 /// Half `h` carries stream bytes `4h..4h+4` LITTLE-endian, so byte `t` of that
 /// half is bits `[8t, 8t+8)` of it — and the trailing half is decomposed to its
-/// LIVE bytes only, which is precisely the zero-pinning
-/// [`TranscriptReplay::append_bytes_misaligned`] promises rather than a separate
-/// mask. Each output felt is one 8-byte group read BIG-endian and LEFT-justified
+/// LIVE bytes only. Each half is then asserted equal to its live bytes
+/// recomposed, which forces it below `2^(8·live)` (below `2^32` for a whole
+/// half): that is the zero-pinning
+/// [`TranscriptReplay::append_bytes_misaligned`] promises, and what makes the
+/// absorbed bytes the half's whole value whoever supplied it (a hinted half
+/// is not range-checked anywhere else). Each output felt is one 8-byte group read BIG-endian and LEFT-justified
 /// when the group is short, because `bytes_to_cell` reads a zero-filled buffer
 /// whose live bytes sit at the low indices.
 ///
@@ -1298,16 +1307,26 @@ fn cells_from_halves_be(b: &mut LfmBuilder, halves: &[Felt], byte_len: usize) ->
         "byte_len must match the supplied halves"
     );
 
+    let byte_radix = b.felt_const(FE::from(1u64 << 8));
     let mut bytes: Vec<Felt> = Vec::with_capacity(byte_len);
     for (h, half) in halves.iter().enumerate() {
         let live = (byte_len - h * BYTES_PER_HALF).min(BYTES_PER_HALF);
         let bits = b.bit_dec(*half, 8 * live);
-        for t in 0..live {
-            bytes.push(edsl::bits_to_felt(b, &bits[8 * t..8 * t + 8]));
+        let half_bytes: Vec<Felt> = (0..live)
+            .map(|t| edsl::bits_to_felt(b, &bits[8 * t..8 * t + 8]))
+            .collect();
+        // The half IS its live bytes: `bit_dec` exposes only the low `8·live`
+        // bits and leaves the rest free, so without this a half at or above
+        // `2^(8·live)` (a hinted one: `hint_public_words`) would absorb the
+        // bytes of its low bits while the caller uses its whole value.
+        let mut recomposed = half_bytes[live - 1];
+        for byte in half_bytes[..live - 1].iter().rev() {
+            recomposed = b.mul_add(recomposed, byte_radix, *byte);
         }
+        b.assert_eq(*half, recomposed);
+        bytes.extend(half_bytes);
     }
 
-    let byte_radix = b.felt_const(FE::from(1u64 << 8));
     let mut felts: Vec<Felt> = Vec::with_capacity(bytes.len().div_ceil(8));
     for group in bytes.chunks(8) {
         let mut acc = group[0];

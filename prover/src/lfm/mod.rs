@@ -269,6 +269,8 @@ mod rp1wb_review_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(test)]
+mod statement_halves_tests;
+#[cfg(test)]
 mod tree_plan_property_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod two_card_levels_tests;

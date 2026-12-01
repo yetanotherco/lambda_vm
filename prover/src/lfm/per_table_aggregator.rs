@@ -257,6 +257,14 @@ pub struct HintedPublicWord {
 /// prover could absorb one byte string into the statement and hand the balance
 /// and the binding legs a different value for the same word.
 ///
+/// The guard holds only for halves below `2^32`, and nothing here checks that:
+/// the halves are forced below `2^32` where the statement transcript absorbs
+/// them (`emit_lfm_statement_tagged`). On the byte arms the hash chip's input
+/// check does it; on the Poseidon1 and algebraic arms `cells_from_halves_be`
+/// asserts each half equal to its four bytes. Without that, `(lo, hi) = (0,
+/// 2^32)` passes the guard, binds the lane `2^64 mod p = 2^32 − 1`, and absorbs
+/// the bytes of `(0, 0)`.
+///
 /// ⚠ This is the node's per-word bill — eight hints, four guards, four
 /// recombinations — and it is paid per word per child. What a child publishes is
 /// therefore the size of the layer above it; see
