@@ -91,7 +91,7 @@ impl LateCut {
             }
             if !waited {
                 waited = true;
-                clock.mark("late-cut-wait");
+                clock.mark_with("late-cut-wait", format_args!(" window={window}"));
             }
             state = self.changed.wait_timeout(state, left).unwrap().0;
         }

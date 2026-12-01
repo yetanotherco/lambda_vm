@@ -2854,6 +2854,42 @@ mod tcp {
         };
         assert!(at("input-received") < at("count-pass-start"), "{stages:?}");
         assert!(at("count-pass-start") < at("cut-placed"), "{stages:?}");
+        // Window 0 is the first range's before the pass has any bound: the
+        // worker never waits for the cut there.
+        let waits: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("CLUSTER STAGE") && line.contains(" late-cut-wait "))
+            .collect();
+        assert!(
+            waits.iter().all(|line| !line.ends_with(" window=0")),
+            "{waits:?}"
+        );
+    }
+
+    /// `windows auto`, the worker's count pass held back (`slow-pass`): the
+    /// worker runs window 0 before the pass has any bound (every first cut
+    /// is at least 1) and waits for the cut only from window 1; the file is
+    /// the reference's at the rule's cut.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn auto_cut_worker_owns_window_0_before_the_pass_has_a_bound() {
+        let cuts = rule_cut();
+        let actual = proof(AUTO, Some("slow-pass")).unwrap();
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(actual.file, expected.file);
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        let waits: Vec<_> = log
+            .lines()
+            .filter(|line| line.starts_with("CLUSTER STAGE") && line.contains(" late-cut-wait "))
+            .collect();
+        assert!(
+            waits
+                .first()
+                .is_some_and(|line| line.ends_with(" window=1"))
+                && waits.iter().all(|line| !line.ends_with(" window=0")),
+            "{waits:?}"
+        );
     }
 
     /// `windows auto` where the count pass refuses on every machine

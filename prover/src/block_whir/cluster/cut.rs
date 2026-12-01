@@ -1165,6 +1165,11 @@ pub(super) fn place_late(
     alone: Option<&AloneRule>,
     before: impl FnOnce(usize),
 ) -> Result<Vec<usize>, Error> {
+    // A pass that starts late, so its range reaches the cut first.
+    #[cfg(test)]
+    if super::tcp::fault_is("slow-pass") {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
     let t = Instant::now();
     let placement = rule.placement(stack);
     let mut lower = Lower::new();

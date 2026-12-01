@@ -4401,15 +4401,19 @@ fn serve_attempt(
     let auto = start.cuts.as_ref().is_some_and(|cuts| cuts.is_empty());
     let early_late = range::LateCut::new(commit_deadline);
     let early_stack = with_settings(Some(settings.clone()), super::cut::Stack::current);
+    // Loaded once, for the count pass and the range.
+    let program = Elf::load(&elf)
+        .map_err(|e| Error::ElfLoad(format!("{e}")))
+        .inspect_err(|error| report_error(socket, attempt, error))?;
+    clock.mark("elf-loaded");
     let result = std::thread::scope(|scope| {
         let early = auto.then(|| {
-            let (elf, inputs, early_late) = (&elf, &inputs, &early_late);
+            let (program, inputs, early_late) = (&program, &inputs, &early_late);
             EarlyPass::spawn(scope, early_late, clock, move |late| {
-                let program = Elf::load(elf).map_err(|e| Error::ElfLoad(format!("{e}")))?;
                 let (workers, rule) = (topology.workers(), topology.cut_rule());
                 if id == 0 {
                     super::cut::place_late(
-                        &program,
+                        program,
                         inputs,
                         window,
                         workers,
@@ -4421,7 +4425,7 @@ fn serve_attempt(
                         |_| {},
                     )
                 } else {
-                    super::cut::rule_cuts(&program, inputs, window, workers, rule, early_stack)
+                    super::cut::rule_cuts(program, inputs, window, workers, rule, early_stack)
                 }
             })
         });
@@ -4508,8 +4512,6 @@ fn serve_attempt(
                 watchdog,
                 clock,
             };
-            let program = Elf::load(&elf).map_err(|e| Error::ElfLoad(format!("{e}")))?;
-            clock.mark("elf-loaded");
             let trace_seed = start.trace_seed;
             #[cfg(test)]
             let trace_seed = if fault_is("ignore-seed") {
@@ -5746,11 +5748,17 @@ fn serve_range(
             range::Job::new(cuts, worker.id, Some(worker)).labelled_by_owner(owner, cuts, window),
             false,
         ),
-        (true, 0) => (
-            range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline))
-                .labelled_by_owner(owner, &[], window),
-            true,
-        ),
+        (true, 0) => {
+            // Every first cut is at least one window in (`validate_cuts`
+            // refuses 0, and every placement starts at 1): window 0 is this
+            // range's before the pass has a bound.
+            let end = range::LateCut::new(worker.commit_deadline);
+            end.set_lower(1);
+            (
+                range::Job::first_late(Some(worker), end).labelled_by_owner(owner, &[], window),
+                true,
+            )
+        }
         (true, id) => {
             placed = match early.take() {
                 Some(early) => early.cuts()?,
