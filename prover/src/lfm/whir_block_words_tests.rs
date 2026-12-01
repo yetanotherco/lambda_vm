@@ -488,13 +488,17 @@ fn mix_statement(
         runtime_pages,
         private_pages,
         None,
+        &[],
     )
 }
 
 /// [`mix_statement`] with every table of family `alone` (when given) taken
 /// out of its packed group into a group of its own, in table order (each
 /// group still a run of consecutive tables), before the LOCAL_BYTES tables
-/// close the local groups.
+/// close the local groups; `calls` the call tables it states
+/// ([`crate::call_tables`]), each kind's tables at `mix`'s heights for the
+/// kind's name, after the word tables as the frame lays them.
+#[allow(clippy::too_many_arguments)]
 fn mix_statement_split(
     elf_bytes: &[u8],
     opts: &ProofOptions,
@@ -503,6 +507,7 @@ fn mix_statement_split(
     runtime_pages: usize,
     private_pages: usize,
     alone: Option<&str>,
+    calls: &[(crate::call_tables::CallTable, usize)],
 ) -> OwnedBlockStatement {
     use crate::tables::word_cpu::WORD_TABLES;
     let elf = executor::elf::Elf::load(elf_bytes).expect("load the ELF");
@@ -586,6 +591,7 @@ fn mix_statement_split(
         airs.with_word_memory_at(opts, words, &page_configs, format.page_run_log2)
             .expect("the word tables");
     }
+    airs.with_call_tables(opts, calls).expect("the call tables");
     let page_rows: std::collections::HashMap<String, usize> =
         crate::tables::page_w::page_tables(&page_configs, format.page_run_log2)
             .expect("the page tables")
@@ -696,7 +702,7 @@ fn mix_statement_split(
         groups,
         fused_memory: [0, 0],
         word_memory: words.map(|n| n as u64),
-        call_tables: Vec::new(),
+        call_tables: crate::call_tables::stated_pairs(calls),
     }
 }
 
@@ -3475,7 +3481,7 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
     mix.retain(|(family, _)| *family != "CPU");
     mix.push(("CPU", cpus));
     // Each CPU table a group of its own.
-    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"));
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, Some("CPU"), &[]);
     super::super::levels::verifier_level_plan(
         elf,
         &format,
@@ -3676,6 +3682,105 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     assert_ne!(moved, honest, "the pin sees the page leg");
 }
 
+/// ★ The default block's level-1 program over a statement that states the
+/// four SHA-256 call-table kinds, pinned: the default format
+/// (`levels::blake3_block_format`) over the small word statement with one
+/// SHA256, one SHA256_ROUND, one SHA256_SCHEDULE and the SHA256_K table at
+/// one call's heights (`call_tables::sha256_tables(1)`), its plan the default
+/// verifier's (`levels::verifier_level_plan`), its closed level-1 program by
+/// digest. A change to a SHA-256 table's constraints or bus interactions, or
+/// to how the program checks them, moves it (the default pin's statement
+/// states no call table and cannot see them). Not blind to the tables: the
+/// same statement without them digests otherwise. The digest is the build's
+/// posture's: one for the production binary, one for the `test-security`
+/// one.
+#[test]
+fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
+    use crate::call_tables::{CallTable, sha256_tables};
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = sha256_tables(1);
+    assert_eq!(
+        calls,
+        vec![
+            (CallTable::Sha256, 1),
+            (CallTable::Sha256Round, 1),
+            (CallTable::Sha256Schedule, 1),
+            (CallTable::Sha256K, 1),
+        ],
+        "one call's SHA-256 tables"
+    );
+    // One call's heights: the core's four rows, the round's 64, the
+    // schedule's 48 padded to 64, the constants' 64.
+    let core: &[(usize, usize)] = &[(1 << 2, 1)];
+    let sixty_four: &[(usize, usize)] = &[(1 << 6, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    mix.push((CallTable::Sha256.name(), core));
+    mix.push((CallTable::Sha256Round.name(), sixty_four));
+    mix.push((CallTable::Sha256Schedule.name(), sixty_four));
+    mix.push((CallTable::Sha256K.name(), sixty_four));
+    let digest_of = |calls: &[(CallTable, usize)], mix: &[(&str, &[(usize, usize)])]| {
+        let owned = mix_statement_split(elf, &opts, &format, mix, 2, 1, None, calls);
+        let plan = super::super::levels::verifier_level_plan(
+            elf,
+            &format,
+            owned.view(),
+            super::super::wlfm::WlfmFamily::B3,
+            super::super::merkle_cap::CapMux::Packed,
+        )
+        .expect("the default verifier's plan derives from the hand-built statement");
+        let names: Vec<String> = plan
+            .frame
+            .airs
+            .air_refs()
+            .iter()
+            .map(|a| a.name().to_string())
+            .collect();
+        let digest = super::super::whir_chain_tests::program_digest(
+            &plan
+                .closed_block_program()
+                .expect("the level-1 program emits"),
+        );
+        (owned, names, digest, *plan.id())
+    };
+    let (owned, names, honest, id) = digest_of(&calls, &mix);
+    assert_eq!(
+        owned.call_tables,
+        vec![[1, 1], [2, 1], [3, 1], [4, 1]],
+        "the statement states the four kinds"
+    );
+    for kind in calls.iter().map(|&(kind, _)| kind) {
+        let want = format!("{}[0]", kind.name());
+        assert!(
+            names.contains(&want),
+            "the plan's tables hold {want}: {names:?}"
+        );
+    }
+    println!(
+        "SHA-256 LEVEL 1 PIN ({}): {} tables, {} groups, id {:02x?}, digest {honest}",
+        crate::security_posture::name(),
+        names.len(),
+        owned.groups.len(),
+        &id[..8]
+    );
+    // Re-bless with two builds (production and `test-security`) when the
+    // program changes on purpose.
+    const PIN_PRODUCTION: &str = "932079d5dd9ee0fa2ef023856ab4b95342da69b982d4702616f5fe111e4940d3";
+    const PIN_TEST: &str = "9613f7538fa603db575b51a6282965efbf516e4f81f36c3b77bad96a7ea33b3a";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(
+        honest, pin,
+        "the SHA-256 statement's level-1 program's digest"
+    );
+    let (_, _, without, _) = digest_of(&[], SMALL_WORDS);
+    assert_ne!(without, honest, "the pin sees the SHA-256 tables");
+}
+
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE
 /// local-format AIR set the frame builds, not one chip's list. The static
 /// check holds receivers only, and a local sender of multiplicity −1 is a
@@ -3775,7 +3880,7 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
     let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
     mix.push(("KECCAK", keccak));
     mix.push(("KECCAK_RND", rnd));
-    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 0, Some("KECCAK_RND"));
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 0, Some("KECCAK_RND"), &[]);
     let groups = owned.groups.len();
     let derived = super::local_faults::with(fault, || {
         WhirBlockPlan::derive(elf, &opts, &format, owned.view(), Some(groups))
