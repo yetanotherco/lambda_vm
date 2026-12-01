@@ -950,6 +950,20 @@ CLUSTER_REPEAT_RUNNER_TESTS := replica_runs_match_local_reference range_runs_mat
 # publish-then-check, with a forced refusal replaced by a checked local proof.
 CLUSTER_CUT_RUNNER_TESTS := range_runs_match_local_reference \
 	a_refused_range_file_is_replaced_with_a_checked_local_proof
+# The leaves in pieces (the worker's and the coordinator's own), the leaf
+# checks beside the join's prove, on the cuts' knobs: the identities and the
+# piece/proof refusals; the two late-proof cases again with the checks after
+# the join's prove.
+CLUSTER_PIECES_KNOBS := $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_LEAF_PIECES=1 \
+	LAMBDA_VM_CLUSTER_OWN_LEAF_PIECES=1
+CLUSTER_PIECES_TESTS := two_leaf_tcp_matches_one_process_reference \
+	four_leaf_tcp_matches_one_process_reference \
+	a_leaf_piece_that_disagrees_with_its_proof_falls_back \
+	a_leaf_proof_that_disagrees_with_its_pieces_falls_back \
+	a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
+	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
+CLUSTER_PIECES_LATE_TESTS := a_leaf_proof_read_after_the_join_fill_is_checked_before_any_point \
+	a_leaf_piece_altered_with_its_proof_read_late_is_refused_by_the_fill
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
@@ -981,6 +995,17 @@ test-cluster-cuda: compile-programs-asm
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	cat "$$output"; \
 	grep -Fq 'test result: ok. $(words $(CLUSTER_CUT_TESTS)) passed;' "$$output"; \
+	env $(CLUSTER_PIECES_KNOBS) LAMBDA_VM_CLUSTER_LEAF_CHECKS_BESIDE_JOIN=1 $(GPU_TEST_TIMEOUT) \
+	    "$$binary" --ignored --exact --test-threads=1 \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_TESTS)) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. $(words $(CLUSTER_PIECES_TESTS)) passed;' "$$output"; \
+	env $(CLUSTER_PIECES_KNOBS) $(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_PIECES_LATE_TESTS)) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. $(words $(CLUSTER_PIECES_LATE_TESTS)) passed;' "$$output"; \
 	$(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
 	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)) \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
