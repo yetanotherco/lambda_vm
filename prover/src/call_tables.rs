@@ -97,6 +97,10 @@ pub enum CallTable {
     Fp381 = 14,
     /// The same in the field's quadratic extension: one row a call (ECALL -20).
     Fp2Bls381 = 15,
+    /// One multiply, add or subtract in BN254's base field (ECALL -21).
+    Fp254 = 16,
+    /// The same in BN254's quadratic extension (ECALL -22).
+    Fp2Bn254 = 17,
 }
 
 /// What a landed kind's tables may be, as the verifier holds it: at most
@@ -118,7 +122,7 @@ const ARITHMETIC_CAPS: CallCaps = CallCaps {
 
 impl CallTable {
     /// Every kind, in increasing order of id.
-    pub const ALL: [CallTable; 15] = [
+    pub const ALL: [CallTable; 17] = [
         CallTable::Sha256,
         CallTable::Sha256Round,
         CallTable::Sha256Schedule,
@@ -134,6 +138,8 @@ impl CallTable {
         CallTable::Arith256Div,
         CallTable::Fp381,
         CallTable::Fp2Bls381,
+        CallTable::Fp254,
+        CallTable::Fp2Bn254,
     ];
 
     /// The id a statement names this kind with.
@@ -164,6 +170,8 @@ impl CallTable {
             CallTable::Arith256Div => "ARITH256_DIV",
             CallTable::Fp381 => crate::tables::fp381::name(executor::fp381::Field::Fp),
             CallTable::Fp2Bls381 => crate::tables::fp381::name(executor::fp381::Field::Fp2),
+            CallTable::Fp254 => crate::tables::fp381::name(executor::fp381::Field::Fp254),
+            CallTable::Fp2Bn254 => crate::tables::fp381::name(executor::fp381::Field::Fp2Bn254),
         }
     }
 
@@ -206,10 +214,12 @@ impl CallTable {
             // A KZG point evaluation is about 14,700 base-field and 20,400
             // extension calls; a block of nothing else at 60 M gas (1,200
             // of them) is 17.6 M and 24.5 M rows.
-            CallTable::Fp381 | CallTable::Fp2Bls381 => Some(CallCaps {
-                max_tables: FIELD_CALL_MAX_TABLES,
-                max_vars: FIELD_CALL_MAX_VARS,
-            }),
+            CallTable::Fp381 | CallTable::Fp2Bls381 | CallTable::Fp254 | CallTable::Fp2Bn254 => {
+                Some(CallCaps {
+                    max_tables: FIELD_CALL_MAX_TABLES,
+                    max_vars: FIELD_CALL_MAX_VARS,
+                })
+            }
         }
     }
 
@@ -218,6 +228,8 @@ impl CallTable {
         match self {
             CallTable::Fp381 => Some(executor::fp381::Field::Fp),
             CallTable::Fp2Bls381 => Some(executor::fp381::Field::Fp2),
+            CallTable::Fp254 => Some(executor::fp381::Field::Fp254),
+            CallTable::Fp2Bn254 => Some(executor::fp381::Field::Fp2Bn254),
             _ => None,
         }
     }
@@ -227,6 +239,8 @@ impl CallTable {
         match field {
             executor::fp381::Field::Fp => CallTable::Fp381,
             executor::fp381::Field::Fp2 => CallTable::Fp2Bls381,
+            executor::fp381::Field::Fp254 => CallTable::Fp254,
+            executor::fp381::Field::Fp2Bn254 => CallTable::Fp2Bn254,
         }
     }
 
@@ -237,7 +251,7 @@ impl CallTable {
     }
 }
 
-/// A field-call table (FP381, FP2_381) holds at most `2^18` rows: the wider
+/// A field-call table holds at most `2^18` rows: the wider
 /// one is then 116 M cells, inside one group of the block format.
 pub const FIELD_CALL_MAX_VARS: usize = 18;
 pub(crate) const FIELD_CALL_MAX_ROWS: usize = 1 << FIELD_CALL_MAX_VARS;
@@ -326,12 +340,10 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         | CallTable::P256Verify
         | CallTable::Blake2b
         | CallTable::Blake2bRound => 0,
-        CallTable::Fp381 | CallTable::Fp2Bls381 => {
-            let field = match kind {
-                CallTable::Fp381 => executor::fp381::Field::Fp,
-                _ => executor::fp381::Field::Fp2,
-            };
-            crate::tables::fp381::Layout::of(field).num_interactions()
+        CallTable::Fp381 | CallTable::Fp2Bls381 | CallTable::Fp254 | CallTable::Fp2Bn254 => {
+            kind.field().map_or(0, |field| {
+                crate::tables::fp381::Layout::of(field).num_interactions()
+            })
         }
     }
 }

@@ -80,6 +80,10 @@ syscall_numbers! {
     /// `FP2_381_SYSCALL_NUMBER`: the same in the field's quadratic extension,
     /// proven by the FP2_381 table.
     Fp2Bls381 = 108,
+    /// Placeholder for the FP254 call in BN254's base field.
+    Fp254 = 109,
+    /// Placeholder for the FP2_254 call in BN254's quadratic extension.
+    Fp2Bn254 = 110,
 }
 
 pub use crate::arith::{
@@ -99,7 +103,9 @@ pub use crate::arith::{
 /// `syscalls/src/sha256.rs`.
 pub const SHA256_SYSCALL_NUMBER: u64 = u64::MAX;
 
-pub use crate::fp381::{FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER};
+pub use crate::fp381::{
+    FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
+};
 
 /// Syscall number for KeccakPermute (u64::MAX - 1 = 0xFFFF_FFFF_FFFF_FFFE).
 ///
@@ -502,7 +508,9 @@ impl TryFrom<u64> for SyscallNumbers {
             v if v == ARITH256_WIDE_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Wide),
             v if v == ARITH256_DIV_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Div),
             v if v == FP381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp381),
+            v if v == FP254_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp254),
             v if v == FP2_381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp2Bls381),
+            v if v == FP2_254_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp2Bn254),
             v if v == DMA_MEMCPY_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemcpy),
             v if v == DMA_MEMSET_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemset),
             v if v == HINT_SYSCALL_NUMBER => Ok(SyscallNumbers::Hint),
@@ -525,6 +533,10 @@ pub enum Accelerator {
     Fp381,
     /// A BLS12-381 Fp2 operation: one FP2_381 row a call.
     Fp2Bls381,
+    /// A BN254 base-field operation: one FP254 row a call.
+    Fp254,
+    /// A BN254 Fp2 operation: one FP2_254 row a call.
+    Fp2Bn254,
     Dma,
     /// One SHA-256 compression: one SHA256 row, 64 round rows, 48 schedule
     /// rows.
@@ -553,7 +565,9 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256Wide => ARITH256_WIDE_SYSCALL_NUMBER,
             SyscallNumbers::Arith256Div => ARITH256_DIV_SYSCALL_NUMBER,
             SyscallNumbers::Fp381 => FP381_SYSCALL_NUMBER,
+            SyscallNumbers::Fp254 => FP254_SYSCALL_NUMBER,
             SyscallNumbers::Fp2Bls381 => FP2_381_SYSCALL_NUMBER,
+            SyscallNumbers::Fp2Bn254 => FP2_254_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemcpy => DMA_MEMCPY_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemset => DMA_MEMSET_SYSCALL_NUMBER,
             SyscallNumbers::Hint => HINT_SYSCALL_NUMBER,
@@ -585,7 +599,9 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256Wide => Some(Accelerator::Arith256Wide),
             SyscallNumbers::Arith256Div => Some(Accelerator::Arith256Div),
             SyscallNumbers::Fp381 => Some(Accelerator::Fp381),
+            SyscallNumbers::Fp254 => Some(Accelerator::Fp254),
             SyscallNumbers::Fp2Bls381 => Some(Accelerator::Fp2Bls381),
+            SyscallNumbers::Fp2Bn254 => Some(Accelerator::Fp2Bn254),
             SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => Some(Accelerator::Dma),
             SyscallNumbers::Print
             | SyscallNumbers::Panic
@@ -1373,15 +1389,12 @@ impl Instruction {
                         )
                         .map_err(ExecutionError::Arith256)?;
                     }
-                    SyscallNumbers::Fp381 | SyscallNumbers::Fp2Bls381 => {
-                        // FP381(-19) / FP2_381(-20): x10 = the result's address,
-                        // x11 = X's, x12 = Y's, x13 = the operation; see
-                        // `crate::fp381` for the layout and what it refuses.
-                        let field = if matches!(syscall_number, SyscallNumbers::Fp381) {
-                            crate::fp381::Field::Fp
-                        } else {
-                            crate::fp381::Field::Fp2
-                        };
+                    SyscallNumbers::Fp381
+                    | SyscallNumbers::Fp2Bls381
+                    | SyscallNumbers::Fp254
+                    | SyscallNumbers::Fp2Bn254 => {
+                        let field = crate::fp381::Field::from_syscall(syscall_number.raw())
+                            .expect("field call");
                         crate::fp381::run_call(
                             memory,
                             field,
@@ -1390,7 +1403,7 @@ impl Instruction {
                             registers.read(12)?,
                             registers.read(13)?,
                         )
-                        .map_err(ExecutionError::Fp381)?;
+                        .map_err(ExecutionError::FieldCall)?;
                     }
                     SyscallNumbers::DmaMemcpy => {
                         // memcpy(dst = x10, src = x11, n = x12). Snapshot the input
@@ -1572,7 +1585,9 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         | SyscallNumbers::Arith256Wide
         | SyscallNumbers::Arith256Div
         | SyscallNumbers::Fp381
-        | SyscallNumbers::Fp2Bls381 => (r(11), r(12), None),
+        | SyscallNumbers::Fp2Bls381
+        | SyscallNumbers::Fp254
+        | SyscallNumbers::Fp2Bn254 => (r(11), r(12), None),
         SyscallNumbers::Sha256 => (r(10), r(11), None),
         SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => {
             let n = r(12);
@@ -1785,7 +1800,7 @@ pub enum ExecutionError {
     #[error("{0}")]
     Arith256(crate::arith::ArithRefusal),
     #[error("{0}")]
-    Fp381(crate::fp381::FieldRefusal),
+    FieldCall(crate::fp381::FieldRefusal),
 }
 
 // =============================================================================

@@ -381,10 +381,11 @@ enum Commands {
     /// The default pipeline checks RAM by aligned 8-byte words, which proves
     /// only the halt, the copy accelerator (memcpy, memmove, memset and the
     /// commit syscall), keccak256, ECREC, the SHA-256 compression, the
-    /// 256-bit arithmetic calls (MULMOD and MODEXP) and the BLS12-381 base and
-    /// extension field calls yet: a guest making any other syscall (the Keccak
-    /// permutation, a BLAKE3 compression, ECSM, HINT) stops with an error
-    /// naming it; prove it with `--pipeline tree`. The SHA-256, arithmetic and
+    /// 256-bit arithmetic calls (MULMOD and MODEXP) and the BLS12-381 and
+    /// BN254 base and extension field calls yet: a guest making any other
+    /// syscall (the Keccak permutation, a BLAKE3 compression, ECSM, HINT)
+    /// stops with an error naming it; prove it with `--pipeline tree`. The
+    /// SHA-256, arithmetic and
     /// field calls are proven by call tables, which exist under the word
     /// memory format only: with `--pipeline tree` a guest that makes them (the
     /// block guest routes every SHA-256, MULMOD, MODEXP and KZG point
@@ -2177,6 +2178,8 @@ struct AccelCounts {
     /// BLS12-381 field calls: base field, and its quadratic extension.
     fp381: u64,
     fp2_381: u64,
+    fp254: u64,
+    fp2_254: u64,
     dma: u64,
     arith256: u64,
     arith256_wide: u64,
@@ -2215,6 +2218,8 @@ impl AccelCounts {
             Accelerator::Arith256Div => self.arith256_div += 1,
             Accelerator::Fp381 => self.fp381 += 1,
             Accelerator::Fp2Bls381 => self.fp2_381 += 1,
+            Accelerator::Fp254 => self.fp254 += 1,
+            Accelerator::Fp2Bn254 => self.fp2_254 += 1,
             Accelerator::Dma => {
                 self.dma += 1;
                 self.dma_bytes += dst_val;
@@ -2409,6 +2414,8 @@ fn cmd_execute(
             println!("Sha256 calls: {}", counts.sha256);
             println!("Fp381 calls: {}", counts.fp381);
             println!("Fp2_381 calls: {}", counts.fp2_381);
+            println!("Fp254 calls: {}", counts.fp254);
+            println!("Fp2_254 calls: {}", counts.fp2_254);
             println!("Dma calls: {}", counts.dma);
             println!("Dma bytes: {}", counts.dma_bytes);
             println!("Dma rows: {}", counts.dma_rows);
@@ -3865,6 +3872,8 @@ mod tests {
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
         (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
         (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
+        (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
+        (SyscallNumbers::Fp2Bn254, Some(Accelerator::Fp2Bn254)),
         (SyscallNumbers::DmaMemcpy, Some(Accelerator::Dma)),
         (SyscallNumbers::DmaMemset, Some(Accelerator::Dma)),
         (SyscallNumbers::Print, None),
@@ -3935,7 +3944,9 @@ mod tests {
                     + counts.arith256_wide
                     + counts.arith256_div
                     + counts.fp381
-                    + counts.fp2_381,
+                    + counts.fp2_381
+                    + counts.fp254
+                    + counts.fp2_254,
                 1,
                 "{accelerator:?} must increment exactly one counter"
             );
@@ -3948,6 +3959,8 @@ mod tests {
                 Accelerator::Sha256 => counts.sha256,
                 Accelerator::Fp381 => counts.fp381,
                 Accelerator::Fp2Bls381 => counts.fp2_381,
+                Accelerator::Fp254 => counts.fp254,
+                Accelerator::Fp2Bn254 => counts.fp2_254,
                 Accelerator::Dma => counts.dma,
                 Accelerator::Arith256 => counts.arith256,
                 Accelerator::Arith256Wide => counts.arith256_wide,

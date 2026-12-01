@@ -1322,7 +1322,7 @@ pub fn create_arith256_div_air(
     )
 }
 
-/// The AIR of a BLS12-381 field-call table: FP381 or FP2_381.
+/// The AIR of a field-call table.
 pub fn create_fp381_air(
     proof_options: &ProofOptions,
     field: executor::fp381::Field,

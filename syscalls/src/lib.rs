@@ -7,6 +7,7 @@ pub mod ef_io;
 // host tests passed locally). Same treatment as the global allocator gating.
 #[cfg(target_arch = "riscv64")]
 pub mod entrypoint;
+pub mod fp254;
 pub mod fp381;
 pub mod keccak;
 // Host model of the runtime's `memcmp` in `entrypoint.rs`, swept natively.

@@ -258,8 +258,8 @@ struct P4Lists<'s> {
     /// The SHA-256 calls' records (the SHA256 tables' rows).
     sha256_ops: &'s [super::super::sha256::Operation],
     arithmetic: &'s ArithmeticRows,
-    /// The BLS12-381 field calls ([`super::WordRows::field_calls`]).
-    field_calls: [&'s [Fp381Operation]; 2],
+    /// The field calls ([`super::WordRows::field_calls`]).
+    field_calls: [&'s [Fp381Operation]; Field::ALL.len()],
     is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
@@ -911,7 +911,7 @@ struct P4Shared {
     ecrec_ops: std::sync::Arc<BlockVec<ecrec::EcrecOperation>>,
     sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
     arithmetic: std::sync::Arc<ArithmeticRows>,
-    field_calls: [std::sync::Arc<Vec<Fp381Operation>>; 2],
+    field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
     is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
@@ -1566,11 +1566,11 @@ impl<'a> FinishPlan<'a> {
                 rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
             ),
         ]);
-        // Then the BLS12-381 field calls', each kind cut at its rows.
+        // Then the field calls', each kind cut at its rows.
         tables.extend(Field::ALL.map(|field| {
             (
                 CallTable::of_field(field),
-                word_rows.field_calls[field.components() - 1]
+                word_rows.field_calls[field.index()]
                     .len()
                     .div_ceil(FIELD_CALL_MAX_ROWS),
             )
@@ -2511,8 +2511,12 @@ impl<'a> FinishPlan<'a> {
                 call_tables.push((kind, traces));
             }
         }
-        // Then the BLS12-381 field calls', from the walk's rows.
-        call_tables.extend(super::field_call_tables(&word_rows.field_calls, pack, form)?);
+        // Then the field calls', from the walk's rows.
+        call_tables.extend(super::field_call_tables(
+            &word_rows.field_calls,
+            pack,
+            form,
+        )?);
         let traces = Traces {
             cpus,
             bitwise,
@@ -2677,7 +2681,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 47] = [
+const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2731,6 +2735,14 @@ const FAMILIES: [(&str, usize); 47] = [
     (
         fp381::name(Field::Fp2),
         fp381::Layout::of(Field::Fp2).num_columns(),
+    ),
+    (
+        fp381::name(Field::Fp254),
+        fp381::Layout::of(Field::Fp254).num_columns(),
+    ),
+    (
+        fp381::name(Field::Fp2Bn254),
+        fp381::Layout::of(Field::Fp2Bn254).num_columns(),
     ),
 ];
 
@@ -3893,7 +3905,7 @@ impl<'a> FinishPlan<'a> {
             (pack, form),
             arith256_div::try_generate_arith256_div_trace_as,
         )?);
-        // Then the BLS12-381 field calls' two kinds, each job one cut.
+        // Then the field calls' kinds, each job one cut.
         for (field, ops) in Field::ALL.into_iter().zip(&shared.field_calls) {
             units.extend(chunked_units(
                 family(fp381::name(field)),

@@ -93,11 +93,11 @@ const SHA256_KINDS: [CallTable; 4] = [
     CallTable::Sha256K,
 ];
 
-/// ★ The kinds are the format's constants: ids 1 to 15 in `ALL`'s order (no
+/// ★ The kinds are the format's constants: ids 1 to 17 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
 /// other id is a kind and the list's word reads as its name. Only the
-/// SHA-256, arithmetic and BLS12-381 field kinds have caps, AIRs and
-/// interactions; each field kind at most 128 tables of `2^18` rows.
+/// SHA-256, arithmetic and field kinds have caps, AIRs and interactions;
+/// each field kind at most 128 tables of `2^18` rows.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -116,6 +116,8 @@ fn the_kinds_are_the_formats_constants() {
         "ARITH256_DIV",
         "FP381",
         "FP2_381",
+        "FP254",
+        "FP2_254",
     ];
     assert_eq!(CallTable::ALL.len(), names.len());
     for (k, (kind, name)) in CallTable::ALL.into_iter().zip(names).enumerate() {
@@ -132,6 +134,8 @@ fn the_kinds_are_the_formats_constants() {
             CallTable::Arith256Div => 159,
             CallTable::Fp381 => 215,
             CallTable::Fp2Bls381 => 424,
+            CallTable::Fp254 => 145,
+            CallTable::Fp2Bn254 => 284,
             _ => 0,
         };
         assert_eq!(kind.landed(), interactions > 0, "{name}");
@@ -150,7 +154,12 @@ fn the_kinds_are_the_formats_constants() {
             Some((1, 6))
         ]
     );
-    for kind in [CallTable::Fp381, CallTable::Fp2Bls381] {
+    for kind in [
+        CallTable::Fp381,
+        CallTable::Fp2Bls381,
+        CallTable::Fp254,
+        CallTable::Fp2Bn254,
+    ] {
         assert_eq!(
             kind.caps(),
             Some(crate::call_tables::CallCaps {
@@ -161,7 +170,7 @@ fn the_kinds_are_the_formats_constants() {
             kind.name()
         );
     }
-    for id in [0u64, 16, 255, u64::MAX] {
+    for id in [0u64, 18, 255, u64::MAX] {
         assert_eq!(CallTable::from_id(id), None, "{id}");
     }
     assert_eq!(CALL_TABLES_WORD.to_le_bytes(), *b"CALLTABS");
@@ -182,8 +191,17 @@ fn the_kinds_are_the_formats_constants() {
 fn a_kind_that_has_not_landed_is_refused_by_name() {
     let words = MemoryFormat::Words;
     assert_eq!(call_tables_under(words, &[]).expect("none"), vec![]);
-    let fields = [CallTable::Fp381, CallTable::Fp2Bls381];
-    for stated in [vec![fields[0]], vec![fields[1]], fields.to_vec()] {
+    let landed = [
+        CallTable::Fp381,
+        CallTable::Fp2Bls381,
+        CallTable::Fp254,
+        CallTable::Fp2Bn254,
+    ];
+    for stated in landed
+        .into_iter()
+        .map(|kind| vec![kind])
+        .chain([landed.to_vec()])
+    {
         let pairs: Vec<[u64; 2]> = stated.iter().map(|k| [k.id(), 3]).collect();
         assert_eq!(
             call_tables_under(words, &pairs).expect("a landed kind is taken"),
@@ -209,7 +227,7 @@ fn a_kind_that_has_not_landed_is_refused_by_name() {
 /// too, so no other rule is what refuses it).
 #[test]
 fn an_unknown_kind_is_refused_by_name() {
-    for id in [0u64, 16, 17, u64::MAX] {
+    for id in [0u64, 18, 19, u64::MAX] {
         for result in [
             call_tables_under(MemoryFormat::Words, &[[id, 1]]),
             unchecked(|| call_tables_under(MemoryFormat::Words, &[[id, 1]])),
@@ -510,8 +528,8 @@ fn every_string_the_reader_takes_re_encodes_to_itself() {
             "the call-table list opens with 0x5344524f574d454d, not CALLTABS",
         ),
         (
-            vec![CALL_TABLES_WORD, 16],
-            "the statement states 16 call-table kinds, this build knows 15",
+            vec![CALL_TABLES_WORD, 18],
+            "the statement states 18 call-table kinds, this build knows 17",
         ),
     ] {
         assert_eq!(refusal(parse_statement_words(&words)), why, "{words:?}");
@@ -588,16 +606,16 @@ fn the_frame_refuses_a_bad_list_by_name() {
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
     let one = with_kinds(&chip_free, &[CallTable::Arith256]);
     let mut unknown = one.clone();
-    unknown.call_tables = vec![[16, 1]];
+    unknown.call_tables = vec![[18, 1]];
     assert_eq!(
         refusal(unchecked(|| frame_of(&unknown, &format))),
-        "call table kind 16 is none this build knows"
+        "call table kind 18 is none this build knows"
     );
     let mut many = one.clone();
-    many.call_tables = (1..=16).map(|id| [id, 1]).collect();
+    many.call_tables = (1..=18).map(|id| [id, 1]).collect();
     assert_eq!(
         refusal(frame_of(&many, &format)),
-        "the statement states 16 call-table kinds, this build knows 15"
+        "the statement states 18 call-table kinds, this build knows 17"
     );
     let mut over = one.clone();
     let caps = CallTable::Arith256.caps().expect("ARITH256 caps");

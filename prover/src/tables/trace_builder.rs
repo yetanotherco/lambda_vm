@@ -3238,7 +3238,7 @@ fn walk_cpu_ops<const REST: bool>(
             )?;
         }
 
-        // Collect the BLS12-381 field calls (FP381, FP2_381): the call's
+        // Collect the field calls: each call's
         // register reads, its word accesses as MEMW_W rows, and its row. Only
         // the word memory format proves them.
         if let Some(field) = op.ecall_field() {
@@ -3260,7 +3260,7 @@ fn walk_cpu_ops<const REST: bool>(
                     lookups.then_some(&mut *bitwise_ops),
                 )?;
                 if REST {
-                    word_rows.field_calls[field.components() - 1].push(call);
+                    word_rows.field_calls[field.index()].push(call);
                 }
             }
         }
@@ -3804,7 +3804,7 @@ fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [M
     })
 }
 
-/// One BLS12-381 field call (`executor::fp381`): its register reads (`x11` at
+/// One field call (`executor::fp381`): its register reads (`x11` at
 /// `T`, `x12` and `x13` at `T + 1`, `x10` at `T + 2`), its word accesses as
 /// aligned doubleword MEMW operations (`X`'s words read at `T`, `Y`'s at
 /// `T + 1`, the result's written at `T + 2`, the state stamped in that order,
@@ -3836,7 +3836,8 @@ fn collect_field_call_ops(
     operands_ok(field, [addr_d, addr_x, addr_y]).map_err(|e| refused(e.to_string()))?;
     let field_op = FieldOp::from_register(operation)
         .ok_or_else(|| refused(format!("operation {operation}")))?;
-    let words = super::fp381::WORDS * field.components();
+    let width = field.words();
+    let words = width * field.components();
     let word_of = |bytes: &[u32; 8]| {
         bytes
             .iter()
@@ -3847,7 +3848,7 @@ fn collect_field_call_ops(
         let mut value = [[0u64; 6]; 2];
         for i in 0..words {
             let (bytes, _) = memory_state.read_bytes(base + 8 * i as u64, 8);
-            value[i / 6][i % 6] = word_of(&bytes);
+            value[i / width][i % width] = word_of(&bytes);
         }
         value
     };
@@ -3876,7 +3877,7 @@ fn collect_field_call_ops(
     for (base, at, value) in [(addr_x, t, &x), (addr_y, t + 1, &y)] {
         for i in 0..words {
             let addr = base + 8 * i as u64;
-            let word = value[i / 6][i % 6];
+            let word = value[i / width][i % width];
             let (_, old_ts) = memory_state.read_bytes(addr, 8);
             ram.push(
                 MemwOperation::new(false, addr, bytes_of(word), at, 8, true)
@@ -3887,7 +3888,7 @@ fn collect_field_call_ops(
     }
     for i in 0..words {
         let addr = addr_d + 8 * i as u64;
-        let word = call.answer.d[i / 6][i % 6];
+        let word = call.answer.d[i / width][i % width];
         let (old, old_ts) = memory_state.read_bytes(addr, 8);
         ram.push(
             MemwOperation::new(false, addr, bytes_of(word), t + 2, 8, false).with_old(old, old_ts),
@@ -3913,11 +3914,11 @@ pub(crate) type CallTableTraces = Vec<(
     Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
 )>;
 
-/// The BLS12-381 field calls' tables as a block states them: each field's
+/// The field calls' tables as a block states them: each field's
 /// calls in call order, in tables of at most `2^FIELD_CALL_MAX_VARS` rows,
-/// the base field's kind first (the smaller id).
+/// in ascending kind order.
 pub(crate) fn field_call_tables(
-    calls: &[Vec<super::fp381::Fp381Operation>; 2],
+    calls: &[Vec<super::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
     pack: bool,
     form: TraceForm,
 ) -> Result<CallTableTraces, Error> {

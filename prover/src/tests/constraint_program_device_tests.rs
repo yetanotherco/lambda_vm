@@ -179,7 +179,7 @@ fn all_table_programs_lower_and_match_folders() {
     }
 }
 
-/// The BLS12-381 field-call tables (FP381, FP2_381) are call tables, outside
+/// The BLS12-381 and BN254 field tables are call tables, outside
 /// the production list above: their programs lower and match their folders
 /// too.
 #[test]

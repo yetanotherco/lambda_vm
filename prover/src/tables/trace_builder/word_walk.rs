@@ -60,9 +60,10 @@ pub(crate) struct WordRows {
     /// a walk that keeps the rest; their word accesses are `memw`'s.
     pub(crate) sha256: Vec<crate::tables::sha256::Operation>,
     pub(super) arithmetic: super::arith_calls::ArithmeticRows,
-    /// FP381 and FP2_381 rows, in call order within each field. Only the finish
+    /// Field-call rows, in call order within each field. Only the finish
     /// reads the rows, so [`Self::lens`] omits them.
-    pub(crate) field_calls: [Vec<super::super::fp381::Fp381Operation>; 2],
+    pub(crate) field_calls:
+        [Vec<super::super::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -283,7 +284,7 @@ fn touched_words(
 
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
-/// nor keccak256, ECREC, SHA-256, arithmetic or a BLS12-381 field call:
+/// nor keccak256, ECREC, SHA-256, arithmetic or a field call:
 /// the other chips' memory messages have no receiver under it yet, and the
 /// verifier refuses their tables (`block_whir::chip_tables_under`). The
 /// refusal says how to prove the run: the recursion tree's pipeline
@@ -304,7 +305,7 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256, ECREC, SHA-256, arithmetic and the BLS12-381 field calls yet: \
+             keccak256, ECREC, SHA-256, arithmetic and the field calls yet: \
              syscall {:#x} at timestamp {}; the default \
              `prove-block` pipeline cannot prove this run. A HINT, ECSM, BLAKE3 or \
              Keccak permutation call proves with `prove-block --pipeline tree` \

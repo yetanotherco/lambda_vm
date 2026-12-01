@@ -1,9 +1,9 @@
-//! FP381 and FP2_381 (`tables::fp381`) on hand-built rows and, for their
+//! Field-call AIRs (`tables::fp381`) on hand-built rows and, for their
 //! memory side, on the word format's bench (`tables::word_memory_tests`):
 //! every honest row holds; the reference is `num-bigint`'s; and each check a
 //! row carries is shown load-bearing by a forgery it alone refuses, with a
-//! control (the check taken out) that accepts it. Every test runs both
-//! fields.
+//! control (the check taken out) that accepts it. The same suite runs on all
+//! four fields.
 
 use std::collections::HashMap;
 
@@ -12,7 +12,7 @@ use num_traits::{One, Signed, Zero};
 use stark::constraints::builder::ConstraintSet;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};
 
-use executor::fp381::{FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER, Value, field_op};
+use executor::fp381::{P, Value, field_op};
 
 use super::*;
 use crate::tables::memw_w::{self, MemwWordConstraints, MemwWordRow, MessageKind, cols as mw};
@@ -50,13 +50,13 @@ impl Rng {
     }
 
     /// A value of `1..=6` significant limbs.
-    fn value(&mut self) -> U384 {
-        let top = 1 + (self.next() % 6) as usize;
+    fn value(&mut self, field: Field) -> U384 {
+        let top = 1 + (self.next() % field.words() as u64) as usize;
         std::array::from_fn(|i| if i < top { self.limb() } else { 0 })
     }
 
-    fn pair(&mut self) -> Value {
-        [self.value(), self.value()]
+    fn pair(&mut self, field: Field) -> Value {
+        [self.value(field), self.value(field)]
     }
 }
 
@@ -66,8 +66,15 @@ fn big(v: &[u64]) -> BigUint {
         .fold(BigUint::zero(), |acc, &l| (acc << 64) + BigUint::from(l))
 }
 
-fn p_big() -> BigUint {
-    big(&P)
+fn p_big(field: Field) -> BigUint {
+    match field {
+        Field::Fp | Field::Fp2 => big(&P),
+        Field::Fp254 | Field::Fp2Bn254 => {
+            "21888242871839275222246405745257275088696311157297823662689037894645226208583"
+                .parse()
+                .unwrap()
+        }
+    }
 }
 
 fn of_big(v: &BigUint) -> U384 {
@@ -76,8 +83,8 @@ fn of_big(v: &BigUint) -> U384 {
     std::array::from_fn(|i| digits.get(i).copied().unwrap_or(0))
 }
 
-fn reduce(v: &U384) -> U384 {
-    of_big(&(big(v) % p_big()))
+fn reduce(field: Field, v: &U384) -> U384 {
+    of_big(&(big(v) % p_big(field)))
 }
 
 fn int(v: &BigUint) -> BigInt {
@@ -116,10 +123,12 @@ const AY: u64 = DATA + 0x300;
 
 /// The operation `o` on `x`, `y` in `field`, at `[result, X, Y]`.
 fn op_at(field: Field, o: FieldOp, x: Value, y: Value, [ad, ax, ay]: [u64; 3]) -> Fp381Operation {
-    // An Fp call holds one component; the reference leaves the other zero.
-    let trim = |v: Value| match field {
-        Field::Fp => [v[0], [0; 6]],
-        Field::Fp2 => v,
+    let trim = |mut v: Value| {
+        v[field.components()..].fill([0; 6]);
+        for component in &mut v[..field.components()] {
+            component[field.words()..].fill(0);
+        }
+        v
     };
     Fp381Operation {
         timestamp: TS,
@@ -135,13 +144,13 @@ fn op(field: Field, o: FieldOp, x: Value, y: Value) -> Fp381Operation {
 }
 
 /// Honest calls of every operation: the edges (zero, one, `p − 1`, `p`,
-/// `2^384 − 1`) against each other, and random operands reduced and not.
+/// the largest operand) against each other, and random reduced and unreduced operands.
 fn honest_ops(field: Field, n: usize, seed: u64) -> Vec<Fp381Operation> {
     let mut rng = Rng(seed);
-    let max = [u64::MAX; 6];
-    let pm1 = of_big(&(p_big() - BigUint::one()));
+    let max = std::array::from_fn(|i| if i < field.words() { u64::MAX } else { 0 });
+    let pm1 = of_big(&(p_big(field) - BigUint::one()));
     let one = [1, 0, 0, 0, 0, 0];
-    let edges = [[0u64; 6], one, pm1, P, max];
+    let edges = [[0u64; 6], one, pm1, *field.modulus(), max];
     let mut out = Vec::new();
     for o in FieldOp::ALL {
         for a in edges {
@@ -152,8 +161,8 @@ fn honest_ops(field: Field, n: usize, seed: u64) -> Vec<Fp381Operation> {
         }
     }
     for _ in 0..n {
-        let (x, y) = (rng.pair(), rng.pair());
-        let (xr, yr) = (x.map(|v| reduce(&v)), y.map(|v| reduce(&v)));
+        let (x, y) = (rng.pair(field), rng.pair(field));
+        let (xr, yr) = (x.map(|v| reduce(field, &v)), y.map(|v| reduce(field, &v)));
         for o in FieldOp::ALL {
             out.push(op(field, o, x, y));
             out.push(op(field, o, xr, yr));
@@ -173,28 +182,36 @@ fn row_of(field: Field, ops: &[Fp381Operation], r: usize) -> Vec<FE> {
         .collect()
 }
 
-pub(in crate::tables) fn fp_constraints(row: &[FE]) -> Vec<FE> {
-    constraint_values(&Fp381Constraints { field: Field::Fp }, row)
-}
-
-pub(in crate::tables) fn fp2_constraints(row: &[FE]) -> Vec<FE> {
-    constraint_values(&Fp381Constraints { field: Field::Fp2 }, row)
-}
-
 pub(in crate::tables) fn census_rows(field: Field) -> Vec<Vec<FE>> {
     let mut rng = Rng(43);
     FieldOp::ALL
         .map(|operation| {
-            let call = op(field, operation, rng.pair(), rng.pair());
+            let call = op(field, operation, rng.pair(field), rng.pair(field));
             row_of(field, &[call], 0)
         })
         .into()
 }
 
-fn constraints_of(field: Field) -> fn(&[FE]) -> Vec<FE> {
+pub(in crate::tables) fn constraints_of(field: Field) -> fn(&[FE]) -> Vec<FE> {
     match field {
-        Field::Fp => fp_constraints,
-        Field::Fp2 => fp2_constraints,
+        Field::Fp => |row| constraint_values(&Fp381Constraints { field: Field::Fp }, row),
+        Field::Fp2 => |row| constraint_values(&Fp381Constraints { field: Field::Fp2 }, row),
+        Field::Fp254 => |row| {
+            constraint_values(
+                &Fp381Constraints {
+                    field: Field::Fp254,
+                },
+                row,
+            )
+        },
+        Field::Fp2Bn254 => |row| {
+            constraint_values(
+                &Fp381Constraints {
+                    field: Field::Fp2Bn254,
+                },
+                row,
+            )
+        },
     }
 }
 
@@ -286,11 +303,11 @@ fn is_half_of(c: usize) -> impl Fn(&BusInteraction) -> bool {
 }
 
 /// A component's `SUB` limbs for a row whose `D` limbs are `d` (in range).
-fn sub_of(d: &[i64]) -> Vec<i64> {
-    let two_384 = BigInt::one() << 384;
-    let v = value_of(d) + &two_384 - int(&p_big());
-    let v: BigInt = ((v % &two_384) + &two_384) % &two_384;
-    limbs_of(&v.to_biguint().expect("non-negative"), LIMBS)
+fn sub_of(field: Field, d: &[i64]) -> Vec<i64> {
+    let width: BigInt = BigInt::one() << (64 * field.words());
+    let v = value_of(d) + &width - int(&p_big(field));
+    let v: BigInt = ((v % &width) + &width) % &width;
+    limbs_of(&v.to_biguint().expect("non-negative"), d.len())
 }
 
 /// A component and how its carries are laid out: a carry's `(LO, HI)`.
@@ -306,9 +323,8 @@ fn row_from(
     put: Option<PutCarry<'_>>,
     sub: Option<&[Vec<i64>]>,
 ) -> Vec<FE> {
-    let layout = Layout {
-        components: l.components,
-    };
+    let layout = l.layout;
+    let field = layout.field;
     let mut row = base.to_vec();
     let set = |row: &mut Vec<FE>, start: usize, v: &[i64]| {
         for (k, &x) in v.iter().enumerate() {
@@ -323,11 +339,11 @@ fn row_from(
         row[cols::F_MUL + k] = fe(f);
     }
     row[cols::MU] = fe(l.mu);
-    for c in 0..l.components {
+    for c in 0..l.layout.components {
         match put.filter(|(of, _)| *of == c) {
             None => {
                 let (carries, _) = l.carries(c);
-                for (k, &carry) in carries.iter().enumerate() {
+                for (k, &carry) in carries.iter().take(layout.carries()).enumerate() {
                     let (lo, hi) = split_carry(carry);
                     row[layout.lo(c) + k] = FE::from(lo);
                     row[layout.hi(c) + k] = fe(hi);
@@ -337,7 +353,7 @@ fn row_from(
                 // The chain solved in the field: C_k = (C_{k−1} + S_k) / 2^16.
                 let inv = FE::from(1u64 << 16).inv().expect("invertible");
                 let mut carry = FE::zero();
-                for (k, &s) in l.terms(c).iter().take(CARRIES).enumerate() {
+                for (k, &s) in l.terms(c).iter().take(layout.carries()).enumerate() {
                     carry = (carry + fe(s)) * inv;
                     let (lo, hi) = put(carry);
                     row[layout.lo(c) + k] = lo;
@@ -347,7 +363,7 @@ fn row_from(
         }
         let s = match sub {
             Some(sub) => sub[c].clone(),
-            None => sub_of(&l.d[LIMBS * c..LIMBS * (c + 1)]),
+            None => sub_of(field, &l.d[layout.limbs() * c..layout.limbs() * (c + 1)]),
         };
         set(&mut row, layout.sub(c), &s);
     }
@@ -357,8 +373,9 @@ fn row_from(
 /// Component `c`'s numerator as the constraints read it from `l`'s limbs and
 /// flags (any of them).
 fn numerator(l: &RowLimbs, c: usize) -> BigInt {
-    let part = |v: &[i64], c: usize| value_of(&v[LIMBS * c..LIMBS * (c + 1)]);
-    let product = match (l.components, c) {
+    let layout = l.layout;
+    let part = |v: &[i64], c: usize| value_of(&v[layout.limbs() * c..layout.limbs() * (c + 1)]);
+    let product = match (l.layout.components, c) {
         (1, _) => part(&l.x, 0) * part(&l.y, 0),
         (_, 0) => part(&l.x, 0) * part(&l.y, 0) - part(&l.x, 1) * part(&l.y, 1),
         _ => part(&l.x, 0) * part(&l.y, 1) + part(&l.x, 1) * part(&l.y, 0),
@@ -370,16 +387,21 @@ fn numerator(l: &RowLimbs, c: usize) -> BigInt {
 /// Puts into `l` component `c`'s quotient for the result `d` (any integer
 /// congruent to the numerator), and `d`'s limbs.
 fn solve(l: &mut RowLimbs, c: usize, d: &BigInt) {
+    let layout = l.layout;
+    let field = layout.field;
     let n = numerator(l, c);
-    let p = int(&p_big());
+    let p = int(&p_big(field));
     let diff = n - d;
     assert!((&diff % &p).is_zero(), "d is congruent to the numerator");
-    let biased: BigInt = diff / &p + (BigInt::one() << 399);
+    let biased: BigInt = diff / &p + (BigInt::one() << (64 * field.words() + 15));
     assert!(!biased.is_negative());
-    let q = limbs_of(&biased.to_biguint().expect("non-negative"), Q_LIMBS);
-    l.q[Q_LIMBS * c..Q_LIMBS * (c + 1)].copy_from_slice(&q);
-    let dl = limbs_of(&d.to_biguint().expect("non-negative"), LIMBS);
-    l.d[LIMBS * c..LIMBS * (c + 1)].copy_from_slice(&dl);
+    let q = limbs_of(
+        &biased.to_biguint().expect("non-negative"),
+        layout.quotient_limbs(),
+    );
+    l.q[layout.quotient_limbs() * c..layout.quotient_limbs() * (c + 1)].copy_from_slice(&q);
+    let dl = limbs_of(&d.to_biguint().expect("non-negative"), layout.limbs());
+    l.d[layout.limbs() * c..layout.limbs() * (c + 1)].copy_from_slice(&dl);
 }
 
 /// A multiply whose result leaves room above and below (`0 < D < p − 1`).
@@ -411,6 +433,8 @@ fn the_shape_is_counted() {
     for (field, columns, constraints, interactions, messages, halves, pairs) in [
         (Field::Fp, 227, 65, 215, 18, 168, 24),
         (Field::Fp2, 442, 125, 424, 36, 336, 47),
+        (Field::Fp254, 155, 45, 145, 12, 112, 16),
+        (Field::Fp2Bn254, 298, 85, 284, 24, 224, 31),
     ] {
         let layout = Layout::of(field);
         let set = Fp381Constraints { field };
@@ -441,33 +465,34 @@ fn the_shape_is_counted() {
             .chain(layout.sub(0)..layout.num_columns())
             .collect();
         assert_eq!(checked, want);
+        assert_eq!(
+            value_of(&limbs16(field.modulus()).map(i64::from)),
+            int(&p_big(field)),
+            "the modulus's limbs"
+        );
+        assert_eq!(
+            field.syscall_number(),
+            (-19i64 - field.index() as i64) as u64
+        );
     }
-    assert_eq!(FP381_SYSCALL_NUMBER, (-19i64) as u64);
-    assert_eq!(FP2_381_SYSCALL_NUMBER, (-20i64) as u64);
-    // The limbs are p's.
-    assert_eq!(
-        value_of(&P16.map(i64::from)),
-        int(&p_big()),
-        "the modulus's limbs"
-    );
 }
 
 /// ★ The reference (`executor::fp381`) is `num-bigint`'s on random and edge
-/// operands, every operation, both fields: `D = N mod p`, and the quotient it
+/// operands and every operation: `D = N mod p`, and the quotient it
 /// returns is `(N − D)/p` with its offset.
 #[test]
 fn the_reference_is_num_bigints() {
-    let p = int(&p_big());
     for field in Field::ALL {
+        let p = int(&p_big(field));
         for o in honest_ops(field, 400, 0x1234_5678_9ABC_DEF1) {
             let call = &o.call;
             let b = |v: &U384| int(&big(v));
             let (x, y) = (call.x.map(|v| b(&v)), call.y.map(|v| b(&v)));
-            let n: Vec<BigInt> = match (call.op, field) {
+            let n: Vec<BigInt> = match (call.op, field.components()) {
                 (FieldOp::Add, _) => vec![&x[0] + &y[0], &x[1] + &y[1]],
                 (FieldOp::Sub, _) => vec![&x[0] - &y[0], &x[1] - &y[1]],
-                (FieldOp::Mul, Field::Fp) => vec![&x[0] * &y[0]],
-                (FieldOp::Mul, Field::Fp2) => {
+                (FieldOp::Mul, 1) => vec![&x[0] * &y[0]],
+                (FieldOp::Mul, _) => {
                     vec![&x[0] * &y[0] - &x[1] * &y[1], &x[0] * &y[1] + &x[1] * &y[0]]
                 }
             };
@@ -476,7 +501,7 @@ fn the_reference_is_num_bigints() {
             for c in 0..field.components() {
                 let d: BigInt = ((&n[c] % &p) + &p) % &p;
                 assert_eq!(b(&answer.d[c]), d, "{field:?} {:?} component {c}", call.op);
-                let q: BigInt = (&n[c] - &d) / &p + (BigInt::one() << 399);
+                let q: BigInt = (&n[c] - &d) / &p + (BigInt::one() << (64 * field.words() + 15));
                 assert_eq!(int(&big(&answer.q[c])), q);
                 assert!(q < BigInt::one() << 400 && !q.is_negative());
             }
@@ -588,7 +613,7 @@ fn the_counted_lookups_are_the_tables_sends() {
             let listed = bitwise_ops(o);
             assert_eq!(
                 listed.len(),
-                Layout::of(field).num_interactions() - 5 - 3 * WORDS * field.components()
+                Layout::of(field).num_interactions() - 5 - 3 * field.words() * field.components()
             );
             for l in listed {
                 *counted.entry(l).or_default() += 1;
@@ -609,29 +634,29 @@ fn the_carry_bound_is_computed() {
     let top = (1i64 << 16) - 1;
     for field in Field::ALL {
         // Products of two limbs a position, by sign, for the widest component.
-        let (plus, minus) = match field {
-            Field::Fp => (1, 0),
-            Field::Fp2 => (2, 1),
-        };
+        let layout = Layout::of(field);
+        let plus = field.components() as i64;
+        let minus = plus - 1;
         let (mut c_min, mut c_max) = (0i64, 0i64);
-        for k in 0..POSITIONS {
-            let xy = if k > 2 * (LIMBS - 1) {
+        for k in 0..layout.positions() {
+            let xy = if k > 2 * (layout.limbs() - 1) {
                 0
             } else {
-                (k.saturating_sub(LIMBS - 1)..=k.min(LIMBS - 1)).count() as i64
+                (k.saturating_sub(layout.limbs() - 1)..=k.min(layout.limbs() - 1)).count() as i64
             };
             // Q's limbs below the top are in [0, 2^16); the top one, less its
             // offset, in [−2^15, 2^15): either sign.
-            let q_low = (k.saturating_sub(LIMBS - 1)..=k.min(Q_LIMBS - 2)).count() as i64;
-            let q_top = i64::from(k >= Q_LIMBS - 1);
-            let linear = i64::from(k < LIMBS);
+            let q_low = (k.saturating_sub(layout.limbs() - 1)..=k.min(layout.quotient_limbs() - 2))
+                .count() as i64;
+            let q_top = i64::from(k >= layout.quotient_limbs() - 1);
+            let linear = i64::from(k < layout.limbs());
             let s_max = (plus * xy * top * top).max(2 * top * linear) + q_top * (1 << 15) * top;
             let s_min = -(minus * xy * top * top).max(top * linear)
                 - q_low * top * top
                 - q_top * (1 << 15) * top
                 - top * linear;
             assert!(s_max < 1 << 39 && -s_min < 1 << 39, "position {k}");
-            if k < CARRIES {
+            if k < layout.carries() {
                 c_max = (c_max + s_max).div_euclid(1 << 16);
                 c_min = (c_min + s_min).div_euclid(1 << 16);
                 assert!(
@@ -659,11 +684,12 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
         assert!(try_generate_fp381_trace_as(field, &ops, 64, TraceForm::Wide).is_ok());
         assert!(try_generate_fp381_trace_as(field, &ops, 2, TraceForm::Wide).is_err());
         let last = field.components() - 1;
+        let top = field.words() - 1;
         type Edit = Box<dyn Fn(&mut FieldCall)>;
         let broken: Vec<(&str, Edit)> = vec![
             ("D + 1", Box::new(move |c| c.answer.d[last][0] ^= 1)),
-            ("D's top", Box::new(move |c| c.answer.d[last][5] ^= 1)),
-            ("D = p", Box::new(|c| c.answer.d[0] = P)),
+            ("D's top", Box::new(move |c| c.answer.d[last][top] ^= 1)),
+            ("D = p", Box::new(move |c| c.answer.d[0] = *field.modulus())),
             ("Q + 1", Box::new(|c| c.answer.q[0][0] ^= 1)),
         ];
         for (what, edit) in broken {
@@ -682,15 +708,12 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
                 "{what}: the unchecked row is refused"
             );
         }
-        // A quotient past its 25 limbs has no row (the columns would drop the
+        // A quotient past its table width has no row (the columns would drop the
         // excess and hold an honest one).
         let mut past = ops.clone();
-        past[2].call.answer.q[0][6] |= 1 << 16;
+        past[2].call.answer.q[0][field.words()] |= 1 << 16;
         assert!(try_generate_fp381_trace_as(field, &past, 64, TraceForm::Wide).is_err());
-        let other = match field {
-            Field::Fp => Field::Fp2,
-            Field::Fp2 => Field::Fp,
-        };
+        let other = Field::ALL[(field.index() + 1) % Field::ALL.len()];
         let err = try_generate_fp381_trace_as(field, &[roomy(other)], 4, TraceForm::Wide)
             .expect_err("a call of the other field");
         assert!(err.contains("call 0"), "{err}");
@@ -710,31 +733,34 @@ fn the_checked_fill_refuses_a_broken_call_by_name() {
 #[test]
 fn a_wrong_result_solved_in_the_field_is_refused_by_the_carry_checks() {
     let gold = BigUint::from(0xFFFF_FFFF_0000_0001u64);
-    let p_mod = (p_big() % &gold).to_u64_digits()[0];
-    let delta = (FE::zero() - FE::from(p_mod).inv().expect("p is a unit")).canonical_u64();
     for field in Field::ALL {
+        let p_mod = (p_big(field) % &gold).to_u64_digits()[0];
+        let delta = (FE::zero() - FE::from(p_mod).inv().expect("p is a unit")).canonical_u64();
         let layout = Layout::of(field);
         let o = roomy(field);
         let base = row_of(field, &[o], 0);
         for c in 0..layout.components {
             let mut l = RowLimbs::of(&o);
-            let d: BigInt = value_of(&l.d[LIMBS * c..LIMBS * (c + 1)]) + 1;
-            let q: BigInt = value_of(&l.q[Q_LIMBS * c..Q_LIMBS * (c + 1)]) + BigInt::from(delta);
-            let dl = limbs_of(&d.to_biguint().unwrap(), LIMBS);
-            let ql = limbs_of(&q.to_biguint().unwrap(), Q_LIMBS);
-            l.d[LIMBS * c..LIMBS * (c + 1)].copy_from_slice(&dl);
-            l.q[Q_LIMBS * c..Q_LIMBS * (c + 1)].copy_from_slice(&ql);
+            let d: BigInt = value_of(&l.d[layout.limbs() * c..layout.limbs() * (c + 1)]) + 1;
+            let q: BigInt =
+                value_of(&l.q[layout.quotient_limbs() * c..layout.quotient_limbs() * (c + 1)])
+                    + BigInt::from(delta);
+            let dl = limbs_of(&d.to_biguint().unwrap(), layout.limbs());
+            let ql = limbs_of(&q.to_biguint().unwrap(), layout.quotient_limbs());
+            l.d[layout.limbs() * c..layout.limbs() * (c + 1)].copy_from_slice(&dl);
+            l.q[layout.quotient_limbs() * c..layout.quotient_limbs() * (c + 1)]
+                .copy_from_slice(&ql);
             let total: BigInt = numerator(&l, c)
-                - (q - (BigInt::one() << 399)) * int(&p_big())
-                - value_of(&l.d[LIMBS * c..LIMBS * (c + 1)]);
+                - (q - (BigInt::one() << (64 * field.words() + 15))) * int(&p_big(field))
+                - value_of(&l.d[layout.limbs() * c..layout.limbs() * (c + 1)]);
             assert!(!total.is_zero() && (total % int(&gold)).is_zero());
 
             let offset = FE::from(CARRY_OFFSET as u64);
             let in_lo = |carry: FE| (carry + offset, FE::zero());
             let inv = FE::from(1u64 << 16).inv().unwrap();
             let in_hi = move |carry: FE| (FE::zero(), (carry + offset) * inv);
-            let los = layout.lo(c)..layout.lo(c) + CARRIES;
-            let his = layout.hi(c)..layout.hi(c) + CARRIES;
+            let los = layout.lo(c)..layout.lo(c) + layout.carries();
+            let his = layout.hi(c)..layout.hi(c) + layout.carries();
             let lo_check = |bi: &BusInteraction| {
                 bi.bus_id == u64::from(BusId::IsHalfword)
                     && bi
@@ -787,15 +813,15 @@ fn a_result_at_or_above_the_modulus_is_refused_only_by_the_bound() {
         let base = row_of(field, &[o], 0);
         for c in 0..layout.components {
             let mut l = RowLimbs::of(&o);
-            let d = value_of(&l.d[LIMBS * c..LIMBS * (c + 1)]);
-            solve(&mut l, c, &(&d + int(&p_big())));
+            let d = value_of(&l.d[layout.limbs() * c..layout.limbs() * (c + 1)]);
+            solve(&mut l, c, &(&d + int(&p_big(field))));
             // p + SUB = D' with no carry out: SUB = D.
             let mut sub: Vec<Vec<i64>> = (0..layout.components)
-                .map(|k| sub_of(&l.d[LIMBS * k..LIMBS * (k + 1)]))
+                .map(|k| sub_of(field, &l.d[layout.limbs() * k..layout.limbs() * (k + 1)]))
                 .collect();
-            sub[c] = limbs_of(&d.to_biguint().unwrap(), LIMBS);
+            sub[c] = limbs_of(&d.to_biguint().unwrap(), layout.limbs());
             let row = row_from(&base, &l, None, Some(&sub));
-            let closing = layout.bound(c) + BOUND_CARRIES - 1;
+            let closing = layout.bound(c) + layout.bound_words() - 1;
             assert_eq!(failing(field, &row), vec![closing], "{field:?} {c}");
             assert_eq!(unanswered(&bus_interactions(field), &row), None);
             assert!(accepted_without(field, &[closing], &row), "the control");
@@ -816,17 +842,18 @@ fn the_bound_carries_are_held_to_bits() {
         let base = row_of(field, &[o], 0);
         for c in 0..layout.components {
             let mut l = RowLimbs::of(&o);
-            let d = value_of(&l.d[LIMBS * c..LIMBS * (c + 1)]);
-            solve(&mut l, c, &(&d + int(&p_big())));
+            let d = value_of(&l.d[layout.limbs() * c..layout.limbs() * (c + 1)]);
+            solve(&mut l, c, &(&d + int(&p_big(field))));
             // SUB' = D + 2^384 − m·gold, the least m that brings it below 2^384.
             let m: BigInt = &d / &gold + 1;
-            let s: BigInt = &d + (BigInt::one() << 384) - m * &gold;
+            let s: BigInt = &d + (BigInt::one() << (64 * field.words())) - m * &gold;
             let mut sub: Vec<Vec<i64>> = (0..layout.components)
-                .map(|k| sub_of(&l.d[LIMBS * k..LIMBS * (k + 1)]))
+                .map(|k| sub_of(field, &l.d[layout.limbs() * k..layout.limbs() * (k + 1)]))
                 .collect();
-            sub[c] = limbs_of(&s.to_biguint().unwrap(), LIMBS);
+            sub[c] = limbs_of(&s.to_biguint().unwrap(), layout.limbs());
             let row = row_from(&base, &l, None, Some(&sub));
-            let bits: Vec<usize> = (layout.bound(c)..layout.bound(c) + BOUND_CARRIES - 1).collect();
+            let bits: Vec<usize> =
+                (layout.bound(c)..layout.bound(c) + layout.bound_words() - 1).collect();
             let f = failing(field, &row);
             assert!(
                 !f.is_empty() && f.iter().all(|i| bits.contains(i)),
@@ -838,30 +865,30 @@ fn the_bound_carries_are_held_to_bits() {
     }
 }
 
-/// ★ A residue of `N + 2^768` (in range, below `p`, not `N`'s) with its
+/// ★ A residue of `N + 2^(2w)` for operand width `w` with its
 /// quotient is refused by the identity's last position alone: the closing
-/// rule `C_47 = 0`. Control: that position taken out, accepted.
+/// rule that sets the final carry to zero. Control: that position taken out, accepted.
 #[test]
-fn a_residue_off_by_two_to_the_768_is_refused_by_the_closing_rule() {
-    let p = int(&p_big());
+fn a_residue_off_by_the_full_product_width_is_refused_by_the_closing_rule() {
     for field in Field::ALL {
+        let p = int(&p_big(field));
         let layout = Layout::of(field);
         let o = roomy(field);
         let base = row_of(field, &[o], 0);
         for c in 0..layout.components {
             let mut l = RowLimbs::of(&o);
-            let honest = value_of(&l.d[LIMBS * c..LIMBS * (c + 1)]);
-            let lifted: BigInt = numerator(&l, c) + (BigInt::one() << 768);
+            let honest = value_of(&l.d[layout.limbs() * c..layout.limbs() * (c + 1)]);
+            let lifted: BigInt = numerator(&l, c) + (BigInt::one() << (128 * field.words()));
             let d: BigInt = ((&lifted % &p) + &p) % &p;
             assert_ne!(d, honest);
-            // Q' and D' of N + 2^768, laid out against N.
-            let biased: BigInt = (&lifted - &d) / &p + (BigInt::one() << 399);
-            let q = limbs_of(&biased.to_biguint().unwrap(), Q_LIMBS);
-            l.q[Q_LIMBS * c..Q_LIMBS * (c + 1)].copy_from_slice(&q);
-            let dl = limbs_of(&d.to_biguint().unwrap(), LIMBS);
-            l.d[LIMBS * c..LIMBS * (c + 1)].copy_from_slice(&dl);
+            // Q' and D' of the lifted numerator, laid out against N.
+            let biased: BigInt = (&lifted - &d) / &p + (BigInt::one() << (64 * field.words() + 15));
+            let q = limbs_of(&biased.to_biguint().unwrap(), layout.quotient_limbs());
+            l.q[layout.quotient_limbs() * c..layout.quotient_limbs() * (c + 1)].copy_from_slice(&q);
+            let dl = limbs_of(&d.to_biguint().unwrap(), layout.limbs());
+            l.d[layout.limbs() * c..layout.limbs() * (c + 1)].copy_from_slice(&dl);
             let row = row_from(&base, &l, None, None);
-            let last = layout.identity(c) + POSITIONS - 1;
+            let last = layout.identity(c) + layout.positions() - 1;
             assert_eq!(failing(field, &row), vec![last], "{field:?} {c}");
             assert_eq!(unanswered(&bus_interactions(field), &row), None);
             assert!(accepted_without(field, &[last], &row), "the control");
@@ -880,7 +907,7 @@ fn each_carry_identity_reads_its_two_carries() {
             call.call = FieldCall::new(field, o, call.call.x, call.call.y);
             let base = row_of(field, &[call], 0);
             for c in 0..layout.components {
-                for k in 0..CARRIES {
+                for k in 0..layout.carries() {
                     let mut row = base.clone();
                     row[layout.lo(c) + k] += FE::one();
                     let at = layout.identity(c) + k;
@@ -902,7 +929,7 @@ fn each_flag_rule_refuses_its_row() {
         let layout = Layout::of(field);
         let o = roomy(field);
         let base = row_of(field, &[o], 0);
-        let p = int(&p_big());
+        let p = int(&p_big(field));
         let forge = |flags: [i64; 3]| -> Vec<FE> {
             let mut l = RowLimbs::of(&o);
             l.flags = flags;
@@ -937,17 +964,17 @@ fn a_limb_split_out_of_range_is_refused_by_its_check() {
         let honest = RowLimbs::of(&o);
         let mut tried = 0;
         for c in 0..layout.components {
-            for k in 0..LIMBS / 2 {
+            for k in 0..layout.limbs() / 2 {
                 for which in 0..5 {
                     let mut l = honest.clone();
                     let mut sub: Vec<Vec<i64>> = (0..layout.components)
-                        .map(|j| sub_of(&l.d[LIMBS * j..LIMBS * (j + 1)]))
+                        .map(|j| sub_of(field, &l.d[layout.limbs() * j..layout.limbs() * (j + 1)]))
                         .collect();
                     let (limbs, start, stride): (&mut Vec<i64>, usize, usize) = match which {
-                        0 => (&mut l.x, layout.x(c), LIMBS),
-                        1 => (&mut l.y, layout.y(c), LIMBS),
-                        2 => (&mut l.d, layout.d(c), LIMBS),
-                        3 => (&mut l.q, layout.q(c), Q_LIMBS),
+                        0 => (&mut l.x, layout.x(c), layout.limbs()),
+                        1 => (&mut l.y, layout.y(c), layout.limbs()),
+                        2 => (&mut l.d, layout.d(c), layout.limbs()),
+                        3 => (&mut l.q, layout.q(c), layout.quotient_limbs()),
                         _ => (&mut sub[c], layout.sub(c), 0),
                     };
                     let at = stride * c + 2 * k;
@@ -969,7 +996,10 @@ fn a_limb_split_out_of_range_is_refused_by_its_check() {
                 }
             }
         }
-        assert!(tried > 30 * layout.components, "{tried} splits tried");
+        assert!(
+            tried > layout.limbs() * layout.components,
+            "{tried} splits tried"
+        );
     }
 }
 
@@ -1073,7 +1103,10 @@ fn data_page(values: &[(u64, Vec<u64>)]) -> PageConfig {
 }
 
 fn flat(field: Field, v: &Value) -> Vec<u64> {
-    (0..field.components()).flat_map(|c| v[c]).collect()
+    v[..field.components()]
+        .iter()
+        .flat_map(|c| c[..field.words()].iter().copied())
+        .collect()
 }
 
 /// The bench of one call: `p`'s row (passed through `edit`), the MEMW_W rows
@@ -1217,7 +1250,7 @@ fn bench_with(
 /// addresses (aliased operands agree), noise where the result goes.
 fn honest_page(p: &Fp381Operation) -> PageConfig {
     let field = p.call.field;
-    let noise = vec![0xA5A5_5A5A_0F0F_F0F0; WORDS * field.components()];
+    let noise = vec![0xA5A5_5A5A_0F0F_F0F0; field.words() * field.components()];
     data_page(&[
         (p.addr_d, noise),
         (p.addr_x, flat(field, &p.call.x)),
@@ -1245,7 +1278,7 @@ fn honest_bench(p: &Fp381Operation) -> Bench {
 #[test]
 fn an_honest_call_is_accepted_with_any_aliasing() {
     for field in Field::ALL {
-        let words = WORDS * field.components();
+        let words = field.words() * field.components();
         let x = roomy(field).call.x;
         let y = roomy(field).call.y;
         for o in FieldOp::ALL {
@@ -1334,7 +1367,7 @@ fn the_operand_messages_carry_the_rows_limbs() {
         let (x, y) = (roomy(field).call.x, roomy(field).call.y);
         let last = field.components() - 1;
         let mut x2 = x;
-        x2[last][5] ^= 1;
+        x2[last][field.words() - 1] ^= 1;
         let mut y2 = y;
         y2[0][0] ^= 1 << 40;
         for (vx, vy) in [(x2, y), (x, y2)] {
@@ -1360,10 +1393,7 @@ fn the_operand_messages_carry_the_rows_limbs() {
 #[test]
 fn a_call_of_the_other_field_is_not_taken() {
     for field in Field::ALL {
-        let other = match field {
-            Field::Fp => Field::Fp2,
-            Field::Fp2 => Field::Fp,
-        };
+        let other = Field::ALL[(field.index() + 1) % Field::ALL.len()];
         let p = roomy(field);
         let v = verdict(&bench_with(
             &p,
@@ -1415,7 +1445,7 @@ fn every_written_limb_is_held_by_the_census() {
         let eval = Some((constraints_of(field), layout.num_columns()));
         let honest = bus_interactions(field);
         census_table_with(&name, &honest, 0, eval).unwrap_or_else(|e| panic!("{e}"));
-        for c in layout.d(0)..layout.d(0) + LIMBS * layout.components {
+        for c in layout.d(0)..layout.d(0) + layout.limbs() * layout.components {
             let mutant = without(&honest, is_half_of(c));
             assert!(
                 census_table_with(&name, &mutant, 0, eval).is_err(),

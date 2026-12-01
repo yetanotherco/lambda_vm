@@ -167,7 +167,7 @@ pub(crate) fn word_airs() -> Vec<(&'static str, crate::VmAir)> {
     let opts = options();
     let page = crate::tables::page::PageConfig::with_data(0x2000_0000, vec![7; 64]);
     let private = crate::tables::page::PageConfig::with_private_input(0x2004_0000, vec![9; 64]);
-    vec![
+    let mut airs: Vec<(&'static str, crate::VmAir)> = vec![
         (
             "PAGE_W (ELF page)",
             t::create_page_w_air(&opts, &page).expect("a page"),
@@ -186,15 +186,14 @@ pub(crate) fn word_airs() -> Vec<(&'static str, crate::VmAir)> {
         ("COPY_W", Box::new(t::create_copy_w_air(&opts))),
         ("KECCAK_W", Box::new(t::create_keccak_w_air(&opts))),
         ("ECREC_W", Box::new(t::create_ecrec_w_air(&opts))),
-        (
-            "FP381",
-            Box::new(t::create_fp381_air(&opts, executor::fp381::Field::Fp)),
-        ),
-        (
-            "FP2_381",
-            Box::new(t::create_fp381_air(&opts, executor::fp381::Field::Fp2)),
-        ),
-    ]
+    ];
+    for field in executor::fp381::Field::ALL {
+        airs.push((
+            crate::tables::fp381::name(field),
+            Box::new(t::create_fp381_air(&opts, field)),
+        ));
+    }
+    airs
 }
 
 /// [`word_airs`]' constraint shapes at 4 and 6 variables (PAGE_W has none).
@@ -276,9 +275,9 @@ fn the_combine_leg_computes_what_the_host_computes() {
     let words = word_shapes();
     assert_eq!(
         words.len(),
-        2 * 12,
+        2 * 14,
         "every word table but PAGE_W carries constraints, at two heights \
-         (the two BLS12-381 field-call tables among them)"
+         (including the four field-call tables)"
     );
     for (name, shape) in shapes().into_iter().chain(words) {
         let values = factor_values(&shape, 0xC0FFEE);

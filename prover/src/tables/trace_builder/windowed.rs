@@ -4106,7 +4106,7 @@ struct WordTails {
     copy: Vec<crate::tables::copy_w::CopyWordRow>,
     sha256: Vec<crate::tables::sha256::Operation>,
     arithmetic: super::arith_calls::ArithmeticRows,
-    field_calls: [Vec<crate::tables::fp381::Fp381Operation>; 2],
+    field_calls: [Vec<crate::tables::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
 }
 
 impl WordTails {

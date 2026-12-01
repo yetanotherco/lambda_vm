@@ -46,17 +46,7 @@ pub fn within_one_window(address: u64, len: u64) -> bool {
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub unsafe fn fp_raw(dst: *mut Fp, x: *const Fp, y: *const Fp, op: u64) {
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            in("a0") dst, // x10 = the result's address
-            in("a1") x,   // x11 = X's address
-            in("a2") y,   // x12 = Y's address
-            in("a3") op,  // x13 = the operation
-            in("a7") FP381_SYSCALL_NUMBER,
-            options(nostack, preserves_flags),
-        )
-    }
+    unsafe { field_raw::<Fp, FP381_SYSCALL_NUMBER>(dst, x, y, op) }
 }
 
 /// `*dst = x op y` in the quadratic extension.
@@ -66,6 +56,17 @@ pub unsafe fn fp_raw(dst: *mut Fp, x: *const Fp, y: *const Fp, op: u64) {
 #[cfg(target_arch = "riscv64")]
 #[inline(always)]
 pub unsafe fn fp2_raw(dst: *mut Fp2, x: *const Fp2, y: *const Fp2, op: u64) {
+    unsafe { field_raw::<Fp2, FP2_381_SYSCALL_NUMBER>(dst, x, y, op) }
+}
+
+#[cfg(target_arch = "riscv64")]
+#[inline(always)]
+pub(super) unsafe fn field_raw<T, const NUMBER: usize>(
+    dst: *mut T,
+    x: *const T,
+    y: *const T,
+    op: u64,
+) {
     unsafe {
         core::arch::asm!(
             "ecall",
@@ -73,7 +74,7 @@ pub unsafe fn fp2_raw(dst: *mut Fp2, x: *const Fp2, y: *const Fp2, op: u64) {
             in("a1") x,
             in("a2") y,
             in("a3") op,
-            in("a7") FP2_381_SYSCALL_NUMBER,
+            in("a7") NUMBER,
             options(nostack, preserves_flags),
         )
     }

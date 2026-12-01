@@ -2005,13 +2005,19 @@ fn an_arithmetic_block_in_its_own_process() {
 }
 
 // =========================================================================
-// The BLS12-381 field calls (FP381, FP2_381)
+// The BLS12-381 and BN254 field calls
 // =========================================================================
 
-/// What `test_fp381_calls` commits: its calls replayed on the reference
-/// (`executor::fp381`), the result's twelve doublewords.
-fn fp381_calls_output() -> Vec<u8> {
-    use executor::fp381::{Field, FieldOp, Value, field_op};
+const FIELD_KINDS: [crate::call_tables::CallTable; 4] = [
+    crate::call_tables::CallTable::Fp381,
+    crate::call_tables::CallTable::Fp2Bls381,
+    crate::call_tables::CallTable::Fp254,
+    crate::call_tables::CallTable::Fp2Bn254,
+];
+
+/// The extension-width result for one curve, replayed on the executor reference.
+fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::Field) -> Vec<u8> {
+    use executor::fp381::{FieldOp, Value, field_op};
     let mut x: Value = [
         [
             0xffff_ffff_ffff_fffa,
@@ -2036,8 +2042,8 @@ fn fp381_calls_output() -> Vec<u8> {
     ];
     let mut d: Value = [[0; 6]; 2];
     // A base-field call reads and writes the first component only.
-    let fp = |op, a: &Value, b: &Value| field_op(Field::Fp, op, a, b).d[0];
-    let fp2 = |op, a: &Value, b: &Value| field_op(Field::Fp2, op, a, b).d;
+    let fp = |op, a: &Value, b: &Value| field_op(base, op, a, b).d[0];
+    let fp2 = |op, a: &Value, b: &Value| field_op(extension, op, a, b).d;
     d[0] = fp(FieldOp::Mul, &x, &y);
     x[0] = fp(FieldOp::Add, &x, &y);
     d[0] = fp(FieldOp::Sub, &x, &d);
@@ -2046,35 +2052,32 @@ fn fp381_calls_output() -> Vec<u8> {
     x = fp2(FieldOp::Sub, &y, &x);
     d = fp2(FieldOp::Add, &d, &x);
     d = fp2(FieldOp::Mul, &d, &d);
-    // The last call writes one word along: words 1..7 of the twelve.
-    let mut flat: Vec<u64> = d.iter().flatten().copied().collect();
+    // The last call writes one word along, across the component boundary.
+    let width = base.words();
+    let mut flat: Vec<u64> = d.iter().flat_map(|c| c[..width].iter().copied()).collect();
     let shifted = fp(FieldOp::Mul, &d, &x);
-    flat[1..7].copy_from_slice(&shifted);
+    flat[1..=width].copy_from_slice(&shifted[..width]);
     flat.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-/// ★ A word block that makes the BLS12-381 field calls proves and verifies:
-/// `test_fp381_calls` (multiply, add and subtract in both fields, with the
-/// result apart, over either operand, over both, and one word along) states
-/// one FP381 and one FP2_381 table through the call-table list, five and
-/// four rows, and MEMW_W rows for their words; its public output is the
+/// ★ A word block that makes the four kinds of field calls proves and verifies.
+/// Each curve runs five base-field and four extension calls, with the result
+/// apart, over either operand, over both, and one word along. The proof states
+/// one table per kind and MEMW_W rows for their words. Its public output is the
 /// reference's; and the statement is refused under the split and fused
 /// formats.
 #[test]
 fn a_word_block_with_field_calls_proves_and_verifies() {
-    use crate::call_tables::CallTable;
+    use executor::fp381::Field;
     let words = format(MemoryFormat::Words);
     let elf = asm_elf_bytes("test_fp381_calls");
     let mut built = word_build(&elf, &words);
-    let kinds: Vec<(CallTable, usize)> = built
+    let kinds: Vec<_> = built
         .call_tables
         .iter()
         .map(|(kind, tables)| (*kind, tables.len()))
         .collect();
-    assert_eq!(
-        kinds,
-        vec![(CallTable::Fp381, 1), (CallTable::Fp2Bls381, 1)]
-    );
+    assert_eq!(kinds, FIELD_KINDS.map(|kind| (kind, 1)));
     let mu = crate::tables::fp381::cols::MU;
     let calls: Vec<usize> = built
         .call_tables
@@ -2086,14 +2089,16 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
                 .count()
         })
         .collect();
-    assert_eq!(calls, vec![5, 4], "calls a field");
+    assert_eq!(calls, [5, 4, 5, 4], "calls a field");
     let proof = prove_built(&elf, &mut built, &words).expect("the block proves");
-    assert_eq!(
-        proof.call_tables,
-        vec![[CallTable::Fp381.id(), 1], [CallTable::Fp2Bls381.id(), 1]]
-    );
+    assert_eq!(proof.call_tables, FIELD_KINDS.map(|kind| [kind.id(), 1]));
     assert!(verifies(&proof, &elf, &words), "the block verifies");
-    assert_eq!(proof.public_output, fp381_calls_output());
+    let expected = [
+        field_calls_output(Field::Fp, Field::Fp2),
+        field_calls_output(Field::Fp254, Field::Fp2Bn254),
+    ]
+    .concat();
+    assert_eq!(proof.public_output, expected);
     assert!(proof.word_memory[6] > 0, "MEMW_W tables");
     let streamed = prove(&elf, &words);
     assert_eq!(streamed.call_tables, proof.call_tables);
@@ -2112,18 +2117,18 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
 
 /// ★ A block that made a field call and states no table for it is refused by
 /// the bus balance alone (the CPU's call, the words' messages and the
-/// register reads then have no counterpart), for either kind left out; with
+/// register reads then have no counterpart), for any one kind left out; with
 /// that one check off it verifies. So a statement that leaves the kind out
 /// is sound: the call's own bus refuses it.
 #[test]
 fn a_field_call_table_left_out_is_refused_by_the_balance_alone() {
     let words = format(MemoryFormat::Words);
     let elf = asm_elf_bytes("test_fp381_calls");
-    for left_out in 0..2 {
+    for left_out in 0..FIELD_KINDS.len() {
         let mut forged = word_build(&elf, &words);
         forged.call_tables.remove(left_out);
         let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-        assert_eq!(proof.call_tables.len(), 1);
+        assert_eq!(proof.call_tables.len(), FIELD_KINDS.len() - 1);
         let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
         let off = verdict(
             &proof,
@@ -2147,12 +2152,12 @@ fn a_field_call_table_left_out_is_refused_by_the_balance_alone() {
 
 /// ★ A field-call row moved four cycles later (its call, its register reads
 /// and its word messages then name no one's), proved from the built traces,
-/// is refused by the bus balance alone, in either table.
+/// is refused by the bus balance alone, in each table.
 #[test]
 fn a_moved_field_call_row_is_refused_by_the_balance_alone() {
     let words = format(MemoryFormat::Words);
     let elf = asm_elf_bytes("test_fp381_calls");
-    for kind in 0..2 {
+    for kind in 0..FIELD_KINDS.len() {
         let mut forged = word_build(&elf, &words);
         let ts = crate::tables::fp381::cols::TIMESTAMP_0;
         let table = &mut forged.call_tables[kind].1[0];
@@ -2189,7 +2194,7 @@ fn a_moved_field_call_row_is_refused_by_the_balance_alone() {
 fn a_field_call_row_with_a_wrong_result_is_refused() {
     let words = format(MemoryFormat::Words);
     let elf = asm_elf_bytes("test_fp381_calls");
-    for kind in 0..2 {
+    for kind in 0..FIELD_KINDS.len() {
         let mut forged = word_build(&elf, &words);
         let field = forged.call_tables[kind].0.field().expect("a field kind");
         let d = crate::tables::fp381::Layout::of(field).d(0);

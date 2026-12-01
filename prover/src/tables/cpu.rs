@@ -565,14 +565,15 @@ impl<'a> CpuOp<'a> {
         }
     }
 
-    /// The field of a BLS12-381 field call (FP381, FP2_381), if this ECALL is
-    /// one. Its operands (x10..x13) are recovered from the register state in
-    /// the trace builder, like ECREC's.
+    /// The field of a field-call ECALL. The trace builder reads x10..x13
+    /// from the register state.
     #[inline]
     pub fn ecall_field(&self) -> Option<executor::fp381::Field> {
-        executor::fp381::Field::ALL
-            .into_iter()
-            .find(|field| self.ecall_of(field.syscall_number()))
+        if self.decode.fields.ecall {
+            executor::fp381::Field::from_syscall(self.rv1)
+        } else {
+            None
+        }
     }
 
     /// Whether this ECALL is a non-constraining Hint syscall. The hint operand

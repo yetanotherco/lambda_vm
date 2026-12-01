@@ -1,82 +1,30 @@
-//! FP381 and FP2_381: one operation in BLS12-381's base field `Fp`, or in
-//! `Fp2 = Fp[u]/(u² + 1)`, a row; the calls of [`executor::fp381`]
-//! (`ECALL −19` and `−20`), under the word memory format.
+//! Field-call AIRs for BLS12-381 (FP381, FP2_381) and BN254 (FP254, FP2_254)
+//! in the word memory format. All four share the layout and constraints,
+//! parameterized by the base field modulus, operand width and component count.
 //!
-//! The two tables are one layout with one or two components
-//! ([`Layout::components`]). For 384-bit `X`, `Y` read from memory (each
-//! component of them) and `D` written, a row proves for every component
+//! For each component a row proves `N = Q·p + D`, `0 ≤ D < p` over the
+//! integers. The selected numerator `N` is `X·Y`, `X + Y` or `X − Y`. The
+//! quadratic extension uses `u² = −1`, so its multiply's component numerators
+//! are `x0·y0 − x1·y1` and `x0·y1 + x1·y0`.
 //!
-//! ```text
-//!   N = Q·p + D,   0 ≤ D < p,
-//! ```
+//! With `L` halfwords per operand component (24 or 16), each component has
+//! `L + 1` quotient halfwords. Its top halfword is offset by `2^15·MU`.
+//! At each of `2L` positions, `2^16·C_k − C_(k−1) = S_k`, where `S_k`
+//! is the selected numerator limb less the corresponding limb of `Q·p + D`.
+//! The first and last boundary carries are zero. Stored carries are
+//! `C_k = LO_k + 2^16·HI_k − 2^23·MU`. Halfword and byte lookups bound the
+//! terms well below the Goldilocks modulus, so the equalities hold over the
+//! integers and telescope to the required identity.
 //!
-//! over the integers, with `p` the field's modulus (a constant of the table),
-//! `Q` a signed witness, and `N` the operation's numerator:
+//! A separate chain of 32-bit carry bits proves
+//! `p·MU + SUB = D + 2^(16L)·MU`. Since `SUB` has `L` checked halfwords,
+//! this forces `D < p` on active rows. All-zero padding satisfies both chains.
 //!
-//! ```text
-//!   Fp:   X·Y,  X + Y,  X − Y
-//!   Fp2:  (x0·y0 − x1·y1,  x0·y1 + x1·y0),  (x0 + y0, x1 + y1),  (x0 − y0, x1 − y1)
-//! ```
-//!
-//! `D` is then the one residue of `N`, whatever `X` and `Y` are (reduced or
-//! not). The row leans on nothing the guest checked.
-//!
-//! ## Columns (12 + 215 a component: 227 and 442)
-//!
-//! The timestamp; the three addresses (result, `X`, `Y`; two 32-bit words
-//! each); `MU`; the one-hot operation flags `F_MUL`, `F_ADD`, `F_SUB`; then a
-//! block a kind, each holding its components one after another: `X`, `Y`,
-//! `D` as 24 limbs of 16 bits, `Q` as 25 (the top one holds `Q`'s top limb
-//! plus `2^15`: `Q` is signed), the 47 carries of the identity as a 16-bit
-//! `LO` and an 8-bit `HI`, and `SUB`, the 24 limbs of `D + 2^384 − p`.
-//!
-//! ## The identity at 16-bit limb positions
-//!
-//! For each component and position `k = 0..48`:
-//!
-//! ```text
-//!   2^16·C_k − C_{k−1} − S_k = 0,   C_{−1} = 0,   C_47 = 0 (no column),
-//!   S_k = F_MUL·M_k + (F_ADD + F_SUB)·X_k + (F_ADD − F_SUB)·Y_k − Σ_j q_j·P_{k−j} − D_k,
-//!   q_j = Q_j (j < 24),   q_24 = Q_24 − 2^15·MU,
-//!   C_k = LO_k + 2^16·HI_k − 2^23·MU   (k < 47),
-//! ```
-//!
-//! `M_k` the product term at the position: `Σ_j X_j·Y_{k−j}` in `Fp`;
-//! `Σ_j (x0_j·y0_{k−j} − x1_j·y1_{k−j})` and `Σ_j (x0_j·y1_{k−j} +
-//! x1_j·y0_{k−j})` for `Fp2`'s two components.
-//!
-//! Why it is sound: every limb is below `2^16` (`IS_HALF`), so at most 72
-//! products of two limbs land at a position and `|S_k| < 2^39`; every carry
-//! is in `[−2^23, 2^23)` by its checks; so each constraint's terms are below
-//! `2^41` in size, far below the field's half, and each holds over the
-//! integers. They telescope: `Σ_k 2^{16k}·S_k = 2^768·C_47 − C_{−1} = 0`,
-//! which is `N − Q·p − D = 0`. On a row the flags are one-hot (each a bit,
-//! their sum `MU`, a bit), so exactly one numerator is selected, and the
-//! operation register `a3` is read as `F_ADD + 2·F_SUB`: it names the flag.
-//!
-//! The honest carries are within `±2^22.2` for any limbs in range, so the
-//! carry check never refuses an honest call, and `|Q| < 2^389` for any
-//! operands, well inside the 25 limbs.
-//!
-//! ## `D < p`
-//!
-//! `p + SUB = D + 2^384`, twelve carries at 32-bit word positions, each the
-//! linear form `(P_w·MU + SUB_w + c_{w−1} − D_w) / 2^32`, the first eleven
-//! bits, the last `MU`. With `SUB < 2^384` (`IS_HALF` on its limbs),
-//! `D = p + SUB − 2^384 < p`.
-//!
-//! ## Memory
-//!
-//! Registers are read as ECREC reads them (`x11` at `T`, `x12` and `x13` at
-//! `T + 1`, `x10` at `T + 2`). `X`'s words are read at `T`, `Y`'s at `T + 1`
-//! (access messages, old = new), and `D`'s are written at `T + 2` (write
-//! messages), on [`BusId::MemWordMsg`]; every limb of every word is checked
-//! in the row, so the words it writes are canonical and the words it reads
-//! are the row's limbs. A word takes one access a timestamp, so with three
-//! timestamps the three places may alias in any way.
-//!
-//! Padding rows are all zero: every interaction is gated by `MU`, and so are
-//! the carries' offset, the quotient's and the modulus in the bound.
+//! The Ecall receive binds the timestamp and syscall. Registers x11, x12/x13
+//! and x10 are read at `T`, `T + 1` and `T + 2` respectively; x13 names the
+//! operation via the one-hot flags. On [`BusId::MemWordMsg`], the inputs are
+//! read at `T` and `T + 1` and the output is written at `T + 2`. These
+//! timestamps permit any operand aliasing. Every interaction is gated by MU.
 
 // Limb arithmetic reads several arrays at one position: loops over the
 // position say so most plainly.
@@ -86,7 +34,7 @@ use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
 
-use executor::fp381::{Field, FieldCall, FieldOp, P, QUOTIENT_LIMBS, QUOTIENT_TOP_OFFSET, U384};
+use executor::fp381::{Field, FieldCall, FieldOp, QUOTIENT_TOP_OFFSET, U384};
 
 use super::bitwise::{BitwiseOperation, BitwiseOperationType};
 use super::gpack::{TraceForm, WidthHint, generate_main};
@@ -94,40 +42,21 @@ use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
 use super::word_memory::{access_message, write_message};
 use crate::constraints::templates::INV_SHIFT_32;
 
-/// The name the AIR set gives a table of `field`: `FP381[i]` or `FP2_381[i]`.
+/// The field table family name, before its index is appended.
 pub const fn name(field: Field) -> &'static str {
     match field {
         Field::Fp => "FP381",
         Field::Fp2 => "FP2_381",
+        Field::Fp254 => "FP254",
+        Field::Fp2Bn254 => "FP2_254",
     }
 }
 
-/// 16-bit limbs of a 384-bit value.
-pub const LIMBS: usize = 24;
-/// 16-bit limbs of a quotient.
-pub const Q_LIMBS: usize = QUOTIENT_LIMBS;
-/// Limb positions the identity spans: `Q·p` reaches position 47.
-pub const POSITIONS: usize = Q_LIMBS + LIMBS - 1;
-/// Carries the identity holds a component (`C_47` is zero).
-pub const CARRIES: usize = POSITIONS - 1;
-/// The offset that makes every carry a 24-bit number: `C + 2^23` is
-/// `LO + 2^16·HI` with `LO < 2^16`, `HI < 2^8`.
+// Scratch buffers have the widest field's capacity; each row uses its own width.
+const MAX_LIMBS: usize = 24;
+const MAX_CARRIES: usize = 2 * MAX_LIMBS - 1;
+/// The offset that encodes a signed carry in a halfword and a byte.
 pub const CARRY_OFFSET: i64 = 1 << 23;
-/// 64-bit words of a component.
-pub const WORDS: usize = 6;
-/// 32-bit words of a component: the `D < p` chain's carries.
-pub const BOUND_CARRIES: usize = 12;
-
-/// The modulus's 16-bit limbs, least significant first.
-pub const P16: [u16; LIMBS] = {
-    let mut out = [0u16; LIMBS];
-    let mut i = 0;
-    while i < LIMBS {
-        out[i] = (P[i / 4] >> (16 * (i % 4))) as u16;
-        i += 1;
-    }
-    out
-};
 
 /// The columns every row leads with.
 pub mod cols {
@@ -155,6 +84,7 @@ pub mod cols {
 /// Where a table of one or two components holds its limbs, and its counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
+    field: Field,
     /// 1 (`Fp`) or 2 (`Fp2`).
     pub components: usize,
 }
@@ -162,41 +92,62 @@ pub struct Layout {
 impl Layout {
     pub const fn of(field: Field) -> Self {
         Self {
+            field,
             components: field.components(),
         }
     }
 
-    /// Component `c`'s 24 limbs of `X`.
+    pub const fn limbs(self) -> usize {
+        4 * self.field.words()
+    }
+
+    pub const fn quotient_limbs(self) -> usize {
+        self.limbs() + 1
+    }
+
+    pub const fn positions(self) -> usize {
+        2 * self.limbs()
+    }
+
+    pub const fn carries(self) -> usize {
+        self.positions() - 1
+    }
+
+    pub const fn bound_words(self) -> usize {
+        2 * self.field.words()
+    }
+
+    /// Component `c`'s limbs of `X`.
     pub const fn x(self, c: usize) -> usize {
-        cols::FIXED + LIMBS * c
+        cols::FIXED + self.limbs() * c
     }
 
     pub const fn y(self, c: usize) -> usize {
-        cols::FIXED + LIMBS * (self.components + c)
+        cols::FIXED + self.limbs() * (self.components + c)
     }
 
     pub const fn d(self, c: usize) -> usize {
-        cols::FIXED + LIMBS * (2 * self.components + c)
+        cols::FIXED + self.limbs() * (2 * self.components + c)
     }
 
-    /// Component `c`'s 25 quotient limbs.
+    /// Component `c`'s quotient limbs.
     pub const fn q(self, c: usize) -> usize {
-        cols::FIXED + 3 * LIMBS * self.components + Q_LIMBS * c
+        cols::FIXED + 3 * self.limbs() * self.components + self.quotient_limbs() * c
     }
 
-    /// Component `c`'s 47 carries' low 16 bits.
+    /// Component `c`'s carries' low 16 bits.
     pub const fn lo(self, c: usize) -> usize {
-        self.q(self.components) + CARRIES * c
+        self.q(self.components) + self.carries() * c
     }
 
-    /// Component `c`'s 47 carries' high bytes.
+    /// Component `c`'s carries' high bytes.
     pub const fn hi(self, c: usize) -> usize {
-        self.lo(self.components) + CARRIES * c
+        self.lo(self.components) + self.carries() * c
     }
 
-    /// Component `c`'s 24 limbs of `D + 2^384 − p`.
+    /// Component `c`'s limbs of the canonicality witness SUB.
     pub const fn sub(self, c: usize) -> usize {
-        self.hi(self.components) + LIMBS * c
+        self.hi(self.components) + self.limbs() * c
     }
 
     pub const fn num_columns(self) -> usize {
@@ -211,28 +162,30 @@ impl Layout {
 
     /// The first constraint of component `c`'s identity.
     pub const fn identity(self, c: usize) -> usize {
-        5 + POSITIONS * c
+        5 + self.positions() * c
     }
 
     /// The first constraint of component `c`'s `D < p` chain.
     pub const fn bound(self, c: usize) -> usize {
-        5 + POSITIONS * self.components + BOUND_CARRIES * c
+        5 + self.positions() * self.components + self.bound_words() * c
     }
 
     /// The `Ecall` receive, four register reads, the word messages, the
     /// `IS_HALF` checks and the byte pairs.
     pub const fn num_interactions(self) -> usize {
         let c = self.components;
-        5 + 3 * WORDS * c + (4 * LIMBS + Q_LIMBS + CARRIES) * c + (CARRIES * c).div_ceil(2)
+        5 + 3 * self.field.words() * c
+            + (4 * self.limbs() + self.quotient_limbs() + self.carries()) * c
+            + (self.carries() * c).div_ceil(2)
     }
 }
 
-const _: () = assert!(Layout { components: 1 }.num_columns() == 227);
-const _: () = assert!(Layout { components: 2 }.num_columns() == 442);
-const _: () = assert!(Layout { components: 1 }.num_constraints() == 65);
-const _: () = assert!(Layout { components: 2 }.num_constraints() == 125);
-const _: () = assert!(Layout { components: 1 }.num_interactions() == 215);
-const _: () = assert!(Layout { components: 2 }.num_interactions() == 424);
+const _: () = assert!(Layout::of(Field::Fp).num_columns() == 227);
+const _: () = assert!(Layout::of(Field::Fp2).num_columns() == 442);
+const _: () = assert!(Layout::of(Field::Fp).num_constraints() == 65);
+const _: () = assert!(Layout::of(Field::Fp2).num_constraints() == 125);
+const _: () = assert!(Layout::of(Field::Fp).num_interactions() == 215);
+const _: () = assert!(Layout::of(Field::Fp2).num_interactions() == 424);
 
 // =========================================================================
 // The operation and its witness
@@ -250,12 +203,12 @@ pub struct Fp381Operation {
 }
 
 /// A 384-bit value's 16-bit limbs.
-pub(crate) fn limbs16(v: &U384) -> [u16; LIMBS] {
+pub(crate) fn limbs16(v: &U384) -> [u16; MAX_LIMBS] {
     std::array::from_fn(|i| (v[i / 4] >> (16 * (i % 4))) as u16)
 }
 
-/// A quotient's 25 limbs, as the columns hold them.
-pub(crate) fn q_limbs(q: &[u64; 7]) -> [u16; Q_LIMBS] {
+/// A quotient's halfwords, zero-extended to the widest field.
+pub(crate) fn q_limbs(q: &[u64; 7]) -> [u16; MAX_LIMBS + 1] {
     std::array::from_fn(|i| (q[i / 4] >> (16 * (i % 4))) as u16)
 }
 
@@ -263,12 +216,12 @@ pub(crate) fn q_limbs(q: &[u64; 7]) -> [u16; Q_LIMBS] {
 /// entry out of its range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RowLimbs {
-    pub(crate) components: usize,
+    pub(crate) layout: Layout,
     /// Each component's limbs, one component after another.
     pub(crate) x: Vec<i64>,
     pub(crate) y: Vec<i64>,
     pub(crate) d: Vec<i64>,
-    /// Each component's 25 quotient columns (the top one with its offset).
+    /// Each component's quotient columns (the top one with its offset).
     pub(crate) q: Vec<i64>,
     /// `F_MUL`, `F_ADD`, `F_SUB`.
     pub(crate) flags: [i64; 3],
@@ -279,21 +232,31 @@ impl RowLimbs {
     /// The limbs of `op`'s row.
     pub(crate) fn of(op: &Fp381Operation) -> Self {
         let call = &op.call;
-        let components = call.field.components();
+        let layout = Layout::of(call.field);
         let limbs = |v: &[U384; 2]| -> Vec<i64> {
-            (0..components)
-                .flat_map(|c| limbs16(&v[c]).map(i64::from))
+            (0..layout.components)
+                .flat_map(|c| {
+                    limbs16(&v[c])
+                        .into_iter()
+                        .take(layout.limbs())
+                        .map(i64::from)
+                })
                 .collect()
         };
         let mut flags = [0; 3];
         flags[call.op as usize] = 1;
         Self {
-            components,
+            layout,
             x: limbs(&call.x),
             y: limbs(&call.y),
             d: limbs(&call.answer.d),
-            q: (0..components)
-                .flat_map(|c| q_limbs(&call.answer.q[c]).map(i64::from))
+            q: (0..layout.components)
+                .flat_map(|c| {
+                    q_limbs(&call.answer.q[c])
+                        .into_iter()
+                        .take(layout.quotient_limbs())
+                        .map(i64::from)
+                })
                 .collect(),
             flags,
             mu: 1,
@@ -302,16 +265,17 @@ impl RowLimbs {
 
     /// Component `c`'s product term at position `k`.
     fn product(&self, c: usize, k: usize) -> i64 {
+        let limbs = self.layout.limbs();
         let (x, y) = (&self.x, &self.y);
         let conv = |a: usize, b: usize| -> i64 {
-            (k.saturating_sub(LIMBS - 1)..=k.min(LIMBS - 1))
-                .map(|j| x[LIMBS * a + j] * y[LIMBS * b + k - j])
+            (k.saturating_sub(limbs - 1)..=k.min(limbs - 1))
+                .map(|j| x[limbs * a + j] * y[limbs * b + k - j])
                 .sum()
         };
-        if k > 2 * (LIMBS - 1) {
+        if k > 2 * (limbs - 1) {
             return 0;
         }
-        match (self.components, c) {
+        match (self.layout.components, c) {
             (1, _) => conv(0, 0),
             (_, 0) => conv(0, 0) - conv(1, 1),
             _ => conv(0, 1) + conv(1, 0),
@@ -320,45 +284,48 @@ impl RowLimbs {
 
     /// `S_k` at each limb position of component `c`, as the constraints
     /// compute it, over the integers.
-    pub(crate) fn terms(&self, c: usize) -> [i64; POSITIONS] {
+    pub(crate) fn terms(&self, c: usize) -> [i64; 2 * MAX_LIMBS] {
+        let limbs = self.layout.limbs();
+        let q_limbs = self.layout.quotient_limbs();
+        let modulus = limbs16(self.layout.field.modulus());
         let [f_mul, f_add, f_sub] = self.flags;
         let q = |j: usize| {
-            let v = self.q[Q_LIMBS * c + j];
-            if j == Q_LIMBS - 1 {
+            let v = self.q[q_limbs * c + j];
+            if j == q_limbs - 1 {
                 v - QUOTIENT_TOP_OFFSET as i64 * self.mu
             } else {
                 v
             }
         };
         std::array::from_fn(|k| {
-            let qp: i64 = (k.saturating_sub(LIMBS - 1)..=k.min(Q_LIMBS - 1))
-                .map(|j| q(j) * i64::from(P16[k - j]))
+            let qp: i64 = (k.saturating_sub(limbs - 1)..=k.min(q_limbs - 1))
+                .map(|j| q(j) * i64::from(modulus[k - j]))
                 .sum();
             let mut s = f_mul * self.product(c, k) - qp;
-            if k < LIMBS {
-                s += (f_add + f_sub) * self.x[LIMBS * c + k]
-                    + (f_add - f_sub) * self.y[LIMBS * c + k]
-                    - self.d[LIMBS * c + k];
+            if k < limbs {
+                s += (f_add + f_sub) * self.x[limbs * c + k]
+                    + (f_add - f_sub) * self.y[limbs * c + k]
+                    - self.d[limbs * c + k];
             }
             s
         })
     }
 
     /// The carry chain of component `c`'s terms, `C_k = (C_{k−1} + S_k) /
-    /// 2^16` (floored) for `k < 47`, and whether the chain is exact: every
-    /// division exact and `C_46 + S_47 = 0`, which an honest row's are.
-    pub(crate) fn carries(&self, c: usize) -> ([i64; CARRIES], bool) {
+    /// 2^16` (floored) at each stored position, and whether the chain is exact: every
+    /// division exact and the last term plus the previous carry is zero, which an honest row's are.
+    pub(crate) fn carries(&self, c: usize) -> ([i64; MAX_CARRIES], bool) {
         let terms = self.terms(c);
-        let mut carries = [0i64; CARRIES];
+        let mut carries = [0i64; MAX_CARRIES];
         let mut prev = 0i64;
         let mut exact = true;
-        for (k, carry) in carries.iter_mut().enumerate() {
+        for (k, carry) in carries[..self.layout.carries()].iter_mut().enumerate() {
             let s = prev + terms[k];
             exact &= s.rem_euclid(1 << 16) == 0;
             prev = s.div_euclid(1 << 16);
             *carry = prev;
         }
-        exact &= prev + terms[POSITIONS - 1] == 0;
+        exact &= prev + terms[self.layout.positions() - 1] == 0;
         (carries, exact)
     }
 }
@@ -372,12 +339,13 @@ pub(crate) fn split_carry(c: i64) -> (u64, i64) {
     (lo as u64, (v - lo) >> 16)
 }
 
-/// `D + 2^384 − p` (that is `D − p mod 2^384`) as 24 limbs.
-pub(crate) fn sub_limbs(d: &U384) -> [u16; LIMBS] {
+/// SUB, the subtraction `D − p` modulo the operand width.
+fn sub_limbs(field: Field, d: &U384) -> [u16; MAX_LIMBS] {
     let mut out = [0u64; 6];
     let mut borrow = false;
-    for i in 0..6 {
-        let (s, b1) = d[i].overflowing_sub(P[i]);
+    let modulus = field.modulus();
+    for i in 0..field.words() {
+        let (s, b1) = d[i].overflowing_sub(modulus[i]);
         let (s, b2) = s.overflowing_sub(u64::from(borrow));
         out[i] = s;
         borrow = b1 || b2;
@@ -385,26 +353,26 @@ pub(crate) fn sub_limbs(d: &U384) -> [u16; LIMBS] {
     limbs16(&out)
 }
 
-fn below_p(a: &U384) -> bool {
-    for i in (0..6).rev() {
-        if a[i] != P[i] {
-            return a[i] < P[i];
-        }
-    }
-    false
-}
-
 /// Why `op`'s row cannot be laid out, if it cannot: its answer is not its
 /// operands' (the identity does not hold exactly, or `D ≥ p`), or a carry's
 /// high part is not a byte, or the quotient's top bits are set.
 pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
     let limbs = RowLimbs::of(op);
-    for c in 0..limbs.components {
-        if !below_p(&op.call.answer.d[c]) {
+    let field = op.call.field;
+    for c in 0..field.components() {
+        if op.call.answer.d[c]
+            .iter()
+            .rev()
+            .ge(field.modulus().iter().rev())
+        {
             return Some(format!("component {c}: D ≥ p"));
         }
-        if op.call.answer.q[c][6] >> 16 != 0 {
-            return Some(format!("component {c}: the quotient is past 25 limbs"));
+        let q = &op.call.answer.q[c];
+        if q[field.words()] >> 16 != 0 || q[field.words() + 1..].iter().any(|&word| word != 0) {
+            return Some(format!(
+                "component {c}: the quotient is past {} limbs",
+                limbs.layout.quotient_limbs()
+            ));
         }
         let (carries, exact) = limbs.carries(c);
         if !exact {
@@ -428,11 +396,15 @@ pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
 /// (`tables::gpack`), a field.
 static WIDTHS_FP: WidthHint = WidthHint::new();
 static WIDTHS_FP2: WidthHint = WidthHint::new();
+static WIDTHS_FP254: WidthHint = WidthHint::new();
+static WIDTHS_FP2_254: WidthHint = WidthHint::new();
 
 pub(crate) fn widths(field: Field) -> &'static WidthHint {
     match field {
         Field::Fp => &WIDTHS_FP,
         Field::Fp2 => &WIDTHS_FP2,
+        Field::Fp254 => &WIDTHS_FP254,
+        Field::Fp2Bn254 => &WIDTHS_FP2_254,
     }
 }
 
@@ -527,17 +499,29 @@ fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Ope
     table.set_fe(row, flag, FE::one());
     let limbs = RowLimbs::of(op);
     for c in 0..layout.components {
-        table.set_halves(row, layout.x(c), &limbs16(&call.x[c]));
-        table.set_halves(row, layout.y(c), &limbs16(&call.y[c]));
-        table.set_halves(row, layout.d(c), &limbs16(&call.answer.d[c]));
-        table.set_halves(row, layout.q(c), &q_limbs(&call.answer.q[c]));
+        table.set_halves(row, layout.x(c), &limbs16(&call.x[c])[..layout.limbs()]);
+        table.set_halves(row, layout.y(c), &limbs16(&call.y[c])[..layout.limbs()]);
+        table.set_halves(
+            row,
+            layout.d(c),
+            &limbs16(&call.answer.d[c])[..layout.limbs()],
+        );
+        table.set_halves(
+            row,
+            layout.q(c),
+            &q_limbs(&call.answer.q[c])[..layout.quotient_limbs()],
+        );
         let (carries, _) = limbs.carries(c);
-        for (k, &carry) in carries.iter().enumerate() {
+        for (k, &carry) in carries[..layout.carries()].iter().enumerate() {
             let (lo, hi) = split_carry(carry);
             table.set_u64(row, layout.lo(c) + k, lo);
             table.set_fe(row, layout.hi(c) + k, fe_from_i64(hi));
         }
-        table.set_halves(row, layout.sub(c), &sub_limbs(&call.answer.d[c]));
+        table.set_halves(
+            row,
+            layout.sub(c),
+            &sub_limbs(call.field, &call.answer.d[c])[..layout.limbs()],
+        );
     }
 }
 
@@ -547,25 +531,43 @@ fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Ope
 /// when their number is odd).
 pub fn bitwise_ops(op: &Fp381Operation) -> Vec<BitwiseOperation> {
     let call = &op.call;
-    let components = call.field.components();
+    let layout = Layout::of(call.field);
+    let components = layout.components;
     let half =
         |v: u16| BitwiseOperation::halfword(BitwiseOperationType::IsHalf, v as u8, (v >> 8) as u8);
     let limbs = RowLimbs::of(op);
     let split: Vec<(u64, i64)> = (0..components)
-        .flat_map(|c| limbs.carries(c).0.map(split_carry))
+        .flat_map(|c| {
+            limbs
+                .carries(c)
+                .0
+                .into_iter()
+                .take(layout.carries())
+                .map(split_carry)
+        })
         .collect();
-    let mut out = Vec::with_capacity(Layout { components }.num_interactions());
+    let mut out = Vec::with_capacity(layout.num_interactions());
     for v in [&call.x, &call.y, &call.answer.d] {
         for c in 0..components {
-            out.extend(limbs16(&v[c]).map(half));
+            out.extend(limbs16(&v[c]).into_iter().take(layout.limbs()).map(half));
         }
     }
     for c in 0..components {
-        out.extend(q_limbs(&call.answer.q[c]).map(half));
+        out.extend(
+            q_limbs(&call.answer.q[c])
+                .into_iter()
+                .take(layout.quotient_limbs())
+                .map(half),
+        );
     }
     out.extend(split.iter().map(|&(lo, _)| half(lo as u16)));
     for c in 0..components {
-        out.extend(sub_limbs(&call.answer.d[c]).map(half));
+        out.extend(
+            sub_limbs(call.field, &call.answer.d[c])
+                .into_iter()
+                .take(layout.limbs())
+                .map(half),
+        );
     }
     for pair in split.chunks(2) {
         let second = pair.get(1).map_or(0, |&(_, hi)| hi as u8);
@@ -592,7 +594,8 @@ pub struct WordAccess {
 /// `Y`'s at `T + 1`, the result's written at `T + 2`.
 pub fn word_accesses(op: &Fp381Operation) -> Vec<WordAccess> {
     let call = &op.call;
-    let words = WORDS * call.field.components();
+    let width = call.field.words();
+    let words = width * call.field.components();
     let t = op.timestamp;
     let mut out = Vec::with_capacity(3 * words);
     for (base, at, value, is_write) in [
@@ -604,7 +607,7 @@ pub fn word_accesses(op: &Fp381Operation) -> Vec<WordAccess> {
             out.push(WordAccess {
                 address: base + 8 * i as u64,
                 timestamp: at,
-                word: value[i / WORDS][i % WORDS],
+                word: value[i / width][i % width],
                 is_write,
             });
         }
@@ -653,7 +656,7 @@ fn register_read(reg: u64, lo: BusValue, hi: BusValue, ts: BusValue) -> BusInter
     BusInteraction::sender(BusId::Memw, Multiplicity::Column(cols::MU), v)
 }
 
-/// Word `w` (`0..6`) of the 24 limbs at `start`, as its two 32-bit halves.
+/// Word `w` of the limbs at `start`, as its two 32-bit halves.
 pub(crate) fn word_of_limbs(start: usize, w: usize) -> [BusValue; 2] {
     let half = |h: usize| {
         let l = start + 4 * w + 2 * h;
@@ -662,7 +665,7 @@ pub(crate) fn word_of_limbs(start: usize, w: usize) -> [BusValue; 2] {
     [half(0), half(1)]
 }
 
-/// The interactions of `field`'s table (215 and 424), all at `MU`: the
+/// The interactions of `field`'s table, all at `MU`: the
 /// `Ecall` receive, four register reads, the word messages (`X`, `Y`, the
 /// result), the `IS_HALF` checks, the byte pairs.
 pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
@@ -709,15 +712,15 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
     ));
 
     let address = |lo: usize, hi: usize, c: usize, w: usize| {
-        [col_plus(lo, 8 * (WORDS * c + w) as i64), packed(hi)]
+        [col_plus(lo, 8 * (field.words() * c + w) as i64), packed(hi)]
     };
     for (lo, hi, at, start) in [
         (cols::ADDR_X_0, cols::ADDR_X_1, 0, layout.x(0)),
         (cols::ADDR_Y_0, cols::ADDR_Y_1, 1, layout.y(0)),
     ] {
         for c in 0..layout.components {
-            for w in 0..WORDS {
-                let word = word_of_limbs(start + LIMBS * c, w);
+            for w in 0..field.words() {
+                let word = word_of_limbs(start + layout.limbs() * c, w);
                 out.push(BusInteraction::sender(
                     BusId::MemWordMsg,
                     mu(),
@@ -727,7 +730,7 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
         }
     }
     for c in 0..layout.components {
-        for w in 0..WORDS {
+        for w in 0..field.words() {
             out.push(BusInteraction::sender(
                 BusId::MemWordMsg,
                 mu(),
@@ -749,7 +752,7 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
             vec![packed(c)],
         ));
     }
-    let his = CARRIES * layout.components;
+    let his = layout.carries() * layout.components;
     for m in 0..his.div_ceil(2) {
         let second = if 2 * m + 1 < his {
             packed(layout.hi(0) + 2 * m + 1)
@@ -770,14 +773,14 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
 // Constraints
 // =========================================================================
 
-/// The constraints of a field's table (65 and 125, degree 3). Index map:
+/// The degree-3 constraints of a field's table. Index map:
 ///   0         : IS_BIT(MU)
 ///   1, 2, 3   : IS_BIT(F_MUL), IS_BIT(F_ADD), IS_BIT(F_SUB)
 ///   4         : MU − F_MUL − F_ADD − F_SUB
-///   then, a component: the identity at limb positions 0..48
+///   then, a component: the identity at each limb position
 ///   ([`Layout::identity`]);
-///   then, a component: the `D < p` chain's carries 0..11, each a bit, and
-///   the twelfth minus `MU` ([`Layout::bound`]).
+///   then, a component: the `D < p` chain's carries, each a bit, and
+///   the last carry equals `MU` ([`Layout::bound`]).
 #[derive(Clone, Copy)]
 pub struct Fp381Constraints {
     pub field: Field,
@@ -840,38 +843,37 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
         (0..n).map(|k| main(b, start + k)).collect()
     };
     let components = layout.components;
-    let x: Vec<Vec<B::Expr>> = (0..components)
-        .map(|c| limbs(b, layout.x(c), LIMBS))
-        .collect();
-    let y: Vec<Vec<B::Expr>> = (0..components)
-        .map(|c| limbs(b, layout.y(c), LIMBS))
-        .collect();
+    let n = layout.limbs();
+    let q_len = layout.quotient_limbs();
+    let modulus = limbs16(layout.field.modulus());
+    let x: Vec<Vec<B::Expr>> = (0..components).map(|c| limbs(b, layout.x(c), n)).collect();
+    let y: Vec<Vec<B::Expr>> = (0..components).map(|c| limbs(b, layout.y(c), n)).collect();
     let f_mul = main(b, cols::F_MUL);
     let f_add = main(b, cols::F_ADD);
     let f_sub = main(b, cols::F_SUB);
     let mu = main(b, cols::MU);
     let shift = b.const_base(1 << 16);
     let offset = b.const_base(CARRY_OFFSET as u64);
-    // Σ_j a_j·b_{k−j} at position k, none past position 46.
+    // Σ_j a_j·b_{k−j} at position k, zero past the highest product limb.
     let conv = |a: &[B::Expr], bb: &[B::Expr], k: usize| -> Option<B::Expr> {
-        if k > 2 * (LIMBS - 1) {
+        if k > 2 * (n - 1) {
             return None;
         }
-        (k.saturating_sub(LIMBS - 1)..=k.min(LIMBS - 1))
+        (k.saturating_sub(n - 1)..=k.min(n - 1))
             .map(|j| a[j].clone() * bb[k - j].clone())
             .reduce(|s, t| s + t)
     };
 
     for c in 0..components {
-        let d = limbs(b, layout.d(c), LIMBS);
-        let mut q = limbs(b, layout.q(c), Q_LIMBS);
-        q[Q_LIMBS - 1] = q[Q_LIMBS - 1].clone() - b.const_base(QUOTIENT_TOP_OFFSET) * mu.clone();
+        let d = limbs(b, layout.d(c), n);
+        let mut q = limbs(b, layout.q(c), q_len);
+        q[q_len - 1] = q[q_len - 1].clone() - b.const_base(QUOTIENT_TOP_OFFSET) * mu.clone();
         let carry = |b: &B, k: usize| -> B::Expr {
             main(b, layout.lo(c) + k) + shift.clone() * main(b, layout.hi(c) + k)
                 - offset.clone() * mu.clone()
         };
         let mut prev: Option<B::Expr> = None;
-        for k in 0..POSITIONS {
+        for k in 0..layout.positions() {
             // The product term: X·Y, or Fp2's component.
             let product = match (components, c) {
                 (1, _) => conv(&x[0], &y[0], k),
@@ -886,18 +888,18 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
                 Some(m) => f_mul.clone() * m,
                 None => b.zero(),
             };
-            if k < LIMBS {
+            if k < n {
                 s = s
                     + (f_add.clone() + f_sub.clone()) * x[c][k].clone()
                     + (f_add.clone() - f_sub.clone()) * y[c][k].clone()
                     - d[k].clone();
             }
-            let qp = (k.saturating_sub(LIMBS - 1)..=k.min(Q_LIMBS - 1))
-                .map(|j| q[j].clone() * b.const_base(u64::from(P16[k - j])))
+            let qp = (k.saturating_sub(n - 1)..=k.min(q_len - 1))
+                .map(|j| q[j].clone() * b.const_base(u64::from(modulus[k - j])))
                 .reduce(|s, t| s + t)
                 .unwrap_or_else(|| b.zero());
             s = s - qp;
-            let c_k = (k < CARRIES).then(|| carry(b, k));
+            let c_k = (k < layout.carries()).then(|| carry(b, k));
             let mut root = match &c_k {
                 Some(ck) => shift.clone() * ck.clone() - s,
                 None => b.zero() - s,
@@ -911,17 +913,17 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
     }
 
     for c in 0..components {
-        // The twelve word carries of `p·MU + SUB = D + 2^384·MU`.
+        // The word carries of the canonicality bound.
         let word = |b: &B, start: usize, w: usize| {
             main(b, start + 2 * w) + main(b, start + 2 * w + 1) * shift.clone()
         };
         let mut prev = b.zero();
-        for w in 0..BOUND_CARRIES {
-            let p_w = u64::from(P16[2 * w]) | (u64::from(P16[2 * w + 1]) << 16);
+        for w in 0..layout.bound_words() {
+            let p_w = u64::from(modulus[2 * w]) | (u64::from(modulus[2 * w + 1]) << 16);
             let carry = (b.const_base(p_w) * mu.clone() + word(b, layout.sub(c), w) + prev.clone()
                 - word(b, layout.d(c), w))
                 * b.const_base(INV_SHIFT_32);
-            let e = if w + 1 < BOUND_CARRIES {
+            let e = if w + 1 < layout.bound_words() {
                 carry.clone() * (b.one() - carry.clone())
             } else {
                 carry.clone() - mu.clone()
