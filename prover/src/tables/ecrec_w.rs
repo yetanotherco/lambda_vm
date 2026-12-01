@@ -10,8 +10,9 @@
 //! - every byte it reads or writes as a word checked in the row (`r`, `s`,
 //!   `z`, the key's `x` and `y`: 80 `ARE_BYTES` pairs at `MU`), so each word is
 //!   the bytes' one decomposition and the words it writes are canonical;
-//! - the status a column, `BAIL = MU − OK`, so the status word's low half is
-//!   one column a constraint fixes.
+//! - the status a column, `STATUS = MU − OK + NQR + 2·INF` (0 a key, 1 a
+//!   bail, 2 no key), so the status word's low half is one column a constraint
+//!   fixes.
 //!
 //! Every other interaction and constraint is ECREC's, unchanged.
 //!
@@ -36,14 +37,14 @@ use stark::trace::TraceTable;
 use super::bitwise::{BitwiseOperation, BitwiseOperationType};
 use super::ecrec::{self, EcrecConstraints, EcrecOperation};
 use super::gpack::TraceForm;
-use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
+use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 use super::word_memory::{access_message, byte_pair_checks, write_message};
 
-/// Column definitions for the ECREC_W table: ECREC's, then `BAIL`.
+/// Column definitions for the ECREC_W table: ECREC's, then `STATUS`.
 pub mod cols {
-    /// The status, `MU − OK`.
-    pub const BAIL: usize = super::ecrec::cols::NUM_COLUMNS;
-    pub const NUM_COLUMNS: usize = BAIL + 1;
+    /// The status, `MU − OK + NQR + 2·INF`.
+    pub const STATUS: usize = super::ecrec::cols::NUM_COLUMNS;
+    pub const NUM_COLUMNS: usize = STATUS + 1;
 }
 
 /// The name the AIR set gives an ECREC_W table: `ECREC_W[i]`.
@@ -59,7 +60,7 @@ const CHECKED: [usize; 5] = [
     ecrec::cols::YQ,
 ];
 
-/// The ECREC_W trace of `ops`: ECREC's, with `BAIL` set on each row.
+/// The ECREC_W trace of `ops`: ECREC's, with `STATUS` set on each row.
 pub fn generate_ecrec_w_trace(
     ops: &[EcrecOperation],
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
@@ -76,7 +77,8 @@ pub fn generate_ecrec_w_trace(
         }
     }
     for (row, op) in ops.iter().enumerate() {
-        out.main_table.set_bool(row, cols::BAIL, !op.witness.ok);
+        out.main_table
+            .set(row, cols::STATUS, FE::from(u64::from(op.witness.status())));
     }
     out
 }
@@ -92,7 +94,7 @@ pub fn extra_bitwise_ops(op: &EcrecOperation) -> impl Iterator<Item = BitwiseOpe
 }
 
 /// A byte value of ECREC's MEMW tuples as linear terms at `coefficient`: a
-/// column, the bail form `MU − OK` (as `BAIL`), or a constant.
+/// column, the status form `MU − OK + NQR + 2·INF` (as `STATUS`), or a constant.
 fn byte_terms(v: &BusValue, coefficient: i64) -> Vec<LinearTerm> {
     match v {
         BusValue::Packed {
@@ -103,17 +105,10 @@ fn byte_terms(v: &BusValue, coefficient: i64) -> Vec<LinearTerm> {
             column: *start_column,
         }],
         BusValue::Linear(terms) => {
-            let is_bail = terms.len() == 2
-                && terms.iter().any(|t| {
-                    matches!(t, LinearTerm::Column { coefficient: 1, column } if *column == ecrec::cols::MU)
-                })
-                && terms.iter().any(|t| {
-                    matches!(t, LinearTerm::Column { coefficient: -1, column } if *column == ecrec::cols::OK)
-                });
-            if is_bail {
+            if *terms == ecrec::status_terms() {
                 return vec![LinearTerm::Column {
                     coefficient,
-                    column: cols::BAIL,
+                    column: cols::STATUS,
                 }];
             }
             terms
@@ -210,7 +205,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     out
 }
 
-/// ECREC's constraints, then `BAIL = MU − OK`.
+/// ECREC's constraints, then `STATUS = MU − OK + NQR + 2·INF`.
 #[derive(Clone, Copy)]
 pub struct EcrecWordConstraints;
 
@@ -224,7 +219,10 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for EcrecWordConstraint
 
     fn eval<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension>>(&self, b: &mut B) {
         EcrecConstraints.eval(b);
-        let e = b.main(0, cols::BAIL) - (b.main(0, ecrec::cols::MU) - b.main(0, ecrec::cols::OK));
+        let status = b.main(0, ecrec::cols::MU) - b.main(0, ecrec::cols::OK)
+            + b.main(0, ecrec::cols::NQR)
+            + b.main(0, ecrec::cols::INF) * b.const_base(2);
+        let e = b.main(0, cols::STATUS) - status;
         b.emit_base(ecrec::NUM_CONSTRAINTS, e);
     }
 }

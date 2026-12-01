@@ -3644,8 +3644,8 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "353d3ba6d67a43071c1d62e1254b8959bbd69afb5389c33ff4c55f2175458f60";
-    const PIN_TEST: &str = "5aab6bd74ce15f2ce8b768d81c5bd8f79eafa0c069d91a0fb2fbca51e682267f";
+    const PIN_PRODUCTION: &str = "c4fb6404b755223af55b8a34480ddec5d0343ee3e8456e006e192697e68c15d2";
+    const PIN_TEST: &str = "feca75896840e2081c76d61134394c4976bdc9f9db3b422828315253792d3a7d";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {

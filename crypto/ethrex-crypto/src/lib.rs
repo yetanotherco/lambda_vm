@@ -10,8 +10,9 @@
 //!   `keccak_permute` precompile for the rare buffer the call refuses; on host
 //!   software keccak for tests), with a bounded cache of
 //!   repeated 20-, 32- and 64-byte inputs and the empty input (`keccak_cache`).
-//! - `secp256k1_ecrecover`: one ECREC precompile call recovers the key
-//!   (riscv64). When it bails, the key is recovered in software with k256, as
+//! - `secp256k1_ecrecover`: one ECREC precompile call recovers the key, or
+//!   proves that there is none (riscv64), after `r` and `s` are checked in
+//!   range. When it bails, the key is recovered in software with k256, as
 //!   ethrex's own trait default does, and on the host always so.
 //!
 //! In software here, with no VM call (arkworks BLS12-381, pure Rust):

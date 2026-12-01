@@ -445,8 +445,9 @@ fn k_le(v: u64) -> [u8; 32] {
 }
 
 /// ★ ECSM's steps over many scalars (doubles and adds), a near-order
-/// scalar's full ladder, and an ECDSA recovery's two chains and addition hold
-/// in both forms.
+/// scalar's full ladder, an ECDSA recovery's two chains and addition, one
+/// whose finishing row doubles (equal chain points) and a zero hash's one
+/// chain hold in both forms.
 #[test]
 fn real_steps_hold_in_both_forms() {
     for k in [2u64, 3, 5, 7, 0xFF, 0xABCD, 1_000_003, u64::MAX] {
@@ -476,6 +477,43 @@ fn real_steps_hold_in_both_forms() {
         .collect();
     assert!(steps.len() > 400, "{} steps", steps.len());
     assert_both_forms_hold(&steps, "ECREC");
+    // A zero hash (no first chain, no finishing row) and equal chain points (the
+    // finishing row doubles A): R = t·G, s, z = −s·t mod N with t = 0x1337, s = 0x51.
+    let n = num_bigint::BigUint::from_bytes_le(&ecsm::N_BYTES);
+    let (gx, gy) = ecsm::generator_le();
+    let mut t_le = [0u8; 32];
+    t_le[..2].copy_from_slice(&0x1337u16.to_le_bytes());
+    let (_, rx, ry) = ecsm::ecdas_chain(&t_le, &gx, &gy).expect("t·G");
+    let z_be: [u8; 32] = {
+        let b = (n - num_bigint::BigUint::from(0x51u32 * 0x1337u32)).to_bytes_be();
+        let mut out = [0u8; 32];
+        out[32 - b.len()..].copy_from_slice(&b);
+        out
+    };
+    let mut same = [0u8; 64];
+    for (i, byte) in rx.iter().enumerate() {
+        same[31 - i] = *byte;
+    }
+    same[63] = 0x51;
+    let w = ecsm::compute_ecrec_witness(&same, &z_be, ry[0] & 1);
+    assert!(w.dbl, "equal chain points");
+    let add = w.add.clone().expect("the finishing row");
+    assert_eq!(add.op, 0, "it doubles");
+    assert_both_forms_hold(
+        &w.chain1
+            .iter()
+            .chain(&w.chain2)
+            .chain([&add])
+            .cloned()
+            .collect::<Vec<_>>(),
+        "ECREC equal points",
+    );
+    let w = ecsm::compute_ecrec_witness(&sig, &[0u8; 32], 0);
+    assert!(
+        w.z0 && w.chain1.is_empty() && w.add.is_none(),
+        "a zero hash"
+    );
+    assert_both_forms_hold(&w.chain2, "ECREC zero hash");
 }
 
 /// Real steps as the finish holds them, a timestamp each.

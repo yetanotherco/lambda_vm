@@ -656,6 +656,17 @@ impl RecoverCase {
     fn ecrec_computes(&self) -> bool {
         ecsm::ecrecover(&self.sig, &self.msg, self.recid & 1).is_some()
     }
+
+    /// What the honest executor's ECREC call answers on this case.
+    fn ecrec_answer(&self) -> ecsm::EcrecAnswer {
+        ecsm::ecrec_answer(&self.sig, &self.msg, self.recid & 1)
+    }
+
+    /// `r` and `s` are in `[1, N)`: the guest makes the ECREC call (it refuses the
+    /// others as invalid first, as the software path does).
+    fn in_range(&self) -> bool {
+        self.ecrec_answer() != ecsm::EcrecAnswer::Bail
+    }
 }
 
 /// Keccak-256 of `bytes`.
@@ -738,13 +749,14 @@ const VALID: [&str; 5] = [
 ];
 
 /// The cases every ecrecover answer of the provider is checked on: a valid signature
-/// (which the ECREC call recovers), and one input for each way the ECREC call bails,
-/// whose answer only the software path gives: `r` not a curve point's x, `r` or `s`
-/// at zero or at the curve order, `z ≡ 0 (mod N)` twice (zero and N), and
-/// `x(u1·G) = x(u2·R)` with a key (`u1·G = u2·R`) and without one (the point at
-/// infinity). The valid signature and the bad `r` also with operands that are not
-/// 8-aligned (copied to an aligned place before the call), and a second valid
-/// signature, made here.
+/// (which the ECREC call recovers), one input for each way the ECREC call bails,
+/// whose answer only the software path gives (`r` not a curve point's x, `r` or `s`
+/// at zero or at the curve order, `u1·G = −u2·R`: the key at infinity), and the
+/// keys it computes without a chord: `z ≡ 0 (mod N)` twice (zero and N) and
+/// `u1·G = u2·R`. The valid signature and the bad `r` also with operands that are
+/// not 8-aligned (copied to an aligned place before the call), a second valid
+/// signature, made here, and a transfer's signature by a key chosen from the
+/// transaction's hash so that `u1·G = u2·R` (any sender can make one).
 ///
 /// The first nine are, byte for byte, the cases the word-memory block test proves
 /// (`prover/src/tests/word_memory_block_tests.rs`, `ethrex_ecrecover_input`).
@@ -815,6 +827,20 @@ fn recover_cases() -> Vec<RecoverCase> {
     let z = <Scalar as Reduce<U256>>::reduce_bytes(&msg.into());
     let s = kk.invert().unwrap() * (z + r_scalar * d);
 
+    // A transfer signed by a key chosen from its hash: z = keccak(the payload), R =
+    // kk3·G, d = −2·z/r, so s = −z/kk3 and u2·R = u1·G (the key is their double).
+    // Low s, as a transaction's signature must be.
+    let transfer_hash = keccak256(&TRANSFER_PAYLOAD);
+    let kk3 = Scalar::from(0x5eed_0bad_c0de_0001_u64);
+    let (r3, r3_scalar, mut parity3) = nonce(kk3);
+    let z3 = <Scalar as Reduce<U256>>::reduce_bytes(&transfer_hash.into());
+    let d3 = -(z3 + z3) * r3_scalar.invert().unwrap();
+    let mut s3 = kk3.invert().unwrap() * (z3 + r3_scalar * d3);
+    if bool::from(k256::elliptic_curve::scalar::IsHigh::is_high(&s3)) {
+        s3 = -s3;
+        parity3 ^= 1;
+    }
+
     let case = |name, shift, recid, sig, msg| RecoverCase {
         name,
         shift,
@@ -866,8 +892,27 @@ fn recover_cases() -> Vec<RecoverCase> {
             sig_of(r, scalar_be(&s)),
             msg,
         ),
+        case(
+            "a transfer signed by d = −2z/r",
+            0,
+            parity3,
+            sig_of(r3, scalar_be(&s3)),
+            transfer_hash,
+        ),
     ]
 }
+
+/// The signing payload of a plain transfer, encoded by hand (the provider's
+/// tests hold the same bytes, `crypto/ethrex-crypto/src/tests/ecrecover_tests.rs`):
+/// the EIP-1559 type byte 0x02, then the RLP list [chain id 1, nonce 0, tip 1
+/// gwei, fee cap 30 gwei, gas 21,000, to 0x11…11, value 1 ether, no data, no
+/// access list]. The sender is not part of it.
+const TRANSFER_PAYLOAD: [u8; 50] = [
+    0x02, 0xf0, 0x01, 0x80, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x85, 0x06, 0xfc, 0x23, 0xac, 0x00, 0x82,
+    0x52, 0x08, 0x94, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x88, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00,
+    0x80, 0xc0,
+];
 
 /// The syscall numbers of the run's ecalls, in order.
 fn ecall_numbers(result: &ExecutionResult) -> Vec<u64> {
@@ -909,11 +954,12 @@ fn recover_one(case: &RecoverCase) -> (Vec<u64>, usize, Vec<u8>) {
 }
 
 /// ★ Every case recovers exactly what the software path decides (the key's address
-/// hash, `InvalidSignature` or `RecoveryFailed`) with one ECREC call and no HINT or
-/// ECSM call, which the word memory format does not prove: the valid signatures are
-/// the ECREC call's whatever their operands' alignment (unaligned operands are
-/// copied to an aligned place first), and every input it bails on is decided in
-/// software. Prints each case's cycles and calls (`ECRECOVER CASE` lines).
+/// hash, `InvalidSignature` or `RecoveryFailed`) with no HINT or ECSM call, which the
+/// word memory format does not prove, and under 1,000 cycles: `r` or `s` out of
+/// range is refused before any call, and every other case is one ECREC call that
+/// answers it, a key or a proven "no key", whatever its operands' alignment
+/// (unaligned operands are copied to an aligned place first). Prints each case's
+/// cycles and calls (`ECRECOVER CASE` lines).
 #[test]
 fn test_ecrecover_cases() {
     use executor::vm::instruction::execution::{
@@ -938,16 +984,22 @@ fn test_ecrecover_cases() {
         println!(
             "ECRECOVER CASE {}: {cycles} cycles, {ecrec} ECREC, {hint} HINT, {ecsm} ECSM, ECREC {}",
             case.name,
-            if case.ecrec_computes() {
-                "computes"
-            } else {
-                "bails"
+            match case.ecrec_answer() {
+                ecsm::EcrecAnswer::Key(..) => "computes",
+                ecsm::EcrecAnswer::NoKey => "answers no key",
+                ecsm::EcrecAnswer::Bail => "not called",
             }
         );
         assert_eq!(
             (ecrec, hint, ecsm),
-            (1, 0, 0),
-            "{}: one ECREC call, no HINT or ECSM call: {ecalls:x?}",
+            (usize::from(case.in_range()), 0, 0),
+            "{}: one ECREC call when r and s are in range, none otherwise, no HINT or ECSM \
+             call: {ecalls:x?}",
+            case.name
+        );
+        assert!(
+            cycles < 1_000,
+            "{}: every case is the ECREC call's or the range check's: {cycles} cycles",
             case.name
         );
     }
@@ -956,15 +1008,42 @@ fn test_ecrecover_cases() {
         .filter(|c| c.ecrec_computes())
         .map(|c| c.name)
         .collect();
+    // A hash of zero or N and equal chain points joined the computed cases when
+    // the chip learned to finish without a chord.
     assert_eq!(
         computes,
         [
             "valid signature",
+            "z = 0",
             "valid signature, operands off by 3",
-            "a second valid signature"
+            "z = N",
+            "u1·G = u2·R",
+            "a second valid signature",
+            "a transfer signed by d = −2z/r",
         ],
-        "the ECREC call computes the valid signatures and bails on every other case"
+        "the ECREC call computes every key"
     );
+    // No key, proven by the call (status 2): an r that is no curve x and the key
+    // at infinity. Out of range, the guest refuses first and makes no call.
+    let no_key: Vec<&str> = cases
+        .iter()
+        .filter(|c| c.ecrec_answer() == ecsm::EcrecAnswer::NoKey)
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        no_key,
+        [
+            "r not a curve x",
+            "r not a curve x, operands off by 3",
+            "u1·G = −u2·R"
+        ]
+    );
+    let not_called: Vec<&str> = cases
+        .iter()
+        .filter(|c| !c.in_range())
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(not_called, ["r = 0", "r = N", "s = 0", "s = N"]);
 }
 
 /// go-ethereum's ECRECOVER precompile vectors that reach the recovery (`v` is 27 or

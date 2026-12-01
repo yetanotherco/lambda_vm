@@ -713,9 +713,16 @@ fn the_keccak_and_word_chip_constraint_programs_are_pinned() {
             super::copy_w::NAME,
             "c871a28670857f9953c4bd9d00b2890faa956dd0cc6053d13551d36e78dc0433",
         ),
+        // Moved when ECREC learned to compute the key for a zero hash and for
+        // equal chain points (two flags, 129 constraints, the first chain and
+        // the finishing row at multiplicity OK − Z0), then to prove "no key"
+        // (two flags, 41 constraints, the curve relations at OK + NQR, the
+        // status MU − OK + NQR + 2·INF), then gave `INF` its own two
+        // constraints (a bit, and only on a computed row without `Z0`) and
+        // `OK·NQR`.
         (
             super::ecrec_w::NAME,
-            "09715886702cb4ca241b602604dd01848d4399ebe0e041b09bd7bbb75083af53",
+            "76761cbf30d17af1124d86472cb30ba1da35ca53c7ba8f57cb66a2b73ea408d7",
         ),
     ];
     for (name, digest) in &got {

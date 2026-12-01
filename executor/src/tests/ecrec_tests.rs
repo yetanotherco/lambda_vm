@@ -113,12 +113,103 @@ fn ecrec_syscall_bails_on_what_it_cannot_compute() {
         s[lo..hi].copy_from_slice(&value);
         cases.push((s, msg));
     }
-    cases.push((sig, [0u8; 32])); // z = 0: u1 = 0
     for (sig, msg) in cases {
         let out = run(&sig, &msg, parity).unwrap();
         assert_eq!(&out[..64], &[0u8; 64]);
         assert_eq!(out[64], 1, "status 1");
         assert_eq!(&out[65..], &[0u8; 7]);
+    }
+}
+
+/// No key exists, and the call says so (status 2, a zero key): `u1·G = −u2·R`
+/// (the key at infinity; with R = t·G, z = s·t) and an `r` that is no curve
+/// point's x (`r = 5`), for both parities.
+#[test]
+fn ecrec_syscall_answers_no_key() {
+    let (t, s) = (
+        Scalar::from(13u64) * Scalar::from(13u64),
+        Scalar::from(0x51u64),
+    );
+    let r_pt = (ProjectivePoint::GENERATOR * t)
+        .to_affine()
+        .to_encoded_point(false);
+    let mut opposite = [0u8; 64];
+    opposite[..32].copy_from_slice(r_pt.x().unwrap());
+    opposite[32..].copy_from_slice(&s.to_bytes());
+    let opposite_parity = u64::from(r_pt.y().unwrap()[31] & 1);
+    let opposite_msg: [u8; 32] = (s * t).to_bytes().into();
+    let mut five = [0u8; 64];
+    five[31] = 5;
+    five[63] = 1;
+    for (sig, msg, parity) in [
+        (opposite, opposite_msg, opposite_parity),
+        (five, [0x42u8; 32], 0),
+        (five, [0x42u8; 32], 1),
+    ] {
+        let out = run(&sig, &msg, parity).unwrap();
+        assert_eq!(&out[..64], &[0u8; 64]);
+        assert_eq!(out[64], 2, "status 2");
+        assert_eq!(&out[65..], &[0u8; 7]);
+    }
+}
+
+/// A hash of zero or N (`u1 = 0`) and equal chain points (`u1·G = u2·R`) are
+/// keys the call computes, status 0: `r⁻¹·s·R` for the first, `2·u1·G` for the
+/// second (with R = t·G, z = −s·t), each the key ethrex's formula gives.
+#[test]
+fn ecrec_syscall_computes_a_zero_hash_and_equal_points() {
+    use k256::elliptic_curve::ops::LinearCombination;
+    use k256::elliptic_curve::point::DecompressPoint;
+    let formula = |sig: &[u8; 64], msg: &[u8; 32], parity: u64| -> Vec<u8> {
+        let r =
+            Option::<Scalar>::from(Scalar::from_repr(*k256::FieldBytes::from_slice(&sig[..32])))
+                .unwrap();
+        let s =
+            Option::<Scalar>::from(Scalar::from_repr(*k256::FieldBytes::from_slice(&sig[32..])))
+                .unwrap();
+        let big_r = Option::<k256::AffinePoint>::from(k256::AffinePoint::decompress(
+            k256::FieldBytes::from_slice(&sig[..32]),
+            u8::try_from(parity).unwrap().into(),
+        ))
+        .unwrap();
+        let z = <Scalar as Reduce<U256>>::reduce_bytes(&(*msg).into());
+        let w = r.invert().unwrap();
+        ProjectivePoint::lincomb(
+            &ProjectivePoint::GENERATOR,
+            &-(z * w),
+            &ProjectivePoint::from(big_r),
+            &(s * w),
+        )
+        .to_affine()
+        .to_encoded_point(false)
+        .as_bytes()[1..65]
+            .to_vec()
+    };
+    let msg = [0x11u8; 32];
+    let (sig, parity, _) = sign(9, 13, &msg);
+    let mut n_be = ecsm::N_BYTES;
+    n_be.reverse();
+    let (t, s) = (
+        Scalar::from(13u64) * Scalar::from(13u64),
+        Scalar::from(0x51u64),
+    );
+    let r_pt = (ProjectivePoint::GENERATOR * t)
+        .to_affine()
+        .to_encoded_point(false);
+    let mut same = [0u8; 64];
+    same[..32].copy_from_slice(r_pt.x().unwrap());
+    same[32..].copy_from_slice(&s.to_bytes());
+    let same_parity = u64::from(r_pt.y().unwrap()[31] & 1);
+    let same_msg: [u8; 32] = (-(s * t)).to_bytes().into();
+    for (sig, msg, parity) in [
+        (sig, [0u8; 32], parity),
+        (sig, n_be, parity),
+        (sig, [0u8; 32], parity ^ 1),
+        (same, same_msg, same_parity),
+    ] {
+        let out = run(&sig, &msg, parity).unwrap();
+        assert_eq!(&out[..64], &formula(&sig, &msg, parity)[..], "the key");
+        assert_eq!(&out[64..], &[0u8; 8], "status 0");
     }
 }
 

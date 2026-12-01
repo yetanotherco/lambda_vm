@@ -57,11 +57,13 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
         &super::ecdas::WIDTHS_HALVES,
         "4,1x260,2x31,1x64,2x31,1x64,2x31,1x33",
     ),
+    // ECREC's last four columns are the bits `Z0`, `DBL`, `INF` and `NQR`
+    // (one byte each).
     (
         "ECREC",
-        1543,
+        1547,
         &super::ecrec::WIDTHS,
-        "4,1,4x6,1x166,8x62,1x290,8x62,1x290,8x62,1x98,8x62,1x35,8x15,2x39,8x8,1x194,8,1x7,2x144",
+        "4,1,4x6,1x166,8x62,1x290,8x62,1x290,8x62,1x98,8x62,1x35,8x15,2x39,8x8,1x194,8,1x7,2x144,1x4",
     ),
     ("EQ", 12, &super::eq::WIDTHS, "4x4,1x2,2x4,1x2"),
     (

@@ -1,11 +1,14 @@
 //! ECREC chip — one ECDSA public-key recovery on secp256k1 per row.
 //!
 //! One row per `ECALL(-12)`. It reads the signature `(r, s)`, the message hash `z`
-//! (big-endian, as the guest holds them) and the parity of `R`'s y, and either writes
-//! the public key `Q = u1·G + u2·R` (`u1 = −z·r⁻¹`, `u2 = s·r⁻¹ mod N`) with status 0,
-//! or *bails*: status 1 and a zero key, after which the guest recovers the key in
-//! software. A bail proves nothing and needs nothing proven: the guest's software path
-//! decides the answer. Everything below is gated on `OK` (the row computed the key).
+//! (big-endian, as the guest holds them) and the parity of `R`'s y, and writes the
+//! public key `Q = u1·G + u2·R` (`u1 = −z·r⁻¹`, `u2 = s·r⁻¹ mod N`) with status 0;
+//! or status 2 and a zero key when it proves that no key exists (`INF`: `u1·G =
+//! −u2·R`; `NQR`: `r` is no curve point's x); or *bails*: status 1 and a zero key,
+//! after which the guest recovers the key in software. A bail proves nothing and
+//! needs nothing proven: the guest's software path decides. Everything below is
+//! gated on `OK` (the row computed the scalars and the chains) unless it says
+//! otherwise. The status is `MU − OK + NQR + 2·INF`.
 //!
 //! So status 1 means "not computed, recompute in software", never "invalid
 //! signature": the prover may bail on any call, a valid signature included, and no
@@ -16,13 +19,33 @@
 //! Under `OK` the row proves:
 //! - `0 < r < N`, `0 < s < N` (overflow chains, `Zero` lookups);
 //! - `w = r⁻¹`: `r·w − 1 − qw·N = 0`; `u1`: `z·w + u1 − qz·N = 0`; `u2`:
-//!   `s·w − u2 − qu·N = 0`, with `u1, u2` as 256 bit columns each, `0 < u1, u2 < N`;
+//!   `s·w − u2 − qu·N = 0`, with `u1, u2` as 256 bit columns each, `u1, u2 < N`,
+//!   `u2 ≠ 0`, and `Z0` exactly "`u1 = 0`" (the `Zero` lookup of `u1`'s bytes
+//!   returns it);
 //! - `R = (r, yR)` on the curve (ECSM's two relations on `(r, yR)`), `yR < p`, and
 //!   `yR[0] = 2·H + PAR` with `PAR` the `x13` value: the requested root;
-//! - `A = u1·G` through the `Ecdas`/`Bit` chain keyed at `TS`, `B = u2·R` keyed at
-//!   `TS + 1` (ECDAS unchanged), canonical `xA, xB < p` and `xA ≠ xB` (an inverse
-//!   witness over the eight 32-bit word differences);
-//! - `Q = A + B` as one ECDAS addition row keyed at `TS + 2`, with `xQ, yQ < p`.
+//! - `B = u2·R` through the `Ecdas`/`Bit` chain keyed at `TS + 1` (ECDAS
+//!   unchanged), and unless `Z0`, `A = u1·G` through the chain keyed at `TS`;
+//!   canonical `xA, xB < p`;
+//! - the key, with `xQ, yQ < p`: under `Z0`, `Q = B` (`u1 = 0` means
+//!   `z ≡ 0 mod N`, so `Q = u2·R`); otherwise one ECDAS row keyed at `TS + 2`
+//!   finishes `Q = A + B`: a chord (`op = 1`) when `xA ≠ xB` (an inverse
+//!   witness over the eight 32-bit word differences), or, under `DBL`, the
+//!   tangent at `A` (`op = 0`) with `A = B` byte for byte. `yA ≠ 0` (A is a
+//!   point of a group of odd order), so the tangent is determined. When
+//!   `A = −B` the key is the point at infinity: under `INF` (a bit, only on
+//!   a computed row without `Z0`) the row proves it (`xA = xB` byte for byte
+//!   and `yA + yB = p` over the integers: both are below p, and `yA ≠ 0`, so
+//!   `B = −A`), sends no finishing row, and writes status 2.
+//!
+//! Under `NQR` (`OK·NQR = 0`: never on a computed row) the row proves that
+//! `r` is no curve point's x:
+//! ECSM's two relations on `(r, yR)` with two signs switched, `r² + x2 − q0·p =
+//! 0` and `yR² + p² − r·x2 + 7 − q1·p = 0`, so `yR² ≡ −(r³ + 7)`. p is 3 mod 4,
+//! so −1 is no square, and `r³ + 7` is never 0 (no point has y = 0: the group
+//! has odd order); so `−(r³ + 7)` is a square exactly when `r³ + 7` is not.
+//! Their bytes and carries are range-checked at `OK + NQR`. The claim needs
+//! nothing of `s` or `z`.
 //!
 //! Every ECALL timestamp is a multiple of 4: the CPU's preprocessed `TIMESTAMP`
 //! column is `4·(i + 1)`, and each CPU table adds its base `4·S_k`, four times the
@@ -126,8 +149,16 @@ pub mod cols {
     pub const XB_SUB_P: usize = XA_SUB_P + 16;
     pub const XQ_SUB_P: usize = XB_SUB_P + 16;
     pub const YQ_SUB_P: usize = XQ_SUB_P + 16;
+    /// `u1 = 0`: no first chain and no finishing row; the key is `B`.
+    pub const Z0: usize = YQ_SUB_P + 16;
+    /// `A = B`: the finishing row doubles `A`.
+    pub const DBL: usize = Z0 + 1;
+    /// `A = −B`: no key (status 2); no finishing row.
+    pub const INF: usize = DBL + 1;
+    /// `r` is no curve point's x: no key (status 2). Not a computed row.
+    pub const NQR: usize = INF + 1;
 
-    pub const NUM_COLUMNS: usize = YQ_SUB_P + 16;
+    pub const NUM_COLUMNS: usize = NQR + 1;
 }
 
 // =========================================================================
@@ -187,10 +218,11 @@ pub(crate) fn take_ecdas_ops(witness: &mut EcrecWitness, t: u64) -> Vec<EcdasOpe
 }
 
 /// One ECREC call's witness and ECDAS rows, computed off the walk: the walk
-/// writes the key it recovered on its own (`ecsm::ecrecover`) and goes on,
-/// and the witness (the scalars, the curve relations and the two chains, the
-/// call's ≈ 29 ms) is computed on a pool of its own ([`witness_pool`]), or by
-/// the finish if the pool has not started it. Whoever starts it computes it;
+/// writes the answer it found on its own (`ecsm::ecrec_answer_and_chains`: a
+/// key, or no key because `A = −B`) and goes on, and the witness (the
+/// scalars, the curve relations and the two chains, the call's ≈ 29 ms) is
+/// computed on a pool of its own ([`witness_pool`]), or by the finish if the
+/// pool has not started it. Whoever starts it computes it;
 /// the other waits for it.
 ///
 /// The witness is built serially (`ecsm::compute_ecrec_witness_serial`): a
@@ -607,6 +639,17 @@ fn write_carries(table: &mut impl VmTable, row: usize, col: usize, c: &[i64; 64]
     }
 }
 
+/// `yR`, `x2` and the two curve relations' quotients and carries: a computed
+/// row's, or a no-curve-x row's (`NQR`).
+fn write_curve_relations(table: &mut impl VmTable, row: usize, w: &EcrecWitness) {
+    table.set_bytes(row, cols::YR, &w.y_r);
+    table.set_bytes(row, cols::X2, &w.x2);
+    table.set_bytes(row, cols::Q0, &w.q0);
+    write_carries(table, row, cols::C0, &w.c0, CARRY_OFFSET_X2);
+    table.set_bytes(row, cols::Q1, &w.q1);
+    write_carries(table, row, cols::C1, &w.c1, CARRY_OFFSET_YG);
+}
+
 /// The eight 32-bit word differences `xB − xA` of a witness, as integers.
 pub(crate) fn word_differences(w: &EcrecWitness) -> [i64; 8] {
     std::array::from_fn(|c| {
@@ -648,10 +691,18 @@ pub fn generate_ecrec_rows_as(
             table.set_bytes(row, cols::R, &w.r);
             table.set_bytes(row, cols::S, &w.s);
             table.set_bytes(row, cols::Z, &w.z);
+            if w.nqr {
+                table.set_fe(row, cols::NQR, FE::one());
+                write_curve_relations(table, row, w);
+                continue;
+            }
             if !w.ok {
                 continue;
             }
             table.set_fe(row, cols::OK, FE::one());
+            table.set_bool(row, cols::Z0, w.z0);
+            table.set_bool(row, cols::DBL, w.dbl);
+            table.set_bool(row, cols::INF, w.inf);
             table.set_u64(row, cols::H, w.h as u64);
             table.set_u64(row, cols::LEN1, w.len1 as u64);
             table.set_u64(row, cols::LEN2, w.len2 as u64);
@@ -664,29 +715,27 @@ pub fn generate_ecrec_rows_as(
             write_bits(table, row, cols::U2, &w.u2);
             table.set_bytes(row, cols::QU, &w.qu);
             write_carries(table, row, cols::CU, &w.cu, CARRY_OFFSET_MODN);
-            table.set_bytes(row, cols::YR, &w.y_r);
-            table.set_bytes(row, cols::X2, &w.x2);
-            table.set_bytes(row, cols::Q0, &w.q0);
-            write_carries(table, row, cols::C0, &w.c0, CARRY_OFFSET_X2);
-            table.set_bytes(row, cols::Q1, &w.q1);
-            write_carries(table, row, cols::C1, &w.c1, CARRY_OFFSET_YG);
+            write_curve_relations(table, row, w);
             table.set_bytes(row, cols::XA, &w.x_a);
             table.set_bytes(row, cols::YA, &w.y_a);
             table.set_bytes(row, cols::XB, &w.x_b);
             table.set_bytes(row, cols::YB, &w.y_b);
             table.set_bytes(row, cols::XQ, &w.x_q);
             table.set_bytes(row, cols::YQ, &w.y_q);
-            // One nonzero word difference gets its inverse; the sum Σ d·inv is then 1.
-            let d = word_differences(w);
-            let c = d
-                .iter()
-                .position(|&v| v != 0)
-                .expect("xA ≠ xB on a computed row");
-            table.set_fe(
-                row,
-                cols::DINV + c,
-                fe_from_i64(d[c]).inv().expect("nonzero"),
-            );
+            // A chord: one nonzero word difference gets its inverse; the sum
+            // Σ d·inv is then 1. Under `Z0` or `DBL` the sum must be 0: no inverse.
+            if w.chord() {
+                let d = word_differences(w);
+                let c = d
+                    .iter()
+                    .position(|&v| v != 0)
+                    .expect("xA ≠ xB under a chord");
+                table.set_fe(
+                    row,
+                    cols::DINV + c,
+                    fe_from_i64(d[c]).inv().expect("nonzero"),
+                );
+            }
             for (col, bytes) in [
                 (cols::R_SUB_N, &w.r_sub_n),
                 (cols::S_SUB_N, &w.s_sub_n),
@@ -725,9 +774,9 @@ fn col_plus(col: usize, k: i64) -> BusValue {
     ])
 }
 
-/// `MU − OK`: the bail status (and the multiplicity of nothing).
-fn bail_value() -> BusValue {
-    BusValue::linear(vec![
+/// The status's terms, `MU − OK + NQR + 2·INF`: 0 a key, 1 a bail, 2 no key.
+pub(crate) fn status_terms() -> Vec<LinearTerm> {
+    vec![
         LinearTerm::Column {
             coefficient: 1,
             column: cols::MU,
@@ -736,7 +785,20 @@ fn bail_value() -> BusValue {
             coefficient: -1,
             column: cols::OK,
         },
-    ])
+        LinearTerm::Column {
+            coefficient: 1,
+            column: cols::NQR,
+        },
+        LinearTerm::Column {
+            coefficient: 2,
+            column: cols::INF,
+        },
+    ]
+}
+
+/// The status byte, `MU − OK + NQR + 2·INF`.
+fn status_value() -> BusValue {
+    BusValue::linear(status_terms())
 }
 
 /// `[old[8], is_register, base_lo, base_hi, value[8], ts_lo, ts_hi, w2, w4, w8]`, a read.
@@ -850,6 +912,27 @@ pub(crate) fn generator_le() -> ([u8; 32], [u8; 32]) {
 pub fn bus_interactions() -> Vec<BusInteraction> {
     let mu = || Multiplicity::Column(cols::MU);
     let ok = || Multiplicity::Column(cols::OK);
+    // `OK − Z0`: the first chain runs.
+    let ch1 = || Multiplicity::Diff(cols::OK, cols::Z0);
+    // `OK − Z0 − INF`: the finishing row is sent.
+    let finish = || {
+        Multiplicity::Linear(vec![
+            LinearTerm::Column {
+                coefficient: 1,
+                column: cols::OK,
+            },
+            LinearTerm::Column {
+                coefficient: -1,
+                column: cols::Z0,
+            },
+            LinearTerm::Column {
+                coefficient: -1,
+                column: cols::INF,
+            },
+        ])
+    };
+    // `OK + NQR`: the curve relations on `(r, yR)` hold.
+    let curve = || Multiplicity::Sum(cols::OK, cols::NQR);
     let ts = |k: i64| col_plus(cols::TIMESTAMP_0, k);
     let ts_hi = || packed(cols::TIMESTAMP_1);
     let mut out = Vec::new();
@@ -955,7 +1038,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             match m {
                 0..32 => be_byte(cols::XQ, m),
                 32..64 => be_byte(cols::YQ, m - 32),
-                64 => bail_value(),
+                64 => status_value(),
                 _ => BusValue::constant(0),
             }
         });
@@ -972,42 +1055,39 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ));
     }
 
-    // Byte checks on the computed row's witness bytes.
-    let is_byte = |col: usize, len: usize, out: &mut Vec<BusInteraction>| {
+    // Byte checks on the witness bytes: the curve relations' at `OK + NQR`, the
+    // rest at `OK`.
+    let is_byte = |col: usize, len: usize, m: Multiplicity, out: &mut Vec<BusInteraction>| {
         for i in 0..len {
             out.push(BusInteraction::sender(
                 BusId::AreBytes,
-                ok(),
+                m.clone(),
                 vec![packed(col + i), BusValue::constant(0)],
             ));
         }
     };
-    for col in [
-        cols::W,
-        cols::QW,
-        cols::QZ,
-        cols::QU,
-        cols::YR,
-        cols::X2,
-        cols::Q0,
-    ] {
-        is_byte(col, 32, &mut out);
+    for col in [cols::W, cols::QW, cols::QZ, cols::QU] {
+        is_byte(col, 32, ok(), &mut out);
     }
-    is_byte(cols::Q1, 33, &mut out);
-    is_byte(cols::H, 1, &mut out);
+    for col in [cols::YR, cols::X2, cols::Q0] {
+        is_byte(col, 32, curve(), &mut out);
+    }
+    is_byte(cols::Q1, 33, curve(), &mut out);
+    is_byte(cols::H, 1, ok(), &mut out);
 
-    // Halfword checks: the five relations' carries (offset), the nine subtraction witnesses.
-    for (col, off) in [
-        (cols::CW, CARRY_OFFSET_MODN),
-        (cols::CZ, CARRY_OFFSET_MODN),
-        (cols::CU, CARRY_OFFSET_MODN),
-        (cols::C0, CARRY_OFFSET_X2),
-        (cols::C1, CARRY_OFFSET_YG),
+    // Halfword checks: the five relations' carries (offset; the curve relations'
+    // at `OK + NQR`), the nine subtraction witnesses.
+    for (col, off, m) in [
+        (cols::CW, CARRY_OFFSET_MODN, ok()),
+        (cols::CZ, CARRY_OFFSET_MODN, ok()),
+        (cols::CU, CARRY_OFFSET_MODN, ok()),
+        (cols::C0, CARRY_OFFSET_X2, curve()),
+        (cols::C1, CARRY_OFFSET_YG, curve()),
     ] {
         for i in 0..63 {
             out.push(BusInteraction::sender(
                 BusId::IsHalfword,
-                ok(),
+                m.clone(),
                 vec![col_plus(col + i, off)],
             ));
         }
@@ -1032,7 +1112,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         }
     }
 
-    // Zero: r, s, u1, u2 nonzero (the sums of their bytes).
+    // Zero: r, s, u2 nonzero (the sums of their bytes); u1's sum is zero
+    // exactly under `Z0` (the table returns whether its value is zero).
     let byte_sum = |col: usize, bits: bool| {
         if bits {
             BusValue::linear(
@@ -1054,20 +1135,21 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             )
         }
     };
-    for (col, bits) in [
-        (cols::R, false),
-        (cols::S, false),
-        (cols::U1, true),
-        (cols::U2, true),
+    for (col, bits, is_zero) in [
+        (cols::R, false, BusValue::constant(0)),
+        (cols::S, false, BusValue::constant(0)),
+        (cols::U1, true, packed(cols::Z0)),
+        (cols::U2, true, BusValue::constant(0)),
     ] {
         out.push(BusInteraction::sender(
             BusId::Zero,
             ok(),
-            vec![byte_sum(col, bits), BusValue::constant(0)],
+            vec![byte_sum(col, bits), is_zero],
         ));
     }
 
-    // The first chain, u1·G, keyed at ts.
+    // The first chain, u1·G, keyed at ts; none under `Z0` (its bit receives
+    // are then all zero: u1's bits are).
     let (gx, gy) = generator_le();
     for i in 0..256 {
         out.push(BusInteraction::receiver(
@@ -1078,12 +1160,12 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     }
     out.push(BusInteraction::sender(
         BusId::Bit,
-        ok(),
+        ch1(),
         vec![ts(0), ts_hi(), packed(cols::LEN1)],
     ));
     out.push(BusInteraction::sender(
         BusId::Ecdas,
-        ok(),
+        ch1(),
         ecdas_tuple(
             const_coord(&gx),
             const_coord(&gy),
@@ -1097,7 +1179,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     ));
     out.push(BusInteraction::receiver(
         BusId::Ecdas,
-        ok(),
+        ch1(),
         ecdas_tuple(
             point_coord_busvalues(cols::XA),
             point_coord_busvalues(cols::YA),
@@ -1152,24 +1234,33 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ),
     ));
 
-    // The final addition Q = A + B, one ECDAS add row keyed at ts + 2.
+    // The finishing row, keyed at ts + 2: `op = 1 − DBL`, a chord `A + B` or the
+    // doubling of `A` (an ECDAS row with `op = 0` reads only `A` and passes `B`
+    // through). Its answer `(Q, B, −1, 0)` is received at the same multiplicity.
+    // None under `Z0` or `INF`.
     out.push(BusInteraction::sender(
         BusId::Ecdas,
-        ok(),
+        finish(),
         ecdas_tuple(
             point_coord_busvalues(cols::XA),
             point_coord_busvalues(cols::YA),
             point_coord_busvalues(cols::XB),
             point_coord_busvalues(cols::YB),
             BusValue::constant(0),
-            BusValue::constant(1),
+            BusValue::linear(vec![
+                LinearTerm::Constant(1),
+                LinearTerm::Column {
+                    coefficient: -1,
+                    column: cols::DBL,
+                },
+            ]),
             ts(ADD_KEY),
             ts_hi(),
         ),
     ));
     out.push(BusInteraction::receiver(
         BusId::Ecdas,
-        ok(),
+        finish(),
         ecdas_tuple(
             point_coord_busvalues(cols::XQ),
             point_coord_busvalues(cols::YQ),
@@ -1288,16 +1379,39 @@ pub enum Relation {
 ///   3         : OK·(1 − MU)
 ///   4..516    : IS_BIT of the 512 scalar bits
 ///   516       : (Σ u1 bits + Σ u2 bits)·(1 − OK)
-///   517..842  : for W, U1, U2, X2, Yr: 64 OK-gated carry steps + OK·c₆₃
-///   842       : OK·IS_BIT(q1[32])
+///   517..842  : for W, U1, U2, X2, Yr: 64 gated carry steps + gate·c₆₃ (the
+///               gate `OK`, `OK + NQR` for X2 and Yr, whose `x2` and `7` terms
+///               change sign under `NQR`)
+///   842       : (OK + NQR)·IS_BIT(q1[32])
 ///   843       : OK·(yR[0] − 2·H − PAR)
 ///   844..916  : for the nine bounds: 7 OK·carry-bit + OK·(1 − c₇)
-///   916       : Σ_c d_c·DINV_c − OK
-///   917..981  : (MU − OK)·xQ_i, (MU − OK)·yQ_i
+///   916       : Σ_c d_c·DINV_c − (OK − Z0 − DBL − INF)
+///   917..981  : (MU − OK + INF)·xQ_i, (MU − OK + INF)·yQ_i
+///   981       : Z0·(1 − OK)
+///   982..1046 : Z0·(xQ_i − xB_i), Z0·(yQ_i − yB_i)
+///   1046..1110: DBL·(xA_i − xB_i), DBL·(yA_i − yB_i)
+///   1110      : IS_BIT(NQR)
+///   1111..1143: INF·(xA_i − xB_i)
+///   1143..1151: `yA + yB = p` under INF: 7 INF·carry-bit + INF·c₇ over the
+///               eight 32-bit words
+///   1151      : IS_BIT(INF)
+///   1152      : INF·(1 − OK + Z0)
+///   1153      : OK·NQR
+///
+/// `Z0` and `DBL` are bits without a constraint of their own. On a computed
+/// row `Z0` is what the `Zero` lookup of `u1`'s bytes returns, and
+/// `Z0·(1 − OK)` makes it zero elsewhere. `INF` is a bit (1151) and is 1 only
+/// on a computed row without `Z0` (1152: `OK` is a bit and `Z0` is zero off a
+/// computed row). A nonzero `DBL` forces `xA = xB`, so the inverse witness
+/// sums to zero and 916 makes `DBL = OK − Z0 − INF`; under `INF` that is 0, so
+/// `DBL` is 1 on a computed row without `Z0` or `INF`, else 0. Neither `INF`
+/// gate may be left to the `y` sum: off a computed row `yA`, `yB` are no
+/// chain's answer and nothing checks their bytes, so `INF = −1`, `DBL = 1`
+/// pass every other constraint with status 0 and a key of the prover's choice.
 #[derive(Clone, Copy)]
 pub struct EcrecConstraints;
 
-pub const NUM_CONSTRAINTS: usize = 981;
+pub const NUM_CONSTRAINTS: usize = 1154;
 
 type Gl = GoldilocksField;
 type Ext = GoldilocksExtension;
@@ -1361,7 +1475,9 @@ impl EcrecConstraints {
                 for j in 0..=i {
                     s = s + by(cols::R, j) * by(cols::R, i - j) - by(cols::Q0, j) * p_(i - j);
                 }
-                s = s - by(cols::X2, i);
+                // `− x2`, or `+ x2` under `NQR` (`x2 ≡ −r²`).
+                let flip = b.one() - b.main(0, cols::NQR) * b.const_base(2);
+                s = s - by(cols::X2, i) * flip;
             }
             Relation::Yr => {
                 let mut p2 = b.zero();
@@ -1373,7 +1489,9 @@ impl EcrecConstraints {
                 }
                 s = s + p2;
                 if i == 0 {
-                    s = s - b.const_base(B);
+                    // `− 7`, or `+ 7` under `NQR` (`yR² ≡ r·x2 − 7 ≡ −(r³ + 7)`).
+                    let flip = b.one() - b.main(0, cols::NQR) * b.const_base(2);
+                    s = s - b.const_base(B) * flip;
                 }
             }
         }
@@ -1415,6 +1533,30 @@ impl EcrecConstraints {
             prev = ci;
         }
         c
+    }
+
+    /// The eight virtual word carries of `yA + yB − p`: `k_c = (yA_c + yB_c +
+    /// k_{c−1} − p_c)·2^−32` over the 32-bit words. All bits with `k_7 = 0`
+    /// exactly when `yA + yB = p` (each word is below 2^32: its bytes are
+    /// checked by the chains that produce them).
+    fn y_sum_carries<B: ConstraintBuilder<Gl, Ext>>(b: &B) -> [B::Expr; 8] {
+        let mut k: [B::Expr; 8] = std::array::from_fn(|_| b.zero());
+        let mut prev = b.zero();
+        for (c, slot) in k.iter_mut().enumerate() {
+            let mut sum = prev.clone();
+            for base in [cols::YA, cols::YB] {
+                for i in 0..4 {
+                    sum = sum + b.main(0, base + 4 * c + i) * b.const_base(1u64 << (8 * i));
+                }
+            }
+            let p_word = (0..4).fold(0u64, |acc, i| {
+                acc + ((P_BYTES[4 * c + i] as u64) << (8 * i))
+            });
+            let kc = (sum - b.const_base(p_word)) * b.const_base(INV_SHIFT_32);
+            *slot = kc.clone();
+            prev = kc;
+        }
+        k
     }
 }
 
@@ -1459,6 +1601,10 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
             Relation::Yr,
         ] {
             let base = Self::carry_base(relation);
+            let gate = |b: &B| match relation {
+                Relation::X2 | Relation::Yr => main(b, cols::OK) + main(b, cols::NQR),
+                Relation::W | Relation::U1 | Relation::U2 => main(b, cols::OK),
+            };
             for i in 0..64 {
                 let prev = if i == 0 {
                     b.zero()
@@ -1466,15 +1612,15 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
                     main(b, base + i - 1)
                 };
                 let step = main(b, base + i) * b.const_base(256) - prev - Self::s_i(b, relation, i);
-                let e = main(b, cols::OK) * step;
+                let e = gate(b) * step;
                 emit(b, e);
             }
-            let e = main(b, cols::OK) * main(b, base + 63);
+            let e = gate(b) * main(b, base + 63);
             emit(b, e);
         }
 
         let q = main(b, cols::Q1 + 32);
-        let e = main(b, cols::OK) * q.clone() * (b.one() - q);
+        let e = (main(b, cols::OK) + main(b, cols::NQR)) * q.clone() * (b.one() - q);
         emit(b, e);
 
         let e = main(b, cols::OK)
@@ -1491,7 +1637,8 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
             emit(b, e);
         }
 
-        // xA ≠ xB: Σ_c (xB − xA)_c · DINV_c = OK over the eight 32-bit word differences.
+        // A chord needs xA ≠ xB: Σ_c (xB − xA)_c · DINV_c = OK − Z0 − DBL over the
+        // eight 32-bit word differences. Under `Z0` or `DBL` the sum is zero.
         let mut sum = b.zero();
         for c in 0..8 {
             let mut d = b.zero();
@@ -1502,16 +1649,74 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
             }
             sum = sum + d * main(b, cols::DINV + c);
         }
-        let e = sum - main(b, cols::OK);
+        let e =
+            sum - (main(b, cols::OK) - main(b, cols::Z0) - main(b, cols::DBL) - main(b, cols::INF));
         emit(b, e);
 
-        // A bail writes a zero key.
+        // A bail, and "no key", write a zero key.
         for base in [cols::XQ, cols::YQ] {
             for i in 0..32 {
-                let e = (main(b, cols::MU) - main(b, cols::OK)) * main(b, base + i);
+                let e = (main(b, cols::MU) - main(b, cols::OK) + main(b, cols::INF))
+                    * main(b, base + i);
                 emit(b, e);
             }
         }
+
+        // `Z0` only on a computed row: elsewhere `OK − Z0` would send the first
+        // chain's messages at a nonzero multiplicity.
+        let e = main(b, cols::Z0) * (b.one() - main(b, cols::OK));
+        emit(b, e);
+
+        // Under `Z0` the key is the second chain's point.
+        for (q, pt) in [(cols::XQ, cols::XB), (cols::YQ, cols::YB)] {
+            for i in 0..32 {
+                let e = main(b, cols::Z0) * (main(b, q + i) - main(b, pt + i));
+                emit(b, e);
+            }
+        }
+
+        // Under `DBL` the finishing row doubles `A`, which must be `B`.
+        for (a, pt) in [(cols::XA, cols::XB), (cols::YA, cols::YB)] {
+            for i in 0..32 {
+                let e = main(b, cols::DBL) * (main(b, a + i) - main(b, pt + i));
+                emit(b, e);
+            }
+        }
+
+        // `NQR` is a bit (and, below, never with `OK`): the status
+        // `MU − OK + NQR + 2·INF` is 0, 1 or 2.
+        let x = main(b, cols::NQR);
+        let e = x.clone() * (b.one() - x);
+        emit(b, e);
+
+        // Under `INF`, `B = −A`: `xA = xB` byte for byte ...
+        for i in 0..32 {
+            let e = main(b, cols::INF) * (main(b, cols::XA + i) - main(b, cols::XB + i));
+            emit(b, e);
+        }
+        // ... and `yA + yB = p` over the integers: the eight word carries of
+        // `yA + yB − p`, each a bit, the last zero.
+        let k = Self::y_sum_carries(b);
+        for ki in k.iter().take(7) {
+            let e = main(b, cols::INF) * ki.clone() * (b.one() - ki.clone());
+            emit(b, e);
+        }
+        let e = main(b, cols::INF) * k[7].clone();
+        emit(b, e);
+
+        // `INF` is a bit, and only on a computed row without `Z0`: then
+        // `xA = xB` and 916 make `DBL` 0. Off a computed row the `y` sum
+        // checks words whose bytes nothing checks, so it cannot do this.
+        let inf = main(b, cols::INF);
+        let e = inf.clone() * (b.one() - inf.clone());
+        emit(b, e);
+        let e = inf * (b.one() - main(b, cols::OK) + main(b, cols::Z0));
+        emit(b, e);
+
+        // A computed row is no "no curve x" row: the status
+        // `MU − OK + NQR + 2·INF` is 0, 1 or 2.
+        let e = main(b, cols::OK) * main(b, cols::NQR);
+        emit(b, e);
 
         debug_assert_eq!(idx, NUM_CONSTRAINTS);
     }

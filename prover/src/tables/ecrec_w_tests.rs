@@ -25,8 +25,8 @@ use super::page_w::{self, FinalWordMap, FinalWordState, cols as pw};
 use super::types::{BusId, FE};
 use super::word_memory::{WORD_BYTES, column, term};
 use super::word_memory_tests::{
-    Bench, Piece, Table, constraint_values, multiplicity, page_name, page_piece, pages, table,
-    verdict,
+    Bench, ELF_BASE, Piece, Table, constraint_values, multiplicity, page_name, page_piece, pages,
+    table, verdict,
 };
 use executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER;
 
@@ -144,8 +144,15 @@ fn bench(sig: u64) -> Bench {
 /// The bench of one bail call with its operands at `[sig, msg, out]`, its
 /// ECREC_W row passed through `edit` before the messages are read off it.
 fn bench_at([sig, msg, out]: [u64; 3], edit: impl Fn(&mut Table)) -> Bench {
+    bench_of(bail_op_at(sig, msg, out), edit)
+}
+
+/// The bench of the call `op` at its own operands and timestamp `TS`, its
+/// ECREC_W row passed through `edit` before the messages are read off it.
+fn bench_of(op: EcrecOperation, edit: impl Fn(&mut Table)) -> Bench {
+    let (sig, msg, out) = (op.addr_sig, op.addr_msg, op.addr_out);
     let pages: Vec<PageConfig> = pages();
-    let mut ecrec = ecrec_w::generate_ecrec_w_trace(&[bail_op_at(sig, msg, out)]);
+    let mut ecrec = ecrec_w::generate_ecrec_w_trace(&[op]);
     edit(&mut ecrec);
     let row: Vec<FE> = (0..ecrec_w::cols::NUM_COLUMNS)
         .map(|c| *ecrec.get_main(0, c))
@@ -504,18 +511,19 @@ fn an_unaligned_ecrec_operand_reads_or_writes_words_nothing_minted() {
     }
 }
 
-/// ★ The status word is `BAIL = MU − OK`, the one constraint ECREC_W adds: a
-/// bail call (no key recovered) whose status word claims success (0), or
-/// claims 5, is refused by that constraint alone; with it out, accepted (the
-/// status word written is the forger's, its MEMW_W write and its final
-/// following it).
+/// ★ The status word is `STATUS = MU − OK + NQR + 2·INF`, the one constraint
+/// ECREC_W adds: a bail call (no key recovered) whose status word claims
+/// success (0), or claims 5, is refused by that constraint alone; with it out,
+/// accepted (the status word written is the forger's, its MEMW_W write and its
+/// final following it).
 #[test]
 fn a_status_word_not_the_calls_is_refused_by_its_constraint() {
     let status = ecrec_w::NUM_CONSTRAINTS - 1;
     for claimed in [0u64, 5] {
         let forged = bench_at([0x1000, MSG, OUT], |t| {
-            assert_eq!(*t.get_main(0, ecrec_w::cols::BAIL), FE::one(), "a bail");
-            t.main_table.set(0, ecrec_w::cols::BAIL, FE::from(claimed));
+            assert_eq!(*t.get_main(0, ecrec_w::cols::STATUS), FE::one(), "a bail");
+            t.main_table
+                .set(0, ecrec_w::cols::STATUS, FE::from(claimed));
         });
         let v = verdict(&forged);
         assert!(
@@ -534,4 +542,93 @@ fn a_status_word_not_the_calls_is_refused_by_its_constraint() {
         let v = verdict(&control);
         assert!(v.accepted(), "control, status {claimed}: {v:?}");
     }
+}
+
+/// A call whose signature sits on the bench's ELF page (bytes `37·i + 11`,
+/// `pages()`), at the first 8-aligned place where `r` is no curve point's x and
+/// `r`, `s` are in `[1, N)`, the hash the zero page's: the row proves that no
+/// key exists (`NQR`, status 2).
+fn no_key_op() -> EcrecOperation {
+    let elf: Vec<u8> = (0..4096u32).map(|i| (i * 37 + 11) as u8).collect();
+    let sig = |k: usize| -> [u8; 64] { elf[8 * k..8 * k + 64].try_into().unwrap() };
+    let k = (0..(4096 - 64) / 8)
+        .find(|&k| ecsm::compute_ecrec_witness(&sig(k), &[0u8; 32], 0).nqr)
+        .expect("an r that is no curve x on the page");
+    let witness = ecsm::compute_ecrec_witness(&sig(k), &[0u8; 32], 0);
+    assert_eq!(witness.status(), ecsm::ECREC_STATUS_NO_KEY);
+    EcrecOperation {
+        timestamp: TS,
+        addr_out: OUT,
+        addr_sig: ELF_BASE + 8 * k as u64,
+        addr_msg: MSG,
+        witness,
+        pending: None,
+        words: true,
+    }
+}
+
+/// ★ A proven "no key" (an r that is no curve x) is accepted on the bench, its
+/// status word 2. Claiming 1 (a bail) or 3 instead is refused by the status
+/// constraint alone; with it out, accepted: the status the guest reads is that
+/// constraint's.
+#[test]
+fn a_no_key_status_off_by_one_is_refused_by_its_constraint() {
+    let status = ecrec_w::NUM_CONSTRAINTS - 1;
+    let honest = bench_of(no_key_op(), |_| {});
+    let v = verdict(&honest);
+    assert!(v.accepted(), "honest: {v:?}");
+    for claimed in [1u64, 3] {
+        let forged = bench_of(no_key_op(), |t| {
+            assert_eq!(
+                *t.get_main(0, ecrec_w::cols::STATUS),
+                FE::from(2u64),
+                "no key"
+            );
+            t.main_table
+                .set(0, ecrec_w::cols::STATUS, FE::from(claimed));
+        });
+        let v = verdict(&forged);
+        assert!(
+            v.left.is_empty()
+                && v.unanswered.is_empty()
+                && v.preprocessed.is_empty()
+                && v.broken == vec![(ecrec_w::NAME.to_string(), 0, status)],
+            "status {claimed}: {v:?}"
+        );
+        let mut control = forged;
+        control.piece_mut(ecrec_w::NAME).constraints = Some(|row: &[FE]| {
+            let mut v = constraint_values(&EcrecWordConstraints, row);
+            v[ecrec_w::NUM_CONSTRAINTS - 1] = FE::zero();
+            v
+        });
+        let v = verdict(&control);
+        assert!(v.accepted(), "control, status {claimed}: {v:?}");
+    }
+}
+
+/// ★ A key byte written beside a proven "no key": refused by that byte's
+/// zero-key constraint `(MU − OK + INF)·yQ_5` alone; with it out, accepted
+/// (the key bytes written are the forger's, beside status 2).
+#[test]
+fn a_key_under_no_key_is_refused_by_the_zero_key_constraint() {
+    const Y5: usize = 917 + 32 + 5;
+    let forged = bench_of(no_key_op(), |t| {
+        t.main_table.set(0, ecrec::cols::YQ + 5, FE::from(9u64));
+    });
+    let v = verdict(&forged);
+    assert!(
+        v.left.is_empty()
+            && v.unanswered.is_empty()
+            && v.preprocessed.is_empty()
+            && v.broken == vec![(ecrec_w::NAME.to_string(), 0, Y5)],
+        "{v:?}"
+    );
+    let mut control = forged;
+    control.piece_mut(ecrec_w::NAME).constraints = Some(|row: &[FE]| {
+        let mut v = constraint_values(&EcrecWordConstraints, row);
+        v[917 + 32 + 5] = FE::zero();
+        v
+    });
+    let v = verdict(&control);
+    assert!(v.accepted(), "control: {v:?}");
 }

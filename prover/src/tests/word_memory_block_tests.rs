@@ -837,20 +837,137 @@ fn valid_signature_case() -> Vec<u8> {
 }
 
 /// `r = 5`, no curve point's x (`5³ + 7` is a non-residue mod p, the smallest
-/// such x), with `s = 1`: the ECREC call bails, and the software path decides
-/// that the recovery fails.
+/// such x), with `s = 1`: the ECREC call proves that no key exists (status 2),
+/// the software path's `RecoveryFailed`.
 fn not_a_curve_x_case() -> Vec<u8> {
     ecrecover_case(0, be_small(5), be_small(1), be_small(0x42))
+}
+
+/// The signing payload of a plain transfer, encoded by hand (the executor's
+/// `test_ecrecover_cases` and the provider's tests hold the same bytes): the
+/// EIP-1559 type byte, then the RLP list [chain id 1, nonce 0, tip 1 gwei, fee
+/// cap 30 gwei, gas 21,000, to 0x11…11, value 1 ether, no data, no access list].
+#[cfg(feature = "test-security")]
+const TRANSFER_PAYLOAD: [u8; 50] = [
+    0x02, 0xf0, 0x01, 0x80, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x85, 0x06, 0xfc, 0x23, 0xac, 0x00, 0x82,
+    0x52, 0x08, 0x94, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x88, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00,
+    0x80, 0xc0,
+];
+
+/// Keccak-256 of the concatenated `parts`.
+#[cfg(feature = "test-security")]
+fn keccak(parts: &[&[u8]]) -> [u8; 32] {
+    use tiny_keccak::{Hasher, Keccak};
+    let mut keccak = Keccak::v256();
+    for part in parts {
+        keccak.update(part);
+    }
+    let mut out = [0u8; 32];
+    keccak.finalize(&mut out);
+    out
+}
+
+/// 32 big-endian bytes of a value below 2^256.
+#[cfg(feature = "test-security")]
+fn be32_of(v: &num_bigint::BigUint) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let b = v.to_bytes_be();
+    out[32 - b.len()..].copy_from_slice(&b);
+    out
+}
+
+/// `k·G` for `0 < k < N`, big-endian `x` and `y`.
+#[cfg(feature = "test-security")]
+fn times_g(k: &num_bigint::BigUint) -> ([u8; 32], [u8; 32]) {
+    let mut k_le = be32_of(k);
+    k_le.reverse();
+    let (gx, gy) = ecsm::generator_le();
+    let (_, mut x, mut y) = ecsm::ecdas_chain(&k_le, &gx, &gy).expect("k·G");
+    x.reverse();
+    y.reverse();
+    (x, y)
+}
+
+/// The transfer of [`TRANSFER_PAYLOAD`] signed by a key chosen from its hash so
+/// that its two chain points are equal (`u1·G = u2·R`): z = keccak(payload),
+/// R = k·G, `d = −2·z/r`, `s = (z + r·d)/k = −z/k`, flipped to low s as a
+/// transaction's must be. The ECREC call computes its key with the doubling
+/// finishing row. The case, and the sender's address hash (keccak of `d·G`).
+#[cfg(feature = "test-security")]
+fn doubling_key_transfer_case() -> (Vec<u8>, [u8; 32]) {
+    use num_bigint::BigUint;
+    let n = BigUint::from_bytes_be(&hex32(ORDER_BE));
+    let inv = |v: &BigUint| v.modpow(&(&n - BigUint::from(2u8)), &n);
+    let hash = keccak(&[&TRANSFER_PAYLOAD]);
+    let z = BigUint::from_bytes_be(&hash) % &n;
+    let k = BigUint::from(0x5eed_0bad_c0de_0001u64);
+    let (rx, ry) = times_g(&k);
+    let r = BigUint::from_bytes_be(&rx);
+    assert!(r < n, "R.x is below N");
+    let d = (&n - (&z * 2u8) % &n) * inv(&r) % &n;
+    let mut s = inv(&k) * ((&z + &r * &d) % &n) % &n;
+    let mut parity = ry[31] & 1;
+    if s > &n >> 1u32 {
+        s = &n - &s;
+        parity ^= 1;
+    }
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&rx);
+    sig[32..].copy_from_slice(&be32_of(&s));
+    let (qx, qy) = times_g(&d);
+    assert_eq!(
+        ecsm::ecrec_answer(&sig, &hash, parity),
+        ecsm::EcrecAnswer::Key(qx, qy),
+        "the key is d·G"
+    );
+    assert!(
+        ecsm::compute_ecrec_witness(&sig, &hash, parity).dbl,
+        "equal chain points: the finishing row doubles"
+    );
+    (
+        ecrecover_case(parity, rx, be32_of(&s), hash),
+        keccak(&[&qx, &qy]),
+    )
+}
+
+/// A signature whose two chain points are opposite (`u1·G = −u2·R`, the key at
+/// infinity): R = k·G, `z = k·s` (mod N). The ECREC call proves that no key
+/// exists (status 2), the software path's `RecoveryFailed`.
+#[cfg(feature = "test-security")]
+fn opposite_points_case() -> Vec<u8> {
+    use num_bigint::BigUint;
+    let n = BigUint::from_bytes_be(&hex32(ORDER_BE));
+    let (k, s) = (
+        BigUint::from(0x0bad_f00d_1337_cafeu64),
+        BigUint::from(0x1234_5678_9abc_def1u64),
+    );
+    let (rx, ry) = times_g(&k);
+    let parity = ry[31] & 1;
+    let z = be32_of(&(&k * &s % &n));
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&rx);
+    sig[32..].copy_from_slice(&be32_of(&s));
+    assert_eq!(
+        ecsm::ecrec_answer(&sig, &z, parity),
+        ecsm::EcrecAnswer::NoKey
+    );
+    assert!(
+        ecsm::compute_ecrec_witness(&sig, &z, parity).inf,
+        "opposite chain points: no key, both chains run"
+    );
+    ecrecover_case(parity, rx, be32_of(&s), z)
 }
 
 /// The `ecrecover_cases` input of [`a_word_block_decides_every_ecrecover_in_software_or_by_ecrec`],
 /// the first nine cases of the executor's `test_ecrecover_cases` byte for byte
 /// (which checks each answer against ethrex's own software recovery): the valid
-/// signature, which the ECREC call recovers, then one input for each way it
-/// bails: `r` no curve point's x, `r = 0`, `r = N`, `s = 0`, `s = N`, and the
-/// valid signature over a hash of zero (`u1 = 0`); then the valid signature and
-/// the bad `r` with their operands 3 bytes off an 8-aligned address, which the
-/// provider copies to an aligned place before the call.
+/// signature, which the ECREC call recovers, then `r` no curve point's x (the
+/// call proves that no key exists), `r = 0`, `r = N`, `s = 0`, `s = N` (the guest
+/// refuses them before any call); the valid signature over a hash of zero
+/// (`u1 = 0`), whose key the call computes from its second chain alone; then the
+/// valid signature and the bad `r` with their operands 3 bytes off an 8-aligned
+/// address, which the provider copies to an aligned place before the call.
 fn ethrex_ecrecover_input() -> Vec<u8> {
     let [r, s, z, ..] = VALID_SIGNATURE.map(hex32);
     let n = hex32(ORDER_BE);
@@ -890,12 +1007,13 @@ fn prove_with(
 
 /// ★ The ethrex guest's ecrecover (its own crypto provider, through the
 /// `ecrecover_cases` guest) proves and verifies under the word memory format
-/// on a valid signature and on every way the ECREC call bails
-/// ([`ethrex_ecrecover_input`]), at aligned and unaligned operands: one ECREC
-/// call a case and no HINT or ECSM call (no HINT or ECSM table), the valid
-/// signature's key recovered by the ECREC call, and each bailing case's answer
-/// the software path's (`RecoveryFailed` for `r = 5`, `InvalidSignature` for
-/// `r` or `s` at 0 or N, a key for the zero hash), the public output the run's.
+/// on a valid signature, a zero hash, an r that is no curve x and r or s out of
+/// range ([`ethrex_ecrecover_input`]), at aligned and unaligned operands: one
+/// ECREC call a case with r and s in range and no HINT or ECSM call (no HINT or
+/// ECSM table), the valid signature's key and the zero hash's recovered by the
+/// ECREC call, `r = 5` answered "no key" by it (`RecoveryFailed`), and `r` or `s`
+/// at 0 or N refused by the guest before any call (`InvalidSignature`), the
+/// public output the run's.
 #[test]
 fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     use executor::vm::instruction::decoding::Instruction;
@@ -928,8 +1046,10 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
             ECSM_SYSCALL_NUMBER
         ]
         .map(calls),
-        [9, 0, 0],
-        "one ECREC call a case, no HINT or ECSM call"
+        // 9 → 5: the guest refuses r or s out of range (the four cases at 0 or
+        // N) before any call, as the software path does.
+        [5, 0, 0],
+        "one ECREC call a case with r and s in range, no HINT or ECSM call"
     );
     let output = &run.return_values.memory_values;
     let tags: Vec<u8> = output.chunks(33).map(|answer| answer[0]).collect();
@@ -960,17 +1080,21 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     );
 }
 
-/// ★ The default block entry over the ethrex guest's ecrecover: one signature
-/// the ECREC call bails on (`r = 5`, no curve point's x) and one it recovers
-/// ([`VALID_SIGNATURE`]), through the guest's crypto provider
-/// (`ecrecover_cases`). `prove_blake3_block_levels`, what `prove-block` runs
-/// (the BLAKE3 base under the word memory format and its two levels), proves
-/// the block; `verify_blake3_block_levels_file`, what `verify-block` runs,
-/// accepts its last-level file; the public output is the software path's
-/// `RecoveryFailed`, then the valid key's address hash; the statement holds
-/// word tables and ECREC_W, no HINT or ECSM table. The same file is refused
-/// for a statement with another public output, at the level 1 columns digest
-/// check.
+/// ★ The default block entry over the ethrex guest's ecrecover, through the
+/// guest's crypto provider (`ecrecover_cases`), on four signatures each
+/// answered by the ECREC call with no software recovery: `r = 5` (no curve
+/// point's x: "no key", status 2), [`VALID_SIGNATURE`] (a chord), a transfer
+/// signed by `d = −2z/r` (equal chain points: the doubling finishing row,
+/// [`doubling_key_transfer_case`]) and opposite chain points (`INF`: "no
+/// key", [`opposite_points_case`]). `prove_blake3_block_levels`, what
+/// `prove-block` runs (the BLAKE3 base under the word memory format and its
+/// two levels), proves the block; `verify_blake3_block_levels_file`, what
+/// `verify-block` runs, accepts its last-level file; the public output is
+/// `RecoveryFailed`, the valid key's address hash, the transfer's sender's,
+/// then `RecoveryFailed`; the run is short (a software recovery alone is
+/// about 1.6 M cycles); the statement holds word tables and ECREC_W, no HINT
+/// or ECSM table. The same file is refused for a statement with another
+/// public output, at the level 1 columns digest check.
 /// The default prover installs the process format, so the block is proved
 /// in a process of its own
 /// ([`a_block_with_a_bailing_ecrecover_in_a_process_of_its_own`]).
@@ -1007,13 +1131,35 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         "run by its parent"
     );
     let elf = rust_elf_bytes("ecrecover_cases");
-    let input = [not_a_curve_x_case(), valid_signature_case()].concat();
+    let (transfer, sender) = doubling_key_transfer_case();
+    let input = [
+        not_a_curve_x_case(),
+        valid_signature_case(),
+        transfer,
+        opposite_points_case(),
+    ]
+    .concat();
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let cycles = executor::vm::execution::Executor::new(&program, input.clone())
+        .expect("the executor")
+        .run()
+        .expect("the run")
+        .logs
+        .len();
+    assert!(
+        cycles < 200_000,
+        "{cycles} cycles: no software recovery (one is about 1.6 M)"
+    );
     let run = prove_blake3_block_levels(&elf, &input).expect("the default entry proves the block");
     let statement = run.base_proof.statement();
     let mut output = vec![2u8];
     output.extend_from_slice(&[0u8; 32]);
     output.push(0);
     output.extend_from_slice(&valid_signature_address());
+    output.push(0);
+    output.extend_from_slice(&sender);
+    output.push(2);
+    output.extend_from_slice(&[0u8; 32]);
     assert_eq!(statement.public_output, output, "the answers");
     let c = statement.table_counts;
     assert!(
@@ -1042,8 +1188,8 @@ fn a_block_with_a_bailing_ecrecover_in_a_process_of_its_own() {
         "another public output is refused by the level 1 columns digest check: {refused:?}"
     );
     println!(
-        "DEFAULT ENTRY ECRECOVER BLOCK: {} levels, last-level file {} bytes, word tables {:?}; \
-         another output: {}",
+        "DEFAULT ENTRY ECRECOVER BLOCK: {cycles} cycles, {} levels, last-level file {} bytes, \
+         word tables {:?}; another output: {}",
         run.proofs.len(),
         file.len(),
         statement.word_memory,

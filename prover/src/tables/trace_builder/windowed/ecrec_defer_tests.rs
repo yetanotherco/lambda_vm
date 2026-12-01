@@ -65,14 +65,30 @@ fn call_with(
     Vec<u32>,
 ) {
     let (sig, msg) = inputs(bail);
+    call_on(t, &sig, &msg, 0, defer)
+}
+
+/// [`call_with`] on the signature `sig`, the hash `msg` and the parity `parity`.
+fn call_on(
+    t: u64,
+    sig: &[u8],
+    msg: &[u8],
+    parity: u64,
+    defer: EcrecDefer<'_>,
+) -> (
+    Vec<MemwOperation>,
+    EcrecOperation,
+    Vec<EcdasOperation>,
+    Vec<u32>,
+) {
     let (addr_out, addr_sig, addr_msg) = (0x1000u64, 0x2000u64, 0x3000u64);
     let mut memory_state = MemoryState::new();
     let mut register_state = RegisterState::new(0);
     register_state.write(10, addr_out, 1);
     register_state.write(11, addr_sig, 1);
     register_state.write(12, addr_msg, 1);
-    register_state.write(13, 0, 1);
-    for (base, bytes) in [(addr_sig, &sig), (addr_msg, &msg)] {
+    register_state.write(13, parity, 1);
+    for (base, bytes) in [(addr_sig, sig), (addr_msg, msg)] {
         for (i, chunk) in bytes.chunks_exact(8).enumerate() {
             let dword = u64::from_le_bytes(chunk.try_into().unwrap());
             memory_state.write_bytes(base + 8 * i as u64, dword, 8, 1);
@@ -178,6 +194,73 @@ fn a_deferred_call_writes_what_a_computed_call_writes() {
             );
         }
     }
+}
+
+/// A signature whose chain points are opposite (`u1·G = −u2·R`, no key):
+/// R = k·G with k = 0x1337 and s = 0x51, the parity R's own, and z = s·k
+/// (mod N). `r ‖ s`, `z` big-endian, and the parity.
+fn opposite_points() -> ([u8; 64], [u8; 32], u64) {
+    use num_bigint::BigUint;
+    let n = BigUint::from_bytes_le(&::ecsm::N_BYTES);
+    let (k, s) = (BigUint::from(0x1337u32), BigUint::from(0x51u32));
+    let le32 = |v: &BigUint| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let b = v.to_bytes_le();
+        out[..b.len()].copy_from_slice(&b);
+        out
+    };
+    let be = |le: [u8; 32]| -> [u8; 32] { std::array::from_fn(|i| le[31 - i]) };
+    let (gx, gy) = ::ecsm::generator_le();
+    let (_, rx, ry) = ::ecsm::ecdas_chain(&le32(&k), &gx, &gy).expect("k·G");
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&be(rx));
+    sig[32..].copy_from_slice(&be(le32(&s)));
+    (sig, be(le32(&(&s * &k % &n))), u64::from(ry[0] & 1))
+}
+
+/// ★ A call with no key because its chain points are opposite runs both
+/// chains, so it is deferred as a key is: it writes the bytes (status 2, a
+/// zero key) and makes the MEMW ops the computed call makes, its ECDAS rows
+/// are one row standing for them, and joined it is the computed call, witness
+/// and rows. An `r` that is no curve x (no chain) is computed in the walk, as
+/// a bail is.
+#[test]
+fn an_opposite_points_call_is_deferred_and_joins_as_the_computed_call() {
+    let (sig, msg, parity) = opposite_points();
+    assert_eq!(
+        ::ecsm::ecrec_answer_and_chains(&sig, &msg, parity as u8),
+        (::ecsm::EcrecAnswer::NoKey, true)
+    );
+    let (memw, op, rows, written) = call_on(400, &sig, &msg, parity, false.into());
+    let (d_memw, d_op, d_rows, d_written) = call_on(400, &sig, &msg, parity, true.into());
+    assert!(op.witness.inf && op.pending.is_none(), "computed: no key");
+    assert_eq!(written[64], 2, "status 2");
+    assert!(written[..64].iter().all(|&b| b == 0), "a zero key");
+    assert_eq!(dbg(&memw), dbg(&d_memw), "MEMW ops");
+    assert_eq!(written, d_written, "the written bytes");
+    assert!(d_op.pending.is_some(), "the call is deferred");
+    assert_eq!(d_rows.len(), 1);
+    assert_eq!(
+        CompactEcdasOp::from_op(&d_rows[0]).deferred_ecrec(),
+        Some(400)
+    );
+    assert!(rows.len() > 2, "both chains' rows");
+    let mut ecdas = BlockVec::from_vec(compact(&d_rows));
+    let mut ecrec = BlockVec::from_vec(vec![d_op]);
+    resolve_deferred_ecrec(&mut ecdas, &mut ecrec, None).expect("the join");
+    assert_eq!(dbg(&ecrec.to_vec()), dbg(&vec![op]), "ECREC");
+    assert_eq!(dbg(&ecdas.to_vec()), dbg(&compact(&rows)), "ECDAS");
+
+    let mut five = [0u8; 64];
+    five[31] = 5;
+    five[63] = 1;
+    let (_, op, rows, written) = call_on(400, &five, &msg, 0, true.into());
+    assert!(
+        op.witness.nqr && op.pending.is_none(),
+        "r = 5: computed here"
+    );
+    assert!(rows.is_empty());
+    assert_eq!(written[64], 2, "status 2");
 }
 
 /// ★ Joined, deferred calls' lists are the computed calls' lists, element for

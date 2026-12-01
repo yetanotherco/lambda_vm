@@ -3725,8 +3725,9 @@ pub(crate) fn swap_ecrec_chains(w: &mut ::ecsm::EcrecWitness) {
 /// pool ([`ecrec::DeferredEcrec`]): the ECREC op then holds it pending and the
 /// ECDAS ops are one row that stands for the call's
 /// ([`ecdas::EcdasOperation::deferred_ecrec`]), until
-/// [`resolve_deferred_ecrec`] puts them in place. A call that bails is never
-/// deferred.
+/// [`resolve_deferred_ecrec`] puts them in place. Deferred are the calls whose
+/// witness runs the two chains: a key, and no key because `A = −B`. A bail,
+/// and an `r` that is no curve x (no chain), are computed here.
 fn collect_ecrec_ops(
     op: CpuOp<'_>,
     memory_state: &mut MemoryState,
@@ -3823,8 +3824,10 @@ fn collect_ecrec_ops(
 
 /// The ECREC call's witness at `t`, computed here; or, with `defer`, the key
 /// and status alone ([`::ecsm::EcrecWitness::unresolved`] with them set) and the
-/// rest queued on the pool. Bails, a build without the `parallel` feature, and
-/// (under test) the call the forgery switch forges are computed here.
+/// rest queued on the pool: the calls that run the two chains, a key or no key
+/// because `A = −B`. Bails, an `r` that is no curve x, a build without the
+/// `parallel` feature, and (under test) the call the forgery switch forges are
+/// computed here.
 fn ecrec_witness_or_deferred(
     sig: &[u8; 64],
     msg: &[u8; 32],
@@ -3840,15 +3843,29 @@ fn ecrec_witness_or_deferred(
     #[cfg(test)]
     let defer = defer && !forges_ecrec(sig);
     #[cfg(feature = "parallel")]
-    if defer && let Some((x_be, y_be)) = ::ecsm::ecrecover(sig, msg, parity) {
-        let le = |be: &[u8]| -> [u8; 32] { std::array::from_fn(|i| be[31 - i]) };
-        let mut witness =
-            ::ecsm::EcrecWitness::unresolved(le(&sig[..32]), le(&sig[32..]), le(msg), parity);
-        witness.ok = true;
-        witness.x_q = le(&x_be);
-        witness.y_q = le(&y_be);
-        let pending = ecrec::DeferredEcrec::spawn(*sig, *msg, parity, t, count.cloned());
-        return (witness, Some(pending));
+    if defer {
+        let (answer, chains) = ::ecsm::ecrec_answer_and_chains(sig, msg, parity);
+        // The key, or `None` for no key because `A = −B`.
+        let key = match answer {
+            ::ecsm::EcrecAnswer::Key(x_be, y_be) => Some(Some((x_be, y_be))),
+            ::ecsm::EcrecAnswer::NoKey => Some(None),
+            ::ecsm::EcrecAnswer::Bail => None,
+        };
+        if chains && let Some(key) = key {
+            let le = |be: &[u8]| -> [u8; 32] { std::array::from_fn(|i| be[31 - i]) };
+            let mut witness =
+                ::ecsm::EcrecWitness::unresolved(le(&sig[..32]), le(&sig[32..]), le(msg), parity);
+            witness.ok = true;
+            match key {
+                Some((x_be, y_be)) => {
+                    witness.x_q = le(&x_be);
+                    witness.y_q = le(&y_be);
+                }
+                None => witness.inf = true,
+            }
+            let pending = ecrec::DeferredEcrec::spawn(*sig, *msg, parity, t, count.cloned());
+            return (witness, Some(pending));
+        }
     }
     #[cfg(not(feature = "parallel"))]
     let _ = (defer, t, count);
@@ -6985,6 +7002,23 @@ pub(crate) fn collect_bitwise_from_ecrec(ops: &[ecrec::EcrecOperation]) -> Vec<B
         let w = &op.witness;
         if op.words {
             out.extend(super::ecrec_w::extra_bitwise_ops(op));
+        }
+        if w.nqr {
+            // An r that is no curve x: only the two curve relations' bytes and
+            // carries are checked (at `OK + NQR`).
+            for bytes in [&w.y_r, &w.x2, &w.q0] {
+                out.extend(bytes.iter().map(|&b| is_byte_op(b)));
+            }
+            out.extend(w.q1.iter().map(|&b| is_byte_op(b)));
+            for (carries, offset) in [
+                (&w.c0, ecsm::CARRY_OFFSET_X2),
+                (&w.c1, ecsm::CARRY_OFFSET_YG),
+            ] {
+                for c in carries.iter().take(63) {
+                    out.push(is_half_op((c + offset) as u16));
+                }
+            }
+            continue;
         }
         if !w.ok {
             continue;

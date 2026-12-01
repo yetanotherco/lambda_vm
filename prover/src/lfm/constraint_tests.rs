@@ -388,8 +388,13 @@ const DESIGN_INSTR: &[(&str, usize)] = &[
     ("IS_WH", 42),
     ("ECSM", 19_264),
     ("ECDAS", 22_718),
-    // The ECDSA-recovery table: the emitter's count, as measured.
-    ("ECREC", 43_231),
+    // The ECDSA-recovery table: the emitter's count, as measured. 43_231 →
+    // 43_493: the zero hash and equal chain points became computed rows (two
+    // flags, 129 constraints). 43_493 → 43_742: the two proven "no key"
+    // answers (two flags, 41 constraints, the curve relations' sign switches).
+    // 43_742 → 43_746: `INF` a bit and only on a computed row without `Z0`.
+    // 43_746 → 43_747: `OK·NQR`.
+    ("ECREC", 43_747),
     // main's new receiver AIR for the `hint` ecall; 418 → 419 when its syscall
     // number moved from `-31` to `-32` (#984), a constant in its Ecall receive.
     ("HINT", 419),

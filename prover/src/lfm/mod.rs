@@ -273,7 +273,7 @@ mod tree_plan_property_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod two_card_levels_tests;
 #[cfg(test)]
-mod whir_air_tests;
+pub(crate) mod whir_air_tests;
 #[cfg(test)]
 mod whir_b3_tests;
 #[cfg(test)]

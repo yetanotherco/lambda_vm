@@ -7,7 +7,9 @@
 
 use crate::*;
 use k256::elliptic_curve::ops::{Invert, Reduce};
+use k256::elliptic_curve::point::DecompressPoint;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
+use k256::elliptic_curve::PrimeField;
 use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, U256};
 
 /// `p`'s affine coordinates, big-endian (`p` is not the identity).
@@ -282,6 +284,92 @@ fn the_provider_answers_as_ethrex_on_every_edge() {
     }
 }
 
+/// The signing payload of a plain transfer, encoded by hand (not decoded by
+/// ethrex): the EIP-1559 type byte 0x02, then the RLP list [chain id 1, nonce
+/// 0, tip 1 gwei, fee cap 30 gwei, gas 21,000, to 0x11…11, value 1 ether, no
+/// data, no access list]. The sender is not part of it.
+const TRANSFER_PAYLOAD: [u8; 50] = [
+    0x02, 0xf0, 0x01, 0x80, 0x84, 0x3b, 0x9a, 0xca, 0x00, 0x85, 0x06, 0xfc, 0x23, 0xac, 0x00, 0x82,
+    0x52, 0x08, 0x94, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+    0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x88, 0x0d, 0xe0, 0xb6, 0xb3, 0xa7, 0x64, 0x00, 0x00,
+    0x80, 0xc0,
+];
+
+/// ★ A sender who picks its key from the transaction hash: with the hash `z`
+/// fixed by the payload and a nonce `k` (R = k·G, r = R.x), the key
+/// `d = −2·z·r⁻¹` makes `s = k⁻¹·(z + r·d) = −z·k⁻¹`, so `u2·R = −z·r⁻¹·G =
+/// u1·G`: the recovery's two scalar multiples are the same point, and the key is
+/// its double. The signature is an ordinary low-s signature by `d`: the
+/// transaction path (`recover_signer`, which `Transaction::sender` calls on the
+/// payload's hash, and which refuses a high `s` first) recovers `d`'s address,
+/// and so does k256's ECDSA recovery. An ECREC call that can only finish with a
+/// chord has no answer for it.
+#[test]
+fn a_transfer_signed_by_the_doubling_key_recovers_its_sender() {
+    use k256::elliptic_curve::scalar::IsHigh;
+    let msg = keccak_hash(TRANSFER_PAYLOAD);
+    let z = <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(msg));
+    let kk = Scalar::from(0x5eed_0bad_c0de_0001_u64);
+    let (rx, ry) = affine_be(&(ProjectivePoint::GENERATOR * kk).to_affine());
+    let r = <Scalar as Reduce<U256>>::reduce_bytes(&rx.into());
+    assert_eq!(r.to_bytes()[..], rx[..], "R.x is below N");
+    let w = r.invert_vartime().expect("r is nonzero");
+    let d = -(z + z) * w;
+    assert!(!bool::from(d.is_zero()), "a key");
+    let mut s = kk.invert_vartime().expect("k is nonzero") * (z + r * d);
+    assert_eq!(s, -(z * kk.invert_vartime().unwrap()), "s = −z/k");
+    let mut recid = ry[31] & 1;
+    if bool::from(s.is_high()) {
+        s = -s;
+        recid ^= 1;
+    }
+    let mut sig = [0u8; 65];
+    sig[..32].copy_from_slice(&r.to_bytes());
+    sig[32..64].copy_from_slice(&s.to_bytes());
+    sig[64] = recid;
+    let sig64: [u8; 64] = sig[..64].try_into().unwrap();
+
+    // The key the signer holds, and its address.
+    let key = (ProjectivePoint::GENERATOR * d).to_affine();
+    let key_hash = keccak_hash(&key.to_encoded_point(false).as_bytes()[1..65]);
+    let sender = LambdaVmEcsmCrypto
+        .recover_signer(&sig, &msg)
+        .expect("the transaction path accepts the signature");
+    assert_eq!(
+        sender.as_bytes(),
+        &key_hash[12..],
+        "the sender is d's address"
+    );
+    assert_eq!(k256_ecdsa_recovery(&sig64, recid, &msg), Some(key_hash));
+    assert_eq!(both(&sig64, recid, &msg), [Ok(key_hash), Ok(key_hash)]);
+
+    // The two scalar multiples the recovery adds are one point.
+    let r_point = Option::<AffinePoint>::from(AffinePoint::decompress(
+        &FieldBytes::from(rx),
+        (recid & 1).into(),
+    ))
+    .expect("R");
+    let a = (ProjectivePoint::GENERATOR * -(z * w)).to_affine();
+    let b = (ProjectivePoint::from(r_point) * (s * w)).to_affine();
+    assert_eq!(a, b, "u1·G = u2·R");
+    assert_eq!(
+        (ProjectivePoint::from(a) + ProjectivePoint::from(b)).to_affine(),
+        key,
+        "the key is their double"
+    );
+    println!(
+        "DOUBLING-KEY TRANSFER: z {} r {} s {} recid {recid}",
+        hex(&msg),
+        hex(&r.to_bytes()),
+        hex(&s.to_bytes())
+    );
+}
+
+/// Lower-case hex digits of `bytes`.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// go-ethereum's ECRECOVER precompile vectors, copied verbatim (name, input,
 /// expected output) from `core/vm/testdata/precompiles/ecRecover.json` in
 /// github.com/ethereum/go-ethereum, as last changed by commit
@@ -466,4 +554,42 @@ fn the_provider_answers_as_k256_ecdsa_recovery() {
         recovered > checked / 4,
         "the comparison covers recovered keys"
     );
+}
+
+/// The guest's range check on `r` and `s` before its ECREC call is k256's
+/// (`Scalar::from_repr` and nonzero), so a call's "no key" never stands for a
+/// signature the software path calls invalid: on 0, 1, N − 1, N, N + 1,
+/// 2^256 − 1 and random values.
+#[test]
+fn the_range_check_is_the_software_paths() {
+    let mut state = 0x51ED_2701_A3B4_C5D6u64;
+    let mut next = move || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+    let n = crate::ecrecover::ORDER_BE;
+    let mut values: Vec<[u8; 32]> = vec![[0; 32], [0xFF; 32], n];
+    let mut one = [0u8; 32];
+    one[31] = 1;
+    values.push(one);
+    values.push((-Scalar::ONE).to_bytes().into());
+    let mut n_plus_1 = n;
+    n_plus_1[31] += 1;
+    values.push(n_plus_1);
+    for _ in 0..200 {
+        let mut v = [0u8; 32];
+        for chunk in v.chunks_mut(8) {
+            chunk.copy_from_slice(&next().to_le_bytes());
+        }
+        values.push(v);
+        v[..16].copy_from_slice(&n[..16]);
+        values.push(v);
+    }
+    for v in values {
+        let k256 = Option::<Scalar>::from(Scalar::from_repr(v.into()))
+            .is_some_and(|s| !bool::from(s.is_zero()));
+        assert_eq!(crate::ecrecover::scalar_in_range(&v), k256, "{}", hex(&v));
+    }
 }

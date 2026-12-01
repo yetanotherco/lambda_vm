@@ -4,22 +4,27 @@
 //! The call takes a signature `(r, s)`, a message hash `z` (all 32-byte big-endian,
 //! as Ethereum carries them) and the parity of `R`'s `y`, and returns the public key
 //! `Q = r⁻¹·(s·R − z·G) = u1·G + u2·R` with `u1 = −z·r⁻¹`, `u2 = s·r⁻¹ (mod N)`, or
-//! *bails*: it reports that it computed nothing and the guest recovers the key in
-//! software. A bail is always sound (the guest's software path decides), so the chip
-//! only has to prove the key when it reports one. The honest executor bails exactly
-//! when the chip cannot represent the answer:
+//! answers that no key exists, or *bails*: it reports that it computed nothing and
+//! the guest recovers the key in software. A bail is always sound (the guest's
+//! software path decides), so the chip only has to prove the answers it gives: a
+//! key (status 0) or "no key" (status 2), in two cases:
 //!
-//! - `r` or `s` is not in `[1, N)`;
-//! - `r` is not the x-coordinate of a curve point (`r³ + 7` has no square root);
-//! - `u1 = 0` (`z ≡ 0 mod N`), which the first chain cannot take as a scalar;
-//! - `x(u1·G) = x(u2·R)`, where the final chord addition is undefined (this covers
-//!   `Q` at infinity).
+//! - `r` is not the x-coordinate of a curve point: the row proves that
+//!   `−(r³ + 7)` is a square, which it is exactly when `r³ + 7` is not (p is 3
+//!   mod 4, so −1 is not a square, and `r³ + 7` is never 0: the group has odd
+//!   order);
+//! - `u1·G = −u2·R`: the key is the point at infinity.
+//!
+//! The honest executor bails (status 1) exactly when `r` or `s` is not in
+//! `[1, N)`.
 //!
 //! The chip proves the key as two scalar multiplications through the ECSM machinery's
 //! `Ecdas` chains (`A = u1·G` keyed at the call's timestamp `T`, `B = u2·R` at
-//! `T + 1`) and one ECDAS addition row `Q = A + B` at `T + 2`, plus the scalar
+//! `T + 1`) and one ECDAS row at `T + 2` that finishes `Q = A + B`, plus the scalar
 //! arithmetic mod `N` that turns `(r, s, z)` into `(u1, u2)` and the decompression
-//! of `R`.
+//! of `R`. The finishing row is a chord when `xA ≠ xB` and a doubling of `A` when
+//! `A = B`. When `u1 = 0` (`z ≡ 0 mod N`) there is no first chain and no finishing
+//! row: the key is `B`.
 
 use k256::elliptic_curve::PrimeField;
 use k256::elliptic_curve::ops::Reduce;
@@ -38,23 +43,39 @@ use crate::{B, EcdasStep, P_BYTES, R_BYTES, n, p, to_le_32};
 pub const ECREC_STATUS_KEY: u8 = 0;
 /// Status the call writes when it bailed (the key bytes are zero).
 pub const ECREC_STATUS_BAIL: u8 = 1;
+/// Status the call writes when no key exists (the key bytes are zero): `r` is
+/// no curve point's x, or `u1·G = −u2·R`. Proven, as the key is.
+pub const ECREC_STATUS_NO_KEY: u8 = 2;
 
 /// The values one non-bailing recovery uses.
 struct Recovered {
     /// `r⁻¹ mod N`
     w: BigUint,
-    /// `u1 = −z·w mod N`, in `[1, N)`
+    /// `u1 = −z·w mod N`, in `[0, N)`
     u1: BigUint,
     /// `u2 = s·w mod N`, in `[1, N)`
     u2: BigUint,
     /// `R = (r, y)` with the requested parity
     r_point: AffinePoint,
-    /// `u1·G`
-    a: AffinePoint,
+    /// `u1·G`, or `None` when `u1 = 0` (no first chain; the key is `B`)
+    a: Option<AffinePoint>,
+    /// `A = B`: the key is `A`'s double (the finishing row doubles)
+    dbl: bool,
     /// `u2·R`
     b: AffinePoint,
-    /// `A + B`
-    q: AffinePoint,
+    /// `A + B`, or `None` when `A = −B` (the point at infinity: no key)
+    q: Option<AffinePoint>,
+}
+
+/// What a call answers, before its witness is built.
+enum Answer {
+    /// The key (`rec.q` is `Some`), or no key because `A = −B` (`rec.q` is
+    /// `None`): both chains run.
+    Chains(Box<Recovered>),
+    /// No key: `r` is no curve point's x, so there is no `R`.
+    NotAnX,
+    /// Nothing computed: `r` or `s` is not in `[1, N)`.
+    Bail,
 }
 
 fn affine(p: &k256::AffinePoint) -> Option<AffinePoint> {
@@ -69,35 +90,55 @@ fn scalar_big(s: &k256::Scalar) -> BigUint {
     BigUint::from_bytes_be(&s.to_bytes())
 }
 
-/// The recovery, or `None` where the call bails (see the module documentation).
-fn recover(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Option<Recovered> {
+/// The call's answer (see the module documentation).
+fn answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Answer {
     let mut r_be = [0u8; 32];
     let mut s_be = [0u8; 32];
     r_be.copy_from_slice(&sig_be[..32]);
     s_be.copy_from_slice(&sig_be[32..]);
-    let r = Option::<k256::Scalar>::from(k256::Scalar::from_repr(r_be.into()))?;
-    let s = Option::<k256::Scalar>::from(k256::Scalar::from_repr(s_be.into()))?;
-    if bool::from(r.is_zero()) || bool::from(s.is_zero()) {
-        return None;
-    }
+    let scalar = |be: [u8; 32]| {
+        Option::<k256::Scalar>::from(k256::Scalar::from_repr(be.into()))
+            .filter(|v| !bool::from(v.is_zero()))
+    };
+    let (Some(r), Some(s)) = (scalar(r_be), scalar(s_be)) else {
+        return Answer::Bail;
+    };
     // r < N < p, so r is a canonical x; the parity selects the root.
-    let r_point = Option::<k256::AffinePoint>::from(k256::AffinePoint::decompress(
+    let Some(r_point) = Option::<k256::AffinePoint>::from(k256::AffinePoint::decompress(
         &r_be.into(),
         (parity & 1).into(),
-    ))?;
+    )) else {
+        return Answer::NotAnX;
+    };
+    match recover(r, s, msg_be, &r_point) {
+        Some(rec) => Answer::Chains(Box::new(rec)),
+        None => Answer::Bail,
+    }
+}
+
+/// The chains' values for `r`, `s` in `[1, N)` and `R` the curve point with
+/// x = r; `None` only if an affine conversion fails, which no such input makes.
+fn recover(
+    r: k256::Scalar,
+    s: k256::Scalar,
+    msg_be: &[u8; 32],
+    r_point: &k256::AffinePoint,
+) -> Option<Recovered> {
+    let r_point = *r_point;
     let z = <k256::Scalar as Reduce<k256::U256>>::reduce_bytes(&(*msg_be).into());
     let w = Option::<k256::Scalar>::from(r.invert())?;
     let u1 = -(z * w);
     let u2 = s * w;
-    if bool::from(u1.is_zero()) {
-        return None;
-    }
-    let a = (k256::ProjectivePoint::GENERATOR * u1).to_affine();
-    let b = (k256::ProjectivePoint::from(r_point) * u2).to_affine();
-    let (a, b) = (affine(&a)?, affine(&b)?);
-    if a.x == b.x {
-        return None;
-    }
+    // u2 is nonzero (s and w are) and R has order N, so B is a point.
+    let b = affine(&(k256::ProjectivePoint::from(r_point) * u2).to_affine())?;
+    let (a, dbl) = if bool::from(u1.is_zero()) {
+        (None, false)
+    } else {
+        let a = affine(&(k256::ProjectivePoint::GENERATOR * u1).to_affine())?;
+        // A = B doubles; A = −B (same x, the other y) has no key, `q` below.
+        let dbl = a.x == b.x && a.y == b.y;
+        (Some(a), dbl)
+    };
     let q = (k256::ProjectivePoint::from(r_point) * u2 + k256::ProjectivePoint::GENERATOR * u1)
         .to_affine();
     Some(Recovered {
@@ -106,8 +147,9 @@ fn recover(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Option<Recovered
         u2: scalar_big(&u2),
         r_point: affine(&r_point)?,
         a,
+        dbl,
         b,
-        q: affine(&q)?,
+        q: affine(&q),
     })
 }
 
@@ -118,12 +160,59 @@ fn be32(v: &BigUint) -> [u8; 32] {
     out
 }
 
-/// The executor's entry point: the key `(Q.x, Q.y)` as 32-byte big-endian
-/// coordinates, or `None` where the call bails. `parity` is the requested parity of
-/// `R`'s y (the recovery id's low bit).
+/// What the call writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EcrecAnswer {
+    /// Status 0: the key `(Q.x, Q.y)`, 32-byte big-endian coordinates.
+    Key([u8; 32], [u8; 32]),
+    /// Status 2: no key exists.
+    NoKey,
+    /// Status 1: nothing computed.
+    Bail,
+}
+
+impl EcrecAnswer {
+    /// The status byte the call writes.
+    pub fn status(&self) -> u8 {
+        match self {
+            Self::Key(..) => ECREC_STATUS_KEY,
+            Self::NoKey => ECREC_STATUS_NO_KEY,
+            Self::Bail => ECREC_STATUS_BAIL,
+        }
+    }
+}
+
+/// The executor's entry point: what the call writes. `parity` is the requested
+/// parity of `R`'s y (the recovery id's low bit).
+pub fn ecrec_answer(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> EcrecAnswer {
+    ecrec_answer_and_chains(sig_be, msg_be, parity).0
+}
+
+/// [`ecrec_answer`], and whether the call's witness runs the two chains: on a
+/// key, and on no key because `A = −B`. An `r` that is no curve point's x and
+/// a bail run none.
+pub fn ecrec_answer_and_chains(
+    sig_be: &[u8; 64],
+    msg_be: &[u8; 32],
+    parity: u8,
+) -> (EcrecAnswer, bool) {
+    match answer(sig_be, msg_be, parity) {
+        Answer::Chains(rec) => match &rec.q {
+            Some(q) => (EcrecAnswer::Key(be32(&q.x), be32(&q.y)), true),
+            None => (EcrecAnswer::NoKey, true),
+        },
+        Answer::NotAnX => (EcrecAnswer::NoKey, false),
+        Answer::Bail => (EcrecAnswer::Bail, false),
+    }
+}
+
+/// The key `(Q.x, Q.y)` as 32-byte big-endian coordinates, or `None` where the
+/// call answers no key or bails.
 pub fn ecrecover(sig_be: &[u8; 64], msg_be: &[u8; 32], parity: u8) -> Option<([u8; 32], [u8; 32])> {
-    let rec = recover(sig_be, msg_be, parity)?;
-    Some((be32(&rec.q.x), be32(&rec.q.y)))
+    match ecrec_answer(sig_be, msg_be, parity) {
+        EcrecAnswer::Key(x, y) => Some((x, y)),
+        EcrecAnswer::NoKey | EcrecAnswer::Bail => None,
+    }
 }
 
 /// Full ECREC-chip witness for one call (one ECREC row) plus its ECDAS rows.
@@ -137,8 +226,22 @@ pub struct EcrecWitness {
     pub z: [u8; 32],
     /// The requested parity of `R`'s y.
     pub parity: u8,
-    /// Whether the call computed the key (status 0) or bailed (status 1).
+    /// Whether the row computed the scalars and the chains (the `OK` column):
+    /// the key (status 0), or no key because `A = −B` (`inf`, status 2).
     pub ok: bool,
+    /// `u1 = 0` (`z ≡ 0 mod N`): no first chain and no finishing row; the key
+    /// is the second chain's point. Only on a computed row.
+    pub z0: bool,
+    /// `A = B`: the finishing row doubles `A`. Only on a computed row, never
+    /// with `z0`.
+    pub dbl: bool,
+    /// `A = −B`: no key (status 2), no finishing row. Only on a computed row,
+    /// never with `z0` or `dbl`.
+    pub inf: bool,
+    /// `r` is no curve point's x: no key (status 2). Not a computed row: only
+    /// the inputs and the two curve relations proving `−(r³ + 7)` a square are
+    /// set (`y_r` its root `t`, `x2 = −r² mod p`, `q0`, `c0`, `q1`, `c1`).
+    pub nqr: bool,
     /// `w = r⁻¹ mod N`; `r·w − 1 − qw·N = 0`.
     pub w: [u8; 32],
     pub qw: [u8; 32],
@@ -151,7 +254,8 @@ pub struct EcrecWitness {
     pub u2: [u8; 32],
     pub qu: [u8; 32],
     pub cu: [i64; 64],
-    /// Positions of the most significant set bits of `u1` and `u2`.
+    /// Positions of the most significant set bits of `u1` and `u2` (`len1` is 0
+    /// when `u1` is).
     pub len1: u8,
     pub len2: u8,
     /// `(v − N) mod 2^256` for the four `< N` checks.
@@ -159,7 +263,8 @@ pub struct EcrecWitness {
     pub s_sub_n: [u8; 32],
     pub u1_sub_n: [u8; 32],
     pub u2_sub_n: [u8; 32],
-    /// `R`'s y and the curve relations on `(r, y_R)`, as in ECSM.
+    /// `R`'s y and the curve relations on `(r, y_R)`, as in ECSM (under `nqr`:
+    /// `t² ≡ −(r³ + 7)`, with `x2 ≡ −r²` and the constant `+7`).
     pub y_r: [u8; 32],
     pub x2: [u8; 32],
     pub q0: [u8; 32],
@@ -169,20 +274,21 @@ pub struct EcrecWitness {
     pub y_r_sub_p: [u8; 32],
     /// `y_R[0] = 2·h + parity`.
     pub h: u8,
-    /// The two chains' results `A = u1·G`, `B = u2·R`.
+    /// The two chains' results `A = u1·G`, `B = u2·R` (`A` zero when `u1` is).
     pub x_a: [u8; 32],
     pub y_a: [u8; 32],
     pub x_b: [u8; 32],
     pub y_b: [u8; 32],
     pub x_a_sub_p: [u8; 32],
     pub x_b_sub_p: [u8; 32],
-    /// The key `Q = A + B`.
+    /// The key `Q = A + B` (`B` when `u1 = 0`, `2·A` when `A = B`).
     pub x_q: [u8; 32],
     pub y_q: [u8; 32],
     pub x_q_sub_p: [u8; 32],
     pub y_q_sub_p: [u8; 32],
-    /// ECDAS rows: the first chain (timestamp `T`), the second (`T + 1`), the final
-    /// addition (`T + 2`).
+    /// ECDAS rows: the first chain (timestamp `T`, none when `u1 = 0`), the second
+    /// (`T + 1`), the finishing row (`T + 2`: a chord, or a doubling when `A = B`;
+    /// none when `u1 = 0`).
     pub chain1: Vec<EcdasStep>,
     pub chain2: Vec<EcdasStep>,
     pub add: Option<EcdasStep>,
@@ -196,6 +302,10 @@ impl EcrecWitness {
             z,
             parity,
             ok: false,
+            z0: false,
+            dbl: false,
+            inf: false,
+            nqr: false,
             w: [0; 32],
             qw: [0; 32],
             cw: [0; 64],
@@ -243,9 +353,16 @@ impl EcrecWitness {
         Self::bail(r, s, z, parity & 1)
     }
 
+    /// The finishing row is a chord: a computed row with `xA ≠ xB` and `u1 ≠ 0`.
+    pub fn chord(&self) -> bool {
+        self.ok && !self.z0 && !self.dbl && !self.inf
+    }
+
     /// The status byte the call writes.
     pub fn status(&self) -> u8 {
-        if self.ok {
+        if self.inf || self.nqr {
+            ECREC_STATUS_NO_KEY
+        } else if self.ok {
             ECREC_STATUS_KEY
         } else {
             ECREC_STATUS_BAIL
@@ -330,6 +447,50 @@ pub fn ecdas_add_step(
     ))
 }
 
+/// The witness of a call whose `r` is no curve point's x: the inputs, and the two
+/// curve relations with the signs that prove `t² ≡ −(r³ + 7) (mod p)`:
+/// `r² + x2 − q0·p = 0` (so `x2 ≡ −r²`) and `t² + p² − r·x2 + 7 − q1·p = 0`.
+fn not_an_x_witness(r: [u8; 32], s: [u8; 32], z: [u8; 32], parity: u8) -> EcrecWitness {
+    let pp = p();
+    let rv = BigUint::from_bytes_le(&r);
+    let x_sq = &rv * &rv;
+    let x2 = (&pp - &x_sq % &pp) % &pp;
+    let (q0, c0) = product_relation("x2 of no x", &rv, &rv, &x2, 1, &pp);
+    let neg_rhs = (&pp - (&rv * &x_sq + B) % &pp) % &pp;
+    let t = neg_rhs.modpow(&((&pp + BigUint::from(1u8)) >> 2u32), &pp);
+    assert_eq!(
+        &t * &t % &pp,
+        neg_rhs,
+        "ECREC witness: −(r³ + 7) is a square when r³ + 7 is not"
+    );
+    let p_signed = BigInt::from(pp.clone());
+    let num = BigInt::from(&t * &t) - BigInt::from(&rv * &x2) + BigInt::from(B);
+    let q1 = shifted_quotient("ecrec yR of no x", &num, &p_signed, &p_signed);
+    let q1_b = to_le_33("ecrec yR of no x", &q1);
+    let (te, pe, x2e, re, q1e) = (
+        ext64(&to_le_32(&t)),
+        ext64(&P_BYTES),
+        ext64(&to_le_32(&x2)),
+        ext64(&r),
+        ext64(&q1_b),
+    );
+    let mut terms = [0i128; 64];
+    for (i, term) in terms.iter_mut().enumerate() {
+        *term = conv(&te, &te, i) + conv(&pe, &pe, i) - conv(&x2e, &re, i) - conv(&q1e, &pe, i);
+    }
+    terms[0] += i128::from(B);
+    let c1 = limb_carries("ecrec yR of no x", &terms);
+    let mut w = EcrecWitness::bail(r, s, z, parity);
+    w.nqr = true;
+    w.y_r = to_le_32(&t);
+    w.x2 = to_le_32(&x2);
+    w.q0 = q0;
+    w.c0 = c0;
+    w.q1 = q1_b;
+    w.c1 = c1;
+    w
+}
+
 /// Little-endian limbs of a big-endian 32-byte value.
 fn le_of_be(be: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
@@ -406,8 +567,10 @@ fn compute_ecrec_witness_in(
     let r_le = le_of_be(&sig_be[..32]);
     let s_le = le_of_be(&sig_be[32..]);
     let z_le = le_of_be(msg_be);
-    let Some(rec) = recover(sig_be, msg_be, parity) else {
-        return EcrecWitness::bail(r_le, s_le, z_le, parity);
+    let rec = match answer(sig_be, msg_be, parity) {
+        Answer::Chains(rec) => *rec,
+        Answer::NotAnX => return not_an_x_witness(r_le, s_le, z_le, parity),
+        Answer::Bail => return EcrecWitness::bail(r_le, s_le, z_le, parity),
     };
     let (nn, pp_big) = (n(), p());
     let r = BigUint::from_bytes_le(&r_le);
@@ -456,42 +619,60 @@ fn compute_ecrec_witness_in(
     let g = affine(&k256::AffinePoint::GENERATOR).expect("G is not the identity");
     let u1_le = to_le_32(&rec.u1);
     let u2_le = to_le_32(&rec.u2);
-    let chain1 = witness_for_point_in(&rec.u1, &g, &u1_le, parallel);
+    let chain1 = rec.a.as_ref().map(|a| {
+        let chain = witness_for_point_in(&rec.u1, &g, &u1_le, parallel);
+        assert_eq!(
+            (chain.x_r, chain.y_r),
+            (to_le_32(&a.x), to_le_32(&a.y)),
+            "the first chain ends at u1·G"
+        );
+        chain.steps
+    });
     let chain2 = witness_for_point_in(&rec.u2, rp, &u2_le, parallel);
-    assert_eq!(
-        (chain1.x_r, chain1.y_r),
-        (to_le_32(&rec.a.x), to_le_32(&rec.a.y)),
-        "the first chain ends at u1·G"
-    );
     assert_eq!(
         (chain2.x_r, chain2.y_r),
         (to_le_32(&rec.b.x), to_le_32(&rec.b.y)),
         "the second chain ends at u2·R"
     );
 
-    // --- the final addition, one ECDAS add row ---
-    let (a, b, q) = (&rec.a, &rec.b, &rec.q);
-    let lambda = {
-        let dy = (&pp_big + &b.y - &a.y) % &pp_big;
-        let dx = (&pp_big + &b.x - &a.x) % &pp_big;
-        let inv = dx.modpow(&(&pp_big - BigUint::from(2u8)), &pp_big);
-        dy * inv % &pp_big
+    // --- the finishing row: a chord A + B, or the tangent at A when A = B;
+    // none under A = −B (no key) ---
+    let zero = AffinePoint {
+        x: BigUint::from(0u8),
+        y: BigUint::from(0u8),
     };
-    let add = build_step(
-        &StepPts {
-            a: a.clone(),
-            g: b.clone(),
-            round: 0,
-            op: 1,
-            next_op: 0,
-            r: q.clone(),
-            lambda,
-        },
-        &p_signed,
-        &BigInt::from(BigUint::from_bytes_le(&R_BYTES)),
-        &ext64(&R_BYTES),
-        &p_ext,
-    );
+    let inf = rec.q.is_none();
+    let (b, q) = (&rec.b, rec.q.as_ref().unwrap_or(&zero));
+    let add = rec.a.as_ref().filter(|_| !inf).map(|a| {
+        let (num, den) = if rec.dbl {
+            (
+                BigUint::from(3u8) * &a.x * &a.x % &pp_big,
+                BigUint::from(2u8) * &a.y % &pp_big,
+            )
+        } else {
+            (
+                (&pp_big + &b.y - &a.y) % &pp_big,
+                (&pp_big + &b.x - &a.x) % &pp_big,
+            )
+        };
+        let lambda = num * den.modpow(&(&pp_big - BigUint::from(2u8)), &pp_big) % &pp_big;
+        build_step(
+            &StepPts {
+                a: a.clone(),
+                g: b.clone(),
+                round: 0,
+                op: u8::from(!rec.dbl),
+                next_op: 0,
+                r: q.clone(),
+                lambda,
+            },
+            &p_signed,
+            &BigInt::from(BigUint::from_bytes_le(&R_BYTES)),
+            &ext64(&R_BYTES),
+            &p_ext,
+        )
+    });
+    let a = rec.a.as_ref().unwrap_or(&zero);
 
     EcrecWitness {
         r: r_le,
@@ -499,6 +680,10 @@ fn compute_ecrec_witness_in(
         z: z_le,
         parity: parity & 1,
         ok: true,
+        z0: rec.a.is_none(),
+        dbl: rec.dbl,
+        inf,
+        nqr: false,
         w: to_le_32(&rec.w),
         qw,
         cw,
@@ -508,7 +693,7 @@ fn compute_ecrec_witness_in(
         u2: u2_le,
         qu,
         cu,
-        len1: msb_position(&rec.u1) as u8,
+        len1: rec.a.as_ref().map_or(0, |_| msb_position(&rec.u1) as u8),
         len2: msb_position(&rec.u2) as u8,
         r_sub_n: sub_mod_2_256(&r, &nn),
         s_sub_n: sub_mod_2_256(&s, &nn),
@@ -532,8 +717,8 @@ fn compute_ecrec_witness_in(
         y_q: to_le_32(&q.y),
         x_q_sub_p: sub_mod_2_256(&q.x, &pp_big),
         y_q_sub_p: sub_mod_2_256(&q.y, &pp_big),
-        chain1: chain1.steps,
+        chain1: chain1.unwrap_or_default(),
         chain2: chain2.steps,
-        add: Some(add),
+        add,
     }
 }

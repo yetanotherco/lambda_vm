@@ -1166,9 +1166,10 @@ impl Instruction {
                         // and the status doubleword; x11 = addr of the signature r ‖ s
                         // (64 bytes, big-endian each); x12 = addr of the message hash
                         // (32 bytes big-endian); x13 = the parity of R's y (0 or 1).
-                        // Status 0: the key. Status 1: the call bailed (the key bytes are
-                        // zero) and the guest recovers the key itself; see
-                        // `ecsm::ecrec` for exactly when.
+                        // Status 0: the key. Status 2: no key exists (the key bytes are
+                        // zero). Status 1: the call bailed (the key bytes are zero) and
+                        // the guest recovers the key itself; see `ecsm::ecrec` for
+                        // exactly when.
                         let addr_out = registers.read(10)?;
                         let addr_sig = registers.read(11)?;
                         let addr_msg = registers.read(12)?;
@@ -1213,16 +1214,18 @@ impl Instruction {
                                 .copy_from_slice(&dw.to_le_bytes());
                         }
                         let mut out = [0u8; ECREC_OUT_BYTES as usize];
-                        let key = ecsm::ecrecover(&sig, &msg, parity as u8);
+                        let answer = ecsm::ecrec_answer(&sig, &msg, parity as u8);
                         #[cfg(test)]
-                        let key = key.filter(|_| !ECREC_ALWAYS_BAILS.with(std::cell::Cell::get));
-                        match key {
-                            Some((x, y)) => {
-                                out[..32].copy_from_slice(&x);
-                                out[32..64].copy_from_slice(&y);
-                            }
-                            None => out[64] = ecsm::ECREC_STATUS_BAIL,
+                        let answer = if ECREC_ALWAYS_BAILS.with(std::cell::Cell::get) {
+                            ecsm::EcrecAnswer::Bail
+                        } else {
+                            answer
+                        };
+                        if let ecsm::EcrecAnswer::Key(x, y) = answer {
+                            out[..32].copy_from_slice(&x);
+                            out[32..64].copy_from_slice(&y);
                         }
+                        out[64] = answer.status();
                         for i in 0..9u64 {
                             let mut dw = [0u8; 8];
                             dw.copy_from_slice(&out[8 * i as usize..8 * i as usize + 8]);

@@ -18,39 +18,72 @@ use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, U256};
 /// hash through `self.keccak256`, which uses the keccak256 call on riscv64
 /// instead of always falling back to software.
 ///
-/// On riscv64 one ECREC call recovers the key. When it bails (an invalid
-/// signature, one of the rare inputs its chains cannot represent, or any call
-/// the prover chooses to bail on: a bail is not proven), [`software_ecrecover`]
-/// decides. A bail is never returned as an error.
+/// On riscv64, `r` and `s` outside `[1, N)` are `InvalidSignature` before any
+/// call, as [`software_ecrecover`] decides them; then one ECREC call recovers
+/// the key, or proves that none exists (`RecoveryFailed`, what the software
+/// path answers there: `r` no curve point's x, or the key at infinity). When it
+/// bails (any call the prover chooses to bail on: a bail is not proven),
+/// [`software_ecrecover`] decides. A bail is never returned as an error.
 ///
 /// The software path makes no VM call: no HINT and no ECSM call, which the word
 /// memory format does not prove, so a signature the ECREC call bails on never
-/// makes a block unprovable under it. The honest ECREC call bails on `r` or `s`
-/// outside `[1, N)` and on an `r` that is no curve point's x, which the software
-/// path refuses before any scalar multiplication, and on `z ≡ 0 (mod N)` and
-/// `x(u1·G) = x(u2·R)`, which cost it one two-term scalar multiplication (about
-/// 1.64 M guest cycles).
+/// makes a block unprovable under it. The honest ECREC call answers every
+/// signature with `r` and `s` in range: a key, or proven "no key".
 pub(crate) fn recover_key(
     sig: &[u8; 64],
     recid: u8,
     msg: &[u8; 32],
 ) -> Result<[u8; 64], CryptoError> {
     #[cfg(target_arch = "riscv64")]
-    if let Some(pk) = ecrec_call(sig, recid, msg) {
-        return Ok(pk);
+    {
+        if !scalar_in_range(&sig[..32]) || !scalar_in_range(&sig[32..]) {
+            return Err(CryptoError::InvalidSignature);
+        }
+        match ecrec_call(sig, recid, msg) {
+            EcrecCall::Key(pk) => return Ok(pk),
+            EcrecCall::NoKey => return Err(CryptoError::RecoveryFailed),
+            EcrecCall::Bailed => {}
+        }
     }
     software_ecrecover(sig, recid, msg)
 }
 
-/// The key from the ECREC precompile, or `None` when the call bailed (status 1).
+/// secp256k1's group order N, big-endian.
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) const ORDER_BE: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
+
+/// A 32-byte big-endian value in `[1, N)`: what `Scalar::from_repr` accepts and
+/// is not zero, the software path's test for `r` and `s`.
+#[cfg(any(target_arch = "riscv64", test))]
+pub(crate) fn scalar_in_range(be: &[u8]) -> bool {
+    be.iter().any(|&b| b != 0) && be < &ORDER_BE[..]
+}
+
+/// What the ECREC call answered.
+#[cfg(target_arch = "riscv64")]
+enum EcrecCall {
+    /// Status 0: the key, proven.
+    Key([u8; 64]),
+    /// Status 2: no key exists, proven.
+    NoKey,
+    /// Any other status (1, a bail): nothing proven, recompute in software.
+    Bailed,
+}
+
+/// The ECREC precompile's answer: the key (status 0), no key (status 2), or a
+/// bail (any other status).
 ///
-/// `None` means "recompute in software", never "invalid signature": nothing proves
+/// A bail means "recompute in software", never "invalid signature": nothing proves
 /// a bail, so a prover may bail on a valid signature, and only the software path
-/// (which the caller runs on `None`) may decide that a signature is invalid.
+/// (which the caller runs on a bail) may decide on it.
 ///
 /// A status-0 answer is proven by the ECREC chip: `Q = u1·G + u2·R` with `u1`, `u2`
 /// the scalars of `(r, s, z)` mod N and `R` the curve point with x = r and the
-/// requested parity. A bail proves nothing and changes nothing: the caller recovers
+/// requested parity. A status-2 answer is proven too: `r` is no curve point's x,
+/// or `u1·G = −u2·R`. A bail proves nothing and changes nothing: the caller recovers
 /// the key in software exactly as it does without the precompile, so a prover that
 /// bails on a valid signature only costs the guest cycles. The call reads the
 /// signature and hash in place (big-endian, the precompile's encoding) and writes the
@@ -63,7 +96,7 @@ pub(crate) fn recover_key(
 /// the call can never stop the VM. The status starts nonzero, so a call that wrote
 /// nothing reads as a bail rather than as the key `(0, 0)`.
 #[cfg(target_arch = "riscv64")]
-fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Option<[u8; 64]> {
+fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> EcrecCall {
     use lambda_vm_syscalls::syscalls;
     #[repr(C, align(8))]
     struct Out([u8; 72]);
@@ -84,16 +117,19 @@ fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> Option<[u8; 64]> {
             msg: *msg,
         };
         if !syscalls::ecrecover_fits(&out.0, &copy.sig, &copy.msg) {
-            return None;
+            return EcrecCall::Bailed;
         }
         syscalls::ecrecover(&mut out.0, &copy.sig, &copy.msg, parity);
     }
-    if out.0[64..] != [0u8; 8] {
-        return None;
+    match out.0[64..] {
+        [0, 0, 0, 0, 0, 0, 0, 0] => {
+            let mut pk = [0u8; 64];
+            pk.copy_from_slice(&out.0[..64]);
+            EcrecCall::Key(pk)
+        }
+        [2, 0, 0, 0, 0, 0, 0, 0] => EcrecCall::NoKey,
+        _ => EcrecCall::Bailed,
     }
-    let mut pk = [0u8; 64];
-    pk.copy_from_slice(&out.0[..64]);
-    Some(pk)
 }
 
 /// The key `pk = r⁻¹·(s·R − z·G)` in software (k256), step for step ethrex's own
