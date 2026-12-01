@@ -11,7 +11,7 @@ use super::builder::{Felt, LfmBuilder};
 use super::chips::balu::{BaluConstraints, test_mutant};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::{self, WrapHash};
-use super::executor::{LfmExecution, execute, execute_serial, test_alu};
+use super::executor::{LfmExecError, LfmExecution, execute, execute_serial, test_alu};
 use super::hash::HasherKind;
 use super::instr::{Addr, BaseOp, Instr};
 use super::transcript_replay::{
@@ -336,11 +336,17 @@ fn a_forged_quotient_at_nonzero_is_refused_by_the_division_constraint() {
 }
 
 /// ★ MUTATION: forge both the range gadget's quotient and the selected
-/// candidate's canonicality assertion. Writing `q = 0` in the second gadget
-/// makes the selection take `p + 5` and publish `5` where the host draws `9`.
-/// The canonicality assertion's `6 / 0` also violates the division constraint,
-/// so it independently refuses the selection. Disabling the constraint for
-/// both rows lets the forged proof verify.
+/// candidate's canonicality assertion: two divisions, both checked by
+/// `LFM_BALU`'s one division constraint. Writing `q = 0` in candidate 0's
+/// second gadget makes the selection take `p + 5` and publish `5` where the
+/// host draws `9`; the canonicality assertion then divides `6` by `0`, which
+/// has no quotient, so the forgery must write one there too. Refused; with the
+/// division constraint dropped (for every row) the forged proof verifies.
+///
+/// The assertion closes this direction on its own: with only the gadget
+/// forged, the selection takes `p + 5` and the assertion's `6 / 0` has no
+/// witness at all (the executor stops there), so a forged gadget alone never
+/// reaches a proof.
 #[test]
 fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
     let _fast = test_format::set(Some(2));
@@ -370,4 +376,14 @@ fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
         "the forged range gadget and canonicality assertion violate division"
     );
     run(true).unwrap_or_else(|e| panic!("with it dropped the forgery is accepted: {e}"));
+    // The gadget's division alone forged: the assertion has no execution.
+    let gadget_only = {
+        let _forged = test_alu::forge(&[(divisions[1], FE::zero())]);
+        execute_serial(&program, &arenas, &HASHER)
+    };
+    assert!(
+        matches!(gadget_only, Err(LfmExecError::DivByZero { .. })),
+        "with only the gadget forged the canonicality assertion divides 6 by 0: {:?}",
+        gadget_only.as_ref().map(published)
+    );
 }

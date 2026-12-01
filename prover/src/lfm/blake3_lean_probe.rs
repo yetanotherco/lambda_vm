@@ -1041,6 +1041,56 @@ fn a_tampered_digest_byte_rejects() {
     );
 }
 
+/// A digest byte of 256 with its word kept: one byte raised by 256 and the
+/// next byte of the same little-endian word lowered by 1, so the digest words
+/// the head sends forward are unchanged. Each digest byte is also the
+/// output of a feed-forward XOR lookup, which `B3L_XOR` answers only for
+/// bytes, so the row is refused: a head's digest lanes stay `u32`s.
+#[test]
+fn a_digest_byte_of_256_with_its_word_kept_rejects() {
+    assert_not_accepted(
+        "digest byte of 256, word kept",
+        round_trip(&probe_ops(12), Spec::default(), |t| {
+            let at = |t: &Traces, c: usize| *t.head.main_table.get(4, c);
+            let k = (0..32)
+                .find(|&k| k % 4 != 3 && at(t, head::OB + k + 1) != FE::zero())
+                .expect("a digest byte with a nonzero byte above it in its word");
+            let (lo, up) = (at(t, head::OB + k), at(t, head::OB + k + 1));
+            t.head
+                .main_table
+                .set_fe(4, head::OB + k, lo + FE::from(256u64));
+            t.head
+                .main_table
+                .set_fe(4, head::OB + k + 1, up - FE::one());
+        }),
+    );
+}
+
+/// A block byte of 256 with its message word kept: one byte raised by 256 and
+/// the next byte of the same little-endian message word lowered by 1, so the
+/// message word the rounds read is unchanged. The head range-checks the 64
+/// block bytes in pairs on `B3L_XOR`'s pair lookup, which holds only bytes,
+/// so the row is refused: a lane the head reads from memory is a `u32`.
+#[test]
+fn a_block_byte_of_256_with_its_word_kept_rejects() {
+    assert_not_accepted(
+        "block byte of 256, word kept",
+        round_trip(&probe_ops(12), Spec::default(), |t| {
+            let at = |t: &Traces, c: usize| *t.head.main_table.get(4, c);
+            let k = (0..64)
+                .find(|&k| k % 4 != 3 && at(t, head::MB + k + 1) != FE::zero())
+                .expect("a block byte with a nonzero byte above it in its word");
+            let (lo, up) = (at(t, head::MB + k), at(t, head::MB + k + 1));
+            t.head
+                .main_table
+                .set_fe(4, head::MB + k, lo + FE::from(256u64));
+            t.head
+                .main_table
+                .set_fe(4, head::MB + k + 1, up - FE::one());
+        }),
+    );
+}
+
 /// An IV row whose `h` is not the IV.
 #[test]
 fn a_wrong_iv_rejects() {
