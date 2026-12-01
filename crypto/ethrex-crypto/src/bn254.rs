@@ -1,5 +1,12 @@
 //! Ethereum BN254 over FP254 and FP2_254. The host unit tests use arkworks for
 //! individual field operations and compare the whole provider with NativeCrypto.
+//!
+//! LEVM checks every coordinate below `p` before it calls the provider
+//! (EIP-196/197); here, as in `NativeCrypto`'s default, a coordinate is
+//! reduced modulo `p` before the infinity and curve checks. A direct caller
+//! that skips LEVM's check gets the reduced point, not a refusal. The inputs
+//! are read at their EVM widths (64, 128 and 32 bytes); bytes past them are
+//! ignored, as by `NativeCrypto`.
 mod constants;
 mod field;
 mod pairing;
@@ -46,6 +53,8 @@ fn g2(bytes: &[u8]) -> Result<Affine<Fp2>, CryptoError> {
     }
     if q.on_curve(&TWIST_B) {
         // The same criterion as ark-bn254 0.5 g2::Config (ePrint 2022/352 §4.3).
+        // Exact on the whole twist: ψ − [6x²] has degree p − 6x² = r and is
+        // separable, so its kernel is exactly G2.
         if q.mul_sparse(&SIX_X_SQUARED) == q.psi() {
             return Ok(q);
         }

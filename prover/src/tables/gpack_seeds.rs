@@ -84,6 +84,35 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
         "4,1,4x6,1x166,8x62,1x290,8x62,1x290,8x62,1x98,8x62,1x35,8x15,2x39,8x8,1x194,8,1x7,2x144,1x4",
     ),
     ("EQ", 12, &super::eq::WIDTHS, "4x4,1x2,2x4,1x2"),
+    // The field kinds' from their layout, not a census: the timestamp, its
+    // zero high word, three addresses, MU and the four flags, then a
+    // component's limbs of X, Y, D (L halfwords each), Q (L + 1), its LO
+    // carries (2L − 1), its HI carry bytes, and SUB (L), the components side
+    // by side.
+    (
+        "FP254",
+        156,
+        &super::fp381::WIDTHS_FP254,
+        "4,1,4x6,1x5,2x96,1x31,2x16",
+    ),
+    (
+        "FP2_254",
+        299,
+        &super::fp381::WIDTHS_FP2_254,
+        "4,1,4x6,1x5,2x192,1x62,2x32",
+    ),
+    (
+        "FP2_381",
+        443,
+        &super::fp381::WIDTHS_FP2,
+        "4,1,4x6,1x5,2x288,1x94,2x48",
+    ),
+    (
+        "FP381",
+        228,
+        &super::fp381::WIDTHS_FP,
+        "4,1,4x6,1x5,2x144,1x47,2x24",
+    ),
     (
         "KECCAK",
         907,
@@ -281,6 +310,8 @@ mod tests {
     /// re-taken, not silently skipped).
     #[test]
     fn every_seed_parses_to_its_kinds_columns() {
+        use super::super::fp381::Layout;
+        use executor::fp381::Field;
         let today = [
             ("ARITH256", super::super::arith256::cols::NUM_COLUMNS),
             (
@@ -304,6 +335,10 @@ mod tests {
             ),
             ("ECREC", super::super::ecrec::cols::NUM_COLUMNS),
             ("EQ", super::super::eq::cols::NUM_COLUMNS),
+            ("FP254", Layout::of(Field::Fp254).num_columns()),
+            ("FP2_254", Layout::of(Field::Fp2Bn254).num_columns()),
+            ("FP2_381", Layout::of(Field::Fp2).num_columns()),
+            ("FP381", Layout::of(Field::Fp).num_columns()),
             ("KECCAK", super::super::keccak::cols::NUM_COLUMNS),
             ("LOAD", super::super::load::cols::NUM_COLUMNS),
             ("LT", super::super::lt::cols::NUM_COLUMNS),
@@ -356,6 +391,41 @@ mod tests {
         assert!(seed_words_from(Some(" 1\n")));
         assert!(!seed_words_from(Some("0")));
         assert!(!seed_words_from(Some(" 0\n")));
+    }
+
+    /// The field kinds' seeds hold their tables' honest rows (each operation
+    /// on random operands, each field): no column needs more bytes
+    /// than its seed, so a field table is never filled twice for a narrow
+    /// seed on such rows.
+    #[test]
+    fn the_field_seeds_hold_their_honest_rows() {
+        use super::super::fp381::{name, tests::census_rows};
+        use executor::fp381::Field;
+        for field in Field::ALL {
+            let &(_, cols, _, widths) = SEEDS
+                .iter()
+                .find(|&&(kind, ..)| kind == name(field))
+                .expect("a seed for every field kind");
+            let seed = parse(widths).expect("the seed parses");
+            let rows = census_rows(field);
+            assert!(!rows.is_empty());
+            for row in &rows {
+                assert_eq!(row.len(), cols, "{field:?}");
+                for (c, (v, &s)) in row.iter().zip(&seed).enumerate() {
+                    let v = v.canonical_u64();
+                    let needed = match v {
+                        0..=0xFF => 1,
+                        0x100..=0xFFFF => 2,
+                        0x1_0000..=0xFFFF_FFFF => 4,
+                        _ => 8,
+                    };
+                    assert!(
+                        needed <= s,
+                        "{field:?} column {c}: {v:#x} needs {needed} bytes, seeded {s}"
+                    );
+                }
+            }
+        }
     }
 
     /// ★ COPY_W's seed is the widths its writer needs on a run at the clock

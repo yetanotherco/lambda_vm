@@ -390,7 +390,8 @@ enum Commands {
     /// memory format only: with `--pipeline tree` a guest that makes them (the
     /// block guest routes every SHA-256, MULMOD, MODEXP, bn254 precompile,
     /// KZG point evaluation and EIP-2537 precompile through them) needs
-    /// `--memory words`, and the split and fused formats stop with an error
+    /// `--memory words --tree-file` (the compressed file is proved at the
+    /// split format alone), and the split and fused formats stop with an error
     /// naming the call. Its
     /// format is fixed: every format flag below needs `--pipeline tree`, and a
     /// format word in the environment is refused. The command does not verify

@@ -3867,6 +3867,90 @@ fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
     assert_ne!(without, honest, "the pin sees the arithmetic tables");
 }
 
+/// ★ The default block's level-1 program over a statement that holds one
+/// table of each field-call kind (FP381, FP2_381, FP254, FP2_254, ids 14 to
+/// 17): the statement, the default verifier's plan, its closed level-1
+/// program by digest, one digest per posture. A change to a field table's
+/// constraints or bus interactions, or to how the program checks them,
+/// moves it; the same statement without them digests otherwise.
+#[test]
+fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
+    use crate::call_tables::CallTable;
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let calls = [
+        (CallTable::Fp381, 1),
+        (CallTable::Fp2Bls381, 1),
+        (CallTable::Fp254, 1),
+        (CallTable::Fp2Bn254, 1),
+    ];
+    let four: &[(usize, usize)] = &[(1 << 2, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    for (kind, _) in calls {
+        mix.push((kind.name(), four));
+    }
+    let digest_of = |calls: &[(CallTable, usize)], mix: &[(&str, &[(usize, usize)])]| {
+        let owned = mix_statement_split(elf, &opts, &format, mix, 2, 1, None, calls);
+        let plan = super::super::levels::verifier_level_plan(
+            elf,
+            &format,
+            owned.view(),
+            super::super::wlfm::WlfmFamily::B3,
+            super::super::merkle_cap::CapMux::Packed,
+        )
+        .expect("the default verifier's plan derives from the hand-built statement");
+        let names: Vec<String> = plan
+            .frame
+            .airs
+            .air_refs()
+            .iter()
+            .map(|a| a.name().to_string())
+            .collect();
+        let digest = super::super::whir_chain_tests::program_digest(
+            &plan
+                .closed_block_program()
+                .expect("the level-1 program emits"),
+        );
+        (owned, names, digest, *plan.id())
+    };
+    let (owned, names, honest, id) = digest_of(&calls, &mix);
+    assert_eq!(
+        owned.call_tables,
+        vec![[14, 1], [15, 1], [16, 1], [17, 1]],
+        "the statement states the four kinds"
+    );
+    for (kind, _) in calls {
+        let want = format!("{}[0]", kind.name());
+        assert!(
+            names.contains(&want),
+            "the plan's tables hold {want}: {names:?}"
+        );
+    }
+    println!(
+        "FIELD LEVEL 1 PIN ({}): {} tables, {} groups, id {:02x?}, digest {honest}",
+        crate::security_posture::name(),
+        names.len(),
+        owned.groups.len(),
+        &id[..8]
+    );
+    // Re-bless with two builds (production and `test-security`) when the
+    // program changes on purpose.
+    const PIN_PRODUCTION: &str = "3046788c529e6864c3b5a2a8e30c5716672011453de1cc7f6690b4d7812e339b";
+    const PIN_TEST: &str = "f39211a1172b24254244920017680f9bc9d192058751b2c78762a783ff57b06f";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(
+        honest, pin,
+        "the field statement's level-1 program's digest"
+    );
+    let (_, _, without, _) = digest_of(&[], SMALL_WORDS);
+    assert_ne!(without, honest, "the pin sees the field tables");
+}
+
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE
 /// local-format AIR set the frame builds, not one chip's list. The static
 /// check holds receivers only, and a local sender of multiplicity −1 is a

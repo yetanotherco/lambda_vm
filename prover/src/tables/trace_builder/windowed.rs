@@ -4222,8 +4222,10 @@ impl WordTails {
             self.store2w.largest_bytes(),
             self.memw.largest_bytes(),
             super::vec_heap_bytes(&self.copy),
+            super::vec_heap_bytes(&self.sha256),
         ]
         .into_iter()
+        .chain(self.field_calls.iter().map(super::vec_heap_bytes))
         .max()
         .unwrap_or(0)
     }

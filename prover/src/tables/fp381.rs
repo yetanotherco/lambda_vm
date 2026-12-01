@@ -423,10 +423,10 @@ pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
 
 /// The widths the tables' traces needed so far in this process
 /// (`tables::gpack`), a field.
-static WIDTHS_FP: WidthHint = WidthHint::new();
-static WIDTHS_FP2: WidthHint = WidthHint::new();
-static WIDTHS_FP254: WidthHint = WidthHint::new();
-static WIDTHS_FP2_254: WidthHint = WidthHint::new();
+pub(crate) static WIDTHS_FP: WidthHint = WidthHint::new();
+pub(crate) static WIDTHS_FP2: WidthHint = WidthHint::new();
+pub(crate) static WIDTHS_FP254: WidthHint = WidthHint::new();
+pub(crate) static WIDTHS_FP2_254: WidthHint = WidthHint::new();
 
 pub(crate) fn widths(field: Field) -> &'static WidthHint {
     match field {

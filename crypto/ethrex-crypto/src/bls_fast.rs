@@ -34,6 +34,10 @@ fn g2((xr, xi, yr, yi): &G2Bytes) -> Result<Affine<Fp2>, CryptoError> {
         "G2 point not on curve",
     )
 }
+/// G1 membership by `[x²]P = −φ(P)`: exact on all of E(Fp). Every prime of
+/// the cofactor divides x − 1, so on that part x² ≡ 1 and φ + [x²] acts as
+/// φ + 1, invertible there because φ's eigenvalues are cube roots of unity,
+/// none of them −1.
 fn subgroup1(bytes: &G1Bytes) -> Result<Affine<Fp>, CryptoError> {
     let p = g1(bytes)?;
     if !p.infinity() {
@@ -63,6 +67,9 @@ fn psi(p: &Affine<Fp2>) -> Affine<Fp2> {
         y: p.y.conjugate().mul(&PSI_Y),
     }
 }
+/// G2 membership by `[x]Q = ψ(Q)` (`x < 0`, so `[|x|]Q = −ψ(Q)`): exact on all
+/// of E'(Fp2), which rests on gcd(h1, h2) = 1 for BLS12-381's G1 and G2
+/// cofactors.
 fn subgroup2(bytes: &G2Bytes) -> Result<Affine<Fp2>, CryptoError> {
     let p = g2(bytes)?;
     if !p.infinity() {

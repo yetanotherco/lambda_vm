@@ -1106,15 +1106,166 @@ fn each_flag_rule_refuses_its_row() {
     }
 }
 
-/// ★ A limb pair re-split out of range (limb `2k` plus `2^16`, limb `2k + 1`
-/// minus one: the same word, the same integer) is refused by that limb's
-/// `IS_HALF` alone, for `X`, `Y`, `D`, `Q` and `SUB`. Control: the check
-/// taken out, accepted.
+/// Component `c`'s inversion identity value `(D·Y)_c − [c = 0]` from `l`'s
+/// limbs, over the integers.
+fn inverse_value(l: &RowLimbs, c: usize) -> BigInt {
+    let layout = l.layout;
+    let part = |v: &[i64], c: usize| value_of(&v[layout.limbs() * c..layout.limbs() * (c + 1)]);
+    let product = match (layout.components, c) {
+        (1, _) => part(&l.d, 0) * part(&l.y, 0),
+        (_, 0) => part(&l.d, 0) * part(&l.y, 0) - part(&l.d, 1) * part(&l.y, 1),
+        _ => part(&l.d, 0) * part(&l.y, 1) + part(&l.d, 1) * part(&l.y, 0),
+    };
+    product - BigInt::from(u8::from(c == 0))
+}
+
+/// Puts `q` (unbiased) in component `c`'s quotient limbs.
+fn set_quotient(l: &mut RowLimbs, c: usize, q: &BigInt) {
+    let layout = l.layout;
+    let biased: BigInt = q + (BigInt::one() << (64 * layout.field.words() + 15));
+    let limbs = limbs_of(
+        &biased.to_biguint().expect("non-negative"),
+        layout.quotient_limbs(),
+    );
+    l.q[layout.quotient_limbs() * c..layout.quotient_limbs() * (c + 1)].copy_from_slice(&limbs);
+}
+
+/// An inversion of a nonzero `Y` (unreduced: the roomy multiply's).
+fn roomy_inverse(field: Field) -> Fp381Operation {
+    let r = roomy(field);
+    op(field, FieldOp::Inv, r.call.x, r.call.y)
+}
+
+/// ★ An inverse written at or above the modulus: component `c` of `D` as
+/// `D_c + p`, every component's quotient re-derived so `D'·Y − 1 = Q'·p`
+/// holds over the integers, every limb in range. Refused by component `c`'s
+/// bound's closing rule alone. Control: that rule taken out, accepted: the
+/// bound is what keeps the inverse canonical.
 #[test]
-fn a_limb_split_out_of_range_is_refused_by_its_check() {
+fn an_inverse_at_or_above_the_modulus_is_refused_only_by_the_bound() {
     for field in Field::ALL {
         let layout = Layout::of(field);
-        let o = roomy(field);
+        let p = int(&p_big(field));
+        let o = roomy_inverse(field);
+        let base = row_of(field, &[o], 0);
+        for c in 0..layout.components {
+            let mut l = RowLimbs::of(&o);
+            let span = layout.limbs() * c..layout.limbs() * (c + 1);
+            let d = value_of(&l.d[span.clone()]);
+            let moved = limbs_of(&(&d + &p).to_biguint().unwrap(), layout.limbs());
+            l.d[span].copy_from_slice(&moved);
+            for k in 0..layout.components {
+                let v = inverse_value(&l, k);
+                assert!((&v % &p).is_zero(), "{field:?} {k}: still a multiple of p");
+                set_quotient(&mut l, k, &(v / &p));
+            }
+            // p + SUB = D' with no carry out: SUB = D.
+            let mut sub: Vec<Vec<i64>> = (0..layout.components)
+                .map(|k| sub_of(field, &l.d[layout.limbs() * k..layout.limbs() * (k + 1)]))
+                .collect();
+            sub[c] = limbs_of(&d.to_biguint().unwrap(), layout.limbs());
+            let row = row_from(&base, &l, None, Some(&sub));
+            let closing = layout.bound(c) + layout.bound_words() - 1;
+            assert_eq!(failing(field, &row), vec![closing], "{field:?} {c}");
+            assert_eq!(unanswered(&bus_interactions(field), &row), None);
+            assert!(accepted_without(field, &[closing], &row), "the control");
+        }
+    }
+}
+
+/// ★ A zero inverse of a nonzero `Y`: `D = 0` leaves `−1 = Q_0·p` at
+/// component 0, which no integer `Q_0` meets. With `Q_0` the integer whose
+/// total `−1 − Q_0·p` is a nonzero multiple of the proof field's order, every
+/// constraint holds on field-valued carries; the carries' range checks alone
+/// refuse it (in LO or in HI). Control: those lookups taken out, accepted.
+/// With `Q_0 = 0` and the integer chain, the identity refuses it.
+#[test]
+fn a_zero_inverse_of_a_nonzero_value_is_refused() {
+    let gold = BigUint::from(0xFFFF_FFFF_0000_0001u64);
+    for field in Field::ALL {
+        let layout = Layout::of(field);
+        let o = roomy_inverse(field);
+        let base = row_of(field, &[o], 0);
+        let mut l = RowLimbs::of(&o);
+        for v in l.d.iter_mut() {
+            *v = 0;
+        }
+        for k in 0..layout.components {
+            set_quotient(&mut l, k, &BigInt::zero());
+        }
+        let sub: Vec<Vec<i64>> = (0..layout.components)
+            .map(|k| sub_of(field, &l.d[layout.limbs() * k..layout.limbs() * (k + 1)]))
+            .collect();
+        let plain = row_from(&base, &l, None, Some(&sub));
+        assert!(
+            !failing(field, &plain).is_empty(),
+            "{field:?}: the integer chain"
+        );
+
+        let p_mod = (p_big(field) % &gold).to_u64_digits()[0];
+        let delta = (FE::zero() - FE::from(p_mod).inv().expect("p is a unit")).canonical_u64();
+        set_quotient(&mut l, 0, &BigInt::from(delta));
+        let total = inverse_value(&l, 0) - BigInt::from(delta) * int(&p_big(field));
+        assert!(!total.is_zero() && (&total % int(&gold)).is_zero());
+        let offset = FE::from(CARRY_OFFSET as u64);
+        let in_lo = |carry: FE| (carry + offset, FE::zero());
+        let inv = FE::from(1u64 << 16).inv().unwrap();
+        let in_hi = move |carry: FE| (FE::zero(), (carry + offset) * inv);
+        let los = layout.lo(0)..layout.lo(0) + layout.carries();
+        let his = layout.hi(0)..layout.hi(0) + layout.carries();
+        let all = bus_interactions(field);
+        let lo_check = |bi: &BusInteraction| {
+            bi.bus_id == u64::from(BusId::IsHalfword)
+                && bi
+                    .values
+                    .first()
+                    .and_then(single_column)
+                    .is_some_and(|col| los.contains(&col))
+        };
+        let hi_check = |bi: &BusInteraction| {
+            bi.bus_id == u64::from(BusId::AreBytes)
+                && bi
+                    .values
+                    .iter()
+                    .filter_map(single_column)
+                    .any(|col| his.contains(&col))
+        };
+        for (what, put, mutant) in [
+            (
+                "LO",
+                &in_lo as &dyn Fn(FE) -> (FE, FE),
+                without(&all, lo_check),
+            ),
+            ("HI", &in_hi, without(&all, hi_check)),
+        ] {
+            let row = row_from(&base, &l, Some((0, put)), Some(&sub));
+            assert_eq!(failing(field, &row), Vec::<usize>::new(), "{what}");
+            assert!(
+                unanswered(&all, &row).is_some(),
+                "{field:?}, carries in {what}: refused by a range check"
+            );
+            assert_eq!(
+                unanswered(&mutant, &row),
+                None,
+                "{what}: the control accepts"
+            );
+        }
+    }
+}
+
+/// ★ A limb pair re-split out of range (limb `2k` plus `2^16`, limb `2k + 1`
+/// minus one: the same word, the same integer) is refused by that limb's
+/// `IS_HALF` alone, for `X`, `Y`, `D`, `Q` and `SUB`, on a multiply's row
+/// and on an inversion's (whose `X` enters no identity, its limbs bound by
+/// the word messages and these checks). Control: the check taken out,
+/// accepted.
+#[test]
+fn a_limb_split_out_of_range_is_refused_by_its_check() {
+    for (field, o) in Field::ALL.into_iter().flat_map(|field| {
+        let r = roomy(field);
+        [r, op(field, FieldOp::Inv, r.call.x, r.call.y)].map(|o| (field, o))
+    }) {
+        let layout = Layout::of(field);
         let base = row_of(field, &[o], 0);
         let all = bus_interactions(field);
         let honest = RowLimbs::of(&o);
@@ -1465,21 +1616,29 @@ fn an_honest_call_is_accepted_with_any_aliasing() {
     }
 }
 
-/// ★ The operation register names the flag: an honest add row whose `x13`
-/// holds 0 (a multiply) is refused on the register bus alone. Control: the
+/// ★ The operation register names the flag: an honest row whose `x13` holds
+/// another operation (an add or an inversion read as a multiply, a multiply
+/// or a subtract read as an inversion, an inversion read as an add) is
+/// refused on the register bus alone. Control: the
 /// row's `x13` read and the register file's taken out, accepted: nothing
 /// else binds the row's operation to the call's.
 #[test]
 fn the_operation_register_names_the_flag() {
     for field in Field::ALL {
-        for operation in [FieldOp::Add, FieldOp::Inv] {
+        for (operation, read) in [
+            (FieldOp::Add, 0),
+            (FieldOp::Inv, 0),
+            (FieldOp::Mul, 3),
+            (FieldOp::Inv, 1),
+            (FieldOp::Sub, 3),
+        ] {
             let p = op(field, operation, roomy(field).call.x, roomy(field).call.y);
             let all = bus_interactions(field);
             let number = field.syscall_number();
             let forged = bench_with(
                 &p,
                 honest_page(&p),
-                [AX, AY, 0, AD],
+                [AX, AY, read, AD],
                 all.clone(),
                 number,
                 |_| {},
@@ -1497,7 +1656,7 @@ fn the_operation_register_names_the_flag() {
             let mut control = bench_with(
                 &p,
                 honest_page(&p),
-                [AX, AY, 0, AD],
+                [AX, AY, read, AD],
                 without(&all, x13),
                 number,
                 |_| {},

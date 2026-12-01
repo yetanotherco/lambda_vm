@@ -74,8 +74,10 @@ fn bn254_provider_slice_contract() {
     use ark_ff::{BigInteger, PrimeField};
     point[..32].copy_from_slice(&modulus.to_bytes_be());
     point[32..64].fill(0);
-    assert_eq!(fast.bn254_g1_add(&point, &point).unwrap(), [0; 64]);
-    assert!(fast.bn254_pairing_check(&[(&point, &[0; 130])]).unwrap());
+    for provider in [&fast as &dyn Crypto, &software] {
+        assert_eq!(provider.bn254_g1_add(&point, &point).unwrap(), [0; 64]);
+        assert!(provider.bn254_pairing_check(&[(&point, &[0; 130])]).unwrap());
+    }
     for (p, q) in [
         (&point[..63], &[0u8; 128][..]),
         (&point[..], &[0u8; 127][..]),
@@ -85,4 +87,32 @@ fn bn254_provider_slice_contract() {
             format!("{:?}", software.bn254_pairing_check(&[(p, q)]))
         );
     }
+}
+
+/// A G2 point of order 10069, one prime of the twist's cofactor (the random
+/// off-subgroup points have the full cofactor's order): the pairing check
+/// refuses it beside G1 = (1, 2), as the software path does, and beside
+/// G1 = O.
+#[test]
+fn bn254_g2_of_a_small_cofactor_order_is_refused() {
+    let hex = concat!(
+        "17b98563a00d3b2ea6df5c6ddfb6af6cfce59255e366c74a6ceae34eb9a10c27",
+        "095f3636ba9fc2ca7e7f233ccae76d4b836f701b04c99f272ab909a59fe408eb",
+        "0a9e8a6858374d670647436bcd5ebecd838b3d3b875a92ee9da0e31f808a9ffb",
+        "2cf6303ba46cfef9981890e76a4eea89fd590a8e2fe2aca37a1346414ca0cbc4",
+    );
+    let q: Vec<u8> = (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("hex"))
+        .collect();
+    assert_eq!(q.len(), 128);
+    let mut generator = [0u8; 64];
+    generator[31] = 1;
+    generator[63] = 2;
+    let fast = LambdaVmEcsmCrypto.bn254_pairing_check(&[(&generator, &q)]);
+    let software = NativeCrypto.bn254_pairing_check(&[(&generator, &q)]);
+    assert!(fast.is_err(), "{fast:?}");
+    assert!(software.is_err(), "{software:?}");
+    let infinity = [0u8; 64];
+    let fast = LambdaVmEcsmCrypto.bn254_pairing_check(&[(&infinity, &q)]);
+    assert!(fast.is_err(), "{fast:?}");
 }

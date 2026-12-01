@@ -17,6 +17,10 @@ pub(crate) trait Field: Copy + Eq {
     fn sub(&self, rhs: &Self) -> Self {
         self.op::<2>(rhs)
     }
+    /// The inverse, one inversion call. Never asked of zero: each caller
+    /// checks first (infinity, doubling at y = 0, opposite points, the SWU
+    /// and isogeny denominators, a nonzero norm). On zero the executor
+    /// refuses the call and the run stops; it never answers silently.
     #[inline(always)]
     fn inverse(&self) -> Self {
         self.op::<3>(self)

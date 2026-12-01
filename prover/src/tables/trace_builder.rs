@@ -3853,6 +3853,11 @@ fn collect_field_call_ops(
         value
     };
     let (x, y) = (load(addr_x), load(addr_y));
+    // The result's words too, before any register or memory stamp: a state
+    // that lacks one is left as it was.
+    for i in 0..words {
+        memory_state.read_bytes(addr_d + 8 * i as u64, 8);
+    }
     if memory_state.is_missing() {
         return Ok(None);
     }

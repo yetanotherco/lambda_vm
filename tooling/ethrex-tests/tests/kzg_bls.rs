@@ -751,3 +751,181 @@ fn bls_random_differential_in_the_guest() {
     }
     check_all(&calls[7..], 7);
 }
+
+/// One successful call's field calls in the guest: its gas and its calls of
+/// the two kinds `numbers` name, the outcome checked against the call's.
+fn field_counts(call: &Call, numbers: [u64; 2]) -> (u64, [usize; 2]) {
+    let Outcome::Success { gas, .. } = call.want else {
+        panic!("{}: a successful call", call.name)
+    };
+    let (got, _, counts) = run_guest(&[call], START_GAS, Some(numbers));
+    assert_eq!(got, std::slice::from_ref(&call.want), "{}", call.name);
+    (gas, counts)
+}
+
+/// `call` with its input repeated `times` times (a pairing of `times` copies
+/// of its pairs, whose product is the same 1 when the call's is), its gas
+/// set by `gas` of the new input's length.
+fn repeated(call: &Call, times: usize, gas: impl Fn(usize) -> u64) -> Call {
+    let Outcome::Success { output, .. } = &call.want else {
+        panic!("{}: a successful call", call.name)
+    };
+    assert_eq!(output.last(), Some(&1), "{}: a true product", call.name);
+    let input = call.input.repeat(times);
+    Call {
+        name: format!("{} x{times}", call.name),
+        address: call.address,
+        want: Outcome::Success {
+            output: output.clone(),
+            gas: gas(input.len()),
+        },
+        input,
+    }
+}
+
+/// ★ The call tables' caps against the field calls a precompile makes a gas:
+/// for each field kind, the most rows a gas any measured call makes (every
+/// successful bn254 vector of geth's, the KZG spec's valid proofs, EIP-2537's
+/// additions and maps, MSMs of 1 to 128 pairs, pairings of 1 to 10 pairs),
+/// and for the pairings the rows a gas of more pairs (a call of a vector's
+/// pairs twice against once), so a pairing of any length is covered. A block
+/// of 60 M gas spent on the worst of them alone, the CALL and transaction gas
+/// left out (so an upper bound), fits each kind's 128 tables of 2^18 rows.
+/// The tightest is FP254's: a bn254 multiply by an all-ones scalar, 3,296
+/// rows a 6,000-gas call, 0.549 rows a gas, 126 tables; with a warm call's
+/// 100 gas added, 0.540 rows a gas, 124 tables (and a real 60 M gas block of
+/// such calls, four 15 M gas transactions, made 32,103,040 rows, 123 tables).
+/// Prints a `FIELD ROWS/GAS` line a precompile and kind, and one a kind.
+/// MSMs above 128 pairs pay the largest discount, as at 128, while their rows
+/// a pair do not grow (a model, not measured here).
+#[test]
+fn field_calls_at_60m_gas_fit_the_caps() {
+    use executor::fp381::{
+        FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
+    };
+    const KINDS: [&str; 4] = ["FP381", "FP2_381", "FP254", "FP2_254"];
+    const BLS: [u64; 2] = [FP381_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER];
+    const BN: [u64; 2] = [FP254_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER];
+    let mut worst: [(f64, String); 4] = Default::default();
+    // The same a precompile (its address) and kind.
+    let mut by_address = std::collections::BTreeMap::<(u8, usize), (f64, String)>::new();
+    let mut note = |address: u8, offset: usize, name: &str, gas: u64, counts: [usize; 2]| {
+        for (i, &rows) in counts.iter().enumerate() {
+            let per_gas = rows as f64 / gas as f64;
+            let what = format!("{name} ({rows} rows, {gas} gas)");
+            if per_gas > worst[offset + i].0 {
+                worst[offset + i] = (per_gas, what.clone());
+            }
+            let entry = by_address.entry((address, offset + i)).or_default();
+            if per_gas > entry.0 {
+                *entry = (per_gas, what);
+            }
+        }
+    };
+    let successful = |calls: Vec<Call>| -> Vec<Call> {
+        calls
+            .into_iter()
+            .filter(|c| matches!(c.want, Outcome::Success { .. }))
+            .collect()
+    };
+
+    // bn254: every successful vector, and each true pairing's pairs again.
+    for (address, file) in [(6, "bn256Add"), (7, "bn256ScalarMul"), (8, "bn256Pairing")] {
+        for call in successful(json_calls(&format!("go-ethereum/{file}.json.gz"), address)) {
+            let (gas, counts) = field_counts(&call, BN);
+            note(address, 2, &call.name, gas, counts);
+            if address == 8 && !call.input.is_empty() {
+                let Outcome::Success { output, .. } = &call.want else {
+                    unreachable!()
+                };
+                if output.last() == Some(&1) {
+                    let twice = repeated(&call, 2, |len| 45_000 + 34_000 * (len / 192) as u64);
+                    let (gas2, counts2) = field_counts(&twice, BN);
+                    note(
+                        address,
+                        2,
+                        &format!("{}: its pairs again", call.name),
+                        gas2 - gas,
+                        [counts2[0] - counts[0], counts2[1] - counts[1]],
+                    );
+                }
+            }
+        }
+    }
+
+    // KZG point evaluation: the valid spec proofs.
+    for call in successful(kzg_spec_calls()) {
+        let (gas, counts) = field_counts(&call, BLS);
+        note(0x0a, 0, &call.name, gas, counts);
+    }
+
+    // EIP-2537: additions and maps whole; MSMs at the discount table's sizes;
+    // pairings of 1 to 10 pairs, and each true one's pairs again.
+    let mut bls = Vec::new();
+    for (path, address) in [
+        ("eip-2537/add_G1_bls.json.gz", 0x0b),
+        ("eip-2537/add_G2_bls.json.gz", 0x0d),
+        ("eip-2537/map_fp_to_G1_bls.json.gz", 0x10),
+        ("eip-2537/map_fp2_to_G2_bls.json.gz", 0x11),
+        ("eip-2537/mul_G1_bls.json.gz", 0x0c),
+        ("eip-2537/mul_G2_bls.json.gz", 0x0e),
+        ("eip-2537/pairing_check_bls.json.gz", 0x0f),
+    ] {
+        bls.extend(successful(json_calls(path, address)));
+    }
+    for k in [2, 4, 8, 16, 32, 64, 128] {
+        for (path, address, g) in [
+            ("eip-2537/msm_G1_bls.json.gz", 0x0c, "g1"),
+            ("eip-2537/msm_G2_bls.json.gz", 0x0e, "g2"),
+        ] {
+            let name = format!(": bls_{g}msm_discount_table_{k}");
+            bls.extend(
+                json_calls(path, address)
+                    .into_iter()
+                    .filter(|c| c.name.ends_with(&name)),
+            );
+        }
+    }
+    bls.extend(
+        json_calls("go-ethereum/blsPairing.json.gz", 0x0f)
+            .into_iter()
+            .filter(|c| c.name.ends_with(": bls_pairing_10paircheckstrue")),
+    );
+    for call in &bls {
+        let (gas, counts) = field_counts(call, BLS);
+        note(call.address, 0, &call.name, gas, counts);
+        if let (0x0f, Outcome::Success { output, .. }) = (call.address, &call.want)
+            && output.last() == Some(&1)
+            && !call.input.is_empty()
+        {
+            let twice = repeated(call, 2, |len| 37_700 + 32_600 * (len / 384) as u64);
+            let (gas2, counts2) = field_counts(&twice, BLS);
+            note(
+                call.address,
+                0,
+                &format!("{}: its pairs again", call.name),
+                gas2 - gas,
+                [counts2[0] - counts[0], counts2[1] - counts[1]],
+            );
+        }
+    }
+
+    for ((address, kind), (per_gas, by)) in &by_address {
+        println!(
+            "FIELD ROWS/GAS 0x{address:02x} {}: {per_gas:.4} by {by}; at 60 M gas {:.0} rows",
+            KINDS[*kind],
+            per_gas * 60e6
+        );
+    }
+    let cap = (128u64 << 18) as f64;
+    for (kind, (per_gas, by)) in KINDS.iter().zip(&worst) {
+        let rows = per_gas * 60e6;
+        let tables = (rows / (1u64 << 18) as f64).ceil();
+        println!(
+            "FIELD ROWS/GAS {kind}: {per_gas:.4} by {by}; at 60 M gas {rows:.0} rows, \
+             {tables} tables of 128"
+        );
+        assert!(*per_gas > 0.0, "{kind}: measured");
+        assert!(rows <= cap, "{kind}: {rows:.0} rows at 60 M gas over the cap");
+    }
+}
