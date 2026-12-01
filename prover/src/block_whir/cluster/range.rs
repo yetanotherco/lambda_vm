@@ -217,6 +217,21 @@ impl<'a> Job<'a> {
         if start == usize::MAX {
             return Err(invalid("a range labels no group before its first window"));
         }
+        // What the leaf count below assumes, checked before any group is
+        // committed under it: a worker's first owned window is its first
+        // window (it never owns the halting window, and every range before
+        // it then owns its own first window, the cuts increasing); only the
+        // last range, which owns the halting window, may start before its
+        // cut, and then every range from its start on owns nothing.
+        let first = self.first.saturating_mul(labels.window);
+        if self.terminal() && start > first || !self.terminal() && start != first {
+            return Err(invalid(
+                "a range's first owned window disagrees with its cut: no label by owner",
+            ));
+        }
+        if labels.earlier.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(invalid("range cuts out of order: no label by owner"));
+        }
         Ok(labels
             .earlier
             .iter()
@@ -1962,6 +1977,16 @@ mod tests {
             Job::new(&cuts, 1, None).owner_leaf().is_err(),
             "labelled by index"
         );
+        // What the count assumes, refused before any label: a worker whose
+        // first owned window is not its cut's, a last range past its cut.
+        let off = job(1);
+        let start = (first_window(&cuts, 1) + 1) * window;
+        off.note_window(start, start + window);
+        assert!(off.owner_leaf().is_err(), "a worker off its cut");
+        let past = job(3);
+        let start = (cuts[2] + 1) * window;
+        past.note_window(start, start + window);
+        assert!(past.owner_leaf().is_err(), "the last range past its cut");
     }
 
     #[test]

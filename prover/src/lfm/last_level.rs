@@ -715,6 +715,18 @@ pub(crate) fn cluster_file_parts(
 ) -> Result<ClusterFileParts<'_>, String> {
     let read = match bytes.get(4) {
         Some(&CLUSTER_POINTS_FILE_VERSION) => CLUSTER_POINTS_FILE_VERSION,
+        Some(&version)
+            if version != CLUSTER_LAST_FILE_VERSION && bytes.starts_with(&LAST_FILE_MAGIC) =>
+        {
+            // Both versions this reader reads, by name.
+            return Err(format!(
+                "last-level file version {version} ({}); a range reader reads version \
+                 {CLUSTER_LAST_FILE_VERSION} ({}) or {CLUSTER_POINTS_FILE_VERSION} ({})",
+                version_holds(version),
+                version_holds(CLUSTER_LAST_FILE_VERSION),
+                version_holds(CLUSTER_POINTS_FILE_VERSION)
+            ));
+        }
         _ => CLUSTER_LAST_FILE_VERSION,
     };
     let (wire, body) = file_header(bytes, format, read)?;

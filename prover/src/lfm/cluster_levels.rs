@@ -50,7 +50,8 @@ pub const MAX_CLUSTER_LEAVES: usize = 8;
 pub(crate) type LeafOwners = (Option<LeafMap>, Vec<usize>);
 
 /// The canonical range map. The byte at each group is that group's leaf,
-/// numbered in order of first occurrence. A single leaf has no map.
+/// numbered in order of first occurrence, each leaf's groups one run (the
+/// bytes never decrease). A single leaf has no map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafMap {
     bytes: Vec<u8>,
@@ -77,6 +78,18 @@ impl LeafMap {
                 return Err(format!(
                     "leaf {leaf} skips leaf {} in first-group order",
                     leaves.len()
+                ));
+            }
+            // ★ Each leaf's groups are one run, the leaves in order: the
+            // block takes each owner's groups together, in range order, and
+            // an owner knows its groups' labels from that order alone
+            // (`whir_block::range_labels`). A map that returns to an earlier
+            // leaf is no range prover's.
+            if leaf + 1 < leaves.len() {
+                return Err(format!(
+                    "group {group} returns to leaf {leaf} after leaf {}: each leaf's groups \
+                     are one run",
+                    leaves.len() - 1
                 ));
             }
             if leaf == leaves.len() {
@@ -263,6 +276,11 @@ pub(crate) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
     }
 }
 
+/// The join: every leaf's whole proof, the leaves bound to one block front
+/// and the bus closed over their shares, and each leaf's columns digest
+/// published. It reads no group label: a leaf proved under other labels has
+/// the honest leaf's identity and passes it; only the host's comparison of
+/// the published columns digests (`check_cluster_file`) refuses it.
 fn join_builder(
     children: &[WlfmChild],
     layout: &BlockLayout,
@@ -1723,6 +1741,15 @@ fn check_cluster_file(
             // statement, the map and its index, evaluated at the file's
             // points for that leaf and digested as the join's leg digests
             // them, against the two words the join published for that leaf.
+            //
+            // ⛔ This comparison is the only check of a leaf's group labels
+            // (`whir_block::range_labels`, program constants): the join reads
+            // no label, and a leaf proved under other labels has the honest
+            // leaf's identity (its shape and bound statement), so it passes
+            // the join. Any other consumer of the join's proof must make this
+            // comparison. Load-bearing:
+            // `a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check`
+            // accepts a moved-slot file with it skipped.
             let (at, digests) = published(plan)?;
             top = at;
             let point_set = points
