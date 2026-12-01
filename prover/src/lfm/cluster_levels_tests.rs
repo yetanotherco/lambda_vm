@@ -2443,6 +2443,20 @@ mod tcp {
         }
         let windows = if cuts == AUTO {
             "auto".to_string()
+        } else if cuts == STAGED {
+            let weights = STAGED_WEIGHTS
+                .with(|w| w.borrow().clone())
+                .expect("staged weights set");
+            let file = std::env::temp_dir().join(format!(
+                "lv-cut-weights-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::write(&file, weights.to_text()).unwrap();
+            format!("staged\ncut-weights {}", file.display())
         } else {
             cuts.iter()
                 .map(usize::to_string)
@@ -2726,13 +2740,80 @@ mod tcp {
 
     /// One worker under `windows auto` ([`proof_of`]).
     const AUTO: &[usize] = &[usize::MAX];
+    /// `windows staged`, its weights [`STAGED_WEIGHTS`] in a file both
+    /// processes' topologies name.
+    const STAGED: &[usize] = &[usize::MAX - 1];
+
+    thread_local! {
+        static STAGED_WEIGHTS: std::cell::RefCell<Option<crate::block_whir::cluster::cut::Staged>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// The rough weights, fitted for the stack this test process runs on
+    /// (`translated`: the opposite, to be refused).
+    fn staged_weights(other_stack: bool) -> crate::block_whir::cluster::cut::Staged {
+        use crate::block_whir::cluster::cut::{Stack, Staged};
+        let mut weights = Staged::fitted();
+        weights.id = "test-weights".into();
+        weights.stack = Stack::current();
+        if other_stack {
+            weights.stack.coordinator_translated = !weights.stack.coordinator_translated;
+        }
+        weights
+    }
+
+    /// ★ `windows staged`: both processes place the two-stage model's cut
+    /// from the same weights file, and the file is the one-process
+    /// reference's at that cut, byte for byte; with weights fitted on
+    /// another stack both take the even cut instead.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack() {
+        use crate::block_whir::cluster::cut::{CutRule, Stack, even_fallbacks, rule_cuts};
+        assert_eq!(
+            std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").as_deref(),
+            Ok("1")
+        );
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let program = executor::elf::Elf::load(&elf).unwrap();
+        let window = 1 << options().window_log2.unwrap();
+        for other_stack in [false, true] {
+            let weights = staged_weights(other_stack);
+            let rule = CutRule::Staged(std::sync::Arc::new(weights.clone()));
+            let before = even_fallbacks();
+            let cuts = rule_cuts(&program, &[], window, 1, &rule, Stack::current()).unwrap();
+            assert_eq!(even_fallbacks(), before + usize::from(other_stack));
+            eprintln!("STAGED CUT other_stack={other_stack}: {cuts:?}");
+            STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(weights));
+            let actual = proof(STAGED, None);
+            STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
+            let actual = actual.unwrap();
+            if other_stack {
+                assert!(
+                    even_fallbacks() > before + 1,
+                    "the coordinator fell back too"
+                );
+            }
+            let expected =
+                prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+            assert_eq!(actual.file, expected.file);
+        }
+    }
 
     /// The cut the count pass places on the test program, one worker.
     fn rule_cut() -> Vec<usize> {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let program = executor::elf::Elf::load(&elf).unwrap();
         let window = 1 << options().window_log2.unwrap();
-        crate::block_whir::cluster::cut::rule_cuts(&program, &[], window, 1).unwrap()
+        crate::block_whir::cluster::cut::rule_cuts(
+            &program,
+            &[],
+            window,
+            1,
+            &crate::block_whir::cluster::cut::CutRule::Sum,
+            crate::block_whir::cluster::cut::Stack::default(),
+        )
+        .unwrap()
     }
 
     /// ★ `windows auto`: both processes place the same cut by their count

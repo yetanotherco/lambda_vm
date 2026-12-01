@@ -310,21 +310,620 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
     Placed { cuts, times }
 }
 
+/// One stage's time over a range of windows, in microseconds: `fixed` once,
+/// plus each window's 1, its cycles' share of a full window and its costly
+/// calls. Every window adds at least 1, so a range's time grows strictly
+/// with every window it takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Form {
+    pub fixed: u64,
+    pub window: u64,
+    pub keccak: u64,
+    pub keccak256: u64,
+    pub ecrec: u64,
+    pub ecsm: u64,
+    pub memcpy: u64,
+}
+
+impl Form {
+    /// Window `i`'s share.
+    fn of(&self, counts: &Counts, i: usize, window: usize) -> u64 {
+        let calls = &counts.calls[i];
+        1 + self.window * counts.cycles[i] / window as u64
+            + self.keccak * calls.of(KECCAK)
+            + self.keccak256 * calls.of(KECCAK256)
+            + self.ecrec * calls.of(ECREC)
+            + self.ecsm * calls.of(ECSM)
+            + self.memcpy * calls.of(DMA_MEMCPY)
+    }
+
+    /// The running sums of each window's share: `sums[c]` over windows
+    /// `0..c`.
+    fn sums(&self, counts: &Counts, window: usize) -> Vec<u64> {
+        let mut sums = Vec::with_capacity(counts.windows() + 1);
+        sums.push(0);
+        for i in 0..counts.windows() {
+            let last = *sums.last().unwrap();
+            sums.push(last + self.of(counts, i, window));
+        }
+        sums
+    }
+
+    fn extend(&self, sums: &mut Vec<u64>, counts: &Counts, window: usize) {
+        while sums.len() <= counts.windows() {
+            let i = sums.len() - 1;
+            let last = sums[i];
+            sums.push(last + self.of(counts, i, window));
+        }
+    }
+}
+
+/// The stack words that change a term of [`Staged`]: a weights set is used
+/// only on the stack it was fitted for ([`Staged::stack`]). Each is the
+/// coordinator's word, forwarded to the workers in Start, so every machine
+/// reads the same ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Stack {
+    /// The coordinator runs its prefix on the translated executor
+    /// (`LAMBDA_VM_EXEC_AOT`): the prefix's cost a window.
+    pub coordinator_translated: bool,
+    /// The coordinator commits its prepared groups on its card
+    /// (`LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD`): its tail.
+    pub prepared_on_card: bool,
+}
+
+impl Stack {
+    /// The words as this thread sees them: on a worker, a thread with the
+    /// coordinator's forwarded settings.
+    pub(crate) fn current() -> Self {
+        let on = |name: &str| super::tcp::setting(name).as_deref() == Some("1");
+        Self {
+            coordinator_translated: on(executor::vm::engine::AOT_KNOB),
+            prepared_on_card: on(super::tcp::PREPARED_ON_OWN_CARD),
+        }
+    }
+
+    fn words(&self) -> String {
+        format!(
+            "translated={} prepared-on-card={}",
+            u8::from(self.coordinator_translated),
+            u8::from(self.prepared_on_card)
+        )
+    }
+}
+
+/// A weights file's `key value` lines ([`Staged::from_text`]), each key
+/// taken once.
+struct Terms(std::collections::BTreeMap<String, String>);
+
+impl Terms {
+    fn read(text: &str) -> Result<Self, String> {
+        let mut values = std::collections::BTreeMap::new();
+        for line in text.lines() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut words = line.split_whitespace();
+            let (Some(key), Some(value), None) = (words.next(), words.next(), words.next()) else {
+                return Err(format!("cut weights: not a `key value` line: {line}"));
+            };
+            if values.insert(key.to_string(), value.to_string()).is_some() {
+                return Err(format!("cut weights: {key} twice"));
+            }
+        }
+        Ok(Self(values))
+    }
+
+    /// The term `key`, or `default` when left out (`None`: required).
+    fn int(&mut self, key: &str, default: Option<u64>) -> Result<u64, String> {
+        match (self.0.remove(key), default) {
+            (None, Some(default)) => Ok(default),
+            (None, None) => Err(format!("cut weights: missing {key}")),
+            (Some(v), _) => v
+                .parse::<u64>()
+                .map_err(|_| format!("cut weights: {key} is not a non-negative integer")),
+        }
+    }
+
+    fn flag(&mut self, key: &str) -> Result<bool, String> {
+        match self.int(key, None)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(format!("cut weights: {key} is not 0 or 1")),
+        }
+    }
+
+    fn form(&mut self, name: &str) -> Result<Form, String> {
+        let mut term = |t: &str, default| self.int(&format!("{name}.{t}"), default);
+        Ok(Form {
+            fixed: term("fixed", None)?,
+            window: term("window", None)?,
+            keccak: term("keccak", Some(0))?,
+            keccak256: term("keccak256", Some(0))?,
+            ecrec: term("ecrec", Some(0))?,
+            ecsm: term("ecsm", Some(0))?,
+            memcpy: term("memcpy", Some(0))?,
+        })
+    }
+}
+
+/// The two-stage model of a two-machine range proof (`windows staged`), in
+/// microseconds, every machine's clock the coordinator's. With cut `c` (the
+/// worker owns windows `0..c`, the coordinator `c..n`):
+///
+/// - before Bind: the worker's last streamed commit at
+///   `E_w = worker_before(0..c)`; the coordinator's at
+///   `E_c = coordinator_before(c..n) + prefix · c` (its prefix runs the
+///   worker's windows without a trace first);
+/// - Bind at `max(E_c + coordinator_tail, E_w + counts_flight + globals,
+///   E_w + worker_tail)`: the coordinator's finish and tail; the worker's
+///   counts in and the global groups committed; the worker's receipts in;
+/// - each leaf's leg ready in the join, from Bind: the worker's at
+///   `worker_after(0..c) + leaf_flight`, the coordinator's at
+///   `coordinator_after(c..n)`;
+/// - the cut minimises `Bind + max(the two legs)`: the join starts when the
+///   later leg is ready.
+///
+/// Every term is one a run's stage marks measure, so the weights are fitted
+/// per stage from a job's own marks (`scripts/cluster_cut_fit.py`) and a
+/// lever moves one term.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Staged {
+    /// The weights' name, printed on the cut's line by every machine.
+    pub id: String,
+    /// The stack they were fitted on.
+    pub stack: Stack,
+    pub worker_before: Form,
+    pub coordinator_before: Form,
+    /// The coordinator's prefix, a window.
+    pub prefix: u64,
+    /// The worker's last streamed commit to its counts at the coordinator.
+    pub counts_flight: u64,
+    /// The counts in to the global groups committed.
+    pub globals: u64,
+    /// The coordinator's last streamed commit to its seal being ready (its
+    /// finish groups, the plan, the prepared roots, the receipts' layout).
+    pub coordinator_tail: u64,
+    /// The worker's last streamed commit to its last receipt in.
+    pub worker_tail: u64,
+    /// Bind to the worker's leaf proved (openings, leaf).
+    pub worker_after: Form,
+    /// The worker's leaf to its leg ready in the join.
+    pub leaf_flight: u64,
+    /// Bind to the coordinator's leg ready in the join.
+    pub coordinator_after: Form,
+}
+
+impl Staged {
+    /// Rough terms read from the two-machine runs of 12-01 (cl31b, cl32:
+    /// the coordinator on the translated executor, prepared roots on the
+    /// host), for this pair of machines: the coordinator box and the worker
+    /// box of those runs. To be replaced by a fit (`cluster_cut_fit.py`).
+    pub(crate) fn fitted() -> Self {
+        Self {
+            id: "rough-12-01-pair".into(),
+            stack: Stack {
+                coordinator_translated: true,
+                prepared_on_card: false,
+            },
+            worker_before: Form {
+                fixed: 300_000,
+                window: 38_000,
+                keccak256: 100,
+                ecrec: 1_000,
+                ..Form::default()
+            },
+            coordinator_before: Form {
+                fixed: 200_000,
+                window: 31_000,
+                keccak256: 100,
+                ecrec: 1_000,
+                ..Form::default()
+            },
+            prefix: 3_500,
+            counts_flight: 380_000,
+            globals: 100_000,
+            coordinator_tail: 550_000,
+            worker_tail: 220_000,
+            worker_after: Form {
+                fixed: 1_500_000,
+                window: 43_500,
+                ..Form::default()
+            },
+            leaf_flight: 180_000,
+            coordinator_after: Form {
+                fixed: 1_250_000,
+                window: 35_000,
+                ..Form::default()
+            },
+        }
+    }
+
+    /// What the late bound and the argmin rely on: a window costs the
+    /// coordinator at least as much traced as in its prefix.
+    fn check(&self) -> Result<(), String> {
+        if self.prefix > self.coordinator_before.window {
+            return Err(format!(
+                "cut weights {}: the prefix a window ({} us) exceeds the coordinator's traced window ({} us)",
+                self.id, self.prefix, self.coordinator_before.window
+            ));
+        }
+        Ok(())
+    }
+
+    /// The weights from their file (`cluster_cut_fit.py`'s weights output):
+    /// a `key value` line a term, `#` comments, every term in integer
+    /// microseconds. Keys: `id`, `stack.coordinator_translated` and
+    /// `stack.prepared_on_card` (0 or 1), `prefix`, `counts_flight`,
+    /// `globals`, `coordinator_tail`, `worker_tail`, `leaf_flight`, and for
+    /// each form (`worker_before`, `coordinator_before`, `worker_after`,
+    /// `coordinator_after`) `<form>.fixed` and `<form>.window`, with
+    /// `<form>.keccak`, `.keccak256`, `.ecrec`, `.ecsm`, `.memcpy` 0 when
+    /// left out. An unknown key, a repeated one or a missing one refuses the
+    /// file. (A line format: the prover carries no JSON reader.)
+    pub(crate) fn from_text(text: &str) -> Result<Self, String> {
+        let mut terms = Terms::read(text)?;
+        let worker_before = terms.form("worker_before")?;
+        let coordinator_before = terms.form("coordinator_before")?;
+        let worker_after = terms.form("worker_after")?;
+        let coordinator_after = terms.form("coordinator_after")?;
+        let weights = Self {
+            stack: Stack {
+                coordinator_translated: terms.flag("stack.coordinator_translated")?,
+                prepared_on_card: terms.flag("stack.prepared_on_card")?,
+            },
+            worker_before,
+            coordinator_before,
+            prefix: terms.int("prefix", None)?,
+            counts_flight: terms.int("counts_flight", None)?,
+            globals: terms.int("globals", None)?,
+            coordinator_tail: terms.int("coordinator_tail", None)?,
+            worker_tail: terms.int("worker_tail", None)?,
+            worker_after,
+            leaf_flight: terms.int("leaf_flight", None)?,
+            coordinator_after,
+            id: terms
+                .0
+                .remove("id")
+                .filter(|id: &String| id.len() <= 64)
+                .ok_or("cut weights: missing id, or longer than 64 bytes")?,
+        };
+        if let Some(key) = terms.0.keys().next() {
+            return Err(format!("cut weights: unknown key {key}"));
+        }
+        weights.check()?;
+        Ok(weights)
+    }
+
+    /// The weights as [`Self::from_text`] reads them.
+    #[cfg(test)]
+    pub(crate) fn to_text(&self) -> String {
+        let mut out = format!(
+            "id {}\nstack.coordinator_translated {}\nstack.prepared_on_card {}\n",
+            self.id,
+            u8::from(self.stack.coordinator_translated),
+            u8::from(self.stack.prepared_on_card)
+        );
+        for (name, f) in [
+            ("worker_before", &self.worker_before),
+            ("coordinator_before", &self.coordinator_before),
+            ("worker_after", &self.worker_after),
+            ("coordinator_after", &self.coordinator_after),
+        ] {
+            for (term, v) in [
+                ("fixed", f.fixed),
+                ("window", f.window),
+                ("keccak", f.keccak),
+                ("keccak256", f.keccak256),
+                ("ecrec", f.ecrec),
+                ("ecsm", f.ecsm),
+                ("memcpy", f.memcpy),
+            ] {
+                out.push_str(&format!("{name}.{term} {v}\n"));
+            }
+        }
+        for (key, v) in [
+            ("prefix", self.prefix),
+            ("counts_flight", self.counts_flight),
+            ("globals", self.globals),
+            ("coordinator_tail", self.coordinator_tail),
+            ("worker_tail", self.worker_tail),
+            ("leaf_flight", self.leaf_flight),
+        ] {
+            out.push_str(&format!("{key} {v}\n"));
+        }
+        out
+    }
+}
+
+/// The rule a `windows auto` / `windows staged` topology places its cut by.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) enum CutRule {
+    /// [`place`] under [`Weights::FITTED`] (`windows auto`).
+    #[default]
+    Sum,
+    /// [`place_staged`] (`windows staged`).
+    Staged(std::sync::Arc<Staged>),
+}
+
+impl CutRule {
+    fn id(&self) -> &str {
+        match self {
+            Self::Sum => "sum-fitted-cl22-cl23",
+            Self::Staged(m) => &m.id,
+        }
+    }
+
+    /// How this rule places on `stack`: under its weights, or (staged
+    /// weights fitted on another stack) the even cut, with why.
+    fn placement(&self, stack: Stack) -> Placement<'_> {
+        match self {
+            Self::Sum => Placement::Sum(&Weights::FITTED),
+            Self::Staged(m) if m.stack == stack => Placement::Staged(m),
+            Self::Staged(m) => Placement::Even(format!(
+                "the cut weights {} were fitted on {}, this stack is {}",
+                m.id,
+                m.stack.words(),
+                stack.words()
+            )),
+        }
+    }
+}
+
+enum Placement<'a> {
+    Sum(&'a Weights),
+    Staged(&'a Staged),
+    Even(String),
+}
+
+/// One range's sums of a form, `sums[b] - sums[a]` over windows `a..b`.
+fn span(sums: &[u64], a: usize, b: usize) -> u64 {
+    sums[b] - sums[a]
+}
+
+/// The model's sums over a block, each form's running sums.
+struct StagedSums {
+    worker_before: Vec<u64>,
+    coordinator_before: Vec<u64>,
+    worker_after: Vec<u64>,
+    coordinator_after: Vec<u64>,
+}
+
+impl StagedSums {
+    fn new(counts: &Counts, window: usize, m: &Staged) -> Self {
+        Self {
+            worker_before: m.worker_before.sums(counts, window),
+            coordinator_before: m.coordinator_before.sums(counts, window),
+            worker_after: m.worker_after.sums(counts, window),
+            coordinator_after: m.coordinator_after.sums(counts, window),
+        }
+    }
+}
+
+/// The model's time for the worker ranges `bounds[k]..bounds[k+1]` (the
+/// last range the coordinator's, `n` its end): the join's start, and each
+/// machine's leg ready (workers first).
+fn staged_time(m: &Staged, sums: &StagedSums, bounds: &[usize]) -> (u64, Vec<u64>) {
+    let machines = bounds.len() - 1;
+    let n = bounds[machines];
+    let c = bounds[machines - 1];
+    let coordinator = m.coordinator_before.fixed
+        + span(&sums.coordinator_before, c, n)
+        + m.prefix * c as u64
+        + m.coordinator_tail;
+    let workers = (0..machines - 1)
+        .map(|k| m.worker_before.fixed + span(&sums.worker_before, bounds[k], bounds[k + 1]));
+    let bind = workers
+        .map(|e| e + (m.counts_flight + m.globals).max(m.worker_tail))
+        .fold(coordinator, u64::max);
+    let mut legs: Vec<u64> = (0..machines - 1)
+        .map(|k| {
+            bind + m.worker_after.fixed
+                + span(&sums.worker_after, bounds[k], bounds[k + 1])
+                + m.leaf_flight
+        })
+        .collect();
+    legs.push(bind + m.coordinator_after.fixed + span(&sums.coordinator_after, c, n));
+    (legs.iter().copied().max().unwrap(), legs)
+}
+
+/// The cut for `workers` workers and the coordinator under the two-stage
+/// model ([`Staged`]): of all cuts that leave every machine at least one
+/// window and the first range at least [`floor_windows`] (when the block is
+/// long enough), the one whose join starts first; the first on a tie. With
+/// several workers, each candidate coordinator start splits the windows
+/// before it among the workers by the smallest largest worker time (before
+/// and after Bind summed), then the model times the whole. Integer
+/// arithmetic only.
+pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &Staged) -> Placed {
+    let n = counts.windows();
+    let machines = workers + 1;
+    let sums = StagedSums::new(counts, window, m);
+    if n < machines {
+        let cuts: Vec<usize> = (1..machines).map(|k| k.min(n.max(1))).collect();
+        let mut bounds = vec![0];
+        bounds.extend(cuts.iter().copied());
+        bounds.push(n.max(*cuts.last().unwrap()));
+        let bounds: Vec<usize> = bounds.into_iter().map(|b| b.min(n)).collect();
+        let (_, times) = staged_time(m, &sums, &bounds);
+        return Placed { cuts, times };
+    }
+    let floor = floor_windows(window);
+    let lowest = if n > 2 * floor { floor } else { 1 };
+    let mut best: Option<(u64, Vec<usize>, Vec<u64>)> = None;
+    for c in (lowest.max(workers))..n {
+        let cuts = if workers == 1 {
+            vec![c]
+        } else {
+            match split_workers(&sums, c, workers, lowest) {
+                Some(mut cuts) => {
+                    cuts.push(c);
+                    cuts
+                }
+                None => continue,
+            }
+        };
+        let mut bounds = vec![0];
+        bounds.extend(cuts.iter().copied());
+        bounds.push(n);
+        let (t, times) = staged_time(m, &sums, &bounds);
+        if best.as_ref().is_none_or(|(b, _, _)| t < *b) {
+            best = Some((t, cuts, times));
+        }
+    }
+    let (_, cuts, times) = best.expect("a block of at least as many windows as machines");
+    Placed { cuts, times }
+}
+
+/// The first `workers - 1` cuts splitting windows `0..c` among `workers`
+/// workers by the smallest largest worker time (before and after Bind
+/// summed), the first at least `lowest`; `None` when they do not fit.
+fn split_workers(sums: &StagedSums, c: usize, workers: usize, lowest: usize) -> Option<Vec<usize>> {
+    let time =
+        |a: usize, b: usize| span(&sums.worker_before, a, b) + span(&sums.worker_after, a, b);
+    let greedy = |bound: u64| -> Option<Vec<usize>> {
+        let mut cuts = Vec::with_capacity(workers - 1);
+        let mut a = 0;
+        for k in 0..workers - 1 {
+            let least = if k == 0 { lowest.max(a + 1) } else { a + 1 };
+            let most = c - (workers - 1 - k);
+            if least > most || time(a, least) > bound {
+                return None;
+            }
+            let mut b = least;
+            while b < most && time(a, b + 1) <= bound {
+                b += 1;
+            }
+            cuts.push(b);
+            a = b;
+        }
+        (a < c && time(a, c) <= bound).then_some(cuts)
+    };
+    let (mut lo, mut hi) = (0u64, time(0, c) + 1);
+    greedy(hi)?;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if greedy(mid).is_some() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    greedy(hi)
+}
+
+/// [`Lower`] under the two-stage model, two machines: the largest `c` at
+/// which, with the windows seen so far alone, the coordinator's side still
+/// binds both meetings (its time to its seal ready at least the worker's
+/// counts and receipts; its leg at least the worker's). Below it the join's
+/// start falls strictly with every window the cut moves past (each window
+/// costs the coordinator at least its prefix plus 1 traced, [`Staged::check`]);
+/// the rest of the block only adds to the coordinator's side, so the final
+/// cut is never below it.
+struct LowerStaged {
+    worker_before: Vec<u64>,
+    coordinator_before: Vec<u64>,
+    worker_after: Vec<u64>,
+    coordinator_after: Vec<u64>,
+    bound: usize,
+}
+
+impl LowerStaged {
+    fn new() -> Self {
+        Self {
+            worker_before: vec![0],
+            coordinator_before: vec![0],
+            worker_after: vec![0],
+            coordinator_after: vec![0],
+            bound: 0,
+        }
+    }
+
+    fn advance(&mut self, counts: &Counts, window: usize, workers: usize, m: &Staged) -> usize {
+        m.worker_before
+            .extend(&mut self.worker_before, counts, window);
+        m.coordinator_before
+            .extend(&mut self.coordinator_before, counts, window);
+        m.worker_after
+            .extend(&mut self.worker_after, counts, window);
+        m.coordinator_after
+            .extend(&mut self.coordinator_after, counts, window);
+        let seen = counts.windows();
+        let floor = floor_windows(window);
+        if seen > 2 * floor {
+            self.bound = self.bound.max(floor);
+        }
+        if workers == 1 && seen >= 2 {
+            let binds = |c: usize| {
+                let worker_seal = m.worker_before.fixed
+                    + self.worker_before[c]
+                    + (m.counts_flight + m.globals).max(m.worker_tail);
+                let coordinator_seal = m.coordinator_before.fixed
+                    + span(&self.coordinator_before, c, seen)
+                    + m.prefix * c as u64
+                    + m.coordinator_tail;
+                let worker_leg = m.worker_after.fixed + self.worker_after[c] + m.leaf_flight;
+                let coordinator_leg =
+                    m.coordinator_after.fixed + span(&self.coordinator_after, c, seen);
+                worker_seal <= coordinator_seal && worker_leg <= coordinator_leg
+            };
+            while self.bound + 1 < seen && binds(self.bound + 1) {
+                self.bound += 1;
+            }
+        }
+        self.bound
+    }
+}
+
+/// The cuts `rule` places for `workers` workers over the block counted, on
+/// `stack`, and the log line.
+fn placed_cuts(
+    counts: &Counts,
+    workers: usize,
+    window: usize,
+    rule: &CutRule,
+    stack: Stack,
+    seconds: f64,
+) -> Vec<usize> {
+    let placed = match rule.placement(stack) {
+        Placement::Sum(w) => place(counts, workers, window, w),
+        Placement::Staged(m) => place_staged(counts, workers, window, m),
+        Placement::Even(why) => {
+            let cuts = even(counts.windows(), workers);
+            EVEN_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "BLOCK CLUSTER CUT: {why}; the even cut {cuts:?} of {} windows · pass {seconds:.3}s · weights {}",
+                counts.windows(),
+                rule.id()
+            );
+            return cuts;
+        }
+    };
+    eprintln!("{}", describe(counts, &placed, seconds, rule.id()));
+    placed.cuts
+}
+
 /// The cuts the rule places for `workers` workers over the block: the pass,
-/// [`place`] under [`Weights::FITTED`], and the log line.
+/// `rule` on `stack` ([`CutRule::placement`]), and the log line.
 pub(crate) fn rule_cuts(
     program: &Elf,
     input: &[u8],
     window: usize,
     workers: usize,
+    rule: &CutRule,
+    stack: Stack,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
     match count(program, input, window, |_| {}) {
-        Ok(counts) => {
-            let placed = place(&counts, workers, window, &Weights::FITTED);
-            eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
-            Ok(placed.cuts)
-        }
+        Ok(counts) => Ok(placed_cuts(
+            &counts,
+            workers,
+            window,
+            rule,
+            stack,
+            t.elapsed().as_secs_f64(),
+        )),
         Err(refused) => even_cuts(program, input, window, workers, &refused),
     }
 }
@@ -440,6 +1039,7 @@ impl Lower {
 /// [`rule_cuts`] for a range that runs before its cut is known
 /// ([`super::range::LateCut`]): the bound as the pass goes, then the cut that
 /// range waits for (`side`), after `before` has seen it. Returns every cut.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn place_late(
     program: &Elf,
     input: &[u8],
@@ -447,19 +1047,40 @@ pub(super) fn place_late(
     workers: usize,
     side: LateSide,
     late: &super::range::LateCut,
+    rule: &CutRule,
+    stack: Stack,
     before: impl FnOnce(usize),
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
+    let placement = rule.placement(stack);
     let mut lower = Lower::new();
+    let mut staged = LowerStaged::new();
     let counts = count(program, input, window, |counts| {
-        late.set_lower(lower.advance(counts, window, workers, &Weights::FITTED));
+        let bound = match &placement {
+            Placement::Sum(w) => lower.advance(counts, window, workers, w),
+            Placement::Staged(m) => staged.advance(counts, window, workers, m),
+            // The even cut is at least the floor once the block is long
+            // enough for one.
+            Placement::Even(_) => {
+                let floor = floor_windows(window);
+                if counts.windows() > 2 * floor {
+                    floor
+                } else {
+                    0
+                }
+            }
+        };
+        late.set_lower(bound);
     });
     let placed = match counts {
-        Ok(counts) => {
-            let placed = place(&counts, workers, window, &Weights::FITTED);
-            eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
-            Ok(placed.cuts)
-        }
+        Ok(counts) => Ok(placed_cuts(
+            &counts,
+            workers,
+            window,
+            rule,
+            stack,
+            t.elapsed().as_secs_f64(),
+        )),
         Err(refused) => even_cuts(program, input, window, workers, &refused),
     };
     #[cfg_attr(not(test), allow(unused_mut))]
@@ -486,9 +1107,9 @@ pub(super) fn place_late(
 }
 
 /// The log line a read-out compares with a sweep's best cut.
-pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64) -> String {
+pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64, weights: &str) -> String {
     format!(
-        "BLOCK CLUSTER CUT: windows {} · cycles {} · keccak {} · keccak256 {} · ecrec {} · ecsm {} · memcpy {} · other ecalls {} · cut {:?} · modelled time a machine {:?} ms (workers first) · pass {seconds:.3}s",
+        "BLOCK CLUSTER CUT: windows {} · cycles {} · keccak {} · keccak256 {} · ecrec {} · ecsm {} · memcpy {} · other ecalls {} · cut {:?} · modelled time a machine {:?} ms (workers first) · pass {seconds:.3}s · weights {weights}",
         counts.windows(),
         counts.cycles.iter().sum::<u64>(),
         counts.total(|c| c.of(KECCAK)),
@@ -665,6 +1286,277 @@ mod tests {
         }
     }
 
+    fn xorshift(seed: u64) -> impl FnMut() -> u64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        }
+    }
+
+    /// Random counts of `n` windows: full windows but the last, keccak-256
+    /// calls and signature recoveries scattered.
+    fn random_counts(n: usize, next: &mut impl FnMut() -> u64) -> Counts {
+        let mut counts = Counts::default();
+        for i in 0..n {
+            let mut calls = EcallCounts::default();
+            for _ in 0..next() % 40 {
+                bump(&mut calls, KECCAK256);
+            }
+            if next().is_multiple_of(9) {
+                bump(&mut calls, ECREC);
+            }
+            let cycles = if i + 1 == n {
+                1 + next() % (1 << 20)
+            } else {
+                1 << 20
+            };
+            counts.cycles.push(cycles);
+            counts.calls.push(calls);
+        }
+        counts
+    }
+
+    /// A random model that passes [`Staged::check`].
+    fn random_model(next: &mut impl FnMut() -> u64) -> Staged {
+        let mut form = |scale: u64| Form {
+            fixed: next() % (3 * scale),
+            window: 1 + next() % scale,
+            keccak256: next() % 200,
+            ecrec: next() % 2_000,
+            ..Form::default()
+        };
+        let worker_before = form(50_000);
+        let coordinator_before = form(50_000);
+        let worker_after = form(60_000);
+        let coordinator_after = form(60_000);
+        Staged {
+            id: "random".into(),
+            stack: Stack::default(),
+            prefix: next() % (coordinator_before.window + 1),
+            worker_before,
+            coordinator_before,
+            counts_flight: next() % 800_000,
+            globals: next() % 200_000,
+            coordinator_tail: next() % 1_000_000,
+            worker_tail: next() % 500_000,
+            worker_after,
+            leaf_flight: next() % 400_000,
+            coordinator_after,
+        }
+    }
+
+    /// The model's join start at cut `c`, computed window by window with no
+    /// running sums: the reference [`place_staged`] is checked against.
+    fn naive_time(counts: &Counts, window: usize, m: &Staged, c: usize) -> u64 {
+        let n = counts.windows();
+        let sum =
+            |f: &Form, a: usize, b: usize| (a..b).map(|i| f.of(counts, i, window)).sum::<u64>();
+        let worker = m.worker_before.fixed + sum(&m.worker_before, 0, c);
+        let coordinator =
+            m.coordinator_before.fixed + sum(&m.coordinator_before, c, n) + m.prefix * c as u64;
+        let bind = (coordinator + m.coordinator_tail)
+            .max(worker + m.counts_flight + m.globals)
+            .max(worker + m.worker_tail);
+        let worker_leg = m.worker_after.fixed + sum(&m.worker_after, 0, c) + m.leaf_flight;
+        let coordinator_leg = m.coordinator_after.fixed + sum(&m.coordinator_after, c, n);
+        bind + worker_leg.max(coordinator_leg)
+    }
+
+    /// The two-stage rule takes the first cut of the smallest join start,
+    /// against a window-by-window brute force, on random blocks and models,
+    /// short blocks (no floor) and long ones.
+    #[test]
+    fn the_staged_cut_is_the_brute_force_argmin() {
+        let mut next = xorshift(0x2545_f491_4f6c_dd1d);
+        let window = 1 << 20;
+        for case in 0..300 {
+            let n = 2 + (next() % 200) as usize;
+            let counts = random_counts(n, &mut next);
+            let m = random_model(&mut next);
+            let floor = floor_windows(window);
+            let lowest = if n > 2 * floor { floor } else { 1 };
+            let (mut best, mut best_t) = (lowest, u64::MAX);
+            for c in lowest..n {
+                let t = naive_time(&counts, window, &m, c);
+                if t < best_t {
+                    (best, best_t) = (c, t);
+                }
+            }
+            let placed = place_staged(&counts, 1, window, &m);
+            assert_eq!(placed.cuts, vec![best], "case {case}: n {n}");
+            assert_eq!(
+                placed.times.iter().copied().max(),
+                Some(best_t),
+                "case {case}"
+            );
+        }
+    }
+
+    /// The bound a late range runs ahead by under the two-stage model never
+    /// passes the cut the rule takes at the end.
+    #[test]
+    fn the_staged_late_bound_never_passes_the_final_cut() {
+        let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
+        let window = 1 << 20;
+        for case in 0..300 {
+            let n = 1 + (next() % 300) as usize;
+            let counts = random_counts(n, &mut next);
+            let m = random_model(&mut next);
+            let cut = place_staged(&counts, 1, window, &m).cuts[0];
+            let mut lower = LowerStaged::new();
+            let mut partial = Counts::default();
+            for i in 0..n {
+                partial.cycles.push(counts.cycles[i]);
+                partial.calls.push(counts.calls[i].clone());
+                let bound = lower.advance(&partial, window, 1, &m);
+                assert!(
+                    bound <= cut,
+                    "case {case}: bound {bound} past cut {cut} at {i} of {n}"
+                );
+            }
+        }
+    }
+
+    /// The two meetings: while the counts' arrival sets Bind, a longer
+    /// flight takes windows from the worker; while the legs set the join, a
+    /// longer leaf flight does, and a longer coordinator tail (before Bind)
+    /// then moves nothing; while the coordinator's seal sets Bind, its tail
+    /// moves the cut nowhere either (it delays both legs alike).
+    #[test]
+    fn the_staged_cut_follows_the_binding_meeting() {
+        let window = 1 << 20;
+        let counts = flat(100, window);
+        let form = |fixed, window| Form {
+            fixed,
+            window,
+            ..Form::default()
+        };
+        let legs = Staged {
+            id: "t".into(),
+            stack: Stack::default(),
+            worker_before: form(0, 30_000),
+            coordinator_before: form(0, 30_000),
+            prefix: 3_000,
+            counts_flight: 0,
+            globals: 0,
+            coordinator_tail: 0,
+            worker_tail: 0,
+            worker_after: form(0, 40_000),
+            leaf_flight: 0,
+            coordinator_after: form(0, 40_000),
+        };
+        let cut = |m: &Staged| place_staged(&counts, 1, window, m).cuts[0];
+        let base = cut(&legs);
+        assert!(
+            cut(&Staged {
+                leaf_flight: 400_000,
+                ..legs.clone()
+            }) < base,
+            "a longer leaf flight leaves the worker fewer windows"
+        );
+        assert_eq!(
+            cut(&Staged {
+                coordinator_tail: 100_000,
+                ..legs.clone()
+            }),
+            base,
+            "a coordinator tail that does not set Bind moves nothing"
+        );
+        // Bind set by the counts: the flight is long, the legs short.
+        let counts_bind = Staged {
+            counts_flight: 1_500_000,
+            worker_after: form(0, 1_000),
+            coordinator_after: form(0, 1_000),
+            ..legs.clone()
+        };
+        let before = cut(&counts_bind);
+        assert!(
+            cut(&Staged {
+                counts_flight: 2_500_000,
+                ..counts_bind.clone()
+            }) < before,
+            "a longer counts flight leaves the worker fewer windows"
+        );
+    }
+
+    /// Equal sides tie on two cuts: the first is taken. Every term fixed or
+    /// nil, so each window weighs its 1 alone: on 11 windows the cuts 5 and
+    /// 6 both start the join at the fixed legs plus 6.
+    #[test]
+    fn the_staged_cut_takes_the_first_of_a_tie() {
+        let window = 1 << 20;
+        let counts = flat(11, window);
+        let fixed = |fixed| Form {
+            fixed,
+            ..Form::default()
+        };
+        let m = Staged {
+            id: "t".into(),
+            stack: Stack::default(),
+            worker_before: fixed(0),
+            coordinator_before: fixed(0),
+            prefix: 0,
+            counts_flight: 0,
+            globals: 0,
+            coordinator_tail: 0,
+            worker_tail: 0,
+            worker_after: fixed(1_000_000),
+            leaf_flight: 0,
+            coordinator_after: fixed(1_000_000),
+        };
+        assert_eq!(
+            naive_time(&counts, window, &m, 5),
+            naive_time(&counts, window, &m, 6)
+        );
+        assert!(naive_time(&counts, window, &m, 4) > naive_time(&counts, window, &m, 5));
+        assert_eq!(place_staged(&counts, 1, window, &m).cuts, vec![5]);
+    }
+
+    /// Weights fitted on another stack are not used: the even cut instead;
+    /// the weights' file reads back, refuses a prefix dearer than a traced
+    /// window, an unknown, repeated or missing term.
+    #[test]
+    fn staged_weights_are_used_only_on_their_stack_and_read_from_their_file() {
+        let m = Staged::fitted();
+        let rule = CutRule::Staged(std::sync::Arc::new(m.clone()));
+        assert!(matches!(rule.placement(m.stack), Placement::Staged(_)));
+        let other = Stack {
+            coordinator_translated: !m.stack.coordinator_translated,
+            ..m.stack
+        };
+        assert!(matches!(rule.placement(other), Placement::Even(_)));
+        let other = Stack {
+            prepared_on_card: !m.stack.prepared_on_card,
+            ..m.stack
+        };
+        assert!(matches!(rule.placement(other), Placement::Even(_)));
+        assert!(matches!(CutRule::Sum.placement(other), Placement::Sum(_)));
+        let text = m.to_text();
+        assert_eq!(Staged::from_text(&text).unwrap(), m);
+        assert_eq!(
+            Staged::from_text(&format!("# a comment\n{text}\n")).unwrap(),
+            m
+        );
+        let refused = |text: String| assert!(Staged::from_text(&text).is_err(), "{text}");
+        refused(text.replace(
+            &format!("prefix {}", m.prefix),
+            &format!("prefix {}", m.coordinator_before.window + 1),
+        ));
+        refused(text.replace("globals", "global"));
+        refused(format!("{text}globals 1\n"));
+        refused(text.replace(&format!("leaf_flight {}\n", m.leaf_flight), ""));
+        refused(text.replace("stack.prepared_on_card 0", "stack.prepared_on_card 2"));
+        // A call weight left out reads 0.
+        let lean = text.replace(
+            &format!("worker_before.ecrec {}\n", m.worker_before.ecrec),
+            "",
+        );
+        assert_eq!(Staged::from_text(&lean).unwrap().worker_before.ecrec, 0);
+    }
+
     /// The pass over a test program, twice: the same counts both times, its
     /// cycles the run's, its ECALLs seen.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -712,7 +1604,16 @@ mod tests {
                 );
             }
             let placed = place(&counts, 1, window, &Weights::FITTED);
-            println!("{block}: {}", describe(&counts, &placed, seconds));
+            println!(
+                "{block}: {}",
+                describe(&counts, &placed, seconds, "sum-fitted-cl22-cl23")
+            );
+            let staged = Staged::fitted();
+            let placed = place_staged(&counts, 1, window, &staged);
+            println!(
+                "{block}: {}",
+                describe(&counts, &placed, seconds, &staged.id)
+            );
         }
     }
 }

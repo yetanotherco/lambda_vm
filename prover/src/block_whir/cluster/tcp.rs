@@ -141,7 +141,7 @@ const ASSIGN_SENT_BESIDE: &str = "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE";
 /// card, the one its range's commits use (the thread's inherited card), as
 /// the one-card prover does, instead of on the host (the verifier's way). The
 /// same commitments and roots.
-const PREPARED_ON_OWN_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD";
+pub(super) const PREPARED_ON_OWN_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD";
 
 /// The coordinator's scheduling words for the steps between its range build
 /// and the seal. Each is a schedule only: the same commitments, plan,
@@ -254,6 +254,8 @@ pub struct Topology {
     coordinator: SocketAddr,
     endpoints: Vec<Endpoint>,
     cuts: Option<Vec<usize>>,
+    /// The rule `windows auto` / `windows staged` places the cut by.
+    cut_rule: super::cut::CutRule,
     startup: Duration,
     commit: Duration,
     open: Duration,
@@ -279,6 +281,8 @@ impl Topology {
         let mut deadlines = None;
         let mut next_attempt = None;
         let mut cuts = None;
+        let mut staged = false;
+        let mut cut_weights: Option<String> = None;
         let mut fallback = false;
         for (i, line) in text.lines().enumerate() {
             let fields: Vec<_> = line
@@ -350,6 +354,17 @@ impl Topology {
                 // The cut placed by every machine's count pass ([`super::cut`]),
                 // marked by an empty cut list.
                 ["windows", "auto"] if cuts.is_none() => cuts = Some(Vec::new()),
+                // The same, placed by the two-stage model ([`super::cut::Staged`]).
+                ["windows", "staged"] if cuts.is_none() => {
+                    cuts = Some(Vec::new());
+                    staged = true;
+                }
+                // The staged model's weights from a file (the fit's weights
+                // output, `cut::Staged::from_text`); otherwise the compiled
+                // ones.
+                ["cut-weights", path] if cut_weights.is_none() => {
+                    cut_weights = Some((*path).to_string());
+                }
                 ["windows", word] if cuts.is_none() => {
                     cuts = Some(range::parse_cuts(word).map_err(|_| bad())?);
                 }
@@ -371,6 +386,22 @@ impl Topology {
                 "a range topology needs one window boundary per worker",
             ));
         }
+        if cut_weights.is_some() && !staged {
+            return Err(wire::invalid("cut-weights needs windows staged"));
+        }
+        let cut_rule = if staged {
+            let weights = match cut_weights {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| wire::invalid(format!("cut weights {path}: {e}")))?;
+                    super::cut::Staged::from_text(&text).map_err(wire::invalid)?
+                }
+                None => super::cut::Staged::fitted(),
+            };
+            super::cut::CutRule::Staged(Arc::new(weights))
+        } else {
+            super::cut::CutRule::Sum
+        };
         let (startup, commit, open) = deadlines.unwrap_or((
             Duration::from_secs(5),
             Duration::from_secs(30),
@@ -380,6 +411,7 @@ impl Topology {
             coordinator,
             endpoints,
             cuts,
+            cut_rule,
             startup,
             commit,
             open,
@@ -390,6 +422,11 @@ impl Topology {
 
     pub fn range_cuts(&self) -> Option<&[usize]> {
         self.cuts.as_deref()
+    }
+
+    /// The rule an automatic cut is placed by.
+    pub(crate) fn cut_rule(&self) -> &super::cut::CutRule {
+        &self.cut_rule
     }
 
     /// The range cuts this block is proved at: the topology's list, or under
@@ -408,7 +445,15 @@ impl Topology {
         }
         let window = validate_options(options).map_err(|e| e.to_string())?;
         let program = Elf::load(elf).map_err(|e| e.to_string())?;
-        super::cut::rule_cuts(&program, input, window, self.workers()).map_err(|e| e.to_string())
+        super::cut::rule_cuts(
+            &program,
+            input,
+            window,
+            self.workers(),
+            &self.cut_rule,
+            super::cut::Stack::current(),
+        )
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn local_fallback(&self) -> bool {
@@ -508,6 +553,11 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     PREFIXES_PREBUILT,
     LEAF_FILL_EARLY,
     LEAF_PIECES,
+    // The coordinator's words the staged cut's weights were fitted on
+    // (`cut::Stack`): read by every machine to refuse weights of another
+    // stack; neither changes a worker's own build.
+    executor::vm::engine::AOT_KNOB,
+    PREPARED_ON_OWN_CARD,
 ];
 
 thread_local! {
@@ -4558,6 +4608,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     let count_kinds = count_kinds(setting(COMPACT_COUNTS).as_deref() == Some("1"));
     let early_commits = setting("LAMBDA_VM_CLUSTER_EARLY_COMMITS").as_deref() != Some("0");
     let tail = TailWords::read(by_owner && early_commits);
+    // The stack words the cut's weights must match, read on this thread.
+    let cut_stack = super::cut::Stack::current();
     // The commit-time config is shape-independent, just as it is for the
     // streamed groups. Global witnesses wait for every range's counts.
     let config = format.chain_config(&[]);
@@ -4604,6 +4656,8 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     id,
                     super::cut::LateSide::Start,
                     late,
+                    coordinator.topology.cut_rule(),
+                    cut_stack,
                     |cut| airs.stream.set_cpu_start(cut * window),
                 );
                 if placed.is_ok() {
@@ -5131,6 +5185,9 @@ fn serve_range(
     // the count pass running beside it; a later range needs its start first.
     // Range levels label each group by owner; the base alone by its place.
     let owner = worker.range_levels;
+    // The coordinator's stack words, forwarded, read on this thread (the
+    // settings are installed here, not on the pass's thread).
+    let cut_stack = super::cut::Stack::current();
     let placed;
     let (job, late) = match (cuts.is_empty(), worker.id) {
         (false, _) => (
@@ -5143,7 +5200,14 @@ fn serve_range(
             true,
         ),
         (true, id) => {
-            placed = super::cut::rule_cuts(program, input, window, topology.workers())?;
+            placed = super::cut::rule_cuts(
+                program,
+                input,
+                window,
+                topology.workers(),
+                topology.cut_rule(),
+                cut_stack,
+            )?;
             clock.mark("cut-placed");
             (
                 range::Job::new(&placed, id, Some(worker))
@@ -5170,6 +5234,8 @@ fn serve_range(
                     topology.workers(),
                     super::cut::LateSide::End,
                     late,
+                    topology.cut_rule(),
+                    cut_stack,
                     |_| {},
                 );
                 if placed.is_ok() {
