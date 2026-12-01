@@ -1,6 +1,6 @@
 //! Runs EVM precompile calls the way the ethrex block guest runs them: ethrex's
 //! precompile entry (`ethrex_levm::precompiles::execute_precompile`, under Osaka)
-//! with the block guest's crypto provider (`LambdaVmEcsmCrypto`). For the KZG point
+//! with the block guest's crypto provider (`LambdaVmEcsmCrypto`). For BN254 (`0x06`–`0x08`), KZG point
 //! evaluation (`0x0a`) and BLS12-381 (`0x0b`-`0x11`) precompiles. The vector driver
 //! is `tooling/ethrex-tests/tests/kzg_bls.rs`.
 //!

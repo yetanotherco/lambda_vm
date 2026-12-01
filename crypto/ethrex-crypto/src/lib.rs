@@ -17,13 +17,14 @@
 //! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
 //! - `mulmod256` and `modexp`: arithmetic calls on riscv64, with the trait's
 //!   software defaults on the host and for buffers the calls cannot serve.
+//! - BN254 G1 add, G1 mul and the pairing check use the VM's BN254 field calls.
 //! - `verify_kzg_proof`: the KZG point evaluation precompile `0x0a` uses VM
 //!   BLS12-381 field calls on riscv64 and arkworks on the host or as a fallback.
 //!
 //! The seven BLS12-381 precompiles of EIP-2537, `0x0b`-`0x11` (`bls`), use arkworks.
 //!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
-//! crates: `ark-bn254`, `p256`, `sha2`, `ripemd`, …). The host tests check both
+//! crates: `p256`, `sha2`, `ripemd`, …). The host tests check both
 //! families against ethrex's native backends, c-kzg and blst (`src/tests`,
 //! `testdata/`), and the host reference in `tooling/ethrex-tests` links them
 //! (`kzg_backend_linked`, `bls_backend_linked`).
@@ -37,6 +38,8 @@ use ethrex_crypto::{Crypto, CryptoError};
 #[cfg(any(target_arch = "riscv64", test))]
 mod arith;
 mod bls;
+#[cfg(any(target_arch = "riscv64", test))]
+mod bn254;
 mod ecrecover;
 mod keccak256;
 #[cfg(target_arch = "riscv64")]
@@ -64,6 +67,21 @@ impl Crypto for LambdaVmEcsmCrypto {
     ) -> Result<[u8; 32], CryptoError> {
         let pk_bytes = ecrecover::recover_key(sig, recid, msg)?;
         Ok(self.keccak256(&pk_bytes))
+    }
+
+    #[cfg(any(target_arch = "riscv64", test))]
+    fn bn254_g1_add(&self, a: &[u8], b: &[u8]) -> Result<[u8; 64], CryptoError> {
+        bn254::add(a, b)
+    }
+
+    #[cfg(any(target_arch = "riscv64", test))]
+    fn bn254_g1_mul(&self, point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
+        bn254::mul(point, scalar)
+    }
+
+    #[cfg(any(target_arch = "riscv64", test))]
+    fn bn254_pairing_check(&self, pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
+        bn254::pairing(pairs)
     }
 
     /// KZG point evaluation (`0x0a`): [`kzg::verify_kzg_proof`].

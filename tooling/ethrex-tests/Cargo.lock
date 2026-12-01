@@ -852,6 +852,9 @@ dependencies = [
 name = "ethrex-tests"
 version = "0.1.0"
 dependencies = [
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff",
  "ethrex-crypto",
  "ethrex-guest-program",
  "executor",

@@ -53,6 +53,18 @@ fn run(calls: &[&Call]) -> (Vec<Outcome>, u64) {
 }
 
 fn run_with_gas(calls: &[&Call], start_gas: u64) -> (Vec<Outcome>, u64) {
+    let (outcomes, cycles, _) = run_guest(calls, start_gas, false);
+    (outcomes, cycles)
+}
+
+fn run_guest(
+    calls: &[&Call],
+    start_gas: u64,
+    count_bn254: bool,
+) -> (Vec<Outcome>, u64, [usize; 2]) {
+    use executor::fp381::{FP2_254_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER};
+    use executor::vm::instruction::decoding::Instruction;
+
     let elf = std::fs::read(CASES_ELF).expect("kzg_bls_cases.elf (make compile-programs-rust)");
     let program = Elf::load(&elf).unwrap();
     let mut input = start_gas.to_le_bytes().to_vec();
@@ -63,11 +75,31 @@ fn run_with_gas(calls: &[&Call], start_gas: u64) -> (Vec<Outcome>, u64) {
     }
     let mut executor = Executor::new(&program, input).unwrap();
     let mut cycles = 0u64;
+    let mut counts = [0; 2];
+    let mut candidates = Vec::new();
     while let Some(logs) = executor.resume().unwrap() {
         cycles += logs.len() as u64;
+        if count_bn254 {
+            candidates.extend(logs.iter().filter_map(|log| {
+                let index = match log.src1_val {
+                    FP254_SYSCALL_NUMBER => 0,
+                    FP2_254_SYSCALL_NUMBER => 1,
+                    _ => return None,
+                };
+                Some((log.current_pc, index))
+            }));
+            for (pc, index) in candidates.drain(..) {
+                if matches!(
+                    executor.instructions.get(pc),
+                    Some(Instruction::EcallEbreak)
+                ) {
+                    counts[index] += 1;
+                }
+            }
+        }
     }
     let output = executor.finish().unwrap().memory_values;
-    (decode(&output, calls.len()), cycles)
+    (decode(&output, calls.len()), cycles, counts)
 }
 
 /// The guest's records: `status u8 ‖ gas u64 ‖ len u32 ‖ output` a call.
@@ -516,5 +548,78 @@ fn bls_cycles_a_call() {
                 cycles as f64 / gas as f64
             );
         }
+    }
+}
+
+#[path = "common/bn254_cases.rs"]
+mod bn254_cases;
+
+#[test]
+fn bn254_vectors_and_random_differential_in_the_guest() {
+    let mut calls = Vec::new();
+    for (addr, file) in [(6, "bn256Add"), (7, "bn256ScalarMul"), (8, "bn256Pairing")] {
+        calls.extend(json_calls(&format!("go-ethereum/{file}.json.gz"), addr));
+    }
+    let file = "execution-specs/bn254.json.gz";
+    let mut data = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(format!("{TESTDATA}/{file}")).unwrap())
+        .read_to_end(&mut data)
+        .unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&data).unwrap();
+    for row in rows {
+        let call = json_call(file, row["Address"].as_u64().unwrap() as u8, &row);
+        if let Some(gas) = row["StartGas"].as_u64() {
+            let (out, _) = run_with_gas(&[&call], gas);
+            assert_eq!(out, [call.want], "{}", call.name);
+        } else {
+            calls.push(call);
+        }
+    }
+    for (i, (address, input, expected)) in bn254_cases::random_cases().into_iter().enumerate() {
+        let want = expected.map_or(Outcome::Halt, |output| Outcome::Success {
+            output,
+            gas: bn254_cases::gas(address, input.len()),
+        });
+        calls.push(Call {
+            name: format!("bn254 random {i}"),
+            address,
+            input,
+            want,
+        });
+    }
+    check_all(&calls, 8);
+}
+
+/// Also guards against a stale software-only ELF passing all answer comparisons.
+#[test]
+fn bn254_costs_in_the_guest() {
+    let (_, empty) = run(&[]);
+    for (address, file, name, repeat) in [
+        (6, "bn256Add", "chfast2", 1),
+        (7, "bn256ScalarMul", "chfast2", 1),
+        (8, "bn256Pairing", "one_point", 1),
+        (8, "bn256Pairing", "jeff1", 1),
+        (8, "bn256Pairing", "jeff1", 2),
+    ] {
+        let mut call = json_calls(&format!("go-ethereum/{file}.json.gz"), address)
+            .into_iter()
+            .find(|v| v.name.ends_with(&format!(": {name}")))
+            .unwrap();
+        if repeat == 2 {
+            call.input = call.input.repeat(repeat);
+            let Outcome::Success { gas, output } = &mut call.want else {
+                panic!("successful vector")
+            };
+            assert_eq!(output.last(), Some(&1));
+            *gas = bn254_cases::gas(address, call.input.len());
+        }
+        let (got, total, [fp, fp2]) = run_guest(&[&call], START_GAS, true);
+        assert_eq!(got, [call.want]);
+        assert!(fp > 0);
+        assert_eq!(fp2 > 0, address == 8);
+        println!(
+            "BN254 {file} {name} x{repeat} cycles={} FP254={fp} FP2_254={fp2}",
+            total - empty
+        );
     }
 }

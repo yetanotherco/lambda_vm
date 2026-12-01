@@ -40,6 +40,8 @@ ark-serialize = { version = "=0.5.0", default-features = false }
 lambda-vm-syscalls = { path = "../../syscalls" }
 
 [dev-dependencies]
+num-bigint = "0.4"
+ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 # Trusted software Keccak-f[1600] used to cross-check keccak256_with_permute in tests.
 keccak = "0.1"
 # k256's own ECDSA recovery (`VerifyingKey::recover_from_prehash`), the second

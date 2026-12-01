@@ -1036,6 +1036,7 @@ name = "lambda-vm-ethrex-crypto"
 version = "0.1.0"
 dependencies = [
  "ark-bls12-381",
+ "ark-bn254",
  "ark-ec",
  "ark-ff",
  "ark-serialize",
@@ -1047,6 +1048,7 @@ dependencies = [
  "k256",
  "keccak",
  "lambda-vm-syscalls",
+ "num-bigint",
  "serde_json",
  "sha2",
 ]

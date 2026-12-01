@@ -71,3 +71,23 @@ guest.
 cargo test --manifest-path tooling/ethrex-tests/Cargo.toml --locked --release \
     --test kzg_mainnet -- --ignored --nocapture
 ```
+
+## BN254 (0x06–0x08)
+
+The three `go-ethereum/bn256*.json.gz` files contain all 16 addition, 19 multiplication and
+14 pairing vectors from the geth revision above. Their uncompressed SHA-256 digests
+are `a5e6e81aceb187e41006a14583a7feebcb03060f9b9f083613271477b9091fae`,
+`aed562c718b07d13363748b1311614b5c709b9517a230eb86e347c78bfbdae19` and
+`1011b31345f6470ebc409b674f0f4a9318ac23e9a0fab5052aee3b77901310f1`, respectively.
+
+`execution-specs/bn254.json.gz` contains 371 precompile calls from the
+[execution-specs Byzantium tests](https://github.com/ethereum/execution-specs/tree/b4520550591e1fdac0d18424f10c7d34e9cb3887/tests/byzantium).
+The inputs and expected results are the Cartesian products of the pytest parameters in
+`eip196_ec_add_mul/{test_ecadd,test_ecmul,test_gas}.py` and
+`eip197_ec_pairing/{test_ecpairing,test_ecpairing_fuzzed,test_gas}.py`, serialized with
+each family's point and scalar encodings. Each row names its source module, test and parameters.
+The projected gas tests specify Osaka costs, including the exact and one-gas-short boundaries.
+`StartGas` carries the forwarded gas where the upstream case specifies it. Empty failure
+returndata is encoded as `ExpectedError`. The host and guest runners exercise LEVM's
+precompile entry. The uncompressed SHA-256 is
+`35567fb476edffa4c72a1bb48a4efe4a7e8b6026edb9a2939e20ca6b8a6cbf09`.
