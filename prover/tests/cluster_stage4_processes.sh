@@ -166,6 +166,7 @@ PYTHON
 bad_handshake() {
     python3 - "$1/topology" <<'PYTHON'
 import pathlib
+import re
 import socket
 import struct
 import sys
@@ -183,15 +184,22 @@ while True:
             raise
         time.sleep(0.02)
 
+wire = pathlib.Path("prover/src/block_whir/cluster/wire.rs").read_text()
+version = int(re.search(r"^const VERSION: u16 = (\d+);$", wire, re.MULTILINE)[1])
+
 def frame(kind, payload):
-    return struct.pack(">HH16sI", 3, kind, bytes(16), len(payload)) + payload
+    return struct.pack(">HH16sI", version, kind, bytes(16), len(payload)) + payload
 
 with conn, conn.makefile("rb") as reader:
     conn.sendall(frame(1, bytes(32)))
     reply = reader.read(88)
-    assert len(reply) == 88 and reply[:4] == bytes([0, 3, 0, 2]), reply
+    assert len(reply) == 88 and reply[:4] == struct.pack(">HH", version, 2), reply
     conn.sendall(frame(3, bytes(32)))
-    assert reader.read(1) == b"", "worker accepted a bad Welcome"
+    try:
+        after = reader.read(1)
+    except ConnectionResetError:
+        after = b""
+    assert after == b"", "worker accepted a bad Welcome"
 PYTHON
 }
 

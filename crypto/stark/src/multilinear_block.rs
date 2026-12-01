@@ -3591,7 +3591,14 @@ where
             local.as_ref(),
             None,
         )
-        .map(|(block, _)| block)
+        .map(|(mut block, _)| {
+            // Host commitments widen packed columns on demand. A range keeps
+            // each receipt until the global draw, so release that temporary copy.
+            for table in &mut block.tables {
+                table.drop_widened();
+            }
+            block
+        })
     }
 
     /// Reassemble the independently committed groups before the global draw.

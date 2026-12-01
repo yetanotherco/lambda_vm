@@ -2172,13 +2172,13 @@ mod tcp {
     }
 
     #[test]
-    #[ignore = "GPU tier: two one-card processes and the serial reference"]
+    #[ignore = "two prover processes and the serial range reference"]
     fn two_leaf_tcp_matches_one_process_reference() {
         identity(&[2], 2);
     }
 
     #[test]
-    #[ignore = "GPU tier: four one-card processes and the serial reference"]
+    #[ignore = "four prover processes and the serial range reference"]
     fn four_leaf_tcp_matches_one_process_reference() {
         identity(&[2, 4, 6], 4);
     }
@@ -2191,7 +2191,7 @@ mod tcp {
     /// Mutation: ECREC left at one table in a block and both runs refuse the
     /// count at range assembly.
     #[test]
-    #[ignore = "GPU tier: two one-card processes and the serial reference"]
+    #[ignore = "two prover processes and the serial range reference"]
     fn ecrec_in_two_ranges_tcp_matches_one_process_reference() {
         let _free = crate::tables::trace_builder::ecrec_forge_free();
         for var in [

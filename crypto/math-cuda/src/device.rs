@@ -1103,7 +1103,11 @@ fn detect_vram_budget_bytes(ctx: &CudaContext) -> u64 {
     }
 }
 
-fn charge(held: &AtomicU64, limit: &AtomicU64, bytes: u64) -> std::result::Result<u64, AdmissionMiss> {
+fn charge(
+    held: &AtomicU64,
+    limit: &AtomicU64,
+    bytes: u64,
+) -> std::result::Result<u64, AdmissionMiss> {
     let mut current = held.load(Ordering::Relaxed);
     loop {
         let max = limit.load(Ordering::Relaxed);
@@ -1113,7 +1117,10 @@ fn charge(held: &AtomicU64, limit: &AtomicU64, bytes: u64) -> std::result::Resul
             free,
         })?;
         if next > max {
-            return Err(AdmissionMiss { missing: next - max, free });
+            return Err(AdmissionMiss {
+                missing: next - max,
+                free,
+            });
         }
         match held.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(next),

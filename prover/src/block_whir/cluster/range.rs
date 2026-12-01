@@ -4,6 +4,7 @@ use super::stages::Clock;
 use super::*;
 use crate::tables::types::VmTable;
 use multilinear::whir_hash::WhirHash;
+use stark::multilinear_block::Narrowing;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -966,12 +967,18 @@ pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(
             retry: false,
             binding: stark::multilinear_table::batched::LocalBinding::ALL,
         });
+    // A host build keeps every range's committed columns until the global
+    // draw. Pack them here when there is no card to do that work.
+    let narrow = match options.narrow {
+        Narrowing::Card { .. } if !cfg!(feature = "cuda") => Narrowing::Host,
+        narrow => narrow,
+    };
     BlockCommitted::commit_replica_group::<H, H::Sponge>(
         global_index,
         tables,
         config,
         options.drop_levels,
-        options.narrow,
+        narrow,
         local,
     )
     .map_err(|e| Error::Prover(format!("cluster range group {global_index}: {e:?}")))
