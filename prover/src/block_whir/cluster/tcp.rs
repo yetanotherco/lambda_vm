@@ -3237,10 +3237,13 @@ impl Worker<'_> {
         self.socket
             .write_frame(self.commit_deadline, kind, self.attempt, &bytes)
             .map_err(fail)?;
+        let nonzero = counts.bitwise.iter().filter(|&&count| count != 0).count();
         eprintln!(
-            "CLUSTER TCP: worker {} sent {kind:?} ({} bytes){when}",
+            "CLUSTER TCP: worker {} sent {kind:?} ({} bytes){when} · BITWISE {nonzero} non-zero of {} · DECODE {} rows",
             self.id,
-            bytes.len()
+            bytes.len(),
+            counts.bitwise.len(),
+            counts.decode.len()
         );
         Ok(())
     }
@@ -3682,7 +3685,7 @@ impl Worker<'_> {
             // their own as the prove opens its groups, then the proof, before
             // the level is let go.
             let pieces = early_join && setting(LEAF_PIECES).as_deref() == Some("1");
-            let (socket, attempt, clock) = (self.socket, self.attempt, self.clock);
+            let (socket, attempt, clock, id) = (self.socket, self.attempt, self.clock, self.id);
             let (child, proof, proof_sent) = std::thread::scope(|scope| {
                 let (out_tx, out_rx) = mpsc::channel::<cluster_levels::LeafOut>();
                 let sender = pieces.then(|| {
@@ -3693,6 +3696,9 @@ impl Worker<'_> {
                     scope.spawn(move || -> Result<bool, Error> {
                         let _settings = SettingsGuard::install(settings);
                         let mut sent = false;
+                        // The bytes the pieces carry, against the whole proof
+                        // sent after them (one log line).
+                        let (mut pieces, mut piece_bytes) = (0usize, 0usize);
                         for out in out_rx {
                             match out {
                                 cluster_levels::LeafOut::Piece(index, words) => {
@@ -3702,9 +3708,10 @@ impl Worker<'_> {
                                     if fault_is("leaf-piece-altered") && index == 1 {
                                         reply.words[0][0] ^= 1;
                                     }
-                                    socket
-                                        .send(deadline, attempt, Kind::LeafPiece, &reply)
+                                    piece_bytes += socket
+                                        .send_sized(deadline, attempt, Kind::LeafPiece, &reply)
                                         .map_err(fail)?;
+                                    pieces += 1;
                                     if index == 0 {
                                         clock.mark("leaf-front-sent");
                                     }
@@ -3724,8 +3731,8 @@ impl Worker<'_> {
                                         proof
                                     };
                                     clock.mark("leaf-send-start");
-                                    socket
-                                        .send(
+                                    let proof_bytes = socket
+                                        .send_sized(
                                             deadline,
                                             attempt,
                                             Kind::Leaf,
@@ -3736,6 +3743,9 @@ impl Worker<'_> {
                                         )
                                         .map_err(fail)?;
                                     clock.mark("leaf-sent");
+                                    eprintln!(
+                                        "CLUSTER TCP: worker {id} leaf: {pieces} pieces {piece_bytes} bytes, then the whole proof {proof_bytes} bytes"
+                                    );
                                     sent = true;
                                 }
                             }

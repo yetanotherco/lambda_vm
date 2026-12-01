@@ -504,8 +504,23 @@ impl Connection {
     where
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, ArchiveError>>,
     {
+        self.send_sized(deadline, attempt, kind, value).map(|_| ())
+    }
+
+    /// [`Self::send`], returning the frame's payload bytes.
+    pub fn send_sized<T>(
+        &self,
+        deadline: Instant,
+        attempt: Attempt,
+        kind: Kind,
+        value: &T,
+    ) -> io::Result<usize>
+    where
+        T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, ArchiveError>>,
+    {
         let bytes = rkyv::to_bytes::<ArchiveError>(value).map_err(|e| invalid(e.to_string()))?;
-        self.write_frame(deadline, kind, attempt, &bytes)
+        self.write_frame(deadline, kind, attempt, &bytes)?;
+        Ok(bytes.len())
     }
 }
 
