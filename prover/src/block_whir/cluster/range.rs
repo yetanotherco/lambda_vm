@@ -1913,7 +1913,8 @@ mod tests {
     /// A range with finish groups and no streamed group keeps its range's
     /// place in the map under the owner order, which numbers the owners with
     /// groups in range order. Under the index order (every range's streamed
-    /// groups first) the range after it, which streams, would be leaf 0.
+    /// groups first, a base-only order no map is made of) the range after it,
+    /// which streams, comes first and the owners interleave: no map.
     #[test]
     fn owner_order_numbers_a_range_without_streamed_groups_by_its_range() {
         let meta = |streamed| Metadata {
@@ -1925,17 +1926,16 @@ mod tests {
             finish: 2,
         };
         let metas = [meta(0), meta(1)];
-        let leaves = |by_owner| {
-            let owners: Vec<_> = order(&metas, by_owner)
+        let owners = |by_owner| -> Vec<_> {
+            order(&metas, by_owner)
                 .into_iter()
                 .map(|(id, _)| id)
-                .collect();
-            crate::lfm::cluster_levels::LeafMap::from_owners(&owners, 2)
-                .unwrap()
-                .1
+                .collect()
         };
-        assert_eq!(leaves(true), [0, 1]);
-        assert_eq!(leaves(false), [1, 0], "by index, range 1 takes leaf 0");
+        let map = |owners: &[usize]| crate::lfm::cluster_levels::LeafMap::from_owners(owners, 2);
+        assert_eq!(map(&owners(true)).unwrap().1, [0, 1]);
+        assert_eq!(owners(false), [1, 0, 0, 1], "by index, range 1 comes first");
+        assert!(map(&owners(false)).is_err());
     }
 
     /// ★ A range's leaf, known from its own run before it forms a group: a
