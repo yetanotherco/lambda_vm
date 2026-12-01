@@ -462,6 +462,33 @@ impl Connection {
         state.advance()
     }
 
+    /// Writes `payloads` as consecutive frames of `kind` under one hold of
+    /// the outgoing state, so no other frame can be written between them;
+    /// `held` is called once the state is held, before the first frame.
+    pub fn write_frames_held(
+        &self,
+        deadline: Instant,
+        kind: Kind,
+        attempt: Attempt,
+        payloads: impl Iterator<Item = io::Result<AlignedVec>>,
+        held: impl FnOnce(),
+    ) -> io::Result<()> {
+        let mut state = self.outgoing.lock().unwrap();
+        held();
+        for payload in payloads {
+            let payload = payload?;
+            let head = header(kind, attempt, payload.len())?;
+            let sequence = state.sequence.to_be_bytes();
+            let mut mac = state.mac(&head, sequence);
+            mac.inner.update(&payload);
+            let tag = mac.finish();
+            write_parts(&self.stream, deadline, &[&head, &sequence, &payload, &tag])
+                .inspect_err(|_| self.close())?;
+            state.advance()?;
+        }
+        Ok(())
+    }
+
     pub fn send<T>(
         &self,
         deadline: Instant,

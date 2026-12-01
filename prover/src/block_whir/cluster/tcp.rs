@@ -51,6 +51,17 @@ const LEAF_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_ASSIGN";
 const LEAF_AT_BIND: &str = "LAMBDA_VM_CLUSTER_LEAF_AT_BIND";
 pub const EARLY_JOIN_ENV: &str = "LAMBDA_VM_CLUSTER_EARLY_JOIN";
 const COMPACT_COUNTS: &str = "LAMBDA_VM_CLUSTER_COMPACT_COUNTS";
+/// Opt-in (`=1`, coordinator): the ELF and the private input go out on a
+/// thread of their own beside the coordinator's execution, instead of before
+/// it. No other frame is written to a worker until its input is out.
+const INPUT_BESIDE: &str = "LAMBDA_VM_CLUSTER_INPUT_BESIDE";
+/// Opt-in (`=1`, coordinator): the workers already hold the ELF and the input
+/// (a measurement mode: input distribution off the clock). Nothing is sent but
+/// their lengths and digests ([`Start`]); each worker reads the two files
+/// named by [`WORKER_ELF`] and [`WORKER_INPUT`] and refuses any other bytes.
+const INPUT_ON_WORKER: &str = "LAMBDA_VM_CLUSTER_INPUT_ON_WORKER";
+const WORKER_ELF: &str = "LAMBDA_VM_CLUSTER_WORKER_ELF";
+const WORKER_INPUT: &str = "LAMBDA_VM_CLUSTER_WORKER_INPUT";
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cluster prove` runner proves the join, publishes the file and checks it;
@@ -504,6 +515,9 @@ struct Start {
     input_len: usize,
     elf_hash: Digest32,
     input_hash: Digest32,
+    /// Whether the ELF and the input follow as [`Kind::Input`] frames; if
+    /// not, the worker reads them from its own files ([`INPUT_ON_WORKER`]).
+    input_shipped: bool,
 }
 
 // These are local ceilings for the streamed production posture. In
@@ -667,6 +681,49 @@ fn read_input(
     Ok(input)
 }
 
+/// The ELF's and the input's [`Kind::Input`] frames to every worker, each
+/// worker's on a thread of its own holding that connection's outgoing state
+/// for all of them ([`Connection::write_frames_held`]). Returns once every
+/// thread holds its connection, so any later frame to a worker follows its
+/// input. The threads are joined by the caller's scope.
+fn ship_inputs_beside<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    coordinator: &'env Coordinator<'env>,
+    elf: &'env [u8],
+    input: &'env [u8],
+) -> Vec<std::thread::ScopedJoinHandle<'scope, Result<(), Error>>> {
+    let deadline = Instant::now() + coordinator.topology.startup;
+    let (attempt, clock) = (coordinator.attempt, coordinator.clock);
+    let handles: Vec<_> = coordinator
+        .peers
+        .iter()
+        .enumerate()
+        .map(|(id, socket)| {
+            let (held_tx, held_rx) = mpsc::sync_channel::<()>(1);
+            let handle = scope.spawn(move || {
+                let frames = elf
+                    .chunks(wire::INPUT_CHUNK)
+                    .chain(input.chunks(wire::INPUT_CHUNK))
+                    .map(|chunk| {
+                        rkyv::to_bytes::<rkyv::rancor::Error>(&chunk.to_vec())
+                            .map_err(|e| io::Error::other(e.to_string()))
+                    });
+                socket
+                    .write_frames_held(deadline, Kind::Input, attempt, frames, || {
+                        let _ = held_tx.send(());
+                    })
+                    .map_err(|why| fail(format!("worker {id} input: {why}")))?;
+                clock.mark(format_args!("input-sent-W{id}"));
+                Ok(())
+            });
+            // The thread holds the connection (or failed) before this returns.
+            let _ = held_rx.recv();
+            handle
+        })
+        .collect();
+    handles
+}
+
 fn send_input(
     socket: &Connection,
     deadline: Instant,
@@ -701,6 +758,10 @@ fn connect(address: SocketAddr, deadline: Instant) -> WireResult<TcpStream> {
     }
 }
 
+/// Connects every worker and sends [`Start`]; then the ELF and the input,
+/// unless `inline` is false (they go out beside the execution,
+/// [`ship_inputs_beside`], or not at all, [`INPUT_ON_WORKER`]).
+#[allow(clippy::too_many_arguments)]
 fn start_peers(
     topology: &Topology,
     attempt: Attempt,
@@ -708,6 +769,7 @@ fn start_peers(
     input: &[u8],
     profile: Digest32,
     start: &Start,
+    inline: bool,
     clock: Clock,
 ) -> WireResult<Vec<Connection>> {
     if elf.is_empty() || elf.len() > ELF_LIMIT || input.len() > INPUT_LIMIT {
@@ -744,9 +806,11 @@ fn start_peers(
                         clock.mark(format_args!("worker-connected-W{id}"));
                         socket.send(deadline, attempt, Kind::Start, start)?;
                         clock.mark(format_args!("start-sent-W{id}"));
-                        send_input(&socket, deadline, attempt, elf)?;
-                        send_input(&socket, deadline, attempt, input)?;
-                        clock.mark(format_args!("input-sent-W{id}"));
+                        if inline {
+                            send_input(&socket, deadline, attempt, elf)?;
+                            send_input(&socket, deadline, attempt, input)?;
+                            clock.mark(format_args!("input-sent-W{id}"));
+                        }
                         Ok(socket)
                     };
                     run().map_err(|why: io::Error| {
@@ -836,7 +900,11 @@ impl<'a> Coordinator<'a> {
             input_len: input.len(),
             elf_hash: hash(elf),
             input_hash: hash(input),
+            input_shipped: setting(INPUT_ON_WORKER).as_deref() != Some("1"),
         };
+        // Beside the execution only on the range path, which joins the
+        // shipping threads ([`prove_range_levels`]).
+        let inline = start.input_shipped && !(range_levels && input_beside());
         let peers = start_peers(
             topology,
             attempt,
@@ -844,6 +912,7 @@ impl<'a> Coordinator<'a> {
             input,
             profile(opts, format),
             &start,
+            inline,
             clock,
         )
         .map_err(fail)?;
@@ -3337,21 +3406,33 @@ pub(crate) fn prove_range_levels(
     let coordinator = Coordinator::start_as(topology, elf, input, opts, format, options, true)
         .map_err(|e| e.to_string())?;
     let _close = CloseOnDrop(&coordinator.peers);
-    let result = crate::base_only::with_blake3_levels(|| {
-        prove_ranges_as(
-            &coordinator,
-            cuts,
-            &program,
-            elf,
-            input,
-            window,
-            opts,
-            format,
-            options,
-            &|_, _| {},
-            &|_| {},
-            &mut BlockStamps::default(),
-        )
+    let beside = coordinator.start.input_shipped && input_beside();
+    let result = std::thread::scope(|scope| {
+        let shipping = beside
+            .then(|| ship_inputs_beside(scope, &coordinator, elf, input))
+            .unwrap_or_default();
+        let result = crate::base_only::with_blake3_levels(|| {
+            prove_ranges_as(
+                &coordinator,
+                cuts,
+                &program,
+                elf,
+                input,
+                window,
+                opts,
+                format,
+                options,
+                &|_, _| {},
+                &|_| {},
+                &mut BlockStamps::default(),
+            )
+        });
+        for thread in shipping {
+            thread
+                .join()
+                .map_err(|_| fail("input shipping panicked"))??;
+        }
+        result
     })
     .map_err(|e| e.to_string())?;
     match result {
@@ -3967,13 +4048,33 @@ fn receive_start(
         return Err(fail("ELF or private input exceeds cluster limits"));
     }
     clock.mark("wait-input");
-    let elf = read_input(reader, deadline, attempt, start.elf_len).map_err(fail)?;
-    let inputs = read_input(reader, deadline, attempt, start.input_len).map_err(fail)?;
+    let (elf, inputs) = if start.input_shipped {
+        let elf = read_input(reader, deadline, attempt, start.elf_len).map_err(fail)?;
+        let inputs = read_input(reader, deadline, attempt, start.input_len).map_err(fail)?;
+        (elf, inputs)
+    } else {
+        // Input on the worker: its own files, held to the coordinator's
+        // lengths and digests below.
+        let read = |word: &str, limit: usize| -> Result<Vec<u8>, Error> {
+            let path = std::env::var_os(word)
+                .ok_or_else(|| fail(format!("the coordinator sends no input: set {word}")))?;
+            let bytes = std::fs::read(&path).map_err(|e| fail(format!("{word}: {e}")))?;
+            if bytes.len() != limit {
+                return Err(fail(format!("{word}: {} bytes, the coordinator's are {limit}", bytes.len())));
+            }
+            Ok(bytes)
+        };
+        (read(WORKER_ELF, start.elf_len)?, read(WORKER_INPUT, start.input_len)?)
+    };
     clock.mark("input-received");
     if hash(&elf) != start.elf_hash || hash(&inputs) != start.input_hash {
         return Err(fail("input digests disagree"));
     }
     Ok((start, window, elf, inputs))
+}
+
+fn input_beside() -> bool {
+    setting(INPUT_BESIDE).as_deref() == Some("1")
 }
 
 fn report_error(socket: &Connection, attempt: Attempt, error: &Error) {
@@ -4050,6 +4151,7 @@ mod repeat_tests {
                 input_len: 0,
                 elf_hash: hash(&[]),
                 input_hash: hash(&[]),
+                input_shipped: true,
             };
             socket.send(deadline, attempt, Kind::Start, &start).unwrap();
             let error = socket
@@ -4355,6 +4457,7 @@ mod tests {
                     input_len: 0,
                     elf_hash: [0; 32],
                     input_hash: hash(&[]),
+                    input_shipped: true,
                 };
                 socket.send(deadline, attempt, Kind::Start, &start).unwrap();
                 if want == "input digests disagree" {
