@@ -1973,9 +1973,13 @@ const RAM_VALUES_WITHOUT_A_BYTE_CHECK: &[(&str, &str, &str)] = &[
         "ECREC",
         "columns 1327..=1390 from Ecdas; 0 [(9, 1), (10, 18446744069414584320), (1545, 2), (1546, 1)]",
         "the key XQ, YQ: the reply of the call's finishing ECDAS row (whose XR, YR are \
-         byte-checked there), or under Z0 equal to B byte for byte (Z0·(Q − B), B the reply \
-         of the second chain's last ECDAS row, byte-checked there), or zero on a bail, NQR or \
-         INF row ((MU − OK + INF)·Q); the status MU − OK + NQR + 2·INF, all four bits with \
+         byte-checked there), or under Z0 equal to B byte for byte (Z0·(Q − B)), B the second \
+         chain's answer: the reply of its last ECDAS row (byte-checked there) or, when u2 = 1 \
+         and no ECDAS row runs, R itself (the chain's seed send and answer receive cancel only \
+         with XB = r and YB = yR byte for byte; r's bytes are read from RAM, yR's are checked \
+         by ECREC's AreBytes lookups at OK + NQR); A (u1 = 1 included) reaches no written \
+         value, only the finishing row's request; or zero on a bail, NQR or INF row \
+         ((MU − OK + INF)·Q); the status MU − OK + NQR + 2·INF, all four bits with \
          OK ≤ MU, NQR only on a written row without OK (NQR·(1 − MU + OK)) and INF only on a \
          computed row (INF·(1 − OK + Z0), Z0 zero off one), so 2·INF on a computed row and \
          1 + NQR on a written row without OK: 0, 1 or 2",

@@ -1292,7 +1292,7 @@ pub fn felt_be_halves(b: &mut LfmBuilder, v: Felt) -> [Felt; 2] {
 ///
 /// ## Cost, and the cheaper route deliberately not taken
 ///
-/// One `LFM_BITDEC` row per half, plus ~63 `LFM_BALU` rows per output felt.
+/// One `LFM_BITDEC` row per half, plus ≈ 73 `LFM_BALU` rows per output felt.
 /// Hinting the felt and asserting `bit_dec_be_halves(felt) == [hi, lo]` would be
 /// roughly 30× cheaper — one row instead of a decomposition and a recomposition
 /// — and it is the right move IF a profile ever asks for it. It is not taken

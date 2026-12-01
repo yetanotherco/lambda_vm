@@ -1066,27 +1066,52 @@ fn a_digest_byte_of_256_with_its_word_kept_rejects() {
     );
 }
 
-/// A block byte of 256 with its message word kept: one byte raised by 256 and
-/// the next byte of the same little-endian message word lowered by 1, so the
-/// message word the rounds read is unchanged. The head range-checks the 64
-/// block bytes in pairs on `B3L_XOR`'s pair lookup, which holds only bytes,
-/// so the row is refused: a lane the head reads from memory is a `u32`.
+/// A block byte of 256 with its message word kept, on a parent row (lane
+/// mode: the block is read from memory as four `u32`-lane words, each the
+/// little-endian sum of four block bytes): one byte raised by 256 and the next
+/// byte of the same word lowered by 1, so every message word the head reads
+/// from memory and sends to the rounds is unchanged. What still sees the
+/// change is the head's range check of the 64 block bytes in pairs on
+/// `B3L_XOR`'s pair lookup, which holds only bytes, so the row is refused: a
+/// lane the head reads from memory is a `u32`. (A felt-mode leaf row would be
+/// refused anyway, by its big-endian felt receive, so it would not show this.)
+/// Control: the same build untampered verifies.
 #[test]
 fn a_block_byte_of_256_with_its_word_kept_rejects() {
+    const ROW: usize = 10;
+    let ops = probe_ops(12);
+    assert_eq!(
+        round_trip(&ops, Spec::default(), |_| {}),
+        Ok(true),
+        "control"
+    );
     assert_not_accepted(
         "block byte of 256, word kept",
-        round_trip(&probe_ops(12), Spec::default(), |t| {
-            let at = |t: &Traces, c: usize| *t.head.main_table.get(4, c);
+        round_trip(&ops, Spec::default(), |t| {
+            let at = |t: &Traces, c: usize| *t.head.main_table.get(ROW, c);
+            assert_eq!(
+                (at(t, head::MLANES), at(t, head::MFELTS)),
+                (FE::one(), FE::zero()),
+                "a lane-mode row"
+            );
+            let word = |t: &Traces, w: usize| {
+                (0..4).fold(FE::zero(), |acc, k| {
+                    acc + at(t, head::MB + 4 * w + k) * FE::from(1u64 << (8 * k))
+                })
+            };
+            let before: Vec<FE> = (0..16).map(|w| word(t, w)).collect();
             let k = (0..64)
                 .find(|&k| k % 4 != 3 && at(t, head::MB + k + 1) != FE::zero())
                 .expect("a block byte with a nonzero byte above it in its word");
             let (lo, up) = (at(t, head::MB + k), at(t, head::MB + k + 1));
             t.head
                 .main_table
-                .set_fe(4, head::MB + k, lo + FE::from(256u64));
+                .set_fe(ROW, head::MB + k, lo + FE::from(256u64));
             t.head
                 .main_table
-                .set_fe(4, head::MB + k + 1, up - FE::one());
+                .set_fe(ROW, head::MB + k + 1, up - FE::one());
+            let after: Vec<FE> = (0..16).map(|w| word(t, w)).collect();
+            assert_eq!(before, after, "every message word kept");
         }),
     );
 }
