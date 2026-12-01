@@ -3,18 +3,20 @@
 //! parameterized by the base field modulus, operand width and component count.
 //!
 //! For each component a row proves `N = Q·p + D`, `0 ≤ D < p` over the
-//! integers. The selected numerator `N` is `X·Y`, `X + Y` or `X − Y`. The
+//! integers. Inversion proves each coefficient of `D·Y − 1 = Q·p`, with the same canonical D.
+//! This admits exactly the nonzero residues of Y and reads X only for the memory bus.
+//! For the other operations `N` is `X·Y`, `X + Y` or `X − Y`. The
 //! quadratic extension uses `u² = −1`, so its multiply's component numerators
 //! are `x0·y0 − x1·y1` and `x0·y1 + x1·y0`.
 //!
 //! With `L` halfwords per operand component (24 or 16), each component has
 //! `L + 1` quotient halfwords. Its top halfword is offset by `2^15·MU`.
 //! At each of `2L` positions, `2^16·C_k − C_(k−1) = S_k`, where `S_k`
-//! is the selected numerator limb less the corresponding limb of `Q·p + D`.
+//! is the limb coefficient of the selected integer identity after subtracting Q·p.
 //! The first and last boundary carries are zero. Stored carries are
-//! `C_k = LO_k + 2^16·HI_k − 2^23·MU`. Halfword and byte lookups bound the
-//! terms well below the Goldilocks modulus, so the equalities hold over the
-//! integers and telescope to the required identity.
+//! `C_k = LO_k + 2^16·HI_k − 2^23·MU`. With B=2^16, the limb ranges give
+//! |S_k| ≤ 3L(B−1)²+3(B−1). Even at the carry range limits the full residual
+//! is below 2^40 in magnitude, so the equations telescope over the integers.
 //!
 //! A separate chain of 32-bit carry bits proves
 //! `p·MU + SUB = D + 2^(16L)·MU`. Since `SUB` has `L` checked halfwords,
@@ -73,12 +75,13 @@ pub mod cols {
     pub const ADDR_Y_1: usize = 7;
     /// 1 on a call's row, 0 on padding.
     pub const MU: usize = 8;
-    /// The operation, one-hot: multiply, add, subtract.
+    /// The operation, one-hot: multiply, add, subtract, invert.
     pub const F_MUL: usize = 9;
     pub const F_ADD: usize = 10;
     pub const F_SUB: usize = 11;
+    pub const F_INV: usize = 12;
     /// The first limb column.
-    pub const FIXED: usize = 12;
+    pub const FIXED: usize = 13;
 }
 
 /// Where a table of one or two components holds its limbs, and its counts.
@@ -154,7 +157,7 @@ impl Layout {
         self.sub(self.components)
     }
 
-    /// Five flag rules, then a component's identity at every position, then
+    /// Six flag rules, then a component's identity at every position, then
     /// a component's bound chain.
     pub const fn num_constraints(self) -> usize {
         self.bound(self.components)
@@ -162,12 +165,12 @@ impl Layout {
 
     /// The first constraint of component `c`'s identity.
     pub const fn identity(self, c: usize) -> usize {
-        5 + self.positions() * c
+        6 + self.positions() * c
     }
 
     /// The first constraint of component `c`'s `D < p` chain.
     pub const fn bound(self, c: usize) -> usize {
-        5 + self.positions() * self.components + self.bound_words() * c
+        6 + self.positions() * self.components + self.bound_words() * c
     }
 
     /// The `Ecall` receive, four register reads, the word messages, the
@@ -180,12 +183,30 @@ impl Layout {
     }
 }
 
-const _: () = assert!(Layout::of(Field::Fp).num_columns() == 227);
-const _: () = assert!(Layout::of(Field::Fp2).num_columns() == 442);
-const _: () = assert!(Layout::of(Field::Fp).num_constraints() == 65);
-const _: () = assert!(Layout::of(Field::Fp2).num_constraints() == 125);
-const _: () = assert!(Layout::of(Field::Fp).num_interactions() == 215);
-const _: () = assert!(Layout::of(Field::Fp2).num_interactions() == 424);
+const _: () = {
+    let l = Layout::of(Field::Fp);
+    assert!(l.num_columns() == 228);
+    assert!(l.num_constraints() == 66);
+    assert!(l.num_interactions() == 215);
+};
+const _: () = {
+    let l = Layout::of(Field::Fp2);
+    assert!(l.num_columns() == 443);
+    assert!(l.num_constraints() == 126);
+    assert!(l.num_interactions() == 424);
+};
+const _: () = {
+    let l = Layout::of(Field::Fp254);
+    assert!(l.num_columns() == 156);
+    assert!(l.num_constraints() == 46);
+    assert!(l.num_interactions() == 145);
+};
+const _: () = {
+    let l = Layout::of(Field::Fp2Bn254);
+    assert!(l.num_columns() == 299);
+    assert!(l.num_constraints() == 86);
+    assert!(l.num_interactions() == 284);
+};
 
 // =========================================================================
 // The operation and its witness
@@ -223,8 +244,8 @@ pub(crate) struct RowLimbs {
     pub(crate) d: Vec<i64>,
     /// Each component's quotient columns (the top one with its offset).
     pub(crate) q: Vec<i64>,
-    /// `F_MUL`, `F_ADD`, `F_SUB`.
-    pub(crate) flags: [i64; 3],
+    /// `F_MUL`, `F_ADD`, `F_SUB`, `F_INV`.
+    pub(crate) flags: [i64; 4],
     pub(crate) mu: i64,
 }
 
@@ -243,7 +264,7 @@ impl RowLimbs {
                 })
                 .collect()
         };
-        let mut flags = [0; 3];
+        let mut flags = [0; 4];
         flags[call.op as usize] = 1;
         Self {
             layout,
@@ -264,9 +285,9 @@ impl RowLimbs {
     }
 
     /// Component `c`'s product term at position `k`.
-    fn product(&self, c: usize, k: usize) -> i64 {
+    fn product(&self, x: &[i64], c: usize, k: usize) -> i64 {
         let limbs = self.layout.limbs();
-        let (x, y) = (&self.x, &self.y);
+        let y = &self.y;
         let conv = |a: usize, b: usize| -> i64 {
             (k.saturating_sub(limbs - 1)..=k.min(limbs - 1))
                 .map(|j| x[limbs * a + j] * y[limbs * b + k - j])
@@ -288,7 +309,7 @@ impl RowLimbs {
         let limbs = self.layout.limbs();
         let q_limbs = self.layout.quotient_limbs();
         let modulus = limbs16(self.layout.field.modulus());
-        let [f_mul, f_add, f_sub] = self.flags;
+        let [f_mul, f_add, f_sub, f_inv] = self.flags;
         let q = |j: usize| {
             let v = self.q[q_limbs * c + j];
             if j == q_limbs - 1 {
@@ -301,11 +322,17 @@ impl RowLimbs {
             let qp: i64 = (k.saturating_sub(limbs - 1)..=k.min(q_limbs - 1))
                 .map(|j| q(j) * i64::from(modulus[k - j]))
                 .sum();
-            let mut s = f_mul * self.product(c, k) - qp;
+            let mut s = -qp;
+            if f_mul != 0 {
+                s += f_mul * self.product(&self.x, c, k);
+            }
+            if f_inv != 0 {
+                s += f_inv * (self.product(&self.d, c, k) - i64::from(c == 0 && k == 0));
+            }
             if k < limbs {
                 s += (f_add + f_sub) * self.x[limbs * c + k]
                     + (f_add - f_sub) * self.y[limbs * c + k]
-                    - self.d[limbs * c + k];
+                    + (f_inv - 1) * self.d[limbs * c + k];
             }
             s
         })
@@ -376,7 +403,9 @@ pub(crate) fn row_problem(op: &Fp381Operation) -> Option<String> {
         }
         let (carries, exact) = limbs.carries(c);
         if !exact {
-            return Some(format!("component {c}: N = Q·p + D does not hold"));
+            return Some(format!(
+                "component {c}: the selected field identity does not hold"
+            ));
         }
         if let Some(&bad) = carries
             .iter()
@@ -495,6 +524,7 @@ fn write_row(table: &mut impl VmTable, layout: Layout, row: usize, op: &Fp381Ope
         FieldOp::Mul => cols::F_MUL,
         FieldOp::Add => cols::F_ADD,
         FieldOp::Sub => cols::F_SUB,
+        FieldOp::Inv => cols::F_INV,
     };
     table.set_fe(row, flag, FE::one());
     let limbs = RowLimbs::of(op);
@@ -700,7 +730,11 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
     ));
     out.push(register_read(
         13,
-        BusValue::linear(vec![term(1, cols::F_ADD), term(2, cols::F_SUB)]),
+        BusValue::linear(vec![
+            term(1, cols::F_ADD),
+            term(2, cols::F_SUB),
+            term(3, cols::F_INV),
+        ]),
         BusValue::constant(0),
         ts(1),
     ));
@@ -775,12 +809,17 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
 
 /// The degree-3 constraints of a field's table. Index map:
 ///   0         : IS_BIT(MU)
-///   1, 2, 3   : IS_BIT(F_MUL), IS_BIT(F_ADD), IS_BIT(F_SUB)
-///   4         : MU − F_MUL − F_ADD − F_SUB
+///   1..=4     : IS_BIT on all operation flags
+///   5         : MU − F_MUL − F_ADD − F_SUB − F_INV
 ///   then, a component: the identity at each limb position
 ///   ([`Layout::identity`]);
 ///   then, a component: the `D < p` chain's carries, each a bit, and
 ///   the last carry equals `MU` ([`Layout::bound`]).
+///
+/// `MU`'s bit rule (0) has no forgery it alone refuses. With the flags bits
+/// and their sum `MU`, `MU` is at most 4; the chain `p·MU + SUB = D +
+/// 2^(16L)·MU` with `D ≥ 0` and `SUB < 2^(16L)` needs `MU·(2^(16L) − p) <
+/// 2^(16L)`, so `MU ≤ 1` for both moduli (`p < 0.12·2^384` and `p < 0.19·2^256`).
 #[derive(Clone, Copy)]
 pub struct Fp381Constraints {
     pub field: Field,
@@ -828,7 +867,7 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
         b.emit_base(i, e);
     };
     let main = |b: &B, c: usize| b.main(0, c);
-    for (i, c) in [cols::MU, cols::F_MUL, cols::F_ADD, cols::F_SUB]
+    for (i, c) in [cols::MU, cols::F_MUL, cols::F_ADD, cols::F_SUB, cols::F_INV]
         .into_iter()
         .enumerate()
     {
@@ -836,8 +875,12 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
         let e = x.clone() * (b.one() - x);
         emit(b, i, e);
     }
-    let e = main(b, cols::MU) - main(b, cols::F_MUL) - main(b, cols::F_ADD) - main(b, cols::F_SUB);
-    emit(b, 4, e);
+    let e = main(b, cols::MU)
+        - main(b, cols::F_MUL)
+        - main(b, cols::F_ADD)
+        - main(b, cols::F_SUB)
+        - main(b, cols::F_INV);
+    emit(b, 5, e);
 
     let limbs = |b: &B, start: usize, n: usize| -> Vec<B::Expr> {
         (0..n).map(|k| main(b, start + k)).collect()
@@ -852,6 +895,16 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
     let f_add = main(b, cols::F_ADD);
     let f_sub = main(b, cols::F_SUB);
     let mu = main(b, cols::MU);
+    let f_inv = main(b, cols::F_INV);
+    let d: Vec<_> = (0..components).map(|c| limbs(b, layout.d(c), n)).collect();
+    // Bilinearity lets both products share the same convolution with Y.
+    let left: Vec<Vec<_>> = (0..components)
+        .map(|c| {
+            (0..n)
+                .map(|j| f_mul.clone() * x[c][j].clone() + f_inv.clone() * d[c][j].clone())
+                .collect()
+        })
+        .collect();
     let shift = b.const_base(1 << 16);
     let offset = b.const_base(CARRY_OFFSET as u64);
     // Σ_j a_j·b_{k−j} at position k, zero past the highest product limb.
@@ -865,7 +918,6 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
     };
 
     for c in 0..components {
-        let d = limbs(b, layout.d(c), n);
         let mut q = limbs(b, layout.q(c), q_len);
         q[q_len - 1] = q[q_len - 1].clone() - b.const_base(QUOTIENT_TOP_OFFSET) * mu.clone();
         let carry = |b: &B, k: usize| -> B::Expr {
@@ -874,25 +926,28 @@ fn constraint_body<B: ConstraintBuilder<Gl, Ext>>(
         };
         let mut prev: Option<B::Expr> = None;
         for k in 0..layout.positions() {
-            // The product term: X·Y, or Fp2's component.
+            // Multiply the selected X or D by Y in the specified component.
             let product = match (components, c) {
-                (1, _) => conv(&x[0], &y[0], k),
-                (_, 0) => conv(&x[0], &y[0], k)
-                    .zip(conv(&x[1], &y[1], k))
+                (1, _) => conv(&left[0], &y[0], k),
+                (_, 0) => conv(&left[0], &y[0], k)
+                    .zip(conv(&left[1], &y[1], k))
                     .map(|(s, t)| s - t),
-                _ => conv(&x[0], &y[1], k)
-                    .zip(conv(&x[1], &y[0], k))
+                _ => conv(&left[0], &y[1], k)
+                    .zip(conv(&left[1], &y[0], k))
                     .map(|(s, t)| s + t),
             };
             let mut s = match product {
-                Some(m) => f_mul.clone() * m,
+                Some(m) => m,
                 None => b.zero(),
             };
             if k < n {
                 s = s
                     + (f_add.clone() + f_sub.clone()) * x[c][k].clone()
                     + (f_add.clone() - f_sub.clone()) * y[c][k].clone()
-                    - d[k].clone();
+                    + (f_inv.clone() - b.one()) * d[c][k].clone();
+            }
+            if c == 0 && k == 0 {
+                s = s - f_inv.clone();
             }
             let qp = (k.saturating_sub(n - 1)..=k.min(q_len - 1))
                 .map(|j| q[j].clone() * b.const_base(u64::from(modulus[k - j])))

@@ -599,6 +599,7 @@ dependencies = [
  "k256",
  "lambda-vm-syscalls",
  "libc",
+ "num-bigint",
  "proptest",
  "rustc-demangle",
  "serde",

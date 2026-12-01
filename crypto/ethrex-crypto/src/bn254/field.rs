@@ -1,6 +1,5 @@
 //! Ordinary residues. Each syscall operand's alignment equals its width, so an
 //! operand at any valid Rust address fits in a single 2^32-byte ABI window.
-use super::constants::MODULUS;
 
 #[repr(C, align(32))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,10 +12,11 @@ pub(super) struct Fp2(pub Fp, pub Fp);
 use crate::curve::Field;
 
 macro_rules! field_impl {
-    ($ty:ty, $zero:expr, $one:expr, $raw:ident) => {
+    ($ty:ty, $zero:expr, $one:expr, $three_halves:expr, $raw:ident) => {
         impl Field for $ty {
             const ZERO: Self = $zero;
             const ONE: Self = $one;
+            const THREE_HALVES: Self = $three_halves;
 
             #[inline(always)]
             fn op<const OP: u64>(&self, rhs: &Self) -> Self {
@@ -42,6 +42,7 @@ macro_rules! field_impl {
                         0 => a * b,
                         1 => a + b,
                         2 => a - b,
+                        3 => ark_ff::Field::inverse(&b).expect("inverse of zero"),
                         _ => unreachable!(),
                     })
                 }
@@ -49,15 +50,23 @@ macro_rules! field_impl {
         }
     };
 }
-field_impl!(Fp, Fp([0; 4]), Fp::small(1), fp_raw);
+field_impl!(Fp, Fp([0; 4]), Fp::small(1), Fp::THREE_HALVES_VALUE, fp_raw);
 field_impl!(
     Fp2,
     Fp2(Fp::ZERO, Fp::ZERO),
     Fp2(Fp::ONE, Fp::ZERO),
+    Fp2(Fp::THREE_HALVES_VALUE, Fp::ZERO),
     fp2_raw
 );
 
 impl Fp {
+    // (p + 3) / 2, one above the canonical half for this modulus.
+    const THREE_HALVES_VALUE: Self = {
+        let mut value = super::constants::HALF.0;
+        value.0[0] += 1;
+        value
+    };
+
     pub const fn small(n: u64) -> Self {
         Self([n, 0, 0, 0])
     }
@@ -75,73 +84,6 @@ impl Fp {
         for (chunk, word) in bytes.chunks_exact_mut(8).zip(self.0.iter().rev()) {
             chunk.copy_from_slice(&word.to_be_bytes());
         }
-    }
-
-    /// Fermat inversion. The fixed exponent is p−2, read most-significant nibble first.
-    pub fn inverse(&self) -> Self {
-        let mut powers = [Self::ONE; 16];
-        powers[1] = *self;
-        let mut acc = Self::ONE;
-        #[cfg(target_arch = "riscv64")]
-        {
-            // FP254 preserves the argument registers. Expand the fixed exponent
-            // at assembly time so all 256 squares can reuse the same pointers.
-            // Each digit selects one initialized, 32-aligned table entry.
-            let ptr = core::ptr::addr_of_mut!(acc.0);
-            unsafe {
-                core::arch::asm!(
-                    // Build x² through x¹⁵ into successive slots. FP254 has the
-                    // same row cost for a square and a general multiplication.
-                    "addi a0, {table}, 32",
-                    "mv a2, a0",
-                    ".rept 14",
-                    "mv a1, a0",
-                    "addi a0, a0, 32",
-                    "ecall",
-                    ".endr",
-                    "mv a0, {acc}",
-                    "mv a1, {acc}",
-                    ".irp limb, {hi}, {mid_hi}, {mid_lo}, {lo}",
-                    ".irp shift, 60,56,52,48,44,40,36,32,28,24,20,16,12,8,4,0",
-                    "mv a2, a0",
-                    ".rept 4",
-                    "ecall",
-                    ".endr",
-                    r".if ((\limb >> \shift) & 15)",
-                    r"addi a2, {table}, (((\limb >> \shift) & 15) * 32)",
-                    "ecall",
-                    ".endif",
-                    ".endr",
-                    ".endr",
-                    hi = const MODULUS[3], mid_hi = const MODULUS[2],
-                    mid_lo = const MODULUS[1], lo = const (MODULUS[0]-2),
-                    table = in(reg) powers.as_mut_ptr(), acc = in(reg) ptr,
-                    out("a0") _, out("a1") _, out("a2") _,
-                    in("a3") 0u64, in("a7") lambda_vm_syscalls::fp254::FP254_SYSCALL_NUMBER,
-                    options(nostack, preserves_flags),
-                );
-            }
-        }
-        #[cfg(not(target_arch = "riscv64"))]
-        {
-            for i in 2..16 {
-                powers[i] = powers[i - 1].mul(self);
-            }
-            let mut exponent = MODULUS;
-            exponent[0] -= 2;
-            for word in exponent.iter().rev() {
-                for nibble in (0..16).rev() {
-                    for _ in 0..4 {
-                        acc = acc.square();
-                    }
-                    let digit = (word >> (4 * nibble)) & 15u64;
-                    if digit != 0 {
-                        acc = acc.mul(&powers[digit as usize]);
-                    }
-                }
-            }
-        }
-        acc
     }
 
     #[cfg(not(target_arch = "riscv64"))]
@@ -164,10 +106,6 @@ impl Fp {
 impl Fp2 {
     pub fn conjugate(&self) -> Self {
         Self(self.0, self.1.neg())
-    }
-    pub fn inverse(&self) -> Self {
-        let norm_inverse = self.0.square().add(&self.1.square()).inverse();
-        Self(self.0.mul(&norm_inverse), self.1.mul(&norm_inverse).neg())
     }
     #[cfg(not(target_arch = "riscv64"))]
     fn to_ark(self) -> ark_bn254::Fq2 {

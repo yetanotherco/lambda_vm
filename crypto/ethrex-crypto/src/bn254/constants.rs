@@ -1,6 +1,7 @@
 //! Canonical little-endian BN254 parameters. Frobenius acts on w with w⁶ = 9+u.
 use super::field::{Fp, Fp2};
 
+#[cfg(test)]
 pub(super) const MODULUS: [u64; 4] = [
     0x3c208c16d87cfd47,
     0x97816a916871ca8d,

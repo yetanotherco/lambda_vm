@@ -23,8 +23,18 @@ d_bn:
 
 	.text
 	.attribute	5, "rv64i2p1"
-# a0 = result, a1 = X, a2 = Y, a3 = 0 multiply / 1 add / 2 subtract.
-# Run all three operations in each field and exercise operand aliasing.
+# a0 = result, a1 = X, a2 = Y, a3 = 0 multiply / 1 add / 2 subtract / 3 invert Y.
+# Invert the preceding result in place. X has an ordinary, distinct read.
+	.macro invert number
+	mv	a0, s2
+	mv	a1, s0
+	mv	a2, s2
+	li	a3, 3
+	li	a7, \number
+	ecall
+	.endm
+
+# Run all four operations in each field and exercise operand aliasing.
 	.macro field_calls x, y, d, fp, fp2, bytes
 	la	s0, \x
 	la	s1, \y
@@ -87,6 +97,8 @@ d_bn:
 	li	a3, 0
 	li	a7, \fp2
 	ecall
+	invert \fp
+	invert \fp2
 	# The result one word along, over itself: D[1..] = D * X (base field).
 	addi	a0, s2, 8
 	mv	a1, s2

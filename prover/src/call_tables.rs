@@ -92,12 +92,12 @@ pub enum CallTable {
     /// 512-by-256-bit division, `N_hi·2^256 + N_lo = Q·M + D`: one row a call
     /// (ECALL -15).
     Arith256Div = 13,
-    /// One multiply, add or subtract in BLS12-381's base field: one row a call
+    /// One multiply, add, subtract or invert in BLS12-381's base field: one row a call
     /// (ECALL -19).
     Fp381 = 14,
     /// The same in the field's quadratic extension: one row a call (ECALL -20).
     Fp2Bls381 = 15,
-    /// One multiply, add or subtract in BN254's base field (ECALL -21).
+    /// One multiply, add, subtract or invert in BN254's base field (ECALL -21).
     Fp254 = 16,
     /// The same in BN254's quadratic extension (ECALL -22).
     Fp2Bn254 = 17,
@@ -213,7 +213,9 @@ impl CallTable {
             | CallTable::Blake2bRound => None,
             // A KZG point evaluation is about 14,700 base-field and 20,400
             // extension calls; a block of nothing else at 60 M gas (1,200
-            // of them) is 17.6 M and 24.5 M rows.
+            // of them) is 17.6 M and 24.5 M rows. A dense bn254 multiply is
+            // at most 3,296 FP254 rows, 32.96 M at 60 M gas (10,000 of them,
+            // the CALL and transaction gas left out).
             CallTable::Fp381 | CallTable::Fp2Bls381 | CallTable::Fp254 | CallTable::Fp2Bn254 => {
                 Some(CallCaps {
                     max_tables: FIELD_CALL_MAX_TABLES,
@@ -255,7 +257,7 @@ impl CallTable {
 /// one is then 116 M cells, inside one group of the block format.
 pub const FIELD_CALL_MAX_VARS: usize = 18;
 pub(crate) const FIELD_CALL_MAX_ROWS: usize = 1 << FIELD_CALL_MAX_VARS;
-/// A block holds at most 128 tables of each field-call kind: 33.5 M calls.
+/// Each field kind can serve 33,554,432 rows per block.
 pub const FIELD_CALL_MAX_TABLES: usize = 128;
 
 /// A rule between two kinds' table counts, checked by the verifier on every

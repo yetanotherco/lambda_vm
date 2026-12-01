@@ -5,7 +5,7 @@ mod map;
 mod pairing;
 
 use crate::bls::{G1Bytes, G2Bytes};
-use crate::curve::{Affine, Field, Jacobian};
+use crate::curve::{Affine, Field};
 use crate::kzg::be_limbs;
 use crate::kzg_fast::{X_ABS, X_SQUARED};
 use ethrex_crypto::CryptoError;
@@ -41,7 +41,7 @@ fn subgroup1(bytes: &G1Bytes) -> Result<Affine<Fp>, CryptoError> {
             x: p.x.mul(&Fp(crate::kzg_fast::beta())),
             y: p.y.neg(),
         };
-        if !Jacobian::mul(&p, &X_SQUARED.to_be_bytes()).equals_affine(&phi_neg) {
+        if p.mul_sparse(&X_SQUARED.to_be_bytes()) != phi_neg {
             return Err(CryptoError::InvalidPoint("G1 point not in subgroup"));
         }
     }
@@ -68,29 +68,11 @@ fn subgroup2(bytes: &G2Bytes) -> Result<Affine<Fp2>, CryptoError> {
     if !p.infinity() {
         let mut expected = psi(&p);
         expected.y = expected.y.neg();
-        if !Jacobian::mul(&p, &X_ABS.to_be_bytes()).equals_affine(&expected) {
+        if p.mul_sparse(&X_ABS.to_be_bytes()) != expected {
             return Err(CryptoError::InvalidPoint("G2 point not in subgroup"));
         }
     }
     Ok(p)
-}
-
-fn affine<F: MapField>(p: &Jacobian<F>) -> Affine<F> {
-    if p.z == F::ZERO {
-        return Affine {
-            x: F::ZERO,
-            y: F::ZERO,
-        };
-    }
-    if p.z == F::ONE {
-        return Affine { x: p.x, y: p.y };
-    }
-    let zi = p.z.inverse();
-    let zz = zi.square();
-    Affine {
-        x: p.x.mul(&zz),
-        y: p.y.mul(&zz).mul(&zi),
-    }
 }
 
 fn encode1(p: Affine<Fp>) -> [u8; 96] {
@@ -107,37 +89,11 @@ fn encode2(p: Affine<Fp2>) -> [u8; 192] {
     out
 }
 
-fn add<F: MapField>(p: Affine<F>, q: Affine<F>) -> Affine<F> {
-    if p.infinity() {
-        return q;
-    }
-    if q.infinity() {
-        return p;
-    }
-    let (num, den) = if p.x == q.x {
-        if p.y != q.y || p.y == F::ZERO {
-            return Affine {
-                x: F::ZERO,
-                y: F::ZERO,
-            };
-        }
-        let xx = p.x.square();
-        (xx.double().add(&xx), p.y.double())
-    } else {
-        (q.y.sub(&p.y), q.x.sub(&p.x))
-    };
-    let m = num.mul(&den.inverse());
-    let x = m.square().sub(&p.x).sub(&q.x);
-    Affine {
-        x,
-        y: m.mul(&p.x.sub(&x)).sub(&p.y),
-    }
-}
 pub(super) fn g1_add(p: G1Bytes, q: G1Bytes) -> Result<[u8; 96], CryptoError> {
-    Ok(encode1(add(g1(&p)?, g1(&q)?)))
+    Ok(encode1(g1(&p)?.add(&g1(&q)?)))
 }
 pub(super) fn g2_add(p: G2Bytes, q: G2Bytes) -> Result<[u8; 192], CryptoError> {
-    Ok(encode2(add(g2(&p)?, g2(&q)?)))
+    Ok(encode2(g2(&p)?.add(&g2(&q)?)))
 }
 
 /// Unsigned Pippenger. Read every bit of the original scalar. No decomposition
@@ -147,7 +103,7 @@ fn msm<B, F: MapField>(
     decode: fn(&B) -> Result<Affine<F>, CryptoError>,
 ) -> Result<Affine<F>, CryptoError> {
     if let [(bytes, scalar)] = pairs {
-        return Ok(affine(&Jacobian::mul(&decode(bytes)?, scalar)));
+        return Ok(decode(bytes)?.mul(scalar));
     }
     let mut terms = Vec::with_capacity(pairs.len());
     for (bytes, k) in pairs {
@@ -156,29 +112,40 @@ fn msm<B, F: MapField>(
             terms.push((p, be_limbs::<4>(k)));
         }
     }
-    let width = match terms.len() {
-        0 => {
-            return Ok(Affine {
-                x: F::ZERO,
-                y: F::ZERO,
-            })
+    let n = terms.len();
+    if n == 0 {
+        return Ok(Affine::IDENTITY);
+    }
+    // A bucket window costs at most n inserts and two scans of all buckets.
+    // For small n, sharing doublings over individual four-bit tables is cheaper.
+    let cost = |width: usize| 256usize.div_ceil(width) * (n + 2 * ((1 << width) - 1));
+    let width = (2..=8).min_by_key(|&w| cost(w)).unwrap();
+    if 78 * n <= cost(width) {
+        let tables: Vec<_> = terms.iter().map(|(p, _)| p.multiples()).collect();
+        let mut acc = Affine::IDENTITY;
+        for window in (0..64).rev() {
+            for _ in 0..4 {
+                acc = acc.double();
+            }
+            for ((_, scalar), table) in terms.iter().zip(&tables) {
+                let digit = (scalar[window / 16] >> (4 * (window % 16))) & 15;
+                if digit != 0 {
+                    acc = acc.add(&table[digit as usize]);
+                }
+            }
         }
-        1..=4 => 2,
-        5..=24 => 3,
-        25..=79 => 4,
-        80..=239 => 5,
-        _ => 6,
-    };
+        return Ok(acc);
+    }
     let mask = (1usize << width) - 1;
-    let mut buckets = vec![Jacobian::IDENTITY; mask];
-    let mut acc = Jacobian::IDENTITY;
+    let mut buckets = vec![Affine::IDENTITY; mask];
+    let mut acc = Affine::IDENTITY;
     for window in (0..256usize.div_ceil(width)).rev() {
-        if acc.z != F::ZERO {
+        if !acc.infinity() {
             for _ in 0..width {
                 acc = acc.double();
             }
         }
-        buckets.fill(Jacobian::IDENTITY);
+        buckets.fill(Affine::IDENTITY);
         let bit = width * window;
         let word = bit / 64;
         let shift = bit % 64;
@@ -189,16 +156,16 @@ fn msm<B, F: MapField>(
             }
             let digit = bits as usize & mask;
             if digit != 0 {
-                buckets[digit - 1] = buckets[digit - 1].add_mixed(p);
+                buckets[digit - 1] = buckets[digit - 1].add(p);
             }
         }
-        let mut sum = Jacobian::IDENTITY;
+        let mut sum = Affine::IDENTITY;
         for b in buckets.iter().rev() {
             sum = sum.add(b);
             acc = acc.add(&sum);
         }
     }
-    Ok(affine(&acc))
+    Ok(acc)
 }
 pub(super) fn g1_msm(pairs: &[(G1Bytes, [u8; 32])]) -> Result<[u8; 96], CryptoError> {
     Ok(encode1(msm(pairs, subgroup1)?))

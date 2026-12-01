@@ -73,7 +73,7 @@ syscall_numbers! {
     /// ARITH256_DIV table.
     Arith256Div = 103,
     /// Placeholder discriminant. The actual syscall value is
-    /// `FP381_SYSCALL_NUMBER`: one multiply, add or subtract in BLS12-381's
+    /// `FP381_SYSCALL_NUMBER`: one multiply, add, subtract or invert in BLS12-381's
     /// base field, proven by the FP381 table (`crate::fp381`).
     Fp381 = 107,
     /// Placeholder discriminant. The actual syscall value is

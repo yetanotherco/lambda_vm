@@ -1,4 +1,4 @@
-//! Field calls for BLS12-381 and BN254: one multiply, add or subtract in the
+//! Field calls for BLS12-381 and BN254: one multiply, add, subtract or invert in the
 //! curve's base field `Fp` or in `Fp2 = Fp[u]/(u² + 1)`.
 //!
 //! ## The calls
@@ -8,17 +8,15 @@
 //! [`FP254_SYSCALL_NUMBER`] (`−21`) / [`FP2_254_SYSCALL_NUMBER`] (`−22`)
 //! for BN254:
 //! - `a0` (x10): the address the result is written to;
-//! - `a1` (x11): the address of `X`, read;
+//! - `a1` (x11): the address of `X`, read even for inversion (its value is ignored);
 //! - `a2` (x12): the address of `Y`, read;
-//! - `a3` (x13): the operation ([`FieldOp`]): 0 multiply, 1 add, 2 subtract.
+//! - `a3` (x13): the operation ([`FieldOp`]): 0 multiply, 1 add, 2 subtract, 3 invert Y.
 //!
 //! An `Fp` value is six little-endian `u64` words for BLS12-381 or four for
 //! BN254, in ordinary integer form. An `Fp2` value `c0 + c1·u` stores the
-//! components consecutively, `c0` first. Any integer fitting in the chosen
-//! width is a valid operand component. The result is the one residue below
-//! the field's modulus: `X·Y`, `X + Y` or `X − Y` mod `p`, and for `Fp2`
-//! `(x0·y0 − x1·y1) + (x0·y1 + x1·y0)·u` or the component sums or
-//! differences.
+//! components consecutively, `c0` first. Each input may span the full width. Inversion
+//! needs Y to be nonzero after componentwise reduction.
+//! Every result component is the canonical residue of the field operation.
 //!
 //! The call reads `X` at the call's timestamp `T`, `Y` at `T + 1`, and writes
 //! the result at `T + 2`, so the three places may alias in any way (`X = Y`
@@ -26,20 +24,20 @@
 //!
 //! ## What the table holds
 //!
-//! For each component the table proves `N = Q·p + D` over the integers with
-//! `0 ≤ D < p`, `N` the operation's numerator and `Q` a signed quotient
-//! ([`FieldAnswer::q`]). For operands of width `w`, `|N| < 2^(2w+1)`.
-//! The moduli exceed `2^(w−4)`, so `|Q| ≤ 2^(w+5)` and fits the signed
-//! `w+16`-bit quotient for either width.
+//! For each component the table proves `N = Q·p + D` for multiply/add/subtract,
+//! or `(D·Y)ᵢ − [i=0] = Qᵢ·p` for inversion, with `0 ≤ Dᵢ < p`. The latter
+//! product uses the same signed integer convolution as multiplication. For
+//! operand width w and W=2^w, each signed quotient has magnitude < 33W
+//! since p>W/16. This fits the signed w+16-bit representation.
 //!
 //! ## What the executor refuses
 //!
-//! A call the table cannot lay out stops the VM with [`FieldRefusal`]; each
-//! is a completeness rule the guest's wrapper keeps, and none is what a
-//! proof's soundness rests on:
+//! A call the table cannot lay out stops the VM with [`FieldRefusal`]. The
+//! register and memory buses enforce the access rules, and the product
+//! identity enforces the inverse domain:
 //! - an address that is not 8-aligned, or an operand whose bytes cross a
 //!   `2^32` boundary of its low address word;
-//! - an operation other than 0, 1, 2.
+//! - an operation outside 0..=3, or inversion of zero modulo p.
 
 // Limb arithmetic reads several arrays at one position: loops over the
 // position say so most plainly.
@@ -151,10 +149,11 @@ pub enum FieldOp {
     Mul = 0,
     Add = 1,
     Sub = 2,
+    Inv = 3,
 }
 
 impl FieldOp {
-    pub const ALL: [FieldOp; 3] = [FieldOp::Mul, FieldOp::Add, FieldOp::Sub];
+    pub const ALL: [FieldOp; 4] = [Self::Mul, Self::Add, Self::Sub, Self::Inv];
 
     /// The operation register's value, if it names one.
     pub fn from_register(value: u64) -> Option<Self> {
@@ -162,6 +161,7 @@ impl FieldOp {
             0 => Some(FieldOp::Mul),
             1 => Some(FieldOp::Add),
             2 => Some(FieldOp::Sub),
+            3 => Some(FieldOp::Inv),
             _ => None,
         }
     }
@@ -170,8 +170,12 @@ impl FieldOp {
 /// Why the executor refuses a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FieldRefusal {
-    #[error("field call: operation {0} is none of 0 (multiply), 1 (add), 2 (subtract)")]
+    #[error(
+        "field call: operation {0} is none of 0 (multiply), 1 (add), 2 (subtract), 3 (invert Y)"
+    )]
     UnknownOp(u64),
+    #[error("field inversion requires a nonzero residue")]
+    InverseOfZero,
     #[error("field call: the operand at {0:#x} is not 8-aligned")]
     Misaligned(u64),
     #[error("field call: the operand at {0:#x} crosses a 2^32 boundary of its low address word")]
@@ -185,7 +189,7 @@ pub enum FieldRefusal {
 pub type Value = [U384; 2];
 
 /// One call's answer: for each component the residue `D < p` and the signed
-/// quotient `Q` with `N = Q·p + D`. For width `w` the table holds
+/// quotient `Q` from the selected integer identity. For width `w` the table holds
 /// `Q + 2^(w+15)` in `w/16 + 1` halfwords, followed here by zeroes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldAnswer {
@@ -193,19 +197,68 @@ pub struct FieldAnswer {
     pub q: [[u64; 7]; 2],
 }
 
-/// `x op y` in `field`: the residues and the quotients the table holds. Any
-/// operands; an `Fp` call reads and answers the first component only.
-pub fn field_op(field: Field, op: FieldOp, x: &Value, y: &Value) -> FieldAnswer {
+/// The canonical result and the signed quotients of the selected identity.
+/// Inversion accepts every Y except zero modulo p, and ignores the value of X.
+pub fn field_op(
+    field: Field,
+    op: FieldOp,
+    x: &Value,
+    y: &Value,
+) -> Result<FieldAnswer, FieldRefusal> {
     let mut answer = FieldAnswer {
         d: [[0; 6]; 2],
         q: [[0; 7]; 2],
     };
+    if op == FieldOp::Inv {
+        answer.d = inverse(field, y)?;
+        for c in 0..field.components() {
+            let product = biased_numerator(field, FieldOp::Mul, &answer.d, y, c);
+            let mut unit = [0; 13];
+            unit[0] = u64::from(c == 0);
+            let (q, remainder) = div_rem(field, &sub13(&product, &unit));
+            debug_assert_eq!(remainder, [0; 6]);
+            answer.q[c] = biased_quotient(field, &q);
+        }
+        return Ok(answer);
+    }
     for c in 0..field.components() {
         let (q, d) = div_rem(field, &biased_numerator(field, op, x, y, c));
         answer.d[c] = d;
         answer.q[c] = biased_quotient(field, &q);
     }
-    answer
+    Ok(answer)
+}
+
+/// Compute the witness in ordinary integer form. An extension divisor has
+/// inverse (a-bu)/(a²+b²), since -1 is a nonsquare in both base fields.
+fn inverse(field: Field, y: &Value) -> Result<Value, FieldRefusal> {
+    use num_bigint::BigUint;
+
+    let integer = |v: &U384| {
+        let bytes: Vec<_> = v[..field.words()]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        BigUint::from_bytes_le(&bytes)
+    };
+    let p = integer(field.modulus());
+    let a = integer(&y[0]) % &p;
+    let mut d = [[0; 6]; 2];
+    let mut store = |c: usize, value: BigUint| {
+        for (word, limb) in d[c].iter_mut().zip(value.iter_u64_digits()) {
+            *word = limb;
+        }
+    };
+    if field.components() == 1 {
+        store(0, a.modinv(&p).ok_or(FieldRefusal::InverseOfZero)?);
+    } else {
+        let b = integer(&y[1]) % &p;
+        let norm = (&a * &a + &b * &b) % &p;
+        let inv = norm.modinv(&p).ok_or(FieldRefusal::InverseOfZero)?;
+        store(0, a * &inv % &p);
+        store(1, (&p - b) * inv % &p);
+    }
+    Ok(d)
 }
 
 /// The component's numerator plus `p·2^(w+6)` for operand width `w`.
@@ -230,6 +283,7 @@ fn biased_numerator(field: Field, op: FieldOp, x: &Value, y: &Value, c: usize) -
     let n = match (op, field.components(), c) {
         (FieldOp::Add, _, _) => add13(&wide(&x[c]), &wide(&y[c])),
         (FieldOp::Sub, _, _) => sub13(&wide(&x[c]), &wide(&y[c])),
+        (FieldOp::Inv, _, _) => unreachable!("inversion uses the product D*Y"),
         (FieldOp::Mul, 1, _) => mul(0, 0),
         (FieldOp::Mul, _, 0) => sub13(&mul(0, 0), &mul(1, 1)),
         (FieldOp::Mul, _, _) => add13(&mul(0, 1), &mul(1, 0)),
@@ -397,14 +451,14 @@ pub struct FieldCall {
 
 impl FieldCall {
     /// The call `x op y` in `field` with its answer.
-    pub fn new(field: Field, op: FieldOp, x: Value, y: Value) -> Self {
-        Self {
+    pub fn new(field: Field, op: FieldOp, x: Value, y: Value) -> Result<Self, FieldRefusal> {
+        Ok(Self {
             field,
             op,
             x,
             y,
-            answer: field_op(field, op, &x, &y),
-        }
+            answer: field_op(field, op, &x, &y)?,
+        })
     }
 }
 
@@ -434,7 +488,7 @@ pub fn run_call<M: GuestMemory>(
     };
     let x = load(memory, x_addr)?;
     let y = load(memory, y_addr)?;
-    let call = FieldCall::new(field, op, x, y);
+    let call = FieldCall::new(field, op, x, y)?;
     for i in 0..words {
         let at = dst_addr + 8 * i as u64;
         memory
@@ -535,7 +589,7 @@ mod tests {
     /// The answer's identity over the integers, using the division's
     /// nonnegative bias for both sides.
     fn check(field: Field, op: FieldOp, x: &Value, y: &Value) {
-        let a = field_op(field, op, x, y);
+        let a = field_op(field, op, x, y).unwrap();
         let modulus = field.modulus();
         let top = field.words();
         for c in 0..field.components() {
@@ -554,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn every_operand_has_an_answer() {
+    fn the_three_total_operations_accept_every_operand() {
         let mut rng = Rng(0x243f_6a88_85a3_08d3);
         for field in Field::ALL {
             let max = std::array::from_fn(|i| if i < field.words() { u64::MAX } else { 0 });
@@ -562,7 +616,7 @@ mod tests {
             let mut pm1 = modulus;
             pm1[0] -= 1;
             let edges = [[0u64; 6], max, modulus, pm1, [1, 0, 0, 0, 0, 0]];
-            for op in FieldOp::ALL {
+            for op in [FieldOp::Mul, FieldOp::Add, FieldOp::Sub] {
                 for a in edges {
                     for b in edges {
                         check(field, op, &[a, b], &[b, a]);
@@ -581,7 +635,7 @@ mod tests {
     #[test]
     fn small_values_are_the_field_operations() {
         let v = |n: u64| -> U384 { [n, 0, 0, 0, 0, 0] };
-        let d = |field, op, x: Value, y: Value| field_op(field, op, &x, &y).d;
+        let d = |field, op, x: Value, y: Value| field_op(field, op, &x, &y).unwrap().d;
         let z = v(0);
         assert_eq!(d(Field::Fp, FieldOp::Mul, [v(6), z], [v(7), z])[0], v(42));
         assert_eq!(d(Field::Fp, FieldOp::Add, [v(6), z], [v(7), z])[0], v(13));
@@ -620,6 +674,8 @@ mod tests {
 
     #[test]
     fn the_address_rule() {
+        assert_eq!(P, lambda_vm_syscalls::fp381::P);
+        assert_eq!(P254[..4], lambda_vm_syscalls::fp254::P254);
         assert_eq!(operands_ok(Field::Fp, [0x1000, 0x2000, 0x3000]), Ok(()));
         assert_eq!(
             operands_ok(Field::Fp, [0x1000, 0x2004, 0x3000]),
@@ -644,6 +700,23 @@ mod tests {
             );
             assert_eq!(Field::from_syscall(field.syscall_number()), Some(field));
         }
-        assert_eq!(FieldOp::from_register(3), None);
+        assert_eq!(FieldOp::from_register(3), Some(FieldOp::Inv));
+        assert_eq!(FieldOp::from_register(4), None);
+        for field in Field::ALL {
+            let zero = [[0; 6]; 2];
+            let mut y = zero;
+            for c in 0..field.components() {
+                y[c] = *field.modulus();
+                assert_eq!(
+                    field_op(field, FieldOp::Inv, &zero, &y),
+                    Err(FieldRefusal::InverseOfZero)
+                );
+                y[c] = [0; 6];
+            }
+            assert_eq!(
+                field_op(field, FieldOp::Inv, &zero, &zero),
+                Err(FieldRefusal::InverseOfZero)
+            );
+        }
     }
 }

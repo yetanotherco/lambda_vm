@@ -3856,7 +3856,7 @@ fn collect_field_call_ops(
     if memory_state.is_missing() {
         return Ok(None);
     }
-    let call = FieldCall::new(field, field_op, x, y);
+    let call = FieldCall::new(field, field_op, x, y).map_err(|e| refused(e.to_string()))?;
 
     let mut registers = Vec::with_capacity(4);
     let mut reg_read = |reg: u8, at: u64, out: &mut Vec<MemwOperation>| {

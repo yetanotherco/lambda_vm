@@ -57,7 +57,8 @@ impl Fp6 {
             .0
             .mul(&a)
             .add(&self.2.mul(&b).add(&self.1.mul(&c)).mul(&XI));
-        Self(a, b, c).scale(&norm.inverse())
+        let inv = norm.inverse();
+        Self(a.mul(&inv), b.mul(&inv), c.mul(&inv))
     }
 }
 

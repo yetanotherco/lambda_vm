@@ -12,7 +12,7 @@ fn map<C: WBConfig, F: MapField<Ark = C::BaseField>>(u: F) -> Result<Affine<F>, 
     let zu2 = z.mul(&u.square());
     let t = zu2.square().add(&zu2);
     let den = a.mul(&if t == F::ZERO { z } else { t.neg() });
-    let mut x = b.mul(&t.add(&F::ONE)).mul(&den.inverse());
+    let mut x = b.mul(&t.add(&F::ONE)).div(&den);
     let gx = x.square().add(&a).mul(&x).add(&b);
     let mut y = if let Some(root) = gx.sqrt() {
         root
@@ -44,10 +44,9 @@ fn map<C: WBConfig, F: MapField<Ark = C::BaseField>>(u: F) -> Result<Affine<F>, 
             y: F::ZERO,
         });
     }
-    let inv = dx.mul(&dy).inverse();
     point(
-        eval(iso.x_map_numerator).mul(&dy).mul(&inv),
-        eval(iso.y_map_numerator).mul(&y).mul(&dx).mul(&inv),
+        eval(iso.x_map_numerator).div(&dx),
+        eval(iso.y_map_numerator).mul(&y).div(&dy),
         &F::from_ark(C::COEFF_B),
         "isogeny image is off curve",
     )
@@ -55,28 +54,25 @@ fn map<C: WBConfig, F: MapField<Ark = C::BaseField>>(u: F) -> Result<Affine<F>, 
 
 pub(crate) fn map_fp_to_g1(bytes: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
     let p = map::<g1::Config, _>(Fp::read(bytes)?)?;
-    Ok(encode1(affine(&Jacobian::mul(
-        &p,
-        &(X_ABS + 1).to_be_bytes(),
-    ))))
+    Ok(encode1(p.mul_sparse(&(X_ABS + 1).to_be_bytes())))
 }
 pub(crate) fn map_fp2_to_g2((r, i): ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
     let p = map::<g2::Config, _>(Fp2::new(Fp::read(&r)?, Fp::read(&i)?))?;
     // RFC 9380 G.3: (x²−x−1)P + (x−1)ψ(P) + 2ψ²(P), x negative.
-    let mut xp = Jacobian::mul(&p, &X_ABS.to_be_bytes());
+    let mut xp = p.mul_sparse(&X_ABS.to_be_bytes());
     xp.y = xp.y.neg();
     let ps = psi(&p);
-    let tmp = affine(&xp.add_mixed(&ps));
-    let mut xt = Jacobian::mul(&tmp, &X_ABS.to_be_bytes());
+    let tmp = xp.add(&ps);
+    let mut xt = tmp.mul_sparse(&X_ABS.to_be_bytes());
     xt.y = xt.y.neg();
     xp.y = xp.y.neg();
     let ps2 = psi(&ps);
-    let mut result = Jacobian::from_affine(&ps2).double().add(&xt).add(&xp);
+    let mut result = ps2.double().add(&xt).add(&xp);
     for q in [ps, p] {
-        result = result.add_mixed(&Affine {
+        result = result.add(&Affine {
             x: q.x,
             y: q.y.neg(),
         });
     }
-    Ok(encode2(affine(&result)))
+    Ok(encode2(result))
 }

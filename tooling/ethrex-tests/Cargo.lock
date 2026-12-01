@@ -910,6 +910,7 @@ dependencies = [
  "ecsm",
  "k256",
  "libc",
+ "num-bigint",
  "rustc-demangle",
  "thiserror 1.0.69",
 ]

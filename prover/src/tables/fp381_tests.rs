@@ -135,7 +135,7 @@ fn op_at(field: Field, o: FieldOp, x: Value, y: Value, [ad, ax, ay]: [u64; 3]) -
         addr_d: ad,
         addr_x: ax,
         addr_y: ay,
-        call: FieldCall::new(field, o, trim(x), trim(y)),
+        call: FieldCall::new(field, o, trim(x), trim(y)).unwrap(),
     }
 }
 
@@ -152,11 +152,20 @@ fn honest_ops(field: Field, n: usize, seed: u64) -> Vec<Fp381Operation> {
     let one = [1, 0, 0, 0, 0, 0];
     let edges = [[0u64; 6], one, pm1, *field.modulus(), max];
     let mut out = Vec::new();
+    let mut add = |o, x, y: Value| {
+        if o != FieldOp::Inv
+            || y[..field.components()]
+                .iter()
+                .any(|v| reduce(field, v) != [0; 6])
+        {
+            out.push(op(field, o, x, y));
+        }
+    };
     for o in FieldOp::ALL {
         for a in edges {
             for b in edges {
-                out.push(op(field, o, [a, b], [b, a]));
-                out.push(op(field, o, [a, a], [b, b]));
+                add(o, [a, b], [b, a]);
+                add(o, [a, a], [b, b]);
             }
         }
     }
@@ -164,10 +173,10 @@ fn honest_ops(field: Field, n: usize, seed: u64) -> Vec<Fp381Operation> {
         let (x, y) = (rng.pair(field), rng.pair(field));
         let (xr, yr) = (x.map(|v| reduce(field, &v)), y.map(|v| reduce(field, &v)));
         for o in FieldOp::ALL {
-            out.push(op(field, o, x, y));
-            out.push(op(field, o, xr, yr));
-            out.push(op(field, o, xr, xr));
-            out.push(op(field, o, x, yr));
+            add(o, x, y);
+            add(o, xr, yr);
+            add(o, xr, xr);
+            add(o, x, yr);
         }
     }
     out
@@ -370,8 +379,7 @@ fn row_from(
     row
 }
 
-/// Component `c`'s numerator as the constraints read it from `l`'s limbs and
-/// flags (any of them).
+/// The forward numerator for the multiply/add/subtract mutation tests.
 fn numerator(l: &RowLimbs, c: usize) -> BigInt {
     let layout = l.layout;
     let part = |v: &[i64], c: usize| value_of(&v[layout.limbs() * c..layout.limbs() * (c + 1)]);
@@ -380,7 +388,8 @@ fn numerator(l: &RowLimbs, c: usize) -> BigInt {
         (_, 0) => part(&l.x, 0) * part(&l.y, 0) - part(&l.x, 1) * part(&l.y, 1),
         _ => part(&l.x, 0) * part(&l.y, 1) + part(&l.x, 1) * part(&l.y, 0),
     };
-    let [f_mul, f_add, f_sub] = l.flags.map(BigInt::from);
+    assert_eq!(l.flags[3], 0, "a forward numerator requires F_INV=0");
+    let [f_mul, f_add, f_sub, _] = l.flags.map(BigInt::from);
     &f_mul * product + (&f_add + &f_sub) * part(&l.x, c) + (f_add - f_sub) * part(&l.y, c)
 }
 
@@ -431,10 +440,10 @@ fn roomy(field: Field) -> Fp381Operation {
 #[test]
 fn the_shape_is_counted() {
     for (field, columns, constraints, interactions, messages, halves, pairs) in [
-        (Field::Fp, 227, 65, 215, 18, 168, 24),
-        (Field::Fp2, 442, 125, 424, 36, 336, 47),
-        (Field::Fp254, 155, 45, 145, 12, 112, 16),
-        (Field::Fp2Bn254, 298, 85, 284, 24, 224, 31),
+        (Field::Fp, 228, 66, 215, 18, 168, 24),
+        (Field::Fp2, 443, 126, 424, 36, 336, 47),
+        (Field::Fp254, 156, 46, 145, 12, 112, 16),
+        (Field::Fp2Bn254, 299, 86, 284, 24, 224, 31),
     ] {
         let layout = Layout::of(field);
         let set = Fp381Constraints { field };
@@ -489,6 +498,23 @@ fn the_reference_is_num_bigints() {
             let b = |v: &U384| int(&big(v));
             let (x, y) = (call.x.map(|v| b(&v)), call.y.map(|v| b(&v)));
             let n: Vec<BigInt> = match (call.op, field.components()) {
+                (FieldOp::Inv, components) => {
+                    let d = call.answer.d.map(|v| b(&v));
+                    let mut product = vec![&d[0] * &y[0]];
+                    if components == 2 {
+                        product[0] -= &d[1] * &y[1];
+                        product.push(&d[0] * &y[1] + &d[1] * &y[0]);
+                    }
+                    for c in 0..components {
+                        let diff = &product[c] - u8::from(c == 0);
+                        assert!((&diff % &p).is_zero() && d[c] < p);
+                        assert_eq!(
+                            int(&big(&call.answer.q[c])),
+                            diff / &p + (BigInt::one() << (64 * field.words() + 15))
+                        );
+                    }
+                    continue;
+                }
                 (FieldOp::Add, _) => vec![&x[0] + &y[0], &x[1] + &y[1]],
                 (FieldOp::Sub, _) => vec![&x[0] - &y[0], &x[1] - &y[1]],
                 (FieldOp::Mul, 1) => vec![&x[0] * &y[0]],
@@ -496,7 +522,7 @@ fn the_reference_is_num_bigints() {
                     vec![&x[0] * &y[0] - &x[1] * &y[1], &x[0] * &y[1] + &x[1] * &y[0]]
                 }
             };
-            let answer = field_op(field, call.op, &call.x, &call.y);
+            let answer = field_op(field, call.op, &call.x, &call.y).unwrap();
             assert_eq!(answer, call.answer);
             for c in 0..field.components() {
                 let d: BigInt = ((&n[c] % &p) + &p) % &p;
@@ -563,6 +589,104 @@ fn every_honest_row_holds() {
             try_generate_fp381_trace_as(field, &ops, t.num_rows(), TraceForm::Narrow).unwrap();
         assert_eq!(words(&narrow), words(&t));
         assert_eq!(words(&again), words(&t));
+    }
+}
+
+/// The arithmetic depends on Y, D and Q. X still has a bound memory read.
+#[test]
+fn an_inverse_binds_y_and_the_result() {
+    for field in Field::ALL {
+        let layout = Layout::of(field);
+        let sample = roomy(field).call;
+        let call = op(field, FieldOp::Inv, sample.x, sample.y);
+        let row = row_of(field, &[call], 0);
+        assert!(failing(field, &row).is_empty());
+        for c in 0..layout.components {
+            for col in [layout.y(c), layout.d(c), layout.q(c), cols::F_INV] {
+                let mut changed = row.clone();
+                changed[col] += FE::one();
+                assert!(!failing(field, &changed).is_empty());
+            }
+            let mut changed = row.clone();
+            changed[layout.x(c)] += FE::one();
+            assert!(failing(field, &changed).is_empty());
+        }
+    }
+}
+
+#[test]
+fn inversion_agrees_with_the_executor_on_residue_classes() {
+    use executor::fp381::FieldRefusal;
+
+    let zero = [0; 6];
+    let one = [1, 0, 0, 0, 0, 0];
+    for field in Field::ALL {
+        let layout = Layout::of(field);
+        let p = *field.modulus();
+        let sample = Rng(0x9182_b8e0).pair(field).map(|v| reduce(field, &v));
+        let mut p1 = p;
+        p1[0] += 1;
+        let modulus = p_big(field);
+        let mut multiple = BigUint::zero();
+        let mut representatives = Vec::new();
+        while multiple.bits() <= 64 * field.words() as u64 {
+            representatives.push(of_big(&multiple));
+            multiple += &modulus;
+        }
+        let imaginary = if layout.components == 2 {
+            &representatives[..]
+        } else {
+            &representatives[..1]
+        };
+        for &imag in imaginary {
+            let y = [p1, imag];
+            let valid = op(field, FieldOp::Inv, sample, y);
+            assert_eq!(valid.call.answer.d, [one, zero]);
+            assert_eq!(
+                refusal(field, &bus_interactions(field), &row_of(field, &[valid], 0)),
+                None
+            );
+            for &real in &representatives {
+                let y = [real, imag];
+                assert_eq!(
+                    field_op(field, FieldOp::Inv, &[zero, zero], &y),
+                    Err(FieldRefusal::InverseOfZero)
+                );
+                for candidate in [[zero, zero], [one, zero], sample] {
+                    // D·Y is a multiple of p in each component. Use its exact
+                    // integer quotients and carries, and the candidate's true
+                    // canonical bound. Only the real unit term can reject it.
+                    let product = op(field, FieldOp::Mul, candidate, y);
+                    let mut row = row_of(field, &[product], 0);
+                    row[cols::F_MUL] = FE::zero();
+                    row[cols::F_INV] = FE::one();
+                    for (c, component) in candidate.iter().enumerate().take(layout.components) {
+                        let digits = limbs_of(&big(component), layout.limbs());
+                        for (k, v) in sub_of(field, &digits).iter().enumerate() {
+                            row[layout.x(c) + k] = FE::zero();
+                            row[layout.d(c) + k] = fe(digits[k]);
+                            row[layout.sub(c) + k] = fe(*v);
+                        }
+                    }
+                    assert_eq!(failing(field, &row), vec![layout.identity(0)]);
+                    assert_eq!(unanswered(&bus_interactions(field), &row), None);
+                }
+            }
+        }
+        if layout.components == 2 {
+            let mut pm1 = p;
+            pm1[0] -= 1;
+            let pure_imaginary = op(field, FieldOp::Inv, sample, [p, p1]);
+            assert_eq!(pure_imaginary.call.answer.d, [zero, pm1]);
+            assert_eq!(
+                refusal(
+                    field,
+                    &bus_interactions(field),
+                    &row_of(field, &[pure_imaginary], 0)
+                ),
+                None
+            );
+        }
     }
 }
 
@@ -904,7 +1028,7 @@ fn each_carry_identity_reads_its_two_carries() {
         let layout = Layout::of(field);
         for o in FieldOp::ALL {
             let mut call = roomy(field);
-            call.call = FieldCall::new(field, o, call.call.x, call.call.y);
+            call.call = FieldCall::new(field, o, call.call.x, call.call.y).unwrap();
             let base = row_of(field, &[call], 0);
             for c in 0..layout.components {
                 for k in 0..layout.carries() {
@@ -930,7 +1054,7 @@ fn each_flag_rule_refuses_its_row() {
         let o = roomy(field);
         let base = row_of(field, &[o], 0);
         let p = int(&p_big(field));
-        let forge = |flags: [i64; 3]| -> Vec<FE> {
+        let forge = |flags: [i64; 4]| -> Vec<FE> {
             let mut l = RowLimbs::of(&o);
             l.flags = flags;
             for c in 0..layout.components {
@@ -940,11 +1064,43 @@ fn each_flag_rule_refuses_its_row() {
             }
             row_from(&base, &l, None, None)
         };
-        let none = forge([0, 0, 0]);
-        assert_eq!(failing(field, &none), vec![4], "{field:?}: no flag");
-        assert!(accepted_without(field, &[4], &none));
+        let zeros = [[0; 6]; 2];
+        let mut unit = zeros;
+        unit[0][0] = 1;
+        let zero = op(field, FieldOp::Add, zeros, zeros);
+        let inverse = op(field, FieldOp::Inv, unit, unit);
+        let mut two = row_of(field, &[inverse], 0);
+        two[cols::F_SUB] = FE::one(); // X − Y = 0, so only the flag sum changes.
+        let mut padding = vec![FE::zero(); layout.num_columns()];
+        padding[cols::F_INV] = FE::one();
+        padding[layout.y(0)] = FE::one();
+        padding[layout.d(0)] = FE::one();
+        padding[layout.sub(0)] = FE::one();
+        for invalid in [two, padding] {
+            assert_eq!(failing(field, &invalid), vec![5]);
+            assert!(accepted_without(field, &[5], &invalid));
+        }
+        for (i, (basis, flags)) in [
+            (zero, [-1, 1, 1, 0]),
+            (zero, [1, -1, 1, 0]),
+            (zero, [1, 1, -1, 0]),
+            (inverse, [1, 1, 1, -2]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = row_of(field, &[basis], 0);
+            for (j, flag) in flags.into_iter().enumerate() {
+                row[cols::F_MUL + j] = fe(flag);
+            }
+            assert_eq!(failing(field, &row), vec![1 + i]);
+            assert!(accepted_without(field, &[1 + i], &row));
+        }
+        let none = forge([0; 4]);
+        assert_eq!(failing(field, &none), vec![5], "{field:?}: no flag");
+        assert!(accepted_without(field, &[5], &none));
 
-        let minus = forge([-1, 1, 1]);
+        let minus = forge([-1, 1, 1, 0]);
         assert_eq!(failing(field, &minus), vec![1], "{field:?}: F_MUL = −1");
         assert!(accepted_without(field, &[1], &minus));
     }
@@ -1297,6 +1453,7 @@ fn an_honest_call_is_accepted_with_any_aliasing() {
             (FieldOp::Mul, (x, x), [AD, AX, AX]),
             (FieldOp::Mul, (x, y), [AX, AX, AY]),
             (FieldOp::Sub, (x, y), [AY, AX, AY]),
+            (FieldOp::Inv, (x, y), [AY, AX, AY]),
             (FieldOp::Add, (x, x), [AX, AX, AX]),
             (FieldOp::Mul, (x, y), [AX + 8, AX, AY]),
             (FieldOp::Mul, (x, y), [AY - 8, AX, AY]),
@@ -1315,45 +1472,42 @@ fn an_honest_call_is_accepted_with_any_aliasing() {
 #[test]
 fn the_operation_register_names_the_flag() {
     for field in Field::ALL {
-        let p = op(
-            field,
-            FieldOp::Add,
-            roomy(field).call.x,
-            roomy(field).call.y,
-        );
-        let all = bus_interactions(field);
-        let number = field.syscall_number();
-        let forged = bench_with(
-            &p,
-            honest_page(&p),
-            [AX, AY, 0, AD],
-            all.clone(),
-            number,
-            |_| {},
-        );
-        let v = verdict(&forged);
-        assert!(v.refused_only_on(BusId::Memw), "{v:?}");
+        for operation in [FieldOp::Add, FieldOp::Inv] {
+            let p = op(field, operation, roomy(field).call.x, roomy(field).call.y);
+            let all = bus_interactions(field);
+            let number = field.syscall_number();
+            let forged = bench_with(
+                &p,
+                honest_page(&p),
+                [AX, AY, 0, AD],
+                all.clone(),
+                number,
+                |_| {},
+            );
+            let v = verdict(&forged);
+            assert!(v.refused_only_on(BusId::Memw), "{v:?}");
 
-        let x13 = |bi: &BusInteraction| {
-            bi.bus_id == u64::from(BusId::Memw)
-                && bi
-                    .values
-                    .get(9)
-                    .is_some_and(|v| *v == BusValue::constant(26))
-        };
-        let mut control = bench_with(
-            &p,
-            honest_page(&p),
-            [AX, AY, 0, AD],
-            without(&all, x13),
-            number,
-            |_| {},
-        );
-        // The register file without its x13 row.
-        let file = control.piece_mut("REGS");
-        file.trace.main_table.set(2, regs::MU, FE::zero());
-        let v = verdict(&control);
-        assert!(v.accepted(), "the control: {v:?}");
+            let x13 = |bi: &BusInteraction| {
+                bi.bus_id == u64::from(BusId::Memw)
+                    && bi
+                        .values
+                        .get(9)
+                        .is_some_and(|v| *v == BusValue::constant(26))
+            };
+            let mut control = bench_with(
+                &p,
+                honest_page(&p),
+                [AX, AY, 0, AD],
+                without(&all, x13),
+                number,
+                |_| {},
+            );
+            // The register file without its x13 row.
+            let file = control.piece_mut("REGS");
+            file.trace.main_table.set(2, regs::MU, FE::zero());
+            let v = verdict(&control);
+            assert!(v.accepted(), "the control: {v:?}");
+        }
     }
 }
 
@@ -1370,13 +1524,17 @@ fn the_operand_messages_carry_the_rows_limbs() {
         x2[last][field.words() - 1] ^= 1;
         let mut y2 = y;
         y2[0][0] ^= 1 << 40;
-        for (vx, vy) in [(x2, y), (x, y2)] {
-            let p = op(field, FieldOp::Mul, vx, vy);
+        for (operation, vx, vy) in [
+            (FieldOp::Mul, x2, y),
+            (FieldOp::Mul, x, y2),
+            (FieldOp::Inv, x2, y),
+        ] {
+            let p = op(field, operation, vx, vy);
             let held = data_page(&[(AX, flat(field, &x)), (AY, flat(field, &y))]);
             let v = verdict(&bench_with(
                 &p,
                 held,
-                [AX, AY, 0, AD],
+                [AX, AY, operation as u64, AD],
                 bus_interactions(field),
                 field.syscall_number(),
                 |_| {},

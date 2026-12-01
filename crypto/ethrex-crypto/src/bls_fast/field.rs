@@ -2,7 +2,7 @@
 //! enough for the complete syscall access, including both adjacent Fp2 components.
 use super::Field;
 use crate::kzg::be_limbs;
-use crate::kzg_fast::{INV_EXP, P, SQRT_EXP};
+use crate::kzg_fast::{P, SQRT_EXP};
 use ark_bls12_381::{Fq, Fq2};
 use ark_ff::PrimeField;
 use ethrex_crypto::CryptoError;
@@ -16,10 +16,11 @@ pub(super) struct Fp(pub [u64; 6]);
 pub(super) struct Fp2(pub [[u64; 6]; 2]);
 
 macro_rules! field {
-    ($ty:ty, $zero:expr, $one:expr, $raw:ident) => {
+    ($ty:ty, $zero:expr, $one:expr, $three_halves:expr, $raw:ident) => {
         impl Field for $ty {
             const ZERO: Self = $zero;
             const ONE: Self = $one;
+            const THREE_HALVES: Self = $three_halves;
             #[inline(always)]
             fn op<const OP: u64>(&self, rhs: &Self) -> Self {
                 #[cfg(target_arch = "riscv64")]
@@ -43,6 +44,7 @@ macro_rules! field {
                         0 => x * y,
                         1 => x + y,
                         2 => x - y,
+                        3 => ark_ff::Field::inverse(&y).expect("inverse of zero"),
                         _ => unreachable!(),
                     })
                 }
@@ -51,23 +53,30 @@ macro_rules! field {
     };
 }
 
-field!(Fp, Fp([0; 6]), Fp::small(1), fp_raw);
+field!(Fp, Fp([0; 6]), Fp::small(1), Fp::THREE_HALVES_VALUE, fp_raw);
 field!(
     Fp2,
     Fp2::new(Fp::ZERO, Fp::ZERO),
     Fp2::new(Fp::ONE, Fp::ZERO),
+    Fp2::new(Fp::THREE_HALVES_VALUE, Fp::ZERO),
     fp2_raw
 );
 
 pub(super) trait MapField: Field {
     type Ark: Copy;
     fn from_ark(value: Self::Ark) -> Self;
-    fn inverse(&self) -> Self;
     fn sqrt(&self) -> Option<Self>;
     fn sign(&self) -> bool;
 }
 
 impl Fp {
+    // (p + 3) / 2, one above the canonical half for this modulus.
+    const THREE_HALVES_VALUE: Self = {
+        let mut value = Fp::HALF;
+        value.0[0] += 1;
+        value
+    };
+
     /// (p+1)/2 in canonical limbs.
     pub const HALF: Self = Self([
         0xdcff7fffffffd556,
@@ -102,9 +111,8 @@ impl Fp {
         Fq::from_bigint(ark_ff::BigInt(self.0)).expect("canonical field element")
     }
 
-    /// Four-bit fixed exponentiation. The const parameter selects p−2 or
-    /// (p+1)/4. Both chains start at 1, including leading zero nibbles.
-    fn power<const ROOT: bool>(&self) -> Self {
+    /// Four-bit fixed exponentiation by (p+1)/4.
+    fn sqrt_candidate(&self) -> Self {
         let mut table = [Self::ONE; 16];
         table[1] = *self;
         let mut out = Self::ONE;
@@ -122,9 +130,9 @@ impl Fp {
                 r".if ((\limb >> \shift) & 15)",
                 r"addi a2, {table}, (((\limb >> \shift) & 15) * 64)", "ecall", ".endif",
                 ".endr", ".endr",
-                l5=const exponent(ROOT)[5], l4=const exponent(ROOT)[4],
-                l3=const exponent(ROOT)[3], l2=const exponent(ROOT)[2],
-                l1=const exponent(ROOT)[1], l0=const exponent(ROOT)[0],
+                l5=const SQRT_EXP[5], l4=const SQRT_EXP[4],
+                l3=const SQRT_EXP[3], l2=const SQRT_EXP[2],
+                l1=const SQRT_EXP[1], l0=const SQRT_EXP[0],
                 table=in(reg) table.as_mut_ptr(), out=in(reg) &mut out,
                 out("a0") _, out("a1") _, out("a2") _, in("a3") 0u64,
                 in("a7") lambda_vm_syscalls::fp381::FP381_SYSCALL_NUMBER,
@@ -136,7 +144,7 @@ impl Fp {
             for i in 2..16 {
                 table[i] = table[i - 1].mul(self);
             }
-            for word in exponent(ROOT).iter().rev() {
+            for word in SQRT_EXP.iter().rev() {
                 for i in (0..16).rev() {
                     for _ in 0..4 {
                         out = out.square();
@@ -151,24 +159,13 @@ impl Fp {
         out
     }
 }
-const fn exponent(root: bool) -> [u64; 6] {
-    if root {
-        SQRT_EXP
-    } else {
-        INV_EXP
-    }
-}
-
 impl MapField for Fp {
     type Ark = Fq;
     fn from_ark(value: Fq) -> Self {
         Self(value.into_bigint().0)
     }
-    fn inverse(&self) -> Self {
-        self.power::<false>()
-    }
     fn sqrt(&self) -> Option<Self> {
-        let root = self.power::<true>();
+        let root = self.sqrt_candidate();
         (root.square() == *self).then_some(root)
     }
     fn sign(&self) -> bool {
@@ -193,11 +190,6 @@ impl MapField for Fp2 {
     fn from_ark(value: Fq2) -> Self {
         Self::new(Fp::from_ark(value.c0), Fp::from_ark(value.c1))
     }
-    fn inverse(&self) -> Self {
-        let (a, b) = (Fp(self.0[0]), Fp(self.0[1]));
-        let inv = a.square().add(&b.square()).inverse();
-        Self::new(a.mul(&inv), b.neg().mul(&inv))
-    }
     fn sqrt(&self) -> Option<Self> {
         let (a, b) = (Fp(self.0[0]), Fp(self.0[1]));
         if b == Fp::ZERO {
@@ -215,7 +207,7 @@ impl MapField for Fp2 {
             .mul(&half)
             .sqrt()
             .or_else(|| a.sub(&norm).mul(&half).sqrt())?;
-        let root = Self::new(x, b.mul(&x.double().inverse()));
+        let root = Self::new(x, b.div(&x.double()));
         (root.square() == *self).then_some(root)
     }
     fn sign(&self) -> bool {

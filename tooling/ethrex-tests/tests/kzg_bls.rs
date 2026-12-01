@@ -148,12 +148,17 @@ fn cycles_of(call: &Call) -> u64 {
         Outcome::Success { gas, .. } => gas,
         _ => START_GAS,
     };
-    let (outcomes, cycles) = run_with_gas(&[call], gas);
+    use executor::fp381::{FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER};
+    let (outcomes, cycles, [fp, fp2]) = run_guest(
+        &[call],
+        gas,
+        Some([FP381_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER]),
+    );
     assert_eq!(outcomes, std::slice::from_ref(&call.want), "{}", call.name);
     let (_, empty) = run(&[]);
     let cycles = cycles - empty;
     println!(
-        "PRECOMPILE CYCLES 0x{:02x} {}: {cycles}",
+        "PRECOMPILE CYCLES 0x{:02x} {}: {cycles} FP381={fp} FP2_381={fp2}",
         call.address, call.name
     );
     cycles

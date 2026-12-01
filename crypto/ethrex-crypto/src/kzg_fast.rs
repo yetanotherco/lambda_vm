@@ -3,9 +3,8 @@
 //! for the purpose.
 //!
 //! Every field operation is one call (`lambda_vm_syscalls::fp381`): a
-//! multiply, add or subtract in the base field `Fp` or in `Fp2`, proven by
-//! the FP381 and FP2_381 tables. Nothing here is a hint: square roots and the
-//! one inverse are fixed powers, and the final exponentiation is computed.
+//! multiply, add, subtract or invert in the base field `Fp` or in `Fp2`, proven by
+//! the FP381 and FP2_381 tables. Square roots use a fixed exponent, and the guest computes the final exponentiation.
 //!
 //! What is checked, for a commitment `C`, a proof `π` and scalars `z`, `y`:
 //! 1. `z` and `y` are below the group order `r`; `C` and `π` are compressed
@@ -45,7 +44,7 @@
 mod consts;
 
 use consts::{HALF_P, K, R};
-pub(crate) use consts::{INV_EXP, P, SQRT_EXP, X_ABS, X_SQUARED};
+pub(crate) use consts::{P, SQRT_EXP, X_ABS, X_SQUARED};
 use ethrex_crypto::CryptoError;
 
 /// An element of the base field: six little-endian limbs of the integer.
@@ -58,6 +57,7 @@ type Fp12 = [Fp2; 6];
 const MUL: u64 = 0;
 const ADD: u64 = 1;
 const SUB: u64 = 2;
+const INV: u64 = 3;
 
 // =========================================================================
 // The calls
@@ -101,6 +101,7 @@ pub(crate) mod model {
             0 => x * y,
             1 => x + y,
             2 => x - y,
+            super::INV => ark_ff::Field::inverse(&y).expect("inverse of zero"),
             _ => panic!("operation {op}"),
         }
     }
@@ -115,7 +116,11 @@ pub(crate) mod model {
         CALLS.with(|c| c.set([c.get()[0], c.get()[1] + 1]));
         let (x, y) = unsafe { (*x, *y) };
         let (x0, x1, y0, y1) = (load(&x[0]), load(&x[1]), load(&y[0]), load(&y[1]));
-        let d = if o == 0 {
+        let d = if o == super::INV {
+            use ark_bls12_381::Fq2;
+            let q = ark_ff::Field::inverse(&Fq2::new(y0, y1)).expect("inverse of zero");
+            [q.c0, q.c1]
+        } else if o == 0 {
             [x0 * y0 - x1 * y1, x0 * y1 + x1 * y0]
         } else {
             [op(x0, y0, o), op(x1, y1, o)]
@@ -264,15 +269,8 @@ pub(crate) fn multi_pairing<T>(
         }
     }
     conj12(f);
-    let fp = work.fp.as_mut_ptr();
     let ws = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
-    Some(is_one12(final_exponentiation(
-        f,
-        ws,
-        s,
-        fp,
-        fp.wrapping_add(4),
-    )))
+    Some(is_one12(final_exponentiation(f, ws, s)))
 }
 
 /// Whether the `len` bytes at `address` stay inside one `2^32` window of the
@@ -703,9 +701,8 @@ fn mul6(d: *mut Fp2, a: *const Fp2, b: *const Fp2, t: *mut Fp2) {
     a2(d(2), t0, t1);
 }
 
-/// `d = f⁻¹` (zero for zero); `d` apart from `f`. `s` is 26 free `Fp2` slots,
-/// `t` four free `Fp` slots, `tab` sixteen.
-fn inv12(d: *mut Fp2, f: *const Fp2, s: *mut Fp2, t: *mut Fp, tab: *mut Fp) {
+/// `d = f⁻¹` (zero for zero); `d` apart from `f`. `s` is 26 free `Fp2` slots.
+fn inv12(d: *mut Fp2, f: *const Fp2, s: *mut Fp2) {
     let s = |i: usize| s.wrapping_add(i);
     // f = A + B·w with A = (f0, f2, f4), B = (f1, f3, f5) over v = w².
     let (a, b, a_sq, b_sq, den, u, den_inv, scratch) =
@@ -741,19 +738,13 @@ fn inv12(d: *mut Fp2, f: *const Fp2, s: *mut Fp2, t: *mut Fp, tab: *mut Fp) {
     m2(t0, t0, xi());
     m2(t1, at(den, 0), at(u, 0));
     a2(t0, t0, t1);
-    // That was the norm, in Fp2; its inverse is conj/(c0² + c1²).
-    let (n0, n1) = (t0 as *mut Fp, (t0 as *mut Fp).wrapping_add(1));
-    let (f0, f1) = (t, t.wrapping_add(1));
-    m1(f0, n0, n0);
-    m1(f1, n1, n1);
-    a1(f0, f0, f1);
-    pow(f0, f0, &INV_EXP, tab);
-    let (i0, i1) = (t1 as *mut Fp, (t1 as *mut Fp).wrapping_add(1));
-    m1(i0, n0, f0);
-    m1(i1, n1, f0);
-    s1(i1, zero1(), i1);
+    // The norm vanishes exactly for f = 0. Leave the zero multiplier
+    // there in that case, otherwise reuse its inverse for all three cofactors.
+    if unsafe { *t0 } != [[0; 6]; 2] {
+        unsafe { fp2_raw(t0, t0, t0, INV) };
+    }
     for i in 0..3 {
-        m2(at(den_inv, i), at(u, i), t1);
+        m2(at(den_inv, i), at(u, i), t0);
     }
     // A·D⁻¹ and −B·D⁻¹, interleaved.
     mul6(a_sq, a, den_inv, scratch);
@@ -867,19 +858,13 @@ fn miller(
 
 /// `f^(3·(p^12 − 1)/r)`, in one of `w`: the pairing product's cube, 1 iff the
 /// product is. `w` are seven free `Fp12` (apart from `f`), `s` 28 free `Fp2`
-/// slots, `t` four free `Fp` slots, `tab` sixteen. `f` is left conjugated.
-fn final_exponentiation(
-    f: *mut Fp2,
-    w: [*mut Fp2; 7],
-    s: *mut Fp2,
-    t: *mut Fp,
-    tab: *mut Fp,
-) -> *const Fp2 {
+/// slots. `f` is left conjugated.
+fn final_exponentiation(f: *mut Fp2, w: [*mut Fp2; 7], s: *mut Fp2) -> *const Fp2 {
     let [m, a, b, c, e, b0, b1] = w;
     let bufs = [b0, b1];
     let t2 = s.wrapping_add(26);
     // m = f^((p^6 − 1)(p² + 1)).
-    inv12(a, f, s, t, tab);
+    inv12(a, f, s);
     conj12(f);
     mul12(b, f, a, t2);
     frob12_2(a, b);
@@ -991,7 +976,7 @@ fn verify_in(
         let buf = |i: usize| fp12.wrapping_add(i) as *mut Fp2;
         let f = miller(acc, pi, [buf(0), buf(1)], fp2, fp2.wrapping_add(10), t);
         let w = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
-        is_one12(final_exponentiation(f, w, fp2.wrapping_add(12), t, tab))
+        is_one12(final_exponentiation(f, w, fp2.wrapping_add(12)))
     };
     if verified {
         Ok(())

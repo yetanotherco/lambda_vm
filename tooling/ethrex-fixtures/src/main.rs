@@ -9,6 +9,7 @@
 //!   recipients  the rich sender -> N distinct recipients (1 -> N fan-out)
 //!   distinct    N distinct, genesis-funded senders -> N distinct recipients
 //!               (N independent, unrelated 1-1 account pairs)
+//!   bn-add / bn-mul  fill a 60 M gas block with four 15 M gas transactions
 //! e.g.
 //!   cargo run -- 1  ../../executor/tests/ethrex_simple_tx.bin
 //!   cargo run -- 10 ../../executor/tests/ethrex_10_transfers.bin
@@ -47,10 +48,14 @@ enum Mode {
     Recipients,
     /// N distinct, genesis-funded senders -> N distinct recipients.
     Distinct,
+    BnAdd,
+    BnMul,
 }
 
 fn parse_mode(s: &str) -> Option<Mode> {
     match s {
+        "bn-add" => Some(Mode::BnAdd),
+        "bn-mul" => Some(Mode::BnMul),
         "same" => Some(Mode::Same),
         "recipients" | "fanout" => Some(Mode::Recipients),
         "distinct" | "diverse" => Some(Mode::Distinct),
@@ -59,7 +64,9 @@ fn parse_mode(s: &str) -> Option<Mode> {
 }
 
 fn usage_and_exit(program: &str) -> ! {
-    eprintln!("usage: {program} <n_transfers> <output_path> [same|recipients|distinct]");
+    eprintln!(
+        "usage: {program} <n_transfers> <output_path> [same|recipients|distinct|bn-add|bn-mul]"
+    );
     std::process::exit(2);
 }
 
@@ -79,6 +86,35 @@ fn rich_signer() -> Result<Signer, Box<dyn std::error::Error>> {
 /// Distinct recipient address for tx index `i` (fresh account, no funding needed).
 fn recipient_for(i: u64) -> Address {
     Address::from_low_u64_be(0xdead_0000_0000u64 + i)
+}
+
+/// Runtime of the genesis contract. Compute (1,2)+(1,2) or [2^256-1](1,2).
+/// Keep the input in memory and request the exact precompile gas. A failed
+/// STATICCALL reverts the transaction, so a successful receipt counts every call.
+fn bn_contract(add: bool) -> Bytes {
+    let mut code = vec![0x60, 1, 0x5f, 0x52, 0x60, 2, 0x60, 32, 0x52];
+    let (address, len, price): (u8, u8, u16) = if add {
+        code.extend([0x60, 1, 0x60, 64, 0x52, 0x60, 2, 0x60, 96, 0x52]);
+        (6, 128, 150)
+    } else {
+        code.extend([0x5f, 0x19, 0x60, 64, 0x52]); // NOT(0) at offset 64
+        (7, 96, 6000)
+    };
+    let head = code.len() as u8;
+    code.push(0x5b); // JUMPDEST
+    // Allow the warm call overhead, loop and EIP-150 gas forwarding.
+    let reserve = price + 256 + price / 63;
+    code.push(0x61);
+    code.extend(reserve.to_be_bytes());
+    code.extend([0x5a, 0x10, 0x60, 0, 0x57]); // GAS < reserve => stop
+    let stop = code.len() - 2;
+    code.extend([0x5f, 0x5f, 0x60, len, 0x5f, 0x60, address, 0x61]);
+    code.extend(price.to_be_bytes());
+    code.extend([0xfa, 0x60, head, 0x57]); // success => next call
+    code.extend([0x5f, 0x5f, 0xfd]); // failed call => REVERT
+    code[stop] = code.len() as u8;
+    code.extend([0x5b, 0x00]); // STOP
+    code.into()
 }
 
 #[tokio::main]
@@ -107,6 +143,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // --- 1. genesis -> in-memory store -------------------------------------
     let mut genesis: Genesis = serde_json::from_str(GENESIS_JSON)?;
+
+    let stuffed = matches!(mode, Mode::BnAdd | Mode::BnMul);
+    if stuffed {
+        if n_transfers != 4 {
+            return Err("bn-add and bn-mul require four transactions".into());
+        }
+        genesis.gas_limit = 60_000_000;
+        genesis.alloc.insert(
+            recipient_for(0),
+            GenesisAccount {
+                code: bn_contract(mode == Mode::BnAdd),
+                nonce: 1,
+                balance: U256::zero(),
+                storage: Default::default(),
+            },
+        );
+    }
 
     // For `distinct`, fund each synthetic sender in genesis so its tx is valid.
     if mode == Mode::Distinct {
@@ -155,6 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Address::from_low_u64_be(0xdead_beef),
                 1_000_000_000u64,
             ),
+            Mode::BnAdd | Mode::BnMul => (rich_signer()?, i, recipient_for(0), 1_000_000_000u64),
             Mode::Recipients => (rich_signer()?, i, recipient_for(i), 1_000_000_000u64),
             Mode::Distinct => (
                 deterministic_signer(i),
@@ -168,7 +222,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nonce,
             max_priority_fee_per_gas: priority_fee,
             max_fee_per_gas: 100_000_000_000,
-            gas_limit: 21_000,
+            gas_limit: if stuffed { 15_000_000 } else { 21_000 },
             to: TxKind::Call(recipient),
             value: U256::from(1u64),
             data: Bytes::new(),
@@ -195,6 +249,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let skeleton = create_payload(&payload_args, &store, Bytes::new())?;
     let result = blockchain.build_payload(skeleton)?;
     let block = result.payload;
+    if stuffed {
+        println!(
+            "block gas used {} of {}",
+            block.header.gas_used, block.header.gas_limit
+        );
+        assert_eq!(block.header.gas_limit, 60_000_000);
+        assert!(block.header.gas_used > 59_970_000);
+        assert!(result.receipts.iter().all(|r| r.succeeded));
+    }
     let included = block.body.transactions.len();
     assert_eq!(
         included as u64, n_transfers,
@@ -211,6 +274,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(&out_path, &bytes)?;
 
     let mode_label = match mode {
+        Mode::BnAdd => "BN254 add",
+        Mode::BnMul => "BN254 mul",
         Mode::Same => "1 sender -> 1 recipient",
         Mode::Recipients => "1 sender -> N recipients",
         Mode::Distinct => "N senders -> N recipients",

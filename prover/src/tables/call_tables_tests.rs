@@ -302,6 +302,29 @@ fn a_kind_with_no_table_is_refused_by_name() {
 /// the largest count.
 #[test]
 fn a_count_over_its_kinds_cap_is_refused_by_name() {
+    // The field kinds alone: SHA-256's need each other (`KIND_RELATIONS`).
+    // The same function refuses a prover's plan over the cap (the finish's
+    // header), so an over-cap block stops with this error, not a panic.
+    for kind in CallTable::ALL.into_iter().filter(|k| k.field().is_some()) {
+        let cap = kind.caps().expect("a landed kind's caps").max_tables as u64;
+        assert!(call_tables_under(MemoryFormat::Words, &[[kind.id(), cap]]).is_ok());
+        for count in [cap + 1, u64::MAX] {
+            assert_eq!(
+                refusal(call_tables_under(
+                    MemoryFormat::Words,
+                    &[[kind.id(), count]]
+                )),
+                format!(
+                    "{} count is {count} — a block takes at most {cap}",
+                    kind.name()
+                )
+            );
+        }
+    }
+    // A guest using 353 FP254 rows per BNADD doubling, 94,000 of them.
+    let shards = (94_000u64 * 353).div_ceil(1 << 18);
+    assert_eq!(shards, 127);
+    assert!(call_tables_under(MemoryFormat::Words, &[[CallTable::Fp254.id(), shards]]).is_ok());
     let kind = CallTable::Arith256;
     let max = kind.caps().expect("ARITH256 caps").max_tables;
     assert_eq!(

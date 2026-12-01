@@ -7,7 +7,7 @@
 //! Every other KZG test of this crate reaches the routine too: the provider's
 //! entry runs it beside the software check on the host and asserts they agree.
 
-use super::consts::{HALF_P, INV_EXP, K, P, R, SQRT_EXP, X_ABS, X_SQUARED};
+use super::consts::{HALF_P, K, P, R, SQRT_EXP, X_ABS, X_SQUARED};
 use super::*;
 use crate::kzg;
 use crate::tests::vectors::{unhex, SplitMix};
@@ -109,8 +109,7 @@ fn agree(commitment: &[u8; 48], z: &[u8; 32], y: &[u8; 32], proof: &[u8; 48], wh
 // Constants
 // =========================================================================
 
-/// ★ The scalar constants are the curve's: the two moduli, the powers for a
-/// square root and an inverse, the parameter, `−G1`, and the endomorphism's
+/// ★ The scalar constants are the curve's: the two moduli, the square root exponent, the parameter, `−G1`, and the endomorphism's
 /// `β` (the root with `(β·x, y) = −[x²](x, y)` on G1, not its square).
 #[test]
 fn the_constants_are_the_curves() {
@@ -122,9 +121,6 @@ fn the_constants_are_the_curves() {
     e.div2();
     e.div2();
     assert_eq!(SQRT_EXP, e.0, "(p + 1)/4");
-    let mut e = Fq::MODULUS;
-    e.sub_with_borrow(&ark_ff::BigInt::from(2u64));
-    assert_eq!(INV_EXP, e.0, "p − 2");
     assert_eq!(
         &[X_ABS][..],
         <ark_bls12_381::Config as ark_ec::bls12::Bls12Config>::X
@@ -200,9 +196,12 @@ fn the_fp12_routines_are_arkworks() {
     let mut w = work();
     let fp12 = w.fp12.as_mut_ptr();
     let t = w.fp2.as_mut_ptr();
-    let fp = w.fp.as_mut_ptr();
     let buf = |i: usize| fp12.wrapping_add(i) as *mut Fp2;
     let read = |p: *mut Fp2| unsafe { *(p as *const Fp12) };
+    // inv12 maps zero to zero without issuing an inverse ECALL on the zero norm.
+    unsafe { *(buf(0) as *mut Fp12) = limbs12(Fq12::zero()) };
+    inv12(buf(2), buf(0), t.wrapping_add(2));
+    assert!(fq12(&read(buf(2))).is_zero());
     for round in 0..20 {
         let (a, b) = (random_fq12(&mut rng), random_fq12(&mut rng));
         let (pa, pb, pd) = (buf(0), buf(1), buf(2));
@@ -223,7 +222,7 @@ fn the_fp12_routines_are_arkworks() {
         copy12(pd, pa);
         conj12(pd);
         assert_eq!(fq12(&read(pd)), a.frobenius_map(6), "conjugate");
-        inv12(pd, pa, t.wrapping_add(2), fp, fp.wrapping_add(4));
+        inv12(pd, pa, t.wrapping_add(2));
         assert_eq!(fq12(&read(pd)), a.inverse().unwrap(), "inverse");
 
         // A line times an element.
@@ -423,7 +422,7 @@ fn the_pairing_value_is_arkworks() {
             t,
         );
         let bufs = [buf(2), buf(3), buf(4), buf(5), buf(6), buf(7), buf(8)];
-        let value = final_exponentiation(f, bufs, fp2.wrapping_add(12), t, fp.wrapping_add(10));
+        let value = final_exponentiation(f, bufs, fp2.wrapping_add(12));
         let value = fq12(&unsafe { *(value as *const Fp12) });
         let want = Bls12_381::multi_pairing([p1.into_affine(), pi], [-G2Affine::generator(), tau]);
         assert_eq!(value, want.0);

@@ -5,7 +5,7 @@ mod field;
 mod pairing;
 mod tower;
 
-use crate::curve::{Affine, Field, Jacobian};
+use crate::curve::{Affine, Field};
 use constants::{FROB, SIX_X_SQUARED, TWIST_B};
 use ethrex_crypto::CryptoError;
 use field::{Fp, Fp2};
@@ -46,10 +46,7 @@ fn g2(bytes: &[u8]) -> Result<Affine<Fp2>, CryptoError> {
     }
     if q.on_curve(&TWIST_B) {
         // The same criterion as ark-bn254 0.5 g2::Config (ePrint 2022/352 §4.3).
-        let s = Jacobian::mul(&q, &SIX_X_SQUARED);
-        let psi = q.psi();
-        let zz = s.z.square();
-        if s.z != Fp2::ZERO && s.x == psi.x.mul(&zz) && s.y == psi.y.mul(&zz).mul(&s.z) {
+        if q.mul_sparse(&SIX_X_SQUARED) == q.psi() {
             return Ok(q);
         }
     }
@@ -66,27 +63,7 @@ fn encode(p: &Affine<Fp>) -> [u8; 64] {
 pub(super) fn add(a: &[u8], b: &[u8]) -> Result<[u8; 64], CryptoError> {
     let read = |s| g1(s, "G1 point must be 64 bytes", "G1 point not on curve");
     let (p, q) = (read(a)?, read(b)?);
-    if p.infinity() {
-        return Ok(encode(&q));
-    }
-    if q.infinity() {
-        return Ok(encode(&p));
-    }
-    let (num, den) = if p.x == q.x {
-        if p.y != q.y || p.y == Fp::ZERO {
-            return Ok([0; 64]);
-        }
-        let xx = p.x.square();
-        (xx.double().add(&xx), p.y.double())
-    } else {
-        (q.y.sub(&p.y), q.x.sub(&p.x))
-    };
-    let slope = num.mul(&den.inverse());
-    let x = slope.square().sub(&p.x).sub(&q.x);
-    Ok(encode(&Affine {
-        x,
-        y: slope.mul(&p.x.sub(&x)).sub(&p.y),
-    }))
+    Ok(encode(&p.add(&q)))
 }
 
 pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
@@ -95,16 +72,7 @@ pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
     }
     let p = g1(p, "invalid input length", "G1 point not on curve")?;
     // Integer multiplication agrees with reduction modulo r since [r]P=0.
-    let product = Jacobian::mul(&p, scalar);
-    if product.z == Fp::ZERO {
-        return Ok([0; 64]);
-    }
-    let zi = product.z.inverse();
-    let zz = zi.square();
-    Ok(encode(&Affine {
-        x: product.x.mul(&zz),
-        y: product.y.mul(&zz).mul(&zi),
-    }))
+    Ok(encode(&p.mul(scalar)))
 }
 
 pub(super) fn pairing(pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {

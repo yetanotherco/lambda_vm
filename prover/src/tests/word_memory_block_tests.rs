@@ -2042,8 +2042,8 @@ fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::
     ];
     let mut d: Value = [[0; 6]; 2];
     // A base-field call reads and writes the first component only.
-    let fp = |op, a: &Value, b: &Value| field_op(base, op, a, b).d[0];
-    let fp2 = |op, a: &Value, b: &Value| field_op(extension, op, a, b).d;
+    let fp = |op, a: &Value, b: &Value| field_op(base, op, a, b).unwrap().d[0];
+    let fp2 = |op, a: &Value, b: &Value| field_op(extension, op, a, b).unwrap().d;
     d[0] = fp(FieldOp::Mul, &x, &y);
     x[0] = fp(FieldOp::Add, &x, &y);
     d[0] = fp(FieldOp::Sub, &x, &d);
@@ -2052,6 +2052,8 @@ fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::
     x = fp2(FieldOp::Sub, &y, &x);
     d = fp2(FieldOp::Add, &d, &x);
     d = fp2(FieldOp::Mul, &d, &d);
+    d[0] = fp(FieldOp::Inv, &x, &d);
+    d = fp2(FieldOp::Inv, &x, &d);
     // The last call writes one word along, across the component boundary.
     let width = base.words();
     let mut flat: Vec<u64> = d.iter().flat_map(|c| c[..width].iter().copied()).collect();
@@ -2061,7 +2063,7 @@ fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::
 }
 
 /// ★ A word block that makes the four kinds of field calls proves and verifies.
-/// Each curve runs five base-field and four extension calls, with the result
+/// Each curve runs six base-field and five extension calls, with the result
 /// apart, over either operand, over both, and one word along. The proof states
 /// one table per kind and MEMW_W rows for their words. Its public output is the
 /// reference's; and the statement is refused under the split and fused
@@ -2089,7 +2091,7 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
                 .count()
         })
         .collect();
-    assert_eq!(calls, [5, 4, 5, 4], "calls a field");
+    assert_eq!(calls, [6, 5, 6, 5], "calls a field");
     let proof = prove_built(&elf, &mut built, &words).expect("the block proves");
     assert_eq!(proof.call_tables, FIELD_KINDS.map(|kind| [kind.id(), 1]));
     assert!(verifies(&proof, &elf, &words), "the block verifies");
