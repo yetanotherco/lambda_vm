@@ -42,8 +42,10 @@ where
         }
     }
 
-    /// Commit an owner's groups in canonical index order, sharing phase A.
-    /// The transport still sends one receipt per group.
+    /// Commit an owner's groups in the order fed, sharing phase A. Each is
+    /// fed with its label (`group_label`), which its commit-time transcript
+    /// is drawn for and which comes back beside it; the transport still sends
+    /// one receipt per group.
     pub fn commit_replica_groups<H, T>(
         groups: impl Iterator<Item = (usize, Vec<CommittedTable<'a, F, E>>)>,
         config: &ChainConfig,
@@ -99,6 +101,7 @@ where
                     overlap_next_columns: false,
                     sched: false,
                     ood: vec![ood],
+                    labels: vec![index],
                     ood_unbound: false,
                     merge_probe: None,
                     local: block.local.as_ref().map(|local| BlockLocal {
@@ -120,7 +123,8 @@ where
 
     /// Open one owner's groups using the common pipeline after Bind. Local
     /// slots index the tables and prepared stacks and the canonical indices
-    /// select the transcript forks.
+    /// select the transcript forks; each group's local transcript is
+    /// rebuilt under the label it was committed with.
     #[allow(clippy::too_many_arguments)]
     pub fn open_replica_groups<H, T>(
         groups: Vec<(usize, Self)>,

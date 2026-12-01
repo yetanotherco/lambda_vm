@@ -680,17 +680,41 @@ where
 /// ([`commit_ood_point`]). 32 bytes, so the prefix ends on a felt boundary.
 pub const COMMIT_OOD_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_COMMIT_OOD_1";
 
+/// The low bits of a group's label ([`group_label`]) that hold its index
+/// among its leaf's groups; the bits above hold the leaf.
+pub const GROUP_LABEL_LOCAL_BITS: u32 = 32;
+
+/// A group's label: the word of its commit-time prefix ([`commit_ood_prefix`])
+/// that tells it from every other group of its block, `leaf · 2^32 + local`
+/// — its leaf, and its index among that leaf's groups. `None` past a leaf of
+/// `2^31` or a local index of `2^32`, so a label is below `2^63`.
+///
+/// A block proved by one prover is one leaf (leaf 0), so each group's label
+/// is its index in the block. A range block's leaves are the range map's
+/// (each owner's groups, numbered by the owner's first group); each verifier
+/// derives every label from that map and the group's place, never from a
+/// prover's word. Two groups share a label only if they share a leaf and a
+/// place among its groups, that is, only if they are one group.
+pub fn group_label(leaf: usize, local: usize) -> Option<usize> {
+    let (leaf, local) = (u64::try_from(leaf).ok()?, u64::try_from(local).ok()?);
+    if leaf >= 1 << 31 || local >= 1 << GROUP_LABEL_LOCAL_BITS {
+        return None;
+    }
+    usize::try_from(leaf << GROUP_LABEL_LOCAL_BITS | local).ok()
+}
+
 /// The bytes a group's commit-time out-of-domain transcript opens with, in
-/// ONE append: [`COMMIT_OOD_LABEL`], then the group's index, its stack's
-/// variables, its polynomial count, the code's `log_blowup` and the chain's
-/// fold word ([`ChainConfig::fold_word`]), each a little-endian `u64` — 72
-/// bytes, nine whole felts. The index separates the groups; the rest fixes the
-/// code a root is read under, so no root is read under another code with the
-/// same point. The in-guest leaf absorbs the same bytes as program constants.
-pub fn commit_ood_prefix(group: usize, layout: &StackedLayout, config: &ChainConfig) -> Vec<u8> {
+/// ONE append: [`COMMIT_OOD_LABEL`], then the group's label ([`group_label`]:
+/// its index in a block of one prover), its stack's variables, its
+/// polynomial count, the code's `log_blowup` and the chain's fold word
+/// ([`ChainConfig::fold_word`]), each a little-endian `u64` — 72 bytes, nine
+/// whole felts. The label separates the groups; the rest fixes the code a
+/// root is read under, so no root is read under another code with the same
+/// point. The in-guest leaf absorbs the same bytes as program constants.
+pub fn commit_ood_prefix(label: usize, layout: &StackedLayout, config: &ChainConfig) -> Vec<u8> {
     let mut bytes = COMMIT_OOD_LABEL.to_vec();
     for word in [
-        group as u64,
+        label as u64,
         layout.n_stack() as u64,
         layout.num_polys() as u64,
         config.log_blowup as u64,
@@ -704,9 +728,10 @@ pub fn commit_ood_prefix(group: usize, layout: &StackedLayout, config: &ChainCon
 /// ★★ WHERE GROUP `g`'s COMMIT-TIME OUT-OF-DOMAIN POINT COMES FROM — the only
 /// place, called by phase A and by the verifier.
 ///
-/// A fresh transcript over [`commit_ood_prefix`] and the group's roots, in
-/// order; the point is its first draw, refused inside the group's evaluation
-/// domain (`2^(n_stack + log_blowup)`; every smaller subgroup lies inside it).
+/// A fresh transcript over [`commit_ood_prefix`] (with the group's `label`,
+/// [`group_label`]) and the group's roots, in order; the point is its first
+/// draw, refused inside the group's evaluation domain
+/// (`2^(n_stack + log_blowup)`; every smaller subgroup lies inside it).
 ///
 /// # Why the group's own transcript, and not the main one
 ///
@@ -719,7 +744,7 @@ pub fn commit_ood_prefix(group: usize, layout: &StackedLayout, config: &ChainCon
 /// transcript binds the statement, every root and every answer before
 /// `(z, α, β)`, where every equation that spans groups is drawn.
 pub fn commit_ood_point<E, T>(
-    group: usize,
+    label: usize,
     layout: &StackedLayout,
     roots: &[Commitment],
     config: &ChainConfig,
@@ -728,13 +753,13 @@ where
     E: IsField + 'static,
     T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default,
 {
-    commit_ood_transcript::<E, T>(group, layout, roots, config).map(|(z0, _)| z0)
+    commit_ood_transcript::<E, T>(label, layout, roots, config).map(|(z0, _)| z0)
 }
 
 /// [`commit_ood_point`] and the transcript it was drawn from, which a group's
 /// local transcript continues ([`local_challenges`]).
 pub fn commit_ood_transcript<E, T>(
-    group: usize,
+    label: usize,
     layout: &StackedLayout,
     roots: &[Commitment],
     config: &ChainConfig,
@@ -752,7 +777,7 @@ where
         });
     }
     let mut transcript = T::default();
-    transcript.append_bytes(&commit_ood_prefix(group, layout, config));
+    transcript.append_bytes(&commit_ood_prefix(label, layout, config));
     for root in roots {
         transcript.append_bytes(root);
     }
@@ -794,11 +819,12 @@ pub const TABLE_DIGEST_LABEL: &[u8; 32] = b"LAMBDAVM_WHIR_BLOCK_TABLE_DIGEST";
 /// statement-dependent expected value) is still drawn from the main
 /// transcript after the statement.
 ///
+/// `label` is the group's label ([`group_label`]), as its commit drew `z0`.
 /// `binding` is [`LocalBinding::ALL`] but in the tests that drop one part on
 /// both sides to show what it refuses.
 #[allow(clippy::too_many_arguments)]
 pub fn local_challenges<E, T>(
-    group: usize,
+    label: usize,
     layout: &StackedLayout,
     roots: &[Commitment],
     answers: &[FieldElement<E>],
@@ -817,11 +843,11 @@ where
         });
     }
     let mut transcript = if binding.roots {
-        commit_ood_transcript::<E, T>(group, layout, roots, config)?.1
+        commit_ood_transcript::<E, T>(label, layout, roots, config)?.1
     } else {
         // A mutant's transcript: the prefix, no roots, the draw made.
         let mut transcript = T::default();
-        transcript.append_bytes(&commit_ood_prefix(group, layout, config));
+        transcript.append_bytes(&commit_ood_prefix(label, layout, config));
         let _: FieldElement<E> = transcript.sample_field_element();
         transcript
     };
@@ -2567,6 +2593,11 @@ where
     sched: bool,
     /// Each group's commit-time out-of-domain claims, from its commit.
     ood: Vec<OodClaims<E>>,
+    /// Each group's label ([`group_label`]): the index it was fed to phase A
+    /// with, which its commit-time transcript was drawn for. Phase B rebuilds
+    /// the group's local transcript under the same label; its fork is the
+    /// caller's index.
+    labels: Vec<usize>,
     /// A test's fault ([`Self::fault_commit_ood`]): no chain carries the
     /// answers.
     ood_unbound: bool,
@@ -2797,6 +2828,7 @@ where
             block.stamps.append(&mut part.stamps);
             block.spilled.append(&mut part.spilled);
             block.ood.append(&mut part.ood);
+            block.labels.append(&mut part.labels);
         }
         block.indexed_level = true;
         Ok(block)
@@ -3548,6 +3580,7 @@ where
             overlap_next_columns: false,
             sched: false,
             ood,
+            labels: indexes.clone(),
             ood_unbound: false,
             merge_probe: (probe.merge && batched).then_some(probe.host),
             local: local.map(|local| BlockLocal {
@@ -3565,9 +3598,10 @@ where
         Ok((block, indexes))
     }
 
-    /// Commit an owned base group using its canonical index for commit-time OOD.
+    /// Commit an owned base group under `label` (`group_label`; a block of
+    /// one prover's: its canonical index) for its commit-time point.
     pub fn commit_replica_group<H, T>(
-        index: usize,
+        label: usize,
         tables: Vec<CommittedTable<'a, F, E>>,
         config: &ChainConfig,
         drop_levels: multilinear::whir_commit::TreeDrop,
@@ -3579,7 +3613,7 @@ where
         T: crypto::fiat_shamir::is_transcript::IsTranscript<E> + Default + Send + 'static,
     {
         Self::commit_groups_with::<H, T>(
-            std::iter::once((index, tables)),
+            std::iter::once((label, tables)),
             config,
             drop_levels,
             narrow,
@@ -3615,6 +3649,7 @@ where
             block.stamps.append(&mut part.stamps);
             block.spilled.append(&mut part.spilled);
             block.ood.append(&mut part.ood);
+            block.labels.append(&mut part.labels);
             block.local_started.append(&mut part.local_started);
             if let (Some(local), Some(other)) = (&mut block.local, &mut part.local) {
                 local.digests.append(&mut other.digests);
@@ -3822,7 +3857,7 @@ where
     }
 
     /// Each group's commit-time point, in group order: drawn from the group's
-    /// own transcript over its index, layout and roots ([`commit_ood_point`]).
+    /// own transcript over its label, layout and roots ([`commit_ood_point`]).
     #[doc(hidden)]
     pub fn commit_points(&self) -> Vec<FieldElement<E>> {
         self.ood.iter().map(|claims| claims.z0.clone()).collect()
@@ -5595,6 +5630,7 @@ where
         overlap_next_columns,
         sched,
         ood,
+        labels,
         ood_unbound,
         merge_probe,
         local,
@@ -5639,6 +5675,12 @@ where
             got: ood.len(),
         });
     }
+    if labels.len() != n {
+        return Err(MlError::QueryCountMismatch {
+            expected: n,
+            got: labels.len(),
+        });
+    }
     let entered = Instant::now();
     let derived: Vec<Commitment> = prepared.iter().flat_map(|p| p.commitment.roots()).collect();
     let answers: Vec<FieldElement<E>> = ood
@@ -5668,7 +5710,6 @@ where
         root_at += trees;
         answer_at += claims.answers.len();
     }
-    let replica = replica_challenges.is_some();
     let mut verification_inputs = None;
     let (roots, answers, (z, alpha, beta), remote_workers, remote_results) = match inproc {
         None => {
@@ -6382,8 +6423,11 @@ where
                                                 (transcript, prover)
                                             }
                                             None => {
+                                                // The label its commit drew
+                                                // its point for, whatever its
+                                                // fork.
                                                 let (z_g, alpha_g, own) = local_challenges::<E, T>(
-                                                    if replica { forks[g] } else { g },
+                                                    labels[g],
                                                     group_layout,
                                                     group_roots,
                                                     group_answers,
@@ -7595,6 +7639,36 @@ mod commit_ood_point_tests {
                 ..ChainFormat::DEFAULT
             },
         }
+    }
+
+    /// ★ A group's label: leaf 0's are the group indices (a block of one
+    /// prover keeps its prefix bytes), and every (leaf, local index) pair
+    /// over a block's range has its own label, the leaf in the high word.
+    /// Past either bound there is no label.
+    #[test]
+    fn labels_are_the_index_for_one_leaf_and_distinct_over_leaves() {
+        use super::{GROUP_LABEL_LOCAL_BITS, group_label};
+        for g in [0, 1, 2, 63, 1 << 20, (1 << 32) - 1] {
+            assert_eq!(group_label(0, g), Some(g));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for leaf in 0..16 {
+            for local in 0..64 {
+                let label = group_label(leaf, local).unwrap();
+                assert_eq!(label >> GROUP_LABEL_LOCAL_BITS, leaf);
+                assert_eq!(label & ((1 << GROUP_LABEL_LOCAL_BITS) - 1), local);
+                assert!(seen.insert(label), "({leaf}, {local}) shares a label");
+            }
+        }
+        assert_eq!(group_label(0, 1 << 32), None);
+        assert_eq!(group_label(1 << 31, 0), None);
+        let top = group_label((1 << 31) - 1, (1 << 32) - 1).unwrap() as u64;
+        assert!(top < 1 << 63);
+        // A label word in the prefix is the label, little-endian.
+        let layout = StackedLayout::build(&[4, 4, 4], 5).unwrap();
+        let label = group_label(3, 7).unwrap();
+        let prefix = commit_ood_prefix(label, &layout, &config(1, GroupFold::Indexed));
+        assert_eq!(prefix[32..40], (label as u64).to_le_bytes());
     }
 
     /// The prefix is nine whole felts: the label, then five little-endian

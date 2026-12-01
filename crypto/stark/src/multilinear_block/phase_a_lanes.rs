@@ -423,6 +423,8 @@ where
         // As one lane leaves them: a group's local argue begun in phase A,
         // one a group when the next group is taken beside a commit (none
         // begun here); and each table's slot in a spill (none).
+        // Each slot is the index its group was fed with: its label.
+        block.labels = (0..n).collect();
         block.local_started = match upload_ahead {
             true => (0..n).map(|_| None).collect(),
             false => Vec::new(),
