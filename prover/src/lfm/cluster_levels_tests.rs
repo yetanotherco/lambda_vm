@@ -1357,7 +1357,9 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     let error =
         levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err();
     assert!(
-        error.contains("file version 5, this verifier reads 3"),
+        error.contains(&format!(
+            "file version {CLUSTER_POINTS_FILE_VERSION}, this verifier reads {LAST_FILE_VERSION_POINTS}"
+        )),
         "{error}"
     );
     // A file of several leaves under the one-leaf version, and the reverse.
