@@ -170,6 +170,13 @@ fn new_pass(
     program: &Elf,
     input: &[u8],
 ) -> Result<FastExecutor, executor::vm::execution::ExecutorError> {
+    // A test's refusal of the pass, in every process of a test run alike.
+    #[cfg(test)]
+    if std::env::var("LV_CUT_PASS_REFUSES").as_deref() == Ok("1") {
+        return Err(executor::vm::execution::ExecutorError::History(
+            "the count pass refused by the test".into(),
+        ));
+    }
     FastExecutor::new_translated_plain(program, input.to_vec())
 }
 
@@ -312,10 +319,69 @@ pub(crate) fn rule_cuts(
     workers: usize,
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
-    let counts = count(program, input, window, |_| {})?;
-    let placed = place(&counts, workers, window, &Weights::FITTED);
-    eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
-    Ok(placed.cuts)
+    match count(program, input, window, |_| {}) {
+        Ok(counts) => {
+            let placed = place(&counts, workers, window, &Weights::FITTED);
+            eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
+            Ok(placed.cuts)
+        }
+        Err(refused) => even_cuts(program, input, window, workers, &refused),
+    }
+}
+
+/// The fallback when the count pass refuses (off Linux x86-64, or any error
+/// of its run): the block's windows counted by the plain interpreter, and the
+/// cuts that give each machine as many windows ([`even`]). Every machine that
+/// refuses alike takes the same cuts, and the attempt goes on; one log line
+/// says so. An error of the interpreter too (the guest's own) is the
+/// attempt's.
+fn even_cuts(
+    program: &Elf,
+    input: &[u8],
+    window: usize,
+    workers: usize,
+    refused: &Error,
+) -> Result<Vec<usize>, Error> {
+    let t = Instant::now();
+    let windows = count_windows(program, input, window)?;
+    let cuts = even(windows, workers);
+    EVEN_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "BLOCK CLUSTER CUT: the count pass refused ({refused}); the even cut {cuts:?} of {windows} windows · count {:.3}s",
+        t.elapsed().as_secs_f64()
+    );
+    Ok(cuts)
+}
+
+/// Fallbacks to the even cut in this process ([`even_cuts`]).
+static EVEN_FALLBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(all(test, feature = "test-security"))]
+pub(crate) fn even_fallbacks() -> usize {
+    EVEN_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The block's windows of `window` cycles, by the plain interpreter.
+fn count_windows(program: &Elf, input: &[u8], window: usize) -> Result<usize, Error> {
+    let failed = |e: executor::vm::execution::ExecutorError| {
+        Error::Prover(format!("the cut's window count: {e}"))
+    };
+    let mut vm = FastExecutor::new(program, input.to_vec()).map_err(failed)?;
+    let mut windows = 0;
+    while vm.resume_with_limit(window).map_err(failed)?.is_some() {
+        windows += 1;
+    }
+    Ok(windows)
+}
+
+/// `workers` cuts that give each of `workers + 1` machines as many of
+/// `windows` windows as can be, every machine at least one when there are
+/// enough.
+fn even(windows: usize, workers: usize) -> Vec<usize> {
+    let machines = workers + 1;
+    (1..machines)
+        .map(|k| (k * windows / machines).clamp(k, windows.saturating_sub(machines - k).max(k)))
+        .collect()
 }
 
 /// What a range started before its cut is known waits for: the first
@@ -388,17 +454,22 @@ pub(super) fn place_late(
     let counts = count(program, input, window, |counts| {
         late.set_lower(lower.advance(counts, window, workers, &Weights::FITTED));
     });
-    let counts = match counts {
-        Ok(counts) => counts,
+    let placed = match counts {
+        Ok(counts) => {
+            let placed = place(&counts, workers, window, &Weights::FITTED);
+            eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
+            Ok(placed.cuts)
+        }
+        Err(refused) => even_cuts(program, input, window, workers, &refused),
+    };
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cuts = match placed {
+        Ok(cuts) => cuts,
         Err(error) => {
             late.set(Err(error.to_string()));
             return Err(error);
         }
     };
-    let placed = place(&counts, workers, window, &Weights::FITTED);
-    eprintln!("{}", describe(&counts, &placed, t.elapsed().as_secs_f64()));
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut cuts = placed.cuts;
     // A worker that ends its range one window short of the cut: the
     // coordinator's assembly refuses it.
     #[cfg(test)]
@@ -537,6 +608,15 @@ mod tests {
         let a = place(&counts, 1, 1 << 20, &Weights::FITTED);
         let b = place(&counts.clone(), 1, 1 << 20, &Weights::FITTED);
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn the_even_fallback_cut_gives_each_machine_as_many_windows() {
+        assert_eq!(even(116, 1), vec![58]);
+        assert_eq!(even(9, 1), vec![4]);
+        assert_eq!(even(1, 1), vec![1]);
+        assert_eq!(even(120, 3), vec![30, 60, 90]);
+        assert_eq!(even(3, 3), vec![1, 2, 3]);
     }
 
     /// The bound a late range runs ahead by never passes the cut the rule

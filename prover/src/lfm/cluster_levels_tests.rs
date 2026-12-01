@@ -2747,6 +2747,28 @@ mod tcp {
         assert_eq!(actual.file, expected.file);
     }
 
+    /// `windows auto` where the count pass refuses on every machine
+    /// (`LV_CUT_PASS_REFUSES=1`, as off Linux x86-64): each falls back to the
+    /// even cut and the attempt goes on; the file is the one-process
+    /// reference's at that cut, byte for byte.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn auto_cut_falls_back_to_the_even_cut_when_the_pass_refuses() {
+        use crate::block_whir::cluster::cut::even_fallbacks;
+        assert!(
+            knob("LV_CUT_PASS_REFUSES"),
+            "run with LV_CUT_PASS_REFUSES=1"
+        );
+        let before = even_fallbacks();
+        let cuts = rule_cut();
+        assert_eq!(even_fallbacks(), before + 1, "the rule fell back");
+        let actual = proof(AUTO, None).unwrap();
+        assert!(even_fallbacks() >= before + 2, "the coordinator fell back");
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
     /// `windows auto`, a worker whose range ends one window short of the
     /// cut: the coordinator's assembly refuses its receipt, and the fallback
     /// proves the reference at the rule's cut.
