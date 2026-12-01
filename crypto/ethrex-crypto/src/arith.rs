@@ -207,28 +207,43 @@ pub(crate) fn mulmod256(
 
 /// MODEXP: `base^exp mod modulus` as `modulus.len()` big-endian bytes, as
 /// ethrex's default computes it (`0` for a zero modulus, `1 mod m` for a zero
-/// exponent). Through the call when the base and the modulus have at most 32
-/// significant bytes: square-and-multiply from the exponent's top bit, every
-/// operand below the modulus. Else ethrex's software.
+/// exponent), through the calls ([`modexp_calls`]); ethrex's software when an
+/// operand's address cannot take a call.
 pub(crate) fn modexp(
     base: &[u8],
     exp: &[u8],
     modulus: &[u8],
     call: &mut impl Call,
 ) -> Result<Vec<u8>, CryptoError> {
+    match modexp_calls(base, exp, modulus, call) {
+        Some(result) => Ok(result),
+        None => Software.modexp(base, exp, modulus),
+    }
+}
+
+/// [`modexp`] through the calls alone (`None`: a call the operands' addresses
+/// could not take). A modulus of 0 or 1 gives 0 with no call; a zero exponent
+/// gives 1 with no call; a base that reduces to 0 or 1 gives itself after its
+/// reduction, before any square. Else square-and-multiply from the exponent's
+/// top bit, every operand below the modulus: on ARITH256 when the modulus has
+/// at most 32 significant bytes, on the wide and divide calls above that.
+fn modexp_calls(base: &[u8], exp: &[u8], modulus: &[u8], call: &mut impl Call) -> Option<Vec<u8>> {
     let m = digits_be(modulus);
+    if m.len() == 1 && (m[0] == ZERO || m[0] == ONE) {
+        return Some(vec![0; modulus.len()]);
+    }
+    if exp.iter().all(|&e| e == 0) {
+        // 1 mod m, and m > 1: before the base's reduction.
+        return Some(bytes_be(&[ONE], modulus.len()));
+    }
     let result = if m.len() == 1 {
-        reduce_to_one(&digits_be(base), &m[0], call)
-            .and_then(|b| modexp_limbs(&b, exp, &m[0], call))
-            .map(|r| vec![r])
+        let b = reduce_to_one(&digits_be(base), &m[0], call)?;
+        vec![modexp_limbs(&b, exp, &m[0], call)?]
     } else {
-        modexp_digits(&digits_be(base), exp, &m, call)
-    };
-    let Some(result) = result else {
-        return Software.modexp(base, exp, modulus);
+        modexp_digits(&digits_be(base), exp, &m, call)?
     };
     // The result is below the modulus, so it fits `modulus.len()` bytes.
-    Ok(bytes_be(&result, modulus.len()))
+    Some(bytes_be(&result, modulus.len()))
 }
 
 /// `digits` (a value below `2^(8·len)`) as `len` big-endian bytes, a digit at
@@ -590,6 +605,10 @@ fn modexp_digits_k<const K: usize>(
         return None;
     }
     b.truncate(k);
+    // b ≡ base mod M, as M divides V: a base of 0 or 1 is the answer (M > 1).
+    if b[1..].iter().all(|d| *d == ZERO) && (b[0] == ZERO || b[0] == ONE) {
+        return Some(b);
+    }
     x[..k].copy_from_slice(&b);
     let mut modmul = |x: &[U256], by: Option<&[U256]>, y: &mut [U256]| -> bool {
         // `K` itself, not the captured `k`: the closure is compiled apart from
@@ -651,24 +670,25 @@ fn top_zeros(d: &U256) -> u32 {
 
 /// `b^exp mod m` on limbs (`None`: an operand the call could not take).
 fn modexp_limbs(b: &U256, exp: &[u8], m: &U256, call: &mut impl Call) -> Option<U256> {
-    if *m == ZERO {
+    if *m == ZERO || *m == ONE {
         return Some(ZERO);
     }
-    let first = exp.iter().position(|&e| e != 0);
-    let mut acc = ONE;
-    let Some(first) = first else {
-        // exp = 0: 1 mod m.
-        return call.op(&mut acc, &ZERO, m, OP_ADD).then_some(acc);
+    let Some(first) = exp.iter().position(|&e| e != 0) else {
+        // exp = 0: 1 mod m, and m > 1.
+        return Some(ONE);
     };
     let mut base = *b;
     if !lt(&base, m) && !call.op(&mut base, &ZERO, m, OP_ADD) {
         return None;
     }
+    if base == ZERO || base == ONE {
+        return Some(base);
+    }
     let top = exp[first];
     // The exponent's top bit sets acc = base; every later bit squares, and
     // a set bit multiplies by base.
     let lead = 7 - top.leading_zeros() as usize;
-    acc = base;
+    let mut acc = base;
     let mut step = |acc: &mut U256, bit: bool| -> bool {
         call.square(acc, m) && (!bit || call.op(acc, &base, m, OP_MUL))
     };
@@ -940,6 +960,10 @@ mod tests {
             let mut model = Model::default();
             let got = modexp(&base, &exp, &modulus, &mut model).unwrap();
             assert_eq!(got, want, "{base:x?} ^ {exp:x?} mod {modulus:x?}");
+            let small = |v: &[u8]| v.iter().rev().skip(1).all(|&b| b == 0) && v.last() <= Some(&1);
+            if small(&modulus) || exp.iter().all(|&e| e == 0) || small(&base) {
+                assert_eq!(model.calls, 0, "{base:x?} ^ {exp:x?} mod {modulus:x?}");
+            }
             if model.calls > 1 {
                 let mut refusing = Model {
                     calls: 0,
@@ -980,8 +1004,8 @@ mod tests {
             let exp = bytes(&mut rng, elen);
             let want = Software.modexp(&base, &exp, &modulus).unwrap();
             let mut model = Model::default();
-            let got = modexp(&base, &exp, &modulus, &mut model).unwrap();
-            assert_eq!(got, want, "case {i}: {mlen}-byte modulus");
+            let got = modexp_calls(&base, &exp, &modulus, &mut model);
+            assert_eq!(got, Some(want.clone()), "case {i}: {mlen}-byte modulus");
             if i % 10 == 0 && model.calls > 1 {
                 let at = 1 + (rng.next() as usize) % model.calls;
                 let mut refusing = Model {
@@ -1019,9 +1043,10 @@ mod tests {
         long[0] |= 0x80;
         cases.push((bytes(&mut rng, 50), vec![0x01, 0x01], long));
         for (base, exp, modulus) in &cases {
+            assert!(digits_be(modulus).len() > 1, "the many-digit path");
             let want = Software.modexp(base, exp, modulus).ok();
             let mut model = Model::default();
-            let got = modexp(base, exp, modulus, &mut model).ok();
+            let got = modexp_calls(base, exp, modulus, &mut model);
             assert_eq!(
                 got,
                 want,
@@ -1135,6 +1160,61 @@ mod tests {
             modexp(&[7; 40], &[0xFF; 8], &modulus, &mut Model::default()).unwrap(),
             want
         );
+    }
+
+    /// ★ MODEXP's known answers make no call past the base's reduction, at
+    /// one digit and at many (a 1,024-byte modulus, a 32-byte all-ones
+    /// exponent): a modulus of 0 or 1, a zero exponent, a base of 0 or 1, a
+    /// base that reduces to 0 or 1 (one divide a digit). Each is ethrex's
+    /// answer at the modulus's length.
+    #[test]
+    fn modexp_answers_the_known_cases_without_the_loop() {
+        let ones = [0xFFu8; 32];
+        let mut big = vec![0x5Au8; 1024];
+        big[0] = 0xC1;
+        let mut one_digit = vec![0x5Au8; 32];
+        one_digit[0] = 0xC1;
+        let plus_one = |m: &[u8]| -> Vec<u8> {
+            let mut v = m.to_vec();
+            for b in v.iter_mut().rev() {
+                let (sum, carry) = b.overflowing_add(1);
+                *b = sum;
+                if !carry {
+                    break;
+                }
+            }
+            v
+        };
+        // (base, exponent, modulus, the calls it makes).
+        type Case = (Vec<u8>, Vec<u8>, Vec<u8>, usize);
+        let cases: Vec<Case> = vec![
+            (vec![7; 40], ones.to_vec(), vec![0, 0, 1], 0),
+            (vec![7; 40], ones.to_vec(), vec![0; 33], 0),
+            (vec![7; 40], vec![0, 0], one_digit.clone(), 0),
+            (vec![7; 40], vec![0, 0], big.clone(), 0),
+            (vec![0; 3], ones.to_vec(), one_digit.clone(), 0),
+            (vec![0, 1], ones.to_vec(), one_digit.clone(), 0),
+            (vec![], ones.to_vec(), big.clone(), 0),
+            (vec![1], ones.to_vec(), big.clone(), 0),
+            // One divide for the one-digit base; Knuth's reduction of a
+            // 32-digit base by the 32-digit V = M (its top bit set): one divide
+            // and 32 wide calls.
+            (plus_one(&one_digit), ones.to_vec(), one_digit.clone(), 1),
+            (big.clone(), ones.to_vec(), big.clone(), 1 + 32),
+        ];
+        for (base, exp, modulus, calls) in &cases {
+            let want = Software.modexp(base, exp, modulus).unwrap();
+            let mut model = Model::default();
+            let got = modexp_calls(base, exp, modulus, &mut model);
+            let label = format!(
+                "{}-byte base ^ {}-byte exponent mod a {}-byte modulus",
+                base.len(),
+                exp.len(),
+                modulus.len()
+            );
+            assert_eq!(got, Some(want), "{label}");
+            assert_eq!(model.calls, *calls, "{label}: the calls");
+        }
     }
 
     /// A 256-bit exponent costs about 1.5 calls a bit.

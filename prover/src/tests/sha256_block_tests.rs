@@ -4,7 +4,9 @@
 //! with the constant table left out or stated twice, and the same proof read
 //! under the split memory format are refused; the guest's crypto provider's
 //! SHA-256 (`sha256_cases`) proves; and the default entry (`prove-block`'s
-//! levels) proves and verifies a block that calls it.
+//! levels) proves and verifies a block that calls it. A run that makes both
+//! SHA-256 and 256-bit arithmetic calls proves with both finishes and through
+//! the default entry, stating the seven kinds in increasing order of id.
 
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
@@ -268,6 +270,128 @@ fn a_block_with_sha256_calls_in_a_process_of_its_own() {
     assert!(refused.is_err(), "another public output is refused");
     println!(
         "DEFAULT ENTRY SHA256 BLOCK: {} levels, last-level file {} bytes, call tables {:?}; \
+         another output: {}",
+        run.proofs.len(),
+        file.len(),
+        statement.call_tables,
+        refused.unwrap_err()
+    );
+}
+
+/// The seven kinds of a run that makes SHA-256 and 256-bit arithmetic calls,
+/// one table each, in increasing order of id.
+fn sha256_and_arithmetic_pairs() -> Vec<[u64; 2]> {
+    let mut pairs = sha256_pairs();
+    pairs.extend(
+        [
+            CallTable::Arith256,
+            CallTable::Arith256Wide,
+            CallTable::Arith256Div,
+        ]
+        .map(|kind| [kind.id(), 1]),
+    );
+    pairs
+}
+
+/// `test_sha256_arith256`'s committed output: `test_arith256`'s 64 bytes
+/// (8 low, 2 high), then `test_sha256`'s state.
+fn sha256_and_arithmetic_output() -> Vec<u8> {
+    let mut output = vec![0; 64];
+    output[0] = 8;
+    output[32] = 2;
+    output.extend(test_sha256_output());
+    output
+}
+
+/// ★ Both call families in one word block (`test_sha256_arith256`: the four
+/// arithmetic calls, then the four compressions): the streamed and the whole
+/// finish each prove and verify it, both state the seven kinds in increasing
+/// order of id and the committed output, and a tampered output is refused.
+#[test]
+fn a_word_block_with_sha256_and_arithmetic_calls_proves_with_both_finishes() {
+    let elf = asm_elf_bytes("test_sha256_arith256");
+    let words = format(MemoryFormat::Words);
+    for stream_rest in [true, false] {
+        let mut proof = prove(&elf, &[], &words, stream_rest);
+        assert_eq!(
+            proof.call_tables,
+            sha256_and_arithmetic_pairs(),
+            "stream {stream_rest}: the seven kinds"
+        );
+        assert_eq!(
+            proof.public_output,
+            sha256_and_arithmetic_output(),
+            "stream {stream_rest}: the output"
+        );
+        assert!(
+            verifies(&proof, &elf, &words),
+            "stream {stream_rest}: verifies"
+        );
+        proof.public_output[0] ^= 1;
+        assert!(
+            !verifies(&proof, &elf, &words),
+            "stream {stream_rest}: a tampered output is refused"
+        );
+    }
+}
+
+/// ★ The default block entry over the two-family run: the base and both
+/// levels prove, the last level's file verifies for the seven-kind statement
+/// and is refused for another output. In a process of its own.
+#[cfg(feature = "test-security")]
+#[test]
+fn a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry() {
+    let (ok, stdout, stderr) = crate::lfm::default_block_tests::child(
+        "tests::sha256_block_tests::a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own",
+        &[(
+            crate::lfm::levels::DEFAULT_BLOCK_CHILD_ENV,
+            "sha256-arith".to_string(),
+        )],
+    );
+    for line in stdout.lines() {
+        if let Some(at) = line.find("DEFAULT ENTRY TWO-FAMILY BLOCK") {
+            println!("{}", &line[at..]);
+        }
+    }
+    assert!(ok, "the two-family block's child:\n{stdout}\n{stderr}");
+}
+
+/// Run by [`a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry`].
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "run in a process of its own by a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry"]
+fn a_block_with_sha256_and_arithmetic_calls_in_a_process_of_its_own() {
+    use crate::lfm::levels::{
+        DEFAULT_BLOCK_CHILD_ENV, blake3_block_last_level_file, prove_blake3_block_levels,
+        verify_blake3_block_levels_file,
+    };
+    assert_eq!(
+        std::env::var(DEFAULT_BLOCK_CHILD_ENV).as_deref(),
+        Ok("sha256-arith"),
+        "run by its parent"
+    );
+    let elf = asm_elf_bytes("test_sha256_arith256");
+    let run = prove_blake3_block_levels(&elf, &[]).expect("the default entry proves the block");
+    assert_eq!(run.proofs.len(), 2, "both recursive levels prove");
+    let statement = run.base_proof.statement();
+    assert_eq!(statement.public_output, sha256_and_arithmetic_output());
+    assert_eq!(
+        statement.call_tables,
+        sha256_and_arithmetic_pairs().as_slice()
+    );
+    let file = blake3_block_last_level_file(&run).expect("the file");
+    verify_blake3_block_levels_file(&elf, statement, &file)
+        .expect("the default verifier accepts the block");
+    let mut other = sha256_and_arithmetic_output();
+    other[64] ^= 1;
+    let claimed = crate::block_whir::BlockStatement {
+        public_output: &other,
+        ..statement
+    };
+    let refused = verify_blake3_block_levels_file(&elf, claimed, &file);
+    assert!(refused.is_err(), "another public output is refused");
+    println!(
+        "DEFAULT ENTRY TWO-FAMILY BLOCK: {} levels, last-level file {} bytes, call tables {:?}; \
          another output: {}",
         run.proofs.len(),
         file.len(),

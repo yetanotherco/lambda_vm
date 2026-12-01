@@ -1907,6 +1907,31 @@ fn an_arithmetic_block_proves_with_both_finishes() {
     }
 }
 
+/// ★ What a user sees proving a 256-bit arithmetic call under the split
+/// format (the tree pipeline's default memory format): the trace builder's
+/// refusal, naming the call and the format it needs, before any table is
+/// built.
+#[test]
+fn an_arithmetic_call_under_the_split_format_is_refused_by_name() {
+    let elf = asm_elf_bytes("test_arith256");
+    let refused = prove_block_whir_with(
+        &elf,
+        &[],
+        &ProofOptions::default_test_options(),
+        &format(MemoryFormat::Split),
+        &super::block_whir_tests::streamed(MaxRowsConfig::small(), 3, 9),
+        &Deviations::default(),
+    );
+    let why = match refused {
+        Err(err) => format!("{err:?}"),
+        Ok(_) => panic!("an arithmetic call proves under the split format"),
+    };
+    assert!(
+        why.contains("arithmetic syscall 0x") && why.contains(" requires word memory"),
+        "{why}"
+    );
+}
+
 #[cfg(feature = "test-security")]
 #[test]
 fn an_arithmetic_block_proves_through_the_default_entry() {

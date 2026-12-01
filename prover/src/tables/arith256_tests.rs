@@ -916,6 +916,71 @@ fn a_sub_out_of_range_is_refused_only_by_its_check() {
     assert_eq!(refusal(&control, &row), None, "the control writes 12");
 }
 
+/// ★ The quotient's top limb: `X = Y = 2^136`, `M = 1` has `N = 2^272`, so
+/// `D = 0` needs `Q = 2^272`, whose top limb `Q[16] = 2^16` is no halfword
+/// (the executor refuses the call: its quotient needs more than 272 bits).
+/// The row holds over the integers, every carry zero; only `Q[16]`'s
+/// `IS_HALF` refuses it; without that check, accepted. The accepted row
+/// writes the true residue, 0: the check keeps the table to the calls the
+/// executor makes, and stops no wrong result here.
+#[test]
+fn a_quotient_top_limb_of_two_to_the_16_is_refused_only_by_its_check() {
+    let x = [0, 0, 1 << 8, 0];
+    let one = [1, 0, 0, 0];
+    assert!(
+        matches!(
+            arith256(ArithOp::Mul, &x, &x, &one),
+            Err(executor::arith::ArithRefusal::QuotientTooLarge)
+        ),
+        "the executor refuses the call"
+    );
+    let base = row_of(
+        &[op(ArithOp::Mul, [3, 0, 0, 0], [4, 0, 0, 0], [7, 0, 0, 0])],
+        0,
+    );
+    let l = RowLimbs {
+        x: limbs16(&x).map(i64::from),
+        y: limbs16(&x).map(i64::from),
+        m: limbs16(&one).map(i64::from),
+        d: [0; LIMBS],
+        q: std::array::from_fn(|k| if k == Q_LIMBS - 1 { 1 << 16 } else { 0 }),
+        flags: [1, 0, 0],
+    };
+    assert!(l.carries().1, "an identity over the integers");
+    let row = row_from(&base, &l, None, &sub_limbs(&[0; 4], &one));
+    assert!(failing(&row).is_empty(), "every constraint holds");
+    let all = bus_interactions();
+    let top = cols::Q + Q_LIMBS - 1;
+    assert_eq!(refusal(&all, &row), Some(half_check_at(top)));
+    let control = without(&all, is_half_of(top));
+    assert_eq!(refusal(&control, &row), None, "the control writes 0");
+}
+
+/// ★ The comparison chain's top `SUB` limb: an add `1 + 1 mod 2` (true
+/// result 0) written as `D = M = 2` with `Q = 0`, an identity over the
+/// integers; `D < M` then needs `SUB = D + 2^256 − M = 2^256`, held as a top
+/// limb `SUB[15] = 2^16`. Every constraint holds; only that limb's
+/// `IS_HALF` refuses it; without that check, accepted: the mutant writes 2,
+/// the modulus itself, for a result below it.
+#[test]
+fn a_result_equal_to_the_modulus_is_refused_only_by_the_top_sub_check() {
+    let p = op(ArithOp::Add, [1, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0]);
+    assert_eq!(p.call.answer.d, [0; 4], "the true sum mod 2");
+    let base = row_of(&[p], 0);
+    let mut l = RowLimbs::of(&p);
+    l.d = limbs16(&[2, 0, 0, 0]).map(i64::from);
+    l.q = [0; Q_LIMBS];
+    assert!(l.carries().1, "an identity over the integers");
+    let mut row = row_from(&base, &l, None, &[0; LIMBS]);
+    row[cols::SUB + LIMBS - 1] = FE::from(1u64 << 16);
+    assert!(failing(&row).is_empty(), "every constraint holds");
+    let all = bus_interactions();
+    let top = cols::SUB + LIMBS - 1;
+    assert_eq!(refusal(&all, &row), Some(half_check_at(top)));
+    let control = without(&all, is_half_of(top));
+    assert_eq!(refusal(&control, &row), None, "the control writes 2");
+}
+
 /// ★ A limb split out of its range: `X`'s limb 0 by `+2^16` and limb 1 by
 /// `−1` (the same word and the same integer `X`, the carries re-made), and
 /// the same on `D` (the same written word). Only the moved limb's `IS_HALF`
@@ -946,13 +1011,13 @@ fn a_limb_split_out_of_range_is_refused_by_its_check() {
 // The memory side, on the word bench
 // =========================================================================
 
-mod cpu {
+pub(in crate::tables) mod cpu {
     pub const TS: usize = 0;
     pub const MU: usize = 1;
     pub const NUM_COLUMNS: usize = 2;
 }
 
-mod regs {
+pub(in crate::tables) mod regs {
     pub const REG2: usize = 0;
     pub const LO: usize = 1;
     pub const HI: usize = 2;

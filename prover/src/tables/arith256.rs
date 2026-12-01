@@ -12,6 +12,16 @@
 //! unique for any `X`, `Y` (reduced or not), so `D = N mod M`; `M = 0` admits
 //! no `D`. The row leans on nothing the guest checked.
 //!
+//! ## Which opcodes reach the 256-bit calls
+//!
+//! The guest's crypto provider (`ethrex-crypto`'s `arith` module) makes them
+//! for two EVM operations today: MULMOD (ARITH256 alone) and the MODEXP
+//! precompile (ARITH256 for a modulus of one 256-bit digit, with ARITH256_DIV
+//! reducing a longer base; ARITH256_WIDE and ARITH256_DIV above one digit).
+//! ADDMOD stays in ethrex's software: its handler adds and reduces by itself
+//! and the `Crypto` trait has no hook for it, so the guest's own add-mod is
+//! used only inside MULMOD and MODEXP.
+//!
 //! ## Columns (171)
 //!
 //! The timestamp, the three operand addresses (two 32-bit words each), `MU`,
@@ -613,6 +623,12 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
 ///   5..37     : the identity at limb positions 0..32
 ///   37..44    : the `D < M` chain's carries 0..7, each a bit
 ///   44        : the chain's last carry − MU
+///
+/// `MU`'s bit rule (0) has no forgery it alone refuses: every message is
+/// sent at `MU`, so a call counted once with a row at `MU = 2` needs a
+/// second at `MU = −1`, which also needs a flag outside {0, 1} (their sum is
+/// `MU`), moves every carry's offset `2^23·MU` out of the carries' range and
+/// sets the chain's last carry to −1; those checks refuse it too.
 #[derive(Clone, Copy)]
 pub struct Arith256Constraints;
 

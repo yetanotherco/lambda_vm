@@ -406,7 +406,10 @@ type Ext = GoldilocksExtension;
 
 /// ARITH256_DIV's constraints (41, degree 2): `MU` a bit (0), the identity at
 /// limb positions 0..32 (1..33), the `D < M` chain's seven carry bits
-/// (33..40) and its last carry less `MU` (40).
+/// (33..40) and its last carry less `MU` (40). `MU`'s bit rule has no
+/// forgery it alone refuses: a call counted once with a row at `MU = 2` needs
+/// a second at `MU = −1`, whose carries' offset `2^23·MU` and the chain's
+/// last carry (−1) the range checks and the chain's bit rules refuse as well.
 #[derive(Clone, Copy)]
 pub struct Arith256DivConstraints;
 
