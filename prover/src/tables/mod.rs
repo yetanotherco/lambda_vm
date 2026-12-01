@@ -90,6 +90,8 @@ pub mod memw_w;
 pub mod mul;
 pub mod page;
 #[cfg(test)]
+mod page_configs_tests;
+#[cfg(test)]
 mod page_run_tests;
 pub mod page_w;
 pub mod register;

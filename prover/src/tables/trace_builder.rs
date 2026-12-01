@@ -10913,10 +10913,29 @@ impl Traces {
     /// Returns PageConfigs for pages covered by ELF segments, with their
     /// init data populated. Used by the verifier to reconstruct the ELF
     /// portion of the PAGE table layout.
+    ///
+    /// The image is written a segment at a time and bucketed a page at a time
+    /// ([`build_initial_image_by_runs`], [`PagedMem`]'s `init_page_data`):
+    /// with the store's fill 0, a page is listed if and only if a segment
+    /// wrote a byte in it, each written byte holding the last value written
+    /// there and every other byte 0. That is the map a byte at a time gives
+    /// ([`Self::page_configs_from_elf_by_byte`], kept as the tests'
+    /// reference), at a fraction of its cost.
     pub fn page_configs_from_elf(elf: &Elf) -> Vec<PageConfig> {
-        use std::collections::BTreeSet;
+        Self::page_configs_from_page_data(build_initial_image_by_runs(elf, &[]).init_page_data())
+    }
 
-        let init_page_data = build_init_page_data(&build_initial_image(elf, &[]));
+    /// [`Self::page_configs_from_elf`] built a byte at a time: every ELF byte
+    /// put in a map, then bucketed into pages. The reference the fast build is
+    /// checked against.
+    #[cfg(test)]
+    pub(crate) fn page_configs_from_elf_by_byte(elf: &Elf) -> Vec<PageConfig> {
+        Self::page_configs_from_page_data(build_init_page_data(&build_initial_image(elf, &[])))
+    }
+
+    /// The ELF's pages, by base, each with its bytes.
+    fn page_configs_from_page_data(init_page_data: HashMap<u64, Vec<u8>>) -> Vec<PageConfig> {
+        use std::collections::BTreeSet;
 
         let page_bases: BTreeSet<u64> = init_page_data.keys().copied().collect();
 
