@@ -17,6 +17,9 @@
 //! goes through the reference's own cycle ([`step`]) on the same memory. A
 //! load or store that fails is run again through that cycle too, so the error
 //! is the reference's own (a failing access changes nothing before it fails).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod translated;
+
 use super::{
     execution::{ExecutorError, InstructionCache, ReturnValues, load_program, step},
     flat_memory::{FlatLayout, FlatMemory},
@@ -343,6 +346,8 @@ fn decode_ops(instructions: &InstructionCache) -> (u64, Box<[Op]>) {
 
 /// The fast engine's state: the reference executor's, held for speed.
 pub struct FastExecutor {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    native: Option<translated::NativeBlocks>,
     ops: Box<[Op]>,
     ops_base: u64,
     regs: [u64; 32],
@@ -380,7 +385,14 @@ impl FastExecutor {
         private_inputs: Vec<u8>,
         layout: FlatLayout,
     ) -> Result<Self, ExecutorError> {
-        let mut memory = FlatMemory::new(layout)?;
+        Self::with_memory(program, private_inputs, FlatMemory::new(layout)?)
+    }
+
+    fn with_memory(
+        program: &Elf,
+        private_inputs: Vec<u8>,
+        mut memory: FlatMemory,
+    ) -> Result<Self, ExecutorError> {
         // In the reference's order: the input, the decode, the program.
         GuestMemory::store_private_inputs(&mut memory, private_inputs)?;
         let instructions = InstructionCache::new(&program.data)?;
@@ -390,6 +402,8 @@ impl FastExecutor {
         regs[2] = STACK_TOP;
         debug_assert_eq!(Registers::default().to_array(), regs);
         Ok(Self {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            native: None,
             ops,
             ops_base,
             regs,
@@ -515,6 +529,10 @@ impl FastExecutor {
     pub fn enable_lean_stream(&mut self) -> Result<(), ExecutorError> {
         match &mut self.word_history {
             Some(history) if self.cycles == 0 => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(native) = &mut self.native {
+                    native.compile(self.ops_base, &self.ops, true);
+                }
                 history.lean = true;
                 Ok(())
             }
@@ -545,7 +563,7 @@ impl FastExecutor {
             _ => return Err(ExecutorError::History("the lean stream is off".into())),
         }
         let first = self.cycles;
-        self.run_word_lean(limit)?;
+        self.lean_cycles(limit)?;
         let cycles = (self.cycles - first) as usize;
         if cycles == 0 {
             return Ok(None);
@@ -580,7 +598,7 @@ impl FastExecutor {
     pub fn take_history_final(&mut self) -> Option<HistoryFinal> {
         let history = self.history.take()?;
         Some(HistoryFinal {
-            memory: self.memory.snapshot(),
+            memory: self.snapshot(),
             shadow: history.shadow,
             registers: history.cells,
         })
@@ -590,8 +608,13 @@ impl FastExecutor {
     /// the last cycle (the word history ends with it).
     pub fn take_word_history_final(&mut self) -> Option<WordHistoryFinal> {
         let history = self.word_history.take()?;
+        let memory = self.snapshot();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            self.native = None;
+        }
         Some(WordHistoryFinal {
-            memory: self.memory.snapshot(),
+            memory,
             shadow: history.shadow,
             registers: history.cells,
         })
@@ -673,10 +696,20 @@ impl FastExecutor {
         result
     }
 
+    fn lean_cycles(&mut self, limit: usize) -> Result<(), ExecutorError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(mut native) = self.native.take() {
+            let result = native.run::<true>(self, limit);
+            self.native = Some(native);
+            return result.map(|_| ());
+        }
+        self.interpret_word_lean(limit)
+    }
+
     /// [`FastExecutor::run_word_history`] under the lean stream: the cycles
     /// counted, no log written.
     #[inline(never)]
-    fn run_word_lean(&mut self, limit: usize) -> Result<(), ExecutorError> {
+    fn interpret_word_lean(&mut self, limit: usize) -> Result<(), ExecutorError> {
         let Some(history) = self.word_history.as_deref_mut() else {
             return Err(ExecutorError::History("the word history is off".into()));
         };
@@ -698,6 +731,11 @@ impl FastExecutor {
         result
     }
 
+    /// Guest instructions completed since entry.
+    pub fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
     /// Current program counter (0 once the program has halted).
     pub fn pc(&self) -> u64 {
         self.pc
@@ -715,6 +753,10 @@ impl FastExecutor {
 
     /// The memory as it is now ([`FlatMemory::snapshot`]).
     pub fn snapshot(&mut self) -> MemorySnapshot {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(native) = &mut self.native {
+            self.memory.collect_translated_writes(&mut native.marks);
+        }
         self.memory.snapshot()
     }
 

@@ -138,6 +138,7 @@ const _: () = assert!(std::mem::size_of::<WordAccess>() == 24);
 
 /// A word's value and timestamp before a cycle.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
 pub struct WordCell {
     pub word: u64,
     pub ts: u32,
@@ -216,7 +217,7 @@ impl RegisterCells {
 
 /// One window's history: its first cycle, the register cells at its start,
 /// one [`HistExtra`] a cycle and the side lists.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowHistory {
     pub first: u64,
     pub registers: Option<RegisterCells>,
@@ -632,6 +633,29 @@ impl WordShadow {
         for k in 0..count {
             self.set(first.wrapping_add(k.wrapping_mul(WORD_BYTES)), ts);
         }
+    }
+
+    /// Refresh the translator's address table after an interpreted memory
+    /// access. A new page takes the regular path once so page enumeration
+    /// retains the history keeper's exact insertion order. Flat mappings
+    /// remain at the same addresses for the lifetime of the shadow.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn export_new_pages(&mut self, known: &mut usize, table: &mut [usize]) {
+        let low_pages = self.layout.low_len() >> PAGE_BITS;
+        let high_pages = self.layout.high_len() >> PAGE_BITS;
+        for &page in &self.pages[*known..] {
+            let page = page as usize;
+            let (slot, address) = if page < low_pages {
+                (high_pages + page, (page as u64) << PAGE_BITS)
+            } else {
+                (
+                    page - low_pages,
+                    self.layout.high_base + (((page - low_pages) as u64) << PAGE_BITS),
+                )
+            };
+            table[slot] = self.flat(address).unwrap() as usize;
+        }
+        *known = self.pages.len();
     }
 
     /// Every page holding a stamped word: its base address and its 8,192

@@ -16,6 +16,8 @@ use crate::elf::Elf;
 
 /// The knob that picks the engine.
 pub const ENGINE_KNOB: &str = "LAMBDA_VM_EXEC_ENGINE";
+/// Translate the fast engine's lean stream on Linux x86-64. Default off.
+pub const AOT_KNOB: &str = "LAMBDA_VM_EXEC_AOT";
 
 /// An interpreter of the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +72,16 @@ impl Engine {
             EngineKind::Reference => {
                 Self::Reference(Box::new(Executor::new(program, private_inputs)?))
             }
-            EngineKind::Fast => Self::Fast(Box::new(FastExecutor::new(program, private_inputs)?)),
+            EngineKind::Fast => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if std::env::var(AOT_KNOB).as_deref() == Ok("1") {
+                    return Ok(Self::Fast(Box::new(FastExecutor::with_translation(
+                        program,
+                        private_inputs,
+                    )?)));
+                }
+                Self::Fast(Box::new(FastExecutor::new(program, private_inputs)?))
+            }
         })
     }
 
@@ -161,7 +172,17 @@ impl Engine {
             Self::Reference(_) => Err(ExecutorError::History(
                 "the lean stream needs the fast engine".into(),
             )),
-            Self::Fast(e) => e.enable_lean_stream(),
+            Self::Fast(e) => {
+                e.enable_lean_stream()?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if e.translated_code_bytes() > 0 {
+                    eprintln!(
+                        "BLOCK EXECUTOR AOT: {} native code bytes",
+                        e.translated_code_bytes()
+                    );
+                }
+                Ok(())
+            }
         }
     }
 

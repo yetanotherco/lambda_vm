@@ -758,6 +758,32 @@ impl MemorySnapshot {
         self.store.read(address, out);
     }
 
+    fn pages(&self) -> impl Iterator<Item = (u64, &Page)> {
+        let pages = &self.store;
+        let low = pages
+            .low
+            .iter()
+            .enumerate()
+            .filter_map(|(n, page)| Some((n as u64, page.as_deref()?)));
+        let high = pages
+            .high
+            .iter()
+            .enumerate()
+            .filter_map(|(i, page)| Some((LAST_PAGE - i as u64, page.as_deref()?)));
+        let other = pages.other.iter().map(|(&n, page)| (n, &**page));
+        low.chain(high).chain(other)
+    }
+
+    /// Compare every guest byte, treating absent pages as zero-filled.
+    pub fn same_bytes(&self, other: &Self) -> bool {
+        self.pages().all(|(n, p)| match other.store.page(n) {
+            Some(q) => p.bytes == q.bytes,
+            None => p.bytes.iter().all(|&v| v == 0),
+        }) && other
+            .pages()
+            .all(|(n, p)| self.store.page(n).is_some() || p.bytes.iter().all(|&v| v == 0))
+    }
+
     /// A digest of every byte the snapshot holds, by address: equal for two
     /// snapshots that read alike at every address, whichever pages
     /// hold them (a zero byte and an absent one count the same). For checks
@@ -773,19 +799,7 @@ impl MemorySnapshot {
             z ^ (z >> 31)
         }
         let mut digest = 0u64;
-        let pages = &self.store;
-        let low = pages
-            .low
-            .iter()
-            .enumerate()
-            .filter_map(|(n, page)| Some((n as u64, page.as_deref()?)));
-        let high = pages
-            .high
-            .iter()
-            .enumerate()
-            .filter_map(|(i, page)| Some((LAST_PAGE - i as u64, page.as_deref()?)));
-        let other = pages.other.iter().map(|(&n, page)| (n, &**page));
-        for (number, page) in low.chain(high).chain(other) {
+        for (number, page) in self.pages() {
             for (i, word) in page.bytes.chunks_exact(4).enumerate() {
                 let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                 if word != 0 {

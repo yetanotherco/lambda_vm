@@ -217,6 +217,18 @@ impl std::fmt::Debug for FlatMemory {
 impl FlatMemory {
     /// An empty memory over the given layout.
     pub fn new(layout: FlatLayout) -> Result<Self, MemoryError> {
+        Self::with_regions(layout, || {
+            Ok((
+                Region::new(layout.low_len())?,
+                Region::new(layout.high_len())?,
+            ))
+        })
+    }
+
+    fn with_regions(
+        layout: FlatLayout,
+        allocate: impl FnOnce() -> Result<(Region, Region), MemoryError>,
+    ) -> Result<Self, MemoryError> {
         if !layout.valid() {
             return Err(MemoryError::AllocationFailed);
         }
@@ -225,10 +237,11 @@ impl FlatMemory {
         if u32::try_from(chunks).is_err() {
             return Err(MemoryError::AllocationFailed);
         }
+        let (low, high) = allocate()?;
         Ok(Self {
             layout,
-            low: Region::new(layout.low_len())?,
-            high: Region::new(layout.high_len())?,
+            low,
+            high,
             low_chunks,
             pages: Pages::default(),
             dirty_bits: vec![0u64; chunks.div_ceil(64)],
@@ -236,6 +249,50 @@ impl FlatMemory {
             flat_pages: 0,
             public_output: Vec::new(),
         })
+    }
+
+    /// Contiguous Linux mappings, high addresses first. Adding the stack
+    /// region size to a guest address (wrapping) gives one checked offset.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn for_translation() -> Result<Self, MemoryError> {
+        let layout = FlatLayout::GUEST;
+        Self::with_regions(layout, || {
+            let joined = Region::new(layout.high_len() + layout.low_len())?;
+            let joined = std::mem::ManuallyDrop::new(joined);
+            let high = Region {
+                ptr: joined.ptr,
+                len: layout.high_len(),
+            };
+            let low = Region {
+                // SAFETY: the boundary is page-aligned and inside the mapping.
+                // Linux supports munmap on each disjoint subrange separately.
+                ptr: unsafe { joined.ptr.add(layout.high_len()) },
+                len: layout.low_len(),
+            };
+            Ok((low, high))
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn translated_base(&mut self) -> *mut u8 {
+        self.high.ptr
+    }
+
+    /// Import the native stores' dirty bytes before publishing a snapshot.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn collect_translated_writes(&mut self, marks: &mut [u8]) {
+        let high_chunks = self.layout.high_len() >> CHUNK_BITS;
+        for (chunk, mark) in marks.iter_mut().enumerate() {
+            if *mark != 0 {
+                let mirror = if chunk < high_chunks {
+                    self.low_chunks + chunk
+                } else {
+                    chunk - high_chunks
+                };
+                self.mark(mirror);
+                *mark = 0;
+            }
+        }
     }
 
     /// The layout the memory was made with.
