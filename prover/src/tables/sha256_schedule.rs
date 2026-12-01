@@ -16,6 +16,17 @@
 //! The output is a WordHL range-checked by `IS_HALF` lookup. Adding four
 //! range-checked words into a range-checked word only needs the carry bounded,
 //! and the carry of four 32-bit values does not reach a byte.
+//!
+//! A row with `MU = 1` may offer its word at `AMOUNT = 0`, so a prover can
+//! add a surplus row, for instance at index 64, computed from true earlier
+//! words, that feeds nothing. It changes nothing: a round's index is held to
+//! 0..63 by its `ShaK` lookup, so no round reads such a word, and every round
+//! input and the digest stay the call's.
+//!
+//! The index offset `INDEX − 16` goes to `ARE_BYTES` beside the carry, but a
+//! row below 16 is refused without it too: its look-back at `w[INDEX − 16]`
+//! names a negative index, which nothing offers (the core offers words 0..15,
+//! the schedule rows 16 on).
 use super::{
     sha256_common::*,
     types::{BusId, GoldilocksExtension as E, GoldilocksField as F},

@@ -147,6 +147,33 @@ fn a_word_block_with_sha256_calls_proves_and_verifies() {
     );
 }
 
+/// ★ What a user sees proving a SHA-256 call under the split format (the
+/// tree pipeline's default memory format): the trace builder's refusal,
+/// naming the call and the format it needs, before any table is built.
+#[test]
+fn a_sha256_call_under_the_split_format_is_refused_by_name() {
+    let elf = asm_elf_bytes("test_sha256");
+    let mut options = super::block_whir_tests::streamed(MaxRowsConfig::small(), 5, 9);
+    options.layout_workers = 2;
+    let refused = prove_block_whir_with(
+        &elf,
+        &[],
+        &ProofOptions::default_test_options(),
+        &format(MemoryFormat::Split),
+        &options,
+        &Deviations::default(),
+    );
+    let why = match refused {
+        Err(err) => format!("{err:?}"),
+        Ok(_) => panic!("a SHA-256 call proves under the split format"),
+    };
+    assert!(
+        why.contains("the SHA-256 call at timestamp ")
+            && why.contains(" is proven under the word memory format only"),
+        "{why}"
+    );
+}
+
 /// The `sha256_cases` input of `cases`: each message at its shift.
 fn sha256_cases_input(cases: &[(&[u8], u8)]) -> Vec<u8> {
     let mut input = Vec::new();

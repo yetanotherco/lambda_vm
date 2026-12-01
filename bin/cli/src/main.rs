@@ -380,9 +380,14 @@ enum Commands {
     /// instruction columns.
     /// The default pipeline checks RAM by aligned 8-byte words, which proves
     /// only the halt, the copy accelerator (memcpy, memmove, memset and the
-    /// commit syscall), keccak256 and ECREC yet: a guest making any other
-    /// syscall (the Keccak permutation, a BLAKE3 compression, ECSM, HINT)
-    /// stops with an error naming it; prove it with `--pipeline tree`. Its
+    /// commit syscall), keccak256, ECREC and the SHA-256 compression yet: a
+    /// guest making any other syscall (the Keccak permutation, a BLAKE3
+    /// compression, ECSM, HINT) stops with an error naming it; prove it with
+    /// `--pipeline tree`. The SHA-256 compression is proven by call tables,
+    /// which exist under the word memory format only: with `--pipeline tree` a
+    /// guest that calls it (the block guest hashes every SHA-256 through it)
+    /// needs `--memory words`, and the split and fused formats stop with an
+    /// error naming the call. Its
     /// format is fixed: every format flag below needs `--pipeline tree`, and a
     /// format word in the environment is refused. The command does not verify
     /// the file it writes; run `verify-block` for that. Use `--pipeline tree`

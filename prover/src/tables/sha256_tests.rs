@@ -75,6 +75,9 @@ const TS: u64 = 40;
 const DATA: u64 = 0x40000;
 /// The stack page's base: its low address word ends at `2^32`.
 const STACK: u64 = 0xFFFF_FFFF_FFFC_0000;
+/// A page whose low address word also ends at `2^32`, far below the top of
+/// the address space (its high word 1).
+const MID: u64 = 0x0000_0001_FFFC_0000;
 const STATE: u64 = DATA + 0x100;
 const BLOCK: u64 = DATA + 0x200;
 
@@ -91,6 +94,7 @@ fn pages_with(data: Vec<u8>) -> Vec<PageConfig> {
     vec![
         PageConfig::zero_init(0),
         PageConfig::with_data(DATA, data),
+        PageConfig::zero_init(MID),
         PageConfig::zero_init(STACK),
     ]
 }
@@ -156,7 +160,7 @@ impl Memory {
             message: self.bytes(call.block),
         };
         for (i, b) in op.result().into_iter().enumerate() {
-            self.written.insert(call.state + i as u64, b);
+            self.written.insert(call.state.wrapping_add(i as u64), b);
         }
         op
     }
@@ -1140,13 +1144,15 @@ fn an_unaligned_block_reads_words_nothing_minted() {
     assert!(v.accepted(), "control (b): {v:?}");
 }
 
-/// ★ A state at `8k + 4`, and a state whose 32 bytes cross the `2^32`
-/// boundary of the stack page's low address word (`x10` names them; the
-/// executor refuses both calls): each names keys no page mints, refused on
-/// the word bus alone.
+/// ★ A state at `8k + 4`; a state whose 32 bytes cross the `2^32` boundary
+/// of a page's low address word with its high word 1; and one crossing it at
+/// the top of the address space, on the stack page (`x10` names them; the
+/// executor refuses all three calls): each names keys no page mints (its
+/// first words are minted, the crossing ones are not), refused on the word
+/// bus alone.
 #[test]
 fn an_unaligned_or_crossing_state_reads_words_nothing_minted() {
-    for state in [0x1004, STACK + 0x3_FFF0] {
+    for state in [0x1004, MID + 0x3_FFF0, STACK + 0x3_FFF0] {
         let call = Call {
             ts: TS,
             state,
@@ -1199,10 +1205,11 @@ fn a_state_replaced_at_t_cannot_take_an_overlapping_block() {
 
 /// ★ The constant table: omitted, refused on `ShaK` alone; one of its
 /// constants the forger's (and the rounds left honest), refused as a
-/// preprocessed column and on `ShaK`; a round's constant the forger's (the
-/// table honest), refused on `ShaK` alone. Stated twice with its counts
-/// split, the bus balances: both copies are the verifier's constants, so a
-/// second copy proves nothing new (the statement's count rule refuses it).
+/// preprocessed column and on `ShaK`. Stated twice with its counts split,
+/// the bus balances: both copies are the verifier's constants, so a second
+/// copy proves nothing new (the statement's count rule refuses it). A round
+/// taking another round's constant:
+/// [`a_round_constant_is_its_rounds`].
 #[test]
 fn the_round_constants_are_the_verifiers() {
     let honest = honest_bench(&[ONE]);
@@ -1223,16 +1230,6 @@ fn the_round_constants_are_the_verifiers() {
     );
     assert!(!v.left_on(BusId::ShaK).is_empty(), "forged constant: {v:?}");
 
-    let mut round = honest.clone();
-    let k = round.get(sha256::ROUND_NAME, 5, sha256_round::K) + FE::one();
-    round.set(sha256::ROUND_NAME, 5, sha256_round::K, k);
-    let v = judge(&round);
-    // The round's own arithmetic breaks too: the constant enters temp1.
-    assert!(
-        !v.left_on(BusId::ShaK).is_empty(),
-        "forged round constant: {v:?}"
-    );
-
     let mut twice = honest.clone();
     let mut second = twice.piece(sha256_k::NAME).clone();
     second.name = format!("{}#2", sha256_k::NAME);
@@ -1243,6 +1240,49 @@ fn the_round_constants_are_the_verifiers() {
     twice.pieces.push(second);
     let v = judge(&twice);
     assert!(v.accepted(), "twice: {v:?}");
+}
+
+/// ★ Rounds 5 and 6 with their (valid) constants swapped, every later round
+/// and the feed-forward recomputed from them: each constant is still one of
+/// the 64, so only its pairing with the round's index is wrong. Refused on
+/// `ShaK` alone. Mutant: the constants looked up by value only (the index
+/// taken out of both sides of `ShaK`, a set-membership lookup), accepted,
+/// with a wrong result in memory.
+#[test]
+fn a_round_constant_is_its_rounds() {
+    use executor::sha256::K;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let mut t = tables_of(&ops);
+    let s = state_before(op, &w, 5);
+    let s = put_round_row_with_k(&mut t.round, 5, op.timestamp, 5, s, w[5], K[6]);
+    let s = put_round_row_with_k(&mut t.round, 6, op.timestamp, 6, s, w[6], K[5]);
+    rechain(&mut t, op, 7, s, &w);
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(v.refused_only_on(BusId::ShaK), "{v:?}");
+
+    let by_value = |interactions: Vec<BusInteraction>| -> Vec<BusInteraction> {
+        interactions
+            .into_iter()
+            .map(|mut bi| {
+                if bi.bus_id == u64::from(BusId::ShaK) {
+                    bi.values.remove(0);
+                }
+                bi
+            })
+            .collect()
+    };
+    let b = b
+        .with_interactions(
+            sha256::ROUND_NAME,
+            by_value(sha256_round::bus_interactions()),
+        )
+        .with_interactions(sha256_k::NAME, by_value(sha256_k::bus_interactions()));
+    let v = judge(&b);
+    assert!(v.accepted(), "mutant: {v:?}");
+    assert_ne!(final_state(&b, STATE), op.result());
 }
 
 /// ★ A schedule row that looks back at a wrong earlier word (`w[i−7]`
@@ -1303,9 +1343,22 @@ fn maj(a: u32, b: u32, c: u32) -> u64 {
 /// on the schedule word `word`, filled as `sha256_round::generate` fills it.
 /// Returns the state after the round.
 fn put_round_row(t: &mut Table, row: usize, ts: u64, i: usize, s: [u32; 8], word: u32) -> [u32; 8] {
+    put_round_row_with_k(t, row, ts, i, s, word, executor::sha256::K[i])
+}
+
+/// [`put_round_row`] with the round constant `k` in place of `K[i]`.
+fn put_round_row_with_k(
+    t: &mut Table,
+    row: usize,
+    ts: u64,
+    i: usize,
+    s: [u32; 8],
+    word: u32,
+    k: u32,
+) -> [u32; 8] {
     use super::sha256_round as r;
-    use executor::sha256::{K, round, sigma};
-    let out = round(s, word, K[i]);
+    use executor::sha256::{round, sigma};
+    let out = round(s, word, k);
     let [a, b, c, d, e, f, g, h] = s;
     let mut v = vec![0u64; r::WIDTH];
     v[r::TS] = ts & 0xFFFF_FFFF;
@@ -1330,14 +1383,14 @@ fn put_round_row(t: &mut Table, row: usize, ts: u64, i: usize, s: [u32; 8], word
     }
     v[r::D] = d.into();
     v[r::H] = h.into();
-    v[r::K] = K[i].into();
+    v[r::K] = k.into();
     v[r::W] = word.into();
     v[r::OUT_A] = u64::from(out[0] & 0xFFFF);
     v[r::OUT_A + 1] = u64::from(out[0] >> 16);
     v[r::OUT_E] = u64::from(out[4] & 0xFFFF);
     v[r::OUT_E + 1] = u64::from(out[4] >> 16);
     let ch = u64::from(e & f) + u64::from(!e & g);
-    let temp1 = u64::from(h) + u64::from(sigma(e, 3)) + ch + u64::from(K[i]) + u64::from(word);
+    let temp1 = u64::from(h) + u64::from(sigma(e, 3)) + ch + u64::from(k) + u64::from(word);
     let temp2 = u64::from(sigma(a, 2)) + maj(a, b, c);
     v[r::CARRY_A] = (temp1 + temp2) >> 32;
     v[r::CARRY_E] = (u64::from(d) + temp1) >> 32;
@@ -2298,6 +2351,166 @@ fn a_schedule_half_or_carry_out_of_range_is_refused() {
     let v = judge(&b);
     assert!(v.accepted(), "carry mutant: {v:?}");
     assert_ne!(final_state(&b, STATE), op.result());
+}
+
+/// ★ The chain's end: the core's `LAST[0]` one off, its feed-forward output
+/// and carry following it (the core's own row holds and memory takes the
+/// moved word), round 63 intact: refused on `ShaRound` alone.
+#[test]
+fn the_core_takes_the_last_rounds_state() {
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let mut t = tables_of(&ops);
+    let moved = (get(&t.core, 0, sha256::LAST).canonical_u64() as u32).wrapping_add(1);
+    let sum = u64::from(op.state_words()[0]) + u64::from(moved);
+    set(&mut t.core, 0, sha256::LAST, FE::from(u64::from(moved)));
+    set(&mut t.core, 0, sha256::CARRY, FE::from(sum >> 32));
+    for (j, byte) in (sum as u32).to_be_bytes().into_iter().enumerate() {
+        set(&mut t.core, 0, sha256::OUT + j, FE::from(u64::from(byte)));
+    }
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(v.refused_only_on(BusId::ShaRound), "{v:?}");
+}
+
+/// ★ The schedule's index offset `INDEX − 16` needs no bound beyond its
+/// `ARE_BYTES` send, and does not rest on it: a row at `INDEX = 15` (`MU =
+/// 1`, every other cell 0, so its carry is 0) sends the offset `−1`, which
+/// that send refuses alone among the lookups; with that send taken out the
+/// row is still refused on `ShaM`, where its look-back at `w[−1]` names an
+/// index no provider offers (the core offers words 0..15, schedule rows from
+/// 16 on).
+#[test]
+fn a_schedule_row_below_sixteen_looks_back_at_no_word() {
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let mut t = tables_of(&ops);
+    let row = 48;
+    for c in 0..sc::WIDTH {
+        assert_eq!(get(&t.schedule, row, c), FE::zero(), "row {row} is padding");
+    }
+    set(&mut t.schedule, row, sc::TS, FE::from(TS));
+    set(&mut t.schedule, row, sc::INDEX, FE::from(15u64));
+    set(&mut t.schedule, row, sc::MU, FE::one());
+    let minus_one = (FE::zero() - FE::one()).canonical_u64();
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(v.broken.is_empty() && v.preprocessed.is_empty(), "{v:?}");
+    assert_eq!(
+        v.unanswered,
+        vec![(u64::from(BusId::AreBytes), vec![minus_one])],
+        "{v:?}"
+    );
+    let negative = |v: &Verdict| {
+        v.left_on(BusId::ShaM)
+            .iter()
+            .any(|(tuple, _)| tuple.get(2) == Some(&minus_one))
+    };
+    assert!(negative(&v), "{v:?}");
+    let sends = sc::bus_interactions()
+        .into_iter()
+        .filter(|bi| bi.bus_id != u64::from(BusId::AreBytes))
+        .collect::<Vec<_>>();
+    let b = b.with_interactions(sha256::SCHEDULE_NAME, sends);
+    let v = judge(&b);
+    assert!(v.unanswered.is_empty() && v.broken.is_empty(), "{v:?}");
+    assert!(negative(&v), "still refused on ShaM: {v:?}");
+}
+
+/// ★ The low limb of each half check: round 0's `a'` and word 63's `out`
+/// held as `(lo + 2^16, hi − 1)`, the same word on every bus, so nothing
+/// moves but the low limb; refused by that limb's `IS_HALF` alone. Mutant:
+/// that send taken out, accepted, memory the true result.
+#[test]
+fn a_low_half_that_is_no_half_is_refused() {
+    use sha256_round as r;
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let honest = tables_of(&ops);
+    for (name, table, row, out) in [
+        (sha256::ROUND_NAME, "round", 0usize, r::OUT_A),
+        (sha256::SCHEDULE_NAME, "schedule", 63 - 16, sc::OUT),
+    ] {
+        let mut t = honest.clone();
+        let cells = if table == "round" {
+            &mut t.round
+        } else {
+            &mut t.schedule
+        };
+        let hi = get(cells, row, out + 1);
+        assert_ne!(hi, FE::zero(), "{table}: a high half to borrow from");
+        let lo = get(cells, row, out) + FE::from(1u64 << 16);
+        set(cells, row, out, lo);
+        set(cells, row, out + 1, hi - FE::one());
+        let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+        let v = judge(&b);
+        assert!(
+            v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+            "{table}: {v:?}"
+        );
+        assert_eq!(
+            v.unanswered,
+            vec![(u64::from(BusId::IsHalfword), vec![lo.canonical_u64()])],
+            "{table}: {v:?}"
+        );
+        let all = if table == "round" {
+            r::bus_interactions()
+        } else {
+            sc::bus_interactions()
+        };
+        let b = b.with_interactions(name, without_half(all, out));
+        let v = judge(&b);
+        assert!(v.accepted(), "{table} mutant: {v:?}");
+        assert_eq!(final_state(&b, STATE), op.result(), "{table}");
+    }
+}
+
+/// ★ A surplus schedule row: `INDEX = 64`, `MU = 1`, `AMOUNT = 0`, computing
+/// `w[64]` honestly from words 48, 49, 57 and 62 (their providers' `AMOUNT`
+/// one higher for the extra reads). Accepted, memory the true result: no
+/// round reads an index above 63 (`ShaK` holds a round's index to 0..63) and
+/// the row offers nothing, so it is surplus work that changes no round
+/// input.
+#[test]
+fn a_surplus_schedule_row_changes_nothing() {
+    use executor::sha256::sigma;
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let mut t = tables_of(&ops);
+    let row = 48;
+    for c in 0..sc::WIDTH {
+        assert_eq!(get(&t.schedule, row, c), FE::zero(), "row {row} is padding");
+    }
+    let sum = u64::from(w[48])
+        + u64::from(sigma(w[49], 0))
+        + u64::from(w[57])
+        + u64::from(sigma(w[62], 1));
+    let out = sum as u32;
+    let mut cells = vec![0u64; sc::WIDTH];
+    cells[sc::TS] = TS;
+    cells[sc::INDEX] = 64;
+    cells[sc::BACK7] = u64::from(w[57]);
+    cells[sc::BACK16] = u64::from(w[48]);
+    super::sha256_common::put_bits(&mut cells, sc::B15, u64::from(w[49]), 32);
+    super::sha256_common::put_bits(&mut cells, sc::B2, u64::from(w[62]), 32);
+    cells[sc::OUT] = u64::from(out & 0xFFFF);
+    cells[sc::OUT + 1] = u64::from(out >> 16);
+    cells[sc::CARRY] = sum >> 32;
+    cells[sc::MU] = 1;
+    for (c, x) in cells.into_iter().enumerate() {
+        set(&mut t.schedule, row, c, FE::from(x));
+    }
+    for i in [48, 49, 57, 62] {
+        assert_eq!(get(&t.schedule, i - 16, sc::INDEX), FE::from(i as u64));
+        add(&mut t.schedule, i - 16, sc::AMOUNT, 1);
+    }
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(v.accepted(), "{v:?}");
+    assert_eq!(final_state(&b, STATE), op.result());
 }
 
 /// ★ The round and schedule chips' own constraints (upstream's mutations):
