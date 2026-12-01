@@ -1287,19 +1287,25 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             domain: p.commitment.domain(),
         });
     }
-    let layouts = frame
-        .order
-        .iter()
-        .map(|&i| {
-            let (width, vars) = frame.shapes[i];
-            layout_of(airs[i], width, vars).map_err(|e| fail(format_args!("{e:?}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let fixed = frame
-        .order
-        .iter()
-        .map(|&i| preprocessed_mles(airs[i]))
-        .collect::<Result<Vec<_>, _>>()?;
+    // Each table's layout and fixed columns, one table a task: these sit
+    // between the prepared roots and the receipts' wait on the coordinator.
+    let (layouts, fixed) = {
+        use rayon::prelude::*;
+        let layouts = frame
+            .order
+            .par_iter()
+            .map(|&i| {
+                let (width, vars) = frame.shapes[i];
+                layout_of(airs[i], width, vars).map_err(|e| fail(format_args!("{e:?}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fixed = frame
+            .order
+            .par_iter()
+            .map(|&i| preprocessed_mles(airs[i]))
+            .collect::<Result<Vec<_>, _>>()?;
+        (layouts, fixed)
+    };
     let mut statements: Vec<_> = layouts
         .iter()
         .zip(&fixed)
