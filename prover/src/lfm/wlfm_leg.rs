@@ -945,6 +945,25 @@ fn leg_program_marked(child: &WlfmChild) -> Result<(LfmProgram, Vec<u32>), Strin
     Ok((program, marks))
 }
 
+/// Where a leg's arena parts end for `child`: its front, then each group's
+/// words, the last mark the arena's length ([`wlfm_leg_front`],
+/// [`wlfm_leg_group`]). The positions of a leg emitted into a scratch builder
+/// that is dropped: no program is compiled, nothing is proved. For a child of
+/// either binding; what a caller lands a child's arena in pieces by.
+pub(crate) fn leg_arena_marks(child: &WlfmChild) -> Result<Vec<u32>, String> {
+    let mut b = child_leg_builder(child);
+    let arena = b.declare_arena(0);
+    let mut marks = Vec::new();
+    emit_wlfm_leg_digesting(&mut b, child, arena, Some(&mut marks))?;
+    if marks.len() != child.artifacts.sizes.len() + 1 {
+        return Err(format!(
+            "the leg's arena marks {marks:?} are not its front and its {} groups",
+            child.artifacts.sizes.len()
+        ));
+    }
+    Ok(marks)
+}
+
 /// ★ The range join's leg over one digested leaf ([`WlfmPrep::Digested`]):
 /// the second entry that emits a digested child's leg, beside
 /// [`levels_leg_program`]. It refuses a child of any other binding and

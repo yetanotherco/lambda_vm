@@ -444,9 +444,24 @@ fn prove_filled_level(
     clock: Clock,
     stage: &str,
 ) -> Result<WlfmProof, String> {
+    prove_filled_level_observed(level, filled, clock, stage, &|_| {})
+}
+
+fn prove_filled_level_observed(
+    level: &Level,
+    filled: LfmFilled,
+    clock: Clock,
+    stage: &str,
+    on_group: super::wlfm::WlfmObserver<'_>,
+) -> Result<WlfmProof, String> {
     clock.mark(format_args!("{stage}-prove-start"));
-    let proof =
-        super::wlfm::prove_wlfm_traces_as(&level.build, filled, true, WlfmProving::Streamed)?;
+    let proof = super::wlfm::prove_wlfm_traces_observed(
+        &level.build,
+        filled,
+        true,
+        WlfmProving::Streamed,
+        on_group,
+    )?;
     if let Some(stamps) = super::wlfm::take_wlfm_stamps() {
         let pool_ready = multilinear::pinned::ready();
         let pool_requested = multilinear::pinned::stats().is_some();
@@ -531,7 +546,86 @@ impl LeafArena {
             Self::Streamed(filled) => prove_filled_level(level, *filled, clock, "leaf"),
         }
     }
+
+    /// [`Self::prove`], handing `sink` the join's leg arena over this leaf in
+    /// pieces as the prove opens its groups: the front (index 0) once its
+    /// roots and answers exist, then group `g`'s words (index `g + 1`). The
+    /// same words as the leg arena of the proof ([`wlfm_leg_arena`]), and the
+    /// same proof.
+    fn prove_in_pieces(
+        self,
+        level: &Level,
+        child: &WlfmChild,
+        clock: Clock,
+        sink: LeafSink<'_>,
+    ) -> Result<WlfmProof, String> {
+        let filled = match self {
+            Self::Whole(arena) => {
+                let filled = super::wlfm::execute_and_fill_unmerged(
+                    &level.program,
+                    &arena,
+                    level.build.artifacts.hasher,
+                )?;
+                mark_filled_level(&filled, clock, "leaf");
+                filled
+            }
+            Self::Streamed(filled) => *filled,
+        };
+        let public = filled.public_words().to_vec();
+        let front_sent = std::sync::atomic::AtomicBool::new(false);
+        let failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let observe = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
+            let pieces = (|| -> Result<Vec<(usize, Vec<super::LfmWord>)>, String> {
+                let mut out = Vec::with_capacity(2);
+                if !front_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let front = super::wlfm_leg::wlfm_leg_front(
+                        child,
+                        &public,
+                        opened.roots,
+                        opened.commit_ood,
+                    )?;
+                    out.push((0, front));
+                }
+                let argue = opened.argue.ok_or("the leaf argues batched")?;
+                let words = super::wlfm_leg::wlfm_leg_group(
+                    child,
+                    opened.group,
+                    argue,
+                    opened.opening,
+                    opened.prepared,
+                )?;
+                out.push((opened.group + 1, words));
+                Ok(out)
+            })();
+            match pieces {
+                Ok(pieces) => {
+                    for (index, words) in pieces {
+                        sink(LeafOut::Piece(index, words));
+                    }
+                }
+                Err(e) => {
+                    let mut failed = failed.lock().unwrap_or_else(|e| e.into_inner());
+                    failed.get_or_insert(e);
+                }
+            }
+        };
+        let proof = prove_filled_level_observed(level, filled, clock, "leaf", &observe)?;
+        if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(format!("the leaf's leg pieces: {e}"));
+        }
+        Ok(proof)
+    }
 }
+
+/// What a leaf's prove hands on before it returns ([`prove_leaf_with_artifacts`]):
+/// a piece of the join's leg arena over it, then the proof itself, before the
+/// level is let go.
+pub(crate) enum LeafOut {
+    Piece(usize, Vec<super::LfmWord>),
+    Proof(Box<WlfmProof>),
+}
+
+pub(crate) type LeafSink<'a> = &'a (dyn Fn(LeafOut) + Sync);
 
 fn prepare_admitted<T, B: Send>(
     program: &LfmProgram,
@@ -871,11 +965,17 @@ pub(crate) fn prove_leaf_with_artifacts(
     arena: LeafArena,
     clock: Clock,
     built: impl FnOnce(&WlfmChild) -> Result<(), String>,
+    sink: Option<LeafSink<'_>>,
 ) -> Result<(WlfmChild, WlfmProof), String> {
     pre.prove(leaf, clock, |level| {
         let child = leaf_child(plan, &level.build);
         built(&child)?;
-        Ok((child, arena.prove(level, clock)?))
+        let Some(sink) = sink else {
+            return Ok((child, arena.prove(level, clock)?));
+        };
+        let proof = arena.prove_in_pieces(level, &child, clock, sink)?;
+        sink(LeafOut::Proof(Box::new(proof.clone())));
+        Ok((child, proof))
     })
 }
 
@@ -1122,14 +1222,40 @@ pub(crate) struct BuiltJoin {
     filled: Option<LfmFilled>,
     children: Vec<WlfmChild>,
     claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>>,
+    /// The leaves whose proofs had not arrived when the last piece landed.
+    rest: Option<JoinLander>,
+    /// The join's proof, proved as soon as its execution was filled.
+    proved: Option<WlfmProof>,
 }
 
 impl BuiltJoin {
+    /// Proves the join now, on this thread, before its leaves' proofs are all
+    /// in: the leaves landed in pieces, and their proofs are only read for
+    /// their points and checked against their pieces afterwards.
+    pub(crate) fn prove_filled(&mut self, clock: Clock) -> Result<(), String> {
+        let filled = self
+            .filled
+            .take()
+            .ok_or("missing streamed join execution")?;
+        self.proved = Some(prove_filled_level(&self.level, filled, clock, "join")?);
+        Ok(())
+    }
+
     pub(crate) fn prove_streamed(self, clock: Clock) -> Result<(WlfmProof, LeafPoints), String> {
-        let filled = self.filled.ok_or("missing streamed join execution")?;
-        let proof = prove_filled_level(&self.level, filled, clock, "join")?;
+        let proof = match self.proved {
+            Some(proof) => proof,
+            None => {
+                let filled = self.filled.ok_or("missing streamed join execution")?;
+                prove_filled_level(&self.level, filled, clock, "join")?
+            }
+        };
+        let mut claims = self.claims;
+        if let Some(rest) = self.rest {
+            rest.finish(&self.children, &mut claims, clock)?;
+            clock.mark("join-leaves-checked");
+        }
         let claims = if joins_digested_leaves(&self.children)? {
-            self.claims
+            claims
                 .into_iter()
                 .enumerate()
                 .map(|(leaf, claims)| claims.ok_or(format!("no replay of leaf {leaf}")))
@@ -1152,6 +1278,214 @@ impl BuiltJoin {
     }
 }
 
+/// What reaches the join's streamed execution: a leaf's proof, or a piece of a
+/// worker leaf's leg arena (its index in [`super::wlfm_leg::leg_arena_marks`]'s
+/// order) sent ahead of that proof.
+pub(crate) enum JoinInput {
+    Proof(usize, WlfmProof),
+    Piece(usize, usize, Vec<super::LfmWord>),
+}
+
+/// Lands the leaves' leg arenas in the join's streamed execution: each leaf
+/// whole, as its proof arrives, or (`split`) in pieces, the worker's pieces as
+/// they arrive and the rest from the proof. Every piece that arrived on its
+/// own is checked against the proof's arena once the proof is in: the join's
+/// execution ran over those words, and the points come from that proof.
+pub(crate) struct JoinLander {
+    inputs: mpsc::Receiver<JoinInput>,
+    split: bool,
+    /// Each leaf's arena marks (one mark a whole leaf), and its first piece's
+    /// index in the execution.
+    marks: Vec<Vec<u32>>,
+    first: Vec<usize>,
+    /// Each piece once landed: its own words when it arrived on its own,
+    /// kept to be checked against its leaf's proof.
+    landed: Vec<Vec<Landed>>,
+    proved: Vec<bool>,
+    digested: bool,
+    queue: std::collections::VecDeque<(usize, Vec<super::LfmWord>)>,
+}
+
+#[derive(Clone)]
+enum Landed {
+    No,
+    Own(Vec<super::LfmWord>),
+    FromProof,
+}
+
+impl JoinLander {
+    fn new(
+        inputs: mpsc::Receiver<JoinInput>,
+        children: &[WlfmChild],
+        lens: &[u32],
+        split: bool,
+    ) -> Result<Self, String> {
+        let digested = joins_digested_leaves(children)?;
+        let mut marks = Vec::with_capacity(children.len());
+        if split {
+            for (leaf, child) in children.iter().enumerate() {
+                let leaf_marks = super::wlfm_leg::leg_arena_marks(child)?;
+                if leaf_marks.last() != lens.get(leaf) {
+                    return Err(format!(
+                        "leaf {leaf}'s leg arena marks end at {:?}, its arena at {:?}",
+                        leaf_marks.last(),
+                        lens.get(leaf)
+                    ));
+                }
+                marks.push(leaf_marks);
+            }
+        }
+        let split = split && marks.iter().map(Vec::len).sum::<usize>() <= 64;
+        if !split {
+            marks = lens.iter().map(|&len| vec![len]).collect();
+        }
+        let mut first = Vec::with_capacity(marks.len());
+        let mut at = 0;
+        for leaf_marks in &marks {
+            first.push(at);
+            at += leaf_marks.len();
+        }
+        Ok(Self {
+            inputs,
+            split,
+            landed: marks.iter().map(|m| vec![Landed::No; m.len()]).collect(),
+            proved: vec![false; marks.len()],
+            marks,
+            first,
+            digested,
+            queue: std::collections::VecDeque::new(),
+        })
+    }
+
+    /// The execution's pieces, in leaf then arena order.
+    fn arena_pieces(&self) -> Vec<ArenaPiece> {
+        let mut pieces = Vec::new();
+        for (leaf, marks) in self.marks.iter().enumerate() {
+            let mut start = 0;
+            for (k, &end) in marks.iter().enumerate() {
+                pieces.push(ArenaPiece {
+                    arena: leaf as u32,
+                    start,
+                    len: end - start,
+                    group: self.first[leaf] + k,
+                });
+                start = end;
+            }
+        }
+        pieces
+    }
+
+    fn range(&self, leaf: usize, k: usize) -> std::ops::Range<usize> {
+        let start = k.checked_sub(1).map_or(0, |p| self.marks[leaf][p]) as usize;
+        start..self.marks[leaf][k] as usize
+    }
+
+    /// Takes one input: queues what it lands, checks what it carries.
+    fn take(
+        &mut self,
+        input: JoinInput,
+        children: &[WlfmChild],
+        claims: &mut [Option<Vec<super::wlfm::ReducedPrefix>>],
+        clock: Clock,
+    ) -> Result<(), String> {
+        match input {
+            JoinInput::Piece(leaf, k, words) => {
+                if !self.split {
+                    return Ok(());
+                }
+                let slot = self
+                    .landed
+                    .get_mut(leaf)
+                    .and_then(|l| l.get_mut(k))
+                    .ok_or("a leaf piece the join does not have")?;
+                if !matches!(slot, Landed::No) || self.proved[leaf] {
+                    return Err("a leaf piece landed twice, or after its proof".into());
+                }
+                *slot = Landed::Own(words.clone());
+                if k == 0 {
+                    clock.mark(format_args!("join-leg-front-{leaf}"));
+                }
+                self.queue.push_back((self.first[leaf] + k, words));
+            }
+            JoinInput::Proof(leaf, proof) => {
+                let child = children.get(leaf).ok_or("unknown join leaf")?;
+                if std::mem::replace(self.proved.get_mut(leaf).ok_or("unknown join leaf")?, true) {
+                    return Err("a leaf proof arrived twice".into());
+                }
+                let words = wlfm_leg_arena(child, &proof)?;
+                if self.marks[leaf].last().map(|&len| len as usize) != Some(words.len()) {
+                    return Err(format!("leaf {leaf}'s proof is not its leg arena's length"));
+                }
+                for k in 0..self.marks[leaf].len() {
+                    let range = self.range(leaf, k);
+                    let part = words
+                        .get(range)
+                        .ok_or("a leaf proof shorter than its leg")?;
+                    match &self.landed[leaf][k] {
+                        Landed::Own(own) if own.as_slice() != part => {
+                            return Err(format!(
+                                "leaf {leaf}'s leg piece {k} disagrees with its proof"
+                            ));
+                        }
+                        Landed::Own(_) | Landed::FromProof => {}
+                        Landed::No => {
+                            self.landed[leaf][k] = Landed::FromProof;
+                            self.queue.push_back((self.first[leaf] + k, part.to_vec()));
+                        }
+                    }
+                }
+                if self.digested {
+                    claims[leaf] =
+                        Some(super::wlfm::wlfm_reduced_claims(&child.artifacts, &proof)?);
+                }
+                clock.mark(format_args!("join-leg-ready-{leaf}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The next piece to land, from the queue or the next input.
+    fn next_piece(
+        &mut self,
+        children: &[WlfmChild],
+        claims: &mut [Option<Vec<super::wlfm::ReducedPrefix>>],
+        clock: Clock,
+    ) -> Option<Result<(usize, Vec<super::LfmWord>), String>> {
+        loop {
+            if let Some(piece) = self.queue.pop_front() {
+                return Some(Ok(piece));
+            }
+            let input = self.inputs.recv().ok()?;
+            if let Err(e) = self.take(input, children, claims, clock) {
+                return Some(Err(e));
+            }
+        }
+    }
+
+    /// Reads the proofs still to come and checks them against their pieces.
+    fn finish(
+        mut self,
+        children: &[WlfmChild],
+        claims: &mut [Option<Vec<super::wlfm::ReducedPrefix>>],
+        clock: Clock,
+    ) -> Result<(), String> {
+        while self.proved.iter().any(|&p| !p) {
+            let input = self
+                .inputs
+                .recv()
+                .map_err(|_| "a leaf's proof never reached the join")?;
+            if matches!(input, JoinInput::Piece(..)) {
+                return Err("a leaf piece after the join's execution".into());
+            }
+            self.take(input, children, claims, clock)?;
+        }
+        if !self.queue.is_empty() {
+            return Err("a leaf proof added pieces after the join's execution".into());
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_early_join(
     children: &[WlfmChild],
@@ -1161,14 +1495,13 @@ pub(crate) fn build_early_join(
     bound: Option<Commitment>,
     clock: Clock,
     validate_beside: bool,
-    proofs: Option<mpsc::Receiver<(usize, WlfmProof)>>,
+    inputs: Option<(mpsc::Receiver<JoinInput>, bool)>,
 ) -> Result<BuiltJoin, String> {
     check_leaf_stop(
         LevelStop::DEFAULT,
         children.iter().map(|c| c.artifacts.sizes.len()).sum(),
     )?;
     let bound = join_bound(children, bound)?;
-    let digested = joins_digested_leaves(children)?;
     clock.mark("join-compile-start");
     let program = if validate_beside {
         let builder = join_builder(children, layout, |b, legs, layout| {
@@ -1180,7 +1513,7 @@ pub(crate) fn build_early_join(
     };
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let (build, (filled, claims)) = prepare_admitted(
+    let (build, (filled, claims, rest)) = prepare_admitted(
         &program,
         (rounds, 2, last, bound),
         validate_beside,
@@ -1193,31 +1526,20 @@ pub(crate) fn build_early_join(
         || {
             let mut claims: Vec<Option<Vec<super::wlfm::ReducedPrefix>>> =
                 children.iter().map(|_| None).collect();
-            let Some(proofs) = proofs else {
-                return Ok((None, claims));
+            let Some((inputs, split)) = inputs else {
+                return Ok((None, claims, None));
             };
-            let arenas = program
-                .arena_schema
-                .lens
-                .iter()
-                .enumerate()
-                .map(|(group, &len)| ArenaPiece {
-                    arena: group as u32,
-                    start: 0,
-                    len,
-                    group,
-                })
-                .collect();
-            let pieces = proofs.into_iter().map(|(leaf, proof)| {
-                let child = children.get(leaf).ok_or("unknown join leaf")?;
-                let words = wlfm_leg_arena(child, &proof)?;
-                if digested {
-                    claims[leaf] =
-                        Some(super::wlfm::wlfm_reduced_claims(&child.artifacts, &proof)?);
-                }
-                clock.mark(format_args!("join-leg-ready-{leaf}"));
-                Ok((leaf, words))
-            });
+            let mut lander = JoinLander::new(inputs, children, &program.arena_schema.lens, split)?;
+            clock.mark_with(
+                "join-lander-ready",
+                format_args!(
+                    " pieces={} split={}",
+                    lander.landed.iter().map(Vec::len).sum::<usize>(),
+                    lander.split
+                ),
+            );
+            let arenas = lander.arena_pieces();
+            let pieces = std::iter::from_fn(|| lander.next_piece(children, &mut claims, clock));
             let (filled, _) = levels::stream_level_over_arenas(
                 &program,
                 arenas,
@@ -1227,7 +1549,8 @@ pub(crate) fn build_early_join(
                 levels::StreamOpts::default(),
             )?;
             mark_filled_level(&filled, clock, "join");
-            Ok((Some(filled), claims))
+            let rest = lander.proved.iter().any(|&p| !p).then_some(lander);
+            Ok((Some(filled), claims, rest))
         },
     )?;
     let level = Level { program, build };
@@ -1236,6 +1559,8 @@ pub(crate) fn build_early_join(
         filled,
         children: children.to_vec(),
         claims,
+        rest,
+        proved: None,
     })
 }
 

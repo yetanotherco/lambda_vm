@@ -2429,6 +2429,35 @@ mod tcp {
         );
     }
 
+    /// In pieces, a worker's leg piece altered after its leaf's prove made
+    /// it: the join refuses it (its execution, or the piece's check against
+    /// the leaf's proof), and the attempt falls back.
+    #[test]
+    #[ignore = "GPU tier (opt-in knobs): a leaf piece that is not its proof's"]
+    fn a_leaf_piece_that_disagrees_with_its_proof_falls_back() {
+        assert_early_join();
+        assert!(
+            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
+            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
+        );
+        falls_back(Some("leaf-piece-altered"), "");
+    }
+
+    /// In pieces, the worker's honest pieces, then a proof with one answer
+    /// moved: the join ran over the pieces, so the proof's leg arena is
+    /// checked against them before its points are read, and the attempt
+    /// falls back on that check.
+    #[test]
+    #[ignore = "GPU tier (opt-in knobs): a leaf proof that is not its pieces'"]
+    fn a_leaf_proof_that_disagrees_with_its_pieces_falls_back() {
+        assert_early_join();
+        assert!(
+            knob("LAMBDA_VM_CLUSTER_LEAF_PIECES"),
+            "run with LAMBDA_VM_CLUSTER_LEAF_PIECES=1"
+        );
+        falls_back(Some("leaf-proof-altered"), "disagrees with its proof");
+    }
+
     #[test]
     #[ignore = "GPU tier (opt-in knobs): early artifacts and no proof"]
     fn a_worker_that_sends_artifacts_and_no_proof_falls_back_to_a_checked_reference() {

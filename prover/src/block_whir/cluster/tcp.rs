@@ -74,6 +74,13 @@ pub(crate) const PREFIXES_PREBUILT: &str = "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT"
 /// otherwise the fill waits for the prebuild. The same program and prebuild,
 /// so the same proof bytes.
 const LEAF_FILL_EARLY: &str = "LAMBDA_VM_CLUSTER_LEAF_FILL_EARLY";
+/// Opt-in (`=1`, forwarded to workers; needs the early, streamed join): a
+/// worker sends the join's leg arena over its leaf in pieces as its leaf's
+/// prove opens each group, then its proof before letting the level go. The
+/// coordinator executes the join's leg over each piece as it arrives, proves
+/// the join once every piece is in, and checks each piece against the leaf's
+/// proof before it reads the leaf's points. The same join, the same file.
+const LEAF_PIECES: &str = "LAMBDA_VM_CLUSTER_LEAF_PIECES";
 /// Opt-in (`=1`, coordinator): the coordinator's own leaf chain (plan,
 /// program, prebuild) starts once Assign is out and its prepared roots exist,
 /// as a worker's does at Assign, instead of at Bind. Needs
@@ -383,6 +390,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     LEAF_DEDUP,
     PREFIXES_PREBUILT,
     LEAF_FILL_EARLY,
+    LEAF_PIECES,
 ];
 
 thread_local! {
@@ -784,6 +792,48 @@ struct LeafProofReply {
     proof: LeafProofBytes,
 }
 
+/// A piece of the join's leg arena over a worker's leaf ([`LEAF_PIECES`]):
+/// its index (the front 0, group `g` at `g + 1`) and its words, each lane
+/// canonical.
+#[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct LeafPieceReply {
+    plan: Digest32,
+    index: u32,
+    words: Vec<[u64; 4]>,
+}
+
+impl LeafPieceReply {
+    fn new(plan: Digest32, index: usize, words: &[crate::lfm::LfmWord]) -> Self {
+        Self {
+            plan,
+            index: index as u32,
+            words: words
+                .iter()
+                .map(|word| word.map(|lane| lane.canonical()))
+                .collect(),
+        }
+    }
+
+    /// The words, refused unless every lane is canonical.
+    fn words(&self) -> WireResult<Vec<crate::lfm::LfmWord>> {
+        self.words
+            .iter()
+            .map(|lanes| {
+                let word = lanes.map(crate::tables::types::FE::from);
+                if word
+                    .iter()
+                    .zip(lanes)
+                    .all(|(lane, &raw)| lane.canonical() == raw)
+                {
+                    Ok(word)
+                } else {
+                    Err(wire::invalid("a leaf piece word is not canonical"))
+                }
+            })
+            .collect()
+    }
+}
+
 pub(in crate::block_whir) fn mark_failed() {
     DISPATCH.with(|slot| {
         if let Some(Placement::Tcp { failed, .. }) = slot.borrow_mut().as_mut() {
@@ -1133,7 +1183,9 @@ impl Phase<'_> {
                             let kinds = [self.reply, self.end];
                             let kinds: &[_] = match self.reply {
                                 Kind::Committed => &[self.reply, self.end, Kind::Witness],
-                                Kind::Leaf => &[self.reply, self.end, Kind::LeafArtifacts],
+                                Kind::Leaf => {
+                                    &[self.reply, self.end, Kind::LeafArtifacts, Kind::LeafPiece]
+                                }
                                 _ => &kinds,
                             };
                             let (_, kind, bytes) =
@@ -2271,6 +2323,7 @@ pub(crate) static WORKER_JOIN_BUILDS: AtomicU64 = AtomicU64::new(0);
 /// not by their content: nothing here checks them against the leaf program;
 /// the join executing the leaf verifier over the later proof, then the file
 /// check, do.
+#[allow(clippy::too_many_arguments)]
 fn build_join_from_artifacts(
     artifacts: mpsc::Receiver<JoinArtifact>,
     owners: &[usize],
@@ -2278,7 +2331,8 @@ fn build_join_from_artifacts(
     workers: usize,
     last: LastLevel,
     clock: Clock,
-    proofs: Option<mpsc::Receiver<(usize, WlfmProof)>>,
+    proofs: Option<mpsc::Receiver<cluster_levels::JoinInput>>,
+    pieces: bool,
 ) -> Result<(Vec<WlfmChild>, BuiltJoin), Error> {
     let mut local = None;
     let mut remote: Vec<_> = (0..workers).map(|_| None).collect();
@@ -2312,7 +2366,8 @@ fn build_join_from_artifacts(
     // build does not commit a prepared stack while the leaves use the card.
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
-    let level = cluster_levels::build_early_join(
+    let streamed = proofs.is_some();
+    let mut level = cluster_levels::build_early_join(
         &children,
         &layout,
         rounds,
@@ -2320,9 +2375,14 @@ fn build_join_from_artifacts(
         Some(bounds.join),
         clock,
         setting(VALIDATE_BESIDE).as_deref() != Some("0"),
-        proofs,
+        proofs.map(|proofs| (proofs, pieces)),
     )
     .map_err(fail)?;
+    // In pieces, the join is proved here once its execution is filled: the
+    // last leaf's proof is read afterwards, for its points and its check.
+    if pieces && streamed {
+        level.prove_filled(clock).map_err(fail)?;
+    }
     Ok((children, level))
 }
 
@@ -2375,6 +2435,8 @@ fn open_levels(
     let closed = owners.len() == 1;
     let early_join = !closed && setting(EARLY_JOIN_ENV).as_deref() == Some("1");
     let stream_join = early_join && setting(STREAM_JOIN).as_deref() != Some("0");
+    let leaf_pieces = stream_join && setting(LEAF_PIECES).as_deref() == Some("1");
+    let mut piece_bytes = vec![0usize; coordinator.peers.len()];
     let mut streamed_proofs = vec![None; coordinator.peers.len()];
     let (plan, local, built_join) = std::thread::scope(|scope| {
         let (artifacts_tx, artifacts_rx) = mpsc::channel();
@@ -2396,6 +2458,7 @@ fn open_levels(
                         last,
                         clock,
                         stream_join.then_some(proof_rx),
+                        leaf_pieces,
                     )
                 }))
                 .unwrap_or_else(|_| Err(fail("join build thread panicked")))
@@ -2419,6 +2482,9 @@ fn open_levels(
                 .map(Local::Closed)
                 .map_err(fail)
             } else {
+                // The coordinator's own leaf lands whole, from its proof: the
+                // join then proves only once this leaf's prove has let the
+                // card go.
                 cluster_levels::prove_leaf_with_artifacts(
                     &plan,
                     local_leaf,
@@ -2439,11 +2505,12 @@ fn open_levels(
                         }
                         Ok(())
                     },
+                    None,
                 )
                 .map(|leaf| {
                     if let Some(tx) = local_proofs {
                         clock.mark("leaf-received-local");
-                        let _ = tx.send((local_leaf, leaf.1));
+                        let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, leaf.1));
                         Local::Streamed
                     } else {
                         Local::Leaf(Box::new(leaf))
@@ -2465,6 +2532,39 @@ fn open_levels(
                     Ok(())
                 },
                 |id, kind, bytes| {
+                    if kind == Kind::LeafPiece {
+                        let tx = proof_tx
+                            .as_ref()
+                            .filter(|_| leaf_pieces)
+                            .ok_or_else(|| wire::invalid("unexpected leaf piece"))?;
+                        let Some(artifact_bytes) = received_artifacts[id] else {
+                            return Err(wire::invalid("leaf piece arrived before its artifacts"));
+                        };
+                        piece_bytes[id] += bytes.len();
+                        if artifact_bytes + piece_bytes[id] > Kind::Leaf.limit() {
+                            return Err(wire::invalid("leaf pieces exceed their byte limit"));
+                        }
+                        let reply: LeafPieceReply = wire::decode(bytes)?;
+                        if reply.plan != bind.digest || streamed_proofs[id].is_some() {
+                            return Err(wire::invalid(
+                                "leaf piece for another plan or after its proof",
+                            ));
+                        }
+                        let leaf = owners
+                            .iter()
+                            .position(|&owner| owner == id)
+                            .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
+                        if reply.index == 0 {
+                            clock.mark(format_args!("leaf-front-received-W{id}"));
+                        }
+                        let words = reply.words()?;
+                        let _ = tx.send(cluster_levels::JoinInput::Piece(
+                            leaf,
+                            reply.index as usize,
+                            words,
+                        ));
+                        return Ok(());
+                    }
                     if kind == Kind::LeafArtifacts {
                         let tx = artifacts_tx
                             .as_ref()
@@ -2506,7 +2606,7 @@ fn open_levels(
                                 .position(|&owner| owner == id)
                                 .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                             clock.mark(format_args!("leaf-received-W{id}"));
-                            let _ = tx.send((leaf, proof));
+                            let _ = tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
                             return Ok(());
                         }
                         take_leaf_reply(&mut proofs, owners, &bind.digest, id, plan, proof)?;
@@ -3082,67 +3182,142 @@ impl Worker<'_> {
                     &LeafArtifactsReply { plan, artifacts },
                 )
             };
-            let (child, proof) = cluster_levels::prove_leaf_with_artifacts(
-                &plan,
-                leaf,
-                pre,
-                arena,
-                self.clock,
-                |child| {
-                    #[cfg(test)]
-                    if fault_is("early-proof-first") {
-                        return Ok(());
-                    }
-                    if send_early {
-                        #[allow(unused_mut)]
-                        let mut bound = bind.digest;
-                        #[cfg(test)]
-                        if fault_is("early-other-plan") {
-                            bound[0] ^= 1;
-                        }
-                        let artifacts = faulted_shapes(
-                            LeafArtifacts::from_build(&child.artifacts),
-                            level_rounds(&plan),
-                            child.artifacts.bound,
-                        )?;
-                        #[cfg(all(test, feature = "test-security"))]
-                        let artifacts = if fault_is("early-other-program") {
-                            // A leaf bound by evaluation has no prepared root:
-                            // another program is another shape (its first
-                            // chip table halved or doubled), self-consistent.
-                            artifacts.self_consistent(
-                                level_rounds(&plan),
-                                child.artifacts.bound,
-                                |_, _, chunks, _| {
-                                    let rows = &mut chunks[0][0];
-                                    *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
-                                },
-                            )?
-                        } else {
-                            artifacts
-                        };
-                        send_artifacts(bound, artifacts).map_err(|e| e.to_string())?;
-                        self.clock.mark("leaf-artifacts-sent");
-                        #[cfg(test)]
-                        if fault_is("early-duplicate") {
-                            send_artifacts(bound, LeafArtifacts::from_build(&child.artifacts))
-                                .map_err(|e| e.to_string())?;
-                        }
-                        #[cfg(test)]
-                        if fault_is("early-artifacts-exit") {
-                            eprintln!("CLUSTER TEST: worker exits after its early artifacts");
-                            std::process::exit(0);
-                        }
-                    }
-                    Ok(())
-                },
-            )
-            .map_err(fail)?;
             #[cfg(test)]
             let skip_proof = fault_is("early-artifacts-only");
             #[cfg(not(test))]
             let skip_proof = false;
-            if !skip_proof {
+            // In pieces ([`LEAF_PIECES`]): the leg's pieces go out on a thread of
+            // their own as the prove opens its groups, then the proof, before
+            // the level is let go.
+            let pieces = early_join && setting(LEAF_PIECES).as_deref() == Some("1");
+            let (socket, attempt, clock) = (self.socket, self.attempt, self.clock);
+            let (child, proof, proof_sent) = std::thread::scope(|scope| {
+                let (out_tx, out_rx) = mpsc::channel::<cluster_levels::LeafOut>();
+                let sender = pieces.then(|| {
+                    let plan = bind.digest;
+                    scope.spawn(move || -> Result<bool, Error> {
+                        let mut sent = false;
+                        for out in out_rx {
+                            match out {
+                                cluster_levels::LeafOut::Piece(index, words) => {
+                                    #[allow(unused_mut)]
+                                    let mut reply = LeafPieceReply::new(plan, index, &words);
+                                    #[cfg(test)]
+                                    if fault_is("leaf-piece-altered") && index == 1 {
+                                        reply.words[0][0] ^= 1;
+                                    }
+                                    socket
+                                        .send(deadline, attempt, Kind::LeafPiece, &reply)
+                                        .map_err(fail)?;
+                                    if index == 0 {
+                                        clock.mark("leaf-front-sent");
+                                    }
+                                }
+                                cluster_levels::LeafOut::Proof(proof) => {
+                                    if skip_proof {
+                                        continue;
+                                    }
+                                    // A proof that is not the one its pieces
+                                    // came from: one answer moved.
+                                    #[cfg(test)]
+                                    let proof = if fault_is("leaf-proof-altered") {
+                                        let mut proof = *proof;
+                                        proof.commit_ood[0] += crate::tables::types::FEE::one();
+                                        Box::new(proof)
+                                    } else {
+                                        proof
+                                    };
+                                    clock.mark("leaf-send-start");
+                                    socket
+                                        .send(
+                                            deadline,
+                                            attempt,
+                                            Kind::Leaf,
+                                            &LeafProofReply {
+                                                plan,
+                                                proof: LeafProofBytes::of(*proof),
+                                            },
+                                        )
+                                        .map_err(fail)?;
+                                    clock.mark("leaf-sent");
+                                    sent = true;
+                                }
+                            }
+                        }
+                        Ok(sent)
+                    })
+                });
+                let sink = move |out: cluster_levels::LeafOut| {
+                    let _ = out_tx.send(out);
+                };
+                let proved = cluster_levels::prove_leaf_with_artifacts(
+                    &plan,
+                    leaf,
+                    pre,
+                    arena,
+                    self.clock,
+                    |child| {
+                        #[cfg(test)]
+                        if fault_is("early-proof-first") {
+                            return Ok(());
+                        }
+                        if send_early {
+                            #[allow(unused_mut)]
+                            let mut bound = bind.digest;
+                            #[cfg(test)]
+                            if fault_is("early-other-plan") {
+                                bound[0] ^= 1;
+                            }
+                            let artifacts = faulted_shapes(
+                                LeafArtifacts::from_build(&child.artifacts),
+                                level_rounds(&plan),
+                                child.artifacts.bound,
+                            )?;
+                            #[cfg(all(test, feature = "test-security"))]
+                            let artifacts = if fault_is("early-other-program") {
+                                // A leaf bound by evaluation has no prepared root:
+                                // another program is another shape (its first
+                                // chip table halved or doubled), self-consistent.
+                                artifacts.self_consistent(
+                                    level_rounds(&plan),
+                                    child.artifacts.bound,
+                                    |_, _, chunks, _| {
+                                        let rows = &mut chunks[0][0];
+                                        *rows = if *rows > 1 { *rows / 2 } else { *rows * 2 };
+                                    },
+                                )?
+                            } else {
+                                artifacts
+                            };
+                            send_artifacts(bound, artifacts).map_err(|e| e.to_string())?;
+                            self.clock.mark("leaf-artifacts-sent");
+                            #[cfg(test)]
+                            if fault_is("early-duplicate") {
+                                send_artifacts(bound, LeafArtifacts::from_build(&child.artifacts))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            #[cfg(test)]
+                            if fault_is("early-artifacts-exit") {
+                                eprintln!("CLUSTER TEST: worker exits after its early artifacts");
+                                std::process::exit(0);
+                            }
+                        }
+                        Ok(())
+                    },
+                    pieces.then_some(&sink as cluster_levels::LeafSink<'_>),
+                )
+                .map_err(fail);
+                drop(sink);
+                let sent = match sender {
+                    Some(sender) => sender
+                        .join()
+                        .map_err(|_| fail("leaf piece sender panicked"))??,
+                    None => false,
+                };
+                let (child, proof) = proved?;
+                Ok::<_, Error>((child, proof, sent))
+            })?;
+            if !skip_proof && !proof_sent {
                 self.clock.mark("leaf-send-start");
                 if early_join {
                     self.socket.send(

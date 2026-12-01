@@ -49,6 +49,7 @@ pub(super) enum Kind {
     Leaf,
     LeafArtifacts,
     CompactRangeCounts,
+    LeafPiece,
 }
 
 impl Kind {
@@ -76,6 +77,7 @@ impl Kind {
             Leaf,
             LeafArtifacts,
             CompactRangeCounts,
+            LeafPiece,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -92,7 +94,7 @@ impl Kind {
             Self::Assign | Self::Bind | Self::RangeReady | Self::LeafArtifacts => 8 << 20,
             Self::RangeCounts | Self::CompactRangeCounts => 96 << 20,
             Self::StreamClosed | Self::IndexBase => 8,
-            Self::Result => 16 << 20,
+            Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
             Self::CommittedAll | Self::OpenedAll | Self::Finish => 0,
         }
