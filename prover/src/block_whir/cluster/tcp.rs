@@ -1627,6 +1627,53 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         attempt,
     };
     clock.mark("wait-receipts");
+    // A test's admission order: every frame held until the phase ends, then
+    // admitted by peer, forward or reversed.
+    #[cfg(test)]
+    let held_order = ADMIT_ORDER.with(std::cell::Cell::get);
+    #[cfg(test)]
+    let mut held: Vec<(usize, Kind, AlignedVec)> = Vec::new();
+    let mut admit = |id: usize, kind: Kind, bytes: &AlignedVec| -> WireResult<()> {
+        if kind == Kind::Witness {
+            if witnesses[id] || expected_witness.is_none_or(|expected| bytes[..] != expected) {
+                return Err(wire::invalid(
+                    "replica witness digest disagrees with coordinator",
+                ));
+            }
+            witnesses[id] = true;
+            return Ok(());
+        }
+        if expected_witness.is_some() && !witnesses[id] {
+            return Err(wire::invalid("missing replica witness digest"));
+        }
+        let CommitReply {
+            group,
+            descriptor,
+            receipt,
+        } = wire::decode(bytes)?;
+        let group = place(id, group)?;
+        check_owner(id, group, descriptor)?;
+        if !std::mem::replace(&mut receipts_from[id], true) {
+            clock.mark(format_args!("first-receipt-W{id}"));
+            #[cfg(test)]
+            RECEIPT_ORDER.with(|order| order.borrow_mut().push(id));
+        }
+        if !matches!(slots[group], Slot::Assigned) {
+            return Err(wire::invalid("duplicate commit reply"));
+        }
+        let (range, roots, answers, prepared, _) = &shapes[group];
+        if receipt.roots.len() != *roots
+            || receipt.answers.len() != *answers
+            || receipt.prepared_roots != prepared.map_or(&[][..], |p| p.roots)
+            || receipt.local_digests != buses.map_or(&[][..], |_| &digests[range.clone()])
+        {
+            return Err(wire::invalid(
+                "commit receipt disagrees with derived roots, digests or counts",
+            ));
+        }
+        slots[group] = Slot::Committed(receipt);
+        Ok(())
+    };
     commit
         .run(
             |_, socket, deadline| {
@@ -1636,50 +1683,22 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 Ok(())
             },
             |id, kind, bytes| {
-                if kind == Kind::Witness {
-                    if witnesses[id]
-                        || expected_witness.is_none_or(|expected| bytes[..] != expected)
-                    {
-                        return Err(wire::invalid(
-                            "replica witness digest disagrees with coordinator",
-                        ));
-                    }
-                    witnesses[id] = true;
+                #[cfg(test)]
+                if held_order.is_some() {
+                    held.push((id, kind, bytes.clone()));
                     return Ok(());
                 }
-                if expected_witness.is_some() && !witnesses[id] {
-                    return Err(wire::invalid("missing replica witness digest"));
-                }
-                let CommitReply {
-                    group,
-                    descriptor,
-                    receipt,
-                } = wire::decode(bytes)?;
-                let group = place(id, group)?;
-                check_owner(id, group, descriptor)?;
-                if !std::mem::replace(&mut receipts_from[id], true) {
-                    clock.mark(format_args!("first-receipt-W{id}"));
-                    #[cfg(test)]
-                    RECEIPT_ORDER.with(|order| order.borrow_mut().push(id));
-                }
-                if !matches!(slots[group], Slot::Assigned) {
-                    return Err(wire::invalid("duplicate commit reply"));
-                }
-                let (range, roots, answers, prepared, _) = &shapes[group];
-                if receipt.roots.len() != *roots
-                    || receipt.answers.len() != *answers
-                    || receipt.prepared_roots != prepared.map_or(&[][..], |p| p.roots)
-                    || receipt.local_digests != buses.map_or(&[][..], |_| &digests[range.clone()])
-                {
-                    return Err(wire::invalid(
-                        "commit receipt disagrees with derived roots, digests or counts",
-                    ));
-                }
-                slots[group] = Slot::Committed(receipt);
-                Ok(())
+                admit(id, kind, bytes)
             },
         )
         .map_err(fail)?;
+    #[cfg(test)]
+    if let Some(reversed) = held_order {
+        held.sort_by_key(|&(id, _, _)| if reversed { usize::MAX - id } else { id });
+        for (id, kind, bytes) in &held {
+            admit(*id, *kind, bytes).map_err(fail)?;
+        }
+    }
     clock.mark("receipts-received");
     if expected_witness.is_some() && !witnesses.iter().all(|&received| received) {
         return Err(fail("missing replica witness digest"));
@@ -1706,6 +1725,8 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         let mut post = H::sponge();
         let challenges = sealed.replay(&mut post);
         let digest = sealed.digest();
+        #[cfg(test)]
+        SEAL_DIGEST.with(|sealed| sealed.set(Some(digest)));
         (
             roots,
             answers,
@@ -3549,6 +3570,15 @@ thread_local! {
     /// Test only: on the coordinator's thread, the workers in the order their
     /// first receipt was admitted.
     pub(crate) static RECEIPT_ORDER: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    /// Test only: on the coordinator's thread, admit the receipts after the
+    /// commit phase, by peer (`Some(true)`: from the last peer to the first),
+    /// instead of as they arrive.
+    pub(crate) static ADMIT_ORDER: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+    /// Test only: on the coordinator's thread, the sealed plan's digest of
+    /// its last attempt.
+    pub(crate) static SEAL_DIGEST: std::cell::Cell<Option<Digest32>> =
+        const { std::cell::Cell::new(None) };
     /// Test only: on the coordinator's thread, its id and its groups' labels
     /// by owner, as it committed them.
     pub(crate) static OWNER_LABELS: RefCell<Vec<(usize, Vec<usize>)>> =
@@ -4686,12 +4716,6 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
         owned.iter().map(|&(label, _)| label).collect::<Vec<_>>()
     );
     worker.commit_faults(worker.range_card(0));
-    #[cfg(test)]
-    if fault_is("late-receipts") {
-        // This worker's receipts reach the coordinator after it has admitted
-        // the others'.
-        std::thread::sleep(Duration::from_secs(4));
-    }
     let mut sent = Vec::with_capacity(owned.len());
     for (k, (committed_under, committed)) in owned.into_iter().enumerate() {
         worker.check_cancelled()?;

@@ -371,6 +371,31 @@ fn a_leaf_map_that_skips_a_leaf_is_refused() {
     );
 }
 
+/// ★ Each leaf's groups are one run: a map that returns to an earlier leaf
+/// ([0, 1, 0]: leaf 0's groups 0 and 2) is no range prover's, so the one
+/// decoder every reader and the prover's own map go through refuses it, and
+/// the file entry refuses it before deriving any program. Control: [0, 0, 1].
+#[test]
+fn a_leaf_map_that_returns_to_an_earlier_leaf_is_refused() {
+    assert!(LeafMap::decode(&[0, 0, 1], 3).is_ok());
+    for map in [&[0u8, 1, 0][..], &[0, 1, 2, 1], &[0, 1, 1, 0, 2]] {
+        let error = LeafMap::decode(map, map.len()).unwrap_err();
+        assert!(error.contains("one run"), "{map:?}: {error}");
+    }
+    assert!(LeafMap::from_owners(&[0, 1, 0], 2).is_err());
+    assert!(LeafMap::from_owners(&[0, 0, 1], 2).is_ok());
+    let f = fixture();
+    let groups = f.base.groups.len();
+    let mut map = vec![0; groups];
+    map[1] = 1;
+    let before = DERIVATIONS.with(std::cell::Cell::get);
+    let error =
+        verify_cluster_block_levels_file(&f.elf, f.base.statement(), FAMILY, &headers(&map, &[]))
+            .unwrap_err();
+    assert!(error.contains("one run"), "{error}");
+    assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
+}
+
 #[test]
 fn a_one_leaf_map_has_one_encoding() {
     let file = headers(&[0, 0], &[]);
@@ -468,7 +493,7 @@ fn poseidon_range_levels_are_refused() {
 
 #[test]
 fn an_altered_or_truncated_map_is_an_error_before_any_decode() {
-    let mut file = headers(&[0, 1, 0], &[]);
+    let mut file = headers(&[0, 0, 1], &[]);
     let map_byte = LAST_FILE_HEADER + 4 + 2;
     for end in [LAST_FILE_HEADER, map_byte, map_byte + 1, file.len() - 1] {
         assert!(
@@ -477,7 +502,7 @@ fn an_altered_or_truncated_map_is_an_error_before_any_decode() {
                 .contains("truncated")
         );
     }
-    file[map_byte] = 1;
+    file[map_byte - 1] = 1;
     assert!(
         cluster_file_parts(&file, LAST, 3)
             .unwrap_err()
@@ -1237,13 +1262,14 @@ fn the_join_refuses_leaves_over_bases_of_other_labels() {
     }
 }
 
-/// ★ A base labelled by place (a range proof of the base alone: the default
-/// format, each group's label its place) and one labelled by owner (range
-/// levels) are not read as each other. The default block verifier refuses
-/// the owner-labelled range base and accepts the same block labelled by
-/// place (the control); the range leaves refuse the place-labelled base at
-/// leaf 1, whose labels differ from its places, and run the owner-labelled
-/// one. Their files are told apart by version
+/// ★ The same witness in the same group order, committed under labels by
+/// place (a range proof of the base alone: the default format) and by owner
+/// (range levels): the same statement and the same roots, other answers.
+/// Each is accepted by its own verifier and refused by the other's: the
+/// default block verifier accepts the place-labelled base and refuses the
+/// owner-labelled one; the range leaves run the owner-labelled base (and its
+/// range file verifies) and refuse the place-labelled one at leaf 1, whose
+/// labels differ from its places. Their files are told apart by version
 /// (`range_and_default_readers_refuse_other_versions_before_derivation`).
 #[test]
 fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other() {
@@ -1265,15 +1291,25 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
         .map_err(|refusal| format!("refused: {refusal:?}"))
     };
     let by_place = mislabelled(LabelFault::ByPlace);
+    assert_eq!(by_place.groups, f.base.groups, "the same group order");
+    assert_eq!(by_place.proof.roots, f.base.proof.roots, "the same witness");
+    assert_ne!(by_place.commit_ood, f.base.commit_ood, "other points");
+    // By place: its own verifier accepts, the range leaves refuse.
     verdict(by_place).expect("the default verifier reads a base labelled by place");
-    assert!(
-        verdict(&f.base).is_err(),
-        "the default verifier refuses a base labelled by owner"
-    );
     run_leaf(&f.plan, by_place, 0).expect("leaf 0's labels are its places");
     assert!(
         run_leaf(&f.plan, by_place, 1).is_err(),
         "leaf 1 refuses groups labelled by place"
+    );
+    // By owner: the range leaves and file accept, the default verifier refuses.
+    for leaf in 0..2 {
+        run_leaf(&f.plan, &f.base, leaf).expect("the range leaves read labels by owner");
+    }
+    verify_cluster_block_levels_file(&f.elf, f.base.statement(), FAMILY, &join_file())
+        .expect("its range file verifies");
+    assert!(
+        verdict(&f.base).is_err(),
+        "the default verifier refuses a base labelled by owner"
     );
 }
 
@@ -1578,9 +1614,36 @@ fn two_leaf_program_ids_are_pinned() {
     }
     let f = fixture();
     super::pin_process::check_pinned_elf(&f.elf);
-    let children = (0..2)
-        .map(|leaf| leaf_child(&f.plan, &build_leaf(&f.plan, leaf, true).unwrap().build))
+    let builds: Vec<_> = (0..2)
+        .map(|leaf| build_leaf(&f.plan, leaf, true).unwrap().build)
+        .collect();
+    let children = builds
+        .iter()
+        .map(|build| leaf_child(&f.plan, build))
         .collect::<Vec<_>>();
+    // Each leaf's instruction columns, where its groups' labels are (program
+    // constants): the ids hold none, so a label change moves these pins
+    // alone. Control: leaf 1 with one group moved to leaf 0's next slot.
+    let columns: Vec<_> = builds
+        .iter()
+        .map(|build| columns_digest(&build.artifacts))
+        .collect();
+    let owners: Vec<usize> = f.map.as_bytes().iter().map(|&b| usize::from(b)).collect();
+    let moved = plan_for(&f.elf, &f.base, Some(&f.map)).with_commit_labels(
+        LabelFault::MovedSlot.apply(&range_labels(f.map.as_bytes()).unwrap(), &owners),
+    );
+    assert_ne!(
+        columns_digest(&build_leaf(&moved, 1, true).unwrap().build.artifacts),
+        columns[1],
+        "a moved label moves leaf 1's columns"
+    );
+    assert_eq!(
+        columns,
+        [
+            "4e463b9c54f024edcb6d577a5cba468e39652ca4c523d7d0d82b920849341ac0",
+            "c028511bc7faec2f80f6ba59bad2a4953214769f8565ad744c67a40861e36919",
+        ]
+    );
     let join = join_level(
         &children,
         &f.plan.child_layout(),
@@ -1609,6 +1672,25 @@ fn two_leaf_program_ids_are_pinned() {
             "5ca4f4dfaeb30743a690c6e0447df50813865ac25be41cfbdc90b9742af08a4c",
         ]
     );
+}
+
+/// A digest of a derived level's instruction columns: per table its column
+/// count, per column its length and every value.
+fn columns_digest(artifacts: &crate::lfm::wlfm::WlfmArtifacts) -> String {
+    let mut words = Vec::new();
+    for table in &artifacts.evaluated {
+        words.push(table.len() as u64);
+        for column in table {
+            words.push(column.evals().len() as u64);
+            words.extend(column.evals().iter().map(|value| value.canonical()));
+        }
+    }
+    digest(
+        &words
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
 }
 
 fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLeaf> {
@@ -1653,9 +1735,13 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         let before = DERIVATIONS.with(std::cell::Cell::get);
         let error = verify(&other).unwrap_err();
         assert!(
-            error.contains(&format!(
-                "file version {version}, this verifier reads {CLUSTER_LAST_FILE_VERSION}"
-            )),
+            error.contains(&format!("file version {version} ("))
+                && error.contains(&format!(
+                    "a range reader reads version {CLUSTER_LAST_FILE_VERSION} (one range leaf"
+                ))
+                && error.contains(&format!(
+                    "or {CLUSTER_POINTS_FILE_VERSION} (range leaves bound by evaluation"
+                )),
             "{error}"
         );
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
@@ -2578,6 +2664,16 @@ mod tcp {
     /// The TCP file equals the one-process reference's, with worker 0 under
     /// `fault`, and its labels and mechanism hold ([`check_owner_labels`]).
     fn identity_with(cuts: &[usize], leaves: usize, fault: Option<&str>) -> Vec<Machine> {
+        identity_of(&options(), cuts, leaves, fault)
+    }
+
+    /// [`identity_with`] under block `options`.
+    fn identity_of(
+        options: &BlockOptions,
+        cuts: &[usize],
+        leaves: usize,
+        fault: Option<&str>,
+    ) -> Vec<Machine> {
         assert_eq!(
             std::env::var("LAMBDA_VM_DETERMINISTIC_GRIND").as_deref(),
             Ok("1")
@@ -2590,11 +2686,11 @@ mod tcp {
         let base_waits =
             crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
         crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
-        let actual = proof(cuts, fault).unwrap();
+        let actual = proof_of("test_commit_split", options, cuts, fault, false).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let machines = check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, cuts).unwrap();
+        let expected = prove_range_levels_reference(&elf, &[], options, FAMILY, cuts).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 2);
         assert_eq!(actual.statement.public_output, [0xaa, 0xbb, 0xcc, 0xdd]);
         assert_eq!(
@@ -2691,6 +2787,21 @@ mod tcp {
         identity(&[2, 40, 50], 3);
     }
 
+    /// ★ A halt in the first window: under windows of 256 cycles the block's
+    /// one window is the coordinator's (the last range owns the halting
+    /// window), the worker's range owns none, and the file is one leaf's
+    /// (version 4, no map), each label the group's index.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn a_halt_in_the_first_window_leaves_the_coordinator_the_only_leaf() {
+        let mut wide = options();
+        wide.window_log2 = Some(8);
+        wide.max_rows.cpu = 512;
+        let machines = identity_of(&wide, &[1], 1, None);
+        assert!(machines[0].2.is_empty(), "{machines:?}");
+        assert!(!machines[1].2.is_empty(), "{machines:?}");
+    }
+
     /// ★ Four leaves from five ranges, the block ending before the fourth
     /// range's cut: range 3 owns no window, the coordinator (range 4) is
     /// leaf 3. Every machine's labels, logged as it committed, are the map's.
@@ -2723,34 +2834,33 @@ mod tcp {
     }
 
     /// ★ Receipts arrive as each owner commits, before Assign, under each
-    /// group's index in its range; the seal absorbs them in the plan's order.
-    /// Worker 0, whose groups come first in the block, sends its receipts 4 s
-    /// after its commits, so the coordinator admits them after the other
-    /// workers' (asserted, and marked `first-receipt-W{id}`); the file is
-    /// still the reference's byte for byte, as it is with no delay.
+    /// group's index in its range; the coordinator places each by the plan
+    /// and the seal reads the slots in the plan's order. Two runs, the
+    /// coordinator admitting every worker's receipts by peer, first to last
+    /// and then last to first (both orders asserted to have happened): the
+    /// same sealed plan digest and the same file, the reference's.
     #[test]
     #[ignore = "four prover processes and the serial range reference"]
     fn four_leaf_tcp_file_is_the_same_whatever_order_receipts_arrive_in() {
-        use crate::block_whir::cluster_tcp::RECEIPT_ORDER;
-        RECEIPT_ORDER.with(|order| order.borrow_mut().clear());
-        identity_with(&[2, 4, 6], 4, Some("late-receipts"));
-        let order = RECEIPT_ORDER.with(|order| order.borrow().clone());
-        println!("RECEIPT ORDER {order:?}");
-        assert_eq!(order.len(), 3, "{order:?}");
-        assert_eq!(
-            order.last(),
-            Some(&0),
-            "worker 0's receipts last: {order:?}"
-        );
+        use crate::block_whir::cluster_tcp::{ADMIT_ORDER, RECEIPT_ORDER, SEAL_DIGEST};
+        let mut runs = Vec::new();
+        for reversed in [false, true] {
+            RECEIPT_ORDER.with(|order| order.borrow_mut().clear());
+            ADMIT_ORDER.with(|order| order.set(Some(reversed)));
+            identity_with(&[2, 4, 6], 4, None);
+            ADMIT_ORDER.with(|order| order.set(None));
+            let order = RECEIPT_ORDER.with(|order| order.borrow().clone());
+            let sealed = SEAL_DIGEST
+                .with(std::cell::Cell::get)
+                .expect("a sealed plan");
+            println!("RECEIPT ORDER {order:?} SEAL {}", digest(&sealed));
+            runs.push((order, sealed));
+        }
+        assert_eq!(runs[0].0, [0, 1, 2]);
+        assert_eq!(runs[1].0, [2, 1, 0]);
+        assert_eq!(runs[0].1, runs[1].1, "the same sealed plan");
     }
 
-    /// ★ test_ecrec cut so each of two ranges holds an ECREC call: over TCP
-    /// and in one process the statement states two ECREC tables, the base,
-    /// both leaves, the join and the version-4 file prove and verify, and the
-    /// statement and file bytes are equal.
-    ///
-    /// Mutation: ECREC left at one table in a block and both runs refuse the
-    /// count at range assembly.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn ecrec_in_two_ranges_tcp_matches_one_process_reference() {

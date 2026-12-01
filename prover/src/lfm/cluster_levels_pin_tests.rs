@@ -38,9 +38,39 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     .unwrap();
     let map = map.expect("two ranges with groups");
     let plan = cluster_plan(&elf, &opts, &format, base.statement(), None, Some(&map)).unwrap();
-    let children = (0..2)
-        .map(|leaf| leaf_child(&plan, &build_leaf(&plan, leaf, true).unwrap().build))
+    let builds: Vec<_> = (0..2)
+        .map(|leaf| build_leaf(&plan, leaf, true).unwrap().build)
+        .collect();
+    let children = builds
+        .iter()
+        .map(|build| leaf_child(&plan, build))
         .collect::<Vec<_>>();
+    // Each leaf's instruction columns, where its groups' labels are: the ids
+    // hold no column, so a label change moves these pins alone.
+    let columns: Vec<String> = builds
+        .iter()
+        .map(|build| {
+            use sha2::Digest;
+            let mut hash = sha2::Sha256::new();
+            for table in &build.artifacts.evaluated {
+                hash.update((table.len() as u64).to_le_bytes());
+                for column in table {
+                    hash.update((column.evals().len() as u64).to_le_bytes());
+                    for value in column.evals() {
+                        hash.update(value.canonical().to_le_bytes());
+                    }
+                }
+            }
+            format!("{:x}", hash.finalize())
+        })
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            "70eeda701608f5a31c6efde2527aec7032e271fb6fc5c98d55b027fcf255acb5",
+            "a32fc0dd03517877a47b84a542741b57d2e94529026e28f9274f768d4d11fd70",
+        ]
+    );
     let join = join_level(
         &children,
         &plan.child_layout(),
@@ -102,9 +132,19 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
         cluster_file_parts(&file, last, statement.groups.len()).unwrap();
     let map = map.expect("a file with several leaves");
     let leaves = map.partition(statement.groups.len()).unwrap().num_leaves();
+    // One group moved to the next leaf over, each leaf's groups still one
+    // run: the last leaf's first group to the leaf before it, or that leaf's
+    // last group into the last leaf.
     let mut moved = map.as_bytes().to_vec();
-    let group = moved.len() - 1;
-    moved[group] = if moved[group] == 0 { 1 } else { 0 };
+    let last_leaf = *moved.last().unwrap();
+    let first_of_last = moved.iter().position(|&leaf| leaf == last_leaf).unwrap();
+    let group = if moved.len() - first_of_last >= 2 {
+        moved[first_of_last] = last_leaf - 1;
+        first_of_last
+    } else {
+        moved[first_of_last - 1] = last_leaf;
+        first_of_last - 1
+    };
     let moved = LeafMap::decode(&moved, moved.len()).unwrap();
     let wire = match wire {
         0 => WireFormat::Rkyv,
