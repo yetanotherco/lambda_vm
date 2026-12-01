@@ -29,7 +29,8 @@ use super::{
     },
     wlfm_leg::{
         WlfmChild, cluster_join_leg, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder,
-        wlfm_leg_program,    },
+        wlfm_leg_program,
+    },
 };
 use crate::{
     ProofOptions,
@@ -317,7 +318,8 @@ fn emit_join(
         &BlockLayout,
     ),
 ) -> Result<LfmProgram, String> {
-    finish_program(join_builder(children, layout, bind)?)}
+    finish_program(join_builder(children, layout, bind)?)
+}
 
 /// Whether the join's leaves are bound by evaluation (each
 /// [`WlfmPrep::Digested`]); a join of leaves bound two ways is refused.
@@ -1116,7 +1118,8 @@ pub(crate) fn build_early_join(
                 let child = children.get(leaf).ok_or("unknown join leaf")?;
                 let words = wlfm_leg_arena(child, &proof)?;
                 if digested {
-                    claims[leaf] = Some(super::wlfm::wlfm_reduced_claims(&child.artifacts, &proof)?);
+                    claims[leaf] =
+                        Some(super::wlfm::wlfm_reduced_claims(&child.artifacts, &proof)?);
                 }
                 clock.mark(format_args!("join-leg-ready-{leaf}"));
                 Ok((leaf, words))
