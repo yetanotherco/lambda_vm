@@ -2510,6 +2510,17 @@ mod tcp {
         identity(&[2, 4, 6], 4);
     }
 
+    /// ★ Four ranges, the block ending before the third range's cut: the
+    /// third range owns no window and no group, so it takes no leaf, and the
+    /// coordinator's range (the halting window) is leaf 2, not its range
+    /// index 3. It labels its groups so from its own run, before Assign; the
+    /// file is the reference's byte for byte, with three leaves.
+    #[test]
+    #[ignore = "four prover processes and the serial range reference"]
+    fn a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf() {
+        identity(&[2, 40, 50], 3);
+    }
+
     /// ★ Receipts arrive as each owner commits, before Assign, under each
     /// group's index in its range; the seal absorbs them in the plan's order.
     /// Worker 0, whose groups come first in the block, sends its receipts 4 s
