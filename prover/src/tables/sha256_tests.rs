@@ -1263,6 +1263,195 @@ fn a_schedule_dependency_is_the_earlier_words() {
     assert!(!v.left_on(BusId::ShaM).is_empty(), "{v:?}");
 }
 
+// ---- forgeries on the round and schedule rows ----
+
+/// The schedule's constraint indices: `MU`'s bit check first, then the 64
+/// bits, the identity, and `(1 − MU)·AMOUNT = 0` last.
+const SCHEDULE_AMOUNT_RULE: usize = 66;
+
+/// Mutant: the schedule's `(1 − MU)·AMOUNT = 0` taken out.
+fn schedule_without_amount_rule(row: &[FE]) -> Vec<FE> {
+    let mut v = schedule_constraints(row);
+    v[SCHEDULE_AMOUNT_RULE] = FE::zero();
+    v
+}
+
+/// `Maj(a, b, c)` as the round sums it: `(a ∧ b) + (c ∧ (a ⊕ b))`.
+fn maj(a: u32, b: u32, c: u32) -> u64 {
+    u64::from(a & b) + u64::from(c & (a ^ b))
+}
+
+/// Row `row` of the round table: round `i` of a call at `ts` from state `s`
+/// on the schedule word `word`, filled as `sha256_round::generate` fills it.
+/// Returns the state after the round.
+fn put_round_row(t: &mut Table, row: usize, ts: u64, i: usize, s: [u32; 8], word: u32) -> [u32; 8] {
+    use super::sha256_round as r;
+    use executor::sha256::{K, round, sigma};
+    let out = round(s, word, K[i]);
+    let [a, b, c, d, e, f, g, h] = s;
+    let mut v = vec![0u64; r::WIDTH];
+    v[r::TS] = ts & 0xFFFF_FFFF;
+    v[r::TS + 1] = ts >> 32;
+    v[r::INDEX] = i as u64;
+    super::sha256_common::put_bits(&mut v, r::A, a.into(), 32);
+    super::sha256_common::put_bits(&mut v, r::E_, e.into(), 32);
+    for (col, x) in [
+        (r::B, b),
+        (r::C, c),
+        (r::FF, f),
+        (r::G, g),
+        (r::A_AND_B, a & b),
+        (r::A_XOR_B, a ^ b),
+        (r::C_AND_A_XOR_B, c & (a ^ b)),
+        (r::E_AND_F, e & f),
+        (r::NOT_E_AND_G, !e & g),
+    ] {
+        for j in 0..4 {
+            v[col + j] = u64::from((x >> (8 * j)) & 0xFF);
+        }
+    }
+    v[r::D] = d.into();
+    v[r::H] = h.into();
+    v[r::K] = K[i].into();
+    v[r::W] = word.into();
+    v[r::OUT_A] = u64::from(out[0] & 0xFFFF);
+    v[r::OUT_A + 1] = u64::from(out[0] >> 16);
+    v[r::OUT_E] = u64::from(out[4] & 0xFFFF);
+    v[r::OUT_E + 1] = u64::from(out[4] >> 16);
+    let ch = u64::from(e & f) + u64::from(!e & g);
+    let temp1 = u64::from(h) + u64::from(sigma(e, 3)) + ch + u64::from(K[i]) + u64::from(word);
+    let temp2 = u64::from(sigma(a, 2)) + maj(a, b, c);
+    v[r::CARRY_A] = (temp1 + temp2) >> 32;
+    v[r::CARRY_E] = (u64::from(d) + temp1) >> 32;
+    v[r::MU] = 1;
+    for (col, x) in v.into_iter().enumerate() {
+        set(t, row, col, FE::from(x));
+    }
+    out
+}
+
+/// The state before round `from` of `op` on the schedule `w`.
+fn state_before(op: &Operation, w: &[u32; 64], from: usize) -> [u32; 8] {
+    w[..from]
+        .iter()
+        .zip(&executor::sha256::K)
+        .fold(op.state_words(), |s, (&word, &k)| {
+            executor::sha256::round(s, word, k)
+        })
+}
+
+/// The one call of `t` from round `from` on, rebuilt honestly from state `s`
+/// on the schedule `w` (rows `from..64` of the round table), and the core's
+/// `LAST`, `CARRY` and `OUT` the feed-forward of the state the rounds end
+/// at: an honest chain continued from a forged point.
+fn rechain(t: &mut Tables, op: &Operation, from: usize, mut s: [u32; 8], w: &[u32; 64]) {
+    for (i, &word) in w.iter().enumerate().skip(from) {
+        s = put_round_row(&mut t.round, i, op.timestamp, i, s, word);
+    }
+    let init = op.state_words();
+    for k in 0..8 {
+        let sum = u64::from(init[k]) + u64::from(s[k]);
+        set(&mut t.core, 0, sha256::LAST + k, FE::from(u64::from(s[k])));
+        set(&mut t.core, 0, sha256::CARRY + k, FE::from(sum >> 32));
+        for (j, byte) in (sum as u32).to_be_bytes().into_iter().enumerate() {
+            set(
+                &mut t.core,
+                0,
+                sha256::OUT + 4 * k + j,
+                FE::from(u64::from(byte)),
+            );
+        }
+    }
+}
+
+/// Whether two tables hold the same cells.
+fn same(x: &Table, y: &Table) -> bool {
+    x.num_rows() == y.num_rows()
+        && x.main_table.width == y.main_table.width
+        && (0..x.num_rows()).all(|r| (0..x.main_table.width).all(|c| get(x, r, c) == get(y, r, c)))
+}
+
+/// ★ A padding row of the schedule (`MU = 0`, so none of its lookups and
+/// range checks is sent) offering a forged `w[20] + 1` to round 20 at
+/// `AMOUNT = 1`, its identity met by `BACK16 = out`; the honest row of
+/// `w[20]` keeps the other readers (`AMOUNT` one lower), round 20 takes the
+/// forged word, rounds 20..63 and the feed-forward follow it. Every bus
+/// balances; refused by `(1 − MU)·AMOUNT = 0` on the padding row alone.
+/// Mutant: that constraint taken out, accepted, with a wrong result in
+/// memory.
+#[test]
+fn a_padding_row_cannot_offer_a_schedule_word() {
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    // The helper rebuilds the honest chain cell for cell.
+    let mut again = honest.clone();
+    rechain(&mut again, op, 0, op.state_words(), &w);
+    assert!(
+        same(&again.round, &honest.round) && same(&again.core, &honest.core),
+        "rechain is the generator's"
+    );
+    let row = vec![FE::zero(); sc::WIDTH];
+    assert_eq!(
+        schedule_constraints(&row).len(),
+        SCHEDULE_AMOUNT_RULE + 1,
+        "the amount rule is the schedule's last constraint"
+    );
+
+    const I: usize = 20;
+    let mut forged_w = w;
+    forged_w[I] = w[I].checked_add(1).expect("w[20] is not 2^32 − 1");
+    let x = u64::from(forged_w[I]);
+    let mut t = honest.clone();
+    let pad = 48;
+    assert_eq!(t.schedule.num_rows(), 64, "one call's 48 rows, padded");
+    for c in 0..sc::WIDTH {
+        assert_eq!(get(&t.schedule, pad, c), FE::zero(), "row {pad} is padding");
+    }
+    for (c, v) in [
+        (sc::TS, op.timestamp & 0xFFFF_FFFF),
+        (sc::TS + 1, op.timestamp >> 32),
+        (sc::INDEX, I as u64),
+        (sc::AMOUNT, 1),
+        (sc::OUT, x & 0xFFFF),
+        (sc::OUT + 1, x >> 16),
+        (sc::BACK16, x),
+    ] {
+        set(&mut t.schedule, pad, c, FE::from(v));
+    }
+    let provider = I - 16;
+    assert_eq!(
+        get(&t.schedule, provider, sc::INDEX),
+        FE::from(I as u64),
+        "the honest provider of w[20]"
+    );
+    set(
+        &mut t.schedule,
+        provider,
+        sc::AMOUNT,
+        FE::from(sc::amount(I) - 1),
+    );
+    rechain(&mut t, op, I, state_before(op, &w, I), &forged_w);
+    let mut b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert_eq!(
+        v.broken,
+        vec![(sha256::SCHEDULE_NAME.to_string(), pad, SCHEDULE_AMOUNT_RULE)],
+        "{v:?}"
+    );
+
+    b.piece_mut(sha256::SCHEDULE_NAME).constraints = Some(schedule_without_amount_rule);
+    let v = judge(&b);
+    assert!(v.accepted(), "mutant: {v:?}");
+    assert_ne!(final_state(&b, STATE), op.result());
+}
+
 /// ★ The round and schedule chips' own constraints (upstream's mutations):
 /// a byte of a result that is no byte, a round output off, a bit of `a` or
 /// of `w[i−15]` that is 2: each breaks its table's constraints.
