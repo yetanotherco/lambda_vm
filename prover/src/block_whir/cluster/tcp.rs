@@ -1147,6 +1147,7 @@ fn start_peers(
     start: &Start,
     inline: bool,
     clock: Clock,
+    on_checked: &mut dyn FnMut(Clock),
 ) -> WireResult<Vec<Connection>> {
     if elf.is_empty() || elf.len() > ELF_LIMIT || input.len() > INPUT_LIMIT {
         return Err(wire::invalid("ELF or private input exceeds cluster limits"));
@@ -1162,6 +1163,7 @@ fn start_peers(
     }
     build_id()?;
     clock.mark("input-checked");
+    on_checked(clock);
     let deadline = Instant::now() + topology.startup;
     std::thread::scope(|scope| {
         let workers: Vec<_> = topology
@@ -1220,9 +1222,19 @@ impl<'a> Coordinator<'a> {
         format: &BlockFormat,
         options: &BlockOptions,
     ) -> Result<Self, Error> {
-        Self::start_as(topology, elf, input, opts, format, options, false)
+        Self::start_as(
+            topology,
+            elf,
+            input,
+            opts,
+            format,
+            options,
+            false,
+            &mut |_| {},
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_as(
         topology: &'a Topology,
         elf: &[u8],
@@ -1231,6 +1243,7 @@ impl<'a> Coordinator<'a> {
         format: &BlockFormat,
         options: &BlockOptions,
         range_levels: bool,
+        on_checked: &mut dyn FnMut(Clock),
     ) -> Result<Self, Error> {
         let attempt = wire::random().map_err(fail)?;
         let clock = if topology.cuts.is_some() {
@@ -1290,6 +1303,7 @@ impl<'a> Coordinator<'a> {
             &start,
             inline,
             clock,
+            on_checked,
         )
         .map_err(fail)?;
         Ok(Self {
@@ -4068,7 +4082,35 @@ fn serve_attempt(
         Instant::now() + topology.commit
     };
     let cancelled = AtomicBool::new(false);
+    // `windows auto` / `windows staged`: the count pass starts now, with the
+    // input just received and checked ([`EarlyPass`]), under the
+    // coordinator's forwarded stack words.
+    let auto = start.cuts.as_ref().is_some_and(|cuts| cuts.is_empty());
+    let early_late = range::LateCut::new(commit_deadline);
+    let early_stack = with_settings(Some(settings.clone()), super::cut::Stack::current);
     let result = std::thread::scope(|scope| {
+        let early = auto.then(|| {
+            let (elf, inputs, early_late) = (&elf, &inputs, &early_late);
+            EarlyPass::spawn(scope, early_late, clock, move |late| {
+                let program = Elf::load(elf).map_err(|e| Error::ElfLoad(format!("{e}")))?;
+                let (workers, rule) = (topology.workers(), topology.cut_rule());
+                if id == 0 {
+                    super::cut::place_late(
+                        &program,
+                        inputs,
+                        window,
+                        workers,
+                        super::cut::LateSide::End,
+                        late,
+                        rule,
+                        early_stack,
+                        |_| {},
+                    )
+                } else {
+                    super::cut::rule_cuts(&program, inputs, window, workers, rule, early_stack)
+                }
+            })
+        });
         let _close = CloseOnDrop(std::slice::from_ref(socket));
         let (watchdog, deadlines) = mpsc::channel();
         scope.spawn(|| watch_deadline(socket, &cancelled, deadlines, "commit", commit_deadline));
@@ -4165,7 +4207,7 @@ fn serve_attempt(
                 let run = || {
                     serve_range(
                         &worker, cuts, &assign, topology, &program, &elf, &inputs, window,
-                        trace_seed, opts, format, options,
+                        trace_seed, opts, format, options, early,
                     )
                 };
                 return if format.zf.base == stark::proof::options::BaseFormat::B3_WHIR {
@@ -4248,11 +4290,65 @@ pub(in crate::block_whir) fn prove_ranges(
         on_statement,
         on_group,
         stamps,
+        None,
     )
     .and_then(Proved::base)
     // Build-phase frames are read on spawned threads, so their own marks are
     // lost; any error leaving the attempt marks it on the proving thread.
     .inspect_err(|_| mark_failed())
+}
+
+/// The count pass of `windows auto` / `windows staged` started ahead of its
+/// range, as soon as the input is checked (the coordinator's `input-checked`,
+/// a worker's right after `input-received`) rather than beside the range's
+/// build: its lower bounds and its cut land in `late`, which the range's own
+/// [`range::LateCut`] follows ([`Self::follow`]); the cuts it returns are the
+/// attempt's. Prover-side scheduling only: the same pass places the same
+/// cuts.
+pub(in crate::block_whir) struct EarlyPass<'scope> {
+    late: &'scope range::LateCut,
+    cuts: std::thread::ScopedJoinHandle<'scope, Result<Vec<usize>, Error>>,
+}
+
+impl<'scope> EarlyPass<'scope> {
+    /// Runs `pass` on its own thread of `scope` against `late`, marking
+    /// `count-pass-start` and, once it places the cuts, `cut-placed`.
+    fn spawn(
+        scope: &'scope std::thread::Scope<'scope, '_>,
+        late: &'scope range::LateCut,
+        clock: Clock,
+        pass: impl FnOnce(&range::LateCut) -> Result<Vec<usize>, Error> + Send + 'scope,
+    ) -> Self {
+        let cuts = scope.spawn(move || {
+            clock.mark("count-pass-start");
+            let _unset = range::SetOnDrop(late);
+            let placed = pass(late);
+            match &placed {
+                Ok(_) => clock.mark("cut-placed"),
+                Err(error) => late.set(Err(error.to_string())),
+            }
+            placed
+        });
+        Self { late, cuts }
+    }
+
+    /// The range's `late` takes this pass's bounds and cut as they come,
+    /// `before` seeing the cut first; then the pass's cuts.
+    fn follow(
+        self,
+        late: &range::LateCut,
+        before: impl FnOnce(usize),
+    ) -> Result<Vec<usize>, Error> {
+        late.follow(self.late, before);
+        self.cuts()
+    }
+
+    /// The pass's cuts, once it ends.
+    fn cuts(self) -> Result<Vec<usize>, Error> {
+        self.cuts
+            .join()
+            .map_err(|_| fail("the count pass panicked"))?
+    }
 }
 
 pub(crate) fn prove_range_levels(
@@ -4274,44 +4370,79 @@ pub(crate) fn prove_range_levels(
     refuse_unprovable(format).map_err(|e| e.to_string())?;
     let program = Elf::load(elf).map_err(|e| e.to_string())?;
     lock_block_pool();
-    let coordinator = Coordinator::start_as(topology, elf, input, opts, format, options, true)
+    // `windows auto` / `windows staged`: the count pass starts at
+    // `input-checked`, while the workers connect ([`EarlyPass`]).
+    let early_late = range::LateCut::new(Instant::now() + topology.startup + topology.commit);
+    let cut_stack = super::cut::Stack::current();
+    let workers = topology.workers();
+    std::thread::scope(|outer| {
+        let mut early = None;
+        let (program, early_late) = (&program, &early_late);
+        let coordinator = Coordinator::start_as(
+            topology,
+            elf,
+            input,
+            opts,
+            format,
+            options,
+            true,
+            &mut |clock| {
+                if cuts.is_empty() {
+                    early = Some(EarlyPass::spawn(outer, early_late, clock, move |late| {
+                        super::cut::place_late(
+                            program,
+                            input,
+                            window,
+                            workers,
+                            super::cut::LateSide::Start,
+                            late,
+                            topology.cut_rule(),
+                            cut_stack,
+                            |_| {},
+                        )
+                    }));
+                }
+            },
+        )
         .map_err(|e| e.to_string())?;
-    let _close = CloseOnDrop(&coordinator.peers);
-    let beside = coordinator.start.input_shipped && input_beside();
-    let result = std::thread::scope(|scope| {
-        let shipping = if beside {
-            ship_inputs_beside(scope, &coordinator, elf, input)
-        } else {
-            Vec::new()
-        };
-        let result = crate::base_only::with_blake3_levels(|| {
-            prove_ranges_as(
-                &coordinator,
-                cuts,
-                &program,
-                elf,
-                input,
-                window,
-                opts,
-                format,
-                options,
-                &|_, _| {},
-                &|_| {},
-                &mut BlockStamps::default(),
-            )
-        });
-        for thread in shipping {
-            thread
-                .join()
-                .map_err(|_| fail("input shipping panicked"))??;
+        let _close = CloseOnDrop(&coordinator.peers);
+        let beside = coordinator.start.input_shipped && input_beside();
+        let result = std::thread::scope(|scope| {
+            let shipping = if beside {
+                ship_inputs_beside(scope, &coordinator, elf, input)
+            } else {
+                Vec::new()
+            };
+            let result = crate::base_only::with_blake3_levels(|| {
+                prove_ranges_as(
+                    &coordinator,
+                    cuts,
+                    program,
+                    elf,
+                    input,
+                    window,
+                    opts,
+                    format,
+                    options,
+                    &|_, _| {},
+                    &|_| {},
+                    &mut BlockStamps::default(),
+                    early,
+                )
+            });
+            for thread in shipping {
+                thread
+                    .join()
+                    .map_err(|_| fail("input shipping panicked"))??;
+            }
+            result
+        })
+        .map_err(|e| e.to_string())?;
+        match result {
+            Proved::Levels(proof) => Ok((proof, coordinator.clock)),
+            Proved::Base(_) => Err("range levels produced a base proof".into()),
         }
-        result
     })
-    .map_err(|e| e.to_string())?;
-    match result {
-        Proved::Levels(proof) => Ok((proof, coordinator.clock)),
-        Proved::Base(_) => Err("range levels produced a base proof".into()),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4328,6 +4459,7 @@ fn prove_ranges_as(
     on_statement: StatementObserver<'_>,
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
+    early: Option<EarlyPass<'_>>,
 ) -> Result<Proved, Error> {
     crate::with_base_hash!(format.zf.base, |H| {
         prove_ranges_with::<H>(
@@ -4343,6 +4475,7 @@ fn prove_ranges_as(
             on_statement,
             on_group,
             stamps,
+            early,
         )
     })
 }
@@ -4549,6 +4682,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     on_statement: StatementObserver<'_>,
     on_group: GroupObserver<'_>,
     stamps: &mut BlockStamps,
+    early: Option<EarlyPass<'_>>,
 ) -> Result<Proved, Error> {
     let start = Instant::now();
     let clock = coordinator.clock;
@@ -4647,8 +4781,15 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     };
     std::thread::scope(|scope| {
         let pass = auto.then(|| {
-            scope.spawn(|| {
+            let (job, airs) = (&job, &airs);
+            scope.spawn(move || {
                 let late = job.late().expect("a late start");
+                let set_start = |cut| airs.stream.set_cpu_start(cut * window);
+                // Started at `input-checked` ([`prove_range_levels`]), or
+                // here, beside the range.
+                if let Some(early) = early {
+                    return early.follow(late, set_start);
+                }
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -4658,7 +4799,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     late,
                     coordinator.topology.cut_rule(),
                     cut_stack,
-                    |cut| airs.stream.set_cpu_start(cut * window),
+                    set_start,
                 );
                 if placed.is_ok() {
                     clock.mark("cut-placed");
@@ -5179,6 +5320,7 @@ fn serve_range(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
+    mut early: Option<EarlyPass<'_>>,
 ) -> Result<(), Error> {
     let clock = worker.clock;
     // `windows auto`: the first range starts at once and takes its end from
@@ -5200,15 +5342,21 @@ fn serve_range(
             true,
         ),
         (true, id) => {
-            placed = super::cut::rule_cuts(
-                program,
-                input,
-                window,
-                topology.workers(),
-                topology.cut_rule(),
-                cut_stack,
-            )?;
-            clock.mark("cut-placed");
+            placed = match early.take() {
+                Some(early) => early.cuts()?,
+                None => {
+                    let placed = super::cut::rule_cuts(
+                        program,
+                        input,
+                        window,
+                        topology.workers(),
+                        topology.cut_rule(),
+                        cut_stack,
+                    )?;
+                    clock.mark("cut-placed");
+                    placed
+                }
+            };
             (
                 range::Job::new(&placed, id, Some(worker))
                     .labelled_by_owner(owner, &placed, window),
@@ -5225,8 +5373,15 @@ fn serve_range(
     };
     let mut built = if late {
         std::thread::scope(|scope| {
-            let pass = scope.spawn(|| {
+            let early = early.take();
+            let job = &job;
+            let pass = scope.spawn(move || {
                 let late = job.late().expect("a late end");
+                // Started right after `input-received` ([`serve_attempt`]),
+                // or here, beside the range.
+                if let Some(early) = early {
+                    return early.follow(late, |_| {});
+                }
                 let placed = super::cut::place_late(
                     program,
                     input,
@@ -5791,6 +5946,7 @@ mod repeat_tests {
                     &|_, _| {},
                     &|_| {},
                     &mut BlockStamps::default(),
+                    None,
                 )
             })
             .unwrap();
@@ -5799,9 +5955,17 @@ mod repeat_tests {
         std::thread::scope(|scope| {
             let worker =
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
-            let first =
-                Coordinator::start_as(&topology, &elf, &inputs, &opts, &format, &options, true)
-                    .unwrap();
+            let first = Coordinator::start_as(
+                &topology,
+                &elf,
+                &inputs,
+                &opts,
+                &format,
+                &options,
+                true,
+                &mut |_| {},
+            )
+            .unwrap();
             prove(&first);
             let Coordinator {
                 attempt: earlier,

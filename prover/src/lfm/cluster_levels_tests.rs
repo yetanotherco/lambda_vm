@@ -2833,6 +2833,26 @@ mod tcp {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
         assert_eq!(actual.file, expected.file);
+        // The worker's pass started with its input, ahead of its range, and
+        // placed the cut once.
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        let stages: Vec<&str> = log
+            .lines()
+            .filter_map(|line| {
+                let words: Vec<_> = line.split_whitespace().collect();
+                words
+                    .starts_with(&["CLUSTER", "STAGE"])
+                    .then(|| words.get(4).copied())
+                    .flatten()
+            })
+            .collect();
+        let at = |stage: &str| {
+            let found: Vec<_> = (0..stages.len()).filter(|&i| stages[i] == stage).collect();
+            assert_eq!(found.len(), 1, "{stage} once: {stages:?}");
+            found[0]
+        };
+        assert!(at("input-received") < at("count-pass-start"), "{stages:?}");
+        assert!(at("count-pass-start") < at("cut-placed"), "{stages:?}");
     }
 
     /// `windows auto` where the count pass refuses on every machine

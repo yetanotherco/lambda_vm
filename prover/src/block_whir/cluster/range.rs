@@ -66,12 +66,19 @@ impl LateCut {
 
     /// The cut to compare window `window` with: the cut once known; before,
     /// `usize::MAX` below the lower bound (the window is before the cut),
-    /// else the wait for the cut.
-    fn at(&self, window: usize) -> Result<usize, Error> {
+    /// else the wait for the cut. A wait is marked on `clock` where it starts
+    /// (`late-cut-wait`) and where the cut ends it (`late-cut-go`).
+    fn at(&self, window: usize, clock: Clock) -> Result<usize, Error> {
         let mut state = self.state.lock().unwrap();
+        let mut waited = false;
         loop {
             match &state.1 {
-                Some(Ok(end)) => return Ok(*end),
+                Some(Ok(end)) => {
+                    if waited {
+                        clock.mark("late-cut-go");
+                    }
+                    return Ok(*end);
+                }
                 Some(Err(cause)) => return Err(invalid(&format!("the count pass: {cause}"))),
                 None if window < state.0 => return Ok(usize::MAX),
                 None => {}
@@ -80,8 +87,51 @@ impl LateCut {
             if left.is_zero() {
                 return Err(invalid("the count pass placed no cut in time"));
             }
+            if !waited {
+                waited = true;
+                clock.mark("late-cut-wait");
+            }
             state = self.changed.wait_timeout(state, left).unwrap().0;
         }
+    }
+
+    /// Forwards `source`'s lower bounds and its cut (or its failure) into
+    /// this cut as they come, `before` seeing the cut before this cut is
+    /// set: a count pass started ahead of its range writes `source`, the
+    /// range reads this one. Returns once the cut is set, or at this cut's
+    /// deadline with a failure.
+    pub fn follow(&self, source: &LateCut, before: impl FnOnce(usize)) {
+        // Lock order: `source` then `self`; nothing takes them the other way.
+        let mut state = source.state.lock().unwrap();
+        loop {
+            self.set_lower(state.0);
+            if let Some(result) = state.1.clone() {
+                drop(state);
+                if let Ok(cut) = result {
+                    before(cut);
+                }
+                self.set(result);
+                return;
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                drop(state);
+                self.set(Err("the count pass placed no cut in time".into()));
+                return;
+            }
+            state = source.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+}
+
+/// Sets a [`LateCut`] that is still unset when dropped: a count pass that
+/// panics or returns without a cut fails its range at once rather than at
+/// the range's deadline.
+pub(in crate::block_whir) struct SetOnDrop<'a>(pub &'a LateCut);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(Err("the count pass ended without a cut".into()));
     }
 }
 
@@ -149,7 +199,7 @@ impl<'a> Job<'a> {
     /// The end to compare window `window` with.
     pub fn end_at(&self, window: usize) -> Result<usize, Error> {
         match &self.late {
-            Some((super::cut::LateSide::End, late)) => late.at(window),
+            Some((super::cut::LateSide::End, late)) => late.at(window, self.clock),
             _ => Ok(self.end),
         }
     }
@@ -157,7 +207,7 @@ impl<'a> Job<'a> {
     /// The start to compare window `window` with.
     pub fn first_at(&self, window: usize) -> Result<usize, Error> {
         match &self.late {
-            Some((super::cut::LateSide::Start, late)) => late.at(window),
+            Some((super::cut::LateSide::Start, late)) => late.at(window, self.clock),
             _ => Ok(self.first),
         }
     }
