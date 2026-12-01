@@ -201,7 +201,11 @@ pub(super) fn held_by(
                 w.keep_logs(Arc::new(windows[from].to_vec()));
             }
             for w in walked {
-                jobs.extend(accumulator.absorb(w));
+                jobs.extend(
+                    accumulator
+                        .absorb(w)
+                        .expect("a window under the field-call caps"),
+                );
             }
             logs[cut..].to_vec()
         }
@@ -228,7 +232,11 @@ pub(super) fn held_by(
                     }
                 });
                 super::parallel::walk_windows(&mut builder, rx, walkers, |accumulator, w, _| {
-                    jobs.extend(accumulator.absorb(w));
+                    jobs.extend(
+                        accumulator
+                            .absorb(w)
+                            .expect("a window under the field-call caps"),
+                    );
                     Ok(())
                 })
             })
@@ -466,6 +474,7 @@ fn a_row_family_asked_alone_is_the_only_one_held() {
                 chunks.extend(
                     accumulator
                         .absorb(walked)
+                        .expect("a window under the field-call caps")
                         .into_iter()
                         .map(|job| unheld(job.generate()).0),
                 );
@@ -815,7 +824,9 @@ fn a_chunk_held_as_records_has_a_rank_unless_records_are_kept() {
                 let body = logs.len() - 1;
                 for w in logs[..body - body % 32].chunks(32) {
                     let walked = walker.walk_owned(w.to_vec()).expect("a window");
-                    let (jobs, added) = accumulator.absorb_counted(walked);
+                    let (jobs, added) = accumulator
+                        .absorb_counted(walked)
+                        .expect("a window under the field-call caps");
                     recorder.window(added, &jobs);
                     handed.extend(jobs.iter().map(|j| (j.table, j.index, j.is_records())));
                 }
@@ -893,7 +904,10 @@ fn a_chunk_dropped_as_records_is_rebuilt_as_them() {
             let (mut walker, mut accumulator) = builder.split();
             for w in logs[..cut].chunks(window) {
                 let walked = walker.walk_owned(w.to_vec()).expect("a window");
-                for job in accumulator.absorb(walked) {
+                for job in accumulator
+                    .absorb(walked)
+                    .expect("a window under the field-call caps")
+                {
                     let (table, index) = (job.table, job.index);
                     if let Some(records) = job.generate().trace.take_records_main() {
                         held.insert((table, index), records);
@@ -1035,7 +1049,10 @@ fn an_in_row_cpu_chunk_dropped_as_records_is_rebuilt_as_them() {
             let (mut walker, mut accumulator) = builder.split();
             for w in logs[..cut].chunks(window) {
                 let walked = walker.walk_owned(w.to_vec()).expect("a window");
-                for job in accumulator.absorb(walked) {
+                for job in accumulator
+                    .absorb(walked)
+                    .expect("a window under the field-call caps")
+                {
                     let (table, index) = (job.table, job.index);
                     if let Some(records) = job.generate().trace.take_records_main() {
                         assert_eq!(table, StreamTable::Cpu, "{name}: CPU alone is held");

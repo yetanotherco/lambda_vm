@@ -149,6 +149,7 @@ fn walked_from_entries_with(
             chunks.extend(
                 accumulator
                     .absorb(walked)
+                    .expect("a window under the field-call caps")
                     .into_iter()
                     .map(ChunkJob::generate),
             );
@@ -802,6 +803,7 @@ fn walked_on_threads_as(
             chunks.extend(
                 accumulator
                     .absorb(walked)
+                    .expect("a window under the field-call caps")
                     .into_iter()
                     .map(ChunkJob::generate),
             );

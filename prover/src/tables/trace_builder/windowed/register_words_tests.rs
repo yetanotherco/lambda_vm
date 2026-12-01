@@ -123,7 +123,7 @@ fn built(
             }
         });
         super::parallel::walk_windows_from_history(&mut builder, rx, walkers, 0, |a, w, _| {
-            jobs.extend(a.absorb(w));
+            jobs.extend(a.absorb(w).expect("a window under the field-call caps"));
             Ok(())
         })
     })
@@ -387,7 +387,7 @@ fn memw_r_chunks(
             }
         });
         super::parallel::walk_windows_from_history(&mut builder, rx, 4, 0, |a, w, _| {
-            for job in a.absorb(w) {
+            for job in a.absorb(w).expect("a window under the field-call caps") {
                 if job.table == StreamTable::MemwRegister && job.is_records() {
                     let mut chunk = job.generate();
                     held.extend(chunk.trace.take_records_main());
@@ -523,7 +523,7 @@ fn finish_of(
             }
         });
         super::parallel::walk_windows_from_history(&mut builder, rx, 2, 0, |a, w, _| {
-            jobs.extend(a.absorb(w));
+            jobs.extend(a.absorb(w).expect("a window under the field-call caps"));
             Ok(())
         })
     })

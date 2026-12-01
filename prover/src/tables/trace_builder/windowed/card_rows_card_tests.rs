@@ -340,7 +340,10 @@ fn history_chunks_as(
         });
         let mut absorbed = 0usize;
         walk_windows_from_history(&mut builder, rx, 2, 0, |accumulator, walked, _| {
-            for job in accumulator.absorb(walked) {
+            for job in accumulator
+                .absorb(walked)
+                .expect("a window under the field-call caps")
+            {
                 let (table, index) = (job.table, job.index);
                 if !job.is_records() {
                     continue;

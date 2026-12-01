@@ -379,6 +379,7 @@ fn walked_from_history_with(
                 chunks.extend(
                     accumulator
                         .absorb(walked)
+                        .expect("a window under the field-call caps")
                         .into_iter()
                         .map(ChunkJob::generate),
                 );

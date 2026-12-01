@@ -132,7 +132,11 @@ fn built_in(
             for w in logs[..cut].chunks(window) {
                 let walked = walker.walk_owned(w.to_vec()).expect("a window");
                 without += usize::from(walked.cpu_ops.is_empty() && walked.cycles > 0);
-                jobs.extend(accumulator.absorb(walked));
+                jobs.extend(
+                    accumulator
+                        .absorb(walked)
+                        .expect("a window under the field-call caps"),
+                );
             }
             logs[cut..].to_vec()
         }
@@ -159,7 +163,11 @@ fn built_in(
                 });
                 super::parallel::walk_windows(&mut builder, rx, walkers, |accumulator, w, _| {
                     without += usize::from(w.cpu_ops.is_empty() && w.cycles > 0);
-                    jobs.extend(accumulator.absorb(w));
+                    jobs.extend(
+                        accumulator
+                            .absorb(w)
+                            .expect("a window under the field-call caps"),
+                    );
                     Ok(())
                 })
             })
@@ -207,7 +215,11 @@ fn built_in(
                     recheck,
                     |accumulator, w, _| {
                         without += usize::from(w.cpu_ops.is_empty() && w.cycles > 0);
-                        jobs.extend(accumulator.absorb(w));
+                        jobs.extend(
+                            accumulator
+                                .absorb(w)
+                                .expect("a window under the field-call caps"),
+                        );
                         Ok(())
                     },
                 )

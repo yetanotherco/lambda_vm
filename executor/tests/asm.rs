@@ -977,7 +977,8 @@ fn test_run_epochs_splits_execution_into_n_cycle_epochs() {
 
 /// A raw FP381 inversion of `p` (zero modulo `p`): the executor refuses the
 /// call with `InverseOfZero` and the run stops there, before the result is
-/// written and before the halt.
+/// written and before the halt: all six words of the destination keep their
+/// sentinel 7.
 #[test]
 fn test_fp381_inverse_of_zero_stops_the_run() {
     use executor::fp381::FieldRefusal;
@@ -999,4 +1000,13 @@ fn test_fp381_inverse_of_zero_stops_the_run() {
         ),
         "expected FieldCall(InverseOfZero), got {err:?}"
     );
+    // a0 still holds D's address (`d_val`, six words of 7).
+    let d = executor.registers().read(10).expect("x10");
+    for i in 0..6 {
+        let word = executor
+            .memory()
+            .load_doubleword(d + 8 * i)
+            .expect("D's word");
+        assert_eq!(word, 7, "D[{i}] kept its sentinel");
+    }
 }

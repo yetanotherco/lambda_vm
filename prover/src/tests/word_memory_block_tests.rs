@@ -2166,6 +2166,188 @@ fn a_field_call_kind_over_its_cap_is_refused_as_the_windows_arrive() {
     }
 }
 
+/// The builder of [`word_build_rows`] under the word format, its field calls
+/// capped at 2 tables of 2 rows a kind (4 calls); `in_place` streams the
+/// word tables, drops the streamed ops and hands the word chunks out as their
+/// windows' parts.
+fn field_capped_builder(
+    program: &executor::elf::Elf,
+    in_place: bool,
+) -> crate::tables::trace_builder::WindowedTraceBuilder<'_> {
+    use crate::tables::trace_builder::WindowedTraceBuilder;
+    let words = format(MemoryFormat::Words);
+    let builder = WindowedTraceBuilder::new(program, &[], &MaxRowsConfig::small())
+        .and_then(|b| b.register_format(words.registers))
+        .and_then(|b| b.memw_aligned_order(words.memw_aligned))
+        .map(|b| b.keccak_rnd_form(words.keccak_rnd))
+        .map(|b| b.ecdas_form(words.ecdas))
+        .and_then(|b| b.memory_format(words.memory))
+        .and_then(|b| b.page_run_log2(words.page_run_log2))
+        .expect("the builder")
+        .field_call_cap(2, 2);
+    if in_place {
+        builder
+            .drop_streamed_ops()
+            .and_then(|b| b.stream_word_tables())
+            .and_then(|b| b.word_chunks_in_place())
+            .expect("the builder in place")
+    } else {
+        builder
+    }
+}
+
+/// `test_fp381_calls`'s run, and the field calls a kind (in
+/// [`executor::fp381::Field::ALL`] order) each of its ECALLs makes.
+fn fp381_calls_run() -> (
+    executor::elf::Elf,
+    Vec<executor::vm::logs::Log>,
+    Vec<Option<usize>>,
+) {
+    use executor::fp381::Field;
+    use executor::vm::instruction::decoding::Instruction;
+    let elf = asm_elf_bytes("test_fp381_calls");
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let run = executor::vm::execution::Executor::new(&program, vec![])
+        .expect("the executor")
+        .run()
+        .expect("the run");
+    let kinds = run
+        .logs
+        .iter()
+        .map(|log| {
+            let ecall = matches!(
+                run.instructions.get(&log.current_pc),
+                Some(Instruction::EcallEbreak)
+            );
+            Field::ALL
+                .iter()
+                .position(|field| ecall && log.src1_val == field.syscall_number())
+        })
+        .collect();
+    (program, run.logs, kinds)
+}
+
+/// ★ The window whose field calls take a kind over its cap refuses itself:
+/// pushed window by window (8 cycles each) under a cap of 2 tables of 2 rows
+/// a kind, `test_fp381_calls` hands out every window before the one holding
+/// its fifth FP381 call (counted here from the run's ECALLs), that window's
+/// own push returns exactly `FP381 count is 3 — a block takes at most 2`
+/// long before the last window, and every later push returns it again,
+/// including the windows that would fit under the cap on their own (the
+/// refusal is latched); whichever way the word chunks leave.
+#[test]
+fn the_window_that_takes_a_field_call_kind_over_its_cap_refuses_itself() {
+    use executor::fp381::Field;
+    const WANT: &str = "FP381 count is 3 — a block takes at most 2";
+    let (program, logs, kinds) = fp381_calls_run();
+    let window = 8;
+    let body = logs.len() - 1;
+    let cut = body - body % window;
+    let windows: Vec<_> = (0..cut).step_by(window).collect();
+    // The first window whose calls take a kind's running count past 4.
+    let mut running = [0usize; Field::ALL.len()];
+    let crossing = windows
+        .iter()
+        .position(|&start| {
+            for kind in kinds[start..start + window].iter().flatten() {
+                running[*kind] += 1;
+            }
+            running.iter().any(|&calls| calls > 4)
+        })
+        .expect("a kind crosses its cap before the last window");
+    assert_eq!(
+        running[Field::Fp.index()],
+        5,
+        "FP381 crosses, by one call: {running:?}"
+    );
+    assert!(
+        crossing + 2 < windows.len(),
+        "windows walked after the crossing: {crossing} of {}",
+        windows.len()
+    );
+    // The windows after it that a budget without the latch would hand out:
+    // each kind's calls kept so far, plus the window's, within the cap (a kind
+    // over it has its window's calls dropped, as the budget drops them).
+    let mut kept = [0usize; Field::ALL.len()];
+    let mut unlatched = 0;
+    for (i, &start) in windows.iter().enumerate() {
+        let mut calls = [0usize; Field::ALL.len()];
+        for kind in kinds[start..start + window].iter().flatten() {
+            calls[*kind] += 1;
+        }
+        let mut over = false;
+        for (kept, calls) in kept.iter_mut().zip(calls) {
+            if *kept + calls > 4 {
+                over = true;
+            } else {
+                *kept += calls;
+            }
+        }
+        unlatched += usize::from(i > crossing && !over);
+    }
+    assert!(
+        unlatched > 0,
+        "a window after the crossing only the latch refuses"
+    );
+    for in_place in [false, true] {
+        let mut builder = field_capped_builder(&program, in_place);
+        for (i, &start) in windows.iter().enumerate() {
+            let pushed = builder.push_jobs(&logs[start..start + window]);
+            match (i < crossing, pushed) {
+                (true, Ok(_)) => {}
+                (true, Err(e)) => panic!("in place {in_place}: window {i} under the cap: {e:?}"),
+                (false, Err(crate::Error::InvalidTableCounts(why))) => {
+                    assert_eq!(why, WANT, "in place {in_place}: window {i}")
+                }
+                (false, Err(e)) => panic!("in place {in_place}: window {i}: {e:?}"),
+                (false, Ok(_)) => {
+                    panic!("in place {in_place}: window {i} handed out after the crossing")
+                }
+            }
+        }
+    }
+}
+
+/// ★ A kind that crosses its cap in the last window alone is refused by the
+/// finish with the same message: under a cap of 2 tables of 2 rows a kind,
+/// `test_fp381_calls` pushed in windows of 8 cycles up to the window holding
+/// its fifth FP381 call hands every window out, and the finish, whose window
+/// holds that call and the rest of the run, returns exactly
+/// `FP381 count is 3 — a block takes at most 2`; whichever way the word
+/// chunks leave.
+#[test]
+fn a_field_call_kind_over_its_cap_in_the_last_window_is_refused_by_the_finish() {
+    const WANT: &str = "FP381 count is 3 — a block takes at most 2";
+    let (program, logs, kinds) = fp381_calls_run();
+    let window = 8;
+    let fifth = kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, kind)| **kind == Some(executor::fp381::Field::Fp.index()))
+        .nth(4)
+        .map(|(at, _)| at)
+        .expect("a fifth FP381 call");
+    let cut = fifth - fifth % window;
+    assert!(cut > 0, "windows pushed before the last");
+    let under: usize = kinds[..cut].iter().filter(|kind| kind.is_some()).count();
+    assert!(under > 0, "field calls in the pushed windows");
+    for in_place in [false, true] {
+        let mut builder = field_capped_builder(&program, in_place);
+        for (i, w) in logs[..cut].chunks(window).enumerate() {
+            if let Err(e) = builder.push_jobs(w) {
+                panic!("in place {in_place}: window {i} under the cap: {e:?}");
+            }
+        }
+        match builder.finish(&logs[cut..]) {
+            Err(crate::Error::InvalidTableCounts(why)) => {
+                assert_eq!(why, WANT, "in place {in_place}")
+            }
+            Err(e) => panic!("in place {in_place}: {e:?}"),
+            Ok(_) => panic!("in place {in_place}: the finish took a kind over its cap"),
+        }
+    }
+}
+
 /// ★ A block that made a field call and states no table for it is refused by
 /// the bus balance alone (the CPU's call, the words' messages and the
 /// register reads then have no counterpart), for any one kind left out; with

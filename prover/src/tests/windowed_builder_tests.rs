@@ -97,6 +97,7 @@ fn windowed_split(program: &Elf, logs: &[Log], max_rows: &MaxRowsConfig, window:
                 chunks.extend(
                     accumulator
                         .absorb(walked)
+                        .expect("a window under the field-call caps")
                         .into_iter()
                         .map(|job| job.generate()),
                 );
@@ -808,6 +809,7 @@ fn windowed_streaming(
             chunks.extend(
                 accumulator
                     .absorb(walked)
+                    .expect("a window under the field-call caps")
                     .into_iter()
                     .map(|job| job.generate()),
             );
@@ -1133,6 +1135,7 @@ fn windowed_counted(
             chunks.extend(
                 accumulator
                     .absorb(walked)
+                    .expect("a window under the field-call caps")
                     .into_iter()
                     .map(|job| job.generate()),
             );
@@ -1289,7 +1292,10 @@ fn the_handout_stamps_count_each_tables_chunks_and_copies() {
         for w in logs[..cut].chunks(window) {
             let (mut walker, mut accumulator) = builder.split();
             let walked = walker.walk(w).expect("a window");
-            for job in accumulator.absorb(walked) {
+            for job in accumulator
+                .absorb(walked)
+                .expect("a window under the field-call caps")
+            {
                 handed[job.table.position()] += 1;
                 chunks.push(job.generate());
             }
@@ -1495,7 +1501,10 @@ fn the_windowed_build_of_a_real_block_is_the_whole_run_build_every_time() {
                             .collect::<Vec<_>>()
                     });
                     for walked in wrx {
-                        for job in accumulator.absorb(walked) {
+                        for job in accumulator
+                            .absorb(walked)
+                            .expect("a window under the field-call caps")
+                        {
                             jtx.send(job).expect("generator");
                         }
                     }

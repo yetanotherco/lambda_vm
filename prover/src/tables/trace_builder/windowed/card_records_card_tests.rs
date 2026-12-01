@@ -118,7 +118,10 @@ pub(super) fn for_each_records_chunk(
         // The run's last window is the finish's.
         if let Some(previous) = ahead.replace(logs.to_vec()) {
             let w = walker.walk_owned(previous).expect("a window");
-            for job in accumulator.absorb(w) {
+            for job in accumulator
+                .absorb(w)
+                .expect("a window under the field-call caps")
+            {
                 let (table, index) = (job.table, job.index);
                 if walked < from || !job.is_records() {
                     continue;
@@ -729,7 +732,10 @@ fn the_card_fills_a_real_blocks_row_family_chunks_as_the_host_does() {
     while let Some(logs) = executor.resume_with_limit(window).expect("the run") {
         if let Some(previous) = ahead.replace(logs.to_vec()) {
             let w = walker.walk_owned(previous).expect("a window");
-            for job in accumulator.absorb(w) {
+            for job in accumulator
+                .absorb(w)
+                .expect("a window under the field-call caps")
+            {
                 let (table, index) = (job.table, job.index);
                 let at = match table {
                     StreamTable::MemwAligned => 0,
@@ -840,7 +846,10 @@ fn fused_chunks(
         // The run's last window is the finish's.
         if let Some(previous) = ahead.replace(logs.to_vec()) {
             let w = walker.walk_owned(previous).expect("a window");
-            for job in accumulator.absorb(w) {
+            for job in accumulator
+                .absorb(w)
+                .expect("a window under the field-call caps")
+            {
                 out.push((job.table, job.index, job.generate()));
             }
         }
@@ -981,11 +990,15 @@ fn the_card_fills_a_real_fused_blocks_chunks_as_the_host_builds_them() {
                         .walk_owned(Arc::clone(&logs))
                         .expect("a window"),
                 )
+                .expect("a window under the field-call caps")
                 .into_iter()
                 .filter(|job| matches!(job.table, StreamTable::MemLoad | StreamTable::MemStore))
                 .map(|job| (job.table, job.index, job.generate()))
                 .collect();
-            for job in held_acc.absorb(held_walker.walk_owned(logs).expect("a window")) {
+            let held_jobs = held_acc
+                .absorb(held_walker.walk_owned(logs).expect("a window"))
+                .expect("a window under the field-call caps");
+            for job in held_jobs {
                 let f = match job.table {
                     StreamTable::MemLoad => 0,
                     StreamTable::MemStore => 1,

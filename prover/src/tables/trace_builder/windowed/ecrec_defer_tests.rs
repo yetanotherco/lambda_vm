@@ -429,6 +429,7 @@ fn deferred_build_with(
         chunks.extend(
             accumulator
                 .absorb(walked)
+                .expect("a window under the field-call caps")
                 .into_iter()
                 .map(|job| job.generate()),
         );

@@ -980,9 +980,7 @@ impl<'a> WindowedTraceBuilder<'a> {
         } else {
             walker.walk(logs)?
         };
-        let jobs = accumulator.absorb(walked);
-        accumulator.refusal()?;
-        Ok(jobs)
+        accumulator.absorb(walked)
     }
 
     /// Cut KECCAK_RND into tables of `rows` rows — the split a block proof makes
@@ -3291,12 +3289,9 @@ impl Accumulator<'_> {
             + self.counted.heap_bytes()
     }
 
-    /// [`Self::absorb`], and the ops `window` added to each streamed table's
-    /// list, in [`StreamTable::ALL`] order without KECCAK_RND (the MEMW-derived
-    /// LT ops of [`WindowedTraceBuilder::stream_memw_lt`] aside): CPU, MEMW_R,
-    /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE, MEM_LOAD, MEM_STORE.
     /// The run's refusal so far: a field-call kind whose absorbed windows
-    /// took it over its cap ([`FieldCallBudget`]). The caller stops the run.
+    /// took it over its cap ([`FieldCallBudget`]). [`Self::absorb`] returns
+    /// it as it comes, and every later absorb returns it again.
     pub fn refusal(&self) -> Result<(), Error> {
         match &self.field_budget.refusal {
             Some(why) => Err(Error::InvalidTableCounts(why.clone())),
@@ -3304,7 +3299,14 @@ impl Accumulator<'_> {
         }
     }
 
-    pub fn absorb_counted(&mut self, window: WalkedWindow) -> (Vec<ChunkJob>, [usize; 10]) {
+    /// [`Self::absorb`], and the ops `window` added to each streamed table's
+    /// list, in [`StreamTable::ALL`] order without KECCAK_RND (the MEMW-derived
+    /// LT ops of [`WindowedTraceBuilder::stream_memw_lt`] aside): CPU, MEMW_R,
+    /// MEMW_A, MEMW, LOAD, LT, SHIFT, STORE, MEM_LOAD, MEM_STORE.
+    pub fn absorb_counted(
+        &mut self,
+        window: WalkedWindow,
+    ) -> Result<(Vec<ChunkJob>, [usize; 10]), Error> {
         let walk = &window.walk;
         let mut added = [
             window.cycles,
@@ -3319,7 +3321,7 @@ impl Accumulator<'_> {
             walk.mem_store_rows.len(),
         ];
         let stores_before = self.segments.store_ops.len();
-        let jobs = self.absorb(window);
+        let jobs = self.absorb(window)?;
         // STORE's segment loses the ops of the chunks cut from it when the
         // builder drops its streamed ops.
         let cut: usize = if self.kept.is_some() {
@@ -3331,14 +3333,21 @@ impl Accumulator<'_> {
             0
         };
         added[7] = self.segments.store_ops.len() + cut - stores_before;
-        (jobs, added)
+        Ok((jobs, added))
     }
 
     /// Routes a walked window, keeps it, and hands out the chunks the run's
     /// lists now complete. Windows must come in run order.
-    pub fn absorb(&mut self, mut window: WalkedWindow) -> Vec<ChunkJob> {
+    ///
+    /// A window whose field calls take a kind over its cap
+    /// ([`FieldCallBudget`]) is refused with the cap's message before it is
+    /// routed or counted, and so is every window after it: the refused run
+    /// goes no further.
+    pub fn absorb(&mut self, mut window: WalkedWindow) -> Result<Vec<ChunkJob>, Error> {
+        self.refusal()?;
         self.field_budget
             .take(&mut window.walk.word_rows.field_calls);
+        self.refusal()?;
         let t = std::time::Instant::now();
         keccak_rnd_arrivals::note(window.walk.keccak_ops.len());
         if self.stream_memw_lt {
@@ -3472,7 +3481,7 @@ impl Accumulator<'_> {
                 counter,
             );
             *self.handout_secs += t.elapsed().as_secs_f64();
-            jobs
+            Ok(jobs)
         } else {
             // And the second, MEMW_R.
             super::memw_register::collect_bitwise_from_memw_register(
@@ -3493,7 +3502,7 @@ impl Accumulator<'_> {
                 self.emitted,
             );
             *self.handout_secs += t.elapsed().as_secs_f64();
-            jobs
+            Ok(jobs)
         }
     }
 }

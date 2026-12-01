@@ -88,6 +88,7 @@ fn made_build(
             chunks.extend(
                 accumulator
                     .absorb(walked)
+                    .expect("a window under the field-call caps")
                     .into_iter()
                     .map(|job| job.generate()),
             );
@@ -241,6 +242,7 @@ fn merged_build(
         chunks.extend(
             accumulator
                 .absorb(walked)
+                .expect("a window under the field-call caps")
                 .into_iter()
                 .map(|job| job.generate()),
         );

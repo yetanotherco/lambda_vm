@@ -310,7 +310,10 @@ fn a_fused_chunk_dropped_as_its_rows_is_rebuilt_as_them() {
             let (mut walker, mut accumulator) = builder.split();
             for w in logs[..cut].chunks(window) {
                 let walked = walker.walk_owned(w.to_vec()).expect("a window");
-                for job in accumulator.absorb(walked) {
+                for job in accumulator
+                    .absorb(walked)
+                    .expect("a window under the field-call caps")
+                {
                     let (table, index) = (job.table, job.index);
                     if let Some(records) = job.generate().trace.take_records_main() {
                         held.insert((table, index), records);

@@ -700,7 +700,11 @@ pub(super) fn built_with_memory(
             }
         });
         walk_windows_from_history(&mut builder, rx, walkers, 0, |accumulator, walked, _| {
-            jobs.extend(accumulator.absorb(walked));
+            jobs.extend(
+                accumulator
+                    .absorb(walked)
+                    .expect("a window under the field-call caps"),
+            );
             Ok(())
         })
     })

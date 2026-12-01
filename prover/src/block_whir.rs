@@ -10911,16 +10911,15 @@ fn prove_streamed(
                                     Relaxed,
                                 );
                             }
+                            // A field-call kind over its cap stops the run here.
                             let jobs = match recorder {
                                 Some(recorder) => {
-                                    let (jobs, added) = accumulator.absorb_counted(walked);
+                                    let (jobs, added) = accumulator.absorb_counted(walked)?;
                                     recorder.window(added, &jobs);
                                     jobs
                                 }
-                                None => accumulator.absorb(walked),
+                                None => accumulator.absorb(walked)?,
                             };
-                            // A field-call kind over its cap stops the run here.
-                            accumulator.refusal()?;
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {
@@ -11009,16 +11008,15 @@ fn prove_streamed(
                             }
                             // A recorder notes each chunk before it goes, so the
                             // layout's digest finds its recipe.
+                            // A field-call kind over its cap stops the run here.
                             let jobs = match recorder {
                                 Some(recorder) => {
-                                    let (jobs, added) = accumulator.absorb_counted(walked);
+                                    let (jobs, added) = accumulator.absorb_counted(walked)?;
                                     recorder.window(added, &jobs);
                                     jobs
                                 }
-                                None => accumulator.absorb(walked),
+                                None => accumulator.absorb(walked)?,
                             };
-                            // A field-call kind over its cap stops the run here.
-                            accumulator.refusal()?;
                             for job in jobs {
                                 streamed += 1;
                                 if let Some(ledger) = ledger {

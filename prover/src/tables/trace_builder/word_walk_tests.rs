@@ -909,6 +909,7 @@ fn word_record_build_with(
                 chunks.extend(
                     accumulator
                         .absorb(walked)
+                        .expect("a window under the field-call caps")
                         .into_iter()
                         .map(ChunkJob::generate),
                 );
@@ -1561,7 +1562,10 @@ fn word_stream_build(
             }
         });
         walk_windows_from_history(&mut builder, rx, walkers, 0, |accumulator, walked, _| {
-            for job in accumulator.absorb(walked) {
+            for job in accumulator
+                .absorb(walked)
+                .expect("a window under the field-call caps")
+            {
                 let mut chunk = job.generate();
                 // A chunk held as records: their digest, then the host's
                 // fill of them (the card's fill, on the host).

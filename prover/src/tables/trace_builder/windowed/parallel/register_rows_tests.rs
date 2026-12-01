@@ -65,7 +65,10 @@ fn walked(program: &Elf, max_rows: &MaxRowsConfig, window: usize) -> Walked {
             }
         });
         walk_windows_from_history(&mut builder, rx, 2, 0, |accumulator, walked, _| {
-            for job in accumulator.absorb(walked) {
+            for job in accumulator
+                .absorb(walked)
+                .expect("a window under the field-call caps")
+            {
                 if job.table == StreamTable::MemwRegister && job.is_records() {
                     let mut chunk = job.generate();
                     chunks.extend(chunk.trace.take_records_main());

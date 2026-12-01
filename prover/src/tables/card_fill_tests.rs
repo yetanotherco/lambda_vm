@@ -493,7 +493,10 @@ fn real_chunks(elf: &[u8]) -> RealChunks {
             logs.extend_from_slice(window_logs);
         }
         let walked = walker.walk(window_logs).expect("the walk");
-        for job in accumulator.absorb(walked) {
+        for job in accumulator
+            .absorb(walked)
+            .expect("a window under the field-call caps")
+        {
             match job.table {
                 StreamTable::Cpu if job.index == REAL_CPU_CHUNK => cpu = Some(job),
                 StreamTable::MemwRegister if w >= REAL_FIRST_WINDOW && memw_r.is_none() => {
