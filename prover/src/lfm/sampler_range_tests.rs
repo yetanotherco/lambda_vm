@@ -335,14 +335,14 @@ fn a_forged_quotient_at_nonzero_is_refused_by_the_division_constraint() {
     run(true).unwrap_or_else(|e| panic!("with it dropped the forgery is accepted: {e}"));
 }
 
-/// ★ MUTATION: the gadget rests on `LFM_BALU`'s division constraint. Candidate
-/// 0 is `p + 5` (out of range) and candidate 1 is `9`; the forged witness
-/// writes `q = 0` in candidate 0's second gadget (`w = lo = 6 ≠ 0`), so the
-/// selection takes candidate 0 as in range, and writes any quotient in the
-/// assert's `6 / 0`. The proof then claims `p + 5 mod p = 5` where the host
-/// draws `9`. Refused; with the division constraint dropped it verifies.
+/// ★ MUTATION: forge both the range gadget's quotient and the selected
+/// candidate's canonicality assertion. Writing `q = 0` in the second gadget
+/// makes the selection take `p + 5` and publish `5` where the host draws `9`.
+/// The canonicality assertion's `6 / 0` also violates the division constraint,
+/// so it independently refuses the selection. Disabling the constraint for
+/// both rows lets the forged proof verify.
 #[test]
-fn the_division_constraint_is_what_refuses_an_out_of_range_candidate_taken_in_range() {
+fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
     let _fast = test_format::set(Some(2));
     let program = selection_program();
     let divisions = division_cells(&program);
@@ -367,7 +367,7 @@ fn the_division_constraint_is_what_refuses_an_out_of_range_candidate_taken_in_ra
     };
     assert!(
         run(false).is_err(),
-        "the division constraint refuses an out-of-range candidate taken in range"
+        "the forged range gadget and canonicality assertion violate division"
     );
     run(true).unwrap_or_else(|e| panic!("with it dropped the forgery is accepted: {e}"));
 }

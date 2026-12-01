@@ -1531,25 +1531,37 @@ fn level_pin(level: &super::levels::Level) -> String {
 }
 
 /// ★ LITERAL PINS: a small BLAKE3 block's two levels under the round form at
-/// shrink 3 (the benchmark's), derived on the host. Level 1, and level 2 with
-/// every last-level lever off, are the values printed at the head before the
-/// last level had a format of its own (both heads printed them equal); level
-/// 2 at the pinned last level (every lever on, the default) is its own
-/// value, pinned when the default was flipped.
+/// shrink 3 (the benchmark's), derived on the host, one set a security
+/// posture. Level 1 is the same with every last-level lever on (the default)
+/// and off; level 2 is pinned both ways.
 #[test]
 #[ignore = "derives a small BLAKE3 block's levels three ways; box tier, literal pins"]
 fn round_form_level_pins() {
     use super::last_level::LastLevel;
     use super::levels::{LevelStop, derive_levels, derive_levels_last};
-    const LEVEL_1: &str = "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, 39, \
-                           33, 29, 26] · id \
-                           b71ac280daebd66bd994de83902324d40502641e9035651a7123ca4214337469";
-    const LEVEL_2_OFF: &str = "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, \
-                               39, 33, 29, 26] · id \
-                               4e902bb869c8bbbf7d0e18a4d97eb0603540907ab1d366f77bb5ea50d6f3231e";
-    const LEVEL_2_PINNED: &str = "fold word 0x8000fb9180070004 · Q 229 · rounds at 27 [229, 114, 76, \
-                                  57, 46, 39, 33] · id \
-                                  7216f38da29382f478f6fa839638fde64f62632f1c9915a5acf937cc4692b183";
+    // Re-bless with two builds (production and `test-security`): the
+    // posture's query counts change every level.
+    const PRODUCTION: [&str; 3] = [
+        "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, 39, 33, 29, 26] · id \
+         9d4b916a9b89566c89739a682156d7f5f429bbb87611bbf786e6873e5ed9a596",
+        "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, 39, 33, 29, 26] · id \
+         fa5cfef110ee0bffa28d3b4adb5152b98ecd956e0b0723898596373908a82dc1",
+        "fold word 0x8000fb9180070004 · Q 229 · rounds at 27 [229, 114, 76, 57, 46, 39, 33] · id \
+         ecdc68560e4d952e77c76fa1f715a8c4230f6e3b164622febdb8428e0f9135ef",
+    ];
+    const TEST: [&str; 3] = [
+        "fold word 0x8041eb0120070006 · Q 55 · rounds at 27 [55, 14, 11, 10, 8, 7, 7] · id \
+         9414f076ad681cc8a530bbc569beb3a41f1c65cd4fe0a25cea9d3f45334d56b9",
+        "fold word 0x8041eb0120060006 · Q 54 · rounds at 26 [54, 14, 11, 9, 8, 7] · id \
+         183c5d3f28a288e578b14a9b2fa97d709741522e9f62c30b23524f02427db2ab",
+        "fold word 0x8000fb9120070004 · Q 55 · rounds at 26 [55, 28, 19, 14, 11, 10, 8] · id \
+         dc62806ce1c87349b829196325095c3b6cc4155df4555479016a708cbcf53eb5",
+    ];
+    let [level_1, level_2_off, level_2_pinned] = if crate::security_posture::TEST_POSTURE {
+        TEST
+    } else {
+        PRODUCTION
+    };
     let format = format(B3Rounds::WHIR3, WhirFolds::Uniform);
     let (elf, proof) = base("test_commit_4", &format);
     let plan = plan(&elf, &proof, &format);
@@ -1564,10 +1576,10 @@ fn round_form_level_pins() {
     .expect("the levels derive with every lever off");
     assert_eq!((pinned.len(), off.len()), (2, 2));
     let got = [
-        ("level 1", level_pin(&pinned[0]), LEVEL_1),
-        ("level 1, every lever off", level_pin(&off[0]), LEVEL_1),
-        ("level 2, every lever off", level_pin(&off[1]), LEVEL_2_OFF),
-        ("level 2, pinned", level_pin(&pinned[1]), LEVEL_2_PINNED),
+        ("level 1", level_pin(&pinned[0]), level_1),
+        ("level 1, every lever off", level_pin(&off[0]), level_1),
+        ("level 2, every lever off", level_pin(&off[1]), level_2_off),
+        ("level 2, pinned", level_pin(&pinned[1]), level_2_pinned),
     ];
     for (name, pin, _) in &got {
         println!("LEVEL PIN {name}: {pin}");

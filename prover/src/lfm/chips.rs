@@ -155,8 +155,10 @@ pub mod balu {
     #[derive(Clone, Copy, Debug, Default)]
     pub struct BaluConstraints {
         /// Test only: the multiplication `a·b − out` left out (a mutant).
+        #[cfg(test)]
         pub drop_mul: bool,
         /// Test only: the division `b·out − a` left out (a mutant).
+        #[cfg(test)]
         pub drop_div: bool,
     }
 
@@ -177,20 +179,26 @@ pub mod balu {
             // idx 1: sub — sel·(a − b − out)
             b.emit_base(1, sel(b, 1) * (a.clone() - bb.clone() - out.clone()));
             // idx 2: mul — sel·(a·b − out)
-            if self.drop_mul {
-                b.emit_base(2, out.clone() - out.clone());
+            let mul = sel(b, 2) * (a.clone() * bb.clone() - out.clone());
+            #[cfg(test)]
+            let mul = if self.drop_mul {
+                out.clone() - out.clone()
             } else {
-                b.emit_base(2, sel(b, 2) * (a.clone() * bb.clone() - out.clone()));
-            }
+                mul
+            };
+            b.emit_base(2, mul);
             // idx 3: div as reversed mul — sel·(b·out − a). With b = 0 this
             // forces a = 0 and leaves out free (the executor pins 0/0 = 1):
             // the assert-via-division mechanism, and the free quotient
             // `edsl::is_nonzero` multiplies back by zero.
-            if self.drop_div {
-                b.emit_base(3, out.clone() - out.clone());
+            let div = sel(b, 3) * (bb.clone() * out.clone() - a.clone());
+            #[cfg(test)]
+            let div = if self.drop_div {
+                out.clone() - out.clone()
             } else {
-                b.emit_base(3, sel(b, 3) * (bb.clone() * out.clone() - a.clone()));
-            }
+                div
+            };
+            b.emit_base(3, div);
             // idx 4: mul-add — sel·(a·b + c − out) (the Horner step)
             b.emit_base(4, sel(b, 4) * (a * bb + c - out));
             // idx 5: selector sum-boolean (belt; one-hot is the registrar's)
