@@ -53,6 +53,11 @@ pub(super) enum Kind {
     LeafArtifacts,
     CompactRangeCounts,
     LeafPiece,
+    /// In place of `Start`: the coordinator proves the block alone and the
+    /// worker's attempt ends (`tcp::ALONE`). A binary without this kind
+    /// refuses it by name ("unknown frame kind"), so a mixed pair fails
+    /// loudly and the wire version stays.
+    StandDown,
 }
 
 impl Kind {
@@ -81,6 +86,7 @@ impl Kind {
             LeafArtifacts,
             CompactRangeCounts,
             LeafPiece,
+            StandDown,
         ]
         .into_iter()
         .find(|&kind| kind as u16 == value)
@@ -99,7 +105,7 @@ impl Kind {
             Self::StreamClosed | Self::IndexBase => 8,
             Self::Result | Self::LeafPiece => 16 << 20,
             Self::Leaf => 64 << 20,
-            Self::CommittedAll | Self::OpenedAll | Self::Finish => 0,
+            Self::CommittedAll | Self::OpenedAll | Self::Finish | Self::StandDown => 0,
         }
     }
 }
@@ -570,6 +576,39 @@ mod tests {
         let mut mac = state.mac(&head, sequence);
         mac.inner.update(payload);
         [&head[..], &sequence, payload, &mac.finish()].concat()
+    }
+
+    /// `StandDown` reads back on a worker that takes it; a kind past the
+    /// last one this binary knows (what `StandDown` is to a binary without
+    /// it) is refused by name, not skipped.
+    #[test]
+    fn cluster_wire_takes_stand_down_and_refuses_an_unknown_kind_by_name() {
+        let attempt = [7; 16];
+        let (sender, receiver) = authenticated_pair();
+        sender
+            .write_frame(deadline(), Kind::StandDown, attempt, &[])
+            .unwrap();
+        let (got, kind, bytes) = receiver
+            .reader()
+            .receive(deadline(), None, &[Kind::Start, Kind::StandDown])
+            .unwrap();
+        assert_eq!((got, kind, bytes.len()), (attempt, Kind::StandDown, 0));
+        // A StandDown payload is refused: the kind carries no bytes.
+        assert!(header(Kind::StandDown, attempt, 1).is_err());
+
+        let unknown = Kind::StandDown as u16 + 1;
+        let error = Kind::parse(unknown).unwrap_err();
+        assert!(error.to_string().contains("unknown frame kind"), "{error}");
+        let (sender, receiver) = authenticated_pair();
+        let mut head = header(Kind::StandDown, attempt, 0).unwrap();
+        head[2..4].copy_from_slice(&unknown.to_be_bytes());
+        (&sender.stream).write_all(&head).unwrap();
+        sender.stream.shutdown(Shutdown::Write).unwrap();
+        let error = receiver
+            .reader()
+            .receive(deadline(), None, &[Kind::Start])
+            .unwrap_err();
+        assert!(error.to_string().contains("unknown frame kind"), "{error}");
     }
 
     #[test]

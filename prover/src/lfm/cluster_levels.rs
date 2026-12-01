@@ -2270,10 +2270,17 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     crate::base_only::refuse_recursion()?;
+    // `LAMBDA_VM_CLUSTER_ALONE`: a small block proved here alone, as one
+    // range, from the decision on, on the attempt's clock.
+    let alone = |clock: Clock| {
+        clock.mark("alone-prove-start");
+        prove_one_range(elf, input, &opts, &format, options, family, clock)
+    };
     let ((statement, map, proof, points, join_level), clock) = match cluster_tcp::prove_range_levels(
-        topology, elf, input, &opts, &format, options,
+        topology, elf, input, &opts, &format, options, alone,
     ) {
-        Ok(result) => result,
+        Ok(cluster_tcp::RangeRun::Levels(levels, clock)) => (levels, clock),
+        Ok(cluster_tcp::RangeRun::Alone(file)) => return Ok(file),
         Err(error) if topology.local_fallback() => {
             let cuts = topology.resolved_cuts(elf, input, options)?;
             let count = cluster_tcp::count_local_fallback();
@@ -2355,6 +2362,40 @@ pub fn prove_range_levels_reference(
     )?)
 }
 
+/// The block as one range, proved by this process: the one-leaf file of the
+/// range format, its stage clock `clock`.
+fn prove_one_range<'elf>(
+    elf: &'elf [u8],
+    input: &[u8],
+    opts: &ProofOptions,
+    format: &BlockFormat,
+    options: &BlockOptions,
+    family: WlfmFamily,
+    clock: Clock,
+) -> Result<UncheckedClusterFile<'elf>, String> {
+    let run = levels::prove_block_levels_with(
+        elf,
+        input,
+        opts,
+        format,
+        options,
+        family,
+        LevelStop::DEFAULT,
+        true,
+        true,
+        levels::Level1Binding::Prepared,
+        false,
+    )?;
+    UncheckedClusterFile::encode(
+        elf,
+        run.base_proof.statement().to_owned(),
+        &run.proofs[1],
+        ShipmentCheck::Range(None),
+        &[],
+        clock,
+    )
+}
+
 /// [`prove_range_levels_reference`] without its check, for a caller that
 /// checks the shipment itself with [`check_shipment`].
 pub fn prove_range_levels_reference_unchecked<'elf>(
@@ -2371,25 +2412,13 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     if cuts.is_empty() {
-        let run = levels::prove_block_levels_with(
+        return prove_one_range(
             elf,
             input,
             &opts,
             &format,
             options,
             family,
-            LevelStop::DEFAULT,
-            true,
-            true,
-            levels::Level1Binding::Prepared,
-            false,
-        )?;
-        return UncheckedClusterFile::encode(
-            elf,
-            run.base_proof.statement().to_owned(),
-            &run.proofs[1],
-            ShipmentCheck::Range(None),
-            &[],
             Clock::default(),
         );
     }

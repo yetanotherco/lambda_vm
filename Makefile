@@ -969,6 +969,12 @@ CLUSTER_PIECES_LATE_TESTS := a_leaf_proof_read_after_the_join_fill_is_checked_be
 CLUSTER_COUNTS_AT_FINISH_TESTS := counts_at_finish_tcp_matches_one_process_reference_and_refuses_a_late_count \
 	two_leaf_tcp_matches_one_process_reference \
 	four_leaf_tcp_matches_one_process_reference
+# A small block proved by the coordinator alone (the tests turn the word on
+# themselves), a larger one and a fixed cut list split as before, a refused
+# count pass splits at once; two runner runs proved alone.
+CLUSTER_ALONE_TESTS := alone_proves_a_small_block_alone_and_the_worker_stands_down \
+	alone_splits_a_block_over_its_threshold_at_the_rules_cut \
+	alone_never_stands_down_a_fixed_cut_list
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
@@ -1017,6 +1023,21 @@ test-cluster-cuda: compile-programs-asm
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	cat "$$output"; \
 	grep -Fq 'test result: ok. $(words $(CLUSTER_COUNTS_AT_FINISH_TESTS)) passed;' "$$output"; \
+	$(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_ALONE_TESTS)) \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. $(words $(CLUSTER_ALONE_TESTS)) passed;' "$$output"; \
+	env LV_CUT_PASS_REFUSES=1 $(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
+	    lfm::cluster_levels::tests::tcp::alone_with_a_refused_pass_splits_at_once \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. 1 passed;' "$$output"; \
+	env LAMBDA_VM_CLUSTER_ALONE=1 $(GPU_TEST_TIMEOUT) "$$runner" --ignored --exact --test-threads=1 \
+	    tests::tcp::alone_runs_match_the_one_range_reference \
+	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
+	cat "$$output"; \
+	grep -Fq 'test result: ok. 1 passed;' "$$output"; \
 	$(GPU_TEST_TIMEOUT) "$$binary" --ignored --exact --test-threads=1 \
 	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)) \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \

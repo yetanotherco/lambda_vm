@@ -1041,6 +1041,114 @@ impl Lower {
     }
 }
 
+/// The block size at or below which the coordinator proves the block alone
+/// under [`ALONE`](super::tcp::ALONE) ([`AloneRule`]), in windows. Read off the
+/// measured PUBLISHED times of this pair of machines (12-01, the stack of
+/// record): one machine 2.264 s at 11 windows, 8.890 s at 116; two machines at
+/// their best cut 2.658 s at 11, 7.568 s at 116. Interpolated between the two
+/// sizes, two machines gain on one by 1.716 s over 105 windows and break even
+/// at about 35 windows; 29 keeps a 0.1 s margin for the alone side. Nothing
+/// between 11 and 116 windows was measured: the threshold is a guess there,
+/// and `LAMBDA_VM_CLUSTER_ALONE_BELOW` overrides it.
+pub(crate) const ALONE_BELOW: usize = 29;
+
+/// What the coordinator does with a block under
+/// [`ALONE`](super::tcp::ALONE), decided from its count pass
+/// ([`place_late`]): two machines take a block of more than `below` windows
+/// (as soon as the pass has seen that many, whatever follows), one machine a
+/// block of at most `below` (once the pass ends). A pass that refuses
+/// decides "split" at once. One decision, read by the coordinator's own
+/// thread and by each worker's start-up ([`AloneRule::wait`]).
+pub(in crate::block_whir) struct AloneRule {
+    below: usize,
+    state: std::sync::Mutex<(usize, Option<Decided>)>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Decided {
+    /// Two machines; `windows` seen when it was decided.
+    Split { windows: usize },
+    /// One machine; the block's `windows`.
+    Alone { windows: usize },
+    /// The attempt failed before a decision.
+    Failed,
+}
+
+impl AloneRule {
+    pub fn new(below: usize) -> Self {
+        Self {
+            below,
+            state: std::sync::Mutex::new((0, None)),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn below(&self) -> usize {
+        self.below
+    }
+
+    fn decide(&self, decided: Decided) {
+        let mut state = self.state.lock().unwrap();
+        state.1.get_or_insert(decided);
+        self.changed.notify_all();
+    }
+
+    /// The pass has counted `windows` windows so far.
+    fn seen(&self, windows: usize) {
+        self.state.lock().unwrap().0 = windows;
+        if windows > self.below {
+            self.decide(Decided::Split { windows });
+        }
+    }
+
+    /// The pass counted the whole block, `windows` windows.
+    fn ended(&self, windows: usize) {
+        self.decide(if windows <= self.below {
+            Decided::Alone { windows }
+        } else {
+            Decided::Split { windows }
+        });
+    }
+
+    /// The pass refused, or ended without a count: two machines, at once.
+    pub fn refused(&self) {
+        let windows = self.state.lock().unwrap().0;
+        self.decide(Decided::Split { windows });
+    }
+
+    /// The attempt failed before the pass decided.
+    pub fn failed(&self) {
+        self.decide(Decided::Failed);
+    }
+
+    /// The decision, once made; [`Decided::Failed`] past `deadline`.
+    pub fn wait(&self, deadline: Instant) -> Decided {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(decided) = state.1 {
+                return decided;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Decided::Failed;
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+}
+
+/// Decides "split" when dropped, unless already decided: the coordinator's
+/// count pass holds one, so a pass that panics never leaves the start-up
+/// waiting.
+pub(in crate::block_whir) struct RefuseOnDrop<'a>(pub &'a AloneRule);
+
+impl Drop for RefuseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.refused();
+    }
+}
+
 /// [`rule_cuts`] for a range that runs before its cut is known
 /// ([`super::range::LateCut`]): the bound as the pass goes, then the cut that
 /// range waits for (`side`), after `before` has seen it. Returns every cut.
@@ -1054,6 +1162,7 @@ pub(super) fn place_late(
     late: &super::range::LateCut,
     rule: &CutRule,
     stack: Stack,
+    alone: Option<&AloneRule>,
     before: impl FnOnce(usize),
 ) -> Result<Vec<usize>, Error> {
     let t = Instant::now();
@@ -1061,6 +1170,9 @@ pub(super) fn place_late(
     let mut lower = Lower::new();
     let mut staged = LowerStaged::new();
     let counts = count(program, input, window, |counts| {
+        if let Some(alone) = alone {
+            alone.seen(counts.windows());
+        }
         let bound = match &placement {
             Placement::Sum(w) => lower.advance(counts, window, workers, w),
             Placement::Staged(m) => staged.advance(counts, window, workers, m),
@@ -1077,6 +1189,12 @@ pub(super) fn place_late(
         };
         late.set_lower(bound);
     });
+    if let Some(alone) = alone {
+        match &counts {
+            Ok(counts) => alone.ended(counts.windows()),
+            Err(_) => alone.refused(),
+        }
+    }
     let placed = match counts {
         Ok(counts) => Ok(placed_cuts(
             &counts,

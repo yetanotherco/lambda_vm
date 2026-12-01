@@ -2878,6 +2878,122 @@ mod tcp {
         assert_eq!(actual.file, expected.file);
     }
 
+    /// [`ALONE`](crate::block_whir::cluster_tcp::ALONE) on at threshold
+    /// `below` for `run` on this thread; each decision it made.
+    fn with_alone<T>(
+        below: usize,
+        run: impl FnOnce() -> T,
+    ) -> (T, Vec<crate::block_whir::cluster::cut::Decided>) {
+        use crate::block_whir::cluster_tcp::{ALONE_DECIDED, ALONE_TEST};
+        ALONE_DECIDED.with(|all| all.borrow_mut().clear());
+        ALONE_TEST.with(|test| test.set(Some(below)));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        ALONE_TEST.with(|test| test.set(None));
+        let decided = ALONE_DECIDED.with(|all| std::mem::take(&mut *all.borrow_mut()));
+        match result {
+            Ok(result) => (result, decided),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    /// The worker's stage marks named `stage` in its log of the last run.
+    fn worker_marks(stage: &str) -> usize {
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        log.lines()
+            .filter(|line| {
+                let words: Vec<_> = line.split_whitespace().collect();
+                words.starts_with(&["CLUSTER", "STAGE"]) && words.get(4) == Some(&stage)
+            })
+            .count()
+    }
+
+    /// ★ `LAMBDA_VM_CLUSTER_ALONE`, `windows auto`, a block under the
+    /// threshold: the coordinator proves it alone, as one range, and the file
+    /// is the one-process reference's with no cut; the worker gets StandDown
+    /// in place of Start, stands down once and exits 0. Not a fallback.
+    #[test]
+    #[ignore = "two prover processes and the one-process reference"]
+    fn alone_proves_a_small_block_alone_and_the_worker_stands_down() {
+        use crate::block_whir::cluster::cut::Decided;
+        use crate::block_whir::cluster_tcp::{alone_runs, local_fallbacks};
+        let (fallbacks, alone) = (local_fallbacks(), alone_runs());
+        let (actual, decided) = with_alone(29, || proof(AUTO, None).unwrap());
+        assert!(
+            matches!(decided[..], [Decided::Alone { windows }] if (2..=29).contains(&windows)),
+            "{decided:?}"
+        );
+        assert_eq!((local_fallbacks(), alone_runs()), (fallbacks, alone + 1));
+        assert_eq!(worker_marks("stood-down"), 1);
+        assert_eq!(worker_marks("execute-start"), 0);
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[]).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
+    /// `LAMBDA_VM_CLUSTER_ALONE`, a block over the threshold: two machines
+    /// at the rule's cut, as without the word, decided as soon as the pass has
+    /// seen more windows than the threshold.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn alone_splits_a_block_over_its_threshold_at_the_rules_cut() {
+        use crate::block_whir::cluster::cut::Decided;
+        use crate::block_whir::cluster_tcp::alone_runs;
+        let alone = alone_runs();
+        let cuts = rule_cut();
+        let (actual, decided) = with_alone(1, || proof(AUTO, None).unwrap());
+        assert!(
+            matches!(decided[..], [Decided::Split { windows: 2 }]),
+            "{decided:?}"
+        );
+        assert_eq!(alone_runs(), alone);
+        assert_eq!(worker_marks("stood-down"), 0);
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
+    /// `LAMBDA_VM_CLUSTER_ALONE` and a fixed cut list: never a decision,
+    /// never alone, whatever the threshold.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn alone_never_stands_down_a_fixed_cut_list() {
+        use crate::block_whir::cluster_tcp::alone_runs;
+        let alone = alone_runs();
+        let (actual, decided) = with_alone(1000, || proof(&[2], None).unwrap());
+        assert!(decided.is_empty(), "{decided:?}");
+        assert_eq!(alone_runs(), alone);
+        assert_eq!(worker_marks("stood-down"), 0);
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
+    /// `LAMBDA_VM_CLUSTER_ALONE` where the count pass refuses
+    /// (`LV_CUT_PASS_REFUSES=1`): "split" at once, at the even cut, even under
+    /// a threshold the block is below.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn alone_with_a_refused_pass_splits_at_once() {
+        use crate::block_whir::cluster::cut::Decided;
+        use crate::block_whir::cluster_tcp::alone_runs;
+        assert!(
+            knob("LV_CUT_PASS_REFUSES"),
+            "run with LV_CUT_PASS_REFUSES=1"
+        );
+        let alone = alone_runs();
+        let cuts = rule_cut();
+        let (actual, decided) = with_alone(1000, || proof(AUTO, None).unwrap());
+        assert!(
+            matches!(decided[..], [Decided::Split { .. }]),
+            "{decided:?}"
+        );
+        assert_eq!(alone_runs(), alone);
+        assert_eq!(worker_marks("stood-down"), 0);
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
     /// `windows auto`, a worker whose range ends one window short of the
     /// cut: the coordinator's assembly refuses its receipt, and the fallback
     /// proves the reference at the rule's cut.

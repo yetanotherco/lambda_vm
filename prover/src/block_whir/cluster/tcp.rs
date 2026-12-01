@@ -147,6 +147,17 @@ const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUN
 /// still the ones it sent, and fails the attempt if not. The same counts,
 /// the same file.
 pub(super) const COUNTS_AT_FINISH: &str = "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH";
+/// Opt-in (`=1`, the coordinator's; range levels under `windows auto` or
+/// `windows staged`): a block of at most [`super::cut::ALONE_BELOW`] windows
+/// ([`ALONE_BELOW`] overrides the count) is proved by the coordinator alone,
+/// as one range, from the moment its count pass decides; each worker gets a
+/// `StandDown` frame in place of `Start` and ends its attempt. A larger
+/// block, a refused pass, or a fixed cut list splits as without the word. The
+/// one-range file is the one a single process proves.
+pub const ALONE: &str = "LAMBDA_VM_CLUSTER_ALONE";
+/// [`ALONE`]'s threshold in windows, in place of the compiled one, for
+/// experiments.
+pub const ALONE_BELOW: &str = "LAMBDA_VM_CLUSTER_ALONE_BELOW";
 /// Opt-in (`=1`, coordinator; range levels): Assign is encoded and sent on
 /// a thread of its own once the plan is assembled, while the coordinator
 /// goes on to the prepared roots and the receipts' preparation, which need
@@ -688,6 +699,44 @@ pub(crate) fn count_local_fallback() -> u64 {
     LOCAL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+static ALONE_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many blocks this process has proved alone under [`ALONE`].
+pub fn alone_runs() -> u64 {
+    ALONE_RUNS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: [`ALONE`] on at this threshold for the proves on this
+    /// thread, in place of the words.
+    pub(crate) static ALONE_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// Test only: each decision of [`ALONE`] on this thread.
+    pub(crate) static ALONE_DECIDED: RefCell<Vec<super::cut::Decided>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// [`ALONE`]'s rule for a prove with the cut list `cuts` (empty under
+/// `windows auto` / `staged`), or `None`.
+fn alone_rule(cuts: &[usize]) -> Result<Option<super::cut::AloneRule>, String> {
+    #[cfg(test)]
+    if let Some(below) = ALONE_TEST.with(std::cell::Cell::get) {
+        return Ok(cuts.is_empty().then(|| super::cut::AloneRule::new(below)));
+    }
+    if !cuts.is_empty() || setting(ALONE).as_deref() != Some("1") {
+        return Ok(None);
+    }
+    let below = match setting(ALONE_BELOW) {
+        None => super::cut::ALONE_BELOW,
+        Some(value) => value
+            .trim()
+            .parse()
+            .map_err(|_| format!("{ALONE_BELOW}={value:?}: expected a window count"))?,
+    };
+    Ok(Some(super::cut::AloneRule::new(below)))
+}
+
 fn with_placement<T>(placement: Placement, run: impl FnOnce() -> T) -> T {
     struct Reset(Option<Placement>);
     impl Drop for Reset {
@@ -1171,6 +1220,7 @@ fn start_peers(
     inline: bool,
     clock: Clock,
     on_checked: &mut dyn FnMut(Clock),
+    alone: Option<&super::cut::AloneRule>,
 ) -> WireResult<Vec<Connection>> {
     if elf.is_empty() || elf.len() > ELF_LIMIT || input.len() > INPUT_LIMIT {
         return Err(wire::invalid("ELF or private input exceeds cluster limits"));
@@ -1205,6 +1255,19 @@ fn start_peers(
                             true,
                         )?;
                         clock.mark(format_args!("worker-connected-W{id}"));
+                        // [`ALONE`]: Start waits for the decision; a block
+                        // proved alone sends the worker StandDown instead.
+                        match alone.map(|rule| rule.wait(deadline)) {
+                            Some(super::cut::Decided::Alone { .. }) => {
+                                socket.write_frame(deadline, Kind::StandDown, attempt, &[])?;
+                                clock.mark(format_args!("stand-down-sent-W{id}"));
+                                return Ok(socket);
+                            }
+                            Some(super::cut::Decided::Failed) => {
+                                return Err(wire::invalid("no decision to split or not"));
+                            }
+                            Some(super::cut::Decided::Split { .. }) | None => {}
+                        }
                         socket.send(deadline, attempt, Kind::Start, start)?;
                         clock.mark(format_args!("start-sent-W{id}"));
                         if inline {
@@ -1254,6 +1317,7 @@ impl<'a> Coordinator<'a> {
             options,
             false,
             &mut |_| {},
+            None,
         )
     }
 
@@ -1267,6 +1331,7 @@ impl<'a> Coordinator<'a> {
         options: &BlockOptions,
         range_levels: bool,
         on_checked: &mut dyn FnMut(Clock),
+        alone: Option<&super::cut::AloneRule>,
     ) -> Result<Self, Error> {
         let attempt = wire::random().map_err(fail)?;
         let clock = if topology.cuts.is_some() {
@@ -1335,6 +1400,7 @@ impl<'a> Coordinator<'a> {
             inline,
             clock,
             on_checked,
+            alone,
         )
         .map_err(fail)?;
         Ok(Self {
@@ -4260,8 +4326,8 @@ fn serve_attempt(
     deadline: Instant,
 ) -> Result<(), Error> {
     let mut reader = socket.reader();
-    let (attempt, _, bytes) = reader
-        .receive(deadline, None, &[Kind::Start])
+    let (attempt, kind, bytes) = reader
+        .receive(deadline, None, &[Kind::Start, Kind::StandDown])
         .map_err(fail)?;
     let clock = if topology.cuts.is_some() {
         let clock = Clock::new(Instant::now(), attempt, Some(id));
@@ -4270,6 +4336,12 @@ fn serve_attempt(
     } else {
         Clock::default()
     };
+    // [`ALONE`]: the coordinator proves this block alone; the attempt ends.
+    if kind == Kind::StandDown {
+        clock.mark("stood-down");
+        eprintln!("CLUSTER TCP: worker {id} stood down: the coordinator proves the block alone");
+        return Ok(());
+    }
     let (start, window, elf, inputs) = receive_start(&mut reader, deadline, attempt, &bytes, clock)
         .inspect_err(|error| report_error(socket, attempt, error))?;
     let settings: Arc<[_]> = start.settings.into();
@@ -4320,6 +4392,7 @@ fn serve_attempt(
                         late,
                         rule,
                         early_stack,
+                        None,
                         |_| {},
                     )
                 } else {
@@ -4567,14 +4640,28 @@ impl<'scope> EarlyPass<'scope> {
     }
 }
 
-pub(crate) fn prove_range_levels(
+/// What [`prove_range_levels`] proved: the cluster's levels, or under
+/// [`ALONE`] the block proved by the coordinator alone (`alone`'s result).
+/// Returned once a prove, so its size does not matter.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum RangeRun<A> {
+    Levels(RangeLevels, Clock),
+    Alone(A),
+}
+
+/// The coordinator's range-levels attempt. Under [`ALONE`] a block its count
+/// pass finds small is proved by `alone` instead, on this thread, from the
+/// decision on (given the attempt's clock), while the workers' connections
+/// go on beside it and end in `StandDown`.
+pub(crate) fn prove_range_levels<A>(
     topology: &Topology,
     elf: &[u8],
     input: &[u8],
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-) -> Result<(RangeLevels, Clock), String> {
+    alone: impl FnOnce(Clock) -> Result<A, String>,
+) -> Result<RangeRun<A>, String> {
     let cuts = topology
         .range_cuts()
         .ok_or("range levels require a windows list")?;
@@ -4585,6 +4672,7 @@ pub(crate) fn prove_range_levels(
     check_memory_format(format).map_err(|e| e.to_string())?;
     refuse_unprovable(format).map_err(|e| e.to_string())?;
     let program = Elf::load(elf).map_err(|e| e.to_string())?;
+    let rule = alone_rule(cuts)?;
     lock_block_pool();
     // `windows auto` / `windows staged`: the count pass starts at
     // `input-checked`, while the workers connect ([`EarlyPass`]).
@@ -4592,35 +4680,88 @@ pub(crate) fn prove_range_levels(
     let cut_stack = super::cut::Stack::current();
     let workers = topology.workers();
     std::thread::scope(|outer| {
-        let mut early = None;
-        let (program, early_late) = (&program, &early_late);
-        let coordinator = Coordinator::start_as(
-            topology,
-            elf,
-            input,
-            opts,
-            format,
-            options,
-            true,
-            &mut |clock| {
-                if cuts.is_empty() {
-                    early = Some(EarlyPass::spawn(outer, early_late, clock, move |late| {
-                        super::cut::place_late(
-                            program,
-                            input,
-                            window,
-                            workers,
-                            super::cut::LateSide::Start,
-                            late,
-                            topology.cut_rule(),
-                            cut_stack,
-                            |_| {},
-                        )
-                    }));
+        let (program, early_late, rule) = (&program, &early_late, rule.as_ref());
+        let spawn_pass = move |clock: Clock| {
+            EarlyPass::spawn(outer, early_late, clock, move |late| {
+                // A pass that ends without deciding (a panic) splits.
+                let _split = rule.map(super::cut::RefuseOnDrop);
+                super::cut::place_late(
+                    program,
+                    input,
+                    window,
+                    workers,
+                    super::cut::LateSide::Start,
+                    late,
+                    topology.cut_rule(),
+                    cut_stack,
+                    rule,
+                    |_| {},
+                )
+            })
+        };
+        let start = move |on_checked: &mut dyn FnMut(Clock)| {
+            Coordinator::start_as(
+                topology, elf, input, opts, format, options, true, on_checked, rule,
+            )
+        };
+        let (coordinator, early) = match rule {
+            None => {
+                let mut early = None;
+                let coordinator = start(&mut |clock| {
+                    if cuts.is_empty() {
+                        early = Some(spawn_pass(clock));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                (coordinator, early)
+            }
+            // [`ALONE`]: the start-up on its own thread, the decision here.
+            Some(rule) => {
+                let (pass_tx, pass_rx) = mpsc::channel();
+                let starting = outer.spawn(move || {
+                    let started = start(&mut |clock| {
+                        let _ = pass_tx.send((spawn_pass(clock), clock));
+                    });
+                    if started.is_err() {
+                        rule.failed();
+                    }
+                    started
+                });
+                let decided = rule.wait(Instant::now() + topology.startup);
+                #[cfg(test)]
+                ALONE_DECIDED.with(|all| all.borrow_mut().push(decided));
+                let fields =
+                    |windows: usize| format!(" windows={windows} threshold={}", rule.below());
+                match decided {
+                    super::cut::Decided::Alone { windows } => {
+                        let (_, clock) = pass_rx
+                            .recv()
+                            .map_err(|_| "the count pass never started".to_string())?;
+                        clock.mark_with("alone-decided", fields(windows));
+                        ALONE_RUNS.fetch_add(1, Ordering::Relaxed);
+                        return alone(clock).map(RangeRun::Alone);
+                    }
+                    super::cut::Decided::Failed => {
+                        return Err(match starting.join() {
+                            Ok(Err(error)) => error.to_string(),
+                            Ok(Ok(_)) => "no decision to split or not".into(),
+                            Err(_) => "the coordinator's start-up panicked".into(),
+                        });
+                    }
+                    super::cut::Decided::Split { windows } => {
+                        let (pass, clock) = pass_rx
+                            .recv()
+                            .map_err(|_| "the count pass never started".to_string())?;
+                        clock.mark_with("split-decided", fields(windows));
+                        let coordinator = starting
+                            .join()
+                            .map_err(|_| "the coordinator's start-up panicked".to_string())?
+                            .map_err(|e| e.to_string())?;
+                        (coordinator, Some(pass))
+                    }
                 }
-            },
-        )
-        .map_err(|e| e.to_string())?;
+            }
+        };
         let _close = CloseOnDrop(&coordinator.peers);
         let beside = coordinator.start.input_shipped && input_beside();
         let result = std::thread::scope(|scope| {
@@ -4655,7 +4796,7 @@ pub(crate) fn prove_range_levels(
         })
         .map_err(|e| e.to_string())?;
         match result {
-            Proved::Levels(proof) => Ok((proof, coordinator.clock)),
+            Proved::Levels(proof) => Ok(RangeRun::Levels(proof, coordinator.clock)),
             Proved::Base(_) => Err("range levels produced a base proof".into()),
         }
     })
@@ -5021,6 +5162,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                     late,
                     coordinator.topology.cut_rule(),
                     cut_stack,
+                    None,
                     set_start,
                 );
                 if placed.is_ok() {
@@ -5638,6 +5780,7 @@ fn serve_range(
                     late,
                     topology.cut_rule(),
                     cut_stack,
+                    None,
                     |_| {},
                 );
                 if placed.is_ok() {
@@ -6195,6 +6338,7 @@ mod repeat_tests {
                 &options,
                 true,
                 &mut |_| {},
+                None,
             )
             .unwrap();
             prove(&first);

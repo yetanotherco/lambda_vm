@@ -44,7 +44,7 @@ use std::{
 use lambda_vm_prover::{
     block_whir::{
         BlockFormat, BlockOptions,
-        cluster_tcp::{Topology, local_fallbacks, serve_attempts},
+        cluster_tcp::{Topology, alone_runs, local_fallbacks, serve_attempts},
     },
     lfm::{
         cluster_levels::{
@@ -205,6 +205,7 @@ fn prove_runs(
     for number in 1..=runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
+        let alone = alone_runs();
         let mut shipment = if cuts.is_some() {
             prove_cluster_block_levels_unchecked(elf, input, options, family, topology)?
         } else {
@@ -219,6 +220,7 @@ fn prove_runs(
             published_line(
                 number,
                 local_fallbacks() != fallbacks,
+                alone_runs() != alone,
                 start.elapsed().as_secs_f64()
             )
         );
@@ -262,10 +264,13 @@ fn prove_runs(
 /// The wall line printed once a run's file is published. A run whose TCP
 /// attempt fell back to a local proof says so in place of `PUBLISHED`, so a
 /// timing read that counts `PUBLISHED WALL` lines never counts a local proof
-/// as a cluster run.
-fn published_line(number: usize, fell_back: bool, wall: f64) -> String {
+/// as a cluster run. A block the coordinator proved alone
+/// (`LAMBDA_VM_CLUSTER_ALONE`) says `PUBLISHED ALONE`.
+fn published_line(number: usize, fell_back: bool, alone: bool, wall: f64) -> String {
     if fell_back {
         format!("CLUSTER PROVE RUN {number} LOCAL FALLBACK WALL {wall:.6}")
+    } else if alone {
+        format!("CLUSTER PROVE RUN {number} PUBLISHED ALONE WALL {wall:.6}")
     } else {
         format!("CLUSTER PROVE RUN {number} PUBLISHED WALL {wall:.6}")
     }
@@ -481,15 +486,19 @@ mod tests {
     #[test]
     fn a_run_that_fell_back_is_logged_as_a_fallback() {
         assert_eq!(
-            published_line(2, false, 1.5),
+            published_line(2, false, false, 1.5),
             "CLUSTER PROVE RUN 2 PUBLISHED WALL 1.500000"
         );
-        let fell_back = published_line(2, true, 1.5);
+        let fell_back = published_line(2, true, false, 1.5);
         assert_eq!(
             fell_back,
             "CLUSTER PROVE RUN 2 LOCAL FALLBACK WALL 1.500000"
         );
         assert!(!fell_back.contains("PUBLISHED WALL"));
+        // A block proved alone is not a cluster run either.
+        let alone = published_line(2, false, true, 1.5);
+        assert_eq!(alone, "CLUSTER PROVE RUN 2 PUBLISHED ALONE WALL 1.500000");
+        assert!(!alone.contains("PUBLISHED WALL"));
     }
 
     /// ★ After a refusal the marker names the run before the local
@@ -721,6 +730,10 @@ mod tests {
             .unwrap();
         }
 
+        /// `windows auto` with `LAMBDA_VM_CLUSTER_ALONE=1` (the caller's
+        /// environment): the coordinator proves the test program alone.
+        const ALONE_AUTO: &[usize] = &[usize::MAX];
+
         fn compare_runs(cuts: &[usize], refusal: Refusal) {
             for var in [
                 "LAMBDA_VM_FIXED_TRACE_HASH",
@@ -743,9 +756,13 @@ mod tests {
             let family = WlfmFamily::B3;
             // The clock test compares its two checked runs. The CUDA tier
             // also compares with an independently generated reference.
+            let alone = cuts == ALONE_AUTO;
+            // Proved alone: the one-range file, the reference with no cut.
+            let reference_cuts = if alone { &[][..] } else { cuts };
             let expected = (!lambda_vm_prover::security_posture::TEST_POSTURE).then(|| {
                 let reference =
-                    prove_range_levels_reference(&elf, &[], &options, family, cuts).unwrap();
+                    prove_range_levels_reference(&elf, &[], &options, family, reference_cuts)
+                        .unwrap();
                 rkyv::to_bytes::<rkyv::rancor::Error>(&reference.into_parts()).unwrap()
             });
 
@@ -763,7 +780,9 @@ mod tests {
                 coordinator.local_addr().unwrap(),
                 1,
             );
-            if let [cut] = cuts {
+            if alone {
+                text.push_str("windows auto\n");
+            } else if let [cut] = cuts {
                 text.push_str(&format!("windows {cut}\n"));
             }
             let topology = Topology::parse(&text).unwrap();
@@ -904,6 +923,122 @@ mod tests {
         #[ignore = "GPU tier: two TCP range proofs in the same processes"]
         fn range_runs_match_local_reference() {
             compare_runs(&[2], Refusal::None);
+        }
+
+        /// Two runs of a block the coordinator proves alone
+        /// (`LAMBDA_VM_CLUSTER_ALONE=1`, set by the caller): the same checked
+        /// one-range file each time, the worker standing down twice.
+        #[test]
+        #[ignore = "two runs proved alone beside a standing-down worker"]
+        fn alone_runs_match_the_one_range_reference() {
+            assert_eq!(
+                std::env::var("LAMBDA_VM_CLUSTER_ALONE").as_deref(),
+                Ok("1"),
+                "run with LAMBDA_VM_CLUSTER_ALONE=1"
+            );
+            compare_runs(ALONE_AUTO, Refusal::None);
+        }
+
+        /// ★ The alone runs' wall lines and stages: each run `PUBLISHED
+        /// ALONE`, none a fallback; on the coordinator's clock the count pass,
+        /// the decision (with its window count and threshold), the alone
+        /// prove, then `PUBLISHED`; each worker attempt only stands down.
+        #[test]
+        #[cfg(not(feature = "cuda"))]
+        #[ignore = "runs two alone proofs and the worker on the host"]
+        fn alone_runs_log_their_stages_in_order() {
+            use std::collections::BTreeMap;
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    &test_name("alone_runs_match_the_one_range_reference"),
+                    "--nocapture",
+                ])
+                .env("LAMBDA_VM_FIXED_TRACE_HASH", "1")
+                .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
+                .env("LAMBDA_VM_CLUSTER_ALONE", "1")
+                .env_remove("LAMBDA_VM_CLUSTER_ALONE_BELOW")
+                .env("RAYON_NUM_THREADS", "4")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{}\n{stderr}", output.status);
+            let mut lines = stderr.lines();
+            for prefix in [
+                "CLUSTER PROVE RUN 1 PUBLISHED ALONE WALL ",
+                "CLUSTER FILE CHECK 1 ACCEPTED ",
+                "CLUSTER PROVE RUN 2 PUBLISHED ALONE WALL ",
+                "CLUSTER FILE CHECK 2 ACCEPTED ",
+            ] {
+                assert!(
+                    lines.any(|line| line.starts_with(prefix)),
+                    "missing or out of order: {prefix}\n{stderr}"
+                );
+            }
+            assert!(!stderr.contains("LOCAL FALLBACK"), "{stderr}");
+            let mut attempts = BTreeMap::<(String, String), Vec<String>>::new();
+            for line in stderr.lines() {
+                let Some(line) = line.strip_prefix("CLUSTER STAGE ") else {
+                    continue;
+                };
+                let fields: Vec<_> = line.split_whitespace().collect();
+                attempts
+                    .entry((fields[0].to_string(), fields[1].to_string()))
+                    .or_default()
+                    .push(fields[2].to_string());
+                if fields[2] == "alone-decided" {
+                    assert!(
+                        fields[5].starts_with("windows=") && fields[6] == "threshold=29",
+                        "{line}"
+                    );
+                }
+            }
+            let roles: Vec<_> = attempts.keys().map(|(role, _)| role.as_str()).collect();
+            assert_eq!(
+                roles.iter().filter(|&&role| role == "C").count(),
+                2,
+                "{attempts:?}"
+            );
+            assert_eq!(
+                roles.iter().filter(|&&role| role == "W0").count(),
+                2,
+                "{attempts:?}"
+            );
+            for ((role, attempt), stages) in &attempts {
+                let at = |stage: &str| {
+                    stages
+                        .iter()
+                        .position(|s| s == stage)
+                        .unwrap_or_else(|| panic!("{role} {attempt}: no {stage}: {stages:?}"))
+                };
+                let order: &[&str] = if role == "C" {
+                    &[
+                        "attempt-start",
+                        "input-checked",
+                        "count-pass-start",
+                        "alone-decided",
+                        "alone-prove-start",
+                        "outer-encode-done",
+                        "PUBLISHED",
+                    ]
+                } else {
+                    &["attempt-start", "stood-down"]
+                };
+                for pair in order.windows(2) {
+                    assert!(
+                        at(pair[0]) < at(pair[1]),
+                        "{role} {attempt}: {pair:?} {stages:?}"
+                    );
+                }
+                if role == "C" {
+                    for never in ["split-decided", "start-sent-W0", "execute-start"] {
+                        assert!(!stages.iter().any(|s| s == never), "{role}: {never}");
+                    }
+                } else {
+                    assert_eq!(stages.len(), 2, "{role} {attempt}: {stages:?}");
+                }
+            }
         }
 
         /// Default scheduling with the opt-in overlap settings unset.
