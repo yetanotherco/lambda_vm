@@ -136,11 +136,12 @@ const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUN
 /// the plan only; the thread is joined before the coordinator's commits are.
 /// The same Assign bytes.
 const ASSIGN_SENT_BESIDE: &str = "LAMBDA_VM_CLUSTER_ASSIGN_SENT_BESIDE";
-/// Opt-in (`=<card>`, coordinator; range levels): the coordinator commits
-/// its prepared groups (the ELF's DECODE columns and dense data pages) on
-/// that card, as the one-card prover does, instead of on the host (the
-/// verifier's way). The same commitments and roots.
-const PREPARED_ON_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_CARD";
+/// Opt-in (`=1`, coordinator; range levels): the coordinator commits its
+/// prepared groups (the ELF's DECODE columns and dense data pages) on its own
+/// card, the one its range's commits use (the thread's inherited card), as
+/// the one-card prover does, instead of on the host (the verifier's way). The
+/// same commitments and roots.
+const PREPARED_ON_OWN_CARD: &str = "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD";
 
 /// The coordinator's scheduling words for the steps between its range build
 /// and the seal. Each is a schedule only: the same commitments, plan,
@@ -1453,10 +1454,10 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
         opts: &ProofOptions,
         format: &BlockFormat,
         clock: Clock,
-        card: Option<usize>,
+        on_card: bool,
     ) -> Result<Self, Error> {
         let (frame, stacks) = Self::stacks(laid, statement, elf, opts, format, clock)?;
-        let (groups, roots) = Self::commit(stacks, &frame.config, clock, card)?;
+        let (groups, roots) = Self::commit(stacks, &frame.config, clock, on_card)?;
         Ok(Self {
             frame,
             groups,
@@ -1491,18 +1492,18 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
     }
 
     /// The prepared groups committed, on the host (the verifier's way) or,
-    /// with `card` ([`PREPARED_ON_CARD`]), on that card: the same roots.
+    /// `on_card` ([`PREPARED_ON_OWN_CARD`]), on this thread's card: the same
+    /// roots.
     fn commit(
         stacks: Vec<GroupStack>,
         config: &ChainConfig,
         clock: Clock,
-        card: Option<usize>,
+        on_card: bool,
     ) -> Result<(Vec<GroupPrepared<H>>, Vec<PreparedRoots>), Error> {
-        let groups = match card {
-            None => commit_groups_on_host::<H>(stacks, config)?,
-            Some(card) => multilinear::gpu::on_indexed_card(card, false, || {
-                commit_groups::<H>(stacks, config)
-            })?,
+        let groups = if on_card {
+            commit_groups::<H>(stacks, config)?
+        } else {
+            commit_groups_on_host::<H>(stacks, config)?
         };
         let roots = prepared_roots(&groups);
         clock.mark("prepared-roots-done");
@@ -1511,11 +1512,11 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
 }
 
 /// How [`prove_as`] prepares the receipts when it derives the prepared
-/// commitments itself: on which card they are committed (`None`: the host),
-/// and whether the receipts' preparation runs beside that commit.
+/// commitments itself: whether they are committed on the card (else the
+/// host), and whether the receipts' preparation runs beside that commit.
 #[derive(Clone, Copy, Default)]
 struct ReceiptPrep {
-    card: Option<usize>,
+    on_card: bool,
     beside: bool,
 }
 
@@ -1673,11 +1674,14 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
         Ok::<_, Error>((layouts, fixed, digests, descriptors))
     };
     let commit_prepared =
-        |stacks| PreparedFrame::<H>::commit(stacks, &frame.config, clock, receipt_prep.card);
+        |stacks| PreparedFrame::<H>::commit(stacks, &frame.config, clock, receipt_prep.on_card);
     let ready = match (given, stacks) {
         (Some(given), _) => (given, prelude()?),
         (None, Some(stacks)) if receipt_prep.beside => std::thread::scope(|scope| {
-            let committed = scope.spawn(move || commit_prepared(stacks));
+            // On the card this thread uses (the coordinator's).
+            let committed = scope.spawn(multilinear::gpu::inherit_card(move || {
+                commit_prepared(stacks)
+            }));
             let prelude = prelude();
             let committed = committed
                 .join()
@@ -4560,12 +4564,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     let prepared_beside =
         by_owner && setting("LAMBDA_VM_CLUSTER_PREPARED_ROOTS_BESIDE").as_deref() == Some("1");
     let receipt_prep = ReceiptPrep {
-        card: by_owner
-            .then(|| setting(PREPARED_ON_CARD))
-            .flatten()
-            .map(|card| card.trim().parse())
-            .transpose()
-            .map_err(|_| fail(format_args!("{PREPARED_ON_CARD} names no card")))?,
+        on_card: by_owner && setting(PREPARED_ON_OWN_CARD).as_deref() == Some("1"),
         beside: tail.receipt_prep_beside,
     };
     let derive = |laid: &Laid| {
@@ -4578,7 +4577,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 opts,
                 format,
                 clock,
-                receipt_prep.card,
+                receipt_prep.on_card,
             )
         })
     };
