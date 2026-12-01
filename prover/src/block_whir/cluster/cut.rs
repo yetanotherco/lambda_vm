@@ -496,45 +496,46 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Rough terms read from the two-machine runs of 12-01 (cl31b, cl32:
-    /// the coordinator on the translated executor, prepared roots on the
-    /// host), for this pair of machines: the coordinator box and the worker
-    /// box of those runs. To be replaced by a fit (`cluster_cut_fit.py`).
+    /// Fitted for this pair of machines (the coordinator box and the worker
+    /// box of the 12-01 two-machine runs) on the stack of record: the
+    /// coordinator on the translated executor, its prepared groups on its
+    /// card, the page builder of c99244233. Fitted by
+    /// `scripts/cluster_cut_fit.py --features window --where job=cl33
+    /// --where 'arm=F1.*'` over that job's 30 attempts (cuts 46 / 48 / 50 and
+    /// 90 / 94 / 98): it places 48 (measured best 48) and 96 (measured 94
+    /// and 98 within 0.013 s). Another pair, or a role swap, needs its own
+    /// fit (`cut-weights`).
     pub(crate) fn fitted() -> Self {
         Self {
-            id: "rough-12-01-pair".into(),
+            id: "fit-cl33-aot1-card1".into(),
             stack: Stack {
                 coordinator_translated: true,
-                prepared_on_card: false,
+                prepared_on_card: true,
             },
             worker_before: Form {
-                fixed: 300_000,
-                window: 38_000,
-                keccak256: 100,
-                ecrec: 1_000,
+                fixed: 538_640,
+                window: 38_327,
                 ..Form::default()
             },
             coordinator_before: Form {
-                fixed: 200_000,
-                window: 31_000,
-                keccak256: 100,
-                ecrec: 1_000,
+                fixed: 872_478,
+                window: 22_191,
                 ..Form::default()
             },
-            prefix: 3_500,
-            counts_flight: 380_000,
-            globals: 100_000,
-            coordinator_tail: 550_000,
-            worker_tail: 220_000,
+            prefix: 3_429,
+            counts_flight: 406_535,
+            globals: 169_184,
+            coordinator_tail: 383_538,
+            worker_tail: 249_622,
             worker_after: Form {
-                fixed: 1_500_000,
-                window: 43_500,
+                fixed: 416_255,
+                window: 66_600,
                 ..Form::default()
             },
-            leaf_flight: 180_000,
+            leaf_flight: 569_577,
             coordinator_after: Form {
-                fixed: 1_250_000,
-                window: 35_000,
+                fixed: 1_269_356,
+                window: 44_574,
                 ..Form::default()
             },
         }
@@ -1548,7 +1549,16 @@ mod tests {
         refused(text.replace("globals", "global"));
         refused(format!("{text}globals 1\n"));
         refused(text.replace(&format!("leaf_flight {}\n", m.leaf_flight), ""));
-        refused(text.replace("stack.prepared_on_card 0", "stack.prepared_on_card 2"));
+        refused(text.replace(
+            &format!(
+                "stack.prepared_on_card {}",
+                u8::from(m.stack.prepared_on_card)
+            ),
+            "stack.prepared_on_card 2",
+        ));
+        // The fit script's own output for these weights reads back to them.
+        let from_script = "id fit-cl33-aot1-card1\nstack.coordinator_translated 1\nstack.prepared_on_card 1\nworker_before.fixed 538640\nworker_before.window 38327\nworker_before.keccak 0\nworker_before.keccak256 0\nworker_before.ecrec 0\nworker_before.ecsm 0\nworker_before.memcpy 0\ncoordinator_before.fixed 872478\ncoordinator_before.window 22191\ncoordinator_before.keccak 0\ncoordinator_before.keccak256 0\ncoordinator_before.ecrec 0\ncoordinator_before.ecsm 0\ncoordinator_before.memcpy 0\nworker_after.fixed 416255\nworker_after.window 66600\nworker_after.keccak 0\nworker_after.keccak256 0\nworker_after.ecrec 0\nworker_after.ecsm 0\nworker_after.memcpy 0\ncoordinator_after.fixed 1269356\ncoordinator_after.window 44574\ncoordinator_after.keccak 0\ncoordinator_after.keccak256 0\ncoordinator_after.ecrec 0\ncoordinator_after.ecsm 0\ncoordinator_after.memcpy 0\nprefix 3429\ncounts_flight 406535\nglobals 169184\ncoordinator_tail 383538\nworker_tail 249622\nleaf_flight 569577\n";
+        assert_eq!(Staged::from_text(from_script).unwrap(), Staged::fitted());
         // A call weight left out reads 0.
         let lean = text.replace(
             &format!("worker_before.ecrec {}\n", m.worker_before.ecrec),

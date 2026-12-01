@@ -16,7 +16,12 @@ processes' stage lines, in any order:
     CLUSTER STAGE <C|W0> <attempt> <stage> t=<seconds> unix_ms=<ms> [key=value ...]
 `words` names the stack words on in that attempt; the two that change a term are LAMBDA_VM_EXEC_AOT (on the
 coordinator) and LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD. Attempts are grouped by those two and one weights set is
-fitted for each group.
+fitted for each group. Other header keys are read when present: `used=no` (a superseded pass) and `stalled=yes`
+attempts are left out; `published=<seconds>` is the measured PUBLISHED (else the coordinator's PUBLISHED mark).
+`--where KEY=REGEX` (repeatable) keeps only attempts whose header field matches, e.g. `--where job=cl33
+--where 'arm=F1.*'`: fit one stack at a time.
+
+An attempt that lacks a mark a stage needs is left out of that stage; each stage says how many it skipped.
 
 Every time is put on the coordinator's clock by the attempt's offset, taken from the two frames whose send and
 receipt both machines mark (range-ready one way, Bind the other), as half the difference of their apparent
@@ -182,20 +187,38 @@ def form(coef, features):
 
 def observations(attempts, blocks, args):
     rows = []
+    left_out = {}
+    wheres = [w.split("=", 1) for w in args.where]
     for attempt, a in sorted(attempts.items()):
         head, c_marks, w_marks = a["head"], a["stages"]["C"], a["stages"]["W0"]
         block = head.get("block")
-        if block not in blocks or "cut" not in head:
+        if any(not re.fullmatch(rx, head.get(key, "")) for key, rx in wheres):
+            continue
+        why = None
+        if block not in blocks:
+            why = "no counts for its block"
+        elif "cut" not in head:
+            why = "no cut"
+        elif head.get("used") == "no":
+            why = "superseded (used=no)"
+        elif head.get("stalled") == "yes":
+            why = "stalled"
+        if why:
+            left_out[why] = left_out.get(why, 0) + 1
             continue
         theta = offset(c_marks, w_marks)
         if theta is None:
+            left_out["no clock offset (missing frame marks)"] = left_out.get("no clock offset (missing frame marks)", 0) + 1
             continue
         w = {k: v + theta for k, v in w_marks.items()}
         words = set(filter(None, head.get("words", "").split(",")))
+        published = float(head["published"]) if head.get("published") else c_marks.get("PUBLISHED")
         rows.append({
             "attempt": attempt, "job": head.get("job", "?"), "block": block, "cut": int(head["cut"]),
-            "stack": tuple(word in words for word in STACK_WORDS), "c": c_marks, "w": w,
+            "stack": tuple(word in words for word in STACK_WORDS), "c": c_marks, "w": w, "published": published,
         })
+    for why, count in sorted(left_out.items()):
+        print(f"LEFT OUT {count} attempts: {why}")
     return rows
 
 
@@ -216,11 +239,12 @@ def fit(obs, blocks, features):
                 x.append(cut)
             xs.append(x)
             ys.append(y)
+        skipped = len(obs) - len(ys)
         if len(ys) < len(xs[0] if xs else [0, 0]):
-            report.append(f"  {name:<20} too few observations ({len(ys)})")
+            report.append(f"  {name:<20} too few observations ({len(ys)}; {skipped} lacked a mark)")
             return None
         coef = nnls(xs, ys)
-        report.append(residual_line(name, xs, ys, coef))
+        report.append(residual_line(name, xs, ys, coef) + (f"  ({skipped} skipped: a mark missing)" if skipped else ""))
         return coef
 
     get = lambda d, k: d.get(k)
@@ -252,11 +276,13 @@ def fit(obs, blocks, features):
     weights["prefix"] = us(prefix)
 
     def spread(name, values, how):
+        skipped = sum(v is None for v in values)
         values = [v for v in values if v is not None]
         value = statistics.median(values) if how == "median" else percentile(values, 0.1)
         if values:
             dev = math.sqrt(sum((v - value) ** 2 for v in values) / len(values))
-            report.append(f"  {name:<20} n={len(values):<4} {how}={value * 1e3:8.1f} ms  spread={dev * 1e3:8.1f} ms")
+            report.append(f"  {name:<20} n={len(values):<4} {how}={value * 1e3:8.1f} ms  spread={dev * 1e3:8.1f} ms"
+                          + (f"  ({skipped} skipped: a mark missing)" if skipped else ""))
         return us(value)
 
     def diff(o, x, y):
@@ -335,16 +361,19 @@ def check(weights, obs, blocks, features, floor=16):
         n = len(rows)
         published = {}
         for o in obs:
-            if o["block"] == block and "PUBLISHED" in o["c"]:
-                published.setdefault(o["cut"], []).append(o["c"]["PUBLISHED"])
+            if o["block"] == block and o["published"] is not None:
+                published.setdefault(o["cut"], []).append(o["published"])
         lowest = floor if n > 2 * floor else 1
         model = {c: join_start(weights, rows, c, features) for c in range(lowest, n)}
         cut = min(model, key=lambda c: (model[c], c))
         measured = {c: statistics.median(v) for c, v in published.items()}
         best = min(measured, key=measured.get) if measured else None
-        lines.append(f"  block {block}: model cut {cut}; measured best {best}")
-        for c in sorted(measured):
-            lines.append(f"    cut {c:>4}: PUBLISHED {measured[c]:7.3f} s  model join start {model.get(c, float('nan')):7.3f} s")
+        # The join's prove and the file after it: one offset a block, so the model's curve reads in PUBLISHED.
+        tail = statistics.median([measured[c] - model[c] for c in measured if c in model]) if measured else 0.0
+        lines.append(f"  block {block}: model cut {cut}; measured best {best}; join start to PUBLISHED {tail:.3f} s")
+        for c in sorted(set(measured) | {cut}):
+            got = f"{measured[c]:7.3f} s (n={len(published[c])})" if c in measured else "   not run       "
+            lines.append(f"    cut {c:>4}: PUBLISHED {got}  model {model[c] + tail:7.3f} s")
         if best is not None and cut in measured:
             lines.append(f"    the model's cut against the best: {measured[cut] - measured[best]:+.3f} s")
         elif best is not None:
@@ -359,6 +388,7 @@ def main():
     p.add_argument("--features", default="window,keccak256,ecrec")
     p.add_argument("--worker-leg", default="join-leg-ready-0")
     p.add_argument("--coordinator-leg", default="join-leg-ready-1")
+    p.add_argument("--where", action="append", default=[], metavar="KEY=REGEX")
     p.add_argument("--out-weights")
     p.add_argument("--out-json")
     p.add_argument("stages", nargs="+")
@@ -389,6 +419,13 @@ def main():
             print(f"  the fitted prefix ({weights['prefix']} us) exceeds the traced window: cut.rs refuses these weights")
         print("CHECK (fitted on every block)")
         print("\n".join(check(weights, group, blocks, features)))
+        for block in sorted(set(blocks) - {o["block"] for o in group}):
+            rows = blocks[block]
+            lowest = 16 if len(rows) > 32 else 1
+            model = {c: join_start(weights, rows, c, features) for c in range(lowest, len(rows))}
+            cut = min(model, key=lambda c: (model[c], c))
+            curve = "  ".join(f"{c}:{model[c]:.3f}" for c in sorted(model))
+            print(f"  block {block} (no attempt of this stack): model cut {cut} of {len(rows)} windows; join start a cut {curve}")
         for held in sorted({o["block"] for o in group}):
             rest = [o for o in group if o["block"] != held]
             if not rest:
