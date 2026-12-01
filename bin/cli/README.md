@@ -85,7 +85,7 @@ Prove a whole block with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
 The first level verifies the base and the second verifies the first level.
 The output file contains the block statement, the second level's proof, and the
 points at which the verifier evaluates the first level's instruction columns (a
-version-3 last-level file).
+version-4 last-level file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The default pipeline's format is fixed: the 7-round BLAKE3 base at blowup 2 with the WHIR round form, RAM checked
@@ -171,11 +171,12 @@ instruction columns at the file's points and compares them with the digest the
 last proof publishes (no commitment is recomputed), verifies the last proof
 against the derived second program, checks the statement's claim, and prints
 the public output. The comparison runs first, so a file whose statement is not
-the one proved is refused there, as a columns digest that differs. A file whose last level is version 1 (made before the first
-level was bound by evaluation) or version 2 (made before the lean BLAKE3 tables' tails were folded into one chunk) is
-refused by name, before anything is derived. `--time` prints one
-`VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on
-failure.
+the one proved is refused there, as a columns digest that differs. The default
+verifier reads last-level version 4 and refuses older versions by name before
+derivation. Version 1 predates binding the first level by evaluation. Version 2
+predates folding the lean BLAKE3 tables' tails into one chunk. Version 3 used
+32-bit decompositions for the challenge sampler's range test. `--time` prints
+one `VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on failure.
 Use `--pipeline tree` for a proof made with the tree pipeline.
 
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a

@@ -1010,12 +1010,12 @@ pub fn felt_of_candidates(b: &mut LfmBuilder, candidates: &[Candidate]) -> Felt 
     // program is unprovable — see the claim on `sample_felt`.
     let mut chosen = *candidates.last().expect("at least one candidate");
     for candidate in candidates[..n - 1].iter().rev() {
-        let in_range = candidate_in_range(b, *candidate);
+        let out_of_range = candidate_out_of_range(b, *candidate);
         // `select(bit, l, r)` yields `l` first when the bit is 0 and `r`
-        // first when it is 1, so `l = chosen`, `r = candidate` gives
+        // first when it is 1, so `l = candidate`, `r = chosen` gives
         // "this candidate if it is in range, else what we had".
-        let (lo, _) = b.select(in_range, chosen.lo.as_cell(), candidate.lo.as_cell());
-        let (hi, _) = b.select(in_range, chosen.hi.as_cell(), candidate.hi.as_cell());
+        let (lo, _) = b.select(out_of_range, candidate.lo.as_cell(), chosen.lo.as_cell());
+        let (hi, _) = b.select(out_of_range, candidate.hi.as_cell(), chosen.hi.as_cell());
         // Both halves are `Select` outputs of `u32` cells, so they are the
         // `u32`s the hash chip range-checked — which is what
         // `assert_canonical`'s derivation needs.
@@ -1529,25 +1529,34 @@ const _: () = {
     );
 };
 
-/// Whether a candidate is a canonical field element, as a BIT.
+/// Whether a candidate is NOT a canonical field element, as a BIT: `1` when
+/// `candidate ≥ p`, `0` when it is in range.
 ///
-/// The predicate form of [`assert_canonical`], and strictly more work: that one
-/// is a single division whose provability IS the answer, which is enough when
-/// the answer must be yes and useless when the answer has to be selected on.
+/// The predicate form of [`assert_canonical`]: that one is a single division
+/// whose provability IS the answer, which is enough when the answer must be yes
+/// and useless when the answer has to be selected on.
 ///
 /// `candidate ≥ p ⟺ hi = 2^32 − 1 ∧ lo ≠ 0` (the derivation is in
-/// [`assert_canonical`]). So with `a = [hi = 2^32 − 1]`, the product `a · lo` is
-/// zero exactly when the candidate is in range — one `is_zero` rather than two,
-/// because `a` collapses the conjunction. `a · lo < 2^32` since `a` is boolean
-/// and `lo` is a `u32` half, which is the bound
-/// [`edsl::is_zero_bounded`] needs.
+/// [`assert_canonical`]), and each half of it is one [`edsl::is_nonzero`]:
 ///
-/// Cost: two `LFM_BITDEC` rows and ~95 `LFM_BALU` rows per coordinate, against
-/// the two rows [`assert_canonical`] costs. Small next to the squeeze that
-/// produced the candidate (a keccak permutation is 24 `KECCAK_RND` rows of
-/// 1,480 columns), but it is not nothing and it is paid per coordinate.
-pub fn candidate_in_range(b: &mut LfmBuilder, c: Candidate) -> Bit {
-    let hi_is_max = edsl::is_all_ones_bounded(b, c.hi, 32);
-    let witness = b.mul(hi_is_max.as_felt(), c.lo);
-    edsl::is_zero_bounded(b, witness, 32)
+/// - `g = (2^32 − 1) − hi` is zero exactly when `hi = 2^32 − 1`, so
+///   `a = 1 − nonzero(g)` is the bit `[hi = 2^32 − 1]`;
+/// - `w = a·lo` is `lo` when that bit is set and `0` otherwise, so
+///   `nonzero(w)` is `[hi = 2^32 − 1 ∧ lo ≠ 0]`.
+///
+/// Both tests are exact over the field, whatever the prover puts in their free
+/// quotients. The halves being `u32`s is what makes the field predicate the
+/// host's INTEGER test `candidate < p`; they are, for the reason given on
+/// [`assert_canonical`], and the bit needs no bound of its own.
+///
+/// Cost: nine `LFM_BALU` rows (the subtraction, two gadgets of three, the
+/// complement, the product) and no `LFM_BITDEC` row per coordinate.
+pub fn candidate_out_of_range(b: &mut LfmBuilder, c: Candidate) -> Bit {
+    let hi_max = b.felt_const(FE::from(HI_MAX));
+    let one = b.felt_const(FE::one());
+    let g = b.sub(hi_max, c.hi);
+    let hi_not_max = edsl::is_nonzero(b, g);
+    let hi_is_max = b.sub(one, hi_not_max.as_felt());
+    let witness = b.mul(hi_is_max, c.lo);
+    edsl::is_nonzero(b, witness)
 }

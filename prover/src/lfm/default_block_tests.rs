@@ -256,11 +256,16 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
-    // Level 1 bound by evaluation: the file's version 3 (2 retired: the same
-    // layout before the lean tail rule) and its points' caps,
+    // Level 1 bound by evaluation: the file's version 4 (3 retired: the same
+    // layout before the sampler's range test by division; 2 retired: before
+    // the lean tail rule) and its points' caps,
     // the columns digest's tag and its two published words (256 bits).
     assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
-    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 3);
+    assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 4);
+    assert_eq!(
+        super::last_level::LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE,
+        3
+    );
     assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS_GREEDY, 2);
     assert_eq!(super::last_level::MAX_FILE_POINTS, 4096);
     assert_eq!(super::last_level::MAX_POINT_COORDINATES, 64);
@@ -743,7 +748,7 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 /// proof:
 /// - one value of the last level's proof changed (a public word, a root's
 ///   byte) and its bytes re-encoded, and one byte of its body flipped;
-/// - the last level's header: its magic, versions 0, 1, 2 and 4, format 6,
+/// - the last level's header: its magic, versions 0, 1, 2, 3 and 5, format 6,
 ///   encoding 3, a
 ///   trailing byte, every truncation of the header; the outer file's magic
 ///   and a truncated archive;
@@ -829,7 +834,7 @@ fn the_default_block_entry_in_its_own_process() {
         .verify(&other_elf)
         .expect("the default verifier accepts the second block");
 
-    // The last level's proof and level 1's points (a version-3 file: level 1
+    // The last level's proof and level 1's points (a version-4 file: level 1
     // bound by evaluation), decoded, one value changed, re-encoded.
     let (proof, points) = read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
         .expect("the honest proof");
@@ -942,23 +947,29 @@ fn the_default_block_entry_in_its_own_process() {
         (
             "version 0",
             v(&with_last_level(&file, |b| b[4] = 0)),
-            "last-level file version 0, this verifier reads 3",
+            "last-level file version 0, this verifier reads 4",
         ),
         (
             "version 1",
             v(&with_last_level(&file, |b| b[4] = 1)),
-            "last-level file version 1, this verifier reads 3",
+            "last-level file version 1, this verifier reads 4",
         ),
         (
             "version 2",
             v(&with_last_level(&file, |b| b[4] = 2)),
-            "last-level file version 2, this verifier reads 3 (version 2: level 1's points, \
+            "last-level file version 2, this verifier reads 4 (version 2: level 1's points, \
              its lean tables cut before the tail rule (retired)",
         ),
         (
-            "version 4",
-            v(&with_last_level(&file, |b| b[4] = 4)),
-            "last-level file version 4, this verifier reads 3",
+            "version 3",
+            v(&with_last_level(&file, |b| b[4] = 3)),
+            "last-level file version 3, this verifier reads 4 (version 3: level 1's points, \
+             the levels' sampler testing a candidate's range on 32-bit decompositions (retired)",
+        ),
+        (
+            "version 5",
+            v(&with_last_level(&file, |b| b[4] = 5)),
+            "last-level file version 5, this verifier reads 4",
         ),
         (
             "format 6",
@@ -2240,7 +2251,7 @@ const MUTANTS: &[Mutant] = &[
         input: Input::None,
         env: &[],
         change: |c| c.binding = Level1Binding::Prepared,
-        expect: Expect::Refused(&["last-level file version 1, this verifier reads 3"]),
+        expect: Expect::Refused(&["last-level file version 1, this verifier reads 4"]),
     },
     Mutant {
         name: "level1-forged",
@@ -2343,7 +2354,7 @@ const MUTANTS: &[Mutant] = &[
             c.tail_log = Some(0);
             c.file_version = Some(2);
         },
-        expect: Expect::Refused(&["last-level file version 2, this verifier reads 3"]),
+        expect: Expect::Refused(&["last-level file version 2, this verifier reads 4"]),
     },
     // One cell of the prover's own level-1 columns changed after level 1's
     // prove (its columns and its trace's prefix disagree, as under a fill
@@ -3026,7 +3037,7 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     drop(bytes);
     let (_, file_points) =
         super::last_level::read_last_level_file_with_points(&file.last_level, DEFAULT_BLOCK_LAST)
-            .expect("a version-2 last level");
+            .expect("a last level with points");
     let plan = super::levels::verifier_level_plan(
         &elf,
         &blake3_block_format().expect("the default format"),

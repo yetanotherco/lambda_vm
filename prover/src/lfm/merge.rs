@@ -295,7 +295,7 @@ impl PartShape {
     /// are base-only).
     pub fn num_base_constraints(&self) -> usize {
         match self.body {
-            PartBody::Balu => ConstraintSet::<F, E>::meta(&balu::BaluConstraints).len(),
+            PartBody::Balu => ConstraintSet::<F, E>::meta(&balu::BaluConstraints::default()).len(),
             PartBody::Select => ConstraintSet::<F, E>::meta(&select::SelectConstraints).len(),
             PartBody::Empty => 0,
         }
@@ -303,7 +303,7 @@ impl PartShape {
 
     pub fn max_degree(&self) -> usize {
         match self.body {
-            PartBody::Balu => ConstraintSet::<F, E>::max_degree(&balu::BaluConstraints),
+            PartBody::Balu => ConstraintSet::<F, E>::max_degree(&balu::BaluConstraints::default()),
             PartBody::Select => ConstraintSet::<F, E>::max_degree(&select::SelectConstraints),
             PartBody::Empty => {
                 ConstraintSet::<F, E>::max_degree(&stark::constraints::builder::EmptyConstraints)
@@ -433,7 +433,7 @@ impl MergedConstraints {
 pub fn audit_body(shape: PartShape) -> Result<(), String> {
     let label = format!("{:?}", shape.chip);
     match shape.body {
-        PartBody::Balu => audit_set(&balu::BaluConstraints, shape.width, &label),
+        PartBody::Balu => audit_set(&balu::BaluConstraints::default(), shape.width, &label),
         PartBody::Select => audit_set(&select::SelectConstraints, shape.width, &label),
         PartBody::Empty => Ok(()),
     }
@@ -550,7 +550,7 @@ impl ConstraintSet<F, E> for MergedConstraints {
                 idx_offset: part.idx_offset,
             };
             match part.body {
-                PartBody::Balu => balu::BaluConstraints.eval(&mut r),
+                PartBody::Balu => balu::BaluConstraints::default().eval(&mut r),
                 PartBody::Select => select::SelectConstraints.eval(&mut r),
                 PartBody::Empty => {}
             }

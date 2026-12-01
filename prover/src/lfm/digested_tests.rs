@@ -770,9 +770,10 @@ fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
     assert!(e.contains("not evaluated"), "{e}");
 }
 
-/// ★ A points file (version 3) round-trips its proof and its points; each
+/// ★ A points file (version 4) round-trips its proof and its points; each
 /// binding's reader refuses the other's version by name, and the points
-/// reader the retired version 2 (the same layout before the lean tail rule).
+/// reader the retired versions 3 (the same layout before the sampler's range
+/// test by division) and 2 (before the lean tail rule).
 #[test]
 fn a_points_file_carries_the_points_and_each_reader_refuses_the_other() {
     use super::last_level::{
@@ -785,37 +786,45 @@ fn a_points_file_carries_the_points_and_each_reader_refuses_the_other() {
     let proof = prove(&program, &build);
     let points = points_of(&build, &proof);
     let format = LastLevel::OFF;
-    let v3 = last_level_file_with_points(&proof, &points, format, LAST_WIRE_DEFAULT)
-        .expect("a version-3 file");
-    assert_eq!(v3[4], 3, "the points file's version byte");
+    let v4 = last_level_file_with_points(&proof, &points, format, LAST_WIRE_DEFAULT)
+        .expect("a version-4 file");
+    assert_eq!(v4[4], 4, "the points file's version byte");
     let (read, read_points) =
-        read_last_level_file_with_points(&v3, format).expect("the version-3 reader");
+        read_last_level_file_with_points(&v4, format).expect("the version-4 reader");
     assert_eq!(read_points, points);
     assert!(
         last_level_file_with_points(&read, &read_points, format, LAST_WIRE_DEFAULT)
             .expect("the file again")
-            == v3,
+            == v4,
         "the same proof and points, byte for byte"
     );
     verify_wlfm(&build.artifacts, &read, &read.public_words)
         .unwrap_or_else(|e| panic!("the read proof verifies: {e}"));
-    let e = read_last_level_file(&v3, format).expect_err("the version-1 reader");
+    let e = read_last_level_file(&v4, format).expect_err("the version-1 reader");
     assert!(
-        e.contains("last-level file version 3, this verifier reads 1"),
+        e.contains("last-level file version 4, this verifier reads 1"),
         "{e}"
     );
     let v1 = last_level_file(&proof, format, LAST_WIRE_DEFAULT).expect("a version-1 file");
-    let e = read_last_level_file_with_points(&v1, format).expect_err("the version-3 reader");
+    let e = read_last_level_file_with_points(&v1, format).expect_err("the version-4 reader");
     assert!(
-        e.contains("last-level file version 1, this verifier reads 3"),
+        e.contains("last-level file version 1, this verifier reads 4"),
         "{e}"
     );
-    // A file of the retired version: the same bytes with version 2.
-    let mut v2 = v3.clone();
-    v2[4] = 2;
-    let e = read_last_level_file_with_points(&v2, format).expect_err("the retired version");
+    // Files of the retired versions: the same bytes with version 3, then 2.
+    let mut v3 = v4.clone();
+    v3[4] = 3;
+    let e = read_last_level_file_with_points(&v3, format).expect_err("a retired version");
     assert!(
-        e.contains("last-level file version 2, this verifier reads 3")
+        e.contains("last-level file version 3, this verifier reads 4")
+            && e.contains("range on 32-bit decompositions (retired)"),
+        "{e}"
+    );
+    let mut v2 = v4.clone();
+    v2[4] = 2;
+    let e = read_last_level_file_with_points(&v2, format).expect_err("a retired version");
+    assert!(
+        e.contains("last-level file version 2, this verifier reads 4")
             && e.contains("cut before the tail rule (retired)"),
         "{e}"
     );
@@ -932,7 +941,7 @@ fn only_the_levels_call_the_digesting_leg_program() {
 /// - the default prover, the default verifier and the default file writer
 ///   each pass [`super::levels::DEFAULT_BLOCK_BINDING`], the evaluation
 ///   binding;
-/// - the binding-taking verifier reads a version-3 file for the evaluation
+/// - the binding-taking verifier reads a version-4 file for the evaluation
 ///   binding, and its body refuses the process's format knobs, derives the
 ///   verifier's plan and calls the digested body with the file's points;
 /// - the digested body derives level 1 bound to the plan's id in pieces

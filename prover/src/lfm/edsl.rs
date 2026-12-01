@@ -1168,41 +1168,28 @@ pub fn wrap_merkle_tree_root(b: &mut LfmBuilder, leaves: &[WrapDigest]) -> WrapD
 
 // ===================== small arithmetic predicates =====================
 
-/// `1` if `x == 0`, else `0`, for an `x` the caller knows is below `2^nbits`.
+/// `1` if `x ≠ 0`, else `0`, for any field element `x`: three `LFM_BALU` rows,
+/// nothing hinted and no bound on `x`.
 ///
-/// Hint-free by necessity. The textbook `1 − x·x⁻¹` needs an inverse witness,
-/// and the only witness channel this machine has is an arena — whose standing
-/// rule is that everything hinted is transitively hash-authenticated, which an
-/// inverse is not. So the DECOMPOSITION is the witness: `LFM_BITDEC` proves the
-/// bits really are `x`'s, and `Π (1 − bᵢ)` is one exactly when every bit is
-/// zero. The result is a product of booleans, so it is boolean by construction
-/// and legal as a `Select` bit.
+/// `s = x·x`, `q = x / s`, `n = x·q`. `LFM_BALU` constrains a division as
+/// `SEL_DIV·(B·OUT − A) = 0`, so the row for `q` reads `s·q = x`:
 ///
-/// Cost: one `LFM_BITDEC` row plus `2·nbits − 1` `LFM_BALU` rows. The caller's
-/// bound is load-bearing — bits above `nbits` are not decomposed into cells, so
-/// a larger `x` would be reported zero on its low bits alone.
-pub fn is_zero_bounded(b: &mut LfmBuilder, x: Felt, nbits: usize) -> Bit {
-    let bits = b.bit_dec(x, nbits);
-    let one = b.felt_const(FE::one());
-    let mut acc = one;
-    for bit in bits {
-        let complement = b.sub(one, bit.as_felt());
-        acc = b.mul(acc, complement);
-    }
-    Bit(acc.0)
-}
-
-/// `1` if `x == 2^nbits − 1`, else `0`, for an `x` below `2^nbits`.
+/// - `x ≠ 0`: then `s ≠ 0` (a field has no zero divisors), so `q = x / x² =
+///   1 / x` is the only value that satisfies the row, and `n = x · (1 / x) = 1`;
+/// - `x = 0`: then `s = 0·0 = 0` (the multiplication row forces it), the
+///   division row reads `0·q = 0` and leaves `q` FREE, and `n = 0·q = 0`
+///   whatever `q` is.
 ///
-/// The dual of [`is_zero_bounded`] and cheaper by the complements: `Π bᵢ`.
-pub fn is_all_ones_bounded(b: &mut LfmBuilder, x: Felt, nbits: usize) -> Bit {
-    let bits = b.bit_dec(x, nbits);
-    let one = b.felt_const(FE::one());
-    let mut acc = one;
-    for bit in bits {
-        acc = b.mul(acc, bit.as_felt());
-    }
-    Bit(acc.0)
+/// So `n` is determined in both cases although `q` is not, and it is `0` or `1`
+/// by construction. The free quotient is harmless only because nothing but the
+/// multiplication by `x` reads it: `q`'s cell is this function's own, freshly
+/// allocated (the builder interns constants only, never an ALU row), and it is
+/// not returned. The executor writes `0/0 = 1` there and never errors, because
+/// numerator and denominator vanish together.
+pub fn is_nonzero(b: &mut LfmBuilder, x: Felt) -> Bit {
+    let s = b.mul(x, x);
+    let q = b.div(x, s);
+    Bit(b.mul(x, q).0)
 }
 
 // ============================== keccak256 ==============================

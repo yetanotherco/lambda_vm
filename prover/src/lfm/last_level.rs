@@ -369,15 +369,24 @@ pub const LAST_FILE_VERSION: u8 = 1;
 /// The last-level file's version when level 1 is bound by evaluation
 /// (`levels::Level1Binding::Evaluated`): [`LAST_FILE_VERSION`]'s header, then
 /// level 1's points ([`last_level_file_with_points`]), then the same body. A
-/// reader reads one version alone, the one its binding names. Version 3: the
-/// lean BLAKE3 tables cut under their tail rule (`b3l_tables::TAIL_LOG`);
-/// the same layout made before it, [`LAST_FILE_VERSION_POINTS_GREEDY`], is
-/// refused by name before anything is derived.
-pub const LAST_FILE_VERSION_POINTS: u8 = 3;
+/// reader reads one version alone, the one its binding names. Version 4:
+/// the levels' challenge sampler tests a candidate's range with three-row
+/// nonzero tests (`edsl::is_nonzero`), so both levels' programs differ from
+/// version 3's. The same layout made before it,
+/// [`LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE`], and the one before that,
+/// [`LAST_FILE_VERSION_POINTS_GREEDY`], are refused by name before anything
+/// is derived.
+pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
-/// The retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout,
-/// its level 1's lean tables cut greedily (before their tail rule). No
-/// reader reads it; it is named so that its refusal says what it holds.
+/// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
+/// levels' challenge sampler testing a candidate's range on 32-bit
+/// decompositions (the programs before the nonzero test). No reader reads
+/// it; it is named so that its refusal says what it holds.
+pub const LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE: u8 = 3;
+
+/// The first retired version of [`LAST_FILE_VERSION_POINTS`]: the same
+/// layout, its level 1's lean tables cut greedily (before their tail rule).
+/// No reader reads it; it is named so that its refusal says what it holds.
 pub const LAST_FILE_VERSION_POINTS_GREEDY: u8 = 2;
 
 /// The most points a points file may carry (one a level-1 table with
@@ -551,7 +560,8 @@ pub fn read_last_level_file(
 
 /// [`read_last_level_file`] for a file of [`LAST_FILE_VERSION_POINTS`]
 /// ([`last_level_file_with_points`]): the proof and level 1's points. A file
-/// of any other version (1, or the retired 2) is refused by name. The points are untrusted: their count
+/// of any other version (1, or the retired 2 and 3) is refused by name. The
+/// points are untrusted: their count
 /// and their lengths are checked against level 1 by the caller
 /// (`wlfm::check_digested`), their values here.
 pub fn read_last_level_file_with_points(
@@ -567,7 +577,12 @@ fn version_holds(version: u8) -> &'static str {
     match version {
         LAST_FILE_VERSION => "level 1 bound by its prepared roots, no points",
         LAST_FILE_VERSION_POINTS => {
-            "level 1's points: level 1 bound by evaluation, its lean tables' tails folded"
+            "level 1's points: level 1 bound by evaluation, its lean tables' tails folded, \
+             the levels' sampler testing a candidate's range by division"
+        }
+        LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE => {
+            "level 1's points, the levels' sampler testing a candidate's range on 32-bit \
+             decompositions (retired)"
         }
         LAST_FILE_VERSION_POINTS_GREEDY => {
             "level 1's points, its lean tables cut before the tail rule (retired)"

@@ -3171,9 +3171,10 @@ const TODAYS_CHAIN_PROGRAMS: usize = 120;
 
 /// [`todays_chain_programs_are_byte_identical`]'s digest, as the emitter gave
 /// it before the round form's in-guest verifier (the same test run against
-/// that emitter printed this value).
+/// that emitter printed this value), re-pinned when the BLAKE3 sampler's
+/// range test moved to the nonzero gadget (every chain draws challenges).
 const TODAYS_CHAIN_DIGEST: &str =
-    "5a3d66026ae7e08355567afb26735fa516a5f8dbbf68b6cd99e9965484901c0c";
+    "ce3326d0d93a834743ca5fe83381b18f6988abad19056d987ca31e9d49e67180";
 
 // ---------------------------------------------------------------------------
 // The WHIR round form's in-guest verifier, against the host.

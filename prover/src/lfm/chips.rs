@@ -149,7 +149,16 @@ pub mod balu {
         ]
     }
 
-    pub struct BaluConstraints;
+    /// `LFM_BALU`'s constraints. Every production build takes the default;
+    /// the fields are test-only mutants, a constraint left out to show what
+    /// refuses a forgery (`test_mutant`).
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct BaluConstraints {
+        /// Test only: the multiplication `a·b − out` left out (a mutant).
+        pub drop_mul: bool,
+        /// Test only: the division `b·out − a` left out (a mutant).
+        pub drop_div: bool,
+    }
 
     impl ConstraintSet<F, E> for BaluConstraints {
         fn max_degree(&self) -> usize {
@@ -168,17 +177,56 @@ pub mod balu {
             // idx 1: sub — sel·(a − b − out)
             b.emit_base(1, sel(b, 1) * (a.clone() - bb.clone() - out.clone()));
             // idx 2: mul — sel·(a·b − out)
-            b.emit_base(2, sel(b, 2) * (a.clone() * bb.clone() - out.clone()));
+            if self.drop_mul {
+                b.emit_base(2, out.clone() - out.clone());
+            } else {
+                b.emit_base(2, sel(b, 2) * (a.clone() * bb.clone() - out.clone()));
+            }
             // idx 3: div as reversed mul — sel·(b·out − a). With b = 0 this
             // forces a = 0 and leaves out free (the executor pins 0/0 = 1):
-            // the assert-via-division mechanism.
-            b.emit_base(3, sel(b, 3) * (bb.clone() * out.clone() - a.clone()));
+            // the assert-via-division mechanism, and the free quotient
+            // `edsl::is_nonzero` multiplies back by zero.
+            if self.drop_div {
+                b.emit_base(3, out.clone() - out.clone());
+            } else {
+                b.emit_base(3, sel(b, 3) * (bb.clone() * out.clone() - a.clone()));
+            }
             // idx 4: mul-add — sel·(a·b + c − out) (the Horner step)
             b.emit_base(4, sel(b, 4) * (a * bb + c - out));
             // idx 5: selector sum-boolean (belt; one-hot is the registrar's)
             let sum = (1..cols::NUM_SELECTORS).fold(sel(b, 0), |acc, i| acc + sel(b, i));
             let one = b.one();
             b.emit_base(5, sum.clone() * (one - sum));
+        }
+    }
+
+    /// A TEST-ONLY override of the constraint set every `LFM_BALU` AIR built
+    /// on this thread takes (prover and verifier alike), restored when the
+    /// guard drops: a mutation. No production build reaches it.
+    #[cfg(test)]
+    pub(crate) mod test_mutant {
+        use std::cell::Cell;
+
+        use super::BaluConstraints;
+
+        thread_local! {
+            static BALU: Cell<Option<BaluConstraints>> = const { Cell::new(None) };
+        }
+
+        pub(crate) struct Override(Option<BaluConstraints>);
+
+        impl Drop for Override {
+            fn drop(&mut self) {
+                BALU.with(|c| c.set(self.0));
+            }
+        }
+
+        pub(crate) fn set(constraints: BaluConstraints) -> Override {
+            Override(BALU.with(|c| c.replace(Some(constraints))))
+        }
+
+        pub(crate) fn get() -> Option<BaluConstraints> {
+            BALU.with(Cell::get)
         }
     }
 }

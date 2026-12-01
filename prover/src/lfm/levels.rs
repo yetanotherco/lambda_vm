@@ -146,7 +146,7 @@ pub enum Level1Binding {
 /// ([`prove_blake3_block_levels`], [`verify_blake3_block_levels_file`], the
 /// file [`blake3_block_last_level_file`] writes): the one place that selects
 /// it. Level 1 bound by evaluation: the default verifier commits no prepared
-/// stack of its own, and reads a version-3 last-level file
+/// stack of its own, and reads a version-4 last-level file
 /// ([`super::last_level::LAST_FILE_VERSION_POINTS`]).
 pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
 
@@ -3120,7 +3120,7 @@ pub fn verify_blake3_block_levels_file(
 
 /// [`verify_blake3_block_levels_file`] with level 1 bound per `binding`, a
 /// verifier constant: the prepared binding reads a version-1 file, the
-/// evaluation binding a version-3 file and its points
+/// evaluation binding a version-4 file and its points
 /// ([`super::last_level::read_last_level_file_with_points`]); each refuses
 /// the other's file by name before anything is derived.
 pub fn verify_blake3_block_levels_file_as(
@@ -3174,7 +3174,7 @@ pub fn blake3_block_last_level_file(run: &LevelsRun) -> Result<Vec<u8>, String> 
 
 /// `run`'s last level's file in the default block's last-level format and
 /// encoding, for a verifier of `binding`: version 1 under the prepared
-/// binding, version 3 with level 1's points under the evaluation binding
+/// binding, version 4 with level 1's points under the evaluation binding
 /// (refused when the run carries none).
 pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<Vec<u8>, String> {
     use super::last_level::{LAST_WIRE_DEFAULT, last_level_file, last_level_file_with_points};

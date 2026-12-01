@@ -3330,7 +3330,7 @@ fn a_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "6cee226b14a9e1b7789d6838c00f55ae47aad3a54cad6faea5d2918f264bbd9d";
+    const PIN: &str = "a874cf373f5f38debb23d4976702cbb64087d8c8741b98bfeaee6f236446a54b";
     assert_eq!(honest, PIN, "the BLAKE3 local leaf's pinned digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -3407,7 +3407,7 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
         &plan.id()[..8]
     );
     // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "96c6f51a5ee4faa866c8469f8fd79347bbdf88bb6999afd94b080fafc7b8955c";
+    const PIN: &str = "c4ea3fc82c403760a795d69f25226a1251ffca6a92f0280ca6e2ba35a0182b7b";
     assert_eq!(honest, PIN, "the pinned BLAKE3 local leaf's digest");
     for fault in [
         LocalFault::NoLocalBalance,
@@ -3644,8 +3644,8 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "dafbb2f2cd2882bb4ae6c90c270a5acf5d9fb961ba5fa5130175e60d2d85b61e";
-    const PIN_TEST: &str = "d8d07cac0d942a47f6c90adb061d151212f1f8cb606c568ff7b4d6f4e0d56666";
+    const PIN_PRODUCTION: &str = "9f1c91e68016fc4c1974d7b8989deb53893f328ec96227a90628fc4eb45db565";
+    const PIN_TEST: &str = "1a22f89ae252b3dfeb91c12d3fe6cf15533b5e85b6b4b4282a7295b9b7ddafd2";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {

@@ -199,12 +199,13 @@ fn the_blake3_w_leg_takes_its_muxes_as_mux_rows() {
 /// (`child_planning`), so its program is the one it was before the recursion
 /// leaf learned the two-layer ladder (the digest is the one the same test
 /// gives at the head before it, built there and here, equal); a change to the
-/// leg's batched walk, its hints or its planning moves it. Not blind: with the
-/// leg's closure assert left out, the digest moves.
+/// leg's batched walk, its hints or its planning moves it, and so did the
+/// BLAKE3 sampler's range test moving to the nonzero gadget. Not blind: with
+/// the leg's closure assert left out, the digest moves.
 #[test]
 fn the_blake3_w_leg_program_is_pinned() {
     use super::wlfm::{WlfmFamily, WlfmLevers, build_wlfm_under};
-    const DIGEST: &str = "983a387d28f3aa482e7c4514850a621f6dade5edb91e51867d859854762050e7";
+    const DIGEST: &str = "f99ac481d3a7ecb9a5d68e3be60532cf2d56230bc5677476a18079a3bcac9bc7";
     let _fast = test_format::set(Some(2));
     let program = lean();
     let child_build = build_wlfm_under(

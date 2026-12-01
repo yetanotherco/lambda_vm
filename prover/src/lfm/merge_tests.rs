@@ -241,7 +241,7 @@ fn a_part_body_reads_only_its_main_columns() {
         let shape = PartShape::of(chip);
         let mut r = Recorder::default();
         match shape.body {
-            PartBody::Balu => super::chips::balu::BaluConstraints.eval(&mut r),
+            PartBody::Balu => super::chips::balu::BaluConstraints::default().eval(&mut r),
             PartBody::Select => super::chips::select::SelectConstraints.eval(&mut r),
             PartBody::Empty => {}
         }
@@ -271,7 +271,7 @@ fn a_part_body_reads_only_its_main_columns() {
     // its map's images.
     let balu = &layout.parts[0];
     let mut own = Recorder::default();
-    super::chips::balu::BaluConstraints.eval(&mut own);
+    super::chips::balu::BaluConstraints::default().eval(&mut own);
     let want: Vec<(usize, usize)> = own
         .mains
         .borrow()

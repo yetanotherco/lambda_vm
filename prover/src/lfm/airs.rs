@@ -819,6 +819,16 @@ pub fn lfm_cell_counts_with_hasher(
         })
 }
 
+/// `LFM_BALU`'s constraint set: today's, or a test's mutant
+/// (`balu::test_mutant`).
+fn balu_constraints() -> balu::BaluConstraints {
+    #[cfg(test)]
+    if let Some(c) = balu::test_mutant::get() {
+        return c;
+    }
+    balu::BaluConstraints::default()
+}
+
 pub struct LfmAirs {
     const_: LfmAir<EmptyConstraints>,
     balu: LfmAir<balu::BaluConstraints>,
@@ -1024,7 +1034,7 @@ impl LfmAirs {
                 balu::cols::NUM_COLUMNS,
                 balu::bus_interactions(),
                 options,
-                balu::BaluConstraints,
+                balu_constraints(),
                 LFM_CHIP_NAMES[1],
                 roots[1],
                 layout::balu::PREP_WIDTH,

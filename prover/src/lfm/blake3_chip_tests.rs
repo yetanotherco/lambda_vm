@@ -767,23 +767,27 @@ fn the_configurations_draw_different_numbers_of_candidates() {
 }
 
 /// ★ The in-range predicate is the one `assert_canonical` encodes, as a BIT —
-/// including the two boundary candidates that decide it.
+/// including the boundary candidates that decide it. The bit the selection
+/// reads is its negation, `candidate_out_of_range`.
 ///
 /// `candidate ≥ p ⟺ hi = 2^32 − 1 ∧ lo ≠ 0`. The vectors are the exact corners:
 /// `p − 1` (in range, and the largest that is), `p` (the smallest that is not),
-/// and a candidate with the maximal `hi` but a zero `lo` (in range, and the case
-/// a naive `hi = 2^32 − 1 ⇒ reject` would get wrong).
+/// a candidate with the maximal `hi` but a zero `lo` (in range, and the case
+/// a naive `hi = 2^32 − 1 ⇒ reject` would get wrong), the largest `hi` below
+/// the maximum with a zero `lo` (in range: the high-half test alone is not
+/// the answer) and the largest candidate (out of range).
 #[test]
 fn the_in_range_predicate_is_canonicity_as_a_bit() {
-    use super::transcript_replay::{Candidate, candidate_in_range};
-    use math::field::traits::IsPrimeField;
+    use super::transcript_replay::{Candidate, candidate_out_of_range};
+    use math::field::traits::{HasDefaultTranscript, IsPrimeField};
 
     const HI_MAX: u64 = 0xFFFF_FFFF;
     // (hi, lo, expected in_range)
-    let vectors: [(u64, u64, bool); 6] = [
+    let vectors: [(u64, u64, bool); 7] = [
         (0, 0, true),
         (0, 1, true),
         (HI_MAX - 1, HI_MAX, true),
+        (HI_MAX - 1, 0, true),
         (HI_MAX, 0, true),  // p − 1 exactly
         (HI_MAX, 1, false), // p exactly
         (HI_MAX, HI_MAX, false),
@@ -796,7 +800,7 @@ fn the_in_range_predicate_is_canonicity_as_a_bit() {
             lo: b.hint_felt(arena, 0),
             hi: b.hint_felt(arena, 1),
         };
-        let bit = candidate_in_range(&mut b, c);
+        let bit = candidate_out_of_range(&mut b, c);
         b.public(bit.as_cell());
         let program = compile(b.finish());
         let arenas = vec![vec![base_word(FE::from(lo)), base_word(FE::from(hi))]];
@@ -805,8 +809,15 @@ fn the_in_range_predicate_is_canonicity_as_a_bit() {
         let got = GoldilocksField::canonical(exec.public_words[0].1[0].value());
         assert_eq!(
             got,
-            u64::from(want),
-            "candidate hi={hi:#x} lo={lo:#x}: in_range must be {want}"
+            u64::from(!want),
+            "candidate hi={hi:#x} lo={lo:#x}: out_of_range must be {}",
+            !want
+        );
+        // The host's own integer test agrees on every vector.
+        assert_eq!(
+            GoldilocksField::candidate_in_range((hi << 32) | lo),
+            want,
+            "candidate hi={hi:#x} lo={lo:#x}: the host's test"
         );
     }
 }
