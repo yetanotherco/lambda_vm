@@ -1697,6 +1697,609 @@ fn a_round_byte_that_is_no_byte_forges_maj() {
     assert_ne!(final_state(&forged, STATE), op.result());
 }
 
+// ---- every bit check and every range-only cell of the round and schedule ----
+
+/// The round's bit checks of `a` (the 32 after `MU`'s) and of `e` (the next
+/// 32).
+const ROUND_A_BITS: std::ops::Range<usize> = 1..33;
+const ROUND_E_BITS: std::ops::Range<usize> = 33..65;
+/// The schedule's bit checks of `w[i−15]` and of `w[i−2]`.
+const SCHEDULE_B15_BITS: std::ops::Range<usize> = 1..33;
+const SCHEDULE_B2_BITS: std::ops::Range<usize> = 33..65;
+/// A sum whose carry above `2^32` is a byte stays below this.
+const CARRY_BYTE_LIMIT: i128 = 256 << 32;
+
+fn zeroed(mut v: Vec<FE>, checks: std::ops::Range<usize>) -> Vec<FE> {
+    for k in checks {
+        v[k] = FE::zero();
+    }
+    v
+}
+
+/// Mutant: the round's 32 bit checks of `a` taken out.
+fn round_without_a_bits(row: &[FE]) -> Vec<FE> {
+    zeroed(round_constraints(row), ROUND_A_BITS)
+}
+
+/// Mutant: the round's 32 bit checks of `e` taken out.
+fn round_without_e_bits(row: &[FE]) -> Vec<FE> {
+    zeroed(round_constraints(row), ROUND_E_BITS)
+}
+
+/// Mutant: the schedule's 32 bit checks of `w[i−15]` taken out.
+fn schedule_without_b15_bits(row: &[FE]) -> Vec<FE> {
+    zeroed(schedule_constraints(row), SCHEDULE_B15_BITS)
+}
+
+/// Mutant: the schedule's 32 bit checks of `w[i−2]` taken out.
+fn schedule_without_b2_bits(row: &[FE]) -> Vec<FE> {
+    zeroed(schedule_constraints(row), SCHEDULE_B2_BITS)
+}
+
+/// The 32 bits of `x`, least-significant first, as integers.
+fn bits_of(x: u32) -> [i128; 32] {
+    std::array::from_fn(|i| i128::from((x >> i) & 1))
+}
+
+/// σ0, σ1, Σ0 or Σ1 (`kind` 0..4) of 32 cells as the AIR's polynomial
+/// evaluates it on any integers, bits or not: the test's copy of
+/// `sha256_common::sigma`, checked against the executor's on bits.
+fn sigma_cells(x: &[i128; 32], kind: usize) -> i128 {
+    const SIGMA: [[usize; 4]; 4] = [
+        [7, 18, 3, 1],
+        [17, 19, 10, 1],
+        [2, 13, 22, 0],
+        [6, 11, 25, 0],
+    ];
+    let [ra, rb, rc, is_shift] = SIGMA[kind];
+    (0..32)
+        .map(|i| {
+            let p = x[(i + ra) % 32];
+            let q = x[(i + rb) % 32];
+            let bit = if is_shift == 1 && i + rc >= 32 {
+                p + q - 2 * p * q
+            } else {
+                let r = x[if is_shift == 1 { i + rc } else { (i + rc) % 32 }];
+                p + q + r - 2 * (p * q + p * r + q * r) + 4 * p * q * r
+            };
+            bit << i
+        })
+        .sum()
+}
+
+/// The positions `k` where `x` has bit `k` clear and bit `k + 1` set (both
+/// in one byte when `one_byte`): holding them as 2 and 0 keeps the word,
+/// and then each of its bytes, as it is.
+fn twin_bits(x: u32, one_byte: bool) -> impl Iterator<Item = usize> {
+    (0..31)
+        .filter(move |&k| (x >> k) & 1 == 0 && (x >> (k + 1)) & 1 == 1 && !(one_byte && k % 8 == 7))
+}
+
+/// `Ch(e, f, g)` of a state as the round sums it: `(e ∧ f) + (¬e ∧ g)`.
+fn ch_of(s: [u32; 8]) -> u64 {
+    u64::from(s[4] & s[5]) + u64::from(!s[4] & s[6])
+}
+
+/// Round `i`'s two output halves and carries set from the sums `sum_a`
+/// (`temp1 + temp2`) and `sum_e` (`d + temp1`); returns `(a', e')`.
+fn put_round_sums(t: &mut Table, i: usize, sum_a: i128, sum_e: i128) -> (u32, u32) {
+    use sha256_round as r;
+    for (out, carry, sum) in [(r::OUT_A, r::CARRY_A, sum_a), (r::OUT_E, r::CARRY_E, sum_e)] {
+        assert!(
+            (0..CARRY_BYTE_LIMIT).contains(&sum),
+            "a carry that is a byte"
+        );
+        let word = sum as u32;
+        set(t, i, out, FE::from(u64::from(word & 0xFFFF)));
+        set(t, i, out + 1, FE::from(u64::from(word >> 16)));
+        set(t, i, carry, FE::from((sum >> 32) as u64));
+    }
+    (sum_a as u32, sum_e as u32)
+}
+
+/// ★ A bit of a round's `a` or `e` that is no bit: bits `k` (clear) and
+/// `k + 1` (set) of one byte held as 2 and 0. The word and its bytes are
+/// unchanged, so every bus tuple and every `BYTE_ALU` operand is too, but
+/// the three-way XOR inside Σ0 (for `a`) or Σ1 (for `e`) reads the 2: the
+/// round's sums move and `a'` (for `e`, `e'` too) with them, the carries
+/// still bytes; the later rounds and the feed-forward follow. Refused by
+/// that one bit check alone. Mutant: the 32 bit checks of that word taken
+/// out, accepted, with a wrong result in memory.
+#[test]
+fn a_round_bit_that_is_no_bit_forges_a_round() {
+    use executor::sha256::{K, round, sigma};
+    use sha256_round as r;
+    for x in [0u32, 1, 0x8000_0001, 0xDEAD_BEEF, 0x1234_5678, u32::MAX] {
+        for kind in 0..4 {
+            assert_eq!(
+                sigma_cells(&bits_of(x), kind),
+                i128::from(sigma(x, kind)),
+                "the test's sigma on {x:#x}, kind {kind}"
+            );
+        }
+    }
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    type Mutant = fn(&[FE]) -> Vec<FE>;
+    for (name, column, slot, checks, mutant) in [
+        (
+            "a",
+            r::A,
+            0usize,
+            ROUND_A_BITS,
+            round_without_a_bits as Mutant,
+        ),
+        ("e", r::E_, 4, ROUND_E_BITS, round_without_e_bits as Mutant),
+    ] {
+        let sums = |i: usize, k: usize| {
+            let s = state_before(op, &w, i);
+            let [a, b, c, d, e, _, _, h] = s;
+            let mut cells = bits_of(s[slot]);
+            cells[k] = 2;
+            cells[k + 1] = 0;
+            let big_sigma = |x: u32, kind: usize| {
+                if kind == 2 + slot / 4 {
+                    sigma_cells(&cells, kind)
+                } else {
+                    i128::from(sigma(x, kind))
+                }
+            };
+            let temp1 = i128::from(h)
+                + big_sigma(e, 3)
+                + i128::from(ch_of(s))
+                + i128::from(K[i])
+                + i128::from(w[i]);
+            let sum_a = temp1 + big_sigma(a, 2) + i128::from(maj(a, b, c));
+            (sum_a, i128::from(d) + temp1)
+        };
+        let (i, k) = (0..64)
+            .flat_map(|i| twin_bits(state_before(op, &w, i)[slot], true).map(move |k| (i, k)))
+            .find(|&(i, k)| {
+                let (sum_a, sum_e) = sums(i, k);
+                let out = round(state_before(op, &w, i), w[i], K[i]);
+                (0..CARRY_BYTE_LIMIT).contains(&sum_a)
+                    && (0..CARRY_BYTE_LIMIT).contains(&sum_e)
+                    && (sum_a as u32, sum_e as u32) != (out[0], out[4])
+            })
+            .expect("a round whose word has twin bits and whose sums keep byte carries");
+        let (sum_a, sum_e) = sums(i, k);
+        let mut t = honest.clone();
+        set(&mut t.round, i, column + k, FE::from(2u64));
+        set(&mut t.round, i, column + k + 1, FE::zero());
+        let (a2, e2) = put_round_sums(&mut t.round, i, sum_a, sum_e);
+        let [a, b, c, _, e, f, g, _] = state_before(op, &w, i);
+        rechain(&mut t, op, i + 1, [a2, a, b, c, e2, e, f, g], &w);
+        let mut forged = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+        let v = judge(&forged);
+        assert!(
+            v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+            "{name}: {v:?}"
+        );
+        assert_eq!(
+            v.broken,
+            vec![(sha256::ROUND_NAME.to_string(), i, checks.start + k)],
+            "{name}: {v:?}"
+        );
+        forged.piece_mut(sha256::ROUND_NAME).constraints = Some(mutant);
+        let v = judge(&forged);
+        assert!(v.accepted(), "{name} mutant: {v:?}");
+        assert_ne!(final_state(&forged, STATE), op.result(), "{name}");
+    }
+}
+
+/// ★ A bit of a schedule row's `w[i−15]` or `w[i−2]` that is no bit, as in
+/// [`a_round_bit_that_is_no_bit_forges_a_round`]: the looked-up word is
+/// unchanged, σ0 or σ1 reads the 2, so the row's `out` moves, its carry
+/// still a byte. The row is word 62's or 63's, which only its round reads;
+/// that round takes the forged word, and the later rounds and the
+/// feed-forward follow. Refused by that one bit check alone. Mutant: the 32
+/// bit checks of that word taken out, accepted, with a wrong result in
+/// memory.
+#[test]
+fn a_schedule_bit_that_is_no_bit_forges_a_word() {
+    use executor::sha256::sigma;
+    use sha256_schedule as sc;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    for i in [62, 63] {
+        assert_eq!(sc::amount(i), 1, "only round {i} reads w[{i}]");
+    }
+    type Mutant = fn(&[FE]) -> Vec<FE>;
+    for (name, column, back, kind, checks, mutant) in [
+        (
+            "w[i-15]",
+            sc::B15,
+            15usize,
+            0usize,
+            SCHEDULE_B15_BITS,
+            schedule_without_b15_bits as Mutant,
+        ),
+        (
+            "w[i-2]",
+            sc::B2,
+            2,
+            1,
+            SCHEDULE_B2_BITS,
+            schedule_without_b2_bits as Mutant,
+        ),
+    ] {
+        let sum = |i: usize, k: usize| {
+            let mut cells = bits_of(w[i - back]);
+            cells[k] = 2;
+            cells[k + 1] = 0;
+            let small_sigma = |x: u32, which: usize| {
+                if which == kind {
+                    sigma_cells(&cells, which)
+                } else {
+                    i128::from(sigma(x, which))
+                }
+            };
+            i128::from(w[i - 16])
+                + small_sigma(w[i - 15], 0)
+                + i128::from(w[i - 7])
+                + small_sigma(w[i - 2], 1)
+        };
+        let (i, k) = [62usize, 63]
+            .into_iter()
+            .flat_map(|i| twin_bits(w[i - back], false).map(move |k| (i, k)))
+            .find(|&(i, k)| {
+                let s = sum(i, k);
+                (0..CARRY_BYTE_LIMIT).contains(&s) && s as u32 != w[i]
+            })
+            .expect("a word with twin bits whose sum keeps a byte carry");
+        let total = sum(i, k);
+        let out = total as u32;
+        let row = i - 16;
+        assert_eq!(get(&honest.schedule, row, sc::INDEX), FE::from(i as u64));
+        let mut t = honest.clone();
+        set(&mut t.schedule, row, column + k, FE::from(2u64));
+        set(&mut t.schedule, row, column + k + 1, FE::zero());
+        set(
+            &mut t.schedule,
+            row,
+            sc::OUT,
+            FE::from(u64::from(out & 0xFFFF)),
+        );
+        set(
+            &mut t.schedule,
+            row,
+            sc::OUT + 1,
+            FE::from(u64::from(out >> 16)),
+        );
+        set(
+            &mut t.schedule,
+            row,
+            sc::CARRY,
+            FE::from((total >> 32) as u64),
+        );
+        let mut forged_w = w;
+        forged_w[i] = out;
+        rechain(&mut t, op, i, state_before(op, &w, i), &forged_w);
+        let mut forged = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+        let v = judge(&forged);
+        assert!(
+            v.left.is_empty() && v.unanswered.is_empty() && v.preprocessed.is_empty(),
+            "{name}: {v:?}"
+        );
+        assert_eq!(
+            v.broken,
+            vec![(sha256::SCHEDULE_NAME.to_string(), row, checks.start + k)],
+            "{name}: {v:?}"
+        );
+        forged.piece_mut(sha256::SCHEDULE_NAME).constraints = Some(mutant);
+        let v = judge(&forged);
+        assert!(v.accepted(), "{name} mutant: {v:?}");
+        assert_ne!(final_state(&forged, STATE), op.result(), "{name}");
+    }
+}
+
+/// ★ The round's other carry: `e'` one above the true word, `CARRY_E` the
+/// field element that balances its identity (the true carry less `2^−32`);
+/// the later rounds and the feed-forward follow. Refused by the carries'
+/// `ARE_BYTES` alone. Mutant: that send taken out, accepted, with a wrong
+/// result in memory.
+#[test]
+fn a_round_e_carry_that_is_no_byte_forges_a_round() {
+    use sha256_round as r;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    let i = (1..63)
+        .find(|&i| get(&honest.round, i, r::OUT_E).canonical_u64() < 0xFFFF)
+        .expect("a round whose e' low half does not wrap");
+    let mut t = honest.clone();
+    add(&mut t.round, i, r::OUT_E, 1);
+    let carry = get(&t.round, i, r::CARRY_E) - FE::from(TWO_32).inv().expect("2^32 is invertible");
+    set(&mut t.round, i, r::CARRY_E, carry);
+    let mut s = state_before(op, &w, i + 1);
+    s[4] += 1;
+    rechain(&mut t, op, i + 1, s, &w);
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "{v:?}"
+    );
+    assert!(
+        v.unanswered.len() == 1
+            && v.unanswered[0].0 == u64::from(BusId::AreBytes)
+            && v.unanswered[0].1.get(1) == Some(&carry.canonical_u64()),
+        "{v:?}"
+    );
+
+    let carries = r::bus_interactions()
+        .into_iter()
+        .filter(|bi| {
+            !(bi.bus_id == u64::from(BusId::AreBytes)
+                && bi.values.get(1) == Some(&super::sha256_common::col(r::CARRY_E)))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        carries.len() + 1,
+        r::bus_interactions().len(),
+        "one carry send taken out"
+    );
+    let b = b.with_interactions(sha256::ROUND_NAME, carries);
+    let v = judge(&b);
+    assert!(v.accepted(), "mutant: {v:?}");
+    assert_ne!(final_state(&b, STATE), op.result());
+}
+
+/// ★ The round's other byte columns: `c`, `f` or `g` held with byte 0 as
+/// `256 + x0` and byte 1 as `x1 − 1`, as `b` is in
+/// [`a_round_byte_that_is_no_byte_forges_maj`]: the word the chain passes on
+/// is unchanged, while the one lookup reading the column (`c ∧ (a ⊕ b)`,
+/// `e ∧ f`, `¬e ∧ g`) takes a word 256 lower, so Maj or Ch moves and `a'`
+/// (for Ch, `e'` too) with it; the later rounds and the feed-forward follow.
+/// Refused on `BYTE_ALU` alone (the lookups with an operand no byte).
+/// Mutant: BITWISE's AND and XOR rows extended past bytes
+/// ([`judge_wide`]), accepted, with a wrong result in memory.
+#[test]
+fn a_round_byte_of_c_f_or_g_that_is_no_byte_forges_a_round() {
+    use executor::sha256::{K, sigma};
+    use sha256_round as r;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    for (name, column, slot) in [("c", r::C, 2usize), ("f", r::FF, 5), ("g", r::G, 6)] {
+        let (i, s, seen) = (0..64)
+            .map(|i| (i, state_before(op, &w, i)))
+            .find_map(|(i, s)| {
+                if (s[slot] >> 8) & 0xFF == 0 {
+                    return None;
+                }
+                let mut seen = s;
+                seen[slot] = s[slot] - 256;
+                let moved = (ch_of(seen), maj(seen[0], seen[1], seen[2]))
+                    != (ch_of(s), maj(s[0], s[1], s[2]));
+                moved.then_some((i, s, seen))
+            })
+            .expect("a round whose word borrows and whose Ch or Maj moves");
+        let [a, b, c, d, e, f, g, h] = s;
+        let mut t = honest.clone();
+        set(
+            &mut t.round,
+            i,
+            column,
+            FE::from(u64::from(s[slot] & 0xFF) + 256),
+        );
+        set(
+            &mut t.round,
+            i,
+            column + 1,
+            FE::from(u64::from((s[slot] >> 8) & 0xFF) - 1),
+        );
+        for (col, x) in [
+            (r::C_AND_A_XOR_B, seen[2] & (a ^ b)),
+            (r::E_AND_F, e & seen[5]),
+            (r::NOT_E_AND_G, !e & seen[6]),
+        ] {
+            for j in 0..4 {
+                set(
+                    &mut t.round,
+                    i,
+                    col + j,
+                    FE::from(u64::from((x >> (8 * j)) & 0xFF)),
+                );
+            }
+        }
+        let temp1 = i128::from(h)
+            + i128::from(sigma(e, 3))
+            + i128::from(ch_of(seen))
+            + i128::from(K[i])
+            + i128::from(w[i]);
+        let sum_a = temp1 + i128::from(sigma(a, 2)) + i128::from(maj(a, b, seen[2]));
+        let (a2, e2) = put_round_sums(&mut t.round, i, sum_a, i128::from(d) + temp1);
+        rechain(&mut t, op, i + 1, [a2, a, b, c, e2, e, f, g], &w);
+        let forged = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+        let v = judge(&forged);
+        assert!(
+            v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+            "{name}: {v:?}"
+        );
+        assert!(
+            !v.unanswered.is_empty()
+                && v.unanswered.iter().all(|(bus, tuple)| {
+                    *bus == u64::from(BusId::ByteAlu)
+                        && tuple.iter().skip(1).take(2).any(|&x| x >= 256)
+                }),
+            "{name}: {v:?}"
+        );
+        let v = judge_wide(&forged);
+        assert!(v.accepted(), "{name} mutant: {v:?}");
+        assert_ne!(final_state(&forged, STATE), op.result(), "{name}");
+    }
+}
+
+/// `interactions` without the one `IS_HALF` send on `column`.
+fn without_half(interactions: Vec<BusInteraction>, column: usize) -> Vec<BusInteraction> {
+    let n = interactions.len();
+    let kept: Vec<BusInteraction> = interactions
+        .into_iter()
+        .filter(|bi| {
+            !(bi.bus_id == u64::from(BusId::IsHalfword)
+                && bi.values == vec![super::sha256_common::col(column)])
+        })
+        .collect();
+    assert_eq!(kept.len() + 1, n, "one IS_HALF send taken out");
+    kept
+}
+
+/// ★ A round output half that is no half: round 63's `a'` (or `e'`) moved by
+/// `2^32` in its high half, up where the core's feed-forward carry for that
+/// word is 0 and down where it is 1, the round's carry the other way; the
+/// core's `LAST` takes the moved word and its feed-forward carry absorbs
+/// it, so memory gets the true result. Refused by that half's `IS_HALF`
+/// alone. (For rounds 0..62 the next round's bits of `a` and `e` would
+/// refuse it too: round 63 is the one row where the half check stands
+/// alone.) Mutant: that send taken out, accepted, memory still the true
+/// result: the check keeps the trace canonical rather than stopping a wrong
+/// digest.
+#[test]
+fn a_round_half_that_is_no_half_is_refused() {
+    use sha256_round as r;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let honest = tables_of(&ops);
+    const ROW: usize = 63;
+    for (name, out, carry, word) in [
+        ("a'", r::OUT_A, r::CARRY_A, 0usize),
+        ("e'", r::OUT_E, r::CARRY_E, 4),
+    ] {
+        let mut t = honest.clone();
+        let up = get(&t.core, 0, sha256::CARRY + word) == FE::zero();
+        let moved = |x: FE, k: u64| if up { x + FE::from(k) } else { x - FE::from(k) };
+        let back = |x: FE, k: u64| if up { x - FE::from(k) } else { x + FE::from(k) };
+        let hi = moved(get(&t.round, ROW, out + 1), 1 << 16);
+        set(&mut t.round, ROW, out + 1, hi);
+        let c = back(get(&t.round, ROW, carry), 1);
+        assert!(
+            c.canonical_u64() < 256,
+            "{name}: the round's carry stays a byte"
+        );
+        set(&mut t.round, ROW, carry, c);
+        let last = moved(get(&t.core, 0, sha256::LAST + word), TWO_32);
+        set(&mut t.core, 0, sha256::LAST + word, last);
+        let fed = moved(get(&t.core, 0, sha256::CARRY + word), 1);
+        set(&mut t.core, 0, sha256::CARRY + word, fed);
+        let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+        let v = judge(&b);
+        assert!(
+            v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+            "{name}: {v:?}"
+        );
+        assert_eq!(
+            v.unanswered,
+            vec![(u64::from(BusId::IsHalfword), vec![hi.canonical_u64()])],
+            "{name}: {v:?}"
+        );
+        let b = b.with_interactions(
+            sha256::ROUND_NAME,
+            without_half(r::bus_interactions(), out + 1),
+        );
+        let v = judge(&b);
+        assert!(v.accepted(), "{name} mutant: {v:?}");
+        assert_eq!(final_state(&b, STATE), op.result(), "{name}");
+    }
+}
+
+/// ★ The schedule's range-only cells, on word 63's row (only round 63 reads
+/// it). `out` moved up by `2^32` in its high half with the carry one lower,
+/// round 63's `W` the moved word and its two carries one higher, memory the
+/// true result: refused by that half's `IS_HALF` alone (mutant: that send
+/// taken out, accepted, memory still the true result). `out` one higher with
+/// the carry the field element that balances (the true carry less `2^−32`),
+/// round 63 on the forged word: refused by the `ARE_BYTES` pair of the index
+/// offset and the carry alone (mutant: that send taken out, accepted, with a
+/// wrong result in memory).
+#[test]
+fn a_schedule_half_or_carry_out_of_range_is_refused() {
+    use sha256_round as r;
+    use sha256_schedule as sc;
+    const I: usize = 63;
+    let row = I - 16;
+    let ops = honest_ops(&[ONE]);
+    let op = &ops[0];
+    let w = executor::sha256::schedule(&op.message);
+    let honest = tables_of(&ops);
+    assert_eq!(sc::amount(I), 1, "only round 63 reads w[63]");
+    assert_eq!(get(&honest.schedule, row, sc::INDEX), FE::from(I as u64));
+
+    let mut t = honest.clone();
+    let carry = get(&t.schedule, row, sc::CARRY);
+    assert_ne!(carry, FE::zero(), "word 63's sum carries");
+    let hi = get(&t.schedule, row, sc::OUT + 1) + FE::from(1u64 << 16);
+    set(&mut t.schedule, row, sc::OUT + 1, hi);
+    set(&mut t.schedule, row, sc::CARRY, carry - FE::one());
+    add(&mut t.round, I, r::W, TWO_32);
+    add(&mut t.round, I, r::CARRY_A, 1);
+    add(&mut t.round, I, r::CARRY_E, 1);
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "half: {v:?}"
+    );
+    assert_eq!(
+        v.unanswered,
+        vec![(u64::from(BusId::IsHalfword), vec![hi.canonical_u64()])],
+        "half: {v:?}"
+    );
+    let b = b.with_interactions(
+        sha256::SCHEDULE_NAME,
+        without_half(sc::bus_interactions(), sc::OUT + 1),
+    );
+    let v = judge(&b);
+    assert!(v.accepted(), "half mutant: {v:?}");
+    assert_eq!(final_state(&b, STATE), op.result());
+
+    let mut t = honest.clone();
+    assert!(
+        get(&t.schedule, row, sc::OUT).canonical_u64() < 0xFFFF,
+        "w[63]'s low half does not wrap"
+    );
+    add(&mut t.schedule, row, sc::OUT, 1);
+    let carry =
+        get(&t.schedule, row, sc::CARRY) - FE::from(TWO_32).inv().expect("2^32 is invertible");
+    set(&mut t.schedule, row, sc::CARRY, carry);
+    let mut forged_w = w;
+    forged_w[I] += 1;
+    rechain(&mut t, op, I, state_before(op, &w, I), &forged_w);
+    let b = bench_of(&[ONE], t, sha256::bus_interactions(), core_constraints);
+    let v = judge(&b);
+    assert!(
+        v.left.is_empty() && v.broken.is_empty() && v.preprocessed.is_empty(),
+        "carry: {v:?}"
+    );
+    assert_eq!(
+        v.unanswered,
+        vec![(
+            u64::from(BusId::AreBytes),
+            vec![(I - 16) as u64, carry.canonical_u64()]
+        )],
+        "carry: {v:?}"
+    );
+    let sends = sc::bus_interactions()
+        .into_iter()
+        .filter(|bi| bi.bus_id != u64::from(BusId::AreBytes))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        sends.len() + 1,
+        sc::bus_interactions().len(),
+        "one ARE_BYTES send taken out"
+    );
+    let b = b.with_interactions(sha256::SCHEDULE_NAME, sends);
+    let v = judge(&b);
+    assert!(v.accepted(), "carry mutant: {v:?}");
+    assert_ne!(final_state(&b, STATE), op.result());
+}
+
 /// ★ The round and schedule chips' own constraints (upstream's mutations):
 /// a core result byte moved to 256 (it breaks the feed-forward identity; the
 /// byte check itself is a lookup this per-table evaluator does not see, see
