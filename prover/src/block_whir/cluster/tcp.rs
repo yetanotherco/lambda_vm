@@ -3429,9 +3429,11 @@ pub(crate) fn prove_range_levels(
     let _close = CloseOnDrop(&coordinator.peers);
     let beside = coordinator.start.input_shipped && input_beside();
     let result = std::thread::scope(|scope| {
-        let shipping = beside
-            .then(|| ship_inputs_beside(scope, &coordinator, elf, input))
-            .unwrap_or_default();
+        let shipping = if beside {
+            ship_inputs_beside(scope, &coordinator, elf, input)
+        } else {
+            Vec::new()
+        };
         let result = crate::base_only::with_blake3_levels(|| {
             prove_ranges_as(
                 &coordinator,
@@ -4081,11 +4083,17 @@ fn receive_start(
                 .ok_or_else(|| fail(format!("the coordinator sends no input: set {word}")))?;
             let bytes = std::fs::read(&path).map_err(|e| fail(format!("{word}: {e}")))?;
             if bytes.len() != limit {
-                return Err(fail(format!("{word}: {} bytes, the coordinator's are {limit}", bytes.len())));
+                return Err(fail(format!(
+                    "{word}: {} bytes, the coordinator's are {limit}",
+                    bytes.len()
+                )));
             }
             Ok(bytes)
         };
-        (read(WORKER_ELF, start.elf_len)?, read(WORKER_INPUT, start.input_len)?)
+        (
+            read(WORKER_ELF, start.elf_len)?,
+            read(WORKER_INPUT, start.input_len)?,
+        )
     };
     clock.mark("input-received");
     if hash(&elf) != start.elf_hash || hash(&inputs) != start.input_hash {
