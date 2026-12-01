@@ -944,7 +944,33 @@ pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash
     if let Some(error) = error {
         return Err(error);
     }
-    committed.map_err(|e| invalid(&format!("owner commits: {e:?}")))
+    let committed = committed.map_err(|e| invalid(&format!("owner commits: {e:?}")))?;
+    // Phase A of an owner's groups, summed, for the readout: whether its
+    // commit chain waited for tables (the host) or committed back to back (the
+    // card). `done@` is seconds since this owner's commit chain began.
+    let stamps: Vec<_> = committed
+        .iter()
+        .flat_map(|(_, group)| group.stamps().iter())
+        .collect();
+    let sum = |f: fn(&multilinear_block::GroupStamps) -> f64| stamps.iter().map(|s| f(s)).sum::<f64>();
+    let done = |pick: fn(f64, f64) -> f64| {
+        stamps
+            .iter()
+            .map(|s| s.committed_at)
+            .fold(None, |a: Option<f64>, t| Some(a.map_or(t, |a| pick(a, t))))
+            .unwrap_or(0.0)
+    };
+    eprintln!(
+        "BLOCK OWNER COMMITS: groups {} · wait for tables {:.3} · upload paid {:.3} · commit {:.3} · retire {:.3} (summed) · first done@{:.3} · last done@{:.3}",
+        stamps.len(),
+        sum(|s| s.wait_a),
+        sum(|s| s.upload_paid),
+        sum(|s| s.commit),
+        sum(|s| s.retire),
+        done(f64::min),
+        done(f64::max),
+    );
+    Ok(committed)
 }
 
 pub(in crate::block_whir) fn commit<'a, H: multilinear::whir_hash::WhirHash>(

@@ -453,13 +453,27 @@ fn prove_filled_level(
         clock.mark_with(
             format_args!("{stage}-prove-end"),
             format_args!(
-                " prep={:.6} phase_a={:.6} phase_b={:.6} record_tables={} record_bytes={} host_tables={} host_bytes={} pool_requested={pool_requested} pool_ready={pool_ready}",
-                stamps.prep, stamps.phase_a, stamps.phase_b,
+                " prep={:.6} phase_a={:.6} phase_b={:.6} prefix_pack={:.6} record_tables={} record_bytes={} host_tables={} host_bytes={} pool_requested={pool_requested} pool_ready={pool_ready}",
+                stamps.prep, stamps.phase_a, stamps.phase_b, stamps.records_prefix_pack,
                 stamps.records_tables, stamps.records_bytes, stamps.host_tables, stamps.host_bytes,
             ),
         );
     }
     Ok(proof)
+}
+
+/// `LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT=1`: a leaf's and the join's chip
+/// prefixes packed in their prebuild, which runs beside the base openings
+/// (the leaf) or before the last leaf arrives (the join), as the default
+/// driver packs them in its level's build; otherwise the prove packs them
+/// itself, on the path. The same prefixes, so the same proof bytes.
+fn hold_prefixes_in_prebuild(pre: &mut WlfmPrebuild) -> Result<(), String> {
+    if cluster_tcp::setting(cluster_tcp::PREFIXES_PREBUILT).as_deref() == Some("1")
+        && super::wlfm::chip_records()
+    {
+        pre.hold_chip_prefixes()?;
+    }
+    Ok(())
 }
 
 pub(crate) struct LeafPrebuild {
@@ -475,7 +489,7 @@ impl LeafPrebuild {
         bound: Option<Commitment>,
         clock: Clock,
     ) -> Result<Self, String> {
-        let pre = levels::prepare_level_program(
+        let mut pre = levels::prepare_level_program(
             &program,
             WlfmFamily::B3,
             rounds,
@@ -483,6 +497,7 @@ impl LeafPrebuild {
             last,
             bound,
         )?;
+        hold_prefixes_in_prebuild(&mut pre)?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
     }
@@ -538,7 +553,11 @@ fn prepare_admitted<T, B: Send>(
                 (LevelStop::DEFAULT, index),
                 last,
                 bound,
-            );
+            )
+            .and_then(|mut pre| {
+                hold_prefixes_in_prebuild(&mut pre)?;
+                Ok(pre)
+            });
             if pre.is_ok() {
                 clock.mark(format_args!("{stage}-prebuild-done"));
             }
@@ -1450,6 +1469,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
         points: &[Vec<Vec<crate::tables::types::FEE>>],
         clock: Clock,
     ) -> Result<Self, String> {
+        clock.mark("file-encode-start");
         let wire = last_wire()?;
         let file = match &check {
             ShipmentCheck::Replica(family) => {

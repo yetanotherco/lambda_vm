@@ -65,6 +65,9 @@ const WORKER_INPUT: &str = "LAMBDA_VM_CLUSTER_WORKER_INPUT";
 /// Opt-in (`=1`): a worker sends its leaf proof in the deduplicated encoding
 /// ([`LeafProofBytes::Dedup`]) instead of archived.
 const LEAF_DEDUP: &str = "LAMBDA_VM_CLUSTER_LEAF_DEDUP";
+/// Opt-in (`=1`, forwarded to workers): the leaves' and the join's chip
+/// prefixes packed in their prebuild ([`cluster_levels`]).
+pub(crate) const PREFIXES_PREBUILT: &str = "LAMBDA_VM_CLUSTER_PREFIXES_PREBUILT";
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
 /// `cluster prove` runner proves the join, publishes the file and checks it;
@@ -367,6 +370,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     EARLY_JOIN_ENV,
     COMPACT_COUNTS,
     LEAF_DEDUP,
+    PREFIXES_PREBUILT,
 ];
 
 thread_local! {
@@ -1946,7 +1950,7 @@ fn build_beside_openings<T: Send>(
         HOST_LANE
             .get_or_init(|| {
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(1)
+                    .num_threads(leaf_lane_threads())
                     .thread_name(|_| "cluster-host-lane".into())
                     .start_handler(|_| {
                         HOST_LANE_THREADS.fetch_add(1, Ordering::Relaxed);
@@ -1960,6 +1964,19 @@ fn build_beside_openings<T: Send>(
     }
     #[cfg(not(feature = "parallel"))]
     build()
+}
+
+/// `LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS=n` (1 to 16, read once a process):
+/// the host lane the leaf chain runs on (its plan, emit, compile, prebuild,
+/// validation and streamed execution) is `n` threads wide instead of one, so
+/// the chain's own Rayon work spreads beside the base openings.
+#[cfg(feature = "parallel")]
+fn leaf_lane_threads() -> usize {
+    std::env::var("LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS")
+        .ok()
+        .and_then(|word| word.trim().parse::<usize>().ok())
+        .filter(|n| (1..=16).contains(n))
+        .unwrap_or(1)
 }
 
 /// Threads the host lane's pool has started in this process.
@@ -2940,6 +2957,7 @@ impl Worker<'_> {
             #[cfg(not(test))]
             let skip_proof = false;
             if !skip_proof {
+                self.clock.mark("leaf-send-start");
                 if early_join {
                     self.socket.send(
                         deadline,
