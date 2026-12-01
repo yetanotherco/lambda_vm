@@ -368,6 +368,34 @@ pub struct FastExecutor {
     /// mode with a timestamp a word; never on beside `history`.
     word_history: Option<Box<WordHistory>>,
     uses: Box<[Option<RegUse>]>,
+    /// ECALLs counted by syscall number ([`FastExecutor::enable_ecall_counts`]).
+    ecall_counts: Option<Box<EcallCounts>>,
+}
+
+/// ECALLs a state-only run took, by syscall number: entry `k` counts the
+/// number `u64::MAX - k` (the accelerators' numbers sit at the top of the
+/// range), and `other` every other number.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EcallCounts {
+    pub top: [u64; 32],
+    pub other: u64,
+}
+
+impl EcallCounts {
+    fn add(&mut self, number: u64) {
+        let k = u64::MAX - number;
+        if k < 32 {
+            self.top[k as usize] += 1;
+        } else {
+            self.other += 1;
+        }
+    }
+
+    /// ECALLs of syscall number `number`, `u64::MAX - 31` and above.
+    pub fn of(&self, number: u64) -> u64 {
+        let k = u64::MAX - number;
+        if k < 32 { self.top[k as usize] } else { 0 }
+    }
 }
 
 impl FastExecutor {
@@ -416,7 +444,19 @@ impl FastExecutor {
             history: None,
             word_history: None,
             uses: Box::new([]),
+            ecall_counts: None,
         })
+    }
+
+    /// Counts every ECALL a state-only run takes from now on, by syscall
+    /// number (`advance_state`); no other run counts them.
+    pub fn enable_ecall_counts(&mut self) {
+        self.ecall_counts = Some(Box::default());
+    }
+
+    /// The ECALLs counted so far, when counting is on.
+    pub fn ecall_counts(&self) -> Option<&EcallCounts> {
+        self.ecall_counts.as_deref()
     }
 
     /// Turns history mode on: from now on the engine keeps every byte's and

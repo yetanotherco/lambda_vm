@@ -252,6 +252,9 @@ impl Topology {
                             .ok_or_else(bad)?,
                     );
                 }
+                // The cut placed by every machine's count pass ([`super::cut`]),
+                // marked by an empty cut list.
+                ["windows", "auto"] if cuts.is_none() => cuts = Some(Vec::new()),
                 ["windows", word] if cuts.is_none() => {
                     cuts = Some(range::parse_cuts(word).map_err(|_| bad())?);
                 }
@@ -267,7 +270,7 @@ impl Topology {
         }
         if cuts
             .as_ref()
-            .is_some_and(|cuts| cuts.len() != endpoints.len())
+            .is_some_and(|cuts| !cuts.is_empty() && cuts.len() != endpoints.len())
         {
             return Err(wire::invalid(
                 "a range topology needs one window boundary per worker",
@@ -292,6 +295,25 @@ impl Topology {
 
     pub fn range_cuts(&self) -> Option<&[usize]> {
         self.cuts.as_deref()
+    }
+
+    /// The range cuts this block is proved at: the topology's list, or under
+    /// `windows auto` the count pass's ([`super::cut`]).
+    pub(crate) fn resolved_cuts(
+        &self,
+        elf: &[u8],
+        input: &[u8],
+        options: &BlockOptions,
+    ) -> Result<Vec<usize>, String> {
+        let cuts = self
+            .range_cuts()
+            .ok_or("range levels require a windows list")?;
+        if !cuts.is_empty() {
+            return Ok(cuts.to_vec());
+        }
+        let window = validate_options(options).map_err(|e| e.to_string())?;
+        let program = Elf::load(elf).map_err(|e| e.to_string())?;
+        super::cut::rule_cuts(&program, input, window, self.workers()).map_err(|e| e.to_string())
     }
 
     pub(crate) fn local_fallback(&self) -> bool {
@@ -3887,6 +3909,16 @@ fn prove_ranges_as(
     let clock = coordinator.clock;
     set_up_card();
     let id = coordinator.workers();
+    // `windows auto`: the coordinator's range starts at the cut, so it runs
+    // the count pass before its range.
+    let placed;
+    let cuts = if cuts.is_empty() {
+        placed = super::cut::rule_cuts(program, input, window, id)?;
+        clock.mark("cut-placed");
+        &placed[..]
+    } else {
+        cuts
+    };
     let deadline = coordinator.commit_deadline;
     let (local_base, base_rx) = mpsc::sync_channel(1);
     // The first failure of a reader, the index relay or the coordinator's own
@@ -4270,11 +4302,41 @@ fn serve_range(
     options: &BlockOptions,
 ) -> Result<(), Error> {
     let clock = worker.clock;
-    let job = range::Job::new(cuts, worker.id, Some(worker)).with_clock(clock);
+    // `windows auto`: the first range starts at once and takes its end from
+    // the count pass running beside it; a later range needs its start first.
+    let placed;
+    let (job, late) = match (cuts.is_empty(), worker.id) {
+        (false, _) => (range::Job::new(cuts, worker.id, Some(worker)), false),
+        (true, 0) => (
+            range::Job::first_late(Some(worker), range::LateEnd::new(worker.commit_deadline)),
+            true,
+        ),
+        (true, id) => {
+            placed = super::cut::rule_cuts(program, input, window, topology.workers())?;
+            clock.mark("cut-placed");
+            (range::Job::new(&placed, id, Some(worker)), false)
+        }
+    };
+    let job = job.with_clock(clock);
     let airs = range::airs(&job, window, trace_seed, opts, format, options);
-    let mut built = range::build(
-        &job, &airs, program, elf, input, window, opts, format, options,
-    )?;
+    let build = || range::build(&job, &airs, program, elf, input, window, opts, format, options);
+    let mut built = if late {
+        std::thread::scope(|scope| {
+            let pass = scope.spawn(|| {
+                let late = job.late().expect("a late end");
+                let placed = super::cut::place_late(program, input, window, topology.workers(), late);
+                if placed.is_ok() {
+                    clock.mark("cut-placed");
+                }
+                placed
+            });
+            let built = build();
+            let placed = pass.join().map_err(|_| fail("the count pass panicked"))?;
+            built.and_then(|built| placed.map(|_| built))
+        })?
+    } else {
+        build()?
+    };
     #[cfg_attr(not(test), allow(unused_mut))]
     let (mut meta, mut counts) = built.describe(&job)?;
     #[cfg(test)]

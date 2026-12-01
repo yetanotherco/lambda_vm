@@ -831,6 +831,17 @@ impl NativeBlocks {
             }
             let index = vm.pc.wrapping_sub(vm.ops_base).rotate_right(2);
             let op = vm.ops.get(index as usize).copied().unwrap_or(STEP);
+            // An ECALL never runs native code: it is counted here, its number
+            // read before the cycle runs.
+            if let Some(counts) = vm.ecall_counts.as_deref_mut()
+                && op.kind == Kind::Step
+                && matches!(
+                    vm.instructions.get(vm.pc),
+                    Some(Instruction::EcallEbreak)
+                )
+            {
+                counts.add(vm.regs[17]);
+            }
             let log = match fast_cycle(op, vm.pc, &mut vm.regs, &mut vm.memory) {
                 Some(log) => log,
                 None => reference_cycle(vm.pc, &mut vm.regs, &mut vm.memory, &vm.instructions)?,

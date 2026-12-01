@@ -1,5 +1,6 @@
 //! Canonical witness handout and host placement.
 
+pub(crate) mod cut;
 pub(super) mod range;
 pub(crate) mod stages;
 pub mod tcp;

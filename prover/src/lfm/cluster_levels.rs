@@ -2025,16 +2025,14 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     ) {
         Ok(result) => result,
         Err(error) if topology.local_fallback() => {
-            let cuts = topology
-                .range_cuts()
-                .ok_or("range levels require a windows list")?;
+            let cuts = topology.resolved_cuts(elf, input, options)?;
             let count = cluster_tcp::count_local_fallback();
             eprintln!(
                 "CLUSTER TCP: {error}; starting a fresh range reference attempt (fallback {count})"
             );
             #[cfg(test)]
             FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.clone()));
-            return prove_range_levels_reference_unchecked(elf, input, options, family, cuts);
+            return prove_range_levels_reference_unchecked(elf, input, options, family, &cuts);
         }
         Err(error) => return Err(error),
     };

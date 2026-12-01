@@ -2031,12 +2031,16 @@ mod tcp {
         for id in 0..cuts.len() {
             text.push_str(&format!("worker {} 0 {:064x}\n", addr(id + 1), id + 1));
         }
-        text.push_str(&format!(
-            "windows {}\ndeadlines-ms 12000 60000 90000\n",
+        let windows = if cuts == AUTO {
+            "auto".to_string()
+        } else {
             cuts.iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(",")
+        };
+        text.push_str(&format!(
+            "windows {windows}\ndeadlines-ms 12000 60000 90000\n"
         ));
         if fallback {
             text.push_str("fallback local\n");
@@ -2184,6 +2188,59 @@ mod tcp {
     #[ignore = "two prover processes and the serial range reference"]
     fn two_leaf_tcp_matches_one_process_reference() {
         identity(&[2], 2);
+    }
+
+    /// One worker under `windows auto` ([`proof_of`]).
+    const AUTO: &[usize] = &[usize::MAX];
+
+    /// The cut the count pass places on the test program, one worker.
+    fn rule_cut() -> Vec<usize> {
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let program = executor::elf::Elf::load(&elf).unwrap();
+        let window = 1 << options().window_log2.unwrap();
+        crate::block_whir::cluster::cut::rule_cuts(&program, &[], window, 1).unwrap()
+    }
+
+    /// ★ `windows auto`: both processes place the same cut by their count
+    /// pass, and the file is the one-process reference's at that cut, byte
+    /// for byte.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn auto_cut_tcp_matches_one_process_reference_at_the_rules_cut() {
+        assert_eq!(
+            std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").as_deref(),
+            Ok("1")
+        );
+        let cuts = rule_cut();
+        assert_eq!(cuts, rule_cut(), "the rule is a function of the block");
+        eprintln!("AUTO CUT on the test program: {cuts:?}");
+        let actual = proof(AUTO, None).unwrap();
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(actual.file, expected.file);
+    }
+
+    /// `windows auto`, a worker whose range ends one window short of the
+    /// cut: the coordinator's assembly refuses its receipt, and the fallback
+    /// proves the reference at the rule's cut.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn auto_cut_a_worker_that_states_another_cut_falls_back() {
+        use crate::block_whir::cluster_tcp::local_fallbacks;
+        let cuts = rule_cut();
+        assert!(cuts[0] > 1, "the fault needs a cut past window 1: {cuts:?}");
+        let fallbacks = local_fallbacks();
+        let seen = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
+        let file = proof_with(AUTO, Some("auto-cut-short"), true).unwrap();
+        assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
+        let errors = FALLBACK_ERRORS.with(|errors| errors.borrow()[seen..].to_vec());
+        assert!(
+            errors.len() == 1 && errors[0].contains("does not cover its assigned cycles"),
+            "{errors:?}"
+        );
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &cuts).unwrap();
+        assert_eq!(file.file, expected.file);
     }
 
     #[test]

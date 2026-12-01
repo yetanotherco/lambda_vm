@@ -20,6 +20,61 @@ pub(in crate::block_whir) struct Job<'a> {
     start_cycle: AtomicUsize,
     end_cycle: AtomicUsize,
     output: Mutex<Vec<u8>>,
+    /// The first range's end when the count pass places it
+    /// ([`super::cut`]): known late, while the range already runs.
+    late: Option<LateEnd>,
+}
+
+/// A range end the count pass sets while the range runs. Below `lower` a
+/// window is the range's whatever the cut; at or past it the range waits for
+/// the cut.
+pub(in crate::block_whir) struct LateEnd {
+    state: Mutex<(usize, Option<Result<usize, String>>)>,
+    changed: std::sync::Condvar,
+    deadline: Instant,
+}
+
+impl LateEnd {
+    pub fn new(deadline: Instant) -> Self {
+        Self {
+            state: Mutex::new((0, None)),
+            changed: std::sync::Condvar::new(),
+            deadline,
+        }
+    }
+
+    /// Every cut is at least `lower` windows in.
+    pub fn set_lower(&self, lower: usize) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = state.0.max(lower);
+        self.changed.notify_all();
+    }
+
+    /// The cut, or why the pass found none.
+    pub fn set(&self, end: Result<usize, String>) {
+        let mut state = self.state.lock().unwrap();
+        state.1.get_or_insert(end);
+        self.changed.notify_all();
+    }
+
+    /// The end to compare window `window` with: the cut once known; before,
+    /// `usize::MAX` below the lower bound, else the wait for the cut.
+    fn end_at(&self, window: usize) -> Result<usize, Error> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            match &state.1 {
+                Some(Ok(end)) => return Ok(*end),
+                Some(Err(cause)) => return Err(invalid(&format!("the count pass: {cause}"))),
+                None if window < state.0 => return Ok(usize::MAX),
+                None => {}
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(invalid("the count pass placed no cut in time"));
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
 }
 
 impl<'a> Job<'a> {
@@ -35,6 +90,28 @@ impl<'a> Job<'a> {
             start_cycle: AtomicUsize::new(usize::MAX),
             end_cycle: AtomicUsize::new(0),
             output: Mutex::new(Vec::new()),
+            late: None,
+        }
+    }
+
+    /// The first range, its end set later by the count pass ([`LateEnd`]).
+    pub fn first_late(worker: Option<&'a tcp::Worker<'a>>, end: LateEnd) -> Self {
+        Self {
+            late: Some(end),
+            ..Self::new(&[], 0, worker)
+        }
+    }
+
+    pub fn late(&self) -> Option<&LateEnd> {
+        self.late.as_ref()
+    }
+
+    /// The end to compare window `window` with ([`LateEnd::end_at`] for a
+    /// late end).
+    pub fn end_at(&self, window: usize) -> Result<usize, Error> {
+        match &self.late {
+            Some(late) => late.end_at(window),
+            None => Ok(self.end),
         }
     }
 
@@ -87,7 +164,7 @@ impl<'a> Job<'a> {
     }
 
     pub fn terminal(&self) -> bool {
-        self.end == usize::MAX
+        self.late.is_none() && self.end == usize::MAX
     }
 
     pub fn note_window(&self, first: usize, end: usize) {

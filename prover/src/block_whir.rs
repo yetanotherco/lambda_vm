@@ -11215,7 +11215,7 @@ fn prove_streamed_on_host<'a>(
                 loop {
                     if let Some(range) = range {
                         range.check_cancelled()?;
-                        if own.windows >= range.end {
+                        if own.windows >= range.end_at(own.windows)? {
                             break;
                         }
                         if range.first > 0 && own.windows == range.first {
