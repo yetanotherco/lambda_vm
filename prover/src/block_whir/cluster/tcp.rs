@@ -4513,40 +4513,35 @@ fn serve_range(
     // `windows auto`: the first range starts at once and takes its end from
     // the count pass running beside it; a later range needs its start first.
     // Range levels label each group by owner; the base alone by its place.
-    fn labelled<'j>(
-        job: range::Job<'j>,
-        owner: bool,
-        cuts: &[usize],
-        window: usize,
-    ) -> range::Job<'j> {
-        if owner {
-            job.with_owner_labels(cuts, window)
-        } else {
-            job
-        }
-    }
     let owner = worker.range_levels;
     let placed;
     let (job, late) = match (cuts.is_empty(), worker.id) {
-        (false, _) => (labelled(range::Job::new(cuts, worker.id, Some(worker)), owner, cuts, window), false),
+        (false, _) => (
+            range::Job::new(cuts, worker.id, Some(worker)).labelled_by_owner(owner, cuts, window),
+            false,
+        ),
         (true, 0) => (
-            labelled(
-                range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline)),
-                owner,
-                &[],
-                window,
-            ),
+            range::Job::first_late(Some(worker), range::LateCut::new(worker.commit_deadline))
+                .labelled_by_owner(owner, &[], window),
             true,
         ),
         (true, id) => {
             placed = super::cut::rule_cuts(program, input, window, topology.workers())?;
             clock.mark("cut-placed");
-            (labelled(range::Job::new(&placed, id, Some(worker)), owner, &placed, window), false)
+            (
+                range::Job::new(&placed, id, Some(worker))
+                    .labelled_by_owner(owner, &placed, window),
+                false,
+            )
         }
     };
     let job = job.with_clock(clock);
     let airs = range::airs(&job, window, trace_seed, opts, format, options);
-    let build = || range::build(&job, &airs, program, elf, input, window, opts, format, options);
+    let build = || {
+        range::build(
+            &job, &airs, program, elf, input, window, opts, format, options,
+        )
+    };
     let mut built = if late {
         std::thread::scope(|scope| {
             let pass = scope.spawn(|| {

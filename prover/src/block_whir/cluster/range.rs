@@ -93,7 +93,10 @@ pub(crate) static STREAM_BASE_WAITS: AtomicUsize = AtomicUsize::new(0);
 /// every range before it and the window's cycles.
 struct OwnerLabels {
     window: usize,
-    earlier: Vec<usize>,
+    /// The first window of each earlier range; `None` under `windows auto`
+    /// for the last range, whose start (and every earlier cut) the count
+    /// pass places while its prefix runs.
+    earlier: Option<Vec<usize>>,
 }
 
 /// Range `id`'s first window under `cuts`.
@@ -164,11 +167,22 @@ impl<'a> Job<'a> {
     /// (`multilinear_block::group_label`), so no group waits for another
     /// range's count ([`Self::owner_leaf`]).
     pub(super) fn with_owner_labels(mut self, cuts: &[usize], window: usize) -> Self {
+        let late_start = matches!(self.late, Some((super::cut::LateSide::Start, _)));
         self.owner_labels = Some(OwnerLabels {
             window,
-            earlier: (0..self.id).map(|id| first_window(cuts, id)).collect(),
+            earlier: (!late_start).then(|| (0..self.id).map(|id| first_window(cuts, id)).collect()),
         });
         self
+    }
+
+    /// [`Self::with_owner_labels`] when `on` (range levels), else labels by
+    /// place.
+    pub(super) fn labelled_by_owner(self, on: bool, cuts: &[usize], window: usize) -> Self {
+        if on {
+            self.with_owner_labels(cuts, window)
+        } else {
+            self
+        }
     }
 
     /// The coordinator commits its streamed groups under owner labels: no
@@ -223,17 +237,27 @@ impl<'a> Job<'a> {
         // it then owns its own first window, the cuts increasing); only the
         // last range, which owns the halting window, may start before its
         // cut, and then every range from its start on owns nothing.
-        let first = self.first.saturating_mul(labels.window);
+        let first = self.first_at(usize::MAX)?.saturating_mul(labels.window);
         if self.terminal() && start > first || !self.terminal() && start != first {
             return Err(invalid(
                 "a range's first owned window disagrees with its cut: no label by owner",
             ));
         }
-        if labels.earlier.windows(2).any(|pair| pair[0] >= pair[1]) {
+        let Some(earlier) = &labels.earlier else {
+            // `windows auto`'s last range: the count pass places every cut
+            // inside the run, before this range's own; starting at its cut,
+            // every earlier range owns a window.
+            if start != first {
+                return Err(invalid(
+                    "the last range starts before its placed cut: no label by owner",
+                ));
+            }
+            return Ok(self.id);
+        };
+        if earlier.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(invalid("range cuts out of order: no label by owner"));
         }
-        Ok(labels
-            .earlier
+        Ok(earlier
             .iter()
             .filter(|&&first| first.saturating_mul(labels.window) < start)
             .count())
@@ -305,8 +329,7 @@ impl<'a> Job<'a> {
     }
 
     pub fn terminal(&self) -> bool {
-        self.end == usize::MAX
-            && !matches!(self.late, Some((super::cut::LateSide::End, _)))
+        self.end == usize::MAX && !matches!(self.late, Some((super::cut::LateSide::End, _)))
     }
 
     pub fn note_window(&self, first: usize, end: usize) {
