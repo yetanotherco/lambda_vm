@@ -993,6 +993,48 @@ mod tests {
         }
     }
 
+    /// ★ MODEXP at the digit counts the tests above do not reach, each
+    /// ethrex's answer through the calls: moduli of 6 to 15 digits (161 to
+    /// 480 bytes), 17 digits and more (from 513 bytes the squares go through
+    /// `sqr_digits`) with a long exponent, and a modulus over 1,024 bytes.
+    #[test]
+    fn modexp_from_six_digits_up_is_ethrexs() {
+        let mut rng = Rng(0x6D16);
+        let bytes = |rng: &mut Rng, len: usize| -> Vec<u8> {
+            (0..len).map(|_| rng.next() as u8).collect::<Vec<u8>>()
+        };
+        let mut cases: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = vec![
+            (vec![7; 300], vec![0xFF; 40], vec![0xC3; 513]),
+            (vec![5; 200], vec![3], vec![0x9D; 300]),
+        ];
+        for digits in 6..=15usize {
+            let mlen = 32 * digits - (rng.next() % 32) as usize;
+            let mut modulus = bytes(&mut rng, mlen);
+            modulus[0] |= 1;
+            let blen = (rng.next() % 600) as usize;
+            let elen = 1 + (rng.next() % 3) as usize;
+            cases.push((bytes(&mut rng, blen), bytes(&mut rng, elen), modulus));
+        }
+        let mut long = bytes(&mut rng, 1100);
+        long[0] |= 0x80;
+        cases.push((bytes(&mut rng, 50), vec![0x01, 0x01], long));
+        for (base, exp, modulus) in &cases {
+            let want = Software.modexp(base, exp, modulus).ok();
+            let mut model = Model::default();
+            let got = modexp(base, exp, modulus, &mut model).ok();
+            assert_eq!(
+                got,
+                want,
+                "{}-byte base ^ {}-byte exponent mod a {}-byte modulus",
+                base.len(),
+                exp.len(),
+                modulus.len()
+            );
+            assert!(want.is_some(), "{}-byte modulus", modulus.len());
+            assert!(model.calls > 0, "{}-byte modulus: the calls", modulus.len());
+        }
+    }
+
     /// A modexp step of `k` digits costs `k²` multiply-adds for its product (a
     /// square too, below `SQUARE_FROM_DIGITS`; `k(k + 1)/2` from there) and `k`
     /// divides and `k²` multiply-adds for its reduction; squares agree with

@@ -420,6 +420,34 @@ fn each_carry_identity_reads_its_two_carries() {
     }
 }
 
+/// ★ `SUB`'s range check is the only bound on `SUB`, a cell no message
+/// writes: `(0, 12) / 7` (true quotient 1, remainder 5) written as quotient 0
+/// and remainder 12 (an identity over the integers), `SUB = 2^256 + 5` held
+/// as limbs `(5, 0, …, 0, 2^16)`, so `M + SUB − D = 2^256` and the `D < M`
+/// chain closes with its last carry `MU`. Only the top `SUB` limb's
+/// `IS_HALF` refuses it; without that check, accepted.
+#[test]
+fn a_sub_out_of_range_is_refused_only_by_its_check() {
+    let p = op([[0; 4], [12, 0, 0, 0], [7, 0, 0, 0]]);
+    assert_eq!((p.call.q, p.call.d), ([1, 0, 0, 0], [5, 0, 0, 0]));
+    let base = row_of(&[p], 0);
+    let mut l = DivLimbs::of(&p);
+    l.q = [0; LIMBS];
+    l.d = limbs16(&[12, 0, 0, 0]).map(i64::from);
+    assert!(l.carries().1, "an identity over the integers");
+    let mut row = row_from(&base, &l, None, &limbs16(&[5, 0, 0, 0]));
+    row[cols::SUB + LIMBS - 1] = FE::from(1u64 << 16);
+    assert!(failing(&row).is_empty(), "every constraint holds");
+    let all = bus_interactions();
+    let at = all
+        .iter()
+        .position(is_half_of(cols::SUB + LIMBS - 1))
+        .expect("the top SUB limb's IS_HALF check");
+    assert_eq!(refusal(&all, &row), Some(format!("interaction {at}")));
+    let control = without(&all, is_half_of(cols::SUB + LIMBS - 1));
+    assert_eq!(refusal(&control, &row), None, "the control");
+}
+
 /// `MU = 2` is refused by `MU`'s bit rule.
 #[test]
 fn mu_is_a_bit() {

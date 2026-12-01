@@ -823,6 +823,99 @@ fn each_flag_rule_refuses_its_row() {
     assert!(failing(&row).contains(&0));
 }
 
+/// The index of `IS_HALF` on column `c` among [`bus_interactions`], as
+/// [`refusal`] names it.
+fn half_check_at(c: usize) -> String {
+    let at = bus_interactions()
+        .iter()
+        .position(is_half_of(c))
+        .expect("the column's IS_HALF check");
+    format!("interaction {at}")
+}
+
+/// ★ `F_ADD`'s bit rule is the only check on a forged add: the guest asks
+/// `X + Y mod M` (`x13 = 1`) for `X = 3`, `Y = 1`, `M = 100`, and the row's
+/// flags are `(F_MUL, F_ADD, F_SUB) = (1, −1, 1)`, so `x13` still reads
+/// `F_ADD + 2·F_SUB = 1` and the flag sum is `MU`, while the identity
+/// reads `N = X·Y − (X + Y) + (X + M − Y) = 101 = 1·M + 1`: the row writes
+/// 1, not 4. Refused by that bit rule (2) alone, no range lookup refusing;
+/// without it, accepted.
+#[test]
+fn a_forged_add_is_refused_only_by_f_adds_bit_rule() {
+    let p = op(ArithOp::Add, [3, 0, 0, 0], [1, 0, 0, 0], [100, 0, 0, 0]);
+    assert_eq!(p.call.answer.d, [4, 0, 0, 0], "the true sum");
+    let base = row_of(&[p], 0);
+    let mut l = RowLimbs::of(&p);
+    l.flags = [1, -1, 1];
+    l.q = limbs_of(&BigUint::one(), Q_LIMBS).try_into().unwrap();
+    l.d = limbs16(&[1, 0, 0, 0]).map(i64::from);
+    assert!(l.carries().1, "an identity over the integers");
+    let row = row_from(&base, &l, None, &sub_limbs(&[1, 0, 0, 0], &p.call.m));
+    assert_eq!(
+        fe(l.flags[1]) + FE::from(2u64) * fe(l.flags[2]),
+        FE::one(),
+        "x13 reads an add"
+    );
+    assert_eq!(failing(&row), vec![2]);
+    assert_eq!(unanswered(&bus_interactions(), &row), None);
+    assert!(
+        accepted_without(&[2], &row),
+        "the mutant writes 1 for 3 + 1"
+    );
+}
+
+/// ★ The quotient's range check is the only bound on `Q`, a cell no message
+/// writes: a multiply `3·4 mod 7` (true result 5) written as 6, with
+/// `Q[0] = 1 − 7^−1` in the field so that `12 = Q·7 + 6` holds there, every
+/// other cell and carry as for the honest row (`SUB` for 6). Every
+/// constraint holds; only `Q[0]`'s `IS_HALF` refuses it; without that check,
+/// accepted.
+#[test]
+fn a_quotient_out_of_range_is_refused_only_by_its_check() {
+    let p = op(ArithOp::Mul, [3, 0, 0, 0], [4, 0, 0, 0], [7, 0, 0, 0]);
+    assert_eq!(p.call.answer.d, [5, 0, 0, 0], "the true product");
+    let mut row = row_of(&[p], 0);
+    row[cols::D] = FE::from(6u64);
+    for k in 0..Q_LIMBS {
+        row[cols::Q + k] = FE::zero();
+    }
+    row[cols::Q] = FE::one() - FE::from(7u64).inv().expect("invertible");
+    for (k, &s) in sub_limbs(&[6, 0, 0, 0], &p.call.m).iter().enumerate() {
+        row[cols::SUB + k] = FE::from(u64::from(s));
+    }
+    assert!(failing(&row).is_empty(), "every constraint holds");
+    let all = bus_interactions();
+    assert_eq!(refusal(&all, &row), Some(half_check_at(cols::Q)));
+    let control = without(&all, is_half_of(cols::Q));
+    assert_eq!(refusal(&control, &row), None, "the control writes 6");
+}
+
+/// ★ `SUB`'s range check is the only bound on `SUB`, a cell no message
+/// writes: a multiply `3·4 mod 7` written unreduced as 12 with `Q = 0` (an
+/// identity over the integers) and `SUB = 2^256 + 5` held as limbs `(5, 0,
+/// …, 0, 2^16)`, so `M + SUB − D = 2^256` and the `D < M` chain closes with
+/// its last carry `MU`. Only the top `SUB` limb's `IS_HALF` refuses it;
+/// without that check, accepted (a result at or above the modulus).
+#[test]
+fn a_sub_out_of_range_is_refused_only_by_its_check() {
+    let p = op(ArithOp::Mul, [3, 0, 0, 0], [4, 0, 0, 0], [7, 0, 0, 0]);
+    let base = row_of(&[p], 0);
+    let mut l = RowLimbs::of(&p);
+    l.d = limbs16(&[12, 0, 0, 0]).map(i64::from);
+    l.q = [0; Q_LIMBS];
+    assert!(l.carries().1, "an identity over the integers");
+    let mut row = row_from(&base, &l, None, &limbs16(&[5, 0, 0, 0]));
+    row[cols::SUB + LIMBS - 1] = FE::from(1u64 << 16);
+    assert!(failing(&row).is_empty(), "every constraint holds");
+    let all = bus_interactions();
+    assert_eq!(
+        refusal(&all, &row),
+        Some(half_check_at(cols::SUB + LIMBS - 1))
+    );
+    let control = without(&all, is_half_of(cols::SUB + LIMBS - 1));
+    assert_eq!(refusal(&control, &row), None, "the control writes 12");
+}
+
 /// ★ A limb split out of its range: `X`'s limb 0 by `+2^16` and limb 1 by
 /// `−1` (the same word and the same integer `X`, the carries re-made), and
 /// the same on `D` (the same written word). Only the moved limb's `IS_HALF`
