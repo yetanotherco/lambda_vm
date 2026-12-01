@@ -1,6 +1,6 @@
 # Emits crypto/ethrex-crypto/src/kzg_fast/consts.rs from the model's constants.
-import sys
-sys.argv=['x']
+# Run from the repository root: python3 tooling/kzg381/gen.py
+import os
 from model import *
 def fp(v):
     return '[' + ', '.join('0x%016x' % ((v >> (64*i)) & (2**64-1)) for i in range(6)) + ']'
@@ -84,7 +84,8 @@ w('/// `|x|`, the curve parameter\'s size (the parameter is negative).')
 w('pub(crate) const X_ABS: u64 = 0x%016x;' % XABS)
 w('/// `x²`.')
 w('pub(crate) const X_SQUARED: u128 = 0x%032x;' % (XABS*XABS))
-open('consts.rs','w').write('\n'.join(out)+'\n')
+target = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'crypto', 'ethrex-crypto', 'src', 'kzg_fast', 'consts.rs')
+open(target,'w').write('\n'.join(out)+'\n')
 print(len(out), 'lines', bin(XABS*XABS).count('1'), 'bits set in x^2', (XABS*XABS).bit_length())
 # check beta identity and x^2 path in the model
 def jmul_scalar(P,k):

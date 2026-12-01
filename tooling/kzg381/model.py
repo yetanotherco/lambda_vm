@@ -1,4 +1,6 @@
 # Reference model of the purpose-written KZG verify (call-level algorithm), pure Python.
+# Run from the repository root over the consensus specs' vectors:
+#   python3 tooling/kzg381/model.py crypto/ethrex-crypto/testdata/kzg/verify_kzg_proof.txt
 import gzip, sys
 p = 0x1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab
 r = 0x73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001

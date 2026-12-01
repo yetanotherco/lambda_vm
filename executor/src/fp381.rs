@@ -672,6 +672,68 @@ mod tests {
         );
     }
 
+    /// ★ On an inversion the executor reads `X` and ignores its value: the
+    /// answer is the same for any `X` (the inverse of `Y`), `X`'s words are
+    /// read and left as they were, and the address rule holds for `X` as for
+    /// `Y` and the result (an unaligned `X`, or one whose words cross a `2^32`
+    /// boundary, refuses the call with nothing written). The table's
+    /// counterpart: `X`'s word messages bind its limbs to memory, and they
+    /// enter no identity.
+    #[test]
+    fn an_inversion_reads_x_and_ignores_its_value() {
+        use crate::vm::memory::Memory;
+        for field in Field::ALL {
+            let (width, words) = (field.words(), field.words() * field.components());
+            let filled = |w: &dyn Fn(usize) -> u64| -> Value {
+                let mut v = [[0u64; 6]; 2];
+                for i in 0..words {
+                    v[i / width][i % width] = w(i);
+                }
+                v
+            };
+            let store = |m: &mut Memory, addr: u64, v: &Value| {
+                for i in 0..words {
+                    m.store_doubleword(addr + 8 * i as u64, v[i / width][i % width])
+                        .unwrap();
+                }
+            };
+            let load = |m: &Memory, addr: u64| -> Value {
+                filled(&|i| m.load_doubleword(addr + 8 * i as u64).unwrap())
+            };
+            let y = filled(&|i| 3 + 2 * i as u64);
+            let want = field_op(field, FieldOp::Inv, &[[0; 6]; 2], &y).unwrap().d;
+            for x in [
+                filled(&|_| 0),
+                filled(&|_| u64::MAX),
+                filled(&|i| 0x9e37_79b9_7f4a_7c15u64.rotate_left(i as u32)),
+            ] {
+                let mut m = Memory::default();
+                store(&mut m, 0x1000, &x);
+                store(&mut m, 0x2000, &y);
+                let call = run_call(&mut m, field, 0x3000, 0x1000, 0x2000, 3).unwrap();
+                assert_eq!(call.x, x, "{field:?}: X as read");
+                assert_eq!(call.answer.d, want, "{field:?}: the inverse of Y");
+                assert_eq!(load(&m, 0x3000), want, "{field:?}: written");
+                assert_eq!(load(&m, 0x1000), x, "{field:?}: X left as it was");
+            }
+            let edge = (1u64 << 32) - field.bytes() + 8;
+            for (x_addr, refusal) in [
+                (0x1004, FieldRefusal::Misaligned(0x1004)),
+                (edge, FieldRefusal::CrossesBoundary(edge)),
+            ] {
+                let mut m = Memory::default();
+                store(&mut m, 0x2000, &y);
+                let before = load(&m, 0x3000);
+                assert_eq!(
+                    run_call(&mut m, field, 0x3000, x_addr, 0x2000, 3),
+                    Err(refusal),
+                    "{field:?}"
+                );
+                assert_eq!(load(&m, 0x3000), before, "{field:?}: nothing written");
+            }
+        }
+    }
+
     #[test]
     fn the_address_rule() {
         assert_eq!(P, lambda_vm_syscalls::fp381::P);
