@@ -12625,15 +12625,28 @@ fn prove_streamed_on_host<'a>(
                 eprintln!(
                     "BLOCK CLUSTER RANGE {} SPLIT: windows collected at {:.3}s · run built at {:.3}s · finish {:.3}s · executor send-blocked {:.2}s · walker recv-wait {:.2}s · accumulator recv-wait {:.2}s · workers permit-wait {:.2}s recv-wait {:.2}s (summed)",
                     range.id,
-                    stamps.streamed.0,
-                    stamps.build,
-                    stamps.build - stamps.streamed.0,
+                    windows_done,
+                    finished,
+                    finished - windows_done,
                     p.executor_send,
                     p.walker_recv,
                     p.accumulator_recv,
                     p.worker_permit,
                     p.worker_recv,
                 );
+                // The finish by part, as the one-card readout's BUILD MARKS.
+                if !stamps.build_marks.is_empty() {
+                    let marks: Vec<String> = stamps
+                        .build_marks
+                        .iter()
+                        .map(|(label, at)| format!("{label} {at:.3}"))
+                        .collect();
+                    eprintln!(
+                        "BLOCK CLUSTER RANGE {} MARKS (since the windows' end): {}",
+                        range.id,
+                        marks.join(" · ")
+                    );
+                }
                 return Ok(cluster::Run::Range(cluster::range::Built {
                     laid,
                     groups,
