@@ -380,14 +380,15 @@ enum Commands {
     /// instruction columns.
     /// The default pipeline checks RAM by aligned 8-byte words, which proves
     /// only the halt, the copy accelerator (memcpy, memmove, memset and the
-    /// commit syscall), keccak256, ECREC and the SHA-256 compression yet: a
-    /// guest making any other syscall (the Keccak permutation, a BLAKE3
-    /// compression, ECSM, HINT) stops with an error naming it; prove it with
-    /// `--pipeline tree`. The SHA-256 compression is proven by call tables,
-    /// which exist under the word memory format only: with `--pipeline tree` a
-    /// guest that calls it (the block guest hashes every SHA-256 through it)
-    /// needs `--memory words`, and the split and fused formats stop with an
-    /// error naming the call. Its
+    /// commit syscall), keccak256, ECREC, the SHA-256 compression and the
+    /// 256-bit arithmetic calls (MULMOD and MODEXP) yet: a guest making any
+    /// other syscall (the Keccak permutation, a BLAKE3 compression, ECSM,
+    /// HINT) stops with an error naming it; prove it with `--pipeline tree`.
+    /// The SHA-256 and arithmetic calls are proven by call tables, which exist
+    /// under the word memory format only: with `--pipeline tree` a guest that
+    /// makes them (the block guest routes every SHA-256, MULMOD and MODEXP
+    /// through them) needs `--memory words`, and the split and fused formats
+    /// stop with an error naming the call. Its
     /// format is fixed: every format flag below needs `--pipeline tree`, and a
     /// format word in the environment is refused. The command does not verify
     /// the file it writes; run `verify-block` for that. Use `--pipeline tree`
@@ -2173,6 +2174,9 @@ struct AccelCounts {
     /// SHA-256 compressions: one call each.
     sha256: u64,
     dma: u64,
+    arith256: u64,
+    arith256_wide: u64,
+    arith256_div: u64,
     /// Bytes copied and DMA table rows those copies consume. Keccak and ECSM
     /// cost the same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
@@ -2202,6 +2206,9 @@ impl AccelCounts {
             Accelerator::Ecsm => self.ecsm += 1,
             Accelerator::Ecrec => self.ecrec += 1,
             Accelerator::Sha256 => self.sha256 += 1,
+            Accelerator::Arith256 => self.arith256 += 1,
+            Accelerator::Arith256Wide => self.arith256_wide += 1,
+            Accelerator::Arith256Div => self.arith256_div += 1,
             Accelerator::Dma => {
                 self.dma += 1;
                 self.dma_bytes += dst_val;
@@ -2397,6 +2404,9 @@ fn cmd_execute(
             println!("Dma calls: {}", counts.dma);
             println!("Dma bytes: {}", counts.dma_bytes);
             println!("Dma rows: {}", counts.dma_rows);
+            println!("Arith256 calls: {}", counts.arith256);
+            println!("Arith256Wide calls: {}", counts.arith256_wide);
+            println!("Arith256Div calls: {}", counts.arith256_div);
         }
     }
 
@@ -3839,6 +3849,12 @@ mod tests {
         (SyscallNumbers::Ecsm, Some(Accelerator::Ecsm)),
         (SyscallNumbers::Ecrec, Some(Accelerator::Ecrec)),
         (SyscallNumbers::Sha256, Some(Accelerator::Sha256)),
+        (SyscallNumbers::Arith256, Some(Accelerator::Arith256)),
+        (
+            SyscallNumbers::Arith256Wide,
+            Some(Accelerator::Arith256Wide),
+        ),
+        (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
         (SyscallNumbers::DmaMemcpy, Some(Accelerator::Dma)),
         (SyscallNumbers::DmaMemset, Some(Accelerator::Dma)),
         (SyscallNumbers::Print, None),
@@ -3904,7 +3920,10 @@ mod tests {
                     + counts.ecsm
                     + counts.ecrec
                     + counts.sha256
-                    + counts.dma,
+                    + counts.dma
+                    + counts.arith256
+                    + counts.arith256_wide
+                    + counts.arith256_div,
                 1,
                 "{accelerator:?} must increment exactly one counter"
             );
@@ -3916,6 +3935,9 @@ mod tests {
                 Accelerator::Ecrec => counts.ecrec,
                 Accelerator::Sha256 => counts.sha256,
                 Accelerator::Dma => counts.dma,
+                Accelerator::Arith256 => counts.arith256,
+                Accelerator::Arith256Wide => counts.arith256_wide,
+                Accelerator::Arith256Div => counts.arith256_div,
             };
             assert_eq!(
                 expected, 1,

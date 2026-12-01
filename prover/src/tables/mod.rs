@@ -28,6 +28,9 @@ pub mod types;
 pub mod gpack;
 pub(crate) mod gpack_seeds;
 
+pub mod arith256;
+pub mod arith256_div;
+pub mod arith256_wide;
 pub mod bitwise;
 pub mod blake3;
 pub mod branch;

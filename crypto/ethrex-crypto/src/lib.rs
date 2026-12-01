@@ -15,6 +15,8 @@
 //!   range. When it bails, the key is recovered in software with k256, as
 //!   ethrex's own trait default does, and on the host always so.
 //! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
+//! - `mulmod256` and `modexp`: arithmetic calls on riscv64, with the trait's
+//!   software defaults on the host and for buffers the calls cannot serve.
 //!
 //! In software here, with no VM call (arkworks BLS12-381, pure Rust):
 //! - `verify_kzg_proof`, the KZG point evaluation precompile `0x0a` (`kzg`);
@@ -32,6 +34,8 @@ use ethrex_crypto::keccak::keccak_hash;
 use ethrex_crypto::{Crypto, CryptoError};
 
 // One module a precompile family; the trait impl below delegates to them.
+#[cfg(any(target_arch = "riscv64", test))]
+mod arith;
 mod ecrecover;
 mod keccak256;
 #[cfg(target_arch = "riscv64")]
@@ -99,6 +103,19 @@ impl Crypto for LambdaVmEcsmCrypto {
     /// MAP_FP2_TO_G2 (`0x11`) in software: [`bls::map_fp2_to_g2`].
     fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
         bls::map_fp2_to_g2(fp2)
+    }
+
+    // riscv64 guest: the MULMOD opcode's 256-bit multiply-mod through one or two
+    // ARITH256 calls (`arith`); on host the trait's software default.
+    #[cfg(target_arch = "riscv64")]
+    fn mulmod256(&self, a: &[u8; 32], b: &[u8; 32], m: &[u8; 32]) -> [u8; 32] {
+        arith::mulmod256(a, b, m, &mut arith::Vm)
+    }
+
+    // riscv64 guest: MODEXP through the arithmetic calls.
+    #[cfg(target_arch = "riscv64")]
+    fn modexp(&self, base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, CryptoError> {
+        arith::modexp(base, exp, modulus, &mut arith::Vm)
     }
 
     fn keccak256(&self, input: &[u8]) -> [u8; 32] {

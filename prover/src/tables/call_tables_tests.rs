@@ -95,8 +95,8 @@ const SHA256_KINDS: [CallTable; 4] = [
 
 /// ★ The kinds are the format's constants: ids 1 to 13 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
-/// other id is a kind and the list's word reads as its name. Only the four
-/// SHA-256 kinds have caps and interactions.
+/// other id is a kind and the list's word reads as its name. Only the
+/// SHA-256 and arithmetic kinds have caps, AIRs and interactions.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -119,13 +119,21 @@ fn the_kinds_are_the_formats_constants() {
         assert_eq!(kind.id(), k as u64 + 1, "{name}");
         assert_eq!(kind.name(), name);
         assert_eq!(CallTable::from_id(kind.id()), Some(kind));
-        if SHA256_KINDS.contains(&kind) {
-            assert!(kind.landed(), "{name}");
-            continue;
+        let interactions = match kind {
+            CallTable::Sha256 => 97,
+            CallTable::Sha256Round => 29,
+            CallTable::Sha256Schedule => 8,
+            CallTable::Sha256K => 1,
+            CallTable::Arith256 => 161,
+            CallTable::Arith256Wide => 164,
+            CallTable::Arith256Div => 159,
+            _ => 0,
+        };
+        assert_eq!(kind.landed(), interactions > 0, "{name}");
+        assert_eq!(bus_interactions_of(kind), interactions, "{name}");
+        if !kind.landed() {
+            assert_eq!(kind.caps(), None, "{name} has not landed");
         }
-        assert_eq!(kind.caps(), None, "{name} has not landed");
-        assert!(!kind.landed(), "{name}");
-        assert_eq!(bus_interactions_of(kind), 0, "{name}");
     }
     assert_eq!(SHA256_KINDS.map(bus_interactions_of), [97, 29, 8, 1]);
     assert_eq!(
@@ -248,17 +256,23 @@ fn a_kind_with_no_table_is_refused_by_name() {
     );
 }
 
-/// ★ More tables of a kind than its cap is refused by name (the mutant's cap
-/// is one table), up to the largest count.
+/// ★ More tables of a landed kind than its cap is refused by name, up to
+/// the largest count.
 #[test]
 fn a_count_over_its_kinds_cap_is_refused_by_name() {
-    for count in [2u64, 1 << 32, u64::MAX] {
+    let kind = CallTable::Arith256;
+    let max = kind.caps().expect("ARITH256 caps").max_tables;
+    assert_eq!(
+        call_tables_under(MemoryFormat::Words, &[[kind.id(), max as u64]]).expect("at cap"),
+        vec![(kind, max)]
+    );
+    for count in [max as u64 + 1, 1 << 32, u64::MAX] {
         assert_eq!(
-            refusal(unchecked(|| call_tables_under(
+            refusal(call_tables_under(
                 MemoryFormat::Words,
-                &[[5, count]]
-            ))),
-            format!("ARITH256 count is {count} — a block takes at most 1")
+                &[[kind.id(), count]]
+            )),
+            format!("ARITH256 count is {count} — a block takes at most {max}")
         );
     }
 }
@@ -501,12 +515,18 @@ fn the_frame_refuses_every_kind_until_its_table_lands() {
         let kinds = with_partners(kind);
         let stated = with_kinds(&chip_free, &kinds);
         let first = kinds[0].name();
-        assert_eq!(
-            refusal(frame_of(&stated, &format)),
-            format!("the word memory format takes no {first} call yet: no {first} table, not 1")
-        );
-        let frame = unchecked(|| frame_of(&stated, &format))
-            .unwrap_or_else(|e| panic!("{name}: the mutant frames: {e:?}"));
+        let frame = if kind.landed() {
+            frame_of(&stated, &format).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+        } else {
+            assert_eq!(
+                refusal(frame_of(&stated, &format)),
+                format!(
+                    "the word memory format takes no {first} call yet: no {first} table, not 1"
+                )
+            );
+            unchecked(|| frame_of(&stated, &format))
+                .unwrap_or_else(|e| panic!("{name}: the mutant frames: {e:?}"))
+        };
         let names: Vec<String> = frame
             .airs
             .air_refs()
@@ -556,20 +576,29 @@ fn the_frame_refuses_a_bad_list_by_name() {
         "the statement states 14 call-table kinds, this build knows 13"
     );
     let mut over = one.clone();
-    over.call_tables = vec![[CallTable::Arith256.id(), 2]];
+    let caps = CallTable::Arith256.caps().expect("ARITH256 caps");
+    let over_count = caps.max_tables as u64 + 1;
+    over.call_tables = vec![[CallTable::Arith256.id(), over_count]];
     assert_eq!(
-        refusal(unchecked(|| frame_of(&over, &format))),
-        "ARITH256 count is 2 — a block takes at most 1"
+        refusal(frame_of(&over, &format)),
+        format!(
+            "ARITH256 count is {over_count} — a block takes at most {}",
+            caps.max_tables
+        )
     );
     let mut tall = one.clone();
     let last = tall.table_num_vars.len() - 1;
-    tall.table_num_vars[last] = 22;
+    let over_vars = caps.max_vars as u8 + 1;
+    tall.table_num_vars[last] = over_vars;
     assert_eq!(
-        refusal(unchecked(|| frame_of(&tall, &format))),
-        "ARITH256[0] states 2^22 rows — a block takes at most 2^21"
+        refusal(frame_of(&tall, &format)),
+        format!(
+            "ARITH256[0] states 2^{over_vars} rows — a block takes at most 2^{}",
+            caps.max_vars
+        )
     );
-    tall.table_num_vars[last] = 21;
-    unchecked(|| frame_of(&tall, &format)).expect("at the cap it frames");
+    tall.table_num_vars[last] = caps.max_vars as u8;
+    frame_of(&tall, &format).expect("at the cap it frames");
 }
 
 /// ★ The frame refuses, by name, the list rules the reading refuses (each
@@ -635,10 +664,10 @@ fn the_frame_refuses_order_zero_counts_and_the_rules_between_kinds_by_name() {
 #[test]
 fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
     let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let why = "the word memory format takes no ARITH256 call yet: no ARITH256 table, not 1";
+    let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
-    let stated = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let stated = with_kinds(&chip_free, &[CallTable::Blake2b]);
     let refused = crate::lfm::whir_block::WhirBlockPlan::derive(
         &elf,
         &stark::proof::options::ProofOptions::default_test_options(),
@@ -653,7 +682,7 @@ fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
     );
     let default = crate::lfm::levels::blake3_block_format().expect("the default format");
     let chip_free = words_statement(&default, &chip_free_counts(), CPU_WORD_TABLES);
-    let stated = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let stated = with_kinds(&chip_free, &[CallTable::Blake2b]);
     let refused = crate::lfm::levels::verifier_level_plan(
         &elf,
         &default,
@@ -716,10 +745,10 @@ fn next_index(kind: CallTable, i: usize) -> String {
 fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
     let format = words_format();
     let chip_free = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
-    let one = with_kinds(&chip_free, &[CallTable::Arith256]);
+    let one = with_kinds(&chip_free, &[CallTable::Blake2b]);
     let namings: [(StandInName, &str); 2] = [
-        (suffixed, "ARITH256_STAND_IN[0]"),
-        (next_index, "ARITH256[1]"),
+        (suffixed, "BLAKE2B_STAND_IN[0]"),
+        (next_index, "BLAKE2B[1]"),
     ];
     for (named, got) in namings {
         STAND_IN_NAME.with(|c| c.set(Some(named)));
@@ -727,35 +756,32 @@ fn a_call_table_not_named_by_its_kind_is_refused_by_name() {
         STAND_IN_NAME.with(|c| c.set(None));
         assert_eq!(
             refusal(refused),
-            format!("the ARITH256 table 0 is named {got}, not ARITH256[0]")
+            format!("the BLAKE2B table 0 is named {got}, not BLAKE2B[0]")
         );
     }
     unchecked(|| frame_of(&one, &format)).expect("named by its kind it frames");
 
-    let arith = [(CallTable::Arith256, 1)];
+    let blake = [(CallTable::Blake2b, 1)];
     for (tables, n) in [
-        (vec![("ARITH256_STAND_IN[0]", 2u8)], 0),
-        (vec![("ARITH256", 2)], 0),
-        (
-            vec![("CPU[0]", 2), ("ARITH256[0]", 2), ("ARITH256[1]", 2)],
-            2,
-        ),
+        (vec![("BLAKE2B_STAND_IN[0]", 2u8)], 0),
+        (vec![("BLAKE2B", 2)], 0),
+        (vec![("CPU[0]", 2), ("BLAKE2B[0]", 2), ("BLAKE2B[1]", 2)], 2),
     ] {
         assert_eq!(
             refusal(unchecked(move || block_whir::check_call_heights(
-                &arith, tables
+                &blake, tables
             ))),
-            format!("ARITH256 tables: 1 stated, {n} in the layout named ARITH256[i]")
+            format!("BLAKE2B tables: 1 stated, {n} in the layout named BLAKE2B[i]")
         );
     }
     assert_eq!(
         refusal(unchecked(|| block_whir::check_call_heights(
-            &arith,
-            [("ARITH256[0]", 22)]
+            &blake,
+            [("BLAKE2B[0]", 22)]
         ))),
-        "ARITH256[0] states 2^22 rows — a block takes at most 2^21"
+        "BLAKE2B[0] states 2^22 rows — a block takes at most 2^21"
     );
-    unchecked(|| block_whir::check_call_heights(&arith, [("CPU[0]", 2), ("ARITH256[0]", 21)]))
+    unchecked(|| block_whir::check_call_heights(&blake, [("CPU[0]", 2), ("BLAKE2B[0]", 21)]))
         .expect("one table at its cap");
 }
 

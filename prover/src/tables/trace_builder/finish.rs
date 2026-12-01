@@ -9,7 +9,10 @@
 //! not count. The tables are the same as before the split, which the frozen
 //! oracle (`finish_oracle`, test-only) checks.
 
+use super::super::{arith256, arith256_div, arith256_wide};
+use super::arith_calls::ArithmeticRows;
 use super::*;
+use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, CallTable};
 
 /// What a statement reads off a build before any of its tables exists.
 #[derive(Clone)]
@@ -252,6 +255,7 @@ struct P4Lists<'s> {
     ecrec_ops: &'s BlockVec<ecrec::EcrecOperation>,
     /// The SHA-256 calls' records (the SHA256 tables' rows).
     sha256_ops: &'s [super::super::sha256::Operation],
+    arithmetic: &'s ArithmeticRows,
     is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
@@ -344,6 +348,7 @@ fn count_bitwise(
         hint_ops,
         ecrec_ops,
         sha256_ops,
+        arithmetic,
         is_wh_rows,
         max_rows,
         num_padding_rows,
@@ -590,6 +595,30 @@ fn count_bitwise(
     for slice in sha256_ops.chunks(SHA256_COUNT_CALLS) {
         collectors.push(Box::new(move |h| {
             h.add_ops(&super::super::sha256::bitwise_ops(slice))
+        }));
+    }
+    starts.push((arith256::NAME, collectors.len()));
+    for slice in arithmetic.modular.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&arith256::bitwise_ops(op));
+            }
+        }));
+    }
+    starts.push((arith256_wide::NAME, collectors.len()));
+    for slice in arithmetic.wide.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&arith256_wide::bitwise_ops(op));
+            }
+        }));
+    }
+    starts.push((arith256_div::NAME, collectors.len()));
+    for slice in arithmetic.divide.chunks(1024) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                h.add_ops(&arith256_div::bitwise_ops(op));
+            }
         }));
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
@@ -871,6 +900,7 @@ struct P4Shared {
     hint_ops: std::sync::Arc<BlockVec<hint::HintOperation>>,
     ecrec_ops: std::sync::Arc<BlockVec<ecrec::EcrecOperation>>,
     sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
+    arithmetic: std::sync::Arc<ArithmeticRows>,
     is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
@@ -904,6 +934,7 @@ impl P4Shared {
             hint_ops: &self.hint_ops,
             ecrec_ops: &self.ecrec_ops,
             sha256_ops: &self.sha256_ops,
+            arithmetic: &self.arithmetic,
             is_wh_rows: &self.is_wh_rows,
             max_rows,
             num_padding_rows,
@@ -1317,6 +1348,7 @@ impl<'a> FinishPlan<'a> {
                 hint_ops: &hint_ops,
                 ecrec_ops: &ecrec_ops,
                 sha256_ops: &word_rows.sha256,
+                arithmetic: &word_rows.arithmetic,
                 is_wh_rows: &is_wh_rows,
                 max_rows,
                 num_padding_rows,
@@ -1503,10 +1535,26 @@ impl<'a> FinishPlan<'a> {
             skip.words,
             tails,
         )?;
-        // The SHA-256 calls' four kinds of table, each cut at its rows.
-        let call_counts = crate::call_tables::stated_pairs(&crate::call_tables::sha256_tables(
-            word_rows.sha256.len(),
-        ));
+        // The call tables: the SHA-256 calls' four kinds, then the
+        // arithmetic calls' three, each cut at its rows.
+        let rows = &word_rows.arithmetic;
+        let mut tables = crate::call_tables::sha256_tables(word_rows.sha256.len());
+        tables.extend([
+            (
+                CallTable::Arith256,
+                rows.modular.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
+            (
+                CallTable::Arith256Wide,
+                rows.wide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
+            (
+                CallTable::Arith256Div,
+                rows.divide.len().div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+            ),
+        ]);
+        let call_counts = crate::call_tables::stated_pairs(&tables);
+        crate::call_tables::call_tables_under(skip.memory_format, &call_counts)?;
         if cpu_heights.len() != table_counts.cpu {
             return Err(Error::InvalidTableCounts(format!(
                 "{} CPU heights for {} CPU tables",
@@ -1754,6 +1802,7 @@ impl<'a> FinishPlan<'a> {
                     hint_ops: &hint_ops,
                     ecrec_ops: &ecrec_ops,
                     sha256_ops: &word_rows.sha256,
+                    arithmetic: &word_rows.arithmetic,
                     is_wh_rows: &is_wh_rows,
                     max_rows,
                     num_padding_rows,
@@ -2402,8 +2451,43 @@ impl<'a> FinishPlan<'a> {
             call_counts,
             page_run_log2: _,
         } = header;
-        // The call tables: the SHA-256 calls' four kinds, each cut at its rows.
-        let call_tables = sha256_call_tables(&word_rows.sha256, pack);
+        // The call tables: the SHA-256 calls' four kinds, each cut at its
+        // rows, then the arithmetic calls' three.
+        let mut call_tables = sha256_call_tables(&word_rows.sha256, pack);
+        let rows = word_rows.arithmetic;
+        for (kind, traces) in [
+            (
+                CallTable::Arith256,
+                arithmetic_tables(
+                    &rows.modular,
+                    pack,
+                    form,
+                    arith256::try_generate_arith256_trace_as,
+                )?,
+            ),
+            (
+                CallTable::Arith256Wide,
+                arithmetic_tables(
+                    &rows.wide,
+                    pack,
+                    form,
+                    arith256_wide::try_generate_arith256_wide_trace_as,
+                )?,
+            ),
+            (
+                CallTable::Arith256Div,
+                arithmetic_tables(
+                    &rows.divide,
+                    pack,
+                    form,
+                    arith256_div::try_generate_arith256_div_trace_as,
+                )?,
+            ),
+        ] {
+            if !traces.is_empty() {
+                call_tables.push((kind, traces));
+            }
+        }
         let traces = Traces {
             cpus,
             bitwise,
@@ -2502,6 +2586,30 @@ fn sha256_call_tables(
 
 type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
 
+type ArithmeticGenerator<T> = fn(&[T], usize, TraceForm) -> Result<Table, String>;
+
+fn arithmetic_table<T>(
+    ops: &[T],
+    pack: bool,
+    form: TraceForm,
+    generate: ArithmeticGenerator<T>,
+) -> Result<Table, Error> {
+    generate(ops, rows_of(ops.len()), form)
+        .map(|table| packed_if(pack, table))
+        .map_err(Error::Prover)
+}
+
+fn arithmetic_tables<T>(
+    ops: &[T],
+    pack: bool,
+    form: TraceForm,
+    generate: ArithmeticGenerator<T>,
+) -> Result<Vec<Table>, Error> {
+    ops.chunks(ARITHMETIC_ROWS_PER_TABLE)
+        .map(|ops| arithmetic_table(ops, pack, form, generate))
+        .collect()
+}
+
 /// A table of the rest, not yet built: building it is calling this.
 type Job<'a> = Box<dyn FnOnce() -> Result<Table, Error> + Send + 'a>;
 
@@ -2544,7 +2652,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 42] = [
+const FAMILIES: [(&str, usize); 45] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2588,6 +2696,9 @@ const FAMILIES: [(&str, usize); 42] = [
     ("SHA256_ROUND", super::super::sha256_round::WIDTH),
     ("SHA256_SCHEDULE", super::super::sha256_schedule::WIDTH),
     ("SHA256_K", super::super::sha256_k::WIDTH),
+    (arith256::NAME, arith256::cols::NUM_COLUMNS),
+    (arith256_wide::NAME, arith256_wide::cols::NUM_COLUMNS),
+    (arith256_div::NAME, arith256_div::cols::NUM_COLUMNS),
 ];
 
 /// Which of the finish's tables are written straight into their packed form
@@ -3036,6 +3147,7 @@ impl<'a> FinishPlan<'a> {
             hint_ops: Arc::new(hint_ops),
             ecrec_ops: Arc::new(ecrec_ops),
             sha256_ops: Arc::new(std::mem::take(&mut word_rows.sha256)),
+            arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
             is_wh_rows: Arc::new(is_wh_rows),
         };
 
@@ -3612,6 +3724,7 @@ impl<'a> FinishPlan<'a> {
                 memw,
                 copy: _,
                 sha256: _,
+                arithmetic: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -3725,6 +3838,28 @@ impl<'a> FinishPlan<'a> {
 
         // The call tables: the SHA-256 calls' four kinds, each table a unit.
         units.extend(sha256_units(&shared.sha256_ops, pack));
+        units.extend(arithmetic_units(
+            CallTable::Arith256,
+            &shared.arithmetic,
+            |rows| &rows.modular,
+            (pack, form),
+            arith256::try_generate_arith256_trace_as,
+        )?);
+        units.extend(arithmetic_units(
+            CallTable::Arith256Wide,
+            &shared.arithmetic,
+            |rows| &rows.wide,
+            (pack, form),
+            arith256_wide::try_generate_arith256_wide_trace_as,
+        )?);
+        units.extend(arithmetic_units(
+            CallTable::Arith256Div,
+            &shared.arithmetic,
+            |rows| &rows.divide,
+            (pack, form),
+            arith256_div::try_generate_arith256_div_trace_as,
+        )?);
+
         // The units are the tables the header counted, or the build is refused.
         check_units(
             &units,
@@ -3960,6 +4095,27 @@ impl RestRegen {
             })
             .collect())
     }
+}
+
+fn arithmetic_units<'a, T: Send + Sync + 'a>(
+    kind: CallTable,
+    rows: &std::sync::Arc<ArithmeticRows>,
+    ops: fn(&ArithmeticRows) -> &[T],
+    (pack, form): (bool, TraceForm),
+    generate: ArithmeticGenerator<T>,
+) -> Result<Vec<Unit<'a>>, Error> {
+    chunked_units(
+        family(kind.name()),
+        ops(rows).len(),
+        ARITHMETIC_ROWS_PER_TABLE,
+        0,
+        false,
+        true,
+        |start, end| {
+            let rows = std::sync::Arc::clone(rows);
+            Box::new(move || arithmetic_table(&ops(&rows)[start..end], pack, form, generate))
+        },
+    )
 }
 
 /// A family's units from a list held whole ([`chunk_and_generate_skipping`]).

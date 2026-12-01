@@ -60,7 +60,23 @@ syscall_numbers! {
     /// `SHA256_SYSCALL_NUMBER`: one SHA-256 compression, proven by the SHA256
     /// table and its round, schedule and constant tables.
     Sha256 = 100,
+    /// Placeholder discriminant. The actual syscall value is
+    /// `ARITH256_SYSCALL_NUMBER`: one 256-bit modular multiply, add or subtract,
+    /// proven by the ARITH256 table (`crate::arith`).
+    Arith256 = 101,
+    /// Placeholder discriminant. The actual syscall value is
+    /// `ARITH256_WIDE_SYSCALL_NUMBER`: a 256-bit multiply-add split at `2^256`,
+    /// proven by the ARITH256_WIDE table.
+    Arith256Wide = 102,
+    /// Placeholder discriminant. The actual syscall value is
+    /// `ARITH256_DIV_SYSCALL_NUMBER`: a 512-by-256-bit division, proven by the
+    /// ARITH256_DIV table.
+    Arith256Div = 103,
 }
+
+pub use crate::arith::{
+    ARITH256_DIV_SYSCALL_NUMBER, ARITH256_SYSCALL_NUMBER, ARITH256_WIDE_SYSCALL_NUMBER,
+};
 
 /// Syscall number for the SHA-256 compression accelerator (`-1`, `u64::MAX`).
 ///
@@ -472,6 +488,9 @@ impl TryFrom<u64> for SyscallNumbers {
             v if v == ECSM_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecsm),
             v if v == ECREC_SYSCALL_NUMBER => Ok(SyscallNumbers::Ecrec),
             v if v == SHA256_SYSCALL_NUMBER => Ok(SyscallNumbers::Sha256),
+            v if v == ARITH256_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256),
+            v if v == ARITH256_WIDE_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Wide),
+            v if v == ARITH256_DIV_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Div),
             v if v == DMA_MEMCPY_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemcpy),
             v if v == DMA_MEMSET_SYSCALL_NUMBER => Ok(SyscallNumbers::DmaMemset),
             v if v == HINT_SYSCALL_NUMBER => Ok(SyscallNumbers::Hint),
@@ -494,6 +513,12 @@ pub enum Accelerator {
     /// One SHA-256 compression: one SHA256 row, 64 round rows, 48 schedule
     /// rows.
     Sha256,
+    /// A 256-bit modular operation: one ARITH256 row a call.
+    Arith256,
+    /// A 256-bit multiply-add: one ARITH256_WIDE row a call.
+    Arith256Wide,
+    /// A 512-by-256-bit division: one ARITH256_DIV row a call.
+    Arith256Div,
 }
 
 impl SyscallNumbers {
@@ -508,6 +533,9 @@ impl SyscallNumbers {
             SyscallNumbers::Ecsm => ECSM_SYSCALL_NUMBER,
             SyscallNumbers::Ecrec => ECREC_SYSCALL_NUMBER,
             SyscallNumbers::Sha256 => SHA256_SYSCALL_NUMBER,
+            SyscallNumbers::Arith256 => ARITH256_SYSCALL_NUMBER,
+            SyscallNumbers::Arith256Wide => ARITH256_WIDE_SYSCALL_NUMBER,
+            SyscallNumbers::Arith256Div => ARITH256_DIV_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemcpy => DMA_MEMCPY_SYSCALL_NUMBER,
             SyscallNumbers::DmaMemset => DMA_MEMSET_SYSCALL_NUMBER,
             SyscallNumbers::Hint => HINT_SYSCALL_NUMBER,
@@ -535,6 +563,9 @@ impl SyscallNumbers {
             SyscallNumbers::Ecsm => Some(Accelerator::Ecsm),
             SyscallNumbers::Ecrec => Some(Accelerator::Ecrec),
             SyscallNumbers::Sha256 => Some(Accelerator::Sha256),
+            SyscallNumbers::Arith256 => Some(Accelerator::Arith256),
+            SyscallNumbers::Arith256Wide => Some(Accelerator::Arith256Wide),
+            SyscallNumbers::Arith256Div => Some(Accelerator::Arith256Div),
             SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => Some(Accelerator::Dma),
             SyscallNumbers::Print
             | SyscallNumbers::Panic
@@ -1286,6 +1317,42 @@ impl Instruction {
                             memory.store_doubleword(state_addr + 8 * i, u64::from_le_bytes(dw))?;
                         }
                     }
+                    SyscallNumbers::Arith256 => {
+                        // ARITH256(-13): x10 = X's address (replaced by the result),
+                        // x11 = Y's, x12 = the modulus's, x13 = the operation; see
+                        // `crate::arith` for the layout and what it refuses.
+                        crate::arith::run_call(
+                            memory,
+                            registers.read(10)?,
+                            registers.read(11)?,
+                            registers.read(12)?,
+                            registers.read(13)?,
+                        )
+                        .map_err(ExecutionError::Arith256)?;
+                    }
+                    SyscallNumbers::Arith256Wide => {
+                        // ARITH256_WIDE(-14): x10 = C's address (replaced by the low
+                        // half), x11 = E's (the high half), x12 = X's, x13 = Y's.
+                        crate::arith::run_wide_call(
+                            memory,
+                            registers.read(10)?,
+                            registers.read(11)?,
+                            registers.read(12)?,
+                            registers.read(13)?,
+                        )
+                        .map_err(ExecutionError::Arith256)?;
+                    }
+                    SyscallNumbers::Arith256Div => {
+                        // ARITH256_DIV(-15): x10 = N_hi's address (replaced by the
+                        // quotient), x11 = N_lo's (the remainder), x12 = the divisor's.
+                        crate::arith::run_div_call(
+                            memory,
+                            registers.read(10)?,
+                            registers.read(11)?,
+                            registers.read(12)?,
+                        )
+                        .map_err(ExecutionError::Arith256)?;
+                    }
                     SyscallNumbers::DmaMemcpy => {
                         // memcpy(dst = x10, src = x11, n = x12). Snapshot the input
                         // before writing, which also gives this ecall well-defined
@@ -1459,7 +1526,12 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         SyscallNumbers::KeccakPermute | SyscallNumbers::Blake3Compress => (r(10), 0, None),
         SyscallNumbers::Keccak256 => (keccak256_blocks(r(11)), r(10), None),
         SyscallNumbers::Blake3Absorb => (r(10), r(11), None),
-        SyscallNumbers::Ecsm | SyscallNumbers::Ecrec | SyscallNumbers::Hint => (r(11), r(12), None),
+        SyscallNumbers::Ecsm
+        | SyscallNumbers::Ecrec
+        | SyscallNumbers::Hint
+        | SyscallNumbers::Arith256
+        | SyscallNumbers::Arith256Wide
+        | SyscallNumbers::Arith256Div => (r(11), r(12), None),
         SyscallNumbers::Sha256 => (r(10), r(11), None),
         SyscallNumbers::DmaMemcpy | SyscallNumbers::DmaMemset => {
             let n = r(12);
@@ -1669,6 +1741,8 @@ pub enum ExecutionError {
     HintUnknownSelector(u64),
     #[error("ECSM scalar multiplication error: {0}")]
     Ecsm(#[from] ecsm::EcsmError),
+    #[error("{0}")]
+    Arith256(crate::arith::ArithRefusal),
 }
 
 // =============================================================================

@@ -508,6 +508,17 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
             memory.access(state.wrapping_add(8 * i), 8, Some(ts + 1));
         }
     }
+    if let Some(kind) = op.arithmetic_call() {
+        for &(reg, offset) in kind.register_reads() {
+            regs.write(reg, regs.value(reg), ts + offset);
+        }
+        for &(reg, offset) in kind.word_operands() {
+            let base = regs.value(reg);
+            for i in 0..4u64 {
+                memory.access(base.wrapping_add(8 * i), 8, Some(ts + offset));
+            }
+        }
+    }
     if op.ecall_hint() {
         let (id, input, out) = (regs.value(10), regs.value(11), regs.value(12));
         for (reg, value) in [(10u8, id), (11, input), (12, out)] {

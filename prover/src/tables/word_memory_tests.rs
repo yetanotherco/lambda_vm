@@ -1955,6 +1955,18 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             super::ecrec_w::cols::NUM_COLUMNS,
         )),
         "SHA256" => Some((sha256_constraints as Eval, super::sha256::WIDTH)),
+        "ARITH256" => Some((
+            super::arith256::tests::arith_constraints as Eval,
+            super::arith256::cols::NUM_COLUMNS,
+        )),
+        "ARITH256_WIDE" => Some((
+            super::arith256_wide::tests::wide_constraints as Eval,
+            super::arith256_wide::cols::NUM_COLUMNS,
+        )),
+        "ARITH256_DIV" => Some((
+            super::arith256_div::tests::div_constraints as Eval,
+            super::arith256_div::cols::NUM_COLUMNS,
+        )),
         _ => None,
     }
 }
@@ -2951,10 +2963,16 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static COPY: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static KECCAK: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static ECREC: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static ARITH256: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static ARITH256_WIDE: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static ARITH256_DIV: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     match name.split('[').next().unwrap_or(name) {
         f if f == super::copy_w::NAME => COPY.get_or_init(super::copy_w_tests::census_rows),
         f if f == super::keccak_w::NAME => KECCAK.get_or_init(super::keccak_w_tests::census_rows),
         f if f == super::ecrec_w::NAME => ECREC.get_or_init(super::ecrec_w_tests::census_rows),
+        "ARITH256" => ARITH256.get_or_init(super::arith256::tests::census_rows),
+        "ARITH256_WIDE" => ARITH256_WIDE.get_or_init(super::arith256_wide::tests::census_rows),
+        "ARITH256_DIV" => ARITH256_DIV.get_or_init(super::arith256_div::tests::census_rows),
         _ => &[],
     }
 }
@@ -3957,12 +3975,15 @@ fn every_landed_call_kind_is_in_the_census() {
     assert_eq!(
         landed_calls(),
         [
-            CallTable::Sha256,
-            CallTable::Sha256Round,
-            CallTable::Sha256Schedule,
-            CallTable::Sha256K,
-        ]
-        .map(|kind| (kind, 1))
+            (CallTable::Sha256, 1),
+            (CallTable::Sha256Round, 1),
+            (CallTable::Sha256Schedule, 1),
+            (CallTable::Sha256K, 1),
+            (CallTable::Arith256, 1),
+            (CallTable::Arith256Wide, 1),
+            (CallTable::Arith256Div, 1),
+        ],
+        "the census states each landed kind's table"
     );
     let none = word_format_census_stating(RegisterFormat::InRow, &[]);
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));

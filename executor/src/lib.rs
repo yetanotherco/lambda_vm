@@ -1,3 +1,4 @@
+pub mod arith;
 pub mod elf;
 pub mod flamegraph;
 pub mod sha256;

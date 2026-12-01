@@ -75,6 +75,7 @@ use super::types::{
 use crate::Error;
 use crate::paged_mem::{ImageSource, PagedMem};
 
+mod arith_calls;
 mod blocks;
 #[cfg(test)]
 mod bus_net_tests;
@@ -3201,6 +3202,35 @@ fn walk_cpu_ops<const REST: bool>(
                 op.timestamp,
                 state,
                 block,
+                memory_state,
+                word_rows,
+                REST,
+                lookups.then_some(&mut *bitwise_ops),
+            )?;
+        }
+
+        if let Some(kind) = op.arithmetic_call() {
+            if !words {
+                return Err(Error::Prover(format!(
+                    "arithmetic syscall {:#x} at timestamp {} requires word memory",
+                    op.rv1, op.timestamp
+                )));
+            }
+            let args = std::array::from_fn(|i| register_state.read(10 + i as u8).0);
+            for &(reg, offset) in kind.register_reads() {
+                let (val, old_ts) = register_state.read(reg);
+                let at = op.timestamp + offset;
+                let value = pack_register_value(val);
+                memw.push_op(
+                    MemwOperation::new(true, 2 * u64::from(reg), value, at, 2, true)
+                        .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
+                );
+                register_state.write(reg, val, at);
+            }
+            arith_calls::replay(
+                kind,
+                args,
+                op.timestamp,
                 memory_state,
                 word_rows,
                 REST,

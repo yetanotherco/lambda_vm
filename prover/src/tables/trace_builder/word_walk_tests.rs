@@ -694,7 +694,7 @@ fn every_load_and_store_is_one_word_tables_row() {
 }
 
 /// ★ The word format proves no syscall but the halt, the COPY chip's,
-/// keccak256 and ECREC yet: a run that permutes a Keccak state, compresses
+/// keccak256, ECREC and arithmetic yet: a run that permutes a Keccak state, compresses
 /// with BLAKE3 or multiplies a curve point is refused by the walk, naming the
 /// syscall and the pipeline that proves the run, before any table is built.
 #[test]

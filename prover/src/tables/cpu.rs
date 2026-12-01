@@ -555,6 +555,16 @@ impl<'a> CpuOp<'a> {
         self.ecall_of(executor::vm::instruction::execution::SHA256_SYSCALL_NUMBER)
     }
 
+    /// The arithmetic call whose operands the walk takes from x10–x13.
+    #[inline]
+    pub fn arithmetic_call(&self) -> Option<executor::arith::ArithmeticCall> {
+        if self.decode.fields.ecall {
+            executor::arith::ArithmeticCall::from_syscall(self.rv1)
+        } else {
+            None
+        }
+    }
+
     /// Whether this ECALL is a non-constraining Hint syscall. The hint operand
     /// addresses (x10/x11/x12) are recovered from the register state in the
     /// trace builder, exactly like ECSM.

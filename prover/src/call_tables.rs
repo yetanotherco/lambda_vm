@@ -54,6 +54,7 @@
 
 use crate::Error;
 use crate::tables::fused_memory::MemoryFormat;
+use crate::tables::{arith256, arith256_div, arith256_wide};
 
 /// The word a block statement under the word memory format absorbs right after
 /// its word tables' counts, before the call tables it states: the list named in
@@ -100,6 +101,15 @@ pub struct CallCaps {
     pub max_tables: usize,
     pub max_vars: usize,
 }
+
+/// Arithmetic tables have one row per call. The cap admits as many calls of
+/// any one kind as the CPU clock can hold.
+const ARITHMETIC_MAX_VARS: usize = 19;
+pub(crate) const ARITHMETIC_ROWS_PER_TABLE: usize = 1 << ARITHMETIC_MAX_VARS;
+const ARITHMETIC_CAPS: CallCaps = CallCaps {
+    max_tables: (crate::tables::cpu::MAX_CPU_ROWS as usize).div_ceil(ARITHMETIC_ROWS_PER_TABLE),
+    max_vars: ARITHMETIC_MAX_VARS,
+};
 
 impl CallTable {
     /// Every kind, in increasing order of id.
@@ -175,15 +185,15 @@ impl CallTable {
                 max_tables: 1,
                 max_vars: crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
             }),
-            CallTable::Arith256
-            | CallTable::Arith256Wide
-            | CallTable::Bn254Steps
+            CallTable::Arith256 | CallTable::Arith256Wide | CallTable::Arith256Div => {
+                Some(ARITHMETIC_CAPS)
+            }
+            CallTable::Bn254Steps
             | CallTable::Bn254
             | CallTable::P256Steps
             | CallTable::P256Verify
             | CallTable::Blake2b
-            | CallTable::Blake2bRound
-            | CallTable::Arith256Div => None,
+            | CallTable::Blake2bRound => None,
         }
     }
 
@@ -267,15 +277,15 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         CallTable::Sha256Round => sha256_round::bus_interactions().len(),
         CallTable::Sha256Schedule => sha256_schedule::bus_interactions().len(),
         CallTable::Sha256K => sha256_k::bus_interactions().len(),
-        CallTable::Arith256
-        | CallTable::Arith256Wide
-        | CallTable::Bn254Steps
+        CallTable::Arith256 => arith256::bus_interactions().len(),
+        CallTable::Arith256Wide => arith256_wide::bus_interactions().len(),
+        CallTable::Arith256Div => arith256_div::bus_interactions().len(),
+        CallTable::Bn254Steps
         | CallTable::Bn254
         | CallTable::P256Steps
         | CallTable::P256Verify
         | CallTable::Blake2b
-        | CallTable::Blake2bRound
-        | CallTable::Arith256Div => 0,
+        | CallTable::Blake2bRound => 0,
     }
 }
 
@@ -497,17 +507,29 @@ pub(crate) fn call_table_air(
         return Ok(stand_in_air(kind, i, opts));
     }
     use crate::tables::sha256;
-    let name = format!("{}[{i}]", kind.name());
+    use crate::test_utils::{
+        create_arith256_air, create_arith256_div_air, create_arith256_wide_air,
+    };
+    let name = kind.name();
+    let indexed = format!("{name}[{i}]");
     match kind {
-        CallTable::Sha256 => return Ok(Box::new(sha256::air(opts).with_name(&name))),
-        CallTable::Sha256Round => return Ok(Box::new(sha256::round_air(opts).with_name(&name))),
-        CallTable::Sha256Schedule => {
-            return Ok(Box::new(sha256::schedule_air(opts).with_name(&name)));
+        CallTable::Sha256 => return Ok(Box::new(sha256::air(opts).with_name(&indexed))),
+        CallTable::Sha256Round => {
+            return Ok(Box::new(sha256::round_air(opts).with_name(&indexed)));
         }
-        CallTable::Sha256K => return Ok(Box::new(sha256::k_air(opts).with_name(&name))),
+        CallTable::Sha256Schedule => {
+            return Ok(Box::new(sha256::schedule_air(opts).with_name(&indexed)));
+        }
+        CallTable::Sha256K => return Ok(Box::new(sha256::k_air(opts).with_name(&indexed))),
+        CallTable::Arith256 => return Ok(Box::new(create_arith256_air(opts).with_name(&indexed))),
+        CallTable::Arith256Wide => {
+            return Ok(Box::new(create_arith256_wide_air(opts).with_name(&indexed)));
+        }
+        CallTable::Arith256Div => {
+            return Ok(Box::new(create_arith256_div_air(opts).with_name(&indexed)));
+        }
         _ => {}
     }
-    let name = kind.name();
     Err(Error::InvalidTableCounts(format!(
         "the word memory format takes no {name} call yet: this build has no {name} table"
     )))

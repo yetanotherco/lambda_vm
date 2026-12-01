@@ -1003,6 +1003,12 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
         let value = cells.value(reg);
         cells.write(reg, value, at);
     };
+    if let Some(kind) = crate::arith::ArithmeticCall::from_syscall(number) {
+        for &(reg, offset) in kind.register_reads() {
+            keep(cells, before, reg, ts + offset);
+        }
+        return;
+    }
     match number {
         64 => {
             let (buf, count) = (log.src2_val, log.dst_val);
@@ -1070,6 +1076,12 @@ pub fn ecall_accesses(
     // Operands the executor refuses (so no call that ran has them) are not
     // walked: they only reach here before a call that then fails.
     let too_long = |len: u64, most: u64| len > most;
+    if let Some(kind) = crate::arith::ArithmeticCall::from_syscall(number) {
+        for &(reg, offset) in kind.word_operands() {
+            access(r(reg), crate::arith::OPERAND_BYTES, Some(ts + offset));
+        }
+        return;
+    }
     match number {
         64 if too_long(log.dst_val, MAX_PUBLIC_OUTPUT_TOTAL_SIZE) => {}
         64 => access(log.src2_val, log.dst_val, Some(ts)),

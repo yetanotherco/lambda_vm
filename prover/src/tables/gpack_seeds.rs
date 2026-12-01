@@ -16,6 +16,24 @@ use super::gpack::WidthHint;
 
 /// `(kind, columns, its hint, widths)`.
 const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
+    (
+        "ARITH256",
+        super::arith256::cols::NUM_COLUMNS,
+        &super::arith256::WIDTHS,
+        "4,1,4x6,1x4,2x112,1x31,2x16",
+    ),
+    (
+        "ARITH256_WIDE",
+        super::arith256_wide::cols::NUM_COLUMNS,
+        &super::arith256_wide::WIDTHS,
+        "4,1,4x8,1,2x127,1x31",
+    ),
+    (
+        "ARITH256_DIV",
+        super::arith256_div::cols::NUM_COLUMNS,
+        &super::arith256_div::WIDTHS,
+        "4,1,4x6,1,2x111,1x31,2x16",
+    ),
     ("BRANCH", 14, &super::branch::WIDTHS, "4,1,4x4,1x8"),
     ("BYTEWISE", 26, &super::bytewise::WIDTHS, "1x26"),
     (
@@ -264,6 +282,15 @@ mod tests {
     #[test]
     fn every_seed_parses_to_its_kinds_columns() {
         let today = [
+            ("ARITH256", super::super::arith256::cols::NUM_COLUMNS),
+            (
+                "ARITH256_WIDE",
+                super::super::arith256_wide::cols::NUM_COLUMNS,
+            ),
+            (
+                "ARITH256_DIV",
+                super::super::arith256_div::cols::NUM_COLUMNS,
+            ),
             ("BRANCH", super::super::branch::cols::NUM_COLUMNS),
             ("BYTEWISE", super::super::bytewise::cols::NUM_COLUMNS),
             ("COPY", super::super::copy::cols::NUM_COLUMNS),

@@ -1,4 +1,5 @@
 pub mod allocator;
+pub mod arith;
 pub mod ef_io;
 // Guest-only: `_start` + the imported `main` are entry symbols that collide
 // with the host C runtime / test harness (Linux errors with "entry symbol

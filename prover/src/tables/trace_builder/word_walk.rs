@@ -59,6 +59,7 @@ pub(crate) struct WordRows {
     /// The SHA-256 compressions' records (the SHA256 tables' calls), kept by
     /// a walk that keeps the rest; their word accesses are `memw`'s.
     pub(crate) sha256: Vec<crate::tables::sha256::Operation>,
+    pub(super) arithmetic: super::arith_calls::ArithmeticRows,
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -125,6 +126,7 @@ impl WordRows {
             + vec_heap_bytes(&self.memw)
             + vec_heap_bytes(&self.copy)
             + vec_heap_bytes(&self.sha256)
+            + self.arithmetic.heap_bytes()
     }
 
     /// `other`'s rows after this one's, family by family.
@@ -138,6 +140,7 @@ impl WordRows {
         self.memw.append(&mut other.memw);
         self.copy.append(&mut other.copy);
         self.sha256.append(&mut other.sha256);
+        self.arithmetic.append(other.arithmetic);
     }
 
     /// `parts`' rows one after another, family by family.
@@ -166,6 +169,7 @@ impl WordRows {
             memw: Vec::with_capacity(lens[6]),
             copy: Vec::with_capacity(lens[7]),
             sha256: Vec::new(),
+            arithmetic: Default::default(),
         }
     }
 
@@ -224,7 +228,7 @@ impl WordRows {
 /// little-endian, and the largest of their stamps ([`ABSENT`] when the state
 /// lacks any of them, which marks it missing).
 #[inline]
-fn read_word(memory_state: &mut MemoryState, base: u64) -> (u64, u64) {
+pub(super) fn read_word(memory_state: &mut MemoryState, base: u64) -> (u64, u64) {
     let (values, stamps) = memory_state.read_bytes(base, WORD_BYTES as usize);
     let word = values.iter().enumerate().fold(0u64, |word, (i, &byte)| {
         word | (u64::from(byte) & 0xFF) << (8 * i)
@@ -271,7 +275,7 @@ fn touched_words(
 
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
-/// nor keccak256, nor ECREC:
+/// nor keccak256, ECREC or arithmetic:
 /// the other chips' memory messages have no receiver under it yet, and the
 /// verifier refuses their tables (`block_whir::chip_tables_under`). The
 /// refusal says how to prove the run: the recursion tree's pipeline
@@ -287,10 +291,11 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && !op.ecall_keccak256()
         && !op.ecall_ecrec()
         && !op.ecall_sha256()
+        && op.arithmetic_call().is_none()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256, ECREC and SHA-256 yet: syscall {:#x} at timestamp {}; the default \
+             keccak256, ECREC, SHA-256 and arithmetic yet: syscall {:#x} at timestamp {}; the default \
              `prove-block` pipeline cannot prove this run. A HINT, ECSM, BLAKE3 or \
              Keccak permutation call proves with `prove-block --pipeline tree` \
              (split memory, its default); a Print call proves under no pipeline",

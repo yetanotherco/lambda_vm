@@ -1280,6 +1280,48 @@ pub fn create_copy_air(
     )
 }
 
+pub fn create_arith256_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::arith256::Arith256Constraints> {
+    use crate::tables::arith256;
+    build_air(
+        arith256::cols::NUM_COLUMNS,
+        arith256::bus_interactions(),
+        proof_options,
+        1,
+        arith256::Arith256Constraints,
+        arith256::NAME,
+    )
+}
+
+pub fn create_arith256_wide_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::arith256_wide::Arith256WideConstraints> {
+    use crate::tables::arith256_wide;
+    build_air(
+        arith256_wide::cols::NUM_COLUMNS,
+        arith256_wide::bus_interactions(),
+        proof_options,
+        1,
+        arith256_wide::Arith256WideConstraints,
+        arith256_wide::NAME,
+    )
+}
+
+pub fn create_arith256_div_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::arith256_div::Arith256DivConstraints> {
+    use crate::tables::arith256_div;
+    build_air(
+        arith256_div::cols::NUM_COLUMNS,
+        arith256_div::bus_interactions(),
+        proof_options,
+        1,
+        arith256_div::Arith256DivConstraints,
+        arith256_div::NAME,
+    )
+}
+
 pub fn create_ecrec_w_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::ecrec_w::EcrecWordConstraints> {

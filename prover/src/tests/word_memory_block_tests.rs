@@ -490,7 +490,7 @@ fn a_word_block_stating_a_chip_table_is_refused_by_the_chip_rule_alone() {
 
 /// ★ A hand-built word block stating a call table whose kind has not landed
 /// is refused by the call-table rule alone: an honest chip-free build with
-/// one stand-in table of padding rows added as the ARITH256 kind's (the
+/// one stand-in table of padding rows added as the BLAKE2B kind's (the
 /// stand-in AIR is HINT's under the kind's name, every interaction at
 /// multiplicity zero, so every bus still balances) is refused by the prover
 /// by name, proves with the rule taken out, and the verifier refuses it by
@@ -503,10 +503,10 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let elf = asm_elf_bytes("fused_mem_cases");
     let mut forged = word_build(&elf, &words);
     forged.call_tables = vec![(
-        CallTable::Arith256,
+        CallTable::Blake2b,
         vec![crate::tables::hint::generate_hint_trace(&[])],
     )];
-    let why = "the word memory format takes no ARITH256 call yet: no ARITH256 table, not 1";
+    let why = "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1";
     let refused = prove_built(&elf, &mut forged, &words);
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(w)) if w == why),
@@ -522,11 +522,11 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     let proof = prove_built(&elf, &mut forged, &words);
     CALL_TABLES_UNCHECKED.with(|c| c.set(false));
     let proof = proof.expect("the forged build proves under the mutant");
-    assert_eq!(proof.call_tables, vec![[CallTable::Arith256.id(), 1]]);
+    assert_eq!(proof.call_tables, vec![[CallTable::Blake2b.id(), 1]]);
     let refused = verify_block_whir(&proof, &elf, &ProofOptions::default_test_options(), &words);
     assert!(
         matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
-            if why == "the word memory format takes no ARITH256 call yet: no ARITH256 table, not 1"),
+            if why == "the word memory format takes no BLAKE2B call yet: no BLAKE2B table, not 1"),
         "refused by the call-table rule: {refused:?}"
     );
     CALL_TABLES_UNCHECKED.with(|c| c.set(true));
@@ -1583,6 +1583,7 @@ fn assert_streamed_word_families(name: &str) {
         "test_ecrec_stream" => {
             assert!(built.table_counts.ecrec > 0 && built.table_counts.ecdas > 0)
         }
+        "test_arith256" => assert_eq!(built.call_tables, arithmetic_counts()),
         _ => {}
     }
     for in_place in [false, true] {
@@ -1614,6 +1615,10 @@ fn assert_streamed_word_families(name: &str) {
             format!("{:?}", streamed.table_counts),
             format!("{:?}", built.table_counts),
             "{name}: the counts"
+        );
+        assert_eq!(
+            streamed.call_tables, built.call_tables,
+            "{name}: the call tables"
         );
         assert_eq!(
             streamed.word_memory, built.word_memory,
@@ -1648,7 +1653,8 @@ mod a_word_block_with_streamed_word_families_states_the_finish_built_block {
         fused_mem_cases,
         test_copy_ecalls,
         test_keccak256_stream,
-        test_ecrec_stream
+        test_ecrec_stream,
+        test_arith256
     );
 }
 
@@ -1867,4 +1873,87 @@ fn a_word_block_with_page_runs_holds_its_dense_pages() {
     if let Err(panic) = checked {
         std::panic::resume_unwind(panic);
     }
+}
+
+fn arithmetic_output() -> Vec<u8> {
+    let mut output = vec![0; 64];
+    output[0] = 8;
+    output[32] = 2;
+    output
+}
+
+fn arithmetic_counts() -> [[u64; 2]; 3] {
+    use crate::call_tables::CallTable;
+    [
+        CallTable::Arith256,
+        CallTable::Arith256Wide,
+        CallTable::Arith256Div,
+    ]
+    .map(|kind| [kind.id(), 1])
+}
+
+#[test]
+fn an_arithmetic_block_proves_with_both_finishes() {
+    let elf = asm_elf_bytes("test_arith256");
+    let words = format(MemoryFormat::Words);
+    let built = prove_built(&elf, &mut word_build(&elf, &words), &words).expect("whole finish");
+    let streamed = prove(&elf, &words);
+    for mut proof in [built, streamed] {
+        assert_eq!(proof.call_tables, arithmetic_counts());
+        assert_eq!(proof.public_output, arithmetic_output());
+        assert!(verifies(&proof, &elf, &words));
+        proof.public_output[0] ^= 1;
+        assert!(!verifies(&proof, &elf, &words), "tampered public output");
+    }
+}
+
+#[cfg(feature = "test-security")]
+#[test]
+fn an_arithmetic_block_proves_through_the_default_entry() {
+    let (ok, stdout, stderr) = crate::lfm::default_block_tests::child(
+        "tests::word_memory_block_tests::an_arithmetic_block_in_its_own_process",
+        &[(
+            crate::lfm::levels::DEFAULT_BLOCK_CHILD_ENV,
+            "arithmetic".to_string(),
+        )],
+    );
+    for line in stdout
+        .lines()
+        .filter(|line| line.contains("ARITHMETIC BLOCK"))
+    {
+        println!("{line}");
+    }
+    assert!(ok, "{stdout}\n{stderr}");
+}
+
+#[cfg(feature = "test-security")]
+#[test]
+#[ignore = "run by an_arithmetic_block_proves_through_the_default_entry"]
+fn an_arithmetic_block_in_its_own_process() {
+    use crate::lfm::levels::{
+        blake3_block_last_level_file, prove_blake3_block_levels, verify_blake3_block_levels_file,
+    };
+    let elf = asm_elf_bytes("test_arith256");
+    let run = prove_blake3_block_levels(&elf, &[]).expect("default entry");
+    assert_eq!(run.proofs.len(), 2);
+    let statement = run.base_proof.statement();
+    assert_eq!(statement.call_tables, arithmetic_counts());
+    assert_eq!(statement.public_output, arithmetic_output());
+    let file = blake3_block_last_level_file(&run).expect("last-level file");
+    verify_blake3_block_levels_file(&elf, statement, &file).expect("verify both levels");
+
+    let mut tampered = arithmetic_output();
+    tampered[0] ^= 1;
+    let claimed = block_whir::BlockStatement {
+        public_output: &tampered,
+        ..statement
+    };
+    let refused =
+        verify_blake3_block_levels_file(&elf, claimed, &file).expect_err("tampered output");
+    println!(
+        "ARITHMETIC BLOCK: {} levels, {} bytes, {:?}; tampered output: {refused}",
+        run.proofs.len(),
+        file.len(),
+        statement.call_tables
+    );
 }

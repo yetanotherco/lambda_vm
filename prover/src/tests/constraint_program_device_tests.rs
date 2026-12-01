@@ -159,13 +159,22 @@ fn all_table_programs_lower_and_match_folders() {
     for (label, air) in &airs {
         check_air_device(&**air, label);
     }
+    use crate::call_tables::{CallTable, call_table_air};
     for kind in [
-        crate::call_tables::CallTable::Sha256,
-        crate::call_tables::CallTable::Sha256Round,
-        crate::call_tables::CallTable::Sha256Schedule,
-        crate::call_tables::CallTable::Sha256K,
+        CallTable::Sha256,
+        CallTable::Sha256Round,
+        CallTable::Sha256Schedule,
+        CallTable::Sha256K,
     ] {
-        let air = crate::call_tables::call_table_air(kind, 0, &opts).expect("SHA-256 AIR");
+        let air = call_table_air(kind, 0, &opts).expect("SHA-256 AIR");
+        check_air_device(&*air, air.name());
+    }
+    for kind in [
+        CallTable::Arith256,
+        CallTable::Arith256Wide,
+        CallTable::Arith256Div,
+    ] {
+        let air = call_table_air(kind, 0, &opts).expect("arithmetic AIR");
         check_air_device(&*air, air.name());
     }
 }
