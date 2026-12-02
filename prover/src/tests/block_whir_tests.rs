@@ -4620,11 +4620,10 @@ fn an_ecrec_count_past_the_block_bound_is_refused_at_the_frame() {
 /// 1. every constraint reads its own row only (each is evaluated here on a
 ///    one-row frame, where a read of another row panics), and an all-zero
 ///    row satisfies every one;
-/// 2. every bus message is weighted by a sum of columns with integer
-///    coefficients and no constant term (one column, a sum, a difference or
-///    a linear form of columns: never `One`, `Negated` or a constant), each
-///    column it reads held to 0 or 1 on every row, so every weight is zero
-///    on a zero row;
+/// 2. every bus message is weighted by a sum of columns with no constant
+///    term (so zero on a zero row) that the row's own constraints hold to 0
+///    or 1: one column held to a bit, or `OK − Z0`, `OK − Z0 − INF`,
+///    `OK + NQR` over the row's flags;
 /// 3. so a table split into two, each padded with zero rows, puts the same
 ///    multiset of terms on the buses as the one table.
 ///
@@ -4743,6 +4742,11 @@ mod ecrec_table_bound_premises {
         for row in rows {
             let get = |c: usize| row[c];
             for bi in interactions {
+                assert!(
+                    no_constant(&bi.multiplicity),
+                    "a weight with a constant term: {:?}",
+                    bi.multiplicity
+                );
                 let m = bi.multiplicity.evaluate_with(get).canonical();
                 if m == 0 {
                     continue;
@@ -4759,8 +4763,22 @@ mod ecrec_table_bound_premises {
         out
     }
 
-    /// ★ An all-zero row satisfies every ECREC and every ECREC_W
-    /// constraint, each evaluated on a one-row frame.
+    /// Whether a weight is a sum of columns alone, so zero on a zero row.
+    fn no_constant(m: &Multiplicity) -> bool {
+        match m {
+            Multiplicity::Column(_)
+            | Multiplicity::Sum(..)
+            | Multiplicity::Diff(..)
+            | Multiplicity::Sum3(..) => true,
+            Multiplicity::One | Multiplicity::Negated(_) => false,
+            Multiplicity::Linear(terms) => terms
+                .iter()
+                .all(|t| !matches!(t, stark::lookup::LinearTerm::Constant(_))),
+        }
+    }
+
+    /// ★ An all-zero row satisfies every ECREC and every ECREC_W constraint,
+    /// each evaluated on a one-row frame.
     ///
     /// Mutation: a constraint with a constant term (or one reading the next
     /// row) fails it.
@@ -4782,79 +4800,212 @@ mod ecrec_table_bound_premises {
         );
     }
 
-    /// The columns `weight` reads, or `None` when it has a constant part
-    /// (`One`, `Negated`, a constant term): a weight that is not zero on a
-    /// zero row.
-    fn weight_columns(weight: &Multiplicity) -> Option<Vec<usize>> {
-        use stark::lookup::LinearTerm;
-        match weight {
-            Multiplicity::One | Multiplicity::Negated(_) => None,
-            Multiplicity::Column(c) => Some(vec![*c]),
-            Multiplicity::Sum(a, b) | Multiplicity::Diff(a, b) => Some(vec![*a, *b]),
-            Multiplicity::Sum3(a, b, c) => Some(vec![*a, *b, *c]),
-            Multiplicity::Linear(terms) => terms
-                .iter()
-                .map(|term| match *term {
-                    LinearTerm::Column { column, .. }
-                    | LinearTerm::ColumnUnsigned { column, .. } => Some(column),
-                    LinearTerm::Constant(_) => None,
-                })
-                .collect(),
+    /// The flags the composite weights read, and the row's own constraints
+    /// over them alone (index in ECREC and ECREC_W, the rule): a row whose
+    /// flags satisfy these holds each composite weight to 0 or 1.
+    const FLAGS: [usize; 5] = [cols::MU, cols::OK, cols::Z0, cols::INF, cols::NQR];
+    const FLAG_GATES: [(usize, &str); 9] = [
+        (0, "IS_BIT(MU)"),
+        (1, "IS_BIT(OK)"),
+        (3, "OK·(1 − MU)"),
+        (981, "Z0·(1 − OK)"),
+        (1110, "IS_BIT(NQR)"),
+        (1151, "IS_BIT(INF)"),
+        (1152, "INF·(1 − OK + Z0)"),
+        (1153, "NQR·(1 − MU + OK)"),
+        (1154, "IS_BIT(Z0)"),
+    ];
+
+    /// A gate's rule over the flags `[MU, OK, Z0, INF, NQR]`.
+    fn gate_rule(index: usize, f: &[FE; 5]) -> FE {
+        let [mu, ok, z0, inf, nqr] = *f;
+        let one = FE::one();
+        let bit = |x: FE| x * (one - x);
+        match index {
+            0 => bit(mu),
+            1 => bit(ok),
+            3 => ok * (one - mu),
+            981 => z0 * (one - ok),
+            1110 => bit(nqr),
+            1151 => bit(inf),
+            1152 => inf * (one - ok + z0),
+            1153 => nqr * (one - mu + ok),
+            1154 => bit(z0),
+            _ => unreachable!("not a flag gate: {index}"),
         }
     }
 
-    /// ★ Every ECREC and ECREC_W bus message is weighted by a form of columns
-    /// with no constant part (zero on a zero row), and each column a weight
-    /// reads is held to a bit: 2 in it alone, on an otherwise zero row, breaks
-    /// a constraint of its table.
+    /// ★ Every ECREC and ECREC_W bus message is weighted by `MU`, `OK` or a
+    /// scalar bit, each held to a bit (2 in it alone, on an otherwise zero
+    /// row, breaks a constraint of each table), or by `OK − Z0`,
+    /// `OK − Z0 − INF` or `OK + NQR`: over every assignment of the five flags
+    /// in {0, 1, 2, −1}, a row whose flag constraints all hold gives each of
+    /// those 0 or 1. The flag constraints are read from the tables'
+    /// constraint bodies (each equals its rule on every assignment, over a
+    /// zero row and over an honest computed row alike), and every honest
+    /// flag pattern satisfies them.
     ///
-    /// Mutation: one message's weight made a constant (`Multiplicity::One`)
-    /// fails it.
+    /// Mutation: `IS_BIT(Z0)` emitted as zero fails it (`Z0 = 2` under
+    /// `OK = 1` sends the first chain at −1); one message's weight made a
+    /// constant (`Multiplicity::One`) fails it.
     #[test]
-    fn every_ecrec_bus_weight_is_a_form_of_bit_columns_with_no_constant() {
-        let zero = |width: usize| vec![FE::zero(); width];
-        for (name, list, width, words) in [
-            ("ECREC", ecrec::bus_interactions(), cols::NUM_COLUMNS, false),
-            (
-                "ECREC_W",
-                ecrec_w::bus_interactions(),
-                ecrec_w::cols::NUM_COLUMNS,
-                true,
-            ),
+    fn every_ecrec_bus_weight_is_zero_or_one_by_the_rows_own_constraints() {
+        let allowed: BTreeSet<usize> = [cols::MU, cols::OK]
+            .into_iter()
+            .chain(cols::U1..cols::U1 + 256)
+            .chain(cols::U2..cols::U2 + 256)
+            .collect();
+        let finish = Multiplicity::Linear(vec![
+            stark::lookup::LinearTerm::Column {
+                coefficient: 1,
+                column: cols::OK,
+            },
+            stark::lookup::LinearTerm::Column {
+                coefficient: -1,
+                column: cols::Z0,
+            },
+            stark::lookup::LinearTerm::Column {
+                coefficient: -1,
+                column: cols::INF,
+            },
+        ]);
+        let composite = [
+            Multiplicity::Diff(cols::OK, cols::Z0),
+            finish,
+            Multiplicity::Sum(cols::OK, cols::NQR),
+        ];
+        let mut used = BTreeSet::new();
+        let mut used_composite = BTreeSet::new();
+        for (name, list) in [
+            ("ECREC", ecrec::bus_interactions()),
+            ("ECREC_W", ecrec_w::bus_interactions()),
         ] {
-            let mut used = BTreeSet::new();
             for bi in &list {
-                let Some(read) = weight_columns(&bi.multiplicity) else {
-                    panic!(
-                        "{name}: weight {:?} on bus {} has a constant part",
-                        bi.multiplicity, bi.bus_id
-                    );
-                };
-                let row = zero(width);
-                assert_eq!(
-                    bi.multiplicity.evaluate_with(|c| row[c]),
-                    FE::zero(),
-                    "{name}: weight {:?} on a zero row",
-                    bi.multiplicity
-                );
-                used.extend(read);
-            }
-            for &c in &used {
-                let mut row = zero(width);
-                row[c] = FE::from(2u64);
-                let held = if words {
-                    !holds(&EcrecWordConstraints, row)
-                } else {
-                    !holds(&EcrecConstraints, row)
-                };
-                assert!(held, "{name} column {c} not held to a bit");
+                match bi.multiplicity {
+                    Multiplicity::Column(c) if allowed.contains(&c) => {
+                        used.insert(c);
+                    }
+                    ref m => match composite.iter().position(|w| w == m) {
+                        Some(k) => {
+                            used_composite.insert(k);
+                        }
+                        None => panic!("{name}: weight {m:?} on bus {}", bi.bus_id),
+                    },
+                }
             }
             println!(
-                "ECREC WEIGHTS: {name} {} messages, {} weight columns, each held to a bit, no constant part",
-                list.len(),
-                used.len()
+                "ECREC WEIGHTS: {name} {} messages, every weight a listed form",
+                list.len()
             );
         }
+        assert_eq!(
+            used_composite.len(),
+            composite.len(),
+            "each composite weight is used"
+        );
+        for &c in &used {
+            let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
+            row[c] = FE::from(2u64);
+            assert!(
+                !holds(&EcrecConstraints, row),
+                "ECREC column {c} not held to a bit"
+            );
+            let mut row = vec![FE::zero(); ecrec_w::cols::NUM_COLUMNS];
+            row[c] = FE::from(2u64);
+            assert!(
+                !holds(&EcrecWordConstraints, row),
+                "ECREC_W column {c} not held to a bit"
+            );
+        }
+        // Every assignment of the five flags in {0, 1, 2, −1}, on a zero row
+        // and on an honest computed row, in ECREC and in ECREC_W.
+        let values = [FE::zero(), FE::one(), FE::from(2u64), -FE::one()];
+        let computed = rows_of(&calls())[0].clone();
+        assert!(computed[cols::OK] == FE::one(), "an honest computed row");
+        let mut admitted = 0usize;
+        let mut not_their_rule: BTreeSet<(usize, &str)> = BTreeSet::new();
+        for code in 0..values.len().pow(5) {
+            let f: [FE; 5] = std::array::from_fn(|k| values[(code >> (2 * k)) & 3]);
+            let mut gate_values: Option<Vec<FE>> = None;
+            for (words, background) in [
+                (false, vec![FE::zero(); cols::NUM_COLUMNS]),
+                (false, computed.clone()),
+                (true, vec![FE::zero(); ecrec_w::cols::NUM_COLUMNS]),
+            ] {
+                let mut row = background;
+                for (k, &c) in FLAGS.iter().enumerate() {
+                    row[c] = f[k];
+                }
+                let all = if words {
+                    eval(&EcrecWordConstraints, row)
+                } else {
+                    eval(&EcrecConstraints, row)
+                };
+                let gates: Vec<FE> = FLAG_GATES.iter().map(|&(i, _)| all[i]).collect();
+                match &gate_values {
+                    None => gate_values = Some(gates),
+                    Some(first) => {
+                        assert_eq!(first, &gates, "the flag gates read the flags alone ({f:?})")
+                    }
+                }
+            }
+            let gates = gate_values.expect("evaluated");
+            if gates.iter().all(|v| *v == FE::zero()) {
+                admitted += 1;
+                let get = |c: usize| match FLAGS.iter().position(|&x| x == c) {
+                    Some(k) => f[k],
+                    None => panic!("a composite weight reads column {c}, not a flag"),
+                };
+                for w in &composite {
+                    let v = w.evaluate_with(get);
+                    assert!(
+                        v == FE::zero() || v == FE::one(),
+                        "weight {w:?} is {} on flags [MU, OK, Z0, INF, NQR] = {:?} \
+                         that satisfy every flag gate",
+                        v.canonical(),
+                        f.iter().map(|x| x.canonical()).collect::<Vec<_>>()
+                    );
+                }
+            }
+            for (k, &(i, rule)) in FLAG_GATES.iter().enumerate() {
+                if gates[k] != gate_rule(i, &f) {
+                    not_their_rule.insert((i, rule));
+                }
+            }
+        }
+        // After every weight is checked: a gate that is not its rule.
+        assert!(
+            not_their_rule.is_empty(),
+            "constraints that are not their rule: {not_their_rule:?}"
+        );
+        // The honest flag patterns: padding, bailed, computed, zero hash,
+        // point at infinity, no square root.
+        let honest: [[u64; 5]; 6] = [
+            [0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0],
+            [1, 1, 0, 0, 0],
+            [1, 1, 1, 0, 0],
+            [1, 1, 0, 1, 0],
+            [1, 0, 0, 0, 1],
+        ];
+        for p in honest {
+            let f: [FE; 5] = std::array::from_fn(|k| FE::from(p[k]));
+            for &(i, rule) in &FLAG_GATES {
+                assert_eq!(gate_rule(i, &f), FE::zero(), "{p:?} satisfies {rule}");
+            }
+        }
+        println!(
+            "ECREC WEIGHTS: {} weight columns, each held to a bit; {} composite weights, \
+             0 or 1 on each of the {admitted} of 1024 flag assignments the {} flag gates admit",
+            used.len(),
+            composite.len(),
+            FLAG_GATES.len()
+        );
+        assert_eq!(
+            admitted,
+            honest.len(),
+            "the gates admit the honest patterns only"
+        );
     }
 
     /// ★ Three calls (two recovered, one bailed) as one table, and as two
@@ -4882,13 +5033,17 @@ mod ecrec_table_bound_premises {
             (true, ecrec_w::bus_interactions()),
         ] {
             let name = if words { "ECREC_W" } else { "ECREC" };
-            // ECREC_W's rows: ECREC's, then BAIL = MU − OK.
+            // ECREC_W's rows: ECREC's, then STATUS = MU − OK + NQR + 2·INF.
             let widen = |rows: &[Vec<FE>]| -> Vec<Vec<FE>> {
                 rows.iter()
                     .map(|row| {
                         let mut wide = row.clone();
                         if words {
-                            wide.push(row[cols::MU] - row[cols::OK]);
+                            wide.push(
+                                row[cols::MU] - row[cols::OK]
+                                    + row[cols::NQR]
+                                    + row[cols::INF] * FE::from(2u64),
+                            );
                         }
                         wide
                     })
