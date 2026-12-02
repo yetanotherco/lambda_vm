@@ -65,7 +65,109 @@ const USAGE: &str = "usage: cluster [--family poseidon|blake3] worker TOPOLOGY I
                      cluster [--family poseidon|blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] | \
                      cluster --family blake3 reference WINDOWS|- ELF INPUT|- OUTPUT";
 
+// The CLI's allocator posture (`bin/cli/src/main.rs`): jemalloc, never
+// purging, and on Linux transparent huge pages
+// ([`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`]). Without it this binary
+// ran the platform allocator, unlike the one-machine prover it is timed
+// against. Not in the lib's test build, which installs its own.
+#[cfg(not(test))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(not(test))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
+    &*(lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char)
+});
+
+/// This binary's jemalloc for the prover's purge points and statistics
+/// (`lambda_vm_prover::alloc_purge`), as the CLI installs it, and the line
+/// that reads its posture back.
+#[cfg(not(test))]
+mod allocator {
+    use lambda_vm_prover::alloc_purge::{AllocStats, AllocatorHooks};
+
+    pub const HOOKS: AllocatorHooks = AllocatorHooks { stats, purge_all };
+
+    /// jemalloc's statistics, the epoch turned first.
+    fn stats() -> Option<AllocStats> {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        epoch::advance().ok()?;
+        Some(AllocStats {
+            allocated: stats::allocated::read().ok()?,
+            active: stats::active::read().ok()?,
+            resident: stats::resident::read().ok()?,
+            mapped: stats::mapped::read().ok()?,
+            retained: stats::retained::read().ok()?,
+        })
+    }
+
+    /// `arena.<MALLCTL_ARENAS_ALL>.purge`, a control that neither reads nor
+    /// writes.
+    fn purge_all() -> bool {
+        // SAFETY: the name is NUL-terminated, and a control that takes no
+        // value is called with null pointers and zero lengths.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"arena.4096.purge".as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            eprintln!("ALLOC PURGE: arena.4096.purge returned {rc}");
+        }
+        rc == 0
+    }
+
+    /// `CLUSTER ALLOCATOR: jemalloc dirty_decay_ms=.. muzzy_decay_ms=.. thp=..`,
+    /// read back from the running allocator.
+    pub fn posture() -> String {
+        // SAFETY: NUL-terminated names of `ssize_t` options.
+        let decay = |name: &[u8]| unsafe { tikv_jemalloc_ctl::raw::read::<isize>(name) }.ok();
+        let thp = || {
+            // SAFETY: a NUL-terminated name of a `const char *` option jemalloc
+            // keeps for the process's life.
+            let ptr: *const std::ffi::c_char =
+                unsafe { tikv_jemalloc_ctl::raw::read(b"opt.thp\0") }.ok()?;
+            (!ptr.is_null()).then(|| {
+                // SAFETY: a non-null option string is NUL-terminated.
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        };
+        // Whether jemalloc serves this process's allocations: its count of
+        // live bytes grows by a probe's 16 MiB.
+        let serves = || {
+            use tikv_jemalloc_ctl::{epoch, stats};
+            epoch::advance().ok()?;
+            let before = stats::allocated::read().ok()?;
+            let probe = std::hint::black_box(Vec::<u8>::with_capacity(16 << 20));
+            epoch::advance().ok()?;
+            let after = stats::allocated::read().ok()?;
+            drop(probe);
+            Some(after >= before + (16 << 20))
+        };
+        format!(
+            "CLUSTER ALLOCATOR: jemalloc serves={:?} dirty_decay_ms={:?} muzzy_decay_ms={:?} thp={:?}",
+            serves(),
+            decay(b"opt.dirty_decay_ms\0"),
+            decay(b"opt.muzzy_decay_ms\0"),
+            thp()
+        )
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(not(test))]
+    {
+        lambda_vm_prover::alloc_purge::install(allocator::HOOKS);
+        eprintln!("{}", allocator::posture());
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,

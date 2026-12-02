@@ -1,0 +1,35 @@
+//! The `cluster` binary runs the CLI's allocator posture: jemalloc, never
+//! purging, and on Linux transparent huge pages
+//! (`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`). Read back from the
+//! running binary's own `CLUSTER ALLOCATOR` line, which it prints first.
+//!
+//! Mutation: drop the binary's `#[global_allocator]` and the line reads
+//! `serves=Some(false)` (jemalloc linked, the platform allocator serving);
+//! drop its `_rjem_malloc_conf` export and the decay words read jemalloc's
+//! defaults.
+#![cfg(feature = "parallel")]
+
+use std::process::Command;
+
+#[test]
+fn the_cluster_binary_runs_the_clis_allocator_posture() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cluster"))
+        .env_remove("_RJEM_MALLOC_CONF")
+        .env_remove("MALLOC_CONF")
+        .output()
+        .expect("the cluster binary runs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr
+        .lines()
+        .next()
+        .expect("the binary prints its allocator line first");
+    assert!(
+        line.starts_with("CLUSTER ALLOCATOR: jemalloc serves=Some(true) ")
+            && line.contains("dirty_decay_ms=Some(-1)")
+            && line.contains("muzzy_decay_ms=Some(-1)"),
+        "{stderr}"
+    );
+    if cfg!(target_os = "linux") {
+        assert!(line.contains("thp=Some(\"always\")"), "{stderr}");
+    }
+}
