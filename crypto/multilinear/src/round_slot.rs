@@ -14,6 +14,7 @@
 //! move. `check` also runs today's second launch and read-back every round,
 //! compares the two limb for limb, counts a difference and uses today's.
 
+#[cfg(any(test, feature = "test-faults"))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// How a round's sums come back.
@@ -45,12 +46,13 @@ pub fn round_slot_setting(value: Option<&str>) -> RoundSlotSetting {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static FORCED: AtomicU8 = AtomicU8::new(0);
 
 /// The setting in effect: a test's override, else the environment's, read
 /// once with a banner.
 pub fn argue_round_slot() -> RoundSlotSetting {
-    match FORCED.load(Ordering::Relaxed) {
+    match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
         1 => RoundSlotSetting::Off,
         2 => RoundSlotSetting::On,
         3 => RoundSlotSetting::Check,
@@ -85,6 +87,7 @@ pub fn argue_round_slot() -> RoundSlotSetting {
 /// Overrides `LAMBDA_VM_ARGUE_ROUND_SLOT` for the whole process — for a test
 /// that proves every way in one binary. `None` restores the environment's.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_round_slot(setting: Option<RoundSlotSetting>) {
     FORCED.store(
         match setting {

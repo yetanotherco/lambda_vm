@@ -1,13 +1,15 @@
+#![cfg(feature = "test-faults")]
+
 //! The coset leaf order on the card: a round-0 tree the card commits in the
 //! coset order is the host's, and a stack retired and revived over its
 //! resident columns proves the whole tree's bytes whether its openings are
 //! evaluated coset by coset from the stack or read from a re-encoded codeword.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test whir_coset_device
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test whir_coset_device
 //! ```
 //!
-//! (`--features cuda` alone gives the same result.) Needs a GPU. The device paths are asserted TAKEN (the commit stayed on the
+//! (`--features cuda,test-faults` also runs this test.) Needs a GPU. The device paths are asserted TAKEN (the commit stayed on the
 //! card; the stack-held openings were served from the stack and nothing fell
 //! back), so a card that declined could not turn this into a host-against-host
 //! comparison.

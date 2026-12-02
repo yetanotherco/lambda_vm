@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! The coset leaf order under one chain per run of a group's polynomials
 //! (`LeafOrder::Coset` with `GroupFold::Indexed`) on the card: a grouped run
 //! keeps its round-0 codewords on the card and its successor is ENCODED from
@@ -6,7 +8,7 @@
 //! cause. No path folds a grouped run's card codewords under the coset order.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_coset_group_device -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_coset_group_device -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Each path is asserted taken by its counter. The tests flip

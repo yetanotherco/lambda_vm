@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! W1 on the device: `DeviceCodeword::paths_and_cap` returns the paths and the
 //! Merkle cap of ONE rebuilt tree, and both equal the host tree's.
 //!

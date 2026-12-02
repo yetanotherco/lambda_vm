@@ -82,14 +82,14 @@ prepare_builds() (
         fi
     ) > "$scratch/guests" 2>&1 &
     local guests=$!
-    CARGO_TARGET_DIR="$build_root/gpu-parity" cargo test --release --no-run -p math-cuda \
+    CARGO_TARGET_DIR="$build_root/gpu-parity" cargo test --release --no-run -p math-cuda --features test-faults \
         > "$scratch/parity" 2>&1 &
     local parity=$!
     (
         export CARGO_TARGET_DIR="$build_root"
         cargo test --release --no-run -p lambda-vm-prover --features cuda --test cuda_path_integration
         cargo test --release --no-run -p lambda-vm-prover --features cuda --test cuda_d1_path
-        cargo test --release --no-run -p lambda-vm-prover --features cuda --test gpu_force_downgrade
+        cargo test --release --no-run -p lambda-vm-prover --features cuda,test-faults --test gpu_force_downgrade
         cargo test --release --no-run -p lambda-vm-prover --features cuda --lib
         cargo test --release --no-run -p lambda-vm-prover --features cuda,test-security --lib
     ) > "$scratch/prover" 2>&1 &

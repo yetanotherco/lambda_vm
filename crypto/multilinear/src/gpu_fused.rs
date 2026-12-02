@@ -8,7 +8,7 @@
 //! of them ([`fused::message`]). The kernels are `math_cuda::argue_fused`'s.
 //!
 //! On for every table whose constraint part runs in the base field; a test's
-//! [`force_argue_fused`] off is today's rounds exactly.
+//! `force_argue_fused` off is today's rounds exactly.
 //! A table it declines runs today's rounds, counted. `LAMBDA_VM_ARGUE_FUSED_XCHECK=1`
 //! runs today's rounds after it over the same factors with the same
 //! challenges, refuses the prove at the first message that differs, times
@@ -20,7 +20,9 @@
 //! proved and verified on the record's identities, and the cross-check arm —
 //! 390 fused tables, every message compared with today's — clean.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-faults"))]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use math::field::{element::FieldElement, traits::IsField};
 
@@ -390,9 +392,12 @@ fn zc_grid_split_from_env(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static FUSED_FORCED: AtomicU8 = AtomicU8::new(0);
+#[cfg(any(test, feature = "test-faults"))]
 static FUSED_XCHECK_FORCED: AtomicU8 = AtomicU8::new(0);
 
+#[cfg(any(test, feature = "test-faults"))]
 fn forced(flag: &AtomicU8, env: impl FnOnce() -> bool) -> bool {
     match flag.load(Ordering::Relaxed) {
         1 => false,
@@ -401,6 +406,7 @@ fn forced(flag: &AtomicU8, env: impl FnOnce() -> bool) -> bool {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 fn store_forced(flag: &AtomicU8, on: Option<bool>) {
     flag.store(
         match on {
@@ -413,12 +419,13 @@ fn store_forced(flag: &AtomicU8, on: Option<bool>) {
 }
 
 /// Whether the zerocheck runs the fused rounds: on, unless a test forces them
-/// off ([`force_argue_fused`]).
+/// off (`force_argue_fused`).
 pub fn argue_fused() -> bool {
-    forced(&FUSED_FORCED, || true)
+    test_setting!(forced(&FUSED_FORCED, || true), true)
 }
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_fused(on: Option<bool>) {
     store_forced(&FUSED_FORCED, on);
 }
@@ -427,12 +434,12 @@ pub fn force_argue_fused(on: Option<bool>) {
 /// (`LAMBDA_VM_ARGUE_FUSED_XCHECK=1`; default off). Read once.
 pub fn argue_fused_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    forced(&FUSED_XCHECK_FORCED, || {
-        *ON.get_or_init(|| env_is("LAMBDA_VM_ARGUE_FUSED_XCHECK"))
-    })
+    let default = || *ON.get_or_init(|| env_is("LAMBDA_VM_ARGUE_FUSED_XCHECK"));
+    test_setting!(forced(&FUSED_XCHECK_FORCED, default), default())
 }
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_fused_xcheck(on: Option<bool>) {
     store_forced(&FUSED_XCHECK_FORCED, on);
 }
@@ -449,18 +456,23 @@ pub const DEVICE_TAIL_MIN_STEPS: usize = 1000;
 /// (4 pairs) and the host's from a cube of 4 (2 pairs).
 pub const DEVICE_TAIL_CUBE: usize = 1 << 2;
 
+#[cfg(any(test, feature = "test-faults"))]
 static TAIL_FORCED: AtomicU8 = AtomicU8::new(0);
+#[cfg(any(test, feature = "test-faults"))]
 static TAIL_FORCED_CUBE: AtomicU64 = AtomicU64::new(0);
 
 /// Where the fused rounds hand a long program to the host: `None` at the
 /// host's crossover, or `(min_steps, cube)` — a program of at least
 /// `min_steps` steps stops at `cube` instead. The same messages either way, so
 /// the same proof. `(DEVICE_TAIL_MIN_STEPS, DEVICE_TAIL_CUBE)` unless a test
-/// forces another mode ([`force_zc_device_tail`]).
+/// forces another mode (`force_zc_device_tail`).
 pub fn zc_device_tail() -> Option<(usize, usize)> {
-    match TAIL_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(TAIL_FORCED.load(Ordering::Relaxed), 0) {
         1 => None,
-        2 => Some((0, TAIL_FORCED_CUBE.load(Ordering::Relaxed) as usize)),
+        2 => Some((
+            0,
+            test_setting!(TAIL_FORCED_CUBE.load(Ordering::Relaxed), 0) as usize,
+        )),
         _ => Some((DEVICE_TAIL_MIN_STEPS, DEVICE_TAIL_CUBE)),
     }
 }
@@ -470,6 +482,7 @@ pub fn zc_device_tail() -> Option<(usize, usize)> {
 /// power of two, at least 2) — a test's way to the card's smallest rounds on
 /// short programs.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_zc_device_tail(mode: Option<Option<usize>>) {
     if let Some(Some(cube)) = mode {
         assert!(
@@ -505,6 +518,7 @@ pub struct FusedFaults {
     pub corners_inert: bool,
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 thread_local! {
     // Per thread, not per process: the fused rounds are on by default, so a
     // fault armed for one test must not reach a proof another test runs beside
@@ -516,6 +530,7 @@ thread_local! {
 /// Arms `faults` for the calling thread's proofs; `FusedFaults::default()`
 /// disarms.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_fused_faults(faults: FusedFaults) {
     FAULTS.with(|f| {
         f.set(
@@ -529,7 +544,7 @@ pub fn force_fused_faults(faults: FusedFaults) {
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn faults() -> FusedFaults {
-    let f = FAULTS.with(std::cell::Cell::get);
+    let f = test_setting!(FAULTS.with(std::cell::Cell::get), 0);
     FusedFaults {
         bus: f & 1 != 0,
         keep_corners: f & 2 != 0,

@@ -376,6 +376,7 @@ impl SlotRounds {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 thread_local! {
     /// ⛔ A FAULT: while armed on a thread, every round `Check` compares counts
     /// as differing — so a test can show the count reaches the harness line.
@@ -383,12 +384,13 @@ thread_local! {
 }
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_check_fault(on: bool) {
     FAULT.with(|cell| cell.set(on));
 }
 
 fn fault_armed() -> bool {
-    FAULT.with(std::cell::Cell::get)
+    test_setting!(FAULT.with(std::cell::Cell::get), false)
 }
 
 #[cfg(test)]

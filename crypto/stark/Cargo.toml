@@ -37,6 +37,8 @@ web-sys = { version = "0.3.64", features = ['console'], optional = true }
 serde_cbor = { version = "0.11.1" }
 
 [dev-dependencies]
+multilinear = { path = "../multilinear", features = ["test-faults"] }
+math-cuda = { path = "../math-cuda", features = ["test-faults"] }
 math = { path = "../math", features = ["test-utils"] }
 criterion = { version = "0.4", default-features = false }
 env_logger = "*"
@@ -56,7 +58,8 @@ profile-markers = []                                                 # Emits inl
 debug-checks = []                                                    # Enables validate_trace + bus balance report in prover
 parallel = ["dep:rayon", "crypto/parallel"]
 cuda = ["dep:math-cuda", "crypto/cuda"]
-test-cuda-faults = ["cuda", "math-cuda/test-faults"]
+test-faults = ["multilinear/test-faults", "math-cuda?/test-faults"]
+test-cuda-faults = ["cuda", "test-faults"]
 # NVTX ranges for Nsight Systems: every instruments span (prover phases,
 # per-epoch marks) becomes a named timeline range. Pulls in `instruments`
 # so the span tree exists to mirror, and `cuda` for math-cuda's bindings.

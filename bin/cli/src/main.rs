@@ -1,5 +1,7 @@
 //! Lambda VM CLI - execute, prove, and verify RISC-V programs.
 
+prover::require_production_build!();
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};

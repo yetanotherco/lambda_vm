@@ -4208,7 +4208,7 @@ impl Worker<'_> {
                                 cluster_levels::LeafOut::Proof(proof) => {
                                     // A proof that is not the one its pieces
                                     // came from: one answer moved.
-                                    #[cfg(test)]
+                                    #[cfg(any(test, feature = "test-faults"))]
                                     let proof = if fault_is("leaf-proof-altered") {
                                         let mut proof = *proof;
                                         proof.commit_ood[0] += crate::tables::types::FEE::one();
@@ -4456,7 +4456,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-faults"))]
 pub(crate) fn fault_is(name: &str) -> bool {
     std::env::var("LAMBDA_VM_CLUSTER_TEST_FAULT").as_deref() == Ok(name)
 }

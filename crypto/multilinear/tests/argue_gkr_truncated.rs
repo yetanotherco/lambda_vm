@@ -1,8 +1,10 @@
+#![cfg(feature = "test-faults")]
+
 //! Tables' GKR input layers kept on the card without their padding against
 //! today's trees (`LAMBDA_VM_ARGUE_INPUT_REAL`, `multilinear::gkr_input_real`).
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test argue_gkr_truncated -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_gkr_truncated -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Each arm builds its trees from the same resident columns under
@@ -461,7 +463,7 @@ fn host_layers(t: &Table) -> Vec<multilinear::gkr::FractionLayer<Ext>> {
 /// layers, the host's relation), and the verifier takes it.
 ///
 /// ```text
-/// cargo test --release -p multilinear --features cuda,parallel --test argue_gkr_truncated -- \
+/// cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_gkr_truncated -- \
 ///     the_two_layer_ladder_on_the_card_proves_the_host_references_bytes --exact --nocapture
 /// ```
 #[test]

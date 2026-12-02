@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! A grouped run's joint BLAKE3 tree built one codeword at a time
 //! (`multilinear::gpu::streamed_joint_leaves`): each codeword encoded, absorbed
 //! into every leaf's chain and let go before the next. The roots and the proof
@@ -5,7 +7,7 @@
 //! commit's ledger holds one codeword of the run instead of all of them.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test whir_joint_streamed_device_b3 -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test whir_joint_streamed_device_b3 -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. The tests flip process-wide knobs, so they run one at a time.

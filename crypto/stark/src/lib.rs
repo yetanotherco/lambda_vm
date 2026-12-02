@@ -1,3 +1,9 @@
+#[cfg(all(
+    any(target_arch = "riscv64", feature = "wasm"),
+    feature = "test-faults"
+))]
+compile_error!("the RISC-V and WASM verifiers cannot be built with test-faults");
+
 #[cfg(feature = "debug-checks")]
 pub mod bus_debug;
 pub mod commit_ood;

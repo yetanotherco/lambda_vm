@@ -9,7 +9,7 @@
 //! path: see the "Bytes-aware admission" section. A table the device admits
 //! proves on the device or the prove aborts with a diagnostic; host RAM is a
 //! cache, not a compute path, and the one way back to a host commit is the
-//! test-only switch [`TEST_ONLY_HOST_FALLBACK_ENV`].
+//! test-only switch `LAMBDA_VM_TEST_ONLY_HOST_FALLBACK`.
 //!
 //! The tree-building entries here are generic over a Merkle backend `B` that
 //! they never call: the leaf and parent hashing happens in the `math-cuda`
@@ -198,7 +198,7 @@ fn gpu_device_only_threshold() -> usize {
 // cache, not a compute path: a table the device ADMITS proves on the device or
 // the prove stops, loudly, with the shape, the bytes and the live VRAM in the
 // message ([`abort_or_test_fallback`]). The only way back to a host commit is
-// the test-only switch [`TEST_ONLY_HOST_FALLBACK_ENV`].
+// the test-only switch `LAMBDA_VM_TEST_ONLY_HOST_FALLBACK`.
 //
 // LOCKSTEP: [`admit`] is a pure function of `(lde_size, bytes)` and two
 // process constants (the floor, the card's budget). R1 sizes its commit and
@@ -332,14 +332,21 @@ fn device_path_diagnostic(
 /// The test-only switch that turns the loud abort back into the old host
 /// commit. Named so it cannot be read as a production knob; a banner is
 /// printed when it is honoured. Production runs never set it.
-pub const TEST_ONLY_HOST_FALLBACK_ENV: &str = "LAMBDA_VM_TEST_ONLY_HOST_FALLBACK";
+#[cfg(any(test, feature = "test-faults"))]
+const TEST_ONLY_HOST_FALLBACK_ENV: &str = "LAMBDA_VM_TEST_ONLY_HOST_FALLBACK";
 
 /// Whether a device failure may fall back to host compute in this process.
-/// `true` under [`TEST_ONLY_HOST_FALLBACK_ENV`], under the
+/// `true` under `LAMBDA_VM_TEST_ONLY_HOST_FALLBACK`, under the
 /// [`gpu_force_downgrade`] test hook (whose whole purpose is to exercise the
 /// host recovery), and in a `test-cuda-faults` build (the fault-injection
 /// suite asserts on the recoveries). None of the three is a production
 /// configuration; the banner says so once.
+#[cfg(not(any(test, feature = "test-faults")))]
+pub(crate) fn test_only_host_fallback() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "test-faults"))]
 pub(crate) fn test_only_host_fallback() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
@@ -468,6 +475,12 @@ fn refuse_host_recovery(what: &str, rows: usize, main_cols: usize, aux_cols: usi
 /// Setting it also enables the test-only host fallback
 /// ([`test_only_host_fallback`]) — the recovery it exists to exercise would
 /// otherwise abort.
+#[cfg(not(any(test, feature = "test-faults")))]
+pub(crate) fn gpu_force_downgrade() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "test-faults"))]
 pub(crate) fn gpu_force_downgrade() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| std::env::var("LAMBDA_VM_GPU_FORCE_DOWNGRADE").is_ok_and(|v| v != "0"))

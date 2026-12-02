@@ -1,9 +1,11 @@
+#![cfg(feature = "test-faults")]
+
 //! Tables' GKR trees proved with the rounds' sums through a slot against
 //! today's (`LAMBDA_VM_ARGUE_ROUND_SLOT`, `multilinear::round_slot`), and a
 //! bin's trees built without a wait each.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test argue_round_slot -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_round_slot -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Each arm builds its trees from the same resident columns and

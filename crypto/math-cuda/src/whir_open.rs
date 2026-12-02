@@ -698,6 +698,7 @@ pub fn tile_table_check_counts() -> (u64, u64) {
     )
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static TILE_CHECK_FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Moves every tile-form round value a checking opening compares by one, and
@@ -706,6 +707,7 @@ static TILE_CHECK_FAULT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// comparisons count a difference. What the opening sends and keeps is
 /// unchanged. Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_tile_check_fault(on: bool) {
     TILE_CHECK_FAULT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1215,7 +1217,7 @@ impl LeanRound0 {
                 let mut tiled = self.tile_round(t)?;
                 let shared = self.share_round(t)?;
                 TILE_CHECKED.fetch_add(1, Relaxed);
-                if TILE_CHECK_FAULT.load(Relaxed) {
+                if test_setting!(TILE_CHECK_FAULT.load(Relaxed), false) {
                     tiled[0] = tiled[0].wrapping_add(1) % 0xFFFF_FFFF_0000_0001;
                 }
                 let canonical = |limbs: &[u64]| -> Vec<u64> {
@@ -1520,7 +1522,7 @@ impl LeanRound0 {
         use std::sync::atomic::Ordering::Relaxed;
         let be = backend()?;
         // The fault moves the weight's first entry for the comparison only.
-        let kept = if TILE_CHECK_FAULT.load(Relaxed) {
+        let kept = if test_setting!(TILE_CHECK_FAULT.load(Relaxed), false) {
             let kept = crate::readback::clone_dtoh(&self.stream, &weight.slice(0..3))?;
             self.stream.synchronize()?;
             let mut moved = kept.clone();

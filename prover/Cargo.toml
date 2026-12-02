@@ -18,7 +18,8 @@ parallel = [
     "dep:tikv-jemalloc-sys",
 ]
 cuda = ["stark/cuda", "multilinear/cuda"]
-test-cuda-faults = ["cuda", "multilinear/test-cuda-faults", "stark/test-cuda-faults"]
+test-faults = ["stark/test-faults", "multilinear/test-faults"]
+test-cuda-faults = ["cuda", "test-faults", "multilinear/test-cuda-faults", "stark/test-cuda-faults"]
 debug-checks = ["stark/debug-checks"]
 instruments = ["stark/instruments"]
 # GPU profiling build (Nsight): implies cuda — the toolkit always traces the GPU prover.
@@ -82,6 +83,7 @@ rkyv = { version = "0.8.10", default-features = false, features = ["alloc", "byt
 libc = "0.2"
 
 [dev-dependencies]
+multilinear = { path = "../crypto/multilinear", features = ["test-faults"] }
 env_logger = "*"
 # Test-only: ECDAS's relations checked over the integers (the same versions
 # `ecsm` builds its witness with).
@@ -121,7 +123,7 @@ stark = { path = "../crypto/stark", features = ["test-utils"] }
 # test (`tests/gpu_constraint_interp_real.rs`). Its build.rs stubs an empty cubin
 # when nvcc is absent, so this compiles on CPU-only hosts too; the test itself is
 # `#[cfg(feature = "cuda")]` and only runs with a GPU.
-math-cuda = { path = "../crypto/math-cuda" }
+math-cuda = { path = "../crypto/math-cuda", features = ["test-faults"] }
 
 [[bench]]
 name = "vm_prover_benchmark"

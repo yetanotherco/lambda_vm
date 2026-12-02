@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! `whir_coset_device.rs` under the 7-round BLAKE3 base's binary trees
 //! (`Blake3Whir`, the opt-in BLAKE3 base): the coset leaf order on the card — a round-0
 //! tree the card commits in the coset order is the host's, and a stack retired
@@ -7,10 +9,10 @@
 //! policy moved to the binary trees' field.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test whir_coset_device_b3
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test whir_coset_device_b3
 //! ```
 //!
-//! (`--features cuda` alone gives the same result.) Needs a GPU. The device
+//! (`--features cuda,test-faults` also runs this test.) Needs a GPU. The device
 //! paths are asserted TAKEN, as there.
 #![cfg(feature = "cuda")]
 

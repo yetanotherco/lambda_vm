@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! A retired stack's planned revive prices (`RetiredStack::revive_over_store_card_bytes`
 //! and `revive_whole_card_bytes`), with coset openings forced on: over a
 //! store on coset leaves the revive holds its room and no codeword, whole it

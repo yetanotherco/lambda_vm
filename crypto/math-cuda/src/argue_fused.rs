@@ -25,9 +25,12 @@ const MAX_GRID: u32 = 4096;
 /// How the session makes the bus column `L`, read once.
 pub mod bus_rows {
     use std::sync::OnceLock;
+    #[cfg(any(test, feature = "test-faults"))]
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    #[cfg(any(test, feature = "test-faults"))]
     static FORCED: AtomicU8 = AtomicU8::new(0);
+    #[cfg(any(test, feature = "test-faults"))]
     static FAULT: AtomicU8 = AtomicU8::new(0);
 
     /// Whether rounds 0 and 1's pass keeps each row's bus value
@@ -37,7 +40,7 @@ pub mod bus_rows {
     /// default; `LAMBDA_VM_ZC_BUS_FROM_ROWS=0` makes `L` from the folded factors
     /// as before. The same messages either way.
     pub fn enabled() -> bool {
-        match FORCED.load(Ordering::Relaxed) {
+        match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
             1 => return true,
             2 => return false,
             _ => {}
@@ -51,6 +54,7 @@ pub mod bus_rows {
     /// Forces [`enabled`] for sessions made after it; `None` back to the
     /// environment's word.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force(on: Option<bool>) {
         FORCED.store(
             match on {
@@ -65,12 +69,13 @@ pub mod bus_rows {
     /// ⛔ A FAULT, a negative control's only: the rows' values folded by the
     /// first challenge alone, so `L` is wrong.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force_fault(on: bool) {
         FAULT.store(u8::from(on), Ordering::Relaxed);
     }
 
     pub(super) fn fault() -> bool {
-        FAULT.load(Ordering::Relaxed) == 1
+        test_setting!(FAULT.load(Ordering::Relaxed), 0) == 1
     }
 }
 

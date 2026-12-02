@@ -1722,6 +1722,7 @@ pub const HOST_PARALLEL_MIN_STEPS: usize = 32;
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 const HOST_PARALLEL_CHUNK: usize = 16;
 
+#[cfg(test)]
 static HOST_PARALLEL_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a ladder round with at least [`HOST_PARALLEL_MIN_STEPS`] steps runs
@@ -1732,7 +1733,8 @@ static HOST_PARALLEL_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 /// order, so the proof is the same. Read once, with a banner.
 pub fn argue_host_parallel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = match HOST_PARALLEL_FORCED.load(std::sync::atomic::Ordering::Relaxed) {
+    let on = match test_setting!(unit HOST_PARALLEL_FORCED.load(std::sync::atomic::Ordering::Relaxed), 0)
+    {
         1 => true,
         2 => false,
         _ => *ON.get_or_init(|| {
@@ -1763,6 +1765,7 @@ fn host_parallel_from(value: Option<&str>) -> bool {
 /// Overrides `LAMBDA_VM_ARGUE_HOST_PARALLEL` for the whole process — for a
 /// test that proves both ways in one binary. `None` restores the environment's.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn force_argue_host_parallel(on: Option<bool>) {
     HOST_PARALLEL_FORCED.store(
         match on {

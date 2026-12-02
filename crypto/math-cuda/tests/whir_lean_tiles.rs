@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! The lean rounds in TILE form — one pass over the message, then every round
 //! on tables a tile's size smaller — against the share form they replace and
 //! the materialised session both stand in for, on the device.

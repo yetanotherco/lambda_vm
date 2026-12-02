@@ -403,9 +403,12 @@ impl DeviceFractionTree {
 /// How the tree's levels are folded, read once.
 pub mod two_level_folds {
     use std::sync::OnceLock;
+    #[cfg(any(test, feature = "test-faults"))]
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    #[cfg(any(test, feature = "test-faults"))]
     static FORCED: AtomicU8 = AtomicU8::new(0);
+    #[cfg(any(test, feature = "test-faults"))]
     static FAULT: AtomicU8 = AtomicU8::new(0);
 
     /// Whether two levels of the fraction tree are folded in one pass
@@ -413,7 +416,7 @@ pub mod two_level_folds {
     /// back by the next fold. The same values as one level a pass. On by
     /// default; `LAMBDA_VM_GKR_TWO_LEVEL_FOLDS=0` folds one level a pass.
     pub fn enabled() -> bool {
-        match FORCED.load(Ordering::Relaxed) {
+        match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
             1 => return true,
             2 => return false,
             _ => {}
@@ -428,6 +431,7 @@ pub mod two_level_folds {
     /// Forces [`enabled`] for trees built after it; `None` back to the
     /// environment's word.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force(on: Option<bool>) {
         FORCED.store(
             match on {
@@ -442,12 +446,13 @@ pub mod two_level_folds {
     /// ⛔ A FAULT, a negative control's only: every two-level pass writes its
     /// upper cells off by one.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force_fault(on: bool) {
         FAULT.store(u8::from(on), Ordering::Relaxed);
     }
 
     pub(super) fn fault() -> u32 {
-        u32::from(FAULT.load(Ordering::Relaxed))
+        test_setting!(u32::from(FAULT.load(Ordering::Relaxed)), 0)
     }
 }
 
@@ -1648,9 +1653,12 @@ pub struct TopLevels {
 /// read once.
 pub mod fused_input {
     use std::sync::OnceLock;
+    #[cfg(any(test, feature = "test-faults"))]
     use std::sync::atomic::{AtomicU8, Ordering};
 
+    #[cfg(any(test, feature = "test-faults"))]
     static FORCED: AtomicU8 = AtomicU8::new(0);
+    #[cfg(any(test, feature = "test-faults"))]
     static FAULT: AtomicU8 = AtomicU8::new(0);
 
     /// Whether the input layer from the columns is written by
@@ -1659,7 +1667,7 @@ pub mod fused_input {
     /// levels. On by default; `LAMBDA_VM_GKR_FUSED_INPUT=0` writes the layer
     /// and folds it as before.
     pub fn enabled() -> bool {
-        match FORCED.load(Ordering::Relaxed) {
+        match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
             1 => return true,
             2 => return false,
             _ => {}
@@ -1672,6 +1680,7 @@ pub mod fused_input {
 
     /// Forces [`enabled`]; `None` back to the environment's word.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force(on: Option<bool>) {
         FORCED.store(
             match on {
@@ -1685,12 +1694,13 @@ pub mod fused_input {
 
     /// ⛔ A FAULT, a negative control's only: the upper level's cells off by one.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "test-faults"))]
     pub fn force_fault(on: bool) {
         FAULT.store(u8::from(on), Ordering::Relaxed);
     }
 
     pub(super) fn fault() -> u32 {
-        u32::from(FAULT.load(Ordering::Relaxed))
+        test_setting!(u32::from(FAULT.load(Ordering::Relaxed)), 0)
     }
 }
 

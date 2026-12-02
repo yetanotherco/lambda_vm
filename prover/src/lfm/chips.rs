@@ -482,6 +482,7 @@ pub mod mux {
     pub struct MuxConstraints {
         /// Test only: the choice `out = in_l + bit·(in_r − in_l)` left out
         /// (a mutant).
+        #[cfg(test)]
         pub drop_choice: bool,
     }
 
@@ -499,11 +500,12 @@ pub mod mux {
                 let inl = b.main(0, cols::INL0 + j);
                 let inr = b.main(0, cols::INR0 + j);
                 let out = b.main(0, cols::OUT0 + j);
+                #[cfg(test)]
                 if self.drop_choice {
                     b.emit_base(1 + j, out.clone() - out);
-                } else {
-                    b.emit_base(1 + j, out - (inl.clone() + bit * (inr - inl)));
+                    continue;
                 }
+                b.emit_base(1 + j, out - (inl.clone() + bit * (inr - inl)));
             }
         }
     }

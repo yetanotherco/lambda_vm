@@ -24,6 +24,7 @@ blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure
 env_logger = "0.11"
 
 [features]
+test-faults = ["prover/test-faults"]
 # The GPU prover: `prove-block` needs it (the W3 block tree proves on the card).
 cuda = ["prover/cuda"]
 jemalloc-stats = []

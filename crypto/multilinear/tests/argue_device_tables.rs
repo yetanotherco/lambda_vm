@@ -1,9 +1,11 @@
+#![cfg(feature = "test-faults")]
+
 //! The argument's challenge tables on the card, against the host they replace
 //! (`gpu::argue_device_tables`): the zerocheck's `eq` weights, and the
 //! claim reduce's shift tables and batched columns.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test argue_device_tables -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_device_tables -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. The arms switch process-wide overrides and read process-wide

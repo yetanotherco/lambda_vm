@@ -579,7 +579,7 @@ GPU_FAULT_CARGO = $(if $(GPU_CUDA_FAULT_TARGET_DIR),env CARGO_TARGET_DIR="$(GPU_
 # math-cuda kernel tests (requires NVIDIA GPU + nvcc). Group 1 of gpu_test.sh,
 # so a hang here also costs Groups 2-6: they run after it, sequentially.
 test-math-cuda:
-	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release -- --test-threads=1
+	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
 
 # Known-answer tests for the BLAKE3 device kernels, run on the HOST. No GPU, no
 # nvcc, no cargo — a couple of seconds.
@@ -815,7 +815,7 @@ test-cuda-d1:
 test-cuda-fallback:
 	$(GPU_TEST_TIMEOUT) $(GPU_FAULT_CARGO) test -p lambda-vm-prover --release --features test-cuda-faults \
 	    --test cuda_fallback_tests -- --ignored --nocapture --test-threads=1
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features lambda-vm-prover/cuda \
+	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features cuda,test-faults \
 	    --test gpu_force_downgrade -- --ignored --nocapture --test-threads=1
 
 # The GPU counterpart of CPU CI's prover suite (requires NVIDIA GPU, nvcc and nextest).
@@ -1078,7 +1078,7 @@ test-cluster-host: compile-programs-asm
 	@set -eu; \
 	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
 	mkdir -p target; output=target/test-cluster-host.log; \
-	cargo test --release -p lambda-vm-prover --lib --features test-security --no-run \
+	cargo test --release -p lambda-vm-prover --lib --features test-security,test-faults --no-run \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	runner=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
 	test -x "$$runner" || { cat "$$output"; exit 1; }; \
@@ -1201,3 +1201,12 @@ lint:
 
 flamegraph-prover:
 	cd crypto/stark && samply record cargo bench --bench profile_prover --features parallel
+
+.PHONY: check-production-binaries
+check-production-binaries:
+	@set -eu; \
+	features=$$(cargo tree --locked -p cli -p lambda-vm-prover --edges normal,build --format '{p} {f}'); \
+	if printf '%s\n' "$$features" | grep -Eq '(^|[ ,])test-(cuda-)?faults(,|$$)'; then \
+	    echo "a shipped binary enables test fault hooks" >&2; exit 1; \
+	fi
+	cargo build --locked --release -p cli -p lambda-vm-prover --bin cli --bin cluster

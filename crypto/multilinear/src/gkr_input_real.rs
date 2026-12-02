@@ -36,7 +36,9 @@
 //! layer that differs is counted and finished on the whole layer, so the proof
 //! is today's either way.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+#[cfg(any(test, feature = "test-faults"))]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How a tree keeps its input layer on the card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,12 +68,13 @@ pub fn input_real_setting(value: Option<&str>) -> InputReal {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static FORCED: AtomicU8 = AtomicU8::new(0);
 
 /// The setting in effect: a test's override, else the environment's, read
 /// once with a banner.
 pub fn argue_input_real() -> InputReal {
-    match FORCED.load(Ordering::Relaxed) {
+    match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
         1 => InputReal::Off,
         2 => InputReal::On,
         3 => InputReal::Check,
@@ -104,6 +107,7 @@ pub fn argue_input_real() -> InputReal {
 /// Overrides `LAMBDA_VM_ARGUE_INPUT_REAL` for the whole process — for a test
 /// that proves every way in one binary. `None` restores the environment's.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_input_real(setting: Option<InputReal>) {
     FORCED.store(
         match setting {
@@ -241,6 +245,7 @@ pub(crate) fn note_check_skipped() {
     CHECK_SKIPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 thread_local! {
     /// ⛔ A FAULT: while armed on a thread, a checked layer's first round's
     /// sums from the kept layer get one added to a limb before they are
@@ -252,13 +257,14 @@ thread_local! {
 }
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_check_fault(on: bool) {
     CHECK_FAULT.with(|cell| cell.set(on));
 }
 
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn check_fault() -> bool {
-    CHECK_FAULT.with(std::cell::Cell::get)
+    test_setting!(CHECK_FAULT.with(std::cell::Cell::get), false)
 }
 
 #[cfg(test)]

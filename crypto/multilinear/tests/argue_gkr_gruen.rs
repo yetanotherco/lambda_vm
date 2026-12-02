@@ -1,8 +1,10 @@
+#![cfg(feature = "test-faults")]
+
 //! A device GKR layer's rounds with Gruen's split against today's, on the card
 //! (`gkr_gruen::argue_gkr_gruen`, D-ARGUE S1-3).
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test argue_gkr_gruen -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_gkr_gruen -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU: only a layer a device holds runs the Gruen rounds. The arms

@@ -37,7 +37,11 @@
 // reaches only the knobs and the tests.
 #![cfg_attr(not(feature = "cuda"), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(test, feature = "test-faults"))]
+use std::sync::atomic::AtomicU8;
+#[cfg(any(test, feature = "test-faults"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use math::field::{element::FieldElement, traits::IsField};
 
@@ -51,7 +55,7 @@ use crate::gkr::Cubic;
 /// identities; the cross-check arm compared 3,381 real layers with the old
 /// rounds and found every one equal.
 pub fn argue_gkr_gruen() -> bool {
-    forced(&GRUEN_FORCED, || true)
+    test_setting!(forced(&GRUEN_FORCED, || true), true)
 }
 
 /// Whether every Gruen round is checked against today's
@@ -60,7 +64,7 @@ pub fn argue_gkr_gruen() -> bool {
 /// and a difference fails the prove. The bound factors are compared too.
 pub fn argue_gkr_gruen_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    forced(&XCHECK_FORCED, || {
+    let default = || {
         *ON.get_or_init(|| {
             on_from(
                 std::env::var("LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK")
@@ -68,7 +72,8 @@ pub fn argue_gkr_gruen_xcheck() -> bool {
                     .as_deref(),
             )
         })
-    })
+    };
+    test_setting!(forced(&XCHECK_FORCED, default), default())
 }
 
 /// The cube a Gruen layer hands the host (`LAMBDA_VM_ARGUE_GKR_GRUEN_TAIL`, a
@@ -79,7 +84,7 @@ pub fn argue_gkr_gruen_xcheck() -> bool {
 /// and one read-back, which undercuts a host round over more than a few dozen
 /// pairs.
 pub fn gkr_gruen_tail() -> usize {
-    match TAIL_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(TAIL_FORCED.load(Ordering::Relaxed), 0) {
         0 => {
             static TAIL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             *TAIL.get_or_init(|| {
@@ -114,10 +119,14 @@ fn on_from(value: Option<&str>) -> bool {
     value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static GRUEN_FORCED: AtomicU8 = AtomicU8::new(0);
+#[cfg(any(test, feature = "test-faults"))]
 static XCHECK_FORCED: AtomicU8 = AtomicU8::new(0);
+#[cfg(any(test, feature = "test-faults"))]
 static TAIL_FORCED: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(any(test, feature = "test-faults"))]
 fn forced(cell: &AtomicU8, env: impl FnOnce() -> bool) -> bool {
     match cell.load(Ordering::Relaxed) {
         1 => true,
@@ -126,6 +135,7 @@ fn forced(cell: &AtomicU8, env: impl FnOnce() -> bool) -> bool {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 fn store_forced(cell: &AtomicU8, on: Option<bool>) {
     cell.store(
         match on {
@@ -140,18 +150,21 @@ fn store_forced(cell: &AtomicU8, on: Option<bool>) {
 /// Overrides `gkr_gruen::argue_gkr_gruen` for the whole process — for a test
 /// that proves both ways in one binary. `None` restores the environment's.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_gkr_gruen(on: Option<bool>) {
     store_forced(&GRUEN_FORCED, on);
 }
 
 /// The same for `LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK`.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_gkr_gruen_xcheck(on: Option<bool>) {
     store_forced(&XCHECK_FORCED, on);
 }
 
 /// The same for `LAMBDA_VM_ARGUE_GKR_GRUEN_TAIL`; `None` restores it.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_gkr_gruen_tail(cube: Option<usize>) {
     let cube = cube.unwrap_or(0);
     assert!(
@@ -165,14 +178,16 @@ pub fn force_gkr_gruen_tail(cube: Option<usize>) {
 /// come from the claim — so a test can show that path sends the same messages.
 /// Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_gkr_gruen_direct_h0(on: bool) {
     DIRECT_H0.with(|cell| cell.set(on));
 }
 
 pub(crate) fn direct_h0_forced() -> bool {
-    DIRECT_H0.with(std::cell::Cell::get)
+    test_setting!(DIRECT_H0.with(std::cell::Cell::get), false)
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 thread_local! {
     static DIRECT_H0: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
@@ -184,12 +199,13 @@ thread_local! {
 }
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_gkr_gruen_fault(on: bool) {
     GRUEN_FAULT.with(|cell| cell.set(on));
 }
 
 pub(crate) fn gkr_gruen_fault() -> bool {
-    GRUEN_FAULT.with(std::cell::Cell::get)
+    test_setting!(GRUEN_FAULT.with(std::cell::Cell::get), false)
 }
 
 static GRUEN_LAYERS: AtomicU64 = AtomicU64::new(0);
