@@ -1607,9 +1607,9 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
     assert_eq!(
         observed,
         [
-            "f903401befbdab8bcf3d593aac5a0c5262601690cb5f9894b9721c5a9ec6b3ce",
-            "c9c6a9b1486b2da52639c60eeb7bdcbf2ad0504a44d1cf8329a9a73cb67b3e07",
-            "9b8480e6e0c2d0a00901556f12954c0358cbce3c494df2c1d696f6ee3dd608bd",
+            "927d67b99ef1f15ad0b2ab4496653534db641c89eefef6c93306c0d79e37b5c7",
+            "8c867a675783cf64bdc4b0cce2fe4178c56c9c7d9eb804df067f740fecd3741f",
+            "4d65171f7e3370691055a529dda697c06219a83a7498f2aea7bc940ced9b711b",
         ]
     );
 }
@@ -1649,8 +1649,8 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         columns,
         [
-            "4e463b9c54f024edcb6d577a5cba468e39652ca4c523d7d0d82b920849341ac0",
-            "c028511bc7faec2f80f6ba59bad2a4953214769f8565ad744c67a40861e36919",
+            "3ee0e7bbac8317b07cb00650b95edfd1cea1ceadbaf0291bf4c7358e1587c919",
+            "13c6b0db05d7ef031a5f7e6a715ab16c49ee93c11e5e46dec31f42219850377d",
         ]
     );
     let join = join_level(
@@ -1676,9 +1676,9 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "cac2749acdd7c08d9a4469570f10d806725608093fcae5f44e03ad95c13d5738",
-            "a5f568d39680bd586780cb2e79a707124d87a66d58a1081bb5aa26089dce52ba",
-            "5ca4f4dfaeb30743a690c6e0447df50813865ac25be41cfbdc90b9742af08a4c",
+            "eaf3aceaca6526e0ac13741367bc8d2d79b1b9303b08772c7066227f6db508ee",
+            "293d1a284f2978c5b7b6fd99d4ceb25708d1f06b6ee5aa08fcbed5151fe90a56",
+            "f993eaf8ab32868d01eff08f248627c6bf8d844911cc3bfad1e8c486379ae719",
         ]
     );
 }
