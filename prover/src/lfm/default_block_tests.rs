@@ -1181,7 +1181,7 @@ fn the_default_block_entry_in_its_own_process() {
                 let last = s.table_num_vars.len() - 1;
                 s.table_num_vars[last] = 28
             })),
-            "states 2^28 rows — a block table takes at most 2^27",
+            "is over 28 variables; the round form's counts are charged a stack of 27 at most",
         ),
         (
             "a count of u32::MAX",

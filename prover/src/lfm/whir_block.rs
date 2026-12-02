@@ -347,6 +347,20 @@ impl PlannedPrepared {
     }
 }
 
+/// The height that the BLAKE3 base's round form was sized for. The round
+/// count can stay the same as the height increases, so the chain's union
+/// check cannot enforce this bound.
+fn check_round_form_height(what: std::fmt::Arguments<'_>, num_vars: usize) -> Result<(), String> {
+    let bound = crate::block_whir::B3_ROUND_FORM_STACK_BOUND;
+    if num_vars > bound {
+        return Err(format!(
+            "{what} is over {num_vars} variables; the round form's counts are charged a stack of \
+             {bound} at most"
+        ));
+    }
+    Ok(())
+}
+
 /// The inputs and derived shapes for a closed first level or range leaves.
 pub struct WhirBlockPlan {
     frame: BlockFrame,
@@ -644,9 +658,23 @@ impl WhirBlockPlan {
             split[part] = t.elapsed().as_secs_f64();
             t = std::time::Instant::now();
         };
+        if matches!(format.b3_rounds, crate::block_whir::B3Rounds::Whir { .. }) {
+            for (table, &num_vars) in statement.table_num_vars.iter().enumerate() {
+                check_round_form_height(format_args!("table {table}"), usize::from(num_vars))?;
+            }
+        }
         let frame = block_frame(statement, elf_bytes, proof_options, format)
             .map_err(|e| format!("statement: {e:?}"))?;
         lap(0);
+        let round_form = matches!(
+            frame.config.format.rounds,
+            multilinear::whir_chain::RoundForm::Whir(_)
+        );
+        if round_form {
+            for (group, layout) in frame.stack_layouts.iter().enumerate() {
+                check_round_form_height(format_args!("group {group}'s stack"), layout.n_stack())?;
+            }
+        }
         // Local lookups by the deriver's format: the static receiver check
         // (every receiver of a local bus reads fixed columns only), then every
         // table's digest from the deriver's own AIRs.
@@ -719,6 +747,12 @@ impl WhirBlockPlan {
             let layout =
                 stark::multilinear_table::global_layout(&stack.shapes(), config.format.stack)
                     .map_err(|e| format!("prepared group {group}: {e:?}"))?;
+            if round_form {
+                check_round_form_height(
+                    format_args!("prepared group {group}'s stack"),
+                    layout.n_stack(),
+                )?;
+            }
             let domain = Domain::<GoldilocksField>::new(layout.n_stack() + config.log_blowup)
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             let roots = match prepared_roots {
