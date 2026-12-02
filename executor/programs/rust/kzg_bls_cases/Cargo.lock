@@ -563,7 +563,7 @@ dependencies = [
 [[package]]
 name = "ethrex-common"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=486c164407aa7d3f10e0050a1e8bc750892291b8#486c164407aa7d3f10e0050a1e8bc750892291b8"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780#f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -595,7 +595,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=486c164407aa7d3f10e0050a1e8bc750892291b8#486c164407aa7d3f10e0050a1e8bc750892291b8"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780#f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -615,7 +615,7 @@ dependencies = [
 [[package]]
 name = "ethrex-levm"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=486c164407aa7d3f10e0050a1e8bc750892291b8#486c164407aa7d3f10e0050a1e8bc750892291b8"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780#f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780"
 dependencies = [
  "bytes",
  "derive_more",
@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "ethrex-rlp"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=486c164407aa7d3f10e0050a1e8bc750892291b8#486c164407aa7d3f10e0050a1e8bc750892291b8"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780#f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -643,7 +643,7 @@ dependencies = [
 [[package]]
 name = "ethrex-trie"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=486c164407aa7d3f10e0050a1e8bc750892291b8#486c164407aa7d3f10e0050a1e8bc750892291b8"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780#f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780"
 dependencies = [
  "anyhow",
  "bytes",

@@ -46,6 +46,7 @@ GUEST_MANIFESTS=(
   executor/programs/rust/ecrecover_cases/Cargo.toml
   executor/programs/rust/sha256_cases/Cargo.toml
   executor/programs/rust/kzg_bls_cases/Cargo.toml
+  executor/programs/rust/modexp_heap_cases/Cargo.toml
   tooling/arith256-cycles/guest/Cargo.toml
   crypto/ethrex-crypto/Cargo.toml
 )

@@ -94,12 +94,16 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # - a failed opcode's error kept in the VM (handlers take one argument); the
 #   program counter stepped as a pointer into the bytecode;
 # - the fix: MODEXP charges its gas from the declared lengths before it sizes an
-#   operand, and fails the call when an operand cannot be allocated (ethrex main's
-#   #7405, its precompile file and tests only). Before Osaka the lengths are
-#   uncapped, and a call declaring a 2^48-byte base killed the guest on the
-#   allocation; it now fails the call, as in every other client
-#   (tooling/ethrex-tests/tests/pre_osaka_modexp.rs). The pinned native reference
-#   still has the allocation.
+#   operand (ethrex main's #7405, its precompile file and tests only). Before Osaka
+#   the lengths are uncapped, and a call declaring a 2^48-byte base killed the
+#   guest on the allocation; it now fails the call with out-of-gas, as in every
+#   other client (tooling/ethrex-tests/tests/pre_osaka_modexp.rs). The pinned
+#   native reference still has the allocation;
+# - then, unlike #7405, the operands the gas paid for are padded with an
+#   infallible allocation: the guest heap is fixed and never freed, so a block can
+#   fill it before such a call, and a failed padding must stop the guest rather
+#   than fail a call every other client computes
+#   (tooling/ethrex-tests/tests/modexp_heap.rs).
 # On mainnet block 25475471 the guest executes 203.12 M instructions without the
 # patch's later commits and 130.58 M with all of them and this repo's guest-side
 # changes. Ethrex main has carried an equivalent bitmap since 3ca8bc23 (#7095)
@@ -110,11 +114,11 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # that the fork's base below is the pinned rev and refuses to move the pin past it.
 # ethrex-fork-base: 797df5540c7d35cafd69b6971a74b2a49c67d1dd
 [patch."https://github.com/lambdaclass/ethrex.git"]
-ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-guest-program = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-l2-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-vm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
+ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-guest-program = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-l2-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-vm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }

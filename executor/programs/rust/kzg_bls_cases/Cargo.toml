@@ -24,8 +24,8 @@ ethrex-levm = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5
 ethrex-common = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-common", default-features = false }
 
 [patch."https://github.com/lambdaclass/ethrex.git"]
-ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
-ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "486c164407aa7d3f10e0050a1e8bc750892291b8" }
+ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
