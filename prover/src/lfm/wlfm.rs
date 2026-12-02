@@ -3771,16 +3771,12 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     }
     // The rest of the format, whole: a lever added later moves the identity.
     h.update(format_identity_text(&c.format).as_bytes());
-    // The WHIR round form, when a chain takes it, explicitly: its shrink,
-    // target, union bound and cap rule. Today's form adds nothing here.
-    if let multilinear::whir_chain::RoundForm::Whir(w) = c.format.rounds {
-        h.update(b"ROUND FORM");
-        h.update([
-            w.shrink() as u8,
-            w.security_bits(),
-            w.union_rounds() as u8,
-            u8::from(w.caps_by_queries()),
-        ]);
+    match c.format.rounds {
+        multilinear::whir_chain::RoundForm::Fri => {}
+        multilinear::whir_chain::RoundForm::Whir(rounds) => {
+            h.update(b"ROUND FORM");
+            h.update(rounds.identity_bytes());
+        }
     }
     // The chips' cut, when any chip is cut: each chip's table count (their
     // heights are in the table list above). A program with no cut chip folds

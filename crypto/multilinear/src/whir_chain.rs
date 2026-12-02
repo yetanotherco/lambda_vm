@@ -870,6 +870,20 @@ pub struct WhirRounds {
 }
 
 impl WhirRounds {
+    /// The WHIR round form's bytes in the W-LFM program identity.
+    ///
+    /// Keep this destructure exhaustive so adding a field requires deciding
+    /// how to encode it in the identity.
+    pub const fn identity_bytes(self) -> [u8; 4] {
+        let Self {
+            shrink,
+            security_bits,
+            union_rounds,
+            caps_by_queries,
+        } = self;
+        [shrink, security_bits, union_rounds, caps_by_queries as u8]
+    }
+
     /// `None` for a shrink outside `1..=MAX_FOLD` or a union outside
     /// `1..=255` rounds.
     pub const fn new(shrink: usize, security_bits: u8, union_rounds: usize) -> Option<Self> {
