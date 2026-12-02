@@ -192,6 +192,30 @@ mod tests {
         assert_eq!(checked, 4 * 64 * 256 * 65, "the grid must be fully walked");
     }
 
+    /// Walk the same grid at each log-blowup the default WHIR round form
+    /// reaches across the base and recursion levels.
+    #[test]
+    fn the_integer_derivation_agrees_at_the_round_forms_rates() {
+        let mut checked = 0u64;
+        for log_blowup in 4..=9usize {
+            for rounds in 1..=64usize {
+                for security_bits in 0..=255u8 {
+                    for grind_query in 0..=64u8 {
+                        let got = num_queries(log_blowup, rounds, security_bits, grind_query);
+                        let want = f64_reference(log_blowup, rounds, security_bits, grind_query);
+                        assert_eq!(
+                            got, want,
+                            "blowup 2^{log_blowup}, {rounds} rounds, {security_bits} bits, \
+                             grind {grind_query}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 6 * 64 * 256 * 65, "the grid must be fully walked");
+    }
+
     /// ✓ The grid above is worth walking only if the answers vary across it.
     #[test]
     fn the_grid_is_not_one_answer_everywhere() {
