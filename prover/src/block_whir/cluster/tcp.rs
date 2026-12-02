@@ -2500,6 +2500,10 @@ fn range_leaf_inputs(
             };
             let at = index;
             index += 1;
+            clock.mark_with(
+                format_args!("leaf-piece-taken-{index}"),
+                format_args!(" group={group}"),
+            );
             if expected.get(at) != Some(&group) {
                 return Some(Err(
                     "base group openings disagree with the leaf assignment".into()
@@ -2518,7 +2522,10 @@ fn range_leaf_inputs(
                     &parts.opening,
                     parts.prepared.as_ref(),
                 )
-                .map(|words| (index, words)),
+                .map(|words| {
+                    clock.mark(format_args!("leaf-piece-made-{index}"));
+                    (index, words)
+                }),
             )
         });
         let pieces = std::iter::once(Ok((0, front))).chain(ordered);

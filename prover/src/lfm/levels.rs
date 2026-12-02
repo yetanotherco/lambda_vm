@@ -2024,6 +2024,8 @@ type StreamedNext = (
 pub struct NextStream {
     pub pieces: usize,
     pub from: f64,
+    /// When the execution was set up, before its first piece landed.
+    pub setup: f64,
     pub first: f64,
     pub last: f64,
     pub executed: f64,
@@ -2962,6 +2964,7 @@ fn stream_level_over_pieces_parts(
         pieces.into_iter().map(Ok),
         t0,
         opts,
+        |_| {},
     )
 }
 
@@ -2988,6 +2991,8 @@ pub(super) fn arena_pieces_from_marks(
         .collect()
 }
 
+/// A level streamed over its arena's pieces as they arrive, executed as
+/// `opts` says, then filled; `landed_piece(i)` is told as piece `i` lands.
 pub(super) fn stream_level_over_arenas(
     program: &LfmProgram,
     arena_pieces: Vec<super::executor::ArenaPiece>,
@@ -2995,6 +3000,7 @@ pub(super) fn stream_level_over_arenas(
     pieces: impl IntoIterator<Item = Result<(usize, Vec<LfmWord>), String>>,
     t0: std::time::Instant,
     opts: StreamOpts,
+    mut landed_piece: impl FnMut(usize),
 ) -> Result<(super::proof::LfmFilled, NextStream), String> {
     use super::executor::StreamedExecution;
 
@@ -3022,6 +3028,7 @@ pub(super) fn stream_level_over_arenas(
             opts.in_order,
         )
         .map_err(|e| format!("the streamed execution: {e:?}"))?;
+        times.setup = now();
         let mut landed = 0usize;
         for piece in pieces {
             let (i, words) = piece?;
@@ -3031,6 +3038,7 @@ pub(super) fn stream_level_over_arenas(
             let words = slot.get().ok_or("the piece")?;
             ex.land_piece(i, words)
                 .map_err(|e| format!("piece {i}: {e:?}"))?;
+            landed_piece(i);
             landed += 1;
             if landed == 1 {
                 times.first = now();

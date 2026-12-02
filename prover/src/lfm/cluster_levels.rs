@@ -914,6 +914,17 @@ fn range_leaf_program(
     Ok((program, marks))
 }
 
+/// How the cluster's leaf and join stream their pieces: as the one-machine
+/// driver does, by its two words ([`levels::fill_parts`],
+/// [`levels::waves_in_order`]; each read once a process from its own
+/// environment, both on unless `0`). The same bytes either way.
+fn stream_opts() -> levels::StreamOpts {
+    levels::StreamOpts {
+        fill_parts: levels::fill_parts(),
+        in_order: levels::waves_in_order(),
+    }
+}
+
 fn fill_range_leaf(
     program: &LfmProgram,
     marks: &[u32],
@@ -940,7 +951,8 @@ fn fill_range_leaf(
         program.hasher(<BlockFamily as ProofFamily>::SOCKET),
         &mut pieces,
         Instant::now(),
-        levels::StreamOpts::default(),
+        stream_opts(),
+        |piece| clock.mark(format_args!("leaf-piece-landed-{piece}")),
     )?;
     clock.mark("leaf-stream-filled");
     if let Some(extra) = pieces.next() {
@@ -950,8 +962,8 @@ fn fill_range_leaf(
     clock.mark_with(
         "leaf-stream-done",
         format_args!(
-            " pieces={} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
-            times.pieces, times.first, times.last, times.executed, times.fill
+            " pieces={} setup={:.6} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
+            times.pieces, times.setup, times.first, times.last, times.executed, times.fill
         ),
     );
     mark_filled_level(&filled, clock, "leaf");
@@ -1777,14 +1789,22 @@ pub(crate) fn build_early_join(
             );
             let arenas = lander.arena_pieces();
             let pieces = std::iter::from_fn(|| lander.next_piece(children, &mut claims, clock));
-            let (filled, _) = levels::stream_level_over_arenas(
+            let (filled, times) = levels::stream_level_over_arenas(
                 &program,
                 arenas,
                 program.hasher(<BlockFamily as ProofFamily>::SOCKET),
                 pieces,
                 Instant::now(),
-                levels::StreamOpts::default(),
+                stream_opts(),
+                |piece| clock.mark(format_args!("join-piece-landed-{piece}")),
             )?;
+            clock.mark_with(
+                "join-stream-done",
+                format_args!(
+                    " pieces={} setup={:.6} first={:.6} last={:.6} execute_end={:.6} fill={:.6}",
+                    times.pieces, times.setup, times.first, times.last, times.executed, times.fill
+                ),
+            );
             mark_filled_level(&filled, clock, "join");
             let rest = lander.proved.iter().any(|&p| !p).then_some(lander);
             Ok((Some(filled), claims, rest))
