@@ -1636,17 +1636,26 @@ impl JoinLander {
                 if !matches!(slot, Landed::No) || self.proved[leaf] {
                     return Err("a leaf piece landed twice, or after its proof".into());
                 }
+                let arena_piece = self.first[leaf] + k;
+                clock.mark_with(
+                    format_args!("join-piece-taken-{leaf}-{k}"),
+                    format_args!(" arena_piece={arena_piece}"),
+                );
                 *slot = Landed::Own(words.clone());
                 if k == 0 {
                     clock.mark(format_args!("join-leg-front-{leaf}"));
                 }
-                self.queue.push_back((self.first[leaf] + k, words));
+                self.queue.push_back((arena_piece, words));
             }
             JoinInput::Proof(leaf, proof) => {
                 let child = children.get(leaf).ok_or("unknown join leaf")?;
                 if std::mem::replace(self.proved.get_mut(leaf).ok_or("unknown join leaf")?, true) {
                     return Err("a leaf proof arrived twice".into());
                 }
+                clock.mark_with(
+                    format_args!("join-proof-taken-{leaf}"),
+                    format_args!(" after_fill={after_fill}"),
+                );
                 let words = read_join_proof(leaf, child, &proof, after_fill, clock)?;
                 if self.marks[leaf].last().map(|&len| len as usize) != Some(words.len()) {
                     return Err(format!("leaf {leaf}'s proof is not its leg arena's length"));
@@ -1704,6 +1713,7 @@ impl JoinLander {
                 {
                     return Some(Err("a leaf proof arrived twice".into()));
                 }
+                clock.mark(format_args!("join-proof-deferred-{leaf}"));
                 self.deferred.push(input);
                 continue;
             }

@@ -1489,19 +1489,25 @@ impl Phase<'_> {
     fn run(
         &self,
         request: impl Fn(usize, &Connection, Instant) -> WireResult<()> + Sync,
-        admit: impl FnMut(usize, Kind, &AlignedVec) -> WireResult<()>,
+        mut admit: impl FnMut(usize, Kind, &AlignedVec) -> WireResult<()>,
     ) -> WireResult<()> {
-        self.run_until(Instant::now() + self.duration, request, admit)
+        self.run_until(
+            Instant::now() + self.duration,
+            Clock::default(),
+            request,
+            |id, _, kind, bytes| admit(id, kind, bytes),
+        )
     }
 
     fn run_until(
         &self,
         deadline: Instant,
+        clock: Clock,
         request: impl Fn(usize, &Connection, Instant) -> WireResult<()> + Sync,
-        mut admit: impl FnMut(usize, Kind, &AlignedVec) -> WireResult<()>,
+        mut admit: impl FnMut(usize, usize, Kind, &AlignedVec) -> WireResult<()>,
     ) -> WireResult<()> {
         enum Event {
-            Frame(Kind, AlignedVec),
+            Frame(usize, Kind, AlignedVec),
             Done,
             Failed(io::Error),
         }
@@ -1515,6 +1521,7 @@ impl Phase<'_> {
                     let run = || {
                         request(id, peer, deadline)?;
                         let mut read = peer.reader();
+                        let mut frame = 0;
                         loop {
                             let kinds = [self.reply, self.end];
                             let kinds: &[_] = match self.reply {
@@ -1524,14 +1531,33 @@ impl Phase<'_> {
                                 }
                                 _ => &kinds,
                             };
-                            let (_, kind, bytes) =
-                                read.receive(deadline, Some(self.attempt), kinds)?;
+                            let (_, kind, bytes) = if self.reply == Kind::Leaf {
+                                let mut socket = Duration::ZERO;
+                                let start = Instant::now();
+                                let received = read.receive_with_timing(
+                                    deadline, Some(self.attempt), kinds, Some(&mut socket),
+                                )?;
+                                let frame_check = start.elapsed().saturating_sub(socket);
+                                let bytes = received.2.len();
+                                let wire_bytes = bytes + wire::FRAME_OVERHEAD;
+                                clock.mark_with(
+                                    format_args!("leaf-frame-read-W{id}-{frame}"),
+                                    format_args!(
+                                        " kind={:?} bytes={bytes} wire_bytes={wire_bytes} read_s={:.6} frame_check_s={:.6}",
+                                        received.1, socket.as_secs_f64(), frame_check.as_secs_f64()
+                                    ),
+                                );
+                                received
+                            } else {
+                                read.receive(deadline, Some(self.attempt), kinds)?
+                            };
                             if kind == self.end {
                                 return Ok(());
                             }
-                            if tx.send((id, Event::Frame(kind, bytes))).is_err() {
+                            if tx.send((id, Event::Frame(frame, kind, bytes))).is_err() {
                                 return Ok(());
                             }
+                            frame += 1;
                         }
                     };
                     let event = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
@@ -1553,9 +1579,10 @@ impl Phase<'_> {
                         ))
                     })?;
                     match event {
-                        Event::Frame(kind, bytes) => admit(id, kind, &bytes).map_err(|e| {
-                            wire::invalid(format!("worker {id} {}: {e}", self.name))
-                        })?,
+                        Event::Frame(frame, kind, bytes) => admit(id, frame, kind, &bytes)
+                            .map_err(|e| {
+                                wire::invalid(format!("worker {id} {}: {e}", self.name))
+                            })?,
                         Event::Done => remaining -= 1,
                         Event::Failed(e) => {
                             return Err(wire::invalid(format!("worker {id} {}: {e}", self.name)));
@@ -2914,9 +2941,13 @@ fn build_join_from_artifacts(
     for artifact in artifacts.iter().take(owners.len()) {
         match artifact {
             JoinArtifact::Local(child, layout, rounds, groups, bounds) => {
-                local = Some((*child, layout, rounds, groups, bounds))
+                local = Some((*child, layout, rounds, groups, bounds));
+                clock.mark("join-artifacts-taken-local");
             }
-            JoinArtifact::Worker(id, artifacts) => remote[id] = Some(artifacts),
+            JoinArtifact::Worker(id, artifacts) => {
+                remote[id] = Some(artifacts);
+                clock.mark(format_args!("join-artifacts-taken-W{id}"));
+            }
         }
     }
     let (local, layout, rounds, groups, bounds) =
@@ -3085,6 +3116,11 @@ fn open_levels(
                 let own_sink = local_proofs.clone().filter(|_| own_pieces).map(|tx| {
                     move |out: cluster_levels::LeafOut| {
                         if let cluster_levels::LeafOut::Piece(index, words) = out {
+                            let bytes = std::mem::size_of_val(words.as_slice());
+                            clock.mark_with(
+                                format_args!("leaf-piece-handoff-local-{index}"),
+                                format_args!(" leaf={local_leaf} bytes={bytes}"),
+                            );
                             let _ =
                                 tx.send(cluster_levels::JoinInput::Piece(local_leaf, index, words));
                         }
@@ -3093,6 +3129,10 @@ fn open_levels(
                 let mut deliver = |_: &WlfmChild, proof| {
                     if let Some(tx) = &local_proofs {
                         clock.mark("leaf-received-local");
+                        clock.mark_with(
+                            "leaf-proof-handoff-local",
+                            format_args!(" leaf={local_leaf}"),
+                        );
                         let _ = tx.send(cluster_levels::JoinInput::Proof(local_leaf, proof));
                     }
                     Ok(())
@@ -3106,14 +3146,19 @@ fn open_levels(
                     |child| {
                         if let Some(tx) = local_artifacts.as_ref() {
                             clock.mark("leaf-artifacts-local");
-                            tx.send(JoinArtifact::Local(
+                            let artifact = JoinArtifact::Local(
                                 Box::new(child.clone()),
                                 plan.child_layout(),
                                 level_rounds(&plan),
                                 leaf_group_counts(&plan, owners.len()),
                                 cluster_levels::cluster_bounds(&plan)?,
-                            ))
-                            .map_err(|_| "join artifact receiver stopped")?;
+                            );
+                            clock.mark_with(
+                                "leaf-artifacts-handoff-local",
+                                format_args!(" leaf={local_leaf}"),
+                            );
+                            tx.send(artifact)
+                                .map_err(|_| "join artifact receiver stopped")?;
                         }
                         Ok(())
                     },
@@ -3145,6 +3190,7 @@ fn open_levels(
         let relayed = phase
             .run_until(
                 early_deadline.unwrap_or_else(|| Instant::now() + phase.duration),
+                clock,
                 |id, socket, deadline| {
                     if early_deadline.is_none() {
                         socket.write_frame(deadline, Kind::Bind, coordinator.attempt, sealed)?;
@@ -3152,7 +3198,18 @@ fn open_levels(
                     }
                     Ok(())
                 },
-                |id, kind, bytes| {
+                |id, frame, kind, bytes| {
+                    let start = Instant::now();
+                    let handoff = |details: std::fmt::Arguments<'_>| {
+                        clock.mark_with(
+                            format_args!("leaf-frame-handoff-W{id}-{frame}"),
+                            format_args!(
+                                " kind={kind:?} bytes={} decode_check_s={:.6}{details}",
+                                bytes.len(),
+                                start.elapsed().as_secs_f64(),
+                            ),
+                        );
+                    };
                     if kind == Kind::LeafPiece {
                         let tx = proof_tx
                             .as_ref()
@@ -3179,6 +3236,10 @@ fn open_levels(
                             clock.mark(format_args!("leaf-front-received-W{id}"));
                         }
                         let words = reply.words()?;
+                        handoff(format_args!(
+                            " target=lander leaf={leaf} piece={}",
+                            reply.index
+                        ));
                         let _ = tx.send(cluster_levels::JoinInput::Piece(
                             leaf,
                             reply.index as usize,
@@ -3200,6 +3261,7 @@ fn open_levels(
                             bytes.len(),
                         )?;
                         clock.mark(format_args!("leaf-artifacts-received-W{id}"));
+                        handoff(format_args!(" target=artifacts"));
                         tx.send(JoinArtifact::Worker(id, reply.artifacts))
                             .map_err(|_| wire::invalid("join artifact receiver stopped"))?;
                         return Ok(());
@@ -3227,6 +3289,7 @@ fn open_levels(
                                 .position(|&owner| owner == id)
                                 .ok_or_else(|| wire::invalid("unexpected worker leaf"))?;
                             clock.mark(format_args!("leaf-received-W{id}"));
+                            handoff(format_args!(" target=lander leaf={leaf}"));
                             let _ = tx.send(cluster_levels::JoinInput::Proof(leaf, proof));
                             return Ok(());
                         }
@@ -3238,6 +3301,7 @@ fn open_levels(
                         legacy_artifacts[id] = Some(reply.artifacts);
                     }
                     clock.mark(format_args!("leaf-received-W{id}"));
+                    handoff(format_args!(" target=relay"));
                     Ok(())
                 },
             )
@@ -4029,13 +4093,16 @@ impl Worker<'_> {
             let send_early = early_join || fault_is("early-unasked");
             #[cfg(not(test))]
             let send_early = early_join;
-            let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts| {
-                self.socket.send(
-                    deadline,
-                    self.attempt,
-                    Kind::LeafArtifacts,
-                    &LeafArtifactsReply { plan, artifacts },
-                )
+            let send_artifacts = |plan: Digest32, artifacts: LeafArtifacts, stage: &str| {
+                self.socket
+                    .send_sized_marked(
+                        deadline,
+                        self.attempt,
+                        Kind::LeafArtifacts,
+                        &LeafArtifactsReply { plan, artifacts },
+                        Some((self.clock, &stage)),
+                    )
+                    .map(|_| ())
             };
             #[cfg(test)]
             let skip_proof = fault_is("early-artifacts-only");
@@ -4049,7 +4116,7 @@ impl Worker<'_> {
             let send_proof = |child: &WlfmChild, proof| -> Result<(), Error> {
                 self.clock.mark("leaf-send-start");
                 if early_join {
-                    self.socket.send(
+                    self.socket.send_sized_marked(
                         deadline,
                         self.attempt,
                         Kind::Leaf,
@@ -4057,9 +4124,10 @@ impl Worker<'_> {
                             plan: bind.digest,
                             proof: LeafProofBytes::of(proof),
                         },
+                        Some((self.clock, &"leaf-proof")),
                     )
                 } else {
-                    self.socket.send(
+                    self.socket.send_sized_marked(
                         deadline,
                         self.attempt,
                         Kind::Leaf,
@@ -4073,6 +4141,7 @@ impl Worker<'_> {
                             .map_err(fail)?,
                             proof: LeafProofBytes::of(proof),
                         },
+                        Some((self.clock, &"leaf-proof")),
                     )
                 }
                 .map_err(fail)?;
@@ -4104,7 +4173,13 @@ impl Worker<'_> {
                                         reply.words[0][0] ^= 1;
                                     }
                                     piece_bytes += socket
-                                        .send_sized(deadline, attempt, Kind::LeafPiece, &reply)
+                                        .send_sized_marked(
+                                            deadline,
+                                            attempt,
+                                            Kind::LeafPiece,
+                                            &reply,
+                                            Some((clock, &format_args!("leaf-piece-{index}"))),
+                                        )
                                         .map_err(fail)?;
                                     pieces += 1;
                                     if index == 0 {
@@ -4124,7 +4199,7 @@ impl Worker<'_> {
                                     };
                                     clock.mark("leaf-send-start");
                                     let proof_bytes = socket
-                                        .send_sized(
+                                        .send_sized_marked(
                                             deadline,
                                             attempt,
                                             Kind::Leaf,
@@ -4132,6 +4207,7 @@ impl Worker<'_> {
                                                 plan,
                                                 proof: LeafProofBytes::of(*proof),
                                             },
+                                            Some((clock, &"leaf-proof")),
                                         )
                                         .map_err(fail)?;
                                     clock.mark("leaf-sent");
@@ -4207,12 +4283,17 @@ impl Worker<'_> {
                             } else {
                                 artifacts
                             };
-                            send_artifacts(bound, artifacts).map_err(|e| e.to_string())?;
+                            send_artifacts(bound, artifacts, "leaf-artifacts")
+                                .map_err(|e| e.to_string())?;
                             self.clock.mark("leaf-artifacts-sent");
                             #[cfg(test)]
                             if fault_is("early-duplicate") {
-                                send_artifacts(bound, LeafArtifacts::from_build(&child.artifacts))
-                                    .map_err(|e| e.to_string())?;
+                                send_artifacts(
+                                    bound,
+                                    LeafArtifacts::from_build(&child.artifacts),
+                                    "leaf-artifacts-duplicate",
+                                )
+                                .map_err(|e| e.to_string())?;
                             }
                             #[cfg(test)]
                             if fault_is("early-artifacts-exit") {
@@ -4245,14 +4326,24 @@ impl Worker<'_> {
             }
             #[cfg(test)]
             if fault_is("early-proof-first") {
-                send_artifacts(bind.digest, LeafArtifacts::from_build(&child.artifacts))
-                    .map_err(fail)?;
+                send_artifacts(
+                    bind.digest,
+                    LeafArtifacts::from_build(&child.artifacts),
+                    "leaf-artifacts",
+                )
+                .map_err(fail)?;
             }
         } else {
             open_groups(None)?;
         }
         self.socket
-            .write_frame(deadline, Kind::OpenedAll, self.attempt, &[])
+            .write_frame_marked(
+                deadline,
+                Kind::OpenedAll,
+                self.attempt,
+                &[],
+                Some((self.clock, &"leaf-opened-all")),
+            )
             .map_err(fail)?;
         self.clock.mark("opened-all-sent");
         let finish_deadline = deadline + self.startup;

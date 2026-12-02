@@ -1,9 +1,11 @@
+use super::stages::Clock;
 use std::{
+    fmt::Display,
     fs::File,
     io::{self, Read, Write},
     net::{Shutdown, TcpStream},
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crypto::hash::blake3::chain::Blake3Std;
@@ -21,6 +23,7 @@ use rkyv::{
 pub(super) const MAX_WORKERS: usize = 8;
 pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
+pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
 /// The frame layout and the protocol it carries. 7: range levels send each
 /// receipt before Assign, under its group's index in its range, and relay no
 /// index base. 8: a range's description carries its call-table counts and
@@ -222,10 +225,31 @@ impl Reader<'_> {
         expected: Option<Attempt>,
         kinds: &[Kind],
     ) -> io::Result<(Attempt, Kind, AlignedVec)> {
+        self.receive_with_timing(deadline, expected, kinds, None)
+    }
+
+    pub fn receive_with_timing(
+        &mut self,
+        deadline: Instant,
+        expected: Option<Attempt>,
+        kinds: &[Kind],
+        mut socket_time: Option<&mut Duration>,
+    ) -> io::Result<(Attempt, Kind, AlignedVec)> {
+        let stream = self.stream;
+        let mut read = |bytes: &mut [u8]| {
+            if let Some(time) = socket_time.as_deref_mut() {
+                let start = Instant::now();
+                let result = read_exact(stream, deadline, bytes);
+                *time += start.elapsed();
+                result
+            } else {
+                read_exact(stream, deadline, bytes)
+            }
+        };
         let mut auth = self.auth.map(|state| state.lock().unwrap());
         loop {
             let mut head = [0; HEADER];
-            read_exact(self.stream, deadline, &mut head)?;
+            read(&mut head)?;
             let version = u16::from_be_bytes(head[..2].try_into().unwrap());
             if version != VERSION {
                 return Err(invalid(format!(
@@ -242,7 +266,7 @@ impl Reader<'_> {
             }
             let mut mac = if let Some(state) = auth.as_deref() {
                 let mut sequence = [0; 8];
-                read_exact(self.stream, deadline, &mut sequence)?;
+                read(&mut sequence)?;
                 if u64::from_be_bytes(sequence) != state.sequence {
                     return Err(invalid("unexpected frame sequence number"));
                 }
@@ -259,19 +283,19 @@ impl Reader<'_> {
                 let mut scratch = [0; 8192];
                 for offset in (0..len).step_by(scratch.len()) {
                     let n = (len - offset).min(scratch.len());
-                    read_exact(self.stream, deadline, &mut scratch[..n])?;
+                    read(&mut scratch[..n])?;
                     mac.as_mut().unwrap().inner.update(&scratch[..n]);
                 }
             } else {
                 bytes.resize(len, 0);
-                read_exact(self.stream, deadline, &mut bytes)?;
+                read(&mut bytes)?;
                 if let Some(mac) = &mut mac {
                     mac.inner.update(&bytes);
                 }
             }
             if let Some(mac) = mac {
                 let mut tag = [0; 32];
-                read_exact(self.stream, deadline, &mut tag)?;
+                read(&mut tag)?;
                 if !constant_time_eq(&tag, mac.finish()) {
                     return Err(invalid("invalid frame MAC"));
                 }
@@ -468,15 +492,46 @@ impl Connection {
         attempt: Attempt,
         payload: &[u8],
     ) -> io::Result<()> {
+        self.write_frame_marked(deadline, kind, attempt, payload, None)
+    }
+
+    pub fn write_frame_marked(
+        &self,
+        deadline: Instant,
+        kind: Kind,
+        attempt: Attempt,
+        payload: &[u8],
+        mark: Option<(Clock, &dyn Display)>,
+    ) -> io::Result<()> {
         let head = header(kind, attempt, payload.len())?;
         let mut state = self.outgoing.lock().unwrap();
         let sequence = state.sequence.to_be_bytes();
         let mut mac = state.mac(&head, sequence);
         mac.inner.update(payload);
         let tag = mac.finish();
-        write_parts(&self.stream, deadline, &[&head, &sequence, payload, &tag])
-            .inspect_err(|_| self.close())?;
-        state.advance()
+        let start = mark.and_then(|(clock, _)| clock.sample());
+        let written = write_parts(&self.stream, deadline, &[&head, &sequence, payload, &tag]);
+        let end = mark.and_then(|(clock, _)| clock.sample());
+        let result = written
+            .inspect_err(|_| self.close())
+            .and_then(|()| state.advance());
+        drop(state);
+        if let (Some((clock, stage)), Some(start), Some(end)) = (mark, start, end) {
+            let bytes = payload.len();
+            let wire_bytes = bytes + FRAME_OVERHEAD;
+            clock.mark_with_at(
+                format_args!("{stage}-write-start"),
+                start,
+                format_args!(" bytes={bytes} wire_bytes={wire_bytes}"),
+            );
+            let ok = result.is_ok();
+            clock.mark_with_at(
+                format_args!("{stage}-write-end"),
+                end,
+                format_args!(" bytes={bytes} wire_bytes={wire_bytes} ok={ok}"),
+            );
+        }
+        result
     }
 
     /// Writes `payloads` as consecutive frames of `kind` under one hold of
@@ -530,8 +585,22 @@ impl Connection {
     where
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, ArchiveError>>,
     {
+        self.send_sized_marked(deadline, attempt, kind, value, None)
+    }
+
+    pub fn send_sized_marked<T>(
+        &self,
+        deadline: Instant,
+        attempt: Attempt,
+        kind: Kind,
+        value: &T,
+        mark: Option<(Clock, &dyn Display)>,
+    ) -> io::Result<usize>
+    where
+        T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, ArchiveError>>,
+    {
         let bytes = rkyv::to_bytes::<ArchiveError>(value).map_err(|e| invalid(e.to_string()))?;
-        self.write_frame(deadline, kind, attempt, &bytes)?;
+        self.write_frame_marked(deadline, kind, attempt, &bytes, mark)?;
         Ok(bytes.len())
     }
 }

@@ -65,7 +65,11 @@ impl Clock {
     }
 
     pub(crate) fn mark_at(self, stage: impl Display, stamp: Stamp) {
-        self.log(stage, stamp, format_args!(""));
+        self.mark_with_at(stage, stamp, format_args!(""));
+    }
+
+    pub(crate) fn mark_with_at(self, stage: impl Display, stamp: Stamp, extra: impl Display) {
+        self.log(stage, stamp, extra);
     }
 
     pub(crate) fn opened(self, group: usize, start: Instant) {
