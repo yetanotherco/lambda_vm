@@ -249,8 +249,21 @@ pub(crate) fn cluster_plan(
     prepared: Option<&[(usize, Vec<Commitment>)]>,
     map: Option<&LeafMap>,
 ) -> Result<WhirBlockPlan, String> {
+    cluster_plan_from(elf, options, format, statement, prepared.into(), map)
+}
+
+/// [`cluster_plan`], its prepared roots from `prepared`
+/// ([`super::whir_block::PreparedRootsFrom`]).
+pub(crate) fn cluster_plan_from(
+    elf: &[u8],
+    options: &ProofOptions,
+    format: &BlockFormat,
+    statement: BlockStatement<'_>,
+    prepared: super::whir_block::PreparedRootsFrom<'_>,
+    map: Option<&LeafMap>,
+) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
-    let plan = WhirBlockPlan::derive_blake3_with_share(
+    let plan = WhirBlockPlan::derive_blake3_with_share_from(
         elf,
         options,
         format,

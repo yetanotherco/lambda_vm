@@ -152,6 +152,14 @@ pub(super) const COUNTS_AT_FINISH: &str = "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH";
 /// thread of its own as soon as Assign arrives, beside its final commits and
 /// receipts, instead of after them. The same checks and the same leaf.
 pub(super) const CHAIN_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN";
+/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker's leaf
+/// plan derived from Assign takes the prepared roots from Bind, once its
+/// frame, local lookups' plan and prepared stacks' layout are made, instead of
+/// committing the prepared stacks itself on its host. The worker then no
+/// longer recomputes the roots it compared with Bind's; the file check
+/// derives them itself (`cluster_levels::derive_join`, roots `None`). A change
+/// for the whole-cluster review.
+pub(super) const ROOTS_FROM_BIND: &str = "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND";
 /// Opt-in (`=1`, the coordinator's; range levels under `windows auto` or
 /// `windows staged`): a block of at most [`super::cut::ALONE_BELOW`] windows
 /// ([`ALONE_BELOW`] overrides the count) is proved by the coordinator alone,
@@ -593,6 +601,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     PREPARED_ON_OWN_CARD,
     COUNTS_AT_FINISH,
     CHAIN_AT_ASSIGN,
+    ROOTS_FROM_BIND,
     // Optional suffix. Disabled words leave the original Start payload intact.
     LEAF_PROOF_FIRST,
     PUBLISH_FIRST,
@@ -704,6 +713,10 @@ pub fn local_fallbacks() -> u64 {
 pub(crate) fn count_local_fallback() -> u64 {
     LOCAL_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1
 }
+
+/// Test only: the coordinator seals a prepared root one bit off its stack's.
+#[cfg(test)]
+pub(crate) static WRONG_PREPARED_ROOT: AtomicBool = AtomicBool::new(false);
 
 static ALONE_RUNS: AtomicU64 = AtomicU64::new(0);
 
@@ -1689,6 +1702,18 @@ impl<H: multilinear::whir_hash::WhirHash> PreparedFrame<H> {
             commit_groups::<H>(stacks, config)?
         } else {
             commit_groups_on_host::<H>(stacks, config)?
+        };
+        // A coordinator that seals a prepared root one bit off its stack's
+        // tree, the same in the plan it seals and in its own receipts.
+        #[cfg(test)]
+        let groups = {
+            let mut groups = groups;
+            if WRONG_PREPARED_ROOT.load(Ordering::Relaxed)
+                && let Some(root) = groups.first_mut().and_then(|g| g.roots.first_mut())
+            {
+                root[0] ^= 1;
+            }
+            groups
         };
         let roots = prepared_roots(&groups);
         clock.mark("prepared-roots-done");
@@ -3430,6 +3455,50 @@ pub(in crate::block_whir) struct Worker<'a> {
     cancelled: &'a AtomicBool,
     watchdog: mpsc::Sender<(&'static str, Instant)>,
     clock: Clock,
+    /// Bind's prepared roots, for a leaf plan that waits for them
+    /// ([`ROOTS_FROM_BIND`]).
+    bind_roots: BindRoots,
+}
+
+/// The prepared roots Bind carries, set once Bind is checked, or the reason
+/// none will come; read by a leaf plan that waits for them
+/// ([`ROOTS_FROM_BIND`]).
+#[derive(Default)]
+struct BindRoots {
+    state: Mutex<Option<Result<Vec<PreparedRoots>, String>>>,
+    changed: std::sync::Condvar,
+}
+
+impl BindRoots {
+    fn set(&self, roots: Result<Vec<PreparedRoots>, String>) {
+        self.state.lock().unwrap().get_or_insert(roots);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, deadline: Instant) -> Result<Vec<PreparedRoots>, String> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(roots) = state.as_ref() {
+                return roots.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("Bind's prepared roots did not come in time".into());
+            }
+            state = self.changed.wait_timeout(state, left).unwrap().0;
+        }
+    }
+}
+
+/// Fails a wait on Bind's roots ([`BindRoots`]) when the openings end without
+/// a checked Bind.
+struct BindRootsOnDrop<'a>(&'a BindRoots);
+
+impl Drop for BindRootsOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .set(Err("the openings ended before a checked Bind".into()));
+    }
 }
 
 impl Worker<'_> {
@@ -3528,7 +3597,7 @@ impl Worker<'_> {
         (elf, opts, format): (&[u8], &ProofOptions, &BlockFormat),
         owners: &[usize],
         statement: BlockStatement<'_>,
-        roots: Option<&[PreparedRoots]>,
+        roots: crate::lfm::whir_block::PreparedRootsFrom<'_>,
     ) -> Result<(WhirBlockPlan, usize), Error> {
         let (map, owners) = LeafMap::from_owners(owners, self.machines).map_err(fail)?;
         let leaf = owners
@@ -3538,8 +3607,9 @@ impl Worker<'_> {
         let map = map
             .as_ref()
             .ok_or_else(|| fail("single active leaf must be terminal"))?;
-        let plan = cluster_levels::cluster_plan(elf, opts, format, statement, roots, Some(map))
-            .map_err(fail)?;
+        let plan =
+            cluster_levels::cluster_plan_from(elf, opts, format, statement, roots, Some(map))
+                .map_err(fail)?;
         mark_plan_done(self.clock);
         Ok((plan, leaf))
     }
@@ -3703,6 +3773,7 @@ impl Worker<'_> {
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
         assigned_leaf: Option<Assigned<'_>>,
     ) -> Result<(), Error> {
+        let _bind_roots = BindRootsOnDrop(&self.bind_roots);
         let mut at = 0;
         let starts: Vec<_> = groups
             .iter()
@@ -3745,6 +3816,14 @@ impl Worker<'_> {
             return Err(fail("invalid sealed plan"));
         }
         self.clock.mark("seal-checked");
+        self.bind_roots.set(Ok(bind
+            .plan
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| !group.prepared_roots.is_empty())
+            .map(|(index, group)| (index, group.prepared_roots.clone()))
+            .collect()));
         #[cfg(test)]
         fault_pause("bind");
         let has_leaf = level_inputs.is_some() && !private.is_empty();
@@ -3891,7 +3970,12 @@ impl Worker<'_> {
                 .filter(|(_, group)| !group.prepared_roots.is_empty())
                 .map(|(index, group)| (index, group.prepared_roots.clone()))
                 .collect();
-            self.leaf_plan((elf, opts, format), &plan.owners, statement, Some(&roots))
+            self.leaf_plan(
+                (elf, opts, format),
+                &plan.owners,
+                statement,
+                crate::lfm::whir_block::PreparedRootsFrom::Given(&roots),
+            )
         };
         if has_leaf {
             let (plan, leaf, pre, arena) = range_leaf_inputs(
@@ -4541,6 +4625,7 @@ fn serve_attempt(
                 cancelled,
                 watchdog,
                 clock,
+                bind_roots: BindRoots::default(),
             };
             let trace_seed = start.trace_seed;
             #[cfg(test)]
@@ -6070,6 +6155,7 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     // Read here, where the forwarded settings are installed.
     let settings = witness_settings();
     let chain_at_assign = worker.range_levels && setting(CHAIN_AT_ASSIGN).as_deref() == Some("1");
+    let roots_from_bind = worker.range_levels && setting(ROOTS_FROM_BIND).as_deref() == Some("1");
     // Set when this thread fails while Assign is still awaited beside it.
     let abandon = AtomicBool::new(false);
     let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
@@ -6153,17 +6239,31 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     std::thread::scope(|scope| {
         // The leaf's chain, from Assign's leaf statement, for a worker that
         // owns a group.
-        let start_chain =
-            |leaf_statement: Option<OwnedBlockStatement>, owners: Vec<usize>, owns: bool| {
-                #[cfg(test)]
-                let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
-                leaf_statement.filter(|_| owns).map(|statement| {
-                    let view = statement.clone();
-                    spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
-                        worker.leaf_plan((elf, opts, format), &owners, view.view(), None)
-                    })
+        let start_chain = |leaf_statement: Option<OwnedBlockStatement>,
+                           owners: Vec<usize>,
+                           owns: bool| {
+            #[cfg(test)]
+            let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
+            leaf_statement.filter(|_| owns).map(|statement| {
+                let view = statement.clone();
+                spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
+                    use crate::lfm::whir_block::PreparedRootsFrom;
+                    // [`ROOTS_FROM_BIND`]: the plan waits for Bind's
+                    // roots where it needs them.
+                    let from_bind = || {
+                        let roots = worker.bind_roots.wait(worker.commit_deadline + worker.open);
+                        clock.mark("leaf-plan-roots-from-bind");
+                        roots
+                    };
+                    let roots = if roots_from_bind {
+                        PreparedRootsFrom::Later(&from_bind)
+                    } else {
+                        PreparedRootsFrom::Commit
+                    };
+                    worker.leaf_plan((elf, opts, format), &owners, view.view(), roots)
                 })
-            };
+            })
+        };
         let (sent, (plan, indices, config, groups, assigned_leaf)) = if chain_at_assign {
             // [`CHAIN_AT_ASSIGN`]: Assign read and the leaf's chain started
             // as Assign arrives, beside the final commits and receipts.

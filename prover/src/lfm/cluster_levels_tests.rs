@@ -2900,6 +2900,58 @@ mod tcp {
         );
     }
 
+    /// ★ `LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND=1` (set by the caller, for both
+    /// processes): the worker's leaf plan takes the prepared roots from Bind
+    /// instead of committing the stacks itself, and the file is the
+    /// reference's. Then the coordinator seals a prepared root one bit off its
+    /// stack's: the worker no longer recomputes the root, and no accepted
+    /// cluster file comes out of that attempt.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn roots_from_bind_tcp_matches_one_process_reference_and_refuses_a_wrong_root() {
+        use crate::block_whir::cluster_tcp::{WRONG_PREPARED_ROOT, local_fallbacks};
+        use std::sync::atomic::Ordering;
+        assert!(
+            knob("LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND"),
+            "run with the word on"
+        );
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        let actual = proof(&[2], None).unwrap();
+        assert_eq!(actual.file, expected.file);
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        assert!(log.contains(" leaf-plan-roots-from-bind "), "{log}");
+
+        let fallbacks = local_fallbacks();
+        let errors = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
+        WRONG_PREPARED_ROOT.store(true, Ordering::Relaxed);
+        // A fault name the worker does not know: a worker that refuses may
+        // exit with its error.
+        let result = std::panic::catch_unwind(|| proof_with(&[2], Some("coordinator-root"), true));
+        WRONG_PREPARED_ROOT.store(false, Ordering::Relaxed);
+        let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let errors = FALLBACK_ERRORS.with(|all| all.borrow()[errors..].to_vec());
+        eprintln!(
+            "WRONG ROOT: result {:?} · fallbacks {errors:?}",
+            result.as_ref().err()
+        );
+        // The coordinator's own leaf proves its prepared group's openings
+        // against the root it sealed: its execution fails (the leaf
+        // program's assert, a division by zero), the attempt falls back, and
+        // the accepted file is the local reference's.
+        let file = result.expect("the local fallback is accepted");
+        assert_eq!(
+            local_fallbacks(),
+            fallbacks + 1,
+            "accepted without a fallback"
+        );
+        assert!(
+            errors.len() == 1 && errors[0].contains("DivByZero"),
+            "{errors:?}"
+        );
+        assert_eq!(file.file, expected.file);
+    }
+
     /// `windows auto`, the worker's count pass held back (`slow-pass`): the
     /// worker runs window 0 before the pass has any bound (every first cut
     /// is at least 1) and waits for the cut only from window 1; the file is

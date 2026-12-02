@@ -1042,7 +1042,7 @@ impl WhirBlockPlan {
             statement,
             num_leaves,
             fan_in,
-            prepared_roots,
+            prepared_roots.into(),
             leaf_cap,
             measure,
             share_inverse,
@@ -1103,6 +1103,33 @@ impl WhirBlockPlan {
         share_inverse: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
+        Self::derive_blake3_with_share_from(
+            elf_bytes,
+            proof_options,
+            format,
+            statement,
+            num_leaves,
+            prepared_roots.into(),
+            measure,
+            share_inverse,
+            cap_mux,
+        )
+    }
+
+    /// [`Self::derive_blake3_with_share`], its prepared roots from
+    /// `prepared_roots` ([`PreparedRootsFrom`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derive_blake3_with_share_from(
+        elf_bytes: &[u8],
+        proof_options: &crate::ProofOptions,
+        format: &BlockFormat,
+        statement: BlockStatement<'_>,
+        num_leaves: usize,
+        prepared_roots: PreparedRootsFrom<'_>,
+        measure: bool,
+        share_inverse: bool,
+        cap_mux: Option<super::merkle_cap::CapMux>,
+    ) -> Result<Self, String> {
         if format.zf.base != stark::proof::options::BaseFormat::B3_WHIR {
             return Err(format!(
                 "a BLAKE3 plan is over the 7-round BLAKE3 base, not {:?}",
@@ -1140,7 +1167,7 @@ impl WhirBlockPlan {
         statement: BlockStatement<'_>,
         num_leaves: Option<usize>,
         fan_in: usize,
-        prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
+        prepared_roots: PreparedRootsFrom<'_>,
         leaf_cap: usize,
         measure: bool,
         share_inverse: bool,
@@ -1199,6 +1226,17 @@ impl WhirBlockPlan {
         let config = &frame.config;
         let stacks = group_stacks(columns, statement.groups)
             .map_err(|e| format!("prepared stacks: {e:?}"))?;
+        // Roots that come later are asked for only now, after the frame, the
+        // local plan and the stacks' layout.
+        let later;
+        let prepared_roots = match prepared_roots {
+            PreparedRootsFrom::Commit => None,
+            PreparedRootsFrom::Given(roots) => Some(roots),
+            PreparedRootsFrom::Later(take) => {
+                later = take()?;
+                Some(later.as_slice())
+            }
+        };
         if let Some(roots) = prepared_roots
             && roots
                 .iter()
@@ -4941,6 +4979,25 @@ pub(crate) fn push_chains(
         }
     }
     Ok(())
+}
+
+/// Where a plan's prepared roots come from.
+#[derive(Clone, Copy)]
+pub(crate) enum PreparedRootsFrom<'a> {
+    /// Committed by the derivation itself, on the host ([`commit_prepared`]).
+    Commit,
+    /// The prover's own.
+    Given(&'a [(usize, Vec<Commitment>)]),
+    /// Asked for once the prepared stacks are laid out, after the frame and
+    /// the local lookups' plan: a cluster worker's leaf plan, whose roots come
+    /// with Bind.
+    Later(&'a (dyn Fn() -> Result<Vec<(usize, Vec<Commitment>)>, String> + Sync)),
+}
+
+impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> {
+    fn from(roots: Option<&'a [(usize, Vec<Commitment>)]>) -> Self {
+        roots.map_or(Self::Commit, Self::Given)
+    }
 }
 
 /// A prepared stack's roots, committed under the base's hash.
