@@ -156,9 +156,22 @@ pub(super) const CHAIN_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN";
 /// plan derived from Assign takes the prepared roots from Bind, once its
 /// frame, local lookups' plan and prepared stacks' layout are made, instead of
 /// committing the prepared stacks itself on its host. The worker then no
-/// longer recomputes the roots it compared with Bind's; the file check
-/// derives them itself (`cluster_levels::derive_join`, roots `None`). A change
-/// for the whole-cluster review.
+/// longer recomputes the roots it compared with Bind's. What still checks
+/// them, and what each check is:
+/// 1. The worker's Bind check that the sealed groups' prepared roots are the
+///    sealed plan's derived roots (`invalid sealed plan`): both lists come from
+///    the same Bind frame, so it is the seal's internal consistency only, not
+///    a check of any root against the ELF
+///    (`a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused`).
+/// 2. The coordinator's own leaf proves its prepared groups' openings against
+///    the roots it sealed (every prepared group is the coordinator's): a wrong
+///    sealed root fails that leaf, and the attempt, before publication, unless
+///    the coordinator's prepared tree is itself wrong.
+/// 3. The file check derives the roots itself on the host
+///    (`cluster_levels::derive_join`, roots `None`): the one check that binds
+///    them, and the one acceptance rests on.
+///
+/// A change for the whole-cluster review.
 pub(super) const ROOTS_FROM_BIND: &str = "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND";
 /// Opt-in (`=1`, the coordinator's; range levels under `windows auto` or
 /// `windows staged`): a block of at most [`super::cut::ALONE_BELOW`] windows
@@ -3449,9 +3462,13 @@ pub(super) fn counts_frame(
 }
 
 /// A digest of a range's counts: what a worker that sent its counts at its
-/// finish compares its final counts with. Over the non-zero BITWISE entries
-/// with their indices (the histogram is mostly zero), each list behind its
-/// length, so two different counts never share an encoding.
+/// finish compares its final counts with. Over the BITWISE histogram's
+/// length, then the number of its non-zero entries and each of them with its
+/// index (the histogram is mostly zero), then the DECODE list behind its
+/// length, then the KECCAK_RC and SHA-256 counts: every list behind its own
+/// length and every field of one width, so two different counts never share
+/// an encoding. It stays inside the worker (taken when the counts go out at
+/// the finish, compared at the range's end): no frame or file carries it.
 pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
     let mut digest = Blake3Std::new();
     let mut buffer = Vec::with_capacity(1 << 16);
@@ -3462,6 +3479,8 @@ pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
         }
     };
     buffer.extend_from_slice(&(counts.bitwise.len() as u64).to_le_bytes());
+    let pairs = counts.bitwise.iter().filter(|&&count| count != 0).count();
+    buffer.extend_from_slice(&(pairs as u64).to_le_bytes());
     for (index, &count) in counts.bitwise.iter().enumerate() {
         if count != 0 {
             buffer.extend_from_slice(&(index as u64).to_le_bytes());

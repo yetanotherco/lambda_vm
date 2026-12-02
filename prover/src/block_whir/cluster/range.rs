@@ -3087,6 +3087,30 @@ mod tests {
         }
     }
 
+    /// The counts' digest takes each list behind its own length: BITWISE
+    /// `[0, 5]` with no DECODE row, and BITWISE `[0, 0]` with the DECODE row 5
+    /// of count 0, wrote the same bytes while the BITWISE pairs had no count
+    /// before them (the pair `(1, 5)` read as the DECODE list's length 1 and
+    /// row 5, the DECODE length 0 as its count); the pairs' count tells them
+    /// apart, and equal counts keep one digest.
+    ///
+    /// Mutation: the pairs' count left out.
+    #[test]
+    fn the_counts_digest_counts_the_bitwise_pairs() {
+        let counts = |bitwise: Vec<u64>, decode: Vec<(usize, u64)>| Counts {
+            bitwise,
+            decode,
+            keccak: 3,
+            sha256: 4,
+        };
+        let digest = |counts: &Counts| tcp::counts_digest(counts).unwrap();
+        let pair = counts(vec![0, 5], Vec::new());
+        let row = counts(vec![0, 0], vec![(5, 0)]);
+        assert_ne!(digest(&pair), digest(&row));
+        assert_eq!(digest(&pair), digest(&counts(vec![0, 5], Vec::new())));
+        assert_eq!(digest(&row), digest(&counts(vec![0, 0], vec![(5, 0)])));
+    }
+
     #[test]
     fn cluster_compact_counts_preserve_dense_merge() {
         use crate::tables::bitwise::BitwiseHistogram;
