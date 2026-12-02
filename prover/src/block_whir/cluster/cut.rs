@@ -27,6 +27,37 @@ const ECSM: u64 = u64::MAX - 10;
 const ECREC: u64 = u64::MAX - 11;
 const DMA_MEMCPY: u64 = u64::MAX - 29;
 
+/// The call classes whose tables the word memory format builds beside their
+/// cycles: SHA-256 compressions, 256-bit arithmetic (multiply/add/subtract
+/// mod, wide multiply-add, division) and the field calls (BLS12-381's and
+/// BN254's base fields and quadratic extensions). Counted by the pass as
+/// every call numbered from `u64::MAX - 31` up.
+const SHA256: u64 = executor::vm::instruction::execution::SHA256_SYSCALL_NUMBER;
+const ARITH256: [u64; 3] = [
+    executor::arith::ARITH256_SYSCALL_NUMBER,
+    executor::arith::ARITH256_WIDE_SYSCALL_NUMBER,
+    executor::arith::ARITH256_DIV_SYSCALL_NUMBER,
+];
+const FIELD: [u64; 4] = [
+    executor::fp381::FP381_SYSCALL_NUMBER,
+    executor::fp381::FP2_381_SYSCALL_NUMBER,
+    executor::fp381::FP254_SYSCALL_NUMBER,
+    executor::fp381::FP2_254_SYSCALL_NUMBER,
+];
+
+/// A window's calls of each class [`SHA256`], [`ARITH256`], [`FIELD`].
+fn sha256_calls(calls: &EcallCounts) -> u64 {
+    calls.of(SHA256)
+}
+
+fn arith256_calls(calls: &EcallCounts) -> u64 {
+    ARITH256.iter().map(|&n| calls.of(n)).sum()
+}
+
+fn field_calls(calls: &EcallCounts) -> u64 {
+    FIELD.iter().map(|&n| calls.of(n)).sum()
+}
+
 /// The cost model, in microseconds of a machine's time after Bind (its
 /// openings and its leaf), one row a term. Re-fit them from a read-out's
 /// cut sweep: [`Weights::FITTED`] names the jobs they come from.
@@ -44,6 +75,12 @@ pub(super) struct Weights {
     pub ecsm: u64,
     /// One copy-accelerator call.
     pub memcpy: u64,
+    /// One SHA-256 compression.
+    pub sha256: u64,
+    /// One 256-bit arithmetic call.
+    pub arith256: u64,
+    /// One field call.
+    pub field: u64,
     /// A worker's fixed term: its leaf's transfer to the coordinator.
     pub worker: u64,
     /// The coordinator's fixed term: the global tables' groups and the
@@ -80,6 +117,10 @@ impl Weights {
         ecrec: 1_000,
         ecsm: 0,
         memcpy: 0,
+        // Not fitted: the blocks above make none of these calls.
+        sha256: 0,
+        arith256: 0,
+        field: 0,
         worker: 450_000,
         coordinator: 419_000,
         prefix: 0,
@@ -108,6 +149,9 @@ impl Counts {
             + w.ecrec * calls.of(ECREC)
             + w.ecsm * calls.of(ECSM)
             + w.memcpy * calls.of(DMA_MEMCPY)
+            + w.sha256 * sha256_calls(calls)
+            + w.arith256 * arith256_calls(calls)
+            + w.field * field_calls(calls)
     }
 
     fn total(&self, f: impl Fn(&EcallCounts) -> u64) -> u64 {
@@ -323,6 +367,9 @@ pub(crate) struct Form {
     pub ecrec: u64,
     pub ecsm: u64,
     pub memcpy: u64,
+    pub sha256: u64,
+    pub arith256: u64,
+    pub field: u64,
 }
 
 impl Form {
@@ -335,6 +382,9 @@ impl Form {
             + self.ecrec * calls.of(ECREC)
             + self.ecsm * calls.of(ECSM)
             + self.memcpy * calls.of(DMA_MEMCPY)
+            + self.sha256 * sha256_calls(calls)
+            + self.arith256 * arith256_calls(calls)
+            + self.field * field_calls(calls)
     }
 
     /// The running sums of each window's share: `sums[c]` over windows
@@ -444,6 +494,9 @@ impl Terms {
             ecrec: term("ecrec", Some(0))?,
             ecsm: term("ecsm", Some(0))?,
             memcpy: term("memcpy", Some(0))?,
+            sha256: term("sha256", Some(0))?,
+            arith256: term("arith256", Some(0))?,
+            field: term("field", Some(0))?,
         })
     }
 }
@@ -564,7 +617,8 @@ impl Staged {
     /// `globals`, `coordinator_tail`, `worker_tail`, `leaf_flight`, and for
     /// each form (`worker_before`, `coordinator_before`, `worker_after`,
     /// `coordinator_after`) `<form>.fixed` and `<form>.window`, with
-    /// `<form>.keccak`, `.keccak256`, `.ecrec`, `.ecsm`, `.memcpy` 0 when
+    /// `<form>.keccak`, `.keccak256`, `.ecrec`, `.ecsm`, `.memcpy`,
+    /// `.sha256`, `.arith256`, `.field` 0 when
     /// left out. An unknown key, a repeated one or a missing one refuses the
     /// file. (A line format: the prover carries no JSON reader.)
     pub(crate) fn from_text(text: &str) -> Result<Self, String> {
@@ -624,6 +678,9 @@ impl Staged {
                 ("ecrec", f.ecrec),
                 ("ecsm", f.ecsm),
                 ("memcpy", f.memcpy),
+                ("sha256", f.sha256),
+                ("arith256", f.arith256),
+                ("field", f.field),
             ] {
                 out.push_str(&format!("{name}.{term} {v}\n"));
             }
@@ -1237,7 +1294,7 @@ pub(super) fn place_late(
 /// The log line a read-out compares with a sweep's best cut.
 pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64, weights: &str) -> String {
     format!(
-        "BLOCK CLUSTER CUT: windows {} · cycles {} · keccak {} · keccak256 {} · ecrec {} · ecsm {} · memcpy {} · other ecalls {} · cut {:?} · modelled time a machine {:?} ms (workers first) · pass {seconds:.3}s · weights {weights}",
+        "BLOCK CLUSTER CUT: windows {} · cycles {} · keccak {} · keccak256 {} · ecrec {} · ecsm {} · memcpy {} · sha256 {} · arith256 {} · field {} · other ecalls {} · cut {:?} · modelled time a machine {:?} ms (workers first) · pass {seconds:.3}s · weights {weights}",
         counts.windows(),
         counts.cycles.iter().sum::<u64>(),
         counts.total(|c| c.of(KECCAK)),
@@ -1245,6 +1302,9 @@ pub(super) fn describe(counts: &Counts, placed: &Placed, seconds: f64, weights: 
         counts.total(|c| c.of(ECREC)),
         counts.total(|c| c.of(ECSM)),
         counts.total(|c| c.of(DMA_MEMCPY)),
+        counts.total(sha256_calls),
+        counts.total(arith256_calls),
+        counts.total(field_calls),
         counts.total(|c| c.other),
         placed.cuts,
         placed.times.iter().map(|&t| t / 1000).collect::<Vec<_>>(),
@@ -1303,6 +1363,61 @@ mod tests {
         // 10 windows at 201 each against 101: the worker's first 10 cost
         // 2010, so it takes 5 windows fewer than half.
         assert_eq!(place(&counts, 1, 1 << 20, &w).cuts, vec![45]);
+    }
+
+    /// The word memory format's call classes weigh in the cut, each call of
+    /// a class by its class's weight: the 256-bit arithmetic calls' three
+    /// numbers and the field calls' four each count as their class.
+    ///
+    /// Mutation: a class's numbers dropped from its sum (one arithmetic or
+    /// field number left out).
+    #[test]
+    fn the_word_formats_calls_move_the_cut_by_their_class() {
+        let w = Weights {
+            window: 100,
+            worker: 0,
+            coordinator: 0,
+            ..Weights::FITTED
+        };
+        for (class, numbers) in [
+            ("sha256", &[SHA256][..]),
+            ("arith256", &ARITH256[..]),
+            ("field", &FIELD[..]),
+        ] {
+            let w = Weights {
+                sha256: if class == "sha256" { 25 } else { 0 },
+                arith256: if class == "arith256" { 25 } else { 0 },
+                field: if class == "field" { 25 } else { 0 },
+                ..w
+            };
+            for &number in numbers {
+                let mut counts = flat(100, 1 << 20);
+                for calls in &mut counts.calls[..10] {
+                    for _ in 0..4 {
+                        bump(calls, number);
+                    }
+                }
+                // As two signature recoveries at 50 a window: 5 windows
+                // fewer than half.
+                assert_eq!(
+                    place(&counts, 1, 1 << 20, &w).cuts,
+                    vec![45],
+                    "{class} call {}",
+                    u64::MAX - number
+                );
+            }
+        }
+        // The cut line names each class's calls.
+        let mut counts = flat(4, 1 << 20);
+        bump(&mut counts.calls[0], SHA256);
+        bump(&mut counts.calls[1], ARITH256[2]);
+        bump(&mut counts.calls[2], FIELD[3]);
+        bump(&mut counts.calls[2], FIELD[0]);
+        let line = describe(&counts, &place(&counts, 1, 1 << 20, &w), 0.0, "w");
+        assert!(
+            line.contains("· sha256 1 · arith256 1 · field 2 · other ecalls 0 ·"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1693,6 +1808,12 @@ mod tests {
             "",
         );
         assert_eq!(Staged::from_text(&lean).unwrap().worker_before.ecrec, 0);
+        // The word format's call classes read back, each per form.
+        let mut called = m.clone();
+        called.worker_before.sha256 = 7;
+        called.coordinator_after.arith256 = 11;
+        called.worker_after.field = 13;
+        assert_eq!(Staged::from_text(&called.to_text()).unwrap(), called);
     }
 
     /// The pass over a test program, twice: the same counts both times, its
@@ -1731,13 +1852,16 @@ mod tests {
             for i in 0..counts.windows() {
                 let c = &counts.calls[i];
                 println!(
-                    "CUT WINDOW {block} {i} cycles={} keccak={} keccak256={} ecrec={} ecsm={} memcpy={} other={}",
+                    "CUT WINDOW {block} {i} cycles={} keccak={} keccak256={} ecrec={} ecsm={} memcpy={} sha256={} arith256={} field={} other={}",
                     counts.cycles[i],
                     c.of(KECCAK),
                     c.of(KECCAK256),
                     c.of(ECREC),
                     c.of(ECSM),
                     c.of(DMA_MEMCPY),
+                    sha256_calls(c),
+                    arith256_calls(c),
+                    field_calls(c),
                     c.other
                 );
             }
