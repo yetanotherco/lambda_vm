@@ -4200,6 +4200,10 @@ fn prove_traces_under<H: WhirHash>(
             }
             packed.map_err(|e| format!("{name}: {e}"))
         };
+        // Only the chips' records count as records held ([`chip_records`]);
+        // another table held as records (level 1's lean tables) counts in
+        // neither stamp.
+        let chip_records = matches!(table, TableIn::Records(_));
         let committed = match table {
             TableIn::Wide(trace) if pack_chips_narrow => CommittedTable::from_narrow(
                 layout,
@@ -4241,12 +4245,14 @@ fn prove_traces_under<H: WhirHash>(
         };
         let committed = committed.map_err(|e| format!("{name}: {e:?}"))?;
         let held = match committed.records() {
-            Some(records) => (Some((rows * cols, records.bytes())), 0),
+            Some(records) => (chip_records.then(|| (rows * cols, records.bytes())), None),
             None => (
                 None,
-                committed
-                    .compact_bytes()
-                    .unwrap_or(rows * cols * size_of::<FieldElement<F>>()),
+                Some(
+                    committed
+                        .compact_bytes()
+                        .unwrap_or(rows * cols * size_of::<FieldElement<F>>()),
+                ),
             ),
         };
         Ok((
@@ -4292,9 +4298,10 @@ fn prove_traces_under<H: WhirHash>(
             records_held.0 += 1;
             records_held.1 += cells;
             records_held.2 += bytes;
-        } else {
+        }
+        if let Some(bytes) = host_bytes {
             host.0 += 1;
-            host.1 += host_bytes;
+            host.1 += bytes;
         }
     }
     parts[5] -= narrow.0;
