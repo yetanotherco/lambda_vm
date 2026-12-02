@@ -2201,8 +2201,9 @@ impl<'elf> UncheckedClusterFile<'elf> {
 }
 
 /// Check the shipment's encoded proof using the coordinator's own inputs.
-/// Range checks use host derivation by default and can opt into card
-/// derivation with `LAMBDA_VM_CLUSTER_CHECK_ON_CARD=1`.
+/// Range checks derive on the host, as the public verifier does; with
+/// [`CHECK_ON_CARD`] a derivation on the card runs first, which can refuse a
+/// file but never accept one by itself.
 pub fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
 ) -> Result<VerifiedClusterFile, String> {
@@ -2231,6 +2232,36 @@ pub fn check_shipment(
     })
 }
 
+/// The coordinator's word (`=1`) for its own check of a range file: the
+/// file's programs are first derived on its card (`on_host` false), and only
+/// if that check accepts, on the host, as the public verifier derives them
+/// ([`verify_cluster_block_levels_file`]). The card's derivation can refuse a
+/// file, never accept one by itself: a card fault shared by the prover and
+/// the check cannot make the coordinator accept a file the public verifier
+/// refuses.
+pub const CHECK_ON_CARD: &str = "LAMBDA_VM_CLUSTER_CHECK_ON_CARD";
+
+#[cfg(test)]
+thread_local! {
+    /// A test's switch: [`CHECK_ON_CARD`] on, and the card's check accepting
+    /// whatever it is given, the stand-in for a card fault the prover shares.
+    pub(crate) static CARD_CHECK_ACCEPTS_ALL: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// [`CHECK_ON_CARD`] in this process.
+fn check_on_card() -> bool {
+    #[cfg(test)]
+    if CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get) {
+        return true;
+    }
+    std::env::var(CHECK_ON_CARD).as_deref() == Ok("1")
+}
+
+/// The coordinator's check of a range file: the public verifier's derivation
+/// on the host (under the coordinator's map, which the file must carry),
+/// after the card's under [`CHECK_ON_CARD`]. Only the host's acceptance
+/// checks the file.
 fn check_shipment_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -2238,24 +2269,35 @@ fn check_shipment_file(
     file: &[u8],
 ) -> Result<(), String> {
     let family = WlfmFamily::B3;
-    let on_host = std::env::var("LAMBDA_VM_CLUSTER_CHECK_ON_CARD").as_deref() != Ok("1");
-    let start = Instant::now();
-    let derivation = check_cluster_file(
-        elf,
-        statement,
-        family,
-        LevelStop::DEFAULT,
-        LastLevel::pinned(family),
-        file,
-        FileCheck::Shipment { map, on_host },
-    )?;
-    let verify = start.elapsed() - derivation;
-    eprintln!(
-        "CLUSTER LEVELS FILE VERIFY derivation={:.6}s verify={:.6}s",
-        derivation.as_secs_f64(),
-        verify.as_secs_f64()
-    );
-    Ok(())
+    let check = |on_host: bool| -> Result<(), String> {
+        #[cfg(test)]
+        if !on_host && CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let derivation = check_cluster_file(
+            elf,
+            statement,
+            family,
+            LevelStop::DEFAULT,
+            LastLevel::pinned(family),
+            file,
+            FileCheck::Shipment { map, on_host },
+        )?;
+        let verify = start.elapsed() - derivation;
+        eprintln!(
+            "CLUSTER LEVELS FILE VERIFY{} derivation={:.6}s verify={:.6}s",
+            if on_host { "" } else { " ON CARD" },
+            derivation.as_secs_f64(),
+            verify.as_secs_f64()
+        );
+        Ok(())
+    };
+    if check_on_card() {
+        check(false).map_err(|e| format!("the check on the card: {e}"))?;
+    }
+    // ★ The host's derivation decides, with the card's check on or off.
+    check(true)
 }
 
 #[cfg(all(test, feature = "test-security"))]

@@ -873,6 +873,46 @@ fn a_file_is_refused_under_any_other_map() {
     assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
 }
 
+/// The two-leaf fixture's file with one byte of the join's proof flipped,
+/// halfway through the proof's bytes.
+fn join_file_with_a_flipped_proof_byte() -> Vec<u8> {
+    let mut file = join_file();
+    let body = crate::lfm::wire::encode_as(join_proof(), WireFormat::Dedup).unwrap();
+    assert!(file.ends_with(&body), "the proof's bytes end the file");
+    let at = file.len() - body.len() / 2;
+    file[at] ^= 1;
+    file
+}
+
+/// ★ [`CHECK_ON_CARD`]: the coordinator's check on its card can refuse a
+/// file, never accept one by itself. With a card check that accepts
+/// whatever it is given ([`CARD_CHECK_ACCEPTS_ALL`], the stand-in for a card
+/// fault the prover shares), the honest file is checked, and a file the
+/// public verifier refuses (one byte of the join's proof flipped) is refused
+/// by the host's derivation, which runs after the card's acceptance, with the
+/// public verifier's own reason.
+///
+/// Mutation: the host's check skipped once the card's accepts.
+#[test]
+fn a_card_check_that_accepts_never_checks_a_file_the_host_refuses() {
+    let f = fixture();
+    let file = join_file();
+    let flipped = join_file_with_a_flipped_proof_byte();
+    let refused = verify_cluster_block_levels_file(&f.elf, f.base.statement(), FAMILY, &flipped)
+        .expect_err("the public verifier refuses the flipped file");
+    let check = |file: &[u8]| check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), file);
+    CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(true));
+    let checked = (check(&file), check(&flipped));
+    CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(false));
+    checked
+        .0
+        .expect("the honest file, checked on the host after the card");
+    assert_eq!(
+        checked.1.expect_err("no file the host refuses is checked"),
+        refused
+    );
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "GPU tier: independently derives the two-leaf fixture twice"]
