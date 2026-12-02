@@ -12,6 +12,8 @@
 #   7. cross-posture proof rejection     (make test-cross-posture-cuda)
 #   8. fixed-seed proof identities      (make test-prover-identities-cuda)
 #   9. cluster ranges over TCP          (make test-cluster-cuda)
+#  10. multilinear device parity         (make test-multilinear-cuda)
+#  11. CLI, syscalls, and shipped binary builds
 #
 # Runs on the rented Vast box from the gpu-tests.yml merge-queue workflow. All groups
 # run even if one fails (so the log shows every failure); the script exits non-zero if ANY
@@ -159,6 +161,10 @@ run test-prover-comprehensive-cuda  # Group 6: production proofs and parameter p
 run test-cross-posture-cuda         # Group 7: production refusal of TEST proofs
 run test-prover-identities-cuda     # Group 8: deterministic proofs under the host and card levers
 run test-cluster-cuda               # Group 9: range ownership, faults, fallback, range levels
+CARGO_TARGET_DIR="$build_root/gpu-multilinear" run test-multilinear-cuda  # Group 10
+run test-cli                       # Group 11: host landing checks
+run test-syscalls
+run check-production-binaries
 
 if [ "$fail" -ne 0 ]; then
     log "FAILED — one or more GPU test groups failed"

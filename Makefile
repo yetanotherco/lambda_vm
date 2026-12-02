@@ -618,6 +618,15 @@ GPU_FAULT_CARGO = $(if $(GPU_CUDA_FAULT_TARGET_DIR),env CARGO_TARGET_DIR="$(GPU_
 test-math-cuda:
 	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
 
+.PHONY: test-multilinear-cuda test-cli
+# Byte comparisons need the same valid grinding nonce on the host and card paths.
+test-multilinear-cuda:
+	LAMBDA_VM_DETERMINISTIC_GRIND=1 $(GPU_TEST_TIMEOUT) cargo test --locked --release -p multilinear \
+	    --features parallel,cuda,test-faults --no-fail-fast -- --test-threads=1
+
+test-cli:
+	cargo test -p cli
+
 # Known-answer tests for the BLAKE3 device kernels, run on the HOST. No GPU, no
 # nvcc, no cargo — a couple of seconds.
 #

@@ -139,6 +139,9 @@ jobs:
         run: |
           cargo test --release -p executor --lib
 
+      - name: Run multilinear tests
+        run: cargo test --locked --release -p multilinear --features parallel,test-faults
+
       - name: Run ignored executor tests
         run: |
           cargo test --release -p executor test_ckzg -- --ignored
@@ -184,6 +187,9 @@ jobs:
         with:
           shared-key: "lambda-vm-cli-test"
           cache-all-crates: "true"
+
+      - name: Build the shipped binaries without test faults
+        run: make check-production-binaries
 
       - name: Run CLI tests
         run: cargo test -p cli
