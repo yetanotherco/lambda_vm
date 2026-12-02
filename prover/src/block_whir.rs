@@ -819,8 +819,8 @@ impl B3Rounds {
 /// for ([`BlockFormat::chain_config`]): no chain of a block is taller — a
 /// group stacks at its cap ([`multilinear::whir_chain::StackVars::WIDEST`]
 /// at most) or at its tallest table ([`BLOCK_MAX_TABLE_VARS`] at most, a
-/// verifier constant), whichever is taller — and a chain that were is refused
-/// by the chains themselves (`check_round_form_union`).
+/// verifier constant), whichever is taller. The leaf checks the height too,
+/// since a taller chain can have the same round count.
 pub const B3_ROUND_FORM_STACK_BOUND: usize = 27;
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= BLOCK_MAX_TABLE_VARS);
 const _: () = assert!(B3_ROUND_FORM_STACK_BOUND >= multilinear::whir_chain::StackVars::WIDEST);
@@ -1322,9 +1322,9 @@ impl BlockFormat {
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
         // round 0's among them, derived for the 128-bit target over ONE union
         // bound that reads no shape — the rounds of a chain over
-        // [`B3_ROUND_FORM_STACK_BOUND`] variables, which no chain of a block
-        // exceeds (the chains themselves refuse one that does,
-        // `check_round_form_union`). So the config's format, and the fold word
+        // [`B3_ROUND_FORM_STACK_BOUND`] variables. The frame and leaf cap the
+        // height, and the chain checks the round count. So the config's format
+        // and the fold word
         // every commit-time out-of-domain point absorbs, is the same whether
         // phase A builds it before the block's shapes are known or the
         // verifier builds it from the statement; and the chains'
