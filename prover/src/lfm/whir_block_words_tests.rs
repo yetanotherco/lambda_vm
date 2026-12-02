@@ -3650,8 +3650,9 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
     );
     // Re-bless with two builds (production and `test-security`) when the
     // program changes on purpose.
-    const PIN_PRODUCTION: &str = "3e9abfde1fb401b6fa028a3728e140eb01f816cf3c2676c1f408d1d9674bd553";
-    const PIN_TEST: &str = "3c94169730e6a07697cf3a78fe7e8b4025152965153514ee9992c5d7c063f75d";
+    // Last moved by ECREC's `IS_BIT(Z0)` (its 1155th constraint), both builds.
+    const PIN_PRODUCTION: &str = "b37c2b06a1bdfb1c8f0ecb2649256869b8818e8cae0e0a8fc6f6d0526b7a8dd9";
+    const PIN_TEST: &str = "7bd9b75f86f8a88dd063d4c353ccbe577bb866e44dafa128895dcd9ed59804d1";
     let pin = if crate::security_posture::TEST_POSTURE {
         PIN_TEST
     } else {

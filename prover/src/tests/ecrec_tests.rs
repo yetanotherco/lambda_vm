@@ -115,10 +115,12 @@ fn set_bytes(main: &mut [FE], col: usize, bytes: &[u8]) {
 /// 1151 → 1153: `INF` a bit, and only on a computed row without `Z0`.
 /// 1153 → 1154: `NQR·(1 − MU + OK)`, so the status is 0, 1 or 2 and a padding
 /// row holds `NQR = 0`.
+/// 1154 → 1155: `IS_BIT(Z0)`, so the chain weights `OK − Z0` and
+/// `OK − Z0 − INF` are 0 or 1 by the row itself.
 #[test]
 fn constraint_count() {
     assert_eq!(EcrecConstraints.meta().len(), NUM_CONSTRAINTS);
-    assert_eq!(NUM_CONSTRAINTS, 1154);
+    assert_eq!(NUM_CONSTRAINTS, 1155);
 }
 
 /// Every constraint holds on a table of computed rows, bailed rows and padding,
@@ -1121,6 +1123,39 @@ fn z0_claimed_on_a_nonzero_hash_is_refused_by_the_lookup() {
     assert!(value != 0 && answer == 1, "({value}, {answer})");
 }
 
+/// ★ `Z0 = 2` on a computed row (a nonzero hash and its chord), with the key
+/// set to `B` and the inverse witness negated (`Σ d·DINV = OK − Z0 − DBL − INF
+/// = −1`): every other constraint holds, and the weight `OK − Z0` of the first
+/// chain and `OK − Z0 − INF` of the finishing request are −1, so the row would
+/// take back the messages its chain sends. Only `IS_BIT(Z0)` refuses the row,
+/// in ECREC and in ECREC_W; before it, only the `Zero` lookup (`u1`'s sum with
+/// the answer 2, no row of that table) did.
+#[test]
+fn a_z0_of_two_is_refused_only_by_its_bit() {
+    let (sig, msg, par, ..) = vectors()[0];
+    let (mut main, w) = computed(&sig, &msg, par);
+    assert!(w.ok && !w.z0, "a computed row on a nonzero hash");
+    main[cols::Z0] = FE::from(2u64);
+    for c in 0..8 {
+        main[cols::DINV + c] = -main[cols::DINV + c];
+    }
+    set_coord(&mut main, cols::XQ, cols::XQ_SUB_P, &w.x_b);
+    set_coord(&mut main, cols::YQ, cols::YQ_SUB_P, &w.y_b);
+    assert_eq!(failing(main.clone()), vec![Z0_BIT]);
+    let sent = crate::tables::ecrec::bus_interactions()
+        .iter()
+        .filter(|bi| chain_or_finish(&bi.multiplicity))
+        .map(|bi| bi.multiplicity.evaluate_with(|c| main[c]))
+        .collect::<Vec<FE>>();
+    assert_eq!(sent, vec![-FE::one(); 5], "the chain's weights");
+    let (value, answer) = u1_zero_lookup(&main);
+    assert!(value != 0 && answer == 2, "({value}, {answer})");
+    let mut word = main;
+    word.push(FE::zero());
+    assert_eq!(word.len(), crate::tables::ecrec_w::cols::NUM_COLUMNS);
+    assert_eq!(word_failing(word), vec![Z0_BIT], "ECREC_W");
+}
+
 /// `Z0` denied on a zero hash: the row then needs a chord, so `xA` is given a
 /// value other than `xB` with its inverse; every ECREC constraint holds. The
 /// `Zero` lookup sends `(0, 0)`, no row of the table: the lookup refuses it.
@@ -1321,6 +1356,8 @@ const INF_GATE: usize = 1152;
 /// `NQR·(1 − MU + OK)`: `NQR` only on a written row that did not compute the
 /// key.
 const NQR_GATE: usize = 1153;
+/// `IS_BIT(Z0)`.
+const Z0_BIT: usize = 1154;
 /// The X2 and Yr relations' carry constraints (65 each, after W, U1 and U2).
 const CURVE_RELATIONS: std::ops::Range<usize> = 712..842;
 

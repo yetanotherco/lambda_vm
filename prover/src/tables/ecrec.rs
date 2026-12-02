@@ -1399,10 +1399,14 @@ pub enum Relation {
 ///   1151      : IS_BIT(INF)
 ///   1152      : INF·(1 − OK + Z0)
 ///   1153      : NQR·(1 − MU + OK)
+///   1154      : IS_BIT(Z0)
 ///
-/// `Z0` and `DBL` are bits without a constraint of their own. On a computed
-/// row `Z0` is what the `Zero` lookup of `u1`'s bytes returns, and
-/// `Z0·(1 − OK)` makes it zero elsewhere. `INF` is a bit (1151) and is 1 only
+/// `Z0` is a bit (1154). On a computed row it is what the `Zero` lookup of
+/// `u1`'s bytes returns, and `Z0·(1 − OK)` makes it zero elsewhere; the bit
+/// rule makes the two chain weights `OK − Z0` and `OK − Z0 − INF` 0 or 1 by
+/// the row's own constraints, not only through that lookup's answers, so
+/// rows of several ECREC tables are rows of one by their constraints alone.
+/// `DBL` is a bit without a constraint of its own. `INF` is a bit (1151) and is 1 only
 /// on a computed row without `Z0` (1152: `OK` is a bit and `Z0` is zero off a
 /// computed row). A nonzero `DBL` forces `xA = xB`, so the inverse witness
 /// sums to zero and 916 makes `DBL = OK − Z0 − INF`; under `INF` that is 0, so
@@ -1413,7 +1417,7 @@ pub enum Relation {
 #[derive(Clone, Copy)]
 pub struct EcrecConstraints;
 
-pub const NUM_CONSTRAINTS: usize = 1154;
+pub const NUM_CONSTRAINTS: usize = 1155;
 
 type Gl = GoldilocksField;
 type Ext = GoldilocksExtension;
@@ -1725,6 +1729,14 @@ impl ConstraintSet<Gl, Ext> for EcrecConstraints {
         // `MU − OK + NQR + 2·INF` is 0, 1 or 2), and a padding row holds
         // `NQR = 0` (no curve relations, no lookups, status 0).
         let e = main(b, cols::NQR) * (b.one() - main(b, cols::MU) + main(b, cols::OK));
+        emit(b, e);
+
+        // `Z0` is a bit by the row itself. The weights `OK − Z0` (the first
+        // chain) and `OK − Z0 − INF` (the finishing request) are then 0 or 1
+        // without the `Zero` lookup's answer: `Z0 = 2` on a computed row would
+        // otherwise send the first chain at −1, refused only by that lookup.
+        let z0 = main(b, cols::Z0);
+        let e = z0.clone() * (b.one() - z0);
         emit(b, e);
 
         debug_assert_eq!(idx, NUM_CONSTRAINTS);
