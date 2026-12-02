@@ -598,15 +598,17 @@ fn note_encode_declined(levels: usize) {
 
 /// Whether [`open_on_device`] declines as a card that will not take the
 /// opening would, so a test can reach factors built on the host and KEPT there
-/// over a device codeword: [`force_shared_open_declined`] alone sends the
+/// over a device codeword: `force_shared_open_declined` alone sends the
 /// opening to the host's tables, which [`open_on_device`] then uploads.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static DEVICE_OPEN_DECLINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Makes [`open_on_device`] decline while `on`. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_device_open_declined(on: bool) {
     DEVICE_OPEN_DECLINED.store(on, Ordering::Relaxed);
 }
@@ -665,33 +667,31 @@ pub fn shift_claim_tiled_batches() -> u64 {
 /// `LAMBDA_VM_CLAIMS_TILED`: the round form's shift claims enter a card's
 /// weight through the row-tiled kernel over base-field high halves
 /// (`add_eq_tensor_base_ext3`: a base × ext3 product a term, each low value
-/// read once for eight outputs) rather than one ext3 product a term and a
-/// read a term (`add_eq_tensor_ext3`). The same weight, value for value; a
-/// prover's choice, no proof byte moves. `1` on; unset or anything else off
-/// (today's kernel), or a test's override ([`force_claims_tiled`]).
+/// read once for eight outputs). The weight is the same as with the untiled
+/// kernel. On unless the word is `0` (trimmed). Unit tests can override it.
 pub fn claims_tiled() -> bool {
+    #[cfg(test)]
     match CLAIMS_TILED_FORCED.load(Ordering::Relaxed) {
-        1 => true,
-        2 => false,
-        _ => {
-            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            // On unless the word is `0` (trimmed).
-            *ON.get_or_init(|| {
-                !std::env::var("LAMBDA_VM_CLAIMS_TILED").is_ok_and(|v| v.trim() == "0")
-            })
-        }
+        1 => return true,
+        2 => return false,
+        _ => {}
     }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LAMBDA_VM_CLAIMS_TILED").is_ok_and(|v| v.trim() == "0"))
 }
 
+#[cfg(test)]
 static CLAIMS_TILED_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Test only: the row-tiled path hands its kernel one point fewer than it
 /// was given (the mutant a card parity test must catch).
+#[cfg(test)]
 static CLAIMS_TILED_DROPS_A_POINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Arms [`CLAIMS_TILED_DROPS_A_POINT`]. Not for production callers.
+/// Arms `CLAIMS_TILED_DROPS_A_POINT`. Not for production callers.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn force_claims_tiled_drops_a_point(on: bool) {
     CLAIMS_TILED_DROPS_A_POINT.store(on, Ordering::Relaxed);
 }
@@ -699,6 +699,7 @@ pub fn force_claims_tiled_drops_a_point(on: bool) {
 /// Overrides [`claims_tiled`] for the whole process. `None` restores the
 /// knob's reading. Not for production callers.
 #[doc(hidden)]
+#[cfg(test)]
 pub fn force_claims_tiled(on: Option<bool>) {
     CLAIMS_TILED_FORCED.store(
         match on {
@@ -743,18 +744,20 @@ pub(crate) fn note_coset_host_encode(levels: usize, num_vars: usize) {
 /// the coset order; a test's override re-encodes. The same bytes either way.
 /// `false` in a build without a device.
 pub fn coset_openings_in_effect() -> bool {
-    match COSET_OPENINGS_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(COSET_OPENINGS_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => cfg!(feature = "cuda"),
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static COSET_OPENINGS_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`coset_openings_in_effect`] for the whole process. `None`
 /// restores the default. Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_coset_openings(on: Option<bool>) {
     COSET_OPENINGS_FORCED.store(
         match on {
@@ -787,14 +790,16 @@ pub fn coset_inplace_tiles() -> (u64, u64) {
 /// Whether a coset opening reads the stack where it lies instead of
 /// assembling it: on; a test's override assembles. The same words either way.
 pub fn coset_inplace_in_effect() -> bool {
-    COSET_INPLACE_FORCED.load(Ordering::Relaxed) != 2
+    test_setting!(COSET_INPLACE_FORCED.load(Ordering::Relaxed), 0) != 2
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static COSET_INPLACE_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`coset_inplace_in_effect`] for the whole process. `None`
 /// restores the default. Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_coset_inplace(on: Option<bool>) {
     COSET_INPLACE_FORCED.store(
         match on {
@@ -1197,7 +1202,7 @@ pub fn reserve_room(_bytes: u64) -> Option<DeviceRoom> {
 
 /// Whether a group gives its room back between its last commit and its first
 /// opening, and takes it again for the openings ([`take_turn`]). `true` unless
-/// a test forces it off ([`force_room_park`]), which holds it from the commit
+/// a test forces it off (`force_room_park`), which holds it from the commit
 /// to the last opening as before.
 ///
 /// Between the two runs the whole per-table argument, which reserves against
@@ -1205,19 +1210,21 @@ pub fn reserve_room(_bytes: u64) -> Option<DeviceRoom> {
 /// turns the commits and the openings take, and the argument takes none. Held
 /// across it, it is a codeword's worth of budget the argument is refused.
 pub(crate) fn room_park() -> bool {
-    match ROOM_PARK_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ROOM_PARK_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ROOM_PARK_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`room_park`] for the whole process — for a test that commits and
 /// opens both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_room_park(on: Option<bool>) {
     ROOM_PARK_FORCED.store(
         match on {
@@ -1954,7 +1961,7 @@ pub fn device_trims() -> u64 {
 /// Whether a group's room is sized to the turns it covers — its commits', two
 /// in flight, and one chain's opening, as the kernels that run them allocate —
 /// rather than one base codeword. `true` unless a test forces it off
-/// ([`force_room_resize`]), which promises the codeword as before.
+/// (`force_room_resize`), which promises the codeword as before.
 ///
 /// One codeword was the right number once: two commits in flight at a fold of
 /// four hold (half a codeword, less a node) each. At the production first fold
@@ -1963,18 +1970,20 @@ pub fn device_trims() -> u64 {
 /// where before them an opening held nearly four codewords against the one it
 /// had promised.
 pub(crate) fn room_resize() -> bool {
-    match ROOM_RESIZE_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ROOM_RESIZE_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ROOM_RESIZE_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`room_resize`] for the whole process. `None` restores the
 /// default. Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_room_resize(on: Option<bool>) {
     ROOM_RESIZE_FORCED.store(
         match on {
@@ -2130,13 +2139,14 @@ const WORTH_HANDING_BACK: u64 = 1 << 30;
 /// [`WORTH_HANDING_BACK`], unless a test has set its own.
 #[cfg(feature = "cuda")]
 fn worth_handing_back() -> u64 {
-    match HAND_BACK_FOR_TESTS.load(Ordering::Relaxed) {
+    match test_setting!(HAND_BACK_FOR_TESTS.load(Ordering::Relaxed), u64::MAX) {
         u64::MAX => WORTH_HANDING_BACK,
         bytes => bytes,
     }
 }
 
 /// A test's hand-back threshold; `u64::MAX` is none.
+#[cfg(any(test, feature = "test-faults"))]
 static HAND_BACK_FOR_TESTS: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Tests only: the room a tree's carry must save before it is handed back,
@@ -2145,6 +2155,7 @@ static HAND_BACK_FOR_TESTS: AtomicU64 = AtomicU64::new(u64::MAX);
 /// widest precompiles reaches the tree's whole-tree promise and its refusal.
 /// Process-wide: a test that sets it runs alone.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn set_hand_back_threshold_for_tests(bytes: Option<u64>) {
     HAND_BACK_FOR_TESTS.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
 }
@@ -2153,9 +2164,11 @@ pub fn set_hand_back_threshold_for_tests(bytes: Option<u64>) {
 /// writes it again for its last sumcheck, as the widest precompiles do when the
 /// card cannot carry it — so a test can reach the rewrite on any table.
 /// Process-wide: a test that sets it runs alone.
+#[cfg(any(test, feature = "test-faults"))]
 static HAND_BACK_FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_hand_back_for_tests(on: bool) {
     HAND_BACK_FORCED.store(on, Ordering::Relaxed);
 }
@@ -2169,7 +2182,7 @@ pub fn force_hand_back_for_tests(on: bool) {
 pub const BIN_HAND_BACK_ENV: &str = "LAMBDA_VM_ARGUE_BIN_HAND_BACK";
 
 /// Whether [`BIN_HAND_BACK_ENV`] is on (or a test has made every bin hand
-/// back, [`force_bin_hand_back_for_tests`]).
+/// back, `force_bin_hand_back_for_tests`).
 pub fn bin_hand_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     bin_hand_back_forced()
@@ -2179,6 +2192,7 @@ pub fn bin_hand_back() -> bool {
 }
 
 /// A test's switch: every bin hands back, whether or not it fits.
+#[cfg(any(test, feature = "test-faults"))]
 static BIN_HAND_BACK_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2187,13 +2201,14 @@ static BIN_HAND_BACK_FORCED: std::sync::atomic::AtomicBool =
 /// reach that path on tables that fit. Process-wide: a test that sets it
 /// holds its suite's switch lock.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_bin_hand_back_for_tests(on: bool) {
     BIN_HAND_BACK_FORCED.store(on, Ordering::Relaxed);
 }
 
-/// Whether [`force_bin_hand_back_for_tests`] is on.
+/// Whether `force_bin_hand_back_for_tests` is on.
 pub fn bin_hand_back_forced() -> bool {
-    BIN_HAND_BACK_FORCED.load(Ordering::Relaxed)
+    test_setting!(BIN_HAND_BACK_FORCED.load(Ordering::Relaxed), false)
 }
 
 /// The bytes a tree over `cells` input cells promises when it carries its
@@ -2303,20 +2318,22 @@ pub fn handed_back_by_preference() -> u64 {
 /// A test's fault: every input layer a card tree writes again for its last
 /// sumcheck (handed back, or kept without its padding) fails to be written,
 /// as a card with no room left for it would.
+#[cfg(any(test, feature = "test-faults"))]
 static INPUT_REWRITE_FAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Tests only: sets [`INPUT_REWRITE_FAULT`]. Process-wide: a test that sets
+/// Tests only: sets `INPUT_REWRITE_FAULT`. Process-wide: a test that sets
 /// it holds its suite's switch lock.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn fault_input_rewrites_for_tests(on: bool) {
     INPUT_REWRITE_FAULT.store(on, Ordering::Relaxed);
 }
 
-/// Whether an input layer's rewrite is faulted ([`fault_input_rewrites_for_tests`]).
+/// Whether an input layer's rewrite is faulted (`fault_input_rewrites_for_tests`).
 #[cfg(feature = "cuda")]
 fn input_rewrite_faulted() -> bool {
-    INPUT_REWRITE_FAULT.load(Ordering::Relaxed)
+    test_setting!(INPUT_REWRITE_FAULT.load(Ordering::Relaxed), false)
 }
 
 /// Input layers written again after the pool handed its unused blocks back
@@ -3007,9 +3024,12 @@ where
             WeightView::Table(_) => None,
         })
         .collect();
-    if let Some(&(slot, _)) = built.first() {
+    if !built.is_empty() {
         note_tables_on_card(built.len());
-        if table_fault() == Some(TableFault::Eq) {
+        #[cfg(any(test, feature = "test-faults"))]
+        if table_fault() == Some(TableFault::Eq)
+            && let Some(&(slot, _)) = built.first()
+        {
             session.set_cell(slot, 0, &FAULT_CELL).ok()?;
         }
     }
@@ -3204,6 +3224,7 @@ where
     )
     .ok()?;
     note_tables_on_card(width);
+    #[cfg(any(test, feature = "test-faults"))]
     match table_fault() {
         Some(TableFault::Eq) => session.set_cell(0, 0, &FAULT_CELL).ok()?,
         Some(TableFault::Batched) => session.set_cell(1, 0, &FAULT_CELL).ok()?,
@@ -3326,7 +3347,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed)
+    if test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
         || *DISABLED.get_or_init(|| std::env::var_os("LAMBDA_VM_NO_GPU_WHIR_FOLD").is_some())
     {
         return None;
@@ -3452,7 +3473,7 @@ const EVALUATE_THRESHOLD: usize = 1 << 16;
 /// Whether the claim reduce evaluates a resident table's columns on the card
 /// once the TABLE holds [`EVALUATE_THRESHOLD`] cells, rather than only once
 /// each column is that tall. On; a test's override
-/// ([`force_argue_device_columns`]) takes the old path exactly.
+/// (`force_argue_device_columns`) takes the old path exactly.
 ///
 /// The default was turned on by its A/B on the block (FAST, 2026-09-28): the
 /// whole run 1.05 s faster, the columns the host walked 24,195 → 3,478, every
@@ -3472,13 +3493,14 @@ const EVALUATE_THRESHOLD: usize = 1 << 16;
 /// The values are the same either way — each is the column's multilinear
 /// extension at the point, in exact arithmetic — so the proof is too.
 pub fn argue_device_columns() -> bool {
-    match ARGUE_DEVICE_COLUMNS_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_DEVICE_COLUMNS_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_DEVICE_COLUMNS_FORCED: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
@@ -3486,6 +3508,7 @@ static ARGUE_DEVICE_COLUMNS_FORCED: std::sync::atomic::AtomicU8 =
 /// proves both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_device_columns(on: Option<bool>) {
     ARGUE_DEVICE_COLUMNS_FORCED.store(
         match on {
@@ -3509,7 +3532,7 @@ pub fn force_argue_device_columns(on: Option<bool>) {
 /// card produced against the host's, in the same process, at the moment it is
 /// produced — which is this.
 pub fn argue_xcheck() -> bool {
-    match ARGUE_XCHECK_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_XCHECK_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => {
@@ -3519,11 +3542,13 @@ pub fn argue_xcheck() -> bool {
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_XCHECK_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides `LAMBDA_VM_ARGUE_XCHECK` for the whole process. `None` restores
 /// the environment's setting. Not for production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_xcheck(on: Option<bool>) {
     ARGUE_XCHECK_FORCED.store(
         match on {
@@ -3543,7 +3568,7 @@ fn env_on(name: &str) -> bool {
 /// Whether the argument's challenge tables are built on the card: the
 /// zerocheck's weights `eq(r)` and `eq(row)` from their points, and the claim
 /// reduce's shift tables and batched columns from `alpha` and the resident
-/// columns. On; a test's override ([`force_argue_device_tables`]) takes the old
+/// columns. On; a test's override (`force_argue_device_tables`) takes the old
 /// path exactly.
 ///
 /// The default was turned on by its A/B on the block (FAST, 2026-09-29): the
@@ -3560,13 +3585,14 @@ fn env_on(name: &str) -> bool {
 /// they are the same values, made from a few kilobytes: the points, the columns
 /// each offset reads, and their weights.
 pub fn argue_device_tables() -> bool {
-    match ARGUE_DEVICE_TABLES_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_DEVICE_TABLES_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_DEVICE_TABLES_FORCED: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(0);
 
@@ -3574,6 +3600,7 @@ static ARGUE_DEVICE_TABLES_FORCED: std::sync::atomic::AtomicU8 =
 /// proves both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_device_tables(on: Option<bool>) {
     ARGUE_DEVICE_TABLES_FORCED.store(
         match on {
@@ -3589,19 +3616,20 @@ pub fn force_argue_device_tables(on: Option<bool>) {
 /// base columns (D-BATCH M1-2): one launch for every interaction, base × ext3,
 /// where the old path runs two programs an interaction over the lifted factors.
 /// The same cells, so the same tree and proof. On; a test's override
-/// ([`force_argue_gkr_input`]) takes the old path exactly.
+/// (`force_argue_gkr_input`) takes the old path exactly.
 ///
 /// Turned on by its A/B on the block (FAST job 333, 4 + 4 arms): base −0.75 s,
 /// the argue −0.97 s, the whole run −0.73 s, the tree region 1.98 → 1.11 s,
 /// every arm on the record's program ids.
 pub fn argue_gkr_input() -> bool {
-    match ARGUE_GKR_INPUT_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_GKR_INPUT_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_GKR_INPUT_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a table's factors stay base columns on the card, with no lift
@@ -3609,7 +3637,7 @@ static ARGUE_GKR_INPUT_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::
 /// ([`argue_gkr_input`], which this needs) and the fused zerocheck's first pass
 /// reads them where they lie, so the `W·rows·24 B` lift is made only when the
 /// old rounds need it. The same rounds and proof. On; a test's override
-/// ([`force_argue_no_lift`]) lifts every table's factors as before.
+/// (`force_argue_no_lift`) lifts every table's factors as before.
 ///
 /// Turned on by its A/B on the block (FAST job 335, 4 + 4 arms over the input
 /// from the columns): base −0.90 s, the whole run −1.55 s, the argue's
@@ -3617,18 +3645,20 @@ static ARGUE_GKR_INPUT_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::
 /// openings' tree rebuilds 0.74 → 0.04 s, every arm on the record's program
 /// ids.
 pub fn argue_no_lift() -> bool {
-    match ARGUE_NO_LIFT_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_NO_LIFT_FORCED.load(Ordering::Relaxed), 0) {
         1 => argue_gkr_input(),
         2 => false,
         _ => argue_gkr_input(),
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_NO_LIFT_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`argue_no_lift`] for the whole process; `None` restores the
 /// default.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_no_lift(on: Option<bool>) {
     ARGUE_NO_LIFT_FORCED.store(
         match on {
@@ -3643,6 +3673,7 @@ pub fn force_argue_no_lift(on: Option<bool>) {
 /// Overrides [`argue_gkr_input`] for the whole process — for a test that proves
 /// both ways in one binary. `None` restores the default.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_gkr_input(on: Option<bool>) {
     ARGUE_GKR_INPUT_FORCED.store(
         match on {
@@ -3658,7 +3689,7 @@ pub fn force_argue_gkr_input(on: Option<bool>) {
 /// ([`Program::on_demand`](crate::program::Program::on_demand)), with the slot
 /// file sized for every interpolation node from the first round. The same
 /// round values either way. On; a test's override
-/// ([`force_argue_lean_program`]) takes the old path exactly.
+/// (`force_argue_lean_program`) takes the old path exactly.
 ///
 /// The default was turned on by its A/B on the block (FAST, 2026-09-29): the
 /// whole run 1.35 s faster, the big batches' early device rounds 1,527 → 442 ms
@@ -3675,19 +3706,21 @@ pub fn force_argue_gkr_input(on: Option<bool>) {
 /// 2,763, and the four big batches 14 to 207 (`thoughts/zf/gap2/fix2/I-GFS.md`
 /// §16).
 pub fn argue_lean_program() -> bool {
-    match ARGUE_LEAN_PROGRAM_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ARGUE_LEAN_PROGRAM_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static ARGUE_LEAN_PROGRAM_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`argue_lean_program`] for the whole process — for a test that
 /// proves both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_argue_lean_program(on: Option<bool>) {
     ARGUE_LEAN_PROGRAM_FORCED.store(
         match on {
@@ -3707,9 +3740,11 @@ pub const LEAN_ABOVE_SLOTS: usize = 341;
 
 /// A test's own gate in place of [`LEAN_ABOVE_SLOTS`] (`u64::MAX` = none),
 /// so a fixture whose batches are small can still take the lean path.
+#[cfg(any(test, feature = "test-faults"))]
 static LEAN_GATE_FORCED: AtomicU64 = AtomicU64::new(u64::MAX);
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_lean_program_gate(above_slots: Option<usize>) {
     LEAN_GATE_FORCED.store(
         above_slots.map_or(u64::MAX, |slots| slots as u64),
@@ -3719,7 +3754,7 @@ pub fn force_lean_program_gate(above_slots: Option<usize>) {
 
 /// Whether a program holding `num_slots` values a thread is a big batch.
 pub fn is_big_batch(num_slots: usize) -> bool {
-    match LEAN_GATE_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(LEAN_GATE_FORCED.load(Ordering::Relaxed), u64::MAX) {
         u64::MAX => num_slots > LEAN_ABOVE_SLOTS,
         forced => num_slots as u64 > forced,
     }
@@ -3728,10 +3763,12 @@ pub fn is_big_batch(num_slots: usize) -> bool {
 /// ⛔ A FAULT: while armed, every constant of a program run on demand is off by
 /// one in its first limb — what a schedule that read wrong values would do — so
 /// the checks after it can be shown to see it. Never armed outside a test.
+#[cfg(any(test, feature = "test-faults"))]
 static LEAN_PROGRAM_FAULT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_lean_program_fault(on: bool) {
     LEAN_PROGRAM_FAULT.store(on, Ordering::Relaxed);
 }
@@ -3764,17 +3801,22 @@ where
     if !big || !argue_lean_program() {
         return Some(as_today(today));
     }
-    let Some(mut demand) = lower(&program.on_demand()) else {
+    let Some(demand) = lower(&program.on_demand()) else {
         return Some(as_today(today));
     };
     if demand.num_slots >= today.num_slots {
         return Some(as_today(today));
     }
-    if LEAN_PROGRAM_FAULT.load(Ordering::Relaxed) {
-        for constant in demand.consts.chunks_exact_mut(3) {
-            constant[0] = constant[0].wrapping_add(1);
+    #[cfg(any(test, feature = "test-faults"))]
+    let demand = {
+        let mut demand = demand;
+        if LEAN_PROGRAM_FAULT.load(Ordering::Relaxed) {
+            for constant in demand.consts.chunks_exact_mut(3) {
+                constant[0] = constant[0].wrapping_add(1);
+            }
         }
-    }
+        demand
+    };
     Some(ZerocheckLowering {
         run: demand,
         held: Some(today),
@@ -3782,9 +3824,10 @@ where
     })
 }
 
-/// Which table the card built a fault corrupts ([`force_table_fault`]).
+/// Which table the card built a fault corrupts (`force_table_fault`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-faults"))]
 pub enum TableFault {
     /// The first table built from `eq`: the zerocheck's `eq(r)`, or the claim
     /// reduce's first shift table.
@@ -3797,14 +3840,17 @@ pub enum TableFault {
 /// is overwritten before the rounds read it — what a kernel that wrote one
 /// wrong cell would leave. So the checks on the tables can be shown to fail.
 /// Never armed outside a test.
+#[cfg(any(test, feature = "test-faults"))]
 static TABLE_FAULT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// What [`TABLE_FAULT`] writes: a value no table here holds in its first cell
 /// but by a coincidence of one in 2^64.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 const FAULT_CELL: [u64; 3] = [12345, 0, 0];
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_table_fault(fault: Option<TableFault>) {
     TABLE_FAULT.store(
         match fault {
@@ -3817,6 +3863,7 @@ pub fn force_table_fault(fault: Option<TableFault>) {
 }
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 fn table_fault() -> Option<TableFault> {
     match TABLE_FAULT.load(Ordering::Relaxed) {
         1 => Some(TableFault::Eq),
@@ -3882,10 +3929,12 @@ where
 /// It exists so the checks that compare the card against the host can be shown
 /// to fail: an identity test that passes whatever the card returns certifies
 /// nothing. Never armed outside a test. Not for production callers.
+#[cfg(any(test, feature = "test-faults"))]
 static COLUMN_VALUE_FAULT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_column_value_fault(on: bool) {
     COLUMN_VALUE_FAULT.store(on, Ordering::Relaxed);
 }
@@ -3976,8 +4025,11 @@ where
     .flatten()?;
     EVALUATE_CALLS.fetch_add(values.len() as u64, Ordering::Relaxed);
     crate::whir_split::bump_by(&crate::whir_split::COLUMNS_ON_CARD, values.len() as u64);
-    let mut values: Vec<math::field::element::FieldElement<E>> =
+    let values: Vec<math::field::element::FieldElement<E>> =
         values.iter().map(|v| ext3_from_raw::<E>(v)).collect();
+    #[cfg(any(test, feature = "test-faults"))]
+    let mut values = values;
+    #[cfg(any(test, feature = "test-faults"))]
     if COLUMN_VALUE_FAULT.load(Ordering::Relaxed)
         && let Some(first) = values.first_mut()
     {
@@ -7112,7 +7164,7 @@ fn input_layer_tree_impl(
     let real = interactions * rows;
     let padded = real < full;
     let wanted = padded
-        && !HAND_BACK_FORCED.load(Ordering::Relaxed)
+        && !test_setting!(HAND_BACK_FORCED.load(Ordering::Relaxed), false)
         && input_real::argue_input_real() != InputReal::Off;
     let kept = if wanted {
         truncated_tree(&stream, real, full, &write, write_top.as_ref(), build)
@@ -7235,7 +7287,7 @@ fn carried_or_handed_back(
     // A bin that cannot carry all its trees prefers each to hand back
     // (`prefer_hand_back`): no carry is asked for, the promise below is.
     let preferred = hand_back_preferred() && lazy < eager;
-    let forced = HAND_BACK_FORCED.load(Ordering::Relaxed);
+    let forced = test_setting!(HAND_BACK_FORCED.load(Ordering::Relaxed), false);
     let carried = if preferred {
         None
     } else {
@@ -7553,6 +7605,7 @@ enum OpeningState {
 pub const LEAN_ROUNDS_DEFAULT: usize = math_cuda::whir_open::LEAN_ROUNDS_DEFAULT;
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static LEAN_ROUNDS_FORCED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 
@@ -7579,7 +7632,7 @@ fn lean_rounds() -> usize {
 
 #[cfg(feature = "cuda")]
 fn lean_rounds_mode() -> LeanRounds {
-    let forced = LEAN_ROUNDS_FORCED.load(Ordering::Relaxed);
+    let forced = test_setting!(LEAN_ROUNDS_FORCED.load(Ordering::Relaxed), usize::MAX);
     match forced {
         FORCE_AUTO_LEAN_ROUNDS => return LeanRounds::Auto,
         usize::MAX => {}
@@ -7623,6 +7676,7 @@ fn lean_rounds_default_to_auto_and_zero_materialises_up_front() {
 /// `None` restores the environment's setting. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_lean_rounds(rounds: Option<usize>) {
     LEAN_ROUNDS_FORCED.store(rounds.unwrap_or(usize::MAX), Ordering::Relaxed);
 }
@@ -7630,6 +7684,7 @@ pub fn force_lean_rounds(rounds: Option<usize>) {
 /// Selects the automatic lean round count for a parity test.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_auto_lean_rounds() {
     LEAN_ROUNDS_FORCED.store(FORCE_AUTO_LEAN_ROUNDS, Ordering::Relaxed);
 }
@@ -7646,11 +7701,12 @@ pub fn force_auto_lean_rounds() {
 pub use math_cuda::whir_open::LeanTiles;
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static LEAN_TILES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(feature = "cuda")]
 fn lean_tiles() -> LeanTiles {
-    match LEAN_TILES_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(LEAN_TILES_FORCED.load(Ordering::Relaxed), 0) {
         1 => LeanTiles::Off,
         2 => LeanTiles::On,
         3 => LeanTiles::Wide,
@@ -7671,6 +7727,7 @@ fn lean_tiles() -> LeanTiles {
 /// environment's setting. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_lean_tiles(tiles: Option<LeanTiles>) {
     LEAN_TILES_FORCED.store(
         match tiles {
@@ -7702,14 +7759,15 @@ pub fn lean_tiles_in_effect() -> &'static str {
 
 /// Whether a device fold runs every level in one launch
 /// ([`math_cuda::whir::fold_resident_fused`]) or one launch per level. `true`
-/// unless a test forces it off ([`force_fused_fold`]); the two are
+/// unless a test forces it off (`force_fused_fold`); the two are
 /// raw-identical.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static FUSED_FOLD_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 #[cfg(feature = "cuda")]
 fn fused_fold() -> bool {
-    match FUSED_FOLD_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(FUSED_FOLD_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => true,
@@ -7724,7 +7782,7 @@ fn fused_fold() -> bool {
 /// reads the `2^(n+blowup)` base codeword, the encode a `2^(n−k)` message.
 #[cfg(feature = "cuda")]
 fn encode_successor() -> bool {
-    match ENCODE_SUCCESSOR_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(ENCODE_SUCCESSOR_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => math_cuda::whir::ENCODE_SUCCESSOR_DEFAULT,
@@ -7732,12 +7790,14 @@ fn encode_successor() -> bool {
 }
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static ENCODE_SUCCESSOR_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`encode_successor`] for the whole process. `None` restores the
 /// default. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_encode_successor(on: Option<bool>) {
     ENCODE_SUCCESSOR_FORCED.store(
         match on {
@@ -7752,6 +7812,7 @@ pub fn force_encode_successor(on: Option<bool>) {
 /// The same override for the fused fold. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_fused_fold(on: Option<bool>) {
     FUSED_FOLD_FORCED.store(
         match on {
@@ -7766,6 +7827,7 @@ pub fn force_fused_fold(on: Option<bool>) {
 /// Whether every successor encode declines as a card that cannot would, so a
 /// test can reach the path [`note_encode_declined`] counts.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static ENCODE_DECLINE_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -7774,6 +7836,7 @@ static ENCODE_DECLINE_FORCED: std::sync::atomic::AtomicBool =
 /// callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_encode_decline(on: bool) {
     ENCODE_DECLINE_FORCED.store(on, Ordering::Relaxed);
 }
@@ -7781,6 +7844,7 @@ pub fn force_encode_decline(on: bool) {
 /// Whether [`open_shared`] declines as a full card would make it, so a test can
 /// reach the path [`note_open_host_fallback`] counts without filling one.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static SHARED_OPEN_DECLINED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -7788,22 +7852,24 @@ static SHARED_OPEN_DECLINED: std::sync::atomic::AtomicBool =
 /// test that the host path they fall to is counted. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_shared_open_declined(on: bool) {
     SHARED_OPEN_DECLINED.store(on, Ordering::Relaxed);
 }
 
 /// Whether the card declines every stacked commit, re-encode and successor
 /// tree (`LAMBDA_VM_NO_GPU_WHIR_COMMIT`, or a test's
-/// [`force_host_whir_commit`]): the codewords and their trees are then the
+/// `force_host_whir_commit`): the codewords and their trees are then the
 /// host's.
 #[cfg(feature = "cuda")]
 fn whir_commit_declined() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed)
+    test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
         || *DISABLED.get_or_init(|| std::env::var_os("LAMBDA_VM_NO_GPU_WHIR_COMMIT").is_some())
 }
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static HOST_WHIR_COMMIT_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -7812,10 +7878,11 @@ static HOST_WHIR_COMMIT_FORCED: std::sync::atomic::AtomicBool =
 /// of a host codeword (`LAMBDA_VM_NO_GPU_WHIR_FOLD`), and every opening of
 /// host-built factors (`LAMBDA_VM_NO_GPU_OPEN`) — for a parity test whose
 /// reference arm proves on the host alone, in the same binary as its card arms;
-/// with [`force_shared_open_declined`] nothing of a WHIR opening reaches the
+/// with `force_shared_open_declined` nothing of a WHIR opening reaches the
 /// card. Not for production callers.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_host_whir_commit(on: bool) {
     HOST_WHIR_COMMIT_FORCED.store(on, Ordering::Relaxed);
 }
@@ -7849,9 +7916,9 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed)
+    if test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
         || *DISABLED.get_or_init(|| std::env::var_os("LAMBDA_VM_NO_GPU_OPEN").is_some())
-        || DEVICE_OPEN_DECLINED.load(Ordering::Relaxed)
+        || test_setting!(DEVICE_OPEN_DECLINED.load(Ordering::Relaxed), false)
     {
         return None;
     }
@@ -8127,16 +8194,18 @@ impl OpeningFactors {
         };
         match base_hi().filter(|_| claims_tiled()) {
             Some(hi) => {
+                let (hi, lo, count) = (hi, lo, points.len());
+                #[cfg(test)]
                 let (hi, lo, count) =
                     if CLAIMS_TILED_DROPS_A_POINT.load(Ordering::Relaxed) && !points.is_empty() {
-                        let (h, l) = (hi.len() / points.len(), lo.len() / points.len());
+                        let (h, l) = (hi.len() / count, lo.len() / count);
                         (
                             hi[..hi.len() - h].to_vec(),
                             lo[..lo.len() - l].to_vec(),
-                            points.len() - 1,
+                            count - 1,
                         )
                     } else {
-                        (hi, lo, points.len())
+                        (hi, lo, count)
                     };
                 session
                     .add_eq_tensor_base(&hi, &lo, count, lo_bits, 8)
@@ -8211,7 +8280,7 @@ impl OpeningFactors {
         codeword: &DeviceCodeword,
         levels: usize,
     ) -> Option<DeviceCodeword> {
-        let encoded = if ENCODE_DECLINE_FORCED.load(Ordering::Relaxed) {
+        let encoded = if test_setting!(ENCODE_DECLINE_FORCED.load(Ordering::Relaxed), false) {
             None
         } else {
             self.materialize()
@@ -8250,7 +8319,7 @@ impl OpeningFactors {
         source: &CosetSource,
         levels: usize,
     ) -> Option<DeviceCodeword> {
-        let encoded = if ENCODE_DECLINE_FORCED.load(Ordering::Relaxed) {
+        let encoded = if test_setting!(ENCODE_DECLINE_FORCED.load(Ordering::Relaxed), false) {
             None
         } else {
             self.materialize().ok().and_then(|session| {
@@ -8740,7 +8809,7 @@ where
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *DISABLED.get_or_init(|| std::env::var_os("LAMBDA_VM_NO_GPU_OPEN").is_some())
-        || SHARED_OPEN_DECLINED.load(Ordering::Relaxed)
+        || test_setting!(SHARED_OPEN_DECLINED.load(Ordering::Relaxed), false)
     {
         return None;
     }
@@ -9212,7 +9281,7 @@ impl HostReencoder {
     }
 }
 
-/// Which round-0 rungs the card declines for a test ([`force_coset_decline`]).
+/// Which round-0 rungs the card declines for a test (`force_coset_decline`).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CosetDecline {
@@ -9226,12 +9295,13 @@ pub enum CosetDecline {
 
 /// Test only: [`CosetDecline`] as a `u8` (0 off, 1 openings, 2 everything).
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static DECLINE_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// What a test asked the card to decline ([`force_coset_decline`]).
+/// What a test asked the card to decline (`force_coset_decline`).
 #[cfg(feature = "cuda")]
 fn coset_decline() -> CosetDecline {
-    match DECLINE_FOR_TEST.load(Ordering::Relaxed) {
+    match test_setting!(DECLINE_FOR_TEST.load(Ordering::Relaxed), 0) {
         1 => CosetDecline::Openings,
         2 => CosetDecline::Everything,
         _ => CosetDecline::Off,
@@ -9242,11 +9312,13 @@ fn coset_decline() -> CosetDecline {
 /// panics between arming and restoring leaves nothing armed for the next.
 #[doc(hidden)]
 #[must_use = "the decline lasts while the guard lives"]
+#[cfg(any(test, feature = "test-faults"))]
 pub struct CosetDeclineGuard {
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     previous: CosetDecline,
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 impl Drop for CosetDeclineGuard {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
@@ -9255,6 +9327,7 @@ impl Drop for CosetDeclineGuard {
 }
 
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 fn store_coset_decline(mode: CosetDecline) {
     let raw = match mode {
         CosetDecline::Off => 0,
@@ -9269,6 +9342,7 @@ fn store_coset_decline(mode: CosetDecline) {
 /// drops. For a test that runs alone in its process.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_coset_decline(mode: CosetDecline) -> CosetDeclineGuard {
     let previous = coset_decline();
     store_coset_decline(mode);
@@ -10262,7 +10336,7 @@ pub(crate) fn commit_joint_streamed(
     {
         return None;
     }
-    let decline_at = STREAMED_DECLINE_AT.load(Ordering::Relaxed);
+    let decline_at = test_setting!(STREAMED_DECLINE_AT.load(Ordering::Relaxed), u64::MAX);
     let mut declined = false;
     let built = math_cuda::whir::commit_joint_streamed(
         blocks,
@@ -10334,7 +10408,7 @@ where
             return None;
         }
         math_cuda::device::backend().ok()?;
-        let decline_at = STREAMED_DECLINE_AT.load(Ordering::Relaxed);
+        let decline_at = test_setting!(STREAMED_DECLINE_AT.load(Ordering::Relaxed), u64::MAX);
         let mut declined = false;
         let built = math_cuda::whir::commit_joint_streamed_encoded(
             polys.len(),
@@ -10399,13 +10473,16 @@ where
 /// Test only: the streamed commit's encode of codeword `k` declines (`u64::MAX`:
 /// none) — a card out of room after step 0.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static STREAMED_DECLINE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Restores the previous [`force_streamed_decline_at`] when dropped.
+/// Restores the previous `force_streamed_decline_at` when dropped.
 #[doc(hidden)]
 #[must_use = "the decline lasts while the guard lives"]
+#[cfg(any(test, feature = "test-faults"))]
 pub struct StreamedDeclineGuard(#[cfg_attr(not(feature = "cuda"), allow(dead_code))] u64);
 
+#[cfg(any(test, feature = "test-faults"))]
 impl Drop for StreamedDeclineGuard {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
@@ -10418,6 +10495,7 @@ impl Drop for StreamedDeclineGuard {
 /// a test that runs alone in its process.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_streamed_decline_at(step: Option<usize>) -> StreamedDeclineGuard {
     let at = step.map_or(u64::MAX, |s| s as u64);
     StreamedDeclineGuard(STREAMED_DECLINE_AT.swap(at, Ordering::Relaxed))
@@ -10639,6 +10717,7 @@ pub fn joint_streamed_builds_here() -> u64 {
 pub const STREAMED_LEAVES_ENV: &str = "LAMBDA_VM_COMMIT_STREAMED_LEAVES";
 
 /// Test override of [`streamed_joint_leaves`]: 0 none, 1 on, 2 off.
+#[cfg(any(test, feature = "test-faults"))]
 static STREAMED_LEAVES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a grouped round-0 run's joint tree is built one codeword at a
@@ -10651,7 +10730,7 @@ static STREAMED_LEAVES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::
 /// prover's phase A). On by default (`LAMBDA_VM_COMMIT_STREAMED_LEAVES=0`
 /// commits a run's codewords all at once); read once.
 pub fn streamed_joint_leaves() -> bool {
-    match STREAMED_LEAVES_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(STREAMED_LEAVES_FORCED.load(Ordering::Relaxed), 0) {
         1 => return true,
         2 => return false,
         _ => {}
@@ -10968,8 +11047,10 @@ mod streamed_quiet_decline_tests {
 /// Restores [`streamed_joint_leaves`]' previous override when dropped.
 #[doc(hidden)]
 #[must_use = "the override lasts while the guard lives"]
+#[cfg(any(test, feature = "test-faults"))]
 pub struct StreamedLeavesGuard(u8);
 
+#[cfg(any(test, feature = "test-faults"))]
 impl Drop for StreamedLeavesGuard {
     fn drop(&mut self) {
         STREAMED_LEAVES_FORCED.store(self.0, Ordering::Relaxed);
@@ -10980,6 +11061,7 @@ impl Drop for StreamedLeavesGuard {
 /// on or off until the guard drops. For a test that runs alone in its
 /// process.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_streamed_joint_leaves(on: bool) -> StreamedLeavesGuard {
     let previous = STREAMED_LEAVES_FORCED.swap(if on { 1 } else { 2 }, Ordering::Relaxed);
     StreamedLeavesGuard(previous)
@@ -11026,24 +11108,27 @@ pub(crate) fn joint_block_subtrees(
 }
 
 /// Test only: the card's block subtrees come back one node short
-/// ([`force_short_block_subtrees`]), as from a faulty card.
+/// (`force_short_block_subtrees`), as from a faulty card.
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 static SHORT_SUBTREES_FOR_TEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(feature = "cuda")]
 fn short_subtrees_for_test(mut nodes: Vec<[u8; 32]>) -> Vec<[u8; 32]> {
-    if SHORT_SUBTREES_FOR_TEST.load(Ordering::Relaxed) {
+    if test_setting!(SHORT_SUBTREES_FOR_TEST.load(Ordering::Relaxed), false) {
         nodes.pop();
     }
     nodes
 }
 
-/// Restores [`force_short_block_subtrees`]' previous setting when dropped.
+/// Restores `force_short_block_subtrees`' previous setting when dropped.
 #[doc(hidden)]
 #[must_use = "the fault lasts while the guard lives"]
+#[cfg(any(test, feature = "test-faults"))]
 pub struct ShortSubtreesGuard(#[cfg_attr(not(feature = "cuda"), allow(dead_code))] bool);
 
+#[cfg(any(test, feature = "test-faults"))]
 impl Drop for ShortSubtreesGuard {
     fn drop(&mut self) {
         #[cfg(feature = "cuda")]
@@ -11057,6 +11142,7 @@ impl Drop for ShortSubtreesGuard {
 /// its process.
 #[doc(hidden)]
 #[cfg(feature = "cuda")]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_short_block_subtrees(on: bool) -> ShortSubtreesGuard {
     ShortSubtreesGuard(SHORT_SUBTREES_FOR_TEST.swap(on, Ordering::Relaxed))
 }

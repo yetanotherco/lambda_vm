@@ -10,6 +10,26 @@
 //! assert!(lambda_vm_prover::verify(&vm_proof, &elf_bytes).unwrap());
 //! ```
 
+#[cfg(all(target_arch = "riscv64", feature = "test-faults"))]
+compile_error!("the RISC-V verifier cannot be built with test-faults");
+
+/// Refuse to ship a host executable linked to the fault-enabled prover.
+#[doc(hidden)]
+#[macro_export]
+#[cfg(feature = "test-faults")]
+macro_rules! require_production_build {
+    () => {
+        compile_error!("the release CLI and its verifier cannot be built with test-faults");
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+#[cfg(not(feature = "test-faults"))]
+macro_rules! require_production_build {
+    () => {};
+}
+
 pub mod alloc_purge;
 // The block prover runs its phases on threads and rayon: a host prover, built
 // with `parallel` (the guests take the crate without it).

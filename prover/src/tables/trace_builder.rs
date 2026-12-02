@@ -2292,15 +2292,18 @@ pub(crate) fn inrow_sides_pinned() -> bool {
 /// The check is a guard only (it never changes a row), so the tables and the
 /// proof are the same; an executor history the walk disagrees with is then
 /// not refused on those cycles. Unset or any other word: today's check.
-pub(crate) const PROBE_SKIP_REG_CHECK_ENV: &str = "LAMBDA_VM_PROBE_SKIP_REG_CHECK";
+#[cfg(test)]
+const PROBE_SKIP_REG_CHECK_ENV: &str = "LAMBDA_VM_PROBE_SKIP_REG_CHECK";
 
 /// [`PROBE_SKIP_REG_CHECK_ENV`] of the knob's value: on for `1` alone.
+#[cfg(test)]
 fn probe_skip_reg_check_word(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
 /// [`PROBE_SKIP_REG_CHECK_ENV`] of the process's environment, read once.
-pub(crate) fn probe_skip_reg_check() -> bool {
+#[cfg(test)]
+fn probe_skip_reg_check() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = probe_skip_reg_check_word(std::env::var(PROBE_SKIP_REG_CHECK_ENV).ok().as_deref());
@@ -2728,6 +2731,7 @@ fn walk_cpu_ops<const REST: bool>(
     let mut current_commit_index = start_commit_index;
 
     // The register check's measurement probe, read once a batch.
+    #[cfg(test)]
     let skip_reg_check = memory_state.overlay.is_some() && probe_skip_reg_check();
     for op in cpu_ops {
         let op = decode.op(op);
@@ -2752,8 +2756,12 @@ fn walk_cpu_ops<const REST: bool>(
             } else {
                 overlay.begin(op.timestamp, memory, f.ecall);
             }
-            // Under the probe a light cycle's check is skipped (short-circuit).
-            if !(light && skip_reg_check || overlay.registers_match(&op, register_state)) {
+            // The test probe skips the comparison on a light cycle.
+            #[cfg(test)]
+            let skip = light && skip_reg_check;
+            #[cfg(not(test))]
+            let skip = false;
+            if !skip && !overlay.registers_match(&op, register_state) {
                 memory_state.missing.store(true, Relaxed);
             }
         }

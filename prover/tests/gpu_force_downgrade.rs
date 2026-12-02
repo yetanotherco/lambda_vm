@@ -9,13 +9,13 @@
 //! process-wide `OnceLock`s, so they must be set before any other test's GPU
 //! dispatch initializes them.
 //!
-//! Requires the `cuda` feature and a visible GPU. Run with:
+//! Requires `cuda,test-faults` and a visible GPU. Run with:
 //!
 //! ```text
-//! cargo test -p lambda-vm-prover --release --features cuda \
+//! cargo test -p lambda-vm-prover --release --features cuda,test-faults \
 //!     --test gpu_force_downgrade -- --ignored --nocapture
 //! ```
-#![cfg(feature = "cuda")]
+#![cfg(all(feature = "cuda", feature = "test-faults"))]
 
 mod common;
 

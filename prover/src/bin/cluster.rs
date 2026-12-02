@@ -814,6 +814,7 @@ mod tests {
             /// both refused.
             Replacement(usize),
             /// A worker's proof disagrees with its already-landed pieces.
+            #[cfg(feature = "test-faults")]
             Leaf,
         }
 
@@ -967,6 +968,7 @@ mod tests {
                 .env("LAMBDA_VM_CARDS", "0")
                 .env("RAYON_NUM_THREADS", "2")
                 .env_remove("LAMBDA_VM_CLUSTER_LEAF_PROOF_FIRST");
+            #[cfg(feature = "test-faults")]
             if let Refusal::Leaf = refusal {
                 worker.env("LAMBDA_VM_CLUSTER_TEST_FAULT", "leaf-proof-altered");
             }
@@ -979,7 +981,9 @@ mod tests {
             let mut child = worker.spawn().unwrap();
             let runs = repetitions(&["--runs".into(), "2".into()], "--runs").unwrap();
             PROBE.with_borrow_mut(|probe| match refusal {
-                Refusal::None | Refusal::Leaf => {}
+                Refusal::None => {}
+                #[cfg(feature = "test-faults")]
+                Refusal::Leaf => {}
                 Refusal::Shipment(number) => probe.refuse = Some(number),
                 Refusal::Replacement(number) => {
                     probe.refuse = Some(number);
@@ -996,6 +1000,7 @@ mod tests {
                 eprint!("{}", fs::read_to_string(worker_log).unwrap());
             }
 
+            #[cfg(feature = "test-faults")]
             if let Refusal::Leaf = refusal {
                 let error = result.expect_err("the altered leaf must fail before publication");
                 assert!(
@@ -1249,6 +1254,7 @@ mod tests {
         }
 
         #[test]
+        #[cfg(feature = "test-faults")]
         #[ignore = "faulted TCP worker and join proof before publication"]
         fn an_altered_deferred_leaf_never_publishes() {
             for word in [

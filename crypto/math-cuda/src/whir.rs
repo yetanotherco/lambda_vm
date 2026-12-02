@@ -326,21 +326,23 @@ const KEEP_FUTILE_DEFAULT: bool = true;
 /// have taken with it stay.
 ///
 /// [`KEEP_FUTILE_DEFAULT`] keeps them; a test forces either way with
-/// [`force_keep_futile`].
+/// `force_keep_futile`.
 fn keep_futile() -> bool {
-    match KEEP_FUTILE_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(KEEP_FUTILE_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => KEEP_FUTILE_DEFAULT,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static KEEP_FUTILE_FORCED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`keep_futile`] for the whole process — for a test that takes a
 /// futile miss both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_keep_futile(on: Option<bool>) {
     KEEP_FUTILE_FORCED.store(
         match on {
@@ -379,21 +381,23 @@ const WHOLE_TREES_DEFAULT: bool = true;
 /// bytes, and fallbacks cannot rise. The worst case is the old rebuild.
 ///
 /// [`WHOLE_TREES_DEFAULT`] keeps whole trees; a test forces either way with
-/// [`force_whole_trees`].
+/// `force_whole_trees`.
 fn whole_trees() -> bool {
-    match WHOLE_TREES_FORCED.load(Ordering::Relaxed) {
+    match test_setting!(WHOLE_TREES_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
         2 => false,
         _ => WHOLE_TREES_DEFAULT,
     }
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static WHOLE_TREES_FORCED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Overrides [`whole_trees`] for the whole process — for a test that opens the
 /// same codeword both ways in one binary. `None` restores the default. Not for
 /// production callers.
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_whole_trees(on: Option<bool>) {
     WHOLE_TREES_FORCED.store(
         match on {

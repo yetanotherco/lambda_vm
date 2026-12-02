@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! One round-0 tree a grouped run (`Round0Trees::One`) under standard 7-round
 //! BLAKE3 (`Blake3Whir`) on the card: the joint tree committed in one leaf
 //! launch over the run's codewords, opened whole, retired and revived over
@@ -6,7 +8,7 @@
 //! block's shape, the card's root is the verifier's host commit's.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test whir_joint_tree_device_b3 -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test whir_joint_tree_device_b3 -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. The tests flip process-wide knobs, so they run one at a time.

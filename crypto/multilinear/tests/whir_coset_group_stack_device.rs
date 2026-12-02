@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! The coset leaf order under one chain per run (`LeafOrder::Coset` with
 //! `GroupFold::Indexed`) on the card, a group retired and revived: every tree
 //! of a run is held as its stack and served from it (each opening evaluates
@@ -7,7 +9,7 @@
 //! refuses the prove, by cause.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_coset_group_stack_device -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_coset_group_stack_device -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Each path is asserted taken by its counter. The tests flip

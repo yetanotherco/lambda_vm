@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! ★★ H4's result of record, and what replaced it — a commitment keeps its tree
 //! INSIDE ITS PROMISE: the whole tree by default, its leaf layer under
 //! `whir::whole_trees` off, and nothing of a tree outside the room it grew.
@@ -16,7 +18,7 @@
 //! Needs a GPU:
 //!
 //! ```text
-//! cargo test -p math-cuda --release --test whir_tree_cache -- --nocapture
+//! cargo test -p math-cuda --release --features test-faults --test whir_tree_cache -- --nocapture
 //! ```
 //!
 //! # What this is about

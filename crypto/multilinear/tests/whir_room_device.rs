@@ -1,7 +1,9 @@
+#![cfg(feature = "test-faults")]
+
 //! What a stacked group promises the card, end to end on the device.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_room_device -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_room_device -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Every arm is asserted by the counter of the path it is about,

@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! A successor encode the card declines is COUNTED (`gpu::encode_declines`),
 //! and the fold the chain falls to proves the same bytes — for a chain of one
 //! polynomial and for a grouped chain over a run of three
@@ -5,7 +7,7 @@
 //! choice, not a decline, and counts nothing.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test encode_decline_counter -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test encode_decline_counter -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. One `#[test]`: the arms switch process-wide overrides and read

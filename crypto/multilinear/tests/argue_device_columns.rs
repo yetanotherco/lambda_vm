@@ -1,8 +1,10 @@
+#![cfg(feature = "test-faults")]
+
 //! The claim reduce's column values on the card, against the host they replace
 //! (`gpu::argue_device_columns`).
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda,parallel --test argue_device_columns -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_device_columns -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. The arms switch process-wide overrides and read process-wide

@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! The two memory kernels end to end on the device: a stacked opening whose
 //! first rounds run over its shares (the lean opening) and whose codeword
 //! folds run every level in one launch proves the SAME bytes as today's
@@ -5,7 +7,7 @@
 //! the host verifier accepts both.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_lean_device
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_lean_device
 //! ```
 //!
 //! Four arms: the path before the kernels (lean rounds 0, folds level by

@@ -5,6 +5,22 @@
 //! Not wired into the prover. The codeword domain is a two-adic subgroup of the
 //! base field; codeword values live in the extension.
 
+// Compile the override and its state only into test builds.
+macro_rules! test_setting {
+    ($override:expr, $default:expr) => {
+        test_setting!(@cfg any(test, feature = "test-faults"), $override, $default)
+    };
+    (unit $override:expr, $default:expr) => {
+        test_setting!(@cfg test, $override, $default)
+    };
+    (@cfg $enabled:meta, $override:expr, $default:expr) => {{
+        #[cfg($enabled)]
+        { $override }
+        #[cfg(not($enabled))]
+        { $default }
+    }};
+}
+
 pub mod batch;
 pub mod claim_reduce;
 pub mod commit_ood;

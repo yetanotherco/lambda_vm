@@ -667,13 +667,18 @@ impl SumcheckSession {
 /// either way: `(k, 0, 0)·d = (k·d₀, k·d₁, k·d₂)`. Turned on with the fused
 /// zerocheck, by their A/B together (FAST jobs 274 and 270).
 pub fn int_nodes() -> bool {
-    INT_NODES_FORCED.load(std::sync::atomic::Ordering::Relaxed) != 1
+    test_setting!(
+        INT_NODES_FORCED.load(std::sync::atomic::Ordering::Relaxed),
+        0
+    ) != 1
 }
 
+#[cfg(any(test, feature = "test-faults"))]
 static INT_NODES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// A test's own setting in place of the default (`None` = the default).
 #[doc(hidden)]
+#[cfg(any(test, feature = "test-faults"))]
 pub fn force_int_nodes(on: Option<bool>) {
     INT_NODES_FORCED.store(
         match on {

@@ -1,8 +1,10 @@
+#![cfg(feature = "test-faults")]
+
 //! A GKR layer's rounds with their sums through a slot against today's second
 //! launch and read-back (`crate::round_slot`, `LAMBDA_VM_ARGUE_ROUND_SLOT`).
 //!
 //! ```text
-//! cargo test --release -p math-cuda --test round_slot -- --test-threads=1
+//! cargo test --release -p math-cuda --features test-faults --test round_slot -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Every round's sums and the halves after the last round are

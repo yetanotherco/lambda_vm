@@ -1,10 +1,12 @@
+#![cfg(feature = "test-faults")]
+
 //! A stacked opening carrying its commit-time out-of-domain answers
 //! (`multilinear::commit_ood`) with its round 0 on the card proves the SAME
 //! bytes as the host alone, and the answers the card evaluates from resident
 //! columns are the host's.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_commit_ood_device -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_commit_ood_device -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. The card never writes an answer's `γ·eq(point, ·)` at the

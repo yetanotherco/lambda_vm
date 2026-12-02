@@ -1,3 +1,5 @@
+#![cfg(feature = "test-faults")]
+
 //! One WHIR chain per run of a group's stacked polynomials
 //! (`GroupFold::Indexed`) with its round 0 on the card: the polynomials'
 //! openings in lockstep, the index rounds over their bound tables laid slot by
@@ -6,7 +8,7 @@
 //! the host alone, codewords, folds, trees and factors all on the host.
 //!
 //! ```text
-//! cargo test --release -p multilinear --features cuda --test whir_group_device -- --test-threads=1
+//! cargo test --release -p multilinear --features cuda,test-faults --test whir_group_device -- --test-threads=1
 //! ```
 //!
 //! Needs a GPU. Cases: runs of 2, 3 and 4; a group of 5 and one of 9 split into
