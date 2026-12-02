@@ -718,6 +718,13 @@ pub(crate) fn count_local_fallback() -> u64 {
 #[cfg(test)]
 pub(crate) static WRONG_PREPARED_ROOT: AtomicBool = AtomicBool::new(false);
 
+/// Test only: the coordinator seals a plan whose derived prepared roots
+/// disagree with its groups' (one bit of the first), every digest and
+/// challenge taken over that plan: what a worker's own consistency check of
+/// a sealed plan refuses.
+#[cfg(test)]
+pub(crate) static WRONG_DERIVED_ROOT: AtomicBool = AtomicBool::new(false);
+
 static ALONE_RUNS: AtomicU64 = AtomicU64::new(0);
 
 /// How many blocks this process has proved alone under [`ALONE`].
@@ -2136,6 +2143,16 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 .flat_map(|(_, roots)| roots.iter().copied())
                 .collect(),
         };
+        #[cfg(test)]
+        let sealed = {
+            let mut sealed = sealed;
+            if WRONG_DERIVED_ROOT.load(Ordering::Relaxed)
+                && let Some(root) = sealed.derived.first_mut()
+            {
+                root[0] ^= 1;
+            }
+            sealed
+        };
         let (roots, answers) = sealed.front();
         let mut post = H::sponge();
         let challenges = sealed.replay(&mut post);
@@ -3508,9 +3525,9 @@ impl BindRoots {
     }
 }
 
-/// Fails a wait on Bind's roots ([`BindRoots`]) when the openings end without
-/// a checked Bind, or the worker's assigned work ends first (an error before
-/// the openings: a leaf chain spawned at Assign waits on these roots).
+/// Fails a wait on Bind's roots ([`BindRoots`]) when the worker's assigned
+/// work ends without a checked Bind (an error before or in the openings: a
+/// leaf chain spawned at Assign waits on these roots).
 struct BindRootsOnDrop<'a>(&'a BindRoots);
 
 impl Drop for BindRootsOnDrop<'_> {
@@ -3792,7 +3809,6 @@ impl Worker<'_> {
         level_inputs: Option<(&[u8], &ProofOptions, &BlockFormat)>,
         assigned_leaf: Option<Assigned<'_>>,
     ) -> Result<(), Error> {
-        let _bind_roots = BindRootsOnDrop(&self.bind_roots);
         let mut at = 0;
         let starts: Vec<_> = groups
             .iter()
@@ -6282,8 +6298,10 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     };
     std::thread::scope(|scope| {
         // Whatever ends this scope's work before a checked Bind (any error
-        // after Assign and before the openings) fails a leaf chain's wait on
-        // Bind's roots, so the scope's threads end and the error goes out.
+        // after Assign, before or in the openings) fails a leaf chain's wait
+        // on Bind's roots, so the scope's threads end and the error goes
+        // out. A leaf chain only runs in this scope: this one guard covers
+        // every wait on the roots.
         let _bind_roots = BindRootsOnDrop(&worker.bind_roots);
         // The leaf's chain, from Assign's leaf statement, for a worker that
         // owns a group.

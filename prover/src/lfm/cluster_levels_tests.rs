@@ -3383,10 +3383,23 @@ mod tcp {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
         let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
         let fallbacks = local_fallbacks();
+        let before = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
         let start = std::time::Instant::now();
         let file = proof_with(&[2], Some("late-count-slow-final-commits"), true).unwrap();
         let seconds = start.elapsed().as_secs_f64();
         assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
+        // The worker's own error reached the coordinator, which fell back on
+        // it (not on a connection the worker's watchdog closed).
+        FALLBACK_ERRORS.with(|errors| {
+            let errors = errors.borrow();
+            assert_eq!(errors.len(), before + 1, "{errors:?}");
+            assert!(
+                errors[before].contains("peer refused attempt")
+                    && errors[before]
+                        .contains("range counts changed after they were sent at the finish"),
+                "{errors:?}"
+            );
+        });
         let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
         assert!(
             log.contains("range counts changed after they were sent at the finish"),
@@ -3395,6 +3408,30 @@ mod tcp {
         assert!(!log.contains("still blocked"), "{log}");
         assert_eq!(file.file, expected.file);
         println!("LATE COUNT BESIDE THE CHAIN: attempt and fallback in {seconds:.1}s");
+    }
+
+    /// ★ A sealed plan whose derived prepared roots disagree with its groups'
+    /// (each digest and challenge over that plan) is refused by the worker's
+    /// own check of the plan ("invalid sealed plan"), and the attempt falls
+    /// back. An internal-consistency check: the file check derives the roots
+    /// on its own whatever Bind says.
+    #[test]
+    #[ignore = "two prover processes and the one-process fallback"]
+    fn a_sealed_plan_whose_derived_roots_disagree_with_its_groups_is_refused() {
+        use crate::block_whir::cluster_tcp::{WRONG_DERIVED_ROOT, local_fallbacks};
+        use std::sync::atomic::Ordering;
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        let fallbacks = local_fallbacks();
+        WRONG_DERIVED_ROOT.store(true, Ordering::Relaxed);
+        // A fault word no worker reads: the worker's refusal is expected.
+        let file = proof_with(&[2], Some("coordinator-derived-root"), true);
+        WRONG_DERIVED_ROOT.store(false, Ordering::Relaxed);
+        let file = file.unwrap();
+        assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        assert!(log.contains("invalid sealed plan"), "{log}");
+        assert_eq!(file.file, expected.file);
     }
 
     #[test]
