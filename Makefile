@@ -947,7 +947,8 @@ CLUSTER_REPEAT_WORKER_TESTS := refused_first_attempt_stops_worker \
 CLUSTER_REPEAT_RUNNER_TESTS := replica_runs_match_local_reference range_runs_match_local_reference \
 	a_refused_range_file_is_replaced_with_a_checked_local_proof \
 	a_refused_replica_file_is_replaced_with_a_checked_local_proof \
-	a_refused_replacement_ends_in_an_error_with_the_refused_file_in_place
+	a_refused_replacement_ends_in_an_error_with_the_refused_file_in_place \
+	verify_accepts_a_published_range_file_and_refuses_each_flipped_part
 # The runner's two attempts in one coordinator and one worker process with
 # the four cuts on: the host lane reused across attempts, and
 # publish-then-check, with a forced refusal replaced by a checked local proof.

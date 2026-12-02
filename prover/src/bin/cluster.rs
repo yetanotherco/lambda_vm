@@ -7,6 +7,8 @@
 //! expects (program, input, outputs), and verifies the file itself:
 //! `verify_cluster_block_levels_file` for a range topology's file (it also
 //! reads a one-leaf file), `verify_block_levels_file` for a replica file.
+//! `cluster verify ELF STATEMENT FILE` is the first of these on the command
+//! line, for a published range file and the statement the consumer expects.
 //!
 //! When the check refuses run k's file, the runner adds the line
 //! `run k: <reason>` to `OUTPUT.refused`, proves the block locally, checks
@@ -43,7 +45,7 @@ use std::{
 
 use lambda_vm_prover::{
     block_whir::{
-        BlockFormat, BlockOptions,
+        BlockFormat, BlockOptions, OwnedBlockStatement,
         cluster_tcp::{Topology, alone_runs, local_fallbacks, serve_attempts},
     },
     lfm::{
@@ -51,7 +53,7 @@ use lambda_vm_prover::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
             prove_cluster_block_levels_unchecked, prove_range_levels_reference,
             prove_range_levels_reference_unchecked, prove_replica_levels_unchecked,
-            range_block_format, replica_block_format,
+            range_block_format, replica_block_format, verify_cluster_block_levels_file,
         },
         proof::block_base_options_under,
         wlfm::WlfmFamily,
@@ -63,7 +65,8 @@ type RunError = Box<dyn std::error::Error>;
 
 const USAGE: &str = "usage: cluster [--family poseidon|blake3] worker TOPOLOGY ID [--attempts N] | \
                      cluster [--family poseidon|blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] | \
-                     cluster --family blake3 reference WINDOWS|- ELF INPUT|- OUTPUT";
+                     cluster --family blake3 reference WINDOWS|- ELF INPUT|- OUTPUT | \
+                     cluster verify ELF STATEMENT|- FILE";
 
 // The CLI's allocator posture (`bin/cli/src/main.rs`): jemalloc, never
 // purging, and on Linux transparent huge pages
@@ -244,17 +247,18 @@ fn install_range_format(family: WlfmFamily) -> Result<BlockFormat, RunError> {
 }
 
 fn run(args: &[OsString]) -> Result<(), RunError> {
-    let (family, command) = match args {
+    let (named, command) = match args {
         [flag, family, command @ ..] if flag == "--family" => {
             let family = match family.to_str() {
                 Some("poseidon" | "p1") => WlfmFamily::P1,
                 Some("blake3" | "b3") => WlfmFamily::B3,
                 _ => return Err("--family must be poseidon or blake3".into()),
             };
-            (family, command)
+            (Some(family), command)
         }
-        _ => (WlfmFamily::P1, args),
+        _ => (None, args),
     };
+    let family = named.unwrap_or(WlfmFamily::P1);
     match command {
         [mode, topology, id, rest @ ..] if mode == "worker" => {
             let attempts = repetitions(rest, "--attempts")?;
@@ -332,9 +336,67 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             publish(Path::new(output), &file)?;
             clock.mark("PUBLISHED");
         }
+        [mode, elf, statement, file] if mode == "verify" => {
+            if named == Some(WlfmFamily::P1) {
+                return Err("cluster verify reads range files, which are BLAKE3 only".into());
+            }
+            // As every range command: the range format is the process's.
+            install_range_format(WlfmFamily::B3)?;
+            let statement = verify_published(&fs::read(elf)?, statement, Path::new(file))?;
+            println!(
+                "CLUSTER VERIFY ACCEPTED public_output={}",
+                statement
+                    .public_output
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+/// `cluster verify ELF STATEMENT FILE`: FILE as `cluster prove` and `cluster
+/// reference` publish it (one archive of the statement and the proof file),
+/// STATEMENT the statement the caller expects in the same encoding (an
+/// archived `OwnedBlockStatement`), or `-` for the statement published with
+/// FILE, whose public output the caller then compares with what it expects
+/// (printed on acceptance). A FILE published for another statement is
+/// refused; then the public range verifier, `verify_cluster_block_levels_file`,
+/// alone decides: it reads a range file of one leaf or of several, and refuses
+/// any other file by its version (a default one-machine file among them)
+/// before deriving anything. Returns the statement the file was accepted for.
+fn verify_published(
+    elf: &[u8],
+    statement: &OsStr,
+    file: &Path,
+) -> Result<OwnedBlockStatement, RunError> {
+    type Published = (OwnedBlockStatement, Vec<u8>);
+    let file = aligned(&fs::read(file)?);
+    let (published, proof) = rkyv::from_bytes::<Published, rkyv::rancor::Error>(&file)?;
+    let statement = if statement == OsStr::new("-") {
+        published
+    } else {
+        let expected = aligned(&fs::read(statement)?);
+        let expected = rkyv::from_bytes::<OwnedBlockStatement, rkyv::rancor::Error>(&expected)?;
+        let bytes = |statement: &OwnedBlockStatement| {
+            rkyv::to_bytes::<rkyv::rancor::Error>(statement).map(|bytes| bytes.to_vec())
+        };
+        if bytes(&expected)? != bytes(&published)? {
+            return Err("FILE was published for another statement than STATEMENT".into());
+        }
+        expected
+    };
+    verify_cluster_block_levels_file(elf, statement.view(), WlfmFamily::B3, &proof)?;
+    Ok(statement)
+}
+
+/// `bytes` at an archive's alignment.
+fn aligned(bytes: &[u8]) -> rkyv::util::AlignedVec<16> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    aligned
 }
 
 fn prove_runs(
@@ -787,17 +849,22 @@ mod tests {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
             assert_eq!(run(&args).unwrap_err().to_string(), USAGE);
         }
+        // `verify` reads BLAKE3 range files; the Poseidon family is refused
+        // before any file is read.
+        let args: Vec<_> = ["--family", "poseidon", "verify", "elf", "-", "file"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert!(
+            run(&args).unwrap_err().to_string().contains("BLAKE3 only"),
+            "the Poseidon family"
+        );
     }
 
     #[cfg(feature = "test-security")]
     pub(super) mod tcp {
         use super::*;
-        use lambda_vm_prover::{
-            block_whir::OwnedBlockStatement,
-            lfm::{
-                cluster_levels::verify_cluster_block_levels_file, levels::verify_block_levels_file,
-            },
-        };
+        use lambda_vm_prover::lfm::levels::verify_block_levels_file;
         use std::{cell::RefCell, io::Read, net::TcpListener, os::unix::fs::MetadataExt};
 
         /// The forced reason holds a line break and a fake entry, so every
@@ -1086,6 +1153,111 @@ mod tests {
         #[ignore = "GPU tier: two TCP range proofs in the same processes"]
         fn range_runs_match_local_reference() {
             compare_runs(&[2], Refusal::None);
+        }
+
+        /// Where a range file of several leaves keeps its parts
+        /// (`last_level::cluster_file_parts`' layout: magic, version, format
+        /// code and encoding, the map's length, the map, its 32-byte
+        /// checksum, one points block a leaf, the proof): the map's first
+        /// byte, leaf 0's first point's first coordinate, the proof's first
+        /// byte.
+        fn range_file_parts(file: &[u8]) -> (usize, usize, usize) {
+            let u32_at =
+                |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+            let (map, len) = (11, u32_at(7));
+            assert!(len > 0, "a file of several leaves");
+            let leaves = usize::from(*file[map..map + len].iter().max().unwrap()) + 1;
+            let mut at = map + len + 32;
+            // Leaf 0's point count, then its first point's coordinate count.
+            let point = at + 4 + 1;
+            for _ in 0..leaves {
+                let points = u32_at(at);
+                at += 4;
+                for _ in 0..points {
+                    // A coordinate count, then three u64 a coordinate.
+                    at += 1 + usize::from(file[at]) * 24;
+                }
+            }
+            (map, point, at)
+        }
+
+        /// ★ `cluster verify ELF STATEMENT FILE`: the range file of two
+        /// leaves the one-process range prover publishes is accepted, under
+        /// the statement given and under `-` (the statement published with
+        /// it); one byte flipped in its leaf map, in leaf 0's first point or
+        /// in the join's proof is refused, and so is the file under another
+        /// block's statement; a default one-machine file (a replica proof's)
+        /// is refused by its version's name before anything is derived.
+        #[test]
+        #[ignore = "one range proof and one replica proof of the test program"]
+        fn verify_accepts_a_published_range_file_and_refuses_each_flipped_part() {
+            install_range_format(WlfmFamily::B3).unwrap();
+            let dir = scratch("verify");
+            let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
+            let elf_path = dir.join("elf");
+            fs::write(&elf_path, &elf).unwrap();
+            let mut options = BlockOptions::production();
+            if lambda_vm_prover::security_posture::TEST_POSTURE {
+                options.max_rows = lambda_vm_prover::MaxRowsConfig::small();
+            }
+            let replica_options = options.clone();
+            options.window_log2 = Some(2);
+            options.max_rows.cpu = 8;
+            let range = prove_range_levels_reference(&elf, &[], &options, WlfmFamily::B3, &[2])
+                .unwrap()
+                .into_parts();
+            let published = rkyv::to_bytes::<rkyv::rancor::Error>(&range)
+                .unwrap()
+                .to_vec();
+            let (statement, file) = range;
+            let statement_path = dir.join("statement");
+            fs::write(
+                &statement_path,
+                rkyv::to_bytes::<rkyv::rancor::Error>(&statement).unwrap(),
+            )
+            .unwrap();
+            let verify = |statement: &Path, published: &[u8]| -> Result<(), String> {
+                let output = dir.join("published");
+                fs::write(&output, published).unwrap();
+                run(&[
+                    "verify".into(),
+                    elf_path.clone().into(),
+                    statement.into(),
+                    output.into(),
+                ])
+                .map_err(|e| e.to_string())
+            };
+            verify(&statement_path, &published).expect("the published file");
+            verify(Path::new("-"), &published).expect("under its published statement");
+            let (map, point, proof) = range_file_parts(&file);
+            let half = proof + (file.len() - proof) / 2;
+            for (part, at, why) in [
+                ("map", map, "altered leaf map"),
+                ("point", point, "leaf 0"),
+                ("proof", half, ""),
+            ] {
+                let mut flipped = file.clone();
+                flipped[at] ^= 1;
+                let flipped =
+                    rkyv::to_bytes::<rkyv::rancor::Error>(&(statement.view().to_owned(), flipped))
+                        .unwrap();
+                let error = verify(&statement_path, &flipped).expect_err(part);
+                assert!(error.contains(why), "{part}: {error}");
+                println!("VERIFY REFUSED flipped {part}: {error}");
+            }
+            let replica =
+                prove_replica_levels_unchecked(&elf, &[], &replica_options, WlfmFamily::B3, None)
+                    .unwrap();
+            let default = rkyv::to_bytes::<rkyv::rancor::Error>(replica.contents()).unwrap();
+            let error = verify(Path::new("-"), &default).expect_err("a default file");
+            assert!(
+                error.contains("a default last-level file, not a range file"),
+                "{error}"
+            );
+            println!("VERIFY REFUSED default file: {error}");
+            let error = verify(&statement_path, &default).expect_err("another statement");
+            assert!(error.contains("published for another statement"), "{error}");
+            fs::remove_dir_all(dir).unwrap();
         }
 
         /// Two runs of a block the coordinator proves alone
