@@ -3480,23 +3480,37 @@ impl BindRoots {
         self.changed.notify_all();
     }
 
-    fn wait(&self, deadline: Instant) -> Result<Vec<PreparedRoots>, String> {
+    /// The roots once set; gives up at `deadline`, or as soon as the
+    /// worker is `cancelled` (its attempt failed or its coordinator left).
+    fn wait(
+        &self,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<Vec<PreparedRoots>, String> {
         let mut state = self.state.lock().unwrap();
         loop {
             if let Some(roots) = state.as_ref() {
                 return roots.clone();
             }
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("the attempt was cancelled before Bind's prepared roots came".into());
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err("Bind's prepared roots did not come in time".into());
             }
-            state = self.changed.wait_timeout(state, left).unwrap().0;
+            state = self
+                .changed
+                .wait_timeout(state, left.min(Duration::from_millis(50)))
+                .unwrap()
+                .0;
         }
     }
 }
 
 /// Fails a wait on Bind's roots ([`BindRoots`]) when the openings end without
-/// a checked Bind.
+/// a checked Bind, or the worker's assigned work ends first (an error before
+/// the openings: a leaf chain spawned at Assign waits on these roots).
 struct BindRootsOnDrop<'a>(&'a BindRoots);
 
 impl Drop for BindRootsOnDrop<'_> {
@@ -6001,7 +6015,7 @@ fn serve_range(
         Ok("sha256-count-unstated") => counts.sha256 += 1,
         Ok("sha256-count-dropped") => counts.sha256 = 0,
         // A count that moves after the counts went out at the finish.
-        Ok("late-count") => counts.bitwise[0] += 1,
+        Ok("late-count") | Ok("late-count-slow-final-commits") => counts.bitwise[0] += 1,
         _ => {}
     }
     // [`COUNTS_AT_FINISH`]: sent from the build, not sent again; checked
@@ -6078,7 +6092,7 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
 ) -> Result<Vec<SentGroup<'a, H>>, Error> {
     // Final commits that take a while, so Assign lands before they end.
     #[cfg(test)]
-    if fault_is("slow-final-commits") {
+    if fault_is("slow-final-commits") || fault_is("late-count-slow-final-commits") {
         std::thread::sleep(Duration::from_millis(500));
     }
     let label = |k: usize| job.owner_label(k);
@@ -6267,33 +6281,38 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
         Ok::<_, Error>((plan, leaf_statement, indices, config, groups))
     };
     std::thread::scope(|scope| {
+        // Whatever ends this scope's work before a checked Bind (any error
+        // after Assign and before the openings) fails a leaf chain's wait on
+        // Bind's roots, so the scope's threads end and the error goes out.
+        let _bind_roots = BindRootsOnDrop(&worker.bind_roots);
         // The leaf's chain, from Assign's leaf statement, for a worker that
         // owns a group.
-        let start_chain = |leaf_statement: Option<OwnedBlockStatement>,
-                           owners: Vec<usize>,
-                           owns: bool| {
-            #[cfg(test)]
-            let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
-            leaf_statement.filter(|_| owns).map(|statement| {
-                let view = statement.clone();
-                spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
-                    use crate::lfm::whir_block::PreparedRootsFrom;
-                    // [`ROOTS_FROM_BIND`]: the plan waits for Bind's
-                    // roots where it needs them.
-                    let from_bind = || {
-                        let roots = worker.bind_roots.wait(worker.commit_deadline + worker.open);
-                        clock.mark("leaf-plan-roots-from-bind");
-                        roots
-                    };
-                    let roots = if roots_from_bind {
-                        PreparedRootsFrom::Later(&from_bind)
-                    } else {
-                        PreparedRootsFrom::Commit
-                    };
-                    worker.leaf_plan((elf, opts, format), &owners, view.view(), roots)
+        let start_chain =
+            |leaf_statement: Option<OwnedBlockStatement>, owners: Vec<usize>, owns: bool| {
+                #[cfg(test)]
+                let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
+                leaf_statement.filter(|_| owns).map(|statement| {
+                    let view = statement.clone();
+                    spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
+                        use crate::lfm::whir_block::PreparedRootsFrom;
+                        // [`ROOTS_FROM_BIND`]: the plan waits for Bind's
+                        // roots where it needs them.
+                        let from_bind = || {
+                            let roots = worker
+                                .bind_roots
+                                .wait(worker.commit_deadline + worker.open, worker.cancelled);
+                            clock.mark("leaf-plan-roots-from-bind");
+                            roots
+                        };
+                        let roots = if roots_from_bind {
+                            PreparedRootsFrom::Later(&from_bind)
+                        } else {
+                            PreparedRootsFrom::Commit
+                        };
+                        worker.leaf_plan((elf, opts, format), &owners, view.view(), roots)
+                    })
                 })
-            })
-        };
+            };
         let (sent, (plan, indices, config, groups, assigned_leaf)) = if chain_at_assign {
             // [`CHAIN_AT_ASSIGN`]: Assign read and the leaf's chain started
             // as Assign arrives, beside the final commits and receipts.

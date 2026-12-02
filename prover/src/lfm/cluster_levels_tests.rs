@@ -3362,6 +3362,41 @@ mod tcp {
         assert_eq!(file.file, expected.file);
     }
 
+    /// ★ A worker whose leaf chain waits for Bind's roots (the chain at
+    /// Assign, the roots from Bind) and whose counts move after they went
+    /// out at its finish, with Assign in before its final commits end: the
+    /// worker fails at once with its own error, sent to the coordinator,
+    /// and the attempt falls back; it does not wait out its commit deadline
+    /// for roots no Bind will bring.
+    #[test]
+    #[ignore = "two prover processes and the one-process fallback"]
+    fn a_late_count_beside_a_chain_waiting_for_binds_roots_fails_at_once() {
+        use crate::block_whir::cluster_tcp::local_fallbacks;
+        for word in [
+            "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH",
+            "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN",
+            "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND",
+            "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
+        ] {
+            assert_eq!(std::env::var(word).as_deref(), Ok("1"), "run with {word}=1");
+        }
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        let fallbacks = local_fallbacks();
+        let start = std::time::Instant::now();
+        let file = proof_with(&[2], Some("late-count-slow-final-commits"), true).unwrap();
+        let seconds = start.elapsed().as_secs_f64();
+        assert_eq!(local_fallbacks(), fallbacks + 1, "no fallback");
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        assert!(
+            log.contains("range counts changed after they were sent at the finish"),
+            "{log}"
+        );
+        assert!(!log.contains("still blocked"), "{log}");
+        assert_eq!(file.file, expected.file);
+        println!("LATE COUNT BESIDE THE CHAIN: attempt and fallback in {seconds:.1}s");
+    }
+
     #[test]
     #[ignore = "four prover processes and the serial range reference"]
     fn four_leaf_tcp_matches_one_process_reference() {
