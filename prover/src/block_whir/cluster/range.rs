@@ -1418,6 +1418,31 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
     Ok(sums.into_iter().map(|(id, n)| [id, n]).collect())
 }
 
+/// The block's call tables from its ranges' ([`block_call_tables`]) read as
+/// the verifier reads a statement's list
+/// ([`crate::call_tables::call_tables_under`]): the stated list and the
+/// kinds with their counts.
+///
+/// The caps are the verifier's, so this refusal costs completeness only: a
+/// list past them is refused by every verifier. It is the block's budget,
+/// summed over the ranges, where each range's own build holds only its own
+/// calls to the cap: two ranges each under it could otherwise state a block
+/// over it. The refusal is one process's own, by the same message (a field
+/// kind's: `FP254 count is 129 — a block takes at most 128`), before the
+/// block's AIRs are built. One process counts a field kind's tables from its
+/// rows; each range cuts its own rows into tables, so the ranges can state up
+/// to one table a range more of a kind than one process would (each range's
+/// last table part full): a block within that margin of the cap is refused
+/// here and proved by one process (the fallback).
+pub(super) fn block_calls_under(
+    memory: crate::tables::fused_memory::MemoryFormat,
+    metas: &[Metadata],
+) -> Result<(Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>), Error> {
+    let stated = block_call_tables(metas)?;
+    let calls = crate::call_tables::call_tables_under(memory, &stated)?;
+    Ok((stated, calls))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble(
     metas: &[Metadata],
@@ -1495,6 +1520,10 @@ pub(super) fn assemble(
             return Err(invalid("CPU table heights disagree with range boundaries"));
         }
     }
+    // The block's call tables, each kind's summed over the ranges, read as
+    // the verifier reads a statement's list before anything else is built
+    // for the block ([`block_calls_under`]).
+    let (call_tables, calls) = block_calls_under(format.memory, metas)?;
     let n = |family: &str| tables.get(family).map_or(0, VecDeque::len);
     let table_counts = TableCounts {
         cpu: n("CPU"),
@@ -1550,10 +1579,8 @@ pub(super) fn assemble(
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(opts, words, &page_configs, format.page_runs())?;
     }
-    // The call tables, as the verifier reads the statement's list: after the
-    // word tables, before LOCAL_BYTES.
-    let call_tables = block_call_tables(metas)?;
-    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
+    // The call tables after the word tables, before LOCAL_BYTES, as the
+    // verifier builds them.
     airs.with_call_tables(opts, &calls)?;
     let local_count = n("LOCAL_BYTES");
     airs.with_local_bytes(opts, local_count);
@@ -2692,6 +2719,49 @@ mod tests {
                     .expect("honest in-row receipts assemble");
             }
         }
+    }
+
+    /// The block's field-call budget is the sum over its ranges: two ranges
+    /// each under the cap whose tables pass it together are refused with one
+    /// process's message, and a block at the cap is not.
+    ///
+    /// Mutation: the cap read off each range's list instead of the sum.
+    #[test]
+    fn the_blocks_field_calls_are_capped_over_the_sum_of_its_ranges() {
+        use crate::call_tables::{CallTable, FIELD_CALL_MAX_TABLES};
+        use crate::tables::fused_memory::MemoryFormat;
+        let fp = CallTable::Fp254;
+        let meta = |tables: usize| Metadata {
+            start: 0,
+            end: 0,
+            tables: (0..tables)
+                .map(|i| (format!("{}[{i}]", fp.name()), (1, 18)))
+                .collect(),
+            groups: Vec::new(),
+            streamed: 0,
+            finish: 0,
+            call_counts: vec![[fp.id(), tables as u64]],
+        };
+        let half = FIELD_CALL_MAX_TABLES / 2;
+        let (stated, calls) =
+            block_calls_under(MemoryFormat::Words, &[meta(half), meta(half)]).unwrap();
+        assert_eq!(stated, vec![[fp.id(), FIELD_CALL_MAX_TABLES as u64]]);
+        assert_eq!(calls, vec![(fp, FIELD_CALL_MAX_TABLES)]);
+        let error =
+            block_calls_under(MemoryFormat::Words, &[meta(half), meta(half + 1)]).unwrap_err();
+        assert!(
+            matches!(&error, Error::InvalidTableCounts(why)
+                if why == &format!("FP254 count is {} — a block takes at most {FIELD_CALL_MAX_TABLES}",
+                    FIELD_CALL_MAX_TABLES + 1)),
+            "{error:?}"
+        );
+        // Under any other memory format no call table at all.
+        assert!(block_calls_under(MemoryFormat::Split, &[meta(1)]).is_err());
+        let none = Metadata {
+            call_counts: Vec::new(),
+            ..meta(0)
+        };
+        assert!(block_calls_under(MemoryFormat::Split, &[none]).is_ok());
     }
 
     /// SHA256_K is one global table a block: a terminal range that built
