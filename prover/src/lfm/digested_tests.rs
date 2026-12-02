@@ -1034,17 +1034,23 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "verify_levels_digested",
             "#[cfg(not(test))] let skip = false;",
         ),
+        // The bound entry is the levels driver with the greedy lean tail off;
+        // the driver holds the checks.
         (
             "prove_block_levels_bound",
+            "prove_block_levels_with( elf, input, base_options, format, options, family, stop, beside, build_beside, binding, false, )",
+        ),
+        (
+            "prove_block_levels_with",
             "let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);",
         ),
         (
-            "prove_block_levels_bound",
+            "prove_block_levels_with",
             "super::wlfm::check_claims_against_columns(&shape, &columns, &claims)",
         ),
-        ("prove_block_levels_bound", "level1_points_checked("),
+        ("prove_block_levels_with", "level1_points_checked("),
         (
-            "prove_block_levels_bound",
+            "prove_block_levels_with",
             "#[cfg(not(test))] let digest_checked = true;",
         ),
     ] {

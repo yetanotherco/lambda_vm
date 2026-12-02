@@ -4691,9 +4691,11 @@ fn an_ecrec_count_past_the_block_bound_is_refused_at_the_frame() {
 /// 1. every constraint reads its own row only (each is evaluated here on a
 ///    one-row frame, where a read of another row panics), and an all-zero
 ///    row satisfies every one;
-/// 2. every bus message is weighted by one column, held to 0 or 1 on every
-///    row (so zero on a zero row): no constant, negated, summed or linear
-///    weight;
+/// 2. every bus message is weighted by a sum of columns with integer
+///    coefficients and no constant term (one column, a sum, a difference or
+///    a linear form of columns: never `One`, `Negated` or a constant), each
+///    column it reads held to 0 or 1 on every row, so every weight is zero
+///    on a zero row;
 /// 3. so a table split into two, each padded with zero rows, puts the same
 ///    multiset of terms on the buses as the one table.
 ///
@@ -4812,10 +4814,7 @@ mod ecrec_table_bound_premises {
         for row in rows {
             let get = |c: usize| row[c];
             for bi in interactions {
-                let Multiplicity::Column(mc) = bi.multiplicity else {
-                    panic!("not a column weight: {:?}", bi.multiplicity);
-                };
-                let m = row[mc].canonical();
+                let m = bi.multiplicity.evaluate_with(get).canonical();
                 if m == 0 {
                     continue;
                 }
@@ -4831,8 +4830,8 @@ mod ecrec_table_bound_premises {
         out
     }
 
-    /// ★ An all-zero row satisfies all 981 ECREC and all 982 ECREC_W
-    /// constraints, each evaluated on a one-row frame.
+    /// ★ An all-zero row satisfies every ECREC and every ECREC_W
+    /// constraint, each evaluated on a one-row frame.
     ///
     /// Mutation: a constraint with a constant term (or one reading the next
     /// row) fails it.
@@ -4854,55 +4853,79 @@ mod ecrec_table_bound_premises {
         );
     }
 
-    /// ★ Every ECREC and ECREC_W bus message is weighted by one column, `MU`,
-    /// `OK` or a scalar bit, and each such column is held to a bit: 2 in it
-    /// alone, on an otherwise zero row, breaks a constraint of each table.
+    /// The columns `weight` reads, or `None` when it has a constant part
+    /// (`One`, `Negated`, a constant term): a weight that is not zero on a
+    /// zero row.
+    fn weight_columns(weight: &Multiplicity) -> Option<Vec<usize>> {
+        use stark::lookup::LinearTerm;
+        match weight {
+            Multiplicity::One | Multiplicity::Negated(_) => None,
+            Multiplicity::Column(c) => Some(vec![*c]),
+            Multiplicity::Sum(a, b) | Multiplicity::Diff(a, b) => Some(vec![*a, *b]),
+            Multiplicity::Sum3(a, b, c) => Some(vec![*a, *b, *c]),
+            Multiplicity::Linear(terms) => terms
+                .iter()
+                .map(|term| match *term {
+                    LinearTerm::Column { column, .. }
+                    | LinearTerm::ColumnUnsigned { column, .. } => Some(column),
+                    LinearTerm::Constant(_) => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// ★ Every ECREC and ECREC_W bus message is weighted by a form of columns
+    /// with no constant part (zero on a zero row), and each column a weight
+    /// reads is held to a bit: 2 in it alone, on an otherwise zero row, breaks
+    /// a constraint of its table.
     ///
     /// Mutation: one message's weight made a constant (`Multiplicity::One`)
     /// fails it.
     #[test]
-    fn every_ecrec_bus_weight_is_one_column_held_to_a_bit() {
-        let allowed: BTreeSet<usize> = [cols::MU, cols::OK]
-            .into_iter()
-            .chain(cols::U1..cols::U1 + 256)
-            .chain(cols::U2..cols::U2 + 256)
-            .collect();
-        let mut used = BTreeSet::new();
-        for (name, list) in [
-            ("ECREC", ecrec::bus_interactions()),
-            ("ECREC_W", ecrec_w::bus_interactions()),
+    fn every_ecrec_bus_weight_is_a_form_of_bit_columns_with_no_constant() {
+        let zero = |width: usize| vec![FE::zero(); width];
+        for (name, list, width, words) in [
+            ("ECREC", ecrec::bus_interactions(), cols::NUM_COLUMNS, false),
+            (
+                "ECREC_W",
+                ecrec_w::bus_interactions(),
+                ecrec_w::cols::NUM_COLUMNS,
+                true,
+            ),
         ] {
+            let mut used = BTreeSet::new();
             for bi in &list {
-                match bi.multiplicity {
-                    Multiplicity::Column(c) if allowed.contains(&c) => {
-                        used.insert(c);
-                    }
-                    ref other => panic!("{name}: weight {other:?} on bus {}", bi.bus_id),
-                }
+                let Some(read) = weight_columns(&bi.multiplicity) else {
+                    panic!(
+                        "{name}: weight {:?} on bus {} has a constant part",
+                        bi.multiplicity, bi.bus_id
+                    );
+                };
+                let row = zero(width);
+                assert_eq!(
+                    bi.multiplicity.evaluate_with(|c| row[c]),
+                    FE::zero(),
+                    "{name}: weight {:?} on a zero row",
+                    bi.multiplicity
+                );
+                used.extend(read);
+            }
+            for &c in &used {
+                let mut row = zero(width);
+                row[c] = FE::from(2u64);
+                let held = if words {
+                    !holds(&EcrecWordConstraints, row)
+                } else {
+                    !holds(&EcrecConstraints, row)
+                };
+                assert!(held, "{name} column {c} not held to a bit");
             }
             println!(
-                "ECREC WEIGHTS: {name} {} messages, every weight a listed column",
-                list.len()
+                "ECREC WEIGHTS: {name} {} messages, {} weight columns, each held to a bit, no constant part",
+                list.len(),
+                used.len()
             );
         }
-        for &c in &used {
-            let mut row = vec![FE::zero(); cols::NUM_COLUMNS];
-            row[c] = FE::from(2u64);
-            assert!(
-                !holds(&EcrecConstraints, row),
-                "ECREC column {c} not held to a bit"
-            );
-            let mut row = vec![FE::zero(); ecrec_w::cols::NUM_COLUMNS];
-            row[c] = FE::from(2u64);
-            assert!(
-                !holds(&EcrecWordConstraints, row),
-                "ECREC_W column {c} not held to a bit"
-            );
-        }
-        println!(
-            "ECREC WEIGHTS: {} weight columns, each held to a bit",
-            used.len()
-        );
     }
 
     /// ★ Three calls (two recovered, one bailed) as one table, and as two
