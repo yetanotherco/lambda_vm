@@ -559,6 +559,82 @@ fn a_word_block_stating_a_call_table_is_refused_by_the_call_rule_alone() {
     );
 }
 
+/// ★ The verifier's copy of a table's preprocessed columns is as long as the
+/// AIR DECLARES, never as long as the list the AIR hands: an AIR with no
+/// preprocessed columns and one that hands what it declares (SHA256_K's two)
+/// pass; one that declares a column by count alone (no column builder: it
+/// hands none) and one that hands more than it declares are refused by name.
+#[test]
+fn the_verifiers_preprocessed_columns_are_the_airs_declared_count() {
+    use crate::multilinear_prove::verifier_preprocessed_mles;
+    use crate::tables::types::FE;
+    let opts = ProofOptions::default_test_options();
+    let hint = || crate::test_utils::create_hint_air(&opts);
+    let plain = verifier_preprocessed_mles(&hint()).expect("no columns declared, none handed");
+    assert!(plain.is_empty());
+    let k = crate::tables::sha256::k_air(&opts);
+    assert_eq!(
+        verifier_preprocessed_mles(&k).map(|c| c.len()).ok(),
+        Some(2),
+        "SHA256_K hands the two columns it declares"
+    );
+    let count_alone = hint().with_preprocessed([0u8; 32], 1);
+    let refused = verifier_preprocessed_mles(&count_alone).map(|c| c.len());
+    assert!(
+        matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
+            if why == "HINT: the AIR declares 1 preprocessed columns and hands 0"),
+        "a count with no columns: {refused:?}"
+    );
+    let two: std::sync::Arc<dyn Fn() -> Vec<Vec<FE>> + Send + Sync> =
+        std::sync::Arc::new(|| vec![vec![FE::zero(); 4], vec![FE::zero(); 4]]);
+    let more = hint().with_preprocessed_columns([0u8; 32], 1, two);
+    let refused = verifier_preprocessed_mles(&more).map(|c| c.len());
+    assert!(
+        matches!(&refused, Err(crate::Error::InvalidTableCounts(why))
+            if why == "HINT: the AIR declares 1 preprocessed columns and hands 2"),
+        "more columns than declared: {refused:?}"
+    );
+}
+
+/// ★ A hand-built word block whose call table's AIR declares a preprocessed
+/// column by count alone (no column builder, so it hands the verifier no copy)
+/// is refused by the block verifier by name, before any proof byte is read:
+/// the stand-in table of the BLAKE2B kind (HINT's AIR under the kind's name,
+/// under the call-table control mutant so the kind is taken) declaring one
+/// fixed column proves, and the verifier refuses it for the column it was
+/// not handed. Taken as handed, the statement would check no column and the
+/// table's "fixed" column would be the prover's (the mutant run with the
+/// declared-count check taken out verifies this proof).
+#[test]
+fn a_call_table_declaring_fixed_columns_it_does_not_hand_is_refused() {
+    use crate::call_tables::{CALL_TABLES_UNCHECKED, CallTable, STAND_IN_DECLARED};
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("fused_mem_cases");
+    let mut forged = word_build(&elf, &words);
+    forged.call_tables = vec![(
+        CallTable::Blake2b,
+        vec![crate::tables::hint::generate_hint_trace(&[])],
+    )];
+    CALL_TABLES_UNCHECKED.with(|c| c.set(true));
+    STAND_IN_DECLARED.with(|c| c.set(Some(1)));
+    let proof = prove_built(&elf, &mut forged, &words);
+    let opts = ProofOptions::default_test_options();
+    let verdict = match &proof {
+        Ok(proof) => Some(verify_block_whir(proof, &elf, &opts, &words)),
+        Err(_) => None,
+    };
+    STAND_IN_DECLARED.with(|c| c.set(None));
+    CALL_TABLES_UNCHECKED.with(|c| c.set(false));
+    let proof = proof.expect("the stand-in declaring a fixed column proves");
+    assert_eq!(proof.call_tables, vec![[CallTable::Blake2b.id(), 1]]);
+    let verdict = verdict.expect("verified");
+    assert!(
+        matches!(&verdict, Err(crate::Error::InvalidTableCounts(why))
+            if why == "BLAKE2B[0]: the AIR declares 1 preprocessed columns and hands 0"),
+        "refused by the declared count: {verdict:?}"
+    );
+}
+
 /// ★ A word block that makes no call-table call commits what it committed
 /// before the call tables: proved twice by this build from the same run, once
 /// under the statement before them (`STATEMENT_BEFORE_CALL_TABLES`: the

@@ -448,12 +448,45 @@ pub(crate) fn layout_of<'a>(
     .map(|layout| {
         // What a table's digest reads (local lookups): the AIR's count, as
         // the verifier's digests take it.
-        layout.with_preprocessed_count(if air.is_preprocessed() {
-            air.num_precomputed_columns()
-        } else {
-            0
-        })
+        layout.with_preprocessed_count(declared_preprocessed_count(air))
     })
+}
+
+/// The number of preprocessed columns `air` DECLARES: its
+/// `num_precomputed_columns()` when it is preprocessed, none otherwise.
+pub(crate) fn declared_preprocessed_count(
+    air: &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
+) -> usize {
+    if air.is_preprocessed() {
+        air.num_precomputed_columns()
+    } else {
+        0
+    }
+}
+
+/// A verifier's copy of a table's preprocessed columns: exactly as many as the
+/// AIR declares ([`declared_preprocessed_count`]), or a refusal by name.
+///
+/// ⛔ The statement a verifier builds from these columns checks as many
+/// columns as it is handed (`TableLayout::statement_with_preprocessed`), and
+/// an AIR that declares fixed columns by count alone has no column builder and
+/// hands none. Taken as handed, such a table's "fixed" columns would be bound
+/// by nothing and its rows would be the prover's. So the count is the AIR's
+/// declaration, and a list of another length is refused before any proof byte
+/// is read.
+pub(crate) fn verifier_preprocessed_mles(
+    air: &dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>,
+) -> Result<Vec<Mle<F>>, Error> {
+    let declared = declared_preprocessed_count(air);
+    let columns = preprocessed_mles(air)?;
+    if columns.len() != declared {
+        return Err(Error::InvalidTableCounts(format!(
+            "{}: the AIR declares {declared} preprocessed columns and hands {}",
+            air.name(),
+            columns.len()
+        )));
+    }
+    Ok(columns)
 }
 
 /// Each commitment group's stack and the domain it is committed over, rebuilt
@@ -628,9 +661,10 @@ pub fn verify_with_options(
     // The preprocessed columns, rebuilt from the ELF. Nothing else in the
     // argument says a preprocessed table is the one the program implies: the
     // commitment binds the prover to what it committed, not to the right thing.
+    // As many columns as each AIR declares, never as many as it hands.
     let preprocessed: Vec<Vec<Mle<F>>> = air_refs
         .iter()
-        .map(|air| preprocessed_mles(*air))
+        .map(|air| verifier_preprocessed_mles(*air))
         .collect::<Result<_, _>>()?;
     let statements: Vec<TableStatement<'_, F, E>> = layouts
         .iter()

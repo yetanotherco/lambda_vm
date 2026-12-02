@@ -377,6 +377,12 @@ thread_local! {
     /// otherwise, which [`crate::VmAirs::with_call_tables`] refuses.
     pub(crate) static STAND_IN_NAME: std::cell::Cell<Option<StandInName>> =
         const { std::cell::Cell::new(None) };
+    /// Test only: on this thread, the stand-in AIR declares this many leading
+    /// preprocessed columns by count alone, with no column builder: an AIR
+    /// whose declared count and handed columns disagree, which the block
+    /// verifier refuses (`multilinear_prove::verifier_preprocessed_mles`).
+    pub(crate) static STAND_IN_DECLARED: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `kind`'s caps as the verifier reads them: [`CallTable::caps`], or under
@@ -615,5 +621,9 @@ pub(crate) fn stand_in_air(
         Some(named) => named(kind, i),
         None => format!("{}[{i}]", kind.name()),
     };
-    Box::new(crate::test_utils::create_hint_air(opts).with_name(&name))
+    let air = crate::test_utils::create_hint_air(opts).with_name(&name);
+    match STAND_IN_DECLARED.with(std::cell::Cell::get) {
+        Some(count) => Box::new(air.with_preprocessed([0u8; 32], count)),
+        None => Box::new(air),
+    }
 }
