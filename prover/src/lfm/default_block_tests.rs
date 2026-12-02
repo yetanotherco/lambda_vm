@@ -472,7 +472,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
     for call in [
         "check_default_block_words()?;",
         "BlockLevelsFile::from_bytes(&bytes)?",
-        "file.verify(&elf)",
+        "file.verify_ethrex(&elf, chain_config_hash)",
     ] {
         assert!(verify.contains(call), "verify-block must contain `{call}`");
     }

@@ -388,8 +388,8 @@ fn a_leaf_map_that_returns_to_an_earlier_leaf_is_refused() {
     let mut map = vec![0; groups];
     map[1] = 1;
     let before = DERIVATIONS.with(std::cell::Cell::get);
-    let error = verify_cluster_block_levels_file(&f.elf, f.base.statement(), &headers(&map, &[]))
-        .unwrap_err();
+    let error =
+        verify_cluster_vm_file(&f.elf, f.base.statement(), &headers(&map, &[])).unwrap_err();
     assert!(error.contains("one run"), "{error}");
     assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
 }
@@ -456,8 +456,7 @@ fn a_junk_body_is_refused_before_any_program_is_derived() {
     for junk in [&[][..], &[0xab; 64], &honest[body..honest.len() - 1]] {
         let before = derived();
         let file = headers(f.map.as_bytes(), junk);
-        let error =
-            verify_cluster_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err();
+        let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap_err();
         assert_eq!(
             check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), &file).unwrap_err(),
             error
@@ -465,7 +464,7 @@ fn a_junk_body_is_refused_before_any_program_is_derived() {
         assert_eq!(derived(), before, "a program was derived for: {error}");
     }
     let before = derived();
-    verify_cluster_block_levels_file(&f.elf, f.base.statement(), &honest).unwrap();
+    verify_cluster_vm_file(&f.elf, f.base.statement(), &honest).unwrap();
     assert_eq!(
         derived(),
         before + 1,
@@ -786,7 +785,7 @@ fn refuse_coverage(duplicate: bool) {
     let file = mutant_join_file(&plan, proofs, "bus");
     // The leaves of a partition that drops or repeats a group are other
     // programs: refused at their columns digest before the join's proof.
-    let error = verify_cluster_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err();
+    let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap_err();
     assert!(
         error.starts_with("leaf ") || error.contains("does not verify"),
         "{error}"
@@ -842,7 +841,7 @@ fn a_file_is_refused_under_any_other_map() {
     let f = fixture();
     let proof = join_proof();
     let file = join_file();
-    verify_cluster_block_levels_file(&f.elf, f.base.statement(), &file).unwrap();
+    verify_cluster_vm_file(&f.elf, f.base.statement(), &file).unwrap();
     check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), &file).unwrap();
     assert!(
         levels::verify_block_levels_file(&f.elf, f.base.statement(), &file)
@@ -854,7 +853,7 @@ fn a_file_is_refused_under_any_other_map() {
     // Under another map each leaf is another program bound to another
     // statement: refused at the first leaf's check (its points' shapes or its
     // columns digest), before the join's proof.
-    let error = verify_cluster_block_levels_file(&f.elf, f.base.statement(), &altered).unwrap_err();
+    let error = verify_cluster_vm_file(&f.elf, f.base.statement(), &altered).unwrap_err();
     assert!(error.starts_with("leaf 0: "), "{error}");
     let before = DERIVATIONS.with(std::cell::Cell::get);
     assert!(
@@ -890,7 +889,7 @@ fn a_card_check_that_accepts_never_checks_a_file_the_host_refuses() {
     let f = fixture();
     let file = join_file();
     let flipped = join_file_with_a_flipped_proof_byte();
-    let refused = verify_cluster_block_levels_file(&f.elf, f.base.statement(), &flipped)
+    let refused = verify_cluster_vm_file(&f.elf, f.base.statement(), &flipped)
         .expect_err("the public verifier refuses the flipped file");
     let check = |file: &[u8]| check_shipment_file(&f.elf, f.base.statement(), Some(&f.map), file);
     CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(true));
@@ -999,7 +998,7 @@ fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_it
         )
         .unwrap_or_else(|e| panic!("leaf {leaf}: the join proves over a forged leaf: {e}"));
         let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
-        let verify = || verify_cluster_block_levels_file(elf, base.statement(), &file);
+        let verify = || verify_cluster_vm_file(elf, base.statement(), &file);
         let error = verify().unwrap_err();
         assert!(
             error.contains(&format!("leaf {leaf}: the published columns digest")),
@@ -1047,6 +1046,8 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "range_block_format",
             "replica_block_format",
             "verify_cluster_block_levels_file",
+            "verify_cluster_block_levels_file_with_chain_config",
+            "verify_cluster_vm_file",
             "verify_cluster_block_levels_file_at",
             "check_shipment",
             "prove_cluster_block_levels",
@@ -1072,6 +1073,14 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     for (function, call) in [
         (
             "verify_cluster_block_levels_file",
+            "verify_cluster_block_levels_file_with_chain_config(",
+        ),
+        (
+            "verify_cluster_block_levels_file_with_chain_config",
+            "verify_cluster_vm_file(",
+        ),
+        (
+            "verify_cluster_vm_file",
             "verify_cluster_block_levels_file_at(",
         ),
         ("verify_cluster_block_levels_file_at", "check_cluster_file("),
@@ -1156,7 +1165,7 @@ fn verifying_process_words() -> Vec<String> {
 /// identities it derives for it: the plan's, each leaf program's and the
 /// join's.
 fn verifier_view(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> String {
-    let verdict = match verify_cluster_block_levels_file(elf, statement, file) {
+    let verdict = match verify_cluster_vm_file(elf, statement, file) {
         Ok(()) => "accepted".to_string(),
         Err(error) => format!("refused: {error}"),
     };
@@ -1306,7 +1315,7 @@ fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
     )
     .unwrap();
     let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap();
-    let verify = || verify_cluster_block_levels_file(&f.elf, f.base.statement(), &file);
+    let verify = || verify_cluster_vm_file(&f.elf, f.base.statement(), &file);
     let error = verify().unwrap_err();
     assert!(
         error.contains("leaf 1: the published columns digest"),
@@ -1326,7 +1335,7 @@ fn each_leafs_points_are_its_own() {
     let f = fixture();
     let verify = |points: &LeafPoints| {
         let file = encode_file(join_proof(), LAST, WireFormat::Dedup, Some(&f.map), points)?;
-        verify_cluster_block_levels_file(&f.elf, f.base.statement(), &file)
+        verify_cluster_vm_file(&f.elf, f.base.statement(), &file)
     };
     verify(join_points()).expect("the honest points");
     let mut swapped = join_points().clone();
@@ -1554,7 +1563,7 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
         )
         .expect("the join proves over leaves of one base");
         let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap();
-        let verify = || verify_cluster_block_levels_file(&f.elf, base.statement(), &file);
+        let verify = || verify_cluster_vm_file(&f.elf, base.statement(), &file);
         let error = verify().unwrap_err();
         assert!(
             error.contains(&format!("leaf {first}: the published columns digest")),
@@ -1662,7 +1671,7 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
     for leaf in 0..2 {
         run_leaf(&f.plan, &f.base, leaf).expect("the range leaves read labels by owner");
     }
-    verify_cluster_block_levels_file(&f.elf, f.base.statement(), &join_file())
+    verify_cluster_vm_file(&f.elf, f.base.statement(), &join_file())
         .expect("its range file verifies");
     assert!(
         verdict(&f.base).is_err(),
@@ -1935,7 +1944,7 @@ fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
             .as_slice(),
         "the file's statement is the base's"
     );
-    verify_cluster_block_levels_file(&elf, statement.view(), &file)
+    verify_cluster_vm_file(&elf, statement.view(), &file)
         .expect("the public verifier accepts the untampered file");
 }
 
@@ -2119,8 +2128,7 @@ fn a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers() {
                 prove_leaf(&plan, leaf, &block_leaf_arena(&plan, &base, leaf).unwrap()).unwrap()
             });
             let file = mutant_join_file_under(&plan, &plan, &map, leaves, "bus");
-            let error =
-                verify_cluster_block_levels_file(&elf, base.statement(), &file).unwrap_err();
+            let error = verify_cluster_vm_file(&elf, base.statement(), &file).unwrap_err();
             println!("SHA256 COUNT OVER cut {cut} public verifier: {error}");
             assert!(
                 error.starts_with("the cluster last level does not verify"),
@@ -2300,7 +2308,7 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
         let (statement, file) = prove_range_levels_reference(&elf, &[], &options(), &[cut])
             .unwrap()
             .into_parts();
-        verify_cluster_block_levels_file(&elf, statement.view(), &file)
+        verify_cluster_vm_file(&elf, statement.view(), &file)
             .unwrap_or_else(|e| panic!("cut {cut}: the public verifier refuses the file: {e}"));
         assert_eq!(file[4], CLUSTER_POINTS_FILE_VERSION, "cut {cut}");
         let map = cluster_file_parts(&file, LAST, statement.groups.len())
@@ -2390,7 +2398,7 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     use crate::lfm::last_level::{LAST_FILE_VERSION_POINTS, version_name};
 
     let f = fixture();
-    let verify = |file: &[u8]| verify_cluster_block_levels_file(&f.elf, f.base.statement(), file);
+    let verify = |file: &[u8]| verify_cluster_vm_file(&f.elf, f.base.statement(), file);
     let file = join_file();
     verify(&file).unwrap();
     let default = last_level_file_with_points(join_proof(), &[], LAST, WireFormat::Dedup).unwrap();
@@ -2713,16 +2721,16 @@ fn eight_leaves_are_accepted() {
     )
     .unwrap();
     let file = encode_file(&proof, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
-    verify_cluster_block_levels_file(elf, base.statement(), &file).unwrap();
+    verify_cluster_vm_file(elf, base.statement(), &file).unwrap();
     let moved = moved_map(&map);
     let altered = encode_file(&proof, LAST, WireFormat::Dedup, Some(&moved), &points).unwrap();
-    assert!(verify_cluster_block_levels_file(elf, base.statement(), &altered).is_err());
+    assert!(verify_cluster_vm_file(elf, base.statement(), &altered).is_err());
 }
 
 #[test]
 fn a_malformed_file_is_an_error_at_the_cluster_entry() {
     let f = fixture();
-    let verify = |file: &[u8]| verify_cluster_block_levels_file(&f.elf, f.base.statement(), file);
+    let verify = |file: &[u8]| verify_cluster_vm_file(&f.elf, f.base.statement(), file);
     let file = join_file();
     verify(&file).unwrap();
     let body = LAST_FILE_HEADER + 4 + f.map.as_bytes().len() + 32;
@@ -2779,7 +2787,7 @@ fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     let (map, _, _, _) =
         cluster_file_parts(&shipped.file, LAST, shipped.statement.groups.len()).unwrap();
     assert_eq!(map.unwrap().partition.num_leaves(), 2);
-    verify_cluster_block_levels_file(&elf, shipped.statement.view(), &shipped.file)
+    verify_cluster_vm_file(&elf, shipped.statement.view(), &shipped.file)
         .expect("the cluster entry accepts");
     assert!(
         levels::verify_block_levels_file(&elf, shipped.statement.view(), &shipped.file)
@@ -3495,7 +3503,7 @@ mod tcp {
         let (map, _, _, _) =
             cluster_file_parts(&actual.file, LAST, actual.statement.groups.len()).unwrap();
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), leaves);
-        verify_cluster_block_levels_file(&elf, actual.statement.view(), &actual.file)
+        verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
             .expect("the file verifies");
         (machines, actual.statement.call_tables.clone())
     }
@@ -3800,7 +3808,7 @@ mod tcp {
                 assert!(map.is_none(), "{case}: one leaf, no map");
                 let expected = prove_range_levels_reference(&elf, &[], &wide, &cuts).unwrap();
                 assert_eq!(actual.file, expected.file, "{case}");
-                verify_cluster_block_levels_file(&elf, actual.statement.view(), &actual.file)
+                verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
                     .unwrap_or_else(|error| panic!("{case}: {error:?}"));
             }
         }
@@ -4394,7 +4402,7 @@ mod tcp {
         let (map, _, _, _) =
             cluster_file_parts(&actual.file, LAST, actual.statement.groups.len()).unwrap();
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
-        verify_cluster_block_levels_file(&elf, actual.statement.view(), &actual.file)
+        verify_cluster_vm_file(&elf, actual.statement.view(), &actual.file)
             .expect("the file verifies");
         println!(
             "ECREC TWO RANGES: file {} B, {}",
@@ -4413,7 +4421,7 @@ mod tcp {
         let (map, _, _, _) =
             cluster_file_parts(&reference.file, LAST, reference.statement.groups.len()).unwrap();
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), 2);
-        verify_cluster_block_levels_file(&elf, reference.statement.view(), &reference.file)
+        verify_cluster_vm_file(&elf, reference.statement.view(), &reference.file)
             .expect("the reference file verifies");
     }
 
@@ -4427,7 +4435,7 @@ mod tcp {
         // back unchecked, and the checked entry checks it once.
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        verify_cluster_block_levels_file(&elf, fallback.statement.view(), &fallback.file)
+        verify_cluster_vm_file(&elf, fallback.statement.view(), &fallback.file)
             .expect("the fallback file verifies");
         let (map, _, _, _) =
             cluster_file_parts(&fallback.file, LAST, fallback.statement.groups.len()).unwrap();
@@ -4502,7 +4510,7 @@ mod tcp {
         );
         assert_eq!(file.file, reference_file(), "{fault:?}");
         let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
-        verify_cluster_block_levels_file(&elf, file.statement.view(), &file.file)
+        verify_cluster_vm_file(&elf, file.statement.view(), &file.file)
             .expect("the fallback file verifies");
     }
 

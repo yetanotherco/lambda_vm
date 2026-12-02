@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueHint};
+use executor::ethrex_output::ChainConfigHash;
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -435,6 +436,10 @@ enum Commands {
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
+        /// Trusted chain configuration hash for a chain outside the public network table
+        #[arg(long, value_name = "HEX")]
+        chain_config_hash: Option<ChainConfigHash>,
+
         /// Recursion pipeline (levels)
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
@@ -640,8 +645,17 @@ fn main() -> ExitCode {
             digest,
         )),
         Commands::VerifyBlock {
-            proof, elf, time, ..
-        } => report_block_levels(cmd_verify_block_levels(&proof, &elf, time)),
+            proof,
+            elf,
+            chain_config_hash,
+            time,
+            ..
+        } => report_block_levels(cmd_verify_block_levels(
+            &proof,
+            &elf,
+            time,
+            chain_config_hash,
+        )),
         Commands::ProveBlockBase {
             elf,
             input,
@@ -825,7 +839,12 @@ fn cmd_prove_block_levels(
     Ok(())
 }
 
-fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), String> {
+fn cmd_verify_block_levels(
+    proof: &Path,
+    elf: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+) -> Result<(), String> {
     use prover::lfm::levels::check_default_block_words;
     use prover::lfm::levels_file::BlockLevelsFile;
     use prover::lfm::verify_stamps;
@@ -837,7 +856,7 @@ fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), S
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let verify = || file.verify(&elf);
+    let verify = || file.verify_ethrex(&elf, chain_config_hash);
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);
@@ -848,8 +867,9 @@ fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), S
     } else {
         verify()
     };
-    verdict.map_err(|e| format!("Verification failed: {e}"))?;
+    let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
     eprintln!("Verification succeeded!");
+    println!("Chain configuration hash: {}", output.chain_config_hash);
     println!("Output: {}", hex(&file.statement.public_output));
     if time {
         println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());

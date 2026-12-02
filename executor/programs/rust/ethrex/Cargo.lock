@@ -672,6 +672,7 @@ dependencies = [
 name = "ethrex"
 version = "0.1.0"
 dependencies = [
+ "ethrex-common",
  "ethrex-guest-program",
  "lambda-vm-ethrex-crypto",
  "lambda-vm-syscalls",

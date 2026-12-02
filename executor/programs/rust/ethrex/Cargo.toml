@@ -15,13 +15,6 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# The runtime's `memcpy`, `memmove` and `memset` are the copy accelerator's stubs
-# (syscalls/src/entrypoint.rs). The `fast-memcpy` feature would keep them in software.
-lambda-vm-syscalls = { path = "../../../../syscalls" }
-# LambdaVM crypto provider (keccak + ECREC-accelerated ecrecover), defined in the
-# lambda_vm repo and injected in src/main.rs — so crypto changes stay in our repo
-# and don't require an ethrex PR.
-lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # Pinned by immutable `rev` to a commit on ethrex `main`. It used to point at the
 # open LambdaVM-backend PR branch (`feat/lambdavm-prover-backend`) and wait for
 # that to merge; it no longer does, because the branch stopped moving 69 commits
@@ -53,9 +46,19 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 #
 # The provider handles 0x0a and 0x0b-0x11. See src/main.rs.
 ethrex-guest-program = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-guest-program", default-features = false }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-common", default-features = false }
 # Exact pin: must match the fixture writer (tooling/ethrex-fixtures) and the
 # executor test reader so the rkyv ProgramInput layout stays consistent.
 rkyv = { version = "=0.8.16", features = ["std", "unaligned"] }
+
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+# The runtime's `memcpy`, `memmove` and `memset` are the copy accelerator's stubs
+# (syscalls/src/entrypoint.rs). The `fast-memcpy` feature would keep them in software.
+lambda-vm-syscalls = { path = "../../../../syscalls" }
+# LambdaVM crypto provider (keccak + ECREC-accelerated ecrecover), defined in the
+# lambda_vm repo and injected in src/main.rs — so crypto changes stay in our repo
+# and don't require an ethrex PR.
+lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 
 # Every ethrex crate of this guest is built from yetanotherco/ethrex, branch
 # lambda-vm/guest-opt-8: the pinned rev above plus guest-speed commits, none of

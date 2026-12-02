@@ -7,8 +7,14 @@
 //! expects (program, input, outputs), and verifies the file itself:
 //! `verify_cluster_block_levels_file` for a range topology's file (it also
 //! reads a one-leaf file), `verify_block_levels_file` for a replica file.
-//! `cluster verify ELF STATEMENT FILE` is the first of these on the command
-//! line, for a published range file and the statement the consumer expects.
+//! `cluster verify ELF STATEMENT FILE` checks a published range file and the
+//! statement the consumer expects on the command line, with
+//! `verify_cluster_vm_file`: the proof only, for any guest.
+//! `verify_cluster_block_levels_file` also checks the ethrex output's chain
+//! configuration hash against the known networks (`_with_chain_config` takes
+//! a trusted hash for any other chain); a consumer of `cluster verify`'s
+//! output or of a replica file runs that check itself with
+//! `executor::ethrex_output::EthrexOutput::check_chain_config`.
 //!
 //! When the check refuses run k's file, the runner adds the line
 //! `run k: <reason>` to `OUTPUT.refused`, proves the block locally, checks
@@ -53,7 +59,7 @@ use lambda_vm_prover::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
             prove_cluster_block_levels_unchecked, prove_range_levels_reference,
             prove_range_levels_reference_unchecked, prove_replica_levels_unchecked,
-            range_block_format, replica_block_format, verify_cluster_block_levels_file,
+            range_block_format, replica_block_format, verify_cluster_vm_file,
         },
         proof::block_base_options_under,
     },
@@ -344,10 +350,13 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
 /// archived `OwnedBlockStatement`), or `-` for the statement published with
 /// FILE, whose public output the caller then compares with what it expects
 /// (printed on acceptance). A FILE published for another statement is
-/// refused; then the public range verifier, `verify_cluster_block_levels_file`,
-/// alone decides: it reads a range file of one leaf or of several, and refuses
-/// any other file by its version (a default one-machine file among them)
-/// before deriving anything. Returns the statement the file was accepted for.
+/// refused; then the public range verifier, `verify_cluster_vm_file`, alone
+/// decides: it reads a range file of one leaf or of several, and refuses any
+/// other file by its version (a default one-machine file among them) before
+/// deriving anything. It checks the proof only, for any guest: an ethrex
+/// block's consumer also checks the output's chain configuration hash
+/// (`EthrexOutput::check_chain_config`). Returns the statement the file was
+/// accepted for.
 fn verify_published(
     elf: &[u8],
     statement: &OsStr,
@@ -369,7 +378,7 @@ fn verify_published(
         }
         expected
     };
-    verify_cluster_block_levels_file(elf, statement.view(), &proof)?;
+    verify_cluster_vm_file(elf, statement.view(), &proof)?;
     Ok(statement)
 }
 
@@ -1119,7 +1128,7 @@ mod tests {
                 if cuts.is_empty() {
                     verify_block_levels_file(&elf, statement.view(), &file).unwrap();
                 } else {
-                    verify_cluster_block_levels_file(&elf, statement.view(), &file).unwrap();
+                    verify_cluster_vm_file(&elf, statement.view(), &file).unwrap();
                 }
             }
             fs::remove_dir_all(dir).unwrap();
