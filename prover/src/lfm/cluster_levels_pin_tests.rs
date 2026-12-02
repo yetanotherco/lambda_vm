@@ -122,7 +122,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     let family = WlfmFamily::B3;
     let last = LastLevel::pinned(family);
     let start = std::time::Instant::now();
-    verify_cluster_block_levels_file(&elf, statement.view(), family, &file).unwrap();
+    verify_cluster_vm_file(&elf, statement.view(), family, &file).unwrap();
     eprintln!(
         "CLUSTER SHIPPED FILE VERIFY {:.3}s ({} bytes)",
         start.elapsed().as_secs_f64(),
@@ -160,8 +160,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     )
     .unwrap();
     let start = std::time::Instant::now();
-    let error =
-        verify_cluster_block_levels_file(&elf, statement.view(), family, &altered).unwrap_err();
+    let error = verify_cluster_vm_file(&elf, statement.view(), family, &altered).unwrap_err();
     eprintln!(
         "CLUSTER MOVED MAP REFUSED {:.3}s: {leaves} leaves, group {group} moved: {error}",
         start.elapsed().as_secs_f64()
@@ -305,7 +304,7 @@ fn capability_range_format_cells_and_sizes() {
         if arm == "range" {
             let file = encode_file(&join, last, last_wire().unwrap(), Some(&map), &points).unwrap();
             let start = Instant::now();
-            let verdict = verify_cluster_block_levels_file(&elf, base.statement(), family, &file);
+            let verdict = verify_cluster_vm_file(&elf, base.statement(), family, &file);
             eprintln!(
                 "CLFMT {arm} file bytes={} check {:.3}s: {}",
                 file.len(),

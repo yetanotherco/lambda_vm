@@ -7,6 +7,10 @@
 //! expects (program, input, outputs), and verifies the file itself:
 //! `verify_cluster_block_levels_file` for a range topology's file (it also
 //! reads a one-leaf file), `verify_block_levels_file` for a replica file.
+//! The first also checks the ethrex output's chain configuration hash against
+//! the known networks (`_with_chain_config` takes a trusted hash for any other
+//! chain); a replica file's consumer runs that check itself with
+//! `executor::ethrex_output::EthrexOutput::check_chain_config`.
 //!
 //! When the check refuses run k's file, the runner adds the line
 //! `run k: <reason>` to `OUTPUT.refused`, proves the block locally, checks
@@ -794,9 +798,7 @@ mod tests {
         use super::*;
         use lambda_vm_prover::{
             block_whir::OwnedBlockStatement,
-            lfm::{
-                cluster_levels::verify_cluster_block_levels_file, levels::verify_block_levels_file,
-            },
+            lfm::{cluster_levels::verify_cluster_vm_file, levels::verify_block_levels_file},
         };
         use std::{cell::RefCell, io::Read, net::TcpListener, os::unix::fs::MetadataExt};
 
@@ -1069,8 +1071,7 @@ mod tests {
                 if cuts.is_empty() {
                     verify_block_levels_file(&elf, statement.view(), family, &file).unwrap();
                 } else {
-                    verify_cluster_block_levels_file(&elf, statement.view(), family, &file)
-                        .unwrap();
+                    verify_cluster_vm_file(&elf, statement.view(), family, &file).unwrap();
                 }
             }
             fs::remove_dir_all(dir).unwrap();

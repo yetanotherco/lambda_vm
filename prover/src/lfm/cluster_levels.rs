@@ -41,6 +41,7 @@ use crate::{
     },
     hash_pin::{BlockFamily, ProofFamily},
 };
+use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
 
@@ -1882,8 +1883,42 @@ fn build_join_program(
     Ok(level)
 }
 
-/// Verify a range file at the pinned BLAKE3 format.
+/// Verify an ethrex block's range file at the pinned BLAKE3 format (it also
+/// reads a one-leaf file). The statement's public output must be the ethrex
+/// guest's ([`EthrexOutput`]): a block of a known public network is accepted
+/// only under that network's chain configuration hash, and any other chain ID
+/// is refused (use [`verify_cluster_block_levels_file_with_chain_config`] with
+/// the trusted hash). The configuration check runs before the proof's.
 pub fn verify_cluster_block_levels_file(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    family: WlfmFamily,
+    file: &[u8],
+) -> Result<(), String> {
+    verify_cluster_block_levels_file_with_chain_config(elf, statement, family, file, None)
+        .map(|_| ())
+}
+
+/// [`verify_cluster_block_levels_file`] with the caller's trusted chain
+/// configuration hash, which a chain ID outside the public network table
+/// requires. Returns the decoded output.
+pub fn verify_cluster_block_levels_file_with_chain_config(
+    elf: &[u8],
+    statement: BlockStatement<'_>,
+    family: WlfmFamily,
+    file: &[u8],
+    chain_config_hash: Option<ChainConfigHash>,
+) -> Result<EthrexOutput, String> {
+    let output = EthrexOutput::decode(statement.public_output)?;
+    output.check_chain_config(chain_config_hash)?;
+    verify_cluster_vm_file(elf, statement, family, file)?;
+    Ok(output)
+}
+
+/// Verify a range file for any guest at the pinned BLAKE3 format: the
+/// proof alone, with no reading of the public output. A consumer of an
+/// ethrex block calls [`verify_cluster_block_levels_file`] instead.
+pub fn verify_cluster_vm_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
     family: WlfmFamily,

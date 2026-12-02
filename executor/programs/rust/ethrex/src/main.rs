@@ -2,6 +2,8 @@
 use std::sync::Arc;
 
 #[cfg(target_arch = "riscv64")]
+use ethrex::chain_config::chain_config_hash;
+#[cfg(target_arch = "riscv64")]
 use ethrex_guest_program::l1::execution_program;
 #[cfg(target_arch = "riscv64")]
 use lambda_vm_ethrex_crypto::LambdaVmEcsmCrypto;
@@ -28,8 +30,11 @@ pub fn main() {
     // (0x0a) and the EIP-2537 precompiles (0x0b-0x11) use the VM's BLS12-381
     // field calls; the bn254 precompiles (0x06-0x08) its BN254 field calls.
     let crypto = Arc::new(LambdaVmEcsmCrypto);
+    let config_hash = chain_config_hash(&input.execution_witness.chain_config, crypto.as_ref());
     let output = execution_program(input, crypto).unwrap();
-    lambda_vm_syscalls::syscalls::commit(&output.encode());
+    let mut public_output = output.encode();
+    public_output.extend_from_slice(&config_hash);
+    lambda_vm_syscalls::syscalls::commit(&public_output);
 }
 
 // On the host this crate builds only for the unit tests of its input decoding.

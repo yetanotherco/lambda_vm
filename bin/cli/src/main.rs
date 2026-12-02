@@ -7,6 +7,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint};
+use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -536,6 +537,10 @@ enum Commands {
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
+        /// Trusted chain configuration hash for a chain outside the public network table
+        #[arg(long, value_name = "HEX")]
+        chain_config_hash: Option<ChainConfigHash>,
+
         /// Recursion pipeline used to make the proof
         #[arg(long, value_enum, default_value = "levels")]
         pipeline: BlockPipeline,
@@ -828,6 +833,7 @@ fn main() -> ExitCode {
         Commands::VerifyBlock {
             proof,
             elf,
+            chain_config_hash,
             pipeline,
             time,
             tree_file,
@@ -853,10 +859,15 @@ fn main() -> ExitCode {
                 page_run: &page_run,
             };
             match pipeline {
-                BlockPipeline::Levels => {
-                    report_block_levels(cmd_verify_block_levels(&proof, &elf, time))
+                BlockPipeline::Levels => report_block_levels(cmd_verify_block_levels(
+                    &proof,
+                    &elf,
+                    time,
+                    chain_config_hash,
+                )),
+                BlockPipeline::Tree => {
+                    cmd_verify_block(proof, elf, time, tree_file, choices, chain_config_hash)
                 }
-                BlockPipeline::Tree => cmd_verify_block(proof, elf, time, tree_file, choices),
             }
         }
         Commands::ProveBlockBase {
@@ -1198,7 +1209,12 @@ fn cmd_prove_block_levels(
     Ok(())
 }
 
-fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), String> {
+fn cmd_verify_block_levels(
+    proof: &Path,
+    elf: &Path,
+    time: bool,
+    chain_config_hash: Option<ChainConfigHash>,
+) -> Result<(), String> {
     use prover::lfm::levels::check_default_block_words;
     use prover::lfm::levels_file::BlockLevelsFile;
     use prover::lfm::verify_stamps;
@@ -1210,7 +1226,7 @@ fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), S
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let verify = || file.verify(&elf);
+    let verify = || file.verify_ethrex(&elf, chain_config_hash);
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);
@@ -1221,8 +1237,9 @@ fn cmd_verify_block_levels(proof: &Path, elf: &Path, time: bool) -> Result<(), S
     } else {
         verify()
     };
-    verdict.map_err(|e| format!("Verification failed: {e}"))?;
+    let output = verdict.map_err(|e| format!("Verification failed: {e}"))?;
     eprintln!("Verification succeeded!");
+    println!("Chain configuration hash: {}", output.chain_config_hash);
     println!("Output: {}", hex(&file.statement.public_output));
     if time {
         println!("Verification time: {:.3}s", start.elapsed().as_secs_f64());
@@ -1495,6 +1512,7 @@ fn cmd_verify_block(
     time: bool,
     tree_file: bool,
     choices: BlockChoices<'_>,
+    chain_config_hash: Option<ChainConfigHash>,
 ) -> ExitCode {
     use prover::lfm::whir_block_tree::{
         DEFAULT_SHIPPED, WhirBlockTreeProof, base_line, group_setting, read_shipped,
@@ -1610,11 +1628,16 @@ fn cmd_verify_block(
         eprintln!("BLOCK FILE: compressed {DEFAULT_SHIPPED:?}");
         eprintln!("Verifying block proof...");
         let start = Instant::now();
-        let result = verify_whir_block_shipped_as(&elf_data, &file, DEFAULT_SHIPPED);
+        let result = EthrexOutput::decode(&file.public_output).and_then(|output| {
+            output.check_chain_config(chain_config_hash)?;
+            verify_whir_block_shipped_as(&elf_data, &file, DEFAULT_SHIPPED)?;
+            Ok(output)
+        });
         let verify_elapsed = start.elapsed();
         return match result {
-            Ok(()) => {
+            Ok(output) => {
                 eprintln!("Verification succeeded!");
+                println!("Chain configuration hash: {}", output.chain_config_hash);
                 println!("Output: {}", hex(&file.public_output));
                 if time {
                     println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
@@ -1650,14 +1673,19 @@ fn cmd_verify_block(
     eprintln!("BLOCK PAGE RUN: {page_run}");
     eprintln!("Verifying block proof...");
     let start = Instant::now();
-    let result = verify_whir_block_tree_proof_at(
-        &elf_data, &proof, fold, blowup, order, round0, leaf_scale, leaf_query, pack, memory,
-        page_run,
-    );
+    let result = EthrexOutput::decode(&proof.public_output).and_then(|output| {
+        output.check_chain_config(chain_config_hash)?;
+        verify_whir_block_tree_proof_at(
+            &elf_data, &proof, fold, blowup, order, round0, leaf_scale, leaf_query, pack, memory,
+            page_run,
+        )?;
+        Ok(output)
+    });
     let verify_elapsed = start.elapsed();
     match result {
-        Ok(()) => {
+        Ok(output) => {
             eprintln!("Verification succeeded!");
+            println!("Chain configuration hash: {}", output.chain_config_hash);
             println!("Output: {}", hex(&proof.public_output));
             if time {
                 println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());

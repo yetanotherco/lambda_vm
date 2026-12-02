@@ -4187,7 +4187,8 @@ fn test_prove_ethrex_empty_block() {
         crate::verify(&proof, &elf_bytes).expect("verify"),
         "ethrex empty block should verify"
     );
-    assert_eq!(proof.public_output.len(), 160);
+    // ethrex's five 32-byte fields, then the chain configuration hash.
+    assert_eq!(proof.public_output.len(), 192);
 }
 
 // =============================================================================
