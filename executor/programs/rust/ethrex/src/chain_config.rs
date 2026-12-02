@@ -6,7 +6,7 @@
 //! ethrex's own output, so a proof says which rules the block was judged by.
 //!
 //! Encoding, version 1 (all integers big-endian, fixed width):
-//! 1. the 33 ASCII bytes `lambda-vm/ethrex/chain-config/v1` and a NUL byte;
+//! 1. the 32 ASCII bytes `lambda-vm/ethrex/chain-config/v1` and a NUL byte;
 //! 2. `chain_id`, u64;
 //! 3. 28 activations, each `0x00` (never) or `0x01` then the u64 block number
 //!    or timestamp, in this order: homestead, dao_fork, eip150, eip155,

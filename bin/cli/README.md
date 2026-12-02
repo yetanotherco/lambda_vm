@@ -173,10 +173,28 @@ name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 ### Verify a block
 
 ```sh
-cli verify-block <block.proof> <PROGRAM.elf> [--time]
+cli verify-block <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--time]
 ```
 
-Derives both recursion programs from the trusted ELF and the claimed block
+The ELF is the trusted ethrex guest built from this tree
+(`executor/program_artifacts/rust/ethrex.elf`). Its public output is 192 bytes:
+ethrex's five 32-byte fields (initial state root, final state root, last block
+hash, chain ID, transaction count) and the Keccak-256 of the chain
+configuration the block was executed under. Any other output, such as the
+160-byte output of an older guest, is refused by name. Before the proof is
+checked, the configuration hash is checked: a block of mainnet, Sepolia or
+Hoodi is accepted only under that network's own configuration hash (fixed in
+`executor/src/ethrex_output.rs`), and a block of any other chain ID only with
+`--chain-config-hash <HEX>`, the hash you trust for that chain. Compute it from
+the chain's genesis file, never from a proof:
+
+```sh
+cd tooling/ethrex-tests && cargo run --release --example chain_config_hash -- <genesis.json>
+```
+
+The verifier prints `Chain configuration hash: 0x…` and then `Output: …`.
+
+It derives both recursion programs from the trusted ELF and the claimed block
 statement under the CLI's fixed BLAKE3 format. It evaluates the first level's
 instruction columns at the file's points and compares them with the digest the
 last proof publishes (no commitment is recomputed), verifies the last proof
