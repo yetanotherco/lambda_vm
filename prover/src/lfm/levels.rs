@@ -4657,6 +4657,35 @@ pub struct LevelsRun {
     pub level1_points: Option<Vec<Vec<crate::tables::types::FEE>>>,
 }
 
+impl LevelsRun {
+    /// Padded rows committed in the base proof for crypto calls, summed by table kind.
+    pub fn call_table_rows(&self) -> Vec<(&'static str, usize)> {
+        use crate::call_tables::CallTable;
+        use crate::tables::{ecrec_w, keccak_w};
+
+        let names = self.plan.table_names();
+        let call_kinds = self
+            .base_proof
+            .call_tables
+            .iter()
+            .filter_map(|&[id, _]| CallTable::from_id(id))
+            .map(CallTable::name);
+        [ecrec_w::NAME, keccak_w::NAME, "KECCAK_RND"]
+            .into_iter()
+            .chain(call_kinds)
+            .filter_map(|family| {
+                let rows = names
+                    .iter()
+                    .zip(&self.base_proof.table_num_vars)
+                    .filter(|(name, _)| name.split_once('[').is_some_and(|(name, _)| name == family))
+                    .map(|(_, &log_rows)| 1usize << log_rows)
+                    .sum::<usize>();
+                (rows > 0).then_some((family, rows))
+            })
+            .collect()
+    }
+}
+
 /// Tests only: the environment word a test process carries when a parent
 /// test started it on one child test (`default_block_tests::child`). The
 /// default prover installs the process format, so a test calls it only in

@@ -1226,3 +1226,12 @@ lint:
 
 flamegraph-prover:
 	cd crypto/stark && samply record cargo bench --bench profile_prover --features parallel
+
+# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs.
+.PHONY: bench-mainnet-blocks
+bench-mainnet-blocks: executor/program_artifacts/rust/ethrex.elf
+	cargo build --release --locked -p cli --features cuda
+	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
+		--elf executor/program_artifacts/rust/ethrex.elf \
+		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
+		--out target/mainnet-bench
