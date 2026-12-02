@@ -1418,6 +1418,10 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
     Ok(sums.into_iter().map(|(id, n)| [id, n]).collect())
 }
 
+/// The block's stated call-table list and the kinds with their counts
+/// ([`block_calls_under`]).
+pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>);
+
 /// The block's call tables from its ranges' ([`block_call_tables`]) read as
 /// the verifier reads a statement's list
 /// ([`crate::call_tables::call_tables_under`]): the stated list and the
@@ -1437,7 +1441,7 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
 pub(super) fn block_calls_under(
     memory: crate::tables::fused_memory::MemoryFormat,
     metas: &[Metadata],
-) -> Result<(Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>), Error> {
+) -> Result<BlockCalls, Error> {
     let stated = block_call_tables(metas)?;
     let calls = crate::call_tables::call_tables_under(memory, &stated)?;
     Ok((stated, calls))
