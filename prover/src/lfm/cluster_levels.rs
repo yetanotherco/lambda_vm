@@ -291,9 +291,13 @@ pub(crate) fn leaf_child(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
 
 /// The join: every leaf's whole proof, the leaves bound to one block front
 /// and the bus closed over their shares, and each leaf's columns digest
-/// published. It reads no group label: a leaf proved under other labels has
-/// the honest leaf's identity and passes it; only the host's comparison of
-/// the published columns digests (`check_cluster_file`) refuses it.
+/// published. ⛔ It binds no leaf's program: a leaf's identity is its shape
+/// and bound statement, so a leaf proved for any other program of that shape
+/// (other group labels, a weakened check) passes it. The single binding of
+/// the leaf programs is the host's comparison, leaf by leaf, of each
+/// published columns digest with the digest of the leaf it derives itself
+/// (`check_cluster_file`); anything that accepts this join's proof must make
+/// that comparison for every leaf.
 fn join_builder(
     children: &[WlfmChild],
     layout: &BlockLayout,
@@ -1924,6 +1928,17 @@ enum FileCheck<'a> {
 }
 
 /// Check the exact encoded file and return the time spent deriving programs.
+///
+/// ★ For a file of several leaves this is the single binding of the leaf
+/// programs: the join binds none (`join_builder`), and here every leaf's
+/// instruction columns, derived from the ELF, the statement and the map, are
+/// evaluated at the file's points for that leaf and compared with the
+/// columns digest the join published for it (`check_digested`, in
+/// `derive_join`'s callback, which runs for every leaf before the join is
+/// derived), before the join's proof is verified. Every public acceptance of
+/// a range file comes through here: `verify_cluster_block_levels_file` and
+/// `_at`, and `check_shipment`, which alone builds a [`VerifiedClusterFile`]
+/// (the provers' checked entries return it).
 fn check_cluster_file(
     elf: &[u8],
     statement: BlockStatement<'_>,

@@ -965,6 +965,157 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     );
 }
 
+/// ★ Each leaf of three in turn proved as its program with one assertion
+/// weakened ([`levels::forged_for_test`]: the shape unchanged, so the same
+/// identity under the same bound statement), beside the two honest leaves:
+/// the join over them proves, and the file is refused at that leaf's columns
+/// digest; with that one comparison left out ([`SKIP_LEAF_CHECK`]) the file
+/// is ACCEPTED. The host's comparison is the single binding of each leaf's
+/// program, at every leaf index; the join binds none. (The label faults,
+/// another program of the same shape too, are the two-leaf
+/// `a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check`.)
+#[test]
+fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_its_digest() {
+    let (elf, base, map) = three_leaf_block(0x11);
+    let map = map.clone().unwrap();
+    let plan = plan_for(elf, base, Some(&map));
+    let bounds = cluster_bounds(&plan).unwrap();
+    let honest = proved_leaves(&plan, base);
+    for leaf in 0..3 {
+        let program = levels::forged_for_test(plan.leaf_program(leaf).unwrap());
+        let level = build_leaf_program(
+            program,
+            level_rounds(&plan),
+            true,
+            Some(bounds.leaves[leaf]),
+        )
+        .unwrap();
+        let proof = prove_level(&level, &block_leaf_arena(&plan, base, leaf).unwrap()).unwrap();
+        let forged = (leaf_child(&plan, &level.build), proof);
+        assert_eq!(
+            forged.0.artifacts.program_id, honest[leaf].0.artifacts.program_id,
+            "leaf {leaf}: the same shape and statement, the same identity"
+        );
+        let mut proved = honest.clone();
+        proved[leaf] = forged;
+        let (join, points) = prove_join(
+            &plan.child_layout(),
+            level_rounds(&plan),
+            proved,
+            LAST,
+            Some(bounds.join),
+        )
+        .unwrap_or_else(|e| panic!("leaf {leaf}: the join proves over a forged leaf: {e}"));
+        let file = encode_file(&join, LAST, WireFormat::Dedup, Some(&map), &points).unwrap();
+        let verify = || verify_cluster_block_levels_file(elf, base.statement(), FAMILY, &file);
+        let error = verify().unwrap_err();
+        assert!(
+            error.contains(&format!("leaf {leaf}: the published columns digest")),
+            "leaf {leaf}: {error}"
+        );
+        SKIP_LEAF_CHECK.with(|skip| skip.set(Some(leaf)));
+        let skipped = verify();
+        SKIP_LEAF_CHECK.with(|skip| skip.set(None));
+        skipped.unwrap_or_else(|e| {
+            panic!("without leaf {leaf}'s comparison the forged file is accepted: {e}")
+        });
+    }
+}
+
+/// ★ Nothing public accepts a range file's join without the host's per-leaf
+/// comparison, read from this module's source: its public functions and
+/// methods are the ones listed (a new one is read and added here); each that
+/// reports a file accepted reaches `check_cluster_file`, whose callback
+/// compares each leaf's columns digest (`check_digested`) inside
+/// `derive_join`, which runs it for every leaf before the join is derived,
+/// and the join's proof is verified there alone, after `derive_join`; a
+/// [`VerifiedClusterFile`] is built by `check_shipment` alone, and the
+/// unchecked entries return an [`UncheckedClusterFile`].
+#[test]
+fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
+    let src = include_str!("cluster_levels.rs");
+    let body = |name: &str| -> &str {
+        let start = src
+            .find(&format!("\nfn {name}("))
+            .or_else(|| src.find(&format!("\npub fn {name}(")))
+            .or_else(|| src.find(&format!("\npub fn {name}<")))
+            .unwrap_or_else(|| panic!("fn {name}"));
+        let end = start + src[start..].find("\n}\n").unwrap();
+        &src[start..end]
+    };
+    let named = |prefix: &str| -> Vec<&str> {
+        src.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(|rest| rest.split(['(', '<']).next().unwrap())
+            .collect()
+    };
+    assert_eq!(
+        named("pub fn "),
+        [
+            "range_block_format",
+            "replica_block_format",
+            "verify_cluster_block_levels_file",
+            "verify_cluster_block_levels_file_at",
+            "check_shipment",
+            "prove_cluster_block_levels",
+            "prove_cluster_block_levels_unchecked",
+            "prove_replica_levels_unchecked",
+            "prove_range_levels_reference",
+            "prove_range_levels_reference_unchecked",
+        ]
+    );
+    assert_eq!(
+        named("    pub fn "),
+        [
+            "decode",
+            "as_bytes",
+            "num_leaves",
+            "stage_clock",
+            "into_parts",
+            "stage_clock",
+            "release_join_level",
+            "contents",
+        ]
+    );
+    for (function, call) in [
+        (
+            "verify_cluster_block_levels_file",
+            "verify_cluster_block_levels_file_at(",
+        ),
+        ("verify_cluster_block_levels_file_at", "check_cluster_file("),
+        ("check_shipment", "check_shipment_file("),
+        ("check_shipment_file", "check_cluster_file("),
+        ("prove_cluster_block_levels", "check_before_return("),
+        ("prove_range_levels_reference", "check_before_return("),
+        ("check_before_return", "check_shipment("),
+        ("check_cluster_file", "check_digested("),
+        ("derive_join", "leaf(&plan, i, "),
+    ] {
+        assert!(
+            body(function).contains(call),
+            "{function} must contain `{call}`"
+        );
+    }
+    let check = body("check_cluster_file");
+    let at = |text: &str, call: &str| text.find(call).unwrap_or_else(|| panic!("{call}"));
+    assert!(at(check, "derive_join(") < at(check, "verify_wlfm(&join"));
+    let derive = body("derive_join");
+    assert!(at(derive, "leaf(&plan, i, ") < at(derive, "join_level("));
+    assert_eq!(src.matches("verify_wlfm(").count(), 1, "one join verified");
+    assert_eq!(src.matches("Ok(VerifiedClusterFile {").count(), 1);
+    assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
+    for function in [
+        "prove_cluster_block_levels_unchecked",
+        "prove_replica_levels_unchecked",
+        "prove_range_levels_reference_unchecked",
+    ] {
+        assert!(
+            body(function).contains("Result<UncheckedClusterFile<'elf>, String>"),
+            "{function} returns an unchecked file"
+        );
+    }
+}
+
 /// ★ Leaf 1 proved as its program with one assertion weakened
 /// ([`levels::forged_for_test`]: the shape unchanged, so the same identity
 /// under the same bound statement): the join over it proves and verifies,
