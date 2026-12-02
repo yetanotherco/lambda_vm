@@ -10,6 +10,7 @@
 //!   distinct    N distinct, genesis-funded senders -> N distinct recipients
 //!               (N independent, unrelated 1-1 account pairs)
 //!   bn-add / bn-mul  fill a 60 M gas block with four 15 M gas transactions
+//!   modexp-failure  one transaction that checks a failed MODEXP call
 //! e.g.
 //!   cargo run -- 1  ../../executor/tests/ethrex_simple_tx.bin
 //!   cargo run -- 10 ../../executor/tests/ethrex_10_transfers.bin
@@ -50,12 +51,14 @@ enum Mode {
     Distinct,
     BnAdd,
     BnMul,
+    ModexpFailure,
 }
 
 fn parse_mode(s: &str) -> Option<Mode> {
     match s {
         "bn-add" => Some(Mode::BnAdd),
         "bn-mul" => Some(Mode::BnMul),
+        "modexp-failure" => Some(Mode::ModexpFailure),
         "same" => Some(Mode::Same),
         "recipients" | "fanout" => Some(Mode::Recipients),
         "distinct" | "diverse" => Some(Mode::Distinct),
@@ -65,7 +68,7 @@ fn parse_mode(s: &str) -> Option<Mode> {
 
 fn usage_and_exit(program: &str) -> ! {
     eprintln!(
-        "usage: {program} <n_transfers> <output_path> [same|recipients|distinct|bn-add|bn-mul]"
+        "usage: {program} <n_transfers> <output_path> [same|recipients|distinct|bn-add|bn-mul|modexp-failure]"
     );
     std::process::exit(2);
 }
@@ -117,6 +120,20 @@ fn bn_contract(add: bool) -> Bytes {
     code.into()
 }
 
+/// The review's MODEXP case. Revert the transaction if STATICCALL succeeds,
+/// so the receipt root will check the call result when the guest runs.
+fn modexp_failure_contract() -> Bytes {
+    let mut code = vec![0x7f]; // PUSH32: write the declared base length
+    code.extend((U256::one() << 48).to_big_endian());
+    code.extend([0x5f, 0x52]); // PUSH0, MSTORE
+    code.extend([0x60, 1, 0x60, 96, 0x53]); // one byte of the base
+    // STATICCALL to address 5, forwarding 2,000 gas with 97 input bytes.
+    code.extend([0x5f, 0x5f, 0x60, 97, 0x5f, 0x60, 5, 0x61, 0x07, 0xd0, 0xfa]);
+    let revert = (code.len() + 4) as u8;
+    code.extend([0x60, revert, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd]);
+    code.into()
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args();
@@ -154,6 +171,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             recipient_for(0),
             GenesisAccount {
                 code: bn_contract(mode == Mode::BnAdd),
+                nonce: 1,
+                balance: U256::zero(),
+                storage: Default::default(),
+            },
+        );
+    }
+
+    let modexp_failure = mode == Mode::ModexpFailure;
+    if modexp_failure {
+        if n_transfers != 1 {
+            return Err("modexp-failure requires one transaction".into());
+        }
+        // Reference execution uses Osaka's operand cap to fail the call
+        // safely while deriving a successful receipt and the state roots.
+        // The guest regression executes the resulting block under Prague.
+        genesis.config.osaka_time = Some(genesis.timestamp + 1);
+        genesis.alloc.insert(
+            recipient_for(0),
+            GenesisAccount {
+                code: modexp_failure_contract(),
                 nonce: 1,
                 balance: U256::zero(),
                 storage: Default::default(),
@@ -208,7 +245,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Address::from_low_u64_be(0xdead_beef),
                 1_000_000_000u64,
             ),
-            Mode::BnAdd | Mode::BnMul => (rich_signer()?, i, recipient_for(0), 1_000_000_000u64),
+            Mode::BnAdd | Mode::BnMul | Mode::ModexpFailure => {
+                (rich_signer()?, i, recipient_for(0), 1_000_000_000u64)
+            }
             Mode::Recipients => (rich_signer()?, i, recipient_for(i), 1_000_000_000u64),
             Mode::Distinct => (
                 deterministic_signer(i),
@@ -222,9 +261,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             nonce,
             max_priority_fee_per_gas: priority_fee,
             max_fee_per_gas: 100_000_000_000,
-            gas_limit: if stuffed { 15_000_000 } else { 21_000 },
+            gas_limit: match mode {
+                Mode::BnAdd | Mode::BnMul => 15_000_000,
+                Mode::ModexpFailure => 100_000,
+                _ => 21_000,
+            },
             to: TxKind::Call(recipient),
-            value: U256::from(1u64),
+            value: U256::from(u64::from(!modexp_failure)),
             data: Bytes::new(),
             access_list: vec![],
             ..Default::default()
@@ -258,6 +301,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!(block.header.gas_used > 59_970_000);
         assert!(result.receipts.iter().all(|r| r.succeeded));
     }
+    if modexp_failure {
+        assert_eq!(result.receipts.len(), 1);
+        assert!(result.receipts[0].succeeded, "the MODEXP call must fail");
+        println!(
+            "MODEXP reference: failed call, successful receipt, gas {}",
+            block.header.gas_used
+        );
+    }
     let included = block.body.transactions.len();
     assert_eq!(
         included as u64, n_transfers,
@@ -269,13 +320,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let witness = blockchain
         .generate_witness_for_blocks(std::slice::from_ref(&block))
         .await?;
-    let program_input = ProgramInput::new(vec![block], witness);
+    let mut program_input = ProgramInput::new(vec![block], witness);
+    if modexp_failure {
+        program_input.execution_witness.chain_config.osaka_time = None;
+    }
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&program_input)?;
     std::fs::write(&out_path, &bytes)?;
 
     let mode_label = match mode {
         Mode::BnAdd => "BN254 add",
         Mode::BnMul => "BN254 mul",
+        Mode::ModexpFailure => "failed MODEXP call",
         Mode::Same => "1 sender -> 1 recipient",
         Mode::Recipients => "1 sender -> N recipients",
         Mode::Distinct => "N senders -> N recipients",

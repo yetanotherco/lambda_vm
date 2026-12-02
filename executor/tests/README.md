@@ -41,7 +41,16 @@ cargo run --release -- 0  ../../executor/tests/ethrex_empty_block.bin   # empty 
 cargo run --release -- 1  ../../executor/tests/ethrex_simple_tx.bin     # 1 transfer
 cargo run --release -- 10 ../../executor/tests/ethrex_10_transfers.bin  # 10 transfers
 cargo run --release -- 4  ../../executor/tests/ethrex_bench_4.bin distinct  # recursion profile
+cargo run --release -- 1  ../../executor/tests/ethrex_pre_osaka_modexp.bin modexp-failure
 ```
+
+`ethrex_pre_osaka_modexp.bin` is one transaction to a contract that calls MODEXP
+with 97 bytes of input declaring a 2^48-byte base and reverts if the call
+succeeds. The block is built under Osaka rules (whose operand cap fails the call
+before anything is sized) and its input's configuration then leaves Osaka out,
+so the guest judges it under Prague, where the lengths are uncapped: the guest
+must fail the call and accept the block, not die allocating the base
+(`tooling/ethrex-tests/tests/pre_osaka_modexp.rs`).
 
 `ethrex_bench_4.bin` is the odd one out: `distinct` mode, and it is read by the
 recursion profile target rather than the executor tests (see the Makefile's
@@ -79,6 +88,11 @@ ethrex_bench_4.bin
   sha256: 03ed0d175622af6ef9a981d7652ba7c86630b9473f49cae17edf649724b704e1
   contents: stateless ethrex block with four plain ETH transfers, `distinct` mode
             (N senders -> N recipients); read by the recursion profile target
+
+ethrex_pre_osaka_modexp.bin
+  sha256: 6729b606e6be7f75df597f9211a3e6f907f5848f55d5ddf19da6d6bff6707a76
+  contents: stateless ethrex block with one call to a contract whose MODEXP call
+            declares a 2^48-byte base, under a configuration without Osaka
 ```
 
 ## Real-block fixtures
