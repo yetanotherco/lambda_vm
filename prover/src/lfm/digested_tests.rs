@@ -984,7 +984,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ),
         (
             "verify_blake3_block_levels_file_as",
-            "read_last_level_file_with_points(file, DEFAULT_BLOCK_LAST)?",
+            "read_last_level_file_with_points(file, last_format)?",
         ),
         (
             "verify_blake3_block_levels_file_as",

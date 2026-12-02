@@ -199,6 +199,9 @@ fn child_frame(
             );
         }
     }
+    if a.shrink.is_some() || a.rate == super::wlfm::WlfmRate::Eight {
+        return Err("a W-leg refuses a child with an explicit shrink or blowup 8".into());
+    }
     if a.final_poly != FinalPoly::Off || a.fold.is_some() || a.first_fold.is_some() {
         return Err(format!(
             "a W-leg verifies today's chains, not final {:?} fold {:?} first fold {:?}",

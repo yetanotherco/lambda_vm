@@ -5106,6 +5106,7 @@ fn the_final_polynomial_compressed_block_verifies_and_refuses_tampering() {
         fold: None,
         grind: None,
         first_fold: None,
+        shrink: None,
         family: super::wlfm::WlfmFamily::P1,
     });
 }

@@ -249,6 +249,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
             evaluated: true,
             first_fold: Some(4),
             final_poly: multilinear::whir_chain::FinalPoly::Vars(9),
+            ..LastLevel::OFF
         }
     );
     assert_eq!(DEFAULT_BLOCK_LAST.code(), Some(7));
@@ -374,19 +375,19 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, grind: None, family: B3 }";
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, grind: None, family: B3 }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, grind: None, family: B3 }";
+     first_fold: None, shrink: None, grind: None, family: B3 }";
 
 /// The last level's levers under the default block's binding.
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), grind: None, family: B3 }";
+     fold: None, first_fold: Some(4), shrink: None, grind: None, family: B3 }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), grind: None, family: B3 }";
+     first_fold: Some(4), shrink: None, grind: None, family: B3 }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -423,12 +424,12 @@ fn the_default_entries_and_the_cli_name_one_format() {
             "verify_blake3_block_levels_file_as",
             &[
                 "check_default_block_words()?;",
-                "read_last_level_file(file, DEFAULT_BLOCK_LAST)?",
-                "read_last_level_file_with_points(file, DEFAULT_BLOCK_LAST)?",
+                "read_last_level_file(file, last_format)?",
+                "read_last_level_file_with_points(file, last_format)?",
                 "&blake3_block_format()?",
                 "DEFAULT_BLOCK_FAMILY",
                 "LevelStop::DEFAULT",
-                "DEFAULT_BLOCK_LAST",
+                "let last_format = block_last_level_format()?;",
                 "CapMux::Packed",
             ][..],
         ),
@@ -441,7 +442,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
             &[
                 "check_default_block_words()?;",
                 "let format = blake3_block_format()?;",
-                "check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;",
+                "check_process_format(DEFAULT_BLOCK_FAMILY, block_last_level_format()?)?;",
                 "LevelStop::DEFAULT",
                 "binding,",
             ][..],
@@ -453,8 +454,8 @@ fn the_default_entries_and_the_cli_name_one_format() {
         (
             "block_last_level_file",
             &[
-                "last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)",
-                "last_level_file_with_points(last, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)",
+                "last_level_file(last, last_format, LAST_WIRE_DEFAULT)",
+                "last_level_file_with_points(last, points, last_format, LAST_WIRE_DEFAULT)",
             ][..],
         ),
     ] {
@@ -667,6 +668,93 @@ fn the_timing_harness_proves_the_default_format() {
         &[("DEFAULT_BLOCK_CHILD", "harness".to_string())],
     );
     assert!(ok, "the harness's format child:\n{stdout}\n{stderr}");
+}
+
+#[cfg(all(feature = "cuda", feature = "test-security"))]
+#[test]
+#[ignore = "card: proves the default block with each measurement rate"]
+fn the_default_block_refuses_mismatched_last_level_rate_or_shrink() {
+    use super::last_level::{LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV};
+
+    const CHILD: &str = "lfm::default_block_tests::last_level_rate_and_shrink_child";
+    let dir = std::env::temp_dir().join(format!("last-level-knobs-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("proof directory");
+    for (rate, code, other_rate) in [("4", 55, "8"), ("8", 31, "4")] {
+        let file = dir.join(rate).display().to_string();
+        for (mode, selected_rate, shrink) in [
+            ("prove", Some(rate), Some("2")),
+            ("accept", Some(rate), Some("2")),
+            ("refuse", None, None),
+            ("refuse", Some(other_rate), Some("2")),
+            ("refuse", Some(rate), Some("3")),
+        ] {
+            let mut env = vec![
+                ("DEFAULT_BLOCK_CHILD", mode.to_string()),
+                ("LAST_LEVEL_TEST_FILE", file.clone()),
+                ("LAST_LEVEL_TEST_CODE", code.to_string()),
+            ];
+            if let Some(rate) = selected_rate {
+                env.push((LAST_LEVEL_BLOWUP_ENV, rate.to_string()));
+            }
+            if let Some(shrink) = shrink {
+                env.push((LAST_LEVEL_SHRINK_ENV, shrink.to_string()));
+            }
+            let (ok, stdout, stderr) = child(CHILD, &env);
+            assert!(
+                ok,
+                "{mode} {selected_rate:?} {shrink:?}:\n{stdout}\n{stderr}"
+            );
+            for line in stdout
+                .lines()
+                .filter(|line| line.starts_with("LAST LEVEL KNOBS"))
+            {
+                println!("{line}");
+            }
+        }
+    }
+    for rate in ["4", "8"] {
+        std::fs::remove_file(dir.join(rate)).expect("remove the test proof");
+    }
+    std::fs::remove_dir(dir).expect("remove the empty test directory");
+}
+
+#[cfg(all(feature = "cuda", feature = "test-security"))]
+#[test]
+#[ignore = "run by the_default_block_refuses_mismatched_last_level_rate_or_shrink"]
+fn last_level_rate_and_shrink_child() {
+    let elf = crate::test_utils::asm_elf_bytes(ACCEPT_GUEST);
+    let path = std::env::var_os("LAST_LEVEL_TEST_FILE").expect("test proof path");
+    let mode = std::env::var("DEFAULT_BLOCK_CHILD").expect("test mode");
+    let code: u8 = std::env::var("LAST_LEVEL_TEST_CODE")
+        .expect("test format code")
+        .parse()
+        .expect("numeric format code");
+    if mode == "prove" {
+        let run = super::levels::prove_blake3_block_levels(&elf, &[]).expect("prove");
+        let file = BlockLevelsFile::of_run(&run).expect("build the file");
+        assert_eq!(&file.last_level[..5], b"LVLF\x04");
+        assert_eq!(file.last_level[5], code);
+        std::fs::write(path, file.to_bytes().expect("encode the file")).expect("write the file");
+        println!("LAST LEVEL KNOBS wrote format {code}");
+        return;
+    }
+    let bytes = std::fs::read(path).expect("read the file");
+    let mut file = BlockLevelsFile::from_bytes(&bytes).expect("decode the outer file");
+    if mode == "accept" {
+        file.verify(&elf).expect("matching verifier");
+        println!("LAST LEVEL KNOBS accepted format {code}");
+        return;
+    }
+    assert_eq!(mode, "refuse");
+    let err = file.verify(&elf).expect_err("wrong verifier");
+    assert!(
+        err.contains(&format!("proof is in format {code} (")),
+        "{err}"
+    );
+    assert!(err.contains("this verifier checks format "), "{err}");
+    file.last_level.truncate(LAST_FILE_HEADER);
+    assert_eq!(file.verify(&elf).expect_err("header only"), err);
+    println!("LAST LEVEL KNOBS refused {err}");
 }
 
 /// Run by [`the_timing_harness_proves_the_default_format`].

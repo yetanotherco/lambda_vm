@@ -741,6 +741,7 @@ fn final_levers(prep: WlfmPrep) -> WlfmLevers {
         fold: None,
         grind: None,
         first_fold: None,
+        shrink: None,
         family: crate::lfm::wlfm::WlfmFamily::P1,
     }
 }
@@ -889,6 +890,7 @@ fn the_compact_encoding_round_trips_every_wlfm_proof_and_is_smaller() {
                         fold: None,
                         grind: None,
                         first_fold: None,
+                        shrink: None,
                         family: crate::lfm::wlfm::WlfmFamily::P1,
                     },
                 );
@@ -1017,6 +1019,7 @@ fn the_dedup_encoding_round_trips_every_wlfm_proof() {
                     fold: None,
                     grind: None,
                     first_fold: None,
+                    shrink: None,
                     family: crate::lfm::wlfm::WlfmFamily::P1,
                 },
                 super::compress::folds_levers(prep),

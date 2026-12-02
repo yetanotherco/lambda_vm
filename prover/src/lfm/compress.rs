@@ -190,6 +190,7 @@ pub const fn folds_levers(prep: WlfmPrep) -> WlfmLevers {
         fold: Some(COMPRESS_FOLDS_FOLD),
         grind: None,
         first_fold: None,
+        shrink: None,
         family: crate::lfm::wlfm::WlfmFamily::P1,
     }
 }
@@ -229,6 +230,7 @@ pub const fn compress2_levers(grind: u8) -> WlfmLevers {
         fold: Some(COMPRESS_FOLDS_FOLD),
         grind: Some(grind),
         first_fold: None,
+        shrink: None,
         family: crate::lfm::wlfm::WlfmFamily::P1,
     }
 }
@@ -360,6 +362,7 @@ pub fn compress_plan(lookup: impl Fn(&str) -> Option<String>) -> Result<Compress
             fold: None,
             grind: None,
             first_fold: None,
+            shrink: None,
             family: crate::lfm::wlfm::WlfmFamily::P1,
         }
     };

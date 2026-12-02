@@ -299,7 +299,7 @@ pub(crate) fn prepare_as_level(
     family: WlfmFamily,
     prepare: impl Fn(WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_as_level_bound(stop, index, last, family, None, prepare)
+    prepare_as_level_bound(stop, index, last, family, None, |_, levers| prepare(levers))
 }
 
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
@@ -324,17 +324,28 @@ pub(crate) fn prepare_as_level_bound(
     last: LastLevel,
     family: WlfmFamily,
     bound: Option<[u8; 32]>,
-    prepare: impl Fn(WlfmLevers) -> Result<WlfmPrebuild, String>,
+    prepare: impl Fn(WlfmRate, WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_family(last, family)?;
-    let levers_at = |is_last: bool| levers_bound(family, last, bound.is_some(), index, is_last);
-    let pre = prepare(levers_at(known_last(stop, index)))?;
+    let format_at = |is_last: bool| {
+        let rate = if is_last && last.rate != LEVEL_RATE {
+            last.rate
+        } else {
+            level_rate()
+        };
+        (
+            rate,
+            levers_bound(family, last, bound.is_some(), index, is_last),
+        )
+    };
+    let (rate, levers) = format_at(known_last(stop, index));
+    let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
-    let want = levers_at(is_last_level(stop, index, a.sizes.len()));
-    let mut pre = if a.levers() == want {
+    let (want_rate, want_levers) = format_at(is_last_level(stop, index, a.sizes.len()));
+    let mut pre = if (a.rate, a.levers()) == (want_rate, want_levers) {
         pre
     } else {
-        prepare(want)?
+        prepare(want_rate, want_levers)?
     };
     if pre.artifacts().prep.is_bound() {
         pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
@@ -1221,7 +1232,7 @@ pub(crate) fn prepare_level_beside_as(
     levers: WlfmLevers,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_watching(program, levers, rounds, None, None).map(|(pre, _)| pre)
+    prepare_level_watching(program, level_rate(), levers, rounds, None, None).map(|(pre, _)| pre)
 }
 
 /// [`prepare_level_beside_as`], watching `base_returned` when given
@@ -1230,6 +1241,7 @@ pub(crate) fn prepare_level_beside_as(
 /// watch did.
 fn prepare_level_watching(
     program: &LfmProgram,
+    rate: WlfmRate,
     levers: WlfmLevers,
     rounds: Option<u8>,
     base_returned: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1242,6 +1254,7 @@ fn prepare_level_watching(
         let _ = super::wlfm::take_whole_pool_note();
         let pre = prepare_level_packs_as(
             program,
+            rate,
             levers,
             rounds,
             packs_beside(),
@@ -1646,18 +1659,19 @@ pub(crate) fn prepare_level(
     family: WlfmFamily,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_as(program, level_levers(family), rounds)
+    prepare_level_as(program, level_rate(), level_levers(family), rounds)
 }
 
 /// A level's host part ([`prepare_wlfm`]) under `levers` (every level's, or
 /// the last level's own, [`levers_for`]), its chip prefixes packed with it
 /// when it holds its chips as records: nothing here waits for the card.
-pub(crate) fn prepare_level_as(
+fn prepare_level_as(
     program: &LfmProgram,
+    rate: WlfmRate,
     levers: WlfmLevers,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_packs_as(program, levers, rounds, packs_beside(), false)
+    prepare_level_packs_as(program, rate, levers, rounds, packs_beside(), false)
 }
 
 /// [`prepare_level`] with its two packs made at once under `beside`
@@ -1669,7 +1683,14 @@ pub(crate) fn prepare_level_packs(
     rounds: Option<u8>,
     beside: bool,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_packs_as(program, level_levers(family), rounds, beside, false)
+    prepare_level_packs_as(
+        program,
+        level_rate(),
+        level_levers(family),
+        rounds,
+        beside,
+        false,
+    )
 }
 
 /// [`prepare_level_as`] with its two packs made at once under `beside`
@@ -1679,13 +1700,14 @@ pub(crate) fn prepare_level_packs(
 /// prebuild. Only when both are made; otherwise as today.
 fn prepare_level_packs_as(
     program: &LfmProgram,
+    rate: WlfmRate,
     levers: WlfmLevers,
     rounds: Option<u8>,
     beside: bool,
     on_dedicated_pool: bool,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    let mut pre = prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)?;
+    let mut pre = prepare_wlfm_rounds(program, hasher, rate, levers, rounds)?;
     // Under `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`, once the base has
     // returned, the narrow packs leave their two threads for the caller's
     // pool (the same packs).
@@ -1914,8 +1936,8 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(stop, index, last, family, bound, |levers| {
-        prepare_level_as(&program, levers, rounds)
+    let pre = prepare_as_level_bound(stop, index, last, family, bound, |rate, levers| {
+        prepare_level_as(&program, rate, levers, rounds)
     })?;
     Ok((program, pre, marks))
 }
@@ -2773,8 +2795,8 @@ pub(crate) fn build_level_bound(
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
-    let build = prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
-        super::wlfm::prepare_wlfm_built(&program, hasher, level_rate(), levers, rounds, columns)
+    let build = prepare_as_level_bound(at.0, at.1, last, family, bound, |rate, levers| {
+        super::wlfm::prepare_wlfm_built(&program, hasher, rate, levers, rounds, columns)
     })?
     .commit(place)?;
     Ok(Level { program, build })
@@ -2793,8 +2815,8 @@ pub(crate) fn build_level_shape(
     bound: Option<[u8; 32]>,
 ) -> Result<WlfmBuild, String> {
     let hasher = rows.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
-        super::wlfm::prepare_wlfm_shape(rows, hasher, level_rate(), levers, rounds)
+    prepare_as_level_bound(at.0, at.1, last, family, bound, |rate, levers| {
+        super::wlfm::prepare_wlfm_shape(rows, hasher, rate, levers, rounds)
     })?
     .commit(StackPlace::Host)
 }
@@ -2810,8 +2832,8 @@ pub(super) fn prepare_level_program(
     bound: Option<[u8; 32]>,
 ) -> Result<WlfmPrebuild, String> {
     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
-        prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)
+    prepare_as_level_bound(at.0, at.1, last, family, bound, |rate, levers| {
+        prepare_wlfm_rounds(program, hasher, rate, levers, rounds)
     })
 }
 
@@ -2875,8 +2897,8 @@ fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(stop, index, last, family, bound, |levers| {
-            prepare_level_as(&program, levers, rounds)
+        prepare_as_level_bound(stop, index, last, family, bound, |rate, levers| {
+            prepare_level_as(&program, rate, levers, rounds)
         })
     };
     let (pre, streamed) = prepare_and_stream(&program, &marks, prepare, pieces, t0, opts, early)?;
@@ -3336,6 +3358,19 @@ const DEFAULT_BLOCK_FAMILY: WlfmFamily = WlfmFamily::B3;
 /// The last-level format of the CLI's BLAKE3 block proof.
 pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned(DEFAULT_BLOCK_FAMILY);
 
+/// The default block's last-level format, with only the measurement
+/// knobs allowed to vary. The legacy knobs are still checked separately.
+fn block_last_level_format() -> Result<LastLevel, String> {
+    let selected = super::last_level::last_level(DEFAULT_BLOCK_FAMILY)?;
+    let last = LastLevel {
+        rate: selected.rate,
+        shrink: selected.shrink,
+        ..DEFAULT_BLOCK_LAST
+    };
+    check_last_level_family(last, DEFAULT_BLOCK_FAMILY)?;
+    Ok(last)
+}
+
 /// The format the CLI's BLAKE3 prover and verifier both name.
 pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
     use crate::block_whir::{B3Rounds, BlockFormat};
@@ -3429,10 +3464,11 @@ pub fn verify_blake3_block_levels_file_as(
     binding: Level1Binding,
 ) -> Result<(), String> {
     check_default_block_words()?;
+    let last_format = block_last_level_format()?;
     let mut lap = Lap::start();
     match binding {
         Level1Binding::Prepared => {
-            let last = super::last_level::read_last_level_file(file, DEFAULT_BLOCK_LAST)?;
+            let last = super::last_level::read_last_level_file(file, last_format)?;
             lap.stamp("decode last level");
             verify_block_levels_pinned(
                 elf,
@@ -3440,14 +3476,14 @@ pub fn verify_blake3_block_levels_file_as(
                 statement,
                 DEFAULT_BLOCK_FAMILY,
                 LevelStop::DEFAULT,
-                DEFAULT_BLOCK_LAST,
+                last_format,
                 CapMux::Packed,
                 &last,
             )
         }
         Level1Binding::Evaluated => {
             let (last, points) =
-                super::last_level::read_last_level_file_with_points(file, DEFAULT_BLOCK_LAST)?;
+                super::last_level::read_last_level_file_with_points(file, last_format)?;
             lap.stamp("decode last level");
             verify_block_levels_pinned_digested(
                 elf,
@@ -3455,7 +3491,7 @@ pub fn verify_blake3_block_levels_file_as(
                 statement,
                 DEFAULT_BLOCK_FAMILY,
                 LevelStop::DEFAULT,
-                DEFAULT_BLOCK_LAST,
+                last_format,
                 CapMux::Packed,
                 &last,
                 &points,
@@ -3478,12 +3514,21 @@ pub fn blake3_block_last_level_file(run: &LevelsRun) -> Result<Vec<u8>, String> 
 pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<Vec<u8>, String> {
     use super::last_level::{LAST_WIRE_DEFAULT, last_level_file, last_level_file_with_points};
     let last = run.proofs.last().ok_or("Block proof has no last level")?;
+    let artifacts = &run
+        .levels
+        .last()
+        .ok_or("Block proof has no last level")?
+        .build
+        .artifacts;
+    let last_format = LastLevel {
+        rate: artifacts.rate,
+        shrink: artifacts.shrink,
+        ..DEFAULT_BLOCK_LAST
+    };
     match (binding, run.level1_points.as_deref()) {
-        (Level1Binding::Prepared, None) => {
-            last_level_file(last, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
-        }
+        (Level1Binding::Prepared, None) => last_level_file(last, last_format, LAST_WIRE_DEFAULT),
         (Level1Binding::Evaluated, Some(points)) => {
-            last_level_file_with_points(last, points, DEFAULT_BLOCK_LAST, LAST_WIRE_DEFAULT)
+            last_level_file_with_points(last, points, last_format, LAST_WIRE_DEFAULT)
         }
         (binding, points) => Err(format!(
             "a file for level 1 bound {binding:?} from a run with {} level-1 points",
@@ -4695,7 +4740,7 @@ pub fn prove_blake3_block_levels_as(
 
     check_default_block_words()?;
     let format = blake3_block_format()?;
-    check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;
+    check_process_format(DEFAULT_BLOCK_FAMILY, block_last_level_format()?)?;
     let cap_mux = knob_word(
         super::merkle_cap::CAP_MUX_ENV,
         super::merkle_cap::cap_mux_setting,
@@ -5083,9 +5128,10 @@ pub(super) fn prove_block_levels_with(
                     last,
                     family,
                     bound_of(binding, plan),
-                    |levers| {
+                    |rate, levers| {
                         let (pre, n) = prepare_level_watching(
                             program,
+                            rate,
                             levers,
                             rounds,
                             base_returned_ref.clone(),
@@ -5654,7 +5700,7 @@ pub(super) fn prove_block_levels_with(
                 last,
                 family,
                 bound_of(binding, &plan),
-                |levers| prepare_level_as(&program, levers, rounds),
+                |rate, levers| prepare_level_as(&program, rate, levers, rounds),
             )?;
             let (prepare, cells) = ((pre.secs(), pre.prepare_split()), pre.prepared_cells());
             let (settled, settle_secs, trimmed) =

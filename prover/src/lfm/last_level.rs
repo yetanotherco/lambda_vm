@@ -23,19 +23,18 @@
 //! # A verifier constant, pinned a family
 //!
 //! The format is the verifier's constant ([`LastLevel::pinned`]): under the
-//! BLAKE3 family every lever is on ([`LastLevel::ON`]); under Poseidon1 every
-//! lever is off ([`LastLevel::OFF`], the levers every level proves under:
+//! BLAKE3 family the last level evaluates its columns, folds 4 variables
+//! first and sends a final polynomial ([`LastLevel::ON`]); under Poseidon1
+//! those levers are off ([`LastLevel::OFF`], the levers every level proves under:
 //! [`super::levels::level_levers`]), and a lever asked for there is refused.
 //! Each knob can turn its own lever off (or, under BLAKE3, back on) in a
 //! process, for measurement and as a fallback; an unset knob is the family's
 //! pinned value. The levels' prover reads the process's value
-//! ([`last_level`]) once and gives it to the last level only. The public
-//! verifier never reads it: it names the family's pinned format, derives the
-//! last level's artifacts under that, and refuses a process whose knobs
-//! resolve to another before deriving anything
-//! (`levels::check_process_format`). Nothing is read from a proof: the levers
-//! are folded into the last level's config and identity, which its statement
-//! absorbs, so a proof made under one format is refused under any other.
+//! ([`last_level`]) once and gives it to the last level only. The default
+//! block verifier selects the rate and shrink from the same process knobs.
+//! Its other levers are pinned. The levers are folded into the last level's
+//! config and identity, and the verifier checks the named file format
+//! independently of the proof.
 //! Only the formats proved end to end are taken ([`LastLevel::is_tested`]).
 //!
 //! # The file
@@ -57,7 +56,7 @@
 use multilinear::whir_chain::FinalPoly;
 
 use super::wire::WireFormat;
-use super::wlfm::{WlfmFamily, WlfmLevers, WlfmPrep};
+use super::wlfm::{WlfmFamily, WlfmLevers, WlfmPrep, WlfmRate};
 use crate::tables::types::{FE, FEE};
 
 /// `LAMBDA_VM_LAST_LEVEL_EVALUATED=0|1`: `1` (the BLAKE3 levels' pinned
@@ -77,6 +76,12 @@ pub const LAST_FIRST_FOLD_ENV: &str = "LAMBDA_VM_LAST_LEVEL_FIRST_FOLD";
 /// variables; `off` (or `0`) commits every round's successor, as every other
 /// level. Unset or empty is the family's pinned value.
 pub const LAST_FINAL_ENV: &str = "LAMBDA_VM_LAST_LEVEL_FINAL";
+
+/// Blowup of the host-verified last level: 2 (default), 4 or 8.
+pub const LAST_LEVEL_BLOWUP_ENV: &str = "LAMBDA_VM_LAST_LEVEL_BLOWUP";
+
+/// Domain shrink of the last level's WHIR rounds: 3 (default) or 2.
+pub const LAST_LEVEL_SHRINK_ENV: &str = "LAMBDA_VM_LAST_LEVEL_SHRINK";
 
 /// `LAMBDA_VM_LAST_LEVEL_WIRE=dedup|compact|rkyv`: the encoding of the last
 /// level's proof file (an encoding, not a format: the decoded proof is the
@@ -105,6 +110,10 @@ pub struct LastLevel {
     pub first_fold: Option<u8>,
     /// The chains' final polynomial.
     pub final_poly: FinalPoly,
+    /// The proof's round-0 blowup.
+    pub rate: WlfmRate,
+    /// The round domain shrink; absent inherits the chain's round form.
+    pub shrink: Option<u8>,
 }
 
 impl LastLevel {
@@ -115,14 +124,16 @@ impl LastLevel {
         evaluated: false,
         first_fold: None,
         final_poly: FinalPoly::Off,
+        rate: WlfmRate::Two,
+        shrink: None,
     };
 
-    /// Every lever on, at its measured setting: the BLAKE3 levels' pinned
-    /// format.
+    /// The BLAKE3 levels' pinned format, with the ordinary rate and shrink.
     pub const ON: Self = Self {
         evaluated: true,
         first_fold: Some(LAST_FIRST_FOLD_MEASURED),
         final_poly: FinalPoly::Vars(LAST_FINAL_MEASURED),
+        ..Self::OFF
     };
 
     /// The format `family`'s public verifier names, and its prover makes
@@ -142,8 +153,8 @@ impl LastLevel {
     }
 
     /// Whether this format has been proved and verified end to end: every
-    /// lever off, every lever on, or one lever alone. The two-lever mixes
-    /// the knobs can reach are refused until they are.
+    /// original lever off, all on, or one alone. Rate and shrink experiments
+    /// use all three original levers.
     pub fn is_tested(&self) -> bool {
         let on = [
             self.evaluated,
@@ -153,7 +164,8 @@ impl LastLevel {
         .iter()
         .filter(|&&b| b)
         .count();
-        on != 2 && self.code().is_some()
+        let measured = self.rate != Self::ON.rate || self.shrink != Self::ON.shrink;
+        (if measured { on == 3 } else { on != 2 }) && self.code().is_some()
     }
 
     /// The levers the last level proves under: every level's
@@ -171,14 +183,14 @@ impl LastLevel {
                 FinalPoly::Off => every.final_poly,
                 on => on,
             },
+            shrink: self.shrink,
             ..every
         }
     }
 
-    /// The format's code in the file header: bit 0 the evaluated columns,
-    /// bit 1 the measured first fold, bit 2 the measured final polynomial.
-    /// `None` for a setting no knob gives (a first fold or a final width
-    /// other than the measured one), which no file is written in.
+    /// Bits 0–2 encode the columns, first fold and final polynomial.
+    /// Bit 3 encodes blowup 8, bit 4 shrink 2 and bit 5 blowup 4.
+    /// Returns no code for settings the file cannot represent.
     pub fn code(&self) -> Option<u8> {
         let first = match self.first_fold {
             None => 0,
@@ -190,12 +202,31 @@ impl LastLevel {
             FinalPoly::Vars(LAST_FINAL_MEASURED) => 4,
             FinalPoly::Vars(_) => return None,
         };
-        Some(u8::from(self.evaluated) | first | last)
+        let rate = match self.rate {
+            WlfmRate::Two => 0,
+            WlfmRate::Four => 32,
+            WlfmRate::Eight => 8,
+            _ => return None,
+        };
+        let shrink = match self.shrink {
+            None => 0,
+            Some(2) => 16,
+            Some(_) => return None,
+        };
+        Some(u8::from(self.evaluated) | first | last | rate | shrink)
     }
 
     /// The format a header's code names; `None` for a code no format has.
     pub fn from_code(code: u8) -> Option<Self> {
-        (code < 8).then(|| Self {
+        let rate = match code & (32 | 8) {
+            0 => WlfmRate::Two,
+            32 => WlfmRate::Four,
+            8 => WlfmRate::Eight,
+            _ => return None,
+        };
+        (code < 64).then_some(Self {
+            rate,
+            shrink: (code & 16 != 0).then_some(2),
             evaluated: code & 1 != 0,
             first_fold: (code & 2 != 0).then_some(LAST_FIRST_FOLD_MEASURED),
             final_poly: if code & 4 != 0 {
@@ -220,9 +251,14 @@ impl std::fmt::Display for LastLevel {
             None => write!(f, "every level's")?,
         }
         match self.final_poly {
-            FinalPoly::Vars(v) => write!(f, ", final polynomial of {v} variables"),
-            FinalPoly::Off => write!(f, ", no final polynomial"),
+            FinalPoly::Vars(v) => write!(f, ", final polynomial of {v} variables")?,
+            FinalPoly::Off => write!(f, ", no final polynomial")?,
         }
+        write!(f, ", blowup {}", self.rate.factor())?;
+        if let Some(shrink) = self.shrink {
+            write!(f, ", shrink {shrink}")?;
+        }
+        Ok(())
     }
 }
 
@@ -236,6 +272,10 @@ pub struct LastLevelKnobs {
     pub first_fold: Option<Option<u8>>,
     /// [`LAST_FINAL_ENV`].
     pub final_poly: Option<FinalPoly>,
+    /// [`LAST_LEVEL_BLOWUP_ENV`].
+    pub rate: Option<WlfmRate>,
+    /// [`LAST_LEVEL_SHRINK_ENV`]: explicit 3 inherits the chain's shrink.
+    pub shrink: Option<Option<u8>>,
 }
 
 impl LastLevelKnobs {
@@ -247,6 +287,8 @@ impl LastLevelKnobs {
             evaluated: self.evaluated.unwrap_or(pinned.evaluated),
             first_fold: self.first_fold.unwrap_or(pinned.first_fold),
             final_poly: self.final_poly.unwrap_or(pinned.final_poly),
+            rate: self.rate.unwrap_or(pinned.rate),
+            shrink: self.shrink.unwrap_or(pinned.shrink),
         }
     }
 }
@@ -314,16 +356,43 @@ pub fn wire_word(word: Option<&str>) -> Result<WireFormat, String> {
     }
 }
 
-/// The three format knobs' words, parsed.
+pub(super) fn blowup_word(word: Option<&str>) -> Result<Option<WlfmRate>, String> {
+    match set_word(word).as_deref() {
+        None => Ok(None),
+        Some("2") => Ok(Some(WlfmRate::Two)),
+        Some("4") => Ok(Some(WlfmRate::Four)),
+        Some("8") => Ok(Some(WlfmRate::Eight)),
+        Some(other) => Err(format!(
+            "{LAST_LEVEL_BLOWUP_ENV}={other:?}: expected 2, 4 or 8"
+        )),
+    }
+}
+
+pub(super) fn shrink_word(word: Option<&str>) -> Result<Option<Option<u8>>, String> {
+    match set_word(word).as_deref() {
+        None => Ok(None),
+        Some("3") => Ok(Some(None)),
+        Some("2") => Ok(Some(Some(2))),
+        Some(other) => Err(format!(
+            "{LAST_LEVEL_SHRINK_ENV}={other:?}: expected 3 or 2"
+        )),
+    }
+}
+
+/// The format knobs' words, parsed.
 pub fn last_level_knobs(
     evaluated: Option<&str>,
     first_fold: Option<&str>,
     final_poly: Option<&str>,
+    blowup: Option<&str>,
+    shrink: Option<&str>,
 ) -> Result<LastLevelKnobs, String> {
     Ok(LastLevelKnobs {
         evaluated: evaluated_word(evaluated)?,
         first_fold: first_fold_word(first_fold)?,
         final_poly: final_word(final_poly)?,
+        rate: blowup_word(blowup)?,
+        shrink: shrink_word(shrink)?,
     })
 }
 
@@ -342,6 +411,8 @@ pub fn last_level_knobs_from_env() -> Result<LastLevelKnobs, String> {
         env_word(LAST_EVALUATED_ENV)?.as_deref(),
         env_word(LAST_FIRST_FOLD_ENV)?.as_deref(),
         env_word(LAST_FINAL_ENV)?.as_deref(),
+        env_word(LAST_LEVEL_BLOWUP_ENV)?.as_deref(),
+        env_word(LAST_LEVEL_SHRINK_ENV)?.as_deref(),
     )
 }
 
