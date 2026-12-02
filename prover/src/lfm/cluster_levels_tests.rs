@@ -2696,6 +2696,27 @@ mod tcp {
         leaves: usize,
         fault: Option<&str>,
     ) -> Vec<Machine> {
+        identity_of_program(
+            "test_commit_split",
+            Some(&[0xaa, 0xbb, 0xcc, 0xdd]),
+            options,
+            cuts,
+            leaves,
+            fault,
+        )
+        .0
+    }
+
+    /// [`identity_of`] of program `name`, its public output `output` when
+    /// given; the statement's call tables beside the machines.
+    fn identity_of_program(
+        name: &str,
+        output: Option<&[u8]>,
+        options: &BlockOptions,
+        cuts: &[usize],
+        leaves: usize,
+        fault: Option<&str>,
+    ) -> (Vec<Machine>, Vec<[u64; 2]>) {
         assert_eq!(
             std::env::var("LAMBDA_VM_DETERMINISTIC_GRIND").as_deref(),
             Ok("1")
@@ -2708,13 +2729,15 @@ mod tcp {
         let base_waits =
             crate::block_whir::STREAM_BASE_WAITS.load(std::sync::atomic::Ordering::Relaxed);
         crate::block_whir::cluster_tcp::OWNER_LABELS.with(|owned| owned.borrow_mut().clear());
-        let actual = proof_of("test_commit_split", options, cuts, fault, false).unwrap();
+        let actual = proof_of(name, options, cuts, fault, false).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 1);
         let machines = check_owner_labels(&actual.file, actual.statement.groups.len(), base_waits);
-        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let elf = crate::test_utils::asm_elf_bytes(name);
         let expected = prove_range_levels_reference(&elf, &[], options, FAMILY, cuts).unwrap();
         assert_eq!(FILE_CHECKS.with(std::cell::Cell::get), checks + 2);
-        assert_eq!(actual.statement.public_output, [0xaa, 0xbb, 0xcc, 0xdd]);
+        if let Some(output) = output {
+            assert_eq!(actual.statement.public_output, output);
+        }
         assert_eq!(
             rkyv::to_bytes::<rkyv::rancor::Error>(&actual.statement)
                 .unwrap()
@@ -2730,13 +2753,61 @@ mod tcp {
         assert_eq!(map.map_or(1, |map| map.partition.num_leaves()), leaves);
         verify_cluster_block_levels_file(&elf, actual.statement.view(), FAMILY, &actual.file)
             .expect("the file verifies");
-        machines
+        (machines, actual.statement.call_tables.clone())
     }
 
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn two_leaf_tcp_matches_one_process_reference() {
         identity(&[2], 2);
+    }
+
+    /// calls_in_two_ranges cut at window `cut`: the TCP file is the
+    /// reference's byte for byte and verifies, and the statement states the
+    /// call tables `per_kind` a kind (SHA-256's three counted kinds, ARITH256
+    /// and FP254) and one SHA256_K.
+    fn calls_identity(cut: usize, per_kind: u64) {
+        use crate::call_tables::CallTable;
+        let (_, calls) =
+            identity_of_program("calls_in_two_ranges", None, &options(), &[cut], 2, None);
+        let n = |kind: CallTable, n: u64| [kind.id(), n];
+        assert_eq!(
+            calls,
+            vec![
+                n(CallTable::Sha256, per_kind),
+                n(CallTable::Sha256Round, per_kind),
+                n(CallTable::Sha256Schedule, per_kind),
+                n(CallTable::Sha256K, 1),
+                n(CallTable::Arith256, per_kind),
+                n(CallTable::Fp254, per_kind),
+            ]
+        );
+    }
+
+    /// ★ A SHA-256, a 256-bit and a field call in each range: each range
+    /// builds its own call tables (two of each kind in the block), the
+    /// worker's SHA-256 count adds into the coordinator's SHA256_K.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn calls_on_both_sides_of_the_cut_match_the_reference() {
+        calls_identity(9, 2);
+    }
+
+    /// ★ Every call in the worker's range: the coordinator's range makes
+    /// none and takes the block's one SHA256_K in its last global group from
+    /// the worker's count.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn calls_in_the_workers_range_alone_match_the_reference() {
+        calls_identity(18, 1);
+    }
+
+    /// ★ Every call in the coordinator's range: the worker's range makes
+    /// none and sends a SHA-256 count of 0.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn calls_in_the_coordinators_range_alone_match_the_reference() {
+        calls_identity(2, 1);
     }
 
     /// One worker under `windows auto` ([`proof_of`]).
