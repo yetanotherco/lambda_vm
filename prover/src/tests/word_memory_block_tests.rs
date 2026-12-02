@@ -1177,6 +1177,63 @@ fn a_word_block_decides_every_ecrecover_in_software_or_by_ecrec() {
     );
 }
 
+/// ★ A call whose key is `R` itself, with no ECDAS row at all: `s = r`
+/// (`u2 = 1`, the second chain's seed is its answer) and a zero hash (`u1 =
+/// 0`, no first chain and no finishing row), `R = 0x1337·G`. Through the
+/// `ecrecover_cases` guest it proves and verifies as a word block: one ECREC
+/// call, the answer a key, the address hash `keccak(R)`, as the software
+/// reference recovers it.
+#[cfg(feature = "test-security")]
+#[test]
+fn a_word_block_recovers_a_key_with_no_chain_row() {
+    use executor::vm::instruction::decoding::Instruction;
+    use executor::vm::instruction::execution::ECREC_SYSCALL_NUMBER;
+    let (rx, ry) = times_g(&num_bigint::BigUint::from(0x1337u32));
+    let parity = ry[31] & 1;
+    let zero = [0u8; 32];
+    let mut sig = [0u8; 64];
+    sig[..32].copy_from_slice(&rx);
+    sig[32..].copy_from_slice(&rx);
+    assert_eq!(
+        ecsm::ecrec_answer(&sig, &zero, parity),
+        ecsm::EcrecAnswer::Key(rx, ry),
+        "the reference's key is R"
+    );
+    let w = ecsm::compute_ecrec_witness(&sig, &zero, parity);
+    assert!(
+        w.ok && w.z0 && w.chain1.is_empty() && w.chain2.is_empty() && w.add.is_none(),
+        "a computed row with no ECDAS row"
+    );
+    let elf = rust_elf_bytes("ecrecover_cases");
+    let input = ecrecover_case(parity, rx, rx, zero);
+    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
+    let run = executor::vm::execution::Executor::new(&program, input.clone())
+        .expect("the executor")
+        .run()
+        .expect("the run");
+    let ecrec_calls = run
+        .logs
+        .iter()
+        .filter(|log| {
+            log.src1_val == ECREC_SYSCALL_NUMBER
+                && matches!(
+                    run.instructions.get(&log.current_pc),
+                    Some(Instruction::EcallEbreak)
+                )
+        })
+        .count();
+    assert_eq!(ecrec_calls, 1, "one ECREC call");
+    let output = &run.return_values.memory_values;
+    let mut want = vec![0u8];
+    want.extend_from_slice(&keccak(&[&rx, &ry]));
+    assert_eq!(output, &want, "a key, R's address hash");
+    let words = format(MemoryFormat::Words);
+    let proof = prove_with(&elf, &input, &words).expect("the word block proves");
+    assert!(verifies(&proof, &elf, &words), "the word block verifies");
+    assert!(proof.table_counts.ecrec > 0, "an ECREC_W table");
+    assert_eq!(&proof.public_output, output, "the run's public output");
+}
+
 /// ★ The default block entry over the ethrex guest's ecrecover, through the
 /// guest's crypto provider (`ecrecover_cases`), on four signatures each
 /// answered by the ECREC call with no software recovery: `r = 5` (no curve
@@ -2080,6 +2137,325 @@ fn an_arithmetic_block_in_its_own_process() {
     );
 }
 
+/// The index of `kind`'s entry in a build's call tables.
+fn call_table_at(
+    traces: &crate::tables::trace_builder::Traces,
+    kind: crate::call_tables::CallTable,
+) -> usize {
+    traces
+        .call_tables
+        .iter()
+        .position(|(k, _)| *k == kind)
+        .unwrap_or_else(|| panic!("the build holds {kind:?}"))
+}
+
+/// ★ A block that made SHA-256 calls and states none of the four SHA-256
+/// tables (the statement then states no SHA-256 kind, which the kind
+/// relation allows) is refused by the bus balance alone: the CPU's `Ecall`
+/// sends, the register reads and the word messages of each call have no
+/// counterpart. With that one check off it verifies. So leaving a called
+/// kind out is refused by the call's own bus, the argument every call kind
+/// leans on.
+#[test]
+fn a_sha256_block_stating_no_sha256_table_is_refused_by_the_balance_alone() {
+    use crate::call_tables::CallTable;
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_sha256");
+    let mut forged = word_build(&elf, &words);
+    for kind in [
+        CallTable::Sha256,
+        CallTable::Sha256Round,
+        CallTable::Sha256Schedule,
+        CallTable::Sha256K,
+    ] {
+        let at = call_table_at(&forged, kind);
+        forged.call_tables.remove(at);
+    }
+    assert!(
+        forged.call_tables.is_empty(),
+        "test_sha256 calls SHA-256 only"
+    );
+    let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+    assert!(
+        proof.call_tables.is_empty(),
+        "the statement states no call table"
+    );
+    let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+    assert!(
+        matches!(
+            &all,
+            Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+        ),
+        "every check: {all:?}"
+    );
+    assert!(matches!(&off, Ok(Ok(()))), "without the balance: {off:?}");
+}
+
+/// ★ Two forged SHA-256 compressions through the real block verifier, each
+/// with memory left as the honest run's:
+///
+/// 1. a constraint alone: one feed-forward carry of the first call's core
+///    row flipped (still a bit; no bus reads `CARRY`), so that word's
+///    identity `H + LAST = OUT + 2^32·CARRY` fails. Refused; with the
+///    constraint check off it verifies.
+/// 2. a lookup alone: the call's round 63 output `a'` moved by `2^32` in its
+///    high half (the round's carry the other way), the core's `LAST` word
+///    moved with it and its feed-forward carry absorbing it, so every
+///    constraint holds and memory gets the true result. Refused by the bus
+///    balance alone (the moved half is no halfword); with that one check off
+///    it verifies.
+#[test]
+fn a_forged_sha256_row_is_refused_by_the_check_it_breaks() {
+    use crate::call_tables::CallTable;
+    use crate::tables::types::FE;
+    use crate::tables::{sha256, sha256_round as round};
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_sha256");
+
+    // 1. The constraint.
+    let mut forged = word_build(&elf, &words);
+    let core_at = call_table_at(&forged, CallTable::Sha256);
+    let core = &mut forged.call_tables[core_at].1[0];
+    assert_eq!(core.get_main(0, sha256::MU).canonical_u64(), 1, "a call");
+    let carry = core.get_main(0, sha256::CARRY).canonical_u64();
+    core.main_table.set(0, sha256::CARRY, FE::from(carry ^ 1));
+    let refused = match prove_built(&elf, &mut forged, &words) {
+        Err(e) => panic!("the forged build proves: {e:?}"),
+        Ok(proof) => {
+            let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
+            let off = verdict(
+                &proof,
+                &elf,
+                &words,
+                VerifierChecks {
+                    constraint: false,
+                    ..VerifierChecks::ALL
+                },
+            );
+            assert!(
+                matches!(&off, Ok(Ok(()))),
+                "a carry flipped, without the constraint check: {off:?}"
+            );
+            all
+        }
+    };
+    assert!(
+        !matches!(&refused, Ok(Ok(()))),
+        "a carry flipped, every check: {refused:?}"
+    );
+    println!("SHA256 FORGED CARRY: refused by {refused:?}");
+
+    // 2. The lookup.
+    let mut forged = word_build(&elf, &words);
+    let core_at = call_table_at(&forged, CallTable::Sha256);
+    let round_at = call_table_at(&forged, CallTable::Sha256Round);
+    let ts = *forged.call_tables[core_at].1[0].get_main(0, sha256::TS);
+    let up = forged.call_tables[core_at].1[0]
+        .get_main(0, sha256::CARRY)
+        .canonical_u64()
+        == 0;
+    let moved = |x: FE, k: u64| if up { x + FE::from(k) } else { x - FE::from(k) };
+    let back = |x: FE, k: u64| if up { x - FE::from(k) } else { x + FE::from(k) };
+    let table = &mut forged.call_tables[round_at].1[0];
+    let row = (0..table.num_rows())
+        .find(|&r| {
+            *table.get_main(r, round::TS) == ts
+                && table.get_main(r, round::INDEX).canonical_u64() == 63
+                && table.get_main(r, round::MU).canonical_u64() == 1
+        })
+        .expect("the first call's round 63");
+    let hi = moved(*table.get_main(row, round::OUT_A + 1), 1 << 16);
+    table.main_table.set(row, round::OUT_A + 1, hi);
+    let c = back(*table.get_main(row, round::CARRY_A), 1);
+    assert!(c.canonical_u64() < 256, "the round's carry stays a byte");
+    table.main_table.set(row, round::CARRY_A, c);
+    let core = &mut forged.call_tables[core_at].1[0];
+    let last = moved(*core.get_main(0, sha256::LAST), 1 << 32);
+    core.main_table.set(0, sha256::LAST, last);
+    let fed = moved(*core.get_main(0, sha256::CARRY), 1);
+    core.main_table.set(0, sha256::CARRY, fed);
+    let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+    let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+    assert!(
+        matches!(
+            &all,
+            Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+        ),
+        "round 63's a' half moved, every check: {all:?}"
+    );
+    assert!(
+        matches!(&off, Ok(Ok(()))),
+        "round 63's a' half moved, without the balance: {off:?}"
+    );
+}
+
+/// The three arithmetic kinds in the order a block states them, with each
+/// table's `MU`, `TIMESTAMP_0` and first result limb (`D`, `L`, `Q`).
+fn arithmetic_kinds() -> [(crate::call_tables::CallTable, usize, usize, usize); 3] {
+    use crate::call_tables::CallTable;
+    use crate::tables::{arith256, arith256_div, arith256_wide};
+    [
+        (
+            CallTable::Arith256,
+            arith256::cols::MU,
+            arith256::cols::TIMESTAMP_0,
+            arith256::cols::D,
+        ),
+        (
+            CallTable::Arith256Wide,
+            arith256_wide::cols::MU,
+            arith256_wide::cols::TIMESTAMP_0,
+            arith256_wide::cols::L,
+        ),
+        (
+            CallTable::Arith256Div,
+            arith256_div::cols::MU,
+            arith256_div::cols::TIMESTAMP_0,
+            arith256_div::cols::Q,
+        ),
+    ]
+}
+
+/// A verifier's verdict, as [`verdict`] returns it.
+type Verdict = Result<Result<(), block_whir::BlockRefusal>, String>;
+
+/// The verdicts on `proof` with every check and with the bus balance off.
+fn verdicts_with_and_without_balance(
+    proof: &BlockWhirProof,
+    elf: &[u8],
+    format: &BlockFormat,
+) -> (Verdict, Verdict) {
+    let all = verdict(proof, elf, format, VerifierChecks::ALL);
+    let off = verdict(
+        proof,
+        elf,
+        format,
+        VerifierChecks {
+            balance: false,
+            ..VerifierChecks::ALL
+        },
+    );
+    (all, off)
+}
+
+/// ★ A block that made a 256-bit arithmetic call and states no table for its
+/// kind is refused by the bus balance alone (the CPU's call, the register
+/// reads and the word messages then have no counterpart), for each of the
+/// three kinds left out; with that one check off it verifies. The arithmetic
+/// kinds' counterpart of
+/// `a_field_call_table_left_out_is_refused_by_the_balance_alone`, through the
+/// real block verifier.
+#[test]
+fn an_arithmetic_call_table_left_out_is_refused_by_the_balance_alone() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_arith256");
+    let kinds = arithmetic_kinds();
+    for (left_out, &(kind, ..)) in kinds.iter().enumerate() {
+        let mut forged = word_build(&elf, &words);
+        assert_eq!(forged.call_tables[left_out].0, kind, "the build's order");
+        forged.call_tables.remove(left_out);
+        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        assert_eq!(proof.call_tables.len(), kinds.len() - 1);
+        let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        assert!(
+            matches!(
+                &all,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+            ),
+            "{kind:?} left out, every check: {all:?}"
+        );
+        assert!(
+            matches!(&off, Ok(Ok(()))),
+            "{kind:?} left out, without the balance: {off:?}"
+        );
+    }
+}
+
+/// ★ An arithmetic call's row moved four cycles later (its call, its
+/// register reads and its word messages then name no one's), proved from the
+/// built traces, is refused by the bus balance alone, in each of the three
+/// tables; with that one check off it verifies.
+#[test]
+fn a_moved_arithmetic_call_row_is_refused_by_the_balance_alone() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_arith256");
+    for (k, &(kind, mu, ts, _)) in arithmetic_kinds().iter().enumerate() {
+        let mut forged = word_build(&elf, &words);
+        assert_eq!(forged.call_tables[k].0, kind, "the build's order");
+        let table = &mut forged.call_tables[k].1[0];
+        assert_eq!(table.get_main(0, mu).canonical_u64(), 1, "{kind:?}: a call");
+        let moved = table.get_main(0, ts).canonical_u64() + 16;
+        table
+            .main_table
+            .set(0, ts, crate::tables::types::FE::from(moved));
+        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        assert!(
+            matches!(
+                &all,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+            ),
+            "{kind:?}, every check: {all:?}"
+        );
+        assert!(
+            matches!(&off, Ok(Ok(()))),
+            "{kind:?}, without the balance: {off:?}"
+        );
+    }
+}
+
+/// ★ An arithmetic call's row with a wrong result (the low bit of the first
+/// limb of `D` in ARITH256, `L` in ARITH256_WIDE, `Q` in ARITH256_DIV
+/// flipped, the word it writes with it), proved from the built traces, is
+/// refused by the real block verifier, in each table, by two checks each of
+/// which refuses it alone: the row's identity (with the bus balance off, the
+/// constraint check refuses it) and the buses (with the constraint check
+/// off, the balance refuses it: the written word is not memory's).
+#[test]
+fn an_arithmetic_call_row_with_a_wrong_result_is_refused() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_arith256");
+    for (k, &(kind, mu, _, result)) in arithmetic_kinds().iter().enumerate() {
+        let mut forged = word_build(&elf, &words);
+        assert_eq!(forged.call_tables[k].0, kind, "the build's order");
+        let table = &mut forged.call_tables[k].1[0];
+        assert_eq!(table.get_main(0, mu).canonical_u64(), 1, "{kind:?}: a call");
+        let moved = table.get_main(0, result).canonical_u64() ^ 1;
+        table
+            .main_table
+            .set(0, result, crate::tables::types::FE::from(moved));
+        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        let (all, no_balance) = verdicts_with_and_without_balance(&proof, &elf, &words);
+        let no_constraint = verdict(
+            &proof,
+            &elf,
+            &words,
+            VerifierChecks {
+                constraint: false,
+                ..VerifierChecks::ALL
+            },
+        );
+        assert!(
+            !matches!(&all, Ok(Ok(()))),
+            "{kind:?}, every check: {all:?}"
+        );
+        assert!(
+            matches!(
+                &no_balance,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BatchMismatch
+            ),
+            "{kind:?}, without the balance: the constraint check refuses it: {no_balance:?}"
+        );
+        assert!(
+            matches!(
+                &no_constraint,
+                Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+            ),
+            "{kind:?}, without the constraint check: the balance refuses it: {no_constraint:?}"
+        );
+    }
+}
+
 // =========================================================================
 // The BLS12-381 and BN254 field calls
 // =========================================================================
@@ -2522,6 +2898,56 @@ fn a_field_call_row_with_a_wrong_result_is_refused() {
         };
         assert!(refused, "kind {kind}: a wrong result is refused");
     }
+}
+
+/// ★ A field-call row whose only fault is a range lookup, through the real
+/// block verifier: in the widest kind (FP2_381) and its last component, one
+/// 32-bit word of the canonicality witness `SUB` held as `lo + 2^16` and
+/// `hi − 1` (the word, and so every constraint, unchanged; nothing on a
+/// memory bus reads `SUB`). Refused by the bus balance alone (`lo + 2^16` is
+/// no halfword); with that one check off it verifies. So the table's late
+/// `IS_HALF` lookups are enforced by the verifier, not only by the bench.
+#[test]
+fn a_field_call_row_failing_only_a_range_lookup_is_refused_by_the_balance_alone() {
+    use crate::call_tables::CallTable;
+    use crate::tables::fp381::{Layout, cols};
+    use crate::tables::types::FE;
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    let mut forged = word_build(&elf, &words);
+    let kind = FIELD_KINDS
+        .iter()
+        .position(|k| *k == CallTable::Fp2Bls381)
+        .expect("FP2_381 is a field kind");
+    assert_eq!(forged.call_tables[kind].0, CallTable::Fp2Bls381);
+    let field = forged.call_tables[kind].0.field().expect("a field kind");
+    let layout = Layout::of(field);
+    let c = layout.components - 1;
+    let table = &mut forged.call_tables[kind].1[0];
+    assert_eq!(table.get_main(0, cols::MU).canonical_u64(), 1, "a call");
+    let w = (0..layout.limbs() / 2)
+        .find(|&w| table.get_main(0, layout.sub(c) + 2 * w + 1).canonical_u64() >= 1)
+        .expect("a SUB word with a nonzero high halfword");
+    let (lo, hi) = (layout.sub(c) + 2 * w, layout.sub(c) + 2 * w + 1);
+    let (lo_v, hi_v) = (
+        table.get_main(0, lo).canonical_u64(),
+        table.get_main(0, hi).canonical_u64(),
+    );
+    table.main_table.set(0, lo, FE::from(lo_v + (1 << 16)));
+    table.main_table.set(0, hi, FE::from(hi_v - 1));
+    let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+    let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+    assert!(
+        matches!(
+            &all,
+            Ok(Err(block_whir::BlockRefusal::Proof(e))) if *e == multilinear::Error::BusImbalance
+        ),
+        "SUB word {w} of component {c} re-split, every check: {all:?}"
+    );
+    assert!(
+        matches!(&off, Ok(Ok(()))),
+        "SUB word {w} of component {c} re-split, without the balance: {off:?}"
+    );
 }
 
 /// The `kzg_bls_cases` guest's input for one point-evaluation call (`0x0a`):

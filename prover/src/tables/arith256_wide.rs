@@ -423,10 +423,13 @@ type Gl = GoldilocksField;
 type Ext = GoldilocksExtension;
 
 /// ARITH256_WIDE's constraints (33, degree 2): `MU` a bit (0), then the
-/// identity at limb positions 0..32 (1..33). `MU`'s bit rule has no forgery
-/// it alone refuses: a call counted once with a row at `MU = 2` needs a
+/// identity at limb positions 0..32 (1..33). `MU`'s bit rule is the
+/// table's only flag rule and is kept as load-bearing: no forgery it alone
+/// refuses is known (a call counted once with a row at `MU = 2` needs a
 /// second at `MU = −1`, whose carries' offset `2^23·MU` the carries' range
-/// checks refuse as well.
+/// checks refuse as well), but that argument reads the `MU = −1` row alone,
+/// and once weights may be negative another row can cancel its lookups, so
+/// redundancy is not shown.
 #[derive(Clone, Copy)]
 pub struct Arith256WideConstraints;
 

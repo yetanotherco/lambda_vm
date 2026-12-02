@@ -2077,3 +2077,116 @@ fn no_bit_receiver_sits_at_the_finishing_key() {
     assert_eq!(keys, want);
     assert!(keys.values().all(|k| !k.contains(&(ADD_KEY as u64))));
 }
+
+/// `R = 0x1337·G` (little-endian `x` and `y`), an x below N.
+fn small_multiple_of_g() -> ([u8; 32], [u8; 32]) {
+    use num_bigint::BigUint;
+    let (gx, gy) = ecsm::generator_le();
+    let (_, rx, ry) = ecsm::ecdas_chain(&le32(&BigUint::from(0x1337u32)), &gx, &gy).expect("t·G");
+    assert!(
+        BigUint::from_bytes_le(&rx) < BigUint::from_bytes_le(&N_BYTES),
+        "R.x is below N"
+    );
+    (rx, ry)
+}
+
+/// 1 as a little-endian 256-bit value.
+fn le_one() -> [u8; 32] {
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    one
+}
+
+/// ★ A scalar of one, where a chain has no ECDAS row and its seed is its own
+/// answer: `s = r` (`u2 = 1`: no second chain, `B = R`) and `z ≡ −r mod N`
+/// (`u1 = 1`: no first chain, `A = G`). Each is a computed row whose key is
+/// the reference's, and the row and its ECDAS rows leave no `Ecdas` or `Bit`
+/// message unanswered.
+#[test]
+fn a_scalar_of_one_has_no_chain_and_its_seed_is_its_answer() {
+    use num_bigint::BigUint;
+    let n = BigUint::from_bytes_le(&N_BYTES);
+    let ix = crate::tables::ecrec::bus_interactions();
+    let (rx, ry) = small_multiple_of_g();
+    let (gx, gy) = ecsm::generator_le();
+    let parity = ry[0] & 1;
+    let key_of = |sig: &[u8; 64], msg: &[u8; 32], w: &ecsm::EcrecWitness| {
+        assert_eq!(
+            ecsm::ecrec_answer(sig, msg, parity),
+            ecsm::EcrecAnswer::Key(be(&w.x_q), be(&w.y_q)),
+            "the reference's key"
+        );
+    };
+
+    // u2 = 1: s = r.
+    let sig = sig_of(&be(&rx), &be(&rx));
+    let msg = be(&le32(&BigUint::from(0x42u32)));
+    let o = op(&sig, &msg, parity);
+    let w = &o.witness;
+    assert!(w.ok && !w.z0 && !w.dbl && !w.inf, "a chord row");
+    assert_eq!(w.u2, le_one(), "u2 = 1");
+    assert_eq!(w.len2, 0, "the second scalar's top bit is bit 0");
+    assert!(w.chain2.is_empty(), "no second chain row");
+    assert_eq!((w.x_b, w.y_b), (rx, ry), "B is R, the seed");
+    assert_eq!(unanswered(&ix, &o), vec![], "s = r");
+    key_of(&sig, &msg, w);
+
+    // u1 = 1: z ≡ −r.
+    let r = BigUint::from_bytes_le(&rx);
+    let sig = sig_of(&be(&rx), &be(&le32(&BigUint::from(0x51u32))));
+    let msg = be(&le32(&(&n - &r)));
+    let o = op(&sig, &msg, parity);
+    let w = &o.witness;
+    assert!(w.ok && !w.z0 && !w.dbl && !w.inf, "a chord row");
+    assert_eq!(w.u1, le_one(), "u1 = 1");
+    assert_eq!(w.len1, 0, "the first scalar's top bit is bit 0");
+    assert!(w.chain1.is_empty(), "no first chain row");
+    assert_eq!((w.x_a, w.y_a), (gx, gy), "A is G, the seed");
+    assert_eq!(unanswered(&ix, &o), vec![], "z = −r");
+    key_of(&sig, &msg, w);
+}
+
+/// ★ On the `s = r` row (`u2 = 1`, no second chain), `B` set to another
+/// curve point (`G`), its bound and the chord's inverse witness redone: every
+/// ECREC constraint holds, and the buses do not balance (the second chain's
+/// seed `R` no longer meets its answer `B`, and the finishing request names
+/// `A + G`). So `B = R` on such a row comes from the bus, as no constraint
+/// says it.
+#[test]
+fn a_scalar_of_one_with_another_seed_point_is_refused_by_the_bus() {
+    use num_bigint::BigUint;
+    let ix = crate::tables::ecrec::bus_interactions();
+    let (rx, ry) = small_multiple_of_g();
+    let (gx, gy) = ecsm::generator_le();
+    let parity = ry[0] & 1;
+    let sig = sig_of(&be(&rx), &be(&rx));
+    let msg = be(&le32(&BigUint::from(0x42u32)));
+    let o = op(&sig, &msg, parity);
+    let (mut main, w) = computed(&sig, &msg, parity);
+    assert!(w.chain2.is_empty() && w.u2 == le_one(), "u2 = 1");
+    assert_eq!(failing(main.clone()), Vec::<usize>::new(), "the honest row");
+    set_coord(&mut main, cols::XB, cols::XB_SUB_P, &gx);
+    set_bytes(&mut main, cols::YB, &gy);
+    let word = |m: &[FE], col: usize, c: usize| {
+        (0..4).fold(FE::zero(), |acc, k| {
+            acc + m[col + 4 * c + k] * FE::from(1u64 << (8 * k))
+        })
+    };
+    for c in 0..8 {
+        main[cols::DINV + c] = FE::zero();
+    }
+    let c = (0..8)
+        .find(|&c| word(&main, cols::XB, c) != word(&main, cols::XA, c))
+        .expect("xA ≠ xG");
+    main[cols::DINV + c] = (word(&main, cols::XB, c) - word(&main, cols::XA, c))
+        .inv()
+        .expect("a nonzero word difference");
+    assert_eq!(
+        failing(main.clone()),
+        Vec::<usize>::new(),
+        "every ECREC constraint holds with B = G"
+    );
+    let left = unanswered_by(&ix, &main, &ecdas_trace_of(&o));
+    assert!(!left.is_empty(), "the buses refuse B = G");
+    println!("SCALAR ONE, B = G: {} messages unanswered", left.len());
+}

@@ -182,6 +182,35 @@ impl ConstraintSet<F, E> for Constraints {
         );
         id += 1;
         // A row that carries nothing may not claim reads of it.
-        b.emit_base(id, (b.const_base(1) - b.main(0, MU)) * b.main(0, AMOUNT));
+        let rule = (b.const_base(1) - b.main(0, MU)) * b.main(0, AMOUNT);
+        #[cfg(test)]
+        let rule = if amount_rule_fault::dropped() {
+            b.zero()
+        } else {
+            rule
+        };
+        b.emit_base(id, rule);
+    }
+}
+
+/// A test-only switch that emits the schedule's last rule, `(1 − MU)·AMOUNT`,
+/// as zero on this thread, so a pin over the level-1 program can show that a
+/// SHA-256 constraint taken out moves its digest.
+#[cfg(test)]
+pub(crate) mod amount_rule_fault {
+    std::thread_local! {
+        static DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) fn dropped() -> bool {
+        DROPPED.with(std::cell::Cell::get)
+    }
+
+    /// Runs `f` with the rule emitted as zero, restoring the switch after.
+    pub(crate) fn with<T>(f: impl FnOnce() -> T) -> T {
+        let before = DROPPED.with(|d| d.replace(true));
+        let out = f();
+        DROPPED.with(|d| d.set(before));
+        out
     }
 }

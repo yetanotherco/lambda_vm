@@ -3671,32 +3671,14 @@ fn the_prover_refuses_a_partition_over_the_group_maximum() {
     }
 }
 
-/// ★ Block-wide LogUp at the group maximum, its worst case over the statements
-/// the verifier accepts: the bus balances once a block, so its support counts
-/// every group, and a group's most fractions are a table alone at
-/// 2^[`block_whir::BLOCK_MAX_TABLE_VARS`] rows times the most bus interactions
-/// any block AIR carries a row (BLAKE3's 1475). The error is
-/// (len + 1)(|supp| − 1)/|F| with len the longest bus message and |F| = p³, a
-/// committed word decoding to one codeword.
-///
-/// - Under the split and fused memory formats len is 208: KECCAK's sponge link
-///   between two rows of one Keccak-256 call, 207 values and the bus id (204
-///   before it, the round chip's state messages). 136.766 bits at 1024 groups,
-///   140.766 at 64.
-/// - Under the word memory format len is 217: KECCAK_W's sponge link, which
-///   carries KECCAK's 207 values plus the call's input offset and the eight
-///   bytes of the word two blocks share. 136.705 bits at 1024 groups, 140.705
-///   at 64. Every other AIR of the word set carries at most 208.
-///
-/// The census reads both constants from each format's AIRs, so a wider AIR or
-/// a larger maximum fails here before it moves a figure. It holds under both
-/// register formats: the in-row one's AIRs (the CPU's 24 interactions, the
-/// residual table's 6, REGISTER's 3, the REG bus's 4-value tokens) move
-/// neither constant. The fused set holds MEM_LOAD and MEM_STORE (23 and 24
-/// interactions, 9-value messages); the word set PAGE_W, the CPU's six word
-/// tables, MEMW_W and the word chips in their chips' places.
-#[test]
-fn block_wide_logup_at_the_group_maximum_is_pinned() {
+/// The AIR set the block verifier builds under `memory` and `registers` over
+/// `all_instructions_64`, one table of every chunked family, with the pinned
+/// format's table forms (and, under the word format, one table of every
+/// landed call-table kind), and the names of the tables the format adds.
+fn census_air_set(
+    memory: crate::tables::fused_memory::MemoryFormat,
+    registers: crate::tables::register::RegisterFormat,
+) -> (crate::VmAirs, Vec<String>) {
     use crate::tables::fused_memory::MemoryFormat;
     let elf = asm_elf_bytes("all_instructions_64");
     let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
@@ -3739,38 +3721,84 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
     // pinned format's table forms and the given register format: each AIR's
     // name, interactions a row and longest message.
     let pinned = BlockFormat::pinned();
+    let mut airs = crate::block_airs(
+        &program,
+        &opts,
+        &pages,
+        &counts,
+        &inputs,
+        pinned.keccak_rnd,
+        pinned.memw_aligned,
+        registers,
+        pinned.ecdas,
+    );
+    let held: Vec<String> = match memory {
+        MemoryFormat::Split => Vec::new(),
+        MemoryFormat::Fused => {
+            airs.with_fused_memory(&opts, [1, 1]);
+            vec!["MEM_LOAD[0]".to_string(), "MEM_STORE[0]".to_string()]
+        }
+        MemoryFormat::Words => {
+            airs.with_word_memory(&opts, [1; 7], &pages)
+                .expect("the word tables");
+            // Every landed call-table kind, one table each: the call
+            // tables are word-format tables of the same block-wide LogUp.
+            let calls: Vec<(crate::call_tables::CallTable, usize)> =
+                crate::call_tables::CallTable::ALL
+                    .into_iter()
+                    .filter(|kind| kind.landed())
+                    .map(|kind| (kind, 1))
+                    .collect();
+            assert!(!calls.is_empty(), "landed call-table kinds");
+            airs.with_call_tables(&opts, &calls)
+                .expect("the call tables");
+            block_whir::WORD_TABLES
+                .iter()
+                .map(|family| format!("{family}[0]"))
+                .chain([
+                    format!("{}[0]", crate::tables::keccak_w::NAME),
+                    format!("{}[0]", crate::tables::copy_w::NAME),
+                    format!("{}[0]", crate::tables::ecrec_w::NAME),
+                ])
+                .chain(calls.iter().map(|(kind, _)| format!("{}[0]", kind.name())))
+                .collect()
+        }
+    };
+    (airs, held)
+}
+
+/// ★ Block-wide LogUp at the group maximum, its worst case over the statements
+/// the verifier accepts: the bus balances once a block, so its support counts
+/// every group, and a group's most fractions are a table alone at
+/// 2^[`block_whir::BLOCK_MAX_TABLE_VARS`] rows times the most bus interactions
+/// any block AIR carries a row (BLAKE3's 1475). The error is
+/// (len + 1)(|supp| − 1)/|F| with len the longest bus message and |F| = p³, a
+/// committed word decoding to one codeword.
+///
+/// - Under the split and fused memory formats len is 208: KECCAK's sponge link
+///   between two rows of one Keccak-256 call, 207 values and the bus id (204
+///   before it, the round chip's state messages). 136.766 bits at 1024 groups,
+///   140.766 at 64.
+/// - Under the word memory format len is 217: KECCAK_W's sponge link, which
+///   carries KECCAK's 207 values plus the call's input offset and the eight
+///   bytes of the word two blocks share. 136.705 bits at 1024 groups, 140.705
+///   at 64. Every other AIR of the word set carries at most 208.
+///
+/// The census reads both constants from each format's AIRs, so a wider AIR or
+/// a larger maximum fails here before it moves a figure. The word set holds
+/// one table of every landed call-table kind (SHA-256, the 256-bit
+/// arithmetic and the field calls), so a wider call table fails here too. It holds under both
+/// register formats: the in-row one's AIRs (the CPU's 24 interactions, the
+/// residual table's 6, REGISTER's 3, the REG bus's 4-value tokens) move
+/// neither constant. The fused set holds MEM_LOAD and MEM_STORE (23 and 24
+/// interactions, 9-value messages); the word set PAGE_W, the CPU's six word
+/// tables, MEMW_W and the word chips in their chips' places.
+#[test]
+fn block_wide_logup_at_the_group_maximum_is_pinned() {
+    use crate::tables::fused_memory::MemoryFormat;
+    let pinned = BlockFormat::pinned();
     let census = |memory: MemoryFormat, registers| -> Vec<(String, usize, usize)> {
-        let mut airs = crate::block_airs(
-            &program,
-            &opts,
-            &pages,
-            &counts,
-            &inputs,
-            pinned.keccak_rnd,
-            pinned.memw_aligned,
-            registers,
-            pinned.ecdas,
-        );
-        let held: Vec<String> = match memory {
-            MemoryFormat::Split => Vec::new(),
-            MemoryFormat::Fused => {
-                airs.with_fused_memory(&opts, [1, 1]);
-                vec!["MEM_LOAD[0]".to_string(), "MEM_STORE[0]".to_string()]
-            }
-            MemoryFormat::Words => {
-                airs.with_word_memory(&opts, [1; 7], &pages)
-                    .expect("the word tables");
-                block_whir::WORD_TABLES
-                    .iter()
-                    .map(|family| format!("{family}[0]"))
-                    .chain([
-                        format!("{}[0]", crate::tables::keccak_w::NAME),
-                        format!("{}[0]", crate::tables::copy_w::NAME),
-                        format!("{}[0]", crate::tables::ecrec_w::NAME),
-                    ])
-                    .collect()
-            }
-        };
+        let (airs, held) = census_air_set(memory, registers);
         let refs = airs.air_refs();
         for table in &held {
             assert!(
@@ -3842,6 +3870,92 @@ fn block_wide_logup_at_the_group_maximum_is_pinned() {
         "136.705"
     );
     assert_eq!(format!("{:.3}", bits(64, 217)), "140.705");
+}
+
+/// ★ Every `Ecall` receiver of the word format's AIR set (one table of every
+/// chunked family and of every landed call-table kind, both register
+/// formats) takes its own syscall numbers, read from the AIRs' interactions:
+/// a receiver's number words are constants, or linear in a few selector
+/// columns (COPY_W's `IS_SET` and `IS_WRITE`), enumerated over no selector
+/// and each selector alone; no two receivers share a `(lo32, hi32)` pair.
+/// This is what "a kind with no table is sound to leave out" rests on: the
+/// CPU's call for a kind left out then has no receiver to take it. Read from
+/// the AIRs, so a new receiver cannot be missed by a list kept by hand.
+#[test]
+fn every_ecall_receiver_of_the_word_set_takes_its_own_numbers() {
+    use crate::tables::fused_memory::MemoryFormat;
+    use crate::tables::types::{BusId, FE};
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    let pinned = BlockFormat::pinned();
+    for registers in [
+        pinned.registers,
+        crate::tables::register::RegisterFormat::Tokens32,
+    ] {
+        let (airs, held) = census_air_set(MemoryFormat::Words, registers);
+        let refs = airs.air_refs();
+        for table in &held {
+            assert!(
+                refs.iter().any(|air| air.name() == *table),
+                "the word set holds {table}"
+            );
+        }
+        let mut owner: BTreeMap<(u64, u64), String> = BTreeMap::new();
+        let mut receivers = 0usize;
+        for air in &refs {
+            for (k, bi) in air
+                .bus_interactions()
+                .iter()
+                .enumerate()
+                .filter(|(_, bi)| bi.bus_id == u64::from(BusId::Ecall) && !bi.is_sender)
+            {
+                receivers += 1;
+                let who = format!("{} receiver {k}", air.name());
+                assert!(bi.values.len() >= 4, "{who}: [ts_lo, ts_hi, lo32, hi32]");
+                // The columns the two number words read.
+                let read = RefCell::new(BTreeSet::new());
+                for v in &bi.values[2..4] {
+                    v.combine_from(|c| {
+                        read.borrow_mut().insert(c);
+                        FE::zero()
+                    });
+                }
+                let selectors: Vec<usize> = read.into_inner().into_iter().collect();
+                assert!(
+                    selectors.len() <= 2,
+                    "{who}: the numbers read {selectors:?}, not a constant or selectors"
+                );
+                let mut pairs = BTreeSet::new();
+                for on in std::iter::once(None).chain(selectors.iter().copied().map(Some)) {
+                    let number = |v: &stark::lookup::BusValue| {
+                        let out =
+                            v.combine_from(|c| if Some(c) == on { FE::one() } else { FE::zero() });
+                        assert_eq!(out.len(), 1, "{who}: one element a number word");
+                        out[0].canonical()
+                    };
+                    pairs.insert((number(&bi.values[2]), number(&bi.values[3])));
+                }
+                for pair in pairs {
+                    if let Some(other) = owner.insert(pair, who.clone()) {
+                        panic!(
+                            "{other} and {who} both take the syscall number {pair:?}: \
+                             either could receive the other's calls, {registers:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            owner.len() >= receivers,
+            "every receiver contributes a number, {registers:?}"
+        );
+        println!(
+            "ECALL NUMBERS ({registers:?}): {receivers} receivers in {} AIRs, {} distinct \
+             numbers",
+            refs.len(),
+            owner.len()
+        );
+    }
 }
 
 /// ★ The group maximum's edge on the prover's plan: tables that fill a group each, at the

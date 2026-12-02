@@ -1313,6 +1313,81 @@ fn an_honest_call_is_accepted_with_any_aliasing() {
     }
 }
 
+/// The bench of `p`'s call with the table's trace `trace` (its row 0's
+/// messages replayed) and the CPU's call of `syscall` at [`TS`].
+fn bench_of(p: &Arith256Operation, trace: Table, syscall: u64) -> Bench {
+    let c = &p.call;
+    call_bench(
+        NAME,
+        trace,
+        bus_interactions(),
+        arith_constraints,
+        data_page([p.addr_x, p.addr_y, p.addr_m], [c.x, c.y, c.m]),
+        &[
+            (11u64, p.addr_y, TS),
+            (12, p.addr_m, TS + 1),
+            (13, c.op as u64, TS + 1),
+            (10, p.addr_x, TS + 2),
+        ],
+        syscall,
+    )
+}
+
+/// ★ The call binds one row to the CPU's one ARITH256 call at `T` (the
+/// `Ecall` receive), against a fixed CPU dispatch, as the divide table's
+/// test does for its own:
+/// - the row dropped (a padding row, the register file's four reads gone
+///   with it): the CPU's call is unanswered, refused on the Ecall bus alone;
+///   control: the same bench with the CPU making no call, accepted;
+/// - the row twice: refused, the Ecall bus among the refusing buses;
+/// - the CPU's call numbered as the divide's instead: refused on the Ecall
+///   bus alone.
+#[test]
+fn the_ecall_binds_one_row_to_the_cpus_call() {
+    use executor::arith::ARITH256_DIV_SYSCALL_NUMBER;
+    let p = op(ArithOp::Mul, [5, 6, 7, 8], [1, 2, 3, 4], [9, 9, 9, 9]);
+    assert!(verdict(&honest_bench(&p)).accepted(), "the honest call");
+
+    let mut padding = generate_arith256_trace(&[p]);
+    for c in 0..cols::NUM_COLUMNS {
+        padding.main_table.set(0, c, FE::zero());
+    }
+    let mut dropped = bench_of(&p, padding, ARITH256_SYSCALL_NUMBER);
+    let file = dropped.piece_mut("REGS");
+    for r in 0..file.trace.num_rows() {
+        file.trace.main_table.set(r, regs::MU, FE::zero());
+    }
+    let v = verdict(&dropped);
+    assert!(v.refused_only_on(BusId::Ecall), "the row dropped: {v:?}");
+    // The CPU's columns are the verifier's (preprocessed): its dispatch
+    // changed on both sides.
+    let cpu_piece = dropped.piece_mut("CPU");
+    cpu_piece.trace.main_table.set(0, cpu::MU, FE::zero());
+    cpu_piece.preprocessed[cpu::MU][0] = FE::zero();
+    let v = verdict(&dropped);
+    assert!(v.accepted(), "the control, no call made: {v:?}");
+
+    let twice = bench_of(
+        &p,
+        generate_arith256_trace(&[p, p]),
+        ARITH256_SYSCALL_NUMBER,
+    );
+    let v = verdict(&twice);
+    assert!(!v.accepted(), "the row twice: {v:?}");
+    assert_eq!(v.left_on(BusId::Ecall).len(), 1, "the row twice: {v:?}");
+
+    let other = bench_of(
+        &p,
+        generate_arith256_trace(&[p]),
+        ARITH256_DIV_SYSCALL_NUMBER,
+    );
+    let v = verdict(&other);
+    assert!(
+        v.refused_only_on(BusId::Ecall),
+        "the divide's number: {v:?}"
+    );
+}
+
 /// ★ The operation register names the flag: an honest add row whose `x13`
 /// holds 0 (a multiply) is refused on the register bus alone. Control: the
 /// row's `x13` read and the register file's taken out, accepted: nothing

@@ -452,6 +452,20 @@ fn the_shape_is_counted() {
         assert_eq!(layout.num_constraints(), constraints);
         assert_eq!(set.max_degree(), 3);
         let bi = bus_interactions(field);
+        // The quotient's top halfword (limb `L` of each component's `Q`) has
+        // its `IS_HALF` at `MU`, by name: no forgery test moves that limb (a
+        // wrong value there cannot satisfy the identity with in-range
+        // carries), so this is what pins its check.
+        for c in 0..layout.components {
+            let top = layout.q(c) + layout.limbs();
+            assert_eq!(layout.quotient_limbs(), layout.limbs() + 1);
+            assert!(
+                bi.iter().any(|b| b.bus_id == u64::from(BusId::IsHalfword)
+                    && b.multiplicity == Multiplicity::Column(cols::MU)
+                    && single_column(&b.values[0]) == Some(top)),
+                "{field:?}: component {c}'s top quotient limb (column {top}) has no IS_HALF"
+            );
+        }
         assert_eq!(bi.len(), interactions);
         let count = |bus: BusId| bi.iter().filter(|b| b.bus_id == u64::from(bus)).count();
         assert_eq!(count(BusId::Ecall), 1);
