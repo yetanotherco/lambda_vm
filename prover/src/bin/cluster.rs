@@ -793,7 +793,10 @@ mod tests {
     pub(super) mod tcp {
         use super::*;
         use lambda_vm_prover::{
-            block_whir::OwnedBlockStatement, lfm::cluster_levels::verify_cluster_block_levels_file,
+            block_whir::OwnedBlockStatement,
+            lfm::{
+                cluster_levels::verify_cluster_block_levels_file, levels::verify_block_levels_file,
+            },
         };
         use std::{cell::RefCell, io::Read, net::TcpListener, os::unix::fs::MetadataExt};
 
@@ -901,14 +904,21 @@ mod tests {
             }
             let family = WlfmFamily::B3;
             // The clock test compares its two checked runs. The CUDA tier
-            // also compares with an independently generated reference.
+            // also compares with an independently generated reference in the
+            // topology's proof format.
             let alone = cuts == ALONE_AUTO;
             // Proved alone: the one-range file, the reference with no cut.
             let reference_cuts = if alone { &[][..] } else { cuts };
             let expected = (!lambda_vm_prover::security_posture::TEST_POSTURE).then(|| {
-                let reference =
+                let reference = if cuts.is_empty() {
+                    check_shipment(
+                        prove_replica_levels_unchecked(&elf, &[], &options, family, None).unwrap(),
+                    )
+                    .unwrap()
+                } else {
                     prove_range_levels_reference(&elf, &[], &options, family, reference_cuts)
-                        .unwrap();
+                        .unwrap()
+                };
                 rkyv::to_bytes::<rkyv::rancor::Error>(&reference.into_parts()).unwrap()
             });
 
@@ -1043,6 +1053,12 @@ mod tests {
                 );
                 assert_ne!(final_inode, published_inode, "expected local replacement");
                 assert_eq!(fs::read_to_string(&marker).unwrap(), entry);
+            } else {
+                assert!(probe.replacements.is_empty());
+                assert_eq!(final_inode, published_inode);
+                assert!(!marker.exists());
+            }
+            if cuts.is_empty() || matches!(refusal, Refusal::Shipment(_)) {
                 let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
                 aligned.extend_from_slice(&bytes);
                 let (statement, file) = rkyv::from_bytes::<
@@ -1050,11 +1066,12 @@ mod tests {
                     rkyv::rancor::Error,
                 >(&aligned)
                 .unwrap();
-                verify_cluster_block_levels_file(&elf, statement.view(), family, &file).unwrap();
-            } else {
-                assert!(probe.replacements.is_empty());
-                assert_eq!(final_inode, published_inode);
-                assert!(!marker.exists());
+                if cuts.is_empty() {
+                    verify_block_levels_file(&elf, statement.view(), family, &file).unwrap();
+                } else {
+                    verify_cluster_block_levels_file(&elf, statement.view(), family, &file)
+                        .unwrap();
+                }
             }
             fs::remove_dir_all(dir).unwrap();
         }

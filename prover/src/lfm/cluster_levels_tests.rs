@@ -2479,6 +2479,10 @@ mod tcp {
         children: Vec<Child>,
     }
 
+    const TWO_EMPTY_MIDDLE_CUTS: &[usize] = &[2, 4, 40, 50, 60];
+    #[cfg(feature = "cuda")]
+    const SIX_PROCESS_POOL_GIB: usize = 8;
+
     impl Drop for Workers {
         fn drop(&mut self) {
             for child in &mut self.children {
@@ -2582,6 +2586,13 @@ mod tcp {
                 .env_remove("LAMBDA_VM_CLUSTER_TEST_FAULT")
                 .stdout(Stdio::from(log.try_clone().unwrap()))
                 .stderr(Stdio::from(log));
+            #[cfg(feature = "cuda")]
+            if cuts == TWO_EMPTY_MIDDLE_CUTS {
+                command.env(
+                    "LAMBDA_VM_PINNED_POOL_GIB",
+                    SIX_PROCESS_POOL_GIB.to_string(),
+                );
+            }
             if let Some(fault) = fault
                 && id == usize::from(fault.starts_with("boundary-"))
             {
@@ -3484,7 +3495,13 @@ mod tcp {
     #[test]
     #[ignore = "six prover processes and the serial range reference"]
     fn four_leaves_with_two_empty_middle_ranges_label_by_their_leaves() {
-        identity(&[2, 4, 40, 50, 60], 4);
+        // This test runs in a fresh process. The coordinator and its five
+        // workers can lock at most 48 GiB of pinned host memory together.
+        #[cfg(feature = "cuda")]
+        assert!(
+            math_cuda::pinned::set_pool_gib_for_tests(SIX_PROCESS_POOL_GIB) <= SIX_PROCESS_POOL_GIB
+        );
+        identity(TWO_EMPTY_MIDDLE_CUTS, 4);
     }
 
     /// ★ Assign carries the plan and the statement only (no commitment root,

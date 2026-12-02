@@ -4387,7 +4387,49 @@ fn write_identity_files(
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(proof).expect("archive level");
         std::fs::write(dir.join(format!("level-{}", k + 1)), &bytes[..]).expect("write level");
     }
-    std::fs::write(dir.join("shipped"), shipped).expect("write shipped proof");
+    std::fs::write(dir.join("shipped"), &shipped).expect("write shipped proof");
+    if std::env::var_os("LAMBDA_VM_TEST_VERIFY_IDENTITY_ARCHIVES").is_some() {
+        let read = |name: &str| {
+            let bytes = std::fs::read(dir.join(name)).expect("read identity archive");
+            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+            aligned.extend_from_slice(&bytes);
+            aligned
+        };
+        let base = rkyv::from_bytes::<crate::block_whir::AnyBlockWhirProof, rkyv::rancor::Error>(
+            &read("base"),
+        )
+        .expect("decode base archive");
+        assert!(
+            crate::base_only::with_blake3_levels(|| {
+                crate::block_whir::verify_block_whir(&base, elf, opts, format)
+            })
+            .expect("the base verifier runs")
+        );
+        println!("CLUSTER ARCHIVE ACCEPTED base");
+        for (index, level) in run.levels.iter().enumerate() {
+            let name = format!("level-{}", index + 1);
+            let proof =
+                rkyv::from_bytes::<super::wlfm::WlfmProof, rkyv::rancor::Error>(&read(&name))
+                    .expect("decode level archive");
+            verify_wlfm(&level.build.artifacts, &proof, &proof.public_words)
+                .unwrap_or_else(|error| panic!("{name} archive refused: {error}"));
+            println!("CLUSTER ARCHIVE ACCEPTED {name}");
+        }
+        let shipped = read("shipped");
+        let proof = super::last_level::read_last_level_file(&shipped, last)
+            .expect("decode shipped archive");
+        super::levels::verify_block_levels_under(
+            elf,
+            opts,
+            format,
+            base.statement(),
+            family,
+            stop,
+            &proof,
+        )
+        .expect("verify shipped archive");
+        println!("CLUSTER ARCHIVE ACCEPTED shipped");
+    }
 }
 
 /// One run of level 1 over a block's first `k` groups

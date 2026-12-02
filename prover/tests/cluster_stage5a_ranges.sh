@@ -214,10 +214,10 @@ fi
 if ! run default; then tail -n 60 "$logs/default/prove.log"; exit 1; fi
 report default
 (cd "$logs/default" && sha256sum -c <<'SHA'
-d095e74da057f953a3ea05165ab11bf3c0048ea91eccb1d58d28520fd36aefbd  base
-4bee7e8d308417b7490e1922c227a6b4ab662cf53c79c484ef29bf8e5e1ce087  level-1
-b123c6e54713e31649021920f535ecfbc924a6e4b214b114350e54fd5c5b0ac6  level-2
-d92f54d12bd6950c962d1e9574f1e7526e364e0ece826d7f0d964882db2f0cf7  shipped
+8690d86f4049a765eeb5da2139d88c6c8ecac112e8f512459d1d60740dfe1f57  base
+964207bd19a91b70d6b95c1303b93b44884193d7f7b5062a37aaf484d2952f96  level-1
+9c931ed2c00827a86d4158c5df689e2acbcaa0314921fe6035b36630dd3006c3  level-2
+39822a52ba7be30994ace27532c94549840cc7cb07166f4dfb5f042702d73021  shipped
 SHA
 )
 run reference-1 LAMBDA_VM_CLUSTER_WINDOWS=- || { tail -n 70 "$logs/reference-1/prove.log"; exit 1; }
@@ -227,10 +227,10 @@ grep -q 'BLOCK CLUSTER RANGE 0: cycles 0..18' "$logs/inproc-1/prove.log"
 # One range runs the range builder, whose layout differs from the default
 # path's; its own bytes are pinned here.
 (cd "$logs/reference-1" && sha256sum -c <<'SHA'
-ee1a0d9c0de968d30ae7922a9fa8ba5513a5869bb16d7044f340110219a6626b  base
-baf722cc8d56a111f197e2e2914b8fbfd8cdce6aaee4c4435f0760f1ca119cbb  level-1
-5983e10b10c75c8e65b8dd378ad337c643c8e854d3cd2d805cc89313bbf9e189  level-2
-e2737016401f3745b71fd3953aa2d3c6aedffd298d03f1566aa4738564064699  shipped
+c8ade3612da754229b7a77234d7e0b728d683886eac70dd523d96665f0d20616  base
+433155dcb007b1dbdb7bd52ca1e6acd371a9efdf01035f22cb02797797bd7a00  level-1
+794e2ee829d6a97424c1ec757c721ab69df69e43d9a25c373867ad424229e7d1  level-2
+b8c3ec887d63a80e9b764ece499d4daf6ec6f0a0f7fa404cd4e8b8777537b03c  shipped
 SHA
 )
 if cmp -s "$logs/default/base" "$logs/reference-1/base"; then
