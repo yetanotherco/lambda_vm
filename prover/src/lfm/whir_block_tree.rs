@@ -4395,6 +4395,11 @@ pub fn read_shipped(
 /// never the file's: C1's verifier ([`verify_whir_block_compressed_as`]) or
 /// C2's ([`verify_whir_block_compressed2_as`]), each checking the file's tag
 /// first.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_shipped_as(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4441,6 +4446,11 @@ impl CompressedTop {
 /// [`super::compress::COMPRESS_RATE`] with today's levers, C2 over C1 at
 /// [`super::compress::COMPRESS2_RATE`] and `format`'s grind, and the file's C2
 /// proof checked against it and to claim the block.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed2_as(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4578,6 +4588,11 @@ pub const COMPRESSED_DEDUP_FOLDS_EVALUATED: CompressedFormat = CompressedFormat 
 /// (one of the `COMPRESSED_*` formats), never the file's: the file's tag must
 /// be `format`'s before anything else is read, then C1 is built under
 /// `format`'s levers at [`super::compress::COMPRESS_RATE`].
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_as(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4892,6 +4907,11 @@ fn verify_compact_file(
 
 /// ★ The compact compressed W3 block verifier (tag 6): the pinned verifier's
 /// C1 read from [`WhirBlockCompressedProof::from_compact_bytes`].
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_compact_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4912,6 +4932,11 @@ pub fn verify_whir_block_compressed_compact_proof(
 }
 
 /// ★ Compact, C1's instruction columns evaluated (tag 7).
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_compact_evaluated_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4932,6 +4957,11 @@ pub fn verify_whir_block_compressed_compact_evaluated_proof(
 }
 
 /// ★ Compact, C1's chains stopping at the final polynomial (tag 8).
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_compact_final_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4954,6 +4984,11 @@ pub fn verify_whir_block_compressed_compact_final_proof(
 }
 
 /// ★ Compact, both: evaluated columns and the final polynomial (tag 9).
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_compact_evaluated_final_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -4993,6 +5028,11 @@ fn require_compressed_tag(proof: &WhirBlockCompressedProof, tag: u8) -> Result<(
 /// [`super::compress::COMPRESS_RATE`] and [`super::compress::COMPRESS_PREP`],
 /// and the file's C1 proof checked against it and to claim the block. No format
 /// choice is the caller's or the file's.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -5023,6 +5063,11 @@ pub fn verify_whir_block_compressed_proof(
 /// of one binding is refused by the other's verifier up front, by its tag
 /// ([`PIPELINE_WHIR_COMPRESSED_EVALUATED`]); behind that, the binding is folded
 /// into C1's identity, which the statement absorbs before any root.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_evaluated_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -5051,6 +5096,11 @@ pub fn verify_whir_block_compressed_evaluated_proof(
 /// with C1's chains stopping at a final polynomial of
 /// [`super::compress::COMPRESS_FINAL_VARS`] variables, a constant of this
 /// function. Its tag ([`PIPELINE_WHIR_COMPRESSED_FINAL`]) is checked first.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_final_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -5078,6 +5128,11 @@ pub fn verify_whir_block_compressed_final_proof(
 
 /// ★ Both levers: C1's instruction columns evaluated and its chains stopping
 /// at the final polynomial; tag [`PIPELINE_WHIR_COMPRESSED_EVALUATED_FINAL`].
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_compressed_evaluated_final_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockCompressedProof,
@@ -5107,6 +5162,11 @@ pub fn verify_whir_block_compressed_evaluated_final_proof(
 /// over its claimed statement and its top proof, under the pinned block
 /// presets (constants, never the environment's), against the trusted
 /// `elf_bytes`.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_tree_proof(
     elf_bytes: &[u8],
     proof: &WhirBlockTreeProof,
@@ -5118,6 +5178,11 @@ pub fn verify_whir_block_tree_proof(
 /// `group` — the verifier's constant, the caller's to give
 /// ([`super::whir_block::verify_block_tree_grouped`]); the file does not
 /// carry it.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 pub fn verify_whir_block_tree_proof_grouped(
     elf_bytes: &[u8],
     proof: &WhirBlockTreeProof,
@@ -5172,6 +5237,11 @@ pub fn verify_whir_block_tree_proof_grouped(
 /// ```compile_fail
 /// use lambda_vm_prover::lfm::whir_block::verify_block_tree_as;
 /// ```
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`executor::ethrex_output::EthrexOutput::check_chain_config`] on the
+/// statement's decoded output first, as `verify-block --pipeline tree` does.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_whir_block_tree_proof_at(
     elf_bytes: &[u8],

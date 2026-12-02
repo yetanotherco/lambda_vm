@@ -1939,6 +1939,10 @@ pub fn verify_cluster_vm_file(
 /// the proof decoded before any program is derived. Every program is then
 /// derived from the ELF, statement and typed map, with its prepared stacks on
 /// the host.
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block calls
+/// [`verify_cluster_block_levels_file`].
 pub fn verify_cluster_block_levels_file_at(
     elf: &[u8],
     statement: BlockStatement<'_>,
