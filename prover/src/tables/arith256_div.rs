@@ -317,6 +317,16 @@ pub fn word_accesses(op: &Arith256DivOperation) -> [(u64, u64, u64, u64); 12] {
 // Bus interactions
 // =========================================================================
 
+const CALL_AT: i64 = 0;
+const MODULUS_AT: i64 = 1;
+const RESULT_AT: i64 = 2;
+const _: () = assert!(
+    CALL_AT == 0
+        && CALL_AT < MODULUS_AT
+        && MODULUS_AT < RESULT_AT
+        && RESULT_AT < super::cpu::TIMESTAMP_STRIDE as i64
+);
+
 /// ARITH256_DIV's interactions (159): the `Ecall` receive, three register
 /// reads, twelve word messages, 127 `IS_HALF` checks, 16 `ARE_BYTES` pairs;
 /// all at `MU`.
@@ -338,21 +348,21 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         BusId::Ecall,
         mu(),
         vec![
-            ts(0),
+            ts(CALL_AT),
             packed(cols::TIMESTAMP_1),
             BusValue::constant(ARITH256_DIV_SYSCALL_NUMBER & 0xFFFF_FFFF),
             BusValue::constant(ARITH256_DIV_SYSCALL_NUMBER >> 32),
         ],
     ));
-    out.push(read(12, cols::ADDR_M_0, cols::ADDR_M_1, 1));
-    out.push(read(10, cols::ADDR_H_0, cols::ADDR_H_1, 2));
-    out.push(read(11, cols::ADDR_L_0, cols::ADDR_L_1, 2));
+    out.push(read(12, cols::ADDR_M_0, cols::ADDR_M_1, MODULUS_AT));
+    out.push(read(10, cols::ADDR_H_0, cols::ADDR_H_1, RESULT_AT));
+    out.push(read(11, cols::ADDR_L_0, cols::ADDR_L_1, RESULT_AT));
 
     let address = |lo: usize, hi: usize, w: usize| [col_plus(lo, 8 * w as i64), packed(hi)];
     for (lo, hi, at, old, new) in [
-        (cols::ADDR_M_0, cols::ADDR_M_1, 1, cols::M, cols::M),
-        (cols::ADDR_H_0, cols::ADDR_H_1, 2, cols::NH, cols::Q),
-        (cols::ADDR_L_0, cols::ADDR_L_1, 2, cols::NL, cols::D),
+        (cols::ADDR_M_0, cols::ADDR_M_1, MODULUS_AT, cols::M, cols::M),
+        (cols::ADDR_H_0, cols::ADDR_H_1, RESULT_AT, cols::NH, cols::Q),
+        (cols::ADDR_L_0, cols::ADDR_L_1, RESULT_AT, cols::NL, cols::D),
     ] {
         for w in 0..4 {
             out.push(BusInteraction::sender(

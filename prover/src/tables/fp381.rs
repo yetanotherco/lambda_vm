@@ -695,6 +695,16 @@ pub(crate) fn word_of_limbs(start: usize, w: usize) -> [BusValue; 2] {
     [half(0), half(1)]
 }
 
+const CALL_AT: i64 = 0;
+const SECOND_INPUT_AT: i64 = 1;
+const RESULT_AT: i64 = 2;
+const _: () = assert!(
+    CALL_AT == 0
+        && CALL_AT < SECOND_INPUT_AT
+        && SECOND_INPUT_AT < RESULT_AT
+        && RESULT_AT < super::cpu::TIMESTAMP_STRIDE as i64
+);
+
 /// The interactions of `field`'s table, all at `MU`: the
 /// `Ecall` receive, four register reads, the word messages (`X`, `Y`, the
 /// result), the `IS_HALF` checks, the byte pairs.
@@ -709,7 +719,7 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
         BusId::Ecall,
         mu(),
         vec![
-            ts(0),
+            ts(CALL_AT),
             packed(cols::TIMESTAMP_1),
             BusValue::constant(number & 0xFFFF_FFFF),
             BusValue::constant(number >> 32),
@@ -720,13 +730,13 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
         11,
         packed(cols::ADDR_X_0),
         packed(cols::ADDR_X_1),
-        ts(0),
+        ts(CALL_AT),
     ));
     out.push(register_read(
         12,
         packed(cols::ADDR_Y_0),
         packed(cols::ADDR_Y_1),
-        ts(1),
+        ts(SECOND_INPUT_AT),
     ));
     out.push(register_read(
         13,
@@ -736,21 +746,21 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
             term(3, cols::F_INV),
         ]),
         BusValue::constant(0),
-        ts(1),
+        ts(SECOND_INPUT_AT),
     ));
     out.push(register_read(
         10,
         packed(cols::ADDR_D_0),
         packed(cols::ADDR_D_1),
-        ts(2),
+        ts(RESULT_AT),
     ));
 
     let address = |lo: usize, hi: usize, c: usize, w: usize| {
         [col_plus(lo, 8 * (field.words() * c + w) as i64), packed(hi)]
     };
     for (lo, hi, at, start) in [
-        (cols::ADDR_X_0, cols::ADDR_X_1, 0, layout.x(0)),
-        (cols::ADDR_Y_0, cols::ADDR_Y_1, 1, layout.y(0)),
+        (cols::ADDR_X_0, cols::ADDR_X_1, CALL_AT, layout.x(0)),
+        (cols::ADDR_Y_0, cols::ADDR_Y_1, SECOND_INPUT_AT, layout.y(0)),
     ] {
         for c in 0..layout.components {
             for w in 0..field.words() {
@@ -770,7 +780,7 @@ pub fn bus_interactions(field: Field) -> Vec<BusInteraction> {
                 mu(),
                 write_message(
                     address(cols::ADDR_D_0, cols::ADDR_D_1, c, w),
-                    ts(2),
+                    ts(RESULT_AT),
                     word_of_limbs(layout.d(c), w),
                 ),
             ));

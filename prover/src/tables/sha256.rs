@@ -278,6 +278,9 @@ fn key(pointer: usize, i: usize) -> [BusValue; 2] {
     [plus(pointer, 8 * i as i64), col(pointer + 1)]
 }
 
+const STATE_AT: i64 = 1;
+const _: () = assert!(0 < STATE_AT && STATE_AT < super::cpu::TIMESTAMP_STRIDE as i64);
+
 /// SHA256's 97 interactions (module docs).
 pub fn bus_interactions() -> Vec<BusInteraction> {
     let mut v = Vec::with_capacity(97);
@@ -307,7 +310,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             mu(),
             access_message(
                 key(STATE, i),
-                plus(TS, 1),
+                plus(TS, STATE_AT),
                 word_at(H + 8 * i),
                 word_at(OUT + 8 * i),
             ),
