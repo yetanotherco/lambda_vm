@@ -398,6 +398,22 @@ fn bench(
         }
     }
     let page = crate::tables::page::PageConfig::with_data(DATA, data);
+    bench_on(
+        p,
+        page,
+        generate_arith256_wide_trace(&[*p]),
+        ARITH256_WIDE_SYSCALL_NUMBER,
+    )
+}
+
+/// The bench of `p`'s call on `page`, with the table's trace `trace` (its row
+/// 0's messages replayed) and the CPU's call of `syscall` at [`TS`].
+fn bench_on(
+    p: &Arith256WideOperation,
+    page: crate::tables::page::PageConfig,
+    trace: Table,
+    syscall: u64,
+) -> crate::tables::word_memory_tests::Bench {
     let regs = [
         (12u64, p.addr_x, TS),
         (13, p.addr_y, TS + 1),
@@ -406,13 +422,83 @@ fn bench(
     ];
     call_bench(
         NAME,
-        generate_arith256_wide_trace(&[*p]),
+        trace,
         bus_interactions(),
         wide_constraints,
         page,
         &regs,
-        ARITH256_WIDE_SYSCALL_NUMBER,
+        syscall,
     )
+}
+
+/// ★ The call binds one row to the CPU's one multiply-add at `T` (the
+/// `Ecall` receive), against a fixed CPU dispatch, as the divide table's
+/// test does for its own:
+/// - the row dropped (a padding row, the register file's four reads gone
+///   with it): the CPU's call is unanswered, refused on the Ecall bus alone;
+///   control: the same bench with the CPU making no call, accepted;
+/// - the row twice: refused, the Ecall bus among the refusing buses;
+/// - the CPU's call numbered as the divide's instead: refused on the Ecall
+///   bus alone.
+#[test]
+fn the_ecall_binds_one_row_to_the_cpus_multiply_add() {
+    use crate::tables::arith256::tests::{cpu, regs};
+    use executor::arith::ARITH256_DIV_SYSCALL_NUMBER;
+    let (x, y, c, e) = ([1, 2, 3, 4], [5, 6, 7, 8], [9; 4], [10; 4]);
+    let p = op_at([x, y, c, e], [AC, AE, AX, AY]);
+    let values = [(AC, c), (AE, e), (AX, x), (AY, y)];
+    assert!(verdict(&bench(&p, &values)).accepted(), "the honest call");
+    let page = |values: &[(u64, U256)]| {
+        let mut data = vec![0u8; 0x1000];
+        for (a, v) in values {
+            let off = (a - DATA) as usize;
+            for (w, limb) in v.iter().enumerate() {
+                data[off + 8 * w..off + 8 * w + 8].copy_from_slice(&limb.to_le_bytes());
+            }
+        }
+        crate::tables::page::PageConfig::with_data(DATA, data)
+    };
+
+    let mut padding = generate_arith256_wide_trace(&[p]);
+    for col in 0..cols::NUM_COLUMNS {
+        padding.main_table.set(0, col, FE::zero());
+    }
+    let mut dropped = bench_on(&p, page(&values), padding, ARITH256_WIDE_SYSCALL_NUMBER);
+    let file = dropped.piece_mut("REGS");
+    for r in 0..file.trace.num_rows() {
+        file.trace.main_table.set(r, regs::MU, FE::zero());
+    }
+    let v = verdict(&dropped);
+    assert!(v.refused_only_on(BusId::Ecall), "the row dropped: {v:?}");
+    // The CPU's columns are the verifier's (preprocessed): its dispatch
+    // changed on both sides.
+    let cpu_piece = dropped.piece_mut("CPU");
+    cpu_piece.trace.main_table.set(0, cpu::MU, FE::zero());
+    cpu_piece.preprocessed[cpu::MU][0] = FE::zero();
+    let v = verdict(&dropped);
+    assert!(v.accepted(), "the control, no call made: {v:?}");
+
+    let twice = bench_on(
+        &p,
+        page(&values),
+        generate_arith256_wide_trace(&[p, p]),
+        ARITH256_WIDE_SYSCALL_NUMBER,
+    );
+    let v = verdict(&twice);
+    assert!(!v.accepted(), "the row twice: {v:?}");
+    assert_eq!(v.left_on(BusId::Ecall).len(), 1, "the row twice: {v:?}");
+
+    let other = bench_on(
+        &p,
+        page(&values),
+        generate_arith256_wide_trace(&[p]),
+        ARITH256_DIV_SYSCALL_NUMBER,
+    );
+    let v = verdict(&other);
+    assert!(
+        v.refused_only_on(BusId::Ecall),
+        "the divide's number: {v:?}"
+    );
 }
 
 /// ★ An honest call is accepted on the bench (sixteen word messages:

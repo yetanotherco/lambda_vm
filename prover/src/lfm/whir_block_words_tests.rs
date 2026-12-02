@@ -3780,6 +3780,20 @@ fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
     );
     let (_, _, without, _) = digest_of(&[], SMALL_WORDS);
     assert_ne!(without, honest, "the pin sees the SHA-256 tables");
+    // A SHA-256 constraint taken out (the schedule's `(1 − MU)·AMOUNT`)
+    // moves the digest: the pin reads the tables' constraints, not only
+    // their presence.
+    let (_, _, dropped, _) =
+        crate::tables::sha256_schedule::amount_rule_fault::with(|| digest_of(&calls, &mix));
+    assert_ne!(
+        dropped, honest,
+        "the schedule's amount rule taken out moves the level-1 digest"
+    );
+    assert_eq!(
+        digest_of(&calls, &mix).2,
+        honest,
+        "the switch is off again: the honest digest"
+    );
 }
 
 /// ★ The default block's level-1 program over a statement that states the

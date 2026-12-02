@@ -387,3 +387,65 @@ fn an_out_of_range_selection_requires_bypassing_both_division_checks() {
         gadget_only.as_ref().map(published)
     );
 }
+
+/// A lean program (lean BLAKE3 compressions, so its one-output selects are
+/// `LEAN_MUX` rows, as in the default block's levels) that draws one felt
+/// challenge from a transcript and publishes it.
+fn lean_sample_program() -> LfmProgram {
+    let mut b = LfmBuilder::new()
+        .with_wrap_hash(WrapHash::Blake3)
+        .with_b3_lean(true);
+    let mut t = TranscriptReplay::new(b"seed");
+    let f = t.sample_felt(&mut b);
+    b.public(f.as_cell());
+    let program = compile(b.finish());
+    validate(&program).expect("admissible");
+    program
+}
+
+/// ★ MUTATION: [`a_forged_product_at_zero_is_refused_by_the_multiplication_constraint`]
+/// through the lean one-output mux (`LEAN_MUX`), the lowering the default
+/// block's levels use: a felt drawn from a lean transcript, its first
+/// candidate's out-of-range bit (in range: 0) forged to 1, so the mux takes
+/// the second candidate and the proof claims another challenge than the
+/// host draws. Refused at proof level; accepted with the multiplication
+/// constraint dropped.
+#[test]
+fn a_forged_range_bit_through_the_lean_mux_is_refused() {
+    let _fast = test_format::set(Some(2));
+    let program = lean_sample_program();
+    let first = program
+        .instrs
+        .iter()
+        .find(|i| matches!(i, Instr::Select { .. } | Instr::Mux { .. }))
+        .expect("the sample selects");
+    assert!(
+        matches!(first, Instr::Mux { .. }),
+        "the lean program lowers the sampler's selection to the mux: {first:?}"
+    );
+    let bit = first_select_bit(&program);
+    let honest = execute_serial(&program, &[], &HASHER).expect("executes");
+    let run = |drop: bool| {
+        let _mutant = test_mutant::set(BaluConstraints {
+            drop_mul: drop,
+            ..BaluConstraints::default()
+        });
+        let build = build(&program);
+        let exec = {
+            let _forged = test_alu::forge(&[(bit, FE::one())]);
+            execute_serial(&program, &[], &HASHER).expect("the forged witness executes")
+        };
+        assert_ne!(
+            published(&exec),
+            published(&honest),
+            "the forgery claims another challenge"
+        );
+        let proof = prove_execution(&build, &program, exec);
+        verify_wlfm(&build.artifacts, &proof, &proof.public_words)
+    };
+    assert!(
+        run(false).is_err(),
+        "the multiplication constraint refuses the forged bit under the lean mux"
+    );
+    run(true).unwrap_or_else(|e| panic!("with it dropped the forgery is accepted: {e}"));
+}
