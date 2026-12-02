@@ -683,6 +683,7 @@ pub(super) fn global(name: &str) -> bool {
         name,
         "BITWISE" | "DECODE" | "KECCAK_RC" | "REGISTER" | "HALT"
     ) || name.starts_with("PAGE")
+        || family(name) == crate::tables::sha256_k::NAME
 }
 
 fn family(name: &str) -> &str {
@@ -717,6 +718,9 @@ pub(super) struct Counts {
     pub bitwise: Vec<u64>,
     pub decode: Vec<(usize, u64)>,
     pub keccak: usize,
+    /// SHA256_K's multiplicity, every row's: the range's SHA-256
+    /// compressions (0 when it made none, and then it built no SHA256_K).
+    pub sha256: usize,
 }
 
 const BITWISE_LEN: usize = crate::tables::bitwise::BitwiseHistogram::LEN;
@@ -730,6 +734,7 @@ pub(super) struct CompactCounts {
     bitwise: Vec<u8>,
     decode: Vec<(usize, u64)>,
     keccak: usize,
+    sha256: usize,
 }
 
 impl Counts {
@@ -761,6 +766,7 @@ impl Counts {
             bitwise,
             decode: self.decode.clone(),
             keccak: self.keccak,
+            sha256: self.sha256,
         })
     }
 }
@@ -802,15 +808,19 @@ impl CompactCounts {
             bitwise,
             decode: self.decode,
             keccak: self.keccak,
+            sha256: self.sha256,
         })
     }
 }
 
 /// A global table's part of its range's counts ([`Counts`]): BITWISE's
-/// histogram, DECODE's multiplicities, KECCAK_RC's count; HALT and REGISTER
-/// add none. Any other table is refused.
+/// histogram, DECODE's multiplicities, KECCAK_RC's and SHA256_K's counts;
+/// HALT and REGISTER add none. Any other table is refused.
 fn add_global(counts: &mut Counts, table: &WitnessTable<'_>) -> Result<(), Error> {
     match (table.air.name(), &table.data) {
+        (name, WitnessData::Trace(trace, _)) if family(name) == crate::tables::sha256_k::NAME => {
+            counts.sha256 = multiplicity(trace, 0, crate::tables::sha256_k::MU) as usize;
+        }
         ("BITWISE", WitnessData::Bitwise(witness)) => counts.bitwise = witness.counts().to_vec(),
         ("DECODE", WitnessData::Trace(trace, _)) => {
             counts.decode = (0..trace.num_rows())
@@ -844,12 +854,14 @@ pub(super) fn counts_unchanged(counts: &Counts, sent: super::wire::Digest32) -> 
 const BITWISE_SEEN: u8 = 1;
 const DECODE_SEEN: u8 = 2;
 const KECCAK_RC_SEEN: u8 = 4;
+const SHA256_K_SEEN: u8 = 8;
 const ALL_SEEN: u8 = BITWISE_SEEN | DECODE_SEEN | KECCAK_RC_SEEN;
 
 /// [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH): a worker's range
 /// counts gathered from its global tables as its finish lays them out
 /// ([`Self::note`]) and sent from its build as soon as BITWISE, DECODE and
-/// KECCAK_RC are in, or once the rest is laid out
+/// KECCAK_RC are in, and SHA256_K when the range's finish counted SHA-256
+/// calls ([`Self::expect_calls`]), or once the rest is laid out
 /// ([`Job::send_counts_at_finish`]), while its streamed commits still drain.
 /// What was sent is kept as a digest: the counts the range describes at its
 /// end must be the same ([`counts_unchanged`]), or the attempt fails.
@@ -863,6 +875,9 @@ struct EarlyState {
     counts: Counts,
     /// Which of the counted global tables are in ([`BITWISE_SEEN`]...).
     seen: u8,
+    /// The tables to wait for: [`ALL_SEEN`], and SHA256_K when the range
+    /// builds one ([`EarlyCounts::expect_calls`]).
+    want: u8,
     /// The digest of the counts sent.
     sent: Option<super::wire::Digest32>,
 }
@@ -871,14 +886,32 @@ impl EarlyCounts {
     pub fn new(compact: bool) -> Self {
         Self {
             compact,
-            state: Mutex::new(EarlyState::default()),
+            state: Mutex::new(EarlyState {
+                want: ALL_SEEN,
+                ..EarlyState::default()
+            }),
         }
+    }
+
+    /// The call tables the range's finish counted (its plan's header), read
+    /// before it lays out any table: a range with SHA-256 calls builds
+    /// SHA256_K, and its counts wait for it too.
+    pub fn expect_calls(&self, calls: &[[u64; 2]]) {
+        let sha256_k = calls
+            .iter()
+            .any(|&[id, _]| id == crate::call_tables::CallTable::Sha256K.id());
+        let mut state = self.state.lock().unwrap();
+        state.want = if sha256_k {
+            ALL_SEEN | SHA256_K_SEEN
+        } else {
+            ALL_SEEN
+        };
     }
 
     /// A table the finish laid out: a global one adds its part. A table this
     /// cannot read is left to the range's own description, which refuses it.
-    /// True once, for the table that completes BITWISE, DECODE and
-    /// KECCAK_RC.
+    /// True once, for the table that completes BITWISE, DECODE, KECCAK_RC
+    /// and the SHA256_K the range builds, if any.
     pub fn note(&self, table: &WitnessTable<'_>) -> bool {
         if !table.is_global() {
             return false;
@@ -892,9 +925,11 @@ impl EarlyCounts {
             "BITWISE" => BITWISE_SEEN,
             "DECODE" => DECODE_SEEN,
             "KECCAK_RC" => KECCAK_RC_SEEN,
+            name if family(name) == crate::tables::sha256_k::NAME => SHA256_K_SEEN,
             _ => 0,
         };
-        seen != ALL_SEEN && state.seen == ALL_SEEN
+        let want = state.want;
+        seen & want != want && state.seen & want == want
     }
 }
 
@@ -905,7 +940,7 @@ fn multiplicity(trace: &TraceTable<F, E>, row: usize, col: usize) -> u64 {
     )
 }
 
-impl Built<'_> {
+impl<'a> Built<'a> {
     pub(super) fn first_global_group(&self) -> usize {
         self.groups
             .iter()
@@ -990,29 +1025,120 @@ impl Built<'_> {
                 groups,
                 streamed,
                 finish,
-                call_counts: self.laid.call_tables.clone(),
+                // SHA256_K is global: a range that does not end the block
+                // sends its count ([`Counts::sha256`]), not the table.
+                call_counts: self
+                    .laid
+                    .call_tables
+                    .iter()
+                    .filter(|&&[id, _]| {
+                        job.terminal() || id != crate::call_tables::CallTable::Sha256K.id()
+                    })
+                    .copied()
+                    .collect(),
             },
             counts,
         ))
     }
 
-    pub(super) fn add_counts(&mut self, counts: &Counts) -> Result<(), Error> {
+    /// Another range's `counts` added into this terminal range's global
+    /// groups; `sha256_k` the AIR a SHA256_K table takes when this range
+    /// built none and another made SHA-256 calls ([`add_global_counts`]).
+    pub(super) fn add_counts(
+        &mut self,
+        counts: &Counts,
+        sha256_k: Option<AirRef<'a>>,
+    ) -> Result<(), Error> {
         let first = self.first_global_group();
-        add_global_counts(&mut self.groups[first..], counts)
+        let next = self.laid.shapes.len();
+        add_global_counts(
+            &mut self.groups[first..],
+            counts,
+            sha256_k.map(|air| (air, next)),
+        )
     }
 }
 
+/// SHA256_K's shape: its width and its 64 rows' variables.
+pub(super) const SHA256_K_SHAPE: (usize, usize) = (
+    crate::tables::sha256_k::WIDTH,
+    crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
+);
+
+/// Whether a range's description lists SHA256_K.
+fn lists_sha256_k(meta: &Metadata) -> bool {
+    meta.tables
+        .iter()
+        .any(|(name, _)| family(name) == crate::tables::sha256_k::NAME)
+}
+
+/// The terminal range's description (`terminal`, the last of a block's)
+/// with the block's one SHA256_K table when an earlier range (`earlier`)
+/// made SHA-256 calls and the terminal range built none: the table joins
+/// its last group (a global one), as [`add_global_counts`] places it, and
+/// its call counts state it. True when it was added.
+pub(super) fn with_block_sha256_k(terminal: &mut Metadata, earlier: &[Metadata]) -> bool {
+    use crate::call_tables::CallTable;
+    let calls = |meta: &Metadata| {
+        meta.call_counts
+            .iter()
+            .any(|&[id, n]| id == CallTable::Sha256.id() && n > 0)
+    };
+    if lists_sha256_k(terminal) || !earlier.iter().any(calls) || terminal.groups.is_empty() {
+        return false;
+    }
+    let index = terminal.tables.len() as u32;
+    terminal.tables.push((
+        format!("{}[0]", crate::tables::sha256_k::NAME),
+        SHA256_K_SHAPE,
+    ));
+    terminal
+        .groups
+        .last_mut()
+        .expect("a terminal range with groups")
+        .push(index);
+    let id = CallTable::Sha256K.id();
+    let at = terminal
+        .call_counts
+        .iter()
+        .position(|&[other, _]| other > id)
+        .unwrap_or(terminal.call_counts.len());
+    terminal.call_counts.insert(at, [id, 1]);
+    true
+}
+
 /// A range's `counts` added into the global groups' witnesses (`groups`,
-/// the terminal range's groups from its first global one): BITWISE, DECODE
-/// and KECCAK_RC multiplicities. The tables' shapes do not move.
-pub(super) fn add_global_counts(
-    groups: &mut [CommitAssignment<'_>],
+/// the terminal range's groups from its first global one): BITWISE, DECODE,
+/// KECCAK_RC and SHA256_K multiplicities. The tables' shapes do not move.
+/// A range with SHA-256 calls when the terminal range built no SHA256_K: the
+/// block's one SHA256_K table, of AIR `sha256_k.0` and range table index
+/// `sha256_k.1`, joins the last global group ([`with_block_sha256_k`]
+/// describes it the same way).
+pub(super) fn add_global_counts<'a>(
+    groups: &mut [CommitAssignment<'a>],
     counts: &Counts,
+    sha256_k: Option<(AirRef<'a>, usize)>,
 ) -> Result<(), Error> {
-    use crate::tables::{decode, keccak_rc};
+    use crate::tables::{decode, keccak_rc, sha256_k as k};
+    let compressions = |own: usize| {
+        own.checked_add(counts.sha256)
+            .filter(|&n| n <= crate::tables::cpu::MAX_CPU_ROWS as usize)
+            .ok_or_else(|| invalid("invalid SHA256_K count"))
+    };
     let mut found = [false; 3];
+    let mut sha256_k_found = false;
+    let mut narrow = false;
     for table in groups.iter_mut().flat_map(|group| &mut group.witness) {
         match (table.air.name(), &mut table.data) {
+            (name, WitnessData::Trace(trace, _)) if family(name) == k::NAME => {
+                let count = compressions(multiplicity(trace, 0, k::MU) as usize)?;
+                let mut out = k::generate(count);
+                if trace.narrow_main().is_some() {
+                    out.pack_main_narrow();
+                }
+                *trace = out;
+                sha256_k_found = true;
+            }
             ("BITWISE", WitnessData::Bitwise(witness)) => {
                 witness.add_range_counts(&counts.bitwise)?;
                 found[0] = true;
@@ -1066,7 +1192,8 @@ pub(super) fn add_global_counts(
                     .ok_or_else(|| invalid("invalid KECCAK_RC count"))?;
                 let mut out = keccak_rc::generate_keccak_rc_trace();
                 keccak_rc::update_multiplicities(&mut out, count);
-                if trace.narrow_main().is_some() {
+                narrow = trace.narrow_main().is_some();
+                if narrow {
                     out.pack_main_narrow();
                 }
                 *trace = out;
@@ -1079,6 +1206,22 @@ pub(super) fn add_global_counts(
     }
     if found != [true; 3] {
         return Err(invalid("missing BITWISE, DECODE or KECCAK_RC count table"));
+    }
+    if !sha256_k_found && counts.sha256 > 0 {
+        let (air, index) =
+            sha256_k.ok_or_else(|| invalid("no SHA256_K table for a range's SHA-256 calls"))?;
+        let group = groups
+            .last_mut()
+            .ok_or_else(|| invalid("no global group for SHA256_K"))?;
+        let mut trace = k::generate(compressions(0)?);
+        if narrow {
+            trace.pack_main_narrow();
+        }
+        let table = WitnessTable::trace(Key::Air(index), air, SHA256_K_SHAPE, trace, true);
+        let HandoutTable::Witness(table) = table else {
+            unreachable!("a trace hands out a witness table");
+        };
+        group.witness.push(*table);
     }
     Ok(())
 }
@@ -1704,11 +1847,20 @@ pub(in crate::block_whir) fn prove_local(
             counts.push(owned_counts);
         }
     }
+    // The block's one SHA256_K table: the terminal range's own, or one it
+    // takes for an earlier range's SHA-256 calls.
+    if let Some((terminal, earlier)) = metas.split_last_mut() {
+        with_block_sha256_k(terminal, earlier);
+    }
+    let sha256_k = airs
+        .last()
+        .ok_or_else(|| invalid("missing terminal range"))?
+        .sha256_k_air(opts)?;
     let terminal = built
         .last_mut()
         .ok_or_else(|| invalid("missing terminal range"))?;
     for counts in &counts {
-        terminal.add_counts(counts)?;
+        terminal.add_counts(counts, Some(sha256_k))?;
     }
     // Range levels (a map asked for) label each group by owner, as the TCP
     // owners do; the base alone keeps the default format's labels, the
@@ -2031,7 +2183,7 @@ mod tests {
             alter(&mut built);
             counts
                 .iter()
-                .try_for_each(|counts| built.add_counts(counts))
+                .try_for_each(|counts| built.add_counts(counts, None))
                 .map_err(|e| e.to_string())
         }
     }
@@ -2542,6 +2694,149 @@ mod tests {
         }
     }
 
+    /// SHA256_K is one global table a block: a terminal range that built
+    /// none takes it for an earlier range's SHA-256 calls (described in its
+    /// last group, stated in its call counts) and every range's count adds
+    /// into it; a terminal range with its own, or a block without SHA-256
+    /// calls, takes none.
+    ///
+    /// Mutation: the table placed in the first global group while the
+    /// description names the last; the counts not added into a placed table.
+    #[test]
+    fn the_terminal_range_takes_the_blocks_sha256_k_for_earlier_calls() {
+        use crate::call_tables::CallTable;
+        use crate::tables::sha256_k;
+        let f = fixture();
+        let cuts = [1, 2];
+        let (mut metas, _, _) = f.receipts(&cuts);
+        let (terminal, earlier) = metas.split_last_mut().unwrap();
+        let before = terminal.clone();
+        assert!(!with_block_sha256_k(terminal, earlier), "no SHA-256 call");
+        assert_eq!(terminal.tables, before.tables);
+        earlier[0].call_counts = vec![
+            [CallTable::Sha256.id(), 1],
+            [CallTable::Sha256Round.id(), 1],
+        ];
+        terminal.call_counts = vec![[CallTable::Arith256.id(), 1]];
+        assert!(with_block_sha256_k(terminal, earlier));
+        let index = before.tables.len();
+        assert_eq!(
+            terminal.tables[index],
+            (format!("{}[0]", sha256_k::NAME), SHA256_K_SHAPE)
+        );
+        assert_eq!(terminal.tables.len(), index + 1);
+        assert_eq!(
+            terminal.groups.last().unwrap().last(),
+            Some(&(index as u32))
+        );
+        assert_eq!(terminal.groups.len(), before.groups.len());
+        assert_eq!(
+            terminal.call_counts,
+            vec![[CallTable::Sha256K.id(), 1], [CallTable::Arith256.id(), 1]]
+        );
+        assert!(
+            !with_block_sha256_k(terminal, earlier),
+            "the terminal range lists one already"
+        );
+
+        // The witness: the table joins the last global group under that
+        // index, and each range's count adds into it.
+        let job = Job::new(&cuts, cuts.len(), None);
+        let airs = f.airs(std::slice::from_ref(&job));
+        let mut built = f.build(&job, &airs[0]);
+        let air = airs[0].sha256_k_air(&f.opts).unwrap();
+        let next = built.laid.shapes.len();
+        let groups = built.groups.len();
+        let counts = |sha256| Counts {
+            bitwise: vec![0; BITWISE_LEN],
+            sha256,
+            ..Counts::default()
+        };
+        built.add_counts(&counts(0), Some(air)).unwrap();
+        let sha256_k_tables = |built: &Built<'_>| {
+            built
+                .groups
+                .iter()
+                .enumerate()
+                .flat_map(|(g, group)| group.witness.iter().map(move |table| (g, table)))
+                .filter(|(_, table)| family(table.air.name()) == sha256_k::NAME)
+                .map(|(g, table)| {
+                    let WitnessData::Trace(trace, _) = &table.data else {
+                        panic!("SHA256_K is a trace");
+                    };
+                    let counts: Vec<_> = (0..sha256_k::NUM_ROWS)
+                        .map(|row| multiplicity(trace, row, sha256_k::MU))
+                        .collect();
+                    (g, table.key, table.shape, counts)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(sha256_k_tables(&built).is_empty(), "no call, no table");
+        built.add_counts(&counts(5), Some(air)).unwrap();
+        built.add_counts(&counts(3), Some(air)).unwrap();
+        assert_eq!(
+            sha256_k_tables(&built),
+            vec![(
+                groups - 1,
+                Key::Air(next),
+                SHA256_K_SHAPE,
+                vec![8; sha256_k::NUM_ROWS]
+            )]
+        );
+        assert_eq!(built.groups.len(), groups);
+    }
+
+    /// A worker's counts at its finish wait for SHA256_K when its finish
+    /// builds one, and only then.
+    ///
+    /// Mutation: the expectation ignored (the counts go at KECCAK_RC).
+    #[test]
+    fn counts_at_the_finish_wait_for_sha256_k_when_the_range_builds_one() {
+        use crate::call_tables::CallTable;
+        use crate::tables::sha256_k;
+        let f = fixture();
+        let cuts = [1, 2];
+        let job = Job::new(&cuts, cuts.len(), None);
+        let airs = f.airs(std::slice::from_ref(&job));
+        let mut built = f.build(&job, &airs[0]);
+        let air = airs[0].sha256_k_air(&f.opts).unwrap();
+        let counts = Counts {
+            bitwise: vec![0; BITWISE_LEN],
+            sha256: 2,
+            ..Counts::default()
+        };
+        built.add_counts(&counts, Some(air)).unwrap();
+        let global = |name: &str| {
+            built
+                .groups
+                .iter()
+                .flat_map(|group| &group.witness)
+                .find(|table| family(table.air.name()) == name)
+                .unwrap()
+        };
+        let order = ["BITWISE", "DECODE", "KECCAK_RC", sha256_k::NAME];
+        let fired = |expect: Option<&[[u64; 2]]>| -> Vec<bool> {
+            let early = EarlyCounts::new(false);
+            if let Some(calls) = expect {
+                early.expect_calls(calls);
+            }
+            order.iter().map(|name| early.note(global(name))).collect()
+        };
+        assert_eq!(fired(None), [false, false, true, false]);
+        assert_eq!(
+            fired(Some(&[[CallTable::Arith256.id(), 1]])),
+            [false, false, true, false]
+        );
+        let sha = [[CallTable::Sha256.id(), 1], [CallTable::Sha256K.id(), 1]];
+        assert_eq!(fired(Some(&sha)), [false, false, false, true]);
+        let early = EarlyCounts::new(false);
+        early.expect_calls(&sha);
+        for name in order {
+            early.note(global(name));
+        }
+        assert_eq!(early.state.lock().unwrap().counts.sha256, 2);
+    }
+
     #[test]
     fn add_counts_refuses_each_bad_count_and_table_kind() {
         let f = fixture();
@@ -2552,7 +2847,7 @@ mod tests {
         f.add_counts(&cuts, &counts, |_| {})
             .expect("honest counts add");
         const OVER: u64 = crate::tables::cpu::MAX_CPU_ROWS + 1;
-        let cases: [Case<'_, Counts>; 9] = [
+        let cases: [Case<'_, Counts>; 10] = [
             ("invalid range BITWISE counts", &|c| {
                 c.bitwise.pop();
             }),
@@ -2568,6 +2863,9 @@ mod tests {
             ("invalid DECODE count", &|c| c.decode[0].1 = OVER),
             ("invalid DECODE count", &|c| c.decode[0].1 = u64::MAX),
             ("invalid KECCAK_RC count", &|c| c.keccak = OVER as usize),
+            // No SHA256_K in this block: a range's SHA-256 count has no
+            // table to go to without its AIR.
+            ("no SHA256_K table", &|c| c.sha256 = 1),
         ];
         for (reason, alter) in cases {
             let mut counts = counts.clone();
@@ -2615,6 +2913,7 @@ mod tests {
                 bitwise: vec![0; BITWISE_LEN],
                 decode: vec![(2, 11), (9, 20)],
                 keccak: 3,
+                sha256: 7,
             };
             for (index, count) in [(0, 1), (7, n), (8, n), (BITWISE_LEN - 1, 1 << 40)] {
                 dense.bitwise[index] = count;
@@ -2629,6 +2928,7 @@ mod tests {
             assert_eq!(expanded.bitwise, dense.bitwise);
             assert_eq!(expanded.decode, dense.decode);
             assert_eq!(expanded.keccak, dense.keccak);
+            assert_eq!(expanded.sha256, dense.sha256);
             compact_merge.add_range_counts(&expanded.bitwise).unwrap();
         }
         assert!(compact_merge == dense_merge);
@@ -2658,6 +2958,7 @@ mod tests {
             bitwise,
             decode: Vec::new(),
             keccak: 0,
+            sha256: 0,
         }
     }
 
@@ -2673,6 +2974,7 @@ mod tests {
         assert!(expanded.bitwise == dense.bitwise);
         assert_eq!(expanded.decode, dense.decode);
         assert_eq!(expanded.keccak, dense.keccak);
+        assert_eq!(expanded.sha256, dense.sha256);
         assert_eq!(expanded.compact().unwrap().bitwise, compact.bitwise);
     }
 
@@ -2706,6 +3008,7 @@ mod tests {
             bitwise: vec![1 << 42; BITWISE_LEN],
             decode: vec![(3, 4)],
             keccak: 5,
+            sha256: 2,
         };
         dense.bitwise[..eight].fill((1 << 56) - 1);
         assert_eq!(unbounded_compact(&dense.bitwise).len(), BITWISE_BYTES - 1);
@@ -2759,6 +3062,7 @@ mod tests {
                 bitwise: vec![0; BITWISE_LEN],
                 decode: vec![(1, 2), (7, 9)],
                 keccak: 11,
+                sha256: 4,
             };
             for count in &mut dense.bitwise {
                 let roll = next();
@@ -2796,6 +3100,7 @@ mod tests {
                 bitwise,
                 decode: Vec::new(),
                 keccak: 0,
+                sha256: 0,
             };
             assert!(compact.expand().is_err(), "{values:?}");
         }

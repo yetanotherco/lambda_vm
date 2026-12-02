@@ -3334,7 +3334,11 @@ fn range_counts(kind: Kind, bytes: &AlignedVec, end: usize) -> Result<range::Cou
     } else {
         wire::decode(bytes).map_err(fail)?
     };
-    if end == 0 && (!counts.bitwise.is_empty() || !counts.decode.is_empty() || counts.keccak != 0)
+    if end == 0
+        && (!counts.bitwise.is_empty()
+            || !counts.decode.is_empty()
+            || counts.keccak != 0
+            || counts.sha256 != 0)
         || end != 0 && counts.bitwise.is_empty()
     {
         return Err(fail("invalid range counts for assigned cycles"));
@@ -3391,6 +3395,7 @@ pub(super) fn counts_digest(counts: &range::Counts) -> Result<Digest32, Error> {
         flush(&mut buffer, false);
     }
     buffer.extend_from_slice(&(counts.keccak as u64).to_le_bytes());
+    buffer.extend_from_slice(&(counts.sha256 as u64).to_le_bytes());
     flush(&mut buffer, true);
     Ok(digest.finalize().into())
 }
@@ -5074,10 +5079,11 @@ fn add_counts_and_hand<'a>(
     mut globals: Vec<CommitAssignment<'a>>,
     counts: Vec<(usize, range::Counts)>,
     chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
+    sha256_k: (AirRef<'a>, usize),
 ) -> Result<(), Error> {
     for (end, counts) in counts {
         if end != 0 {
-            range::add_global_counts(&mut globals, &counts)?;
+            range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
     }
     chain.send(globals).map_err(fail)
@@ -5420,6 +5426,13 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         let cuts = placed.as_deref().unwrap_or(cuts);
         let own_meta = terminal.describe(&job).map_err(stop)?.0;
         let streamed = own_meta.streamed;
+        // The block's one SHA256_K table when only earlier ranges make
+        // SHA-256 calls: its AIR, and its index among this range's tables
+        // ([`range::with_block_sha256_k`]).
+        let sha256_k = (
+            airs.sha256_k_air(opts).map_err(stop)?,
+            own_meta.tables.len(),
+        );
         let (global_tx, global_rx) = mpsc::sync_channel(1);
         let mut global_rx = Some(global_rx);
         // [`FINISH_COMMITS_AT_BUILD`]: labelled by owner, the coordinator's
@@ -5471,6 +5484,9 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             }
         };
         metas.push(own_meta);
+        if let Some((own, earlier)) = metas.split_last_mut() {
+            range::with_block_sha256_k(own, earlier);
+        }
         check_group_count(
             metas.iter().map(|m| m.groups.len()).sum(),
             format.max_groups,
@@ -5532,7 +5548,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         let mut globals = Some((globals, global_tx));
         if let Some(counts) = counts.take() {
             let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx)?;
+            add_counts_and_hand(globals, counts, global_tx, sha256_k)?;
         }
         // [`GLOBAL_COMMITS_AT_COUNTS`]: the counts on a thread of their own,
         // beside the plan.
@@ -5542,7 +5558,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
             let (globals, global_tx) = globals.take().expect("the global groups");
             scope.spawn(move || {
                 let counts = join_readers(readers, relay, failure, clock).inspect_err(cancel)?;
-                add_counts_and_hand(globals, counts, global_tx).inspect_err(cancel)?;
+                add_counts_and_hand(globals, counts, global_tx, sha256_k).inspect_err(cancel)?;
                 clock.mark("range-counts-added");
                 Ok::<_, Error>(())
             })
@@ -5653,7 +5669,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         if let Some((readers, relay)) = readers.take() {
             let counts = join_readers(readers, relay, failure, clock)?;
             let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx)?;
+            add_counts_and_hand(globals, counts, global_tx, sha256_k)?;
             clock.mark("range-counts-added");
         }
         drop(globals);
@@ -6674,6 +6690,7 @@ mod tests {
             bitwise: vec![0; BitwiseHistogram::LEN],
             decode: vec![(1, 2)],
             keccak: 1,
+            sha256: 2,
         };
         dense.bitwise[5] = 9;
         dense.bitwise[BitwiseHistogram::LEN - 1] = u64::MAX;
@@ -6683,6 +6700,7 @@ mod tests {
         assert_eq!(got.bitwise, dense.bitwise);
         assert_eq!(got.decode, dense.decode);
         assert_eq!(got.keccak, dense.keccak);
+        assert_eq!(got.sha256, dense.sha256);
         let got = range_counts(Kind::RangeCounts, &bytes(&dense), 8).unwrap();
         assert_eq!(got.bitwise, dense.bitwise);
 

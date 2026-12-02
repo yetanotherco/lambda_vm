@@ -9564,6 +9564,11 @@ fn lay_out_rest<'a>(
     word_counts_under(format.memory, word_memory)?;
     let call_tables = traces.call_counts();
     let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
+    // A worker sending its counts at its finish waits for SHA256_K too when
+    // its finish builds one.
+    if let Some(early) = finish_counts.and_then(|job| job.counts_at_finish()) {
+        early.expect_calls(&call_tables);
+    }
     let runtime_page_ranges = traces.runtime_page_ranges();
     let num_private_input_pages = traces
         .page_configs
@@ -9892,6 +9897,11 @@ fn lay_out_rest_streamed<'a>(
     // that is not one of them is refused at its place.
     let call_tables = header.call_counts.clone();
     let calls = crate::call_tables::call_tables_under(memory, &call_tables)?;
+    // A worker sending its counts at its finish waits for SHA256_K too when
+    // its finish builds one.
+    if let Some(early) = finish_counts.and_then(|job| job.counts_at_finish()) {
+        early.expect_calls(&call_tables);
+    }
     let runtime_page_ranges = header.runtime_page_ranges();
     let num_private_input_pages = header
         .page_configs

@@ -16,6 +16,10 @@ pub(super) struct HostAirs {
     pub stream: StreamAirs,
     pub run: OnceLock<VmAirs>,
     pub early: OnceLock<Vec<crate::VmAir>>,
+    /// The AIR of the block's one SHA256_K table when this terminal range
+    /// built none and an earlier range made SHA-256 calls
+    /// ([`range::with_block_sha256_k`]).
+    sha256_k: OnceLock<crate::VmAir>,
 }
 
 impl HostAirs {
@@ -36,7 +40,18 @@ impl HostAirs {
             ),
             run: OnceLock::new(),
             early: OnceLock::new(),
+            sha256_k: OnceLock::new(),
         }
+    }
+
+    /// [`Self::sha256_k`]'s AIR, made once.
+    pub fn sha256_k_air(&self, opts: &ProofOptions) -> Result<AirRef<'_>, Error> {
+        if let Some(air) = self.sha256_k.get() {
+            return Ok(air.as_ref());
+        }
+        let air =
+            crate::call_tables::call_table_air(crate::call_tables::CallTable::Sha256K, 0, opts)?;
+        Ok(self.sha256_k.get_or_init(|| air).as_ref())
     }
 }
 
