@@ -255,6 +255,71 @@ mod tests {
         }
     }
 
+    /// The ethrex guest's committed output for two real mainnet blocks,
+    /// recorded from the guest ELF on each block's fixture (25475471: 249
+    /// transactions; 25368371: 29), next to the values read from the blocks'
+    /// own headers: the final state root and the block hash. Decoded here and
+    /// accepted by the policy with no flag and with mainnet's hash, refused
+    /// with any other flag and with any other configuration hash: honest
+    /// mainnet proofs pass the table without a box.
+    #[test]
+    fn recorded_mainnet_block_outputs_pass_the_policy() {
+        fn unhex(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let blocks = [
+            (
+                "a9b79bd8b9c8202a916469069e3d54d094ef3f642907f8cb21cd0db14c67fb82\
+                 d75d21fa31a4958e8e6bf9ee511f288dfcde59cd672028db4c286f95419889d2\
+                 dd2860aae8f646b75e7969739a43d3a32009c4c0880800838349cd802c7524fc\
+                 0000000000000000000000000000000000000000000000000000000000000001\
+                 00000000000000000000000000000000000000000000000000000000000000f9\
+                 de8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586",
+                "d75d21fa31a4958e8e6bf9ee511f288dfcde59cd672028db4c286f95419889d2",
+                "dd2860aae8f646b75e7969739a43d3a32009c4c0880800838349cd802c7524fc",
+                249u8,
+            ),
+            (
+                "5d442ba039edfbb5edfb01fe024ebd6a4ca3c93b16f5448b483267dcb7d2906a\
+                 8c852cfec692ac16db0935c14b963f7e3492813b4d61b62b0db1066954da0988\
+                 588a70a715ab19021ed488d1db84201c88f4fbd34428497875914f4aec82fcd2\
+                 0000000000000000000000000000000000000000000000000000000000000001\
+                 000000000000000000000000000000000000000000000000000000000000001d\
+                 de8054a5fce1e2450db9591cf7e54c07a77200849e014bc211d67def16f26586",
+                "8c852cfec692ac16db0935c14b963f7e3492813b4d61b62b0db1066954da0988",
+                "588a70a715ab19021ed488d1db84201c88f4fbd34428497875914f4aec82fcd2",
+                29,
+            ),
+        ];
+        for (committed, state_root, block_hash, transactions) in blocks {
+            let bytes = unhex(committed);
+            let output = EthrexOutput::decode(&bytes).unwrap();
+            assert_eq!(output.final_state_hash.to_vec(), unhex(state_root));
+            assert_eq!(output.last_block_hash.to_vec(), unhex(block_hash));
+            assert_eq!(output.chain_id, 1);
+            assert_eq!(output.transaction_count[31], transactions);
+            assert_eq!(output.transaction_count[..31], [0; 31]);
+            assert_eq!(output.chain_config_hash, MAINNET);
+            output.check_chain_config(None).unwrap();
+            output.check_chain_config(Some(MAINNET)).unwrap();
+            let error = output.check_chain_config(Some(other(MAINNET))).unwrap_err();
+            assert!(error.starts_with("mainnet (chain ID 1)"), "{error}");
+            let mut doctored = bytes.clone();
+            doctored[191] ^= 1;
+            let error = EthrexOutput::decode(&doctored)
+                .unwrap()
+                .check_chain_config(None)
+                .unwrap_err();
+            assert!(
+                error.starts_with("mainnet (chain ID 1) chain configuration hash mismatch"),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn the_known_networks_are_distinct() {
         for (i, a) in KNOWN_CHAINS.iter().enumerate() {
