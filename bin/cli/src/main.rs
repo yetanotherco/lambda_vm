@@ -764,6 +764,25 @@ fn cmd_prove_block_levels(
         );
     }
     if time {
+        let base = &run.base_stamps;
+        eprintln!(
+            "BLOCK PHASES: execute {:.3} · build {:.3} · prep {:.3} · A {:.3} · B {:.3}",
+            base.execute, base.build, base.prep, base.phase_a, base.phase_b,
+        );
+        for (index, level) in run.times.levels.iter().enumerate() {
+            eprintln!(
+                "BLOCK LEVEL {}: execute {:.3} · fill {:.3} · prove {:.3} · end {:.3}",
+                index + 1,
+                level.executed - level.execute_from,
+                level.fill,
+                level.prove,
+                level.end,
+            );
+        }
+        for (name, rows) in run.call_table_rows() {
+            eprintln!("BLOCK CALL TABLE {name}: {rows} rows");
+        }
+        eprintln!("BLOCK SECURITY: {}", prover::security_posture::name());
         let end = run
             .times
             .levels

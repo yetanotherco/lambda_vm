@@ -1091,9 +1091,8 @@ impl WhirBlockPlan {
         self.groups.len()
     }
 
-    /// Test only: each table's AIR name, in the statement's table order (the
+    /// Each table's AIR name, in the statement's table order (the
     /// indices a group lists).
-    #[cfg(test)]
     pub(crate) fn table_names(&self) -> Vec<String> {
         self.frame
             .airs

@@ -91,7 +91,7 @@ Artifacts live in the **[`bench-fixtures-v1`][release]** release on
 
 | asset | sha256 | read by |
 |---|---|---|
-| `ethrex_mainnet_25368371_797df554.bin` | `573004e6…` | every benchmark (**current default**) |
+| `ethrex_mainnet_25368371_797df554.bin` | `573004e6…` | PR and paired benchmarks (**current default**) |
 | `ethrex_mainnet_25368371.bin` | `61eba49b…` | superseded; `main` still fetches this one |
 | `ethrex_mainnet_25368371_4f658c2b.bin` | `0a301731…` | superseded (intermediate rev, unused) |
 | `cache_mainnet_25368371.json` | `7aa88a5f…` | `regen-real-block-fixture` |
@@ -118,6 +118,27 @@ convert-locally route — producing its cache takes ~4 minutes and ~700 calls ag
 an archive RPC — and trivial by this one.
 
 [release]: https://github.com/yetanotherco/lambda_vm/releases/tag/bench-fixtures-v1
+
+### Default-pipeline mainnet suite
+
+On a Linux CUDA host, run `CUDA_HOME=/usr/local/cuda make bench-mainnet-blocks`.
+The runner reads `scripts/bench_mainnet_blocks.tsv` and fetches the pinned
+`ethrex_mainnet_<block>_797df554.bin` assets from the same release. It verifies
+the byte length and SHA-256 of downloaded and cached inputs. The target builds
+the guest ELF and the production CUDA CLI. Logs are in `target/mainnet-bench`.
+
+Each input gets one warm-up and three clean timed production proofs. The
+runner verifies each proof and records the driver's time minus its first
+pinned-pool lock, the phase timings, the proof size, and peak RSS. A timed
+sample is clean when both `compact_stall` and `thp_fault_fallback` stay unchanged
+during the prove process.
+
+To check the suite at test security, build the prover library test binary with
+`cargo test --locked --release --no-run -p lambda-vm-prover --features cuda,test-security --lib`.
+Pass the resulting executable with `--test-bin` to
+`scripts/bench_mainnet_blocks.py` in place of `--cli`. Use `--offline` with an
+already populated fixture cache, and add repeatable `--block` flags to select
+individual cases.
 
 ## Regenerating the fixture (ethrex rev bumps)
 

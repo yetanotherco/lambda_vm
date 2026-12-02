@@ -1219,3 +1219,12 @@ check-production-binaries:
 	    echo "a shipped binary enables test fault hooks" >&2; exit 1; \
 	fi
 	cargo build --locked --release -p cli -p lambda-vm-prover --bin cli --bin cluster
+
+# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs.
+.PHONY: bench-mainnet-blocks
+bench-mainnet-blocks: executor/program_artifacts/rust/ethrex.elf
+	cargo build --release --locked -p cli --features cuda
+	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
+		--elf executor/program_artifacts/rust/ethrex.elf \
+		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
+		--out target/mainnet-bench
