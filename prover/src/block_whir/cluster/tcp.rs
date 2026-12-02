@@ -572,7 +572,7 @@ fn profile(opts: &ProofOptions, format: &BlockFormat) -> Digest32 {
 
 // These settings configure the replicated witness build. Card placement and
 // its memory budget are local to each host.
-pub(super) const BUILD_SETTINGS: &[&str] = &[
+pub(crate) const BUILD_SETTINGS: &[&str] = &[
     LOCAL_LANE_ENV,
     multilinear_block::CS_PROBE_ENV,
     multilinear_block::MERGE_PROBE_ENV,

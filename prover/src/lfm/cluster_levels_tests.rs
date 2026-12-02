@@ -1116,6 +1116,175 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     }
 }
 
+/// Every word a verifying process might carry: each `LAMBDA_VM_CLUSTER*`
+/// name written in the cluster's sources (prover, runner, the in-process
+/// transport), every setting the coordinator forwards to its workers
+/// ([`BUILD_SETTINGS`](crate::block_whir::cluster_tcp::BUILD_SETTINGS)), both
+/// determinism words and the levels' two stream words.
+fn verifying_process_words() -> Vec<String> {
+    const SOURCES: [&str; 9] = [
+        include_str!("cluster_levels.rs"),
+        include_str!("cluster_levels_tests.rs"),
+        include_str!("../block_whir/cluster.rs"),
+        include_str!("../block_whir/cluster/tcp.rs"),
+        include_str!("../block_whir/cluster/range.rs"),
+        include_str!("../block_whir/cluster/cut.rs"),
+        include_str!("../block_whir/cluster/wire.rs"),
+        include_str!("../bin/cluster.rs"),
+        include_str!("../../../crypto/stark/src/multilinear_block/inproc.rs"),
+    ];
+    let mut words = std::collections::BTreeSet::new();
+    for source in SOURCES {
+        for (at, _) in source.match_indices("\"LAMBDA_VM_CLUSTER") {
+            let name: String = source[at + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                .collect();
+            words.insert(name);
+        }
+    }
+    words.extend(
+        crate::block_whir::cluster_tcp::BUILD_SETTINGS
+            .iter()
+            .map(|word| word.to_string()),
+    );
+    words.extend(
+        [
+            "LAMBDA_VM_DETERMINISTIC_GRIND",
+            "LAMBDA_VM_FIXED_TRACE_HASH",
+            "LAMBDA_VM_LEVELS_FILL_PARTS",
+            "LAMBDA_VM_LEVELS_WAVES_IN_ORDER",
+        ]
+        .map(String::from),
+    );
+    words.into_iter().collect()
+}
+
+/// What the public range verifier says of `file` in this process, and the
+/// identities it derives for it: the plan's, each leaf program's and the
+/// join's.
+fn verifier_view(elf: &[u8], statement: BlockStatement<'_>, file: &[u8]) -> String {
+    let verdict = match verify_cluster_block_levels_file(elf, statement, FAMILY, file) {
+        Ok(()) => "accepted".to_string(),
+        Err(error) => format!("refused: {error}"),
+    };
+    let identities = (|| -> Result<String, String> {
+        let (map, _, _, _) = cluster_file_parts(file, LAST, statement.groups.len())?;
+        let map = map.ok_or("a file of several leaves")?;
+        let format = range_block_format(FAMILY)?;
+        let options = crate::lfm::proof::block_base_options_under(&format.zf);
+        let (plan, children, join) = derive_join(
+            elf,
+            &options,
+            &format,
+            statement,
+            &map,
+            LAST,
+            true,
+            |_, _, _| Ok(()),
+        )?;
+        let leaves: Vec<_> = children
+            .iter()
+            .map(|child| format!("{:?}", child.artifacts.program_id))
+            .collect();
+        Ok(format!(
+            "plan {:?} leaves {leaves:?} join {:?}",
+            plan.id(),
+            join.program_id
+        ))
+    })()
+    .unwrap_or_else(|error| format!("no identities: {error}"));
+    format!("VERIFIER VIEW {verdict} · {identities}")
+}
+
+/// ★ The verifying process's words move neither the public range verifier's
+/// acceptance nor what it derives. The two-leaf fixture's file, verified in
+/// three processes of this test binary: one with every word the verifier
+/// might read removed ([`verifying_process_words`]), one with each set to
+/// `1`, one with each set to `0`. Each says whether it accepts and the plan,
+/// leaf and join identities it derives; the clean process accepts, and each
+/// other says exactly what it says, or refuses naming one of the words.
+#[test]
+fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
+    const TEST: &str = "lfm::cluster_levels::tests::the_public_verifier_does_not_move_with_the_verifying_processs_words";
+    const CHILD: &str = "LV_VERIFY_WORDS_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = std::path::PathBuf::from(dir);
+        let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+        let mut statement = rkyv::util::AlignedVec::<16>::new();
+        statement.extend_from_slice(&read("statement"));
+        let statement =
+            rkyv::from_bytes::<OwnedBlockStatement, rkyv::rancor::Error>(&statement).unwrap();
+        println!(
+            "{}",
+            verifier_view(&read("elf"), statement.view(), &read("file"))
+        );
+        return;
+    }
+    let f = fixture();
+    let dir = std::env::temp_dir().join(format!("lv-verify-words-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("elf"), &f.elf).unwrap();
+    std::fs::write(
+        dir.join("statement"),
+        rkyv::to_bytes::<rkyv::rancor::Error>(&f.base.statement().to_owned()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("file"), join_file()).unwrap();
+    let words = verifying_process_words();
+    for word in [
+        "LAMBDA_VM_CLUSTER_CHECK_ON_CARD",
+        "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND",
+        "LAMBDA_VM_INROW_SIDES_PINNED",
+        "LAMBDA_VM_DETERMINISTIC_GRIND",
+    ] {
+        assert!(words.iter().any(|w| w == word), "{word} in {words:?}");
+    }
+    let view = |value: Option<&str>| -> String {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+            .env(CHILD, &dir);
+        for word in &words {
+            match value {
+                Some(value) => command.env(word, value),
+                None => command.env_remove(word),
+            };
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{value:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // The view follows the child's own `test … ... ` prefix on its line.
+        stdout
+            .lines()
+            .find_map(|line| line.find("VERIFIER VIEW ").map(|at| line[at..].to_string()))
+            .unwrap_or_else(|| panic!("{value:?}: no view: {stdout}"))
+    };
+    let clean = view(None);
+    println!("{clean}");
+    assert!(
+        clean.starts_with("VERIFIER VIEW accepted · plan "),
+        "{clean}"
+    );
+    for value in ["1", "0"] {
+        let seen = view(Some(value));
+        println!("every word {value}: {seen}");
+        if seen != clean {
+            assert!(
+                seen.starts_with("VERIFIER VIEW refused: ")
+                    && words.iter().any(|word| seen.contains(word.as_str())),
+                "every word {value}: moved without a refusal by name:\n{seen}\nclean:\n{clean}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ★ Leaf 1 proved as its program with one assertion weakened
 /// ([`levels::forged_for_test`]: the shape unchanged, so the same identity
 /// under the same bound statement): the join over it proves and verifies,
