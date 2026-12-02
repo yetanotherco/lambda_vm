@@ -498,6 +498,16 @@ pub(crate) fn word_of_limbs(start: usize, w: usize) -> [BusValue; 2] {
     [half(0), half(1)]
 }
 
+const CALL_AT: i64 = 0;
+const SECOND_INPUT_AT: i64 = 1;
+const RESULT_AT: i64 = 2;
+const _: () = assert!(
+    CALL_AT == 0
+        && CALL_AT < SECOND_INPUT_AT
+        && SECOND_INPUT_AT < RESULT_AT
+        && RESULT_AT < super::cpu::TIMESTAMP_STRIDE as i64
+);
+
 /// ARITH256's interactions (161): the `Ecall` receive, four register reads,
 /// twelve word messages, 128 `IS_HALF` checks, 16 `ARE_BYTES` pairs; all at
 /// `MU`.
@@ -510,7 +520,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         BusId::Ecall,
         mu(),
         vec![
-            ts(0),
+            ts(CALL_AT),
             packed(cols::TIMESTAMP_1),
             BusValue::constant(ARITH256_SYSCALL_NUMBER & 0xFFFF_FFFF),
             BusValue::constant(ARITH256_SYSCALL_NUMBER >> 32),
@@ -521,25 +531,25 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         11,
         packed(cols::ADDR_Y_0),
         packed(cols::ADDR_Y_1),
-        ts(0),
+        ts(CALL_AT),
     ));
     out.push(register_read(
         12,
         packed(cols::ADDR_M_0),
         packed(cols::ADDR_M_1),
-        ts(1),
+        ts(SECOND_INPUT_AT),
     ));
     out.push(register_read(
         13,
         BusValue::linear(vec![term(1, cols::F_ADD), term(2, cols::F_SUB)]),
         BusValue::constant(0),
-        ts(1),
+        ts(SECOND_INPUT_AT),
     ));
     out.push(register_read(
         10,
         packed(cols::ADDR_X_0),
         packed(cols::ADDR_X_1),
-        ts(2),
+        ts(RESULT_AT),
     ));
 
     let address = |lo: usize, hi: usize, w: usize| [col_plus(lo, 8 * w as i64), packed(hi)];
@@ -550,7 +560,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             mu(),
             access_message(
                 address(cols::ADDR_Y_0, cols::ADDR_Y_1, w),
-                ts(0),
+                ts(CALL_AT),
                 y.clone(),
                 y,
             ),
@@ -563,7 +573,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             mu(),
             access_message(
                 address(cols::ADDR_M_0, cols::ADDR_M_1, w),
-                ts(1),
+                ts(SECOND_INPUT_AT),
                 m.clone(),
                 m,
             ),
@@ -575,7 +585,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             mu(),
             access_message(
                 address(cols::ADDR_X_0, cols::ADDR_X_1, w),
-                ts(2),
+                ts(RESULT_AT),
                 word_of_limbs(cols::X, w),
                 word_of_limbs(cols::D, w),
             ),

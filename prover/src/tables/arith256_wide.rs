@@ -318,6 +318,16 @@ pub fn word_accesses(op: &Arith256WideOperation) -> [(u64, u64, u64, u64); 16] {
 // Bus interactions
 // =========================================================================
 
+const CALL_AT: i64 = 0;
+const SECOND_INPUT_AT: i64 = 1;
+const RESULT_AT: i64 = 2;
+const _: () = assert!(
+    CALL_AT == 0
+        && CALL_AT < SECOND_INPUT_AT
+        && SECOND_INPUT_AT < RESULT_AT
+        && RESULT_AT < super::cpu::TIMESTAMP_STRIDE as i64
+);
+
 /// ARITH256_WIDE's interactions (164): the `Ecall` receive, four register
 /// reads, sixteen word messages, 127 `IS_HALF` checks, 16 `ARE_BYTES` pairs;
 /// all at `MU`.
@@ -339,23 +349,29 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         BusId::Ecall,
         mu(),
         vec![
-            ts(0),
+            ts(CALL_AT),
             packed(cols::TIMESTAMP_1),
             BusValue::constant(ARITH256_WIDE_SYSCALL_NUMBER & 0xFFFF_FFFF),
             BusValue::constant(ARITH256_WIDE_SYSCALL_NUMBER >> 32),
         ],
     ));
-    out.push(read(12, cols::ADDR_X_0, cols::ADDR_X_1, 0));
-    out.push(read(13, cols::ADDR_Y_0, cols::ADDR_Y_1, 1));
-    out.push(read(10, cols::ADDR_C_0, cols::ADDR_C_1, 2));
-    out.push(read(11, cols::ADDR_E_0, cols::ADDR_E_1, 2));
+    out.push(read(12, cols::ADDR_X_0, cols::ADDR_X_1, CALL_AT));
+    out.push(read(13, cols::ADDR_Y_0, cols::ADDR_Y_1, SECOND_INPUT_AT));
+    out.push(read(10, cols::ADDR_C_0, cols::ADDR_C_1, RESULT_AT));
+    out.push(read(11, cols::ADDR_E_0, cols::ADDR_E_1, RESULT_AT));
 
     let address = |lo: usize, hi: usize, w: usize| [col_plus(lo, 8 * w as i64), packed(hi)];
     for (lo, hi, at, old, new) in [
-        (cols::ADDR_X_0, cols::ADDR_X_1, 0, cols::X, cols::X),
-        (cols::ADDR_Y_0, cols::ADDR_Y_1, 1, cols::Y, cols::Y),
-        (cols::ADDR_C_0, cols::ADDR_C_1, 2, cols::C, cols::L),
-        (cols::ADDR_E_0, cols::ADDR_E_1, 2, cols::E, cols::H),
+        (cols::ADDR_X_0, cols::ADDR_X_1, CALL_AT, cols::X, cols::X),
+        (
+            cols::ADDR_Y_0,
+            cols::ADDR_Y_1,
+            SECOND_INPUT_AT,
+            cols::Y,
+            cols::Y,
+        ),
+        (cols::ADDR_C_0, cols::ADDR_C_1, RESULT_AT, cols::C, cols::L),
+        (cols::ADDR_E_0, cols::ADDR_E_1, RESULT_AT, cols::E, cols::H),
     ] {
         for w in 0..4 {
             out.push(BusInteraction::sender(
