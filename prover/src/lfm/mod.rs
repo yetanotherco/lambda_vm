@@ -25,6 +25,8 @@ pub mod blake3_chip;
 pub mod blake3_lean;
 pub mod blake3_socket;
 pub mod block_node;
+#[cfg(feature = "parallel")]
+pub mod block_settings;
 pub mod builder;
 /// The LFM chips' tables held as their records (the W-LFM prover's holding).
 pub(crate) mod chip_records;
@@ -35,9 +37,6 @@ pub mod chunking;
 pub mod cluster_levels;
 pub mod commit;
 pub mod compiler;
-/// The block's compression step: one W-LFM proof of the top's verification.
-#[cfg(feature = "parallel")]
-pub mod compress;
 pub mod constraints;
 pub mod deep;
 pub mod device_permit;
@@ -47,9 +46,9 @@ pub mod epoch;
 pub mod epoch_verify;
 pub mod exec_schedule;
 pub mod executor;
-pub mod first_prove_warm;
 pub mod fixture;
 pub mod fri;
+#[cfg(test)]
 pub(crate) mod harvest;
 pub mod hash;
 pub mod instr;
@@ -82,7 +81,6 @@ mod pieces_tests;
 /// Where level 1's streamed execution ran (a report).
 #[cfg(feature = "parallel")]
 pub mod placement;
-pub(crate) mod prep_pinned;
 pub mod preprocessed;
 pub mod program_budget;
 pub mod program_census;
@@ -98,6 +96,7 @@ pub mod statement_replay;
 pub mod sub_proof;
 pub mod trace;
 pub mod transcript_replay;
+#[cfg(test)]
 pub(crate) mod tree_run;
 pub mod validator;
 /// The levels verifier's seconds by step (`verify-block --time`).
@@ -108,8 +107,6 @@ pub mod whir_air;
 pub mod whir_batch;
 #[cfg(feature = "parallel")]
 pub mod whir_block;
-#[cfg(feature = "parallel")]
-pub mod whir_block_tree;
 pub mod whir_bus;
 pub mod whir_chain;
 pub mod whir_epoch;
@@ -232,8 +229,6 @@ mod machine_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]
-mod node_emit_timing_tests;
-#[cfg(test)]
 mod one_row_guest_tests;
 #[cfg(test)]
 mod one_row_tests;
@@ -273,8 +268,6 @@ mod rp1wb_review_tests;
 mod sampler_range_tests;
 #[cfg(test)]
 mod statement_halves_tests;
-#[cfg(test)]
-mod tree_plan_property_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod two_card_levels_tests;
 #[cfg(test)]

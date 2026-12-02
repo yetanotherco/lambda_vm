@@ -1,5 +1,4 @@
-//! The no-epoch WHIR BLOCK's recursion: the tree plan, the leaf program and its
-//! arena (D-NOEPOCH §12.5, I-NOEPOCH-W §9).
+//! Block recursion plans, first-level programs and their witness arenas.
 //!
 //! A block proof ([`crate::block_whir`]) is ONE multilinear proof: the
 //! statement and the partition, every group's roots and every prepared table's
@@ -26,18 +25,13 @@
 //!    state, the public output's halves, and `Σ p/q` over its tables — minus the
 //!    COMMIT-bus target on the leaf that carries it ([`CARRIER`]).
 //!
-//! The nodes are [`super::block_node`]'s, unchanged: they check the id, the
-//! state and the output equal across children, add the sums, and the top
-//! asserts the total is zero — the host's single bus check, where every table's
-//! share is in scope. A leaf divides `p/q` itself, as #1010's epoch closure does,
-//! so the node needs no fraction arithmetic ([`emit_share`]: the share is
-//! `p · (1/q)`, so a zero denominator has no satisfying assignment whatever `p`
-//! is, the host's `None`; `LFM_WHIR_SHARE_INVERSE=0` restores the former
-//! `ediv(p, q)`, which leaves the share free when `p = q = 0`).
+//! The cluster join checks the child claims and closes the bus. In a
+//! single-range block, the first level closes the bus itself. The verifier
+//! derives both programs from the statement and the trusted guest.
 //!
 //! # Never from a proof
 //!
-//! [`WhirBlockPlan::derive`] takes the statement's fields through the host
+//! [`WhirBlockPlan`] takes the statement's fields through the host
 //! verifier's own checks ([`crate::block_whir::block_frame`]); every shape comes
 //! from the AIR at the stated height, every count a leaf hints from that shape
 //! ([`hint_table_wires_shaped`]), every derived root from the program; the leaf
@@ -58,11 +52,9 @@ use crate::block_whir::{
 };
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
-use super::block_node::{BlockLayout, BlockNodeInputs};
+use super::block_node::BlockLayout;
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
-use super::per_table_aggregator::DerivedChild;
-use super::registry::LfmArtifacts;
 use super::whir_chain::{ChainShape, ChipRows, LeafQuery};
 use super::whir_epoch::{
     BITWISE_NAME, DECODE_NAME, GroupChainWires, KECCAK_RC_NAME, PreprocessedPlan,
@@ -84,196 +76,6 @@ use super::word::{LfmWord, base_word};
 /// socket (RYZEN 062), so fewer, fuller leaves win over four groups a leaf
 /// (S6), which padded `Select`, base ALU and words to 2^20 for half of them.
 pub const LEAF_P1_CAP: usize = 1 << 18;
-
-/// The padded heights a Poseidon1 leaf keeps every chip under: the
-/// [`LEAF_P1_CAP`] socket rows, 2^20 rows of `Select`, base ALU, lanes and
-/// hinted words, 2^21 of extension ALU (seven full groups' heights,
-/// I-WHIR-P1 §S6b), and the small chips at heights no leaf of the median
-/// reaches. The constants' bound is loose by construction — a leaf's distinct
-/// constants (≈ 1.1 k at six groups) are far fewer than its parts' sum
-/// (≈ 3.6 k), which is what the partition can add up — so its height sits
-/// where that sum does not bind before the socket. The publishes are the leaf
-/// layout's, the same in every leaf and no group's, so nothing the partition
-/// places moves them: unbounded. No accelerator: a WHIR leaf has none. The
-/// partition admits no leaf past any of them ([`leaf_partition_rows`]), so no
-/// chip doubles silently.
-pub const P1_LEAF_HEIGHTS: ChipRows = ChipRows {
-    hash: LEAF_P1_CAP,
-    select: 1 << 20,
-    balu: 1 << 20,
-    xalu: 1 << 21,
-    lanes: 1 << 20,
-    hint: 1 << 20,
-    bitdec: 1 << 15,
-    consts: 1 << 13,
-    public: usize::MAX,
-    accel: 0,
-};
-
-/// The socket rows of a doubled leaf ([`LeafScale::DoubleFrom`]): twice
-/// [`LEAF_P1_CAP`].
-pub const LEAF_P1_CAP_2X: usize = 2 * LEAF_P1_CAP;
-
-/// [`P1_LEAF_HEIGHTS`] with every bounded chip twice as tall: the heights a
-/// block's leaves are held under when [`LeafScale::DoubleFrom`] doubles them.
-/// The same rule packs about twice the groups a leaf, so about half the leaves
-/// and half the children for the nodes to verify: 18 leaves → 9 on a large
-/// block at blowup 2, and one node level fewer. A leaf's card time follows its
-/// padded heights, so the leaves' own work stays about the same.
-pub const P1_LEAF_HEIGHTS_2X: ChipRows = ChipRows {
-    hash: LEAF_P1_CAP_2X,
-    select: 1 << 21,
-    balu: 1 << 21,
-    xalu: 1 << 22,
-    lanes: 1 << 21,
-    hint: 1 << 21,
-    bitdec: 1 << 16,
-    consts: 1 << 14,
-    public: usize::MAX,
-    accel: 0,
-};
-
-// The conjectured LFM bits stay at 128 or above only while a Poseidon1 leaf's
-// socket and bit-dec tables stay at 2^19 rows or fewer (REV-P1W-JUDGE V3: the
-// calculator reads 128.005 for the socket and 128.51 for bit-dec at 2^20), at
-// either leaf scale. A wider chip re-runs the calculator before this bound
-// moves.
-const _: () = assert!(
-    P1_LEAF_HEIGHTS.hash <= 1 << 19
-        && P1_LEAF_HEIGHTS.bitdec <= 1 << 19
-        && P1_LEAF_HEIGHTS_2X.hash <= 1 << 19
-        && P1_LEAF_HEIGHTS_2X.bitdec <= 1 << 19
-);
-
-// The doubled heights are the single ones doubled, chip by chip: neither set
-// moves without the other.
-const _: () = {
-    let (one, two) = (P1_LEAF_HEIGHTS, P1_LEAF_HEIGHTS_2X);
-    assert!(
-        two.hash == 2 * one.hash
-            && two.select == 2 * one.select
-            && two.balu == 2 * one.balu
-            && two.xalu == 2 * one.xalu
-            && two.lanes == 2 * one.lanes
-            && two.hint == 2 * one.hint
-            && two.bitdec == 2 * one.bitdec
-            && two.consts == 2 * one.consts
-            && two.public == one.public
-            && two.accel == one.accel
-    );
-};
-
-/// How big a block's leaves are ([`BlockFormat::leaf_scale`]): a format
-/// constant the prover and the verifier each hold, never read from a proof.
-/// Both derive the partition from the statement under it
-/// ([`WhirBlockPlan::derive`]), so the leaf count, every tree program and the
-/// top are the verifier's own whichever scale applies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeafScale {
-    /// Every leaf under [`P1_LEAF_HEIGHTS`]: the format before the doubling,
-    /// and its rollback (`off`).
-    Fixed,
-    /// The leaves under [`P1_LEAF_HEIGHTS`]; if that takes `T` leaves or more,
-    /// partitioned again under [`P1_LEAF_HEIGHTS_2X`]. Below `T` the partition,
-    /// the tree and the proof are [`Self::Fixed`]'s, byte for byte. Doubling
-    /// saves node children, which a small tree has few of, while its leaves
-    /// pad more and its first leaf starts later (measured on one RTX 5090 with
-    /// the leaves forced to double: −2.57 s of recursion on a large block's 18
-    /// leaves, +0.33 s on a median block's 9).
-    DoubleFrom(usize),
-    /// Every leaf under [`P1_LEAF_HEIGHTS_2X`], whatever the leaf count, and,
-    /// when that takes at most [`ONE_TOP_MAX_LEAVES`] leaves, one top over all
-    /// of them: no node level between the leaves and the top. Past that count
-    /// the tree is [`Self::DoubleFrom`]'s, nodes of the plan's fan-in. A top
-    /// over three doubled leaves stays within 2^19 socket rows, the LFM proofs'
-    /// bits bound, and is refused past it ([`ONE_TOP_SOCKET_ROWS`]). The
-    /// default ([`Self::DEFAULT`], `one-top`).
-    DoubledOneTop,
-}
-
-/// The most leaves [`LeafScale::DoubledOneTop`] puts under one top. With the
-/// recursion proofs' commitment-time answers, a top over four doubled leaves
-/// takes its LANES chip past 2^19 rows (99.2 % of 2^19 without them), a padded
-/// height of 2^20; a top over three sits near 76 % of 2^19.
-pub const ONE_TOP_MAX_LEAVES: usize = 3;
-
-/// The socket rows a node with more children than the plan's fan-in may take:
-/// the LFM proofs' bits bound (socket at most 2^19 rows). Past it the node is
-/// refused, not proved.
-pub const ONE_TOP_SOCKET_ROWS: usize = 1 << 19;
-
-/// The doubling threshold the default ran at before [`LeafScale::DoubledOneTop`]
-/// (the fewest leaves at the single heights from which a block's leaves
-/// double): `LAMBDA_VM_WHIR_LEAF_DOUBLE_FROM=10` or `--leaf-double-from 10`
-/// rolls back to it.
-pub const LEAF_DOUBLE_FROM_DEFAULT: usize = 10;
-
-impl LeafScale {
-    /// ★ The default: every leaf doubled, and one top over at most
-    /// [`ONE_TOP_MAX_LEAVES`] of them ([`Self::DoubledOneTop`]). Measured on one
-    /// RTX 5090 against [`Self::DoubleFrom`]`(`[`LEAF_DOUBLE_FROM_DEFAULT`]`)`,
-    /// three runs an arm: the median block's recursion −0.78 s and whole block
-    /// −0.71 s (6 single leaves → 3 doubled under one top, its level of nodes
-    /// gone); the large block, already doubled to more than four leaves, keeps
-    /// its partition, tree and proof byte for byte.
-    pub const DEFAULT: Self = Self::DoubledOneTop;
-}
-
-impl std::fmt::Display for LeafScale {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Fixed => f.write_str("fixed"),
-            Self::DoubleFrom(t) => write!(f, "doubled from {t} leaves"),
-            Self::DoubledOneTop => write!(
-                f,
-                "doubled, one top over at most {ONE_TOP_MAX_LEAVES} leaves"
-            ),
-        }
-    }
-}
-
-/// [`leaf_scale_from_env`]'s knob: unset is [`LeafScale::DEFAULT`], `off` is
-/// [`LeafScale::Fixed`], a count `T` is [`LeafScale::DoubleFrom`]`(T)`,
-/// `one-top` is [`LeafScale::DoubledOneTop`].
-pub const LEAF_DOUBLE_FROM_ENV: &str = "LAMBDA_VM_WHIR_LEAF_DOUBLE_FROM";
-
-/// A value of [`LEAF_DOUBLE_FROM_ENV`] (or the CLI's `--leaf-double-from`):
-/// unset or empty is [`LeafScale::DEFAULT`]; `off` is [`LeafScale::Fixed`]; a
-/// positive count `T` is [`LeafScale::DoubleFrom`]`(T)`; `one-top` is
-/// [`LeafScale::DoubledOneTop`]; anything else is an error.
-pub fn leaf_scale_setting(value: Option<&str>) -> Result<LeafScale, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(LeafScale::DEFAULT),
-        Some("off") => Ok(LeafScale::Fixed),
-        Some("one-top") => Ok(LeafScale::DoubledOneTop),
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|&t| t >= 1)
-            .map(LeafScale::DoubleFrom)
-            .ok_or_else(|| {
-                format!(
-                    "{LEAF_DOUBLE_FROM_ENV} must be `off`, `one-top` or a leaf count, got `{v}`"
-                )
-            }),
-    }
-}
-
-/// The environment's leaf scale ([`LEAF_DOUBLE_FROM_ENV`]). A format knob:
-/// the block's verifier must be given the same one.
-pub fn leaf_scale_from_env() -> Result<LeafScale, String> {
-    leaf_scale_setting(std::env::var(LEAF_DOUBLE_FROM_ENV).ok().as_deref())
-}
-
-/// [`leaf_scale_from_env`], read once per process: what
-/// [`BlockFormat::production`] holds. A value it cannot take is refused here,
-/// as `LFM_WHIR_SHARE_INVERSE`'s is ([`share_inverse`]); the harness reads the
-/// knob first ([`super::whir_block_tree::WhirTreeConfig::from_env`]) and
-/// returns that refusal as an error.
-pub(crate) fn process_leaf_scale() -> LeafScale {
-    static SCALE: std::sync::OnceLock<LeafScale> = std::sync::OnceLock::new();
-    *SCALE.get_or_init(|| leaf_scale_from_env().unwrap_or_else(|e| panic!("{e}")))
-}
 
 /// [`leaf_query_from_env`]'s knob: unset or `lean` is [`LeafQuery::Lean`] (the
 /// default), `v1` is [`LeafQuery::V1`].
@@ -300,7 +102,7 @@ pub fn leaf_query_from_env() -> Result<LeafQuery, String> {
 }
 
 /// [`leaf_query_from_env`], read once per process: what
-/// [`BlockFormat::production`] holds, refused as [`process_leaf_scale`] refuses.
+/// [`BlockFormat::production`] holds.
 pub(crate) fn process_leaf_query() -> LeafQuery {
     static QUERY: std::sync::OnceLock<LeafQuery> = std::sync::OnceLock::new();
     *QUERY.get_or_init(|| leaf_query_from_env().unwrap_or_else(|e| panic!("{e}")))
@@ -338,12 +140,6 @@ pub fn emit_share(b: &mut LfmBuilder, p: Ext, q: Ext, inverse: bool) -> Ext {
         b.ediv(p, q)
     }
 }
-
-/// Children a node verifies: three, so the block's three leaves close in ONE
-/// node, the top, instead of two levels.
-pub const BLOCK_FAN_IN: usize = 3;
-
-// =============================== the partition ============================
 
 /// Which groups each leaf verifies: lists of group indices that together cover
 /// `0..num_groups` exactly once. (The no-epoch STARK block's `BlockPartition`,
@@ -387,7 +183,7 @@ impl BlockPartition {
     /// Lists taken as given, with none of [`Self::new`]'s checks: what an
     /// adversarial prover may emit leaves over. Only the tests that show such a
     /// tree is refused at the final check build one.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-security"))]
     pub(crate) fn unvalidated(leaves: Vec<Vec<usize>>, num_units: usize) -> Self {
         Self { leaves, num_units }
     }
@@ -431,17 +227,14 @@ pub fn partition_groups(costs: &[usize], num_leaves: usize) -> BlockPartition {
         .expect("the rule places every group exactly once by construction")
 }
 
-/// The leaf partition of groups costing `costs` permutations, under a leaf cap
-/// of `cap`: over `num_leaves` leaves when the caller fixes the count (the
-/// tests', never a statement's), else over the fewest leaves from
-/// `⌈Σ cost / cap⌉` at which no leaf is over the cap — one more leaf while the
-/// heaviest is over it, the STARK block's rule (`block_plan::partition_for`).
+/// Partition groups over the requested leaves, refusing any group whose cost
+/// exceeds the per-group permutation cap.
 /// Refuses a group over the cap, which no leaf can hold: a group is atomic for
 /// a leaf (its stacked opening covers all its tables), and without the bound a
 /// statement could grow one leaf, and its LFM chips, without limit.
 pub fn leaf_partition(
     costs: &[usize],
-    num_leaves: Option<usize>,
+    num_leaves: usize,
     cap: usize,
 ) -> Result<BlockPartition, String> {
     if let Some((g, &cost)) = costs.iter().enumerate().find(|&(_, &c)| c > cap) {
@@ -449,171 +242,9 @@ pub fn leaf_partition(
             "group {g} costs {cost} permutations — a leaf takes at most {cap}"
         ));
     }
-    if let Some(k) = num_leaves {
-        return Ok(partition_groups(costs, k.max(1)));
-    }
-    let mut k = costs.iter().sum::<usize>().div_ceil(cap).max(1);
-    loop {
-        let partition = partition_groups(costs, k);
-        let heaviest = partition
-            .leaves()
-            .iter()
-            .map(|leaf| leaf.iter().map(|&g| costs[g]).sum::<usize>())
-            .max()
-            .unwrap_or(0);
-        // Every group is under the cap, so one group a leaf always fits.
-        if heaviest <= cap || k >= costs.len() {
-            return Ok(partition);
-        }
-        k += 1;
-    }
+    Ok(partition_groups(costs, num_leaves))
 }
 
-/// ★ The Poseidon1 leaf partition: no leaf past any chip's padded height
-/// (`heights`, each less the per-leaf `front`), over the fewest leaves that
-/// admit one. The groups go heaviest first by their binding share (the largest
-/// of their chips' rows over each chip's room). At each leaf count from the
-/// rows' lower bound up, two placements: the balancing one (each group onto
-/// the admitting leaf with the least binding share so far, ties the lower
-/// leaf), then first fit (each onto the lowest admitting leaf), which packs
-/// the heavy groups together where balancing would spread them over one leaf
-/// more than the rows need; neither admitting every group, one leaf more.
-/// Refuses a group that no leaf can hold, and a front past a height. Pure:
-/// every emitter derives the same partition from the same rows.
-pub fn leaf_partition_rows(
-    loads: &[ChipRows],
-    front: ChipRows,
-    heights: ChipRows,
-) -> Result<BlockPartition, String> {
-    const N: usize = ChipRows::NAMES.len();
-    let (h, f) = (heights.to_array(), front.to_array());
-    if (0..N).any(|c| f[c] > h[c]) {
-        return Err(format!(
-            "the leaf front {front:?} is past a chip of {heights:?}"
-        ));
-    }
-    let room: [usize; N] = core::array::from_fn(|c| h[c] - f[c]);
-    let rows: Vec<[usize; N]> = loads.iter().map(|l| l.to_array()).collect();
-    for (g, load) in rows.iter().enumerate() {
-        for c in 0..N {
-            if load[c] > room[c] {
-                return Err(format!(
-                    "group {g} spends {} {} rows — a leaf takes at most {}",
-                    load[c],
-                    ChipRows::NAMES[c],
-                    room[c]
-                ));
-            }
-        }
-    }
-    // A share in 2^-32 units of each chip's room; the binding one is the max.
-    // A chip with no room has no rows to share (refused above).
-    let share = |r: &[usize; N]| -> u64 {
-        (0..N)
-            .filter(|&c| room[c] > 0)
-            .map(|c| ((r[c] as u128) << 32).div_ceil(room[c] as u128) as u64)
-            .max()
-            .unwrap_or(0)
-    };
-    let weights: Vec<u64> = rows.iter().map(share).collect();
-    let mut order: Vec<usize> = (0..loads.len()).collect();
-    order.sort_by_key(|&g| (std::cmp::Reverse(weights[g]), g));
-    let place = |k: usize, first_fit: bool| -> Option<Vec<Vec<usize>>> {
-        let mut leaves: Vec<Vec<usize>> = vec![Vec::new(); k];
-        let mut sums = vec![[0usize; N]; k];
-        for &g in &order {
-            let add = &rows[g];
-            let fits = |s: &[usize; N]| (0..N).all(|c| s[c] + add[c] <= room[c]);
-            let mut open = (0..k).filter(|&l| fits(&sums[l]));
-            let leaf = if first_fit {
-                open.next()?
-            } else {
-                open.min_by_key(|&l| (share(&sums[l]), l))?
-            };
-            leaves[leaf].push(g);
-            for c in 0..N {
-                sums[leaf][c] += add[c];
-            }
-        }
-        Some(leaves)
-    };
-    let mut k = (0..N)
-        .filter(|&c| room[c] > 0)
-        .map(|c| rows.iter().map(|r| r[c]).sum::<usize>().div_ceil(room[c]))
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    while k <= loads.len().max(1) {
-        if let Some(mut leaves) = place(k, false).or_else(|| place(k, true)) {
-            // A leaf left empty (more leaves than the placement needed) is
-            // dropped.
-            leaves.retain(|l| !l.is_empty());
-            return BlockPartition::new(leaves, loads.len());
-        }
-        k += 1;
-    }
-    Err("no partition admits every group".to_string())
-}
-
-/// What a plan's leaf partition held its leaves under: the leaf count at the
-/// single heights, and the heights every leaf of the partition is under — the
-/// doubled ones when the format's [`LeafScale`] doubled them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LeafBound {
-    pub single_leaves: usize,
-    pub heights: ChipRows,
-    pub doubled: bool,
-}
-
-/// ★ The leaf partition under `scale`: [`leaf_partition_rows`] at `heights`,
-/// and when [`LeafScale::DoubleFrom`]`(t)` and that takes `t` leaves or more,
-/// or under [`LeafScale::DoubledOneTop`], [`leaf_partition_rows`] again at
-/// `doubled`. Pure, so the prover and the
-/// verifier derive one partition from one statement; below `t` it is the one
-/// at `heights`, unchanged. Refuses what [`leaf_partition_rows`] refuses at
-/// `heights`, so every group a doubled leaf holds fits a single one too, and
-/// a `doubled` lower than `heights` in any chip.
-pub fn scaled_leaf_partition(
-    loads: &[ChipRows],
-    front: ChipRows,
-    scale: LeafScale,
-    heights: ChipRows,
-    doubled: ChipRows,
-) -> Result<(BlockPartition, LeafBound), String> {
-    if !heights.under(doubled) {
-        return Err(format!(
-            "the doubled heights {doubled:?} are below {heights:?}"
-        ));
-    }
-    let single = leaf_partition_rows(loads, front, heights)?;
-    let single_leaves = single.num_leaves();
-    let double = match scale {
-        LeafScale::Fixed => false,
-        LeafScale::DoubleFrom(t) => single_leaves >= t,
-        LeafScale::DoubledOneTop => true,
-    };
-    Ok(if double {
-        (
-            leaf_partition_rows(loads, front, doubled)?,
-            LeafBound {
-                single_leaves,
-                heights: doubled,
-                doubled: true,
-            },
-        )
-    } else {
-        (
-            single,
-            LeafBound {
-                single_leaves,
-                heights,
-                doubled: false,
-            },
-        )
-    })
-}
-
-/// The workers [`chip_loads_by_emission`] emits on at most.
 const PROBE_WORKERS: usize = 16;
 
 /// ★ Each group's rows in every chip, and the per-leaf front's, measured by
@@ -742,16 +373,13 @@ impl PlannedPrepared {
     }
 }
 
-/// Every program of a block's tree, derived from the trusted ELF, the options,
-/// the format and the statement. See the module docs.
+/// The inputs and derived shapes for a closed first level or range leaves.
 pub struct WhirBlockPlan {
     frame: BlockFrame,
     /// The statement's `append_bytes` calls: the base's sponge (ZisK's)
     /// binds each call's length, so the leaves replay them call by call.
     statement_calls: Vec<Vec<u8>>,
-    /// The tree's wrap hash, the block proof family's (`hash_pin::BlockFamily`):
-    /// the leaves replay the base's transcript in it and the nodes their
-    /// children's LFM proofs. [`super::edsl::WrapHash::Blake3`] for a plan
+    /// The wrap hash used to replay the base's transcript. [`super::edsl::WrapHash::Blake3`] for a plan
     /// over the 7-round BLAKE3 base ([`Self::derive_blake3`]).
     wrap_hash: super::edsl::WrapHash,
     /// Whether the programs' BLAKE3 compressions are the lean tables' rows
@@ -774,7 +402,7 @@ pub struct WhirBlockPlan {
     /// commit-time point), its prepared stack's opening. They sum to `costs`.
     cost_parts: Vec<[usize; 3]>,
     /// Each group's rows in every bounded chip, and the per-leaf front's
-    /// ([`leaf_partition_rows`]).
+    /// measured by emission.
     loads: Vec<ChipRows>,
     front: ChipRows,
     partition: BlockPartition,
@@ -784,9 +412,6 @@ pub struct WhirBlockPlan {
     /// `None`: each group's label is its index, as for a block of one prover,
     /// whatever the partition its leaves are cut by.
     commit_labels: Option<Vec<usize>>,
-    /// What the partition held its leaves under (`None` under a fixed leaf
-    /// count, which bounds no chip).
-    leaf_bound: Option<LeafBound>,
     /// How the leaves check each chain's queries: the format's.
     leaf_query: LeafQuery,
     /// The block's memory format, the verifier's: which family a page table's
@@ -796,13 +421,7 @@ pub struct WhirBlockPlan {
     /// process's knob for a prover ([`share_inverse`]), always on for the
     /// pinned verifier.
     share_inverse: bool,
-    /// One top over every leaf when they are at most [`ONE_TOP_MAX_LEAVES`]
-    /// ([`LeafScale::DoubledOneTop`]).
-    one_top: bool,
-    /// Children a node verifies.
-    fan_in: usize,
-    /// A digest of the statement run: the block's identity, published by every
-    /// leaf and node.
+    /// A digest of the statement, published by each range leaf or closed level.
     id: [u8; 32],
     /// Local lookups ([`BlockFormat::local_lookups`]), the deriver's own: the
     /// format's local buses and every table's digest, or `None` for a format
@@ -878,19 +497,6 @@ struct PlanLocal {
 /// only in a group with a local sender.
 type ClassKey = Vec<([u8; 32], String, usize, usize)>;
 
-/// Every program of a block's tree with its artifacts and derived shape, level
-/// by level (the leaves first, the top last): what a prover proves and a
-/// verifier derives, built from the plan alone.
-pub struct TreePrograms {
-    pub levels: Vec<Vec<TreeProgram>>,
-}
-
-pub struct TreeProgram {
-    pub program: LfmProgram,
-    pub artifacts: LfmArtifacts,
-    pub derived: DerivedChild,
-}
-
 /// A marked level program and the seconds of its walk and its compile
 /// ([`WhirBlockPlan::closed_block_program_marked_timed`]).
 pub type TimedProgram = (LfmProgram, Vec<u32>, (f64, f64));
@@ -925,114 +531,42 @@ pub(crate) fn plan_probes_for_test() -> usize {
 }
 
 impl WhirBlockPlan {
-    /// Derive the plan over `num_leaves` leaves (when `None`, the fewest that
-    /// keep every chip of every leaf under [`P1_LEAF_HEIGHTS`], or under
-    /// [`P1_LEAF_HEIGHTS_2X`] where `format`'s [`LeafScale`] doubles them:
-    /// [`scaled_leaf_partition`]), or refuse a statement the host verifier
-    /// refuses or whose group no leaf holds.
-    pub fn derive(
+    #[cfg(test)]
+    pub(crate) fn derive(
         elf_bytes: &[u8],
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
         num_leaves: Option<usize>,
-    ) -> Result<Self, String> {
-        Self::derive_with(
-            elf_bytes,
-            proof_options,
-            format,
-            statement,
-            num_leaves,
-            BLOCK_FAN_IN,
-            None,
-        )
-    }
-
-    /// [`Self::derive`] with the nodes' fan-in named, and optionally the
-    /// prepared tables' roots in `prepared_tables` order — a PROVER's own,
-    /// computed by the same function from the same program, so it need not
-    /// commit them twice. A verifier passes `None` and derives them itself;
-    /// wrong roots give other leaf programs, and another top.
-    pub fn derive_with(
-        elf_bytes: &[u8],
-        proof_options: &crate::ProofOptions,
-        format: &BlockFormat,
-        statement: BlockStatement<'_>,
-        num_leaves: Option<usize>,
-        fan_in: usize,
-        prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
-    ) -> Result<Self, String> {
-        Self::derive_capped(
-            elf_bytes,
-            proof_options,
-            format,
-            statement,
-            num_leaves,
-            fan_in,
-            prepared_roots,
-            LEAF_P1_CAP,
-        )
-    }
-
-    /// [`Self::derive_with`] under a leaf cap of `leaf_cap` socket rows (the
-    /// partition's `hash` height; twice that, at most [`LEAF_P1_CAP_2X`], for
-    /// doubled leaves); everything but the tests' refusals and censuses runs
-    /// at [`LEAF_P1_CAP`].
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn derive_capped(
-        elf_bytes: &[u8],
-        proof_options: &crate::ProofOptions,
-        format: &BlockFormat,
-        statement: BlockStatement<'_>,
-        num_leaves: Option<usize>,
-        fan_in: usize,
-        prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
-        leaf_cap: usize,
     ) -> Result<Self, String> {
         Self::derive_full(
             elf_bytes,
             proof_options,
             format,
             statement,
-            num_leaves,
-            fan_in,
-            prepared_roots,
-            leaf_cap,
+            num_leaves.unwrap_or(1),
+            None,
             true,
             share_inverse(),
             None,
         )
     }
 
-    /// [`Self::derive_capped`] with the leaves' share form named
-    /// (`share_inverse`, [`emit_share`]) rather than the process's knob: the
-    /// pinned verifier's derivation. `measure`: whether each group's chip rows
-    /// are measured by emission under a fixed leaf count too
-    /// ([`Self::derive_under`]).
+    /// Derive a plan over the pinned Poseidon1 base.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_full(
         elf_bytes: &[u8],
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
-        num_leaves: Option<usize>,
-        fan_in: usize,
+        num_leaves: usize,
         prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
-        leaf_cap: usize,
         measure: bool,
         share_inverse: bool,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
-        if fan_in < 2 {
-            return Err(format!("a fan-in of {fan_in} closes no tree"));
-        }
-        // The machine replays the base's transcript, ZisK's sponge: the block
-        // family's hash, which the base proof was made under too
-        // (`with_block_hash!` admits no other base and reads no knob).
         let base = &format.zf.base;
         crate::block_whir::checked_base(base).map_err(|e| format!("{e:?}"))?;
-        // A base-only process plans no recursion, over any base
-        // (`crate::base_only`).
         crate::base_only::refuse_recursion()?;
         let wrap_hash = <crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::WRAP;
         Self::derive_under(
@@ -1041,9 +575,8 @@ impl WhirBlockPlan {
             format,
             statement,
             num_leaves,
-            fan_in,
             prepared_roots.into(),
-            leaf_cap,
+            LEAF_P1_CAP,
             measure,
             share_inverse,
             wrap_hash,
@@ -1057,14 +590,13 @@ impl WhirBlockPlan {
     /// `Blake3Std` (the joint leaf from its prefix's midstate), carry every
     /// root as two words, and take the lean tables' compressions. The
     /// prepared roots are committed under `Blake3Whir` on the host, or are
-    /// the prover's own (`prepared_roots`, as [`Self::derive_with`]).
+    /// the prover's own (`prepared_roots`).
     ///
     /// Programs only: what proves or verifies them, and whether a process may,
     /// is the caller's (a base-only process still refuses recursion at its
     /// own entry points). `num_leaves` is required: the leaf heights the
     /// partition otherwise bounds are Poseidon1's. For the same reason no
-    /// group is refused for its cost: [`LEAF_P1_CAP`] bounds a Poseidon1
-    /// leaf's socket rows, and a BLAKE3 leaf's compressions are the lean
+    /// group is refused for its cost: a BLAKE3 leaf's compressions are the lean
     /// tables' rows, which the block prover cuts into chunks of its own.
     pub fn derive_blake3(
         elf_bytes: &[u8],
@@ -1141,8 +673,7 @@ impl WhirBlockPlan {
             proof_options,
             format,
             statement,
-            Some(num_leaves),
-            BLOCK_FAN_IN,
+            num_leaves,
             prepared_roots,
             usize::MAX,
             measure,
@@ -1155,8 +686,7 @@ impl WhirBlockPlan {
     /// The derivation's body once the base and the wrap hash are settled.
     /// Its split by part is left for [`take_plan_split`] on this thread. Each
     /// group's chip rows are measured by emission ([`chip_loads_by_emission`])
-    /// when the leaf count is free (the partition reads them) or `measure`
-    /// asks; under a fixed count without it they are not, and
+    /// when `measure` asks. Otherwise,
     /// [`Self::chip_loads`] is empty: nothing else reads them, and the
     /// programs are emitted the same either way.
     #[allow(clippy::too_many_arguments)]
@@ -1165,8 +695,7 @@ impl WhirBlockPlan {
         proof_options: &crate::ProofOptions,
         format: &BlockFormat,
         statement: BlockStatement<'_>,
-        num_leaves: Option<usize>,
-        fan_in: usize,
+        num_leaves: usize,
         prepared_roots: PreparedRootsFrom<'_>,
         leaf_cap: usize,
         measure: bool,
@@ -1448,12 +977,9 @@ impl WhirBlockPlan {
             front: ChipRows::default(),
             partition,
             commit_labels: None,
-            leaf_bound: None,
             leaf_query: format.leaf_query,
             memory: format.memory,
             share_inverse,
-            one_top: format.leaf_scale == LeafScale::DoubledOneTop,
-            fan_in,
             id,
             local,
         };
@@ -1490,50 +1016,20 @@ impl WhirBlockPlan {
             }
         }
         lap(4);
-        // Every chip's rows by group, emitted; the partition bounds them all,
-        // at the format's leaf scale (a fixed leaf count, the tests', bounds
-        // none, and reads them only when `measure` asks).
-        if measure || num_leaves.is_none() {
+        // Measure each group's emitted rows when the caller asks.
+        if measure {
             #[cfg(test)]
             PLAN_PROBES_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             (plan.loads, plan.front) = chip_loads_by_emission(&plan)?;
         }
         lap(5);
         LAST_PLAN_SPLIT.with(|c| c.set(Some(split)));
-        plan.partition = match num_leaves {
-            None => {
-                let heights = ChipRows {
-                    hash: leaf_cap,
-                    ..P1_LEAF_HEIGHTS
-                };
-                let doubled = ChipRows {
-                    hash: (2 * leaf_cap).min(LEAF_P1_CAP_2X),
-                    ..P1_LEAF_HEIGHTS_2X
-                };
-                let (partition, bound) = scaled_leaf_partition(
-                    &plan.loads,
-                    plan.front,
-                    format.leaf_scale,
-                    heights,
-                    doubled,
-                )?;
-                plan.leaf_bound = Some(bound);
-                partition
-            }
-            Some(_) => leaf_partition(&plan.costs, num_leaves, leaf_cap)?,
-        };
+        plan.partition = leaf_partition(&plan.costs, num_leaves, leaf_cap)?;
         Ok(plan)
     }
 
     pub fn partition(&self) -> &BlockPartition {
         &self.partition
-    }
-
-    /// What the partition held its leaves under — the leaf count at the
-    /// single heights and the heights every leaf is under — or `None` under a
-    /// fixed leaf count, which bounds no chip.
-    pub fn leaf_bound(&self) -> Option<LeafBound> {
-        self.leaf_bound
     }
 
     /// Each group's in-guest cost, in socket rows.
@@ -2164,218 +1660,7 @@ impl WhirBlockPlan {
                 marks.arena_ends, program.arena_schema.lens
             ));
         }
-        // The partition held this leaf's planned rows (the front plus its
-        // groups') under the heights; the emitted rows are held there too, so
-        // the bound on every leaf chip holds by construction, not only by the
-        // rows' additivity (checked by the census instruments).
-        if let Some(bound) = self.leaf_bound {
-            let rows = ChipRows::of(&program);
-            if !rows.under(bound.heights) {
-                return Err(format!(
-                    "leaf {k} emits {rows:?}, past the heights its partition holds it under, {:?}",
-                    bound.heights
-                ));
-            }
-        }
         Ok((program, marks.arena_ends))
-    }
-
-    /// The plan with every leaf held under `heights` instead of its
-    /// partition's: a test's tightened bound, to show the emitted rows are
-    /// checked against it ([`Self::leaf_program`]).
-    #[cfg(test)]
-    pub(crate) fn with_leaf_heights(mut self, heights: ChipRows) -> Self {
-        self.leaf_bound = self.leaf_bound.map(|bound| LeafBound { heights, ..bound });
-        self
-    }
-
-    /// The node over `children`, the top when `top`, emitted and validated:
-    /// its legs replay the children under the block's proof family
-    /// ([`crate::hash_pin::BlockFamily`]).
-    pub fn node_program(
-        &self,
-        children: &[&DerivedChild],
-        top: bool,
-    ) -> Result<LfmProgram, String> {
-        self.node_program_under::<crate::hash_pin::BlockFamily>(children, top)
-    }
-
-    /// [`Self::node_program`] for children proved under the family `Fam`: the
-    /// node's legs replay them under `Fam`'s wrap hash (its hash rows on
-    /// `Fam`'s socket). The children's shapes carry their own trees and tag
-    /// (`DerivedChild::from_artifacts_under::<Fam>`).
-    pub(crate) fn node_program_under<Fam: crate::hash_pin::ProofFamily>(
-        &self,
-        children: &[&DerivedChild],
-        top: bool,
-    ) -> Result<LfmProgram, String> {
-        let shapes: Vec<_> = children.iter().map(|c| c.shape()).collect();
-        let mut b = LfmBuilder::new().with_wrap_hash(Fam::WRAP);
-        super::block_node::emit_block_node(
-            &mut b,
-            &BlockNodeInputs {
-                children: &shapes,
-                layout: self.child_layout(),
-                top,
-            },
-        );
-        let program = finish(b)?;
-        // A node wider than the plan's fan-in (one top over every leaf) is held
-        // to the LFM proofs' bits bound on its socket and bit-dec rows.
-        if children.len() > self.fan_in {
-            let rows = ChipRows::of(&program);
-            if rows.hash > ONE_TOP_SOCKET_ROWS || rows.bitdec > ONE_TOP_SOCKET_ROWS {
-                return Err(format!(
-                    "a node over {} children emits {} socket and {} bit-dec rows — at most {ONE_TOP_SOCKET_ROWS}",
-                    children.len(),
-                    rows.hash,
-                    rows.bitdec
-                ));
-            }
-        }
-        Ok(program)
-    }
-
-    /// The levels above the leaves: the plan's fan-in, leftovers in arity-1
-    /// nodes, the last level's single node the top. A one-leaf block still gets
-    /// a top node: the bus closes there. Under [`LeafScale::DoubledOneTop`], at
-    /// most [`ONE_TOP_MAX_LEAVES`] leaves go under one top.
-    pub fn levels(&self) -> Vec<super::per_table_aggregator::Level> {
-        use super::per_table_aggregator::{Level, tree_shape};
-        let leaves = self.partition.num_leaves();
-        if self.one_top && leaves <= ONE_TOP_MAX_LEAVES {
-            return vec![Level {
-                arities: vec![leaves.max(1)],
-            }];
-        }
-        let mut shape = tree_shape(leaves, self.fan_in);
-        if shape.is_empty() {
-            shape.push(Level { arities: vec![1] });
-        }
-        shape
-    }
-
-    /// Every program of the tree with its artifacts and derived shape, with no
-    /// proof: every leaf emitted (in parallel) and its artifacts built, each
-    /// node emitted over its children's derived shapes, level by level, under
-    /// the tree's options.
-    pub fn programs(&self, wrap_opts: &crate::ProofOptions) -> Result<TreePrograms, String> {
-        let words = self.child_layout().total();
-        let build = |program: LfmProgram| -> Result<TreeProgram, String> {
-            let artifacts = artifacts_of(&program, wrap_opts);
-            let derived = derived_of(&artifacts, wrap_opts, words)?;
-            Ok(TreeProgram {
-                program,
-                artifacts,
-                derived,
-            })
-        };
-        let leaf = |k: usize| build(self.leaf_program(k)?);
-        #[cfg(feature = "parallel")]
-        let first: Vec<TreeProgram> = {
-            use rayon::prelude::*;
-            (0..self.partition.num_leaves())
-                .into_par_iter()
-                .map(leaf)
-                .collect::<Result<_, String>>()?
-        };
-        #[cfg(not(feature = "parallel"))]
-        let first: Vec<TreeProgram> = (0..self.partition.num_leaves())
-            .map(leaf)
-            .collect::<Result<_, String>>()?;
-        let mut levels = vec![first];
-        let shape = self.levels();
-        for (lv, arities) in shape.iter().enumerate() {
-            let top = lv + 1 == shape.len();
-            let below = levels.last().expect("the leaves");
-            let mut at = 0usize;
-            let mut next = Vec::with_capacity(arities.arities.len());
-            for &a in &arities.arities {
-                let kids = below
-                    .get(at..at + a)
-                    .ok_or_else(|| format!("level {}: arities overrun the children", lv + 1))?;
-                let derived: Vec<&DerivedChild> = kids.iter().map(|k| &k.derived).collect();
-                next.push(build(self.node_program(&derived, top)?)?);
-                at += a;
-            }
-            if at != below.len() {
-                return Err(format!("level {}: arities leave children over", lv + 1));
-            }
-            levels.push(next);
-        }
-        match levels.last().map(Vec::len) {
-            Some(1) => Ok(TreePrograms { levels }),
-            other => Err(format!("the tree closes to {other:?} nodes")),
-        }
-    }
-
-    /// The top program's artifacts, with no proof: [`Self::derive_top_in`]
-    /// with the leaves built in windows of `LAMBDA_VM_BLOCK_DERIVE_BUILDS`
-    /// ([`derive_builds_bound`]).
-    pub fn derive_top(&self, wrap_opts: &crate::ProofOptions) -> Result<LfmArtifacts, String> {
-        self.derive_top_in(wrap_opts, derive_builds_bound()?)
-    }
-
-    /// The top program's artifacts, derived as a verifier needs them: the
-    /// programs of [`Self::programs`], built in the same order, but each leaf
-    /// and node keeps only its child's shape ([`DerivedChild`], what the node
-    /// above is emitted over): its program and artifacts are dropped as soon
-    /// as that shape is derived, and only the top's artifacts are kept. The
-    /// leaves are built in windows of `window` (the whole level at once when
-    /// `None`), each window in parallel; the nodes one at a time. Holding
-    /// every level ([`Self::programs`]) took the p90 block's verifier to
-    /// 41.17 GiB live (RYZEN 071, I-MEMFIT §6.24). Scheduling and retention
-    /// only: every artifact is a pure function of its program and the
-    /// options, so the top is [`Self::programs`]' top.
-    pub fn derive_top_in(
-        &self,
-        wrap_opts: &crate::ProofOptions,
-        window: Option<usize>,
-    ) -> Result<LfmArtifacts, String> {
-        let words = self.child_layout().total();
-        let derive = |program: LfmProgram| -> Result<DerivedChild, String> {
-            let artifacts = artifacts_of(&program, wrap_opts);
-            derived_of(&artifacts, wrap_opts, words)
-        };
-        let leaves: Vec<usize> = (0..self.partition.num_leaves()).collect();
-        let mut below = map_in_windows(&leaves, window, |&k| derive(self.leaf_program(k)?))?;
-        let shape = self.levels();
-        for (lv, arities) in shape.iter().enumerate() {
-            let top = lv + 1 == shape.len();
-            let mut at = 0usize;
-            let mut next = Vec::with_capacity(arities.arities.len());
-            for &a in &arities.arities {
-                let kids: Vec<&DerivedChild> = below
-                    .get(at..at + a)
-                    .ok_or_else(|| format!("level {}: arities overrun the children", lv + 1))?
-                    .iter()
-                    .collect();
-                let program = self.node_program(&kids, top)?;
-                if top {
-                    if arities.arities.len() != 1 {
-                        return Err(format!(
-                            "the tree closes to {:?} nodes",
-                            Some(arities.arities.len())
-                        ));
-                    }
-                    let artifacts = artifacts_of(&program, wrap_opts);
-                    // The top's shape too, as [`Self::programs`] derives it: the
-                    // same refusals.
-                    derived_of(&artifacts, wrap_opts, words)?;
-                    if at + a != below.len() {
-                        return Err(format!("level {}: arities leave children over", lv + 1));
-                    }
-                    return Ok(artifacts);
-                }
-                next.push(derive(program)?);
-                at += a;
-            }
-            if at != below.len() {
-                return Err(format!("level {}: arities leave children over", lv + 1));
-            }
-            below = next;
-        }
-        Err("no top".to_string())
     }
 
     /// The range assignment is a statement input to the cluster levels: the
@@ -2387,7 +1672,6 @@ impl WhirBlockPlan {
     ) -> Result<Self, String> {
         self.partition = map.partition(self.groups.len())?;
         self.commit_labels = Some(range_labels(Some(map), self.groups.len())?);
-        self.leaf_bound = None;
         Ok(self)
     }
 
@@ -2408,14 +1692,11 @@ impl WhirBlockPlan {
         self
     }
 
-    /// Replace the partition — another tree, test-only: what a prover may emit
-    /// leaves over, refused at the final check. The derived partition's leaf
-    /// bound goes with it: the replacement's leaves are held under none.
-    #[cfg(test)]
+    /// Replace the range partition for a verifier refusal test.
+    #[cfg(all(test, feature = "test-security"))]
     pub(crate) fn with_partition(mut self, partition: BlockPartition) -> Self {
         assert_eq!(partition.num_units(), self.groups.len());
         self.partition = partition;
-        self.leaf_bound = None;
         self
     }
 
@@ -2516,83 +1797,6 @@ pub fn id_words(id: &[u8; 32]) -> [LfmWord; 2] {
     ]
 }
 
-/// `LAMBDA_VM_BLOCK_DERIVE_BUILDS=<n>`: the block verifier builds a tree's
-/// leaves in windows of `n` ([`WhirBlockPlan::derive_top`]), each window in
-/// parallel; unset, the whole level is one window: #1013's knob of the same
-/// name, on the WHIR tree. Scheduling only: every
-/// artifact is a pure function of its program and the options, so the derived
-/// top does not depend on it. A value that is not a positive integer is an
-/// error.
-pub fn derive_builds_bound() -> Result<Option<usize>, String> {
-    parse_derive_builds(std::env::var(DERIVE_BUILDS_ENV).ok().as_deref())
-}
-
-/// [`derive_builds_bound`]'s knob.
-pub const DERIVE_BUILDS_ENV: &str = "LAMBDA_VM_BLOCK_DERIVE_BUILDS";
-
-/// A value of [`DERIVE_BUILDS_ENV`]: unset or empty is the whole level.
-pub fn parse_derive_builds(value: Option<&str>) -> Result<Option<usize>, String> {
-    match value.map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(v) => v
-            .parse::<usize>()
-            .ok()
-            .filter(|&n| n >= 1)
-            .map(Some)
-            .ok_or_else(|| format!("{DERIVE_BUILDS_ENV} must be a positive integer, got `{v}`")),
-    }
-}
-
-/// `f` over `items` in order, in windows of `window` (all of them at once when
-/// `None`), each window in parallel where there is a pool; the first error
-/// stops it. At most `window` items are in `f` at once.
-pub(crate) fn map_in_windows<T: Sync, R: Send>(
-    items: &[T],
-    window: Option<usize>,
-    f: impl Fn(&T) -> Result<R, String> + Sync + Send,
-) -> Result<Vec<R>, String> {
-    let mut done = Vec::with_capacity(items.len());
-    for part in items.chunks(window.unwrap_or(items.len()).max(1)) {
-        #[cfg(feature = "parallel")]
-        {
-            use rayon::prelude::*;
-            done.extend(
-                part.par_iter()
-                    .map(&f)
-                    .collect::<Result<Vec<_>, String>>()?,
-            );
-        }
-        #[cfg(not(feature = "parallel"))]
-        done.extend(part.iter().map(&f).collect::<Result<Vec<_>, String>>()?);
-    }
-    Ok(done)
-}
-
-/// A tree program's artifacts, committed under the block's proof family
-/// ([`crate::hash_pin::BlockFamily`]'s STARK configuration) and the socket
-/// its hash rows run on — the width-16 socket's for a program with `Hash16`
-/// rows ([`LfmProgram::hasher`]).
-pub fn artifacts_of(program: &LfmProgram, wrap_opts: &crate::ProofOptions) -> LfmArtifacts {
-    super::program_census::build_artifacts_counted_under::<BlockStark>(
-        program,
-        wrap_opts,
-        program.hasher(<crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::SOCKET),
-    )
-}
-
-/// The block family's LFM commitment configuration.
-type BlockStark = <crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::Stark;
-
-/// A tree program's shape as its parent's emitter reads it: [`artifacts`]
-/// proved under the block's proof family.
-pub(crate) fn derived_of(
-    artifacts: &LfmArtifacts,
-    wrap_opts: &crate::ProofOptions,
-    words: usize,
-) -> Result<DerivedChild, String> {
-    DerivedChild::from_artifacts_under::<crate::hash_pin::BlockFamily>(artifacts, wrap_opts, words)
-}
-
 fn finish(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish_leaf(b, Clock::default())
 }
@@ -2619,8 +1823,7 @@ fn finish_leaf_program(b: LfmBuilder, clock: Clock, validate: bool) -> Result<Lf
     Ok(program)
 }
 
-/// A tree program's builder compiled and validated, as every program of the
-/// tree is ([`super::compress`]'s C1 too).
+/// Compile and validate a recursion program.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn finish_program(b: LfmBuilder) -> Result<LfmProgram, String> {
     finish(b)
@@ -2647,94 +1850,8 @@ pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
             .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
 }
 
-/// ★ The no-epoch WHIR block's verifier over its tree's top proof: derive the
-/// plan and the top program from the trusted ELF and the statement, verify
-/// `top` against that program, and check it claims the block.
-///
-/// Every preset is pinned here as a constant, none is a caller's or the
-/// environment's ([`pinned_verifier_presets`]): the block format
-/// ([`BlockFormat::pinned`]: [`crate::zf_format::ZfFormat::DEFAULT`]'s WHIR
-/// format, the default leaf scale, the lean leaf check, whose base is the
-/// block family's, `hash_pin::BLOCK_BASE`, never read from the proof), the
-/// base's proof options and the tree's options under that format
-/// ([`super::proof::block_base_options_under`],
-/// [`super::proof::aggregation_wrap_options_under`]), the leaves' share form
-/// (`p · (1/q)`), the plan's leaf rule at the format's leaf scale and its
-/// fan-in ([`BLOCK_FAN_IN`]). A caller, or an environment, that could set
-/// weaker ones would choose the programs the top is checked against and the
-/// security it is checked at.
-pub fn verify_block_tree(
-    elf_bytes: &[u8],
-    statement: BlockStatement<'_>,
-    top: &super::proof::LfmProof,
-) -> Result<(), String> {
-    verify_block_tree_grouped(elf_bytes, statement, top, BlockFormat::pinned().group)
-}
-
-/// [`verify_block_tree`] for a block whose groups' stacked polynomials were
-/// opened per `group` ([`BlockFormat::pinned_with`]): the one format choice a
-/// caller makes, and the verifier's constant — the prover's must match, the
-/// statement binds it, and nothing reads it from the proof. Every other preset
-/// is [`verify_block_tree`]'s.
-pub fn verify_block_tree_grouped(
-    elf_bytes: &[u8],
-    statement: BlockStatement<'_>,
-    top: &super::proof::LfmProof,
-    group: GroupFold,
-) -> Result<(), String> {
-    verify_block_tree_as(elf_bytes, statement, top, &pinned_verifier_presets(group))
-}
-
-/// [`verify_block_tree`] at the pinned format with the caller's NAMED choices:
-/// its group opening, its WHIR blowup, its round-0 leaf order, its round-0
-/// trees, its leaf scale, its leaves' query check, its GKR packing, its
-/// memory format and its page runs (`verify-block --group / --blowup /
-/// --leaves / --trees / --leaf-double-from / --leaf-query / --argue-pack /
-/// --memory / --page-run`), every other preset pinned as before
-/// (the folds, stack, grind and caps are [`crate::zf_format::ZfFormat::DEFAULT`]'s,
-/// never the environment's). All nine are the verifier's constants; the proof
-/// carries none of them. A caller cannot hand in a format of its own:
-/// `verify_block_tree_as` is crate-internal. The coset order is refused by name
-/// under a base whose trees do not take it, and one tree a run under the
-/// natural order.
-///
-/// The memory format chooses the block's AIR set, its statement's words (a
-/// fused or a word statement absorbs its format word and its tables' counts)
-/// and so every leaf program and the block's identity; the frame refuses a
-/// statement that states another format's tables. A word-format block's
-/// counts ride in its statement and are checked there: the format itself is
-/// never read from the statement.
-#[allow(clippy::too_many_arguments)]
-pub fn verify_block_tree_at(
-    elf_bytes: &[u8],
-    statement: BlockStatement<'_>,
-    top: &super::proof::LfmProof,
-    group: GroupFold,
-    blowup: crate::zf_format::WhirBlowup,
-    leaves: multilinear::whir_chain::LeafOrder,
-    trees: multilinear::whir_chain::Round0Trees,
-    leaf_scale: LeafScale,
-    leaf_query: LeafQuery,
-    pack: multilinear::whir_chain::GkrPack,
-    memory: crate::tables::fused_memory::MemoryFormat,
-    page_run_log2: u8,
-) -> Result<(), String> {
-    let presets = verifier_presets_at(
-        group,
-        blowup,
-        leaves,
-        trees,
-        leaf_scale,
-        leaf_query,
-        pack,
-        memory,
-        page_run_log2,
-    )?;
-    verify_block_tree_as(elf_bytes, statement, top, &presets)
-}
-
-/// [`verify_block_tree_at`]'s presets: [`BlockFormat::pinned_with`] `group`
-/// with the nine named choices set (the GKR packing through
+/// The levels verifier's presets: [`BlockFormat::pinned_with`] `group`
+/// with the named choices set (the GKR packing through
 /// [`BlockFormat::with_pack`], the memory format through
 /// [`BlockFormat::with_memory`], the page runs through
 /// [`BlockFormat::with_page_run`]), the coset order refused under a base whose
@@ -2746,7 +1863,6 @@ pub(crate) fn verifier_presets_at(
     blowup: crate::zf_format::WhirBlowup,
     leaves: multilinear::whir_chain::LeafOrder,
     trees: multilinear::whir_chain::Round0Trees,
-    leaf_scale: LeafScale,
     leaf_query: LeafQuery,
     pack: multilinear::whir_chain::GkrPack,
     memory: crate::tables::fused_memory::MemoryFormat,
@@ -2759,7 +1875,6 @@ pub(crate) fn verifier_presets_at(
     format.zf.whir_blowup = blowup.factor();
     format.zf.whir_leaves = leaves;
     format.zf.whir_trees = trees;
-    format.leaf_scale = leaf_scale;
     format.leaf_query = leaf_query;
     format.zf.check_leaves()?;
     format.zf.check_trees()?;
@@ -2771,8 +1886,11 @@ pub(crate) fn verifier_presets_at(
 /// tree's proof options under its WHIR format, and the leaves' share form.
 pub(crate) struct VerifierPresets {
     pub(crate) format: BlockFormat,
+    #[cfg(test)]
     pub(crate) base_options: crate::ProofOptions,
+    #[cfg(test)]
     pub(crate) wrap_options: crate::ProofOptions,
+    #[cfg(test)]
     pub(crate) share_inverse: bool,
 }
 
@@ -2781,124 +1899,24 @@ pub(crate) struct VerifierPresets {
 /// (never `LFM_WHIR_SHARE_INVERSE`).
 pub(crate) fn verifier_presets(format: BlockFormat) -> VerifierPresets {
     VerifierPresets {
+        #[cfg(test)]
         base_options: super::proof::block_base_options_under(&format.zf),
+        #[cfg(test)]
         wrap_options: super::proof::aggregation_wrap_options_under(&format.zf),
+        #[cfg(test)]
         share_inverse: true,
         format,
     }
 }
 
-/// [`verify_block_tree_grouped`]'s presets: [`BlockFormat::pinned_with`]
-/// `group`.
+/// The pinned presets with the given group opening.
+#[cfg(test)]
 pub(crate) fn pinned_verifier_presets(group: GroupFold) -> VerifierPresets {
     verifier_presets(BlockFormat::pinned_with(group))
 }
 
-/// [`verify_block_tree`] under `presets` of the crate's choosing.
-/// Crate-internal: a public caller who could pass any format would choose the
-/// programs the top is checked against ([`verify_block_tree`]); the public
-/// entry points build the pinned presets from named choices.
-pub(crate) fn verify_block_tree_as(
-    elf_bytes: &[u8],
-    statement: BlockStatement<'_>,
-    top: &super::proof::LfmProof,
-    presets: &VerifierPresets,
-) -> Result<(), String> {
-    let plan = verifier_plan(elf_bytes, statement, presets)?;
-    verify_top_of(&plan, &presets.wrap_options, top)
-}
-
-/// [`verify_block_tree`] under presets of the caller's: the fixture formats,
-/// leaf counts and fan-ins the tests run at. Test-only.
+/// Derive the closed level plan under the verifier's fixed settings.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_block_tree_under(
-    elf_bytes: &[u8],
-    proof_options: &crate::ProofOptions,
-    format: &BlockFormat,
-    statement: BlockStatement<'_>,
-    num_leaves: Option<usize>,
-    fan_in: usize,
-    wrap_opts: &crate::ProofOptions,
-    top: &super::proof::LfmProof,
-) -> Result<(), String> {
-    verify_block_tree_with(
-        elf_bytes,
-        proof_options,
-        format,
-        statement,
-        num_leaves,
-        fan_in,
-        wrap_opts,
-        top,
-        LEAF_P1_CAP,
-        share_inverse(),
-    )
-}
-
-/// [`verify_block_tree_under`] with the leaves partitioned by the rule under a
-/// leaf cap of `leaf_cap` socket rows ([`WhirBlockPlan::derive_capped`]): a
-/// small block spans several leaves only under a cap far below
-/// [`LEAF_P1_CAP`]. Test-only.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_block_tree_capped(
-    elf_bytes: &[u8],
-    proof_options: &crate::ProofOptions,
-    format: &BlockFormat,
-    statement: BlockStatement<'_>,
-    fan_in: usize,
-    wrap_opts: &crate::ProofOptions,
-    top: &super::proof::LfmProof,
-    leaf_cap: usize,
-) -> Result<(), String> {
-    verify_block_tree_with(
-        elf_bytes,
-        proof_options,
-        format,
-        statement,
-        None,
-        fan_in,
-        wrap_opts,
-        top,
-        leaf_cap,
-        share_inverse(),
-    )
-}
-
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn verify_block_tree_with(
-    elf_bytes: &[u8],
-    proof_options: &crate::ProofOptions,
-    format: &BlockFormat,
-    statement: BlockStatement<'_>,
-    num_leaves: Option<usize>,
-    fan_in: usize,
-    wrap_opts: &crate::ProofOptions,
-    top: &super::proof::LfmProof,
-    leaf_cap: usize,
-    share_inverse: bool,
-) -> Result<(), String> {
-    let plan = WhirBlockPlan::derive_full(
-        elf_bytes,
-        proof_options,
-        format,
-        statement,
-        num_leaves,
-        fan_in,
-        None,
-        leaf_cap,
-        true,
-        share_inverse,
-        None,
-    )?;
-    verify_top_of(&plan, wrap_opts, top)
-}
-
-/// The plan the public verifiers derive for `statement` under `presets`: the
-/// one whose top program and block id a top proof is checked against
-/// ([`verify_block_tree_as`]).
 pub(crate) fn verifier_plan(
     elf_bytes: &[u8],
     statement: BlockStatement<'_>,
@@ -2909,36 +1927,12 @@ pub(crate) fn verifier_plan(
         &presets.base_options,
         &presets.format,
         statement,
+        1,
         None,
-        BLOCK_FAN_IN,
-        None,
-        LEAF_P1_CAP,
         true,
         presets.share_inverse,
         None,
     )
-}
-
-/// `top` verified against `plan`'s derived top program under `wrap_opts`, and
-/// claiming `plan`'s block.
-fn verify_top_of(
-    plan: &WhirBlockPlan,
-    wrap_opts: &crate::ProofOptions,
-    top: &super::proof::LfmProof,
-) -> Result<(), String> {
-    let artifacts = plan.derive_top(wrap_opts)?;
-    if !super::proof::verify_against_artifacts_under::<crate::hash_pin::BlockFamily>(
-        &artifacts,
-        &top.proof,
-        &top.public_words,
-        wrap_opts,
-    ) {
-        return Err("the top proof does not verify against the derived top program".to_string());
-    }
-    if !top_claims(plan, &top.public_words) {
-        return Err("the top proof does not claim this block".to_string());
-    }
-    Ok(())
 }
 
 // ================================ the leaf ================================

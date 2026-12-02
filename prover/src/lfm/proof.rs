@@ -608,15 +608,9 @@ impl LfmFilled {
 
     /// The filled traces, for a caller that warms their domains before the
     /// prove ([`super::domain_warm`]).
+    #[cfg(test)]
     pub(crate) fn traces(&self) -> &LfmTraces {
         &self.traces
-    }
-
-    /// The filled traces, for the first prove's warm-up, which pairs them with
-    /// an AIR set as the prove does ([`super::first_prove_warm`]).
-    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-    pub(crate) fn traces_mut(&mut self) -> &mut LfmTraces {
-        &mut self.traces
     }
 
     /// The traces, the published words, the hasher they were filled for, and
@@ -684,7 +678,7 @@ impl LfmFilled {
     /// against `artifacts`, which must be built for the hasher they were
     /// filled with — a mismatch is refused ([`LfmProveError::HasherMismatch`])
     /// before anything reaches the card. A caller that fills before its
-    /// artifacts exist (the W3 tree's leaves and nodes) can name the wrong
+    /// artifacts exist can name the wrong
     /// hasher; the proof it would get names a permutation its traces do not
     /// use.
     pub(crate) fn prove(
@@ -733,11 +727,7 @@ impl LfmFilled {
         }
         // The domains and twiddles this proof's tables need, built before it
         // takes the card rather than under it ([`super::domain_warm`]).
-        let built = super::domain_warm::warm(&traces, options);
-        #[cfg(feature = "parallel")]
-        super::whir_block_tree::hop_stamp(|| format!("prove domains built {built}"));
-        #[cfg(not(feature = "parallel"))]
-        let _ = built;
+        super::domain_warm::warm(&traces, options);
         let t = Instant::now();
         let waited_before = super::device_permit::waited_secs();
         let proof = prove_traces_under::<Fam>(
@@ -845,7 +835,6 @@ pub(crate) fn prove_traces_under<Fam: ProofFamily>(
         .merge
         .check(&artifacts.log_heights)
         .map_err(ProvingError::WrongParameter)?;
-    let prep = Instant::now();
     traces
         .merge_to(&artifacts.merge.plan())
         .map_err(ProvingError::WrongParameter)?;
@@ -858,7 +847,6 @@ pub(crate) fn prove_traces_under<Fam: ProofFamily>(
     // point of the lever.
     let airs = lfm_airs(artifacts, options, hasher)?;
     warm_before_hold(&airs, traces);
-    super::first_prove_warm::note_prep(prep.elapsed().as_secs_f64());
     // ⛔ The permit is taken only now: the AIR set and the warm-up above are
     // host work that must not hold the card.
     let _card = super::device_permit::hold_labeled("multi_prove");

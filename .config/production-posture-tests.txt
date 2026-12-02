@@ -29,8 +29,6 @@ lfm::whir_block::words_tests::the_word_and_fused_leaves_are_pinned
 lfm::whir_block::words_tests::a_local_leaf_is_pinned_without_a_proof
 lfm::whir_block::words_tests::a_blake3_local_leaf_is_pinned_without_a_proof
 lfm::whir_block::words_tests::the_pinned_blake3_local_leaf_is_pinned_without_a_proof
-lfm::whir_p1_census_tests::the_p1_leaves_stay_under_their_heights_on_the_median_mix
-lfm::whir_p1_census_tests::the_median_mix_leaves_are_pinned_under_each_query_check
 lfm::wlfm_pin_print::the_default_wlfm_program_id_is_unmoved
 zf_format::tests::the_grind_opt_out_is_the_production_config_before_p2
 zf_format::tests::the_query_count_charges_the_tallest_stacked_polynomial

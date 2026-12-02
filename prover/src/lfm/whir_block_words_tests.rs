@@ -37,9 +37,7 @@ use super::super::whir_epoch::{emit_preprocessed_leg, preprocessed_targets};
 use super::super::whir_table::TableVerdictWires;
 use super::super::word::ext_word;
 use super::route_faults::{self, Fault};
-use super::{
-    DECODE_NAME, DynAir, KECCAK_RC_NAME, LeafScale, REGISTER_NAME, Route, Shapes, WhirBlockPlan,
-};
+use super::{DECODE_NAME, DynAir, KECCAK_RC_NAME, REGISTER_NAME, Route, Shapes, WhirBlockPlan};
 use super::{check_route_columns, page_columns, preprocessed_plan};
 
 /// A fixed-seed xorshift, so a failure names one reproducible value.
@@ -447,16 +445,15 @@ type Mix<'a> = &'a [(&'a str, &'a [(usize, usize)])];
 const RUNTIME_PAGE_BASE: u64 = 0x4000_0000;
 
 /// The block format these plans take: the production one over the Poseidon1
-/// base (the tree's), `memory`'s loads and stores, at `leaf_scale`, its pages
+/// base (the tree's), `memory`'s loads and stores, and its pages
 /// one table a page (the page-run tests name their runs).
-fn p1_format(memory: MemoryFormat, leaf_scale: LeafScale) -> BlockFormat {
+fn p1_format(memory: MemoryFormat) -> BlockFormat {
     let production = BlockFormat::production();
     BlockFormat {
         zf: production
             .zf
             .with_base(stark::proof::options::BaseFormat::P1_WHIR),
         memory,
-        leaf_scale,
         page_run_log2: 0,
         ..production
     }
@@ -723,6 +720,18 @@ const SMALL_WORDS: Mix<'static> = &[
     ("MEMW_W", &[(1 << 9, 1)]),
 ];
 
+const SMALL_SPLIT: Mix<'static> = &[
+    ("CPU", &[(1 << 12, 2)]),
+    ("LT", &[(1 << 10, 1)]),
+    ("BRANCH", &[(1 << 9, 1)]),
+    ("MEMW_R", &[(1 << 10, 1)]),
+    ("COPY", &[(1 << 8, 1)]),
+    ("LOAD", &[(1 << 11, 1)]),
+    ("STORE", &[(1 << 10, 1)]),
+    ("MEMW_A", &[(1 << 11, 1)]),
+    ("MEMW", &[(1 << 9, 1)]),
+];
+
 fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
@@ -737,7 +746,7 @@ fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
 /// planned as a split one.
 #[test]
 fn a_word_plan_derives_and_every_leaf_emits() {
-    let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let words = p1_format(MemoryFormat::Words);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let names: Vec<String> = plan
         .frame
@@ -779,15 +788,9 @@ fn a_word_plan_derives_and_every_leaf_emits() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     for other in [MemoryFormat::Split, MemoryFormat::Fused] {
-        let refused = WhirBlockPlan::derive(
-            elf,
-            &opts,
-            &p1_format(other, LeafScale::DoubledOneTop),
-            owned.view(),
-            None,
-        )
-        .err()
-        .expect("refused");
+        let refused = WhirBlockPlan::derive(elf, &opts, &p1_format(other), owned.view(), None)
+            .err()
+            .expect("refused");
         assert!(
             refused.contains("states no word table"),
             "{other:?}: {refused}"
@@ -809,7 +812,7 @@ fn emit_leaves(plan: &WhirBlockPlan) -> Result<(), String> {
 /// assertion is a second line, not the refusal.
 #[test]
 fn every_route_mutant_refuses_the_word_leaves() {
-    let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let words = p1_format(MemoryFormat::Words);
     let plan = small_words_plan(&words).expect("the honest plan");
     emit_leaves(&plan).expect("the honest leaves");
     let leaves = |faults: &[Fault]| under(faults, || emit_leaves(&plan));
@@ -873,262 +876,6 @@ fn every_route_mutant_refuses_the_word_leaves() {
 // The leaf census under the word format
 // =============================================================================
 
-/// `rows` in tables of at most `cap` rows: full ones, then the rest padded to
-/// a power of two.
-fn runs_of(rows: usize, cap: usize) -> Vec<(usize, usize)> {
-    let mut runs = vec![(cap, rows / cap)];
-    if !rows.is_multiple_of(cap) {
-        runs.push(((rows % cap).next_power_of_two(), 1));
-    }
-    runs.retain(|&(_, c)| c > 0);
-    runs
-}
-
-/// A block's tables, by family: the families the word format keeps, the
-/// split format's memory tables, the word format's, and the pages.
-struct CensusMix {
-    kept: Vec<(&'static str, Vec<(usize, usize)>)>,
-    split_memory: Vec<(&'static str, Vec<(usize, usize)>)>,
-    words: Vec<(&'static str, Vec<(usize, usize)>)>,
-    pages: usize,
-}
-
-/// A family's tables of `heights` (variables), as runs.
-fn of_vars(heights: &[usize]) -> Vec<(usize, usize)> {
-    heights.iter().map(|&v| (1usize << v, 1)).collect()
-}
-
-/// ✗ A MODEL of the median and the large block (Poseidon1 base, in-row
-/// registers), never a measurement: each family's table count, and LT's,
-/// KECCAK_RND's, COPY's, KECCAK's and ECDAS's heights, are the split
-/// pipeline's on the box (`W3 GROUP TABLES`, `W3 LT HEIGHTS`, `W3 CHUNKED`
-/// lines); the other families' heights are guessed at their caps (CPU, SHIFT,
-/// the memory tables, MEMW_R at 2^21; BYTEWISE, MUL, CPU32 at 2^20; BRANCH at
-/// 2^19; EQ at 2^18; DVRM, ECREC at 2^14). The word families' rows are the
-/// word-format design's counts of the CPU's accesses (median, large), at
-/// 2^21 rows a table; MEMW_W's (the chips' word accesses) are guessed at 9 M
-/// and 18 M rows. The census prints its tables and cells beside the box's
-/// (split 403 / 12.657 G and 781 / 25.486 G; words 346 / 10.469 G and 666 /
-/// 21.043 G) so the model's error is read, not assumed.
-fn census_mix(large: bool) -> CensusMix {
-    const LT_MEDIAN: [usize; 38] = [
-        20, 20, 20, 17, 15, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 17, 15, 16, 16, 18, 19,
-        19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 18, 18, 19, 17,
-    ];
-    const LT_LARGE: [usize; 74] = [
-        20, 20, 20, 20, 20, 20, 18, 15, 15, 15, 15, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19,
-        19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 19, 18, 15, 15, 15, 15, 16, 16, 15,
-        17, 19, 19, 19, 19, 19, 19, 19, 19, 20, 20, 20, 20, 20, 20, 19, 20, 19, 19, 18, 19, 19, 18,
-        17, 17, 19, 19, 18,
-    ];
-    let k = if large { 2 } else { 1 };
-    let n = |median: usize, large_n: usize| if large { large_n } else { median };
-    let m = 1usize << 20;
-    // The word families' rows (millions): MEM_LOAD8, MEM_STORE8, MEM_LOADW,
-    // MEM_STOREW, MEM_LOAD2W, MEM_STORE2W, MEMW_W.
-    let word_rows: [f64; 7] = if large {
-        [46.42, 33.79, 13.22, 4.09, 4.74, 3.92, 18.0]
-    } else {
-        [22.72, 16.68, 6.30, 1.95, 2.31, 1.90, 9.0]
-    };
-    let words = crate::tables::word_cpu::WORD_TABLES
-        .iter()
-        .zip(word_rows)
-        .map(|(&family, rows)| (family, runs_of((rows * 1e6) as usize, 2 * m)))
-        .collect();
-    CensusMix {
-        kept: vec![
-            ("CPU", vec![(2 * m, n(58, 117))]),
-            (
-                "LT",
-                of_vars(if large { &LT_LARGE[..] } else { &LT_MEDIAN[..] }),
-            ),
-            ("KECCAK_RND", vec![(1 << 16, 33 * k)]),
-            ("SHIFT", vec![(2 * m, n(5, 9))]),
-            ("BRANCH", vec![(1 << 19, n(5, 11))]),
-            ("EQ", vec![(1 << 18, n(5, 9))]),
-            ("BYTEWISE", vec![(m, n(4, 7))]),
-            ("ECDAS", vec![(1 << 17, 2 * k)]),
-            ("MUL", vec![(m, k)]),
-            ("DVRM", vec![(1 << 14, 1)]),
-            ("MEMW_R", vec![(2 * m, k)]),
-            ("CPU32", vec![(m, 1)]),
-            ("COPY", vec![(m, 4 * k)]),
-            ("KECCAK", vec![(1 << 17, k)]),
-            ("ECREC", vec![(1 << 14, 1)]),
-        ],
-        split_memory: vec![
-            ("MEMW_A", vec![(2 * m, n(25, 51))]),
-            ("LOAD", vec![(2 * m, n(15, 31))]),
-            ("STORE", vec![(2 * m, n(10, 20))]),
-            ("MEMW", vec![(2 * m, n(5, 9))]),
-        ],
-        words,
-        pages: n(183, 351),
-    }
-}
-
-/// The mix's tables under `memory`, by the names its AIR set gives them.
-fn census_tables(
-    mix: &CensusMix,
-    memory: MemoryFormat,
-) -> Vec<(&'static str, Vec<(usize, usize)>)> {
-    let rename = |family: &'static str| match (memory, family) {
-        (MemoryFormat::Words, "COPY") => crate::tables::copy_w::NAME,
-        (MemoryFormat::Words, "KECCAK") => crate::tables::keccak_w::NAME,
-        (MemoryFormat::Words, "ECREC") => crate::tables::ecrec_w::NAME,
-        _ => family,
-    };
-    let mut tables: Vec<(&'static str, Vec<(usize, usize)>)> = mix
-        .kept
-        .iter()
-        .map(|(f, runs)| (rename(f), runs.clone()))
-        .collect();
-    let memory_tables = if memory == MemoryFormat::Words {
-        &mix.words
-    } else {
-        &mix.split_memory
-    };
-    tables.extend(memory_tables.iter().cloned());
-    tables
-}
-
-/// One census line for `plan`: its tables, cells, groups and leaves; each
-/// group's mean rows in the leaf's binding chips; and how many such groups a
-/// leaf at the plan's heights holds, chip by chip.
-fn census_line(label: &str, plan: &WhirBlockPlan) -> (usize, usize) {
-    let cells: f64 = plan
-        .frame
-        .shapes
-        .iter()
-        .map(|&(w, v)| (w as f64) * (1u64 << v) as f64)
-        .sum::<f64>()
-        / 1e9;
-    let (loads, front) = plan.chip_loads();
-    let n = loads.len();
-    let heights = plan
-        .leaf_bound()
-        .map_or(super::P1_LEAF_HEIGHTS_2X, |b| b.heights);
-    let names = super::super::whir_chain::ChipRows::NAMES;
-    let sums = loads.iter().fold([0usize; 10], |mut acc, l| {
-        for (a, r) in acc.iter_mut().zip(l.to_array()) {
-            *a += r;
-        }
-        acc
-    });
-    let room: Vec<String> = names
-        .iter()
-        .zip(sums)
-        .zip(heights.to_array())
-        .zip(front.to_array())
-        .filter(|(((_, s), h), _)| *s > 0 && *h < usize::MAX && *h > 0)
-        .map(|(((name, s), h), f)| {
-            let mean = s as f64 / n as f64;
-            format!("{name} {:.0}/group → {:.1}", mean, (h - f) as f64 / mean)
-        })
-        .collect();
-    let leaves = plan.partition().num_leaves();
-    println!(
-        "WORDS CENSUS {label}: tables {} · cells {cells:.3} G · groups {n} · leaves {leaves} \
-         ({:?}) · groups a leaf {:?} · costs Σ {} · a doubled leaf holds, by chip: {}",
-        plan.frame.shapes.len(),
-        plan.leaf_bound(),
-        plan.partition()
-            .leaves()
-            .iter()
-            .map(Vec::len)
-            .collect::<Vec<_>>(),
-        plan.costs().iter().sum::<usize>(),
-        room.join(" · ")
-    );
-    (n, leaves)
-}
-
-/// ★ The word format's leaf census (laptop instrument, `--exact`; ✗ a model,
-/// [`census_mix`]): the median and the large block's plans under the split
-/// format (the control) and the word format, at the default leaf scale (every
-/// leaf doubled, one top over at most three), each leaf emitted and held
-/// under its heights. Prints, per plan, the groups, the leaves, and how many
-/// of its groups a doubled leaf holds by each chip: the number that says
-/// whether the box's word-format group counts (29 at the median, 57–59 at
-/// the large, under a BLAKE3 base) take 2 and 3 leaves or 2 and 4.
-#[test]
-#[ignore = "laptop instrument: run alone with --exact"]
-fn words_leaf_census() {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let opts = super::super::proof::block_base_options();
-    let elf_pages = crate::tables::trace_builder::Traces::page_configs_from_elf(
-        &executor::elf::Elf::load(elf).expect("the ELF"),
-    )
-    .len();
-    for large in [false, true] {
-        let mix = census_mix(large);
-        for memory in [MemoryFormat::Split, MemoryFormat::Words] {
-            let format = p1_format(memory, LeafScale::DoubledOneTop);
-            let tables = census_tables(&mix, memory);
-            let refs: Vec<(&str, &[(usize, usize)])> = tables
-                .iter()
-                .map(|(f, runs)| (*f, runs.as_slice()))
-                .collect();
-            let owned = mix_statement(elf, &opts, &format, &refs, mix.pages - elf_pages, 0);
-            let plan = WhirBlockPlan::derive(elf, &opts, &format, owned.view(), None)
-                .expect("the plan derives");
-            let label = format!("{} {memory:?}", if large { "large" } else { "median" });
-            census_line(&label, &plan);
-            let bound = plan.leaf_bound().expect("bounded");
-            for k in 0..plan.partition().num_leaves() {
-                let rows = super::super::whir_chain::ChipRows::of(
-                    &plan.leaf_program(k).expect("the leaf emits"),
-                );
-                assert!(rows.under(bound.heights), "{label} leaf {k}: {rows:?}");
-            }
-        }
-    }
-}
-
-/// ★ The census over a REAL base proof (instrument, `--exact`): the plan of
-/// the base proof in `CENSUS_BASE_FILE` (a `prove-block-base -o` file) over
-/// the ELF in `CENSUS_ELF`, under `CENSUS_MEMORY` (`split` or `words`,
-/// default `words`) and the Poseidon1 base, at the default leaf scale; every
-/// leaf emitted and held under its heights. The box runs it on the median
-/// and the large block's word-format base proofs.
-#[test]
-#[ignore = "instrument: CENSUS_BASE_FILE and CENSUS_ELF, run alone with --exact"]
-fn words_leaf_census_of_a_base_file() {
-    let path = std::env::var("CENSUS_BASE_FILE").expect("CENSUS_BASE_FILE");
-    let elf = std::fs::read(std::env::var("CENSUS_ELF").expect("CENSUS_ELF")).expect("the ELF");
-    let memory = match std::env::var("CENSUS_MEMORY").as_deref() {
-        Ok("split") => MemoryFormat::Split,
-        Ok("fused") => MemoryFormat::Fused,
-        _ => MemoryFormat::Words,
-    };
-    let bytes = std::fs::read(&path).expect("the base proof");
-    let proof: crate::block_whir::BlockWhirProof =
-        rkyv::from_bytes::<_, rkyv::rancor::Error>(&bytes).expect(
-            "a base proof written by this build (a base proof file has no version: one written by another \
-             build reads as some other shape)",
-        );
-    let opts = super::super::proof::block_base_options();
-    let format = p1_format(memory, LeafScale::DoubledOneTop);
-    let plan = WhirBlockPlan::derive(&elf, &opts, &format, proof.statement(), None)
-        .expect("the plan derives");
-    let (groups, leaves) = census_line(&format!("{path} {memory:?}"), &plan);
-    let bound = plan.leaf_bound().expect("bounded");
-    for k in 0..leaves {
-        let rows =
-            super::super::whir_chain::ChipRows::of(&plan.leaf_program(k).expect("the leaf emits"));
-        println!("WORDS CENSUS LEAF {k}: {rows:?}");
-        assert!(rows.under(bound.heights), "leaf {k}: {rows:?}");
-    }
-    println!(
-        "WORDS CENSUS LEVELS: {:?} · {groups} groups",
-        plan.levels()
-            .into_iter()
-            .map(|l| l.arities)
-            .collect::<Vec<_>>()
-    );
-}
-
 /// ★ One statement's bytes under the three memory formats are three:
 /// the split format absorbs no format word, the fused one `MEMFUSED` and its
 /// two counts, the word one `MEMWORDS` and its seven, so the three give other
@@ -1138,7 +885,7 @@ fn words_leaf_census_of_a_base_file() {
 fn the_three_memory_formats_give_three_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let words = p1_format(MemoryFormat::Words);
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let tag = crate::block_whir::block_statement_tag(&words.zf.base);
@@ -1359,7 +1106,7 @@ use super::{LeafChecks, block_leaf_arena, id_words, leaf_program_with, out_halve
 /// The word format the box-tier tests prove and plan under: the Poseidon1
 /// base (the tree's), the default leaf scale.
 fn words_format() -> BlockFormat {
-    p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop)
+    p1_format(MemoryFormat::Words)
 }
 
 fn test_opts() -> ProofOptions {
@@ -1867,336 +1614,6 @@ fn a_moved_word_count_is_another_block() {
 // The tree's verifiers under a named memory format
 // =============================================================================
 
-use super::super::whir_block_tree::{WhirBlockTreeProof, verify_whir_block_tree_proof_at};
-
-/// A top with no proof in it: every check here stops before the top is read
-/// (the frame's refusals), so what reaches it is a statement the frame took.
-fn empty_top() -> super::super::proof::LfmProof {
-    super::super::proof::LfmProof {
-        proof: super::super::proof::LfmStarkProof {
-            multi: stark::proof::stark::MultiProof { proofs: vec![] },
-            commit_ood: vec![],
-        },
-        public_words: vec![],
-    }
-}
-
-/// The small word block's statement, packed under the verifier's pinned
-/// format with `memory`'s loads and stores (so its groups are the ones that
-/// verifier stacks).
-fn pinned_statement(memory: MemoryFormat, mix: Mix<'_>) -> OwnedBlockStatement {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = BlockFormat::pinned().with_memory(memory).with_page_run(0);
-    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    mix_statement(elf, &opts, &format, mix, 2, 1)
-}
-
-/// The file verifier at every pinned named choice and `memory`.
-fn verify_file_under(file: &WhirBlockTreeProof, memory: MemoryFormat) -> Result<(), String> {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let pinned = BlockFormat::pinned();
-    verify_whir_block_tree_proof_at(
-        elf,
-        file,
-        pinned.group,
-        crate::zf_format::WhirBlowup::Two,
-        pinned.zf.whir_leaves,
-        pinned.zf.whir_trees,
-        pinned.leaf_scale,
-        pinned.leaf_query,
-        multilinear::whir_chain::GkrPack::PRODUCTION,
-        memory,
-        0,
-    )
-}
-
-/// The verifier's plan of `owned` under the pinned named choices and
-/// `memory`: what the file verifier derives before it reads the top.
-fn verifier_plan_under(
-    owned: &OwnedBlockStatement,
-    memory: MemoryFormat,
-) -> Result<WhirBlockPlan, String> {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let pinned = BlockFormat::pinned();
-    let presets = super::verifier_presets_at(
-        pinned.group,
-        crate::zf_format::WhirBlowup::Two,
-        pinned.zf.whir_leaves,
-        pinned.zf.whir_trees,
-        pinned.leaf_scale,
-        pinned.leaf_query,
-        multilinear::whir_chain::GkrPack::PRODUCTION,
-        memory,
-        0,
-    )?;
-    super::verifier_plan(elf, owned.view(), &presets)
-}
-
-/// The small split block: SMALL_WORDS' tables with the split format's memory
-/// tables in place of the word families.
-const SMALL_SPLIT: Mix<'static> = &[
-    ("CPU", &[(1 << 12, 2)]),
-    ("LT", &[(1 << 10, 1)]),
-    ("BRANCH", &[(1 << 9, 1)]),
-    ("MEMW_R", &[(1 << 10, 1)]),
-    ("COPY", &[(1 << 8, 1)]),
-    ("LOAD", &[(1 << 11, 1)]),
-    ("STORE", &[(1 << 10, 1)]),
-    ("MEMW_A", &[(1 << 11, 1)]),
-    ("MEMW", &[(1 << 9, 1)]),
-];
-
-/// ★ At the tree's verifier: the memory format is the caller's named
-/// choice and the file's counts are read under it. A word block's file is
-/// refused under the split and the fused format by their rule (they state no
-/// word table), and its verifier plan under the word format is the prover's
-/// own plan of it (the same block identity, so a top the prover's tree claims
-/// is the one this verifier asks for); a split block's file under the word
-/// format is refused by the retired-table rule, and under the split format
-/// its plan is the pinned verifier's (`pinned_verifier_presets`), as before
-/// the named choice. Each refusal's control: its rule taken out, the file
-/// passes the frame or is refused by another rule.
-#[test]
-fn the_tree_verifier_reads_a_file_under_its_named_memory_format() {
-    let words = pinned_statement(MemoryFormat::Words, SMALL_WORDS);
-    let file = WhirBlockTreeProof::new(words.clone(), empty_top());
-    assert_eq!(file.word_memory, words.word_memory);
-    for other in [MemoryFormat::Split, MemoryFormat::Fused] {
-        let refused = verify_file_under(&file, other).expect_err("refused");
-        assert!(
-            refused.contains(&format!("the {other:?} memory format states no word table")),
-            "{other:?}: {refused}"
-        );
-        crate::block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(true));
-        let control = verify_file_under(&file, other);
-        crate::block_whir::WORD_COUNTS_UNCHECKED.with(|c| c.set(false));
-        let control = control.expect_err("refused by another rule");
-        assert!(
-            !control.contains("states no word table"),
-            "{other:?} control: {control}"
-        );
-    }
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let verifier = verifier_plan_under(&words, MemoryFormat::Words).expect("the word plan");
-    let format = BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
-    let prover = WhirBlockPlan::derive(
-        elf,
-        &crate::lfm::proof::block_base_options_under(&format.zf),
-        &format,
-        words.view(),
-        None,
-    )
-    .expect("the prover's plan");
-    assert_eq!(
-        verifier.id(),
-        prover.id(),
-        "the verifier asks for the prover's block"
-    );
-
-    let split = pinned_statement(MemoryFormat::Split, SMALL_SPLIT);
-    let split_file = WhirBlockTreeProof::new(split.clone(), empty_top());
-    assert_eq!(
-        (split_file.fused_memory, split_file.word_memory),
-        ([0, 0], [0; 7])
-    );
-    let refused = verify_file_under(&split_file, MemoryFormat::Words).expect_err("refused");
-    assert!(refused.contains("states no LOAD table"), "{refused}");
-    crate::block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(true));
-    let control = verify_file_under(&split_file, MemoryFormat::Words);
-    crate::block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(false));
-    assert!(
-        !control
-            .expect_err("refused by another rule")
-            .contains("states no LOAD table"),
-        "the retired rule's control"
-    );
-    let named = verifier_plan_under(&split, MemoryFormat::Split).expect("the split plan");
-    let pinned = super::verifier_plan(
-        elf,
-        split.view(),
-        &super::pinned_verifier_presets(BlockFormat::pinned().group),
-    )
-    .expect("the pinned plan");
-    assert_eq!(
-        named.id(),
-        pinned.id(),
-        "the named split verifier is the pinned one"
-    );
-    assert_ne!(named.id(), verifier.id());
-}
-
-/// ★ At the tree's verifier, under the word format: each of the
-/// frame's word rules refuses a file that breaks it, through the file
-/// verifier (not only the host block verifier) — a retired table stated, a
-/// chip's table the format takes no call of yet, a PAGE_W table at another
-/// height, a word table past 2^21 rows — and a word count moved from one
-/// family to another (the total kept) derives another block's identity.
-/// The two count rules' controls: the rule taken out, another refuses.
-#[test]
-fn every_word_rule_of_the_frame_refuses_the_tree_verifiers_file() {
-    let honest = pinned_statement(MemoryFormat::Words, SMALL_WORDS);
-    let honest_id = *verifier_plan_under(&honest, MemoryFormat::Words)
-        .expect("the honest plan")
-        .id();
-    let refused = |owned: &OwnedBlockStatement| {
-        verify_file_under(
-            &WhirBlockTreeProof::new(owned.clone(), empty_top()),
-            MemoryFormat::Words,
-        )
-        .expect_err("refused")
-    };
-    let mut retired = honest.clone();
-    retired.table_counts.load = 1;
-    let e = refused(&retired);
-    assert!(e.contains("states no LOAD table"), "{e}");
-    crate::block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(true));
-    let control = refused(&retired);
-    crate::block_whir::RETIRED_COUNTS_UNCHECKED.with(|c| c.set(false));
-    assert!(!control.contains("states no LOAD table"), "{control}");
-
-    let mut chip = honest.clone();
-    chip.table_counts.hint = 1;
-    let e = refused(&chip);
-    assert!(e.contains("takes no HINT call yet: no HINT table"), "{e}");
-    crate::block_whir::CHIP_COUNTS_UNCHECKED.with(|c| c.set(true));
-    let control = refused(&chip);
-    crate::block_whir::CHIP_COUNTS_UNCHECKED.with(|c| c.set(false));
-    assert!(!control.contains("takes no HINT call yet"), "{control}");
-
-    let plan = verifier_plan_under(&honest, MemoryFormat::Words).expect("the honest plan");
-    let names: Vec<String> = plan
-        .frame
-        .airs
-        .air_refs()
-        .iter()
-        .map(|a| a.name().to_string())
-        .collect();
-    let page = names
-        .iter()
-        .position(|n| n.starts_with(crate::tables::page_w::NAME_PREFIX))
-        .expect("a PAGE_W table");
-    let mut tall = honest.clone();
-    tall.table_num_vars[page] += 1;
-    let e = refused(&tall);
-    assert!(e.contains("a PAGE_W table is 2^15"), "{e}");
-    let word = names
-        .iter()
-        .position(|n| n.starts_with("MEM_LOAD8["))
-        .expect("a MEM_LOAD8 table");
-    let mut long = honest.clone();
-    long.table_num_vars[word] = 22;
-    let e = refused(&long);
-    assert!(e.contains("a block takes at most 2^21"), "{e}");
-
-    let mut moved = honest.clone();
-    assert!(moved.word_memory[0] > 1);
-    moved.word_memory[0] -= 1;
-    moved.word_memory[1] += 1;
-    match verifier_plan_under(&moved, MemoryFormat::Words) {
-        Err(e) => println!("MOVED WORD COUNT: refused: {e}"),
-        Ok(plan) => assert_ne!(*plan.id(), honest_id, "a moved count is another block"),
-    }
-}
-
-/// ★ A group's leaf room bounds the heavy tables it holds, under any memory
-/// format: a KECCAK_RND table's leg costs a leaf about 47 thousand ext-ALU
-/// rows whatever its height (its constraint graph), so a block whose round
-/// chip is cut into tables of 2^3 rows puts some eighty of them in one group
-/// under the production stack, and the planner refuses it by naming the
-/// chip; forty still derive; the same rounds in one table of 2^16 rows (the
-/// block's own cut) cost one table's rows. A completeness bound, never a
-/// check a proof can pass: such a block is refused before any program is
-/// emitted. Under the word and the split format alike.
-#[test]
-fn a_groups_heavy_tables_are_bounded_by_one_leaf() {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    for memory in [MemoryFormat::Words, MemoryFormat::Split] {
-        let format = BlockFormat {
-            memory,
-            ..words_format()
-        };
-        let opts = super::super::proof::block_base_options_under(&format.zf);
-        let derive = |rows: usize, n: usize| {
-            let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
-            let rnd: &[(usize, usize)] = &[(rows, n)];
-            let (base, family) = if memory == MemoryFormat::Words {
-                (SMALL_WORDS, crate::tables::keccak_w::NAME)
-            } else {
-                (SMALL_SPLIT, "KECCAK")
-            };
-            let mut mix: Vec<(&str, &[(usize, usize)])> = base.to_vec();
-            mix.push((family, keccak));
-            mix.push(("KECCAK_RND", rnd));
-            let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
-            WhirBlockPlan::derive(elf, &opts, &format, owned.view(), None)
-        };
-        let xalu = |plan: &WhirBlockPlan| plan.chip_loads().0.iter().map(|l| l.xalu).max();
-        let one = derive(8, 1).expect("one table");
-        let ten = derive(8, 10).expect("ten tables");
-        let per_table = (xalu(&ten).expect("a group") - xalu(&one).expect("a group")) / 9;
-        assert!(
-            (40_000..60_000).contains(&per_table),
-            "{memory:?}: {per_table} ext-ALU rows a KECCAK_RND table"
-        );
-        assert_eq!(ten.num_groups(), 1, "{memory:?}: one group");
-        derive(8, 40).expect("forty tables fit a leaf");
-        let refused = derive(8, 80).err().expect("eighty tables pass a leaf");
-        assert!(
-            refused.contains("ext-ALU rows — a leaf takes at most"),
-            "{memory:?}: {refused}"
-        );
-        let whole = derive(1 << crate::block_whir::BLOCK_KECCAK_RND_ROWS_LOG2, 1)
-            .expect("one table at the block's cut");
-        assert!(
-            xalu(&whole) < xalu(&ten),
-            "{memory:?}: one tall table costs one table's rows"
-        );
-    }
-}
-
-/// Instrument (`--exact`): one group's leaf rows as it gains zero pages, under
-/// the word and the split format (the production stack holds every page of
-/// these statements in one group).
-#[test]
-#[ignore = "laptop instrument: run alone with --exact"]
-fn pages_in_one_group_census() {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    for memory in [MemoryFormat::Words, MemoryFormat::Split] {
-        let format = BlockFormat {
-            memory,
-            ..words_format()
-        };
-        let opts = super::super::proof::block_base_options_under(&format.zf);
-        let mix = if memory == MemoryFormat::Words {
-            SMALL_WORDS
-        } else {
-            SMALL_SPLIT
-        };
-        for pages in [2usize, 50, 100, 200, 400] {
-            let owned = mix_statement(elf, &opts, &format, mix, pages, 0);
-            match WhirBlockPlan::derive(elf, &opts, &format, owned.view(), None) {
-                Ok(plan) => {
-                    let (loads, _) = plan.chip_loads();
-                    println!(
-                        "PAGES {memory:?} {pages}: {} groups · ext-ALU by group {:?} · socket by group {:?}",
-                        plan.num_groups(),
-                        loads.iter().map(|l| l.xalu).collect::<Vec<_>>(),
-                        loads.iter().map(|l| l.hash).collect::<Vec<_>>(),
-                    );
-                }
-                Err(e) => println!("PAGES {memory:?} {pages}: refused: {e}"),
-            }
-        }
-    }
-}
-
-// =============================================================================
-// The statement the leaves replay, fused at the tree, the tree prover's
-// register guard, and the pinned leaf programs
-// =============================================================================
-
 /// ★ The leaves replay the WORD statement: the calls a word plan's leaves
 /// absorb concatenate to the word statement's bytes, not the split one's, and
 /// their digest is the plan's identity (taken from the bytes by another
@@ -2206,7 +1623,7 @@ fn pages_in_one_group_census() {
 fn the_word_plans_statement_calls_are_the_word_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let words = p1_format(MemoryFormat::Words);
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let tag = crate::block_whir::block_statement_tag(&words.zf.base);
@@ -2226,164 +1643,19 @@ fn the_word_plans_statement_calls_are_the_word_statements() {
     assert_eq!(crate::statement::elf_digest(&calls), *plan.id());
 }
 
-/// A small fused block's statement at the verifier's pinned presets:
-/// SMALL_SPLIT's tables and one MEM_LOAD and one MEM_STORE table (the AIR
-/// set's last two), in a group of their own.
+#[cfg(not(feature = "test-security"))]
 fn fused_statement() -> OwnedBlockStatement {
-    let mut owned = pinned_statement(MemoryFormat::Fused, SMALL_SPLIT);
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = BlockFormat::pinned()
+        .with_memory(MemoryFormat::Fused)
+        .with_page_run(0);
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let mut owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
     let n = owned.table_num_vars.len() as u32;
     owned.table_num_vars.extend([9u8, 8]);
     owned.fused_memory = [1, 1];
     owned.groups.push(vec![n, n + 1]);
     owned
-}
-
-/// ★ Fused at the tree, and a split file's counts. A fused statement plans
-/// at the verifier's named choice and every leaf emits (MEM_LOAD and
-/// MEM_STORE among its tables); its file is refused under the split and the
-/// word format by the fused rule. Each of a split file's nine counts set to 1
-/// is refused under the split format by its rule; with the fused rule taken
-/// out (the control), a fused pair on a split file is no longer refused by
-/// it.
-#[test]
-fn fused_at_the_tree_and_a_split_files_counts() {
-    let fused = fused_statement();
-    let plan = verifier_plan_under(&fused, MemoryFormat::Fused).expect("the fused plan");
-    let names: Vec<String> = plan
-        .frame
-        .airs
-        .air_refs()
-        .iter()
-        .map(|a| a.name().to_string())
-        .collect();
-    assert!(names.iter().any(|n| n.starts_with("MEM_LOAD[")));
-    assert!(names.iter().any(|n| n.starts_with("MEM_STORE[")));
-    emit_leaves(&plan).expect("the fused leaves emit");
-    let file = WhirBlockTreeProof::new(fused.clone(), empty_top());
-    assert_eq!(file.fused_memory, [1, 1]);
-    for other in [MemoryFormat::Split, MemoryFormat::Words] {
-        let refused = verify_file_under(&file, other).expect_err("refused");
-        assert!(
-            refused.contains("states no fused table"),
-            "{other:?}: {refused}"
-        );
-    }
-    let split = pinned_statement(MemoryFormat::Split, SMALL_SPLIT);
-    for slot in 0..9 {
-        let mut moved = split.clone();
-        if slot < 2 {
-            moved.fused_memory[slot] = 1;
-        } else {
-            moved.word_memory[slot - 2] = 1;
-        }
-        let file = WhirBlockTreeProof::new(moved, empty_top());
-        let refused = verify_file_under(&file, MemoryFormat::Split).expect_err("refused");
-        let want = if slot < 2 {
-            "states no fused table"
-        } else {
-            "states no word table"
-        };
-        assert!(refused.contains(want), "slot {slot}: {refused}");
-        if slot < 2 {
-            crate::block_whir::FUSED_COUNTS_UNCHECKED.with(|c| c.set(true));
-            let control = verify_file_under(&file, MemoryFormat::Split);
-            crate::block_whir::FUSED_COUNTS_UNCHECKED.with(|c| c.set(false));
-            let control = control.expect_err("refused by another rule");
-            assert!(
-                !control.contains("states no fused table"),
-                "slot {slot} control: {control}"
-            );
-        }
-    }
-}
-
-/// ★ The tree's prover refuses the word memory format under the 32-bit
-/// register tokens, before anything is proved, naming why; the word format
-/// checks the registers in the CPU row.
-#[test]
-fn the_tree_prover_refuses_words_under_the_32_bit_register_tokens() {
-    use super::super::whir_block_tree::{StderrSink, WhirTreeConfig, prove_whir_block_tree};
-    let mut cfg = WhirTreeConfig::from_env().expect("the tree's configuration");
-    cfg.format.memory = MemoryFormat::Words;
-    cfg.format.registers = crate::tables::register::RegisterFormat::Tokens32;
-    match prove_whir_block_tree(&[], &[], &cfg, &StderrSink) {
-        Ok(_) => panic!("the tree proved words under the 32-bit register tokens"),
-        Err(refused) => assert!(
-            refused.contains("checks the registers in the CPU row"),
-            "{refused}"
-        ),
-    }
-}
-
-/// ★ With a compression step planned, the tree's prover refuses a memory
-/// format other than the pinned one before anything is proved, naming the
-/// top's uncompressed file as the way to prove it: every compressed file's
-/// verifier checks the pinned format. Controls: the pinned format passes the
-/// check with compression planned, and every format passes it without.
-#[test]
-fn the_tree_prover_refuses_to_compress_another_memory_format() {
-    use super::super::whir_block_tree::{
-        StderrSink, WhirTreeConfig, compressed_memory_check, prove_whir_block_tree,
-    };
-    let pinned = BlockFormat::pinned().memory;
-    assert_eq!(pinned, MemoryFormat::Split, "the pinned memory format");
-    for memory in [MemoryFormat::Fused, MemoryFormat::Words] {
-        let mut cfg = WhirTreeConfig::from_env().expect("the tree's configuration");
-        cfg.format.memory = memory;
-        cfg.format.registers = crate::tables::register::RegisterFormat::InRow;
-        cfg.compress = Some(super::super::wlfm::WlfmRate::Two);
-        match prove_whir_block_tree(&[], &[], &cfg, &StderrSink) {
-            Ok(_) => panic!("the tree proved a compressed {memory:?} block"),
-            Err(refused) => assert!(
-                refused.contains(&format!(
-                    "a compressed block is proved at the Split memory format alone, not {memory:?}"
-                )) && refused.contains("uncompressed file"),
-                "{memory:?}: {refused}"
-            ),
-        }
-    }
-    assert_eq!(compressed_memory_check(pinned, 0, true), Ok(()));
-    for memory in [
-        MemoryFormat::Split,
-        MemoryFormat::Fused,
-        MemoryFormat::Words,
-    ] {
-        assert_eq!(
-            compressed_memory_check(memory, 0, false),
-            Ok(()),
-            "{memory:?}"
-        );
-    }
-}
-
-/// ★ With a compression step planned, the tree's prover refuses a page run
-/// other than the pinned one (every compressed file's verifier checks the
-/// pinned runs), naming the top's uncompressed file; at the pinned memory
-/// format, so the page run's own rule answers (today a run above 0 also needs
-/// the word format, which the memory rule refuses first). Controls: the pinned
-/// run passes with compression planned, and every run passes without.
-#[test]
-fn the_tree_prover_refuses_to_compress_another_page_run() {
-    use super::super::whir_block_tree::compressed_memory_check;
-    let pinned = BlockFormat::pinned();
-    assert_eq!(
-        pinned.page_runs(),
-        0,
-        "the pinned format's memory cuts no page"
-    );
-    for run in [1u8, 4, 6] {
-        let refused = compressed_memory_check(pinned.memory, run, true).expect_err("refused");
-        assert!(
-            refused.contains(&format!("page runs of 2^0 pages alone, not 2^{run}"))
-                && refused.contains("uncompressed file"),
-            "{run}: {refused}"
-        );
-        assert_eq!(compressed_memory_check(pinned.memory, run, false), Ok(()));
-        // Under the word format the memory rule answers first.
-        let words = compressed_memory_check(MemoryFormat::Words, run, true).expect_err("refused");
-        assert!(words.contains("memory format alone"), "{words}");
-    }
-    assert_eq!(compressed_memory_check(pinned.memory, 0, true), Ok(()));
 }
 
 /// The leaf digests of `owned` under `format` (each leaf, in order) and the
@@ -2432,36 +1704,32 @@ fn the_split_leaves_with_a_private_page_are_pinned() {
     const PREPARED: &str = "64d77cf8b440b39179d0c2d951bc64cef07ad3aedf95df65368425898bb96877";
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    for scale in [LeafScale::DoubledOneTop, LeafScale::Fixed] {
-        let format = p1_format(MemoryFormat::Split, scale);
-        let owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
-        let measured: Vec<_> = [(false, SPARSE), (true, PREPARED)]
-            .into_iter()
-            .map(|(dense, want)| {
-                let (digests, id) = leaf_digests(&format, &owned, dense);
-                println!(
-                    "SPLIT LEAF PINS {scale} dense {dense}: id {id:02x?} · digests {digests:?}"
-                );
-                (dense, want, digests, id)
-            })
-            .collect();
-        for (dense, want, digests, id) in measured {
-            assert_eq!(id, ID, "{scale}: the plan's identity");
-            assert_eq!(digests, vec![want.to_string()], "{scale}, dense {dense}");
-        }
-        let moved = route_faults::with(Fault::PrivateRouteSwapped, || {
-            route_faults::with(Fault::NoCountCheck, || {
-                route_faults::with(Fault::NoHeightCheck, || {
-                    leaf_digests(&format, &owned, false)
-                })
-            })
-        });
-        assert_ne!(
-            moved.0,
-            vec![SPARSE.to_string()],
-            "{scale}: the pin sees a page's route"
-        );
+    let format = p1_format(MemoryFormat::Split);
+    let owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
+    let measured: Vec<_> = [(false, SPARSE), (true, PREPARED)]
+        .into_iter()
+        .map(|(dense, want)| {
+            let (digests, id) = leaf_digests(&format, &owned, dense);
+            println!("SPLIT LEAF PINS dense {dense}: id {id:02x?} · digests {digests:?}");
+            (dense, want, digests, id)
+        })
+        .collect();
+    for (dense, want, digests, id) in measured {
+        assert_eq!(id, ID, "the plan's identity");
+        assert_eq!(digests, vec![want.to_string()], "dense {dense}");
     }
+    let moved = route_faults::with(Fault::PrivateRouteSwapped, || {
+        route_faults::with(Fault::NoCountCheck, || {
+            route_faults::with(Fault::NoHeightCheck, || {
+                leaf_digests(&format, &owned, false)
+            })
+        })
+    });
+    assert_ne!(
+        moved.0,
+        vec![SPARSE.to_string()],
+        "the pin sees a page's route"
+    );
 }
 
 /// ★ The word-format and fused leaf programs of the small plans, pinned: the
@@ -2479,7 +1747,7 @@ fn the_word_and_fused_leaves_are_pinned() {
     const FUSED_LEAVES: &[&str] =
         &["a740b28fc0d3ac3ed86a64ab250230664b1bafa3c7428abedd0d3dad888c0ba5"];
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let words = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let words = p1_format(MemoryFormat::Words);
     let opts = super::super::proof::block_base_options_under(&words.zf);
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let (digests, id) = leaf_digests(&words, &owned, false);
@@ -2510,7 +1778,7 @@ fn the_word_and_fused_leaves_are_pinned() {
 #[test]
 fn each_fixed_or_prepared_table_off_its_height_is_refused_by_name() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = p1_format(MemoryFormat::Words, LeafScale::DoubledOneTop);
+    let format = p1_format(MemoryFormat::Words);
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let honest = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     let plan =
@@ -2954,9 +2222,6 @@ fn a_word_block_leaf_refuses_a_forged_block_offset() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The small word block's statement with `runtime_pages` zero pages from a
-/// 64-page-aligned base and two private-input pages, cut at `page_run_log2`
-/// under the verifier's pinned format with the word memory format.
 fn pinned_statement_at(page_run_log2: u8, runtime_pages: usize) -> OwnedBlockStatement {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat::pinned()
@@ -2967,7 +2232,7 @@ fn pinned_statement_at(page_run_log2: u8, runtime_pages: usize) -> OwnedBlockSta
 }
 
 /// The verifier's plan of `owned` under the pinned named choices, the word
-/// memory format and `page_run_log2` (the tree verifier's presets).
+/// memory format and `page_run_log2`.
 fn verifier_plan_at(
     owned: &OwnedBlockStatement,
     page_run_log2: u8,
@@ -2979,7 +2244,6 @@ fn verifier_plan_at(
         crate::zf_format::WhirBlowup::Two,
         pinned.zf.whir_leaves,
         pinned.zf.whir_trees,
-        pinned.leaf_scale,
         pinned.leaf_query,
         multilinear::whir_chain::GkrPack::PRODUCTION,
         MemoryFormat::Words,
@@ -2990,129 +2254,6 @@ fn verifier_plan_at(
         "the presets' page run"
     );
     super::verifier_plan(elf, owned.view(), &presets)
-}
-
-/// ★ The tree verifier's named page run is its own: `verifier_presets_at`
-/// takes it into the verifier's format, and its plan of a word statement cut
-/// at runs of 4 pages (8 zero pages, two private-input pages: two zero blocks
-/// and a private one) derives at 4, its page tables those blocks, the prover's
-/// own plan of it (the same block identity). At runs off and at 8 pages, whose
-/// cuts differ, the same statement is refused; and a statement cut with runs
-/// off is refused at 4.
-#[test]
-fn the_tree_verifier_takes_its_named_page_run() {
-    use crate::tables::page_w::PageTableKind;
-    let at2 = pinned_statement_at(2, 8);
-    let plan = verifier_plan_at(&at2, 2).expect("the plan at runs of 4");
-    let blocks: Vec<(PageTableKind, usize)> = plan
-        .frame
-        .page_tables
-        .iter()
-        .filter(|t| t.kind != PageTableKind::Page)
-        .map(|t| (t.kind, t.pages()))
-        .collect();
-    assert_eq!(
-        blocks,
-        [
-            (PageTableKind::Zero, 4),
-            (PageTableKind::Zero, 4),
-            (PageTableKind::Private, 2)
-        ]
-    );
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(2);
-    let prover = WhirBlockPlan::derive(
-        elf,
-        &crate::lfm::proof::block_base_options_under(&format.zf),
-        &format,
-        at2.view(),
-        None,
-    )
-    .expect("the prover's plan");
-    assert_eq!(
-        plan.id(),
-        prover.id(),
-        "the verifier asks for the prover's block"
-    );
-    for other in [0u8, 3] {
-        let refused = verifier_plan_at(&at2, other).err().expect("another cut");
-        assert!(refused.contains("statement"), "at 2^{other}: {refused}");
-    }
-    let off = pinned_statement_at(0, 8);
-    assert!(verifier_plan_at(&off, 0).is_ok());
-    assert!(verifier_plan_at(&off, 2).is_err());
-}
-
-/// The file verifier at every pinned named choice, the word memory format and
-/// `page_run_log2`: through its two hops (`verify_whir_block_tree_proof_at` →
-/// `verify_block_tree_at` → `verifier_presets_at`), as the CLI calls it.
-fn verify_file_at(file: &WhirBlockTreeProof, page_run_log2: u8) -> Result<(), String> {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let pinned = BlockFormat::pinned();
-    verify_whir_block_tree_proof_at(
-        elf,
-        file,
-        pinned.group,
-        crate::zf_format::WhirBlowup::Two,
-        pinned.zf.whir_leaves,
-        pinned.zf.whir_trees,
-        pinned.leaf_scale,
-        pinned.leaf_query,
-        multilinear::whir_chain::GkrPack::PRODUCTION,
-        MemoryFormat::Words,
-        page_run_log2,
-    )
-}
-
-/// ★ The file verifier hands its named page run on, unchanged, through both
-/// hops to the presets: a file whose statement is cut at runs of 4 pages is
-/// refused at runs off and at 8 pages with the frame's own refusal of that cut
-/// (the presets' plan error), and at runs of 4 passes the frame (refused only
-/// by its empty top, which no plan error names); a file cut with runs off
-/// passes the frame at runs off and is refused at 4. A hop that dropped the
-/// run, or set its own, turns one of these red; the presets' own test
-/// (`the_tree_verifier_takes_its_named_page_run`) does not reach the hops.
-#[test]
-fn the_file_verifier_hands_its_page_run_to_the_presets() {
-    let at2 = pinned_statement_at(2, 8);
-    let file = WhirBlockTreeProof::new(at2.clone(), empty_top());
-    for other in [0u8, 3] {
-        let plan = verifier_plan_at(&at2, other)
-            .err()
-            .expect("the presets refuse another cut");
-        let refused = verify_file_at(&file, other).expect_err("refused");
-        assert!(
-            refused.contains(&plan),
-            "at 2^{other}: the file verifier's {refused:?} is not the frame's {plan:?}"
-        );
-    }
-    let cut_refusals: Vec<String> = [0u8, 3]
-        .iter()
-        .map(|&other| verifier_plan_at(&at2, other).err().expect("refused"))
-        .collect();
-    let past = verify_file_at(&file, 2).expect_err("an empty top");
-    assert!(
-        cut_refusals.iter().all(|c| !past.contains(c.as_str())),
-        "at runs of 4 the frame took the cut: {past}"
-    );
-
-    let off = pinned_statement_at(0, 8);
-    let off_file = WhirBlockTreeProof::new(off.clone(), empty_top());
-    let at4 = verifier_plan_at(&off, 2).err().expect("refused at 4");
-    assert!(
-        verify_file_at(&off_file, 2)
-            .expect_err("refused")
-            .contains(&at4),
-        "runs off read at 4"
-    );
-    assert!(
-        !verify_file_at(&off_file, 0)
-            .expect_err("an empty top")
-            .contains(&at4),
-        "runs off read at runs off"
-    );
 }
 
 /// ★ Every table of a plan with page blocks takes its route, and every leaf
@@ -3163,7 +2304,7 @@ fn a_local_leaf_is_pinned_without_a_proof() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split, LeafScale::Fixed)
+        ..p1_format(MemoryFormat::Split)
     };
     assert!(format.local_lookups(), "the format argues local lookups");
     let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -3254,7 +2395,7 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split, LeafScale::Fixed)
+        ..p1_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -3306,7 +2447,7 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
 fn a_blake3_local_leaf_is_pinned_without_a_proof() {
     use super::local_faults::{self, Fault as LocalFault};
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let p1 = p1_format(MemoryFormat::Split, LeafScale::Fixed);
+    let p1 = p1_format(MemoryFormat::Split);
     let format = BlockFormat {
         zf: p1.zf.with_base(stark::proof::options::BaseFormat::B3_WHIR),
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
@@ -3968,7 +3109,7 @@ fn every_local_sender_of_a_local_air_set_is_keccak_rnd() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split, LeafScale::Fixed)
+        ..p1_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -4038,7 +3179,7 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split, LeafScale::Fixed)
+        ..p1_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -4211,7 +3352,7 @@ fn probe_the_local_derivation_and_walk_against_todays() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(40);
     let b3 = |form| {
-        let p1 = p1_format(MemoryFormat::Split, LeafScale::Fixed);
+        let p1 = p1_format(MemoryFormat::Split);
         BlockFormat {
             zf: p1.zf.with_base(stark::proof::options::BaseFormat::B3_WHIR),
             keccak_rnd: form,

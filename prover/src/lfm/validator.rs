@@ -981,14 +981,15 @@ mod dense_count_tests {
         let shapes = [derived.shape(), derived.shape()];
         let mut b = crate::lfm::builder::LfmBuilder::new()
             .with_wrap_hash(<BlockFamily as ProofFamily>::WRAP);
-        crate::lfm::block_node::emit_block_node(
-            &mut b,
-            &crate::lfm::block_node::BlockNodeInputs {
-                children: &shapes,
-                layout,
-                top: false,
-            },
-        );
+        let arenas = shapes
+            .each_ref()
+            .map(|shape| crate::lfm::per_table_aggregator::declare_leg_arenas(&mut b, shape));
+        let legs = shapes
+            .iter()
+            .zip(&arenas)
+            .map(|(shape, arena)| crate::lfm::per_table_aggregator::emit_leg(&mut b, shape, arena))
+            .collect::<Vec<_>>();
+        crate::lfm::block_node::bind_and_publish(&mut b, &legs, &layout, false);
         crate::lfm::compiler::compile(b.finish())
     }
 

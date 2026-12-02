@@ -291,28 +291,7 @@ pub fn arm(workers: usize) {
     WORKERS.store(workers.max(1), Ordering::Relaxed);
 }
 
-/// The permit armed for `workers` until the value drops, then put back to what
-/// it was: a driver that arms it for its siblings leaves no later prove in the
-/// process to find it armed.
-pub(crate) fn arm_scoped(workers: usize) -> Armed {
-    let before = WORKERS.load(Ordering::Relaxed);
-    arm(workers);
-    Armed { before }
-}
-
-/// What [`arm_scoped`] found, put back when it drops.
-pub(crate) struct Armed {
-    before: usize,
-}
-
-impl Drop for Armed {
-    fn drop(&mut self) {
-        arm(self.before);
-    }
-}
-
-/// The tests that arm the permit, read its counters or prove a tree (which
-/// arms it) run one at a time: the permit is process-wide, so in one test
+/// The tests that arm the permit or read its counters run one at a time: the permit is process-wide, so in one test
 /// process any of them beside another would see the other's arming.
 #[cfg(test)]
 pub(crate) static PERMIT_TEST_LOCK: Mutex<()> = Mutex::new(());

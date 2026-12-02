@@ -278,7 +278,7 @@ fn the_blowup_64_arm_round_trips_and_its_grind_is_another_identity() {
     let levers = |grind| WlfmLevers {
         grind,
         first_fold: None,
-        ..super::compress::folds_levers(WlfmPrep::Evaluated)
+        ..folds_levers(WlfmPrep::Evaluated)
     };
     let g22 = under(&program, WlfmRate::SixtyFour, levers(Some(22)));
     let g26 = under(&program, WlfmRate::SixtyFour, levers(Some(26)));
@@ -734,6 +734,14 @@ pub(super) fn under(program: &LfmProgram, rate: WlfmRate, levers: WlfmLevers) ->
         .unwrap_or_else(|e| panic!("the W-LFM build under {levers:?}: {e}"))
 }
 
+pub(super) fn folds_levers(prep: WlfmPrep) -> WlfmLevers {
+    WlfmLevers {
+        final_poly: multilinear::whir_chain::FinalPoly::Vars(10),
+        fold: Some(5),
+        ..WlfmLevers::with_prep(prep)
+    }
+}
+
 fn final_levers(prep: WlfmPrep) -> WlfmLevers {
     WlfmLevers {
         prep,
@@ -965,7 +973,7 @@ fn the_byte_minimising_schedule_round_trips_smaller_and_is_another_identity() {
     for rate in [WlfmRate::Two, WlfmRate::Sixteen] {
         for prep in [WlfmPrep::Stacked, WlfmPrep::Evaluated] {
             let off = under(&program, rate, WlfmLevers::with_prep(prep));
-            let on = under(&program, rate, super::compress::folds_levers(prep));
+            let on = under(&program, rate, folds_levers(prep));
             assert_eq!(on.artifacts.config.log_folding, 5);
             assert_eq!(
                 on.artifacts.config.num_queries,
@@ -1019,7 +1027,7 @@ fn the_dedup_encoding_round_trips_every_wlfm_proof() {
                     first_fold: None,
                     family: crate::lfm::wlfm::WlfmFamily::P1,
                 },
-                super::compress::folds_levers(prep),
+                folds_levers(prep),
             ] {
                 let build = under(&program, rate, levers);
                 let proof = prove(&program, &build);

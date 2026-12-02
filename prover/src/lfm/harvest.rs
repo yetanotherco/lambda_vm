@@ -1,18 +1,7 @@
 //! Reading a proof production accepts into the arenas the recursion's programs
 //! verify it from: per sub-proof what the transcript absorbs ([`HostTable`])
 //! and what the legs open ([`TableLegs`]), and a child LFM proof as a whole
-//! ([`HarvestedChild`]). The WHIR block tree's driver (`whir_block_tree`)
-//! fills each node's arenas from its children with these.
-//!
-//! Every shape is the AIR's at the proof's trace length; the proof is checked
-//! against it, never read into it, and a proof that disagrees is an error. The
-//! oracle fields the suites compare against (the challenges production derived,
-//! the child's LogUp pair) are read the same way in every build, and read only
-//! by the suites.
-//!
-//! The suites that grew these readers (`epoch_tests`, `epoch_verify_tests`,
-//! `per_table_aggregator_tests`) keep their names and their panicking forms
-//! through re-exports and shims.
+//! ([`HarvestedChild`]). Epoch aggregation tests use these helpers to build recursive legs.
 
 use stark::config::Commitment;
 use stark::proof::view::StarkProofView;
@@ -697,8 +686,7 @@ pub(crate) fn harvest_child_verified_under<Fam: crate::hash_pin::ProofFamily>(
 /// A child proof of the family `Fam` read without its verify — `Fam`'s
 /// statement seed and transcript, its configuration's trees — for a caller
 /// that verifies the same proof elsewhere and fails the run on a refusal
-/// before it reports anything (the block tree's children, verified beside the
-/// timed path).
+/// before using its witness.
 pub(crate) fn harvest_child_under<Fam: crate::hash_pin::ProofFamily>(
     artifacts: super::registry::LfmArtifacts,
     opts: crate::ProofOptions,

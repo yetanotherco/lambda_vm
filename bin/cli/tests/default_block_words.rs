@@ -1,8 +1,7 @@
 //! The default block pipeline pins its format, so both `prove-block` and
 //! `verify-block` refuse every format word in their environment
 //! (`prover::lfm::levels::default_block_refused_words`) by name, before they
-//! read a file. The tree pipeline's own refusals are `block_banner.rs`'s.
-//! Both commands run the block's production posture, as the tree's do.
+//! read a file. Both commands run the block's production posture.
 
 use prover::lfm::levels::default_block_refused_words;
 use std::process::Command;
@@ -37,7 +36,7 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
         ("verify-block", vec!["verify-block", missing, missing]),
     ];
     let words = default_block_refused_words();
-    assert!(words.len() >= 27, "{words:?}");
+    assert!(words.len() >= 26, "{words:?}");
     for (name, args) in &commands {
         // No word set: the command goes on to read its file, which is missing.
         let (ok, stderr) = run(args, &[]);
@@ -61,8 +60,7 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
     }
 }
 
-/// The default block commands run the block's production posture (as the
-/// tree pipeline's do): the `BLOCK POSTURE SET` line is on stderr before the
+/// The default block commands print `BLOCK POSTURE SET` on stderr before the
 /// missing file fails the command.
 #[test]
 fn the_default_block_commands_run_the_posture() {

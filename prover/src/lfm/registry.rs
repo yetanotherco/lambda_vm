@@ -744,12 +744,8 @@ pub(crate) fn build_artifacts_merged_under<S: stark::config::StarkHash>(
 
 /// [`build_artifacts_under`]'s heights, chunk lists and chip set with NO
 /// commit (every root zero, the id zero): what a node's shape over this
-/// program depends on (`DerivedChild`), for the census, which must not pay
-/// the commits, and the AIR set the first prove's warm-up reads its tables'
-/// shapes from (`first_prove_warm`), before the artifacts exist.
-/// `first_prove_warm::tests::the_census_artifacts_have_the_built_shape` pins
-/// it against a real build.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+/// program depends on before any commitments. Used by the validator's fixture.
+#[cfg(test)]
 pub(crate) fn census_artifacts(program: &LfmProgram, hasher: HasherKind) -> LfmArtifacts {
     let range = range_group();
     let program_slots = program_groups(program);
@@ -807,30 +803,6 @@ pub(crate) fn census_artifacts(program: &LfmProgram, hasher: HasherKind) -> LfmA
         one_row_roots: None,
         merge: LfmMerge::none(),
     }
-}
-
-/// [`census_artifacts`] under the merge `on` asks of `program`, every merged
-/// root zero: the shape a node over a merged program derives (the merge
-/// census's), and the merged AIR set the first prove's warm-up builds.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn census_artifacts_merged(
-    program: &LfmProgram,
-    hasher: HasherKind,
-    on: bool,
-) -> LfmArtifacts {
-    let mut artifacts = census_artifacts(program, hasher);
-    let plan = super::merge::plan_for_program(program, on);
-    artifacts.merge = LfmMerge {
-        tables: plan
-            .into_iter()
-            .map(|chips| MergedTable {
-                log_height: chips.first().map_or(0, |c| artifacts.log_heights[c.slot()]),
-                chips,
-                root: [0u8; 32],
-            })
-            .collect(),
-    };
-    artifacts
 }
 
 /// The one-row roots of every committed group (host pass: the device commit

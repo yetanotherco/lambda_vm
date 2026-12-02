@@ -153,7 +153,7 @@ fn the_leg_refuses_a_child_only_the_host_can_check() {
             first_fold: None,
             family: crate::lfm::wlfm::WlfmFamily::P1,
         },
-        super::compress::folds_levers(WlfmPrep::Stacked),
+        super::wlfm_tests::folds_levers(WlfmPrep::Stacked),
     ] {
         let build = under(&program, WlfmRate::Sixteen, levers);
         let child = child_of(&build, 4);
@@ -167,7 +167,7 @@ fn the_leg_refuses_a_child_only_the_host_can_check() {
 /// publishes the child's words; a tampered child proof has no execution, so
 /// no proof.
 #[test]
-fn the_leg_proved_at_blowup_64_under_the_second_steps_levers_verifies() {
+fn the_leg_proved_at_blowup_64_with_evaluated_instructions_verifies() {
     use super::wlfm::{build_wlfm_under, prove_wlfm, verify_wlfm};
     use crate::hash_pin::{BlockFamily, ProofFamily};
     let _small = test_format::set(Some(4));
@@ -177,7 +177,10 @@ fn the_leg_proved_at_blowup_64_under_the_second_steps_levers_verifies() {
         &leg,
         hasher,
         WlfmRate::SixtyFour,
-        super::compress::compress2_levers(22),
+        WlfmLevers {
+            grind: Some(22),
+            ..super::wlfm_tests::folds_levers(WlfmPrep::Evaluated)
+        },
         false,
     )
     .unwrap_or_else(|e| panic!("the second step builds: {e}"));

@@ -83,7 +83,7 @@ fn the_byte_forms_air_is_pinned() {
 /// `bytes` name a form, anything else is refused.
 #[test]
 fn the_ecdas_knob_reads_halves_or_bytes() {
-    use crate::lfm::whir_block_tree::ecdas_setting;
+    use crate::lfm::block_settings::ecdas_setting;
     assert_eq!(
         ecdas_setting(None),
         Ok(crate::block_whir::BlockFormat::pinned().ecdas)

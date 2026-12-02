@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, ValueHint};
+use clap::{Parser, Subcommand, ValueHint};
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -378,26 +378,12 @@ enum Commands {
     /// The file contains the block statement, the last recursion proof and
     /// the points at which the verifier evaluates the first level's
     /// instruction columns.
-    /// The default pipeline checks RAM by aligned 8-byte words, which proves
-    /// only the halt, the copy accelerator (memcpy, memmove, memset and the
-    /// commit syscall), keccak256, ECREC, the SHA-256 compression, the
-    /// 256-bit arithmetic calls (MULMOD and MODEXP) and the BLS12-381 and
-    /// BN254 base and extension field calls yet: a guest making any other
-    /// syscall (the Keccak permutation, a BLAKE3 compression, ECSM, HINT)
-    /// stops with an error naming it; prove it with `--pipeline tree`. The
-    /// SHA-256, arithmetic and
-    /// field calls are proven by call tables, which exist under the word
-    /// memory format only: with `--pipeline tree` a guest that makes them (the
-    /// block guest routes every SHA-256, MULMOD, MODEXP, bn254 precompile,
-    /// KZG point evaluation and EIP-2537 precompile through them) needs
-    /// `--memory words --tree-file` (the compressed file is proved at the
-    /// split format alone), and the split and fused formats stop with an error
-    /// naming the call. Its
-    /// format is fixed: every format flag below needs `--pipeline tree`, and a
-    /// format word in the environment is refused. The command does not verify
-    /// the file it writes; run `verify-block` for that. Use `--pipeline tree`
-    /// for the recursion tree at the build's base hash and its format flags.
-    /// Proving on a GPU needs a `--features cuda` build.
+    /// The prover checks RAM by aligned 8-byte words. This supports halt, the
+    /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
+    /// SHA-256 compression, MULMOD and MODEXP, and BLS12-381 and BN254 base
+    /// and extension field calls. An unsupported syscall stops the proof with
+    /// an error naming it. The proof format is fixed. Run `verify-block` to
+    /// verify the written file. Proving on a GPU needs a `--features cuda` build.
     ProveBlock {
         /// Path to the guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
@@ -411,11 +397,11 @@ enum Commands {
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
 
-        /// Recursion pipeline
-        #[arg(long, value_enum, default_value = "levels")]
-        pipeline: BlockPipeline,
+        /// Recursion pipeline (levels)
+        #[arg(long, value_parser = block_pipeline, default_value = "levels")]
+        pipeline: String,
 
-        /// Print the proving time. On the default pipeline: the levels
+        /// Print the proving time from the levels
         /// driver's clock, from its start (after the allocator's purge and the
         /// card's settle) to the last level's end. It includes the process's
         /// first lock of the pinned-memory pool, which the base takes at its
@@ -425,108 +411,17 @@ enum Commands {
         #[arg(long)]
         time: bool,
 
-        /// Print the blake3 digest of the final proof's bytes (on the default
-        /// pipeline: the last level's file, not the statement)
+        /// Print the BLAKE3 digest of the last level's file
         #[arg(long)]
         digest: bool,
-
-        /// With `--pipeline tree`, ship the tree's top file
-        /// (`verify-block --pipeline tree --tree-file` reads it). By default the
-        /// block ships its compressed file, whose format is the CLI's
-        /// constant (`whir_block_tree::DEFAULT_SHIPPED`) at the pinned format
-        /// flags (their defaults).
-        #[arg(long)]
-        tree_file: bool,
-
-        /// With `--pipeline tree`: how each group's stacked polynomials are
-        /// opened: one chain per run of up to four (`indexed`, the tree's
-        /// default) or one per polynomial (`per-poly`). A format choice:
-        /// `verify-block` must be given the same one; the proof file does not
-        /// carry it.
-        #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
-        group: String,
-
-        /// With `--pipeline tree`: the WHIR base code's blowup: 2 (the tree's
-        /// default) or 4 (the legacy rate), its query count from the code's
-        /// own rule. A format choice: `verify-block` must be given the same
-        /// one; the proof file does not carry it.
-        #[arg(long, value_parser = ["2", "4"], default_value = "2")]
-        blowup: String,
-
-        /// With `--pipeline tree`: where the WHIR round-0 trees put their
-        /// leaves: each query's coset together (`coset`, the tree's default)
-        /// or in the codeword's order (`natural`). A format choice:
-        /// `verify-block` must be given the same one; the proof file does not
-        /// carry it.
-        #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
-        leaves: String,
-
-        /// With `--pipeline tree`: how many WHIR round-0 trees a group's chain
-        /// commits: one a stacked polynomial (`each`) or one for each run of
-        /// them (`one`). Unset, the format's default, or `each` under
-        /// `--leaves natural`. A format choice: `verify-block` must be given
-        /// the same one; the proof file does not carry it.
-        #[arg(long, value_parser = ["each", "one"])]
-        trees: Option<String>,
-
-        /// With `--pipeline tree`: the recursion's leaf scale: `one-top` (the
-        /// tree's default) doubles every leaf and puts at most three under one
-        /// top; a count `T` doubles the leaves' chip heights when the single
-        /// heights take `T` leaves or more; `off` keeps every leaf at the
-        /// single heights. A format choice: `verify-block` must be given the
-        /// same one; the proof file does not carry it.
-        #[arg(long, value_parser = leaf_double_from_word, default_value = "one-top")]
-        leaf_double_from: String,
-
-        /// With `--pipeline tree`: how the recursion's leaves check each
-        /// chain's queries: `lean` (the tree's default: round 0's values four
-        /// to a word, paths walked on rotated hints, and the tail rounds wholly
-        /// in their caps checked at every leaf once) or `v1` (every query
-        /// opened and folded one by one). A format choice: `verify-block` must
-        /// be given the same one; the proof file does not carry it.
-        #[arg(long, value_parser = ["v1", "lean"], default_value = "lean")]
-        leaf_query: String,
-
-        /// With `--pipeline tree`: how the base's batched argue lays a table's
-        /// interactions into GKR trees: a price `τ` in 0..=40, a table cut into
-        /// equal chunk trees where that saves more input cells than the 2^τ
-        /// each extra tree is priced at (the tree's default: 22), or `off` (one
-        /// tree a table). A format choice: `verify-block` must be given the
-        /// same one; the proof file does not carry it.
-        #[arg(long, value_parser = argue_pack_word, default_value = "22")]
-        argue_pack: String,
-
-        /// With `--pipeline tree`: how the base checks the CPU's loads and
-        /// stores: `split` (the tree's default: byte tokens, the loads and
-        /// stores in tables of their own), `fused` (an aligned load or store
-        /// in one row with its memory tokens) or `words` (RAM by aligned 8-byte
-        /// words, the default pipeline's fixed format). A format choice:
-        /// `verify-block` must be given the same one; the proof file carries
-        /// the format's table counts, never the format. A compressed file is
-        /// proved at `split` alone (give `--tree-file` for another).
-        #[arg(long, value_parser = ["split", "fused", "words"], default_value = "split")]
-        memory: String,
-
-        /// With `--pipeline tree`: how many pages a page table holds under
-        /// `--memory words`: a count `k` in 1..=6, each run of zero or
-        /// private-input pages cut into
-        /// aligned blocks of up to 2^k pages, a table each (the default 4, runs
-        /// of 16 pages), or `0`, one table a page. The split and fused formats
-        /// cut no page whatever it says. A format choice: `verify-block` must
-        /// be given the same one; the proof file does not carry it.
-        #[arg(long, value_parser = page_run_word, default_value = "4")]
-        page_run: String,
     },
 
     /// Verify a block proof produced by `prove-block`
     ///
-    /// The default pipeline checks the file at its fixed format: every format
-    /// flag below needs `--pipeline tree`, and a format word in the
-    /// environment is refused. It derives both recursion programs from the
-    /// trusted ELF and the claimed statement, evaluates the first level's
-    /// instruction columns at the file's points against the digest the last
-    /// proof publishes, and verifies the last proof, so its time grows with
-    /// the stated block.
+    /// The verifier derives both recursion programs from the trusted ELF and
+    /// the claimed statement, checks the first level's instruction columns at
+    /// the file's points against the digest the last proof publishes, and
+    /// verifies the last proof. Its time grows with the stated block.
     VerifyBlock {
         /// Path to the block proof
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
@@ -536,78 +431,22 @@ enum Commands {
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// Recursion pipeline used to make the proof
-        #[arg(long, value_enum, default_value = "levels")]
-        pipeline: BlockPipeline,
+        /// Recursion pipeline (levels)
+        #[arg(long, value_parser = block_pipeline, default_value = "levels")]
+        pipeline: String,
 
         /// Print the verifier's time: the verification alone, after the
-        /// file and the ELF are read; under the default pipeline also one
+        /// file and the ELF are read. It also prints one
         /// `VERIFY STEP:` line a step of the verifier's derivation, with its
         /// seconds and the process's resident set and peak after it
         #[arg(long)]
         time: bool,
-
-        /// With `--pipeline tree`, verify the tree's top file. Without it
-        /// the tree file is verified as the CLI's
-        /// compressed format (`whir_block_tree::DEFAULT_SHIPPED`), at the
-        /// pinned format flags (their defaults); the file does not choose.
-        #[arg(long)]
-        tree_file: bool,
-
-        /// With `--pipeline tree`: the group opening the block was proved
-        /// with (`prove-block --group`): the verifier's constant, never read from the proof.
-        #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
-        group: String,
-
-        /// With `--pipeline tree`: the WHIR blowup the block was proved with
-        /// (`prove-block --blowup`): the verifier's constant, never read from the proof.
-        #[arg(long, value_parser = ["2", "4"], default_value = "2")]
-        blowup: String,
-
-        /// With `--pipeline tree`: the round-0 leaf order the block was
-        /// proved with (`prove-block --leaves`): the verifier's constant, never read from the proof.
-        #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
-        leaves: String,
-
-        /// With `--pipeline tree`: the round-0 trees the block was proved
-        /// with (`prove-block --trees`; unset, as there): the verifier's constant, never read from
-        /// the proof.
-        #[arg(long, value_parser = ["each", "one"])]
-        trees: Option<String>,
-
-        /// With `--pipeline tree`: the leaf scale the block was proved with
-        /// (`prove-block --leaf-double-from`): the verifier's constant, never read from the
-        /// proof.
-        #[arg(long, value_parser = leaf_double_from_word, default_value = "one-top")]
-        leaf_double_from: String,
-
-        /// With `--pipeline tree`: the leaves' query check the block was
-        /// proved with (`prove-block --leaf-query`): the verifier's constant, never read from the proof.
-        #[arg(long, value_parser = ["v1", "lean"], default_value = "lean")]
-        leaf_query: String,
-
-        /// With `--pipeline tree`: the GKR packing the block was proved with
-        /// (`prove-block --argue-pack`, the tree's default 22): the verifier's constant, never read
-        /// from the proof.
-        #[arg(long, value_parser = argue_pack_word, default_value = "22")]
-        argue_pack: String,
-
-        /// With `--pipeline tree`: the memory format the block was proved
-        /// with (`prove-block --memory`, the tree's default `split`): the verifier's constant, never read
-        /// from the proof.
-        #[arg(long, value_parser = ["split", "fused", "words"], default_value = "split")]
-        memory: String,
-
-        /// With `--pipeline tree`: the page runs the block was proved with
-        /// (`prove-block --page-run`, default 4): the verifier's constant, never read from the proof.
-        #[arg(long, value_parser = page_run_word, default_value = "4")]
-        page_run: String,
     },
 
     /// Prove a block's WHIR BASE proof alone — no recursion over it — and
-    /// verify it on the host (the opt-in BLAKE3 base proves here and only here)
+    /// verify it on the host
     ///
-    /// The production base prover and posture, without the tree: the base
+    /// The production base prover and posture: the base
     /// under `--base p1` (the block family's Poseidon1, today's) or `--base b3`
     /// (standard 7-round BLAKE3, binary trees under the format's binary cap,
     /// its chains under the WHIR round form unless
@@ -619,7 +458,7 @@ enum Commands {
     /// verdict. Needs a `--features cuda` build to run on the card. The base
     /// checks an aligned CPU load or store in one row with its memory tokens
     /// (the production format); `BLOCK_WHIR_MEMORY=split` proves the split
-    /// format instead, `prove-block`'s default, and
+    /// format instead, and
     /// `BLOCK_WHIR_MEMORY=words` RAM checked by aligned 8-byte words (its
     /// word families streamed as the walk fills them unless
     /// `LAMBDA_VM_WORD_STREAM=0`, which builds them at the finish).
@@ -644,19 +483,19 @@ enum Commands {
         #[arg(long, value_parser = ["p1", "b3"], default_value = "p1")]
         base: String,
 
-        /// As `prove-block --group`.
+        /// Open the stacked polynomials together per run (`indexed`) or one at a time.
         #[arg(long, value_parser = ["per-poly", "indexed"], default_value = "indexed")]
         group: String,
 
-        /// As `prove-block --blowup`.
+        /// The WHIR base code's blowup.
         #[arg(long, value_parser = ["2", "4"], default_value = "2")]
         blowup: String,
 
-        /// As `prove-block --leaves`.
+        /// Round-0 commitment leaves in coset or natural order.
         #[arg(long, value_parser = ["natural", "coset"], default_value = "coset")]
         leaves: String,
 
-        /// As `prove-block --trees`: unset is the format's default (one tree
+        /// Round-0 commitments: unset is the format's default (one tree
         /// a run) under both bases, whose trees both have a joint leaf;
         /// `each` is the rollback.
         #[arg(long, value_parser = ["each", "one"])]
@@ -675,38 +514,20 @@ enum Commands {
     },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum BlockPipeline {
-    Levels,
-    Tree,
+fn block_pipeline(value: &str) -> Result<String, String> {
+    match value {
+        "levels" => Ok(value.to_owned()),
+        "tree" => Err("--pipeline tree was removed".into()),
+        _ => Err("the supported pipeline is levels".into()),
+    }
 }
 
 fn main() -> ExitCode {
     env_logger::init();
     prover::alloc_purge::install(allocator::HOOKS);
-    let matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    if matches!(
-        cli.command,
-        Commands::ProveBlock {
-            pipeline: BlockPipeline::Levels,
-            ..
-        } | Commands::VerifyBlock {
-            pipeline: BlockPipeline::Levels,
-            ..
-        }
-    ) && let Some((_, args)) = matches.subcommand()
-        && let Err(e) = check_levels_choices(args)
-    {
-        eprintln!("{e}");
-        return ExitCode::FAILURE;
-    }
-    // Still single-threaded here: clap and env_logger spawn nothing. Both
-    // block pipelines run the posture: on the default one it bounds a long
-    // process's memory (the precomputed-tree cache, the WHIR retention, the
-    // tables proved at once) and changes no format (a cache miss rebuilds the
-    // same tree; the grind words change how a nonce is searched for, not what
-    // is checked); measured, it moves no time.
+    let cli = Cli::parse();
+    // Still single-threaded here: clap and env_logger spawn nothing. The
+    // posture bounds the block prover's memory and selects its grind search.
     if matches!(
         cli.command,
         Commands::ProveBlock { .. }
@@ -787,78 +608,19 @@ fn main() -> ExitCode {
             elf,
             input,
             output,
-            pipeline,
             time,
             digest,
-            tree_file,
-            group,
-            blowup,
-            leaves,
-            trees,
-            leaf_double_from,
-            leaf_query,
-            argue_pack,
-            memory,
-            page_run,
-        } => {
-            let choices = BlockChoices {
-                group: &group,
-                blowup: &blowup,
-                leaves: &leaves,
-                trees: trees.as_deref(),
-                leaf_double_from: &leaf_double_from,
-                leaf_query: &leaf_query,
-                argue_pack: &argue_pack,
-                memory: &memory,
-                page_run: &page_run,
-            };
-            match pipeline {
-                BlockPipeline::Levels => report_block_levels(cmd_prove_block_levels(
-                    &elf,
-                    input.as_ref(),
-                    &output,
-                    time,
-                    digest,
-                )),
-                BlockPipeline::Tree => {
-                    cmd_prove_block(elf, input, output, time, digest, tree_file, choices)
-                }
-            }
-        }
-        Commands::VerifyBlock {
-            proof,
-            elf,
-            pipeline,
+            ..
+        } => report_block_levels(cmd_prove_block_levels(
+            &elf,
+            input.as_ref(),
+            &output,
             time,
-            tree_file,
-            group,
-            blowup,
-            leaves,
-            trees,
-            leaf_double_from,
-            leaf_query,
-            argue_pack,
-            memory,
-            page_run,
-        } => {
-            let choices = BlockChoices {
-                group: &group,
-                blowup: &blowup,
-                leaves: &leaves,
-                trees: trees.as_deref(),
-                leaf_double_from: &leaf_double_from,
-                leaf_query: &leaf_query,
-                argue_pack: &argue_pack,
-                memory: &memory,
-                page_run: &page_run,
-            };
-            match pipeline {
-                BlockPipeline::Levels => {
-                    report_block_levels(cmd_verify_block_levels(&proof, &elf, time))
-                }
-                BlockPipeline::Tree => cmd_verify_block(proof, elf, time, tree_file, choices),
-            }
-        }
+            digest,
+        )),
+        Commands::VerifyBlock {
+            proof, elf, time, ..
+        } => report_block_levels(cmd_verify_block_levels(&proof, &elf, time)),
         Commands::ProveBlockBase {
             elf,
             input,
@@ -893,9 +655,9 @@ struct PosturePlan {
 
 /// The posture against the environment `env` and the host `target` (bytes):
 /// the precomputed-tree cache's cap follows the target
-/// ([`prover::lfm::whir_block_tree::posture_tree_cache_cap`]).
+/// ([`prover::lfm::block_settings::posture_tree_cache_cap`]).
 fn posture_plan(env: impl Fn(&str) -> Option<String>, target: impl Fn() -> u64) -> PosturePlan {
-    use prover::lfm::whir_block_tree::{POSTURE, POSTURE_TREE_CACHE_KNOB, posture_tree_cache_cap};
+    use prover::lfm::block_settings::{POSTURE, POSTURE_TREE_CACHE_KNOB, posture_tree_cache_cap};
     let mut plan = PosturePlan {
         set: Vec::new(),
         env: Vec::new(),
@@ -924,7 +686,7 @@ fn posture_plan(env: impl Fn(&str) -> Option<String>, target: impl Fn() -> u64) 
     plan
 }
 
-/// The block's production posture ([`prover::lfm::whir_block_tree::POSTURE`]),
+/// The block's production posture ([`prover::lfm::block_settings::POSTURE`]),
 /// set for every knob the environment leaves unset ([`posture_plan`]), for
 /// `verify-block` too. The base hash is not posture: it is the build's
 /// (`hash_pin::BLOCK_BASE`).
@@ -969,180 +731,6 @@ unsafe fn apply_posture() -> Vec<String> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The block commands' format choices, the words of `--group`, `--blowup`,
-/// `--leaves`, `--trees`, `--leaf-double-from` and `--leaf-query`:
-/// `verify-block` must be given the ones `prove-block` was, and the proof file
-/// carries none of them.
-/// Whether every format flag is at its default, the pinned presets the
-/// compressed file's verifiers derive the tree under: a compressed file is
-/// proved and verified there only.
-fn at_pinned_choices(c: &BlockChoices<'_>) -> bool {
-    c.group == "indexed"
-        && c.blowup == "2"
-        && c.leaves == "coset"
-        && c.trees.is_none()
-        && c.leaf_double_from == "one-top"
-        && c.leaf_query == "lean"
-        && c.argue_pack == "22"
-        && c.memory == "split"
-        && at_pinned_page_run(c)
-}
-
-/// Whether `c`'s page run cuts `c`'s memory format's pages as the pinned
-/// presets' run does: the runs cut the word format's pages alone
-/// (`prover::block_whir::BlockFormat::page_runs`), so under any other memory
-/// format every run is the presets'.
-fn at_pinned_page_run(c: &BlockChoices<'_>) -> bool {
-    let pinned = prover::block_whir::BlockFormat::pinned();
-    match (block_memory(c.memory), block_page_run(c.page_run)) {
-        (Ok(memory), Ok(page_run_log2)) => {
-            let presets = prover::block_whir::BlockFormat { memory, ..pinned };
-            prover::block_whir::BlockFormat {
-                page_run_log2,
-                ..presets
-            }
-            .page_runs()
-                == presets.page_runs()
-        }
-        _ => false,
-    }
-}
-
-struct BlockChoices<'a> {
-    group: &'a str,
-    blowup: &'a str,
-    leaves: &'a str,
-    trees: Option<&'a str>,
-    leaf_double_from: &'a str,
-    leaf_query: &'a str,
-    argue_pack: &'a str,
-    memory: &'a str,
-    page_run: &'a str,
-}
-
-/// The memory format of `--memory`: the caller's, as the tree's harness
-/// knob (`BLOCK_WHIR_MEMORY`, refused by the block commands) would read it.
-fn block_memory(word: &str) -> Result<prover::tables::fused_memory::MemoryFormat, String> {
-    prover::lfm::whir_block_tree::memory_setting(Some(word), false)
-}
-
-/// `--page-run`'s words: a count in 0..=6
-/// (`whir_block_tree::page_run_setting`).
-fn page_run_word(word: &str) -> Result<String, String> {
-    prover::lfm::whir_block_tree::page_run_setting(Some(word))?;
-    Ok(word.to_string())
-}
-
-/// The page runs of `--page-run`: the caller's, as the tree's harness knob
-/// (`BLOCK_WHIR_PAGE_RUN`, which `prove-block` refuses and `verify-block` never
-/// reads) would read them.
-fn block_page_run(word: &str) -> Result<u8, String> {
-    prover::lfm::whir_block_tree::page_run_setting(Some(word))
-}
-
-/// `--argue-pack`'s words: `off` or a price in 0..=40
-/// (`whir_block_tree::pack_setting`).
-fn argue_pack_word(word: &str) -> Result<String, String> {
-    prover::lfm::whir_block_tree::pack_setting(Some(word))?;
-    Ok(word.to_string())
-}
-
-/// `--leaf-double-from`'s words: `off`, `one-top` or a leaf count
-/// (`whir_block::leaf_scale_setting`).
-fn leaf_double_from_word(word: &str) -> Result<String, String> {
-    prover::lfm::whir_block::leaf_scale_setting(Some(word))?;
-    Ok(word.to_string())
-}
-
-/// The leaf scale of `--leaf-double-from`: the caller's, so the format's own
-/// environment knob is refused rather than silently outranked.
-fn block_leaf_scale(word: &str) -> Result<prover::lfm::whir_block::LeafScale, String> {
-    use prover::lfm::whir_block::{LEAF_DOUBLE_FROM_ENV, leaf_scale_setting};
-    if std::env::var_os(LEAF_DOUBLE_FROM_ENV).is_some() {
-        return Err(format!(
-            "{LEAF_DOUBLE_FROM_ENV} is the harness's knob: give the CLI --leaf-double-from instead"
-        ));
-    }
-    leaf_scale_setting(Some(word))
-}
-
-/// The leaves' query check of `--leaf-query`: the caller's, so the format's
-/// own environment knob is refused rather than silently outranked.
-fn block_leaf_query(word: &str) -> Result<prover::lfm::whir_chain::LeafQuery, String> {
-    use prover::lfm::whir_block::{LEAF_QUERY_ENV, leaf_query_setting};
-    if std::env::var_os(LEAF_QUERY_ENV).is_some() {
-        return Err(format!(
-            "{LEAF_QUERY_ENV} is the harness's knob: give the CLI --leaf-query instead"
-        ));
-    }
-    leaf_query_setting(Some(word))
-}
-
-/// The harness's environment words `prove-block` refuses (each a format choice
-/// the caller gives on the command line, or the verifier's form), in order, each
-/// with its refusal: the first one `set` says is set, or none.
-fn refused_harness_knob(set: impl Fn(&str) -> bool) -> Option<String> {
-    const KNOBS: [(&str, &str); 8] = [
-        ("LAMBDA_VM_WHIR_GROUP", "give the CLI --group instead"),
-        ("BLOCK_WHIR_ARGUE_PACK", "give the CLI --argue-pack instead"),
-        (
-            "BLOCK_WHIR_KECCAK_RND",
-            "the CLI proves the verifier's form",
-        ),
-        ("BLOCK_WHIR_MEMW_A", "the CLI proves the verifier's form"),
-        ("BLOCK_WHIR_ECDAS", "the CLI proves the verifier's form"),
-        ("BLOCK_WHIR_REGISTERS", "the CLI proves the verifier's form"),
-        ("BLOCK_WHIR_MEMORY", "the CLI proves the verifier's form"),
-        ("BLOCK_WHIR_PAGE_RUN", "give the CLI --page-run instead"),
-    ];
-    KNOBS
-        .iter()
-        .find(|(knob, _)| set(knob))
-        .map(|(knob, why)| format!("{knob} is the harness's knob: {why}"))
-}
-
-/// `format` with `prove-block`'s named choices the tree's format takes from the
-/// command line: the leaves' scale and query check, the memory format and the
-/// page runs (the group opening and the GKR packing are set beside).
-fn with_named_choices(
-    format: prover::block_whir::BlockFormat,
-    leaf_scale: prover::lfm::whir_block::LeafScale,
-    leaf_query: prover::lfm::whir_chain::LeafQuery,
-    memory: prover::tables::fused_memory::MemoryFormat,
-    page_run: u8,
-) -> prover::block_whir::BlockFormat {
-    prover::block_whir::BlockFormat {
-        leaf_scale,
-        leaf_query,
-        memory,
-        page_run_log2: page_run,
-        ..format
-    }
-}
-
-fn check_levels_choices(args: &clap::ArgMatches) -> Result<(), String> {
-    for flag in [
-        "tree_file",
-        "group",
-        "blowup",
-        "leaves",
-        "trees",
-        "leaf_double_from",
-        "leaf_query",
-        "argue_pack",
-        "memory",
-        "page_run",
-    ] {
-        if args.value_source(flag) == Some(clap::parser::ValueSource::CommandLine) {
-            return Err(format!(
-                "--{} requires --pipeline tree",
-                flag.replace('_', "-")
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn report_block_levels(result: Result<(), String>) -> ExitCode {
@@ -1257,430 +845,13 @@ fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifySta
     );
 }
 
-fn cmd_prove_block(
-    elf_path: PathBuf,
-    input_path: Option<PathBuf>,
-    output_path: PathBuf,
-    time: bool,
-    digest: bool,
-    tree_file: bool,
-    choices: BlockChoices<'_>,
-) -> ExitCode {
-    use prover::lfm::whir_block_tree::{
-        DEFAULT_SHIPPED, ShippedFormat, StderrSink, WhirBlockTreeProof, WhirTreeConfig,
-        group_setting, prove_whir_block_tree,
-    };
-    let pinned = at_pinned_choices(&choices);
-    let BlockChoices {
-        group,
-        blowup,
-        leaves,
-        trees,
-        leaf_double_from,
-        leaf_query,
-        argue_pack,
-        memory,
-        page_run,
-    } = choices;
-
-    // The format choices are the caller's constants, given on the command line
-    // and to `verify-block` alike; the harness's environment words for them are
-    // refused here rather than silently outranked.
-    if let Some(refusal) = refused_harness_knob(|knob| std::env::var_os(knob).is_some()) {
-        eprintln!("{refusal}");
-        return ExitCode::FAILURE;
-    }
-    let pack = match prover::lfm::whir_block_tree::pack_setting(Some(argue_pack)) {
-        Ok(pack) => pack,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // So are the WHIR blowup and the round-0 leaf order, installed as the
-    // process format before anything reads it: the banner then states the
-    // format this block is proved under.
-    let (blowup, order, round0) = match install_block_format(blowup, leaves, trees) {
-        Ok(choices) => choices,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK WHIR BLOWUP: {blowup}");
-    eprintln!("BLOCK WHIR LEAVES: {leaves}");
-    eprintln!("BLOCK WHIR TREES: {round0:?}");
-    // So is the leaves' scale: the tree's format below takes the flag's.
-    let leaf_scale = match block_leaf_scale(leaf_double_from) {
-        Ok(scale) => scale,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK LEAF SCALE: {leaf_scale}");
-    // So is the leaves' query check.
-    let leaf_query = match block_leaf_query(leaf_query) {
-        Ok(query) => query,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK LEAF QUERY: {leaf_query:?}");
-    // So is the memory format.
-    let memory = match block_memory(memory) {
-        Ok(memory) => memory,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK MEMORY FORMAT: {memory:?}");
-    let page_run = match block_page_run(page_run) {
-        Ok(page_run) => page_run,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK PAGE RUN: {page_run}");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let input = match read_private_input(input_path.as_ref()) {
-        Ok(input) => input,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut cfg = match WhirTreeConfig::from_env() {
-        Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    cfg.format.group = match group_setting(Some(group)) {
-        Ok(group) => group,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!("BLOCK GROUP OPENING: {group}");
-    cfg.format = with_named_choices(cfg.format, leaf_scale, leaf_query, memory, page_run);
-    cfg.format = cfg.format.with_pack(pack);
-    cfg.argue = cfg.format.argue;
-    eprintln!("BLOCK ARGUE PACK: {argue_pack} ({pack:?})");
-    assert_eq!(
-        (
-            cfg.format.zf.whir_blowup,
-            cfg.format.zf.whir_leaves,
-            cfg.format.zf.whir_trees
-        ),
-        (blowup.factor(), order, round0),
-        "the tree's format is the installed one"
-    );
-    // The file it ships: the compressed one by default, in the CLI's constant
-    // format at the pinned flags, which is all `verify-block` checks it as; the
-    // top's file under `--tree-file` (no compression proved).
-    if tree_file {
-        let plan = prover::lfm::compress::UNCOMPRESSED_PLAN;
-        (
-            cfg.compress,
-            cfg.compress_levers,
-            cfg.compress_wire,
-            cfg.compress2,
-        ) = (plan.rate, plan.levers, plan.wire, plan.c2);
-    } else {
-        let plan = prover::lfm::compress::CompressPlan {
-            rate: cfg.compress,
-            levers: cfg.compress_levers,
-            wire: cfg.compress_wire,
-            c2: cfg.compress2,
-        };
-        if ShippedFormat::of(plan) != Some(DEFAULT_SHIPPED) {
-            eprintln!(
-                "the compression knobs make another file ({:?}) than verify-block checks \
-                 ({DEFAULT_SHIPPED:?}): unset them, or give --tree-file to ship the top's file",
-                ShippedFormat::of(plan)
-            );
-            return ExitCode::FAILURE;
-        }
-        if !pinned {
-            eprintln!(
-                "a compressed block is proved at the pinned format (every format flag at its \
-                 default): give --tree-file to ship the top's file at another format"
-            );
-            return ExitCode::FAILURE;
-        }
-    }
-    eprintln!(
-        "BLOCK FILE: {}",
-        if tree_file {
-            "the top's (--tree-file)".to_string()
-        } else {
-            format!("compressed {DEFAULT_SHIPPED:?}")
-        }
-    );
-    // A forced leaf count, another fan-in or another argue is another tree than
-    // the one `verify-block` derives: harness arms, not a production proof.
-    if !cfg.at_presets() {
-        eprintln!(
-            "W3_LEAVES, W3_FAN_IN, BLOCK_WHIR_ARGUE, BLOCK_WHIR_KECCAK_RND, BLOCK_WHIR_MEMW_A and \
-             BLOCK_WHIR_ECDAS make another tree than the block verifier derives: unset them to \
-             prove a block the CLI can verify"
-        );
-        return ExitCode::FAILURE;
-    }
-    let mut run = match prove_whir_block_tree(&elf_data, &input, &cfg, &StderrSink) {
-        Ok(run) => run,
-        Err(e) => {
-            eprintln!("Block proof failed: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let whole = run.times.whole;
-    let Some((_, top)) = run.proofs.pop() else {
-        eprintln!("Block proof failed: the tree has no top");
-        return ExitCode::FAILURE;
-    };
-    let top_digest = digest.then(|| match rkyv::to_bytes::<rkyv::rancor::Error>(&top.proof) {
-        Ok(bytes) => format!(
-            "BLOCK TOP DIGEST: {} (blake3 of the top proof's {} bytes)",
-            &blake3::hash(&bytes).to_hex()[..32],
-            bytes.len()
-        ),
-        Err(e) => format!("BLOCK TOP DIGEST: none ({e})"),
-    });
-    let output_hex = hex(&run.statement.public_output);
-    let bytes = match &run.compressed {
-        Some(compressed) => compressed.shipped(run.statement).map(|(_, bytes)| bytes),
-        None => WhirBlockTreeProof::new(run.statement, top).to_bytes(),
-    };
-    let bytes = match bytes {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("Failed to serialize the block proof: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(e) = std::fs::write(&output_path, &bytes) {
-        eprintln!("Failed to write {output_path:?}: {e}");
-        return ExitCode::FAILURE;
-    }
-    eprintln!(
-        "Block proof written to {output_path:?} ({} bytes)",
-        bytes.len()
-    );
-    println!("Output: {output_hex}");
-    if let Some(line) = top_digest {
-        println!("{line}");
-    }
-    if time {
-        println!("Proving time: {whole:.3}s");
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_verify_block(
-    proof_path: PathBuf,
-    elf_path: PathBuf,
-    time: bool,
-    tree_file: bool,
-    choices: BlockChoices<'_>,
-) -> ExitCode {
-    use prover::lfm::whir_block_tree::{
-        DEFAULT_SHIPPED, WhirBlockTreeProof, base_line, group_setting, read_shipped,
-        verify_whir_block_shipped_as, verify_whir_block_tree_proof_at,
-    };
-    let pinned = at_pinned_choices(&choices);
-    let BlockChoices {
-        group,
-        blowup,
-        leaves,
-        trees,
-        leaf_double_from,
-        leaf_query,
-        argue_pack,
-        memory,
-        page_run,
-    } = choices;
-
-    let fold = match group_setting(Some(group)) {
-        Ok(fold) => fold,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // The verifier is told the rate and the leaf order as it is told the group
-    // opening, and both are installed as the process format before anything
-    // reads it.
-    let (blowup, order, round0) = match install_verify_format(blowup, leaves, trees) {
-        Ok(choices) => choices,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // So is the leaves' scale, before the production format below reads the
-    // environment's knob, which this refuses.
-    let leaf_scale = match block_leaf_scale(leaf_double_from) {
-        Ok(scale) => scale,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let leaf_query = match block_leaf_query(leaf_query) {
-        Ok(query) => query,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let memory = match block_memory(memory) {
-        Ok(memory) => memory,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let page_run = match block_page_run(page_run) {
-        Ok(page_run) => page_run,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let pack = match prover::lfm::whir_block_tree::pack_setting(Some(argue_pack)) {
-        Ok(pack) => pack,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let zf = prover::block_whir::BlockFormat::production_with(fold).zf;
-    assert_eq!(
-        (zf.whir_blowup, zf.whir_leaves, zf.whir_trees),
-        (blowup.factor(), order, round0),
-        "the verifier's process format is the installed one"
-    );
-
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let bytes = match read_aligned_file(&proof_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read proof file: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    // The compressed file (the default): read in the CLI's constant format and
-    // verified as it, at the pinned format; the file's tag must be that format's.
-    if !tree_file {
-        if !pinned {
-            eprintln!(
-                "a compressed block is verified at the pinned format (every format flag at its \
-                 default): give --tree-file to verify a top's file at another format"
-            );
-            return ExitCode::FAILURE;
-        }
-        let file = match read_shipped(&bytes, DEFAULT_SHIPPED) {
-            Ok(file) => file,
-            Err(e) => {
-                eprintln!("Failed to read the compressed block proof: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        drop(bytes);
-        eprintln!("{}", base_line(&prover::hash_pin::BLOCK_BASE));
-        eprintln!("BLOCK FILE: compressed {DEFAULT_SHIPPED:?}");
-        eprintln!("Verifying block proof...");
-        let start = Instant::now();
-        let result = verify_whir_block_shipped_as(&elf_data, &file, DEFAULT_SHIPPED);
-        let verify_elapsed = start.elapsed();
-        return match result {
-            Ok(()) => {
-                eprintln!("Verification succeeded!");
-                println!("Output: {}", hex(&file.public_output));
-                if time {
-                    println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-                }
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("Verification failed: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let proof = match WhirBlockTreeProof::from_bytes(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to read the block proof: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    drop(bytes);
-    // The block's base is its proof family's: the verifier's constant, never
-    // read from the file.
-    eprintln!("{}", base_line(&prover::hash_pin::BLOCK_BASE));
-    // So is the group opening: the caller's, never the file's.
-    eprintln!("BLOCK GROUP OPENING: {group}");
-    eprintln!("BLOCK WHIR BLOWUP: {blowup}");
-    eprintln!("BLOCK WHIR LEAVES: {leaves}");
-    eprintln!("BLOCK WHIR TREES: {round0:?}");
-    eprintln!("BLOCK LEAF SCALE: {leaf_scale}");
-    eprintln!("BLOCK LEAF QUERY: {leaf_query:?}");
-    eprintln!("BLOCK ARGUE PACK: {argue_pack} ({pack:?})");
-    eprintln!("BLOCK MEMORY FORMAT: {memory:?}");
-    eprintln!("BLOCK PAGE RUN: {page_run}");
-    eprintln!("Verifying block proof...");
-    let start = Instant::now();
-    let result = verify_whir_block_tree_proof_at(
-        &elf_data, &proof, fold, blowup, order, round0, leaf_scale, leaf_query, pack, memory,
-        page_run,
-    );
-    let verify_elapsed = start.elapsed();
-    match result {
-        Ok(()) => {
-            eprintln!("Verification succeeded!");
-            println!("Output: {}", hex(&proof.public_output));
-            if time {
-                println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("Verification failed: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// `--trees`'s word, or unset: the format's default, except under the natural
-/// leaf order, where one tree a run is not defined and unset reads `each`. A
-/// named `one` there is refused by the install (`ZfFormat::check_trees`).
 fn round0_choice(
     trees: Option<&str>,
     leaves: prover::zf_format::LeafOrder,
 ) -> Result<prover::zf_format::Round0Trees, String> {
     match (trees, leaves) {
         (None, prover::zf_format::LeafOrder::Natural) => Ok(prover::zf_format::Round0Trees::Each),
-        (word, _) => prover::lfm::whir_block_tree::trees_setting(word),
+        (word, _) => prover::lfm::block_settings::trees_setting(word),
     }
 }
 
@@ -1706,7 +877,7 @@ fn cmd_prove_block_base(
     leaves: &str,
     trees: Option<&str>,
 ) -> ExitCode {
-    use prover::lfm::whir_block_tree::{WhirTreeConfig, base_line, group_setting};
+    use prover::lfm::block_settings::{BlockSettings, base_line, group_setting};
     use stark::proof::options::BaseFormat;
     prover::base_only::declare();
     let base = match base {
@@ -1743,7 +914,7 @@ fn cmd_prove_block_base(
             return ExitCode::FAILURE;
         }
     };
-    let mut cfg = match WhirTreeConfig::from_env() {
+    let mut cfg = match BlockSettings::from_env() {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("{e}");
@@ -1812,7 +983,7 @@ fn cmd_prove_block_base(
     // A format that argues local lookups per group has a proof type of its
     // own (it carries every group's local argue).
     let proved = if cfg.format.local_lookups() {
-        prover::block_whir::prove_block_whir_local_observed_led(
+        prover::block_whir::prove_block_whir_local_observed_groups(
             &elf_data,
             &input,
             &opts,
@@ -1820,11 +991,10 @@ fn cmd_prove_block_base(
             &cfg.options,
             &|_, _| {},
             &|_| {},
-            None,
         )
         .map(|(proof, stamps)| (BaseProof::Local(proof), stamps))
     } else {
-        prover::block_whir::prove_block_whir_observed_led(
+        prover::block_whir::prove_block_whir_observed_groups(
             &elf_data,
             &input,
             &opts,
@@ -1832,7 +1002,6 @@ fn cmd_prove_block_base(
             &cfg.options,
             &|_, _| {},
             &|_| {},
-            None,
         )
         .map(|(proof, stamps)| (BaseProof::Today(proof), stamps))
     };
@@ -1980,8 +1149,7 @@ fn base_round0_choice(
     }
 }
 
-/// [`install_block_format`] with the base `base` in place of the family's:
-/// `prove-block-base` alone calls it, after declaring base-only. `--trees`
+/// Install the WHIR base format after declaring base-only. `--trees`
 /// is [`base_round0_choice`]'s; a named `one` under a base with no joint leaf
 /// is refused by the install.
 fn install_block_format_with_base(
@@ -2002,8 +1170,8 @@ fn install_block_format_with_base(
             ));
         }
     }
-    let blowup = prover::lfm::whir_block_tree::blowup_setting(Some(blowup))?;
-    let leaves = prover::lfm::whir_block_tree::leaves_setting(Some(leaves))?;
+    let blowup = prover::lfm::block_settings::blowup_setting(Some(blowup))?;
+    let leaves = prover::lfm::block_settings::leaves_setting(Some(leaves))?;
     let trees = base_round0_choice(trees, leaves, base.hash)?;
     let format = ZfFormat {
         whir_blowup: blowup.factor(),
@@ -2011,89 +1179,6 @@ fn install_block_format_with_base(
         whir_trees: trees,
         base,
         ..ZfFormat::from_env()?
-    };
-    format.check_leaves()?;
-    format.check_trees()?;
-    ZfFormat::install(format)?;
-    Ok((blowup, leaves, trees))
-}
-
-/// `prove-block`'s process format: the environment's ZF knobs with the
-/// WHIR blowup of `--blowup` (`blowup`), the round-0 leaf order of
-/// `--leaves` (`leaves`) and the round-0 trees of `--trees` (`trees`),
-/// installed before anything reads the process format, so its banner — printed
-/// once, on stdout — and every reader of it state the format the block is
-/// proved under. The format's own environment knobs for the three are refused:
-/// the flags are the caller's. One tree a run under the natural order is
-/// refused (`ZfFormat::install`).
-fn install_block_format(
-    blowup: &str,
-    leaves: &str,
-    trees: Option<&str>,
-) -> Result<FormatChoices, String> {
-    use prover::zf_format::{ENV_WHIR_BLOWUP, ENV_WHIR_LEAVES, ENV_WHIR_TREES, ZfFormat};
-    for (knob, flag) in [
-        (ENV_WHIR_BLOWUP, "--blowup"),
-        (ENV_WHIR_LEAVES, "--leaves"),
-        (ENV_WHIR_TREES, "--trees"),
-    ] {
-        if std::env::var_os(knob).is_some() {
-            return Err(format!(
-                "{knob} is the harness's knob: give the CLI {flag} instead"
-            ));
-        }
-    }
-    let blowup = prover::lfm::whir_block_tree::blowup_setting(Some(blowup))?;
-    let leaves = prover::lfm::whir_block_tree::leaves_setting(Some(leaves))?;
-    let trees = round0_choice(trees, leaves)?;
-    let format = ZfFormat {
-        whir_blowup: blowup.factor(),
-        whir_leaves: leaves,
-        whir_trees: trees,
-        ..ZfFormat::from_env()?
-    };
-    format.check_leaves()?;
-    format.check_trees()?;
-    ZfFormat::install(format)?;
-    Ok((blowup, leaves, trees))
-}
-
-/// `verify-block`'s process format: [`ZfFormat::DEFAULT`] with the WHIR blowup
-/// of `--blowup`, the round-0 leaf order of `--leaves` and the round-0 trees of
-/// `--trees`, installed before anything reads the process format. The verifier
-/// pins every other field (`verify_whir_block_tree_proof_at` reads none of them
-/// from the process), so any ZF knob in the environment is refused rather than
-/// silently ignored. One tree a run under the natural order is refused.
-fn install_verify_format(
-    blowup: &str,
-    leaves: &str,
-    trees: Option<&str>,
-) -> Result<FormatChoices, String> {
-    use prover::zf_format::{
-        ENV_KNOBS, ENV_WHIR_BLOWUP, ENV_WHIR_LEAVES, ENV_WHIR_TREES, ZfFormat,
-    };
-    if let Some(&knob) = ENV_KNOBS.iter().find(|k| std::env::var_os(k).is_some()) {
-        return Err(match knob {
-            ENV_WHIR_BLOWUP => {
-                format!("{knob} is the harness's knob: give the CLI --blowup instead")
-            }
-            ENV_WHIR_LEAVES => {
-                format!("{knob} is the harness's knob: give the CLI --leaves instead")
-            }
-            ENV_WHIR_TREES => {
-                format!("{knob} is the harness's knob: give the CLI --trees instead")
-            }
-            _ => format!("{knob} is set: the verifier pins the format to its default; unset it"),
-        });
-    }
-    let blowup = prover::lfm::whir_block_tree::blowup_setting(Some(blowup))?;
-    let leaves = prover::lfm::whir_block_tree::leaves_setting(Some(leaves))?;
-    let trees = round0_choice(trees, leaves)?;
-    let format = ZfFormat {
-        whir_blowup: blowup.factor(),
-        whir_leaves: leaves,
-        whir_trees: trees,
-        ..ZfFormat::DEFAULT
     };
     format.check_leaves()?;
     format.check_trees()?;
@@ -3015,6 +2100,7 @@ fn parse_epoch_size_log2(value: &str) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     // The arg graph is well-formed (e.g. `requires`/`conflicts_with` reference real args).
     #[test]
@@ -3180,501 +2266,50 @@ mod tests {
             &["cli", "prove-block", "guest.elf", "-o", "block.proof"][..],
             &["cli", "verify-block", "block.proof", "guest.elf"][..],
         ] {
-            let pipeline = |args: &[&str]| match Cli::parse_from(args).command {
-                Commands::ProveBlock { pipeline, .. } | Commands::VerifyBlock { pipeline, .. } => {
-                    pipeline
-                }
-                _ => unreachable!(),
-            };
-            assert!(matches!(pipeline(args), BlockPipeline::Levels));
-            let parsed = Cli::command().try_get_matches_from(args).unwrap();
-            assert_eq!(check_levels_choices(parsed.subcommand().unwrap().1), Ok(()));
-            let named = [args, &["--memory", "split"]].concat();
-            let parsed = Cli::command().try_get_matches_from(named).unwrap();
-            assert_eq!(
-                check_levels_choices(parsed.subcommand().unwrap().1),
-                Err("--memory requires --pipeline tree".into())
-            );
-            let mut tree = args.to_vec();
-            tree.extend(["--pipeline", "tree"]);
-            assert!(matches!(pipeline(&tree), BlockPipeline::Tree));
-        }
-    }
-
-    const TREE_PROVE_ARGS: [&str; 7] = [
-        "cli",
-        "prove-block",
-        "guest.elf",
-        "-o",
-        "block.proof",
-        "--pipeline",
-        "tree",
-    ];
-    const TREE_VERIFY_ARGS: [&str; 6] = [
-        "cli",
-        "verify-block",
-        "block.proof",
-        "guest.elf",
-        "--pipeline",
-        "tree",
-    ];
-
-    /// Both tree commands take the group opening, one chain per run unless
-    /// told otherwise, and nothing but its two words.
-    #[test]
-    fn the_block_commands_take_the_group_opening() {
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let group = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(Commands::ProveBlock { group, .. } | Commands::VerifyBlock { group, .. }) => {
-                    Some(group)
-                }
-                _ => None,
-            };
-            assert_eq!(group(cmd).as_deref(), Some("indexed"), "the default");
-            for word in ["per-poly", "indexed"] {
-                let args = [cmd, &["--group", word]].concat();
-                assert_eq!(group(&args).as_deref(), Some(word));
-                assert!(
-                    prover::lfm::whir_block_tree::group_setting(Some(word)).is_ok(),
-                    "{word} reads"
-                );
-            }
-            let args = [cmd, &["--group", "index"]].concat();
-            assert!(parse(&args).is_err(), "another word is refused");
-        }
-    }
-
-    /// Both tree commands take the WHIR blowup, 2 unless told otherwise, and
-    /// nothing but its two words; each word reads to the blowup it names.
-    #[test]
-    fn the_block_commands_take_the_blowup() {
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let blowup = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(Commands::ProveBlock { blowup, .. } | Commands::VerifyBlock { blowup, .. }) => {
-                    Some(blowup)
-                }
-                _ => None,
-            };
-            assert_eq!(blowup(cmd).as_deref(), Some("2"), "the default");
-            for (word, want) in [
-                ("4", prover::zf_format::WhirBlowup::Four),
-                ("2", prover::zf_format::WhirBlowup::Two),
+            assert!(ok(&[args, &["--pipeline", "levels"]].concat()));
+            let error = Cli::try_parse_from([args, &["--pipeline", "tree"]].concat())
+                .err()
+                .expect("the tree pipeline was removed");
+            assert!(error.to_string().contains("--pipeline tree was removed"));
+            for flag in [
+                "--tree-file",
+                "--group",
+                "--blowup",
+                "--leaves",
+                "--trees",
+                "--leaf-double-from",
+                "--leaf-query",
+                "--argue-pack",
+                "--memory",
+                "--page-run",
+                "--base-hash",
             ] {
-                let args = [cmd, &["--blowup", word]].concat();
-                assert_eq!(blowup(&args).as_deref(), Some(word));
+                let error = Cli::try_parse_from([args, &[flag]].concat())
+                    .err()
+                    .expect("the flag is absent");
                 assert_eq!(
-                    prover::lfm::whir_block_tree::blowup_setting(Some(word)),
-                    Ok(want),
-                    "{word} reads"
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{flag}"
                 );
             }
-            for word in ["1", "8", "half"] {
-                let args = [cmd, &["--blowup", word]].concat();
-                assert!(parse(&args).is_err(), "--blowup {word} is refused");
-            }
-        }
-        assert_eq!(
-            prover::lfm::whir_block_tree::blowup_setting(None).map(|b| b.factor()),
-            Ok(prover::block_whir::BlockFormat::production().zf.whir_blowup),
-            "unset is the production blowup"
-        );
-    }
-
-    /// Both tree commands take the round-0 leaf order, the coset order unless told
-    /// otherwise, and nothing but its two words; each word reads to the order
-    /// it names.
-    #[test]
-    fn the_block_commands_take_the_leaf_order() {
-        use prover::zf_format::LeafOrder;
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let leaves = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(Commands::ProveBlock { leaves, .. } | Commands::VerifyBlock { leaves, .. }) => {
-                    Some(leaves)
-                }
-                _ => None,
-            };
-            assert_eq!(leaves(cmd).as_deref(), Some("coset"), "the default");
-            for (word, want) in [("natural", LeafOrder::Natural), ("coset", LeafOrder::Coset)] {
-                let args = [cmd, &["--leaves", word]].concat();
-                assert_eq!(leaves(&args).as_deref(), Some(word));
-                assert_eq!(
-                    prover::lfm::whir_block_tree::leaves_setting(Some(word)),
-                    Ok(want),
-                    "{word} reads"
-                );
-            }
-            for word in ["Coset", "bit-reversed", "1"] {
-                let args = [cmd, &["--leaves", word]].concat();
-                assert!(parse(&args).is_err(), "--leaves {word} is refused");
-            }
-        }
-        assert_eq!(
-            prover::lfm::whir_block_tree::leaves_setting(None),
-            Ok(prover::zf_format::ZfFormat::DEFAULT.whir_leaves),
-            "unset is the production order"
-        );
-    }
-
-    /// Both tree commands take the round-0 trees, the production's (one tree
-    /// a run) unless told otherwise, and nothing but its two words; each word reads to the
-    /// trees it names. One tree a run is refused under the natural order by
-    /// both commands' installs, before anything is installed.
-    #[test]
-    fn the_block_commands_take_the_round0_trees() {
-        use prover::zf_format::{LeafOrder, Round0Trees};
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let trees = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(Commands::ProveBlock { trees, .. } | Commands::VerifyBlock { trees, .. }) => {
-                    Some(trees)
-                }
-                _ => None,
-            };
-            assert_eq!(trees(cmd), Some(None), "unset by default");
-            for (word, want) in [("each", Round0Trees::Each), ("one", Round0Trees::One)] {
-                let args = [cmd, &["--trees", word]].concat();
-                assert_eq!(trees(&args), Some(Some(word.to_string())));
-                assert_eq!(
-                    prover::lfm::whir_block_tree::trees_setting(Some(word)),
-                    Ok(want),
-                    "{word} reads"
-                );
-            }
-            for word in ["One", "joint", "1"] {
-                let args = [cmd, &["--trees", word]].concat();
-                assert!(parse(&args).is_err(), "--trees {word} is refused");
-            }
-        }
-        assert_eq!(
-            round0_choice(None, LeafOrder::Coset),
-            Ok(prover::zf_format::ZfFormat::DEFAULT.whir_trees),
-            "unset is the production trees"
-        );
-        assert_eq!(
-            round0_choice(None, LeafOrder::Natural),
-            Ok(Round0Trees::Each),
-            "unset under the natural order is one tree a polynomial"
-        );
-        for install in [install_block_format, install_verify_format] {
-            let err =
-                install("2", "natural", Some("one")).expect_err("one tree under the natural order");
-            assert!(err.contains("LAMBDA_VM_ZF_WHIR_TREES"), "{err}");
         }
     }
 
-    /// Both tree commands take the memory format, `split` unless told
-    /// otherwise, and nothing but `split`, `fused` or `words`; each reads to
-    /// the format it names, and only `split` is at the pinned choices a
-    /// compressed file is proved and verified at.
     #[test]
-    fn the_block_commands_take_the_memory_format() {
-        use prover::tables::fused_memory::MemoryFormat;
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let memory = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(Commands::ProveBlock { memory, .. } | Commands::VerifyBlock { memory, .. }) => {
-                    Some(memory)
-                }
-                _ => None,
-            };
-            assert_eq!(memory(cmd).as_deref(), Some("split"), "the default");
-            for (word, want) in [
-                ("split", MemoryFormat::Split),
-                ("fused", MemoryFormat::Fused),
-                ("words", MemoryFormat::Words),
-            ] {
-                let args = [cmd, &["--memory", word]].concat();
-                assert_eq!(memory(&args).as_deref(), Some(word));
-                assert_eq!(block_memory(word), Ok(want), "{word} reads");
-            }
-            for word in ["Words", "word", "bytes", ""] {
-                let args = [cmd, &["--memory", word]].concat();
-                assert!(parse(&args).is_err(), "--memory {word:?} is refused");
-            }
-        }
-        let choices = |memory| BlockChoices {
-            group: "indexed",
-            blowup: "2",
-            leaves: "coset",
-            trees: None,
-            leaf_double_from: "one-top",
-            leaf_query: "lean",
-            argue_pack: "22",
-            memory,
-            page_run: "4",
-        };
-        assert!(at_pinned_choices(&choices("split")));
-        assert!(!at_pinned_choices(&choices("words")));
-        assert!(!at_pinned_choices(&choices("fused")));
-    }
-
-    /// Both tree commands take the page runs, 4 (runs of 16 pages, the
-    /// presets') unless told otherwise, and nothing but a count in 0..=6; each
-    /// reads to the count it names. A compressed file is proved and verified
-    /// at the pinned choices, whose split format any run leaves as it is.
-    #[test]
-    fn the_block_commands_take_the_page_runs() {
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let page_run = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(
-                    Commands::ProveBlock { page_run, .. } | Commands::VerifyBlock { page_run, .. },
-                ) => Some(page_run),
-                _ => None,
-            };
-            assert_eq!(page_run(cmd).as_deref(), Some("4"), "the default");
-            assert_eq!(
-                block_page_run("4"),
-                Ok(prover::block_whir::BLOCK_PAGE_RUN_LOG2),
-                "the presets' runs"
-            );
-            for k in 0..=6u8 {
-                let word = k.to_string();
-                let args = [cmd, &["--page-run", &word]].concat();
-                assert_eq!(page_run(&args), Some(word.clone()));
-                assert_eq!(block_page_run(&word), Ok(k), "{word} reads");
-            }
-            for word in ["7", "-1", "four", ""] {
-                let args = [cmd, &["--page-run", word]].concat();
-                assert!(parse(&args).is_err(), "--page-run {word:?} is refused");
-            }
-        }
-        let choices = |page_run| BlockChoices {
-            group: "indexed",
-            blowup: "2",
-            leaves: "coset",
-            trees: None,
-            leaf_double_from: "one-top",
-            leaf_query: "lean",
-            argue_pack: "22",
-            memory: "split",
-            page_run,
-        };
-        // Under the pinned split format the runs cut nothing: every run is
-        // the pinned format, as the tree prover's compressed guard reads it.
-        for k in ["0", "1", "4", "6"] {
-            assert!(at_pinned_choices(&choices(k)), "--page-run {k} under split");
-        }
-        // Under the word format only the presets' run is theirs.
-        let words = |page_run| BlockChoices {
-            memory: "words",
-            ..choices(page_run)
-        };
-        assert!(at_pinned_page_run(&words("4")));
-        assert!(!at_pinned_page_run(&words("0")));
-        assert!(!at_pinned_page_run(&words("6")));
-        assert!(
-            !at_pinned_choices(&words("4")),
-            "the word format is not pinned"
-        );
-        // `prove-block` sets the tree's format to the flag's run, the other
-        // named choices with it.
-        use prover::tables::fused_memory::MemoryFormat;
-        let pinned = prover::block_whir::BlockFormat::pinned();
-        for k in [0u8, 4, 6] {
-            let format = with_named_choices(
-                pinned,
-                pinned.leaf_scale,
-                pinned.leaf_query,
-                MemoryFormat::Words,
-                k,
-            );
-            assert_eq!(format.page_run_log2, k);
-            assert_eq!(format.memory, MemoryFormat::Words);
-            assert_eq!(
-                format.group_polys, pinned.group_polys,
-                "the rest is the format's"
-            );
-        }
-    }
-
-    /// `prove-block` refuses each of the harness's format words, the page
-    /// runs' among them, by name and with what to give instead, the first set
-    /// in order; with none set it refuses nothing.
-    #[test]
-    fn prove_block_refuses_the_harness_format_words() {
-        assert_eq!(refused_harness_knob(|_| false), None);
-        let refusal = refused_harness_knob(|knob| knob == "BLOCK_WHIR_PAGE_RUN").expect("refused");
-        assert_eq!(
-            refusal,
-            "BLOCK_WHIR_PAGE_RUN is the harness's knob: give the CLI --page-run instead"
-        );
-        for knob in [
-            "LAMBDA_VM_WHIR_GROUP",
-            "BLOCK_WHIR_ARGUE_PACK",
-            "BLOCK_WHIR_KECCAK_RND",
-            "BLOCK_WHIR_MEMW_A",
-            "BLOCK_WHIR_ECDAS",
-            "BLOCK_WHIR_REGISTERS",
-            "BLOCK_WHIR_MEMORY",
+    fn the_base_only_command_keeps_its_format_flags() {
+        let command = &["cli", "prove-block-base", "guest.elf"][..];
+        for (flag, words, rejected) in [
+            ("--group", ["indexed", "per-poly"], "index"),
+            ("--blowup", ["2", "4"], "8"),
+            ("--leaves", ["coset", "natural"], "Coset"),
+            ("--trees", ["each", "one"], "joint"),
         ] {
-            let refusal = refused_harness_knob(|k| k == knob).expect("refused");
-            assert!(refusal.starts_with(knob), "{refusal}");
+            for word in words {
+                assert!(Cli::try_parse_from([command, &[flag, word]].concat()).is_ok());
+            }
+            assert!(Cli::try_parse_from([command, &[flag, rejected]].concat()).is_err());
         }
-        let first =
-            refused_harness_knob(|k| k == "BLOCK_WHIR_MEMORY" || k == "BLOCK_WHIR_PAGE_RUN");
-        assert!(first.is_some_and(|r| r.starts_with("BLOCK_WHIR_MEMORY")));
-    }
-
-    /// Both tree commands take the leaf scale, production's threshold of 10
-    /// unless told otherwise, and nothing but `off` or a leaf count; each word
-    /// reads to the scale it names.
-    #[test]
-    fn the_block_commands_take_the_leaf_scale() {
-        use prover::lfm::whir_block::LeafScale;
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let scale = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(
-                    Commands::ProveBlock {
-                        leaf_double_from, ..
-                    }
-                    | Commands::VerifyBlock {
-                        leaf_double_from, ..
-                    },
-                ) => Some(leaf_double_from),
-                _ => None,
-            };
-            assert_eq!(scale(cmd).as_deref(), Some("one-top"), "the default");
-            for (word, want) in [
-                ("off", LeafScale::Fixed),
-                ("12", LeafScale::DoubleFrom(12)),
-                ("10", LeafScale::DoubleFrom(10)),
-                ("one-top", LeafScale::DoubledOneTop),
-            ] {
-                let args = [cmd, &["--leaf-double-from", word]].concat();
-                assert_eq!(scale(&args).as_deref(), Some(word));
-                assert_eq!(
-                    prover::lfm::whir_block::leaf_scale_setting(Some(word)),
-                    Ok(want),
-                    "{word} reads"
-                );
-            }
-            for word in ["0", "on", "twelve", "-3"] {
-                let args = [cmd, &["--leaf-double-from", word]].concat();
-                assert!(
-                    parse(&args).is_err(),
-                    "--leaf-double-from {word} is refused"
-                );
-            }
-        }
-        assert_eq!(
-            prover::lfm::whir_block::leaf_scale_setting(Some("one-top")),
-            Ok(LeafScale::DEFAULT),
-            "the flag's default is production's"
-        );
-    }
-
-    /// Both tree commands take the leaves' query check, production's `lean`
-    /// unless told otherwise, and nothing but `v1` or `lean`; each word reads
-    /// to the check it names.
-    #[test]
-    fn the_block_commands_take_the_leaf_query() {
-        use prover::lfm::whir_chain::LeafQuery;
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let query = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(
-                    Commands::ProveBlock { leaf_query, .. }
-                    | Commands::VerifyBlock { leaf_query, .. },
-                ) => Some(leaf_query),
-                _ => None,
-            };
-            assert_eq!(query(cmd).as_deref(), Some("lean"), "the default");
-            for (word, want) in [("v1", LeafQuery::V1), ("lean", LeafQuery::Lean)] {
-                let args = [cmd, &["--leaf-query", word]].concat();
-                assert_eq!(query(&args).as_deref(), Some(word));
-                assert_eq!(
-                    prover::lfm::whir_block::leaf_query_setting(Some(word)),
-                    Ok(want),
-                    "{word} reads"
-                );
-            }
-            for word in ["", "V1", "lean2", "on"] {
-                let args = [cmd, &["--leaf-query", word]].concat();
-                assert!(parse(&args).is_err(), "--leaf-query {word:?} is refused");
-            }
-        }
-        assert_eq!(
-            prover::lfm::whir_block::leaf_query_setting(Some("lean")),
-            Ok(LeafQuery::default()),
-            "the flag's default is production's"
-        );
-    }
-
-    /// Both tree commands take the GKR packing as `--argue-pack`, `off` or a
-    /// price; unset, both read the production packing (the harness's unset
-    /// reading).
-    #[test]
-    fn the_block_commands_take_the_argue_pack() {
-        use prover::lfm::whir_block_tree::pack_setting;
-        let parse = |args: &[&str]| Cli::try_parse_from(args);
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            let pack = |args: &[&str]| match parse(args).map(|cli| cli.command) {
-                Ok(
-                    Commands::ProveBlock { argue_pack, .. }
-                    | Commands::VerifyBlock { argue_pack, .. },
-                ) => Some(argue_pack),
-                _ => None,
-            };
-            let default = pack(cmd).expect("the default parses");
-            assert_eq!(
-                pack_setting(Some(&default)),
-                pack_setting(None),
-                "the default is production's"
-            );
-            assert_ne!(pack_setting(Some("off")), pack_setting(None));
-            for word in ["off", "22", "0", "40"] {
-                let args = [cmd, &["--argue-pack", word]].concat();
-                assert_eq!(pack(&args).as_deref(), Some(word));
-            }
-            for word in ["", "on", "41", "-1", "OFF"] {
-                let args = [cmd, &["--argue-pack", word]].concat();
-                assert!(parse(&args).is_err(), "--argue-pack {word:?} is refused");
-            }
-        }
-    }
-
-    /// The tree commands take no base hash: the block's base is its proof
-    /// family's, a constant of the build, so `--base-hash` is refused on both.
-    #[test]
-    fn the_block_commands_take_no_base_hash() {
-        let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
-        let prove = TREE_PROVE_ARGS;
-        let verify = TREE_VERIFY_ARGS;
-        for cmd in [&prove[..], &verify[..]] {
-            assert!(ok(cmd));
-            for word in ["rpx", "p1"] {
-                let args = [cmd, &["--base-hash", word]].concat();
-                assert!(!ok(&args), "--base-hash {word} is refused");
-            }
-        }
-        assert_eq!(
-            prover::block_whir::BlockFormat::production().zf.base,
-            stark::proof::options::BaseFormat::P1_WHIR,
-            "the production base is the family's"
-        );
     }
 
     /// `prove-block-base` takes `--base p1|b3` (p1 by default) and no other
@@ -3758,7 +2393,7 @@ mod tests {
     /// The posture sets exactly the knobs the environment leaves unset.
     #[test]
     fn the_posture_sets_only_unset_knobs() {
-        use prover::lfm::whir_block_tree::POSTURE;
+        use prover::lfm::block_settings::POSTURE;
         let roomy = || 110u64 << 30;
         let all = posture_plan(|_| None, roomy);
         assert_eq!(all.set, POSTURE.to_vec());
@@ -3776,7 +2411,7 @@ mod tests {
     /// the environment sets is left alone.
     #[test]
     fn the_tree_cache_posture_follows_the_host_target() {
-        use prover::lfm::whir_block_tree::POSTURE_TREE_CACHE_KNOB as CAP;
+        use prover::lfm::block_settings::POSTURE_TREE_CACHE_KNOB as CAP;
         let none = |_: &str| None;
         let cap = |plan: &PosturePlan| plan.set.iter().find(|(n, _)| *n == CAP).map(|(_, v)| *v);
         let big = posture_plan(none, || 64u64 << 30);

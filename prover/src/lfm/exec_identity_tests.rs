@@ -1358,11 +1358,7 @@ fn uneven_children_case(counts: &[usize]) -> Case {
     }
 }
 
-/// The streamed top ([`super::whir_block_tree::execute_streamed_with`]) of
-/// `program` over children supplying `words` (child `c`'s arenas in order),
-/// split at `split` (what the top is told each child supplies), the children
-/// published in `order`: the first before the streamed execution starts, each
-/// later one 10 ms after the one before, so the top lands them in that order.
+/// Stream a program's arenas from children in their arrival order.
 pub(super) fn streamed_top_over(
     program: &super::compiler::LfmProgram,
     words: &[Vec<Vec<super::word::LfmWord>>],
@@ -1370,22 +1366,26 @@ pub(super) fn streamed_top_over(
     order: &[usize],
     hasher: &(impl super::hash::LfmHasher + Sync),
 ) -> Result<LfmExecution, String> {
-    use super::whir_block_tree::{Published, execute_streamed_with};
-    let kids: Vec<Published<Vec<Vec<super::word::LfmWord>>>> =
-        words.iter().map(|_| Published::new()).collect();
-    let _ = kids[order[0]].0.set(Ok(words[order[0]].clone()));
-    std::thread::scope(|scope| {
-        let kids = &kids;
-        scope.spawn(move || {
-            for &c in &order[1..] {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                let _ = kids[c].0.set(Ok(words[c].clone()));
-            }
-        });
-        let refs: Vec<&Published<_>> = kids.iter().collect();
-        execute_streamed_with(program, split, &refs, hasher, |w| Ok(w.clone()))
-            .map(|(execution, _)| execution)
-    })
+    let children = words.len();
+    let arenas = program.arena_schema.lens.len();
+    if children == 0 || split.len() != children || split.iter().sum::<usize>() != arenas {
+        return Err(format!(
+            "{arenas} arenas over {children} children of {split:?} arenas"
+        ));
+    }
+    let group_of = split
+        .iter()
+        .enumerate()
+        .flat_map(|(child, &count)| std::iter::repeat_n(child, count))
+        .collect();
+    let mut execution = super::executor::StreamedExecution::new(program, group_of, hasher)
+        .map_err(|e| format!("{e:?}"))?;
+    for &child in order {
+        execution
+            .land(child, &words[child])
+            .map_err(|e| format!("child {child} lands: {e:?}"))?;
+    }
+    execution.finish().map_err(|e| format!("{e:?}"))
 }
 
 /// [`streamed_top_over`] for `case`, its arenas taken by children of `counts`.

@@ -991,8 +991,7 @@ pub(crate) fn cluster_join_leg(
 }
 
 /// A program that runs one W-leg and republishes the child's words in order,
-/// each as a whole word: the second compression step's body
-/// ([`super::compress`]), and what a test executes a child's arena against.
+/// each as a whole word. Used to check a child's arena in tests.
 /// ⛔ Refuses a digested child ([`levels_leg_program`] is the levels' entry).
 pub fn wlfm_leg_program(child: &WlfmChild) -> Result<LfmProgram, String> {
     refuse_digested(child)?;

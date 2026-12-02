@@ -4813,7 +4813,6 @@ fn serve_attempt(
                     &|_, _| {},
                     None,
                     &|_| {},
-                    None,
                     &mut BlockStamps::default(),
                 )
                 .map(|_| ())

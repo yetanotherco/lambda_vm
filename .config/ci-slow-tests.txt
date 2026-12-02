@@ -411,7 +411,6 @@ lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_
 
 # Pass 4: complete block, epoch, or recursion proofs over 40 s in the CPU replay.
 lambda-vm-prover lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security  # Pass 4: CPU 169.139 s, N12 CUDA 3.327 s
-lambda-vm-prover security_posture::tests::the_shipped_compressed_block_verifies_at_test_security  # Pass 4: CPU 186.574 s, N12 CUDA 1.353 s
 lambda-vm-prover continuation::tests::test_split_verify_rejects_inflated_epoch_table_count  # Pass 3: CPU 66.858 s, N12 CUDA 0.627 s
 lambda-vm-prover lfm::b3l_wlfm_tests::an_observed_prove_hands_out_the_next_levels_arena_group_by_group  # Pass 3: CPU 51.817 s, N12 CUDA 1.034 s
 lambda-vm-prover lfm::b3l_wlfm_tests::the_streamed_next_level_matches_under_poseidon1  # Pass 3: CPU 41.172 s, N12 CUDA 0.581 s
@@ -436,7 +435,7 @@ lambda-vm-prover lfm::round_form_level_tests::a_streamed_round_form_base_proves_
 lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_first_fold  # Pass 3: CPU 68.336 s, N12 CUDA 2.322 s
 lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_uniform_folds  # Pass 3: CPU 66.645 s, N12 CUDA 2.221 s
 lambda-vm-prover lfm::round_form_level_tests::the_levels_follow_the_bases_round_form  # Pass 3: CPU 113.042 s, N12 CUDA 6.541 s
-lambda-vm-prover lfm::wlfm_leg_tests::the_leg_proved_at_blowup_64_under_the_second_steps_levers_verifies  # Pass 3: CPU 53.341 s, N12 CUDA 0.398 s
+lambda-vm-prover lfm::wlfm_leg_tests::the_leg_proved_at_blowup_64_with_evaluated_instructions_verifies  # Pass 3: CPU 53.341 s, N12 CUDA 0.398 s
 lambda-vm-prover lfm::wlfm_place_tests::a_store_promise_refused_at_admission_opens_the_group_alone_with_the_same_bytes  # Pass 3: CPU 40.991 s, N12 CUDA 0.890 s
 lambda-vm-prover lfm::wlfm_place_tests::a_store_refused_inside_an_overlapped_opening_proves_the_same_bytes  # Pass 3: CPU 57.787 s, N12 CUDA 1.122 s
 lambda-vm-prover lfm::wlfm_place_tests::narrow_commit_moves_no_bytes::blake3_host  # Pass 3: CPU 41.290 s, N12 CUDA 1.085 s

@@ -33,7 +33,7 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension as E, GoldilocksField as
 /// The Goldilocks modulus: a base element's canonical value is below it.
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
-/// Which encoding a compressed file's C1 proof is written in.
+/// Available encodings for W-LFM proofs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WireFormat {
     /// The rkyv archive (today's file).

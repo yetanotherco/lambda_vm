@@ -166,7 +166,7 @@ mod allocator {
 }
 
 /// The block's production posture, as the CLI's `apply_posture` sets it
-/// (`lambda_vm_prover::lfm::whir_block_tree::POSTURE`): each knob the
+/// (`lambda_vm_prover::lfm::block_settings::POSTURE`): each knob the
 /// environment leaves unset, the precomputed-tree cache's cap by the host
 /// target. Every role sets it in its own process. Returns its line.
 ///
@@ -175,7 +175,7 @@ mod allocator {
 /// Sets environment variables: no other thread may exist.
 #[cfg(not(test))]
 unsafe fn apply_posture() -> String {
-    use lambda_vm_prover::lfm::whir_block_tree::{
+    use lambda_vm_prover::lfm::block_settings::{
         POSTURE, POSTURE_TREE_CACHE_KNOB, posture_tree_cache_cap,
     };
     let (mut set, mut kept) = (Vec::new(), Vec::new());

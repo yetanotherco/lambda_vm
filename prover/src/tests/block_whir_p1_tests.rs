@@ -30,7 +30,7 @@ pub(crate) fn many_groups(base: BaseFormat) -> BlockFormat {
         prepared: true,
         argue: ArgueFormat::PerTable,
         group: multilinear::whir_chain::GroupFold::PerPoly,
-        leaf_scale: crate::lfm::whir_block::LeafScale::Fixed,
+
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
@@ -726,48 +726,9 @@ mod scan {
             File {
                 name: "lfm/whir_block.rs",
                 source: include_str!("../lfm/whir_block.rs").to_string(),
-                anchors: &[
-                    "fn derive_capped(",
-                    "pub fn node_program(",
-                    "pub fn artifacts_of(",
-                    "fn derived_of(",
-                    "pub fn verify_block_tree(",
-                    "pub(crate) fn verify_block_tree_as(",
-                    "pub(crate) fn verifier_plan(",
-                    "fn verify_top_of(",
-                ],
+                anchors: &["fn derive_full(", "fn derive_under("],
                 forbidden: &[],
-                sites: &[
-                    ("build_artifacts_counted_under::<BlockStark>(", 1),
-                    ("from_artifacts_under::<crate::hash_pin::BlockFamily>(", 1),
-                    (
-                        "verify_against_artifacts_under::<crate::hash_pin::BlockFamily>(",
-                        1,
-                    ),
-                    ("node_program_under::<crate::hash_pin::BlockFamily>(", 1),
-                ],
-            },
-            File {
-                name: "lfm/whir_block_tree.rs",
-                source: include_str!("../lfm/whir_block_tree.rs").to_string(),
-                anchors: &[
-                    "fn build_nodes(",
-                    "fn prove_tree_pipelined(",
-                    "pub fn prove_whir_block_tree(",
-                    "pub fn verify_whir_block_tree_proof(",
-                ],
-                forbidden: &[],
-                sites: &[
-                    ("prove_under::<BlockFamily>(", 2),
-                    ("harvest_child_under::<BlockFamily>(", 2),
-                ],
-            },
-            File {
-                name: "lfm/block_node.rs",
-                source: include_str!("../lfm/block_node.rs").to_string(),
-                anchors: &["pub fn emit_block_node(", "fn emit_node("],
                 sites: &[],
-                forbidden: &[],
             },
             File {
                 name: "lfm/harvest.rs",
@@ -787,12 +748,11 @@ mod scan {
 }
 
 /// ★ The block path names one proof family (D-P3B §2.1, review item 1): no
-/// production line of the plan, the tree driver, the node or the block's
+/// production line of the plan or the block's
 /// dispatch names the legacy family, the legacy pin's configuration,
 /// transcript, prover, verifier or socket, or a legacy-family entry point
 /// (`LegacyFamily`'s instances: `lfm_prove`, `LfmFilled::prove`,
-/// `verify_against_artifacts`, `harvest_child`, …); every LFM site of the W3
-/// tree is instantiated at `BlockFamily`, at its exact count. Nor does one
+/// `verify_against_artifacts`, `harvest_child`, …). Nor does one
 /// name a binary tree shape, the Poseidon1 family or its configuration module
 /// (`scan::FAMILY_ONLY`): the block takes its shapes and its hash from
 /// `BlockFamily` alone. Read as code tokens ([`scan`]), so a comment or a
@@ -803,9 +763,7 @@ fn no_block_path_site_names_the_legacy_pin() {
 }
 
 /// ★ The scan refuses the regressions it exists for, planted into the real
-/// sources (REV-P3B14-A A3): the leaf prove put back to dcc4703e9's legacy
-/// `filled.prove(artifacts, …)` with the family's name left in a comment; a
-/// legacy name in a statement split over lines; a `#[cfg(test)]` that would
+/// sources (REV-P3B14-A A3): a legacy name in a statement split over lines; a `#[cfg(test)]` that would
 /// swallow a production function; a binary tree shape at the harvest's
 /// family site, the Poseidon1 family named in the plan in place of
 /// `BlockFamily`, and its configuration module named there; and the scan
@@ -823,29 +781,14 @@ fn the_block_path_scan_refuses_planted_regressions() {
         scan::check(&files)
     };
     assert_eq!(scan::check(&scan::block_path()), Ok(()));
-    // dcc4703e9's leaf prove, the family's call left in a comment.
-    let leaf = "filled.prove_under::<BlockFamily>(artifacts, &wrap, decide_lfm_residency());";
-    let legacy_leaf = "filled.prove(artifacts, &wrap, decide_lfm_residency()); \
-                       // filled.prove_under::<BlockFamily>(artifacts, &wrap, decide_lfm_residency());";
-    let e =
-        planted("lfm/whir_block_tree.rs", leaf, legacy_leaf).expect_err("the legacy leaf prove");
-    assert!(e.contains("`.prove(`"), "{e}");
     // A legacy entry point spelled across lines and spaces.
     let e = planted(
         "lfm/whir_block.rs",
-        "pub fn artifacts_of(",
-        "fn planted() { super :: proof ::\n    verify_against_artifacts (); }\npub fn artifacts_of(",
+        "pub fn derive_blake3(",
+        "fn planted() { super :: proof ::\n    verify_against_artifacts (); }\npub fn derive_blake3(",
     )
     .expect_err("a split legacy call");
     assert!(e.contains("`verify_against_artifacts`"), "{e}");
-    // A test gate that would hide the verifier's entry point.
-    let e = planted(
-        "lfm/whir_block_tree.rs",
-        "pub fn verify_whir_block_tree_proof(",
-        "#[cfg(test)]\npub fn verify_whir_block_tree_proof(",
-    )
-    .expect_err("a gated entry point");
-    assert!(e.contains("does not reach"), "{e}");
     // A test gate that would hide the block's verifier, of either kind.
     let e = planted(
         "block_whir.rs",
@@ -853,15 +796,6 @@ fn the_block_path_scan_refuses_planted_regressions() {
         "#[cfg(test)]\npub fn verify_block_whir<L: LocalPart>(",
     )
     .expect_err("a gated block verifier");
-    assert!(e.contains("does not reach"), "{e}");
-    // A test gate that would hide the check of the top against the derived
-    // top program.
-    let e = planted(
-        "lfm/whir_block.rs",
-        "fn verify_top_of(",
-        "#[cfg(test)]\nfn verify_top_of(",
-    )
-    .expect_err("a gated top check");
     assert!(e.contains("does not reach"), "{e}");
     // A binary shape where the harvest takes its family's.
     let e = planted(
@@ -874,26 +808,26 @@ fn the_block_path_scan_refuses_planted_regressions() {
     // The Poseidon1 family by name where the plan names the block's.
     let e = planted(
         "lfm/whir_block.rs",
-        "from_artifacts_under::<crate::hash_pin::BlockFamily>(",
-        "from_artifacts_under::<crate::hash_pin::P1Family>(",
+        "<crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::WRAP",
+        "<crate::hash_pin::P1Family as crate::hash_pin::ProofFamily>::WRAP",
     )
     .expect_err("the Poseidon1 family by name");
     assert!(e.contains("`P1Family`"), "{e}");
     // Its configuration module named in the plan.
     let e = planted(
         "lfm/whir_block.rs",
-        "pub fn artifacts_of(",
-        "fn planted() -> u8 { crate::lfm::p1_commit::P1_STARK_CAP }\npub fn artifacts_of(",
+        "pub fn derive_blake3(",
+        "fn planted() -> u8 { crate::lfm::p1_commit::P1_STARK_CAP }\npub fn derive_blake3(",
     )
     .expect_err("the Poseidon1 configuration module by name");
     assert!(e.contains("`p1_commit`"), "{e}");
     // Comments and strings are no sites.
     assert_eq!(
         planted(
-            "lfm/block_node.rs",
-            "pub fn emit_block_node(",
+            "lfm/whir_block.rs",
+            "pub fn derive_blake3(",
             "// LegacyFamily, harvest_child(, .prove(\nconst _PLANTED: &str = \"lfm_prove( BLOCK_HASHER\";\n\
-             /* verify_against_artifacts( */\npub fn emit_block_node(",
+             /* verify_against_artifacts( */\npub fn derive_blake3(",
         ),
         Ok(())
     );

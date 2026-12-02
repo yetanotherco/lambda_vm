@@ -87,7 +87,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         b3_rounds,
         max_groups,
         prepared,
-        leaf_scale,
         leaf_query,
         argue,
         group,
@@ -131,7 +130,6 @@ fn format_fields(f: &BlockFormat) -> Vec<(&'static str, String)> {
         ("b3_rounds", format!("{b3_rounds:?}")),
         ("max_groups", format!("{max_groups:?}")),
         ("prepared", format!("{prepared:?}")),
-        ("leaf_scale", format!("{leaf_scale:?}")),
         ("leaf_query", format!("{leaf_query:?}")),
         ("argue", format!("{argue:?}")),
         ("group", format!("{group:?}")),
@@ -171,7 +169,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         "BaseFormat { hash: Blake3, arity4_cap: Off }",
         "the 7-round BLAKE3 base over binary trees"
     );
-    let golden: [(&str, &str); 27] = [
+    let golden: [(&str, &str); 26] = [
         ("zf.cap", "Auto"),
         ("zf.whir_cap", "Auto"),
         ("zf.fri", "Dp"),
@@ -189,7 +187,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ("b3_rounds", "Whir { shrink: 3, caps_by_q: true }"),
         ("max_groups", "1024"),
         ("prepared", "true"),
-        ("leaf_scale", "DoubledOneTop"),
         ("leaf_query", "Lean"),
         (
             "argue",
@@ -510,7 +507,6 @@ fn the_default_block_refuses_the_format_words_it_does_not_read() {
         "BLOCK_WHIR_PAGE_RUN",
         "BLOCK_WHIR_ARGUE_PACK",
         "LAMBDA_VM_WHIR_LEAF_QUERY",
-        "LAMBDA_VM_WHIR_LEAF_DOUBLE_FROM",
         "LAMBDA_VM_B3_BASE_GROUP",
         "LAMBDA_VM_B3_BASE_ROUNDS",
         "LAMBDA_VM_B3_BASE_GKR",
@@ -640,14 +636,14 @@ fn a_panic_in_the_default_verifiers_derivation_is_a_refusal() {
 /// installed as the process format, the tree's configuration read for the
 /// levels, and each group's runs opened as one chain. Installs the process
 /// format: a test calling it runs in a process of its own.
-pub(super) fn rta_blake3_config() -> super::whir_block_tree::WhirTreeConfig {
+pub(super) fn rta_blake3_config() -> super::block_settings::BlockSettings {
     use crate::zf_format::ZfFormat;
     let zf =
         super::levels::blake3_levels_zf(ZfFormat::from_env().expect("the environment's format"));
     zf.check_leaves().expect("leaves");
     zf.check_trees().expect("trees");
     ZfFormat::install(zf).expect("install the format");
-    let mut cfg = super::whir_block_tree::WhirTreeConfig::from_env_for_levels(WlfmFamily::B3)
+    let mut cfg = super::block_settings::BlockSettings::from_env_for_levels(WlfmFamily::B3)
         .unwrap_or_else(|e| panic!("{e}"));
     cfg.format.group = multilinear::whir_chain::GroupFold::Indexed;
     assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
@@ -2272,15 +2268,6 @@ const MUTANTS: &[Mutant] = &[
             c.format.memw_aligned = crate::tables::memw_aligned::MemwAlignedOrder::Lt;
         },
         expect: Expect::Inert("the word memory format has no MEMW_A table"),
-    },
-    Mutant {
-        name: "leaf-scale-fixed",
-        row: 0,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.format.leaf_scale = super::whir_block::LeafScale::Fixed,
-        expect: Expect::Inert("one leaf: the leaf scale partitions nothing"),
     },
     // Level 2 (the last level, bound to the block: its identity holds no
     // column) with one assertion made a multiply: the columns digest is the

@@ -13,7 +13,7 @@
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
-use crate::lfm::whir_block_tree::keccak_rnd_setting;
+use crate::lfm::block_settings::keccak_rnd_setting;
 use crate::tables::bitwise::BitwiseOperationType;
 use crate::tables::keccak_rnd::{self, KeccakRndForm, cols};
 use crate::tables::types::BusId;

@@ -1334,7 +1334,6 @@ pub(super) fn build<'a>(
         &|_, _| {},
         None,
         &|_| {},
-        None,
         &mut BlockStamps::default(),
     )?
     else {

@@ -286,11 +286,7 @@ fn touched_words(
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
 /// nor keccak256, ECREC, SHA-256, arithmetic or a field call:
 /// the other chips' memory messages have no receiver under it yet, and the
-/// verifier refuses their tables (`block_whir::chip_tables_under`). The
-/// refusal says how to prove the run: the recursion tree's pipeline
-/// (`prove-block --pipeline tree`) proves it under its default, split
-/// memory, when its call is HINT, ECSM, BLAKE3 or the Keccak permutation; a
-/// Print call has no receiver under any format.
+/// verifier refuses their tables (`block_whir::chip_tables_under`).
 pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
     let halt = executor::vm::instruction::execution::SyscallNumbers::Halt as u64;
     let copy = op.ecall_commit() || op.ecall_dma_memcpy() || op.ecall_dma_memset();
@@ -306,10 +302,8 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
              keccak256, ECREC, SHA-256, arithmetic and the field calls yet: \
-             syscall {:#x} at timestamp {}; the default \
-             `prove-block` pipeline cannot prove this run. A HINT, ECSM, BLAKE3 or \
-             Keccak permutation call proves with `prove-block --pipeline tree` \
-             (split memory, its default); a Print call proves under no pipeline",
+             syscall {:#x} at timestamp {}; HINT, ECSM, BLAKE3 and Keccak permutation \
+             calls can use `BLOCK_WHIR_MEMORY=split cli prove-block-base`",
             op.rv1, op.timestamp
         )));
     }

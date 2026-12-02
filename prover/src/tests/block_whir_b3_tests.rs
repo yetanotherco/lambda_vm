@@ -155,20 +155,11 @@ fn a_blake3_base_needs_the_base_only_permit_and_never_reaches_the_recursion() {
 }
 
 /// The recursion's entry points refuse a base-only process and a non-family
-/// base before anything is proved: the tree's prover and the plan both call
-/// the refusal and the family's check (a process latch cannot be set in the
+/// base before anything is proved. The plan calls the refusal and the
+/// family's check (a process latch cannot be set in the
 /// test process, so the calls are read from the source).
 #[test]
 fn the_recursion_entry_points_refuse_a_base_only_process() {
-    let tree = include_str!("../lfm/whir_block_tree.rs");
-    let body = &tree[tree
-        .find("pub fn prove_whir_block_tree(")
-        .expect("the tree's prover")..];
-    let head = &body[..body
-        .find("sink.line(&posture_line());")
-        .expect("its first line")];
-    assert!(head.contains("crate::base_only::refuse_recursion()?;"));
-    assert!(head.contains("block_whir::checked_base(&format.zf.base)"));
     let plan = include_str!("../lfm/whir_block.rs");
     let derive = &plan[plan.find("fn derive_full(").expect("the plan")..];
     let derive = &derive[..derive.find("let wrap_hash").expect("its check")];

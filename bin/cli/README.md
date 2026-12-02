@@ -88,13 +88,9 @@ points at which the verifier evaluates the first level's instruction columns (a
 version-4 last-level file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
-The default pipeline's format is fixed: the 7-round BLAKE3 base at blowup 2 with the WHIR round form, RAM checked
-by aligned 8-byte words, and the levels' own constants. The format flags (`--group`, `--blowup`, `--leaves`,
-`--trees`, `--leaf-double-from`, `--leaf-query`, `--argue-pack`, `--memory`, `--page-run`, `--tree-file`) need
-`--pipeline tree`, and a format word in the environment (`LAMBDA_VM_ZF_*`, the format's `BLOCK_WHIR_*` words,
-`LAMBDA_VM_WHIR_GROUP`, the leaf words, `LAMBDA_VM_B3_BASE_GROUP`, `_ROUNDS`, `_GKR`) is refused by both commands.
-
-Which guests it can prove is below the flags.
+The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
+checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
+proof format.
 
 `prove-block` does not verify the file it writes; run `verify-block` on it.
 
@@ -106,43 +102,22 @@ cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--dig
 |---|---|
 | `--input <FILE>` | The block's private input (the guest reads it with `get_private_input()`). |
 | `-o, --output <FILE>` | Output path for the block proof. Required. |
-| `--time` | Print the proving time: on the default pipeline the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. It includes the process's first lock of the pinned-memory pool, which the base takes at its entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED` line on stderr gives them), and leaves out reading the files and writing the proof, so it is not the process's wall time. |
-| `--digest` | Print the BLAKE3 digest of the final proof's bytes (on the default pipeline the last level's file, not the statement). |
-| `--pipeline tree` | Use the recursion tree at the build's pinned base hash. |
-| `--tree-file` | With `--pipeline tree`, write the tree's uncompressed top proof. |
+| `--time` | Print the proving time from the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. It includes the process's first lock of the pinned-memory pool, which the base takes at its entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED` line on stderr gives them), and leaves out reading the files and writing the proof, so it is not the process's wall time. |
+| `--digest` | Print the BLAKE3 digest of the last level's file. |
+| `--pipeline levels` | Explicit spelling for the default. |
 
 stdout carries the public output and the requested numbers; the run's progress lines go to stderr.
 
-The default pipeline checks memory by aligned 8-byte words (the word memory format), which proves only these
-syscalls yet: the halt, `memcpy` / `memmove` / `memset` and the commit syscall (the copy accelerator), `keccak256`
-and ECREC. A guest that makes any other syscall cannot be proved by it: `prove-block` stops with an error naming
-the syscall. A run that calls the Keccak permutation, a BLAKE3 compression, ECSM or HINT proves with
-`--pipeline tree`, whose split memory takes those calls. The Print syscall proves under neither pipeline (no table
-receives it), which is why the runtime's `print_string` makes no call at all. Among this repository's Rust guests
-(`executor/programs/rust`) the default pipeline cannot prove `keccak_precompile` and `keccak_transcript_pattern`
-(the Keccak permutation), `ecsm` (ECSM), and `hint_min` and `hint_multi` (HINT); among the assembly programs, every
-one that makes those calls. A guest that panics proves under neither pipeline: the run stops at the panic. The
-ethrex guest makes none of these calls on its ecrecover path: when the ECREC call bails, the key is recovered in
-software. Its Keccak never takes the permutation either: the crypto provider takes it only for a buffer that
-crosses a 2^32 address boundary or ends less than 136 bytes before one, and the ethrex guest copies its input onto
-the heap (which ends at `0xC000_0000`) before hashing anything. A guest that hashes its private input in place can
-reach it once the input is larger than about 16 MiB (the input is mapped at `0xFF00_0000`); such a run needs
-`--pipeline tree`.
+The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
+ECREC, SHA-256 compression, MULMOD, MODEXP, and the BLS12-381 and BN254 base and
+extension field calls. The prover names any unsupported syscall. Guests that call HINT,
+ECSM, BLAKE3 compression or the Keccak permutation can use
+`BLOCK_WHIR_MEMORY=split cli prove-block-base` to prove and verify the base.
 
-Both pipelines run the block's production posture. Every knob in `POSTURE`
-(`prover/src/lfm/whir_block_tree.rs`) that the
-environment leaves unset is set to its posture value: the table parallelism, the WHIR retention, the tree cache cap,
-the executor schedule and the grind search. The `BLOCK POSTURE` lines on stderr
-say what was set and what came from the environment. On the default pipeline the posture bounds a long process's
-memory (the precomputed-tree cache, the WHIR retention, the tables proved at once); it changes no format and,
-measured, no time. The binary compiles in jemalloc's never-purge posture. With `--pipeline tree`, the tree's
-leaf count, fan-in and argue format are the block verifier's; `W3_LEAVES`, `W3_FAN_IN` and `BLOCK_WHIR_ARGUE`
-(harness arms) are refused.
-
-The compressed file's format is the CLI's constant (`whir_block_tree::DEFAULT_SHIPPED`), and it is proved at the
-pinned format only (every format flag at its default). The compression knobs (`LAMBDA_VM_BLOCK_COMPRESS*`,
-`prover/src/lfm/compress.rs`) default to that format; a knob that makes another file is refused. To ship the top's
-file, use `--pipeline tree --tree-file` on both commands with the same format flags.
+The block commands apply the production settings in `prover/src/lfm/block_settings.rs`
+to any unset posture knobs. These include table parallelism, WHIR retention, the Merkle
+tree cache cap, execution scheduling, and the grind search. The `BLOCK POSTURE` lines
+on stderr show the resulting settings. The binary uses jemalloc's never-purge posture.
 
 #### Running on a smaller machine
 
@@ -177,11 +152,23 @@ derivation. Version 1 predates binding the first level by evaluation. Version 2
 predates folding the lean BLAKE3 tables' tails into one chunk. Version 3 used
 32-bit decompositions for the challenge sampler's range test. `--time` prints
 one `VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on failure.
-Use `--pipeline tree` for a proof made with the tree pipeline.
+Proofs from the removed tree pipeline must be reproved to use this verifier.
 
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a
 large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
 file and the ELF are read.
+
+### Prove a block base
+
+```sh
+cli prove-block-base <PROGRAM.elf> [--input <BLOCK.bin>] [--output <FILE>]
+    [--base p1|b3] [--group indexed|per-poly] [--blowup 2|4]
+    [--leaves coset|natural] [--trees each|one]
+```
+
+Proves the WHIR base and verifies it on the host. The default base is Poseidon1.
+Use the format flags above and `BLOCK_WHIR_MEMORY=split|fused|words` to select the
+base format. An optional output contains the base proof archive.
 
 ### Count Elements
 

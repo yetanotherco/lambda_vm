@@ -1422,7 +1422,6 @@ fn the_early_statement_is_the_final_one() {
                     &fin,
                     Some(&early),
                     &|_| {},
-                    None,
                 )
                 .map(|_| ())
             } else {
@@ -3023,7 +3022,7 @@ fn level_1_lands_in_at_most_64_pieces_that_tile_its_arena() {
 
 /// ★ A real block through the levels driver (the box's timing harness):
 /// `BLOCK_WHIR_ELF`, `BLOCK_WHIR_INPUT`, the tree harness's format and options
-/// words (`WhirTreeConfig::from_env_for_levels`), `RTA_FAMILY` (`p1` or
+/// words (`BlockSettings::from_env_for_levels`), `RTA_FAMILY` (`p1` or
 /// `b3`, the default: the 7-round BLAKE3 base with blowup 2, coset leaves,
 /// one tree a run, indexed groups, word memory, WHIR3 rounds, and BLAKE3
 /// levels), `RTA_BESIDE` (1, the default: level 1 executes beside phase B; 0
@@ -3055,7 +3054,7 @@ fn level_1_lands_in_at_most_64_pieces_that_tile_its_arena() {
 #[test]
 #[ignore = "a real block and its levels: box only"]
 fn rta_a_real_block_through_its_levels() {
-    use super::whir_block_tree::WhirTreeConfig;
+    use super::block_settings::BlockSettings;
     let _permit = super::device_permit::serial_for_test();
     // The build's security posture (`crate::security_posture`): production in
     // a timing binary, test in a `test-security` one. `RTA_POSTURE` names the
@@ -3085,7 +3084,7 @@ fn rta_a_real_block_through_its_levels() {
     let cfg = match family {
         WlfmFamily::B3 => super::default_block_tests::rta_blake3_config(),
         WlfmFamily::P1 => {
-            WhirTreeConfig::from_env_for_levels(family).unwrap_or_else(|e| panic!("{e}"))
+            BlockSettings::from_env_for_levels(family).unwrap_or_else(|e| panic!("{e}"))
         }
     };
     let beside = std::env::var("RTA_BESIDE").map_or(true, |v| v.trim() != "0");
@@ -3362,7 +3361,7 @@ fn rta_one_run(
     elf: &[u8],
     input: &[u8],
     opts: &ProofOptions,
-    cfg: &super::whir_block_tree::WhirTreeConfig,
+    cfg: &super::block_settings::BlockSettings,
     family: WlfmFamily,
     levels: usize,
     beside: bool,
@@ -4688,7 +4687,7 @@ fn rta_first_groups(
     elf: &[u8],
     input: &[u8],
     opts: &ProofOptions,
-    cfg: &super::whir_block_tree::WhirTreeConfig,
+    cfg: &super::block_settings::BlockSettings,
     family: WlfmFamily,
     ks: &[usize],
     stacks: Option<StackPlace>,
@@ -4709,7 +4708,7 @@ fn rta_first_groups(
         crate::Error,
     > {
         if cfg.format.local_lookups() {
-            crate::block_whir::prove_block_whir_local_observed_led(
+            crate::block_whir::prove_block_whir_local_observed_groups(
                 elf,
                 input,
                 opts,
@@ -4717,7 +4716,6 @@ fn rta_first_groups(
                 &cfg.options,
                 &observe,
                 &on_group,
-                None,
             )
             .map(|(mut proof, stamps)| {
                 let local = std::mem::take(&mut proof.local);
@@ -5799,7 +5797,6 @@ fn verify_at_pinned(
         blowup,
         f.zf.whir_leaves,
         f.zf.whir_trees,
-        f.leaf_scale,
         f.leaf_query,
         pack,
         f.memory,

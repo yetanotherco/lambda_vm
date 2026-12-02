@@ -696,7 +696,6 @@ mod tests {
                 &observe_statement,
                 Some(&observe_statement),
                 &|_| observed.store(true, Ordering::Relaxed),
-                None,
                 &mut BlockStamps::default(),
             )
         });
@@ -813,7 +812,6 @@ mod tests {
             &|_, _| {},
             None,
             &|_| {},
-            None,
             &mut BlockStamps::default(),
         )
         .err()

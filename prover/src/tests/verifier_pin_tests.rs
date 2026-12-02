@@ -150,7 +150,7 @@ fn small_format() -> BlockFormat {
         prepared: true,
         argue: ArgueFormat::PerTable,
         group: GroupFold::Indexed,
-        leaf_scale: crate::lfm::whir_block::LeafScale::Fixed,
+
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
@@ -255,12 +255,11 @@ fn the_frame_refuses_a_bitwise_table_off_its_fixed_height() {
 /// production format's fused tables; the parent also runs the child under
 /// `fused` ([`MEMORY_WORDS`]), off the verifier's pinned split format, so each
 /// side sees a word off its own default.
-const OFF_DEFAULT: [(&str, &str); 13] = [
+const OFF_DEFAULT: [(&str, &str); 12] = [
     (crate::zf_format::ENV_WHIR_BLOWUP, "4"),
     (crate::zf_format::ENV_WHIR_GRIND_BITS, "20"),
     (crate::zf_format::ENV_WHIR_FOLDS, "uniform4"),
     (crate::lfm::whir_block::LEAF_QUERY_ENV, "v1"),
-    (crate::lfm::whir_block::LEAF_DOUBLE_FROM_ENV, "off"),
     ("LFM_WHIR_SHARE_INVERSE", "0"),
     ("BLOCK_WHIR_ARGUE_PACK", "off"),
     ("BLOCK_WHIR_KECCAK_RND", "full"),
@@ -315,9 +314,7 @@ fn the_block_verifier_reads_no_format_from_its_environment() {
 #[test]
 #[ignore = "run in a process of its own by the_block_verifier_reads_no_format_from_its_environment"]
 fn the_pinned_presets_hold_under_an_environment_off_the_default() {
-    use crate::lfm::whir_block::{
-        LeafScale, pinned_verifier_presets, share_inverse, verifier_presets_at,
-    };
+    use crate::lfm::whir_block::{pinned_verifier_presets, share_inverse, verifier_presets_at};
     use crate::lfm::whir_chain::LeafQuery;
     use crate::zf_format::WhirBlowup;
     use multilinear::whir_chain::LeafOrder;
@@ -340,9 +337,8 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     assert_eq!(production.zf.whir_grind_bits, 20);
     assert_ne!(production.zf.whir_folds, ZfFormat::DEFAULT.whir_folds);
     assert_eq!(production.leaf_query, LeafQuery::V1);
-    assert_eq!(production.leaf_scale, LeafScale::Fixed);
     assert!(!share_inverse());
-    let harness = crate::lfm::whir_block_tree::WhirTreeConfig::from_env().expect("the knobs read");
+    let harness = crate::lfm::block_settings::BlockSettings::from_env().expect("the knobs read");
     assert_eq!(
         harness.format.argue,
         multilinear::whir_chain::ArgueFormat::Batched {
@@ -392,7 +388,7 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         "the harness's memory format follows its knob"
     );
     assert_eq!(
-        crate::lfm::whir_block_tree::memory_setting(Some(&memory), true),
+        crate::lfm::block_settings::memory_setting(Some(&memory), true),
         Ok(knob),
         "a base-only process's memory format follows its knob"
     );
@@ -416,7 +412,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     let pinned = pinned_verifier_presets(GroupFold::Indexed);
     assert_eq!(pinned.format.zf, ZfFormat::DEFAULT);
     assert_eq!(pinned.format.leaf_query, LeafQuery::Lean);
-    assert_eq!(pinned.format.leaf_scale, LeafScale::DEFAULT);
     assert_eq!(pinned.format.group, GroupFold::Indexed);
     assert_eq!(
         pinned.format.argue,
@@ -474,7 +469,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         WhirBlowup::Four,
         LeafOrder::Natural,
         multilinear::whir_chain::Round0Trees::Each,
-        LeafScale::Fixed,
         LeafQuery::V1,
         multilinear::whir_chain::GkrPack::PRODUCTION,
         crate::tables::fused_memory::MemoryFormat::Split,
@@ -490,10 +484,7 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
             ..ZfFormat::DEFAULT
         }
     );
-    assert_eq!(
-        (at.format.leaf_scale, at.format.leaf_query),
-        (LeafScale::Fixed, LeafQuery::V1)
-    );
+    assert_eq!(at.format.leaf_query, LeafQuery::V1);
     assert_eq!(
         at.format.argue,
         multilinear::whir_chain::ArgueFormat::BATCHED,
@@ -513,7 +504,7 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     // (the pinned format at blowup 4) nor the one the environment's format
     // would give; so the top of a tree proved at blowup 4 claims another
     // block, and the verifier refuses it.
-    use crate::lfm::whir_block::{BLOCK_FAN_IN, WhirBlockPlan, verifier_plan};
+    use crate::lfm::whir_block::{WhirBlockPlan, verifier_plan};
     let elf: &[u8] = include_bytes!("../lfm/testdata/poc_rodata_commit.elf");
     let pinned_format = pinned.format;
     let statement = crate::lfm::whir_p1_census_tests::median_statement(
@@ -523,13 +514,11 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
     );
     let verifier = verifier_plan(elf, statement.view(), &pinned).expect("the verifier's plan");
     let prover_at = |format: &BlockFormat| {
-        WhirBlockPlan::derive_with(
+        WhirBlockPlan::derive(
             elf,
             &crate::lfm::proof::block_base_options_under(&format.zf),
             format,
             statement.view(),
-            None,
-            BLOCK_FAN_IN,
             None,
         )
         .expect("the prover's plan")
@@ -570,7 +559,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
         WhirBlowup::Two,
         LeafOrder::Coset,
         other,
-        pinned_format.leaf_scale,
         pinned_format.leaf_query,
         multilinear::whir_chain::GkrPack::PRODUCTION,
         crate::tables::fused_memory::MemoryFormat::Split,
@@ -595,7 +583,6 @@ fn the_pinned_presets_hold_under_an_environment_off_the_default() {
             WhirBlowup::Two,
             LeafOrder::Natural,
             Round0Trees::One,
-            pinned_format.leaf_scale,
             pinned_format.leaf_query,
             multilinear::whir_chain::GkrPack::PRODUCTION,
             crate::tables::fused_memory::MemoryFormat::Split,

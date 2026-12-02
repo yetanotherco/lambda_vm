@@ -453,10 +453,8 @@ fn level_plan_with(
             proof_options,
             format,
             statement,
-            Some(1),
-            super::whir_block::BLOCK_FAN_IN,
+            1,
             prepared_roots,
-            super::whir_block::LEAF_P1_CAP,
             measure,
             share_inverse,
             cap_mux,
@@ -1193,7 +1191,7 @@ fn beside_pool() -> Option<&'static rayon::ThreadPool> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(rayon::current_num_threads())
             .thread_name(|i| format!("levels-beside-{i}"))
-            .start_handler(|_| super::whir_block_tree::lower_this_threads_priority(BESIDE_NICE))
+            .start_handler(|_| super::block_settings::lower_this_threads_priority(BESIDE_NICE))
             .build()
             .ok()
     })
@@ -1620,7 +1618,7 @@ pub(crate) fn spawn_validation<'scope, 'env>(
 ) -> std::thread::ScopedJoinHandle<'scope, Result<f64, String>> {
     scope.spawn(move || {
         if beside_nice() {
-            super::whir_block_tree::lower_this_threads_priority(BESIDE_NICE);
+            super::block_settings::lower_this_threads_priority(BESIDE_NICE);
         }
         let t = std::time::Instant::now();
         validate_level(program)
@@ -3388,7 +3386,6 @@ pub fn default_block_refused_words() -> Vec<&'static str> {
             "BLOCK_WHIR_REGISTERS",
             "BLOCK_WHIR_MEMORY",
             "BLOCK_WHIR_PAGE_RUN",
-            super::whir_block::LEAF_DOUBLE_FROM_ENV,
             super::whir_block::LEAF_QUERY_ENV,
             crate::block_whir::B3_BASE_GROUP_ENV,
             crate::block_whir::B3_BASE_ROUNDS_ENV,
@@ -3406,7 +3403,7 @@ pub fn refused_default_block_word(set: impl Fn(&str) -> bool) -> Option<String> 
         .map(|word| {
             format!(
                 "{word} is set: the default block pins its format and reads no such word; \
-                 unset it, or prove and verify with --pipeline tree"
+                 unset it"
             )
         })
 }
@@ -3507,8 +3504,7 @@ pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<
 }
 
 /// ★ The block's public verifier over its last level, at the pinned format
-/// with the caller's NAMED choices (as the block tree's
-/// `whir_block::verify_block_tree_at` takes them), plus the BLAKE3 base's
+/// with the caller's named choices, including the BLAKE3 base's
 /// round form, the cap check, the chain stop and the last level's own format
 /// (`last_level`, [`super::last_level`]). Every one is the verifier's
 /// constant: the proof carries none of them, the format's tag is in the
@@ -3533,7 +3529,6 @@ pub fn verify_block_levels_at(
     blowup: crate::zf_format::WhirBlowup,
     leaves: multilinear::whir_chain::LeafOrder,
     trees: multilinear::whir_chain::Round0Trees,
-    leaf_scale: super::whir_block::LeafScale,
     leaf_query: super::whir_chain::LeafQuery,
     pack: multilinear::whir_chain::GkrPack,
     memory: crate::tables::fused_memory::MemoryFormat,
@@ -3546,7 +3541,6 @@ pub fn verify_block_levels_at(
         blowup,
         leaves,
         trees,
-        leaf_scale,
         leaf_query,
         pack,
         memory,
@@ -5477,7 +5471,6 @@ pub(super) fn prove_block_levels_with(
                     &observe,
                     early,
                     &on_group,
-                    None,
                 )
                 .map(|(mut proof, stamps)| {
                     let local = std::mem::take(&mut proof.local);

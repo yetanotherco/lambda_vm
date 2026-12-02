@@ -341,7 +341,7 @@ fn a_blake3_plan_is_its_base_alone() {
 #[test]
 #[ignore = "a real block's BLAKE3 base and its in-guest verifier: box only"]
 fn blake3_level0_census_on_a_real_block() {
-    use super::whir_block_tree::WhirTreeConfig;
+    use super::block_settings::BlockSettings;
     use crate::zf_format::{LeafOrder, ZfFormat};
     let _permit = super::device_permit::serial_for_test();
     let elf = std::fs::read(std::env::var("BLOCK_WHIR_ELF").expect("BLOCK_WHIR_ELF"))
@@ -359,7 +359,7 @@ fn blake3_level0_census_on_a_real_block() {
     zf.check_leaves().expect("leaves");
     zf.check_trees().expect("trees");
     ZfFormat::install(zf).expect("install the format");
-    let mut cfg = WhirTreeConfig::from_env().expect("the tree config");
+    let mut cfg = BlockSettings::from_env().expect("the block settings");
     cfg.format.group = GroupFold::Indexed;
     assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
     let opts = super::proof::block_base_options();
@@ -369,7 +369,7 @@ fn blake3_level0_census_on_a_real_block() {
     // as one type.
     let proof: crate::block_whir::AnyBlockWhirProof = crate::base_only::with_permit(|| {
         if cfg.format.local_lookups() {
-            let mut proof = crate::block_whir::prove_block_whir_local_observed_led(
+            let mut proof = crate::block_whir::prove_block_whir_local_observed_groups(
                 &elf,
                 &input,
                 &opts,
@@ -377,14 +377,13 @@ fn blake3_level0_census_on_a_real_block() {
                 &cfg.options,
                 &|_, _| {},
                 &|_| {},
-                None,
             )
             .expect("the BLAKE3 base proves")
             .0;
             let local = std::mem::take(&mut proof.local);
             proof.with_local(Some(local))
         } else {
-            crate::block_whir::prove_block_whir_observed_led(
+            crate::block_whir::prove_block_whir_observed_groups(
                 &elf,
                 &input,
                 &opts,
@@ -392,7 +391,6 @@ fn blake3_level0_census_on_a_real_block() {
                 &cfg.options,
                 &|_, _| {},
                 &|_| {},
-                None,
             )
             .expect("the BLAKE3 base proves")
             .0

@@ -28,7 +28,7 @@ fn one_group(argue: ArgueFormat) -> BlockFormat {
         prepared: true,
         argue,
         group: multilinear::whir_chain::GroupFold::PerPoly,
-        leaf_scale: crate::lfm::whir_block::LeafScale::Fixed,
+
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
@@ -52,7 +52,7 @@ fn many_groups(argue: ArgueFormat) -> BlockFormat {
         prepared: true,
         argue,
         group: multilinear::whir_chain::GroupFold::PerPoly,
-        leaf_scale: crate::lfm::whir_block::LeafScale::Fixed,
+
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
@@ -675,7 +675,7 @@ fn the_card_argues_the_hosts_bytes() {
         prepared: true,
         argue: BATCHED,
         group: multilinear::whir_chain::GroupFold::PerPoly,
-        leaf_scale: crate::lfm::whir_block::LeafScale::Fixed,
+
         leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
         memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,

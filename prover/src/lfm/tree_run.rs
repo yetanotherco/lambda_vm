@@ -1,7 +1,4 @@
-//! What running a recursion tree needs besides its programs: proving a level's
-//! proofs a bounded number at once and handing them back in index order
-//! ([`in_index_order`]). The W3 driver ([`super::whir_block_tree`]) and the
-//! tree suites share it.
+//! Indexed worker scheduling for the epoch aggregation tests.
 
 /// Run `task` over `0..n` on `workers` threads, and return the results **in
 /// index order** whatever order they finished in.

@@ -29,10 +29,7 @@
 use crate::tables::types::{FE, FEE};
 
 use super::builder::{Ext, LfmBuilder};
-use super::per_table_aggregator::{
-    ChildShape, HintedPublicWord, LegArenas, LegCells, assert_words_equal, declare_leg_arenas,
-    emit_leg,
-};
+use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
 /// Where each field sits in a block leaf's or block node's published words.
 ///
@@ -89,7 +86,7 @@ impl BlockLayout {
 /// Which of the cross-child checks a node emits. Production emits all of them
 /// ([`BlockBindings::ALL`]) and no production signature takes another set; the
 /// weakened sets exist so each negative test can show its check is the one doing
-/// the refusing ([`emit_block_node_with`], [`bind_and_publish_with`], test-only).
+/// the refusing ([`bind_and_publish_with`], test-only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BlockBindings {
     id: bool,
@@ -108,7 +105,7 @@ impl BlockBindings {
     };
 
     /// [`Self::ALL`] minus the named check — a mutation, test-only.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-security"))]
     pub(crate) fn without(check: &str) -> Self {
         let mut b = Self::ALL;
         match check {
@@ -179,57 +176,6 @@ fn emit_block_bindings(
     rest.iter().fold(*head, |acc, s| b.eadd(acc, *s))
 }
 
-/// Everything a block node's program is a function of.
-pub struct BlockNodeInputs<'a> {
-    pub children: &'a [ChildShape<'a>],
-    /// The children's layout — one, since leaves and non-top nodes share it.
-    pub layout: BlockLayout,
-    /// Whether this node closes the bus and publishes the block's claim.
-    pub top: bool,
-}
-
-/// Declare every child's arenas (in child order), verify every child, bind them,
-/// publish.
-pub fn emit_block_node(b: &mut LfmBuilder, inputs: &BlockNodeInputs<'_>) {
-    emit_node(b, inputs, BlockBindings::ALL);
-}
-
-/// [`emit_block_node`] under a weakened binding set — a mutation, test-only.
-#[cfg(test)]
-pub(crate) fn emit_block_node_with(
-    b: &mut LfmBuilder,
-    inputs: &BlockNodeInputs<'_>,
-    checks: BlockBindings,
-) {
-    emit_node(b, inputs, checks);
-}
-
-fn emit_node(b: &mut LfmBuilder, inputs: &BlockNodeInputs<'_>, checks: BlockBindings) {
-    let BlockNodeInputs {
-        children,
-        layout,
-        top,
-    } = *inputs;
-    assert!(!children.is_empty(), "a node verifies at least one child");
-    for child in children {
-        assert_eq!(
-            child.num_public_words,
-            layout.total(),
-            "every child publishes the block layout"
-        );
-    }
-    let arenas: Vec<LegArenas> = children
-        .iter()
-        .map(|child| declare_leg_arenas(b, child))
-        .collect();
-    let legs: Vec<LegCells> = children
-        .iter()
-        .zip(&arenas)
-        .map(|(child, a)| emit_leg(b, child, a))
-        .collect();
-    bind(b, &legs, &layout, top, checks);
-}
-
 /// Everything a node does after verifying its children: the cross-child checks,
 /// the top node's bus close, and the publishes.
 pub fn bind_and_publish(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLayout, top: bool) {
@@ -237,7 +183,7 @@ pub fn bind_and_publish(b: &mut LfmBuilder, legs: &[LegCells], layout: &BlockLay
 }
 
 /// [`bind_and_publish`] under a weakened binding set — a mutation, test-only.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-security"))]
 pub(crate) fn bind_and_publish_with(
     b: &mut LfmBuilder,
     legs: &[LegCells],

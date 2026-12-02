@@ -23,7 +23,7 @@ fn the_cluster_binary_runs_the_clis_allocator_posture() {
     command
         .env_remove("_RJEM_MALLOC_CONF")
         .env_remove("MALLOC_CONF");
-    for &(name, _) in lambda_vm_prover::lfm::whir_block_tree::POSTURE {
+    for &(name, _) in lambda_vm_prover::lfm::block_settings::POSTURE {
         command.env_remove(name);
     }
     let output = command.output().expect("the cluster binary runs");
@@ -48,8 +48,8 @@ fn the_cluster_binary_runs_the_clis_allocator_posture() {
         .nth(1)
         .expect("the binary prints its posture line second");
     assert!(posture.starts_with("CLUSTER POSTURE SET: "), "{stderr}");
-    for &(name, value) in lambda_vm_prover::lfm::whir_block_tree::POSTURE {
-        let word = if name == lambda_vm_prover::lfm::whir_block_tree::POSTURE_TREE_CACHE_KNOB {
+    for &(name, value) in lambda_vm_prover::lfm::block_settings::POSTURE {
+        let word = if name == lambda_vm_prover::lfm::block_settings::POSTURE_TREE_CACHE_KNOB {
             format!("{name}=")
         } else {
             format!("{name}={value}")

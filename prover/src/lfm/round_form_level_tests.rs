@@ -392,7 +392,7 @@ fn rf_level_1_over_a_real_block() {
     zf.check_trees().expect("trees");
     ZfFormat::install(zf).expect("install the format");
     let mut cfg =
-        super::whir_block_tree::WhirTreeConfig::from_env().unwrap_or_else(|e| panic!("{e}"));
+        super::block_settings::BlockSettings::from_env().unwrap_or_else(|e| panic!("{e}"));
     cfg.format.group = GroupFold::Indexed;
     let format = &cfg.format;
     let opts = super::proof::block_base_options();
@@ -417,7 +417,7 @@ fn rf_level_1_over_a_real_block() {
     // `LAMBDA_VM_B3_BASE_LOCAL=off`: either kind of proof, held as one type.
     let proof: crate::block_whir::AnyBlockWhirProof = crate::base_only::with_blake3_levels(|| {
         if format.local_lookups() {
-            crate::block_whir::prove_block_whir_local_observed_led(
+            crate::block_whir::prove_block_whir_local_observed_groups(
                 &elf,
                 &input,
                 &opts,
@@ -425,7 +425,6 @@ fn rf_level_1_over_a_real_block() {
                 &cfg.options,
                 &observe,
                 &on_group,
-                None,
             )
             .map(|(mut proof, _)| {
                 let local = std::mem::take(&mut proof.local);

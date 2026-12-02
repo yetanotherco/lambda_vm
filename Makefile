@@ -1130,11 +1130,12 @@ test-cluster-host: compile-programs-asm
 	tail -n 5 "$$output"; \
 	grep -Fq 'test result: ok. 1 passed;' "$$output"
 
-# Hand honest serialized proofs from the TEST binary to the production binary.
+# Hand the generic LFM wrap and the default block file from the TEST binary
+# to the production binary.
 test-cross-posture-cuda: CROSS_POSTURE_ARGS := --features cuda
 test-cross-posture-cuda: CROSS_POSTURE_RUN := $(GPU_TEST_TIMEOUT)
 test-cross-posture-cuda: test-cross-posture
-test-cross-posture: $(ASM_ARTIFACTS_DIR)/basic_program.elf
+test-cross-posture: $(ASM_ARTIFACTS_DIR)/test_commit_4.elf
 	@set -eu; \
 	dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
 	export LAMBDA_VM_TEST_POSTURE_PROOFS="$$dir"; \

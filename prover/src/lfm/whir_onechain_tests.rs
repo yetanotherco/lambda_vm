@@ -3,7 +3,6 @@
 //! `stacked_eval::verify` on real `stacked_eval::prove` proofs, under RPX and
 //! under Poseidon1's 4-ary capped trees. The gates are REV-B2-JUDGE §4's B2-1
 //! to B2-6, each named where it is tested; B2-7, the median census by
-//! emission, is `whir_p1_census_tests::whir_onechain_census`.
 //!
 //! As in `whir_stacked_tests`, executing an honest proof IS the stream
 //! comparison: every value the machine draws feeds a refusal.

@@ -338,14 +338,7 @@ pub struct BlockFormat {
     /// the recursion needs — or evaluated by the host verifier. Off exists to
     /// measure what the openings cost the base.
     pub prepared: bool,
-    /// How big the recursion's leaves are
-    /// ([`crate::lfm::whir_block::LeafScale`]): the recursion's alone — the
-    /// block proof does not read it — and, like the rest, a constant the
-    /// prover and the verifier each hold.
-    pub leaf_scale: crate::lfm::whir_block::LeafScale,
-    /// How the recursion's leaf checks each chain's queries
-    /// ([`crate::lfm::whir_chain::LeafQuery`]): the recursion's alone, like
-    /// [`Self::leaf_scale`].
+    /// How the recursion's leaf checks each chain's queries.
     pub leaf_query: crate::lfm::whir_chain::LeafQuery,
     /// How each group's tables argue: one per group — a lockstep GKR per bin
     /// of its trees and one constraint sumcheck over its tables
@@ -1081,11 +1074,7 @@ impl BlockFormat {
     /// constraints"), and one WHIR chain per run of a group's stacked
     /// polynomials ([`GroupFold::Indexed`]). `ArgueFormat::PerTable` and
     /// [`GroupFold::PerPoly`] stay formats to measure against. The leaves'
-    /// scale is the environment's (`LAMBDA_VM_WHIR_LEAF_DOUBLE_FROM`; unset,
-    /// [`LeafScale::DEFAULT`](crate::lfm::whir_block::LeafScale::DEFAULT),
-    /// every leaf doubled and one top over at most three of them; a count `T`,
-    /// doubled from `T` leaves; `off`, every leaf at the single heights). The
-    /// leaves' query check is the environment's too
+    /// query check is the environment's
     /// (`LAMBDA_VM_WHIR_LEAF_QUERY`; unset,
     /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean); `v1`, the
     /// check before it).
@@ -1114,7 +1103,7 @@ impl BlockFormat {
             },
             max_groups: BLOCK_MAX_GROUPS,
             prepared: true,
-            leaf_scale: crate::lfm::whir_block::process_leaf_scale(),
+
             leaf_query: crate::lfm::whir_block::process_leaf_query(),
             // The BLAKE3 base's GKR ladder ([`b3_base_gkr`]; unset, two layers
             // a step, [`B3_BASE_GKR_DEFAULT`]); any other base argues one
@@ -1182,15 +1171,13 @@ impl BlockFormat {
     /// ★ The block VERIFIER's production format, every field a constant:
     /// [`ZfFormat::DEFAULT`] (blowup, folds, stack, grind placement and bits,
     /// the caps, the round-0 leaf order),
-    /// [`LeafScale::DEFAULT`](crate::lfm::whir_block::LeafScale::DEFAULT),
     /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean), and
     /// [`production`](Self::production)'s group size, group cap, argue and
     /// group opening. Where [`production`](Self::production) is the process's
     /// format (its environment knobs, for the prover and its experiments),
     /// this reads nothing from the environment: a verifier's environment
     /// cannot choose the format, and with it the security, it checks a proof
-    /// against. Its memory format is the split one, the recursion's tree's
-    /// default (the production format's is the fused one).
+    /// against. Its memory format is split.
     pub fn pinned() -> Self {
         Self {
             zf: ZfFormat::DEFAULT,
@@ -1198,7 +1185,7 @@ impl BlockFormat {
             b3_rounds: B3Rounds::Fri,
             max_groups: BLOCK_MAX_GROUPS,
             prepared: true,
-            leaf_scale: crate::lfm::whir_block::LeafScale::DEFAULT,
+
             leaf_query: crate::lfm::whir_chain::LeafQuery::Lean,
             argue: ArgueFormat::BATCHED,
             group: GroupFold::Indexed,
@@ -2423,6 +2410,7 @@ fn parse_rest_airs_beside(value: Option<&str>) -> Result<bool, Error> {
 /// where it slides (`slide`: the streamed finish builds each of the rest's
 /// tables as soon as the byte gate admits it,
 /// [`WindowedTraceBuilder::slide_rest`]), which has no waves.
+#[cfg(test)]
 pub(crate) fn rest_layout_label(options: &BlockOptions, slide: bool) -> String {
     let mib = |b: usize| format!("{} MiB", b >> 20);
     match (options.rest_streams() && slide, options.rest_layout_bytes) {
@@ -2759,6 +2747,7 @@ pub(crate) fn chunk_cuts_from_env(options: &mut BlockOptions) {
 
 /// The chunked tables' heights a statement states, for the real-block
 /// readouts: `KECCAK 1 × [14] · KECCAK_RND 4 × [16, 16, 16, 16] · …`.
+#[cfg(test)]
 pub(crate) fn chunked_census(counts: &TableCounts, table_num_vars: &[u8]) -> String {
     chunked_table_ranges(counts)
         .into_iter()
@@ -6037,7 +6026,6 @@ pub(crate) fn prove_block_whir_with(
         &|_, _| {},
         None,
         &|_| {},
-        None,
     )
     .and_then(todays)
 }
@@ -6099,15 +6087,14 @@ pub(crate) fn prove_block_whir_local_with(
         &|_, _| {},
         None,
         &|_| {},
-        None,
     )
 }
 
-/// [`prove_block_whir_observed_led`] under a format that argues local lookups
+/// [`prove_block_whir_observed_groups`] under a format that argues local lookups
 /// per group ([`BlockFormat::local_lookups`]): the proof carries every
 /// group's local argue. Refuses any other format.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_block_whir_local_observed_led(
+pub fn prove_block_whir_local_observed_groups(
     elf_bytes: &[u8],
     private_inputs: &[u8],
     proof_options: &ProofOptions,
@@ -6115,7 +6102,6 @@ pub fn prove_block_whir_local_observed_led(
     options: &BlockOptions,
     on_statement: StatementObserver<'_>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     prove_block_whir_local_observed_early(
         elf_bytes,
@@ -6126,11 +6112,10 @@ pub fn prove_block_whir_local_observed_led(
         on_statement,
         None,
         on_group,
-        lead,
     )
 }
 
-/// [`prove_block_whir_local_observed_led`], and with `early` the statement
+/// [`prove_block_whir_local_observed_groups`], and with `early` the statement
 /// predicted before phase A ends handed to it ([`early_statement`]): a
 /// prediction its caller may use only once the final statement, handed to
 /// `on_statement` as always, equals it in every field and its roots are
@@ -6145,7 +6130,6 @@ pub fn prove_block_whir_local_observed_early(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     if !format.local_lookups() {
         return Err(Error::Prover(
@@ -6162,7 +6146,6 @@ pub fn prove_block_whir_local_observed_early(
         on_statement,
         early,
         on_group,
-        lead,
     )
 }
 
@@ -6247,354 +6230,8 @@ pub fn prove_block_whir_observed_early(
         on_statement,
         early,
         on_group,
-        None,
     )
     .and_then(todays)
-}
-
-/// [`prove_block_whir_observed_groups`] with phase B led by `lead`: once the
-/// caller offers the recursion's leaves there ([`PhaseBLead::offer`]), phase B
-/// takes the groups of the leaf it can finish soonest next. The proof is the
-/// same in any order.
-#[allow(clippy::too_many_arguments)]
-pub fn prove_block_whir_observed_led(
-    elf_bytes: &[u8],
-    private_inputs: &[u8],
-    proof_options: &ProofOptions,
-    format: &BlockFormat,
-    options: &BlockOptions,
-    on_statement: StatementObserver<'_>,
-    on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
-) -> Result<(BlockWhirProof, BlockStamps), Error> {
-    prove_block_whir_inner(
-        elf_bytes,
-        private_inputs,
-        proof_options,
-        format,
-        options,
-        &Deviations::default(),
-        on_statement,
-        None,
-        on_group,
-        lead,
-    )
-    .and_then(todays)
-}
-
-/// The recursion's leaves, offered to phase B while it runs (the early leaf first),
-/// and what phase B did with them. The tree's planner offers each admitted
-/// leaf's groups as soon as it has derived the plan; at its next turn phase B
-/// moves the groups of the leaf it can finish soonest ([`lead_order`]) ahead of
-/// the others still to come, once, so that leaf's proof can start its execute
-/// long before the base ends. Prover-only: every order proves the same bytes.
-#[derive(Default)]
-pub struct PhaseBLead {
-    leaves: std::sync::OnceLock<Vec<Vec<usize>>>,
-    taken: std::sync::Mutex<Option<LeadTaken>>,
-    /// How many leaves lead, one after another ([`PhaseBLead::leading`]);
-    /// 0 reads as 1, today's single lead.
-    lead_leaves: usize,
-}
-
-/// What phase B did with the offered leaves ([`PhaseBLead`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LeadTaken {
-    /// Phase B's turn (0-based) at which it read the offer.
-    pub turn: usize,
-    /// Seconds into phase B at that turn.
-    pub after: f64,
-    /// The leaf whose groups went first, or `None`: no leaf could (each held
-    /// a group rebuilt in phase B) or its groups were all taken already.
-    pub leaf: Option<usize>,
-    /// The groups moved ahead of the others, in their new order.
-    pub moved: Vec<usize>,
-    /// Every leaf that led, in the order their groups go (`leaf` is the
-    /// first); one leaf unless the lead was made for more
-    /// ([`PhaseBLead::leading`]).
-    pub leaves: Vec<usize>,
-    /// The groups still to come that phase B rebuilds, with their class, as
-    /// the lead found them.
-    pub rebuilt: Vec<(usize, usize)>,
-    /// The rule that let each leaf in `leaves` lead.
-    pub rules: Vec<LeadRule>,
-    /// Per rebuilt class, whether it fit its window ([`class_fits`]).
-    pub class_fits: Vec<bool>,
-    /// Phase B's order as it was taken.
-    pub order: Vec<usize>,
-}
-
-impl PhaseBLead {
-    /// A lead for up to `n` leaves (`W3_EARLY_LEAVES`): at its turn phase B
-    /// takes the groups of the leaf it can finish soonest, then of the next
-    /// soonest among the others, and so on for `n` leaves ([`lead_order_n`]),
-    /// so each of them completes as early as the ones before it allow. `n` 1
-    /// is [`PhaseBLead::default`]'s single lead.
-    pub fn leading(n: usize) -> Self {
-        Self {
-            lead_leaves: n,
-            ..Self::default()
-        }
-    }
-
-    /// Offers the leaves' groups (leaf `k`'s at `leaves[k]`); only the first
-    /// offer counts. Returns whether this one did.
-    pub fn offer(&self, leaves: Vec<Vec<usize>>) -> bool {
-        self.leaves.set(leaves).is_ok()
-    }
-
-    /// What phase B did with the offer, once it read it.
-    pub fn taken(&self) -> Option<LeadTaken> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner()).clone()
-    }
-
-    /// Phase B's re-ranking at turn `p` of `order` ([`multilinear_block::PhaseBReorder`]):
-    /// nothing until the leaves are offered, then once [`lead_order`] over the
-    /// groups still to come, recorded.
-    fn turn(
-        &self,
-        p: usize,
-        order: &[usize],
-        classes: &[Option<usize>],
-        cells: &[u64],
-        after: f64,
-        class_fits: &[bool],
-    ) -> Option<Vec<usize>> {
-        let leaves = self.leaves.get()?;
-        let mut taken = self.taken.lock().unwrap_or_else(|e| e.into_inner());
-        if taken.is_some() {
-            return None;
-        }
-        let rest = &order[p + 1..];
-        let led = lead_order_n_rules(
-            leaves,
-            rest,
-            classes,
-            cells,
-            self.lead_leaves.max(1),
-            class_fits,
-        );
-        let (led_leaves, rules, moved, now) = match &led {
-            Some((led_leaves, rules, moved, now)) => (
-                led_leaves.clone(),
-                rules.clone(),
-                moved.clone(),
-                now.clone(),
-            ),
-            None => (Vec::new(), Vec::new(), rest.to_vec(), rest.to_vec()),
-        };
-        *taken = Some(LeadTaken {
-            turn: p,
-            after,
-            leaf: led_leaves.first().copied(),
-            leaves: led_leaves,
-            rules,
-            class_fits: class_fits.to_vec(),
-            rebuilt: rest
-                .iter()
-                .filter_map(|&g| classes.get(g).copied().flatten().map(|c| (g, c)))
-                .collect(),
-            moved,
-            order: order[..=p]
-                .iter()
-                .copied()
-                .chain(now.iter().copied())
-                .collect(),
-        });
-        led.map(|(_, _, _, now)| now).filter(|now| now != rest)
-    }
-}
-
-/// Phase B's groups still to come (`rest`, in its order) led by one leaf's:
-/// among `leaves` (each a list of groups), those none of whose groups in
-/// `rest` is rebuilt in phase B (`classes[g]` is `Some`: a class keeps its
-/// own order, and its regenerator's pace), the one with the fewest cells still
-/// to take (ties to the lower leaf) and with at least one group to take. Its
-/// groups in `rest` go first, in their order; the others keep theirs. Returns
-/// the leaf, the groups moved and the new `rest`, or `None` when no leaf can
-/// lead. The result is a permutation of `rest`.
-#[cfg(test)]
-pub(crate) fn lead_order(
-    leaves: &[Vec<usize>],
-    rest: &[usize],
-    classes: &[Option<usize>],
-    cells: &[u64],
-) -> Option<(usize, Vec<usize>, Vec<usize>)> {
-    lead_order_with(leaves, rest, classes, cells, false)
-}
-
-/// [`lead_order`], and with `class_next` a leaf with rebuilt groups to come may
-/// lead too, when they are, class by class, the next ones `rest` takes of their
-/// class: every group of that class in `rest` with a lower index is the leaf's
-/// own. Its groups then go first and each class still goes in group order (the
-/// regenerators deposit in that order). Without `class_next` it is
-/// [`lead_order`]'s rule: no rebuilt group to come at all.
-#[cfg(test)]
-pub(crate) fn lead_order_with(
-    leaves: &[Vec<usize>],
-    rest: &[usize],
-    classes: &[Option<usize>],
-    cells: &[u64],
-    class_next: bool,
-) -> Option<(usize, Vec<usize>, Vec<usize>)> {
-    lead_pick(leaves, rest, classes, cells, class_next, &[])
-        .map(|(k, _, moved, now)| (k, moved, now))
-}
-
-/// Which rule let a leaf lead ([`lead_pick`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LeadRule {
-    /// No rebuilt group of its was still to come.
-    Plain,
-    /// Its rebuilt groups were, class by class, the next ones of their class.
-    ClassNext,
-    /// A rebuilt group of a class whose dropped bytes all fit the class's
-    /// regeneration window ([`class_fits`]) went out of group order.
-    Window,
-}
-
-impl LeadRule {
-    pub fn word(self) -> &'static str {
-        match self {
-            LeadRule::Plain => "plain",
-            LeadRule::ClassNext => "class-next",
-            LeadRule::Window => "window",
-        }
-    }
-}
-
-/// Per rebuilt class, whether every byte phase B rebuilds of it fits the
-/// class's regeneration window at its smallest in phase B (`floors[c]`: the
-/// adaptive window's floor, or the fixed size). Then every deposit of the
-/// class is admitted as soon as it is made, whatever the order its groups are
-/// taken in, so no taker can wait on a deposit the window holds back
-/// (`stark::regen`'s pacing from the frontier). `dropped[c]` is the class's
-/// (tables, bytes); a class with no floor never fits.
-pub(crate) fn class_fits(dropped: &[(usize, u64)], floors: &[u64]) -> Vec<bool> {
-    dropped
-        .iter()
-        .enumerate()
-        .map(|(c, &(_, bytes))| floors.get(c).is_some_and(|&floor| bytes <= floor))
-        .collect()
-}
-
-/// [`lead_order_with`] that also says which rule let the leaf lead, and with
-/// `class_fits` (per class, [`class_fits`]): leading several (`class_next`), a
-/// rebuilt group of a class that fits its window may go out of group order.
-fn lead_pick(
-    leaves: &[Vec<usize>],
-    rest: &[usize],
-    classes: &[Option<usize>],
-    cells: &[u64],
-    class_next: bool,
-    class_fits: &[bool],
-) -> Option<(usize, LeadRule, Vec<usize>, Vec<usize>)> {
-    let to_come: std::collections::BTreeSet<usize> = rest.iter().copied().collect();
-    let class = |g: usize| classes.get(g).copied().flatten();
-    let cell = |g: usize| cells.get(g).copied().unwrap_or(0);
-    let (leaf, rule) = leaves
-        .iter()
-        .enumerate()
-        .filter_map(|(k, groups)| {
-            let left: Vec<usize> = groups
-                .iter()
-                .copied()
-                .filter(|g| to_come.contains(g))
-                .collect();
-            let rebuilt = left.iter().any(|&g| class(g).is_some());
-            // With `class_next`: each of the leaf's rebuilt groups to come has
-            // only the leaf's own groups of its class below it in `rest`, or
-            // (the window rule) belongs to a class that fits its window.
-            let next_of = |g: usize, c: usize| {
-                rest.iter()
-                    .all(|&h| h >= g || class(h) != Some(c) || groups.contains(&h))
-            };
-            let fits = |c: usize| class_fits.get(c).copied().unwrap_or(false);
-            let rule = if !rebuilt {
-                Some(LeadRule::Plain)
-            } else if !class_next {
-                None
-            } else if left.iter().all(|&g| class(g).is_none_or(|c| next_of(g, c))) {
-                Some(LeadRule::ClassNext)
-            } else if left
-                .iter()
-                .all(|&g| class(g).is_none_or(|c| next_of(g, c) || fits(c)))
-            {
-                Some(LeadRule::Window)
-            } else {
-                None
-            };
-            rule.filter(|_| !left.is_empty())
-                .map(|rule| (k, rule, left.iter().map(|&g| cell(g)).sum::<u64>()))
-        })
-        .min_by_key(|&(k, _, cost)| (cost, k))
-        .map(|(k, rule, _)| (k, rule))?;
-    let mine: std::collections::BTreeSet<usize> = leaves[leaf].iter().copied().collect();
-    let moved: Vec<usize> = rest.iter().copied().filter(|g| mine.contains(g)).collect();
-    let now: Vec<usize> = moved
-        .iter()
-        .copied()
-        .chain(rest.iter().copied().filter(|g| !mine.contains(g)))
-        .collect();
-    Some((leaf, rule, moved, now))
-}
-
-/// [`lead_order`] for up to `n` leaves, one after another: the leaf that
-/// leads `rest`, then the one that leads what `rest` holds after its groups,
-/// and so on, each by the same rule (no rebuilt group to come, fewest cells
-/// left, ties to the lower leaf). Returns the leaves in that order, every group
-/// moved (theirs, leaf by leaf, each leaf's in `rest`'s order) and the new
-/// `rest`, a permutation of it; `None` when no leaf can lead. With `n` 1 it is
-/// [`lead_order`].
-#[cfg(test)]
-pub(crate) fn lead_order_n(
-    leaves: &[Vec<usize>],
-    rest: &[usize],
-    classes: &[Option<usize>],
-    cells: &[u64],
-    n: usize,
-) -> Option<(Vec<usize>, Vec<usize>, Vec<usize>)> {
-    lead_order_n_rules(leaves, rest, classes, cells, n, &[])
-        .map(|(led, _, moved, now)| (led, moved, now))
-}
-
-/// A multi-leaf lead: the leaves in order, the rule each led by, every group
-/// moved, and phase B's new order of the groups still to come.
-pub(crate) type LeadOrder = (Vec<usize>, Vec<LeadRule>, Vec<usize>, Vec<usize>);
-
-/// [`lead_order_n`] with each leaf's rule, and `class_fits` ([`class_fits`]):
-/// leading several, a class that fits its window may go out of group order.
-pub(crate) fn lead_order_n_rules(
-    leaves: &[Vec<usize>],
-    rest: &[usize],
-    classes: &[Option<usize>],
-    cells: &[u64],
-    n: usize,
-    class_fits: &[bool],
-) -> Option<LeadOrder> {
-    let mut led = Vec::new();
-    let mut rules = Vec::new();
-    let mut moved = Vec::new();
-    let mut left = rest.to_vec();
-    while led.len() < n {
-        // A leaf already led has no group left in `left`, so it cannot lead again.
-        // Leading several, a leaf whose rebuilt groups are next in their class may
-        // lead too ([`lead_order_with`]); one is today's rule exactly.
-        let Some((leaf, rule, mine, _)) =
-            lead_pick(leaves, &left, classes, cells, n > 1, class_fits)
-        else {
-            break;
-        };
-        left.retain(|g| !mine.contains(g));
-        moved.extend(mine);
-        led.push(leaf);
-        rules.push(rule);
-    }
-    if led.is_empty() {
-        return None;
-    }
-    let now = moved.iter().copied().chain(left).collect();
-    Some((led, rules, moved, now))
 }
 
 /// The block's trace as the streamed prove builds it, each closed group
@@ -6632,7 +6269,6 @@ pub(crate) fn trace_block_host_only(
         &|_, _| {},
         None,
         &|_| {},
-        None,
         &mut stamps,
     ) {
         Err(Error::Prover(line)) if line.starts_with(HOST_ONLY) => Ok((stamps, line)),
@@ -6664,7 +6300,6 @@ pub(crate) fn prove_block_whir_observed_with(
         on_statement,
         None,
         &|_| {},
-        None,
     )
     .and_then(todays)
 }
@@ -6699,7 +6334,6 @@ fn prove_block_whir_inner(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     let (tcp, inproc) = cluster::tcp::dispatch()?;
     lock_block_pool();
@@ -6719,7 +6353,6 @@ fn prove_block_whir_inner(
         on_statement,
         early,
         on_group,
-        lead,
     );
     if let Some(line) = multilinear::gpu::card_rows_report() {
         eprintln!("{line}");
@@ -6883,7 +6516,6 @@ fn prove_block_whir_body(
     on_statement: StatementObserver<'_>,
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     let mut stamps = BlockStamps::default();
     check_memory_format(format)?;
@@ -6905,7 +6537,6 @@ fn prove_block_whir_body(
             on_statement,
             early,
             on_group,
-            lead,
             &mut stamps,
         )?;
         return Ok((proof, stamps));
@@ -10385,7 +10016,6 @@ fn prove_streamed(
     on_statement: StatementObserver<'_>,
     early_statement_to: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
     stamps: &mut BlockStamps,
 ) -> Result<BlockWhirProof<LocalArgues>, Error> {
     #[cfg(test)]
@@ -10481,7 +10111,6 @@ fn prove_streamed(
             on_statement,
             early_statement_to,
             on_group,
-            lead,
             stamps,
         )
     })? {
@@ -10514,7 +10143,6 @@ fn prove_streamed_on_host<'a>(
     on_statement: StatementObserver<'_>,
     early_statement_to: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
-    lead: Option<&PhaseBLead>,
     stamps: &mut BlockStamps,
 ) -> Result<cluster::Run<'a>, Error> {
     let replicated = !matches!(pass, cluster::Pass::Local);
@@ -12787,7 +12415,6 @@ fn prove_streamed_on_host<'a>(
                         &|_, _| {},
                         None,
                         &|_| {},
-                        None,
                         &mut worker_stamps,
                     )?
                     else {
@@ -13141,8 +12768,6 @@ fn prove_streamed_on_host<'a>(
         };
         // `W3_PROBE_FIRST_GROUPS`, a measurement's: these groups first.
         let probe_first = probe_first_groups()?;
-        // A measurement's or a test's order wins over the recursion's lead.
-        let lead = lead.filter(|_| deviations.phase_b_order.is_none() && probe_first.is_none());
         let order = match probe_first {
             None => order,
             Some(_) if classes.iter().any(Option::is_some) => {
@@ -13190,32 +12815,6 @@ fn prove_streamed_on_host<'a>(
         let phase_b_sched = phase_b_sched_from_env();
         stamps.phase_b_sched = phase_b_sched;
         let readbacks_before = multilinear::gpu::background_readbacks();
-        // The recursion's lead (the early leaf first): once the tree offers its
-        // leaves, the groups of the one phase B can finish soonest go next.
-        // Per rebuilt class, whether all its dropped bytes fit its window at
-        // the window's smallest in phase B (the adaptive window's floor, or
-        // the fixed size): the windows the regeneration was opened with.
-        let class_floors = match deviations.regen_windows {
-            Some((streamed, rest)) => [streamed, rest],
-            None => [regen::ahead_policy().initial(), regen::rest_ahead_bytes()],
-        };
-        let class_fit = live.as_ref().map_or_else(Vec::new, |(drops, ..)| {
-            class_fits(&drops.by_class, &class_floors)
-        });
-        let lead_turn = |p: usize, order: &[usize]| {
-            lead.and_then(|lead| {
-                lead.turn(
-                    p,
-                    order,
-                    &classes,
-                    &group_cells,
-                    phase_b_start.elapsed().as_secs_f64(),
-                    &class_fit,
-                )
-            })
-        };
-        let reorder: Option<&multilinear_block::PhaseBReorder<'_>> =
-            lead.is_some().then_some(&lead_turn);
         // Under local lookups: the digests phase A absorbed, each from its
         // table's own layout, must be the ones the verifier takes from its
         // AIRs ([`local_digests`]); a difference is the prover's error here,
@@ -13272,7 +12871,7 @@ fn prove_streamed_on_host<'a>(
                 &deviations.argue,
                 on_group,
                 &order,
-                reorder,
+                None,
             )
             .map_err(|e| Error::Prover(format!("{e:?}")))?;
         stamps.phase_b = t.elapsed().as_secs_f64();
@@ -13288,12 +12887,6 @@ fn prove_streamed_on_host<'a>(
             multilinear::records::fills().1,
             multilinear::gpu::cross_card_declines(),
         );
-        // The order as phase B took it, when the lead moved groups.
-        let order = match lead.and_then(PhaseBLead::taken) {
-            Some(taken) if taken.order.len() == order.len() => taken.order,
-            _ => order,
-        };
-        stamps.phase_b_order = order.clone();
         stamps.phase_b_unix = Some((phase_b_unix, stark::prove_split::epoch_secs()));
         let readbacks_after = multilinear::gpu::background_readbacks();
         stamps.background_readbacks = (
@@ -15094,415 +14687,6 @@ fn led_order(classes: &[Option<usize>], cells: &[u64], lead: usize) -> Vec<usize
         .chain(led.iter().copied())
         .chain(interleaved.iter().copied())
         .collect()
-}
-
-#[cfg(test)]
-mod lead_order_tests {
-    use super::{LeadRule, PhaseBLead, class_fits, lead_order, lead_order_n, lead_order_n_rules};
-
-    /// Each class's groups in `order`, in the order taken.
-    fn by_class(order: &[usize], classes: &[Option<usize>], class: usize) -> Vec<usize> {
-        order
-            .iter()
-            .copied()
-            .filter(|&g| classes[g] == Some(class))
-            .collect()
-    }
-
-    /// The leaf with the fewest cells still to take leads (ties to the lower
-    /// leaf); only the groups still to come count; its groups go first in
-    /// their order, the others keep theirs; the result is a permutation.
-    #[test]
-    fn the_leaf_with_the_fewest_cells_left_leads() {
-        let cells = [10, 10, 10, 10, 10, 10, 1, 1];
-        let none = [None; 8];
-        let leaves = vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5]];
-        // All to come: leaf 2 holds 20 cells, leaves 0 and 1 hold 21 each.
-        let rest: Vec<usize> = (0..8).collect();
-        assert_eq!(
-            lead_order(&leaves, &rest, &none, &cells),
-            Some((2, vec![2, 5], vec![2, 5, 0, 1, 3, 4, 6, 7]))
-        );
-        // Groups 0 and 3 taken: leaf 0 has one cell left.
-        let rest = [1, 2, 4, 5, 6, 7];
-        assert_eq!(
-            lead_order(&leaves, &rest, &none, &cells),
-            Some((0, vec![6], vec![6, 1, 2, 4, 5, 7]))
-        );
-        // A tie goes to the lower leaf; the moved groups keep `rest`'s order.
-        let even = [5u64; 8];
-        let rest = [7, 6, 5, 4, 3, 2, 1, 0];
-        assert_eq!(
-            lead_order(&leaves, &rest, &none, &even),
-            Some((2, vec![5, 2], vec![5, 2, 7, 6, 4, 3, 1, 0]))
-        );
-        // Groups the plan holds but phase B has not (out of range) are ignored.
-        let leaves_wide = vec![vec![1, 40, 41]];
-        assert_eq!(
-            lead_order(&leaves_wide, &[0, 1, 2], &none, &cells),
-            Some((0, vec![1], vec![1, 0, 2]))
-        );
-    }
-
-    /// A leaf with a group still to come that phase B rebuilds cannot lead
-    /// (one whose rebuilt group is already taken can); every class keeps its
-    /// own order; with no leaf able to lead, nothing moves.
-    #[test]
-    fn a_leaf_with_a_rebuilt_group_to_come_never_leads() {
-        let cells = [1, 1, 1, 1, 9, 9, 9, 9];
-        let classes = [None, None, None, None, Some(1), Some(0), Some(1), Some(0)];
-        // Leaf 0 is the lightest but holds group 6, rebuilt and to come.
-        let leaves = vec![vec![0, 6], vec![1, 2, 4], vec![3, 5, 7]];
-        let rest: Vec<usize> = (0..8).collect();
-        assert_eq!(lead_order(&leaves, &rest, &classes, &cells), None);
-        let leaves = vec![vec![0, 6], vec![1, 2], vec![3, 5, 7]];
-        let (leaf, moved, now) =
-            lead_order(&leaves, &rest, &classes, &cells).expect("leaf 1 leads");
-        assert_eq!((leaf, moved), (1, vec![1, 2]));
-        for class in 0..2 {
-            assert_eq!(
-                by_class(&now, &classes, class),
-                by_class(&rest, &classes, class),
-                "class {class}"
-            );
-        }
-        // Group 6 taken already: leaf 0 (one cell left) leads.
-        let rest = [0, 1, 2, 3, 4, 5, 7];
-        assert_eq!(
-            lead_order(&leaves, &rest, &classes, &cells),
-            Some((0, vec![0], vec![0, 1, 2, 3, 4, 5, 7]))
-        );
-        // A leaf whose groups are all taken cannot lead.
-        let rest = [1, 2, 3, 4, 5, 7];
-        assert_eq!(
-            lead_order(&leaves, &rest, &classes, &cells),
-            Some((1, vec![1, 2], vec![1, 2, 3, 4, 5, 7]))
-        );
-        // Every leaf's groups taken, or none offered: nothing leads.
-        assert_eq!(lead_order(&leaves, &[], &classes, &cells), None);
-        assert_eq!(lead_order(&[], &[0, 1], &classes, &cells), None);
-    }
-
-    /// Several leaves lead one after another, each by the single lead's rule
-    /// over what the ones before it left; one leaf is exactly `lead_order`;
-    /// a leaf with a rebuilt group to come is skipped, not waited for; the
-    /// result is a permutation of `rest` and every class keeps its order.
-    #[test]
-    fn several_leaves_lead_one_after_another() {
-        let cells = [10, 10, 10, 10, 10, 10, 1, 1];
-        let none = [None; 8];
-        let leaves = vec![vec![0, 3, 6], vec![1, 4, 7], vec![2, 5]];
-        let rest: Vec<usize> = (0..8).collect();
-        for r in [
-            rest.clone(),
-            vec![1, 2, 4, 5, 6, 7],
-            vec![7, 6, 5, 4, 3, 2, 1, 0],
-        ] {
-            let one = lead_order(&leaves, &r, &none, &cells).map(|(k, m, n)| (vec![k], m, n));
-            assert_eq!(
-                lead_order_n(&leaves, &r, &none, &cells, 1),
-                one,
-                "n 1 is lead_order"
-            );
-        }
-        // Leaf 2 (20 cells), then leaf 0 (21, the lower of the tie), then leaf 1.
-        let (led, moved, now) = lead_order_n(&leaves, &rest, &none, &cells, 3).expect("leads");
-        assert_eq!(led, vec![2, 0, 1]);
-        assert_eq!(moved, vec![2, 5, 0, 3, 6, 1, 4, 7]);
-        assert_eq!(now, moved, "every group belongs to a leaf");
-        // Two of three: the third leaf's groups keep their order after.
-        let (led, _, now) = lead_order_n(&leaves, &rest, &none, &cells, 2).expect("leads");
-        assert_eq!((led, now), (vec![2, 0], vec![2, 5, 0, 3, 6, 1, 4, 7]));
-        // More than there are leaves: all of them, once each.
-        let (led, ..) = lead_order_n(&leaves, &rest, &none, &cells, 9).expect("leads");
-        assert_eq!(led, vec![2, 0, 1]);
-        // Rebuilt groups to come: a leaf leads only when its rebuilt groups are
-        // next in their class, given the leaves before it; each class keeps
-        // group order.
-        let classes = [None, None, None, None, Some(1), Some(0), Some(1), Some(0)];
-        let leaves = vec![vec![0, 6], vec![1, 2], vec![3, 5, 7], vec![4]];
-        let (led, _, now) = lead_order_n(&leaves, &rest, &classes, &cells, 4).expect("leads");
-        // Leaf 3 first (10 cells; its group 4 is class 1's first); then leaf 0
-        // (11 cells; its group 6 is class 1's next once 4 is gone), leaf 1 (20)
-        // and leaf 2 (21; 5 and 7 are all of class 0).
-        assert_eq!(led, vec![3, 0, 1, 2]);
-        let mut sorted = now.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, rest, "a permutation");
-        for class in 0..2 {
-            assert_eq!(
-                by_class(&now, &classes, class),
-                by_class(&rest, &classes, class)
-            );
-        }
-        assert_eq!(lead_order_n(&leaves, &[], &classes, &cells, 3), None);
-    }
-
-    /// The single lead keeps today's rule: a rebuilt group to come bars a leaf
-    /// even when it is next in its class; leading several, such a leaf may lead,
-    /// one whose rebuilt group has a lower one of its class elsewhere may not;
-    /// over many random cases every class stays in group order and the result
-    /// is a permutation.
-    #[test]
-    fn a_leaf_may_lead_when_its_rebuilt_groups_are_next_in_their_class() {
-        let cells = [1u64; 8];
-        let classes = [None, None, None, None, Some(0), Some(0), Some(0), None];
-        let rest: Vec<usize> = (0..8).collect();
-        // Leaf 0 holds group 4, the class's first; leaf 1 holds 6, behind leaf 2's 5.
-        let leaves = vec![vec![0, 4], vec![1, 6], vec![2, 5], vec![3, 7]];
-        assert_eq!(
-            lead_order(&leaves, &rest, &classes, &cells).map(|x| x.0),
-            Some(3)
-        );
-        assert_eq!(
-            lead_order_n(&leaves, &rest, &classes, &cells, 1).map(|x| x.0),
-            Some(vec![3])
-        );
-        let (led, _, now) = lead_order_n(&leaves, &rest, &classes, &cells, 4).expect("leads");
-        assert_eq!(
-            led,
-            vec![0, 2, 1, 3],
-            "by cells, each when its rebuilt group is next"
-        );
-        assert_eq!(by_class(&now, &classes, 0), vec![4, 5, 6]);
-        // Two rebuilt groups of one class held crosswise by two leaves: neither
-        // can go first, so only the plain leaves lead.
-        let classes = [None, None, Some(0), Some(0), Some(0), Some(0)];
-        let leaves = vec![vec![0], vec![2, 5], vec![3, 4], vec![1]];
-        let (led, _, now) =
-            lead_order_n(&leaves, &(0..6).collect::<Vec<_>>(), &classes, &[1; 6], 4)
-                .expect("leads");
-        assert_eq!(
-            led,
-            vec![0, 3],
-            "leaves 1 and 2 interlock: no class order puts either first"
-        );
-        assert_eq!(by_class(&now, &classes, 0), vec![2, 3, 4, 5]);
-        // Random cases: a permutation, and every class in group order.
-        let mut seed = 0x9e3779b97f4a7c15u64;
-        let mut next = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for _ in 0..500 {
-            let n = 4 + (next() % 12) as usize;
-            let classes: Vec<Option<usize>> = (0..n)
-                .map(|_| match next() % 4 {
-                    0 => Some(0),
-                    1 => Some(1),
-                    _ => None,
-                })
-                .collect();
-            let k = 1 + (next() % 4) as usize;
-            let mut leaves = vec![Vec::new(); k];
-            for g in 0..n {
-                leaves[(next() % k as u64) as usize].push(g);
-            }
-            let cells: Vec<u64> = (0..n).map(|_| 1 + next() % 9).collect();
-            let start = (next() % n as u64) as usize;
-            let rest: Vec<usize> = (start..n).collect();
-            for lead_n in 1..=k {
-                if let Some((_, moved, now)) =
-                    lead_order_n(&leaves, &rest, &classes, &cells, lead_n)
-                {
-                    let mut sorted = now.clone();
-                    sorted.sort_unstable();
-                    assert_eq!(sorted, rest, "a permutation");
-                    assert!(now.starts_with(&moved));
-                    for c in 0..2 {
-                        let order = by_class(&now, &classes, c);
-                        assert!(
-                            order.windows(2).all(|w| w[0] < w[1]),
-                            "class {c} in order: {now:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    /// A class fits its window when all its dropped bytes do, against the
-    /// window's floor; a class with no floor never fits.
-    #[test]
-    fn a_class_fits_its_window_when_all_its_dropped_bytes_do() {
-        assert_eq!(
-            class_fits(&[(2, 100), (5, 4096), (1, 4097)], &[100, 4096, 4096]),
-            vec![true, true, false]
-        );
-        assert_eq!(class_fits(&[(1, 1)], &[]), vec![false], "no floor, no fit");
-        assert_eq!(class_fits(&[], &[1]), Vec::<bool>::new());
-    }
-
-    /// Leading several, a leaf whose rebuilt groups are out of class order
-    /// leads by the window rule only when its class fits; the rule each leaf
-    /// led by is recorded; leading one, nothing changes.
-    #[test]
-    fn the_window_rule_lets_a_fitting_class_go_out_of_group_order() {
-        let classes = [None, None, None, Some(1), Some(1), Some(1)];
-        // Leaf 0 holds the class's last group and the fewest cells.
-        let leaves = vec![vec![0, 5], vec![1, 4], vec![2, 3]];
-        let cells = [1u64, 10, 10, 10, 10, 1];
-        let rest: Vec<usize> = (0..6).collect();
-        let no = [false, false];
-        let (led, rules, ..) =
-            lead_order_n_rules(&leaves, &rest, &classes, &cells, 3, &no).expect("leads");
-        assert_eq!(led, vec![2, 1, 0]);
-        assert_eq!(rules, vec![LeadRule::ClassNext; 3]);
-        let yes = [false, true];
-        let (led, rules, _, now) =
-            lead_order_n_rules(&leaves, &rest, &classes, &cells, 3, &yes).expect("leads");
-        assert_eq!(led, vec![0, 1, 2]);
-        assert_eq!(
-            rules,
-            vec![LeadRule::Window, LeadRule::Window, LeadRule::ClassNext]
-        );
-        assert_eq!(
-            by_class(&now, &classes, 1),
-            vec![5, 4, 3],
-            "out of group order"
-        );
-        // Leading one: today's rule, which no fit relaxes.
-        assert_eq!(
-            lead_order_n_rules(&leaves, &rest, &classes, &cells, 1, &yes).map(|x| x.0),
-            None
-        );
-        // A plain leaf is labelled plain.
-        let (_, rules, ..) =
-            lead_order_n_rules(&[vec![0, 1]], &rest, &classes, &cells, 2, &yes).expect("leads");
-        assert_eq!(rules, vec![LeadRule::Plain]);
-    }
-
-    /// The lead's take order against a real regeneration window: its
-    /// depositor in rank (group) order, its taker in the lead's order, every
-    /// wait bounded. A class larger than its window keeps group order and
-    /// every take completes; a class that fits goes out of order and still
-    /// completes. With the size check dropped (every class "fits"), the class
-    /// larger than its window is taken out of order and the taker waits on a
-    /// deposit the window holds back: this test fails within its bound.
-    #[test]
-    fn a_class_larger_than_its_window_keeps_group_order_and_never_deadlocks() {
-        use multilinear::narrow::NarrowColumns;
-        use stark::regen::RegenWindow;
-        use std::sync::mpsc;
-        use std::time::Duration;
-        let cols = |seed: u64| {
-            let words: Vec<u64> = (0..3000u64).map(|i| (i ^ seed) % 60_000).collect();
-            NarrowColumns::pack_row_major(&words, 3).expect("packs")
-        };
-        let bytes = {
-            let (w, _p) = RegenWindow::new(0);
-            w.slot(&cols(0), 0).len() as u64
-        };
-        let classes = [None, None, None, Some(1), Some(1), Some(1)];
-        let leaves = vec![vec![0, 5], vec![1, 4], vec![2, 3]];
-        let cells = [1u64, 10, 10, 10, 10, 1];
-        let rest: Vec<usize> = (0..6).collect();
-        // The rebuilt groups' take order for a window of `floor` bytes, and
-        // whether every take completed within the bound.
-        let run = |floor: u64| -> (Vec<usize>, bool) {
-            let fits = class_fits(&[(0, 0), (3, 3 * bytes)], &[u64::MAX, floor]);
-            let (_, _, _, now) =
-                lead_order_n_rules(&leaves, &rest, &classes, &cells, 3, &fits).expect("leads");
-            let takes: Vec<usize> = now.into_iter().filter(|&g| classes[g].is_some()).collect();
-            let (window, producer) = RegenWindow::new(floor);
-            let slots: Vec<_> = (0..3u64).map(|r| window.slot(&cols(r), r)).collect();
-            let deposits = slots.clone();
-            let depositor = std::thread::spawn(move || {
-                for (r, slot) in deposits.iter().enumerate() {
-                    let _ = slot.deposit(cols(r as u64));
-                }
-                drop(producer);
-            });
-            let (tx, rx) = mpsc::channel();
-            let order = takes.clone();
-            let taker = std::thread::spawn(move || {
-                let ok = order.iter().all(|&g| {
-                    let slot = &slots[g - 3];
-                    slot.wait();
-                    slot.take().is_ok()
-                });
-                let _ = tx.send(ok);
-            });
-            let done = rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false);
-            // Closing the window wakes every waiter and depositor, so both
-            // threads end whatever happened.
-            window.close("the test's end");
-            let _ = depositor.join();
-            let _ = taker.join();
-            (takes, done)
-        };
-        let (takes, done) = run(2 * bytes);
-        assert_eq!(
-            takes,
-            vec![3, 4, 5],
-            "a class larger than its window keeps group order"
-        );
-        assert!(done, "every take completes with the class in group order");
-        let (takes, done) = run(4 * bytes);
-        assert_eq!(
-            takes,
-            vec![5, 4, 3],
-            "a class that fits goes out of group order"
-        );
-        assert!(done, "and every take still completes");
-    }
-
-    /// A lead made for several leaves records them all, the first as `leaf`.
-    #[test]
-    fn a_lead_for_several_leaves_records_them_in_order() {
-        let cells = [3, 3, 3, 3, 1, 1];
-        let none = [None; 6];
-        let order: Vec<usize> = (0..6).collect();
-        let lead = PhaseBLead::leading(2);
-        assert!(lead.offer(vec![vec![0, 2], vec![1, 4, 5], vec![3]]));
-        // Turn 1: leaf 1 has 2 cells left, leaf 0 three, leaf 2 three (tie to 0).
-        assert_eq!(
-            lead.turn(1, &order, &none, &cells, 0.5, &[]),
-            Some(vec![4, 5, 2, 3])
-        );
-        let taken = lead.taken().expect("read");
-        assert_eq!((taken.leaf, taken.leaves.clone()), (Some(1), vec![1, 0]));
-        assert_eq!(taken.moved, vec![4, 5, 2]);
-        assert_eq!(taken.order, vec![0, 1, 4, 5, 2, 3]);
-    }
-
-    /// The lead reads the offer once: nothing before it, the re-ranking at
-    /// the first turn after it (recorded with the order taken), nothing after;
-    /// a lead whose order is phase B's own is recorded but changes nothing.
-    #[test]
-    fn the_lead_reads_the_offer_once() {
-        let cells = [3, 3, 3, 3, 1, 1];
-        let none = [None; 6];
-        let order: Vec<usize> = (0..6).collect();
-        let lead = PhaseBLead::default();
-        assert_eq!(lead.turn(0, &order, &none, &cells, 0.0, &[]), None);
-        assert_eq!(lead.taken(), None);
-        assert!(lead.offer(vec![vec![0, 2], vec![1, 4, 5]]));
-        assert!(!lead.offer(vec![vec![3]]), "only the first offer counts");
-        // At turn 1 (groups 0 and 1 taken): leaf 0 has 3 cells left, leaf 1 two.
-        assert_eq!(
-            lead.turn(1, &order, &none, &cells, 0.5, &[]),
-            Some(vec![4, 5, 2, 3])
-        );
-        let taken = lead.taken().expect("read");
-        assert_eq!(taken.turn, 1);
-        assert_eq!(taken.leaf, Some(1));
-        assert_eq!(taken.moved, vec![4, 5]);
-        assert_eq!(taken.order, vec![0, 1, 4, 5, 2, 3]);
-        assert_eq!(taken.after, 0.5);
-        let now = [0, 1, 4, 5, 2, 3];
-        assert_eq!(lead.turn(2, &now, &none, &cells, 0.6, &[]), None);
-        assert_eq!(lead.taken(), Some(taken));
-        // Phase B's own order already leads with the soonest leaf: no change.
-        let cells = [1, 1, 1, 9, 9, 9];
-        let lead = PhaseBLead::default();
-        assert!(lead.offer(vec![vec![1, 2], vec![3, 4, 5]]));
-        assert_eq!(lead.turn(0, &order, &none, &cells, 0.0, &[]), None);
-        let taken = lead.taken().expect("read");
-        assert_eq!((taken.leaf, taken.order), (Some(0), order.clone()));
-    }
 }
 
 #[cfg(test)]

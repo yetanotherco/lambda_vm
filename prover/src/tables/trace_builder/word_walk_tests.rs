@@ -696,7 +696,7 @@ fn every_load_and_store_is_one_word_tables_row() {
 /// ★ The word format proves no syscall but the halt, the COPY chip's,
 /// keccak256, ECREC and arithmetic yet: a run that permutes a Keccak state, compresses
 /// with BLAKE3 or multiplies a curve point is refused by the walk, naming the
-/// syscall and the pipeline that proves the run, before any table is built.
+/// syscall and the base-only command for split memory, before any table is built.
 #[test]
 fn a_run_calling_a_chip_is_refused_by_the_word_walk() {
     use super::windowed::WindowedTraceBuilder;
@@ -724,7 +724,7 @@ fn a_run_calling_a_chip_is_refused_by_the_word_walk() {
         };
         assert!(
             matches!(&refused, Err(crate::Error::Prover(why)) if why.contains("no syscall but the halt")
-                && why.contains("proves with `prove-block --pipeline tree`")),
+                && why.contains("BLOCK_WHIR_MEMORY=split cli prove-block-base")),
             "{name}: {refused:?}"
         );
     }

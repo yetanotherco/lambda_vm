@@ -12,7 +12,7 @@
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
-use crate::lfm::whir_block_tree::pack_setting;
+use crate::lfm::block_settings::pack_setting;
 use crate::test_utils::asm_elf_bytes;
 use crate::tests::block_whir_p1_tests::{many_groups, options};
 use math::field::element::FieldElement;
