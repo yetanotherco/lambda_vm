@@ -23,8 +23,11 @@ pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
 /// The frame layout and the protocol it carries. 7: range levels send each
 /// receipt before Assign, under its group's index in its range, and relay no
-/// index base.
-const VERSION: u16 = 7;
+/// index base. 8: a range's description carries its call-table counts and
+/// its counts carry its SHA-256 compressions. A frame of another version is
+/// refused by its number before anything else is read, the handshake's
+/// first included; the authenticators bind the version too.
+const VERSION: u16 = 8;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
 
@@ -223,8 +226,11 @@ impl Reader<'_> {
         loop {
             let mut head = [0; HEADER];
             read_exact(self.stream, deadline, &mut head)?;
-            if u16::from_be_bytes(head[..2].try_into().unwrap()) != VERSION {
-                return Err(invalid("unsupported frame version"));
+            let version = u16::from_be_bytes(head[..2].try_into().unwrap());
+            if version != VERSION {
+                return Err(invalid(format!(
+                    "unsupported frame version {version}; this build speaks {VERSION}"
+                )));
             }
             let kind = Kind::parse(u16::from_be_bytes(head[2..4].try_into().unwrap()))?;
             let attempt = head[4..20].try_into().unwrap();
@@ -609,6 +615,28 @@ mod tests {
             .receive(deadline(), None, &[Kind::Start])
             .unwrap_err();
         assert!(error.to_string().contains("unknown frame kind"), "{error}");
+    }
+
+    /// A peer of the previous frame version is refused by its number at its
+    /// first frame: the coordinator's challenge, before any authentication.
+    #[test]
+    fn a_frame_of_the_previous_version_is_refused_by_name_at_the_handshake() {
+        assert_eq!(VERSION, 8);
+        let (coordinator, worker) = pair();
+        let mut head = header(Kind::Challenge, [0; 16], 32).unwrap();
+        head[..2].copy_from_slice(&7u16.to_be_bytes());
+        (&coordinator).write_all(&head).unwrap();
+        (&coordinator).write_all(&[0; 32]).unwrap();
+        coordinator.shutdown(Shutdown::Write).unwrap();
+        let error = authenticate(worker, deadline(), &[1; 32], &[2; 32], false)
+            .err()
+            .expect("a version-7 challenge");
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported frame version 7; this build speaks 8"),
+            "{error}"
+        );
     }
 
     #[test]

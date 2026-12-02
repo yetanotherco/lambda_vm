@@ -45,8 +45,10 @@
 //! code of the format the proof was made in ([`LastLevel::code`]) and the
 //! encoding's code. A reader is given the one format it checks and refuses a
 //! file of another version or another format by name before decoding
-//! anything ([`read_last_level_file`]). Version 4 carries an optional validated leaf map
-//! as a second statement input to the opt-in cluster verifier. After the
+//! anything ([`read_last_level_file`]). The range files
+//! ([`CLUSTER_LAST_FILE_VERSION`], [`CLUSTER_POINTS_FILE_VERSION`]) carry a
+//! validated leaf map as a second statement input to the opt-in cluster
+//! verifier. After the
 //! common header come the map's little-endian u32 length, one byte per group,
 //! and a 32-byte checksum to detect corruption before decoding the proof.
 //! For a single leaf the map length is zero and the checksum is omitted.
@@ -403,27 +405,46 @@ pub const MAX_POINT_COORDINATES: usize = 64;
 /// The Goldilocks modulus: a coordinate's canonical value is below it.
 const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 
+/// The range files take versions of their own, from [`CLUSTER_FILE_VERSIONS`]
+/// up (the high bit set), so the default files' versions, which move one at
+/// a time from 1, never meet them. Each range version names its levels'
+/// programs as the default points version does: a change that moves them
+/// takes the next range version.
+pub const CLUSTER_FILE_VERSIONS: u8 = 0x80;
+
 /// The range file of one leaf, bound by its prepared roots: the header, a
-/// zero leaf-map length, the proof.
-pub const CLUSTER_LAST_FILE_VERSION: u8 = 4;
+/// zero leaf-map length, the proof. Version 0x81: the levels' sampler tests
+/// a candidate's range by division, as [`LAST_FILE_VERSION_POINTS`]' does.
+/// The same layout made before it took version 4, now the default points
+/// file's: a range reader refuses a version-4 file as a default one.
+pub const CLUSTER_LAST_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 1;
 
 /// The range file of several leaves, each bound by evaluation: the header,
 /// the statement's leaf map (its length, its bytes, its checksum), then each
 /// leaf's points in leaf order (each block as a points file carries them,
 /// [`LAST_FILE_VERSION_POINTS`]; [`MAX_FILE_POINTS`] over all leaves), then
 /// the join's proof. A reader of one leaf's file refuses it, and the reverse.
-/// Version 6: each base group's commit-time point is drawn under its label
-/// by owner (`multilinear_block::group_label`: its leaf in the map and its
-/// index among that leaf's groups), which every leaf derives from the map,
-/// and the base takes each owner's groups together, in range order; the same
-/// layout made before it, [`CLUSTER_POINTS_FILE_VERSION_INDEXED`], is refused
-/// by name before anything is derived. A range proof of the base alone keeps
+/// Each base group's commit-time point is drawn under its label by owner
+/// (`multilinear_block::group_label`: its leaf in the map and its index
+/// among that leaf's groups), which every leaf derives from the map, and the
+/// base takes each owner's groups together, in range order. Version 0x82:
+/// the levels' sampler tests a candidate's range by division, as
+/// [`LAST_FILE_VERSION_POINTS`]' does. The same layout made before it,
+/// [`CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE`], and the one before that,
+/// [`CLUSTER_POINTS_FILE_VERSION_INDEXED`], are refused by name before
+/// anything is derived. A range proof of the base alone keeps
 /// the default format (each group labelled by its place, its index relayed
 /// between machines): it is a default block proof, and the default levels
 /// over it ship [`LAST_FILE_VERSION`] or [`LAST_FILE_VERSION_POINTS`] files,
 /// which a range reader refuses by version, as a default reader refuses this
 /// one.
-pub const CLUSTER_POINTS_FILE_VERSION: u8 = 6;
+pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
+
+/// A retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout, its
+/// levels' challenge sampler testing a candidate's range on 32-bit
+/// decompositions. No reader reads it; it is named so that its refusal says
+/// what it holds.
+pub const CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE: u8 = 6;
 
 /// The retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout,
 /// each base group's commit-time point drawn under its place in the block.
@@ -672,8 +693,13 @@ fn version_holds(version: u8) -> &'static str {
         CLUSTER_POINTS_FILE_VERSION => {
             "range leaves bound by evaluation, each leaf's points, groups labelled by owner"
         }
+        CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE => {
+            "range leaves bound by evaluation, the levels' sampler testing a candidate's range \
+             on 32-bit decompositions (a retired range version)"
+        }
         CLUSTER_POINTS_FILE_VERSION_INDEXED => {
-            "range leaves bound by evaluation, groups labelled by their place (retired)"
+            "range leaves bound by evaluation, groups labelled by their place (a retired range \
+             version)"
         }
         _ => "a layout no verifier reads",
     }
@@ -718,9 +744,18 @@ pub(crate) fn cluster_file_parts(
         Some(&version)
             if version != CLUSTER_LAST_FILE_VERSION && bytes.starts_with(&LAST_FILE_MAGIC) =>
         {
-            // Both versions this reader reads, by name.
+            // What the file is, then both versions this reader reads, by name.
+            let kind = match version {
+                LAST_FILE_VERSION
+                | LAST_FILE_VERSION_POINTS
+                | LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE
+                | LAST_FILE_VERSION_POINTS_GREEDY => "a default last-level file, not a range file",
+                CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE
+                | CLUSTER_POINTS_FILE_VERSION_INDEXED => "a retired range file version",
+                _ => "an unknown file version",
+            };
             return Err(format!(
-                "last-level file version {version} ({}); a range reader reads version \
+                "last-level file version {version} ({}): {kind}; a range reader reads version \
                  {CLUSTER_LAST_FILE_VERSION} ({}) or {CLUSTER_POINTS_FILE_VERSION} ({})",
                 version_holds(version),
                 version_holds(CLUSTER_LAST_FILE_VERSION),

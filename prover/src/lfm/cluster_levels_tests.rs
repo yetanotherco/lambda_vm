@@ -305,7 +305,7 @@ fn refused_binding(layout: &BlockLayout, words: &[Vec<LfmWord>], check: &str) {
 
 fn headers(map: &[u8], body: &[u8]) -> Vec<u8> {
     let mut file = LAST_FILE_MAGIC.to_vec();
-    // A map is a file of several leaves (version 6); none, one leaf's.
+    // A map is a file of several leaves; none, one leaf's.
     let version = if map.is_empty() {
         CLUSTER_LAST_FILE_VERSION
     } else {
@@ -1718,33 +1718,47 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     let file = join_file();
     verify(&file).unwrap();
     let default = last_level_file_with_points(join_proof(), &[], LAST, WireFormat::Dedup).unwrap();
-    for (version, other) in [
-        (LAST_FILE_VERSION_POINTS, default),
-        (2, {
-            let mut old = file.clone();
-            old[4] = 2;
-            old
-        }),
-        (LAST_FILE_VERSION, {
-            crate::lfm::last_level::last_level_file(join_proof(), LAST, WireFormat::Dedup).unwrap()
-        }),
-        (CLUSTER_POINTS_FILE_VERSION + 1, {
-            let mut next = file.clone();
-            next[4] = CLUSTER_POINTS_FILE_VERSION + 1;
-            next
-        }),
-        // The same layout, its groups labelled by their place: refused by
-        // name before anything is derived.
-        (CLUSTER_POINTS_FILE_VERSION_INDEXED, {
-            let mut indexed = file.clone();
-            indexed[4] = CLUSTER_POINTS_FILE_VERSION_INDEXED;
-            indexed
-        }),
+    let with_version = |version: u8| {
+        let mut other = file.clone();
+        other[4] = version;
+        other
+    };
+    const DEFAULT: &str = "a default last-level file, not a range file";
+    const RETIRED: &str = "a retired range file version";
+    const UNKNOWN: &str = "an unknown file version";
+    for (version, other, kind) in [
+        // The default files, whole: the points file shares the version
+        // byte 4 a one-leaf range file took before the range versions.
+        (LAST_FILE_VERSION_POINTS, default, DEFAULT),
+        (
+            LAST_FILE_VERSION,
+            crate::lfm::last_level::last_level_file(join_proof(), LAST, WireFormat::Dedup).unwrap(),
+            DEFAULT,
+        ),
+        (2, with_version(2), DEFAULT),
+        (3, with_version(3), DEFAULT),
+        // The same layout made with the levels' previous sampler, and with
+        // its groups labelled by their place.
+        (6, with_version(6), RETIRED),
+        (
+            CLUSTER_POINTS_FILE_VERSION_INDEXED,
+            with_version(CLUSTER_POINTS_FILE_VERSION_INDEXED),
+            RETIRED,
+        ),
+        (
+            CLUSTER_POINTS_FILE_VERSION + 1,
+            with_version(CLUSTER_POINTS_FILE_VERSION + 1),
+            UNKNOWN,
+        ),
+        (0x80, with_version(0x80), UNKNOWN),
+        (0xff, with_version(0xff), UNKNOWN),
+        (0, with_version(0), UNKNOWN),
     ] {
         let before = DERIVATIONS.with(std::cell::Cell::get);
         let error = verify(&other).unwrap_err();
         assert!(
             error.contains(&format!("file version {version} ("))
+                && error.contains(&format!("): {kind}; "))
                 && error.contains(&format!(
                     "a range reader reads version {CLUSTER_LAST_FILE_VERSION} (one range leaf"
                 ))
@@ -1755,14 +1769,50 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         );
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
-    let error =
-        levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), &file).unwrap_err();
-    assert!(
-        error.contains(&format!(
-            "file version {CLUSTER_POINTS_FILE_VERSION}, this verifier reads {LAST_FILE_VERSION_POINTS}"
-        )),
-        "{error}"
+    assert_eq!(
+        (CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION),
+        (0x81, 0x82)
     );
+    // A range file of either version handed to each default reader is
+    // refused by its version, named.
+    let mut one_leaf = file[..LAST_FILE_HEADER].to_vec();
+    one_leaf[4] = CLUSTER_LAST_FILE_VERSION;
+    one_leaf.extend_from_slice(&0u32.to_le_bytes());
+    for (range_file, holds) in [
+        (&file, "range leaves bound by evaluation"),
+        (&one_leaf, "one range leaf bound by its prepared roots"),
+    ] {
+        let version = range_file[4];
+        let error = levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), range_file)
+            .unwrap_err();
+        assert!(
+            error.contains(&format!(
+                "file version {version}, this verifier reads {LAST_FILE_VERSION_POINTS} (version \
+                 {version}: {holds}"
+            )),
+            "{error}"
+        );
+        for (read, reader) in [
+            (
+                LAST_FILE_VERSION,
+                crate::lfm::last_level::read_last_level_file(range_file, LAST).map(drop),
+            ),
+            (
+                LAST_FILE_VERSION_POINTS,
+                crate::lfm::last_level::read_last_level_file_with_points(range_file, LAST)
+                    .map(drop),
+            ),
+        ] {
+            let error = reader.unwrap_err();
+            assert!(
+                error.contains(&format!(
+                    "file version {version}, this verifier reads {read} (version {version}: \
+                     {holds}"
+                )),
+                "{error}"
+            );
+        }
+    }
     // A file of several leaves under the one-leaf version, and the reverse.
     let mut one = file.clone();
     one[4] = CLUSTER_LAST_FILE_VERSION;
@@ -2037,7 +2087,7 @@ fn a_malformed_file_is_an_error_at_the_cluster_entry() {
 /// Range mode has no one-leaf file: the first range always owns its cycles'
 /// groups and the last range the finishing tables', so even a first range
 /// that runs every cycle ships two leaves. One active owner would ship
-/// version 4 with an empty map.
+/// version 0x81 with an empty map.
 #[test]
 fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
@@ -3273,7 +3323,7 @@ mod tcp {
     /// ★ A halt in the first window: under windows of 256 cycles the block's
     /// one window is the coordinator's (the last range owns the halting
     /// window), the worker's range owns none, and the file is one leaf's
-    /// (version 4, no map), each label the group's index. With the
+    /// (version 0x81, no map), each label the group's index. With the
     /// empty-middle-range tests it covers the two facts the owner labels'
     /// first-use check (`range::Job::owner_leaf`) leaves to the executor: a
     /// worker never records the halting window (its range stops before it),

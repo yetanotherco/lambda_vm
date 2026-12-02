@@ -990,7 +990,7 @@ pub(crate) fn prebuild_leaf(
     clock: Clock,
 ) -> Result<LeafPrebuild, String> {
     // The closed program of a one-owner plan keeps the prepared binding (a
-    // version-4 file); a leaf of several is bound by evaluation.
+    // version-0x81 file); a leaf of several is bound by evaluation.
     let (program, bound) = if closed {
         (plan.closed_block_program_staged(clock)?, None)
     } else {
