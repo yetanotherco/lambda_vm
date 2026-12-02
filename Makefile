@@ -937,11 +937,17 @@ CLUSTER_CUT_TESTS := two_leaf_tcp_matches_one_process_reference tcp_weakened_wor
 	early_artifacts_above_the_shape_cap_never_reach_the_join
 # Two ECREC tables from two ranges: the honest base, and a dropped, a
 # duplicated and a re-keyed call row refused by the bus balance (split and
-# word memory formats).
+# word memory formats); a forged recovered key refused by the base's
+# constraints and by its leaf, the same block's range levels verifying
+# untampered. A SHA-256 count one over in a range, which the coordinator's
+# agreement check passes, refused by the base's bus balance, by the join's
+# bus assert and at the public verifier.
 CLUSTER_ECREC_TESTS := two_ecrec_tables_from_two_ranges_verify \
 	an_ecrec_call_with_its_row_dropped_is_refused an_ecrec_row_in_both_tables_is_refused \
 	a_wrong_key_in_the_second_ecrec_table_is_refused an_ecrec_w_row_in_both_tables_is_refused \
-	a_wrong_recovered_key_in_the_second_ecrec_table_is_refused
+	a_wrong_recovered_key_in_the_second_ecrec_table_is_refused \
+	test_ecrec_range_levels_at_the_ecrec_cuts_verify \
+	a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers
 CLUSTER_REPEAT_WORKER_TESTS := refused_first_attempt_stops_worker \
 	repeated_worker_discards_an_earlier_attempt_frame
 CLUSTER_REPEAT_RUNNER_TESTS := replica_runs_match_local_reference range_runs_match_local_reference \
@@ -1003,10 +1009,12 @@ CLUSTER_COUNTS_EMPTY_TESTS := four_leaves_with_one_empty_middle_range_label_by_t
 	a_range_with_no_window_takes_no_leaf_and_the_last_range_labels_its_groups_by_its_leaf
 # The word memory format's call tables (SHA-256, 256-bit and field calls) on
 # both sides of the cut and on either side alone, with the counts at the finish
-# off and on; a SHA-256 count that disagrees with its range's call tables.
+# off and on, and on three machines; a SHA-256 count that disagrees with its
+# range's call tables, and one over that only the join refuses.
 CLUSTER_CALL_TESTS := calls_on_both_sides_of_the_cut_match_the_reference \
 	calls_in_the_workers_range_alone_match_the_reference \
-	calls_in_the_coordinators_range_alone_match_the_reference
+	calls_in_the_coordinators_range_alone_match_the_reference \
+	calls_in_both_workers_ranges_and_none_in_the_coordinators_match_the_reference
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
@@ -1087,7 +1095,8 @@ test-cluster-cuda: compile-programs-asm
 	    run_tests counts-at-finish-empty "$$binary" $(CLUSTER_CUT_KNOBS) LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- "$$test"; \
 	done; \
 	run_tests calls "$$binary" -- \
-	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)) lfm::cluster_levels::tests::tcp::a_sha256_count_without_its_call_tables_or_the_reverse_is_refused; \
+	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)) lfm::cluster_levels::tests::tcp::a_sha256_count_without_its_call_tables_or_the_reverse_is_refused \
+	    lfm::cluster_levels::tests::tcp::a_sha256_count_one_over_with_its_call_tables_fails_at_the_join; \
 	run_tests counts-at-finish-calls "$$binary" LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH=1 -- \
 	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_CALL_TESTS)); \
 	echo "CLUSTER CUDA SUMMARY"; \

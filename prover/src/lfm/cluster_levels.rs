@@ -2638,13 +2638,29 @@ pub(crate) mod pin_process {
     const PINNED_FIXTURE_ELF: &str =
         "d80356e2357e742b7fb0d367ca53b464e7c2b2d5083af2b6d8f03f07338098fc";
 
+    /// The SHA-256 of `calls_in_two_ranges`, the block with calls the calls
+    /// pins were recorded with, as clang 18.1.3 assembles it.
+    #[cfg(feature = "test-security")]
+    const PINNED_CALLS_ELF: &str =
+        "1f8ff3081c4f93e206e26b555beaf3074bf3da8b4c434ad2721ea58e2af96a82";
+
     /// Refuses a fixture ELF other than the one the pins were recorded with,
     /// by name, before any pinned value is compared.
     pub(crate) fn check_pinned_elf(elf: &[u8]) {
+        check_elf(elf, PINNED_FIXTURE_ELF);
+    }
+
+    /// [`check_pinned_elf`] for `calls_in_two_ranges`.
+    #[cfg(feature = "test-security")]
+    pub(crate) fn check_pinned_calls_elf(elf: &[u8]) {
+        check_elf(elf, PINNED_CALLS_ELF);
+    }
+
+    fn check_elf(elf: &[u8], pinned: &str) {
         use digest::Digest;
         let digest = format!("{:x}", sha2::Sha256::digest(elf));
         assert_eq!(
-            digest, PINNED_FIXTURE_ELF,
+            digest, pinned,
             "the fixture ELF is not the one the pins were recorded with (another assembler?)"
         );
     }

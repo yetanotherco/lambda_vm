@@ -587,6 +587,27 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(all(test, feature = "test-security"))]
+thread_local! {
+    /// Test only: on this thread, the range reference adds one to the first
+    /// range's SHA-256 count once its description is made. When that range
+    /// states SHA-256 call tables the count stays non-zero, so the
+    /// coordinator's agreement check ([`sha256_count_agrees`]) passes it,
+    /// and the block's SHA256_K takes one compression more than the rounds
+    /// look up, on every row: a count only the verifiers can refuse.
+    pub(crate) static SHA256_COUNT_OVER: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// [`SHA256_COUNT_OVER`] on range `id`'s counts.
+#[cfg(all(test, feature = "test-security"))]
+fn sha256_count_over(id: usize, mut counts: Counts) -> Counts {
+    if id == 0 && SHA256_COUNT_OVER.with(std::cell::Cell::get) {
+        counts.sha256 += 1;
+    }
+    counts
+}
+
 /// Test only: what the one-process range reference does wrong to its
 /// groups' labels, between the plan and the commits, for each verifier to
 /// refuse. The base proves and its seal holds; only the labels its points
@@ -1934,6 +1955,8 @@ pub(in crate::block_whir) fn prove_local(
     let mut counts = Vec::new();
     for (id, (range, job)) in built.iter_mut().zip(&jobs).enumerate() {
         let (meta, owned_counts) = range.describe(job)?;
+        #[cfg(all(test, feature = "test-security"))]
+        let owned_counts = sha256_count_over(id, owned_counts);
         if !job.terminal() {
             sha256_count_agrees(id, states_sha256_calls(&meta), &owned_counts)?;
         }
@@ -2534,6 +2557,78 @@ mod tests {
         );
         refused(&[meta(&[], vec![[sha, 0]])], "out of order or empty");
         refused(&[meta(&[], vec![[99, 1]])], "kind 99 is unknown");
+    }
+
+    /// ★ A worker's description listing SHA256_K (the terminal range holds
+    /// the block's one) never passes the block's budget check, the
+    /// verifier's reading of the summed list: beside the one the terminal
+    /// takes for the worker's SHA-256 calls, or beside the terminal's own,
+    /// the block states two, over the cap of one; with no SHA-256 call in the
+    /// block, SHA256_K breaks its relation to SHA256. Control: the terminal's
+    /// one SHA256_K for the worker's calls passes.
+    #[test]
+    fn a_worker_held_sha256_k_is_refused_by_the_blocks_budget() {
+        use crate::call_tables::CallTable;
+        use crate::tables::fused_memory::MemoryFormat;
+        let meta = |tables: &[&str], call_counts: Vec<[u64; 2]>| Metadata {
+            start: 0,
+            end: 0,
+            tables: tables
+                .iter()
+                .map(|name| (name.to_string(), (1, 4)))
+                .collect(),
+            groups: vec![(0..tables.len() as u32).collect()],
+            streamed: 0,
+            finish: 0,
+            call_counts,
+        };
+        let sha = CallTable::Sha256.id();
+        let k = CallTable::Sha256K.id();
+        let k_table = format!("{}[0]", crate::tables::sha256_k::NAME);
+        let checked = |mut metas: Vec<Metadata>| {
+            if let Some((terminal, earlier)) = metas.split_last_mut() {
+                with_block_sha256_k(terminal, earlier);
+            }
+            block_calls_under(MemoryFormat::Words, &metas)
+                .map(|(stated, _)| stated)
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            checked(vec![
+                meta(&["CPU[0]", "SHA256[0]"], vec![[sha, 1]]),
+                meta(&["CPU[0]"], Vec::new()),
+            ]),
+            Ok(vec![[sha, 1], [k, 1]]),
+            "the terminal's one SHA256_K"
+        );
+        let refused = |metas: Vec<Metadata>, why: &str| {
+            let error = checked(metas).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        };
+        // The worker states its SHA-256 calls: the terminal takes one too.
+        refused(
+            vec![
+                meta(&["CPU[0]", "SHA256[0]", &k_table], vec![[sha, 1], [k, 1]]),
+                meta(&["CPU[0]"], Vec::new()),
+            ],
+            "SHA256_K count is 2",
+        );
+        // Beside the terminal's own.
+        refused(
+            vec![
+                meta(&["CPU[0]", &k_table], vec![[k, 1]]),
+                meta(&["CPU[0]", "SHA256[0]", &k_table], vec![[sha, 1], [k, 1]]),
+            ],
+            "SHA256_K count is 2",
+        );
+        // No SHA-256 call in the block.
+        refused(
+            vec![
+                meta(&["CPU[0]", &k_table], vec![[k, 1]]),
+                meta(&["CPU[0]"], Vec::new()),
+            ],
+            "SHA256_K holds 0 tables when SHA256 holds none, not 1",
+        );
     }
 
     /// ★ A range's leaf, known from its own run before it forms a group: a

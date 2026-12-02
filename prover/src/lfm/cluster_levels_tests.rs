@@ -740,6 +740,19 @@ fn the_join_refuses_todays_closed_level_1_as_a_leaf() {
 
 fn mutant_join_file(plan: &WhirBlockPlan, leaves: [ProvedLeaf; 2], check: &str) -> Vec<u8> {
     let f = fixture();
+    mutant_join_file_under(plan, &f.plan, &f.map, leaves, check)
+}
+
+/// A range file under `map` of `leaves` joined by a join of `plan`'s leaves
+/// without the cross-child check `check` (its own verifier accepts it), its
+/// top claims `honest`'s.
+fn mutant_join_file_under(
+    plan: &WhirBlockPlan,
+    honest: &WhirBlockPlan,
+    map: &LeafMap,
+    leaves: [ProvedLeaf; 2],
+    check: &str,
+) -> Vec<u8> {
     let children = leaves.each_ref().map(|leaf| leaf.0.clone());
     let program = emit_join(&children, &plan.child_layout(), |b, legs, layout| {
         bind_and_publish_with(b, legs, layout, true, BlockBindings::without(check))
@@ -761,8 +774,8 @@ fn mutant_join_file(plan: &WhirBlockPlan, leaves: [ProvedLeaf; 2], check: &str) 
     drop(level);
     verify_wlfm(&artifacts, &proof, &proof.public_words).expect("mutant verifier accepts");
     let top = proof.public_words.len() - 2 * super::super::wlfm_leg::DIGEST_PUBLIC_WORDS;
-    assert!(top_claims(&f.plan, &proof.public_words[..top]));
-    encode_file(&proof, LAST, WireFormat::Dedup, Some(&f.map), &points).unwrap()
+    assert!(top_claims(honest, &proof.public_words[..top]));
+    encode_file(&proof, LAST, WireFormat::Dedup, Some(map), &points).unwrap()
 }
 
 fn refuse_coverage(duplicate: bool) {
@@ -1795,18 +1808,57 @@ fn ecrec_base_verdict(
         map.expect("two ranges, two leaves").partition.num_leaves(),
         2
     );
+    base_verdicts(&elf, &base, &format, checks)
+}
+
+/// A base labelled by place (the default format's labels), checked by the
+/// default block verifier with each of `checks`: a refusal's reason, or an
+/// error before the checks.
+fn base_verdicts(
+    elf: &[u8],
+    base: &AnyBlockWhirProof,
+    format: &BlockFormat,
+    checks: &[VerifierChecks],
+) -> Vec<Result<(), String>> {
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     checks
         .iter()
         .map(|&checks| {
             crate::base_only::with_blake3_levels(|| {
-                crate::block_whir::verify_block_whir_traced(
-                    &base, &elf, &opts, &format, false, checks,
-                )
+                crate::block_whir::verify_block_whir_traced(base, elf, &opts, format, false, checks)
             })
             .map_err(|e| format!("error: {e}"))?
             .map_err(|refusal| format!("refused: {refusal:?}"))
         })
         .collect()
+}
+
+/// test_ecrec cut at [`ECREC_CUTS`] by the one-process range reference, each
+/// group labelled by its owner as a range file's, its ECREC tables tampered
+/// so (`None`: honest): the ELF, the base and its plan under the two-leaf
+/// map. The caller holds the ECREC forgery lock.
+fn ecrec_range_block(
+    tamper: Option<crate::block_whir::EcrecTamper>,
+) -> (Vec<u8>, AnyBlockWhirProof, WhirBlockPlan) {
+    let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
+    let format = range_block_format(FAMILY).unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(tamper));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &ecrec_options(),
+        &ECREC_CUTS,
+        Clock::default(),
+    );
+    crate::block_whir::ECREC_TAMPER.with(|t| t.set(previous));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    let map = map.expect("two ranges, two leaves");
+    assert_eq!(map.num_leaves(), 2);
+    let plan = plan_for(&elf, &base, Some(&map));
+    (elf, base, plan)
 }
 
 const ECREC_PROGRAM: &str = "test_ecrec";
@@ -1882,31 +1934,101 @@ fn a_wrong_key_in_the_second_ecrec_table_is_refused() {
     refused_ecrec_tamper(SPLIT, crate::block_whir::EcrecTamper::WrongKey);
 }
 
+/// ★ The control of the forged-ECREC refusals on the range levels: test_ecrec
+/// cut at [`ECREC_CUTS`] (an ECREC call in each range) proves through the
+/// range levels, untampered: both leaves execute over its base, the file is
+/// two leaves' (version 0x82), and the public verifier accepts it.
+#[test]
+#[ignore = "GPU tier: the range levels of test_ecrec"]
+fn test_ecrec_range_levels_at_the_ecrec_cuts_verify() {
+    let _free = crate::tables::trace_builder::ecrec_forge_free();
+    let (elf, base, plan) = ecrec_range_block(None);
+    assert_eq!(base.table_counts.ecrec, 2, "an ECREC table in each range");
+    for leaf in 0..2 {
+        run_leaf(&plan, &base, leaf).unwrap_or_else(|e| panic!("leaf {leaf}: {e:?}"));
+    }
+    let (statement, file) =
+        prove_range_levels_reference(&elf, &[], &ecrec_options(), FAMILY, &ECREC_CUTS)
+            .expect("the range levels prove test_ecrec")
+            .into_parts();
+    assert_eq!(file[4], CLUSTER_POINTS_FILE_VERSION, "two leaves");
+    assert_eq!(
+        rkyv::to_bytes::<rkyv::rancor::Error>(&statement)
+            .unwrap()
+            .as_slice(),
+        rkyv::to_bytes::<rkyv::rancor::Error>(&base.statement().to_owned())
+            .unwrap()
+            .as_slice(),
+        "the file's statement is the base's"
+    );
+    verify_cluster_block_levels_file(&elf, statement.view(), FAMILY, &file)
+        .expect("the public verifier accepts the untampered file");
+}
+
 /// ★ A forged second ECREC table: its first call row states another
-/// recovered key. The default block verifier refuses the base under either
-/// memory format, and the range levels refuse to make a file of it (the
-/// range reference, which checks its file before it returns one).
+/// recovered key.
+/// - The default block verifier refuses the base under either memory format
+///   at its constraint check (`BatchMismatch`); with that check off, the bus
+///   balance refuses it (the key is written to memory and received on
+///   ECDAS); with both off it is accepted. So those two checks refuse it.
+/// - The range levels: leaf 0 executes over the forged base, and leaf 1, the
+///   second range's, refuses its groups (a failed equality assert in a
+///   W-LFM program executes as a division by zero); the range reference
+///   makes no file, stopped by that assert. The control, the same guest
+///   through the same path untampered:
+///   [`test_ecrec_range_levels_at_the_ecrec_cuts_verify`].
 #[test]
 #[ignore = "GPU tier: a two-range base of test_ecrec"]
 fn a_wrong_recovered_key_in_the_second_ecrec_table_is_refused() {
     let _free = crate::tables::trace_builder::ecrec_forge_free();
     let tamper = crate::block_whir::EcrecTamper::WrongRecoveredKey;
+    let unconstrained = VerifierChecks {
+        constraint: false,
+        ..VerifierChecks::ALL
+    };
+    let unchecked = VerifierChecks {
+        balance: false,
+        ..unconstrained
+    };
     for memory in [SPLIT, crate::tables::fused_memory::MemoryFormat::Words] {
-        let verdicts = ecrec_base_verdict(memory, Some(tamper), &[VerifierChecks::ALL]);
+        let verdicts = ecrec_base_verdict(
+            memory,
+            Some(tamper),
+            &[VerifierChecks::ALL, unconstrained, unchecked],
+        );
         println!("ECREC TAMPER {memory:?} {tamper:?}: {verdicts:?}");
-        assert!(
-            verdicts[0]
-                .as_ref()
-                .is_err_and(|why| why.starts_with("refused: ")),
-            "{memory:?}: {verdicts:?}"
+        assert_eq!(
+            verdicts,
+            [
+                Err("refused: Proof(BatchMismatch)".to_string()),
+                Err("refused: Proof(BusImbalance)".to_string()),
+                Ok(()),
+            ],
+            "{memory:?}"
         );
     }
-    let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
+    let (elf, base, plan) = ecrec_range_block(Some(tamper));
+    run_leaf(&plan, &base, 0).expect("leaf 0 holds no forged row");
+    let refused = run_leaf(&plan, &base, 1).expect_err("leaf 1 holds the forged table");
+    println!("ECREC TAMPER leaf 1: {refused:?}");
+    assert!(
+        matches!(
+            refused,
+            crate::lfm::executor::LfmExecError::DivByZero { .. }
+        ),
+        "{refused:?}"
+    );
     let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(Some(tamper)));
     let file = prove_range_levels_reference(&elf, &[], &ecrec_options(), FAMILY, &ECREC_CUTS);
     crate::block_whir::ECREC_TAMPER.with(|t| t.set(previous));
     let error = file.err().expect("no range file of a forged ECREC table");
     println!("ECREC TAMPER range levels: {error}");
+    // Leaf 1's own failed assert, at the same address.
+    assert_eq!(
+        error,
+        format!("the program does not execute: {refused:?}"),
+        "the range levels stop at leaf 1"
+    );
 }
 
 /// ★ Under the word memory format (the tables are ECREC_W's): a call with a
@@ -1921,6 +2043,117 @@ fn an_ecrec_w_row_in_both_tables_is_refused() {
         crate::tables::fused_memory::MemoryFormat::Words,
         crate::block_whir::EcrecTamper::RowInBoth,
     );
+}
+
+const CALLS_PROGRAM: &str = "calls_in_two_ranges";
+
+/// calls_in_two_ranges cut at window `cut` by the one-process range
+/// reference, the first range's SHA-256 count one over when `over`
+/// ([`crate::block_whir::SHA256_COUNT_OVER`]), each group labelled by its
+/// place when `by_place` (a base the default block verifier reads) and by its
+/// owner otherwise (a range file's).
+fn calls_range_block(cut: usize, over: bool, by_place: bool) -> RangeBlock {
+    let elf = crate::test_utils::asm_elf_bytes(CALLS_PROGRAM);
+    let format = range_block_format(FAMILY).unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let previous = crate::block_whir::SHA256_COUNT_OVER.with(|o| o.replace(over));
+    let labels = LABEL_FAULT.with(|f| f.replace(by_place.then_some(LabelFault::ByPlace)));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &options(),
+        &[cut],
+        Clock::default(),
+    );
+    LABEL_FAULT.with(|f| f.set(labels));
+    crate::block_whir::SHA256_COUNT_OVER.with(|o| o.set(previous));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    (elf, base, map)
+}
+
+/// ★ A SHA-256 count the coordinator's agreement check passes and the
+/// verifiers refuse. The first range of calls_in_two_ranges states its
+/// SHA-256 call tables and sends its count one over
+/// ([`crate::block_whir::SHA256_COUNT_OVER`]), at cut 9 (a call on each side)
+/// and at cut 18 (every call in the first range: the terminal range takes the
+/// block's one SHA256_K from that count). The block's SHA256_K then holds one
+/// compression more than the rounds look up, on every row.
+/// - The base: the default block verifier's bus balance refuses it
+///   (`BusImbalance`), and with the balance off accepts it. Control: the
+///   honest base verifies.
+/// - The range levels: each leaf executes over the base (SHA256_K's bus is
+///   global, no leaf's own check); the join's zero assert on the leaves' bus
+///   sum refuses their words, and only it; the range reference makes no file
+///   (the join's failed assert executes as a division by zero).
+/// - The public verifier of a range file (cut 9): the file whose join leaves
+///   that assert out, the only join that proves over these leaves, is refused
+///   at the join's proof.
+#[test]
+#[ignore = "GPU tier: two-range bases and range levels of calls_in_two_ranges"]
+fn a_sha256_count_the_coordinator_passes_is_refused_by_the_verifiers() {
+    let unbalanced = VerifierChecks {
+        balance: false,
+        ..VerifierChecks::ALL
+    };
+    let format = range_block_format(FAMILY).unwrap();
+    for cut in [9, 18] {
+        let verdicts = |over: bool, checks: &[VerifierChecks]| {
+            let (elf, base, map) = calls_range_block(cut, over, true);
+            assert_eq!(map.map(|map| map.num_leaves()), Some(2), "cut {cut}");
+            base_verdicts(&elf, &base, &format, checks)
+        };
+        assert_eq!(
+            verdicts(false, &[VerifierChecks::ALL]),
+            [Ok(())],
+            "cut {cut}"
+        );
+        let over = verdicts(true, &[VerifierChecks::ALL, unbalanced]);
+        println!("SHA256 COUNT OVER cut {cut}: {over:?}");
+        assert_eq!(
+            over,
+            [Err("refused: Proof(BusImbalance)".to_string()), Ok(())],
+            "cut {cut}"
+        );
+
+        let (elf, base, map) = calls_range_block(cut, true, false);
+        let map = map.expect("two ranges, two leaves");
+        let plan = plan_for(&elf, &base, Some(&map));
+        let words: Vec<_> = (0..2)
+            .map(|leaf| {
+                leaf_words(
+                    &plan.leaf_program(leaf).unwrap(),
+                    &block_leaf_arena(&plan, &base, leaf).unwrap(),
+                )
+            })
+            .collect();
+        refused_binding(&plan.child_layout(), &words, "bus");
+        let previous = crate::block_whir::SHA256_COUNT_OVER.with(|o| o.replace(true));
+        let file = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[cut]);
+        crate::block_whir::SHA256_COUNT_OVER.with(|o| o.set(previous));
+        let error = file
+            .err()
+            .expect("no range file of a SHA-256 count one over");
+        println!("SHA256 COUNT OVER cut {cut} range levels: {error}");
+        assert!(
+            error.starts_with("the program does not execute: DivByZero"),
+            "cut {cut}: {error}"
+        );
+        if cut == 9 {
+            let leaves = std::array::from_fn(|leaf| {
+                prove_leaf(&plan, leaf, &block_leaf_arena(&plan, &base, leaf).unwrap()).unwrap()
+            });
+            let file = mutant_join_file_under(&plan, &plan, &map, leaves, "bus");
+            let error = verify_cluster_block_levels_file(&elf, base.statement(), FAMILY, &file)
+                .unwrap_err();
+            println!("SHA256 COUNT OVER cut {cut} public verifier: {error}");
+            assert!(
+                error.starts_with("the cluster last level does not verify"),
+                "{error}"
+            );
+        }
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -2070,6 +2303,90 @@ fn two_leaf_program_ids_are_pinned() {
     );
 }
 
+/// ★ A block with calls, pinned: calls_in_two_ranges cut at window 9 (a
+/// SHA-256, a 256-bit and a field call on each side: two tables of each kind,
+/// the worker's SHA-256 count added into the coordinator's SHA256_K) and at
+/// window 18 (every call in the first range: the terminal range takes the
+/// block's one SHA256_K in its last global group). For each cut, in order:
+/// the archived statement (its call-table list included), the two leaves'
+/// and the join's program ids, and the two-leaf range file (version 0x82),
+/// which the public verifier accepts before any value is compared.
+#[test]
+fn calls_blocks_statements_programs_and_files_are_pinned() {
+    if deterministic_pin_process(
+        "lfm::cluster_levels::tests::calls_blocks_statements_programs_and_files_are_pinned",
+    ) {
+        return;
+    }
+    let elf = crate::test_utils::asm_elf_bytes(CALLS_PROGRAM);
+    super::pin_process::check_pinned_calls_elf(&elf);
+    let format = range_block_format(FAMILY).unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let mut observed = Vec::new();
+    for cut in [9, 18] {
+        let (statement, file) = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[cut])
+            .unwrap()
+            .into_parts();
+        verify_cluster_block_levels_file(&elf, statement.view(), FAMILY, &file)
+            .unwrap_or_else(|e| panic!("cut {cut}: the public verifier refuses the file: {e}"));
+        assert_eq!(file[4], CLUSTER_POINTS_FILE_VERSION, "cut {cut}");
+        let map = cluster_file_parts(&file, LAST, statement.groups.len())
+            .unwrap()
+            .0
+            .expect("two leaves");
+        let plan = cluster_plan(&elf, &opts, &format, statement.view(), None, Some(&map)).unwrap();
+        let children: Vec<_> = (0..2)
+            .map(|leaf| leaf_child(&plan, &build_leaf(&plan, leaf, true).unwrap().build))
+            .collect();
+        let join = join_level(
+            &children,
+            &plan.child_layout(),
+            LevelStop::DEFAULT,
+            LAST,
+            level_rounds(&plan),
+            true,
+            Some(cluster_bounds(&plan).unwrap().join),
+        )
+        .unwrap();
+        observed.push(digest(
+            &rkyv::to_bytes::<rkyv::rancor::Error>(&statement).unwrap(),
+        ));
+        observed.extend(
+            children
+                .iter()
+                .map(|c| c.artifacts.program_id)
+                .chain([join.build.artifacts.program_id])
+                .map(|id| {
+                    id.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                }),
+        );
+        observed.push(digest(&file));
+    }
+    assert_eq!(
+        observed,
+        [
+            // cut 9: the archived statement
+            "611489d3255ae529b1ccfe8307ce46dacc9c07b70d861918361201166c85f434",
+            // cut 9: leaf 0, leaf 1, the join
+            "ae89a0f439becb648336850ef0c7f4671d82a7512149c37f2d3298bb573f9ecc",
+            "465130fa4b8a91e3c8c714bb5182628c98d43a324fff2e7ce5676755334b99c8",
+            "feb674a64d9bd849b2ab0cf2eb2adb12998be7e4a21580f1570a4ba003c663b6",
+            // cut 9: the file (version 0x82)
+            "3c37a488afd348d44e7e51702008ea7d109a2aaa1504fb2775f40804a70d0635",
+            // cut 18: the archived statement
+            "8b2c12213670c31cb6191cb051eabf658d1408caed469c1cde900a85033f91dd",
+            // cut 18: leaf 0, leaf 1, the join
+            "6fec12046661729be37b01c5775433b0eb9f6e26f738c434df48137efaa45249",
+            "1f1ead016292f70816321db9c296b018ead38c40d9d94f29115c725aa445af8d",
+            "fe55848d8a47aa80111a7026989d62757b63e9f3a847a4e8cc2bfef26b7ad1ee",
+            // cut 18: the file (version 0x82)
+            "563dda7521a8916df4c466cbe0079a9755bd375c79c8faacf42ec532a69688f9",
+        ]
+    );
+}
+
 /// A digest of a derived level's instruction columns: per table its column
 /// count, per column its length and every value.
 fn columns_digest(artifacts: &crate::lfm::wlfm::WlfmArtifacts) -> String {
@@ -2097,7 +2414,7 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLe
 
 #[test]
 fn range_and_default_readers_refuse_other_versions_before_derivation() {
-    use crate::lfm::last_level::LAST_FILE_VERSION_POINTS;
+    use crate::lfm::last_level::{LAST_FILE_VERSION_POINTS, version_name};
 
     let f = fixture();
     let verify =
@@ -2143,15 +2460,13 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     ] {
         let before = DERIVATIONS.with(std::cell::Cell::get);
         let error = verify(&other).unwrap_err();
+        // A range version is named in hex, as its constant and the docs
+        // spell it; a default one in decimal.
         assert!(
-            error.contains(&format!("file version {version} ("))
+            error.contains(&format!("file version {} (", version_name(version)))
                 && error.contains(&format!("): {kind}; "))
-                && error.contains(&format!(
-                    "a range reader reads version {CLUSTER_LAST_FILE_VERSION} (one range leaf"
-                ))
-                && error.contains(&format!(
-                    "or {CLUSTER_POINTS_FILE_VERSION} (range leaves bound by evaluation"
-                )),
+                && error.contains("a range reader reads version 0x81 (one range leaf")
+                && error.contains("or 0x82 (range leaves bound by evaluation"),
             "{error}"
         );
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
@@ -2159,6 +2474,10 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     assert_eq!(
         (CLUSTER_LAST_FILE_VERSION, CLUSTER_POINTS_FILE_VERSION),
         (0x81, 0x82)
+    );
+    assert_eq!(
+        [0x80, 0x82, 0xff, 4, 0].map(version_name),
+        ["0x80", "0x82", "0xff", "4", "0"]
     );
     // A range file of either version handed to each default reader is
     // refused by its version, named.
@@ -2169,7 +2488,8 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         (&file, "range leaves bound by evaluation"),
         (&one_leaf, "one range leaf bound by its prepared roots"),
     ] {
-        let version = range_file[4];
+        let version = version_name(range_file[4]);
+        assert!(version.starts_with("0x8"), "{version}");
         let error = levels::verify_blake3_block_levels_file(&f.elf, f.base.statement(), range_file)
             .unwrap_err();
         assert!(
@@ -2204,7 +2524,11 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
     let mut one = file.clone();
     one[4] = CLUSTER_LAST_FILE_VERSION;
     let error = verify(&one).unwrap_err();
-    assert!(error.contains("is one leaf's"), "{error}");
+    assert!(
+        error.contains("a version-0x81 range file is one leaf's")
+            && error.contains("several leaves are version 0x82"),
+        "{error}"
+    );
     let mut several = file[..LAST_FILE_HEADER].to_vec();
     several.extend_from_slice(&0u32.to_le_bytes());
     let error = verify(&several).unwrap_err();
@@ -3212,14 +3536,20 @@ mod tcp {
         identity(&[2], 2);
     }
 
-    /// calls_in_two_ranges cut at window `cut`: the TCP file is the
-    /// reference's byte for byte and verifies, and the statement states the
-    /// call tables `per_kind` a kind (SHA-256's three counted kinds, ARITH256
-    /// and FP254) and one SHA256_K.
-    fn calls_identity(cut: usize, per_kind: u64) {
+    /// calls_in_two_ranges cut at windows `cuts`, a machine a range: the TCP
+    /// file is the reference's byte for byte and verifies, and the statement
+    /// states the call tables `per_kind` a kind (SHA-256's three counted
+    /// kinds, ARITH256 and FP254) and one SHA256_K.
+    fn calls_identity(cuts: &[usize], per_kind: u64) {
         use crate::call_tables::CallTable;
-        let (_, calls) =
-            identity_of_program("calls_in_two_ranges", None, &options(), &[cut], 2, None);
+        let (_, calls) = identity_of_program(
+            "calls_in_two_ranges",
+            None,
+            &options(),
+            cuts,
+            cuts.len() + 1,
+            None,
+        );
         let n = |kind: CallTable, n: u64| [kind.id(), n];
         assert_eq!(
             calls,
@@ -3240,7 +3570,7 @@ mod tcp {
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn calls_on_both_sides_of_the_cut_match_the_reference() {
-        calls_identity(9, 2);
+        calls_identity(&[9], 2);
     }
 
     /// ★ Every call in the worker's range: the coordinator's range makes
@@ -3249,7 +3579,7 @@ mod tcp {
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn calls_in_the_workers_range_alone_match_the_reference() {
-        calls_identity(18, 1);
+        calls_identity(&[18], 1);
     }
 
     /// The worker's SHA-256 count against its description, at `cut` with
@@ -3284,12 +3614,46 @@ mod tcp {
         );
     }
 
+    /// ★ A worker whose range states SHA-256 call tables and sends its count
+    /// one over (the fault that adds one, at cut 9, where the worker's range
+    /// makes a call): the coordinator's agreement check passes it, as it
+    /// refuses only a count without its tables or the reverse. The block's
+    /// SHA256_K then takes one compression more than the rounds look up; the
+    /// join's zero assert on the bus sum refuses the attempt (a failed assert
+    /// executes as a division by zero), and the one-process fallback
+    /// verifies.
+    #[test]
+    #[ignore = "two prover processes and the one-process fallback"]
+    fn a_sha256_count_one_over_with_its_call_tables_fails_at_the_join() {
+        sha256_count_refused(
+            9,
+            "sha256-count-unstated",
+            "the program does not execute: DivByZero",
+        );
+    }
+
+    /// ★ Three machines, SHA-256 calls in both workers' ranges and none in
+    /// the coordinator's (cuts 9 and 18): the coordinator takes the block's
+    /// one SHA256_K in its last global group from both workers' counts, and
+    /// the file is the reference's (whose SHA256_K holds their sum) and
+    /// verifies. Then calls in the second worker's range alone (cuts 2 and
+    /// 18): each worker's count is read against its own range's description
+    /// (read out of range order, the first worker's zero count against the
+    /// second's stated tables is refused and the attempt falls back, which
+    /// the identity refuses).
+    #[test]
+    #[ignore = "three prover processes and the serial range reference"]
+    fn calls_in_both_workers_ranges_and_none_in_the_coordinators_match_the_reference() {
+        calls_identity(&[9, 18], 2);
+        calls_identity(&[2, 18], 1);
+    }
+
     /// ★ Every call in the coordinator's range: the worker's range makes
     /// none and sends a SHA-256 count of 0.
     #[test]
     #[ignore = "two prover processes and the serial range reference"]
     fn calls_in_the_coordinators_range_alone_match_the_reference() {
-        calls_identity(2, 1);
+        calls_identity(&[2], 1);
     }
 
     /// One worker under `windows auto` ([`proof_of`]).

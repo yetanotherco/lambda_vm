@@ -675,6 +675,17 @@ pub fn read_last_level_file_with_points(
 }
 
 /// What each version's file holds, for a refusal's text.
+/// A file version as the constants and the docs spell it: a default version
+/// in decimal, a range version ([`CLUSTER_FILE_VERSIONS`] and up) in hex, so
+/// a refusal names version 0x81, not 129.
+pub(crate) fn version_name(version: u8) -> String {
+    if version >= CLUSTER_FILE_VERSIONS {
+        format!("{version:#04x}")
+    } else {
+        version.to_string()
+    }
+}
+
 fn version_holds(version: u8) -> &'static str {
     match version {
         LAST_FILE_VERSION => "level 1 bound by its prepared roots, no points",
@@ -755,10 +766,13 @@ pub(crate) fn cluster_file_parts(
                 _ => "an unknown file version",
             };
             return Err(format!(
-                "last-level file version {version} ({}): {kind}; a range reader reads version \
-                 {CLUSTER_LAST_FILE_VERSION} ({}) or {CLUSTER_POINTS_FILE_VERSION} ({})",
+                "last-level file version {} ({}): {kind}; a range reader reads version {} ({}) \
+                 or {} ({})",
+                version_name(version),
                 version_holds(version),
+                version_name(CLUSTER_LAST_FILE_VERSION),
                 version_holds(CLUSTER_LAST_FILE_VERSION),
+                version_name(CLUSTER_POINTS_FILE_VERSION),
                 version_holds(CLUSTER_POINTS_FILE_VERSION)
             ));
         }
@@ -772,8 +786,10 @@ pub(crate) fn cluster_file_parts(
     if read == CLUSTER_LAST_FILE_VERSION {
         if len != 0 {
             return Err(format!(
-                "a version-{CLUSTER_LAST_FILE_VERSION} range file is one leaf's, with no leaf map; \
-                 several leaves are version {CLUSTER_POINTS_FILE_VERSION}"
+                "a version-{} range file is one leaf's, with no leaf map; several leaves are \
+                 version {}",
+                version_name(CLUSTER_LAST_FILE_VERSION),
+                version_name(CLUSTER_POINTS_FILE_VERSION)
             ));
         }
         return Ok((None, Vec::new(), wire, remaining));
@@ -825,9 +841,10 @@ fn file_header(bytes: &[u8], format: LastLevel, read: u8) -> Result<(u8, &[u8]),
     }
     let (version, code, wire) = (header[4], header[5], header[6]);
     if version != read {
+        let (named, read_named) = (version_name(version), version_name(read));
         return Err(format!(
-            "last-level file version {version}, this verifier reads {read} (version \
-             {version}: {}; version {read}: {})",
+            "last-level file version {named}, this verifier reads {read_named} (version \
+             {named}: {}; version {read_named}: {})",
             version_holds(version),
             version_holds(read)
         ));

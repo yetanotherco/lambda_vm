@@ -62,7 +62,7 @@ use stark::proof::options::{BaseFormat, CapPolicy};
 
 pub(crate) mod cluster;
 #[cfg(all(test, feature = "test-security"))]
-pub(crate) use cluster::range::{ECREC_TAMPER, EcrecTamper};
+pub(crate) use cluster::range::{ECREC_TAMPER, EcrecTamper, SHA256_COUNT_OVER};
 #[cfg(all(test, feature = "test-security"))]
 pub(crate) use cluster::range::{LABEL_FAULT, LabelFault, STREAM_BASE_WAITS};
 pub use cluster::tcp as cluster_tcp;

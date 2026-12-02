@@ -83,6 +83,7 @@ lambda-vm-prover tests::block_whir_tests::keccak_rnd_first_is_the_default_moves_
 lambda-vm-prover tests::block_whir_tests::phase_b_many_first_proves_the_same_bytes  # 40.2 s on N12: full proofs under both Phase B schedules
 lambda-vm-prover lfm::round_form_level_tests::the_last_levels_levers_reach_the_last_level_alone  # 46.5 s on CPU at TEST posture: a live base proof and five level derivations
 lambda-vm-prover lfm::b3l_wlfm_tests::the_streamed_next_level_matches_under_blake3  # 53.1 s on N12: multiple opening groups and full BLAKE3 next-level proofs
+lambda-vm-prover lfm::cluster_levels::tests::calls_blocks_statements_programs_and_files_are_pinned  # 58-83 s on 16 threads at TEST posture: two range-level files of a block with calls
 
 # Each case retains the historical box tier of cpu_and_memw_r_filled_from_records_move_no_byte.
 lambda-vm-prover tests::block_whir_tests::cpu_and_memw_r_filled_from_records_move_no_byte::all_instructions_64::inline::cpu
