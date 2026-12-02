@@ -162,11 +162,55 @@ mod allocator {
     }
 }
 
+/// The block's production posture, as the CLI's `apply_posture` sets it
+/// (`lambda_vm_prover::lfm::whir_block_tree::POSTURE`): each knob the
+/// environment leaves unset, the precomputed-tree cache's cap by the host
+/// target. Every role sets it in its own process. Returns its line.
+///
+/// # Safety
+///
+/// Sets environment variables: no other thread may exist.
+#[cfg(not(test))]
+unsafe fn apply_posture() -> String {
+    use lambda_vm_prover::lfm::whir_block_tree::{
+        POSTURE, POSTURE_TREE_CACHE_KNOB, posture_tree_cache_cap,
+    };
+    let (mut set, mut kept) = (Vec::new(), Vec::new());
+    for &(name, value) in POSTURE {
+        if let Ok(v) = std::env::var(name) {
+            kept.push(format!("{name}={v}"));
+            continue;
+        }
+        let value = if name == POSTURE_TREE_CACHE_KNOB {
+            posture_tree_cache_cap(lambda_vm_prover::block_whir::memory_target_bytes())
+        } else {
+            value
+        };
+        // SAFETY: the caller's: no other thread exists.
+        unsafe { std::env::set_var(name, value) };
+        set.push(format!("{name}={value}"));
+    }
+    let words = |w: Vec<String>| {
+        if w.is_empty() {
+            "none".to_string()
+        } else {
+            w.join(" ")
+        }
+    };
+    format!(
+        "CLUSTER POSTURE SET: {} · from the environment: {}",
+        words(set),
+        words(kept)
+    )
+}
+
 fn main() -> ExitCode {
     #[cfg(not(test))]
     {
         lambda_vm_prover::alloc_purge::install(allocator::HOOKS);
         eprintln!("{}", allocator::posture());
+        // SAFETY: still single-threaded: nothing has been spawned.
+        eprintln!("{}", unsafe { apply_posture() });
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match run(&args) {

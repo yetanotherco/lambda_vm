@@ -1,7 +1,8 @@
-//! The `cluster` binary runs the CLI's allocator posture: jemalloc, never
+//! The `cluster` binary runs the CLI's process posture: jemalloc, never
 //! purging, and on Linux transparent huge pages
 //! (`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`). Read back from the
-//! running binary's own `CLUSTER ALLOCATOR` line, which it prints first.
+//! running binary's own `CLUSTER ALLOCATOR` line, which it prints first; and
+//! the CLI's block posture knobs, set when unset (`CLUSTER POSTURE SET`, second).
 //!
 //! Mutation: drop the binary's `#[global_allocator]` and the line reads
 //! `serves=Some(false)` (jemalloc linked, the platform allocator serving);
@@ -13,11 +14,14 @@ use std::process::Command;
 
 #[test]
 fn the_cluster_binary_runs_the_clis_allocator_posture() {
-    let output = Command::new(env!("CARGO_BIN_EXE_cluster"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cluster"));
+    command
         .env_remove("_RJEM_MALLOC_CONF")
-        .env_remove("MALLOC_CONF")
-        .output()
-        .expect("the cluster binary runs");
+        .env_remove("MALLOC_CONF");
+    for &(name, _) in lambda_vm_prover::lfm::whir_block_tree::POSTURE {
+        command.env_remove(name);
+    }
+    let output = command.output().expect("the cluster binary runs");
     let stderr = String::from_utf8_lossy(&output.stderr);
     let line = stderr
         .lines()
@@ -31,5 +35,20 @@ fn the_cluster_binary_runs_the_clis_allocator_posture() {
     );
     if cfg!(target_os = "linux") {
         assert!(line.contains("thp=Some(\"always\")"), "{stderr}");
+    }
+    // The CLI's block posture, every knob set when the environment leaves
+    // it unset.
+    let posture = stderr
+        .lines()
+        .nth(1)
+        .expect("the binary prints its posture line second");
+    assert!(posture.starts_with("CLUSTER POSTURE SET: "), "{stderr}");
+    for &(name, value) in lambda_vm_prover::lfm::whir_block_tree::POSTURE {
+        let word = if name == lambda_vm_prover::lfm::whir_block_tree::POSTURE_TREE_CACHE_KNOB {
+            format!("{name}=")
+        } else {
+            format!("{name}={value}")
+        };
+        assert!(posture.contains(&word), "{word}: {posture}");
     }
 }
