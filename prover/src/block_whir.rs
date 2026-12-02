@@ -43,6 +43,7 @@ use std::time::Instant;
 
 use crate::multilinear_prove::{
     absorb_tagged, chain_config_under, layout_of, preprocessed_mles, shapes_of, stacks,
+    verifier_preprocessed_mles,
 };
 use crate::statement::{self, MULTILINEAR_BLOCK_TAG};
 use crate::tables::gpack::{self, TraceForm};
@@ -13921,9 +13922,11 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
                 .map_err(|e| Error::Prover(format!("{}: {e:?}", air.name())))
         })
         .collect::<Result<_, _>>()?;
+    // As many columns as each AIR declares, refused by name otherwise: a
+    // statement checks the columns it is handed, never the AIR's count.
     let preprocessed: Vec<Vec<Mle<F>>> = air_refs
         .iter()
-        .map(|air| preprocessed_mles(*air))
+        .map(|air| verifier_preprocessed_mles(*air))
         .collect::<Result<_, _>>()?;
     let statements: Vec<TableStatement<'_, F, E>> = layouts
         .iter()
