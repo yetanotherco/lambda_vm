@@ -211,13 +211,26 @@ if [[ ${2:-} == ethrex ]]; then
     exit 0
 fi
 
+# The archives below are pinned for test_commit_4 as clang 18.1.3 assembles
+# it (the assembler of the cluster's other pinned fixtures). Another assembler
+# lays the program out differently and every archive moves with it: refused
+# here by name, before any archive is compared.
+fixture="$(cd "$(dirname "$0")/../.." && pwd)/executor/program_artifacts/asm/test_commit_4.elf"
+if ! (cd "$(dirname "$fixture")" && sha256sum -c --status <<'SHA'
+23f68482afc6cfd46c3cc27d168341f1138939060cf0691a996f1c76c8193687  test_commit_4.elf
+SHA
+); then
+    echo "test_commit_4.elf is not the ELF the archives were pinned with (another assembler? the pins are clang 18.1.3's)"
+    sha256sum "$fixture"
+    exit 1
+fi
 if ! run default; then tail -n 60 "$logs/default/prove.log"; exit 1; fi
 report default
 (cd "$logs/default" && sha256sum -c <<'SHA'
-8690d86f4049a765eeb5da2139d88c6c8ecac112e8f512459d1d60740dfe1f57  base
-964207bd19a91b70d6b95c1303b93b44884193d7f7b5062a37aaf484d2952f96  level-1
-9c931ed2c00827a86d4158c5df689e2acbcaa0314921fe6035b36630dd3006c3  level-2
-39822a52ba7be30994ace27532c94549840cc7cb07166f4dfb5f042702d73021  shipped
+56beef0ffc771fbfcb8cde6efe6e1f2374742733c4de6475ae10ecb5e1f807f2  base
+cd803e2da37f1bbd6067598a57fd7ce6edbfc86cc0f202064ae39af69df54609  level-1
+c9cf362d20aeaf56c44a2040d394ae71e6681acfac8ce59d58ee9c8ab271eef8  level-2
+ce5985d600fe768bbcca021d36a0aaf69fa4e617127e883511a65d29a1fc8cb3  shipped
 SHA
 )
 run reference-1 LAMBDA_VM_CLUSTER_WINDOWS=- || { tail -n 70 "$logs/reference-1/prove.log"; exit 1; }
@@ -227,10 +240,10 @@ grep -q 'BLOCK CLUSTER RANGE 0: cycles 0..18' "$logs/inproc-1/prove.log"
 # One range runs the range builder, whose layout differs from the default
 # path's; its own bytes are pinned here.
 (cd "$logs/reference-1" && sha256sum -c <<'SHA'
-c8ade3612da754229b7a77234d7e0b728d683886eac70dd523d96665f0d20616  base
-433155dcb007b1dbdb7bd52ca1e6acd371a9efdf01035f22cb02797797bd7a00  level-1
-794e2ee829d6a97424c1ec757c721ab69df69e43d9a25c373867ad424229e7d1  level-2
-b8c3ec887d63a80e9b764ece499d4daf6ec6f0a0f7fa404cd4e8b8777537b03c  shipped
+1a9fb19a49fa827e3e05b1982a28f9bfe6cf5306fc5888ea71424adf224490a3  base
+6e23137e2327ec73848648b6d9e90d1cce22574f871d45c8bb3447f891221efb  level-1
+9d9ad802954e5ddf27ce8ec81f574a81e714267dc8b5c8f46ae4ace2c4db4d77  level-2
+b4ad175d8a8d3be0e1b06540855db082e6a9c03093f0b69f2f80a8c65ba5a451  shipped
 SHA
 )
 if cmp -s "$logs/default/base" "$logs/reference-1/base"; then
