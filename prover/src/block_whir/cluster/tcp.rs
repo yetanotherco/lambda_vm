@@ -964,6 +964,23 @@ fn assigned_leaf_chain(
 }
 
 /// Spawns a leaf chain from Assign on the host lane, panics caught.
+/// `leaf-plan-done`, with the plan's derivation split by part when it was
+/// derived on this thread (`whir_block::take_plan_split`): its frame, its
+/// local lookups' plan, its prepared tables (their stacks committed here
+/// unless their roots were given), its groups' costs, its local receivers'
+/// check and its measuring probes, in seconds.
+fn mark_plan_done(clock: Clock) {
+    match crate::lfm::whir_block::take_plan_split() {
+        Some([frame, local, prepared, costs, receivers, probes]) => clock.mark_with(
+            "leaf-plan-done",
+            format_args!(
+                " frame={frame:.6} local={local:.6} prepared={prepared:.6} costs={costs:.6} receivers={receivers:.6} probes={probes:.6}"
+            ),
+        ),
+        None => clock.mark("leaf-plan-done"),
+    }
+}
+
 fn spawn_leaf_chain<'scope>(
     scope: &'scope std::thread::Scope<'scope, '_>,
     settings: Option<Arc<[Option<String>]>>,
@@ -2270,7 +2287,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
                 map.as_ref(),
             )
             .map_err(fail)?;
-            clock.mark("leaf-plan-done");
+            mark_plan_done(clock);
             Ok(plan)
         };
         let mut join_level = None;
@@ -3523,7 +3540,7 @@ impl Worker<'_> {
             .ok_or_else(|| fail("single active leaf must be terminal"))?;
         let plan = cluster_levels::cluster_plan(elf, opts, format, statement, roots, Some(map))
             .map_err(fail)?;
-        self.clock.mark("leaf-plan-done");
+        mark_plan_done(self.clock);
         Ok((plan, leaf))
     }
 
@@ -5693,7 +5710,7 @@ fn coordinator_leaf_chain<'scope>(
                 map.as_ref(),
             )
             .map_err(fail)?;
-            clock.mark("leaf-plan-done");
+            mark_plan_done(clock);
             Ok((plan, leaf))
         },
     ))
