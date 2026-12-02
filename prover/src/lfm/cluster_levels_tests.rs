@@ -1522,6 +1522,33 @@ fn a_wrong_key_in_the_second_ecrec_table_is_refused() {
     refused_ecrec_tamper(SPLIT, crate::block_whir::EcrecTamper::WrongKey);
 }
 
+/// ★ A forged second ECREC table: its first call row states another
+/// recovered key. The default block verifier refuses the base under either
+/// memory format, and the range levels refuse to make a file of it (the
+/// range reference, which checks its file before it returns one).
+#[test]
+#[ignore = "GPU tier: a two-range base of test_ecrec"]
+fn a_wrong_recovered_key_in_the_second_ecrec_table_is_refused() {
+    let _free = crate::tables::trace_builder::ecrec_forge_free();
+    let tamper = crate::block_whir::EcrecTamper::WrongRecoveredKey;
+    for memory in [SPLIT, crate::tables::fused_memory::MemoryFormat::Words] {
+        let verdicts = ecrec_base_verdict(memory, Some(tamper), &[VerifierChecks::ALL]);
+        println!("ECREC TAMPER {memory:?} {tamper:?}: {verdicts:?}");
+        assert!(
+            verdicts[0]
+                .as_ref()
+                .is_err_and(|why| why.starts_with("refused: ")),
+            "{memory:?}: {verdicts:?}"
+        );
+    }
+    let elf = crate::test_utils::asm_elf_bytes(ECREC_PROGRAM);
+    let previous = crate::block_whir::ECREC_TAMPER.with(|t| t.replace(Some(tamper)));
+    let file = prove_range_levels_reference(&elf, &[], &ecrec_options(), FAMILY, &ECREC_CUTS);
+    crate::block_whir::ECREC_TAMPER.with(|t| t.set(previous));
+    let error = file.err().expect("no range file of a forged ECREC table");
+    println!("ECREC TAMPER range levels: {error}");
+}
+
 /// ★ Under the word memory format (the tables are ECREC_W's): a call with a
 /// row in both ECREC_W tables (the first range's row, its `BAIL` with it,
 /// copied into the second's padding) is refused by the bus balance, and only
@@ -2850,6 +2877,38 @@ mod tcp {
     #[ignore = "two prover processes and the serial range reference"]
     fn calls_in_the_workers_range_alone_match_the_reference() {
         calls_identity(18, 1);
+    }
+
+    /// The worker's SHA-256 count against its description, at `cut` with
+    /// worker 0 under `fault`: the coordinator refuses the attempt by name
+    /// and the one-process fallback verifies.
+    fn sha256_count_refused(cut: usize, fault: &str, why: &str) {
+        let before = FALLBACK_ERRORS.with(|errors| errors.borrow().len());
+        proof_of("calls_in_two_ranges", &options(), &[cut], Some(fault), true)
+            .expect("the one-process fallback verifies");
+        FALLBACK_ERRORS.with(|errors| {
+            let errors = errors.borrow();
+            assert_eq!(errors.len(), before + 1, "{errors:?}");
+            assert!(errors[before].contains(why), "{errors:?}");
+        });
+    }
+
+    /// ★ A worker whose range states SHA-256 call tables and sends no
+    /// SHA-256 count, and one that sends a count with no such table, are
+    /// refused by name.
+    #[test]
+    #[ignore = "two prover processes and the one-process fallback"]
+    fn a_sha256_count_without_its_call_tables_or_the_reverse_is_refused() {
+        sha256_count_refused(
+            9,
+            "sha256-count-dropped",
+            "range 0 states SHA-256 call tables and sends no SHA-256 count",
+        );
+        sha256_count_refused(
+            2,
+            "sha256-count-unstated",
+            "range 0 sends a SHA-256 count of 1 and states no SHA-256 call table",
+        );
     }
 
     /// ★ Every call in the coordinator's range: the worker's range makes

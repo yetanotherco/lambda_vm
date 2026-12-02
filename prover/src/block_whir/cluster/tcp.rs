@@ -5080,8 +5080,14 @@ fn add_counts_and_hand<'a>(
     counts: Vec<(usize, range::Counts)>,
     chain: mpsc::SyncSender<Vec<CommitAssignment<'a>>>,
     sha256_k: (AirRef<'a>, usize),
+    sha256_calls: &[bool],
 ) -> Result<(), Error> {
-    for (end, counts) in counts {
+    for (id, (end, counts)) in counts.into_iter().enumerate() {
+        let states = sha256_calls
+            .get(id)
+            .copied()
+            .ok_or_else(|| fail("range counts of a range with no description"))?;
+        range::sha256_count_agrees(id, states, &counts)?;
         if end != 0 {
             range::add_global_counts(&mut globals, &counts, Some(sha256_k))?;
         }
@@ -5483,6 +5489,9 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
                 error
             }
         };
+        // Which earlier ranges state SHA-256 call tables: each one's
+        // SHA-256 count must agree ([`range::sha256_count_agrees`]).
+        let sha256_calls: Vec<bool> = metas.iter().map(range::states_sha256_calls).collect();
         metas.push(own_meta);
         if let Some((own, earlier)) = metas.split_last_mut() {
             range::with_block_sha256_k(own, earlier);
@@ -5548,7 +5557,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         let mut globals = Some((globals, global_tx));
         if let Some(counts) = counts.take() {
             let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx, sha256_k)?;
+            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)?;
         }
         // [`GLOBAL_COMMITS_AT_COUNTS`]: the counts on a thread of their own,
         // beside the plan.
@@ -5556,9 +5565,11 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         let counts_thread = (tail.global_commits_at_counts && readers.is_some()).then(|| {
             let (readers, relay) = readers.take().expect("the readers");
             let (globals, global_tx) = globals.take().expect("the global groups");
+            let sha256_calls = sha256_calls.clone();
             scope.spawn(move || {
                 let counts = join_readers(readers, relay, failure, clock).inspect_err(cancel)?;
-                add_counts_and_hand(globals, counts, global_tx, sha256_k).inspect_err(cancel)?;
+                add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)
+                    .inspect_err(cancel)?;
                 clock.mark("range-counts-added");
                 Ok::<_, Error>(())
             })
@@ -5669,7 +5680,7 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
         if let Some((readers, relay)) = readers.take() {
             let counts = join_readers(readers, relay, failure, clock)?;
             let (globals, global_tx) = globals.take().expect("the global groups");
-            add_counts_and_hand(globals, counts, global_tx, sha256_k)?;
+            add_counts_and_hand(globals, counts, global_tx, sha256_k, &sha256_calls)?;
             clock.mark("range-counts-added");
         }
         drop(globals);
@@ -5986,6 +5997,9 @@ fn serve_range(
         Ok("decode-unordered") => counts.decode.swap(0, 1),
         Ok("decode-out-of-range") => counts.decode = vec![(usize::MAX, 1)],
         Ok("keccak-increment") => counts.keccak += 1,
+        // A SHA-256 count without its call tables, and the reverse.
+        Ok("sha256-count-unstated") => counts.sha256 += 1,
+        Ok("sha256-count-dropped") => counts.sha256 = 0,
         // A count that moves after the counts went out at the finish.
         Ok("late-count") => counts.bitwise[0] += 1,
         _ => {}

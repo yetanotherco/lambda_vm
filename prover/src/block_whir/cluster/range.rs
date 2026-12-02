@@ -543,6 +543,9 @@ pub(crate) enum EcrecTamper {
     RowInBoth,
     /// The second range's first call row keyed one CPU step later.
     WrongKey,
+    /// The second range's first call row stating another recovered key
+    /// (the lowest bit of its first `x` byte flipped).
+    WrongRecoveredKey,
 }
 
 #[cfg(all(test, feature = "test-security"))]
@@ -670,6 +673,7 @@ fn tamper_ecrec(
         EcrecTamper::WrongKey => {
             second[cols::TIMESTAMP_0] += crate::tables::cpu::TIMESTAMP_STRIDE;
         }
+        EcrecTamper::WrongRecoveredKey => second[cols::XQ] ^= 1,
     }
     tables[1].put_rows_for_test(second);
 }
@@ -1065,6 +1069,34 @@ pub(super) const SHA256_K_SHAPE: (usize, usize) = (
     crate::tables::sha256_k::NUM_ROWS.trailing_zeros() as usize,
 );
 
+/// Whether a range's description states SHA-256 call tables.
+pub(super) fn states_sha256_calls(meta: &Metadata) -> bool {
+    meta.call_counts
+        .iter()
+        .any(|&[id, n]| id == crate::call_tables::CallTable::Sha256.id() && n > 0)
+}
+
+/// An earlier range's SHA-256 count (`counts`, [`Counts::sha256`]) against
+/// its description: a range states SHA-256 call tables exactly when it sends
+/// a count of its compressions. Either one without the other is refused by
+/// name: the block's SHA256_K would hold counts no table states, or miss
+/// the lookups of tables that are stated.
+pub(super) fn sha256_count_agrees(
+    range: usize,
+    states_calls: bool,
+    counts: &Counts,
+) -> Result<(), Error> {
+    match (states_calls, counts.sha256) {
+        (true, 0) => Err(invalid(&format!(
+            "range {range} states SHA-256 call tables and sends no SHA-256 count"
+        ))),
+        (false, n) if n > 0 => Err(invalid(&format!(
+            "range {range} sends a SHA-256 count of {n} and states no SHA-256 call table"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Whether a range's description lists SHA256_K.
 fn lists_sha256_k(meta: &Metadata) -> bool {
     meta.tables
@@ -1079,12 +1111,10 @@ fn lists_sha256_k(meta: &Metadata) -> bool {
 /// its call counts state it. True when it was added.
 pub(super) fn with_block_sha256_k(terminal: &mut Metadata, earlier: &[Metadata]) -> bool {
     use crate::call_tables::CallTable;
-    let calls = |meta: &Metadata| {
-        meta.call_counts
-            .iter()
-            .any(|&[id, n]| id == CallTable::Sha256.id() && n > 0)
-    };
-    if lists_sha256_k(terminal) || !earlier.iter().any(calls) || terminal.groups.is_empty() {
+    if lists_sha256_k(terminal)
+        || !earlier.iter().any(states_sha256_calls)
+        || terminal.groups.is_empty()
+    {
         return false;
     }
     let index = terminal.tables.len() as u32;
@@ -1871,8 +1901,11 @@ pub(in crate::block_whir) fn prove_local(
     }
     let mut metas = Vec::with_capacity(built.len());
     let mut counts = Vec::new();
-    for (range, job) in built.iter_mut().zip(&jobs) {
+    for (id, (range, job)) in built.iter_mut().zip(&jobs).enumerate() {
         let (meta, owned_counts) = range.describe(job)?;
+        if !job.terminal() {
+            sha256_count_agrees(id, states_sha256_calls(&meta), &owned_counts)?;
+        }
         metas.push(meta);
         if !owned_counts.bitwise.is_empty() {
             counts.push(owned_counts);
@@ -2858,6 +2891,32 @@ mod tests {
             )]
         );
         assert_eq!(built.groups.len(), groups);
+    }
+
+    /// An earlier range's SHA-256 count must agree with its description,
+    /// each way, by name.
+    #[test]
+    fn a_ranges_sha256_count_agrees_with_its_call_tables() {
+        let counts = |sha256| Counts {
+            sha256,
+            ..Counts::default()
+        };
+        sha256_count_agrees(0, true, &counts(3)).unwrap();
+        sha256_count_agrees(0, false, &counts(0)).unwrap();
+        let error = sha256_count_agrees(1, true, &counts(0)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("range 1 states SHA-256 call tables and sends no SHA-256 count"),
+            "{error}"
+        );
+        let error = sha256_count_agrees(2, false, &counts(5)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("range 2 sends a SHA-256 count of 5 and states no SHA-256 call table"),
+            "{error}"
+        );
     }
 
     /// A worker's counts at its finish wait for SHA256_K when its finish
