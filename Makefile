@@ -993,7 +993,8 @@ CLUSTER_NEWER_UNION_TESTS := two_leaf_tcp_matches_one_process_reference \
 CLUSTER_AUTO_TESTS := auto_cut_tcp_matches_one_process_reference_at_the_rules_cut \
 	auto_cut_a_worker_that_states_another_cut_falls_back \
 	auto_cut_worker_owns_window_0_before_the_pass_has_a_bound \
-	staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack
+	staged_cut_tcp_matches_one_process_reference_and_refuses_another_stack \
+	a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines
 # The empty-range and no-streamed-group identities with the counts at the finish.
 CLUSTER_COUNTS_EMPTY_TESTS := four_leaves_with_one_empty_middle_range_label_by_their_leaves \
 	four_leaves_with_two_empty_middle_ranges_label_by_their_leaves \

@@ -39,6 +39,10 @@ pub(in crate::block_whir) struct Job<'a> {
 /// cut; at or past it the range waits for the cut.
 pub(in crate::block_whir) struct LateCut {
     state: Mutex<(usize, Option<Result<usize, String>>)>,
+    /// Every cut the pass placed, one a worker, set before the cut itself
+    /// ([`Self::set_placed`]): the last range's owner labels count the earlier
+    /// ranges that own a window from it ([`Job::owner_leaf`]).
+    placed: std::sync::OnceLock<Vec<usize>>,
     changed: std::sync::Condvar,
     deadline: Instant,
 }
@@ -47,9 +51,22 @@ impl LateCut {
     pub fn new(deadline: Instant) -> Self {
         Self {
             state: Mutex::new((0, None)),
+            placed: std::sync::OnceLock::new(),
             changed: std::sync::Condvar::new(),
             deadline,
         }
+    }
+
+    /// The cut, `cut`, and every cut the pass placed, `cuts`, which are
+    /// readable ([`Self::placed`]) by the time the cut is.
+    pub fn set_placed(&self, cuts: &[usize], cut: usize) {
+        let _ = self.placed.set(cuts.to_vec());
+        self.set(Ok(cut));
+    }
+
+    /// Every cut the pass placed, once the cut is set by [`Self::set_placed`].
+    pub fn placed(&self) -> Option<&[usize]> {
+        self.placed.get().map(Vec::as_slice)
     }
 
     /// Every cut is at least `lower` windows in.
@@ -112,6 +129,9 @@ impl LateCut {
                 if let Ok(cut) = result {
                     before(cut);
                 }
+                if let Some(cuts) = source.placed() {
+                    let _ = self.placed.set(cuts.to_vec());
+                }
                 self.set(result);
                 return;
             }
@@ -147,7 +167,8 @@ struct OwnerLabels {
     window: usize,
     /// The first window of each earlier range; `None` under `windows auto`
     /// for the last range, whose start (and every earlier cut) the count
-    /// pass places while its prefix runs.
+    /// pass places while its prefix runs: read from the placed cuts
+    /// ([`LateCut::placed`]) once its start is known.
     earlier: Option<Vec<usize>>,
 }
 
@@ -355,16 +376,26 @@ impl<'a> Job<'a> {
                 "a range's first owned window disagrees with its cut: no label by owner",
             ));
         }
-        let Some(earlier) = &labels.earlier else {
-            // `windows auto`'s last range: the count pass places every cut
-            // inside the run, before this range's own; starting at its cut,
-            // every earlier range owns a window.
-            if start != first {
-                return Err(invalid(
-                    "the last range starts before its placed cut: no label by owner",
-                ));
+        let placed;
+        let earlier = match &labels.earlier {
+            Some(earlier) => earlier,
+            None => {
+                // `windows auto`'s last range: the earlier ranges' first
+                // windows from every cut the count pass placed, set with this
+                // range's own (read above). On a block of fewer windows than
+                // machines the placed cuts run past its end, and this range
+                // starts at the halting window, before its own cut, as a
+                // fixed list longer than the block does.
+                let cuts = self
+                    .late()
+                    .and_then(LateCut::placed)
+                    .filter(|cuts| cuts.len() == self.id)
+                    .ok_or_else(|| {
+                        invalid("the last range has no placed cut a worker: no label by owner")
+                    })?;
+                placed = (0..self.id).map(|id| first_window(cuts, id)).collect();
+                &placed
             }
-            return Ok(self.id);
         };
         if earlier.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(invalid("range cuts out of order: no label by owner"));
@@ -2529,17 +2560,38 @@ mod tests {
                 multilinear_block::group_label(id, 5).unwrap()
             );
         }
+        // `windows auto`'s last range, its start and every earlier cut placed
+        // by its count pass: the earlier ranges come from the placed cuts, set
+        // with its own, the same leaf as a fixed list's, also when the block
+        // ends before its cut (the cuts past the block's end).
+        let auto = || {
+            let late = LateCut::new(Instant::now());
+            late.set_placed(&cuts, cuts[2]);
+            Job::last_late(3, late).with_owner_labels(&[], window)
+        };
         for halt in 0..9 {
-            let last = job(3);
-            let start = halt.min(cuts[2]) * window;
-            last.note_window(start, start + 1);
             let terminal = halt * window;
             let cut = |w: usize| (w * window).min(terminal);
             let kept = (0..3usize)
                 .filter(|&i| i.checked_sub(1).map_or(0, |p| cut(cuts[p])) < cut(cuts[i]))
                 .count();
-            assert_eq!(last.owner_leaf().unwrap(), kept, "halted in window {halt}");
+            for (name, last) in [("fixed", job(3)), ("auto", auto())] {
+                let start = halt.min(cuts[2]) * window;
+                last.note_window(start, start + 1);
+                assert_eq!(
+                    last.owner_leaf().unwrap(),
+                    kept,
+                    "{name}: halted in window {halt}"
+                );
+            }
         }
+        // An automatic last range whose cut came without the cuts placed
+        // before it has no label.
+        let late = LateCut::new(Instant::now());
+        late.set(Ok(cuts[2]));
+        let bare = Job::last_late(3, late).with_owner_labels(&[], window);
+        bare.note_window(cuts[2] * window, cuts[2] * window + 1);
+        assert!(bare.owner_leaf().is_err(), "no placed cuts");
         assert!(
             Job::new(&cuts, 1, None).owner_leaf().is_err(),
             "labelled by index"

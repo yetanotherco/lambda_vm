@@ -260,10 +260,33 @@ pub(super) struct Placed {
     pub times: Vec<u64>,
 }
 
+/// Both rules' cuts for a block of `n` windows, fewer than its `workers + 1`
+/// machines, and the ranges' bounds as they then run (`workers + 2`, the
+/// last `n`): the cuts `lowest, lowest + 1, …`, one a worker, strictly
+/// increasing, the first at `lowest`, the floor every placement's first cut
+/// keeps (a late range may run up to it before the cut is known). With `lowest` 1 (always at windows of at most 2^22 cycles: a block
+/// shorter than its at most eight machines has at most twice the floor) the
+/// first `n - 1` workers take a window each, their cuts below `n`, and every
+/// other cut is past the block's end. The last range owns the halting window
+/// (window `n - 1`), so it starts there, before its own cut, and every range
+/// from it on owns no window and takes no leaf, as under a fixed list longer
+/// than the block. Strictly increasing cuts are what the last range's owner
+/// labels count the earlier ranges from (`range::Job::owner_leaf`).
+fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usize>) {
+    let cuts: Vec<usize> = (0..workers).map(|k| lowest + k).collect();
+    let last = n.saturating_sub(1);
+    let bounds = std::iter::once(0)
+        .chain(cuts.iter().map(|&cut| cut.min(last)))
+        .chain(std::iter::once(n))
+        .collect();
+    (cuts, bounds)
+}
+
 /// The cut for `workers` workers and the coordinator over `counts`: of all
 /// cuts that leave every machine at least one window and the first range at
 /// least [`floor_windows`] (when the block is long enough for it), the one
-/// whose largest modelled time is smallest; the first on a tie. Integer
+/// whose largest modelled time is smallest; the first on a tie. A block of
+/// fewer windows than machines takes [`short_block`]'s cuts. Integer
 /// arithmetic only: the same counts give the same cut on every machine.
 pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights) -> Placed {
     let n = counts.windows();
@@ -285,20 +308,9 @@ pub(super) fn place(counts: &Counts, workers: usize, window: usize, w: &Weights)
         }
     };
     if n < machines {
-        // Too short to give every machine a window: a window a worker, the
-        // rest to the coordinator.
-        let cuts: Vec<usize> = (1..machines).map(|k| k.min(n.max(1))).collect();
-        let mut bounds = vec![0];
-        bounds.extend(cuts.iter().copied());
-        bounds.push(n);
+        let (cuts, bounds) = short_block(n, workers, lowest);
         let times = (0..machines)
-            .map(|k| {
-                time(
-                    k,
-                    bounds[k].min(n),
-                    bounds[k + 1].min(n).max(bounds[k].min(n)),
-                )
-            })
+            .map(|k| time(k, bounds[k], bounds[k + 1]))
             .collect();
         return Placed { cuts, times };
     }
@@ -796,23 +808,20 @@ fn staged_time(m: &Staged, sums: &StagedSums, bounds: &[usize]) -> (u64, Vec<u64
 /// long enough), the one whose join starts first; the first on a tie. With
 /// several workers, each candidate coordinator start splits the windows
 /// before it among the workers by the smallest largest worker time (before
-/// and after Bind summed), then the model times the whole. Integer
-/// arithmetic only.
+/// and after Bind summed), then the model times the whole. A block of fewer
+/// windows than machines takes [`short_block`]'s cuts. Integer arithmetic
+/// only.
 pub(super) fn place_staged(counts: &Counts, workers: usize, window: usize, m: &Staged) -> Placed {
     let n = counts.windows();
     let machines = workers + 1;
     let sums = StagedSums::new(counts, window, m);
+    let floor = floor_windows(window);
+    let lowest = if n > 2 * floor { floor } else { 1 };
     if n < machines {
-        let cuts: Vec<usize> = (1..machines).map(|k| k.min(n.max(1))).collect();
-        let mut bounds = vec![0];
-        bounds.extend(cuts.iter().copied());
-        bounds.push(n.max(*cuts.last().unwrap()));
-        let bounds: Vec<usize> = bounds.into_iter().map(|b| b.min(n)).collect();
+        let (cuts, bounds) = short_block(n, workers, lowest);
         let (_, times) = staged_time(m, &sums, &bounds);
         return Placed { cuts, times };
     }
-    let floor = floor_windows(window);
-    let lowest = if n > 2 * floor { floor } else { 1 };
     let mut best: Option<(u64, Vec<usize>, Vec<u64>)> = None;
     for c in (lowest.max(workers))..n {
         let cuts = if workers == 1 {
@@ -1287,7 +1296,7 @@ pub(super) fn place_late(
         LateSide::Start => *cuts.last().expect("a cut a worker"),
     };
     before(cut);
-    late.set(Ok(cut));
+    late.set_placed(&cuts, cut);
     Ok(cuts)
 }
 
@@ -1481,6 +1490,52 @@ mod tests {
         assert_eq!(even(1, 1), vec![1]);
         assert_eq!(even(120, 3), vec![30, 60, 90]);
         assert_eq!(even(3, 3), vec![1, 2, 3]);
+    }
+
+    /// ★ A block of fewer windows than machines, both rules, two to eight
+    /// machines: one cut a worker, strictly increasing from the floor; with
+    /// no floor on a block this short (windows of 2^20 cycles) the first `n - 1`
+    /// workers take a window each, their cuts below `n`, and every other cut
+    /// is past the block's end, so the last range starts at the halting
+    /// window. Neither rule's late bound passes the first cut.
+    ///
+    /// Mutation: the earlier cut `min(k, n)` a worker (repeated cuts past the
+    /// end, which the last range's owner labels refuse).
+    #[test]
+    fn a_block_shorter_than_its_machines_places_n_minus_one_workers() {
+        let staged = Staged::fitted();
+        for window in [1 << 20, 1 << 23] {
+            let floor = floor_windows(window);
+            for workers in 1..8 {
+                for n in 1..=workers {
+                    let counts = flat(n, window);
+                    let lowest = if n > 2 * floor { floor } else { 1 };
+                    let expected: Vec<usize> = (lowest..lowest + workers).collect();
+                    let case = format!("window {window}, {workers} workers, {n} windows");
+                    for placed in [
+                        place(&counts, workers, window, &Weights::FITTED),
+                        place_staged(&counts, workers, window, &staged),
+                    ] {
+                        assert_eq!(placed.cuts, expected, "{case}");
+                        assert_eq!(placed.times.len(), workers + 1, "{case}");
+                        if lowest == 1 {
+                            assert!(placed.cuts[..n - 1].iter().all(|&c| c < n), "{case}");
+                            assert!(placed.cuts[n - 1..].iter().all(|&c| c >= n), "{case}");
+                        }
+                    }
+                    let (mut lower, mut lower_staged) = (Lower::new(), LowerStaged::new());
+                    let mut partial = Counts::default();
+                    for i in 0..n {
+                        partial.cycles.push(counts.cycles[i]);
+                        partial.calls.push(counts.calls[i].clone());
+                        let bound = lower.advance(&partial, window, workers, &Weights::FITTED);
+                        assert!(bound <= expected[0], "{case}: bound {bound}");
+                        let bound = lower_staged.advance(&partial, window, workers, &staged);
+                        assert!(bound <= expected[0], "{case}: staged bound {bound}");
+                    }
+                }
+            }
+        }
     }
 
     /// The bound a late range runs ahead by never passes the cut the rule

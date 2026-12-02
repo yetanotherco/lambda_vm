@@ -2523,9 +2523,11 @@ mod tcp {
         for id in 0..cuts.len() {
             text.push_str(&format!("worker {} 0 {:064x}\n", addr(id + 1), id + 1));
         }
-        let windows = if cuts == AUTO {
+        // [`AUTO`] / [`STAGED`]'s word once a worker: that rule on as many.
+        let every = |word: usize| cuts.iter().all(|&cut| cut == word);
+        let windows = if every(AUTO[0]) {
             "auto".to_string()
-        } else if cuts == STAGED {
+        } else if every(STAGED[0]) {
             let weights = STAGED_WEIGHTS
                 .with(|w| w.borrow().clone())
                 .expect("staged weights set");
@@ -3055,6 +3057,66 @@ mod tcp {
             waits.iter().all(|line| !line.ends_with(" window=0")),
             "{waits:?}"
         );
+    }
+
+    /// ★ A block of one window (windows of 256 cycles), fewer windows than
+    /// machines, under `windows auto` and `windows staged` on two and three
+    /// machines: both rules place one cut a worker from 1, strictly
+    /// increasing, all past the block's end (none of the n − 1 = 0 workers
+    /// below n = 1 takes a window); every worker's range stops at the halt and
+    /// owns nothing, the coordinator's starts at the halting window before
+    /// its own cut and labels its groups as leaf 0 from the placed cuts. The
+    /// attempt itself proves the block (no fallback in the topology): one
+    /// leaf, the one-process reference's file at those cuts, byte for byte,
+    /// and the public verifier accepts it.
+    #[test]
+    #[ignore = "three prover processes and the serial range reference"]
+    fn a_one_window_block_proves_under_a_placed_cut_on_two_and_three_machines() {
+        use crate::block_whir::cluster::cut::{CutRule, Stack, rule_cuts};
+        for word in [
+            "LAMBDA_VM_DETERMINISTIC_GRIND",
+            "LAMBDA_VM_FIXED_TRACE_HASH",
+        ] {
+            assert_eq!(std::env::var(word).as_deref(), Ok("1"), "run with {word}=1");
+        }
+        let mut wide = options();
+        wide.window_log2 = Some(8);
+        wide.max_rows.cpu = 512;
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let program = executor::elf::Elf::load(&elf).unwrap();
+        for workers in [1, 2] {
+            for staged in [false, true] {
+                let case = format!("{workers} workers, staged {staged}");
+                let rule = if staged {
+                    CutRule::Staged(std::sync::Arc::new(staged_weights(false)))
+                } else {
+                    CutRule::Sum
+                };
+                let cuts =
+                    rule_cuts(&program, &[], 1 << 8, workers, &rule, Stack::current()).unwrap();
+                assert_eq!(cuts, (1..=workers).collect::<Vec<_>>(), "{case}");
+                let words = vec![if staged { STAGED[0] } else { AUTO[0] }; workers];
+                if staged {
+                    STAGED_WEIGHTS.with(|w| *w.borrow_mut() = Some(staged_weights(false)));
+                }
+                let actual = proof_of("test_commit_split", &wide, &words, None, false);
+                STAGED_WEIGHTS.with(|w| *w.borrow_mut() = None);
+                let actual = actual.unwrap_or_else(|error| panic!("{case}: {error}"));
+                let groups = actual.statement.groups.len();
+                let (map, _, _, _) = cluster_file_parts(&actual.file, LAST, groups).unwrap();
+                assert!(map.is_none(), "{case}: one leaf, no map");
+                let expected =
+                    prove_range_levels_reference(&elf, &[], &wide, FAMILY, &cuts).unwrap();
+                assert_eq!(actual.file, expected.file, "{case}");
+                verify_cluster_block_levels_file(
+                    &elf,
+                    actual.statement.view(),
+                    FAMILY,
+                    &actual.file,
+                )
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            }
+        }
     }
 
     /// ★ `LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1` with Assign at the last
