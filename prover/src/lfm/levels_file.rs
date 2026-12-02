@@ -89,11 +89,19 @@ impl BlockLevelsFile {
 
     /// Verify the file against the trusted `elf`
     /// ([`verify_blake3_block_levels_file`]).
+    ///
+    /// Proof only: it does not check the chain configuration the block was
+    /// executed under. A consumer of an ethrex block calls
+    /// [`Self::verify_ethrex`].
     pub fn verify(&self, elf: &[u8]) -> Result<(), String> {
         verify_blake3_block_levels_file(elf, self.statement.view(), &self.last_level)
     }
 
-    /// Verify the ethrex statement and the proof under the trusted guest ELF.
+    /// Verify the ethrex statement and the proof under the trusted guest ELF:
+    /// the public output must be the ethrex guest's ([`EthrexOutput`]), and its
+    /// chain configuration hash must pass [`EthrexOutput::check_chain_config`]
+    /// (a known network's own hash, or `chain_config_hash` for any other chain
+    /// ID) before the proof is checked.
     pub fn verify_ethrex(
         &self,
         elf: &[u8],
@@ -236,11 +244,12 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. Both `verify-block`'s entry and the
-    /// two-machine library entry.
+    /// without the hash is refused. `verify-block`'s entry, the two-machine
+    /// library entry for a range file and the one for a replica file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {
         use crate::lfm::cluster_levels::verify_cluster_block_levels_file_with_chain_config;
+        use crate::lfm::levels::verify_block_levels_file_with_chain_config;
         use executor::ethrex_output::{ChainConfigHash, KNOWN_CHAINS};
 
         let output = |chain_id: u64, hash: ChainConfigHash| {
@@ -259,7 +268,7 @@ mod tests {
             },
             last_level: vec![9; 13],
         };
-        let both = |file: &BlockLevelsFile, flag: Option<ChainConfigHash>| {
+        let all = |file: &BlockLevelsFile, flag: Option<ChainConfigHash>| {
             let levels = file.verify_ethrex(&[], flag).map(|_| ());
             let cluster = verify_cluster_block_levels_file_with_chain_config(
                 &[],
@@ -268,7 +277,14 @@ mod tests {
                 flag,
             )
             .map(|_| ());
-            [levels, cluster]
+            let replica = verify_block_levels_file_with_chain_config(
+                &[],
+                file.statement.view(),
+                &file.last_level,
+                flag,
+            )
+            .map(|_| ());
+            [levels, cluster, replica]
         };
         let (_, _, mainnet) = KNOWN_CHAINS[0];
         let mut doctored = mainnet;
@@ -276,7 +292,7 @@ mod tests {
         let unknown = ChainConfigHash([0x5a; 32]);
 
         for flag in [None, Some(doctored), Some(mainnet)] {
-            for verdict in both(&file(output(1, doctored)), flag) {
+            for verdict in all(&file(output(1, doctored)), flag) {
                 let error = verdict.unwrap_err();
                 assert!(
                     error.starts_with("mainnet (chain ID 1) chain configuration hash mismatch"),
@@ -284,7 +300,7 @@ mod tests {
                 );
             }
         }
-        for verdict in both(&file(output(65_536_999, unknown)), None) {
+        for verdict in all(&file(output(65_536_999, unknown)), None) {
             let error = verdict.unwrap_err();
             assert!(
                 error.starts_with("unknown chain ID 65536999")
@@ -297,7 +313,7 @@ mod tests {
                 Some(_) => file(output(65_536_999, unknown)),
                 None => file(output(1, mainnet)),
             };
-            for verdict in both(&file, flag) {
+            for verdict in all(&file, flag) {
                 let error = verdict.unwrap_err();
                 assert!(
                     !error.contains("chain configuration") && !error.contains("chain ID"),
@@ -307,7 +323,7 @@ mod tests {
         }
         let mut short = output(1, mainnet);
         short.truncate(160);
-        for verdict in both(&file(short), None) {
+        for verdict in all(&file(short), None) {
             let error = verdict.unwrap_err();
             assert!(error.contains("192 bytes"), "{error}");
         }

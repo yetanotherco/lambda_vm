@@ -6,15 +6,16 @@
 //! `(OwnedBlockStatement, file)` pair, compares the statement with the one it
 //! expects (program, input, outputs), and verifies the file itself:
 //! `verify_cluster_block_levels_file` for a range topology's file (it also
-//! reads a one-leaf file), `verify_block_levels_file` for a replica file.
+//! reads a one-leaf file), `verify_block_levels_file_with_chain_config` for a
+//! replica file. Both check the ethrex output's chain configuration hash
+//! against the known networks before the proof (the `_with_chain_config`
+//! forms take a trusted hash for any other chain). `verify_cluster_vm_file`
+//! and `verify_block_levels_file` check the proof alone.
 //! `cluster verify ELF STATEMENT FILE` checks a published range file and the
-//! statement the consumer expects on the command line, with
-//! `verify_cluster_vm_file`: the proof only, for any guest.
-//! `verify_cluster_block_levels_file` also checks the ethrex output's chain
-//! configuration hash against the known networks (`_with_chain_config` takes
-//! a trusted hash for any other chain); a consumer of `cluster verify`'s
-//! output or of a replica file runs that check itself with
-//! `executor::ethrex_output::EthrexOutput::check_chain_config`.
+//! statement the consumer expects on the command line with
+//! `verify_cluster_vm_file`: the proof only, for any guest; a consumer of an
+//! ethrex block runs `executor::ethrex_output::EthrexOutput::check_chain_config`
+//! on the printed output itself.
 //!
 //! When the check refuses run k's file, the runner adds the line
 //! `run k: <reason>` to `OUTPUT.refused`, proves the block locally, checks

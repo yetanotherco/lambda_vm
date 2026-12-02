@@ -53,6 +53,7 @@ use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, 
 use crate::block_whir::BlockWhirProof;
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
+use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use multilinear::whir_chain::GroupFold;
 use stark::proof::options::BaseFormat;
 use std::sync::mpsc;
@@ -3212,6 +3213,11 @@ pub fn prove_levels<L: crate::block_whir::LocalPart>(
 /// `Indexed`'s blowup, leaf order, round-0 trees, leaf scale, leaf query, GKR
 /// packing, memory format and page runs; the BLAKE3 base's FRI round form;
 /// the packed cap check, default chain stop and [`LastLevel::pinned`].
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block calls
+/// [`verify_block_levels_file_with_chain_config`] (a replica file) or
+/// [`super::levels_file::BlockLevelsFile::verify_ethrex`] (the CLI's file).
 pub fn verify_block_levels(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
@@ -3238,6 +3244,10 @@ pub fn verify_block_levels(
 /// version or made in another last-level format is refused by name before
 /// anything is decoded ([`super::last_level::read_last_level_file`]), and the
 /// proof it holds is verified in full by [`verify_block_levels`].
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block calls
+/// [`verify_block_levels_file_with_chain_config`].
 pub fn verify_block_levels_file(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
@@ -3245,6 +3255,25 @@ pub fn verify_block_levels_file(
 ) -> Result<(), String> {
     let last = super::last_level::read_last_level_file(file, LastLevel::pinned())?;
     verify_block_levels(elf, statement, &last)
+}
+
+/// Verify an ethrex block's replica file ([`verify_block_levels_file`]) and
+/// the chain configuration it was executed under. The statement's public
+/// output must be the ethrex guest's ([`EthrexOutput`]): a block of a known
+/// public network is accepted only under that network's chain configuration
+/// hash, and any other chain ID only under `chain_config_hash`, the hash the
+/// caller trusts ([`EthrexOutput::check_chain_config`]). The configuration
+/// check runs before the proof's. Returns the decoded output.
+pub fn verify_block_levels_file_with_chain_config(
+    elf: &[u8],
+    statement: crate::block_whir::BlockStatement<'_>,
+    file: &[u8],
+    chain_config_hash: Option<ChainConfigHash>,
+) -> Result<EthrexOutput, String> {
+    let output = EthrexOutput::decode(statement.public_output)?;
+    output.check_chain_config(chain_config_hash)?;
+    verify_block_levels_file(elf, statement, file)?;
+    Ok(output)
 }
 
 /// The last-level format of the CLI's BLAKE3 block proof.
@@ -3322,6 +3351,10 @@ pub fn check_default_block_words() -> Result<(), String> {
 /// Verify the default BLAKE3 block's last-level file against the trusted ELF
 /// and the claimed statement, level 1 bound as the default block binds it
 /// ([`DEFAULT_BLOCK_BINDING`]).
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block calls
+/// [`super::levels_file::BlockLevelsFile::verify_ethrex`].
 pub fn verify_blake3_block_levels_file(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
@@ -3335,6 +3368,9 @@ pub fn verify_blake3_block_levels_file(
 /// evaluation binding a version-4 file and its points
 /// ([`super::last_level::read_last_level_file_with_points`]); each refuses
 /// the other's file by name before anything is derived.
+///
+/// Proof only, like [`verify_blake3_block_levels_file`]: it does not check
+/// the chain configuration.
 pub fn verify_blake3_block_levels_file_as(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
@@ -3417,6 +3453,11 @@ pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<
 /// format knobs the derivation still reads (the BLAKE3 base's cap and final
 /// polynomial, the `LFM_HASH` split) are refused off their pinned values
 /// ([`check_process_format`]).
+///
+/// Proof only: it does not check the chain configuration an ethrex block was
+/// executed under. A consumer of an ethrex block runs
+/// [`EthrexOutput::check_chain_config`] on the statement's decoded output
+/// first, as [`verify_block_levels_file_with_chain_config`] does.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_block_levels_at(
     elf: &[u8],
