@@ -14,8 +14,8 @@ use super::arith_calls::ArithmeticRows;
 use super::*;
 use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, CallTable, FIELD_CALL_MAX_ROWS};
 use crate::tables::fp381::{self, Fp381Operation};
-use executor::fp381::Field;
 use crate::tables::trace_hash::with_seed;
+use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
 #[derive(Clone)]
