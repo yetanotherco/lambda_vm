@@ -147,6 +147,11 @@ const GLOBAL_COMMITS_AT_COUNTS: &str = "LAMBDA_VM_CLUSTER_GLOBAL_COMMITS_AT_COUN
 /// still the ones it sent, and fails the attempt if not. The same counts,
 /// the same file.
 pub(super) const COUNTS_AT_FINISH: &str = "LAMBDA_VM_CLUSTER_COUNTS_AT_FINISH";
+/// Opt-in (`=1`, the coordinator's, forwarded; range levels): a worker reads
+/// Assign, checks it against its range and starts its leaf's chain on a
+/// thread of its own as soon as Assign arrives, beside its final commits and
+/// receipts, instead of after them. The same checks and the same leaf.
+pub(super) const CHAIN_AT_ASSIGN: &str = "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN";
 /// Opt-in (`=1`, the coordinator's; range levels under `windows auto` or
 /// `windows staged`): a block of at most [`super::cut::ALONE_BELOW`] windows
 /// ([`ALONE_BELOW`] overrides the count) is proved by the coordinator alone,
@@ -587,6 +592,7 @@ pub(super) const BUILD_SETTINGS: &[&str] = &[
     executor::vm::engine::AOT_KNOB,
     PREPARED_ON_OWN_CARD,
     COUNTS_AT_FINISH,
+    CHAIN_AT_ASSIGN,
     // Optional suffix. Disabled words leave the original Start payload intact.
     LEAF_PROOF_FIRST,
     PUBLISH_FIRST,
@@ -4529,7 +4535,7 @@ fn serve_attempt(
             if let Some(cuts) = &start.cuts {
                 let run = || {
                     serve_range(
-                        &worker, cuts, &assign, topology, &program, &elf, &inputs, window,
+                        &worker, cuts, assign, topology, &program, &elf, &inputs, window,
                         trace_seed, opts, format, options, early,
                     )
                 };
@@ -5729,7 +5735,7 @@ fn check_assignment(plan: &Plan, topology: &Topology, format: &BlockFormat) -> R
 fn serve_range(
     worker: &Worker<'_>,
     cuts: &[usize],
-    assign: &mpsc::Receiver<WireResult<AlignedVec>>,
+    assign: mpsc::Receiver<WireResult<AlignedVec>>,
     topology: &Topology,
     program: &Elf,
     elf: &[u8],
@@ -5938,6 +5944,11 @@ fn owner_receipts<'a, H: multilinear::whir_hash::WhirHash>(
     options: &BlockOptions,
     counts_check: Option<CountsCheck<'_>>,
 ) -> Result<Vec<SentGroup<'a, H>>, Error> {
+    // Final commits that take a while, so Assign lands before they end.
+    #[cfg(test)]
+    if fault_is("slow-final-commits") {
+        std::thread::sleep(Duration::from_millis(500));
+    }
     let label = |k: usize| job.owner_label(k);
     let mut owned = std::mem::take(&mut built.committed);
     if owned.len() != meta.streamed
@@ -6032,17 +6043,124 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
     job: &range::Job<'_>,
     mut built: range::Built<'_>,
     meta: range::Metadata,
-    assign: &mpsc::Receiver<WireResult<AlignedVec>>,
+    assign: mpsc::Receiver<WireResult<AlignedVec>>,
     topology: &Topology,
     (elf, opts, format, options): (&[u8], &ProofOptions, &BlockFormat, &BlockOptions),
     counts_check: Option<CountsCheck<'_>>,
 ) -> Result<(), Error> {
     let clock = worker.clock;
     let mut counts_check = counts_check;
-    let sent = worker
-        .range_levels
-        .then(|| {
-            owner_receipts::<H>(
+    // Read here, where the forwarded settings are installed.
+    let settings = witness_settings();
+    let chain_at_assign = worker.range_levels && setting(CHAIN_AT_ASSIGN).as_deref() == Some("1");
+    // Set when this thread fails while Assign is still awaited beside it.
+    let abandon = AtomicBool::new(false);
+    let owner_leaf = job.owner_leaf().map_err(|e| e.to_string());
+    // Assign read and checked against this range; what the rest needs.
+    let take_assign = |assign: &mpsc::Receiver<WireResult<AlignedVec>>| {
+        clock.mark("wait-assign");
+        let bytes = loop {
+            let left = wire::remaining(worker.commit_deadline).map_err(fail)?;
+            match assign.recv_timeout(left.min(Duration::from_millis(20))) {
+                Ok(bytes) => break bytes.map_err(fail)?,
+                Err(mpsc::RecvTimeoutError::Timeout) if !abandon.load(Ordering::Relaxed) => {}
+                Err(error) => return Err(fail(error)),
+            }
+        };
+        clock.mark("assign-received");
+        let RangeAssignment {
+            plan,
+            leaf_statement,
+        } = wire::decode(&bytes).map_err(fail)?;
+        check_assignment(&plan, topology, format)?;
+        if leaf_statement.is_some() && !worker.range_levels {
+            return Err(fail("unexpected Assign leaf statement"));
+        }
+        let indices: Vec<_> = plan
+            .owners
+            .iter()
+            .enumerate()
+            .filter_map(|(group, &owner)| (owner == worker.id).then_some(group))
+            .collect();
+        if indices.len() != meta.groups.len()
+            || !indices.iter().zip(&meta.groups).all(|(&index, group)| {
+                let assigned = &plan.groups[index];
+                assigned.len() == group.len()
+                    && assigned.iter().zip(group).all(|(table, &local)| {
+                        let (name, shape) = &meta.tables[local as usize];
+                        &table.name == name
+                            && table.shape == *shape
+                            && table.key == Key::Air(local as usize)
+                    })
+            })
+        {
+            return Err(fail("index base assignment disagrees with range receipt"));
+        }
+        // Under range levels (every receipt sent by its owner): the plan's
+        // map numbers this worker as its labels did.
+        if worker.range_levels && !indices.is_empty() {
+            let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
+            if leaves.iter().position(|&id| id == worker.id)
+                != Some(owner_leaf.clone().map_err(fail)?)
+            {
+                return Err(fail("the plan's leaf disagrees with the range's labels"));
+            }
+        }
+        let shapes = plan
+            .groups
+            .iter()
+            .flatten()
+            .map(|table| table.shape)
+            .collect::<Vec<_>>();
+        let config = format.chain_config(&shapes);
+        if let Some(statement) = &leaf_statement
+            && block_statement_calls(
+                statement.view(),
+                &block_format_tag(format),
+                elf,
+                &config,
+                format.memory,
+            )
+            .map_err(fail)?
+                != plan.statement
+        {
+            return Err(fail("leaf statement disagrees with Assign"));
+        }
+        let groups = plan
+            .groups
+            .iter()
+            .map(|group| vec![0; group.len()])
+            .collect::<Vec<_>>();
+        Ok::<_, Error>((plan, leaf_statement, indices, config, groups))
+    };
+    std::thread::scope(|scope| {
+        // The leaf's chain, from Assign's leaf statement, for a worker that
+        // owns a group.
+        let start_chain =
+            |leaf_statement: Option<OwnedBlockStatement>, owners: Vec<usize>, owns: bool| {
+                #[cfg(test)]
+                let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
+                leaf_statement.filter(|_| owns).map(|statement| {
+                    let view = statement.clone();
+                    spawn_leaf_chain(scope, settings.clone(), statement, clock, move || {
+                        worker.leaf_plan((elf, opts, format), &owners, view.view(), None)
+                    })
+                })
+            };
+        let (sent, (plan, indices, config, groups, assigned_leaf)) = if chain_at_assign {
+            // [`CHAIN_AT_ASSIGN`]: Assign read and the leaf's chain started
+            // as Assign arrives, beside the final commits and receipts.
+            let early_settings = settings.clone();
+            let take_assign = &take_assign;
+            let early = scope.spawn(move || {
+                with_settings(early_settings, || {
+                    let (plan, leaf_statement, indices, config, groups) = take_assign(&assign)?;
+                    let leaf =
+                        start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
+                    Ok::<_, Error>((plan, indices, config, groups, leaf))
+                })
+            });
+            let sent = owner_receipts::<H>(
                 worker,
                 job,
                 &mut built,
@@ -6051,87 +6169,31 @@ fn serve_assigned<H: multilinear::whir_hash::WhirHash>(
                 options,
                 counts_check.take(),
             )
-        })
-        .transpose()?;
-    join_counts_check(counts_check, clock)?;
-    clock.mark("wait-assign");
-    let bytes = assign
-        .recv_timeout(wire::remaining(worker.commit_deadline).map_err(fail)?)
-        .map_err(fail)?
-        .map_err(fail)?;
-    clock.mark("assign-received");
-    let RangeAssignment {
-        plan,
-        leaf_statement,
-    } = wire::decode(&bytes).map_err(fail)?;
-    check_assignment(&plan, topology, format)?;
-    if leaf_statement.is_some() && !worker.range_levels {
-        return Err(fail("unexpected Assign leaf statement"));
-    }
-    let indices: Vec<_> = plan
-        .owners
-        .iter()
-        .enumerate()
-        .filter_map(|(group, &owner)| (owner == worker.id).then_some(group))
-        .collect();
-    if indices.len() != meta.groups.len()
-        || !indices.iter().zip(&meta.groups).all(|(&index, group)| {
-            let assigned = &plan.groups[index];
-            assigned.len() == group.len()
-                && assigned.iter().zip(group).all(|(table, &local)| {
-                    let (name, shape) = &meta.tables[local as usize];
-                    &table.name == name
-                        && table.shape == *shape
-                        && table.key == Key::Air(local as usize)
+            .inspect_err(|_| abandon.store(true, Ordering::Relaxed))?;
+            let taken = early
+                .join()
+                .map_err(|_| fail("the Assign reader panicked"))??;
+            (Some(sent), taken)
+        } else {
+            let sent = worker
+                .range_levels
+                .then(|| {
+                    owner_receipts::<H>(
+                        worker,
+                        job,
+                        &mut built,
+                        &meta,
+                        format,
+                        options,
+                        counts_check.take(),
+                    )
                 })
-        })
-    {
-        return Err(fail("index base assignment disagrees with range receipt"));
-    }
-    if sent.is_some() && !indices.is_empty() {
-        // The plan's map numbers this worker as its labels did.
-        let (_, leaves) = LeafMap::from_owners(&plan.owners, worker.machines).map_err(fail)?;
-        if leaves.iter().position(|&id| id == worker.id) != Some(job.owner_leaf()?) {
-            return Err(fail("the plan's leaf disagrees with the range's labels"));
-        }
-    }
-    let shapes = plan
-        .groups
-        .iter()
-        .flatten()
-        .map(|table| table.shape)
-        .collect::<Vec<_>>();
-    let config = format.chain_config(&shapes);
-    if let Some(statement) = &leaf_statement
-        && block_statement_calls(
-            statement.view(),
-            &block_format_tag(format),
-            elf,
-            &config,
-            format.memory,
-        )
-        .map_err(fail)?
-            != plan.statement
-    {
-        return Err(fail("leaf statement disagrees with Assign"));
-    }
-    let groups = plan
-        .groups
-        .iter()
-        .map(|group| vec![0; group.len()])
-        .collect::<Vec<_>>();
-    std::thread::scope(|scope| {
-        #[cfg(test)]
-        let leaf_statement = leaf_statement.filter(|_| !fault_is("weakened-leaf"));
-        let assigned_leaf = leaf_statement
-            .filter(|_| !indices.is_empty())
-            .map(|statement| {
-                let owners = &plan.owners;
-                let view = statement.clone();
-                spawn_leaf_chain(scope, witness_settings(), statement, clock, move || {
-                    worker.leaf_plan((elf, opts, format), owners, view.view(), None)
-                })
-            });
+                .transpose()?;
+            join_counts_check(counts_check.take(), clock)?;
+            let (plan, leaf_statement, indices, config, groups) = take_assign(&assign)?;
+            let leaf = start_chain(leaf_statement, plan.owners.clone(), !indices.is_empty());
+            (sent, (plan, indices, config, groups, leaf))
+        };
         let level_inputs = worker.range_levels.then_some((elf, opts, format));
         if let Some(sent) = sent {
             // Each receipt was sent under its group's index in the range:

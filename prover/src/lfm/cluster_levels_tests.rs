@@ -2866,6 +2866,40 @@ mod tcp {
         );
     }
 
+    /// ★ `LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN=1` with Assign at the last
+    /// range's description (`LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY=1`), both
+    /// set by the caller, and the worker's final commits held back
+    /// (`slow-final-commits`): the worker reads Assign before its final
+    /// commits end, and the file is the reference's.
+    #[test]
+    #[ignore = "two prover processes and the serial range reference"]
+    fn chain_at_assign_reads_assign_beside_the_final_commits() {
+        for word in [
+            "LAMBDA_VM_CLUSTER_CHAIN_AT_ASSIGN",
+            "LAMBDA_VM_CLUSTER_ASSIGN_AT_RANGE_READY",
+        ] {
+            assert!(knob(word), "run with {word}=1");
+        }
+        let actual = proof(&[2], Some("slow-final-commits")).unwrap();
+        let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
+        let expected = prove_range_levels_reference(&elf, &[], &options(), FAMILY, &[2]).unwrap();
+        assert_eq!(actual.file, expected.file);
+        let log = WORKER_LOGS.with(|logs| logs.borrow()[0].clone());
+        let at = |stage: &str| -> f64 {
+            log.lines()
+                .find_map(|line| {
+                    let words: Vec<_> = line.split_whitespace().collect();
+                    (words.starts_with(&["CLUSTER", "STAGE"]) && words.get(4) == Some(&stage))
+                        .then(|| words[5].strip_prefix("t=").unwrap().parse().unwrap())
+                })
+                .unwrap_or_else(|| panic!("no {stage}: {log}"))
+        };
+        assert!(
+            at("assign-received") < at("final-commits-done"),
+            "Assign read after the final commits: {log}"
+        );
+    }
+
     /// `windows auto`, the worker's count pass held back (`slow-pass`): the
     /// worker runs window 0 before the pass has any bound (every first cut
     /// is at least 1) and waits for the cut only from window 1; the file is
