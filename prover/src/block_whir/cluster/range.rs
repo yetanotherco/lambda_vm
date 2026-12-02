@@ -704,6 +704,11 @@ pub(super) struct Metadata {
     pub groups: Vec<Vec<u32>>,
     pub streamed: usize,
     pub finish: usize,
+    /// The range's own call tables as its finish counted them: `[id,
+    /// tables]` a kind, in increasing order of id
+    /// ([`BlockWhirProof::call_tables`]). The block states each kind's sum
+    /// over its ranges ([`block_call_tables`]).
+    pub call_counts: Vec<[u64; 2]>,
 }
 
 #[derive(Default, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -921,6 +926,7 @@ impl Built<'_> {
                     groups: Vec::new(),
                     streamed: 0,
                     finish: 0,
+                    call_counts: Vec::new(),
                 },
                 Counts::default(),
             ));
@@ -984,6 +990,7 @@ impl Built<'_> {
                 groups,
                 streamed,
                 finish,
+                call_counts: self.laid.call_tables.clone(),
             },
             counts,
         ))
@@ -1213,6 +1220,61 @@ pub(super) fn descriptors(meta: &Metadata, k: usize) -> Vec<TableDescriptor> {
         .collect()
 }
 
+/// The block's call tables from its ranges' ([`Metadata::call_counts`]):
+/// each kind's tables summed over the ranges, in increasing order of id, as
+/// the block statement states them. Each range's list must be in that form
+/// (known kinds, increasing, none stated with no table) and name exactly the
+/// call tables the range lists, kind by kind. The sum is not checked here:
+/// the caller reads it as the verifier reads a statement's
+/// ([`crate::call_tables::call_tables_under`]).
+pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Error> {
+    use crate::call_tables::CallTable;
+    let mut sums = BTreeMap::<u64, u64>::new();
+    for list in metas {
+        let mut last = None;
+        let mut stated = 0usize;
+        for &[id, count] in &list.call_counts {
+            let kind = CallTable::from_id(id)
+                .ok_or_else(|| invalid(&format!("range call table kind {id} is unknown")))?;
+            if last.is_some_and(|last| kind <= last) || count == 0 {
+                return Err(invalid("range call tables out of order or empty"));
+            }
+            last = Some(kind);
+            let listed = list
+                .tables
+                .iter()
+                .filter(|(name, _)| family(name) == kind.name())
+                .count();
+            if listed as u64 != count {
+                return Err(invalid(&format!(
+                    "a range states {count} {} tables and lists {listed}",
+                    kind.name()
+                )));
+            }
+            stated += listed;
+            let sum = sums.entry(id).or_default();
+            *sum = sum
+                .checked_add(count)
+                .ok_or_else(|| invalid("range call table counts overflow"))?;
+        }
+        let listed = list
+            .tables
+            .iter()
+            .filter(|(name, _)| {
+                CallTable::ALL
+                    .iter()
+                    .any(|kind| family(name) == kind.name())
+            })
+            .count();
+        if listed != stated {
+            return Err(invalid(
+                "a range lists call tables its call counts do not state",
+            ));
+        }
+    }
+    Ok(sums.into_iter().map(|(id, n)| [id, n]).collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble(
     metas: &[Metadata],
@@ -1345,6 +1407,11 @@ pub(super) fn assemble(
     if format.memory == crate::tables::fused_memory::MemoryFormat::Words {
         airs.with_word_memory_at(opts, words, &page_configs, format.page_runs())?;
     }
+    // The call tables, as the verifier reads the statement's list: after the
+    // word tables, before LOCAL_BYTES.
+    let call_tables = block_call_tables(metas)?;
+    let calls = crate::call_tables::call_tables_under(format.memory, &call_tables)?;
+    airs.with_call_tables(opts, &calls)?;
     let local_count = n("LOCAL_BYTES");
     airs.with_local_bytes(opts, local_count);
     let order = order(metas, by_owner);
@@ -1394,9 +1461,7 @@ pub(super) fn assemble(
         runtime_page_ranges: terminal.runtime_page_ranges.clone(),
         num_private_input_pages: terminal.num_private_input_pages,
         public_output: terminal.public_output.clone(),
-        // The ranges' call tables are not assembled yet: a block with calls
-        // states none here, which its verifier refuses.
-        call_tables: Vec::new(),
+        call_tables,
         shapes,
         groups,
         prepared: Vec::new(),
@@ -1993,6 +2058,7 @@ mod tests {
             groups,
             streamed: 1,
             finish: 2,
+            call_counts: Vec::new(),
         };
         // Range 0: CPU 0 + LOCAL 1 streamed, ECDAS 2 + LOCAL 3 at the
         // finish; range 1 the same.
@@ -2135,6 +2201,7 @@ mod tests {
             groups: vec![vec![0], vec![1]],
             streamed,
             finish: 2,
+            call_counts: Vec::new(),
         };
         let metas = [meta(0), meta(1)];
         let owners = |by_owner| -> Vec<_> {
@@ -2147,6 +2214,79 @@ mod tests {
         assert_eq!(map(&owners(true)).unwrap().1, [0, 1]);
         assert_eq!(owners(false), [1, 0, 0, 1], "by index, range 1 comes first");
         assert!(map(&owners(false)).is_err());
+    }
+
+    /// The block's call tables are each kind's sum over its ranges, in
+    /// increasing order of id; a range whose counts disagree with the call
+    /// tables it lists is refused.
+    ///
+    /// Mutation: the sum replaced by the last range's count, or the listed
+    /// tables left unchecked.
+    #[test]
+    fn the_block_states_each_call_kind_summed_over_its_ranges() {
+        use crate::call_tables::CallTable;
+        let meta = |tables: &[&str], call_counts: Vec<[u64; 2]>| Metadata {
+            start: 0,
+            end: 0,
+            tables: tables
+                .iter()
+                .map(|name| (name.to_string(), (1, 4)))
+                .collect(),
+            groups: Vec::new(),
+            streamed: 0,
+            finish: 0,
+            call_counts,
+        };
+        let sha = CallTable::Sha256.id();
+        let arith = CallTable::Arith256.id();
+        let fp = CallTable::Fp254.id();
+        let metas = [
+            meta(
+                &["CPU[0]", "SHA256[0]", "SHA256[1]", "ARITH256[0]"],
+                vec![[sha, 2], [arith, 1]],
+            ),
+            meta(&["CPU[0]"], Vec::new()),
+            meta(
+                &["CPU[0]", "SHA256[0]", "FP254[0]"],
+                vec![[sha, 1], [fp, 1]],
+            ),
+        ];
+        assert_eq!(
+            block_call_tables(&metas).unwrap(),
+            vec![[sha, 3], [arith, 1], [fp, 1]]
+        );
+        assert_eq!(
+            block_call_tables(&[meta(&["CPU[0]"], Vec::new())]).unwrap(),
+            Vec::<[u64; 2]>::new()
+        );
+        let refused = |metas: &[Metadata], why: &str| {
+            let error = block_call_tables(metas).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        // A count that is not the tables listed, either way.
+        refused(
+            &[meta(&["SHA256[0]"], vec![[sha, 2]])],
+            "states 2 SHA256 tables and lists 1",
+        );
+        refused(
+            &[meta(&["SHA256[0]", "SHA256[1]"], vec![[sha, 1]])],
+            "states 1 SHA256 tables and lists 2",
+        );
+        // A listed call table no count states.
+        refused(
+            &[meta(&["SHA256[0]", "ARITH256[0]"], vec![[sha, 1]])],
+            "do not state",
+        );
+        // Out of order, a kind stated with no table, an unknown kind.
+        refused(
+            &[meta(
+                &["SHA256[0]", "ARITH256[0]"],
+                vec![[arith, 1], [sha, 1]],
+            )],
+            "out of order",
+        );
+        refused(&[meta(&[], vec![[sha, 0]])], "out of order or empty");
+        refused(&[meta(&[], vec![[99, 1]])], "kind 99 is unknown");
     }
 
     /// ★ A range's leaf, known from its own run before it forms a group: a
