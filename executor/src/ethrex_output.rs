@@ -101,16 +101,21 @@ impl EthrexOutput {
         })
     }
 
-    /// Check the claimed hash against the named public network or a caller pin.
-    /// This policy check must be paired with proof verification against the
-    /// trusted ethrex ELF to authenticate the output.
+    /// Check the proof's chain configuration hash: a chain ID in
+    /// [`KNOWN_CHAINS`] must carry that network's hash (and `expected`, when
+    /// given, must be that hash too); any other chain ID must carry
+    /// `expected`, the hash the caller trusts, and is refused without it.
+    /// `expected` is computed from the chain's genesis file
+    /// (`tooling/ethrex-tests/examples/chain_config_hash.rs`), never read from
+    /// a proof. This policy check must be paired with proof verification
+    /// against the trusted ethrex ELF to authenticate the output.
     pub fn check_chain_config(&self, expected: Option<ChainConfigHash>) -> Result<(), String> {
         let actual = self.chain_config_hash;
         let id = self.chain_id;
         if let Some(&(_, name, canonical)) = KNOWN_CHAINS.iter().find(|chain| chain.0 == id) {
             if actual != canonical {
                 return Err(format!(
-                    "{name} (chain ID {id}) chain configuration hash mismatch: expected {canonical}, got {actual}"
+                    "{name} (chain ID {id}) chain configuration hash mismatch: {name}'s is {canonical}, the proof's is {actual}"
                 ));
             }
             if let Some(expected) = expected
@@ -126,10 +131,13 @@ impl EthrexOutput {
         match expected {
             Some(expected) if expected == actual => Ok(()),
             Some(expected) => Err(format!(
-                "unknown chain ID {id} chain configuration hash mismatch: expected {expected}, got {actual}"
+                "unknown chain ID {id} chain configuration hash mismatch: the trusted hash is {expected}, the proof's is {actual}"
             )),
             None => Err(format!(
-                "unknown chain ID {id} with chain configuration hash {actual}; pass --chain-config-hash <hex> with the trusted hash"
+                "unknown chain ID {id}: the proof's chain configuration hash is {actual}; \
+                 pass the hash you trust with --chain-config-hash, computed from the chain's \
+                 genesis file (tooling/ethrex-tests: cargo run --release --example \
+                 chain_config_hash -- <genesis.json>), not copied from the proof"
             )),
         }
     }
@@ -211,7 +219,11 @@ mod tests {
         let error = unknown.check_chain_config(None).unwrap_err();
         assert!(error.contains("unknown chain ID 65536999"), "{error}");
         assert!(error.contains("--chain-config-hash"), "{error}");
-        assert!(error.contains(&hash.to_string()), "{error}");
+        assert!(
+            error.contains(&format!("the proof's chain configuration hash is {hash}")),
+            "{error}"
+        );
+        assert!(!error.contains("trusted hash is"), "{error}");
         unknown.check_chain_config(Some(hash)).unwrap();
         let error = unknown.check_chain_config(Some(other(hash))).unwrap_err();
         assert!(error.contains("mismatch"), "{error}");
