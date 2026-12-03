@@ -1,4 +1,4 @@
-# Test vectors for KZG point evaluation (0x0a) and the BLS12-381 precompiles (0x0b-0x11)
+# Test vectors for KZG point evaluation (0x0a), the BLS12-381 precompiles (0x0b-0x11) and P256VERIFY (0x100)
 
 The provider's host tests (`src/tests/`) and the guest tests (`tooling/ethrex-tests/tests/kzg_bls.rs`) run
 these through the precompiles, byte for byte: the output on success, an exceptional halt on
@@ -91,3 +91,18 @@ The projected gas tests specify Osaka costs, including the exact and one-gas-sho
 returndata is encoded as `ExpectedError`. The host and guest runners exercise LEVM's
 precompile entry. The uncompressed SHA-256 is
 `35567fb476edffa4c72a1bb48a4efe4a7e8b6026edb9a2939e20ca6b8a6cbf09`.
+
+## p256/
+
+P256VERIFY (`0x100`, EIP-7951), run by `src/secp256r1/tests.rs` (gzipped with `gzip -9 -n`;
+the tests check each upstream file's SHA-256 after decompressing):
+
+- `p256Verify.json.gz`: `github.com/ethereum/go-ethereum`, commit
+  `b3131f00a38e1e886433cb877ad3b9701b596ed5`, `core/vm/testdata/precompiles/p256Verify.json`
+  (782 cases, sha256 `72be7195…214d`).
+- `eip-7951-test-vectors.json.gz`: `github.com/ethereum/EIPs`, commit
+  `d386b29b5a31bd5cfd8d21bbf4e8a0c87734085e`, `assets/eip-7951/test-vectors.json` (781 cases,
+  sha256 `6ed75dff…1d6d`; its gas, 3450, is the earlier RIP-7212 price).
+- `ecdsa_secp256r1_sha256_p1363_test.json.gz`: `github.com/C2SP/wycheproof`, commit
+  `878e5366008753df2064d40c49f8e2f50f9c6af7`, `testvectors_v1/ecdsa_secp256r1_sha256_p1363_test.json`
+  (262 tests, sha256 `c60de693…c986`).

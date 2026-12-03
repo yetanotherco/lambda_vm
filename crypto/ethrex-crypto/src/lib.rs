@@ -22,6 +22,8 @@
 //!   SDIV, SMOD): one arithmetic call each on riscv64 (MULMOD two when neither
 //!   operand is below the modulus); the cheap divisions and the host stay in
 //!   ethrex's interpreter.
+//! - `secp256r1_verify` (P256VERIFY, `0x100`): every field and scalar operation
+//!   one ARITH256 call, a Jacobian joint ladder in guest code (riscv64).
 //! - BN254 G1 add, G1 mul and the pairing check (`0x06`-`0x08`) use the VM's
 //!   BN254 field calls.
 //! - `verify_kzg_proof`: the KZG point evaluation precompile `0x0a` uses VM
@@ -30,7 +32,7 @@
 //!   the guest. Host tests cross-check them with the arkworks provider.
 //!
 //! Every other `Crypto` method inherits the trait default (vetted pure-Rust
-//! crates: `p256`, `sha2`, `ripemd`, …). The host tests check both
+//! crates: `sha2`, `ripemd`, …; `p256` on the host). The host tests check both
 //! families against ethrex's native backends, c-kzg and blst (`src/tests`,
 //! `testdata/`), and the host reference in `tooling/ethrex-tests` links them
 //! (`kzg_backend_linked`, `bls_backend_linked`).
@@ -53,6 +55,8 @@ mod curve;
 mod ecrecover;
 mod keccak256;
 mod kzg;
+#[cfg(any(target_arch = "riscv64", test))]
+mod secp256r1;
 #[cfg(target_arch = "riscv64")]
 mod sha256;
 // The guest's KZG check on the VM's field calls; the host builds it for tests.
@@ -201,6 +205,15 @@ impl Crypto for LambdaVmEcsmCrypto {
     #[cfg(target_arch = "riscv64")]
     fn smod256_le(&self, a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
         arith::smod_le(a, b, &mut arith::Vm)
+    }
+
+    // riscv64 guest: P256VERIFY (`0x100`) on ARITH256 calls (`secp256r1`); on
+    // host, and for a call whose addresses the VM refuses, the trait's default
+    // (the `p256` crate).
+    #[cfg(target_arch = "riscv64")]
+    fn secp256r1_verify(&self, msg: &[u8; 32], sig: &[u8; 64], pk: &[u8; 64]) -> bool {
+        secp256r1::verify(msg, sig, pk, &mut arith::Vm)
+            .unwrap_or_else(|| arith::Software.secp256r1_verify(msg, sig, pk))
     }
 
     // riscv64 guest: MODEXP through the arithmetic calls.

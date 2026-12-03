@@ -42,6 +42,9 @@ lambda-vm-syscalls = { path = "../../syscalls" }
 
 [dev-dependencies]
 num-bigint = "0.4"
+# The P256VERIFY reference and signer for the P-256 tests: the version ethrex's trait
+# default uses (adds no package; ethrex-crypto already links it with these features).
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "arithmetic"] }
 ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 # Trusted software Keccak-f[1600] used to cross-check keccak256_with_permute in tests.
 keccak = "0.1"

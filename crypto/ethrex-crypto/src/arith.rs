@@ -41,10 +41,11 @@ impl Crypto for Software {}
 /// A 256-bit value: four little-endian 64-bit limbs (the call's layout).
 pub(crate) type U256 = [u64; 4];
 
-const ZERO: U256 = [0; 4];
-const ONE: U256 = [1, 0, 0, 0];
-const OP_MUL: u64 = 0;
-const OP_ADD: u64 = 1;
+pub(crate) const ZERO: U256 = [0; 4];
+pub(crate) const ONE: U256 = [1, 0, 0, 0];
+pub(crate) const OP_MUL: u64 = 0;
+pub(crate) const OP_ADD: u64 = 1;
+pub(crate) const OP_SUB: u64 = 2;
 
 /// The call, as this module makes it. `false` when the operands' addresses
 /// cannot take it (nothing written): the caller then computes in software.
@@ -174,7 +175,7 @@ pub(crate) fn be_bytes(v: &U256) -> [u8; 32] {
 }
 
 #[inline(always)]
-fn lt(a: &U256, b: &U256) -> bool {
+pub(crate) fn lt(a: &U256, b: &U256) -> bool {
     for i in (0..4).rev() {
         if a[i] != b[i] {
             return a[i] < b[i];
