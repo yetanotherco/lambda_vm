@@ -2240,6 +2240,8 @@ fn collect_ops_from_cpu(
         mem_store_rows: _,
         store_ops: _,
         word_rows: _,
+        word_access_counts: _,
+        field_call_counts: _,
     } = out;
     Ok((
         memw,
@@ -2393,6 +2395,11 @@ pub(crate) struct WalkOutputs {
     /// Under the word memory format, every CPU load and store as its word
     /// table's row, in the ops' order; empty otherwise.
     word_rows: WordRows,
+    /// Under the shape walk, the six ordinary word load/store tables have
+    /// counts in place of witness records.
+    word_access_counts: [usize; 6],
+    /// Field calls counted without allocating their field and RAM witnesses.
+    field_call_counts: [usize; executor::fp381::Field::ALL.len()],
 }
 
 impl WalkOutputs {
@@ -2425,6 +2432,8 @@ impl WalkOutputs {
             mem_store_rows: Vec::new(),
             store_ops: Vec::new(),
             word_rows: WordRows::default(),
+            word_access_counts: [0; 6],
+            field_call_counts: [0; executor::fp381::Field::ALL.len()],
         }
     }
 
@@ -2708,6 +2717,8 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         mem_store_rows,
         store_ops,
         word_rows,
+        word_access_counts,
+        field_call_counts,
     } = out;
     let in_row = memw.in_row();
     let fused = memw.fused();
@@ -2778,7 +2789,9 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
 
         // Collect memory operations for Load/Store instructions. Under the
         // word memory format each is one word table's row.
-        if words && op.decode.fields.is_load() {
+        if SHAPES_ONLY && words && (op.decode.fields.is_load() || op.decode.fields.is_store()) {
+            word_walk::count_cpu_access(op, memory_state, word_access_counts)?;
+        } else if words && op.decode.fields.is_load() {
             word_walk::word_load(
                 op,
                 memory_state,
@@ -3268,17 +3281,21 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 )));
             }
             if let Some((registers, ram, call)) =
-                collect_field_call_ops(field, op, memory_state, register_state)?
+                collect_field_call_ops::<SHAPES_ONLY>(field, op, memory_state, register_state)?
             {
                 memw.extend_ops(registers);
-                word_walk::chip_words(
-                    super::fp381::name(field),
-                    &ram,
-                    word_rows,
-                    lookups.then_some(&mut *bitwise_ops),
-                )?;
-                if REST {
-                    word_rows.field_calls[field.index()].push(call);
+                if SHAPES_ONLY {
+                    field_call_counts[field.index()] += 1;
+                } else {
+                    word_walk::chip_words(
+                        super::fp381::name(field),
+                        &ram,
+                        word_rows,
+                        lookups.then_some(&mut *bitwise_ops),
+                    )?;
+                    if REST {
+                        word_rows.field_calls[field.index()].push(call);
+                    }
                 }
             }
         }
@@ -3827,10 +3844,12 @@ fn collect_sha256_register_ops(t: u64, register_state: &mut RegisterState) -> [M
 /// aligned doubleword MEMW operations (`X`'s words read at `T`, `Y`'s at
 /// `T + 1`, the result's written at `T + 2`, the state stamped in that order,
 /// so any aliasing reads the stamps the table's messages name), and the
-/// call's row. `None` when the state lacks an operand (marked missing). A
-/// call the executor refuses is an error: no run holds one.
+/// call's row. The count walk stamps the same bytes but skips RAM records;
+/// the address and operand rules imply exactly three spans of aligned words.
+/// `None` when the state lacks an operand (marked missing). A call the
+/// executor refuses is an error: no run holds one.
 #[allow(clippy::type_complexity)]
-fn collect_field_call_ops(
+fn collect_field_call_ops<const SHAPES_ONLY: bool>(
     field: executor::fp381::Field,
     op: CpuOp<'_>,
     memory_state: &mut MemoryState,
@@ -3873,8 +3892,10 @@ fn collect_field_call_ops(
     let (x, y) = (load(addr_x), load(addr_y));
     // The result's words too, before any register or memory stamp: a state
     // that lacks one is left as it was.
-    for i in 0..words {
-        memory_state.read_bytes(addr_d + 8 * i as u64, 8);
+    if !SHAPES_ONLY {
+        for i in 0..words {
+            memory_state.read_bytes(addr_d + 8 * i as u64, 8);
+        }
     }
     if memory_state.is_missing() {
         return Ok(None);
@@ -3891,7 +3912,7 @@ fn collect_field_call_ops(
         );
         register_state.write(reg, val, at);
     };
-    let mut ram = Vec::with_capacity(3 * words);
+    let mut ram = Vec::with_capacity(if SHAPES_ONLY { 0 } else { 3 * words });
     let bytes_of = |word: u64| -> [u32; 8] { word.to_le_bytes().map(u32::from) };
     reg_read(11, t, &mut registers);
     reg_read(12, t + 1, &mut registers);
@@ -3901,21 +3922,26 @@ fn collect_field_call_ops(
         for i in 0..words {
             let addr = base + 8 * i as u64;
             let word = value[i / width][i % width];
-            let (_, old_ts) = memory_state.read_bytes(addr, 8);
-            ram.push(
-                MemwOperation::new(false, addr, bytes_of(word), at, 8, true)
-                    .with_old(bytes_of(word), old_ts),
-            );
+            if !SHAPES_ONLY {
+                let (_, old_ts) = memory_state.read_bytes(addr, 8);
+                ram.push(
+                    MemwOperation::new(false, addr, bytes_of(word), at, 8, true)
+                        .with_old(bytes_of(word), old_ts),
+                );
+            }
             memory_state.write_bytes(addr, word, 8, at);
         }
     }
     for i in 0..words {
         let addr = addr_d + 8 * i as u64;
         let word = call.answer.d[i / width][i % width];
-        let (old, old_ts) = memory_state.read_bytes(addr, 8);
-        ram.push(
-            MemwOperation::new(false, addr, bytes_of(word), t + 2, 8, false).with_old(old, old_ts),
-        );
+        if !SHAPES_ONLY {
+            let (old, old_ts) = memory_state.read_bytes(addr, 8);
+            ram.push(
+                MemwOperation::new(false, addr, bytes_of(word), t + 2, 8, false)
+                    .with_old(old, old_ts),
+            );
+        }
         memory_state.write_bytes(addr, word, 8, t + 2);
     }
     if memory_state.is_missing() {
@@ -9651,7 +9677,7 @@ fn route_ops(
         .map(route_store)
         .collect();
 
-    route_from_cpu_segments(
+    route_from_cpu_segments::<true>(
         branch_ops,
         mul_filter,
         dvrm_filter,
@@ -9675,7 +9701,7 @@ fn route_ops_one_pass(
     for op in cpu_ops {
         router.push(decode.op(op));
     }
-    router.finish(cpu32_ops)
+    router.finish::<true>(cpu32_ops)
 }
 
 /// [`route_ops_one_pass`] op by op: each CPU op pushed goes to every segment
@@ -9746,8 +9772,8 @@ impl CpuRouter {
     }
 
     /// The segments, with the CPU32 ops' dispatch and the DVRM-implied ops.
-    fn finish(self, cpu32_ops: &[cpu32::Cpu32Operation]) -> RoutedSegments {
-        route_from_cpu_segments(
+    fn finish<const LOOKUPS: bool>(self, cpu32_ops: &[cpu32::Cpu32Operation]) -> RoutedSegments {
+        route_from_cpu_segments::<LOOKUPS>(
             self.branch_ops,
             self.mul_filter,
             self.dvrm_filter,
@@ -9903,7 +9929,7 @@ fn route_store(op: CpuOp<'_>) -> store::StoreOperation {
 
 /// The rest of [`route_ops`] once the CPU ops' segments are filtered: CPU32's
 /// dispatch and what the DVRM ops imply.
-fn route_from_cpu_segments(
+fn route_from_cpu_segments<const LOOKUPS: bool>(
     branch_ops: Vec<BranchOperation>,
     mul_filter: Vec<(MulOperation, bool)>,
     dvrm_filter: Vec<(DvrmOperation, bool)>,
@@ -9922,7 +9948,9 @@ fn route_from_cpu_segments(
     let mut bitwise_cpu32 = Vec::new();
     for c in cpu32_ops {
         cpu32_chip_op(c, &mut shift_cpu32, &mut mul_cpu32, &mut dvrm_cpu32);
-        bitwise_cpu32.extend(collect_cpu32_bitwise(c));
+        if LOOKUPS {
+            bitwise_cpu32.extend(collect_cpu32_bitwise(c));
+        }
     }
 
     // Collect LT operations from DVRM: |r| < |d| (unsigned comparison)

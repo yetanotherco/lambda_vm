@@ -2973,7 +2973,7 @@ fn walk_window(
             }
         }
     }
-    let routed = router.map(|router| router.finish(&walk.cpu32_ops));
+    let routed = router.map(|router| router.finish::<true>(&walk.cpu32_ops));
     let last_routed = sizes.routed;
     *sizes = WalkSizes::of(&walk, cycles);
     match routed.as_ref() {
@@ -4840,6 +4840,8 @@ impl Kept {
             // Moved to STORE's segment as the window was routed.
             store_ops: _,
             word_rows,
+            word_access_counts: _,
+            field_call_counts: _,
         } = walk;
         if !self.listless {
             self.cpu.push(cpu_ops);
@@ -5875,6 +5877,8 @@ fn concatenate(
         // Moved to STORE's segment as each window was routed.
         store_ops: Vec::new(),
         word_rows: super::WordRows::concat(word_rows),
+        word_access_counts: [0; 6],
+        field_call_counts: [0; executor::fp381::Field::ALL.len()],
         load_ops: load,
         lt_ops: lt,
         shift_ops: shift,

@@ -55,13 +55,25 @@ cli estimate before.elf --input block.bin --compare after.elf --input2 block.bin
 The score is estimated proving seconds on the reference RTX 5090 and Ryzen 9
 9950X. Lower is better. In comparison mode, a total of `0.90x` means the
 second run is estimated to cost 10% less. The per-part ratios show where the
-work changed. The score models padded main cells and lookup work, with a
-fixed term for the final recursion tail. The first recursion level overlaps
-the base proof and its work grows with the base shape. Across the 12 recorded
-production blocks, leave-one-out estimates had 6.6% mean absolute error,
-31.0% maximum error and Spearman rank correlation of 0.986. Small differences
-are best checked against a proof timing. The largest miss was a pairing and
-KZG-heavy workload with unusually high host execution cost for its trace size.
+work changed. The estimate adds five contributions along the proving
+critical path. Execution uses guest cycles and grouped host syscall work.
+Build uses rows written and field operand words. Phase A uses padded main
+cells. Phase B uses padded lookup slots. The fit assigns a zero coefficient
+to its separate opened-column term. The levels use a fixed term and the base
+opening width as a proxy for the first level's size. The streaming timers
+overlap. Build represents the interval from execution end to build end, and
+phase A represents the interval from build end to Bind.
+
+Across 15 recorded production blocks, including three precompile-heavy
+blocks, the leave-one-out mean absolute error was 2.43%, the maximum was
+7.15%, and the Spearman rank correlation was 0.993.
+
+Precompile contributions are shown by guest syscall. Higher-level
+operations such as BN254 pairing and KZG evaluation use these field and
+arithmetic syscalls, and their work is included in the corresponding rows.
+The precompile table shows direct trace families and host work. Ordinary
+guest instructions and accesses to shared tables remain part of the phase
+totals.
 
 The table view shows real rows, padded rows, rows of headroom before the
 height grows, the AIR widths and lookup counts, and the commitment group.
@@ -71,16 +83,12 @@ before padding, so a change in operands can affect rows even when cycles stay
 the same. The Aux column is the AIR's legacy LogUp width. The default WHIR
 pipeline instead argues lookups with GKR.
 
-The instruction equivalents are marginal estimates before padding, grouping
-and fixed tables. Use them to compare, for example, the cost of an additional
-SHA-256 compression with extra guest instructions. One compression costs about
-160 plain RISC-V instructions. Keccak-256 of 136 aligned bytes costs about
-1,950 instructions, including the padding block. A typical successful
-ECRECOVER costs about 8,400. Aligned 64-bit and 32-bit loads cost about 1.2 and
-1.6 instructions respectively, including their CPU row. The estimator counts
-the actual ECRECOVER helper rows for each execution. The score can move in
-steps at padding or grouping boundaries, and GPU overlap can differ between
-runs.
+The instruction equivalents compare marginal trace work before padding
+and grouping. They price an extra operation's trace rows in plain RISC-V
+CPU rows. The precompile contributions and total additionally account for
+the operation's host work. The estimator counts the actual ECRECOVER helper
+rows for each execution. The score can move in steps at padding or grouping
+boundaries, and GPU overlap can differ between runs.
 
 ### Prove
 

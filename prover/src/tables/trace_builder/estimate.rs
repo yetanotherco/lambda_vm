@@ -125,12 +125,9 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut registers = RegisterState::from_init(&register::register_init_from_entry_point(
         program.entry_point,
     ));
-    let mut vm =
-        FastExecutor::new(program, input.clone()).map_err(|e| Error::Execution(format!("{e}")))?;
-
     let caps = word_walk::word_max_rows(max);
     let mut streamed = Vec::new();
-    let mut emitted = [0; 4 + StreamTable::WORDS.len()];
+    let mut emitted = [0; 5 + StreamTable::WORDS.len()];
     let mut calls = BTreeMap::new();
     let mut cycles = 0;
     let mut cpu = Vec::new();
@@ -143,83 +140,117 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let (mut register_rows, mut cpu32_rows, mut shift_rows) = (0, 0, 0);
     let (mut keccak, mut ecrec, mut ecdas, mut sha256) = (0, 0, 0, 0);
 
-    while let Some(logs) = vm
-        .resume_with_limit(1 << 16)
-        .map_err(|e| Error::Execution(format!("{e}")))?
-    {
-        cpu.clear();
-        collect_cpu_ops_into(logs, &decode, cycles, &mut cpu)?;
-        let mut walk =
-            WalkOutputs::for_walk_sized(logs.len(), false, &sizes, true, format.memw_aligned);
-        walk.memw.registers = format.registers;
-        walk.memw.memory = format.memory;
-        walk_cpu_ops::<true, true>(
-            &cpu,
-            &decode,
-            &mut memory,
-            &mut registers,
-            &mut walk,
-            false,
-            ecrec::EcrecDefer::default(),
-            None,
-        )?;
-        if memory.is_missing() {
-            return Err(Error::Prover(
-                "the estimate's walk is missing memory state".into(),
-            ));
-        }
-        for op in &cpu {
-            let op = decode.op(op);
-            if op.decode.fields.ecall {
-                *calls.entry(op.rv1).or_default() += 1;
+    // Execution and counting are independent once a batch of execution logs
+    // exists. Bound the queue so even large guests keep only a few batches.
+    let committed_len = std::thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let (recycled, reuse) = std::sync::mpsc::sync_channel(1);
+        let vm_input = input.clone();
+        let executor = scope.spawn(move || {
+            let execution =
+                |e: executor::vm::execution::ExecutorError| Error::Execution(e.to_string());
+            let mut vm = FastExecutor::new(program, vm_input).map_err(execution)?;
+            loop {
+                if let Ok(logs) = reuse.try_recv() {
+                    vm.recycle(logs);
+                }
+                let Some(logs) = vm.resume_owned(1 << 16).map_err(execution)? else {
+                    break;
+                };
+                if send.send((logs, vm.pc() == 0)).is_err() {
+                    break;
+                }
             }
-        }
-        cycles += logs.len();
-        sizes = WalkSizes::of(&walk, logs.len());
-        let segments = route_ops_one_pass(&cpu, &decode, &walk.cpu32_ops, false);
-        routed.append(segments);
-        lt_walk.extend(walk.lt_ops);
-        register_rows += walk.memw.register_rows.len();
-        cpu32_rows += walk.cpu32_ops.len();
-        shift_rows += walk.shift_ops.len();
-        keccak += walk.keccak_ops.len();
-        ecrec += walk.ecrec_ops.len();
-        ecdas += walk.ecdas_ops.len();
-        sha256 += walk.word_rows.sha256.len();
-        for (total, n) in word_rows.iter_mut().zip(walk.word_rows.lens()) {
-            *total += n;
-        }
-        let arith = walk.word_rows.arithmetic;
-        for (total, n) in
-            arithmetic
-                .iter_mut()
-                .zip([arith.modular.len(), arith.wide.len(), arith.divide.len()])
-        {
-            *total += n;
-        }
-        for (total, rows) in fields.iter_mut().zip(walk.word_rows.field_calls) {
-            *total += rows.len();
-        }
-        if cycles.is_multiple_of(1 << BLOCK_WINDOW_LOG2) && vm.pc() != 0 {
-            let counts = [
-                (StreamTable::Cpu, cycles / max.cpu),
-                (StreamTable::MemwRegister, register_rows / max.memw_register),
-                (StreamTable::Shift, shift_rows / max.shift),
-                (
-                    StreamTable::KeccakRnd,
-                    24 * keccak / (1 << options.keccak_rnd_rows_log2),
-                ),
-            ];
-            let words = StreamTable::WORDS
-                .into_iter()
-                .enumerate()
-                .map(|(i, family)| (family, word_rows[i] / caps[i]));
-            for ((family, chunks), previous) in counts.into_iter().chain(words).zip(&mut emitted) {
-                streamed.extend((*previous..chunks).map(|i| (family, i)));
-                *previous = chunks;
+            Ok::<_, Error>(vm.memory().public_output_bytes().len())
+        });
+        for (logs, halted) in receive {
+            cpu.clear();
+            collect_cpu_ops_into(&logs, &decode, cycles, &mut cpu)?;
+            let mut walk =
+                WalkOutputs::for_walk_sized(logs.len(), false, &sizes, true, format.memw_aligned);
+            walk.memw.registers = format.registers;
+            walk.memw.memory = format.memory;
+            walk_cpu_ops::<true, true>(
+                &cpu,
+                &decode,
+                &mut memory,
+                &mut registers,
+                &mut walk,
+                false,
+                ecrec::EcrecDefer::default(),
+                None,
+            )?;
+            if memory.is_missing() {
+                return Err(Error::Prover(
+                    "the estimate's walk is missing memory state".into(),
+                ));
             }
+            let mut router = CpuRouter::default().routing_stores(false);
+            for op in &cpu {
+                let op = decode.op(op);
+                if op.decode.fields.ecall {
+                    *calls.entry(op.rv1).or_default() += 1;
+                }
+                router.push(op);
+            }
+            cycles += logs.len();
+            sizes = WalkSizes::of(&walk, logs.len());
+            let segments = router.finish::<false>(&walk.cpu32_ops);
+            routed.append(segments);
+            lt_walk.extend(walk.lt_ops);
+            register_rows += walk.memw.register_rows.len();
+            cpu32_rows += walk.cpu32_ops.len();
+            shift_rows += walk.shift_ops.len();
+            keccak += walk.keccak_ops.len();
+            ecrec += walk.ecrec_ops.len();
+            ecdas += walk.ecdas_ops.len();
+            sha256 += walk.word_rows.sha256.len();
+            for (total, n) in word_rows.iter_mut().zip(walk.word_access_counts) {
+                *total += n;
+            }
+            word_rows[6] += walk.word_rows.memw.len();
+            word_rows[7] += walk.word_rows.copy.len();
+            let arith = walk.word_rows.arithmetic;
+            for (total, n) in arithmetic.iter_mut().zip([
+                arith.modular.len(),
+                arith.wide.len(),
+                arith.divide.len(),
+            ]) {
+                *total += n;
+            }
+            for (field, count) in Field::ALL.into_iter().zip(walk.field_call_counts) {
+                fields[field.index()] += count;
+                // Each field call reads X and Y and writes one result.
+                word_rows[6] += count * 3 * field.words() * field.components();
+            }
+            if cycles.is_multiple_of(1 << BLOCK_WINDOW_LOG2) && !halted {
+                let counts = [
+                    (StreamTable::Cpu, cycles / max.cpu),
+                    (StreamTable::MemwRegister, register_rows / max.memw_register),
+                    (StreamTable::Lt, lt_walk.len() / max.lt),
+                    (StreamTable::Shift, shift_rows / max.shift),
+                    (
+                        StreamTable::KeccakRnd,
+                        24 * keccak / (1 << options.keccak_rnd_rows_log2),
+                    ),
+                ];
+                let words = StreamTable::WORDS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, family)| (family, word_rows[i] / caps[i]));
+                for ((family, chunks), previous) in
+                    counts.into_iter().chain(words).zip(&mut emitted)
+                {
+                    streamed.extend((*previous..chunks).map(|i| (family, i)));
+                    *previous = chunks;
+                }
+            }
+            let _ = recycled.try_send(logs);
         }
-    }
+        executor
+            .join()
+            .map_err(|_| Error::Execution("the estimate's executor panicked".into()))?
+    })?;
 
     let mut halt = MemwBuckets::with_register_capacity(0, format.memw_aligned);
     halt.registers = format.registers;
@@ -350,7 +381,7 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let proof_options = crate::lfm::proof::block_base_options_under(&format.zf);
     let cpu_heights = cpu::table_heights(cycles, max.cpu);
     cpu::validate_heights(&cpu_heights)?;
-    let committed_bytes = u32::try_from(vm.memory().public_output_bytes().len())
+    let committed_bytes = u32::try_from(committed_len)
         .map_err(|_| Error::InvalidTableCounts("the public output exceeds u32 range".into()))?;
     let inputs = crate::BlockAirInputs {
         cpu_heights,

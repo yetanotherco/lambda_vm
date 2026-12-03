@@ -519,6 +519,28 @@ fn refused(table: &str, why: String) -> Error {
     Error::Prover(format!("{table}: {why}"))
 }
 
+/// Count ordinary CPU accesses in WORD_TABLES order. The execution log
+/// supplies the loaded or stored bytes. Stamp them so the syscall witness
+/// fallback sees the same memory and page bases as the ordinary walk.
+pub(super) fn count_cpu_access(
+    op: CpuOp<'_>,
+    state: &mut MemoryState,
+    counts: &mut [usize; 6],
+) -> Result<(), Error> {
+    let (width, _) = cpu_op_to_bytes_and_signed(op);
+    let class = word_class(op.res, width as u8).map_err(|why| refused("a word access", why))?;
+    let family = match class {
+        WordClass::Whole => 0,
+        WordClass::Within => 2,
+        WordClass::Crossing => 4,
+    };
+    let store = op.decode.fields.is_store();
+    counts[family + usize::from(store)] += 1;
+    let value = if store { op.rv2 } else { op.rvd };
+    state.write_bytes(op.res, value, width, op.timestamp);
+    Ok(())
+}
+
 /// A CPU load under the word memory format: its row in the table of its class,
 /// the words it touches read from `memory_state` (their old timestamps the
 /// largest of their bytes'), its lookups appended to `lookups`, then the bytes

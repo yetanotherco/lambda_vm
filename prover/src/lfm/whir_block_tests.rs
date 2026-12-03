@@ -728,6 +728,65 @@ fn the_whir_block_trace_host_only_on_a_real_block() {
     println!("BLOCK HOST ONLY: {drained}");
 }
 
+/// Compare every production table height with its host-only trace build.
+#[test]
+#[ignore = "a real block's trace: box only"]
+fn estimate_heights_match_the_production_trace() {
+    let elf = std::fs::read(std::env::var("BLOCK_WHIR_ELF").unwrap()).unwrap();
+    let input = std::fs::read(std::env::var("BLOCK_WHIR_INPUT").unwrap()).unwrap();
+    assert_estimate_heights(&elf, input);
+}
+
+#[test]
+fn estimate_heights_match_a_small_production_trace() {
+    assert_estimate_heights(include_bytes!("testdata/poc_rodata_commit.elf"), vec![]);
+}
+
+fn assert_estimate_heights(elf: &[u8], input: Vec<u8>) {
+    use crate::tables::trace_builder::estimate::estimate_layout;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::time::Instant;
+
+    let guest = executor::elf::Elf::load(elf).unwrap();
+    let start = Instant::now();
+    let estimate = estimate_layout(&guest, input.clone()).unwrap();
+    println!("COUNT_SECONDS {:.3}", start.elapsed().as_secs_f64());
+    let format = super::levels::blake3_block_format().unwrap();
+    let (stamps, drained) = block_whir::trace_block_host_only(
+        elf,
+        &input,
+        &super::proof::block_base_options_under(&format.zf),
+        &format,
+        &block_whir::BlockOptions::production(),
+    )
+    .unwrap();
+    let heights = stamps.layout.host_only_heights;
+    let expected: BTreeMap<_, _> = heights.iter().map(|(name, rows)| (name, *rows)).collect();
+    let actual: BTreeMap<_, _> = estimate
+        .tables
+        .iter()
+        .map(|shape| (&shape.name, shape.padded_rows))
+        .collect();
+    println!("{drained}");
+    assert_eq!(expected.len(), heights.len(), "duplicate production table");
+    assert_eq!(
+        actual.len(),
+        estimate.tables.len(),
+        "duplicate estimated table"
+    );
+    let names: BTreeSet<_> = expected.keys().chain(actual.keys()).copied().collect();
+    let mismatches: Vec<_> = names
+        .into_iter()
+        .map(|name| (name, expected.get(&name), actual.get(&name)))
+        .filter(|(_, built, counted)| built != counted)
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "(name, built, counted): {mismatches:?}"
+    );
+    println!("EXACT_HEIGHTS {}", expected.len());
+}
+
 /// [`small_format`] with each group's tables argued together at the format's
 /// cap.
 fn small_batched() -> BlockFormat {

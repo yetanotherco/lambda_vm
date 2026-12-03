@@ -2912,6 +2912,9 @@ pub struct LayoutStamps {
     /// Each table of the rest in AIR order: its name, when its layout ended
     /// (seconds since the prove started) and its group.
     pub rest_tables: Vec<(String, f64, usize)>,
+    /// Names and padded heights from the host-only trace build oracle.
+    #[cfg(test)]
+    pub host_only_heights: Vec<(String, usize)>,
     /// G-pack ([`BlockOptions::gpack`]): whether it was on, and its counts
     /// (`tables::gpack::counts`) at phase A's end.
     pub gpack: (bool, [usize; 4]),
@@ -11943,7 +11946,7 @@ fn prove_streamed_on_host<'a>(
                     .iter()
                     .map(|&(i, at)| (refs[i].name().to_string(), at, group_of(i)))
                     .collect();
-                let table_names = if range.is_some() {
+                let table_names = if range.is_some() || (cfg!(test) && deviations.host_only) {
                     refs.iter()
                         .map(|air| air.name().to_string())
                         .chain((0..locals).map(|i| format!("LOCAL_BYTES[{i}]")))
@@ -11978,6 +11981,8 @@ fn prove_streamed_on_host<'a>(
                         packed_rest,
                         records_rest,
                         rest_tables,
+                        #[cfg(test)]
+                        host_only_heights: Vec::new(),
                         gpack: (false, [0; 4]),
                     },
                     streamed_air,
@@ -12551,6 +12556,14 @@ fn prove_streamed_on_host<'a>(
                 stamps.streamed = (windows_done, streamed);
                 stamps.prep = laid.busy;
                 stamps.layout = laid.layout.clone();
+                #[cfg(test)]
+                {
+                    stamps.layout.host_only_heights = laid
+                        .table_names
+                        .into_iter()
+                        .zip(laid.shapes.iter().map(|&(_, log_rows)| 1 << log_rows))
+                        .collect();
+                }
                 stamps.phase_a = start.elapsed().as_secs_f64();
                 return Err(Error::Prover(format!(
                     "{HOST_ONLY}: the trace built and drained at {:.2}s · {} groups · {} tables · {} \

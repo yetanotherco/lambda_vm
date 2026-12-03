@@ -1,44 +1,67 @@
 use executor::elf::Elf;
-use prover::tables::trace_builder::estimate::{EstimateLayout, estimate_layout};
+use executor::fp381::Field;
+use executor::vm::instruction::execution::SyscallNumbers;
+use prover::tables::trace_builder::estimate::{EstimateLayout, TableShape, estimate_layout};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const PARTS: [&str; 9] = [
-    "CPU",
-    "Memory",
-    "Keccak",
-    "ECRECOVER",
-    "SHA-256",
-    "Arithmetic",
-    "Field calls",
-    "Base tables",
-    "Recursion",
-];
+const PHASES: [&str; 5] = ["Execute", "Build", "Phase A", "Phase B", "Levels"];
 
-// The production calibration is documented in the CLI README.
-const MAIN_CELL_SECONDS: f64 = 0.2488603204e-9;
-const LOOKUP_SECONDS: f64 = 0.8322467634e-9;
-const RECURSION_SECONDS: f64 = 0.4365;
+// Seconds per work unit. See the CLI README for the timing spans.
+const CYCLE_SECONDS: f64 = 1.0831494107e-08;
+const BASE_FIELD_SECONDS: f64 = 1.6556306291e-06;
+const EXTENSION_FIELD_SECONDS: f64 = 9.5142391992e-07;
+const ECREC_SECONDS: f64 = 6.3050306907e-04;
+const BUILD_FIXED_SECONDS: f64 = 8.3054310096e-01;
+const BUILD_ROW_SECONDS: f64 = 1.0407409410e-09;
+const BUILD_FIELD_WORD_SECONDS: f64 = 2.5475818402e-08;
+const MAIN_CELL_SECONDS: f64 = 1.2029769410e-11;
+const LOOKUP_SECONDS: f64 = 6.3810185090e-10;
+const OPEN_COLUMN_SECONDS: f64 = 0.0000000000e+00;
+const LEVEL_FIXED_SECONDS: f64 = 3.9292346833e-01;
+const LEVEL_COLUMN_SECONDS: f64 = 2.6897321300e-05;
 
-fn part(name: &str) -> usize {
-    let base = name.split('[').next().unwrap();
-    match base {
-        "KECCAK_W" | "KECCAK_RND" | "LOCAL_BYTES" => 2,
-        "ECREC_W" | "ECDAS" => 3,
-        "SHA256" | "SHA256_ROUND" | "SHA256_SCHEDULE" | "SHA256_K" => 4,
-        "ARITH256" | "ARITH256_WIDE" | "ARITH256_DIV" => 5,
-        "FP381" | "FP2_381" | "FP254" | "FP2_254" => 6,
-        "BITWISE" | "DECODE" | "KECCAK_RC" | "REGISTER" | "HALT" => 7,
-        name if name.starts_with("MEM") || name.starts_with("PAGE") || name == "COPY_W" => 1,
-        _ => 0,
+#[derive(Default)]
+struct PrecompileCost {
+    calls: usize,
+    execute: f64,
+    build: f64,
+    phase_a: f64,
+    phase_b: f64,
+}
+
+struct Cost {
+    phases: [f64; PHASES.len()],
+    precompiles: BTreeMap<&'static str, PrecompileCost>,
+}
+
+fn precompile(name: &str) -> Option<&'static str> {
+    match name.split('[').next().unwrap_or(name) {
+        "KECCAK_W" | "KECCAK_RND" | "LOCAL_BYTES" => Some("Keccak-256"),
+        "ECREC_W" | "ECDAS" => Some("ECRECOVER"),
+        "SHA256" | "SHA256_ROUND" | "SHA256_SCHEDULE" | "SHA256_K" => Some("SHA-256"),
+        "ARITH256" => Some("ARITH256"),
+        "ARITH256_WIDE" => Some("ARITH256_WIDE"),
+        "ARITH256_DIV" => Some("ARITH256_DIV"),
+        "FP381" => Some("FP381"),
+        "FP2_381" => Some("FP2_381"),
+        "FP254" => Some("FP254"),
+        "FP2_254" => Some("FP2_254"),
+        _ => None,
     }
 }
 
-fn table_seconds(rows: usize, main: usize, lookups: usize) -> f64 {
-    rows as f64 * (main as f64 * MAIN_CELL_SECONDS + lookups as f64 * LOOKUP_SECONDS)
+fn table_cost(table: &TableShape) -> (f64, f64, f64) {
+    let rows = table.padded_rows as f64;
+    (
+        table.rows as f64 * BUILD_ROW_SECONDS,
+        rows * table.main as f64 * MAIN_CELL_SECONDS,
+        rows * table.lookups as f64 * LOOKUP_SECONDS + table.main as f64 * OPEN_COLUMN_SECONDS,
+    )
 }
 
 fn print_equivalents() {
-    println!("Marginal cost in plain RISC-V CPU rows (before padding and shared tables)");
+    println!("Marginal trace cost in plain RISC-V CPU rows (before padding and shared tables)");
     for (operation, equivalent) in prover::tables::trace_builder::estimate::instruction_equivalents(
         MAIN_CELL_SECONDS,
         LOOKUP_SECONDS,
@@ -47,13 +70,59 @@ fn print_equivalents() {
     }
 }
 
-fn score(layout: &EstimateLayout) -> [f64; PARTS.len()] {
-    let mut parts = [0.0; PARTS.len()];
+fn score(layout: &EstimateLayout) -> Cost {
+    let mut cost = Cost {
+        phases: [
+            layout.cycles as f64 * CYCLE_SECONDS,
+            BUILD_FIXED_SECONDS,
+            0.0,
+            0.0,
+            LEVEL_FIXED_SECONDS,
+        ],
+        precompiles: BTreeMap::new(),
+    };
     for table in &layout.tables {
-        parts[part(&table.name)] += table_seconds(table.padded_rows, table.main, table.lookups);
+        let (build, phase_a, phase_b) = table_cost(table);
+        cost.phases[1] += build;
+        cost.phases[2] += phase_a;
+        cost.phases[3] += phase_b;
+        cost.phases[4] += table.main as f64 * LEVEL_COLUMN_SECONDS;
+        if let Some(name) = precompile(&table.name) {
+            let contribution = cost.precompiles.entry(name).or_default();
+            contribution.build += build;
+            contribution.phase_a += phase_a;
+            contribution.phase_b += phase_b;
+        }
     }
-    parts[8] = RECURSION_SECONDS;
-    parts
+    for (&number, &calls) in &layout.calls {
+        let Ok(kind) = SyscallNumbers::try_from(number) else {
+            continue;
+        };
+        let (name, per_call) = match kind {
+            SyscallNumbers::Keccak256 => ("Keccak-256", 0.0),
+            SyscallNumbers::Ecrec => ("ECRECOVER", ECREC_SECONDS),
+            SyscallNumbers::Sha256 => ("SHA-256", 0.0),
+            SyscallNumbers::Arith256 => ("ARITH256", 0.0),
+            SyscallNumbers::Arith256Wide => ("ARITH256_WIDE", 0.0),
+            SyscallNumbers::Arith256Div => ("ARITH256_DIV", 0.0),
+            SyscallNumbers::Fp381 => ("FP381", BASE_FIELD_SECONDS),
+            SyscallNumbers::Fp2Bls381 => ("FP2_381", EXTENSION_FIELD_SECONDS),
+            SyscallNumbers::Fp254 => ("FP254", BASE_FIELD_SECONDS),
+            SyscallNumbers::Fp2Bn254 => ("FP2_254", EXTENSION_FIELD_SECONDS),
+            _ => continue,
+        };
+        let execute = calls as f64 * per_call;
+        let build = Field::from_syscall(number).map_or(0.0, |field| {
+            (calls * 3 * field.words() * field.components()) as f64 * BUILD_FIELD_WORD_SECONDS
+        });
+        cost.phases[0] += execute;
+        cost.phases[1] += build;
+        let contribution = cost.precompiles.entry(name).or_default();
+        contribution.calls = calls;
+        contribution.execute += execute;
+        contribution.build += build;
+    }
+    cost
 }
 
 fn read_layout(elf: &Path, input: Option<&PathBuf>) -> Result<EstimateLayout, String> {
@@ -63,15 +132,17 @@ fn read_layout(elf: &Path, input: Option<&PathBuf>) -> Result<EstimateLayout, St
     estimate_layout(&program, input).map_err(|e| format!("{}: {e}", elf.display()))
 }
 
-fn print_layout(label: &str, elf: &Path, layout: &EstimateLayout) -> [f64; PARTS.len()] {
+fn print_layout(label: &str, elf: &Path, layout: &EstimateLayout) -> [f64; PHASES.len()] {
     println!("{label} {}", elf.display());
     println!("Cycles: {}", layout.cycles);
     println!("Commitment groups: {}", layout.groups);
     println!(
         "Table                            Rows     Padded   Headroom    Main     Aux  Lookups  Constraints  Group"
     );
+    let mut rows_written = 0;
     let mut cells = 0;
     let mut lookup_slots = 0;
+    let mut opened_columns = 0;
     for table in &layout.tables {
         let headroom = if table.padded_rows >= table.chunk_rows {
             "-".to_string()
@@ -90,30 +161,49 @@ fn print_layout(label: &str, elf: &Path, layout: &EstimateLayout) -> [f64; PARTS
             table.constraints,
             table.group,
         );
+        rows_written += table.rows;
         cells += table.padded_rows as u64 * table.main as u64;
         lookup_slots += table.padded_rows as u64 * table.lookups as u64;
+        opened_columns += table.main;
     }
+    println!("Trace rows written: {rows_written}");
     println!("Main trace cells: {cells}");
     println!("Padded lookup slots: {lookup_slots}");
+    println!("Opened columns: {opened_columns}");
     print!("ECALLs:");
     for (&number, &count) in &layout.calls {
-        use executor::vm::instruction::execution::SyscallNumbers;
         match SyscallNumbers::try_from(number) {
             Ok(kind) => print!(" {kind:?}={count}"),
             Err(()) => print!(" {number:#x}={count}"),
         }
     }
     println!();
-    let parts = score(layout);
-    let total: f64 = parts.iter().sum();
+    let cost = score(layout);
+    let total: f64 = cost.phases.iter().sum();
     println!("Estimated seconds (one RTX 5090, Ryzen 9 9950X): {total:.4}");
-    for (name, value) in PARTS.iter().zip(parts) {
+    println!("Estimated critical path by phase");
+    for (name, value) in PHASES.iter().zip(cost.phases) {
         println!(
             "  {name:<12} {value:>8.4} s  {:>5.1}%",
             100.0 * value / total
         );
     }
-    parts
+    if !cost.precompiles.is_empty() {
+        println!("Precompile contributions (seconds)");
+        println!(
+            "  {:<14} {:>10} {:>9} {:>9} {:>9} {:>9}",
+            "Guest syscall", "Calls", "Execute", "Build", "Phase A", "Phase B"
+        );
+        for (name, part) in cost.precompiles {
+            if part.calls > 0 {
+                println!(
+                    "  {name:<14} {:>10} {:>9.4} {:>9.4} {:>9.4} {:>9.4}",
+                    part.calls, part.execute, part.build, part.phase_a, part.phase_b,
+                );
+            }
+        }
+    }
+    cost.phases
 }
 
 pub(super) fn run(
@@ -128,9 +218,9 @@ pub(super) fn run(
     let baseline = print_layout("A", elf, &first);
     if let Some((elf, second)) = compare.zip(second) {
         let candidate = print_layout("B", elf, &second);
-        let total = |parts: [f64; PARTS.len()]| parts.iter().sum::<f64>();
+        let total = |parts: [f64; PHASES.len()]| parts.iter().sum::<f64>();
         println!("Comparison B/A");
-        for ((name, a), b) in PARTS.iter().zip(baseline).zip(candidate) {
+        for ((name, a), b) in PHASES.iter().zip(baseline).zip(candidate) {
             if a > 0.0 {
                 println!("  {name:<12} {:>8.3}x", b / a);
             } else if b > 0.0 {
@@ -183,8 +273,18 @@ mod tests {
                 .padded_rows
         };
         assert_eq!(cpu_rows(&b), 2 * cpu_rows(&a));
-        let ratio = score(&b)[0] / score(&a)[0];
-        assert!((ratio - 2.0).abs() < 0.05, "CPU cost ratio {ratio}");
+        let cpu_cost = |layout: &EstimateLayout| {
+            let table = layout
+                .tables
+                .iter()
+                .find(|table| table.name == "CPU[0]")
+                .unwrap();
+            let (_, a, b) = table_cost(table);
+            a + b
+        };
+        assert_eq!(cpu_cost(&b), 2.0 * cpu_cost(&a));
+        let execute = |layout: &EstimateLayout| score(layout).phases[0];
+        assert!((execute(&b) - execute(&a) - 2048.0 * CYCLE_SECONDS).abs() < 1e-12);
         assert_eq!(
             a.tables
                 .iter()
