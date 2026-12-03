@@ -949,7 +949,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         // the driver holds the checks.
         (
             "prove_block_levels_bound",
-            "prove_block_levels_with( elf, input, base_options, format, options, family, stop, beside, build_beside, binding, false, )",
+            "prove_block_levels_with( elf, input, base_options, format, options, stop, beside, build_beside, binding, false, )",
         ),
         (
             "prove_block_levels_with",
