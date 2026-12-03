@@ -855,3 +855,63 @@ fn digest_packing_round_trips() {
     let packed = super::word::pack_digest(&w);
     assert_eq!(super::word::unpack_digest(&packed), w);
 }
+
+// ==================== Transcript emitter guards ====================
+//
+// Moved from the deleted machine tests: each guards an assert the BLAKE3
+// W-LFM transcript still reaches (`whir_transcript` calls the replay
+// emitter's half splice, its aligned append and its power-of-two sampler).
+
+/// A half at or above `2^32` has no four-byte rendering, so the splice must
+/// refuse it rather than silently absorb the wrong bytes.
+///
+/// `bit_dec` alone bounds its input by `p`, not by `2^32`; the recomposition
+/// assert inside `split_half` is what closes the gap, and this is the test that
+/// fails if it is removed.
+#[test]
+fn splice_rejects_a_non_u32_half() {
+    let program = super::programs::splice_program(2, 8);
+    let mut arenas: Vec<Vec<LfmWord>> = vec![
+        super::keccak_host::pack_stream(&super::programs::splice_dynamic(32))
+            .into_iter()
+            .map(base_word)
+            .collect(),
+    ];
+    arenas[0][0][0] = FE::from(1u64 << 32);
+    match execute(&program, &arenas, &TestPermutation) {
+        Err(LfmExecError::DivByZero { .. }) => {}
+        other => panic!(
+            "a half at 2^32 must fail the splice's recomposition assert, got {:?}",
+            other.map(|_| "accepted")
+        ),
+    }
+}
+
+/// The emitter refuses a power-of-two draw wider than 32 bits.
+///
+/// ⚠ The expected string names "at most 32" deliberately. A substring loose
+/// enough to match any assert in this function would pass on a reintroduced
+/// lower bound as readily as on this one, which is the failure mode this test
+/// exists to catch.
+#[test]
+#[should_panic(expected = "nbits must be at most 32")]
+fn sample_u64_pow2_rejects_more_than_32_bits() {
+    use super::transcript_replay::TranscriptReplay;
+    let mut b = LfmBuilder::new();
+    let mut t = TranscriptReplay::new(super::programs::TRANSCRIPT_SEED);
+    let _ = t.sample_u64_pow2(&mut b, 33);
+}
+
+/// The packing obligation, made unmissable: a constant whose length is not a
+/// multiple of four leaves the segment byte-misaligned, and machine data
+/// appended after one would straddle a half boundary, which needs the
+/// byte-level splice, not a silent miscoding here.
+#[test]
+#[should_panic(expected = "must start on a 4-byte boundary")]
+fn machine_data_after_a_misaligned_constant_is_rejected() {
+    use super::transcript_replay::TranscriptReplay;
+    let mut b = LfmBuilder::new();
+    let mut t = TranscriptReplay::new(b"abc");
+    let z = b.felt_const(FE::from(0u64));
+    t.append_halves(&[z]);
+}
