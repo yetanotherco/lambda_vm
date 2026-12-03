@@ -996,10 +996,18 @@ fn test_prove_elfs_ecsm_multi() {
 }
 
 #[test]
-fn test_prove_dma_memcpy_forged_value_rejected() {
+fn dma_memcpy_rejects_forged_copy_rows() {
+    let (elf, traces) = dma_memcpy_fixture();
+    test_prove_dma_memcpy_forged_value_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_intermediate_source_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_early_end_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_wide_tail_rejected(&elf, &traces);
+}
+
+fn test_prove_dma_memcpy_forged_value_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_, end, _tail| !end);
     let original = *traces.copies[0]
         .main_table
@@ -1011,17 +1019,16 @@ fn test_prove_dma_memcpy_forged_value_rejected() {
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "changing the structurally shared copied byte must unbalance MEMW",
     );
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_intermediate_source_rejected() {
+fn test_prove_dma_memcpy_forged_intermediate_source_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |first, end, _tail| !first && !end);
 
     // Shift both the current source and its locally-consistent successor. The
@@ -1043,43 +1050,50 @@ fn test_prove_dma_memcpy_forged_intermediate_source_rejected() {
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate source row must remain chained to its predecessor",
     );
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_early_end_rejected() {
+fn test_prove_dma_memcpy_forged_early_end_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_first, end, _tail| !end);
     traces.copies[0]
         .main_table
         .set(forged_row, dma_cols::END, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "END must be equivalent to count == step");
+    assert_dma_forgery_rejected(elf, &mut traces, "END must be equivalent to count == step");
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_wide_tail_rejected() {
+fn test_prove_dma_memcpy_forged_wide_tail_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_first, end, tail| !end && !tail);
     traces.copies[0]
         .main_table
         .set(forged_row, dma_cols::SINGLE, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "a row's width must match its step");
+    assert_dma_forgery_rejected(elf, &mut traces, "a row's width must match its step");
 }
 
 #[test]
-fn test_prove_dma_memset_forged_intermediate_fill_rejected() {
+fn dma_memset_rejects_forged_fill_rows() {
+    let (elf, traces) = dma_memset_fixture();
+    test_prove_dma_memset_forged_intermediate_fill_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_early_end_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_wide_tail_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_order_bit_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_intermediate_destination_rejected(&elf, &traces);
+}
+
+fn test_prove_dma_memset_forged_intermediate_fill_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     // A wide row matters here: on a one-byte row the unused lanes must stay zero, so
     // shifting both lanes there would trip the `single * value[i] = 0` set locally and
     // the test would prove something else.
@@ -1096,40 +1110,38 @@ fn test_prove_dma_memset_forged_intermediate_fill_rejected() {
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate row must keep the fill byte its predecessor sent",
     );
 }
 
-#[test]
-fn test_prove_dma_memset_forged_early_end_rejected() {
+fn test_prove_dma_memset_forged_early_end_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, _tail| !end);
     traces.copies[0]
         .main_table
         .set(forged_row, dma_set_cols::END, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "END must be equivalent to count == step");
+    assert_dma_forgery_rejected(elf, &mut traces, "END must be equivalent to count == step");
 }
 
 /// Flipping `single` rewrites `step` from 8 to 1, so the row's own address and
 /// count arithmetic stop holding. It is rejected locally by the ADD carries; there
 /// is no ALU LT pinning the width any more, because a chain that takes the wrong
 /// width can no longer reach a legal `end`.
-#[test]
-fn test_prove_dma_memset_forged_wide_tail_rejected() {
+fn test_prove_dma_memset_forged_wide_tail_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, tail| !end && !tail);
     traces.copies[0]
         .main_table
         .set(forged_row, dma_set_cols::SINGLE, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "a row's width must match its step");
+    assert_dma_forgery_rejected(elf, &mut traces, "a row's width must match its step");
 }
 
 /// Soundness: the timestamp order is what makes a memset a memset. Clearing `IS_SET`
@@ -1137,28 +1149,26 @@ fn test_prove_dma_memset_forged_wide_tail_rejected() {
 /// instead of `T+1` — so the read no longer observes the previous row's write and the
 /// MEMW tuples stop matching the memory the executor produced. This is the one piece of
 /// the unified chip with no ancestor in either of the tables it replaces.
-#[test]
-fn test_prove_dma_memset_forged_order_bit_rejected() {
+fn test_prove_dma_memset_forged_order_bit_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, _tail| !end);
     traces.copies[0]
         .main_table
         .set(forged_row, mm_cols::IS_SET, FieldElement::zero());
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "clearing the order bit must break the propagation the fill depends on",
     );
 }
 
-#[test]
-fn test_prove_dma_memset_forged_intermediate_destination_rejected() {
+fn test_prove_dma_memset_forged_intermediate_destination_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |first, end, tail| !first && !end && !tail);
 
     // Shift both the current destination and its locally-consistent successor.
@@ -1172,7 +1182,7 @@ fn test_prove_dma_memset_forged_intermediate_destination_rejected() {
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate row must stay chained to its predecessor's address",
     );
@@ -1272,17 +1282,27 @@ fn commit_row(traces: &Traces) -> usize {
         .expect("the guest must contain a real COPY write row")
 }
 
+#[test]
+fn commit_rejects_forged_write_rows() {
+    let (elf, traces) = commit_fixture();
+    test_prove_commit_forged_value_rejected(&elf, &traces);
+    test_prove_commit_forged_index_rejected(&elf, &traces);
+    test_prove_commit_forged_index_high_word_rejected(&elf, &traces);
+    test_prove_commit_forged_first_write_rejected(&elf, &traces);
+    test_prove_commit_forged_dst_res_rejected(&elf, &traces);
+    test_prove_commit_forged_mu_com_rejected(&elf, &traces);
+}
+
 /// Soundness: the committed bytes are what the verifier rebuilds `public_output`
 /// from, so a forged `value` lane has to break the bus.
 ///
 /// This is the `write` counterpart of `test_prove_dma_memcpy_forged_value_rejected`.
 /// It did not exist: memcpy had four proof-level forgery tests and memset five,
 /// while the one functionality that determines the proof's public output had none.
-#[test]
-fn test_prove_commit_forged_value_rejected() {
+fn test_prove_commit_forged_value_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     let original = *traces.copies[0]
         .main_table
@@ -1294,7 +1314,7 @@ fn test_prove_commit_forged_value_rejected() {
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a committed byte must match both the memory it was read from and the \
          public output the verifier rebuilds",
@@ -1305,11 +1325,10 @@ fn test_prove_commit_forged_value_rejected() {
 /// `(index, value)` pair this row sends away from where the verifier puts its
 /// receivers, while the row stays locally consistent — the analogue of
 /// `test_prove_dma_memset_forged_intermediate_destination_rejected`.
-#[test]
-fn test_prove_commit_forged_index_rejected() {
+fn test_prove_commit_forged_index_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     for column in [mm_cols::DST_0, mm_cols::DST_INCR_0] {
         let original = *traces.copies[0].main_table.get(forged_row, column);
@@ -1319,7 +1338,7 @@ fn test_prove_commit_forged_index_rejected() {
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "the commit index must stay where x254 and the verifier agree it is",
     );
@@ -1334,11 +1353,10 @@ fn test_prove_commit_forged_index_rejected() {
 /// harness commits the trace's own FINI, so what refuses the forged high word here
 /// is COPY's `copy:c:dst_res_is_write` (the `ADD`'s high carry is no longer a bit)
 /// and the MEMW bus, where the forged x254 update no longer matches the honest one.
-#[test]
-fn test_prove_commit_forged_index_high_word_rejected() {
+fn test_prove_commit_forged_index_high_word_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     assert_eq!(
         *traces.copies[0]
@@ -1354,7 +1372,7 @@ fn test_prove_commit_forged_index_high_word_rejected() {
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a forged high word of the commit index must not reach x254 unnoticed",
     );
@@ -1363,11 +1381,10 @@ fn test_prove_commit_forged_index_high_word_rejected() {
 /// `first_write` is the gate on the file-descriptor check: clear it and the row no
 /// longer proves that x10 held 1 on the way in, nor that it returns `count`. It is
 /// the only thing standing between the chip and a `write` to an arbitrary descriptor.
-#[test]
-fn test_prove_commit_forged_first_write_rejected() {
+fn test_prove_commit_forged_first_write_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     assert_eq!(
         *traces.copies[0]
@@ -1381,7 +1398,7 @@ fn test_prove_commit_forged_first_write_rejected() {
         .set(forged_row, mm_cols::FIRST_WRITE, FieldElement::zero());
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a write sequence cannot skip the file-descriptor check",
     );
@@ -1390,11 +1407,10 @@ fn test_prove_commit_forged_first_write_rejected() {
 /// `dst_res` is what the chip writes back to x254, so it is the link between the
 /// COMMIT bus indices and the register file the verifier checks. Forging it on the
 /// first row breaks that link while the row's own copy stays consistent.
-#[test]
-fn test_prove_commit_forged_dst_res_rejected() {
+fn test_prove_commit_forged_dst_res_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     let original = *traces.copies[0]
         .main_table
@@ -1406,7 +1422,7 @@ fn test_prove_commit_forged_dst_res_rejected() {
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "the commit index written back to x254 must be dst + count",
     );
@@ -1416,11 +1432,10 @@ fn test_prove_commit_forged_dst_res_rejected() {
 /// write. Clearing it drops the pairs that feed `public_output` and re-enables the
 /// RAM write at the commit index. Constraint 35 rejects it locally; this pins that
 /// the proof-level consequence follows too.
-#[test]
-fn test_prove_commit_forged_mu_com_rejected() {
+fn test_prove_commit_forged_mu_com_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     for column in [mm_cols::MU_COM, mm_cols::MU_COM_WIDE] {
         traces.copies[0]
@@ -1428,11 +1443,7 @@ fn test_prove_commit_forged_mu_com_rejected() {
             .set(forged_row, column, FieldElement::zero());
     }
 
-    assert_dma_forgery_rejected(
-        &elf,
-        &mut traces,
-        "a write row cannot disown the COMMIT bus",
-    );
+    assert_dma_forgery_rejected(elf, &mut traces, "a write row cannot disown the COMMIT bus");
 }
 
 /// Consistency: the verifier REJECTS a HINT row that disagrees with the
@@ -4117,33 +4128,40 @@ fn keccak256_rows(traces: &Traces) -> Vec<(usize, bool, bool)> {
 }
 
 #[test]
-fn test_prove_elfs_keccak256() {
-    let (elf, mut traces) = keccak256_fixture();
+fn keccak256_rejects_forged_syscall_rows() {
+    let (elf, traces) = keccak256_fixture();
+    test_prove_elfs_keccak256(&elf, &traces);
+    test_prove_keccak256_forged_message_byte_rejected(&elf, &traces);
+    test_prove_keccak256_forged_digest_rejected(&elf, &traces);
+    test_prove_keccak256_forged_padding_rejected(&elf, &traces);
+    test_prove_keccak256_forged_mixed_mode_rejected(&elf, &traces);
+}
+
+fn test_prove_elfs_keccak256(elf: &Elf, fixture: &Traces) {
+    let mut traces = fixture.clone();
     let blocks: usize = KECCAK256_CALLS.iter().map(|&(_, n)| n / 136 + 1).sum();
     assert_eq!(keccak256_rows(&traces).len(), blocks);
     assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
+        prove_and_verify_vm_minimal(elf, &mut traces),
         "keccak256 prove/verify failed"
     );
 }
 
 /// A message byte that is not what memory holds: the hash of other bytes.
-#[test]
-fn test_prove_keccak256_forged_message_byte_rejected() {
+fn test_prove_keccak256_forged_message_byte_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::keccak::cols as kc;
-    let (elf, mut traces) = keccak256_fixture();
+    let mut traces = fixture.clone();
     let (row, _, _) = keccak256_rows(&traces)[3];
     let t = &mut traces.keccaks[0].main_table;
     let v = *t.get(row, kc::msg(17));
     t.set(row, kc::msg(17), v + FieldElement::one());
-    assert!(!prove_and_verify_vm_minimal(&elf, &mut traces));
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
 }
 
 /// The digest written from a state other than the last permutation's output.
-#[test]
-fn test_prove_keccak256_forged_digest_rejected() {
+fn test_prove_keccak256_forged_digest_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::keccak::cols as kc;
-    let (elf, mut traces) = keccak256_fixture();
+    let mut traces = fixture.clone();
     let rows = keccak256_rows(&traces);
     let at = rows
         .iter()
@@ -4155,15 +4173,14 @@ fn test_prove_keccak256_forged_digest_rejected() {
         let v = *t.get(prev, kc::output_byte(i));
         t.set(last, kc::output_byte(i), v);
     }
-    assert!(!prove_and_verify_vm_minimal(&elf, &mut traces));
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
 }
 
 /// The `0x01` moved one byte later on a last row whose block holds one input
 /// byte, the count raised to match.
-#[test]
-fn test_prove_keccak256_forged_padding_rejected() {
+fn test_prove_keccak256_forged_padding_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::keccak::cols as kc;
-    let (elf, mut traces) = keccak256_fixture();
+    let mut traces = fixture.clone();
     let one = FieldElement::<GoldilocksField>::one();
     let rows = keccak256_rows(&traces);
     let t = &mut traces.keccaks[0].main_table;
@@ -4173,17 +4190,16 @@ fn test_prove_keccak256_forged_padding_rejected() {
         .expect("a last block of one byte");
     t.set(row, kc::part(0, 1), one);
     t.set(row, kc::COUNT, one + one);
-    assert!(!prove_and_verify_vm_minimal(&elf, &mut traces));
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
 }
 
 /// A row in both modes at once.
-#[test]
-fn test_prove_keccak256_forged_mixed_mode_rejected() {
+fn test_prove_keccak256_forged_mixed_mode_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::keccak::cols as kc;
-    let (elf, mut traces) = keccak256_fixture();
+    let mut traces = fixture.clone();
     let (row, _, _) = keccak256_rows(&traces)[0];
     traces.keccaks[0]
         .main_table
         .set(row, kc::MU_P, FieldElement::one());
-    assert!(!prove_and_verify_vm_minimal(&elf, &mut traces));
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
 }

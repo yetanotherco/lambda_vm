@@ -268,7 +268,6 @@ lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_is_the_bytes_bef
 lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_stating_fused_tables_is_refused  # Pass 3: CPU 55.111 s, N12 CUDA 0.582 s
 lambda-vm-prover tests::prove_elfs_tests::test_crafted_zero_count_proof_must_not_verify  # Pass 3: CPU 53.366 s, N12 CUDA 0.455 s
 lambda-vm-prover tests::prove_elfs_tests::test_epoch_memory_bus_with_l2g_bookend  # Pass 3: CPU 54.486 s, N12 CUDA 0.574 s
-lambda-vm-prover tests::prove_elfs_tests::test_prove_keccak256_forged_padding_rejected  # Pass 3: CPU 42.021 s, N12 CUDA 0.906 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::all_instructions_64  # Pass 3: CPU 53.498 s, N12 CUDA 0.493 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::keep_alive_regs  # Pass 3: CPU 72.343 s, N12 CUDA 3.257 s
 lambda-vm-prover tests::regs_inrow_tests::an_in_row_block_proves_and_verifies::test_commit_split  # Pass 3: CPU 61.708 s, N12 CUDA 0.482 s
@@ -329,29 +328,13 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecre
 # killed for memory, and the two pins of the range fixture ELF as clang 18.1.3 with lld 18 assemble it (the runner
 # image assembles the fixtures with a newer LLVM, so the ELF and every pin over it differ there).
 lambda-vm-prover lfm::b3l_wlfm_tests::a_padded_lean_rows_cells_are_bound_under_the_prepared_binding  # 52.644 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other  # 68.927 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_card_check_that_accepts_never_checks_a_file_the_host_refuses  # 58.114 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_file_is_refused_under_any_other_map  # 77.267 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_forged_leaf_is_refused_by_its_columns_digest_alone  # 91.942 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_group_proved_in_no_leaf_is_refused_at_the_public_entry  # 82.382 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_group_proved_in_two_leaves_is_refused_at_the_public_entry  # 59.840 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_join_derived_with_the_greedy_lean_tail_is_refused  # 85.080 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_join_with_either_format_pin_changed_is_refused  # 57.669 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_junk_body_is_refused_before_any_program_is_derived  # 89.156 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_malformed_file_is_an_error_at_the_cluster_entry  # 91.581 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_range_that_runs_every_cycle_still_ships_two_leaves  # 54.767 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::a_weakened_leaf_program_from_a_worker_is_refused_before_publication  # 73.392 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::each_leaf_refuses_groups_committed_under_another_label  # 63.677 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::each_leafs_points_are_its_own  # 71.585 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_its_digest  # killed for memory at 127.125 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::eight_leaves_are_accepted  # killed for memory at 154.247 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::one_leaf_matches_pinned_level_digests_and_file_bytes  # pins the clang 18.1.3 fixture ELF
 lambda-vm-prover lfm::cluster_levels::tests::range_and_default_readers_refuse_other_versions_before_derivation  # 75.633 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::the_join_refuses_a_leaf_of_another_block  # 75.909 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::the_join_refuses_a_leaf_of_another_proof_of_the_same_block  # 76.988 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::the_join_refuses_leaves_over_bases_of_other_labels  # 53.781 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::the_public_verifier_does_not_move_with_the_verifying_processs_words  # 73.106 s on a 4-CPU runner
-lambda-vm-prover lfm::cluster_levels::tests::three_leaves_refuse_a_tamper_in_the_last  # 81.938 s on a 4-CPU runner
+lambda-vm-prover lfm::cluster_levels::tests::three_leaf_fixture_checks_digests_and_points  # includes the three-leaf case that exceeded the runner's memory
+lambda-vm-prover lfm::cluster_levels::tests::two_leaf_fixture_checks_bindings_and_files  # shares a fixture across the slow two-leaf checks
 lambda-vm-prover lfm::cluster_levels::tests::two_leaf_program_ids_are_pinned  # pins the clang 18.1.3 fixture ELF
 lambda-vm-prover lfm::default_block_tests::the_verifiers_level_columns_read_no_word  # 44.523 s on a 4-CPU runner
 lambda-vm-prover lfm::lean_beside_tests::the_level_proof_is_the_same_bytes_with_the_lean_fill_beside  # 47.588 s on a 4-CPU runner

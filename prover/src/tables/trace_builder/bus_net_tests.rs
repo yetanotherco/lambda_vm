@@ -301,7 +301,7 @@ fn the_whole_run_tables_balance_every_inner_bus() {
 
 /// Windowed builds: streamed chunks counted as they are handed out, KECCAK_RND
 /// cut at the finish under either padding rule, KECCAK / ECSM / ECDAS / COPY cut.
-fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize) {
+fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize, programs: &[&str]) {
     type Configure = Box<dyn Fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>>;
     let configs: Vec<(&str, Configure)> = vec![
         ("plain", Box::new(|b| b)),
@@ -333,7 +333,7 @@ fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize) {
         ),
     ];
     let mut failed = Vec::new();
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, logs) = run(name);
         for (config, configure) in &configs {
             let mut traces = windowed(&program, &logs, max_rows, window, configure.as_ref());
@@ -347,23 +347,20 @@ fn assert_windowed_buses_balance(max_rows: &MaxRowsConfig, window: usize) {
 }
 
 #[test]
-fn the_windowed_small_tables_balance_every_inner_bus_at_window_7() {
-    assert_windowed_buses_balance(&MaxRowsConfig::small(), 7);
+fn the_windowed_tables_balance_every_inner_bus() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        assert_windowed_buses_balance(&cap, 7, &["all_instructions_64", "test_keccak_multi"]);
+    }
 }
 
 #[test]
-fn the_windowed_small_tables_balance_every_inner_bus_at_window_1000() {
-    assert_windowed_buses_balance(&MaxRowsConfig::small(), 1000);
-}
-
-#[test]
-fn the_windowed_uniform_tables_balance_every_inner_bus_at_window_7() {
-    assert_windowed_buses_balance(&MaxRowsConfig::uniform(4), 7);
-}
-
-#[test]
-fn the_windowed_uniform_tables_balance_every_inner_bus_at_window_1000() {
-    assert_windowed_buses_balance(&MaxRowsConfig::uniform(4), 1000);
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_windowed_bus_balance_matrix() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        for window in [7, 1000] {
+            assert_windowed_buses_balance(&cap, window, &PROGRAMS);
+        }
+    }
 }
 
 /// MEMW_A's tables in the limbs' form ([`MemwAlignedOrder::Limbs`]) against

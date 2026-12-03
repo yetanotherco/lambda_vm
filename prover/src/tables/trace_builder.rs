@@ -8249,6 +8249,7 @@ impl CollectedEpoch {
 /// (padded) chunk — the same two `TableCounts::validate` requires. Several
 /// fields below spell this out individually; the rule is the struct's, not
 /// theirs.
+#[cfg_attr(test, derive(Clone))]
 pub struct Traces {
     /// CPU execution traces (split into chunks of max_rows::CPU)
     pub cpus: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,

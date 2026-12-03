@@ -2573,18 +2573,33 @@ fn field_calls_output(base: executor::fp381::Field, extension: executor::fp381::
     flat.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+#[test]
+fn a_field_call_block_verifies_and_refuses_each_tamper() {
+    let words = format(MemoryFormat::Words);
+    let elf = asm_elf_bytes("test_fp381_calls");
+    let traces = word_build(&elf, &words);
+    a_word_block_with_field_calls_proves_and_verifies(&elf, &words, &traces);
+    a_field_call_table_left_out_is_refused_by_the_balance_alone(&elf, &words, &traces);
+    a_moved_field_call_row_is_refused_by_the_balance_alone(&elf, &words, &traces);
+    a_field_call_row_with_a_wrong_result_is_refused(&elf, &words, &traces);
+    a_field_call_row_failing_only_a_range_lookup_is_refused_by_the_balance_alone(
+        &elf, &words, &traces,
+    );
+}
+
 /// ★ A word block that makes the four kinds of field calls proves and verifies.
 /// Each curve runs six base-field and five extension calls, with the result
 /// apart, over either operand, over both, and one word along. The proof states
 /// one table per kind and MEMW_W rows for their words. Its public output is the
 /// reference's; and the statement is refused under the split and fused
 /// formats.
-#[test]
-fn a_word_block_with_field_calls_proves_and_verifies() {
+fn a_word_block_with_field_calls_proves_and_verifies(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     use executor::fp381::Field;
-    let words = format(MemoryFormat::Words);
-    let elf = asm_elf_bytes("test_fp381_calls");
-    let mut built = word_build(&elf, &words);
+    let mut built = fixture.clone();
     let kinds: Vec<_> = built
         .call_tables
         .iter()
@@ -2603,9 +2618,9 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
         })
         .collect();
     assert_eq!(calls, [6, 5, 6, 5], "calls a field");
-    let proof = prove_built(&elf, &mut built, &words).expect("the block proves");
+    let proof = prove_built(elf, &mut built, words).expect("the block proves");
     assert_eq!(proof.call_tables, FIELD_KINDS.map(|kind| [kind.id(), 1]));
-    assert!(verifies(&proof, &elf, &words), "the block verifies");
+    assert!(verifies(&proof, elf, words), "the block verifies");
     let expected = [
         field_calls_output(Field::Fp, Field::Fp2),
         field_calls_output(Field::Fp254, Field::Fp2Bn254),
@@ -2613,16 +2628,16 @@ fn a_word_block_with_field_calls_proves_and_verifies() {
     .concat();
     assert_eq!(proof.public_output, expected);
     assert!(proof.word_memory[6] > 0, "MEMW_W tables");
-    let streamed = prove(&elf, &words);
+    let streamed = prove(elf, words);
     assert_eq!(streamed.call_tables, proof.call_tables);
     assert_eq!(streamed.public_output, proof.public_output);
     assert!(
-        verifies(&streamed, &elf, &words),
+        verifies(&streamed, elf, words),
         "the streamed block verifies"
     );
     for other in [MemoryFormat::Split, MemoryFormat::Fused] {
         assert!(
-            !verifies(&proof, &elf, &format(other)),
+            !verifies(&proof, elf, &format(other)),
             "refused under {other:?}"
         );
     }
@@ -2864,20 +2879,21 @@ fn a_field_call_kind_over_its_cap_in_the_last_window_is_refused_by_the_finish() 
 /// register reads then have no counterpart), for any one kind left out; with
 /// that one check off it verifies. So a statement that leaves the kind out
 /// is sound: the call's own bus refuses it.
-#[test]
-fn a_field_call_table_left_out_is_refused_by_the_balance_alone() {
-    let words = format(MemoryFormat::Words);
-    let elf = asm_elf_bytes("test_fp381_calls");
+fn a_field_call_table_left_out_is_refused_by_the_balance_alone(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     for left_out in 0..FIELD_KINDS.len() {
-        let mut forged = word_build(&elf, &words);
+        let mut forged = fixture.clone();
         forged.call_tables.remove(left_out);
-        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
+        let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
         assert_eq!(proof.call_tables.len(), FIELD_KINDS.len() - 1);
-        let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
+        let all = verdict(&proof, elf, words, VerifierChecks::ALL);
         let off = verdict(
             &proof,
-            &elf,
-            &words,
+            elf,
+            words,
             VerifierChecks {
                 balance: false,
                 ..VerifierChecks::ALL
@@ -2897,24 +2913,25 @@ fn a_field_call_table_left_out_is_refused_by_the_balance_alone() {
 /// ★ A field-call row moved four cycles later (its call, its register reads
 /// and its word messages then name no one's), proved from the built traces,
 /// is refused by the bus balance alone, in each table.
-#[test]
-fn a_moved_field_call_row_is_refused_by_the_balance_alone() {
-    let words = format(MemoryFormat::Words);
-    let elf = asm_elf_bytes("test_fp381_calls");
+fn a_moved_field_call_row_is_refused_by_the_balance_alone(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     for kind in 0..FIELD_KINDS.len() {
-        let mut forged = word_build(&elf, &words);
+        let mut forged = fixture.clone();
         let ts = crate::tables::fp381::cols::TIMESTAMP_0;
         let table = &mut forged.call_tables[kind].1[0];
         let moved = table.get_main(1, ts).canonical_u64() + 16;
         table
             .main_table
             .set(1, ts, crate::tables::types::FE::from(moved));
-        let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-        let all = verdict(&proof, &elf, &words, VerifierChecks::ALL);
+        let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
+        let all = verdict(&proof, elf, words, VerifierChecks::ALL);
         let off = verdict(
             &proof,
-            &elf,
-            &words,
+            elf,
+            words,
             VerifierChecks {
                 balance: false,
                 ..VerifierChecks::ALL
@@ -2934,12 +2951,13 @@ fn a_moved_field_call_row_is_refused_by_the_balance_alone() {
 /// ★ A field-call row with a wrong result (one limb of `D` moved, the word it
 /// writes with it) is refused: no row with another residue satisfies the
 /// table's constraints, whatever the buses say.
-#[test]
-fn a_field_call_row_with_a_wrong_result_is_refused() {
-    let words = format(MemoryFormat::Words);
-    let elf = asm_elf_bytes("test_fp381_calls");
+fn a_field_call_row_with_a_wrong_result_is_refused(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     for kind in 0..FIELD_KINDS.len() {
-        let mut forged = word_build(&elf, &words);
+        let mut forged = fixture.clone();
         let field = forged.call_tables[kind].0.field().expect("a field kind");
         let d = crate::tables::fp381::Layout::of(field).d(0);
         let table = &mut forged.call_tables[kind].1[0];
@@ -2947,13 +2965,10 @@ fn a_field_call_row_with_a_wrong_result_is_refused() {
         table
             .main_table
             .set(0, d, crate::tables::types::FE::from(moved));
-        let proof = prove_built(&elf, &mut forged, &words);
+        let proof = prove_built(elf, &mut forged, words);
         let refused = match &proof {
             Err(_) => true,
-            Ok(proof) => !matches!(
-                verdict(proof, &elf, &words, VerifierChecks::ALL),
-                Ok(Ok(()))
-            ),
+            Ok(proof) => !matches!(verdict(proof, elf, words, VerifierChecks::ALL), Ok(Ok(()))),
         };
         assert!(refused, "kind {kind}: a wrong result is refused");
     }
@@ -2966,14 +2981,15 @@ fn a_field_call_row_with_a_wrong_result_is_refused() {
 /// memory bus reads `SUB`). Refused by the bus balance alone (`lo + 2^16` is
 /// no halfword); with that one check off it verifies. So the table's late
 /// `IS_HALF` lookups are enforced by the verifier, not only by the bench.
-#[test]
-fn a_field_call_row_failing_only_a_range_lookup_is_refused_by_the_balance_alone() {
+fn a_field_call_row_failing_only_a_range_lookup_is_refused_by_the_balance_alone(
+    elf: &[u8],
+    words: &BlockFormat,
+    fixture: &crate::tables::trace_builder::Traces,
+) {
     use crate::call_tables::CallTable;
     use crate::tables::fp381::{Layout, cols};
     use crate::tables::types::FE;
-    let words = format(MemoryFormat::Words);
-    let elf = asm_elf_bytes("test_fp381_calls");
-    let mut forged = word_build(&elf, &words);
+    let mut forged = fixture.clone();
     let kind = FIELD_KINDS
         .iter()
         .position(|k| *k == CallTable::Fp2Bls381)
@@ -2994,8 +3010,8 @@ fn a_field_call_row_failing_only_a_range_lookup_is_refused_by_the_balance_alone(
     );
     table.main_table.set(0, lo, FE::from(lo_v + (1 << 16)));
     table.main_table.set(0, hi, FE::from(hi_v - 1));
-    let proof = prove_built(&elf, &mut forged, &words).expect("the forged build proves");
-    let (all, off) = verdicts_with_and_without_balance(&proof, &elf, &words);
+    let proof = prove_built(elf, &mut forged, words).expect("the forged build proves");
+    let (all, off) = verdicts_with_and_without_balance(&proof, elf, words);
     assert!(
         matches!(
             &all,

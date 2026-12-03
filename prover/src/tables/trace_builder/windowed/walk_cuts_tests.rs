@@ -245,7 +245,8 @@ mod the_walk_cuts_emit_today_s_lists {
     }
 
     #[test]
-    fn asm_split_memory_short_windows() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_split_memory_short_windows() {
         let windows = asm_split_memory(&[
             (
                 7,
@@ -264,7 +265,8 @@ mod the_walk_cuts_emit_today_s_lists {
     }
 
     #[test]
-    fn asm_split_memory_long_windows() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_split_memory_long_windows() {
         asm_split_memory(&[
             (
                 4096,
@@ -278,7 +280,8 @@ mod the_walk_cuts_emit_today_s_lists {
     }
 
     #[test]
-    fn rust_guests() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_rust_guests() {
         let mut windows = 0;
         for name in RUST_GUESTS {
             let program = rust_elf(name);
@@ -294,7 +297,8 @@ mod the_walk_cuts_emit_today_s_lists {
     }
 
     #[test]
-    fn asm_word_memory() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_word_memory() {
         let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
         let mut windows = 0;
         for name in WORD_PROGRAMS.into_iter().chain(["test_ecrec"]) {
@@ -343,10 +347,32 @@ fn ethrex_transfers_input() -> Vec<u8> {
 }
 
 #[test]
-fn assert_walk_cuts_build_the_same_tables_for_word_memory_and_ethrex_transfers() {
+fn walk_cuts_build_the_same_word_memory_tables() {
     let (assembly, _) = run("fused_mem_cases");
+    check_word_memory_tables("word memory", &assembly, &[], 7, MaxRowsConfig::uniform(4));
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_walk_cuts_build_the_same_ethrex_transfer_tables() {
     let ethrex = rust_elf("ethrex");
     let transfers = ethrex_transfers_input();
+    check_word_memory_tables(
+        "ethrex transfers",
+        &ethrex,
+        &transfers,
+        1 << 16,
+        MaxRowsConfig::uniform(1 << 16),
+    );
+}
+
+fn check_word_memory_tables(
+    name: &str,
+    program: &Elf,
+    input: &[u8],
+    window: usize,
+    max_rows: MaxRowsConfig,
+) {
     let four_parts = WalkCuts::parse(Some(FOUR_PARTS)).unwrap();
     let cuts = [
         WalkCuts {
@@ -359,44 +385,27 @@ fn assert_walk_cuts_build_the_same_tables_for_word_memory_and_ethrex_transfers()
         },
         WalkCuts::parse(None).unwrap(),
     ];
-    for (name, program, input, window, max_rows) in [
-        (
-            "word memory",
-            &assembly,
-            &[][..],
-            7,
-            MaxRowsConfig::uniform(4),
-        ),
-        (
-            "ethrex transfers",
-            &ethrex,
-            transfers.as_slice(),
-            1 << 16,
-            MaxRowsConfig::uniform(1 << 16),
-        ),
-    ] {
-        let build = |walkers, cuts| {
-            built_with_memory(
-                program,
-                input,
-                &max_rows,
-                window,
-                walkers,
-                (2, cuts),
-                (RegisterFormat::InRow, MemoryFormat::Words),
-            )
-        };
-        let (want, want_order) = build(1, four_parts);
-        assert!(!want_order.is_empty(), "{name}: streamed chunks");
-        for walkers in [1, 3, 6] {
-            for cuts in std::iter::once(four_parts).chain(cuts) {
-                let (got, order) = build(walkers, cuts);
-                assert_eq!(
-                    order, want_order,
-                    "{name}, {walkers} walkers, {cuts:?}: the hand-out"
-                );
-                same_traces(&want, &got);
-            }
+    let build = |walkers, cuts| {
+        built_with_memory(
+            program,
+            input,
+            &max_rows,
+            window,
+            walkers,
+            (2, cuts),
+            (RegisterFormat::InRow, MemoryFormat::Words),
+        )
+    };
+    let (want, want_order) = build(1, four_parts);
+    assert!(!want_order.is_empty(), "{name}: streamed chunks");
+    for walkers in [1, 3, 6] {
+        for cuts in std::iter::once(four_parts).chain(cuts) {
+            let (got, order) = build(walkers, cuts);
+            assert_eq!(
+                order, want_order,
+                "{name}, {walkers} walkers, {cuts:?}: the hand-out"
+            );
+            same_traces(&want, &got);
         }
     }
 }
@@ -487,48 +496,23 @@ fn assert_walk_cuts_build_the_same_tables(
     assert!(chunks > 0, "no chunk handed out");
 }
 
-macro_rules! walk_table_cases {
-    ($name:ident, $format:ident, $window:literal) => {
-        mod $name {
-            use super::*;
-
-            #[test]
-            fn keccak_guests() {
-                assert_walk_cuts_build_the_same_tables(
-                    RegisterFormat::$format,
-                    $window,
-                    &PROGRAMS[..7],
-                );
-            }
-
-            #[test]
-            fn ecrec_guests() {
-                assert_walk_cuts_build_the_same_tables(
-                    RegisterFormat::$format,
-                    $window,
-                    &PROGRAMS[7..],
-                );
-            }
-        }
-    };
+#[test]
+fn walk_cuts_build_the_same_tables_in_each_register_format() {
+    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
+        assert_walk_cuts_build_the_same_tables(format, 7, &["test_keccak_multi"]);
+    }
 }
 
-walk_table_cases!(walk_cuts_build_the_same_in_row_tables_at_window_7, InRow, 7);
-walk_table_cases!(
-    walk_cuts_build_the_same_in_row_tables_at_window_4096,
-    InRow,
-    4096
-);
-walk_table_cases!(
-    walk_cuts_build_the_same_token_tables_at_window_7,
-    Tokens32,
-    7
-);
-walk_table_cases!(
-    walk_cuts_build_the_same_token_tables_at_window_4096,
-    Tokens32,
-    4096
-);
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_walk_cuts_table_matrix() {
+    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
+        for window in [7, 4096] {
+            assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[..7]);
+            assert_walk_cuts_build_the_same_tables(format, window, &PROGRAMS[7..]);
+        }
+    }
+}
 
 /// Under `const` a walker's counts are settled only if every CPU op it
 /// counted was routed without its instruction lookups: a walker that routed

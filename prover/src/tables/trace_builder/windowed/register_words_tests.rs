@@ -161,81 +161,70 @@ fn rooms() -> Vec<(&'static str, RecordsRoom)> {
 
 /// At this window size, compare the tables and the digests of the held chunks
 /// against rows mode, with both walker counts and every room rule.
-fn assert_words_mode_matches_rows(window: usize, programs: &[&str]) {
+fn assert_words_mode_matches_rows(windows: &[usize], programs: &[&str]) {
     let max_rows = MaxRowsConfig::small();
-    let mut words_chunks = 0usize;
-    let mut compared = 0usize;
+    let mut totals = vec![(0usize, 0usize); windows.len()];
     for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
-        for walkers in [1usize, 3] {
-            for (what, room) in rooms() {
-                let at = format!("{name}, window {window}, {walkers} walkers, room {what}");
-                let (traces, held) = built(&program, &max_rows, window, walkers, room, true, true);
-                same_traces(&reference, &traces);
-                words_chunks += held.words;
-                if what == "always" {
-                    // The accumulator counting the handed-out words.
-                    let (traces, _) = built(
-                        &program,
-                        &max_rows,
-                        window,
-                        walkers,
-                        Arc::new(|_| true),
-                        true,
-                        false,
-                    );
+        for (&window, (words_chunks, compared)) in windows.iter().zip(&mut totals) {
+            for walkers in [1usize, 3] {
+                for (what, room) in rooms() {
+                    let at = format!("{name}, window {window}, {walkers} walkers, room {what}");
+                    let (traces, held) =
+                        built(&program, &max_rows, window, walkers, room, true, true);
                     same_traces(&reference, &traces);
-                    let (_, rows) = built(
-                        &program,
-                        &max_rows,
-                        window,
-                        walkers,
-                        Arc::new(|_| true),
-                        false,
-                        true,
-                    );
-                    assert_eq!(held.digests, rows.digests, "{at}: the chunks' digests");
-                    compared += held.digests.len();
+                    *words_chunks += held.words;
+                    if what == "always" {
+                        // The accumulator counting the handed-out words.
+                        let (traces, _) = built(
+                            &program,
+                            &max_rows,
+                            window,
+                            walkers,
+                            Arc::new(|_| true),
+                            true,
+                            false,
+                        );
+                        same_traces(&reference, &traces);
+                        let (_, rows) = built(
+                            &program,
+                            &max_rows,
+                            window,
+                            walkers,
+                            Arc::new(|_| true),
+                            false,
+                            true,
+                        );
+                        assert_eq!(held.digests, rows.digests, "{at}: the chunks' digests");
+                        *compared += held.digests.len();
+                    }
                 }
             }
         }
     }
-    println!(
-        "REGISTER WORDS HOST: {words_chunks} MEMW_R chunks held as words · {compared} digests equal to rows mode's"
-    );
-    assert!(
-        words_chunks > 0 && compared > 0,
-        "words mode never held a chunk"
-    );
+    for (&window, (words_chunks, compared)) in windows.iter().zip(totals) {
+        println!(
+            "REGISTER WORDS HOST {window}: {words_chunks} MEMW_R chunks held as words · {compared} digests equal to rows mode's"
+        );
+        assert!(
+            words_chunks > 0 && compared > 0,
+            "window {window}: words mode never held a chunk"
+        );
+    }
 }
 
-mod words_mode_matches_rows {
-    use super::{PROGRAMS, assert_words_mode_matches_rows};
+#[test]
+fn words_mode_matches_rows() {
+    assert_words_mode_matches_rows(&[7], &["all_instructions_64", "test_keccak_multi"]);
+}
 
-    #[test]
-    fn keccak_window_7() {
-        let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_words_mode_matches_rows(7, &PROGRAMS[..7]);
-    }
-
-    #[test]
-    fn ecrec_window_7() {
-        let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_words_mode_matches_rows(7, &PROGRAMS[7..]);
-    }
-
-    #[test]
-    fn keccak_window_33() {
-        let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_words_mode_matches_rows(33, &PROGRAMS[..7]);
-    }
-
-    #[test]
-    fn ecrec_window_33() {
-        let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_words_mode_matches_rows(33, &PROGRAMS[7..]);
-    }
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_words_mode_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    assert_words_mode_matches_rows(&[7, 33], &PROGRAMS[..7]);
+    assert_words_mode_matches_rows(&[7, 33], &PROGRAMS[7..]);
 }
 
 /// Sending an ECALL cycle's rows as words and reading every write's old value

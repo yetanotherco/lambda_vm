@@ -412,6 +412,18 @@ fn split_bitwise(t: &Traces, split: &[Table]) -> (Table, usize) {
 #[cfg(feature = "parallel")]
 #[test]
 fn windowed_builds_the_cut_tables_as_the_split_whole_run_tables() {
+    check_split_tables(&[0, 6], &[7]);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_windowed_split_table_matrix() {
+    check_split_tables(&[0, 1, 2, 3, 6], &[7, 1000]);
+}
+
+#[cfg(feature = "parallel")]
+fn check_split_tables(cuts: &[usize], windows: &[usize]) {
     use crate::block_whir::{split_copy, split_ecdas, split_ecsm, split_keccak};
     let max_rows = MaxRowsConfig::small();
     let mut cut_any = [false; 4];
@@ -423,9 +435,10 @@ fn windowed_builds_the_cut_tables_as_the_split_whole_run_tables() {
         "test_copy_ecalls",
     ] {
         let (program, logs) = run(name);
-        for log2 in [0usize, 1, 2, 3, 6] {
+        let reference = whole(&program, &logs, &max_rows);
+        for &log2 in cuts {
             let rows = 1usize << log2;
-            let mut want = whole(&program, &logs, &max_rows);
+            let mut want = reference.clone();
             let counts = [
                 want.keccaks.len(),
                 want.ecsms.len(),
@@ -459,7 +472,7 @@ fn windowed_builds_the_cut_tables_as_the_split_whole_run_tables() {
             ])) {
                 *any |= after > *before;
             }
-            for window in [7, 1000] {
+            for &window in windows {
                 let (cut, _) = windowed_with(&program, &logs, &max_rows, window, true, |b| {
                     b.drop_streamed_ops()
                         .expect("before any window")
@@ -741,13 +754,14 @@ fn one_op_drop_rows() -> MaxRowsConfig {
 /// chunks of 24 rows, whose dropped chunks each pad 8 rows, and with chunks of 4
 /// rows (one op for the rarer tables), so that every streamed table drops
 /// chunks.
-fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig) {
+fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig, windows: &[usize]) {
     let (program, logs) = run(name);
     let reference = whole(&program, &logs, &max_rows);
     let want = lt_multiplicities(&reference.lts);
     // Any window as long as the log takes the same finish-only path.
-    let windows = [1, 7, 32, 33, 1000]
-        .into_iter()
+    let windows = windows
+        .iter()
+        .copied()
         .filter(|&window| window < logs.len())
         .chain([logs.len()]);
     for window in windows {
@@ -797,15 +811,16 @@ fn check_dropping_the_streamed_ops(name: &str, max_rows: MaxRowsConfig) {
     }
 }
 
-mod dropping_the_streamed_ops_builds_the_same_tables {
+mod nightly_dropping_the_streamed_ops_builds_the_same_tables {
     use super::*;
 
     macro_rules! fixtures {
         ($($case:ident: $guest:literal, $rows:expr;)*) => {
             $(
                 #[test]
+                #[ignore = "nightly trace-builder equivalence matrix"]
                 fn $case() {
-                    check_dropping_the_streamed_ops($guest, $rows);
+                    check_dropping_the_streamed_ops($guest, $rows, &[1, 7, 32, 33, 1000]);
                 }
             )*
         };
@@ -825,6 +840,12 @@ mod dropping_the_streamed_ops_builds_the_same_tables {
         all_loadstore: "all_loadstore_32", one_op_drop_rows();
         instructions_one_op: "all_instructions_64", one_op_drop_rows();
     }
+}
+
+#[test]
+fn dropping_the_streamed_ops_builds_the_same_tables_at_small_row_caps() {
+    check_dropping_the_streamed_ops("all_instructions_64", one_op_drop_rows(), &[7]);
+    check_dropping_the_streamed_ops("test_keccak_multi", padded_drop_rows(), &[7]);
 }
 
 #[test]
@@ -900,7 +921,7 @@ fn a_late_decode_trace_is_waited_for_before_its_rows_are_counted() {
 /// split, at several windows, with the derived LT ops compact or raw, or
 /// streamed. The thread did count every table's chunks, and the build that
 /// counts inline started none.
-fn assert_threaded_hand_out_count(window: usize) {
+fn assert_threaded_hand_out_count(windows: &[usize]) {
     let one_op = MaxRowsConfig {
         memw: 1,
         load: 1,
@@ -908,7 +929,7 @@ fn assert_threaded_hand_out_count(window: usize) {
         store: 1,
         ..MaxRowsConfig::uniform(4)
     };
-    let mut counted = [0usize; 9];
+    let mut counted_per_window = vec![[0usize; 9]; windows.len()];
     for (name, max_rows) in [
         ("all_instructions_64", MaxRowsConfig::small()),
         ("test_keccak_multi", MaxRowsConfig::small()),
@@ -918,84 +939,81 @@ fn assert_threaded_hand_out_count(window: usize) {
     ] {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
-        // With the MEMW-derived LT ops streamed, LT's lists follow the
-        // windows: the build that keeps its ops at the same windows.
-        let lt_streamed_reference = windowed_with(&program, &logs, &max_rows, window, false, |b| {
-            b.stream_memw_lt()
-        })
-        .0;
-        for split in [false, true] {
-            type Configure = fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>;
-            let lists: [(&str, Configure); 3] = [
-                ("compact", |b| b),
-                ("raw", |b| b.raw_memw_lt().expect("before any window")),
-                ("streamed", |b| b.stream_memw_lt()),
-            ];
-            for (what, lists) in lists {
-                let mut built = Vec::new();
-                for on_thread in [false, true] {
-                    let (traces, stamps) =
-                        windowed_counted(&program, &logs, &max_rows, window, split, |b| {
-                            lists(b.count_handout_on_thread(on_thread))
-                                .drop_streamed_ops()
-                                .expect("before any window")
-                        });
-                    let at = format!("{name}/{window}/{split}/{what}/thread {on_thread}");
-                    match (on_thread, stamps) {
-                        (false, Some(_)) => panic!("{at}: a count thread ran"),
-                        (true, Some(s)) => {
-                            for (sum, n) in counted.iter_mut().zip(s.chunks) {
-                                *sum += n;
+        for (&window, counted) in windows.iter().zip(&mut counted_per_window) {
+            // With the MEMW-derived LT ops streamed, LT's lists follow the
+            // windows: the build that keeps its ops at the same windows.
+            let lt_streamed_reference =
+                windowed_with(&program, &logs, &max_rows, window, false, |b| {
+                    b.stream_memw_lt()
+                })
+                .0;
+            for split in [false, true] {
+                type Configure = fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>;
+                let lists: [(&str, Configure); 3] = [
+                    ("compact", |b| b),
+                    ("raw", |b| b.raw_memw_lt().expect("before any window")),
+                    ("streamed", |b| b.stream_memw_lt()),
+                ];
+                for (what, lists) in lists {
+                    let mut built = Vec::new();
+                    for on_thread in [false, true] {
+                        let (traces, stamps) =
+                            windowed_counted(&program, &logs, &max_rows, window, split, |b| {
+                                lists(b.count_handout_on_thread(on_thread))
+                                    .drop_streamed_ops()
+                                    .expect("before any window")
+                            });
+                        let at = format!("{name}/{window}/{split}/{what}/thread {on_thread}");
+                        match (on_thread, stamps) {
+                            (false, Some(_)) => panic!("{at}: a count thread ran"),
+                            (true, Some(s)) => {
+                                for (sum, n) in counted.iter_mut().zip(s.chunks) {
+                                    *sum += n;
+                                }
                             }
+                            (true, None) if logs.len() > window + 1 => {
+                                panic!("{at}: no count thread ran")
+                            }
+                            _ => {}
                         }
-                        (true, None) if logs.len() > window + 1 => {
-                            panic!("{at}: no count thread ran")
+                        if what == "streamed" {
+                            same_traces(&lt_streamed_reference, &traces);
+                        } else {
+                            same_traces(&reference, &traces);
                         }
-                        _ => {}
+                        built.push(traces);
                     }
-                    if what == "streamed" {
-                        same_traces(&lt_streamed_reference, &traces);
-                    } else {
-                        same_traces(&reference, &traces);
-                    }
-                    built.push(traces);
+                    same_traces(&built[0], &built[1]);
                 }
-                same_traces(&built[0], &built[1]);
             }
         }
     }
-    for table in [
-        StreamTable::Cpu,
-        StreamTable::MemwRegister,
-        StreamTable::MemwAligned,
-        StreamTable::Memw,
-        StreamTable::Lt,
-        StreamTable::Shift,
-    ] {
-        assert!(
-            counted[table.position()] > 0,
-            "the count thread counted no {table:?} chunk"
-        );
+    for (&window, counted) in windows.iter().zip(&counted_per_window) {
+        for table in [
+            StreamTable::Cpu,
+            StreamTable::MemwRegister,
+            StreamTable::MemwAligned,
+            StreamTable::Memw,
+            StreamTable::Lt,
+            StreamTable::Shift,
+        ] {
+            assert!(
+                counted[table.position()] > 0,
+                "window {window}: the count thread counted no {table:?} chunk"
+            );
+        }
     }
 }
 
-mod the_hand_outs_count_on_a_thread_of_its_own_builds_the_same_tables {
-    use super::assert_threaded_hand_out_count;
+#[test]
+fn the_hand_outs_count_on_a_thread_of_its_own_build_the_same_tables() {
+    assert_threaded_hand_out_count(&[7]);
+}
 
-    #[test]
-    fn window_1() {
-        assert_threaded_hand_out_count(1);
-    }
-
-    #[test]
-    fn window_7() {
-        assert_threaded_hand_out_count(7);
-    }
-
-    #[test]
-    fn window_33() {
-        assert_threaded_hand_out_count(33);
-    }
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_threaded_hand_out_count_matrix() {
+    assert_threaded_hand_out_count(&[1, 7, 33]);
 }
 
 /// [`windowed_streaming`] with the hand-out's count thread joined before the
@@ -1339,7 +1357,7 @@ fn the_windowed_build_of_a_real_block_is_the_whole_run_build_every_time() {
 /// without dropping the streamed ops (the dropping builds through the split),
 /// on programs with keccak calls, narrow and odd-offset loads and stores; and
 /// so does each part alone.
-fn assert_lean_walk_builds_the_whole_run_tables(name: &str) {
+fn assert_lean_walk_builds_the_whole_run_tables(name: &str, windows: &[usize]) {
     let max_rows = MaxRowsConfig::small();
     let only = |f: fn(&mut WalkLean)| {
         let mut lean = WalkLean::NONE;
@@ -1353,7 +1371,7 @@ fn assert_lean_walk_builds_the_whole_run_tables(name: &str) {
     ];
     let (program, logs) = run(name);
     let reference = whole(&program, &logs, &max_rows);
-    for window in [1, 7, 32, 33, 1000, logs.len()] {
+    for window in windows.iter().copied().chain([logs.len()]) {
         let mut settings = vec![WalkLean::NONE, WalkLean::ALL];
         if window == 33 && name.starts_with("test_") {
             settings.extend(parts);
@@ -1377,13 +1395,21 @@ fn assert_lean_walk_builds_the_whole_run_tables(name: &str) {
     }
 }
 
-mod the_lean_walk_builds_the_whole_run_tables {
+#[test]
+fn the_lean_walk_builds_the_whole_run_tables() {
+    assert_lean_walk_builds_the_whole_run_tables("test_memw_split_ts", &[33]);
+}
+
+mod nightly_the_lean_walk_builds_the_whole_run_tables {
     macro_rules! cases {
         ($($name:ident),+ $(,)?) => {
             $(
                 #[test]
+                #[ignore = "nightly trace-builder equivalence matrix"]
                 fn $name() {
-                    super::assert_lean_walk_builds_the_whole_run_tables(stringify!($name));
+                    super::assert_lean_walk_builds_the_whole_run_tables(
+                        stringify!($name), &[1, 7, 32, 33, 1000],
+                    );
                 }
             )+
         };

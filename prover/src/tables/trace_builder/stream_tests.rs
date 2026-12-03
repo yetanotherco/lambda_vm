@@ -347,14 +347,14 @@ fn regen_ranges(t: &Traces) -> [std::ops::Range<usize>; 2] {
 /// handed on, word for word and packed byte for byte, for every table of the
 /// two families, in every windowed configuration; a streamed chunk's slot
 /// stays a slot; a family is taken once; nothing is kept unless asked.
-fn assert_kept_lists_rebuild_finish_tables(window: usize, max_rows: &MaxRowsConfig) {
+fn assert_kept_lists_rebuild_finish_tables(
+    window: usize,
+    max_rows: &MaxRowsConfig,
+    programs: &[&str],
+) {
     use super::RegenFamily;
     let mut rebuilt = [0usize; 2];
-    for name in [
-        "test_keccak_multi",
-        "all_instructions_64",
-        "test_ecsm_multi",
-    ] {
+    for &name in programs {
         let (program, logs) = run(name);
         for (config, configure) in &configs() {
             let what = format!("{name} window {window} {config}");
@@ -414,54 +414,99 @@ fn assert_kept_lists_rebuild_finish_tables(window: usize, max_rows: &MaxRowsConf
     );
 }
 
-mod the_kept_lists_build_the_finishs_keccak_rnd_and_lt_tables_again {
-    use super::*;
+#[test]
+fn the_finish_streams_the_kept_keccak_and_lt_lists() {
+    assert_kept_lists_rebuild_finish_tables(
+        7,
+        &MaxRowsConfig::small(),
+        &["test_keccak_multi", "all_instructions_64"],
+    );
+}
 
-    #[test]
-    fn small_window_7() {
-        assert_kept_lists_rebuild_finish_tables(7, &MaxRowsConfig::small());
-    }
-
-    #[test]
-    fn small_window_1000() {
-        assert_kept_lists_rebuild_finish_tables(1000, &MaxRowsConfig::small());
-    }
-
-    #[test]
-    fn uniform_window_7() {
-        assert_kept_lists_rebuild_finish_tables(7, &MaxRowsConfig::uniform(4));
-    }
-
-    #[test]
-    fn uniform_window_1000() {
-        assert_kept_lists_rebuild_finish_tables(1000, &MaxRowsConfig::uniform(4));
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_kept_finish_lists_matrix() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        for window in [7, 1000] {
+            assert_kept_lists_rebuild_finish_tables(
+                window,
+                &cap,
+                &[
+                    "test_keccak_multi",
+                    "all_instructions_64",
+                    "test_ecsm_multi",
+                ],
+            );
+        }
     }
 }
 
-// Nextest schedules each fixture as its own process.
+// The full guest/row-cap/window matrix stays available for nightly runs.
 macro_rules! stream_cases {
     ($check:ident; $($program:ident),+ $(,)?) => {
         mod $check {
-            $(
-                mod $program {
+            mod nightly_matrix {
+                $(
                     #[test]
-                    fn window_7() {
-                        super::super::$check(stringify!($program), 7);
+                    #[ignore = "nightly trace-builder equivalence matrix"]
+                    fn $program() {
+                        for window in [7, 1000] {
+                            super::super::$check(stringify!($program), window);
+                        }
                     }
-
-                    #[test]
-                    fn window_1000() {
-                        super::super::$check(stringify!($program), 1000);
-                    }
-                }
-            )+
+                )+
+            }
         }
     };
 }
 
+const WAVE_BUDGETS: &[(bool, usize, Option<usize>)] = &[
+    (false, 1, None),
+    (false, 2 << 30, None),
+    (false, usize::MAX, None),
+];
+
+const SMOKE_BUDGETS: &[(bool, usize, Option<usize>)] =
+    &[(false, 1, None), (true, usize::MAX, Some(1))];
+
+#[test]
+fn the_finish_streams_the_small_keccak_guest_in_waves_and_sliding() {
+    the_stream_is_the_finish_under(
+        &MaxRowsConfig::uniform(4),
+        "test_keccak_multi",
+        &[7],
+        &configs(),
+        SMOKE_BUDGETS,
+    );
+}
+
+#[test]
+fn the_finish_streams_the_small_word_memory_guest() {
+    the_stream_is_the_finish_under(
+        &MaxRowsConfig::small(),
+        "fused_mem_cases",
+        &[7],
+        &word_configs(),
+        SMOKE_BUDGETS,
+    );
+}
+
+#[test]
+fn the_finish_streams_each_table_order_and_counts_lookups() {
+    the_row_lookups_counted_on_the_pool_build_the_same_tables("all_instructions_64", 7);
+    the_sliding_stream_hands_keccak_rnd_on_first("test_keccak_multi", 7);
+    with_bitwise_from_tables_the_stream_is_the_monolithic_finish("test_keccak_multi", 7);
+}
+
 /// Checks every builder configuration at the small row caps and all budgets.
 fn the_stream_is_the_monolithic_finish_in_air_order_small_rows(name: &str, window: usize) {
-    the_stream_is_the_finish_under(&MaxRowsConfig::small(), name, &[window], &configs());
+    the_stream_is_the_finish_under(
+        &MaxRowsConfig::small(),
+        name,
+        &[window],
+        &configs(),
+        WAVE_BUDGETS,
+    );
 }
 
 stream_cases!(the_stream_is_the_monolithic_finish_in_air_order_small_rows;
@@ -476,7 +521,13 @@ stream_cases!(the_stream_is_the_monolithic_finish_in_air_order_small_rows;
 
 /// The same checks at a uniform four-row cap.
 fn the_stream_is_the_monolithic_finish_in_air_order_four_rows(name: &str, window: usize) {
-    the_stream_is_the_finish_under(&MaxRowsConfig::uniform(4), name, &[window], &configs());
+    the_stream_is_the_finish_under(
+        &MaxRowsConfig::uniform(4),
+        name,
+        &[window],
+        &configs(),
+        WAVE_BUDGETS,
+    );
 }
 
 stream_cases!(the_stream_is_the_monolithic_finish_in_air_order_four_rows;
@@ -495,6 +546,7 @@ fn the_stream_is_the_finish_under(
     name: &str,
     windows: &[usize],
     configs: &[(&'static str, Configure)],
+    budgets: &[(bool, usize, Option<usize>)],
 ) {
     let (program, logs) = run(name);
     for &window in windows {
@@ -502,10 +554,13 @@ fn the_stream_is_the_finish_under(
             let (builder, last) = pushed(&program, &logs, max_rows, window, configure.as_ref());
             let whole = builder.finish(last).expect("the monolithic finish");
             let want = air_order(&whole);
-            for budget in [1usize, 2 << 30, usize::MAX] {
-                let what = format!("{name} window {window} {config} budget {budget}");
-                let (builder, last) = pushed(&program, &logs, max_rows, window, configure.as_ref());
-                let (header, got, _) = streamed(builder, last, budget);
+            for &(slide, budget, build) in budgets {
+                let what = format!("{name} window {window} {config} slide {slide} budget {budget}");
+                let (builder, last) = pushed(&program, &logs, max_rows, window, &|b| {
+                    let b = configure(b);
+                    if slide { b.slide_rest() } else { b }
+                });
+                let (header, got, _) = streamed_capped(builder, last, budget, build);
                 assert_eq!(
                     format!("{:?}", header.table_counts),
                     format!("{:?}", whole.table_counts()),
@@ -566,7 +621,13 @@ fn word_configs() -> Vec<(&'static str, Configure)> {
 fn under_the_word_format_the_stream_is_the_monolithic_finish(name: &str, window: usize) {
     // The ECREC forgery switch stays off while this fixture runs.
     let _ecrec = (name == "test_ecrec").then(crate::tables::trace_builder::ecrec_forge_free);
-    the_stream_is_the_finish_under(&MaxRowsConfig::small(), name, &[window], &word_configs());
+    the_stream_is_the_finish_under(
+        &MaxRowsConfig::small(),
+        name,
+        &[window],
+        &word_configs(),
+        WAVE_BUDGETS,
+    );
 }
 
 stream_cases!(under_the_word_format_the_stream_is_the_monolithic_finish;
@@ -2237,6 +2298,22 @@ fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<
         .expect("before any window")
 }
 
+#[test]
+fn the_finish_streams_exact_and_late_table_heights() {
+    nightly_every_unit_states_its_tables_height::assert_stated_heights(
+        MaxRowsConfig::small(),
+        "all_instructions_64",
+        false,
+        &[7],
+    );
+    nightly_every_unit_states_its_tables_height::assert_stated_heights(
+        MaxRowsConfig::uniform(4),
+        "fused_mem_cases",
+        true,
+        &[7],
+    );
+}
+
 /// ★ Before any table is built the streamed finish states every unit's rows
 /// (what the early statement reads): each table it states exactly is built at
 /// exactly those rows, and each table of a family it states late (one whose
@@ -2244,7 +2321,7 @@ fn block_like(b: WindowedTraceBuilder<'_>, words: bool) -> WindowedTraceBuilder<
 /// after it is built and before it is handed on. Every stream configuration,
 /// the word format's and the block's, both row configurations, windows of 7
 /// and 1000 cycles, in waves and sliding. A miss names its family.
-mod every_unit_states_its_tables_height {
+mod nightly_every_unit_states_its_tables_height {
     use super::*;
 
     macro_rules! guest {
@@ -2253,13 +2330,15 @@ mod every_unit_states_its_tables_height {
                 use super::*;
 
                 #[test]
+                #[ignore = "nightly trace-builder equivalence matrix"]
                 fn small() {
-                    assert_stated_heights(MaxRowsConfig::small(), $name, $words);
+                    assert_stated_heights(MaxRowsConfig::small(), $name, $words, &[7, 1000]);
                 }
 
                 #[test]
+                #[ignore = "nightly trace-builder equivalence matrix"]
                 fn uniform_4() {
-                    assert_stated_heights(MaxRowsConfig::uniform(4), $name, $words);
+                    assert_stated_heights(MaxRowsConfig::uniform(4), $name, $words, &[7, 1000]);
                 }
             }
         };
@@ -2280,9 +2359,14 @@ mod every_unit_states_its_tables_height {
     guest!(test_keccak256, "test_keccak256", true);
     guest!(test_ecrec, "test_ecrec", true);
 
-    fn assert_stated_heights(max_rows: MaxRowsConfig, name: &str, words: bool) {
+    pub(super) fn assert_stated_heights(
+        max_rows: MaxRowsConfig,
+        name: &str,
+        words: bool,
+        windows: &[usize],
+    ) {
         let _ecrec = (name == "test_ecrec").then(crate::tables::trace_builder::ecrec_forge_free);
-        let ([exact, late], misses) = states_its_height_for(&max_rows, name, words);
+        let ([exact, late], misses) = states_its_height_for(&max_rows, name, words, windows);
         println!("ROWS STATED: {exact} tables exact, {late} late");
         assert!(exact + late > 0, "table heights were checked");
         if name == "all_instructions_64" {
@@ -2304,13 +2388,14 @@ fn states_its_height_for(
     max_rows: &MaxRowsConfig,
     name: &str,
     words: bool,
+    windows: &[usize],
 ) -> ([usize; 2], Vec<String>) {
     use super::{RowsNote, UnitRows};
     let (program, logs) = run(name);
     let configs = if words { word_configs() } else { configs() };
     let mut checked = [0usize; 2];
     let mut misses = Vec::new();
-    for window in [7, 1000] {
+    for &window in windows {
         for slide in [false, true] {
             let block: Configure = Box::new(move |b| block_like(b, words));
             let late: Configure = Box::new(move |b| block_like(b, words).late_rows_first());

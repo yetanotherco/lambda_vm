@@ -223,10 +223,13 @@ const PROGRAMS: [&str; 14] = [
 /// ★ Walked from their entries, at every window length (one cycle, less than a
 /// chunk, exactly a chunk, not a divisor of it, longer than the run), with the
 /// handed-out ops kept or dropped, the windows build the whole-run tables.
-fn assert_windows_walked_from_their_entries(windows: impl Fn(usize) -> [usize; 2]) {
+fn assert_windows_walked_from_their_entries(
+    programs: &[&str],
+    windows: impl Fn(usize) -> Vec<usize>,
+) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
         for window in windows(logs.len()) {
@@ -240,23 +243,15 @@ fn assert_windows_walked_from_their_entries(windows: impl Fn(usize) -> [usize; 2
     }
 }
 
-mod windows_walked_from_their_entries_build_the_whole_run_tables {
-    use super::assert_windows_walked_from_their_entries;
+#[test]
+fn windows_walked_from_their_entries_build_the_whole_run_tables() {
+    assert_windows_walked_from_their_entries(&["all_instructions_64"], |_| vec![7, 33]);
+}
 
-    #[test]
-    fn short_windows() {
-        assert_windows_walked_from_their_entries(|_| [1, 7]);
-    }
-
-    #[test]
-    fn medium_windows() {
-        assert_windows_walked_from_their_entries(|_| [32, 33]);
-    }
-
-    #[test]
-    fn long_windows() {
-        assert_windows_walked_from_their_entries(|len| [1000, len]);
-    }
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_entries_window_matrix() {
+    assert_windows_walked_from_their_entries(&PROGRAMS, |len| vec![1, 7, 32, 33, 1000, len]);
 }
 
 /// ★ Walked from their entries with the ECREC witnesses deferred, at every
@@ -293,10 +288,11 @@ fn windows_walked_from_their_entries_deferring_ecrec_build_the_whole_run_tables(
 /// a build that keeps its windows ignores the mode.
 fn assert_windows_walked_from_their_entries_counting_where_made(
     max_rows: &MaxRowsConfig,
-    windows: impl Fn(usize) -> [usize; 2],
+    programs: &[&str],
+    windows: impl Fn(usize) -> Vec<usize>,
 ) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, max_rows);
         for window in windows(logs.len()) {
@@ -317,39 +313,24 @@ fn assert_windows_walked_from_their_entries_counting_where_made(
     }
 }
 
-mod windows_walked_from_their_entries_counting_where_made_build_the_whole_run_tables {
-    use super::*;
-
-    #[test]
-    fn small_tables_short_windows() {
+#[test]
+fn windows_counted_where_made_build_the_whole_run_tables() {
+    for max_rows in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
         assert_windows_walked_from_their_entries_counting_where_made(
-            &MaxRowsConfig::small(),
-            |_| [1, 7],
+            &max_rows,
+            &["all_instructions_64"],
+            |_| vec![7],
         );
     }
+}
 
-    #[test]
-    fn small_tables_long_windows() {
-        assert_windows_walked_from_their_entries_counting_where_made(
-            &MaxRowsConfig::small(),
-            |len| [33, len],
-        );
-    }
-
-    #[test]
-    fn uniform_tables_short_windows() {
-        assert_windows_walked_from_their_entries_counting_where_made(
-            &MaxRowsConfig::uniform(4),
-            |_| [1, 7],
-        );
-    }
-
-    #[test]
-    fn uniform_tables_long_windows() {
-        assert_windows_walked_from_their_entries_counting_where_made(
-            &MaxRowsConfig::uniform(4),
-            |len| [33, len],
-        );
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_entries_counted_where_made_matrix() {
+    for max_rows in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        assert_windows_walked_from_their_entries_counting_where_made(&max_rows, &PROGRAMS, |len| {
+            vec![1, 7, 33, len]
+        });
     }
 }
 
@@ -819,19 +800,33 @@ fn walked_on_threads_as(
 /// windows build the whole-run tables.
 #[test]
 fn windows_walked_on_threads_build_the_whole_run_tables() {
+    check_windows_walked_on_threads(&["test_keccak_multi"], &[7], &[1, 3]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_parallel_window_matrix() {
+    check_windows_walked_on_threads(
+        &[
+            "all_instructions_64",
+            "test_keccak_multi",
+            "test_ecsm",
+            "test_commit_split",
+            "test_copy_ecalls",
+            "test_copy_overlaps",
+        ],
+        &[1, 7, 32, 33],
+        &[1, 2, 3, 8],
+    );
+}
+
+fn check_windows_walked_on_threads(programs: &[&str], windows: &[usize], workers: &[usize]) {
     let max_rows = MaxRowsConfig::small();
-    for name in [
-        "all_instructions_64",
-        "test_keccak_multi",
-        "test_ecsm",
-        "test_commit_split",
-        "test_copy_ecalls",
-        "test_copy_overlaps",
-    ] {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
-        for window in [1, 7, 32, 33] {
-            for walkers in [1, 2, 3, 8] {
+        for &window in windows {
+            for &walkers in workers {
                 let traces = walked_on_threads(&program, &max_rows, window, walkers, None)
                     .unwrap_or_else(|e| {
                         panic!("{name}, window {window}, {walkers} walkers: {e:?}")
@@ -850,6 +845,26 @@ fn windows_walked_on_threads_build_the_whole_run_tables() {
 /// window's STORE segment is its walk's.
 #[test]
 fn fused_windows_walked_on_threads_build_the_windowed_tables() {
+    check_fused_windows_walked_on_threads(&["fused_mem_cases"], &[7], &[1, 3]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_fused_parallel_window_matrix() {
+    check_fused_windows_walked_on_threads(
+        &[
+            "fused_mem_cases",
+            "all_instructions_64",
+            "all_loadstore_32",
+            "test_keccak_multi",
+            "test_commit_split",
+        ],
+        &[7, 33],
+        &[1, 2, 3],
+    );
+}
+
+fn check_fused_windows_walked_on_threads(programs: &[&str], windows: &[usize], workers: &[usize]) {
     use crate::tables::fused_memory::MemoryFormat;
     use crate::tables::memw_aligned::MemwAlignedOrder;
     use crate::tables::register::RegisterFormat;
@@ -859,13 +874,7 @@ fn fused_windows_walked_on_threads_build_the_windowed_tables() {
             .memw_aligned_order(MemwAlignedOrder::Limbs)?
             .memory_format(MemoryFormat::Fused)
     }
-    for name in [
-        "fused_mem_cases",
-        "all_instructions_64",
-        "all_loadstore_32",
-        "test_keccak_multi",
-        "test_commit_split",
-    ] {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = {
             let mut builder =
@@ -886,8 +895,8 @@ fn fused_windows_walked_on_threads_build_the_windowed_tables() {
             "{name}: {:?}",
             reference.fused_counts()
         );
-        for window in [7, 33] {
-            for walkers in [1, 2, 3] {
+        for &window in windows {
+            for &walkers in workers {
                 for light in [0u8, 2] {
                     let traces =
                         walked_on_threads_as(&program, &max_rows, window, walkers, None, &|b| {
@@ -909,7 +918,33 @@ fn fused_windows_walked_on_threads_build_the_windowed_tables() {
 /// with the walkers routing their windows or not, the windows build the tables
 /// the single walker's windowed build makes: the same word tables, PAGE_W
 /// tables and BITWISE.
-fn word_windows_walked_on_threads_build_the_windowed_tables(window: usize) {
+#[test]
+fn word_windows_walked_on_threads_build_the_windowed_tables() {
+    check_word_windows_walked_on_threads(&["fused_mem_cases"], &[7], &[1, 3]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_word_parallel_window_matrix() {
+    check_word_windows_walked_on_threads(
+        &[
+            "fused_mem_cases",
+            "all_instructions_64",
+            "all_loadstore_32",
+            "misalign_sd",
+            "misalign_lh",
+            "test_copy_ecalls",
+            "test_copy_overlaps",
+            "test_commit_split",
+            "test_keccak256",
+            "test_ecrec",
+        ],
+        &[7, 33],
+        &[1, 2, 3],
+    );
+}
+
+fn check_word_windows_walked_on_threads(programs: &[&str], windows: &[usize], workers: &[usize]) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     use crate::tables::fused_memory::MemoryFormat;
     use crate::tables::memw_aligned::MemwAlignedOrder;
@@ -920,18 +955,7 @@ fn word_windows_walked_on_threads_build_the_windowed_tables(window: usize) {
             .memw_aligned_order(MemwAlignedOrder::Limbs)?
             .memory_format(MemoryFormat::Words)
     }
-    for name in [
-        "fused_mem_cases",
-        "all_instructions_64",
-        "all_loadstore_32",
-        "misalign_sd",
-        "misalign_lh",
-        "test_copy_ecalls",
-        "test_copy_overlaps",
-        "test_commit_split",
-        "test_keccak256",
-        "test_ecrec",
-    ] {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = {
             let mut builder =
@@ -952,32 +976,20 @@ fn word_windows_walked_on_threads_build_the_windowed_tables(window: usize) {
             "{name}: {:?}",
             reference.word_counts()
         );
-        for walkers in [1, 2, 3] {
-            for light in [0u8, 2] {
-                let traces =
-                    walked_on_threads_as(&program, &max_rows, window, walkers, None, &|b| {
-                        formats(b)?.light_walk(light)
-                    })
-                    .unwrap_or_else(|e| {
-                        panic!("{name}, window {window}, {walkers} walkers: {e:?}")
-                    });
-                same_traces(&reference, &traces);
+        for &window in windows {
+            for &walkers in workers {
+                for light in [0u8, 2] {
+                    let traces =
+                        walked_on_threads_as(&program, &max_rows, window, walkers, None, &|b| {
+                            formats(b)?.light_walk(light)
+                        })
+                        .unwrap_or_else(|e| {
+                            panic!("{name}, window {window}, {walkers} walkers: {e:?}")
+                        });
+                    same_traces(&reference, &traces);
+                }
             }
         }
-    }
-}
-
-mod word_windows_walked_on_threads {
-    use super::*;
-
-    #[test]
-    fn window_7() {
-        word_windows_walked_on_threads_build_the_windowed_tables(7);
-    }
-
-    #[test]
-    fn window_33() {
-        word_windows_walked_on_threads_build_the_windowed_tables(33);
     }
 }
 

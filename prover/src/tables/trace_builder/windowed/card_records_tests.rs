@@ -283,7 +283,7 @@ pub(super) fn held_by(
 /// row family's chunk is held unless asked.
 #[test]
 fn cpu_and_memw_r_chunks_held_as_records_are_the_runs_tables() {
-    chunks_held_as_records_are_the_runs_tables(false);
+    chunks_held_as_records_are_the_runs_tables(false, &[7]);
 }
 
 /// ★ The same with every full chunk of the row families held as its rows too
@@ -292,7 +292,7 @@ fn cpu_and_memw_r_chunks_held_as_records_are_the_runs_tables() {
 /// load or a store, 152 a MEMW op, 24 a shift.
 #[test]
 fn row_family_chunks_held_as_records_are_the_runs_tables() {
-    chunks_held_as_records_are_the_runs_tables(true);
+    chunks_held_as_records_are_the_runs_tables(true, &[7]);
 }
 
 /// ★ The in-row register format: every full CPU chunk handed out as its logs
@@ -304,6 +304,18 @@ fn row_family_chunks_held_as_records_are_the_runs_tables() {
 /// is never held.
 #[test]
 fn in_row_cpu_chunks_held_as_records_are_the_runs_tables() {
+    check_in_row_cpu_records(&[7]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_host_card_records_matrix() {
+    chunks_held_as_records_are_the_runs_tables(false, &[1, 7, 32, 33]);
+    chunks_held_as_records_are_the_runs_tables(true, &[1, 7, 32, 33]);
+    check_in_row_cpu_records(&[1, 7, 32, 33]);
+}
+
+fn check_in_row_cpu_records(windows: &[usize]) {
     let max_rows = MaxRowsConfig::small();
     let mut walks = vec![Walk::Own];
     #[cfg(feature = "parallel")]
@@ -316,7 +328,7 @@ fn in_row_cpu_chunks_held_as_records_are_the_runs_tables() {
         "keep_alive_regs",
     ] {
         let (program, logs) = run(name);
-        for window in [1, 7, 32, 33] {
+        for &window in windows {
             let reference = in_row_windowed(&program, &logs, &max_rows, window);
             for &walk in &walks {
                 let what = format!("{name}, window {window}, {walk:?}");
@@ -380,7 +392,7 @@ pub(super) fn in_row_windowed(
     traces
 }
 
-fn chunks_held_as_records_are_the_runs_tables(rows: bool) {
+fn chunks_held_as_records_are_the_runs_tables(rows: bool, windows: &[usize]) {
     let (max_rows, more) = if rows {
         (rows_max(), &["all_loadstore_32", "test_blake3"][..])
     } else {
@@ -399,7 +411,7 @@ fn chunks_held_as_records_are_the_runs_tables(rows: bool) {
     for &name in names.iter().chain(more) {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
-        for window in [1, 7, 32, 33] {
+        for &window in windows {
             for &walk in &walks {
                 let what = format!("{name}, window {window}, {walk:?}");
                 let (traces, records, stamps) =

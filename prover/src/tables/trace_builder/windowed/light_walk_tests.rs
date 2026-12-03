@@ -309,17 +309,20 @@ mod the_light_walk_emits_today_s_lists {
     use super::*;
 
     #[test]
-    fn asm_in_row_limbs() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_in_row_limbs() {
         assert_light_asm_walk(MemwAlignedOrder::Limbs, RegisterFormat::InRow);
     }
 
     #[test]
-    fn asm_in_row_lt() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_in_row_lt() {
         assert_light_asm_walk(MemwAlignedOrder::Lt, RegisterFormat::InRow);
     }
 
     #[test]
-    fn asm_tokens_limbs() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_asm_tokens_limbs() {
         assert_light_asm_walk(MemwAlignedOrder::Limbs, RegisterFormat::Tokens32);
     }
 }
@@ -671,12 +674,16 @@ pub(super) fn built_with_memory(
 /// three, under both register formats, hands its chunks out in today's order
 /// and builds today's tables, row for row: CPU's side records, MEMW_A, LOAD,
 /// BITWISE, DECODE, LT and the routed tables among them.
-fn assert_light_walk_builds_the_same_tables(format: RegisterFormat, window: usize) {
+fn assert_light_walk_builds_the_same_tables(
+    format: RegisterFormat,
+    window: usize,
+    programs: &[&str],
+) {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
     let mut chunks = 0usize;
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, _) = run(name);
         let none = crate::tables::trace_builder::WalkCuts::default();
         let (want, want_order) = built(&program, &max_rows, window, 2, (0, none), format);
@@ -691,31 +698,22 @@ fn assert_light_walk_builds_the_same_tables(format: RegisterFormat, window: usiz
     assert!(chunks > 0, "no chunk handed out");
 }
 
-macro_rules! table_cases {
-    ($test:ident, $format:ident) => {
-        mod $test {
-            use super::*;
-
-            #[test]
-            fn window_7() {
-                assert_light_walk_builds_the_same_tables(RegisterFormat::$format, 7);
-            }
-
-            #[test]
-            fn window_33() {
-                assert_light_walk_builds_the_same_tables(RegisterFormat::$format, 33);
-            }
-
-            #[test]
-            fn window_4096() {
-                assert_light_walk_builds_the_same_tables(RegisterFormat::$format, 4096);
-            }
-        }
-    };
+#[test]
+fn the_light_walk_builds_the_same_tables_in_each_register_format() {
+    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
+        assert_light_walk_builds_the_same_tables(format, 7, &["all_instructions_64"]);
+    }
 }
 
-table_cases!(the_light_walk_builds_the_same_in_row_tables, InRow);
-table_cases!(the_light_walk_builds_the_same_token_tables, Tokens32);
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_light_walk_table_matrix() {
+    for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
+        for window in [7, 33, 4096] {
+            assert_light_walk_builds_the_same_tables(format, window, &PROGRAMS);
+        }
+    }
+}
 
 /// The level refuses what it does not take, and only before the first window.
 #[test]

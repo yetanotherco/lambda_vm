@@ -546,7 +546,38 @@ fn a_file_with_several_leaves_refuses_every_stop_but_the_default() {
     );
 }
 
+/// Nextest starts a process for each test. Keep the base, leaves and join
+/// caches alive across the checks for this shape.
 #[test]
+fn two_leaf_fixture_checks_bindings_and_files() {
+    a_junk_body_is_refused_before_any_program_is_derived();
+    the_join_refuses_a_tamper_in_every_lane_of_the_state();
+    the_join_refuses_a_leaf_of_another_proof_of_the_same_block();
+    the_join_refuses_a_leaf_of_another_block();
+    the_join_refuses_a_root_changed_in_another_leafs_group();
+    the_join_refuses_an_altered_share_and_an_altered_output();
+    the_join_refuses_no_carrier_and_two_carriers();
+    the_join_refuses_leaf_proofs_in_another_order();
+    the_join_refuses_todays_closed_level_1_as_a_leaf();
+    a_group_proved_in_no_leaf_is_refused_at_the_public_entry();
+    a_group_proved_in_two_leaves_is_refused_at_the_public_entry();
+    a_file_is_refused_under_any_other_map();
+    a_card_check_that_accepts_never_checks_a_file_the_host_refuses();
+    a_weakened_leaf_program_from_a_worker_is_refused_before_publication();
+    a_forged_leaf_is_refused_by_its_columns_digest_alone();
+    each_leafs_points_are_its_own();
+    every_leaf_and_the_join_are_bound_to_their_own_statement();
+    a_range_plan_labels_each_group_by_its_leaf_and_place_in_it();
+    each_leaf_refuses_groups_committed_under_another_label();
+    a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check();
+    the_join_refuses_leaves_over_bases_of_other_labels();
+    a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other();
+    a_malformed_leaf_proof_is_an_error_not_a_panic();
+    a_join_with_either_format_pin_changed_is_refused();
+    a_join_derived_with_the_greedy_lean_tail_is_refused();
+    a_malformed_file_is_an_error_at_the_cluster_entry();
+}
+
 fn a_junk_body_is_refused_before_any_program_is_derived() {
     let f = fixture();
     let derived = || DERIVATIONS.with(std::cell::Cell::get);
@@ -594,7 +625,6 @@ fn an_altered_or_truncated_map_is_an_error_before_any_decode() {
     );
 }
 
-#[test]
 fn the_join_refuses_a_tamper_in_every_lane_of_the_state() {
     let f = fixture();
     let layout = f.plan.child_layout();
@@ -619,7 +649,6 @@ fn other_proof() -> &'static RangeBlock {
     })
 }
 
-#[test]
 fn the_join_refuses_a_leaf_of_another_proof_of_the_same_block() {
     let f = fixture();
     let (elf, base, _) = other_proof();
@@ -647,7 +676,6 @@ fn the_join_refuses_a_leaf_of_another_proof_of_the_same_block() {
     refused_binding(&layout, &[f.words[0].clone(), foreign], "state");
 }
 
-#[test]
 fn the_join_refuses_a_leaf_of_another_block() {
     let f = fixture();
     let (elf, base, map) = fixture_block("test_commit_4", &[0x11]);
@@ -682,7 +710,6 @@ fn the_join_refuses_a_leaf_of_another_block() {
     refused_binding(&layout, &isolated, "id");
 }
 
-#[test]
 fn the_join_refuses_a_root_changed_in_another_leafs_group() {
     let f = fixture();
     let (_, other, _) = other_proof();
@@ -716,7 +743,6 @@ fn the_join_refuses_a_root_changed_in_another_leafs_group() {
     refused_binding(&f.plan.child_layout(), &mixed, "state");
 }
 
-#[test]
 fn the_join_refuses_an_altered_share_and_an_altered_output() {
     let f = fixture();
     let layout = f.plan.child_layout();
@@ -727,7 +753,6 @@ fn the_join_refuses_an_altered_share_and_an_altered_output() {
     }
 }
 
-#[test]
 fn the_join_refuses_no_carrier_and_two_carriers() {
     let f = fixture();
     let layout = f.plan.child_layout();
@@ -771,7 +796,6 @@ fn run_join(
         .map_err(|e| format!("{e:?}"))
 }
 
-#[test]
 fn the_join_refuses_leaf_proofs_in_another_order() {
     let f = fixture();
     let [a, b] = leaves();
@@ -786,7 +810,6 @@ fn the_join_refuses_leaf_proofs_in_another_order() {
     );
 }
 
-#[test]
 fn the_join_refuses_todays_closed_level_1_as_a_leaf() {
     let f = fixture();
     // Today's closed program, over a range base: its groups under the map's
@@ -898,12 +921,10 @@ fn refuse_coverage(duplicate: bool) {
     );
 }
 
-#[test]
 fn a_group_proved_in_no_leaf_is_refused_at_the_public_entry() {
     refuse_coverage(false);
 }
 
-#[test]
 fn a_group_proved_in_two_leaves_is_refused_at_the_public_entry() {
     refuse_coverage(true);
 }
@@ -942,7 +963,6 @@ fn join_file() -> Vec<u8> {
     .unwrap()
 }
 
-#[test]
 fn a_file_is_refused_under_any_other_map() {
     let f = fixture();
     let proof = join_proof();
@@ -990,7 +1010,6 @@ fn join_file_with_a_flipped_proof_byte() -> Vec<u8> {
 /// public verifier's own reason.
 ///
 /// Mutation: the host's check skipped once the card's accepts.
-#[test]
 fn a_card_check_that_accepts_never_checks_a_file_the_host_refuses() {
     let f = fixture();
     let file = join_file();
@@ -1020,7 +1039,6 @@ fn two_leaf_card_artifacts_match_host() {
 
 /// The worker's leaf (leaf 0: the first range's groups, none with a
 /// prepared stack) proved as a program with its openings unchecked.
-#[test]
 fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     let f = fixture();
     let arena = block_leaf_arena(&f.plan, &f.base, 0).unwrap();
@@ -1062,6 +1080,14 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
     );
 }
 
+/// Nextest starts a process for each test. Keep the base, leaves and join
+/// caches alive across the checks for this shape.
+#[test]
+fn three_leaf_fixture_checks_digests_and_points() {
+    each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_its_digest();
+    three_leaves_refuse_a_tamper_in_the_last();
+}
+
 /// ★ Each leaf of three in turn proved as its program with one assertion
 /// weakened ([`levels::forged_for_test`]: the shape unchanged, so the same
 /// identity under the same bound statement), beside the two honest leaves:
@@ -1071,7 +1097,6 @@ fn a_weakened_leaf_program_from_a_worker_is_refused_before_publication() {
 /// program, at every leaf index; the join binds none. (The label faults,
 /// another program of the same shape too, are the two-leaf
 /// `a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check`.)
-#[test]
 fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_its_digest() {
     let (elf, base, map) = three_leaf_block(0x11);
     let map = map.clone().unwrap();
@@ -1447,7 +1472,6 @@ fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
 /// and only leaf 1's columns digest refuses the file. With that one
 /// comparison left out ([`SKIP_LEAF_CHECK`]) the file is ACCEPTED: the
 /// comparison is load-bearing.
-#[test]
 fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
     let f = fixture();
     let bounds = cluster_bounds(&f.plan).unwrap();
@@ -1484,7 +1508,6 @@ fn a_forged_leaf_is_refused_by_its_columns_digest_alone() {
 
 /// Each leaf's points are read as that leaf's: swapped between leaves, one
 /// short, or one coordinate moved, the file is refused.
-#[test]
 fn each_leafs_points_are_its_own() {
     use crate::tables::types::FEE;
     let f = fixture();
@@ -1531,7 +1554,6 @@ fn each_leafs_points_are_its_own() {
 /// The two bound statements: one a leaf, one for the join, each another
 /// under another map or index; the derived leaves carry their own and the
 /// join its own.
-#[test]
 fn every_leaf_and_the_join_are_bound_to_their_own_statement() {
     let f = fixture();
     let bounds = cluster_bounds(&f.plan).unwrap();
@@ -1554,7 +1576,6 @@ fn every_leaf_and_the_join_are_bound_to_their_own_statement() {
 /// its index among that leaf's groups. One leaf's labels are its group
 /// indices; a plan with no range map labels every group by its index,
 /// whatever partition cuts its leaves. No two groups of a map share a label.
-#[test]
 fn a_range_plan_labels_each_group_by_its_leaf_and_place_in_it() {
     use stark::multilinear_block::group_label;
     let label = |leaf, local| group_label(leaf, local).unwrap();
@@ -1664,7 +1685,6 @@ fn run_leaf(
 /// label, are refused by both leaves. Controls: the honest base runs in both,
 /// and each mislabelled base runs in every leaf of the programs of its own
 /// labels, so the labels alone refuse it.
-#[test]
 fn each_leaf_refuses_groups_committed_under_another_label() {
     let f = fixture();
     for leaf in 0..2 {
@@ -1694,7 +1714,6 @@ fn each_leaf_refuses_groups_committed_under_another_label() {
 /// a prover's own labels; with two mislabelled leaves the other leaf's own
 /// comparison refuses. Every fault, and the coordinator's shipment check
 /// refuses each the same way.
-#[test]
 fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
     let f = fixture();
     let bounds = cluster_bounds(&f.plan).unwrap();
@@ -1760,7 +1779,6 @@ fn a_file_whose_groups_carry_other_labels_is_refused_by_the_host_check() {
 /// leaf over the mislabelled base beside a leaf over the honest base is
 /// refused by that binding alone; two leaves over the same mislabelled base
 /// pass every binding (the host check refuses their file, above).
-#[test]
 fn the_join_refuses_leaves_over_bases_of_other_labels() {
     let f = fixture();
     let layout = f.plan.child_layout();
@@ -1794,7 +1812,6 @@ fn the_join_refuses_leaves_over_bases_of_other_labels() {
 /// range file verifies) and refuse the place-labelled one at leaf 1, whose
 /// labels differ from its places. Their files are told apart by version
 /// (`range_and_default_readers_refuse_other_versions_before_derivation`).
-#[test]
 fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other() {
     let f = fixture();
     let format = range_block_format().unwrap();
@@ -1834,7 +1851,6 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
     );
 }
 
-#[test]
 fn a_malformed_leaf_proof_is_an_error_not_a_panic() {
     let f = fixture();
     let [_, (child, proof)] = leaves();
@@ -2646,7 +2662,6 @@ fn the_range_format_moves_only_memory_and_rounds() {
     assert_eq!(format!("{old:?}"), format!("{new:?}"));
 }
 
-#[test]
 fn a_join_with_either_format_pin_changed_is_refused() {
     let f = fixture();
     let old = replica_block_format().unwrap();
@@ -2686,7 +2701,6 @@ fn a_join_with_either_format_pin_changed_is_refused() {
 /// The range path cuts its lean tables with the folded tail, in the leaves
 /// and in the join. Programs derived with the greedy cut in either place
 /// have other shapes, and the join's proof does not verify against them.
-#[test]
 fn a_join_derived_with_the_greedy_lean_tail_is_refused() {
     let f = fixture();
     let proof = join_proof();
@@ -2760,7 +2774,6 @@ fn three_leaf_block(input: u8) -> &'static RangeBlock {
     })
 }
 
-#[test]
 fn three_leaves_refuse_a_tamper_in_the_last() {
     let (elf, base, map) = three_leaf_block(0x11);
     let map = map.clone().unwrap();
@@ -2839,7 +2852,6 @@ fn eight_leaves_are_accepted() {
     assert!(verify_cluster_vm_file(elf, base.statement(), &altered).is_err());
 }
 
-#[test]
 fn a_malformed_file_is_an_error_at_the_cluster_entry() {
     let f = fixture();
     let verify = |file: &[u8]| verify_cluster_vm_file(&f.elf, f.base.statement(), file);

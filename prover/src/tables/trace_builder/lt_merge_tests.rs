@@ -336,14 +336,16 @@ fn lt_tuples(t: &Traces) -> BTreeMap<(u64, u64, bool, bool), u64> {
 /// table but LT's and BITWISE is the same word for word, the counts and what
 /// the statement reads are the same, LT's tuples with their μ summed are the
 /// same, and LT's tables do change somewhere (the test sees the knob).
-fn assert_lt_merge_changes_only_lt_and_bitwise(window: usize, max_rows: &MaxRowsConfig) {
+fn check_lt_merge(window: usize, max_rows: &MaxRowsConfig) {
     let mut changed = 0usize;
+    let mut failed = Vec::new();
+    let mut caught = 0usize;
     for name in PROGRAMS {
         let (program, logs) = run(name);
         for (config, today, merge) in &configs() {
             let what = format!("{name} window {window} {config}");
             let a = windowed(&program, &logs, max_rows, window, today.as_ref());
-            let b = windowed(&program, &logs, max_rows, window, merge.as_ref());
+            let mut b = windowed(&program, &logs, max_rows, window, merge.as_ref());
             let split = |t| {
                 contents_without_bitwise(t)
                     .into_iter()
@@ -359,49 +361,7 @@ fn assert_lt_merge_changes_only_lt_and_bitwise(window: usize, max_rows: &MaxRows
                 assert_eq!(la, lb, "{what}: nothing merges with LT concatenated");
             }
             changed += usize::from(la != lb);
-        }
-    }
-    assert!(changed > 0, "the merge changed no LT table");
-}
-
-mod lt_merge_changes_only_lt_and_bitwise {
-    use super::*;
-
-    #[test]
-    fn small_window_7() {
-        assert_lt_merge_changes_only_lt_and_bitwise(7, &MaxRowsConfig::small());
-    }
-
-    #[test]
-    fn small_window_1000() {
-        assert_lt_merge_changes_only_lt_and_bitwise(1000, &MaxRowsConfig::small());
-    }
-
-    #[test]
-    fn uniform_window_7() {
-        assert_lt_merge_changes_only_lt_and_bitwise(7, &MaxRowsConfig::uniform(4));
-    }
-
-    #[test]
-    fn uniform_window_1000() {
-        assert_lt_merge_changes_only_lt_and_bitwise(1000, &MaxRowsConfig::uniform(4));
-    }
-}
-
-/// ★ Every inner bus balances on the merged builds (the μ bound's lookups
-/// counted from the rows the tables were laid out from), and counting the
-/// map's rows under merged tables (`lt_merge_count_fault`, the mutant)
-/// leaves tuples on the μ bound's bus, and on no other, in some build: the
-/// count is load-bearing.
-fn assert_lt_merge_checks_the_inner_buses(window: usize, max_rows: &MaxRowsConfig) {
-    let mut failed = Vec::new();
-    let mut caught = 0usize;
-    for name in PROGRAMS {
-        let (program, logs) = run(name);
-        for (config, _, merge) in &configs() {
-            let what = format!("{name} window {window} {config}");
-            let mut t = windowed(&program, &logs, max_rows, window, merge.as_ref());
-            let left = unbalanced(&program, &mut t);
+            let left = unbalanced(&program, &mut b);
             if !left.is_empty() {
                 failed.push(format!("{what}: {}", named(&left)));
             }
@@ -418,6 +378,7 @@ fn assert_lt_merge_checks_the_inner_buses(window: usize, max_rows: &MaxRowsConfi
             caught += usize::from(!left.is_empty());
         }
     }
+    assert!(changed > 0, "the merge changed no LT table");
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(
         caught > 0,
@@ -425,27 +386,18 @@ fn assert_lt_merge_checks_the_inner_buses(window: usize, max_rows: &MaxRowsConfi
     );
 }
 
-mod lt_merge_checks_the_inner_buses {
-    use super::*;
-
-    #[test]
-    fn small_window_7() {
-        assert_lt_merge_checks_the_inner_buses(7, &MaxRowsConfig::small());
+#[test]
+fn lt_merge_preserves_tables_and_checks_the_inner_buses() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        check_lt_merge(7, &cap);
     }
+}
 
-    #[test]
-    fn small_window_1000() {
-        assert_lt_merge_checks_the_inner_buses(1000, &MaxRowsConfig::small());
-    }
-
-    #[test]
-    fn uniform_window_7() {
-        assert_lt_merge_checks_the_inner_buses(7, &MaxRowsConfig::uniform(4));
-    }
-
-    #[test]
-    fn uniform_window_1000() {
-        assert_lt_merge_checks_the_inner_buses(1000, &MaxRowsConfig::uniform(4));
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_lt_merge_long_windows() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        check_lt_merge(1000, &cap);
     }
 }
 

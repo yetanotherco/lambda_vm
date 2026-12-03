@@ -877,6 +877,15 @@ fn assert_word_record_mode_matches_windowed_tables(programs: &[&str]) {
     }
 }
 
+#[test]
+fn word_record_mode_matches_windowed_tables_on_memory_and_copy() {
+    assert_word_record_mode_matches_windowed_tables(&[
+        "fused_mem_cases",
+        "cross_4gib",
+        "test_copy_ecalls",
+    ]);
+}
+
 mod word_record_mode_matches_windowed_tables {
     use super::*;
 
@@ -897,12 +906,14 @@ mod word_record_mode_matches_windowed_tables {
     ];
 
     #[test]
-    fn memory() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_memory() {
         assert_word_record_mode_matches_windowed_tables(MEMORY);
     }
 
     #[test]
-    fn syscalls() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_syscalls() {
         let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
         assert_word_record_mode_matches_windowed_tables(SYSCALLS);
     }
@@ -1117,13 +1128,23 @@ const STREAMED: [&str; 6] = [
 /// default), none is.
 #[test]
 fn streamed_word_families_are_the_finish_built_tables() {
+    check_streamed_word_families(&["fused_mem_cases", "test_keccak256"], &[7]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_streamed_word_families_matrix() {
+    check_streamed_word_families(&STREAMED, &[7, 33, 4096]);
+}
+
+fn check_streamed_word_families(programs: &[&str], windows: &[usize]) {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = tiny();
     let mut streamed = 0usize;
-    for name in STREAMED {
+    for &name in programs {
         let (program, logs) = run(name);
-        for window in [7, 33, 4096] {
+        for &window in windows {
             let (want, none) = streamed_word_build(
                 &program,
                 &logs,
@@ -1169,14 +1190,24 @@ fn streamed_word_families_are_the_finish_built_tables() {
 /// (`word_chunks_in_place`), and they balance every bus.
 #[test]
 fn record_mode_with_streamed_word_families_builds_the_finish_built_tables() {
+    check_record_mode_with_streamed_word_families(&["fused_mem_cases", "test_keccak256"], &[7]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_record_mode_streamed_word_families_matrix() {
+    check_record_mode_with_streamed_word_families(&STREAMED, &[7, 33]);
+}
+
+fn check_record_mode_with_streamed_word_families(programs: &[&str], windows: &[usize]) {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = tiny();
-    for name in STREAMED {
+    for &name in programs {
         let (program, logs) = run(name);
         let (want, _) =
             streamed_word_build(&program, &logs, &max_rows, 7, (false, false, false), |_| {});
-        for window in [7, 33] {
+        for &window in windows {
             for ((walkers, level), in_place) in [(1, 0u8), (3, 1), (3, 2)]
                 .into_iter()
                 .flat_map(|w| [(w, false), (w, true)])

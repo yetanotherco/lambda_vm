@@ -312,7 +312,7 @@ fn the_plan_builds_the_oracles_epoch_tables() {
 /// cut pad the whole run, as the oracle does whatever the settings say (cut at
 /// the last real row:
 /// [`a_build_cut_at_the_last_real_row_is_the_oracles_without_its_padding_tables`]).
-fn the_plan_builds_the_oracles_windowed_tables(name: &str) {
+fn check_windowed_builds_against_oracle(name: &str, windows: &[usize]) {
     type Configure = Box<dyn Fn(WindowedTraceBuilder<'_>) -> WindowedTraceBuilder<'_>>;
     let configs: Vec<(&str, Configure)> = vec![
         ("plain", Box::new(|b| b)),
@@ -364,9 +364,9 @@ fn the_plan_builds_the_oracles_windowed_tables(name: &str) {
             }),
         ),
     ];
+    let (program, logs) = run(name);
     for max_rows in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
-        let (program, logs) = run(name);
-        for window in [7, 1000] {
+        for &window in windows {
             for (config, configure) in &configs {
                 let build = || windowed(&program, &logs, &max_rows, window, configure.as_ref());
                 let frozen = oracle(build);
@@ -380,15 +380,23 @@ fn the_plan_builds_the_oracles_windowed_tables(name: &str) {
     }
 }
 
-mod the_plan_builds_the_oracles_windowed_tables {
-    use super::the_plan_builds_the_oracles_windowed_tables;
+#[test]
+fn the_plan_builds_the_oracles_windowed_tables() {
+    for name in ["all_instructions_64", "test_keccak_multi"] {
+        check_windowed_builds_against_oracle(name, &[7]);
+    }
+}
+
+mod nightly_the_plan_builds_the_oracles_windowed_tables {
+    use super::check_windowed_builds_against_oracle;
 
     macro_rules! cases {
         ($($program:ident),+ $(,)?) => {
             $(
                 #[test]
+                #[ignore = "nightly trace-builder equivalence matrix"]
                 fn $program() {
-                    the_plan_builds_the_oracles_windowed_tables(stringify!($program));
+                    check_windowed_builds_against_oracle(stringify!($program), &[7, 1000]);
                 }
             )+
         };
@@ -804,12 +812,14 @@ mod a_build_cut_at_the_last_real_row_is_the_oracles_without_its_padding_tables {
     }
 
     #[test]
-    fn window_1000_packed() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_window_1000_packed() {
         a_build_cut_at_the_last_real_row_is_the_oracles_without_its_padding_tables(1000, true);
     }
 
     #[test]
-    fn window_1000_wide() {
+    #[ignore = "nightly trace-builder equivalence matrix"]
+    fn nightly_window_1000_wide() {
         a_build_cut_at_the_last_real_row_is_the_oracles_without_its_padding_tables(1000, false);
     }
 }

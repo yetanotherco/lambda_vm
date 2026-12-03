@@ -406,12 +406,22 @@ fn walked_from_history_with(
 /// the whole-run tables.
 #[test]
 fn history_windows_build_the_whole_run_tables() {
+    check_history_windows(&["all_instructions_64", "test_keccak_multi"], &[7, 4096]);
+}
+
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_history_window_matrix() {
+    check_history_windows(&PROGRAMS, &[1, 7, 33, 4096]);
+}
+
+fn check_history_windows(programs: &[&str], windows: &[usize]) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let max_rows = MaxRowsConfig::small();
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, &max_rows);
-        for window in [1, 7, 33, 4096] {
+        for &window in windows {
             for (walkers, recheck) in [(1, 0), (2, 1), (3, 0), (3, 2)] {
                 let traces = walked_from_history(
                     &program,
@@ -467,12 +477,16 @@ fn windows_walked_from_history_deferring_ecrec_build_the_whole_run_tables() {
 /// where they make the rows, on 1 and 3 threads, rechecked or not, at the
 /// small chunks and at chunks of four rows, the windows build the whole-run
 /// tables (the check's re-walk counts nothing).
-fn assert_windows_walked_from_history_counting_where_made(max_rows: &MaxRowsConfig) {
+fn assert_windows_walked_from_history_counting_where_made(
+    max_rows: &MaxRowsConfig,
+    programs: &[&str],
+    windows: &[usize],
+) {
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-    for name in PROGRAMS {
+    for &name in programs {
         let (program, logs) = run(name);
         let reference = whole(&program, &logs, max_rows);
-        for window in [1, 7, 33, 4096] {
+        for &window in windows {
             for (walkers, recheck) in [(1, 0), (3, 1)] {
                 let traces = walked_from_history_with(
                     &program,
@@ -494,17 +508,22 @@ fn assert_windows_walked_from_history_counting_where_made(max_rows: &MaxRowsConf
     }
 }
 
-mod windows_walked_from_history_counting_where_made_build_the_whole_run_tables {
-    use super::*;
-
-    #[test]
-    fn small_tables() {
-        assert_windows_walked_from_history_counting_where_made(&MaxRowsConfig::small());
+#[test]
+fn history_windows_counted_where_made_build_the_whole_run_tables() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        assert_windows_walked_from_history_counting_where_made(
+            &cap,
+            &["all_instructions_64"],
+            &[7],
+        );
     }
+}
 
-    #[test]
-    fn uniform_tables() {
-        assert_windows_walked_from_history_counting_where_made(&MaxRowsConfig::uniform(4));
+#[test]
+#[ignore = "nightly trace-builder equivalence matrix"]
+fn nightly_history_counted_where_made_matrix() {
+    for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
+        assert_windows_walked_from_history_counting_where_made(&cap, &PROGRAMS, &[1, 7, 33, 4096]);
     }
 }
 
