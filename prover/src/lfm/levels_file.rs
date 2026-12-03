@@ -257,6 +257,10 @@ impl BlockLevelsFile {
     }
 
     /// Verify the range map and each carried digest against the statement.
+    ///
+    /// Proof only: no chain configuration policy is applied. For the ethrex
+    /// guest, [`Self::verify_range_compression_ethrex`] checks the chain
+    /// configuration before the proof.
     pub fn verify_range_compression(
         &self,
         elf: &[u8],
@@ -321,6 +325,10 @@ impl BlockLevelsFile {
     }
 
     /// Verify an ordinary version-5 proof under the compression profile.
+    ///
+    /// Proof only: no chain configuration policy is applied. For the ethrex
+    /// guest, [`Self::verify_compression_ethrex`] checks the chain
+    /// configuration before the proof.
     pub fn verify_compression(
         &self,
         elf: &[u8],

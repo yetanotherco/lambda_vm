@@ -3569,6 +3569,10 @@ pub fn check_published_last_level_words() -> Result<(), String> {
 }
 
 /// Verify a version-5 file under the profile named by its header.
+///
+/// Proof only: no chain configuration policy is applied. For the ethrex
+/// guest, [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`]
+/// checks the chain configuration before the proof.
 pub fn verify_blake3_block_compression(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,

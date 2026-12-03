@@ -1204,7 +1204,9 @@ fn range_file_with_a_changed_point(
     let size = reader.length(file.statement.groups.len()).unwrap();
     let map = LeafMap::decode(reader.take(size).unwrap(), file.statement.groups.len()).unwrap();
     let leaves = map.num_leaves();
-    let (points, wire) = take_group_point_sets(reader.rest(), leaves, levels::MAX_LEVELS).unwrap();
+    // The verifier's bound: one set a leaf, then one a level after the join.
+    let (points, wire) =
+        take_group_point_sets(reader.rest(), leaves, leaves + levels::MAX_LEVELS - 2).unwrap();
     let refusals = sets
         .iter()
         .map(|&set| {
@@ -1362,6 +1364,10 @@ fn prove_range_wrap(
 }
 
 /// Verify the tight range file under its checked compression profile.
+///
+/// Proof only: no chain configuration policy is applied. For the ethrex
+/// guest, [`super::levels_file::BlockLevelsFile::verify_range_compression_ethrex`]
+/// checks the chain configuration before the proof.
 pub fn verify_range_compression(
     elf: &[u8],
     statement: BlockStatement<'_>,

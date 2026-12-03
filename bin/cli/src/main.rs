@@ -1536,6 +1536,27 @@ mod tests {
         Cli::command().debug_assert();
     }
 
+    /// `verify` checks the chain configuration on both compression paths: the
+    /// CLI calls the version-5 and range entries only in their `_ethrex`
+    /// forms, never the proof-only ones. (The names are split so that this
+    /// test's own text matches neither.)
+    #[test]
+    fn verify_calls_only_the_compression_entries_that_check_the_chain_configuration() {
+        let source = include_str!("main.rs");
+        for bare in [
+            concat!("verify_compression", "(&elf"),
+            concat!("verify_range_compression", "(&elf"),
+        ] {
+            assert!(!source.contains(bare), "a proof-only call: `{bare}`");
+        }
+        for checked in [
+            concat!("verify_compression", "_ethrex(&elf"),
+            concat!("verify_range_compression", "_ethrex(&elf"),
+        ] {
+            assert_eq!(source.matches(checked).count(), 1, "`{checked}`");
+        }
+    }
+
     /// `prove` takes the ELF, an optional input and a required output;
     /// `verify` the proof and the ELF.
     #[test]
