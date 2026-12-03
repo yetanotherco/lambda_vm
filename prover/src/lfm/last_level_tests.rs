@@ -68,10 +68,10 @@ fn settings() -> Vec<(&'static str, LastLevel)> {
 /// rather than read as either.
 #[test]
 fn the_last_level_knobs_read_their_words_and_refuse_the_rest() {
-    let unset = last_level_knobs(None, None, None).expect("unset");
+    let unset = last_level_knobs(None, None, None, None, None).expect("unset");
     assert_eq!(unset, LastLevelKnobs::default());
     assert_eq!(
-        last_level_knobs(Some(""), Some(" "), Some("")),
+        last_level_knobs(Some(""), Some(" "), Some(""), Some(""), Some(" ")),
         Ok(unset),
         "empty is unset"
     );
@@ -101,20 +101,104 @@ fn the_last_level_knobs_read_their_words_and_refuse_the_rest() {
     assert_eq!(wire_word(Some("Dedup")), Ok(WireFormat::Dedup));
     assert_eq!(wire_word(Some("compact")), Ok(WireFormat::Compact));
     assert!(wire_word(Some("zip")).is_err());
-    let on = last_level_knobs(Some("1"), Some("4"), Some("9")).expect("on");
-    let off = last_level_knobs(Some("0"), Some("off"), Some("off")).expect("off");
+    let on = last_level_knobs(Some("1"), Some("4"), Some("9"), None, None).expect("on");
+    let off = last_level_knobs(Some("0"), Some("off"), Some("off"), None, None).expect("off");
     {
         assert_eq!(on.resolve(), ALL_ON, "BLAKE3");
         assert_eq!(off.resolve(), LastLevel::OFF, "BLAKE3");
     }
 }
 
-/// ★ THE PINNED FORMAT a family: with every knob unset the BLAKE3 levels'
-/// last level takes every lever and the Poseidon1 levels' none; each knob
-/// turns its own lever off under BLAKE3 (and only its own), and asks for it
-/// under Poseidon1 (refused there by [`check_last_level_format`]).
-///
-/// [`check_last_level_format`]: super::levels::check_last_level_format
+#[test]
+#[cfg(not(feature = "test-security"))]
+fn rate_eight_shrink_two_pins_the_final_chain() {
+    use crate::tables::types::GoldilocksField;
+    use math::field::traits::IsFFTField;
+    use multilinear::Error;
+    use multilinear::whir_chain::{check_index_domain, check_round_form_union};
+
+    let last = LastLevel {
+        rate: WlfmRate::Eight,
+        shrink: Some(2),
+        ..ALL_ON
+    };
+    let shapes = [(32, 22)];
+    let levers = last.levers();
+    let config = wlfm_config_levers(last.rate, &levers, Some(3), &shapes).expect("wrap config");
+    assert_eq!(config.format.stack.get(), 27);
+    assert_eq!(config.log_blowup, 3);
+    assert_eq!(config.grind.query, 18);
+    assert_eq!(config.schedule(27), [4, 4, 4, 4, 4, 4, 3]);
+    assert_eq!(config.fold_word(), 0x8000_fa91_8007_0004);
+    let configured = config.round_queries(27);
+    assert_eq!(configured, [76, 46, 33, 26, 22, 19, 17]);
+    let (final_round, remaining) = config.final_round(27).expect("final polynomial");
+    assert_eq!((final_round, remaining), (4, 7));
+    let mut opened = configured;
+    opened[final_round + 1..].fill(0);
+    assert_eq!(opened, [76, 46, 33, 26, 22, 0, 0]);
+
+    check_round_form(&config).expect("calculator count");
+    let changed = multilinear::whir_chain::ChainConfig {
+        num_queries: config.num_queries - 1,
+        ..config
+    };
+    assert!(matches!(
+        check_round_form(&changed),
+        Err(Error::RoundFormTarget {
+            expected: 76,
+            got: 75
+        })
+    ));
+    check_round_form_union(&config, 27).expect("seven rounds");
+    assert!(matches!(
+        check_round_form_union(&config, 29),
+        Err(Error::RoundFormUnion {
+            rounds: 8,
+            union: 7
+        })
+    ));
+
+    let two_adicity = GoldilocksField::TWO_ADICITY as usize;
+    assert_eq!(two_adicity, 32);
+    check_index_domain(27, 2, config.log_blowup, two_adicity).expect("four polynomials fit");
+    assert!(check_index_domain(27, 3, config.log_blowup, two_adicity).is_err());
+}
+
+#[test]
+fn the_last_level_rate_and_shrink_knobs_require_host_verification() {
+    use super::last_level::{blowup_word, shrink_word};
+
+    assert_eq!(blowup_word(Some("2")), Ok(Some(WlfmRate::Two)));
+    assert_eq!(blowup_word(Some("4")), Ok(Some(WlfmRate::Four)));
+    assert_eq!(blowup_word(Some("8")), Ok(Some(WlfmRate::Eight)));
+    assert!(blowup_word(Some("16")).is_err());
+    assert_eq!(shrink_word(Some("3")), Ok(Some(None)));
+    assert_eq!(shrink_word(Some("2")), Ok(Some(Some(2))));
+    assert!(shrink_word(Some("1")).is_err());
+    let baseline = last_level_knobs(None, None, None, Some("2"), Some("3")).expect("baseline");
+    assert_eq!(baseline.resolve(), ALL_ON);
+
+    let shapes = [(32, 22)];
+    for prep in [WlfmPrep::Stacked, WlfmPrep::Digested] {
+        let levers = WlfmLevers {
+            prep,
+            ..level_levers()
+        };
+        let shrink = WlfmLevers {
+            shrink: Some(2),
+            ..levers
+        };
+        let err = wlfm_config_levers(WlfmRate::Two, &shrink, Some(3), &shapes)
+            .expect_err("a parent verifies this level");
+        assert!(err.contains("requires a host-verified level"), "{err}");
+        let err = wlfm_config_levers(WlfmRate::Eight, &levers, Some(3), &shapes)
+            .expect_err("blowup 8 belongs to the host-verified level");
+        assert!(err.contains("requires a host-verified level"), "{err}");
+    }
+}
+
+/// With every knob unset the BLAKE3 last level takes every pinned lever.
 #[test]
 fn the_pinned_last_level_enables_every_lever() {
     assert_eq!(LastLevel::pinned(), ALL_ON);
@@ -122,7 +206,7 @@ fn the_pinned_last_level_enables_every_lever() {
     let unset = LastLevelKnobs::default();
     assert_eq!(unset.resolve(), ALL_ON);
 
-    let knobs = |e, f, l| last_level_knobs(e, f, l).expect("words");
+    let knobs = |e, f, l| last_level_knobs(e, f, l, None, None).expect("words");
     let b3 = |e, f, l| knobs(e, f, l).resolve();
     assert_eq!(
         b3(Some("0"), None, None),
@@ -477,18 +561,18 @@ fn the_lean_fixture_proves_under_each_last_level_lever() {
 }
 
 /// Each format's file code is its own, and names it back; a setting no knob
-/// gives has none, and no code past the three levers names a format.
+/// gives has none, and the incompatible rate bits share no code.
 #[test]
 fn each_last_level_format_has_its_own_file_code() {
     let mut seen = std::collections::BTreeSet::new();
-    for code in 0..8u8 {
+    for code in (0..64u8).filter(|code| code & (32 | 8) != (32 | 8)) {
         let format = LastLevel::from_code(code).expect("a format");
         assert_eq!(format.code(), Some(code), "{format}");
         assert!(seen.insert(format.to_string()), "{format}: one name a code");
     }
     assert_eq!(LastLevel::OFF.code(), Some(0));
     assert_eq!(ALL_ON.code(), Some(7));
-    for code in [8u8, 9, 0x80, u8::MAX] {
+    for code in [40u8, 41, 64, 0x80, u8::MAX] {
         assert_eq!(LastLevel::from_code(code), None, "{code}");
     }
     let untested = [

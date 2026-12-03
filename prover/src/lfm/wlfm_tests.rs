@@ -749,6 +749,7 @@ fn final_levers(prep: WlfmPrep) -> WlfmLevers {
         fold: None,
         grind: None,
         first_fold: None,
+        shrink: None,
     }
 }
 
@@ -896,6 +897,7 @@ fn the_compact_encoding_round_trips_every_wlfm_proof_and_is_smaller() {
                         fold: None,
                         grind: None,
                         first_fold: None,
+                        shrink: None,
                     },
                 );
                 let proof = prove(&program, &build);
@@ -1023,6 +1025,7 @@ fn the_dedup_encoding_round_trips_every_wlfm_proof() {
                     fold: None,
                     grind: None,
                     first_fold: None,
+                    shrink: None,
                 },
                 folds_levers(prep),
             ] {

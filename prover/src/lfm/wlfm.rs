@@ -140,6 +140,8 @@ pub enum WlfmRate {
     /// Blowup 4 at [`WLFM_B4_QUERIES`]: fewer queries for every parent, a
     /// twice-larger codeword for the prover.
     Four,
+    /// Blowup 8 at the calculator's query count, for host verification.
+    Eight,
     /// Blowup 16 at the production query rule (128 conjectured bits, the
     /// format's query grind), under a 2^[`WLFM_B16_STACK`] stack: the
     /// compression step's rate, where a query buys the most bytes.
@@ -156,6 +158,7 @@ impl WlfmRate {
         match self {
             WlfmRate::Two => 2,
             WlfmRate::Four => 4,
+            WlfmRate::Eight => 8,
             WlfmRate::Sixteen => 16,
             WlfmRate::SixtyFour => 64,
         }
@@ -229,6 +232,8 @@ pub struct WlfmLevers {
     /// later rounds' is the uniform schedule. Only for a proof whose verifier
     /// is the host: a W-leg refuses a child with one.
     pub first_fold: Option<u8>,
+    /// The round form's domain shrink, for a host-verified proof only.
+    pub shrink: Option<u8>,
     /// The query grind's bits; `None` is the format's
     /// ([`crate::zf_format::PRODUCTION_WHIR_GRIND_BITS`]). The query count
     /// follows from it by the production rule, so more bits run fewer queries.
@@ -242,6 +247,7 @@ impl WlfmLevers {
         final_poly: FinalPoly::Off,
         fold: None,
         first_fold: None,
+        shrink: None,
         grind: None,
     };
 
@@ -252,6 +258,7 @@ impl WlfmLevers {
             final_poly: FinalPoly::Off,
             fold: None,
             first_fold: None,
+            shrink: None,
             grind: None,
         }
     }
@@ -494,7 +501,15 @@ pub fn wlfm_config_under(
     grind: Option<u8>,
     shapes: &[(usize, usize)],
 ) -> ChainConfig {
-    wlfm_config_first(rate, final_poly, None, fold, grind, shapes)
+    wlfm_config_first(
+        rate,
+        final_poly,
+        None,
+        fold,
+        grind,
+        shapes,
+        rate == WlfmRate::Four,
+    )
 }
 
 /// The schedule a [`WlfmLevers::first_fold`] of `k` gives: the uniform walk
@@ -529,6 +544,7 @@ fn wlfm_config_first(
     fold: Option<u8>,
     grind: Option<u8>,
     shapes: &[(usize, usize)],
+    pinned_count: bool,
 ) -> ChainConfig {
     let mut zf = ZfFormat {
         whir_blowup: rate.factor() as u8,
@@ -546,7 +562,7 @@ fn wlfm_config_first(
             zf.whir_stack = multilinear::whir_chain::StackVars::new(WLFM_B64_STACK)
                 .expect("the blowup-64 stack is in range");
         }
-        WlfmRate::Two | WlfmRate::Four => {}
+        WlfmRate::Two | WlfmRate::Four | WlfmRate::Eight => {}
     }
     #[cfg(all(test, feature = "cuda", feature = "test-security"))]
     if test_format::small_card_stack() {
@@ -568,7 +584,7 @@ fn wlfm_config_first(
     {
         config = test_format::apply_driver_options(config);
     }
-    if rate == WlfmRate::Four {
+    if pinned_count {
         config.num_queries = crate::security_posture::wlfm_b4_queries(config.num_queries);
     }
     config.format.final_poly = final_poly;
@@ -585,9 +601,8 @@ fn wlfm_config_first(
 /// for the target and union bound round 0's count was sized for, each tree's
 /// cap held to its own openings, as the BLAKE3 base's chains); `None` is
 /// [`wlfm_config_under`]'s config, today's. A verifier constant of the level
-/// that builds it, never read from a proof. The round form is taken at the
-/// base's rate alone (the blowup-4 count is pinned apart, so its round 0 is
-/// not the calculator's). [`wlfm_config_levers`] with no first fold.
+/// that builds it, never read from a proof. Uses the ordinary level's
+/// binding and no first fold.
 pub fn wlfm_config_rounds(
     rate: WlfmRate,
     final_poly: FinalPoly,
@@ -606,8 +621,8 @@ pub fn wlfm_config_rounds(
 }
 
 /// ★ The chain config of a W-LFM proof under `levers` (their chain levers:
-/// final polynomial, first fold, later fold, grind; the binding and the
-/// family do not move it) at `rate`, its chains under the round form at
+/// final polynomial, first fold, later fold, shrink, grind) at `rate`,
+/// its chains under the round form at
 /// `rounds` when set: the ONE call the build and the verifier's frame make.
 ///
 /// Under the round form:
@@ -631,15 +646,25 @@ pub fn wlfm_config_levers(
     shapes: &[(usize, usize)],
 ) -> Result<ChainConfig, String> {
     let WlfmLevers {
+        prep,
         final_poly,
         fold,
         first_fold,
+        shrink,
         grind,
         ..
     } = *levers;
+    let host_only = matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound);
+    if !host_only && (shrink.is_some() || rate == WlfmRate::Eight) {
+        return Err("an explicit shrink or blowup 8 requires a host-verified level".into());
+    }
+    if shrink.is_some() && rounds.is_none() {
+        return Err("an explicit shrink requires the WHIR round form".into());
+    }
+    let pinned_count = rate == WlfmRate::Four && !(host_only && rounds.is_some());
     // The blowup-4 count is pinned apart (`WLFM_B4_QUERIES`), not sized over
     // a schedule, so a first fold there would not re-size it.
-    if first_fold.is_some() && rate == WlfmRate::Four {
+    if first_fold.is_some() && pinned_count {
         return Err(format!(
             "a first fold {first_fold:?} at blowup 4, whose count is pinned, not sized"
         ));
@@ -650,11 +675,11 @@ pub fn wlfm_config_levers(
             "a first fold {first_fold:?} and a later fold {fold:?} together: one schedule lever at a time"
         ));
     }
-    let config = wlfm_config_first(rate, final_poly, first, fold, grind, shapes);
-    let Some(shrink) = rounds else {
+    let config = wlfm_config_first(rate, final_poly, first, fold, grind, shapes, pinned_count);
+    let Some(shrink) = shrink.or(rounds) else {
         return Ok(config);
     };
-    if rate != WlfmRate::Two {
+    if rate != WlfmRate::Two && !(host_only && matches!(rate, WlfmRate::Four | WlfmRate::Eight)) {
         return Err(format!(
             "the round form is taken at blowup 2, not {}",
             rate.factor()
@@ -769,6 +794,8 @@ pub struct WlfmArtifacts {
     /// The first round's fold when not today's ([`WlfmLevers::first_fold`],
     /// folded into `config`).
     pub first_fold: Option<u8>,
+    /// The host-verified level's explicit shrink lever.
+    pub shrink: Option<u8>,
     /// The query grind's bits when not the format's (folded into `config`).
     pub grind: Option<u8>,
 
@@ -1015,6 +1042,7 @@ impl LeafArtifacts {
             final_poly: levers.final_poly,
             fold: levers.fold,
             first_fold: levers.first_fold,
+            shrink: levers.shrink,
             grind: levers.grind,
 
             rounds,
@@ -1037,6 +1065,7 @@ impl WlfmArtifacts {
             final_poly: self.final_poly,
             fold: self.fold,
             first_fold: self.first_fold,
+            shrink: self.shrink,
             grind: self.grind,
         }
     }
@@ -1098,6 +1127,7 @@ impl WlfmArtifacts {
             final_poly,
             fold,
             first_fold,
+            shrink,
             grind,
 
             rounds,
@@ -1121,6 +1151,7 @@ impl WlfmArtifacts {
             final_poly: *final_poly,
             fold: *fold,
             first_fold: *first_fold,
+            shrink: *shrink,
             grind: *grind,
 
             rounds: *rounds,
@@ -2871,6 +2902,7 @@ pub(crate) fn prepare_wlfm_shape(
         final_poly,
         fold,
         first_fold,
+        shrink,
         grind,
     } = levers;
     if !prep.is_bound() {
@@ -2903,6 +2935,7 @@ pub(crate) fn prepare_wlfm_shape(
         final_poly,
         fold,
         first_fold,
+        shrink,
         grind,
 
         rounds,
@@ -2953,6 +2986,7 @@ pub(crate) fn prepare_wlfm_built(
         final_poly,
         fold,
         first_fold,
+        shrink,
         grind,
     } = levers;
     // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
@@ -3156,6 +3190,7 @@ pub(crate) fn prepare_wlfm_built(
             final_poly,
             fold,
             first_fold,
+            shrink,
             grind,
 
             rounds,
@@ -3204,6 +3239,7 @@ pub(crate) fn prepare_wlfm_built(
         final_poly,
         fold,
         first_fold,
+        shrink,
         grind,
 
         rounds,

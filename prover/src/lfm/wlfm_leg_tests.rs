@@ -151,6 +151,7 @@ fn the_leg_refuses_a_child_only_the_host_can_check() {
             fold: None,
             grind: None,
             first_fold: None,
+            shrink: None,
         },
         super::wlfm_tests::folds_levers(WlfmPrep::Stacked),
     ] {

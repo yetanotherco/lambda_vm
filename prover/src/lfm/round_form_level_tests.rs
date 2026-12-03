@@ -1348,6 +1348,7 @@ fn the_last_levels_levers_reach_the_last_level_alone() {
         evaluated: true,
         first_fold: Some(4),
         final_poly: FinalPoly::Vars(9),
+        ..LastLevel::OFF
     };
     let format = format(B3Rounds::WHIR3, WhirFolds::Uniform);
     let (elf, proof) = base("test_commit_4", &format);
@@ -1429,6 +1430,7 @@ fn the_last_levels_levers_prove_a_small_block() {
         evaluated: true,
         first_fold: Some(4),
         final_poly: FinalPoly::Vars(9),
+        ..LastLevel::OFF
     };
     let format = format(B3Rounds::WHIR3, WhirFolds::Uniform);
     let (elf, proof) = base("test_commit_4", &format);
