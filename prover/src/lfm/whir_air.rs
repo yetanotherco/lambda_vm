@@ -1,50 +1,9 @@
-//! `IrShape::combine` as a machine leg — the zerocheck rule's value.
-//!
-//! The mirror is `stark::multilinear_air::IrShape::combine`
-//! (`multilinear_air.rs:898-916`): the table's constraint DAG run over the
-//! factor values, then one root per constraint batched by the powers of `beta`,
-//! each root optionally gated by its selector.
+//! Evaluate the AIR's constraint DAG at the supplied factors, then combine its roots with the
+//! verifier's `β` powers. This is `IrShape::combine`, the zerocheck rule's value.
 //!
 //! ```text
 //!     combine(β, v) = Σ_i β^i · node[root_i] · (selector_i ? v[slot_i] : 1)
 //! ```
-//!
-//! # ⛔ Why this is not `emit_program` pointed at `IrShape::program`
-//!
-//! `IrShape::program(&betas, weight)` builds the same expression as a
-//! `Program`, and a `Program` is what [`super::whir_program::emit_program`]
-//! already emits and is gated on. It cannot be used here, and the reason is the
-//! whole shape of this leg: `Builder::weighted_sum` interns each batching
-//! coefficient as a `Fixed` STEP (`program.rs:304-316`), and those coefficients
-//! are the powers of `beta` — a challenge the verifier draws from the
-//! transcript. `emit_program` interns every `Fixed` as an `LFM_CONST`, which is
-//! right for the AIR's own constants and wrong for a value that does not exist
-//! until the proof is being read.
-//!
-//! So the DAG half goes through `emit_steps` — the same walk, the same
-//! constants, already gated — and the batching half is emitted here with the
-//! beta powers as WIRES. The accessors that make the structure readable
-//! (`steps_as_ops`, `root_steps`, `selector_of_root`) were added to `IrShape`
-//! for exactly this and nothing else.
-//!
-//! # The factor ordering, and what `values` must hold
-//!
-//! `Var(i)` reads factor `i`, and a selector names a factor slot, so `values` is
-//! the woven factor vector `constraint_argument::verify_core` builds: the
-//! committed factors in kind order, then the public ones, then the two weight
-//! tables (`multilinear_table.rs:616-618`). The rule's own value is this times
-//! the weight at `weights(kinds.len()).0`, which the CALLER applies —
-//! `combine` does not, and the gate is on `combine`.
-//!
-//! # ⚠ One commutative reordering, stated rather than hidden
-//!
-//! The host multiplies the node by `β^i` and then by the selector; this
-//! multiplies by the selector and then folds `β^i` in with a `MulAdd`. Same
-//! value, same row count — a field multiplication is commutative and the fold
-//! is one row either way. It is a rewrite of the host's expression, not a
-//! difference, and it is written down because "the operands are in the other
-//! order" is exactly what a reader should be able to check rather than wonder
-//! about.
 
 use stark::multilinear_air::IrShape;
 
@@ -82,14 +41,8 @@ pub fn combine_rows(shape: &Shape) -> usize {
     steps_rows(&shape.steps_as_ops()) + selectors + roots
 }
 
-/// ★ `IrShape::combine(beta_powers, values)`, emitted with the beta powers as
-/// runtime wires.
-///
-/// Panics if the number of beta powers is not the number of roots, or if a step
-/// or a selector reads a factor the caller did not supply — every one of those
-/// is an emit-time length, so a mismatch is a bug in the caller rather than a
-/// condition to carry at runtime. The host would return
-/// `VariableCountMismatch` for the first and index out of bounds for the rest.
+/// Combine constraint roots with the supplied `β` powers. Reject shape mismatches at emission,
+/// including missing factor or selector wires.
 pub fn emit_combine(b: &mut LfmBuilder, shape: &Shape, betas: &[Ext], values: &[Ext]) -> Ext {
     assert_eq!(
         betas.len(),

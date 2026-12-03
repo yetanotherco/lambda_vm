@@ -1,65 +1,15 @@
-//! `fold_coset` as a machine leg — the arithmetic half of the query phase.
-//!
-//! `whir_commit::fold_coset` (`crypto/multilinear/src/whir_commit.rs:475-511`)
-//! folds one opened block down to the single value it contributes, and the
-//! verifier runs it once per query per round: at the round's own successor
-//! block in `whir_round::verify` (`:159`) and against the final constant in
-//! `verify_final` (`:1138`). The hashing half is [`super::whir_open`] beside
-//! it.
-//!
-//! Each level halves the block by `fold_block_level` (`:434-465`):
+//! Emit `whir_commit::fold_coset` to reduce an opened block to one query value for the next round.
+//! Each level pairs opposite points:
 //!
 //! ```text
 //!     out[t] = ½·(a + b) + α·(½·x⁻¹)·(a − b),   a = v[t], b = v[t + half]
 //! ```
 //!
-//! with `x` running over the coset: slot `t` sits at `g^p·η^t`, where `p` is
-//! the block's position in the level's domain and `η` is that level's stride.
-//!
-//! # ★ Why only ONE exponentiation, and the identity that buys it
-//!
-//! `x` starts at `generator^position`, which is RUNTIME — `position` is the
-//! query index the transcript drew — so it is built from the index's BITS by
-//! [`super::edsl::pow_bits`], whose factors `g^(2^i)` are program constants.
-//!
-//! Every LATER level is free of a second exponentiation. The host squares the
-//! domain and reduces the position into it (`:501-507`), so its point is
-//! `(g²)^(p mod n/2)`; and
+//! Squaring gives the next-level point because the coset index reduces modulo half the order:
 //!
 //! ```text
 //!     (g²)^(p mod n/2) = g^(2p − k·n) = g^(2p) = (g^p)²
 //! ```
-//!
-//! because `g` has order `n` (`Domain::squared` squares the generator and drops
-//! one from the log size, `whir.rs:50-58`). So the emitter squares the point it
-//! already has, and a squaring is one row where a second `pow_bits` would be
-//! `2·index_bits`. `η` is a program constant at every level, because the domain
-//! and the block width are both emit-time.
-//!
-//! ⚠ The reduction reads as the hard part of that identity and is not part of
-//! it at all: `Domain::new` takes a PRIMITIVE `2^log_size`-th root
-//! (`whir.rs:36-47`), so each level's generator has order exactly that level's
-//! size and `g_l^p = g_l^(p mod n_l)` for every `p`. The host's `position %=`
-//! (`whir_commit.rs:502`, `:507`) keeps the exponent small for `pow` and
-//! changes no value. Recorded because an earlier draft of this doc — and a test
-//! written against it — treated the reduction as something the emitter had to
-//! survive.
-//!
-//! # The base round
-//!
-//! Round 0's current codeword is base-field, and the host folds its first level
-//! in the base field before the multiply by `α` lifts it. This emits that level
-//! in the extension instead: the values agree exactly — a base element embedded
-//! in the cubic extension is `(v, 0, 0)`, and every operation here is the
-//! embedding of the host's — so it is a COST difference and not a value one. It
-//! is worth naming rather than hiding: an `LFM_XALU` row is 18 base-equivalent
-//! cells against `LFM_BALU`'s 10, so folding round 0's first level in the base
-//! field would save `8 · (18 − 10)` cells a query and is a lever for the
-//! optimisation rounds, not a correctness matter.
-//!
-//! ⚠ Lifting a HINTED base value is only sound because the block's leaf hash
-//! pins its upper lanes to zero — see [`super::whir_open`]'s module doc, which
-//! carries the obligation.
 
 use multilinear::whir::Domain;
 
@@ -214,16 +164,8 @@ pub const fn lean_prepare_rows(levels: usize) -> usize {
     levels
 }
 
-/// ★ THE VALUES ONE LEAN FOLD INTERNS, deduplicated by value: `g^(−e)` for
-/// `e` in `{0} ∪ {2^i : i < index_bits}` (the scale and the inverse factors of
-/// the point) and `{s·N/block : 1 ≤ s < block/2}` (every `η_l^(−t)` of every
-/// level is one of level 0's `η_0^(−s)`, since `η_l = η_0^(2^l)`), plus the
-/// half.
-///
-/// ⛔ A program's fold pool is a UNION over its distinct domains, never a
-/// maximum: the same exponents under a different generator are different field
-/// elements. The builder interns on the canonical word, so two folds sharing a
-/// value pay for it once.
+/// Return the distinct inverse-point and coset factors. Every later level's factor is a power
+/// already present in level zero, so deduplicate by value.
 pub fn fold_coset_constants_lean(
     domain: &Domain<GoldilocksField>,
     levels: usize,

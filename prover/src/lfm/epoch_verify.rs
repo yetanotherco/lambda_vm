@@ -53,13 +53,8 @@ use super::fri::{
 use super::instr::ArenaId;
 use super::sub_proof::{GroupCommitment, GroupOpening, SubProofShape, emit_query_from_bits};
 
-/// The compile-time shape of one sub-proof's full verification.
-///
-/// Every field is program SHAPE, in the sense `others/lfm-target-shape.md` fixes:
-/// a value the AIR set and the proof options determine, never a value the proof
-/// carries. The one exception worth naming is [`Self::quotient`]'s boundary list,
-/// which production computes from the public inputs — see [`boundary_terms`] for
-/// the rule it is built from and the premise that rule rests on.
+/// Derive shape from the AIR and proof options. Supply public-input-dependent boundary constraints
+/// via [`boundary_terms`].
 #[derive(Clone, Debug)]
 pub struct TableVerifyShape {
     /// The trace/opening shape: DEEP columns, the committed groups, the tree
@@ -79,16 +74,8 @@ pub struct TableVerifyShape {
 }
 
 impl TableVerifyShape {
-    /// Frame STEPS the constraint program indexes — `Op::Var{offset}` runs over
-    /// these, not over the OOD grid's rows.
-    ///
-    /// A frame step is `step_size` grid rows and production's own interpreter
-    /// reads only row 0 of each (`constraint_ir/interp.rs:240-242` asserts
-    /// `row == 0`), so the constraint leg's view of the grid is every
-    /// `step_size`-th row while DEEP's is all of it. The two coincide at
-    /// `step_size = 1`, which every production AIR has — carrying the stride
-    /// anyway is the same discipline `DeepShape::block` applies to the
-    /// coefficient run, and for the same reason.
+    /// Each `Op::Var` reads the first row of a frame step. Constraints read every `step_size`-th
+    /// OOD row and DEEP reads the whole grid.
     pub fn num_frame_steps(&self) -> usize {
         self.sub.deep.num_eval_points / self.sub.deep.step_size
     }
@@ -171,15 +158,9 @@ impl TableVerifyShape {
         );
     }
 
-    /// The verification legs' shape for `air`'s sub-proof over `trace_length`
-    /// rows, and the AIR's constraint analysis — from the AIR, the trace length
-    /// and the AIR's options, never from a proof. The part count is the AIR's
-    /// degree bound over `trace_length` (the host verifier pins the proof's copy
-    /// to it, `verifier.rs:1730`).
-    ///
-    /// Refuses a trace length that is not a power of two and a format the host
-    /// would lay out with other tree heights than these shapes (`StarkCaps`, the
-    /// prover's and verifier's own derivation).
+    /// Derive the verification shape and constraint analysis from the AIR and options. The AIR's
+    /// degree bound fixes the part count. Reject non-power-of-two traces and tree heights
+    /// inconsistent with `StarkCaps`.
     pub fn derive(
         air: &super::epoch::DynVmAir<'_>,
         trace_length: usize,
@@ -344,12 +325,8 @@ pub fn layout_precomputed_commitment<PI>(
     air.precomputed_commitment_for(stark::leaf_layout::table_leaf_layout(air, trace_length))
 }
 
-/// The two arenas one sub-proof's query verification reads, in declaration
-/// order.
-///
-/// Deliberately only two. Everything else a leg used to hint — the roots, the
-/// challenges, the OOD grid, the claimed parts, the FRI layer roots and terminal
-/// coefficients — reaches the legs as cells the spine already bound.
+/// Query verification arenas in declaration order. Challenges, roots and claimed values arrive as
+/// the same cells used in the transcript.
 #[derive(Clone, Copy, Debug)]
 pub struct TableQueryArenas {
     /// Per query, per group: the row-pair values then the sibling digests
@@ -380,14 +357,8 @@ pub fn declare_table_arenas(b: &mut LfmBuilder, shape: &TableVerifyShape) -> Tab
 
 /// The cells one sub-proof's verification takes from OUTSIDE its own arenas.
 pub struct TableInputs<'a> {
-    /// The precomputed-columns root, when the AIR is preprocessed.
-    ///
-    /// Production never reads this from the proof: it takes
-    /// `air.precomputed_commitment_for(layout)` (the root of the table's leaf
-    /// layout), absorbs THAT, and rejects a proof whose
-    /// copy disagrees (`verifier.rs:1184-1209`). So the cells here are the ones
-    /// Phase A absorbed, and the equality production checks explicitly is, in
-    /// this machine, the absence of a second value.
+    /// Use the AIR's `precomputed_commitment_for(layout)` value from Phase A. A proof-provided copy
+    /// could disagree with the commitment that fixed the challenge.
     pub precomputed_root: Option<&'a RootCells>,
     /// The main trace root — the cells Phase A absorbed.
     pub main_root: &'a RootCells,
@@ -411,12 +382,8 @@ pub struct TableVerifyOutput {
     pub deep: DeepInvariants,
 }
 
-/// Emit one sub-proof's verification onto the spine's cells.
-///
-/// `challenges` must be the output of [`super::epoch::emit_table_challenges`] on
-/// THIS table's fork, and `absorbs` the very struct that call was given. Passing
-/// a different one would be the two-consumer hazard reintroduced by hand, which
-/// is why both are borrowed rather than rebuilt.
+/// Pass the fork's [`super::epoch::emit_table_challenges`] output and the same absorbed cells.
+/// Rebuilding the inputs from hints could decouple the checks from the transcript.
 pub fn emit_table_verification(
     b: &mut LfmBuilder,
     shape: &TableVerifyShape,
@@ -632,25 +599,8 @@ pub fn emit_table_verification(
     }
 }
 
-/// The constraint frame's view of the reconstructed OOD grid: row 0 of each
-/// evaluation STEP, which is every `step_size`-th grid row.
-///
-/// This is assembly ledger entry 9, extracted so it can be differentialled. The
-/// rule is production's, not ours: the verifier builds its frame with
-/// `StarkTableView::into_frame(main_cols, step_size)`
-/// (`verifier.rs:320-321`), which groups the `num_eval_points`-row grid into
-/// `step_size`-row steps, and `Op::Var{offset, row}` resolves to
-/// `frame.get_evaluation_step(offset).get_main_evaluation_element(0, col)` with
-/// `row == 0` asserted (`constraint_ir/interp.rs:240-242`). So step `o`'s value is
-/// grid row `o · step_size`, and the rows between are read by DEEP alone.
-///
-/// A generic function rather than the two lines it replaces, because those two
-/// lines had no witness: at `step_size = 1` the strided view and the whole grid
-/// are the same vector, so an emitter that passed the whole grid to the
-/// constraint fold — which is what the wave-5 sketch did — was indistinguishable.
-/// `step_size_tests::the_frame_step_view_matches_productions_own_frame_assembly`
-/// compares THIS function against `into_frame` at `step_size = 2`, where they
-/// differ.
+/// Match the verifier's constraint frame: offset `o` reads grid row `o · step_size`. At stride one
+/// both views coincide, so a stride-one check alone cannot detect passing the whole grid.
 pub fn frame_step_view<T: Clone>(grid: &[Vec<T>], step_size: usize) -> Vec<Vec<T>> {
     assert!(step_size > 0, "a frame step is at least one row");
     assert!(
@@ -661,15 +611,8 @@ pub fn frame_step_view<T: Clone>(grid: &[Vec<T>], step_size: usize) -> Vec<Vec<T
     grid.iter().step_by(step_size).cloned().collect()
 }
 
-/// Keccak permutations one sub-proof's committed leaves cost, per query.
-///
-/// A leaf is NOT one permutation. It covers `ROWS_PER_LEAF · num_columns`
-/// elements at 8 or 24 bytes each, and the sponge absorbs `⌊bytes/136⌋ + 1` rate
-/// blocks — so the epoch's widest table (2,056 OOD columns) has a leaf worth
-/// hundreds of permutations while a FRI layer's one-column leaf is worth one.
-/// Predicting the leg's bill as "one leaf plus one per level" undercounts it by
-/// the whole width of the trace, which is exactly the mistake this function
-/// exists to not make.
+/// A leaf spans `ROWS_PER_LEAF · num_columns` elements, at 8 or 24 bytes each. Apply Keccak's rate
+/// to all bytes. Charging one permutation per leaf would undercount wide trace tables.
 pub fn leaf_permutations(shape: &SubProofShape) -> usize {
     shape
         .groups()
@@ -678,49 +621,14 @@ pub fn leaf_permutations(shape: &SubProofShape) -> usize {
         .sum()
 }
 
-/// Felts a keccak permutation absorbs — the 136-byte rate at 8 bytes per felt.
-///
-/// `⌊bytes/136⌋` and `⌊felts/17⌋` are the same function because every element the
-/// leaf hasher streams is 8 bytes wide (a base felt) or 24 (an extension element,
-/// three felts), so `bytes = 8 · felts` with no remainder either way.
+/// The 136-byte Keccak rate holds 17 base felts. A cubic extension element contributes three.
 pub const KECCAK_RATE_FELTS: usize = 17;
 
-/// Felts an `LFM_HASH` invocation absorbs — **one digest cell**.
-///
-/// ⚠ **This was 8 and is now 4, because the construction it was derived from no
-/// longer exists.** The old value was "2 of 3 state cells" — the rate of the
-/// overwrite-duplex `edsl::SpongeVar` used to be. Option B1 replaced that with a
-/// **compress chain** that absorbs exactly one cell per step, so the rate is
-/// [`super::hash::HASH_DIGEST_FELTS`]. It is written as that constant rather
-/// than as a literal so it cannot outlive its own derivation a second time.
-///
-/// **This is 4.25× worse than keccak's 17**, not the 2.125× the duplex gave,
-/// and it is the one axis on which a field-native candidate loses: it pays more
-/// permutations, each far cheaper.
-///
-/// **The lever moved with the construction, and it is now a worse one.** Under
-/// the duplex the rate followed from `HASH_STATE_FELTS = 12`, so widening the
-/// state bought throughput and nothing else. Under the chain it follows from
-/// `HASH_DIGEST_FELTS = 4` — the absorbed operand IS a digest — so the only way
-/// to raise it is to widen the digest, which is the same constant the socket's
-/// 64-bit collision bound rests on. Throughput and collision resistance are no
-/// longer independent knobs.
-///
-/// ✗ **What this models, and its remaining assumption.** A rate is the right
-/// shape for a CHAIN — `state ← T(state, cell)`, one fresh cell per invocation —
-/// which is what the machine now has. It is *not* the right shape for a 2-to-1
-/// tree over leaf data, where both inputs are fresh and the count is a tree size
-/// rather than `felts / rate`. Which of the two a candidate uses for LEAVES is
-/// the still-open O1 leaf-convention question, so a future answer there could
-/// move this model's FORMULA and not merely this constant.
+/// The `LFM_HASH` compress chain absorbs one digest cell per step. Derive the rate from
+/// [`super::hash::HASH_DIGEST_FELTS`].
 pub const LFM_HASH_RATE_FELTS: usize = super::hash::HASH_DIGEST_FELTS;
 
-/// Felts in one FRI-layer leaf: the symmetric evaluation PAIR, two extension
-/// elements of three felts each.
-///
-/// Named because it is the number that decides whether the FRI leaf term is
-/// rate-sensitive: six felts fit one keccak block (rate 17) and do NOT fit one
-/// block at the candidate's rate 4.
+/// A FRI leaf holds two extension evaluations, six felts. That can span more than one rate block.
 pub const FRI_LEAF_FELTS: usize = 6;
 
 /// Felts one query's row-pair opening of a group covers, the felt-side
@@ -735,29 +643,14 @@ pub fn group_leaf_felts_at(g: &super::sub_proof::GroupShape, rows_per_leaf: usiz
     g.values_at(rows_per_leaf) * if g.is_ext { 3 } else { 1 }
 }
 
-/// Permutations a sponge of `rate_felts` spends absorbing `felts`, under keccak's
-/// own padding convention — `⌊n/rate⌋ + 1`, i.e. always at least one block and
-/// always a padding block even when the length divides the rate.
-///
-/// Carrying keccak's convention over to a candidate is deliberately
-/// CONSERVATIVE: a candidate needs no trailing block, because it
-/// domain-separates outside the absorbed data — in the capacity for a sponge,
-/// and in the message tag for the B1 compress chain — so its true count lies
-/// between `felts.div_ceil(rate)` and this. Using the same convention on both
-/// sides is
-/// what makes the rate-17 case reproduce [`leaf_permutations`] exactly, which is
-/// the check that this felt-side reformulation is right at all.
+/// Use Keccak's `⌊n/rate⌋ + 1` padding rule to compare rates. This conservatively counts an extra
+/// block when a domain-tagged compress chain would end at an exact multiple.
 pub fn blocks_at_rate(felts: usize, rate_felts: usize) -> usize {
     felts / rate_felts + 1
 }
 
-/// [`leaf_permutations`] at an arbitrary sponge rate.
-///
-/// Computed independently of [`leaf_permutations`] — through felts and a rate
-/// rather than through bytes and `keccak_host::num_blocks` — precisely so that
-/// asserting the two agree at [`KECCAK_RATE_FELTS`] is a real differential and
-/// not two spellings of one function. Making either delegate to the other would
-/// kill that test silently (standing-decisions rule 7).
+/// Keep the felt-rate calculation independent of [`leaf_permutations`]' byte calculation so they
+/// can check each other at [`KECCAK_RATE_FELTS`].
 pub fn leaf_permutations_at_rate(shape: &SubProofShape, rate_felts: usize) -> usize {
     shape
         .groups()
@@ -766,20 +659,8 @@ pub fn leaf_permutations_at_rate(shape: &SubProofShape, rate_felts: usize) -> us
         .sum()
 }
 
-/// FRI-layer LEAF permutations one query costs, at an arbitrary rate.
-///
-/// Split out of [`super::fri::FriShape::permutations_per_query`] because it is
-/// the half of that number which MOVES with the rate: a layer leaf is
-/// [`FRI_LEAF_FELTS`] felts, and how many blocks that takes depends on the rate
-/// like any other absorption. At keccak's 17 it is one block and this reduces to
-/// `num_committed()`, which is what keeps the felt-side and byte-side closed
-/// forms agreeing there.
-///
-/// ⚠ It used to be folded into the rate-INVARIANT remainder, on the premise
-/// that "a FRI layer leaf fits any rate at or above six". That premise was true
-/// while the candidate's rate was 8 and is false now that it is 4 — six felts
-/// take two blocks. The premise is gone rather than re-asserted; this function
-/// is what replaced it.
+/// Count FRI leaf blocks at the given rate. The six-felt leaf fits one Keccak block and needs two
+/// blocks at rate four.
 pub fn fri_leaf_permutations_at_rate(fri: &FriShape, rate_felts: usize) -> usize {
     // Per layer: the pair's six felts under `pair`, a `2^d`-value group's
     // `3·2^d` under a fold schedule (`FriShape::layer_leaf_felts`).
@@ -788,20 +669,8 @@ pub fn fri_leaf_permutations_at_rate(fri: &FriShape, rate_felts: usize) -> usize
         .sum()
 }
 
-/// [`query_permutations`] at an arbitrary sponge rate.
-///
-/// **ABSORPTION is rate-sensitive; COMPRESSION is not.** That is the whole
-/// decomposition, and it is a property of what each step does rather than of
-/// which leg it belongs to:
-///
-/// - **Leaves absorb**, so both kinds move with the rate — the trace groups'
-///   ([`leaf_permutations_at_rate`]) and the FRI layers'
-///   ([`fri_leaf_permutations_at_rate`]).
-/// - A **Merkle parent compresses**, so it is one permutation at any rate:
-///   `LfmHasher::compress` is "a single permutation of `[a ‖ b ‖ IV]` truncated
-///   to the first cell" (`hash.rs:23-26`), and keccak's 64-byte parent likewise
-///   sits inside one 136-byte block (`edsl.rs:151-155`). Both the trace trees'
-///   parents and the FRI layers' path steps are of this kind.
+/// Trace and FRI leaves absorb variable-length data, so their counts depend on the rate. A 64-byte
+/// Merkle parent costs one compression.
 pub fn query_permutations_at_rate(shape: &TableVerifyShape, rate_felts: usize) -> usize {
     let groups = shape.sub.groups().len();
     let per_query = leaf_permutations_at_rate(&shape.sub, rate_felts)
@@ -814,25 +683,13 @@ pub fn query_permutations_at_rate(shape: &TableVerifyShape, rate_felts: usize) -
 /// Felts a BLAKE3 block holds: 64 bytes at 8 bytes per felt.
 pub const BLAKE3_BLOCK_FELTS: usize = 8;
 
-/// Compressions absorbing `felts` costs under `hash`, with each hash's OWN
-/// block rule.
-///
-/// The two rules genuinely differ and the difference is not a rate change.
-/// Keccak's `⌊n/rate⌋ + 1` always spends a trailing block, because `pad10*1`
-/// appends one even when the length divides the rate. `Blake3Chain` does not:
-/// an exact multiple of 64 emits no spurious final block — that is KAT K5, and
-/// the P2 parent identity depends on it. So BLAKE3 is `max(1, ⌈n/8⌉)`, with the
-/// `max` carrying the other half of the same fact: the empty message is ONE
-/// block, not zero.
+/// Keccak always spends a trailing padding block. BLAKE3 counts `max(1, ⌈n/8⌉)`: an exact multiple
+/// adds no block, and the empty message still hashes once.
 pub fn blocks_for(felts: usize, hash: WrapHash) -> usize {
     match hash {
         WrapHash::Keccak => blocks_at_rate(felts, KECCAK_RATE_FELTS),
         WrapHash::Blake3 => felts.div_ceil(BLAKE3_BLOCK_FELTS).max(1),
-        // ✓ PROVEN identical to the BLAKE3 arm for every leaf of one felt or
-        // more (`rpo_chip_tests::the_rate_eight_census_is_hash_invariant`):
-        // the rate is the same eight felts and neither spends a trailing block
-        // on an exact multiple. Written as its own arm rather than merged, so
-        // the equality stays a checked property instead of an assumption.
+        // Keep this rate-eight arm explicit so the BLAKE3 count is checked independently.
         WrapHash::Algebraic => felts.div_ceil(super::rpo::RATE_FELTS).max(1),
         // ZisK's leaf absorbs twelve felts a permutation, and an empty leaf
         // never permutes (`super::p1w16_emit::leaf_hash`).
@@ -840,14 +697,8 @@ pub fn blocks_for(felts: usize, hash: WrapHash) -> usize {
     }
 }
 
-/// [`query_permutations`] under an explicit wrap hash.
-///
-/// Same decomposition as [`query_permutations_at_rate`] — **absorption moves
-/// with the block, compression does not** — but it takes the hash rather than a
-/// rate, because the block COUNT rule is part of the hash and not a parameter
-/// of it (see [`blocks_for`]). A Merkle parent is 64 bytes and is exactly one
-/// compression under both, so every parent term is unchanged; only the leaf
-/// absorptions move.
+/// Use each wrap hash's block rule for leaves. A 64-byte Merkle parent costs one compression under
+/// either hash.
 pub fn query_permutations_for(shape: &TableVerifyShape, hash: WrapHash) -> usize {
     let groups = shape.sub.groups().len();
     let rows = shape.sub.rows_per_leaf();
@@ -883,14 +734,7 @@ pub fn table_permutations_for(shape: &TableVerifyShape, hash: WrapHash) -> usize
     query_permutations_for(shape, hash) + cap_permutations(shape)
 }
 
-/// Keccak permutations one sub-proof's whole query verification costs, from
-/// shape alone.
-///
-/// Per query: every group's leaf ([`leaf_permutations`]), one permutation per
-/// Merkle level per group (a parent hashes 64 bytes, one rate block), and the
-/// FRI leg's own [`FriShape::permutations_per_query`]. A closed form over the
-/// shapes, so comparing it against the emitted count is an absolute check and
-/// not a difference of two of our own emitter passes.
+/// Compute the Keccak query cost directly from shape so it checks the emitted count independently.
 pub fn query_permutations(shape: &TableVerifyShape) -> usize {
     let groups = shape.sub.groups().len();
     let per_query = leaf_permutations(&shape.sub)
@@ -899,21 +743,9 @@ pub fn query_permutations(shape: &TableVerifyShape) -> usize {
     shape.num_queries * per_query
 }
 
-/// The boundary constraints every production VM table carries, as program shape.
-///
-/// `AIR::boundary_constraints` is a function of the public inputs, so it is not a
-/// static property of the AIR and cannot be captured into a
-/// `ConstraintArtifact`. What IS static — and is checked against every AIR of a
-/// real epoch by `epoch_verify_tests::the_boundary_terms_are_program_shape` — is
-/// that a table with an aux trace carries exactly the framework's `acc[0] = 0` on
-/// its last aux column and nothing else: a zero VALUE at the trace generator's
-/// zeroth power, neither of which depends on a challenge or on the proof.
-///
-/// Building the list from that rule rather than from the call is what keeps the
-/// emitted program independent of the proof it verifies; the test is what stops
-/// the rule from silently ceasing to hold. Note which direction the risk runs: a
-/// boundary term this rule MISSED would be a constraint the machine never
-/// checks, so the test asserts set equality and not containment.
+/// VM boundary constraints are static: a table with an aux trace carries `acc[0] = 0` on its final
+/// aux column. `AIR::boundary_constraints` can depend on public inputs in general. Keep the test
+/// comparing the full sets, since missing a term would omit a verifier check.
 pub fn boundary_terms(has_aux_trace: bool, num_total_cols: usize) -> Vec<BoundaryTerm> {
     if has_aux_trace {
         vec![BoundaryTerm {

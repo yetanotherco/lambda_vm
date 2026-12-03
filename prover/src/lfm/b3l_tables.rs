@@ -1,36 +1,11 @@
-//! ★ The lean BLAKE3 tables ([`super::blake3_lean`]) as tables of a W-LFM
-//! proof: a program's [`Instr::B3l`](super::instr::Instr::B3l) rows proved on
-//! the real `LfmMem` bus.
+//! Append the lean BLAKE3 tables after the LFM chip tables: seven `B3L_ROUND` rows per compression
+//! in round order, one `B3L_HEAD` row per compression, then the fixed `B3L_XOR` table. A program
+//! without compressions adds no such tables.
 //!
-//! A program with `n > 0` compressions adds, after its LFM chips' tables
-//! (`LfmAirs::air_refs` order), in this order:
-//!
-//! 1. `B3L_ROUND` chunks: the `7n` round rows (row `7k + r` is round `r` of
-//!    compression `k`) cut by [`B3lShape::cut`], the one lean cut: greedy
-//!    pieces of at most 2^[`CHUNK_LOG`] rows until fewer than 2^[`TAIL_LOG`]
-//!    are left, then one padded chunk of the next power of two (at least
-//!    2^[`MIN_CHUNK_LOG`]), each chunk a power of two;
-//! 2. `B3L_HEAD` chunks: the `n` head rows, cut the same way;
-//! 3. `B3L_XOR`, the fixed 2^16-row byte table every lookup closes against.
-//!
-//! A program with no compression adds nothing ([`B3lShape`] is empty), so
-//! every W-LFM proof of today's programs keeps its tables, its groups, its
-//! identity and its bytes.
-//!
-//! # What binds what
-//!
-//! Every preprocessed column of the three tables goes through the W-LFM
-//! prepared stacks, as every LFM chip's does: the head's instruction group
-//! (the program's `B3L_HEAD` group, [`super::layout::b3l`]), the round rows'
-//! `MU, TAG, RND` (a function of the compression count, derived here), and the
-//! byte table's five fixed columns (as `LFM_RANGE`'s fixed group is). The
-//! chunks are cut by constants of the format ([`CHUNK_LOG`],
-//! [`MUX_CHUNK_LOG`], [`MIN_CHUNK_LOG`], [`TAIL_LOG`]) from the program's own
-//! counts, so a table's height is the verifier's, never a proof's.
-//!
-//! The chain between a head row and its seven round rows is the round bus's
-//! `(tag, round)` tokens (`BusId::B3lRound`); rows meet only through them, so
-//! a compression may straddle two round chunks.
+//! [`B3lShape::cut`] fixes chunk heights from program counts. Prepared openings bind each chunk's
+//! preprocessing: `MU`, `TAG` and `RND` for rounds, the instruction group for heads and the five
+//! fixed byte columns. The round bus binds the head and rounds by tag and round number across chunk
+//! boundaries.
 
 use multilinear::records::B3lRoundOp;
 use stark::constraints::builder::EmptyConstraints;
@@ -74,18 +49,8 @@ pub const CAP_READ_NAME: &str = "LEAN_CAP_READ";
 /// `WLFM_CHUNK_LOG`).
 pub const MUX_CHUNK_LOG: u32 = 22;
 
-/// ★ The lean tables' tail rule, a constant of their format: once a lean
-/// family's rows left (round rows, head rows, the one-output selects, the
-/// cap tables, their reads) are under 2^`TAIL_LOG`, ONE chunk of the next
-/// power of two at or above them, padded, in place of the greedy pieces
-/// ([`B3lShape::cut`]). The greedy pieces under it were tables of
-/// a few rows each, each costing its full width in claimed values in the
-/// argue and a table's verification in the level above; the folded tail pads
-/// at most 2^(`TAIL_LOG` − 1) − 1 rows a family (2,047; from 8 rows left up,
-/// fewer than it holds), and every chunk before it is full. The prover and the verifier cut
-/// every W-LFM program's lean tables from the program's own counts with this
-/// one constant, in one function ([`B3lShape::cut`]); nothing reads it from a
-/// proof or the environment.
+/// Format constant for consolidating a lean family's tail into one padded chunk. Multiple tiny
+/// tables would each cost a full set of column claims.
 pub const TAIL_LOG: u32 = 12;
 
 // The tail is a chunk under each family's cap, and above the smallest chunk
@@ -159,15 +124,8 @@ pub struct B3lShape {
 }
 
 impl B3lShape {
-    /// ★ THE lean cut: `family`'s chunk heights for its `rows` real rows
-    /// (round rows for [`LeanFamily::Rounds`]: seven a compression), under
-    /// the format's constants (the family's cap [`LeanFamily::chunk_log`],
-    /// [`MIN_CHUNK_LOG`], [`TAIL_LOG`]): greedy pieces until fewer than
-    /// 2^`TAIL_LOG` rows are left, then one padded chunk. The one place a
-    /// lean family is cut: [`Self::of`] and [`Self::of_program`] call it,
-    /// and so must any caller that builds a shape from row counts (a
-    /// verifier deriving a level in pieces), so no caller cuts with
-    /// constants of its own. No rows: no chunk.
+    /// Cut one lean family using the common format rule. Keep [`Self::of`] and [`Self::of_program`]
+    /// on this path so proof shape and the actual fill agree.
     pub fn cut(family: LeanFamily, rows: usize) -> Vec<usize> {
         Self::cut_at(family, rows, tail_log())
     }
@@ -484,11 +442,8 @@ pub enum B3lHold {
     /// widens it. The production holding: a round chunk is ≈ 1.2 bytes a cell
     /// instead of 8.
     Narrow,
-    /// The round chunks as the compressions their rows come from
-    /// ([`B3lRoundRecords`], 112 bytes a compression against ≈ 3.2 KB of
-    /// packed rows): the card fills them as it uploads them, a host reader
-    /// gets this module's narrow fill. The head chunks and the byte table are
-    /// held narrow.
+    /// Keep each round chunk as compression records. The card fills rows during upload and the host
+    /// uses the narrow fill. Head and byte chunks are held narrow.
     Records,
 }
 
@@ -575,11 +530,8 @@ fn op_values(op: &multilinear::records::B3lRoundOp) -> B3lValues {
     B3lValues { h: op.h, block }
 }
 
-/// A fill worker's own buffers, kept across the blocks it fills: the byte
-/// table's counts of the compressions it owns, a sink for the counts of those
-/// it fills but does not own (their first round is another block's), and one
-/// compression's round rows. One a worker, not one a block: a block of a few
-/// dozen compressions must not zero and merge a 2^16-entry count of its own.
+/// Reuse one scratch row set and byte histogram per worker. Count a compression only where its
+/// first round lands; later blocks fill their own rows without counting it again.
 struct FillHists {
     counted: TableHist,
     skip: TableHist,
@@ -799,14 +751,8 @@ fn chunk_of(data: &[FE], width: usize, real: usize, start: usize, rows: usize) -
     }
 }
 
-/// Every lean table's preprocessed prefix as the program commits it, in table
-/// order: the round chunks' `MU, TAG, RND`, the head chunks' rows of the
-/// program's `B3L_HEAD` group, the byte table's fixed five columns. Empty for
-/// a program with no compression.
-///
-/// These are the SAME values [`build_b3l_traces`] writes into each table's
-/// leading columns, so the prepared stack and the trace's prefix are one
-/// object; the W-LFM prover checks it column by column before it commits.
+/// Return the preprocessed prefixes in proof table order. These must equal the prefixes
+/// [`build_b3l_traces`] fills, so the prepared opening authenticates those same rows.
 pub fn b3l_prep_groups(program: &LfmProgram) -> Vec<ColumnGroup> {
     let shape = B3lShape::of_program(program);
     if shape.is_empty() {
@@ -1022,14 +968,8 @@ pub fn build_mux_tables(program: &LfmProgram, records: &[MuxRow]) -> Vec<HeldTab
     out
 }
 
-/// Fill a program's lean tables from its `B3L_HEAD` records (one a
-/// compression, in program order; the executor's [`B3lValues`]), each chunk
-/// filled and then held as [`fill_hold`] says. `None` for a program with no
-/// compression.
-///
-/// A round chunk is filled from the compressions that reach into it, a
-/// compression straddling two chunks filled for each; its lookups are counted
-/// once, by the chunk that holds its first round.
+/// Fill lean tables from the executor's compression records. Fill a straddling compression in each
+/// affected round chunk and count its lookups only in the chunk containing round zero.
 pub fn build_b3l_traces(program: &LfmProgram, records: &[B3lValues]) -> Option<B3lTraces> {
     build_b3l_traces_held(program, records, fill_hold())
 }
@@ -1641,15 +1581,8 @@ fn head_consts(g: &ColumnGroup, k: usize) -> (&[FE], u32, u32) {
     (prep, canon(l::BLEN), canon(l::FLAGS))
 }
 
-/// ★ The records path's round work done while the execution runs (the level
-/// driver's, `LAMBDA_VM_WLFM_LEAN_BESIDE`): each wave's compressions, as the
-/// execution writes them ([`super::executor::StreamedExecution::take_lean_tap`]),
-/// made into their round records at their rows of one presized list and
-/// their round lookups counted into one running byte-table count. Both are
-/// free of the order the waves come in: a record is written at its row, a
-/// count is a sum. [`Self::finish`] refuses a compression fed twice, a row
-/// outside the program, or one never fed, so a missed or doubled wave is an
-/// error and never a wrong count.
+/// Fill round records and their byte counts alongside streamed execution. Write by each
+/// compression's row so wave completion order cannot change the trace.
 pub struct LeanFillBeside<'p> {
     program: &'p LfmProgram,
     ops: Vec<B3lRoundOp>,
@@ -1798,13 +1731,8 @@ impl LeanPrefilled {
     }
 }
 
-/// [`build_b3l_traces_held`]'s records path with its round work done beside
-/// the execution (`prefilled`, every compression's): the round chunks share
-/// the prefill's one list, each holding its range; the byte table takes the
-/// prefill's count plus the heads'; the head chunks are filled here, narrow,
-/// from `records`. The same tables as the records path's, column for column.
-/// `None` for a program with no compression, a prefill of another program, or
-/// a head value past its column's width (the caller then fills as usual).
+/// Reuse prefilled round records and counts, then fill heads and add their byte counts. The
+/// resulting tables must match [`build_b3l_traces_held`] column for column.
 pub fn build_b3l_traces_prefilled(
     program: &LfmProgram,
     records: &[B3lValues],
@@ -1832,16 +1760,8 @@ pub fn build_b3l_traces_prefilled(
     })
 }
 
-/// TEST-ONLY: the tail rule's log a mutant's prover cuts its lean tables
-/// with (a prover-side constant moved, so its file is refused by the default
-/// verifier, which keeps [`TAIL_LOG`]). Process wide, because every thread
-/// that cuts a shape (the levels' builds, the fills, the card's) must see it,
-/// and so settable only in a mutant's prover process of its own
-/// (`DEFAULT_BLOCK_CHILD=mutant`), never in the shared test process. Set by
-/// the mutant table's `tail_log` field through
-/// [`test_tail::set_in_a_mutant_process`]:
-/// no word, no argument; a production build has neither this module nor its
-/// read in [`tail_log`], which is the constant there.
+/// Process-wide test override for the prover's tail rule. Set it only in the isolated mutant
+/// process so every worker sees the same shape while the default verifier keeps [`TAIL_LOG`].
 #[cfg(test)]
 pub(crate) mod test_tail {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1897,12 +1817,8 @@ pub(crate) mod test_hold {
     }
 }
 
-/// A TEST-ONLY override of the lean constraint sets every [`B3lAirs::new`]
-/// on this thread builds (prover and verifier alike): a mutation, to show a
-/// constraint group is what refuses its forgery. No production build reaches
-/// it.
-/// A TEST-ONLY override of the mux tables' constraint set (a mutant),
-/// per thread, restored when the guard drops.
+/// Thread-local constraint overrides used by rejection tests. The guard restores the prior sets on
+/// drop.
 #[cfg(test)]
 pub(crate) mod test_mux {
     use std::cell::Cell;

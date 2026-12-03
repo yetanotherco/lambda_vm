@@ -1,39 +1,14 @@
-//! The width-16 `LFM_HASH` socket: ZisK's Poseidon1 permutation
-//! ([`crypto::hash::poseidon1_w16`]) behind a four-cell-in, four-cell-out
-//! memory contract.
+//! The width-16 `LFM_HASH` socket for [`crypto::hash::poseidon1_w16`]. Each row reads four input
+//! cells and assigns a multiplicity to each of its four output cells. The 4-ary parent and leaf
+//! block consume cell 0; transcript updates can read every output. The caller supplies rate,
+//! capacity and any domain-tag lanes.
 //!
-//! The machine's socket today is twelve felts (three cells), which a width-16
-//! permutation does not fit. ZisK's constructions over this permutation need no
-//! more than one shape:
+//! The preprocessed prefix holds addresses, multiplicities and `IS_REAL`. S-box rows witness `x³`
+//! and `x⁷` at degree three and form intermediate inputs as affine combinations. [`OutForm::OnBus`]
+//! computes the final MDS combination on the output bus; [`OutForm::Columns`] commits the outputs.
 //!
-//! | construction | input cells | output cells read |
-//! |---|---|---|
-//! | 4-ary node (`compress4`) | the four children | cell 0 (the digest) |
-//! | leaf block (`linear_hash`) | three rate cells + the carried digest (the width tag `[len, LEAF_DOMAIN, 0, 0]` first) | cell 0 |
-//! | transcript update | three rate cells + the previous state's cell 0 | all four (every lane is squeezed) |
-//!
-//! So the socket has ONE mode: a row reads four cells, permutes all sixteen
-//! lanes, and offers each output cell to memory with its own multiplicity
-//! (zero for an output nobody reads). No lane is a constant the chip injects —
-//! ZisK's instance has no capacity IV and no domain tag — so there are no
-//! capacity-copy columns and no unread input slots to pin.
-//!
-//! # Columns
-//!
-//! Preprocessed ([`cols::PREP_WIDTH`] = 13, RPX's width): four input and four
-//! output addresses, `IS_REAL`, four output multiplicities.
-//! Value: `IN0..16`, then per round the compact S-box witness — `x³ = a³` and
-//! `x⁷ = (x³)²·a` for every S-boxed lane, both degree 3 — with every round's
-//! S-box input carried as an affine form in the earlier `x⁷` columns and `IN`,
-//! never committed. Under [`OutForm::Columns`] the sixteen output lanes are
-//! committed as `OUT0..16`; under [`OutForm::OnBus`] they are not columns at
-//! all: the last round is a full round followed by the MDS, so each output
-//! lane is a fixed small-integer combination of that round's sixteen `x⁷`
-//! columns, and the output tokens carry exactly that combination.
-//!
-//! The round constants are scaled by `IS_REAL`, so an all-zero padding row
-//! satisfies every constraint and emits no bus token; an output multiplicity
-//! on a padding row is rejected.
+//! Scale round constants by `IS_REAL` so zero padding satisfies the identities. Require zero output
+//! multiplicities there so padding cannot write unconstrained inputs to memory.
 
 use stark::config::Commitment;
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
@@ -259,11 +234,8 @@ pub fn set_lean_upload(on: Option<bool>) {
     LEAN_UPLOAD_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the socket's trace crosses to the card lean: the preprocessed prefix
-/// and the sixteen input lanes only, the round witness rebuilt on the card
-/// (`stark::trace::MainDevProducer::poseidon1_w16_rows`) — 29 of the 329 words a
-/// row. On unless a test turns it off ([`set_lean_upload`]), which uploads
-/// the whole row as before: the proof bytes do not depend on it.
+/// Upload only preprocessed values and input lanes on the lean path. The card reconstructs the same
+/// round witness so the proof bytes are independent of the upload path.
 pub fn lean_upload_enabled() -> bool {
     LEAN_UPLOAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 1
 }
@@ -364,11 +336,8 @@ impl ConstraintSet<F, E> for P1W16SocketConstraints {
         let one = b.one();
         let not_real = one - is_real.clone();
         b.emit_base(0, is_real.clone() * not_real.clone());
-        // An output is offered only by a real row. A padding row reads nothing
-        // (its `IN` is free) and computes the permutation without round
-        // constants, so a write from one would put a prover-chosen value in
-        // memory. The program builder never emits one; this makes it
-        // unprovable rather than merely unemitted.
+        // Forbid output multiplicities on padding. The row does not read memory, so any send would
+        // turn unconstrained inputs into a memory write.
         for k in 0..CELLS {
             b.emit_base(1 + k, b.main(0, cols::MULT0 + k) * not_real.clone());
         }

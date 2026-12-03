@@ -1,12 +1,6 @@
-//! Instruction column-group layouts — the single source of truth shared by
-//! the compiler's group emission (Milestone A), the admission validator, and
-//! the chips' preprocessed column constants (Milestone B).
-//!
-//! Each chip's instruction fields (addresses, opcode selectors,
-//! multiplicities, pooled constants) form its *instruction column group*:
-//! the leading, preprocessed columns of that chip's trace, committed once per
-//! program and supplied at verify time. Value columns follow after
-//! `PREP_WIDTH` and are defined by the chips.
+//! Preprocessed instruction layouts shared by the compiler, admission validator and AIRs. Each
+//! group's commitment binds its addresses, selectors, multiplicities and constants. Value columns
+//! start at `PREP_WIDTH`.
 
 /// `LFM_CONST` — pooled constants and immediates.
 pub mod const_ {
@@ -111,11 +105,8 @@ pub mod bitdec {
     pub const fn bit_mult(i: usize) -> usize {
         3 + 2 * i
     }
-    /// The two BIG-ENDIAN `u32` halves of the decomposed value, sent as
-    /// LINEAR forms over the bit columns — the keccak `REV_ADDR` pattern:
-    /// two interactions, four preprocessed columns, NO value columns. This
-    /// is what lets `felt_be_halves` cost one row instead of one row plus
-    /// 64 base-ALU rows: the byte swap lives in the bus coefficients.
+    /// Send the two big-endian halves as linear forms over `BitDec` bit columns. Bus coefficients
+    /// do the byte swap without value columns.
     pub const HALF0_ADDR: usize = 2 + 2 * NUM_BITS; // 130
     pub const HALF0_MULT: usize = HALF0_ADDR + 1;
     pub const HALF1_ADDR: usize = HALF0_ADDR + 2;
@@ -150,31 +141,11 @@ pub mod hash {
     pub const OUT_ADDR2: usize = 5;
     pub const MODE_C: usize = 6;
     pub const MODE_P: usize = 7;
-    /// The transcript-domain selector.
-    ///
-    /// A FRESH column, not a repurposed `MODE_P`: `MODE_P` is pinned to zero
-    /// under BLAKE3 but still carries its own meaning under `Test` and
-    /// `Poseidon`, and one preprocessed column meaning two things under two
-    /// hashers is worse than the column it saves.
-    ///
-    /// It sits INSIDE the selector run rather than after the multiplicities,
-    /// because the admission validator's one-hot check reads the selectors as a
-    /// contiguous span (`NUM_SELECTORS` from `MODE_C`). A selector parked past
-    /// the mults would be outside that span and silently unchecked, which is
-    /// the sort of gap that only shows up when someone forges a row.
+    /// Keep the transcript selector in the selector run. Permute retains its own meaning under
+    /// hashers that support it.
     pub const MODE_T: usize = 8;
-    /// The LEAF-domain selector, and the machine's felt-input mode.
-    ///
-    /// **`MODE_L` implies felt-input semantics** — that is a decision, not an
-    /// inference. A leaf row reads ONE cell of four arbitrary Goldilocks
-    /// elements and hashes them as eight checked `u32` halves under the `"LFML"`
-    /// tag, which is what lets FRI data reach a hash whose inputs are `u32`
-    /// lanes. It is a constraint rather than a convention: a `MODE_L` row that
-    /// skipped the canonicity block would be unprovable.
-    ///
-    /// Placed inside the selector run for the reason [`MODE_T`] gives, which is
-    /// the same mistake caught once already and spec'd since so it is not made
-    /// a third time.
+    /// Select felt-input leaf semantics. BLAKE3 hashes the checked halves of four arbitrary
+    /// Goldilocks elements under `"LFML"`. Keep this column in the selector run.
     pub const MODE_L: usize = 9;
     /// Mode selectors, contiguous from [`MODE_C`]: exactly one is set on a real
     /// row.
@@ -220,14 +191,8 @@ pub mod keccak {
     /// padding row (both zero) emits no bus tokens.
     pub const MODE_PERM: usize = BLOCK_ADDR0 + BLOCK_WORDS; // 50
     pub const MODE_ABSORB: usize = MODE_PERM + 1; // 51
-    /// The production transcript's `sample()` finalizes, REVERSES the 32 digest
-    /// bytes, absorbs the reversed bytes, and returns them — the returned
-    /// challenge and the next segment's prefix are the same 32 bytes. Reversal
-    /// is free here: the bus recomposes each `u32` half from byte columns
-    /// anyway, so a second send with the coefficients (and half order) flipped
-    /// costs two interactions and four preprocessed columns, and NO value
-    /// columns. `sample()` is byte-for-byte identical pre- and post-#841, so
-    /// this primitive is independent of which transcript revision is targeted.
+    /// Send the digest with byte order reversed for the transcript's return value and next prefix.
+    /// The existing byte recomposition supplies the reversed words.
     pub const REV_ADDR0: usize = MODE_ABSORB + 1; // 52
     pub const REV_ADDR1: usize = REV_ADDR0 + 1; // 53
     pub const REV_MULT0: usize = REV_ADDR1 + 1; // 54
@@ -259,17 +224,9 @@ pub mod keccak {
         BLOCK_ADDR0 + word
     }
 
-    /// The tag a keccak row carries, as a function of its row index.
-    ///
-    /// SOUNDNESS: the tag is the *only* thing binding a row's request token to
-    /// its reply token, so tags must be unique across real rows — with a
-    /// duplicate, a prover can swap two permutations' outputs and the bus still
-    /// balances (pinned empirically by `keccak_probe`'s
-    /// `duplicate_tag_output_swap_accepts_demonstrating_hazard`). Making the tag
-    /// the row ordinal gives uniqueness by construction, and putting it in the
-    /// *preprocessed* group means the prover cannot choose it at all. The
-    /// admission validator re-checks uniqueness independently — this function is
-    /// the compiler's rule, not the guarantee.
+    /// Use the preprocessed row ordinal to bind each Keccak request to its reply. Tags must be
+    /// unique or replies can swap while the bus balances. The admission validator checks uniqueness
+    /// independently.
     pub const fn tag_for_row(row: usize) -> u64 {
         row as u64 + 1
     }
@@ -300,36 +257,15 @@ pub mod blake3 {
     /// Machine words written. 16 / 4 divides exactly.
     pub const OUT_WORDS: usize = OUT_U32 / 4; // 4
 
-    /// Machine words in a 32-byte BLAKE3 digest.
-    ///
-    /// `Blake3Chain`'s digest is `out[0..8]` little-endian, i.e. output `u32`
-    /// words 0..8, i.e. output machine words 0 and 1 — so the digest is a
-    /// PREFIX of what the chip already writes, and reading it costs nothing.
-    /// The byte convention is keccak's exactly (digest byte `j` is byte `j % 4`
-    /// of half `j / 4`), which is what lets the whole construction layer be a
-    /// 1:1 port rather than a re-derivation.
+    /// The 32-byte digest is the low eight output lanes, in the first two machine words.
     pub const DIGEST_WORDS: usize = 2;
 
     pub const IN_ADDR0: usize = 0; // ..IN_ADDR6 = 6
     pub const OUT_ADDR0: usize = IN_ADDR0 + IN_WORDS; // 7 ..10
     /// Read count of each output word (its LogUp send multiplicity).
     pub const MULT0: usize = OUT_ADDR0 + OUT_WORDS; // 11 ..14
-    /// The byte-REVERSED digest, as two more written words.
-    ///
-    /// `DefaultTranscript::sample()` finalizes, reverses the 32 digest bytes,
-    /// absorbs the reversed bytes and returns them — hash-agnostically, so the
-    /// BLAKE3 configuration squeezes exactly the same way the keccak one does
-    /// (`crypto/crypto/src/fiat_shamir/default_transcript.rs`). Reversal is
-    /// free at the recomposition boundary for the same reason it is free for
-    /// [`keccak`]: the bus already rebuilds each `u32` lane as a linear
-    /// combination of four byte columns, so flipping the coefficient order and
-    /// the lane order is a different `Linear` over the SAME columns. Two
-    /// interactions and four preprocessed columns, and **no value columns**.
-    ///
-    /// Without it every in-machine squeeze would pay eight explicit byteswaps —
-    /// a `LFM_BITDEC` row and 64 `LFM_BALU` rows each — for a digest the chip is
-    /// already holding byte by byte. Rows that need no reversed digest leave
-    /// `REV_MULT` at zero and the two sends are inert.
+    /// Send two reversed digest words for the transcript's squeeze return and reabsorption. Reuse
+    /// the existing byte columns.
     pub const REV_ADDR0: usize = MULT0 + OUT_WORDS; // 15, 16
     pub const REV_MULT0: usize = REV_ADDR0 + DIGEST_WORDS; // 17, 18
     /// Is-real flag: gates every constraint, every read and every write.

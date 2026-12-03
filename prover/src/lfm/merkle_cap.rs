@@ -1,42 +1,14 @@
-//! ★ One tree's authenticated Merkle cap, in-guest — the one gadget the WHIR
-//! chain verifier (W1) and the STARK sub-proof verifier (S1) share.
+//! Shared Merkle cap authentication for WHIR and STARK. [`CapCells::authenticate`] binds the hinted
+//! cap nodes to the tree root. [`CapCells::verify_path`] walks the low bits of the supplied leaf
+//! index, uses the remaining bits to select from those same nodes and checks equality.
 //!
-//! A tree of depth `D` committed with a height-`c` cap is authenticated in two
-//! places, and the in-guest verifier makes the dangerous state of each
-//! unconstructible rather than checked:
+//! For a binary tree, height `c` means `2^c` nodes and `c` mux bits. For Poseidon1's four-ary tree
+//! the depth in levels is `⌈D/2⌉`. An odd binary depth has two real top children, so the cap has
+//! `2·4^(c−1)` real nodes instead of `4^c`. Split at [`mux_bits`], walk the remaining whole levels
+//! with three siblings each, and reconstruct the root with Merkle4 zero padding.
 //!
-//! - **Once per tree**, [`CapCells::authenticate`] hashes the `2^c` hinted cap
-//!   digests up to their root and asserts it equals the tree's root lanes. It
-//!   is the ONLY constructor, so every [`CapCells`] value is a cap that hashes
-//!   to its root — and a tree has exactly one: the cells checked against the
-//!   root and the cells the mux reads are the same cells.
-//! - **Per opening**, [`CapCells::verify_path`] is the ONE entry point. It takes
-//!   the opened leaf, the tree's WHOLE leaf index (low bit first, one bit per
-//!   level) and the path to the cap, walks the low `D − c` bits, picks
-//!   `cap[index >> (D − c)]` with the top `c` bits and asserts the two digests
-//!   equal. The split point is computed here from the index's own length and
-//!   the cap's height; the mux is private, so no caller can feed it a constant,
-//!   a hinted bit or a sub-slice of its own choosing.
-//!
-//! The mux is a balanced tree of `2^c − 1` `Select`s per digest cell: the LFM
-//! has no load at a computed address, which is why the cap height is priced by
-//! the cost law and stays at most 3.
-//!
-//! **Arity 4** (a [`edsl::WrapHash::Poseidon1`] builder, the host's 4-ary
-//! trees). `D` stays the binary depth, the tree has `h = ⌈D/2⌉` levels and `c`
-//! counts them; the cap is the level `c` below the root, real nodes only:
-//! [`cap_nodes`] = `4^c`, or `2·4^(c−1)` at odd `D` (the top group is two real
-//! nodes and two zero digests). Both are powers of two, so the same mux picks
-//! the node with the top [`mux_bits`] = `log2(cap_nodes)` bits; the walk takes
-//! the low `D − mux_bits = 2(h − c)` bits, whole 4-ary levels of three hints
-//! each, and the cap's root is the 4-ary build with `Merkle4`'s zero padding
-//! (`p1w16_emit::tree_root4`, the host's `cap_root`).
-//!
-//! ⚠ What a caller still owes: `index_bits` must be the tree's own leaf index
-//! as the TRANSCRIPT produced it — the query's bits, or a suffix of them for a
-//! tree whose leaves cover several positions (a FRI layer). Those bits reach
-//! every caller as cells of the one `sample_u64_pow2` decomposition; nothing
-//! here can tell a transcript bit from a hinted one.
+//! Pass the transcript's full leaf-index bits, or the relevant suffix for a grouped FRI layer. A
+//! hint here could select a leaf independently of the transcript.
 
 use super::builder::{Bit, Cell, Felt, LfmBuilder};
 use super::edsl::{self, WrapDigest};
@@ -181,17 +153,10 @@ fn mode(b: &LfmBuilder) -> CapMux {
     }
 }
 
-/// ★ A BLAKE3 digest's two words as ONE word: lanes `(l0..l7)` (each a `u32`,
-/// as the hash chip writes an output and range-checks an input) become the
-/// four felts `l_{2i} + 2^32 · l_{2i+1}`. Only the cap's compare reads it:
-/// the walk's hashes and the index bits stay unpacked.
-///
-/// ⚠ Not injective at the top of the range: a felt is `lo + 2^32·hi mod p`,
-/// so `(lo = a, hi = 0)` and `(lo = a + 1, hi = 2^32 − 1)` give the same felt
-/// (their integers differ by `p`), and no other pair of `u32` pairs does. A
-/// cap node therefore admits at most `2^4 = 16` packed-equal digests, and a
-/// walk passes against a node it is not only by its hash's output equalling
-/// one of those 16 fixed 256-bit values.
+/// Pack each pair of byte-hash `u32` lanes as `lo + 2^32·hi` in Goldilocks for the cap comparison.
+/// The hash chip supplies the lane bounds. A packed felt has at most two integer encodings because
+/// the two underlying integers differ by `p`. One cap node can therefore match at most sixteen
+/// digests; the Merkle walk and its index still use unpacked values.
 pub fn pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
     assert_eq!(d.len(), 2, "a BLAKE3 digest is two words");
     let two32 = b.felt_const(crate::tables::types::FE::from(1u64 << 32));
@@ -219,14 +184,8 @@ pub struct CapCells {
 }
 
 impl CapCells {
-    /// Authenticate a hinted binary cap against a tree's root lanes, once per
-    /// tree.
-    ///
-    /// `cap` must be `2^c` digests, `c ≥ 1`: a tree at `c = 0` has no cap and
-    /// is checked against its root. `root_lanes` holds one entry per digest
-    /// cell (one for an algebraic root, two for a byte digest), as
-    /// [`edsl::assert_digest_eq_lanes`] takes them. An arity-4 cap's height
-    /// depends on its tree's depth: [`Self::authenticate_at`].
+    /// Bind the `2^c` binary cap nodes to the root, with `c ≥ 1`. Uncapped openings compare
+    /// directly to the root. [`Self::authenticate_at`] handles four-ary caps.
     pub fn authenticate(b: &mut LfmBuilder, cap: &[WrapDigest], root_lanes: &[[Felt; 4]]) -> Self {
         assert_eq!(
             b.wrap_hash().arity(),
@@ -292,11 +251,8 @@ impl CapCells {
         self.mux_bits
     }
 
-    /// ★ Authenticate EVERY leaf of a tree that lies wholly in this cap (no
-    /// level walked: the cap is the leaf level), as a REFUSAL: leaf `j`'s
-    /// digest must equal cap node `j`, which is what [`Self::verify_path`]
-    /// muxes for index `j` with no walked bits. The positions are program
-    /// constants, so no node is muxed.
+    /// When the cap is the leaf level, check each leaf directly against its cap node. The program
+    /// fixes the node positions.
     pub fn verify_every_leaf(&self, b: &mut LfmBuilder, leaves: &[WrapDigest]) {
         assert_eq!(
             leaves.len(),
@@ -310,11 +266,8 @@ impl CapCells {
         }
     }
 
-    /// ★ Authenticate one opening against this cap, as a REFUSAL: `leaf` is the
-    /// opened leaf's digest, `index_bits` the tree's WHOLE leaf index (low
-    /// first, `D` bits) and `siblings` the path to the cap ([`path_hints`]
-    /// digests, leaf level first). The low `D − mux_bits` bits are walked, the
-    /// top `mux_bits` pick the cap node, and the walked digest must equal it.
+    /// Authenticate from the leaf to the cap with the low index bits. Mux over the authenticated
+    /// cap using the high bits and assert equality to the walked digest.
     pub fn verify_path(
         &self,
         b: &mut LfmBuilder,

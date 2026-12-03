@@ -1,19 +1,5 @@
-//! The Milestone-C inner-proof fixture: a host-side FRI commitment-opening
-//! prover the machine verifies.
-//!
-//! Structurally real, deliberately small: coset LDE domains (offset 3, the
-//! production pin), row-pair Merkle leaves, per-layer commitments, the
-//! **unnormalized fold** convention (`(lo+hi) + inv_x·ζ·(lo−hi)`), a compress-chain
-//! transcript over the machine's own hash, query indices sampled at a
-//! power-of-two bound, and a terminal polynomial checked at the queried
-//! points. What it is NOT: the production 25-AIR proof format — that lands
-//! when the ecosystem hash decision unblocks the real machine-facing
-//! pipeline (`crypto/stark` hardcodes keccak at its Merkle layer; the
-//! measured 26-site migration seam is deliberately not touched here).
-//!
-//! Everything here mirrors `edsl.rs` bit-exactly; the emitted verifier
-//! program (`programs::fri_toy_program`) consumes exactly the arena layout
-//! `fixture_prove` produces.
+//! Host FRI commitment-opening fixture for LFM. It uses the production coset offset, row-pair
+//! leaves, per-layer commitments, unnormalized folds and a terminal polynomial.
 
 use math::field::traits::{IsFFTField, IsPrimeField};
 
@@ -44,19 +30,8 @@ pub mod shape {
     pub const WORDS_PER_QUERY: usize = 17;
 }
 
-/// Host mirror of [`super::edsl::SpongeVar`] — the compress chain, state 1
-/// cell.
-///
-/// Bit-exact by construction, not by coincidence: every operation here is the
-/// same sequence of [`LfmHasher::transcript`] calls the emitted program makes
-/// of `LFM_HASH`, in the same order, on the same operands. The two are rewritten
-/// together for exactly that reason; a divergence would show up as a fixture
-/// proof the machine rejects, which is a slow and confusing way to learn about
-/// it.
-///
-/// Parameterised by hasher because the transcript is: `Test` and `Poseidon`
-/// hash a transcript step with their single domain, BLAKE3 with the `"LFMT"`
-/// tag, and the host has to agree with whichever one the proof is under.
+/// Mirror [`super::edsl::SpongeVar`] with the same [`LfmHasher::transcript`] calls in order. A
+/// change to either absorb or squeeze framing must preserve the fixture's challenge stream.
 pub struct HostSponge {
     state: LfmWord,
     squeeze_index: u32,
@@ -142,27 +117,14 @@ pub fn leaf_chain_start() -> LfmWord {
     [FE::zero(); 4]
 }
 
-/// The host's Merkle LEAF over a pair of DATA cells — the mirror of
+/// Hash both data cells with successive leaf-domain steps, matching
 /// [`super::edsl::leaf_hash_pair`].
-///
-/// Two hasher calls, in the machine's order: one `"LFML"` chain absorbing the
-/// cells in sequence, four felts and one chaining step per call. Written beside
-/// the tree rather than inside it because a tree's *leaves* are data and its
-/// *nodes* are digests, and this is the one place that distinction becomes two
-/// different hash domains.
 pub fn host_leaf_hash_pair(hasher: HasherKind, c0: &LfmWord, c1: &LfmWord) -> LfmWord {
     let acc = hasher.leaf(&leaf_chain_start(), c0);
     hasher.leaf(&acc, c1)
 }
 
-/// A binary Merkle tree over word digests.
-///
-/// ⚠ Parameterised by hasher, and it has to be: the machine authenticates these
-/// openings with `edsl::merkle_walk`, which compresses under whichever hasher
-/// the proof is built with. A tree that hard-coded one hasher would produce
-/// roots the machine cannot reproduce the moment the proof is under another —
-/// the failure would surface as an authentication error deep in a query walk,
-/// which is a slow way to learn about a fixture bug.
+/// Use the proof's hasher for parent nodes so the emitted Merkle walk reproduces the fixture root.
 pub struct HostTree {
     /// levels[0] = leaves … levels.last() = [root].
     pub levels: Vec<Vec<LfmWord>>,
@@ -246,11 +208,8 @@ pub fn fixture_prove_columns(cols: &[Vec<FE>; shape::NUM_COLS]) -> FriToyProof {
     fixture_prove_columns_with_hasher(cols, HasherKind::default())
 }
 
-/// [`fixture_prove_columns`] under an explicitly chosen hasher.
-///
-/// Every hash this performs — leaves, tree nodes and the transcript — goes
-/// through `hasher`, so the proof it produces is one the machine can
-/// authenticate when proved under the same choice, and only then.
+/// Use `hasher` for leaves, parents and transcript so the machine can authenticate the fixture
+/// under the same choice.
 pub fn fixture_prove_columns_with_hasher(
     cols: &[Vec<FE>; shape::NUM_COLS],
     hasher: HasherKind,

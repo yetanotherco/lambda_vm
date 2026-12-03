@@ -1,50 +1,12 @@
-//! Row chunking — how the machine's splittable tables scale past one instance.
-//!
-//! Three chips are chunked, by the same mechanism and for the same reason:
-//! [`KeccakChunking`] splits `KECCAK_RND`, [`Blake3Chunking`] splits
-//! `LFM_BLAKE3`, and [`BaluChunking`] splits `LFM_BALU` — the first two because
-//! their matrices are WIDE, the third because its matrix is TALL. Everything
-//! the next paragraphs say about the first holds for the others; the
-//! differences are collected under [`Blake3Chunking`] and [`BaluChunking`].
-//!
-//! `KECCAK_RND` costs 24 rows per permutation at 1480 columns, so a single
-//! instance saturates a 2^19-row table at ~21.8k permutations while a real
-//! proof wrap needs ~460k. The RV64 VM solves the same problem for its own
-//! tables by splitting them into chunk-AIRs; LFM does the same, with one
-//! simplification: **the chunk count is static program shape**, fixed by
-//! [`KeccakChunking`] at compile time, pinned in the registry and bound into
-//! the program digest — never derived at prove time and never read off the
-//! proof.
-//!
-//! # Why splitting the rows is free
-//!
-//! `KECCAK_RND` has no row-to-row transition constraints at all (its
-//! [`ConstraintSet`](crate::tables::keccak_rnd::KeccakRndConstraints) is 20
-//! per-row `IS_BIT` checks). The 24-round chain is carried entirely by the
-//! `Keccak` bus: row *r* receives `(tag, r, state)` and sends `(tag, r+1,
-//! out)`, so consecutive rounds are linked by token *matching*, not by row
-//! adjacency. LogUp balances the multiset over every AIR in the proof, so it
-//! cannot tell which instance a row lived in. That is what makes chunking need
-//! zero pairing logic — the same property the VM's chunked tables rely on.
-//!
-//! # What is *not* chunked
-//!
-//! `KECCAK_RC` and `BITWISE` stay single shared instances. Both are receivers
-//! whose multiplicity columns count lookups from the whole proof:
-//! `keccak_rc::update_multiplicities` writes the total permutation count into
-//! every round row, and `bitwise::BitwiseHistogram` accumulates every operation
-//! before the trace is filled. Per-chunk copies would each have to carry the
-//! full histogram and would then over-receive. Their sizes are fixed anyway
-//! (32 and 2^20 rows), so they never needed splitting.
+//! Split the Keccak round, BLAKE3, base-ALU and hash rows into AIR instances under the program's
+//! chunking policies. Trace and artifact construction must use the same boundaries so their table
+//! commitments agree.
 
 /// Trace rows one permutation occupies in `KECCAK_RND` — one per round.
 pub const KECCAK_RND_ROWS_PER_PERMUTATION: usize = 24;
 
-/// Rows per `KECCAK_RND` chunk in the default policy.
-///
-/// Retuning knob: this trades sub-proof count against per-chunk prover memory,
-/// exactly like `max_rows` does for the VM's split tables. 2^19 rows is 21,845
-/// permutations per chunk.
+/// Default Keccak round-chunk target. Smaller chunks reduce per-chunk device memory while adding
+/// sub-proofs.
 pub const KECCAK_RND_MAX_CHUNK_ROWS: usize = 1 << 19;
 
 /// How a program's permutations are distributed over `KECCAK_RND` instances.
@@ -131,78 +93,21 @@ fn row_chunk_range(per: usize, total: usize, chunk: usize) -> core::ops::Range<u
     start..end
 }
 
-/// The environment knob that turns `LFM_BLAKE3` chunking on, read at program
-/// EMISSION time by the driver that emits the program.
-///
-/// Unset means one table — today's machine, byte for byte. Set to `k` means
-/// chunks of at most `2^k` rows, i.e. `2^k` compressions.
+/// Read at emission. Value `k` caps BLAKE3 chunks at `2^k` compressions. Unset uses one table.
 pub const BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV: &str = "LFM_BLAKE3_MAX_CHUNK_ROWS_LOG2";
 
-/// Trace rows one compression occupies in `LFM_BLAKE3` — exactly one.
-///
-/// Named rather than inlined so the row arithmetic below reads the same as
-/// [`KECCAK_RND_ROWS_PER_PERMUTATION`]'s, and so a chip that ever compressed
-/// over several rows would be a one-line change here instead of a hunt.
+/// One trace row per standalone BLAKE3 compression.
 pub const BLAKE3_ROWS_PER_COMPRESSION: usize = 1;
 
-/// How a program's compressions are distributed over `LFM_BLAKE3` instances.
-///
-/// Carried on [`LfmProgram`](super::compiler::LfmProgram) beside
-/// [`KeccakChunking`], read by trace generation and artifact building alike, and
-/// bound into the program digest — the same discipline, for the same reason.
-///
-/// # Why this chip needs it
-///
-/// `LFM_BLAKE3` is one row per compression at 3,056 value columns, so its
-/// matrix is WIDE rather than tall: the aggregation program's ~1.39M
-/// compressions land in a 2^21 x 3,056 table whose blowup-2 LDE is a single
-/// ~102 GB allocation. Splitting the rows turns that one transient into `n`
-/// independent ones without changing a byte of what is proved.
-///
-/// # Why splitting the rows is free
-///
-/// Same property [`KeccakChunking`] rests on, checked on this chip: every
-/// constraint `Blake3LfmConstraints` emits reads `main(0, ..)` — there is no
-/// row-to-row coupling at all — and every bus interaction is a within-row token
-/// gated by `MU` or by a per-word multiplicity column. A compression's inputs
-/// and outputs travel on the `LfmMem` bus by address matching, and the addresses
-/// are PREPROCESSED program data, so which instance a row lives in is invisible
-/// to the balance. Unlike `LFM_KECCAK`, the chip carries no row-ordinal tag, so
-/// there is not even a positional value to preserve.
-///
-/// # ★ Where this differs from `KECCAK_RND`, and it matters
-///
-/// `KECCAK_RND` has NO preprocessed columns, so its chunk count moves no root:
-/// every instance is the identical AIR. `LFM_BLAKE3` carries an instruction
-/// column group (addresses, multiplicities, `MU` — 20 columns), so **each chunk
-/// is its own committed matrix with its own Merkle root and its own height**.
-/// Chunk 0's root is slot 11's entry in the roots array — which is why a
-/// single-chunk program is bit-identical to an unchunked one — and the roots of
-/// chunks 1.. ride [`LfmArtifacts`](super::registry::LfmArtifacts) and are
-/// folded into `program_id`. A chunked program is therefore a different program
-/// identity by name, not merely a different layout.
-///
-/// # What is *not* chunked
-///
-/// `BITWISE`. The chip is a `ByteAlu`/`AreBytes` sender ~1,248 times per row,
-/// and `BITWISE` is the shared receiver whose multiplicity columns count the
-/// lookups of the WHOLE proof — `bitwise_ops_for` is handed the complete record
-/// list regardless of how the rows were split. Per-chunk copies would each carry
-/// the full histogram and over-receive. This is the same exclusion
-/// [`KeccakChunking`] records for `KECCAK_RC` and `BITWISE`.
+/// Trace and artifact construction share this BLAKE3 policy on
+/// [`LfmProgram`](super::compiler::LfmProgram). The program digest binds the resulting chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blake3Chunking {
     compressions_per_chunk: usize,
 }
 
 impl Blake3Chunking {
-    /// One table, whatever the compression count — **the default**, and the
-    /// machine as it stood before chunking existed.
-    ///
-    /// `usize::MAX` rather than an `Option` so there is ONE code path: every
-    /// derivation below is the same arithmetic whether chunking is on or off,
-    /// which is what makes "knob unset" mean "one chunk" rather than "skip the
-    /// chunking code".
+    /// Use one table for any compression count.
     pub const fn unbounded() -> Self {
         Self {
             compressions_per_chunk: usize::MAX,
@@ -255,12 +160,7 @@ impl Blake3Chunking {
         )
     }
 
-    /// [`Self::from_env`] with the variable's value supplied.
-    ///
-    /// Split out so the parse is testable without mutating process-global state:
-    /// `std::env::set_var` races every other thread of a parallel test binary,
-    /// and a knob whose parsing is untested is a knob that silently proves the
-    /// wrong shape.
+    /// Parse a supplied value so tests can avoid mutating process-global environment state.
     pub fn from_env_value(raw: Option<&str>) -> Option<Self> {
         let raw = raw?;
         let log2: u32 = raw.parse().unwrap_or_else(|_| {
@@ -277,11 +177,9 @@ impl Blake3Chunking {
         self.compressions_per_chunk
     }
 
-    /// Number of `LFM_BLAKE3` instances a program with `num_compressions`
-    /// compressions gets — never zero, so the chip is present (and its
-    /// constraints verified) even for a program containing no BLAKE3 at all.
-    /// The chip MASK, not this, is what drops an unused family; see
-    /// [`ChipSet::blake3_chunks`](super::airs::ChipSet::blake3_chunks).
+    /// Return at least one instance. The
+    /// [`ChipSet::blake3_chunks`](super::airs::ChipSet::blake3_chunks) mask decides whether to omit
+    /// the family.
     pub fn chunk_count(self, num_compressions: usize) -> usize {
         row_chunk_count(self.compressions_per_chunk, num_compressions)
     }
@@ -308,11 +206,7 @@ impl Default for Blake3Chunking {
     }
 }
 
-/// The environment knob that turns `LFM_BALU` chunking on, read at program
-/// EMISSION time like [`BLAKE3_MAX_CHUNK_ROWS_LOG2_ENV`].
-///
-/// Unset means one table — today's machine, byte for byte. Set to `k` means
-/// chunks of at most `2^k` rows, i.e. `2^k` ALU operations.
+/// Read at emission. Value `k` caps base-ALU chunks at `2^k` operations. Unset uses one table.
 pub const BALU_MAX_CHUNK_ROWS_LOG2_ENV: &str = "LFM_BALU_MAX_CHUNK_ROWS_LOG2";
 
 /// Trace rows one ALU operation occupies in `LFM_BALU` — exactly one
@@ -483,27 +377,7 @@ impl Default for BaluChunking {
     }
 }
 
-/// ★ Whether `LFM_HASH` splits into two power-of-two instances where one table
-/// would be mostly padding ([`HashChunking::for_rows`]): a PER-PIPELINE default,
-/// each pipeline's measured best — off on the WHIR pipeline
-/// (`whir/recursion-rpx`), on for the STARK pipeline (`per-table-gpu`).
-/// [`HASH_SPLIT_ENV`] overrides it either way.
-///
-/// Why the two differ, measured on block 25368371 (one RTX 5090, ABBA, on top of
-/// the `BITWISE` drop): the STARK wraps carry 276–299k hash rows in a `2^19`
-/// table and split to `2^18 + 2^15`, removing 74.5 M census cells each, and the
-/// STARK block ran 1.90 s faster (level 0 −1.80 s). The WHIR wraps carry
-/// 172–195k rows in `2^18` and a split removes only `2^16` rows, 21.3 M cells —
-/// less than the extra sub-proof costs the wrap, and each split child also
-/// costs its parent one more sub-proof to re-verify, which took four of the
-/// five fan-in-3 level-1 nodes across a power of two in `LFM_XALU`: the WHIR
-/// block ran 2.80 s slower.
-///
-/// Read once per process by [`super::compiler::compile`], so every program the
-/// process compiles carries the same policy, and the split it produces is
-/// program shape: committed per chunk, bound into `program_id`, never read off
-/// a proof. Off, every program is one table — the machine before the split
-/// existed, byte for byte.
+/// Enable [`HashChunking::for_rows`] when the pipeline's default or override asks for it.
 pub const HASH_SPLIT_DEFAULT: bool = false;
 
 /// `LAMBDA_VM_LFM_HASH_SPLIT`: `0` keeps one table, `1` splits by the rule,
@@ -534,16 +408,7 @@ pub fn hash_split_enabled() -> bool {
     })
 }
 
-/// The smallest padding (as a power of two of rows) a split must remove to be
-/// taken: `2^15` rows, about ten million committed cells at `LFM_HASH`'s width.
-///
-/// The counter-pressure is the instance itself and the level above: every extra
-/// instance is one more sub-proof to prove and one more for its parent to
-/// re-verify — on the block, about 15–20k more hash rows and 185–271k more
-/// instructions in the parent per split child, enough to take a parent across a
-/// power of two (the WHIR level-1 nodes' `LFM_XALU`). Below this floor the split
-/// moves cells up a level instead of removing them; above it the pipeline's
-/// measurement decides ([`HASH_SPLIT_DEFAULT`]).
+/// Require a minimum padding reduction so the saved rows justify an additional sub-proof.
 pub const HASH_SPLIT_MIN_SAVING_LOG2: u32 = 15;
 
 /// How a program's hash rows are spread over `LFM_HASH` instances — at most

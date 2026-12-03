@@ -1,71 +1,5 @@
-//! The tree programs' host budget (`LAMBDA_VM_TREE_PROGRAM_BUDGET`) and the
-//! ordered streaming emitter that produces the programs it defers.
-//!
-//! A block tree's program — a leaf's or a node's [`super::compiler::LfmProgram`]
-//! — is emitted on the host, waits until a prover takes it, and is dropped when
-//! its proof returns. Emitted all ahead, a p90 block's 107 leaf programs (45.76
-//! GiB) were held from phase B to level 0: they bound phase B and the
-//! recursion's floor at every host size (BIG 659). Emitted just in time, the
-//! same block's phase B fell 78.4 → 40.8 GiB and its recursion 93.7 → 63.3 GiB
-//! (BIG 662, I-MEMFIT §1.7b). The budget decides, program by program, which
-//! may be emitted ahead and which wait:
-//!
-//! - **Room.** `auto`, the default, admits a program while the process's
-//!   resident bytes now (`VmRSS`) plus the program's bytes, and the bytes of the
-//!   programs admitted but not yet emitted, stay under the host target the
-//!   caller gives: the pipeline's memory target (`LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB`,
-//!   else the cgroup's limit or `MemTotal` less 10 GiB). One knob sizes both,
-//!   and the allocator's retained pages count because `VmRSS` counts them. A
-//!   roomy host never reaches the target, so every program is emitted where it
-//!   was before. `off` never refuses: the control. `<GiB>` caps the bytes of
-//!   the admitted programs that are still alive, whatever the host.
-//! - **The next [`AHEAD`] programs the provers will take are always
-//!   admitted**, room or not: a program comes in once fewer than `AHEAD`
-//!   programs below it in prove order are still untaken. The program the next
-//!   prover needs never waits for room, so a tight budget cannot deadlock the
-//!   tree; and with room gone the emission still runs `AHEAD` programs ahead
-//!   of the provers (one at a time would make every emission wait for the
-//!   take before it: ≈ 6 s a node). The programs alive stay under the room
-//!   plus `AHEAD` more than the provers in flight hold.
-//! - **No program is admitted while a lower one waits**, so programs emitted
-//!   early (a node's, during level 0) never take the room a leaf needs.
-//!
-//! Prove order is the leaves 0..n, then level 1's nodes, level 2's, … the top:
-//! the order the provers take them (`in_index_order` within a level, the levels
-//! one after another). The budget only moves when a program is emitted; a
-//! program's bytes are a function of the plan and its children's derived
-//! artifacts, never of the time or the thread that emitted it, so the
-//! programs, their ids and the top are the same under any setting.
-//!
-//! `VmRSS` is read from `/proc/self/status` (the kernel's RSS counters, no
-//! page walk; one open and read, tens of µs): once per admission decision and
-//! once per 200 ms while a program waits, never on a per-op path. Without the
-//! file (not Linux) `auto` has no reading and admits by the other two rules
-//! only, which is what the line reports.
-//!
-//! What `auto` reads of the host is [`READING_DEFAULT`]: `live`, which takes
-//! off what a purge could return
-//! ([`live_bytes`]): after phase A frees its tables the resident set is mostly
-//! pages the allocator holds and a new program is written into, and counting
-//! them made the room shortest on the hosts with the most of it. A large
-//! block on a 118 GiB host stated with 66.9 GiB resident, 64.2 GiB of it
-//! purgeable and 10.8 GiB live, and 13 of its 26 leaf programs came in beside
-//! phase B; the same block on a 64 GiB host, purged at that point, got 24 in.
-//! Under `live` a host is short only of what a purge cannot give back, so the
-//! budget is a ceiling there and no longer a schedule. Where nothing is
-//! purgeable the two readings are one. `resident` is `VmRSS` as it is, the
-//! reading before. Against it, on one card (a 5090 held at 400 W, a 9950X) at
-//! a 108.28 GiB host target: the large block took all 26 leaf programs beside
-//! phase B where `resident` took 11 to 13, and proved 3.3 s faster (the tree
-//! 3.7 s), four runs each; the median, all 13 beside phase B either way,
-//! +0.2 s. At a 54 GiB target the large block took 19 at the statement under
-//! either reading and `live` proved 2.1 s faster, its programs waiting 24 s for
-//! room against 55 s (one run each).
-//!
-//! ⛔ [`ProgramBudget::acquire`] parks its thread on a condvar. Call it only
-//! from a plain thread, never from a rayon worker: a worker that parked there
-//! could hold the pool's jobs a prover waits for (the derive gate's hazard,
-//! [`super::derive_gate`]). [`ProgramBudget::try_acquire`] never waits.
+//! Bound the host memory occupied by emitted tree programs awaiting proof. Defer emission to the
+//! ordered worker queue and preserve progress when consumers wait in order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -117,14 +51,8 @@ pub fn parse_setting(value: Option<&str>) -> Result<BudgetSetting, String> {
     }
 }
 
-/// `auto`'s room line as a share of the host target: programs come in by room
-/// only while the host stays under this share, so the room a purge returns
-/// (the allocator's watermark, at [`crate::alloc_purge::WATERMARK_SHARE`] of
-/// the target) is not spent again on programs held ahead. Above the line,
-/// admissions run by the [`AHEAD`] rule alone. At the p90 block on a 48 GiB
-/// emulated host the budget, its room line at the target, turned what the
-/// watermark returned into held programs: level 1's live heap 42–46 GiB
-/// against 30–32 without the watermark (RYZEN 050, I-MEMFIT §6.5).
+/// Admit by live host room only below this share of the target, so emitting ahead does not
+/// immediately consume the allocator's purge reserve. Above it, apply [`AHEAD`].
 pub const ROOM_SHARE: f64 = 0.75;
 
 /// [`ROOM_SHARE`]'s knob: a share in (0, 1]; `1.0` puts the line at the
@@ -208,19 +136,8 @@ pub fn resident_bytes() -> Option<u64> {
     Some((kib << 10).saturating_sub(multilinear::pinned::unused_pool_bytes()))
 }
 
-/// The part of `rss` a purge could not return: `rss` less the allocator's
-/// purgeable bytes ([`crate::alloc_purge::purgeable`]: its resident bytes less
-/// its active ones), never under its active bytes and never over `rss`.
-///
-/// The floor is there because the allocator's resident figure is an upper
-/// bound (an extent counts before it is touched) and so is its purgeable one:
-/// at the statement of a large block the difference alone read 2.7 GiB where
-/// the live heap was 10.8. What the process holds outside the allocator is in
-/// `rss` and in neither of the allocator's figures; where the floor decides,
-/// the reading is short by it (about 5 GiB at that point), which the room
-/// share's quarter of the host target covers. Where nothing is purgeable this
-/// is `rss`. Without the allocator's figures (`None`) it is `rss` too: the
-/// reading before.
+/// Estimate live bytes as resident bytes minus allocator-purgeable bytes. Clamp between active
+/// bytes and resident bytes because allocator statistics include untouched extents.
 fn live_of(rss: u64, stats: Option<&crate::alloc_purge::AllocStats>) -> u64 {
     match stats {
         Some(stats) => rss
@@ -231,12 +148,8 @@ fn live_of(rss: u64, stats: Option<&crate::alloc_purge::AllocStats>) -> u64 {
     }
 }
 
-/// This process's resident bytes less what a purge could return
-/// ([`live_of`]), on Linux. A program written into pages the allocator held
-/// moves them from purgeable to live, so this reading counts an emitted
-/// program where `VmRSS` does not move. The allocator's figures are its
-/// statistics behind one epoch turn, read where `VmRSS` is: per admission
-/// decision and per 200 ms of a wait.
+/// Read Linux live memory for each admission decision and periodically while waiting. A program can
+/// consume purgeable pages even when `VmRSS` stays flat.
 pub fn live_bytes() -> Option<u64> {
     let rss = resident_bytes()?;
     Some(live_of(rss, crate::alloc_purge::stats().as_ref()))
@@ -536,13 +449,9 @@ impl Drop for Permit {
     }
 }
 
-/// Emits `items` on `threads` plain threads, each taking the next item as it
-/// is free, and hands each result to `deliver` strictly in item order, as soon
-/// as it and every item before it are done (a reorder buffer: a slow item
-/// holds back the delivery of the faster ones after it, not their emission).
-/// Delivery stops after an error is delivered or once `deliver` returns
-/// `false`; the workers then stop taking items. The bytes ahead are bounded
-/// by what `emit` admits (a [`ProgramBudget`]), not here.
+/// Emit items on plain threads and deliver strictly in item order. Stop taking new items after a
+/// delivered error or when the consumer declines further results. Admission bounds programs held
+/// ahead.
 pub fn emit_ordered<T: Send>(
     items: Range<usize>,
     threads: usize,

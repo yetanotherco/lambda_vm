@@ -1,33 +1,5 @@
-//! Registered LFM programs.
-//!
-//! Every program here is deterministic — same builder calls, same
-//! instructions, same column groups, same digest — which is what lets the
-//! registry pin it and the drift tests recompute it on every PR. Arena
-//! *values* vary per proof; the program (and its identity) never does.
-//!
-//! # The wrap hash is named at every constructor that has one
-//!
-//! `WrapHash::default()` is `Keccak` and stays that way: it is the *unset*
-//! value, not the production one. Letting production be inherited from a
-//! `derive` three files away is the shape that made the P-a flip a twenty-site
-//! audit (PA-PLAN §6.0, finding rev-emit E3), so every constructor here that
-//! emits a hash says which one, and the exceptions read as exceptions rather
-//! than as omissions:
-//!
-//! - [`keccak_chain_program_source`], [`keccak_sponge_program_source`] and
-//!   [`keccak_sample_program_source`] are instruments ABOUT keccak (R1b/R1c/R1d).
-//!   A BLAKE3 twin would be a new program and a new registry row, never a
-//!   re-blessing of one of these.
-//! - ★ [`program_id_program_source`] mirrors `recursion::program_id_from_digest`,
-//!   which names `PlatformKeccak256`. It is the attestation join: it must
-//!   compute what the host computes, and the host's program-identity digest is
-//!   keccak whatever the commitment hash is. Staying keccak is the binding, not
-//!   an oversight to be tidied later.
-//!
-//! Constructors that emit no hash name nothing, because a hash they never
-//! compute is not a property they have: `trivial`, `fri_toy`, `lde_probe`,
-//! `l2g_binding` (word equality only), and `permute_coverage` (which drives the
-//! `LFM_HASH` socket — a different axis entirely).
+//! Registered programs are deterministic. Arena values can vary while compiled instructions, column
+//! groups and program identities stay fixed.
 
 use crate::tables::types::{FE, FEE};
 
@@ -35,24 +7,8 @@ use super::builder::{Cell, LfmBuilder, LfmProgramSource};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
 
-/// The Milestone-B trivial program: a few hundred instructions exercising
-/// every chip — constants, base ALU (incl. the assert lowering), Fp3 ALU,
-/// bit decomposition, selects driven by decomposed bits, a chain of hash
-/// compressions, hints and public output.
-///
-/// ## It contains no `permute`, deliberately
-///
-/// It used to end on a raw `b.permute`, which made it unprovable under the
-/// machine's real hash — a REGISTERED program whose cryptographic meaning
-/// depended on a placeholder permutation, which is the disclosure this whole
-/// effort exists to retire. The permutation is now a third `compress`: every
-/// registry entry is provable under every hasher, and the swap is marginally
-/// cheaper besides.
-///
-/// Permute mode did not disappear with it — `Test` and `Poseidon` still
-/// implement it, and it still needs coverage or the arms rot. But coverage does
-/// not need a registry ENTRY: [`permute_coverage_program_source`] exercises the
-/// arms without claiming a program identity.
+/// Exercise the machine's arithmetic, bit decomposition, selects, chained compression, hints and
+/// public output. The registered program uses compression modes supported by BLAKE3.
 pub fn trivial_program_source() -> LfmProgramSource {
     let mut b = LfmBuilder::new();
 
@@ -79,18 +35,8 @@ pub fn trivial_program_source() -> LfmProgramSource {
     let (l, _r) = b.select(bits[4], h[0], h[1]); // bit 4 of 112 = 1 → swap
     let (l2, _r2) = b.select(bits[0], l, h[2]); // bit 0 = 0 → pass through
 
-    // Hash leg: three compressions chained through memory. Feeding `d1` back in
-    // is the point — a socket's own output must be a legal input to the next
-    // one, which is what a Merkle walk does at every level.
-    //
-    // ✓ SWEPT for the leaf-mode migration and deliberately LEFT as `compress`:
-    // these are the only place in any registered program where raw arena data
-    // enters a compress, and they form a CHAIN, not a tree. There is no leaf and
-    // no parent here, so there is no leaf/parent confusion for `MODE_L` to
-    // separate — what the mode buys elsewhere it would not buy here. The
-    // consequence to keep in mind is that this program's arena words must be
-    // `u32`-laned under BLAKE3 (obligation O1), which its tests supply; data
-    // that cannot be is what `leaf` exists for.
+    // Feed each digest back into the next compression to check that socket outputs are valid
+    // inputs. This chain uses digest inputs; its BLAKE3 arena lanes must fit `u32`.
     let d0 = b.compress(h[0].as_digest(), h[1].as_digest());
     let d1 = b.compress(d0, l2.as_digest());
     let d2 = b.compress(d1, h[3].as_digest());
@@ -107,19 +53,8 @@ pub fn trivial_program() -> LfmProgram {
     compile(trivial_program_source())
 }
 
-/// A `permute`-mode fixture — **not a registry entry, and it must not become
-/// one.**
-///
-/// [`trivial_program_source`] gave up its raw `b.permute` so that every
-/// registered program runs under the machine's real hash. Permute mode is still
-/// live under `Test` and `Poseidon`, so it still needs a program that exercises
-/// the executor arm, the trace filler and the AIR's three-cell tuple contract —
-/// this is that program. It is deliberately unregistered: a registry entry is a
-/// claim about a program's identity, and this one exists only to keep two
-/// hashers' arms honest.
-///
-/// It is unprovable under BLAKE3 by design (`MODE_P = 0`), which is itself worth
-/// testing.
+/// Keep this permutation fixture outside the registry. It exercises the three-cell contract under
+/// Test and Poseidon; BLAKE3 pins `MODE_P` to zero.
 #[cfg(test)]
 pub fn permute_coverage_program_source() -> LfmProgramSource {
     let mut b = LfmBuilder::new();
@@ -144,14 +79,8 @@ pub fn permute_coverage_program() -> LfmProgram {
 /// Number of arena words the keccak-chain program ingests: one full state.
 pub const KECCAK_CHAIN_ARENA_WORDS: u32 = super::layout::keccak::NUM_WORDS as u32;
 
-/// The R1b keccak program: a hint-fed state pushed through two *chained*
-/// `keccak-f[1600]` permutations, the second consuming the first's output words
-/// directly out of memory.
-///
-/// Chaining is the point. It proves the `u32`-half word convention round-trips:
-/// the output words `LFM_KECCAK` writes are immediately legal input words, so
-/// the halves it produces are canonical `u32`s and the state's two unused top
-/// lanes come back zero — no repacking instruction in between.
+/// Chain two Keccak permutations so the second reads the first's state words directly. This checks
+/// both the `u32` lane layout and the two zero padding lanes.
 pub fn keccak_chain_program_source() -> LfmProgramSource {
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
 
@@ -174,20 +103,12 @@ pub fn keccak_chain_program() -> LfmProgram {
     compile(keccak_chain_program_source())
 }
 
-/// Message length of the registered `KeccakSpongeV0`.
-///
-/// 202 bytes is chosen to exercise all three shapes at once: it crosses the
-/// 136-byte rate boundary (2 blocks), it is not a multiple of the rate (so the
-/// padding is not a whole block), and `202 % 4 == 2` puts the `0x01` pad byte in
-/// the same `u32` half as the message's last two bytes — the mixed-half case the
-/// emitter handles by adding a padding constant to the stream half.
+/// The registered 202-byte message crosses the rate boundary and shares its last `u32` half with
+/// the first padding byte.
 pub const KECCAK_SPONGE_LEN: usize = 202;
 
-/// `keccak256` over a hint-supplied byte stream of exactly `len_bytes`, with
-/// the 32-byte digest as public output.
-///
-/// Length is program shape, not data: a straight-line machine has no loops, so
-/// each length compiles to its own program and its own identity.
+/// Publish Keccak over `len_bytes` hinted bytes. The byte length fixes the instruction count and
+/// program identity.
 pub fn keccak_sponge_program_source(len_bytes: usize) -> LfmProgramSource {
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
     let num_halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
@@ -203,15 +124,8 @@ pub fn keccak_sponge_program(len_bytes: usize) -> LfmProgram {
     compile(keccak_sponge_program_source(len_bytes))
 }
 
-/// `Blake3Chain` over a hint-supplied byte stream of exactly `len_bytes`, with
-/// the 32-byte digest as public output — the BLAKE3 twin of
-/// [`keccak_sponge_program_source`], and the smallest program that exercises
-/// `LFM_BLAKE3` end to end.
-///
-/// The one place in this module that SELECTS the configured hash rather than
-/// inheriting the default. Deliberately **not registered**: it is an
-/// instrument, and adding registry rows is its own decision — `resolve` keys on
-/// `(kind, blowup_factor)` alone, so rows are not a free-form extension point.
+/// Publish a BLAKE3 chain digest over `len_bytes` hinted bytes. This unregistered fixture pins the
+/// builder to the BLAKE3 path.
 pub fn blake3_sponge_program_source(len_bytes: usize) -> LfmProgramSource {
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let num_halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
@@ -234,12 +148,8 @@ pub fn blake3_sponge_program(len_bytes: usize) -> LfmProgram {
     compile(blake3_sponge_program_source(len_bytes))
 }
 
-/// `DefaultTranscript::sample()` over a hint-supplied stream: keccak256 of the
-/// absorbed bytes, then the 32 digest bytes REVERSED — which is both the
-/// challenge the transcript returns and the prefix it re-absorbs.
-///
-/// This is the R1d groundwork that is independent of the #841 revision:
-/// `sample()` itself is unchanged between them.
+/// Publish the reversed Keccak squeeze bytes. These are also the prefix reabsorbed into the next
+/// segment.
 pub fn keccak_sample_program_source(len_bytes: usize) -> LfmProgramSource {
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
     let num_halves = super::keccak_host::num_stream_halves(len_bytes) as u32;
@@ -353,13 +263,8 @@ pub fn transcript_replay_program() -> LfmProgram {
     compile(transcript_replay_program_source())
 }
 
-/// Absorbs a machine-COMPUTED keccak digest and samples one challenge from it —
-/// the shape a commitment root takes in a real verifier, and the only path that
-/// exercises `append_digest`'s word-to-halves byte order.
-///
-/// Not registered: it exists to pin that byte order against the real transcript,
-/// which execution alone establishes (the executor computes the digest FROM the
-/// unpacked halves, so a wrong order moves the sampled value).
+/// Absorb a computed digest and sample a challenge to check the root lane ordering against the host
+/// transcript.
 pub fn transcript_absorb_digest_program_source(len_bytes: usize) -> LfmProgramSource {
     use super::builder::Felt;
     use super::transcript_replay::TranscriptReplay;
@@ -383,13 +288,8 @@ pub fn transcript_absorb_digest_program(len_bytes: usize) -> LfmProgram {
 
 // ============ R1e slice a: field elements on the wire (big-endian) ============
 
-/// Absorbs one hint-supplied BASE field element the way `append_field_element`
-/// streams it (canonical `u64`, 8 bytes big-endian) and returns the raw squeeze.
-///
-/// Publishing `sample()` rather than a sampled challenge is deliberate: the test
-/// then compares the 32 squeezed bytes directly, so a failure means the ABSORBED
-/// BYTES are wrong and nothing else. Not registered — proved through
-/// `verify_against`, like the per-length keccak programs.
+/// Absorb one field element in canonical big-endian order. Publish the raw squeeze so comparison
+/// checks the exact stream.
 pub fn append_felt_program_source() -> LfmProgramSource {
     use super::transcript_replay::TranscriptReplay;
 
@@ -475,14 +375,8 @@ pub const SPLICE_ALT_TAG: usize = 30;
 pub const SPLICE_ALT_DIGEST_HALVES: u32 = 8;
 pub const SPLICE_ALT_FIELD_HALVES: u32 = 2;
 
-/// The continuation-epoch statement's shape in miniature: alternating constant
-/// and dynamic runs, with the shift CHANGING mid-stream.
-///
-/// The byte offsets are the whole point. A 30-byte tag leaves shift 2; the
-/// 32-byte digest and an 8-byte field keep it there; then a ONE-byte field —
-/// standing for the real encoding's `fri_final_poly_log_degree` — moves every
-/// later dynamic value to shift 3. A splice that handles only a single fixed
-/// shift passes the fixed-prefix test above and fails this one.
+/// Exercise statement splicing where the 30-byte tag leaves a two-byte offset and a one-byte field
+/// later changes it.
 pub fn splice_alternating_program_source() -> LfmProgramSource {
     use super::builder::Felt;
     use super::transcript_replay::TranscriptReplay;
@@ -551,13 +445,8 @@ pub fn epoch_statement_shape() -> super::statement_replay::EpochStatementShape {
     }
 }
 
-/// The R1e headline program: a continuation-epoch statement bound into the
-/// transcript, then Phase A over three sub-proofs, publishing the shared LogUp
-/// challenges `z` and `α`.
-///
-/// This is the first leg of a real verifier the machine runs end to end —
-/// everything a `multi_verify` does before the per-table forks. What `z` and `α`
-/// feed into (the bus-balance replay, the chaining obligations) is R1f.
+/// Replay the continuation statement and Phase A for three sub-proofs. Publish the shared LogUp
+/// challenges before the per-table forks.
 pub fn statement_replay_program_source() -> LfmProgramSource {
     use super::builder::Felt;
     use super::statement_replay::{
@@ -618,17 +507,8 @@ pub fn statement_replay_program() -> LfmProgram {
     compile(statement_replay_program_source())
 }
 
-/// A harness for the candidate canonicity guard alone: `(lo, hi)` arrive as
-/// hinted halves, the guard runs, the recomposed felt is published.
-///
-/// Not a sound construction on its own — nothing here range-checks the hinted
-/// halves to `u32`, which the derivation in
-/// [`super::transcript_replay::assert_canonical`] assumes. In the replay they
-/// come from an `Unpack` of a `LFM_KECCAK` output word and the adapter
-/// range-checks them. This program exists so the guard's PREDICATE can be
-/// exercised at the `p − 2 / p − 1 / p` boundary, which is unreachable through
-/// the replay: finding a message whose digest yields an out-of-range candidate
-/// means about 2^32 keccaks.
+/// Exercise the canonicity guard on hinted halves. The guard assumes `u32` halves, so this harness
+/// alone does not range-check the hints.
 pub fn canonicity_guard_program_source() -> LfmProgramSource {
     use super::transcript_replay::{Candidate, assert_canonical, candidate_to_felt};
 
@@ -648,12 +528,8 @@ pub fn canonicity_guard_program() -> LfmProgram {
     compile(canonicity_guard_program_source())
 }
 
-/// The Milestone-C verifier program: verifies the fixture FRI
-/// commitment-opening proof (`fixture::fixture_prove`) — sponge transcript
-/// replay, two Merkle-authenticated opening sets, the α-combination Horner,
-/// two unnormalized folds with index-bit-derived domain-point inverses, and
-/// the terminal-polynomial check. Straight-line: every loop below unrolls at
-/// emission; the shape is a compile-time constant of the program.
+/// Verify the fixture's FRI opening with the transcript replay, Merkle openings, batching Horner,
+/// two unnormalized folds and terminal check.
 pub fn fri_toy_program_source() -> LfmProgramSource {
     use super::builder::Cell;
     use super::edsl::{self, SpongeVar};
@@ -786,12 +662,8 @@ pub fn fri_toy_program() -> LfmProgram {
 
 // ============ R1f: a real Merkle opening under the production hash ============
 
-/// Everything about a Merkle-opening program that is compile-time.
-///
-/// Both fields are SHAPE, in the sense of `others/lfm-target-shape.md`: they fix
-/// how many arena words the program reads, how many byteswaps it emits and how
-/// many permutations the walk costs. A program that read them from an arena
-/// would be claiming to authenticate a tree whose geometry the prover chose.
+/// Fix the Merkle layout before emission. It sets the arena, leaf encoding and walk depth, so an
+/// arena value cannot choose the checked shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MerkleOpeningShape {
     /// Field elements in the leaf. A leaf is a row PAIR (`ROWS_PER_LEAF = 2`),
@@ -840,11 +712,8 @@ impl MerkleOpeningShape {
 /// authentication half of that pair, built and measured before the sampler is
 /// wired to it.
 pub fn keccak_merkle_opening_program_source(shape: MerkleOpeningShape) -> LfmProgramSource {
-    // Keccak by ARGUMENT, not by omission. This is the R1f instrument and a
-    // registry fixture: its identity is pinned in `LFM_REGISTRY`, so it stays
-    // keccak whatever the wrap's configured hash becomes. A BLAKE3 twin is a
-    // second program (`merkle_opening_program_source_with_hash`) and would be a
-    // second registry row, never a re-blessing of this one.
+    // Keep this registry fixture on Keccak. It pins its compiled identity independently of the wrap
+    // hash.
     merkle_opening_program_source_with_hash(shape, super::edsl::WrapHash::Keccak)
 }
 
@@ -869,13 +738,8 @@ pub fn merkle_opening_program_source_with_hash(
     );
 
     let mut b = LfmBuilder::new().with_wrap_hash(wrap_hash);
-    // ⚠ A root is `digest_words` arena words, not two. This program takes its
-    // hash BY ARGUMENT and `merkle_opening_program` passes
-    // `WrapHash::production()`, so under an algebraic pin every stride here is
-    // ONE word — while `machine_tests::merkle_arenas` writes the siblings with
-    // `proof_arena::commitment_words`, which already follows the pin. Spelling
-    // the stride `2` made the writer and the reader disagree exactly as the
-    // aggregator's published-word schema did.
+    // Advance by the selected `digest_words`. The arena uses one word per algebraic root and two
+    // per byte-hash root.
     let words = edsl::digest_words(&b);
     let leaf_arena = b.declare_arena(shape.leaf_values as u32);
     let sibling_arena = b.declare_arena(words * shape.depth as u32);
@@ -911,13 +775,7 @@ pub fn keccak_merkle_opening_program(shape: MerkleOpeningShape) -> LfmProgram {
     compile(keccak_merkle_opening_program_source(shape))
 }
 
-/// The R1f Merkle-opening walk at the hash production commits under — the
-/// BLAKE3 twin [`keccak_merkle_opening_program_source`]'s comment anticipates.
-///
-/// Use this to authenticate a REAL opening: the walk has to re-derive a root
-/// the host built, so it must hash the way the host committed. The keccak
-/// program above stays exactly as it is — it is the instrument whose identity
-/// the registry pins, and this is a second program, not a re-blessing of it.
+/// Match the selected host commitment hash so the emitted opening recomputes the host's root.
 pub fn merkle_opening_program(shape: MerkleOpeningShape) -> LfmProgram {
     merkle_opening_program_with_hash(shape, WrapHash::production())
 }
@@ -1053,11 +911,7 @@ pub fn program_id_program_source(shape: ProgramIdShape) -> LfmProgramSource {
     let per_page = U64_HALVES + root_halves;
     let total = root_halves + U64_HALVES + root_halves + per_page * shape.num_pages as u32;
 
-    // ★ Keccak, and it must stay keccak: this mirrors
-    // `recursion::program_id_from_digest`, which names `PlatformKeccak256`. The
-    // program-identity digest is a host-side artifact that does not move when
-    // the commitment hash does, so following the flip here would break the
-    // attestation join rather than complete it.
+    // Match `recursion::program_id_from_digest`, which always uses `PlatformKeccak256`.
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Keccak);
     let arena = b.declare_arena(total);
     let h: Vec<Felt> = (0..total).map(|i| b.hint_felt(arena, i)).collect();
@@ -1081,26 +935,9 @@ pub fn program_id_program_source(shape: ProgramIdShape) -> LfmProgramSource {
     b.finish()
 }
 
-/// The `program_id` fold over cells the caller already holds — the form the
-/// ASSEMBLED verifier needs.
-///
-/// This exists for assembly ledger entry 7's DECODE half. DECODE's preprocessed
-/// commitment is a function of the inner ELF, so it can be neither interned (that
-/// would make LFM program identity ELF-dependent) nor left unbound. The
-/// resolution ruled on 2026-08-04 is the **attestation join**: the same arena cell
-/// Phase A absorbs is the cell this fold consumes, so a prover who substitutes a
-/// DECODE root changes the published `program_id` and the consumer's own recompute
-/// rejects it. That makes DECODE exactly as bound as `elf_digest` and `pc_start`
-/// already are — and the join is only real if it is STRUCTURAL, one cell with two
-/// consumers, which is why this takes cells rather than an arena.
-///
-/// `elf_digest` is the same eight halves the epoch STATEMENT absorbs, so that
-/// value's join comes free.
-///
-/// ⚠ The join's strength is the consumer-side compare
-/// (`recursion::check_attestation`), which has zero production call sites. Folding
-/// the roots does not bind them by itself; it makes a substitution DETECTABLE by a
-/// consumer who performs the ritual.
+/// Fold the DECODE root absorbed in Phase A and the ELF digest used in the statement into the
+/// attested `program_id`. Keep both as shared cells so an independent hint cannot change either
+/// fold. The binding relies on the consumer recomputing and checking the attestation.
 pub fn emit_program_id(
     b: &mut LfmBuilder,
     shape: ProgramIdShape,
@@ -1152,21 +989,8 @@ pub fn emit_program_id(
     }
     assert_eq!(s.len(), shape.byte_len(), "byte accounting must agree");
 
-    // ⛔ **PINNED KECCAK — does not follow the configured wrap hash, and must
-    // not.** The host counterpart `recursion::program_id_from_digest` names
-    // `PlatformKeccak256` explicitly rather than the configuration's hash, in
-    // the same sense `statement::elf_digest` does: this is an INDEPENDENT
-    // keccak that identifies a program to consumers, not part of the proof
-    // system's commitment layer. Switching it would make the attestation join
-    // disagree with every host consumer of a `program_id`, and the disagreement
-    // would surface as a consumer-side compare failing, not as an unprovable
-    // program.
-    //
-    // `ByteString` therefore has two hashing methods and this call selects the
-    // pinned one deliberately. The naive sweep — "replace every
-    // `edsl::keccak256`" — produces a wrong proof exactly here, because
-    // grinding (`epoch::emit_grinding_check`) shares this type and DOES follow
-    // the configuration.
+    // Keep the explicit Keccak call to match `recursion::program_id_from_digest`. Changing
+    // commitment hashes must preserve this host-side program identifier.
     let d = s.keccak256(b);
     super::edsl::WrapDigest::from_pair(d[0], d[1])
 }
@@ -1175,15 +999,10 @@ pub fn program_id_program(shape: ProgramIdShape) -> LfmProgram {
     compile(program_id_program_source(shape))
 }
 
-// ======== R1g(i): the next epoch's REGISTER preprocessed commitment ========
+// REGISTER preprocessed commitment
 
-/// Everything about a REGISTER-derivation program that is compile-time.
-///
-/// Both fields belong to the INNER proof's `ProofOptions`, and both are SHAPE
-/// in the sense of `others/lfm-target-shape.md`: they fix the LDE domain, hence
-/// every twiddle, every leaf's byte layout and the whole tree's permutation
-/// count. A program that read them from an arena would let the prover pick the
-/// domain its commitment was computed over.
+/// Use the inner proof's blowup and coset options. They fix the LDE domain, leaf layout and Merkle
+/// tree shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RegisterDerivationShape {
     /// The inner proof's blowup factor.
@@ -1220,14 +1039,7 @@ impl RegisterDerivationShape {
     }
 }
 
-/// The REGISTER preprocessed columns' word addresses, in row order.
-///
-/// Mirrors the private `register::register_word_address_list`, but assembled
-/// from the PUBLIC `register_word_addresses` rather than hand-copied, so only
-/// the ORDER is restated here. Nothing pins that order locally and nothing
-/// needs to: the derived root is compared against production's own
-/// `compute_precomputed_commitment`, and any disagreement about which
-/// address sits in which row moves the root.
+/// Build REGISTER addresses in the host's row order using its public address iterator.
 fn register_offsets() -> Vec<u64> {
     use crate::tables::register::{NUM_REGISTER_ADDRESSES, register_word_addresses};
     let mut addrs = Vec::with_capacity(NUM_REGISTER_ADDRESSES);
@@ -1305,26 +1117,10 @@ pub fn register_derivation_program_source(shape: RegisterDerivationShape) -> Lfm
     b.finish()
 }
 
-/// The REGISTER preprocessed commitment over INIT and FINI cells the caller
-/// already holds — [`register_derivation_program_source`] without the arenas.
-///
-/// This is the form the ASSEMBLED verifier needs, and the reason it exists is
-/// assembly ledger entries 7 and 2, which close together. The spine declares the
-/// register boundary vector as one arena and reads `start_index` out of slot 64
-/// for the COMMIT-bus target; passing those very cells here means the root Phase
-/// A absorbs is COMPUTED from them. That computation is the binding: production
-/// has no arithmetic `start + len` check anywhere, it rebuilds the commitment
-/// from the register vectors and rejects unless the absorbed root matches, so
-/// `start_index` is tied to the chain exactly when the machine does the same.
-///
-/// Hinting the root instead — which the spine did until this existed — leaves
-/// `start_index` a free arena word: a prover supplies whatever index makes the
-/// COMMIT bus close, and the unrelated hinted root satisfies Phase A.
-///
-/// `init` and `fini` are `NUM_REGISTER_ADDRESSES` cells each. Rows past that are
-/// the pooled ZERO constant, matching `zeroed_fe_vec`: production writes only the
-/// supplied prefix, and making the padding program text rather than arena data is
-/// the same discipline the OOD next-row pruning follows.
+/// Compute the REGISTER root from the supplied INIT and FINI cells, including the carried COMMIT
+/// index. Phase A must absorb this computed root. An independent hint would leave the index used by
+/// the COMMIT check unrelated to the register boundary. Pad unfilled rows with the pooled zero to
+/// match the host.
 pub fn emit_register_commitment(
     b: &mut LfmBuilder,
     shape: RegisterDerivationShape,
@@ -1377,11 +1173,8 @@ pub fn emit_register_commitment(
         })
         .collect();
 
-    // OFFSET and IS_PC are fixed, so their extensions are interned constants
-    // rather than an emitted transform — and they are taken from PRODUCTION's own
-    // transform, not from `lde`'s. That is deliberate: the four columns land in
-    // one tree, so a root that matches production pins the emitter against the
-    // very function it is emitting, inside the same hash.
+    // Use the host transform for fixed OFFSET and IS_PC. The combined root then checks the
+    // emitter's transform of the variable register columns against the host.
     let fixed_lde = |b: &mut LfmBuilder, column: &[FE], what: &str| -> Vec<_> {
         use math::polynomial::Polynomial;
         use stark::prover::evaluate_polynomial_on_lde_domain;

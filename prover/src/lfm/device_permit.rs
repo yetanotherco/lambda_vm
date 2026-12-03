@@ -1,54 +1,12 @@
-//! At most one proof inside its device phases.
+//! Give one proof at a time access to the device phases. Artifact commits admit one dispatch at a
+//! time against the card budget, and each `multi_prove` tracks only its own allocations. A
+//! per-proof permit with byte weights cannot account for their shared use of the card.
 //!
-//! # Why a gate above the prover's own
+//! Take the permit separately for artifact building and proving so host execution and trace fill
+//! can overlap another proof. Artifact commit drops its device tree and buffers before returning,
+//! so the proof holds no allocations between the two phases.
 //!
-//! There are TWO places an LFM proof reaches the card, and neither keeps an
-//! account the other can see.
-//!
-//! ✓ `commit_group_device_or_host` calls `stark::gpu_lde::try_commit_row_major`
-//! directly, inside `build_artifacts` — outside `multi_prove` and so outside
-//! every `VramGate`. Its only check is `gpu_lde::admit` → `device_set::
-//! admit_bytes`, a `const fn` comparing ONE dispatch's bytes against the WHOLE
-//! card budget. No state, no running total.
-//!
-//! ✓ `multi_prove` builds a fresh `VramGate::new(vram_budget)` per call, with
-//! the full budget. It keeps a running total — over the tables of its OWN prove
-//! and nothing else.
-//!
-//! ⇒ **Two proofs in flight can ask the card for twice its budget from two
-//! directions at once.** That is the two-VramGates condition that caused the
-//! production base aborts, one level up; the answer there was to serialise the
-//! callers, and nothing since has given either mechanism a cross-proof total.
-//!
-//! ⛔ **So this is MUTUAL EXCLUSION, and it cannot be a byte budget.** A
-//! byte-budget permit would admit a second holder "because its bytes fit"
-//! against a budget the first holder is already spending — there is no
-//! cross-proof total for it to compose with.
-//!
-//! # Why it is acquired TWICE per proof, not held across both phases
-//!
-//! A node's phases run `host → build_artifacts → host → multi_prove → host`.
-//! The two device phases are NOT adjacent: the LFM executor and the trace fill
-//! sit between them, and on a measured arity-2 level-1 node that is 2.53 s of a
-//! 7.66 s node. Held across both, the permit covers 6.33 s and a level's floor
-//! is 83% of its serial wall; released between them it covers 3.80 s and the
-//! floor is half. Overlapping the executor IS the lever.
-//!
-//! Mutual exclusion is unaffected: at every instant at most one proof is inside
-//! a device phase. What changes is only that a proof stops occupying the card
-//! while it walks the host.
-//!
-//! ✓ Releasing there is safe because the artifact commit keeps nothing:
-//! `try_commit_row_major` binds `(tree, _handle, _lde)` and returns the root,
-//! and `_handle` — the `GpuLdeBase` holding the device tree and buffers —
-//! drops at function exit. At the release point the proof holds no device
-//! allocation of its own.
-//!
-//! # Inert until armed
-//!
-//! Unarmed, and at one worker, [`hold`] takes no lock and touches no counter on
-//! the contended path: it reads one relaxed `usize` and returns. Nothing that
-//! ships arms it.
+//! [`hold`] bypasses locking when the driver is unarmed or serial.
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -75,14 +33,8 @@ static HELD_NANOS: AtomicU64 = AtomicU64::new(0);
 /// carries. Separate from `ACQUISITIONS`, which a level clears.
 static TRACE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// `LFM_CARD_TRACE=1` prints one line per hold: the phase, what it waited, what
-/// it held, and the two wall-clock stamps that bracket the window.
-///
-/// ★ The stamps are what make an external sampler attributable. A 10 Hz
-/// `nvidia-smi` log says how busy the card was; it cannot say whose window that
-/// was. Slicing the sample by these two numbers answers "how idle is the card
-/// INSIDE the held windows", which is the question a mutual-exclusion gate
-/// raises and no aggregate can answer.
+/// `LFM_CARD_TRACE=1` logs each phase's wait, held duration and wall-clock bounds for matching
+/// external samples.
 pub fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LFM_CARD_TRACE") {
@@ -92,19 +44,8 @@ pub fn trace_enabled() -> bool {
 }
 
 thread_local! {
-    /// ★ HOW LONG THIS THREAD HAS BLOCKED ON THE CARD, cumulative and never
-    /// cleared.
-    ///
-    /// A waiting worker's time lands inside whatever phase was running when it
-    /// asked — so at two siblings a node's `prove` field silently absorbs the
-    /// wait for `multi_prove` and stops being comparable to the serial arm's.
-    /// Measured at level 2: `prove` read 5.0 and 7.1 concurrently against 4.8
-    /// and 4.1 serial, entirely from this.
-    ///
-    /// ⇒ MONOTONE AND READ-ONLY, not a take-and-clear. A counter that clears
-    /// couples every reader to every other one: whoever samples first silently
-    /// steals the wait from whoever samples next. Callers bracket the span they
-    /// care about and subtract, which composes.
+    /// Cumulative wait on this thread. Use the difference across a phase to separate device
+    /// queueing from work.
     static WAITED_NANOS: Cell<u64> = const { Cell::new(0) };
     /// ⛔ Re-entry detection. `Mutex` is not reentrant, so a second `hold()` on
     /// a thread that already holds one parks it forever — and a silent park is
@@ -154,16 +95,8 @@ fn holder_suffix() -> String {
     })
 }
 
-/// A one-way gate a `multi_prove` can be told to wait behind: shut until
-/// [`open`](Self::open), then open for good.
-///
-/// ★ What it orders is level 1's card. There, the WHIR global child's prove and
-/// the last wide node's artifact build ask for the card within a few hundred
-/// milliseconds of each other. When the global asks first, the last node's
-/// artifacts wait out its whole prove, and the last node's host prep then runs
-/// while the card idles; asked the other way round, the global's prove covers
-/// that prep. The driver's `LFM_TREE_GLOBAL_AFTER_LAST` puts the global behind
-/// this latch and has the last node open it.
+/// Hold a `multi_prove` behind a latch until [`open`](Self::open). Artifact building can acquire
+/// the device independently.
 pub struct CardLatch {
     open: Mutex<bool>,
     opened: Condvar,
@@ -427,13 +360,8 @@ pub fn hold_labeled(phase: &'static str) -> CardPermit {
             },
         };
     }
-    // ⛔ Never from a rayon worker. A holder that waits inside rayon — a nested
-    // `join` whose other half was stolen, a parallel iterator, another pool's
-    // `install` — runs its pool's queued jobs on its own thread meanwhile, and
-    // one of them that takes the card is a second hold on this thread (BIG 569's
-    // arm N parked there; which run trips it is the scheduler's choice). Taken
-    // from a plain thread, the card is held while rayon builds under it, and
-    // that thread blocks instead of running anyone's jobs.
+    // Acquire from a plain thread. A Rayon worker that waits inside the pool may run another job
+    // that tries to reacquire the same permit, causing a self-deadlock.
     #[cfg(feature = "parallel")]
     assert!(
         rayon::current_thread_index().is_none(),

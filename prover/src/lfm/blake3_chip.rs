@@ -1,91 +1,18 @@
-//! `LFM_BLAKE3` — the BLAKE3 compression chip, hosted on the LFM bus.
+//! `LFM_BLAKE3` proves compression on `LfmMem`. Each word carries four `u32` lanes, and the
+//! admission validator checks the program's preprocessed addresses and multiplicities.
 //!
-//! Ported from PR #903's `prover/src/tables/blake3.rs` (`yetanotherco/lambda_vm`,
-//! head `89aeeb8c2b0389e9d21a861c9e3a10a7b1b5704e`), which is the syscall
-//! variant: it takes its inputs and returns its outputs through the VM's memory,
-//! so its I/O side is an `Ecall` receiver, an x10 register read and 22 `Memw`
-//! dword ops over a 176-byte state region. **The mixing core is unchanged.**
-//! What this module replaces is the I/O side, with `LfmMem` word tokens in the
-//! discipline `chips::keccak` (`LFM_KECCAK`) established: addresses and
-//! multiplicities are preprocessed program data, and a machine word carries
-//! four `u32` lanes.
+//! Message bytes require explicit `AreBytes` sends because they never reach XOR. Feed-forward XOR
+//! bounds `h`, the first round's XORs bound `t_lo`, `t_hi`, `block_len` and `flags`, and
+//! feed-forward XOR bounds the output bytes. Together these ensure each recomposed memory lane fits
+//! `u32`.
 //!
-//! # What the swap costs and buys, send for send
+//! [`run_flow`] supplies one compression dataflow. [`WireFlow`] emits constraints and sends, and
+//! [`ValueFlow`] supplies trace witnesses and lookup multiplicities. Keep their wiring in this
+//! shared flow so witnesses and sends agree.
 //!
-//! | | #903 (syscall) | here (LFM) |
-//! |---|---|---|
-//! | `Ecall` receiver | 1 | — |
-//! | `Memw` x10 register read | 1 | — |
-//! | `Memw` per state dword | 22 | — |
-//! | `LfmMem` word tokens | — | 7 reads + 4 writes + 2 reversed-digest = 13 |
-//! | `ByteAlu[XOR]` mixing + feed-forward | 832 | 832 |
-//! | `AreBytes` shift halfwords | 384 | 384 |
-//! | `AreBytes` message bytes | 32 | 32 |
-//! | `AreBytes` OLD_OUT bytes | 32 | — |
-//! | `AreBytes` addr bytes + alignment `AND` | 5 | — |
-//! | `IsHalfword` pointer halfwords | 88 | — |
-//! | **total interactions** | **1,397** | **1,261** |
-//! | value columns | 3,219 | 3,056 |
-//!
-//! (The two reversed-digest sends arrived with registration; the standalone
-//! chip measured 1,259. They cost no value column — see
-//! `layout::blake3::REV_ADDR0`.)
-//!
-//! The dropped columns are `TIMESTAMP` (2), `ADDR` (8), `PTR` (88) and
-//! `OLD_OUT` (64) — 162 — and `MU` moves into the preprocessed prefix, which
-//! the census excludes, for 163 in total.
-//!
-//! # Why dropping those range checks is sound, not just cheaper
-//!
-//! Each dropped lookup guarded something that no longer exists:
-//!
-//! - **`OLD_OUT`'s 32 `AreBytes`.** #903 needs them because the previous memory
-//!   content of the out region appears only in the `Memw` write ops' `old`
-//!   field — never XOR-consumed, so its packed linear combinations could alias.
-//!   An `LfmMem` write carries no `old` field; there are no such columns here.
-//! - **The address bytes, the alignment `AND` and the 88 pointer `IsHalfword`s.**
-//!   #903's state address is prover witness read out of x10 and must be
-//!   range-checked and shown 8-aligned before 22 pointers are derived from it.
-//!   Here every address is a *preprocessed* column supplied by the program and
-//!   vouched by the admission validator, exactly as for every other LFM chip —
-//!   a prover cannot choose it at all.
-//!
-//! What is NOT dropped is the byte-range coverage of the data columns, and it
-//! carries over intact:
-//!
-//! - all 64 `m` bytes keep their explicit `AreBytes` (they are never XORed);
-//! - `h`'s 32 bytes are XOR operands of the feed-forward (`out[i+8] = v[i+8] ^ h[i]`);
-//! - `t_lo`, `t_hi`, `block_len`, `flags` are `v[12..16]`, each the `vd` operand
-//!   of a round-0 `G`, hence an operand of that `G`'s first XOR;
-//! - all 64 `OUT` bytes are *results* of feed-forward XOR lookups.
-//!
-//! So every byte column reaching an `LfmMem` token is range-checked before the
-//! token recomposes it, and a `u32` lane — four values below 2^8 with
-//! coefficients 1, 2^8, 2^16, 2^24 — cannot reach 2^32. This is the same
-//! transitive argument `chips::keccak` records for its 400 state bytes.
-//!
-//! # The single-dataflow rule, inherited
-//!
-//! The compression dataflow is written ONCE, in [`run_flow`], and interpreted
-//! twice: [`WireFlow`] (columns — drives constraints and senders) and
-//! [`ValueFlow`] (u32 witness — drives the trace and the BITWISE multiplicities).
-//! The two cannot diverge on wiring, only on interpretation, which the probe's
-//! bus-balance gate checks. That property is #903's and is worth preserving on
-//! sight: it is why the sender list and the witness cannot drift apart.
-//!
-//! # Status
-//!
-//! This chip is **registered**: it is slot 11 of the fixed AIR set
-//! (`airs::LFM_CHIP_NAMES`), reached from the eDSL through
-//! [`super::builder::LfmBuilder::blake3_compress`]. `blake3_probe` still proves
-//! it standalone against a synthetic `LfmMem` mirror, which is what prices the
-//! chip on its own; `blake3_chip_tests` covers it as a member of the machine.
-//!
-//! ⚠ Round count follows [`super::blake3::BLAKE3_ROUNDS`]: 7 (standard BLAKE3)
-//! by default, 6 under the `blake3-6round` feature. The 6-round instantiation
-//! rests on the unratified security assumption **A6R**; the 7-round one carries
-//! no assumption. Every column count in the table above is the 6-round one and
-//! is quoted for continuity with #903 — `blake3_probe` pins both.
+//! [`super::builder::LfmBuilder::blake3_compress`] emits the registered chip. The round count
+//! follows [`super::blake3::BLAKE3_ROUNDS`]: standard seven rounds by default, reduced to six under
+//! `blake3-6round`.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
@@ -128,26 +55,16 @@ pub(crate) const ROT_SHIFT_R: [u32; 2] = [4, 9];
 // Column layout
 // =========================================================================
 
-/// The chip's columns: a preprocessed instruction group, then value columns.
-///
-/// The prefix is [`crate::lfm::layout::blake3`], re-exported rather than
-/// restated — it is the chip's *instruction* column group and belongs beside
-/// every other chip's, which is what the compiler and the admission validator
-/// read. What stays here is the mixing core's value layout, which nothing
-/// outside this chip and `blake3_socket`'s shared G-block offsets shares.
+/// The compiler and admission validator share the preprocessed prefix in
+/// [`crate::lfm::layout::blake3`]. This module owns the value layout and shares its G blocks with
+/// the socket.
 pub mod cols {
     pub use crate::lfm::layout::blake3::*;
 
     use super::NUM_G;
 
-    // --- value columns ---
-    //
-    // ⚠ The trailing literals are ROUND-DEPENDENT: everything from `OUT` on is a
-    // function of `NUM_G = 8 · BLAKE3_ROUNDS`, so each is given at both counts
-    // rather than at whichever one the reader's build happens to compile.
-    // `the_registry_blessing_is_round_count_invariant` pins both, and pins that
-    // the PREPROCESSED prefix — which is what the registry commits — moves with
-    // neither.
+    // Value offsets from `OUT` onward depend on `NUM_G = 8 · BLAKE3_ROUNDS`. The preprocessed
+    // prefix is round-count invariant.
     /// Input bytes: `h[32] | m[64] | t_lo[4] | t_hi[4] | block_len[4] | flags[4]`.
     pub const IN: usize = PREP_WIDTH; // 20
     /// `NUM_G` G-blocks × 60 cells (56 bytes + 4 carry bits).
@@ -211,16 +128,8 @@ pub const MAIN_COLUMNS: usize = cols::NUM_COLUMNS - cols::PREP_WIDTH;
 // The single dataflow, interpreted twice (verbatim from #903)
 // =========================================================================
 
-/// The framing degrees of freedom [`run_flow`] itself decides, as opposed to
-/// the ones an interpretation decides.
-///
-/// These two live here, and not in each `Blake3Flow` impl, for one reason: they
-/// change *which calls happen*, so an impl that got them wrong would silently
-/// desynchronise the wire interpretation from the value interpretation and the
-/// bus sends would stop matching the multiplicities. Deciding them in the single
-/// dataflow is what keeps the single-dataflow rule true when there is more than
-/// one framing (`blake3_chip`'s syscall shape and `blake3_socket`'s 2-to-1
-/// compress).
+/// Keep round count and truncation in [`run_flow`]. Either changes which operations execute, so
+/// independent settings could desynchronize lookup sends and multiplicities.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlowConfig {
     /// Rounds of 8 G-calls. 6 for this chip; [`super::blake3_socket`] sweeps.
@@ -353,29 +262,18 @@ pub(crate) fn run_flow<T: Blake3Flow>(f: &mut T, cfg: FlowConfig) {
 pub(crate) enum WordRef {
     Cols([usize; 4]),
     Const(u32),
-    /// `Σ_k col_k · tag_k` — a constant selected by PREPROCESSED mode columns.
-    ///
-    /// The socket's domain tag, for when one tag is no longer enough. It is a
-    /// linear form over columns the prover cannot choose, so it is as unchosen
-    /// as the plain `Const` it replaces, and it costs the same: zero witness
-    /// columns, zero range checks, degree 1 where the constant was degree 0.
-    /// `add3`'s body is degree 1 in its operands either way, so the arm's max
-    /// degree does not move.
-    ///
-    /// It is a WHOLE-WORD form only — see [`WordRef::byte`].
+    /// Select the domain tag from preprocessed columns. This linear form adds no witness or range
+    /// check and keeps the degree of `add3` unchanged.
     ModeSelected(&'static [(usize, u32)]),
 }
 
 impl WordRef {
-    /// This word's byte `b`, for a byte-granular consumer (`ByteAlu[XOR]`).
+    /// Byte `b` for a byte-granular consumer such as `ByteAlu[XOR]`.
     ///
     /// # Panics
     ///
-    /// On [`WordRef::ModeSelected`]. A mode-selected word has no byte
-    /// decomposition without witnessing one, and the whole reason the tag lives
-    /// in a message word is that message words reach `add3` and nothing else. Panicking
-    /// says so out loud rather than letting a future byte consumer quietly
-    /// acquire four columns nobody committed.
+    /// For [`WordRef::ModeSelected`], which has no committed bytes. The tag is a message word and
+    /// reaches only `add3`.
     pub(crate) fn byte(self, b: usize) -> ByteRef {
         match self {
             WordRef::Cols(c) => ByteRef::Col(c[b]),
@@ -387,15 +285,11 @@ impl WordRef {
         }
     }
 
-    /// This word rotated right by `bytes` bytes — free wiring, no columns and
-    /// no constraint: `Cols` permutes its byte columns and `Const` rotates its
-    /// value. It is BLAKE3's `rotr16`/`rotr8`, whose shifts are byte-aligned.
+    /// Rotate by whole bytes using constant arithmetic or column relabeling.
     ///
     /// # Panics
     ///
-    /// On [`WordRef::ModeSelected`], for the reason [`WordRef::byte`] gives:
-    /// the rotation is a byte permutation, and a mode-selected word has no
-    /// bytes to permute.
+    /// For [`WordRef::ModeSelected`], which has no bytes to permute.
     pub(crate) fn rotr_bytes(self, bytes: usize) -> WordRef {
         match self {
             WordRef::Cols(c) => WordRef::Cols(core::array::from_fn(|j| c[(j + bytes) % 4])),
@@ -414,13 +308,8 @@ pub(crate) enum ByteRef {
     Const(u8),
 }
 
-/// One recorded 3-op add: operands (a, b, m), output columns, carries.
-///
-/// `m` is a [`WordRef`] rather than four columns because the socket framing
-/// makes every message word above the input lanes a compile-time constant — the
-/// domain tag and the zero padding of a 52-byte message. Constant message words
-/// cost no columns and no
-/// range checks, which is the whole reason the tag is free there.
+/// Record the add3 wiring. `m` can be a lane, a preprocessed tag or a constant padding word, so the
+/// framing words need no witness bytes.
 pub(crate) struct Add3Wire {
     pub a: WordRef,
     pub b: WordRef,
@@ -711,14 +600,8 @@ impl Blake3Flow for ValueFlow {
 // Operation struct + trace generation
 // =========================================================================
 
-/// The VALUE half of one compression — everything the mixing core, the trace's
-/// value columns and the BITWISE multiplicities depend on, and nothing else.
-///
-/// This is what the machine's executor records, because the other half —
-/// addresses and multiplicities — is *program* data living in the preprocessed
-/// instruction group, exactly as for every other LFM chip. Keeping the split in
-/// the type is what stops a witness from describing a compression at addresses
-/// the committed program does not name.
+/// Per-compression data for the mixing core, value columns and BITWISE histogram. Addresses and
+/// multiplicities stay in the preprocessed prefix so the witness cannot select memory operands.
 #[derive(Debug, Clone, Copy)]
 pub struct Blake3Values {
     pub h: [u32; 8],
@@ -754,12 +637,7 @@ impl Blake3Values {
     }
 }
 
-/// One compression, as the standalone probe issues it: [`Blake3Values`] plus
-/// the addresses and multiplicities a program would have supplied.
-///
-/// The machine does not use this — it reads the prefix out of the committed
-/// column group. It exists so `blake3_probe` can drive the chip against a
-/// synthetic `LfmMem` mirror with no program behind it.
+/// The standalone probe's value record plus synthetic `LfmMem` addresses and multiplicities.
 #[derive(Debug, Clone)]
 pub struct Blake3Operation {
     pub in_addr: [u64; IN_WORDS],
@@ -776,18 +654,8 @@ fn set_word_bytes(row: &mut [FE], col: usize, w: u32) {
     }
 }
 
-/// ★ The chip's value columns for one compression, written into a row slice.
-///
-/// The single definition, shared by the standalone probe's trace and by the
-/// machine's ([`super::trace::build_traces_with_hasher`]). Registration made two
-/// callers out of one, and a second transcription of this — 3,056 columns laid
-/// out in a fixed order — is exactly the drift the single-dataflow rule above
-/// exists to prevent: the constraints and the senders are generated from
-/// [`WireFlow`], so a filler that disagreed with them would fail only as an
-/// unbalanced bus at prove time, with no signature saying why.
-///
-/// Writes nothing before `cols::IN`: the preprocessed prefix is the caller's,
-/// and in the machine it is copied verbatim from the committed group.
+/// Share the value layout between the probe and [`super::trace::build_traces_with_hasher`] so both
+/// fill the columns the constraints read.
 pub fn fill_blake3_witness(row: &mut [FE], v: &Blake3Values) {
     for (i, &w) in v.input_words().iter().enumerate() {
         set_word_bytes(row, cols::in_word(i, 0), w);
@@ -852,17 +720,8 @@ pub fn fill_blake3_witness(row: &mut [FE], v: &Blake3Values) {
     }
 }
 
-/// One row per compression; padding rows are ALL ZERO.
-///
-/// #903 needs a nonzero pad (`ptr[k] = 8k`) because its pointer columns carry an
-/// ungated `addr + 8k` identity. Nothing here is ungated except `IS_BIT(MU)`,
-/// which a zero row satisfies, so the pad is genuinely empty — and
-/// `padding_rows_are_all_zero` in `blake3_probe` pins that rather than assuming
-/// it.
-///
-/// The probe's trace only: the machine builds the same rows through
-/// `trace::chip_trace`, which copies the preprocessed prefix out of the
-/// committed group instead of re-deriving it from an op.
+/// One row per compression. Padding is zero because `MU = 0` disables the identities and satisfies
+/// the ungated boolean check.
 pub fn generate_blake3_trace(ops: &[Blake3Operation]) -> TraceTable<F, E> {
     let num_rows = ops.len().next_power_of_two().max(4);
     let mut data = zeroed_fe_vec(num_rows * cols::NUM_COLUMNS);
@@ -894,12 +753,8 @@ fn direct(col: usize) -> BusValue {
     }
 }
 
-/// `u32` word `index` of the byte family at `bytes_start`, recomposed from its
-/// four byte columns as `Σ byte_k · 256^k`.
-///
-/// The same trick `chips::keccak::half_value` uses: the machine-side `u32`
-/// never gets its own column, so there is nothing extra to keep consistent, and
-/// the bytes are already range-checked by the lookups that consume them.
+/// Recompose a word from bytes bounded by their consuming lookups. This needs no separate word
+/// column.
 fn lane_value(bytes_start: usize, index: usize) -> BusValue {
     BusValue::Linear(
         (0..4)
@@ -918,15 +773,8 @@ fn word_token(addr_col: usize, bytes_start: usize, word: usize) -> Vec<BusValue>
     v
 }
 
-/// Lane `l` of the byte-REVERSED digest: reversed byte `j` is digest byte
-/// `31 − j`, so this lane's bytes are `OUT[31 − 4l − k]` for `k = 0..3` with the
-/// usual little-endian coefficients.
-///
-/// The digest is `out[0..8]` little-endian, so digest byte `j` is column
-/// `cols::OUT + j` — the same identity `chips::keccak::reversed_half_value`
-/// relies on, over a different chip's OUT block. Both the byte order WITHIN a
-/// lane and the order OF the lanes come out reversed, which is exactly what
-/// reversing all 32 bytes means.
+/// Byte-reversed digest lane `l` uses bytes `31 − 4l − k` in little-endian order. Reverse both the
+/// word order and the bytes within each word.
 fn reversed_lane_value(lane: usize) -> BusValue {
     BusValue::Linear(
         (0..4)
@@ -1031,12 +879,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     interactions
 }
 
-/// The BITWISE lookups `bus_interactions` sends, mirrored send for send.
-///
-/// Forked from #903's `collect_bitwise_from_blake3` with the address-shaped
-/// lookups (the alignment `AND`, 4 addr `AreBytes`, 88 pointer `IsHalf`) and
-/// the 32 `OLD_OUT` `AreBytes` dropped — the columns they guarded do not exist
-/// here. Enumeration order is the senders' own, via the shared `ValueFlow`.
+/// Count exactly the BITWISE sends from the shared [`ValueFlow`] in sender order.
 pub fn bitwise_ops_for(ops: &[Blake3Values]) -> Vec<BitwiseOperation> {
     let mut out = Vec::with_capacity(ops.len() * 1_248);
 
@@ -1102,17 +945,9 @@ pub(crate) fn half_expr<B: ConstraintBuilder<F, E>>(b: &B, c: &[usize; 2]) -> B:
     b.main(0, c[0]) + b.main(0, c[1]) * b.const_base(256)
 }
 
-/// The hosted chip's 769 transition constraints:
-/// - idx 0..288:    96 add3 groups (sum identity + 2 carry booleanities);
-/// - idx 288..384:  96 add2 expression-carry booleanities;
-/// - idx 384..768:  96 rotations (2 shift identities + 2 recombine each);
-/// - idx 768:       `IS_BIT(MU)`, ungated.
-///
-/// #903's first 45 constraints — the 22 `ptr[k] = addr + 8k` carry pairs and
-/// the top-dword no-overflow check — have no counterpart: addresses here are
-/// preprocessed, so there is nothing to derive and nothing a prover chooses.
-///
-/// All μ-gated, max degree 3 (the booleanities; identities are degree 2).
+/// The mix emits each G's add3 identities and carry checks, add2 expression-carry checks and
+/// rotation identities. `MU` gates them and is itself checked as a bit. The maximum degree is
+/// three.
 #[derive(Clone, Copy)]
 pub struct Blake3LfmConstraints;
 

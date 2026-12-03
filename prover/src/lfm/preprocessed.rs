@@ -1,26 +1,7 @@
-//! The preprocessed-column checks the WHIR verifier owes, in the machine.
-//!
-//! On the multilinear path nothing but `check_preprocessed` says a preprocessed
-//! table is the one the program implies: the commitment binds a prover to the
-//! columns it committed, not to the right ones. The host discharges that by
-//! rebuilding each column and evaluating its multilinear extension at the
-//! reduced point — `2^n` per column, and a real epoch carries 16,777,888 such
-//! fold steps. A verifier that is itself proven cannot pay it: BITWISE alone is
-//! eleven columns of 2^20, about 23 M straight-line rows, four times the whole
-//! of today's recursion wrap.
-//!
-//! It does not have to, because BITWISE's columns are **multilinear in the row
-//! index**. [`crate::tables::bitwise::preprocessed_mle_at`] is the closed form
-//! and carries the argument; this module is the same expression emitted, so the
-//! two can be read side by side and a divergence is visible rather than
-//! inferred.
-//!
-//! # What this leg is NOT
-//!
-//! It is not a substitute for binding the ELF-derived columns. DECODE's five
-//! are a function of the program, not of the index, and no closed form exists
-//! for them — they need a commitment whose root is pinned in the program text.
-//! This leg covers the columns whose values follow from where they sit.
+//! Check preprocessing at the WHIR table's reduced point. The commitment binds the supplied column,
+//! while `check_preprocessed` verifies it is the column the program requires. Emit the BITWISE
+//! closed form from [`crate::tables::bitwise::preprocessed_mle_at`] to avoid folding the full
+//! table. ELF-dependent DECODE columns need a prepared opening against a pinned root.
 
 use crate::tables::bitwise::{NUM_PRECOMPUTED_COLS, NUM_VARS};
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
@@ -28,19 +9,8 @@ use crate::tables::types::{FE, FEE, GoldilocksExtension};
 use super::builder::{Ext, LfmBuilder};
 use super::word::{LfmWord, ext_word};
 
-/// INSTRUCTIONS this leg emits, by construction rather than by measurement.
-///
-/// Every term names the shape it comes from, so a change to the emitter that
-/// does not change this number is as visible as one that does. Pinned against
-/// the emitter by `preprocessed_tests::the_bitwise_leg_emits_its_closed_form`.
-///
-/// ⚠ Instructions, not ALU rows — the two differ by the interned constant, and
-/// the first draft of this function counted rows and came in one short. A
-/// `Const` is an `LFM_CONST` row like any other and the emitter pays for it.
-///
-/// Identity operations are not emitted and so are not counted: `2^0` is that
-/// same interned one, a running sum starts at its first term rather than at
-/// zero, and the final `suffix` advance feeds nothing.
+/// Count emitted instructions including pooled constants, using the shape to check the emitter
+/// independently.
 pub const fn bitwise_preprocessed_rows() -> usize {
     let interned_one = 1; // `1`, interned once: 2^0, every (1 − b), and each accumulator's identity
     let pow2 = 15; // 2^1..2^15 by doubling; 2^0 is that constant
@@ -140,17 +110,9 @@ pub fn emit_local_bytes_preprocessed(
     [x, y, and, xor]
 }
 
-/// ★ The eleven BITWISE preprocessed columns' multilinear extensions at one
-/// point, emitted — `O(NUM_VARS)` rows where the fold is `O(2^NUM_VARS)`.
-///
-/// `point` is in the order [`multilinear::mle::Mle::evaluate_in`] takes it, so
-/// its FIRST coordinate binds the HIGH half of the table and coordinate `i`
-/// carries index bit `NUM_VARS - 1 - i`. The two run in opposite directions;
-/// the reversal is written once, here and in the host closed form, and nowhere
-/// else.
-///
-/// Returns the columns in [`crate::tables::bitwise::generate_bitwise_row`]'s
-/// order: X, Y, Z, AND, OR, XOR, MSB8, MSB16, ZERO, SLL, SLLC.
+/// Evaluate all eleven BITWISE columns at the reduced point. The first point coordinate is most
+/// significant in [`multilinear::mle::Mle::evaluate_in`], so index bit `i` reads coordinate
+/// `NUM_VARS − 1 − i`.
 pub fn emit_bitwise_preprocessed(b: &mut LfmBuilder, point: &[Ext]) -> [Ext; NUM_PRECOMPUTED_COLS] {
     assert_eq!(
         point.len(),
@@ -285,22 +247,8 @@ pub fn emit_bitwise_preprocessed(b: &mut LfmBuilder, point: &[Ext]) -> [Ext; NUM
 // The preprocessed columns NO closed form covers
 // =============================================================================
 
-/// ⛔ The largest `num_vars` [`emit_const_mle_at`] will serve — A CAP, NOT A
-/// TUNING KNOB.
-///
-/// That emitter is the host's own fold with the leaves interned, so it is
-/// `O(2^n)`: a table whose unsettled preprocessed columns sat at twenty
-/// variables would emit a million rows a column and nothing in the program would
-/// say so. The two tables that DO sit at twenty variables are exactly the two
-/// that never arrive here — BITWISE has [`emit_bitwise_preprocessed`], and
-/// DECODE's five are settled out of band by the prepared opening, which is what
-/// `settled_out_of_band` counts. What is left in a real continuation epoch is
-/// KECCAK_RC at five variables and REGISTER at seven, so this sits above both
-/// and far below twenty.
-///
-/// A new preprocessed table above the cap is an EMIT-TIME REFUSAL. That refusal
-/// is the whole point: the alternative is a program that silently becomes
-/// unprovable, which is a failure nobody reads until a prove does not finish.
+/// Cap [`emit_const_mle_at`] because it costs `O(2^n)` per dense column. Large BITWISE and DECODE
+/// columns use the closed form and prepared opening respectively.
 pub const MAX_CONST_MLE_VARS: usize = 12;
 
 /// INSTRUCTIONS the shared `eq(point, ·)` table costs over `num_vars`
@@ -322,27 +270,14 @@ pub const fn eq_table_rows(num_vars: usize) -> usize {
     1 + (1usize << (num_vars + 1)) - 4
 }
 
-/// INSTRUCTIONS one constant column's fold against a built `eq` table costs.
-///
-/// One row per NONZERO entry — a `Mul` for the first and a `MulAdd` for each
-/// one after, which are the same row — and a zero entry emits nothing at all,
-/// which is why a sparse column is cheap. An ALL-zero column emits no operation
-/// and is the interned zero.
-///
-/// ⚠ A coefficient of ONE is NOT special-cased, and the form says so rather
-/// than the emitter hiding it: skipping the multiply for a unit coefficient
-/// would save a row per such entry and cost a second shape the form has to
-/// know about. The saving is a handful of rows on the two tables this serves.
+/// One extension multiply or multiply-add per nonzero coefficient, including one. An all-zero
+/// column reuses the pooled zero.
 pub fn const_column_rows(column: &[FE]) -> usize {
     column.iter().filter(|value| **value != FE::zero()).count()
 }
 
-/// INSTRUCTIONS [`emit_const_mle_at`] emits for one table's columns at one
-/// point: the shared `eq` table, then each column's fold.
-///
-/// The `eq` table is built ONCE per call and every column of the table folds
-/// against it, which is the structure — a table's preprocessed columns are all
-/// claimed at that table's own reduced point.
+/// Build one `eq` table for the reduced point shared by all columns, then fold each column against
+/// it.
 pub fn const_mle_rows(columns: &[&[FE]], num_vars: usize) -> usize {
     eq_table_rows(num_vars)
         + columns
@@ -351,13 +286,8 @@ pub fn const_mle_rows(columns: &[&[FE]], num_vars: usize) -> usize {
             .sum::<usize>()
 }
 
-/// The `LFM_CONST` words [`emit_const_mle_at`] interns, deduplicated and BY
-/// VALUE, so a caller can union them into the one pool its program has.
-///
-/// Three kinds: `FEE::one()`, which level 0 subtracts from and which every
-/// other leg shares; each DISTINCT nonzero coefficient, embedded into the
-/// extension the accumulator lives in; and `FEE::zero()` when some column is
-/// entirely zero, because that column IS the interned zero.
+/// Return distinct constants for union into the program pool: one, nonzero coefficients embedded
+/// into the extension and zero if a column is all zero.
 pub fn const_mle_constants(columns: &[&[FE]]) -> Vec<LfmWord> {
     let mut words: Vec<LfmWord> = vec![ext_word(&FEE::one())];
     for column in columns {
@@ -380,30 +310,8 @@ pub fn const_mle_constants(columns: &[&[FE]]) -> Vec<LfmWord> {
     words
 }
 
-/// ★ `Mle::evaluate_in` over EMIT-TIME CONSTANT columns at a WIRE point —
-/// `check_preprocessed`'s remaining obligation, emitted.
-///
-/// `check_preprocessed` (`multilinear_table.rs:959`) evaluates every
-/// preprocessed column past `settled_out_of_band` at the reduced point and
-/// compares it against the value that table's own argument settled on. The
-/// columns are a property of the program the epoch is OF, so they are program
-/// text here and only the point is a wire — which is what makes the fold a
-/// straight line of interned coefficients rather than a pass over hinted data.
-///
-/// `point` is in [`multilinear::mle::Mle::evaluate_in`]'s order: `point[0]`
-/// binds the HIGH index bit, so the `eq` table is doubled with `point[0]` most
-/// significant and entry `j` is the row whose index is `j`. Getting this
-/// backwards is silent on a symmetric column and wrong on every other, which is
-/// why it is a named mutation rather than a comment.
-///
-/// Returns one value per column, in the order given.
-///
-/// # Panics
-///
-/// Above [`MAX_CONST_MLE_VARS`], and on a column whose length is not `2^n`.
-/// Both are emit-time shape refusals, the `epoch_verify.rs:171-179` idiom: a
-/// table of another shape has no way to be supplied to a program that emits a
-/// fixed straight line.
+/// Evaluate each constant column still owed after the prepared opening. Compare at the table's own
+/// reduced point to discharge `check_preprocessed`.
 pub fn emit_const_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) -> Vec<Ext> {
     let num_vars = point.len();
     assert!(
@@ -509,20 +417,13 @@ pub const fn offset_ramp_rows(num_vars: usize) -> usize {
     num_vars.saturating_sub(1)
 }
 
-/// The ONE constant [`emit_offset_ramp`] interns.
-///
-/// By value, like [`const_mle_constants`], because an epoch's or a global's
-/// program has ONE pool and thirty-five ramps share this word between them —
-/// a form that charged a constant per page would over-count by thirty-four.
+/// The ramp shares one interned constant across the program's pages.
 pub fn offset_ramp_constants() -> Vec<LfmWord> {
     vec![ext_word(&FEE::from(2u64))]
 }
 
-/// CPU's preprocessed TIMESTAMP (main's #1025), `4·(i + 1)` in every CPU table,
-/// at `point`: `4·ramp + 4`, the identity ramp ([`emit_offset_ramp`]) scaled
-/// and shifted — the extension of a constant column is the constant, so the
-/// `+ 4` needs no fold. A table's own base `4·S_k` is a constant of its AIR's
-/// bus values, never of the column, so one form serves every CPU table.
+/// The CPU timestamp column is `4·(i + 1)`. Its MLE is four times the offset ramp plus four. The
+/// per-table timestamp base belongs to the AIR bus expressions.
 pub fn emit_timestamp_ramp(b: &mut LfmBuilder, point: &[Ext]) -> Ext {
     let ramp = emit_offset_ramp(b, point);
     let stride = b.ext_const(&FEE::from(crate::tables::cpu::TIMESTAMP_STRIDE));
@@ -549,12 +450,8 @@ pub fn timestamp_ramp_at(point: &[FEE]) -> FEE {
     &offset_ramp_at(point) * &stride + &stride
 }
 
-/// The host's own closed form, for the differential.
-///
-/// ⚠ A THIRD DERIVATION, deliberately: the test compares the EMITTED value
-/// against `Mle::evaluate_in` over the real column (the fold being replaced) and
-/// against this (the arithmetic being claimed). Comparing the emitter against
-/// only this one would be two halves that share an author.
+/// Keep this host closed form and the comparison against `Mle::evaluate_in` over the real column so
+/// the differential can catch a shared derivation error.
 pub fn offset_ramp_at(point: &[FEE]) -> FEE {
     assert!(!point.is_empty(), "a ramp needs at least one variable");
     let two = FEE::from(2u64);
@@ -569,67 +466,24 @@ pub fn offset_ramp_at(point: &[FEE]) -> FEE {
 // The SPARSE route — the cross-epoch proof's page INIT columns
 // =============================================================================
 
-/// ⛔ WHY INIT IS NOT A PREPARED OPENING, WHICH IS THE FIRST THING TO READ HERE.
-///
-/// A page's INIT column is its genesis bytes: a function of the program, not of
-/// the row index, so [`emit_offset_ramp`]'s kind of closed form does not exist
-/// for it. DECODE's answer to exactly that problem is a PREPARED OPENING
-/// against a commitment pinned in the program text — and on the cross-epoch
-/// path that answer is **unavailable**, for two reasons that are worth stating
-/// where somebody would otherwise reach for it:
-///
-/// 1. **The transcript.** `multi_prove` absorbs a prepared commitment's roots in
-///    the roots block — `absorb_roots_and_challenge(transcript, committed.roots(),
-///    &prepared_roots)` — and `prove_global` / `verify_global_bookends` both pass
-///    `None`, so those roots are EMPTY in every cross-epoch proof that exists. A
-///    program that absorbed an INIT root would absorb a root the honest proof
-///    never absorbed, derive a different `z`, and stop executing at the first
-///    table. The opening is not a machine-side addition; it is a change to the
-///    cross-epoch prover, its verifier and its proof bytes.
-/// 2. **The shape of `Prepared`.** It names ONE table and settles its columns
-///    with `Claimed::Shared` at that table's single reduced point, because
-///    DECODE's five columns share one. The cross-epoch INIT family spans one
-///    page table per touched page, each with its OWN reduced point.
-///
-/// ⇒ So the leg below is not a cheaper opening. It is the fold itself, emitted
-/// only where the column is not zero — which is the whole cost, because a page's
-/// genesis is zero everywhere past `init_values.len()` and an all-zero page
-/// (stack, heap, BSS) emits nothing at all.
-///
-/// ★ THE CLOSED FORM, which is the host's own definition restricted to the
-/// support:
+/// Evaluate each page's INIT column over its nonzero genesis entries. The cross-epoch host
+/// transcript carries no prepared roots for INIT, and each page has its own reduced point. A new
+/// prepared root would change the transcript and proof format.
 ///
 /// ```text
 ///   MLE(r) = Σ_i v_i · eq(r, i) = Σ_{i : v_i ≠ 0} v_i · eq(r, i)
 /// ```
 ///
-/// `eq(r, i)` is a product of one factor per variable, each `r_k` or `1 − r_k`,
-/// so a single entry costs `num_vars` rows and a zero entry costs none. Against
-/// [`emit_const_mle_at`], which builds the whole `eq` TABLE first, this trades
-/// `2^{n+1} − 3` rows of table for `n − 1` rows per surviving entry: at
-/// `n = 18` the table alone is 524,285 rows and the sparse form is 18 per entry,
-/// so the two cross at about thirty thousand entries and the host's own fold
-/// (`2^n` = 262,144) at about fourteen thousand.
+/// A nonzero entry costs `num_vars` rows. The cap limits this straight-line work. Match
+/// [`emit_const_mle_at`]'s bit order: index bit `k` uses `point[num_vars − 1 − k]`. Reversing
+/// coordinates changes the checked value.
 ///
-/// ⚠ WHICH IS WHY THE CAP EXISTS AND IS A REFUSAL — see
-/// [`MAX_SPARSE_INIT_ENTRIES`]. A dense column has no cheap route on this path at
-/// all, and the honest outcome is a build that fails naming both numbers, never
-/// a program nobody can prove.
-///
-/// ⚠ THE BIT ORDER IS TAKEN FROM [`emit_const_mle_at`], NEVER ASSUMED. That
-/// emitter doubles its table with `point[0]` MOST significant, so entry `j` is
-/// the row whose index is `j` and index bit `k` (counting from the least
-/// significant) is carried by `point[num_vars − 1 − k]`. The same convention is
-/// spelled once, below, and a reversed one is a different value at every point
-/// but the symmetric ones — which is a named test arm rather than a comment.
-///
-/// Returns one value per column, in the order given.
+/// Returns one value per column in order.
 ///
 /// # Panics
 ///
-/// On a column whose length is not `2^num_vars`, and above [`MAX_SPARSE_INIT_ENTRIES`]
-/// surviving entries. Both are emit-time shape refusals, the
-/// `epoch_verify.rs:171-179` idiom.
+/// If a column length differs from `2^num_vars` or the number of surviving entries exceeds
+/// [`MAX_SPARSE_INIT_ENTRIES`].
 pub fn emit_sparse_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) -> Vec<Ext> {
     let num_vars = point.len();
     let height = 1usize << num_vars;
@@ -692,18 +546,9 @@ pub fn emit_sparse_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) 
                     });
                 }
                 let eq = eq.expect("a point with at least one variable");
-                // ⛔ THE INTERNED GENESIS BYTE, AND THE STATEMENT IT OWES.
-                // This constant is a byte of the page's genesis image, read
-                // from the ELF and frozen into the program text — the same
-                // standing as the interned DECODE root, and bound the same way:
-                // by the attestation id over the ELF digest, not by anything
-                // inside one program. So the obligation carried out of band is
-                // NOT "a root equals `compute_precomputed_commitment`'s
-                // inputs"; it is **the interned entries are the ELF's genesis
-                // bytes at those page bases**. The value gate against
-                // `Mle::evaluate_in` over the real column establishes it at
-                // fixture scale and the block instrument at block scale.
-                // Recorded as owed, never described as covered.
+                // Freeze the genesis byte from the ELF into program text. The attestation must bind
+                // it to the ELF digest and the correct page base; this evaluator only checks the
+                // resulting column claim.
                 let coefficient = b.ext_const(&value.to_extension::<GoldilocksExtension>());
                 acc = Some(match acc {
                     None => b.emul(coefficient, eq),
@@ -718,31 +563,8 @@ pub fn emit_sparse_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) 
         .collect()
 }
 
-/// ⛔ The most surviving entries [`emit_sparse_mle_at`] will serve — A CAP, NOT
-/// A TUNING KNOB, and the sibling of [`MAX_CONST_MLE_VARS`].
-///
-/// The leg is `O(entries × num_vars)`, so a dense page column at eighteen
-/// variables would emit about 4.7 M rows and nothing in the program would say
-/// so.
-///
-/// ⚠⚠ THIS NUMBER IS A PLACEHOLDER AND IT IS OWED A CENSUS — said here rather
-/// than left for a reader to take it for a measurement. The quantity that
-/// decides whether a real block fits is how many nonzero genesis bytes its
-/// touched non-private pages carry between them, which a census reads
-/// prove-free and card-free, off one execution of the guest. Until that reading
-/// exists this bound is a round number sized to keep the family's contribution
-/// near a million rows — the order the cross-epoch program's other legs cost
-/// between them, inside the campaign's pre-registered 2–4 M band — and nothing
-/// at fixture scale comes near it, so no gate exercises it.
-///
-/// ⇒ WHEN THE CENSUS READS AND THE BLOCK DOES NOT FIT, the answer is NOT a
-/// bigger cap. It is the fallback the cross-epoch proof format can still take
-/// while nothing in flight depends on it: a host commitment over the page
-/// family's INIT columns, absorbed in the roots block, opened through a
-/// `Prepared` that names a TABLE LIST rather than one table — a change to the
-/// cross-epoch prover, its verifier and its proof bytes. The refusal below
-/// names it, so the choice is made against the number rather than against a
-/// build that failed.
+/// Refuse above this sparse-entry cap. The work is `O(entries × num_vars)` and a dense page can
+/// dominate the verifier program.
 pub const MAX_SPARSE_INIT_ENTRIES: usize = 60_000;
 
 /// Surviving entries across a set of columns: what the leg's cost is linear in.
@@ -754,15 +576,8 @@ pub fn sparse_entries(columns: &[&[FE]]) -> usize {
     columns.iter().map(|column| const_column_rows(column)).sum()
 }
 
-/// INSTRUCTIONS [`emit_sparse_mle_at`] emits, CONST-FREE.
-///
-/// The hoisted complements, one `Sub` per variable, then per surviving entry the
-/// `num_vars − 1` products of its `eq` and the one `Mul`/`MulAdd` that weighs it
-/// and accumulates it — `num_vars` rows an entry.
-///
-/// ⚠ ZERO for an all-zero set, and that is the point of the route rather than an
-/// edge case: the complements are still emitted (the shape is a shape), but no
-/// entry is. A caller reading a zero here is reading a genuinely free leg.
+/// Count operation rows only: one complement per variable, then `num_vars` rows per nonzero entry.
+/// All-zero columns skip the entry fold.
 pub fn sparse_mle_rows(columns: &[&[FE]], num_vars: usize) -> usize {
     num_vars + sparse_entries(columns) * num_vars
 }
@@ -800,13 +615,8 @@ pub fn sparse_mle_constants(columns: &[&[FE]]) -> Vec<LfmWord> {
     words
 }
 
-/// The host's own sparse form, for the differential.
-///
-/// ⚠ A THIRD DERIVATION, deliberately, exactly as [`offset_ramp_at`] is: the
-/// test compares the EMITTED value against `Mle::evaluate_in` over the real
-/// column (the fold being replaced) AND against this (the arithmetic being
-/// claimed). Comparing the emitter against only this one would be two halves
-/// that share an author.
+/// Keep the sparse closed form and the full MLE differential independent so a shared error does not
+/// mask a mismatch.
 pub fn sparse_mle_at(column: &[FE], point: &[FEE]) -> FEE {
     let num_vars = point.len();
     assert_eq!(

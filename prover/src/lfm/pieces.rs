@@ -1,42 +1,12 @@
-//! A level program checked and evaluated piece by piece.
+//! Check and evaluate a level program in address-contiguous [`SealedPiece`]s. Emit the compiler's
+//! instruction rows and fold each table at the proof's point. [`Joiner`] accounts for later reads
+//! of constants, declared cells and the front piece before returning the column sums.
 //!
-//! The levels verifier needs three things from level 1's program: that the
-//! admission validator accepts it, its shape (a function of its rows per
-//! chip), and each instruction column of each table at the file's point.
-//! None of them needs the whole program at once. Here a program arrives as
-//! pieces, each a run of instructions one builder emitted over a run of
-//! addresses ([`SealedPiece`]); each piece is checked ([`consume`]: the
-//! validator's checks that a piece decides alone), turned into rows by the
-//! compiler's own row emission at the piece's first row in each chip, and
-//! its rows folded into running sums at each table's point; then
-//! [`Joiner`] adds what crosses pieces (a cell read by a later piece adds to
-//! its writer's multiplicity: a constant's, a declared cell's, or the
-//! front's, which is finished last with every read counted) and runs the
-//! checks that need the whole program's totals.
-//!
-//! Every check of [`super::validator::validate`] is kept, each either decided
-//! inside a piece once its start is known, or inside a piece plus a small
-//! join state:
-//! - writes once, inside the piece's own addresses (check 1), the pieces'
-//!   ranges tiling the address space;
-//! - every read written (check 2): in the piece, or by an earlier piece's
-//!   constant, declared cell or front cell, each known written;
-//! - every operand below its instruction's first write (check 3);
-//! - every multiplicity equal to a recount of its reads (check 4): the
-//!   piece's own against its own recount, the builder's reads from outside
-//!   against the recount's; a one-output hash row's spare slots (check 4b),
-//!   no mix of hash widths (over all pieces);
-//! - hints inside the arena (check 7, the arena's length from the end);
-//! - rows equal to the instruction partition, one-hot selectors and real
-//!   flags, the lean head's ordinal tags, the cap tables' tags from the
-//!   piece's first (checks X, 5, 10, 11), on the piece's own rows;
-//! - every multiplicity at most the whole program's bound (check 9): each
-//!   row's, and each cell's with the reads from later pieces added;
-//! - `LFM_KECCAK` tags well formed and distinct over all pieces (check 8);
-//! - padding zero (check 6): no padding row is ever made, and the sums are
-//!   those of the columns with zero padding.
-//!
-//! A refusal is an error, never a panic.
+//! Preserve the admission checks across the split. Each piece checks unique writes, ordered
+//! operands, valid reads and hint bounds. Recount multiplicities after the select pass and verify
+//! row partition, selectors, tags and flags. The join checks address tiling, cross-piece reads and
+//! counts, global hash width, Keccak tag uniqueness, total rows and multiplicity bounds. Implicit
+//! padding contributes zero. A failed check returns an error.
 
 use std::collections::{HashMap, HashSet};
 
@@ -248,14 +218,9 @@ pub(crate) struct PieceOut {
     pub(crate) mults_total: u64,
 }
 
-/// ★ One piece checked, made into rows from `start` and folded into its
-/// tables' sums under `frame`. `declared` are the cells of the piece a
-/// later piece may read (each must be written here by an instruction that is
-/// not a select); their later reads, and those of its constants, are the
-/// join's to add. `later` are reads of the piece's cells by later pieces
-/// that its own multiplicities count (the front's: it is finished last):
-/// added to the builder's counts and to the recount alike, each later
-/// piece having held its own reads to its recount.
+/// Check, emit and fold one piece. Later pieces may read its constants or declared outputs; each
+/// declared output must come from a non-select write in this piece. The join adds those later
+/// reads. For the front, feed the later counts into both the builder count and the recount.
 pub(crate) fn consume(
     mut piece: SealedPiece,
     start: &PieceStart,
@@ -311,11 +276,8 @@ pub(crate) fn consume(
             }
         }
     }
-    // The one-output select pass, on the piece's counts (later reads
-    // included); then the written set again, from the instructions as they
-    // now stand, as the whole program takes it after its pass: a select's
-    // dropped output is unwritten for checks 2 and 3, the builder's counts
-    // and the join's list.
+    // Rebuild the written set after the one-output select pass. A dropped output must count as
+    // unwritten for operand checks and when joining pieces.
     if frame.lean_selects {
         let counts = &piece.reads;
         one_output_selects(&mut piece.instrs, |a| {
@@ -848,15 +810,10 @@ impl Joiner {
         Ok(())
     }
 
-    /// ★ The front (the piece of the program's first addresses) finished
-    /// with every later read of its cells counted, then every later read of
-    /// another piece's constant or declared cell added to its multiplicity
-    /// and folded at its row, then the checks over all pieces: the ranges
-    /// tile the address space `0..num_addrs`, every read below a piece
-    /// written, hints inside the arena `arena_lens`, one hash width, no cap
-    /// rows without lean compressions, each chip's rows the frame's totals,
-    /// and as many reads recounted as multiplicities held. Returns each
-    /// table's column sums, in table order (empty for a table with none).
+    /// Finish the front with all later reads counted. Add every cross-piece read to its writer's
+    /// multiplicity and row fold. Check address tiling, written operands, hint bounds, hash width,
+    /// cap eligibility, total rows and integer read balance, then return the column sums in table
+    /// order.
     pub(crate) fn finish(
         mut self,
         front: SealedPiece,
@@ -986,12 +943,8 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
-        // Check 4b over all pieces: one hash width. Defensive: a checked
-        // piece holding a row of the other width than the frame's is refused
-        // in the piece already (check 4's width rule against the frame's
-        // width), so neither line below fires on pieces `consume` checked;
-        // they keep the join's own answer if a piece's output came from
-        // elsewhere.
+        // Recheck uniform hash width at the join. The piece check already compares its rows to the
+        // frame, but retaining the join check keeps the whole-program invariant explicit.
         if self.has_hash && self.has_hash16 {
             return Err(LfmViolation::MixedHashWidths { instr: 0 }.into());
         }
@@ -1009,14 +962,9 @@ impl Joiner {
                 self.rows, frame.totals
             ));
         }
-        // The integer balance: every read the instructions make (each
-        // piece's recount) is a multiplicity some row holds or a later read
-        // added at its count. With check 4 on every written cell and the
-        // builder's outside reads held to the recount, it can fail only when
-        // an instruction reads a cell whose multiplicity nothing holds: a
-        // select's dropped output read without being counted (refused first
-        // by the written set, which is taken after the select pass), or a
-        // join that loses a cross-piece read. A net, not a rule to drop.
+        // Reconcile the instruction read recount with folded multiplicities, including later reads.
+        // This catches a lost cross-piece increment even after the per-piece counts pass. The
+        // post-select written set rejects reads of dropped outputs.
         if self.reads_total != self.mults_total + adds_total {
             return piece_err(format!(
                 "{} reads recounted and {} multiplicities held",
@@ -1041,15 +989,8 @@ impl Joiner {
     }
 }
 
-/// One part of a closed level program counted by emitting it alone after
-/// the front ([`super::whir_block::WhirBlockPlan::count_closed_block_parts`]):
-/// the addresses it allocates and its rows by chip (before the select pass;
-/// every constant it uses that the front does not counted as its own), those
-/// constants' words in first-use order, its selects of which exactly one
-/// output its own cells never read, its cap tables, its arena words, its bus
-/// fractions, whether it has width-16 hash rows, and its reads of each front
-/// cell. The front's count holds its own reads of its cells and its selects'
-/// outputs instead.
+/// Count one part as if emitted after the front. Include its own addresses, chip rows and
+/// constants; the final merge deduplicates constants across parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PartCount {
     pub(crate) allocs: u64,
@@ -1064,16 +1005,8 @@ pub(crate) struct PartCount {
     pub(crate) selects: Vec<(u64, u64)>,
 }
 
-/// A part's count made as it is emitted ([`super::builder::LfmBuilder::count_from_here`]):
-/// every chunk of instructions is counted when it is sealed and dropped, so
-/// the builder never holds more than a chunk of instructions; the counter
-/// keeps the part's counts and, for each select, its two outputs' reads so
-/// far (two map entries and a list entry). The same [`PartCount`] as the
-/// count of the part held whole: its rows by chip, its constants in
-/// first-use order, its cap tables and hash width, and its selects, each
-/// output's reads gathered from its own chunk's counts and the later
-/// chunks' reads from outside; its reads of the front's cells from every
-/// chunk's reads from outside.
+/// Count and discard each emitted instruction chunk. Retain each select's output counts so the
+/// final whole-program pass can determine whether an output is unused.
 #[derive(Debug)]
 pub(crate) struct ChunkCounter {
     every: usize,
@@ -1219,13 +1152,9 @@ pub(crate) struct PiecesPlan {
     pub(crate) lean_selects: bool,
 }
 
-/// ★ The pieces' starts from their counts, under a builder whose lean select
-/// pass is on when `b3_lean`: each constant is the first part's to use it
-/// (the front's when the front does), so a later part that uses it
-/// allocates no address and no row for it; a select becomes a one-output
-/// select when exactly one of its outputs is never read in the whole
-/// program (a group's or the tail's are read only inside it, the front's by
-/// every part). A prediction only: each piece is held to it as it is folded.
+/// Offset each piece using global constant ownership and the select pass. Each constant belongs to
+/// the front or the earliest part that uses it. Count later reads before deciding whether a select
+/// output is unused.
 pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<PiecesPlan, String> {
     let parts: Vec<&PartCount> = std::iter::once(&counts.front)
         .chain(&counts.groups)

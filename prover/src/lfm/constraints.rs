@@ -1,52 +1,11 @@
-//! Lowering a captured [`ConstraintArtifact`] into LFM instructions — the
-//! constraint-evaluation leg of the epoch verifier.
+//! Lower a captured [`ConstraintArtifact`] into registry-pinned LFM instructions. The verifier's
+//! out-of-domain frame supplies extension elements for every [`Op::Var`]. [`Dim`] describes the
+//! prover's base-field frame. In verifier lowering, base subtrees are constant and fold away.
 //!
-//! The pass runs on the HOST at registry-build time, so constant folding,
-//! dead-code elimination, fanout analysis and peephole fusion are free: what
-//! reaches the machine is fixed program text whose digest the registry pins.
-//!
-//! # The IR's `dim` tags describe the PROVER; the machine runs the VERIFIER
-//!
-//! [`Dim`] records what the prover computes over a base-field trace frame. The
-//! machine evaluates at the out-of-domain point, where the frame holds only
-//! extension elements — `eval_program_verifier` resolves every [`Op::Var`] to an
-//! extension value regardless of `main`. Propagating that through the
-//! interpreter's rule (base only when both operands are base *values* and the
-//! declared dim is base), a node is base at verify time **only if its entire
-//! subtree is constants**. Sizing this leg off the declared dims understates
-//! extension traffic by roughly 14×.
-//!
-//! Those constant-only subtrees are exactly the nodes this pass folds, so they
-//! cost no rows at all rather than costing base-ALU rows.
-//!
-//! # What costs a row and what does not
-//!
-//! | IR op | lowering | rows |
-//! |---|---|---|
-//! | [`Op::Var`] / [`Op::RapChallenge`] / [`Op::AlphaPow`] / [`Op::TableOffset`] | an address supplied by [`OodOperands`] | 0 |
-//! | [`Op::ConstBase`] / [`Op::ConstExt`] | an interned `Instr::Const` word | 1 per distinct word, program-wide |
-//! | [`Op::Embed`] | **nothing** — a base word already IS its extension embedding | 0 |
-//! | [`Op::Neg`] | `ExtAlu{Sub}` against the pooled zero — the ISA has no unary negate | 1 |
-//! | [`Op::Add`] | `ExtAlu{Add}`, or absorbed into a producer `Mul` as `MulAdd` | 1 or 0 |
-//! | [`Op::Sub`] | `ExtAlu{Sub}` | 1 |
-//! | [`Op::Mul`] | `ExtAlu{Mul}`, or `MulBase` when one operand is a base word | 1 |
-//!
-//! `MulAdd` costs the same single row as `Mul`, so fusing is not an optimization
-//! — an unfused emitter simply pays two rows where one would do. It is sound
-//! only under a single-consumer guard: the IR is HASH-CONSED, so a shared `Mul`
-//! feeds several parents and fusing it into each would recompute it per parent.
-//! The hazard is documented on [`ConstraintArtifact`] itself.
-//!
-//! # `MulBase` is cost-neutral here, not a saving
-//!
-//! `LFM_XALU` charges one row for `Mul` and one for `MulBase`, on the same chip
-//! at the same width, and its `B` operand is received as an extension token
-//! either way (`chips::xalu`). A base-valued word `(c, 0, 0, 0)` is therefore a
-//! legal `Mul` operand and yields the same product. This pass routes the case
-//! through `MulBase` because that states the intent and pins lanes 1–2 to zero
-//! by constraint, but nothing breaks — and no row is added — if it does not.
-//! See `others/lfm-constraint-lowering-design.md` §3, which overstates this as a
-//! 4× obligation by comparing against a hand-lowering nobody would write.
+//! Reuse pooled constants and omit embeddings because a base word already has the extension layout.
+//! Fuse `Mul` into `Add` only for a single consumer of the product. A shared product would be
+//! recomputed at each fusion site. `MulBase` pins the unused lanes of its base operand and takes
+//! the same row as `Mul`.
 
 use std::collections::HashSet;
 
@@ -58,22 +17,11 @@ use super::builder::{Ext, Felt, LfmBuilder};
 
 type Prog = ConstraintProgram<GoldilocksField, GoldilocksExtension>;
 
-/// Where a lowered constraint program reads its per-proof operands.
-///
-/// The distinction between these four sources is a soundness boundary, not a
-/// packaging convenience (`SOUNDNESS.md` §5): OOD frame values are arena-fed and
-/// must be authenticated transitively by the DEEP/opening leg, whereas
-/// challenges and alpha powers are computed in-machine by the transcript replay
-/// and must NEVER come from an arena. This struct takes them as already-resolved
-/// cells precisely so the lowering pass cannot invent either one.
+/// OOD frame values come from the arena and require DEEP and opening authentication. Derive
+/// challenges and alpha powers in the transcript replay so the prover cannot choose them.
 pub struct OodOperands {
-    /// `steps[offset][col]` — the full-width `[main | aux]` OOD frame at each
-    /// transition offset, aux columns starting at `main_width`. This is the same
-    /// concatenated indexing the verifier's reconstructed grid uses.
-    ///
-    /// Next-row entries outside the AIR's declared `next_row_columns` are
-    /// reconstructed as ZERO by the verifier, so the caller supplies the pooled
-    /// zero cell there — see [`hint_ood_frame`].
+    /// The verifier indexes each OOD frame step as `[main | aux]`. After step zero, supply pooled
+    /// zeros for columns omitted by `next_row_columns`. See [`hint_ood_frame`].
     pub steps: Vec<Vec<Ext>>,
     /// Where the aux columns start inside each step.
     pub main_width: usize,
@@ -81,41 +29,15 @@ pub struct OodOperands {
     pub rap_challenges: Vec<Ext>,
     /// Precomputed LogUp alpha powers.
     pub alpha_powers: Vec<Ext>,
-    /// The LogUp table offset `L/N`.
-    ///
-    /// ⚠ In any program that ALSO runs the LogUp closure, this must be the cell
-    /// [`emit_table_offset`] returns, not a separate hint. See that function for
-    /// why — the two legs consuming `L` independently makes the bus-balance
-    /// check vacuous. The synthetic IR-lowering differential is exempt: it has
-    /// no trace length and no closure, so there is no second consumer to agree
-    /// with.
+    /// When the program also checks bus balance, derive the offset with [`emit_table_offset`] from
+    /// the same `L` the closure sums. An independent offset hint could decouple the accumulator
+    /// from the bus sum.
     pub table_offset: Ext,
 }
 
-/// `L/N` — the LogUp per-row offset — DERIVED from the table's total bus
-/// contribution `L` rather than hinted alongside it.
-///
-/// # Why this is a soundness requirement and not a convenience
-///
-/// `L` has two consumers that never meet. The circular accumulator constraint
-/// (`lookup.rs`'s `emit_logup_accumulated`) enforces
-/// `acc_next − acc_curr − Σterms + L/N = 0`, which together with the `acc[0] = 0`
-/// boundary pins `L` to the aux trace: the accumulator wraps to zero after `N`
-/// rows only if `L` really is that table's total. The bus-balance closure
-/// separately checks `Σ_tables L = expected`. Production computes the offset
-/// from the one `L` the proof carries (`verifier.rs`'s `logup_table_offset`), so
-/// the two agree by construction.
-///
-/// A machine that hinted `L/N` for the constraint leg and `L` for the closure
-/// would hand the prover two independent arena words. Supply a truthful `L₁/N`
-/// so every accumulator wraps, and an arbitrary `L₂` so the sum hits the target:
-/// both legs pass in isolation and the bus balance is a statement about numbers
-/// attached to nothing. Deriving one from the other is what denies that, and it
-/// costs a single `MulBase` against a program constant, since `N` is shape.
-///
-/// This is the same failure the DEEP/authentication join closes one leg over —
-/// two consumers of one value, agreeing only because the host filling the arena
-/// agreed with itself.
+/// Derive `L/N` from the same `L` the LogUp closure sums. The circular recurrence and `acc[0] = 0`
+/// force the accumulator to wrap only for the table's true contribution. Independent hints could
+/// satisfy that recurrence with one value and balance the bus with another.
 pub fn emit_table_offset(b: &mut LfmBuilder, contribution: Ext, log2_trace_length: u32) -> Ext {
     let n = FE::from(1u64 << log2_trace_length);
     let n_inv = n
@@ -125,26 +47,9 @@ pub fn emit_table_offset(b: &mut LfmBuilder, contribution: Ext, log2_trace_lengt
     b.emul_base(contribution, c)
 }
 
-/// `[α⁰, α¹, …, α^{n−1}]` — the LogUp alpha powers, DERIVED from the one α the
-/// transcript produced rather than hinted one word each.
-///
-/// # Why these cannot be arena words
-///
-/// Same class as [`emit_table_offset`], and worse in degree. `Op::AlphaPow{idx}`
-/// resolves to `alpha_powers[idx]`, and those powers are what build every LogUp
-/// FINGERPRINT: a row's tuple `(v₀, v₁, …)` enters the constraint as
-/// `z − Σ vⱼ·αʲ`. A prover who supplies the powers independently of α chooses
-/// the fingerprints, and with the fingerprints goes the entire lookup argument —
-/// any tuple can be made to match any other. The powers are not merely a second
-/// consumer of α, they are a CLAIM about α that nothing else checks.
-///
-/// Deriving them costs one `ExtAlu{Mul}` per power beyond the first two (α⁰ is
-/// the interned one and α¹ is α itself), and `n = AIR::max_bus_elements()` is
-/// shape, so the chain length is program text.
-///
-/// The alpha this consumes must itself come from the transcript replay, never
-/// from an arena — that part is an assembly obligation this function cannot
-/// enforce, since it takes α as a cell and cannot see where the cell came from.
+/// Derive each LogUp power from the transcript's `α`. `Op::AlphaPow` uses these to fingerprint
+/// tuples, so letting the prover hint them would let it choose which tuples match.
+/// `AIR::max_bus_elements()` fixes the length.
 pub fn emit_alpha_powers(b: &mut LfmBuilder, alpha: Ext, n: usize) -> Vec<Ext> {
     let mut powers = Vec::with_capacity(n);
     for i in 0..n {
@@ -160,11 +65,8 @@ pub fn emit_alpha_powers(b: &mut LfmBuilder, alpha: Ext, n: usize) -> Vec<Ext> {
     powers
 }
 
-/// What one AIR's lowering cost, measured by the pass that emitted it.
-///
-/// Every field is a count of what the pass DID, not a prediction: [`analyze`]
-/// and [`emit_constraint_evals`] share one analysis, so a report can never drift
-/// from the program it describes.
+/// Counts actual lowering costs using the analysis shared by [`analyze`] and
+/// [`emit_constraint_evals`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoweringReport {
     /// IR nodes in the artifact.
@@ -190,11 +92,8 @@ pub struct LoweringReport {
     pub aliased: usize,
     /// `Mul`/`Add` pairs collapsed into one `MulAdd`.
     pub fused: usize,
-    /// Fusable `(Add, Mul)` OPERAND pairs, before the one-multiply-per-row
-    /// limit is applied. An `Add` whose two operands are both single-consumer
-    /// `Mul`s offers two candidates and can absorb only one, so this exceeds
-    /// [`Self::fused`] by exactly the number of such sums — which is the whole
-    /// gap between a candidate count and a saving.
+    /// Counts both candidates when an add consumes two eligible products. One `MulAdd` can absorb
+    /// only one.
     pub fuse_candidates: usize,
     /// Arithmetic nodes no other node references and no root names — "fanout 0"
     /// measured LOCALLY, which is the measure the design's §4.3 reports.
@@ -274,15 +173,12 @@ impl Analysis {
     }
 }
 
-/// Analyse an artifact without emitting anything.
+/// Analyse an artifact without emitting instructions.
 ///
 /// # Panics
 ///
-/// On a malformed artifact (out-of-range operand or constant index): the
-/// artifact's own `validate_self` runs first and reports precisely what is
-/// wrong. This is a build-time entry point, so failing loudly here is correct —
-/// a silently mis-lowered constraint would be a wrong program with a valid
-/// digest.
+/// If `validate_self` rejects the artifact. A malformed artifact must never produce a registered
+/// program.
 pub fn analyze(artifact: &ConstraintArtifact) -> Analysis {
     artifact
         .validate_self()
@@ -295,11 +191,7 @@ pub fn analyze(artifact: &ConstraintArtifact) -> Analysis {
         ..Default::default()
     };
 
-    // ---- forward pass: compile-time values ----
-    //
-    // Mirrors `interp::run` exactly, including the dim-driven widening in
-    // `binop`, so a folded value is bit-identical to what the interpreter would
-    // have computed for that node.
+    // Fold using the interpreter's widening rules so folded values match runtime evaluation.
     let mut konst: Vec<Option<Konst>> = vec![None; n];
     for i in 0..n {
         let k = match prog.nodes[i] {
@@ -327,11 +219,7 @@ pub fn analyze(artifact: &ConstraintArtifact) -> Analysis {
         konst[i] = k;
     }
 
-    // ---- backward pass: liveness from the roots ----
-    //
-    // A folded node reads nothing at run time, so it does not keep its operands
-    // alive; that is what lets a whole constant subtree disappear rather than
-    // just its top node.
+    // Folded nodes do not keep their operands live.
     let mut live = vec![false; n];
     for &r in &prog.roots {
         live[r as usize] = true;
@@ -497,12 +385,8 @@ pub fn analyze(artifact: &ConstraintArtifact) -> Analysis {
     }
 }
 
-/// Lower an artifact's constraint program, returning one cell per constraint
-/// root in `constraint_idx` order.
-///
-/// The returned values are the AIR's transition-constraint evaluations at the
-/// OOD point — the input to the zerofier/quotient recombination, not the
-/// quotient itself.
+/// Return OOD transition-constraint evaluations in constraint index order for quotient
+/// recombination.
 pub fn emit_constraint_evals(
     b: &mut LfmBuilder,
     artifact: &ConstraintArtifact,
@@ -642,12 +526,8 @@ fn fold_binop(
     })
 }
 
-/// Whether `cand` may be absorbed into a consumer `Add` as a `MulAdd`.
-///
-/// The single-consumer guard is what makes this sound: the IR is hash-consed, so
-/// a shared `Mul` feeds several parents and fusing it into each would recompute
-/// it per parent — a loss, not a saving. `fanout` counts roots as consumers, so
-/// a constraint root is never fused away.
+/// Fuse a product only for a sole consumer. The hash-consed IR shares products, and fanout counts
+/// constraint roots as consumers so a root cannot disappear.
 fn fusable(prog: &Prog, konst: &[Option<Konst>], fanout: &[u32], cand: u32) -> bool {
     let i = cand as usize;
     konst[i].is_none() && matches!(prog.nodes[i], Op::Mul(_, _)) && fanout[i] == 1
@@ -674,18 +554,9 @@ fn base_operand(b: &mut LfmBuilder, an: &Analysis, i: u32) -> Felt {
 // frame supply
 // =============================================================================
 
-/// Hint one AIR's OOD frame into the machine, honouring the verifier's next-row
-/// PRUNING: at frame offsets past the first, only the columns the AIR declares
-/// in `next_row_columns` are opened, and every other column is reconstructed as
-/// ZERO.
-///
-/// Getting that wrong in the permissive direction is a soundness bug rather than
-/// a cost one — a column the AIR omits from its declaration is read as zero by
-/// the real verifier, so a machine that hinted a value there would accept frames
-/// the verifier rejects. Emitting the pooled zero constant makes the pruning
-/// part of the program text instead of a property of the supplied arena.
-///
-/// Returns the frame and the number of arena words consumed.
+/// Hint only opened OOD columns. For later steps, the verifier reconstructs undeclared
+/// `next_row_columns` entries as zero. Use the pooled zero there so a hint cannot change the
+/// checked frame. Returns the frame and arena words consumed.
 pub fn hint_ood_frame(
     b: &mut LfmBuilder,
     artifact: &ConstraintArtifact,
@@ -730,16 +601,9 @@ pub fn ood_frame_words(artifact: &ConstraintArtifact) -> u32 {
 // zerofier and quotient recombination
 // =============================================================================
 
-/// One boundary constraint, as program SHAPE.
-///
-/// Boundary constraints are deliberately NOT part of a [`ConstraintArtifact`] —
-/// `AIR::boundary_constraints` is a function of the public inputs, so it is not
-/// a static property of the AIR and serializing it is a separate problem. Every
-/// production VM table uses `NullBoundaryConstraintBuilder`, whose only output is
-/// the framework's `acc[0] = 0` on the last aux column, so in practice this is a
-/// zero- or one-element list whose `point` is `g^0 = 1` and whose `value` is
-/// zero. The general form is carried anyway: an emitter that silently assumed
-/// the degenerate case would be wrong the first time an AIR grew a real one.
+/// Boundary constraints come from `AIR::boundary_constraints` and can depend on public inputs. The
+/// VM tables currently use only the framework's `acc[0] = 0` boundary, but the emitter carries each
+/// point and value explicitly.
 #[derive(Clone, Debug)]
 pub struct BoundaryTerm {
     /// Full-width `[main | aux]` column index of the value opened at ζ.
@@ -775,40 +639,19 @@ pub struct QuotientEval {
     pub claimed: Ext,
 }
 
-/// Emit the zerofier, the β-power fold and the claimed-composition Horner for
-/// one sub-proof.
+/// Recombine one sub-proof's transition and boundary terms and the claimed composition.
 ///
-/// # One division, not one per constraint
-///
-/// Every production constraint applies to every row (`RowDomain::ALL`, measured
-/// across all 28 tables), so `end_exemptions` is zero everywhere and all of an
-/// AIR's constraints share the zerofier `Z = ζ^N − 1`. That lets the division
-/// factor out of the β-power sum:
+/// Production uses `RowDomain::ALL`, so the transition fold shares the zerofier `Z = ζ^N − 1`:
 ///
 /// ```text
 ///   Σ_c β^c·C_c/Z  =  (Σ_c β^c·C_c)/Z
 /// ```
 ///
-/// one division per AIR rather than one per constraint. The boundary terms do
-/// NOT share `Z` — they have their own denominators — so they are pre-scaled by
-/// `Z` before entering the same fold, which keeps the single division while
-/// still giving each boundary term its own `β` power. Naively recomputing `ζ^N`
-/// and a full extension inversion per constraint, as the verifier does today,
-/// would cost about 24 rows per constraint instead of per AIR.
+/// Prescale each boundary term by `Z` after using its own denominator. Keep the reciprocals against
+/// one: the ALU allows `0/0`, whereas `1/0` is unsatisfiable. Honest `ζ` is sampled outside the
+/// trace domain, but this emitter checks the denominator independently.
 ///
-/// # Why the reciprocal rather than a direct divide
-///
-/// `Z` and each `ζ − p_k` are inverted against the interned one, and the
-/// quotient is then a multiply. That costs one extra row apiece and closes a
-/// hole: the machine's convention is `0/0 = 1`, so a direct `Div` would silently
-/// return 1 for a zero denominator with a zero numerator, whereas `1/0` has no
-/// satisfying assignment (`B·OUT = A` becomes `0 = 1`) and is therefore
-/// unprovable. `z` is sampled outside the trace domain so neither denominator
-/// can vanish in an honest proof — but "the sampler prevents it" is a property
-/// of a component this leg does not contain, and the guard costs two rows.
-///
-/// `constraint_evals` are in `constraint_idx` order, `claimed_parts` in the
-/// order the proof carries them (part `j` multiplying `ζ^j`).
+/// Evaluations are in constraint index order. Claimed part `j` multiplies `ζ^j`.
 pub fn emit_quotient(
     b: &mut LfmBuilder,
     shape: &QuotientShape,
@@ -836,7 +679,7 @@ pub fn emit_quotient(
 
     let one = b.ext_const(&FEE::one());
 
-    // Z = ζ^N − 1, by repeated squaring. log2(N) rows, not N.
+    // Repeated squaring costs `log2(N)` rows.
     let mut power = zeta;
     for _ in 0..shape.log2_trace_length {
         power = b.emul(power, power);
@@ -844,10 +687,7 @@ pub fn emit_quotient(
     let zerofier = b.esub(power, one);
     let z_inv = b.ediv(one, zerofier);
 
-    // Terms of Σ_k β^k·X_k, highest power first: the boundary terms occupy the
-    // indices past the transition constraints, exactly as `replay_rounds_after_
-    // round_1` splits one geometric run of β into transition then boundary
-    // coefficients.
+    // Use the verifier's geometric run of `β` powers, with boundary terms after transition terms.
     let mut terms: Vec<Ext> = Vec::with_capacity(constraint_evals.len() + shape.boundary.len());
     for term in shape.boundary.iter().rev() {
         let opened = *ood.steps[0]
@@ -873,7 +713,6 @@ pub fn emit_quotient(
     }
     let composition = b.emul(acc, z_inv);
 
-    // claimed = Σ_j part_j·ζ^j, the same Horner the verifier folds.
     let mut iter = claimed_parts.iter().rev();
     let mut claimed = *iter.next().expect("checked non-empty");
     for p in iter {

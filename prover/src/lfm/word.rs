@@ -1,12 +1,5 @@
-//! The LFM machine word: `[F; 4]`, four Goldilocks elements.
-//!
-//! The word is digest-aligned, not extension-aligned: a Goldilocks-native hash
-//! at a 128-bit target uses a 4-felt digest and a 12-felt state, so a digest is
-//! exactly one cell, the sponge rate two cells and the state three cells. Base
-//! values occupy lane 0 with lanes 1–3 zero; extension values (Fp3) occupy
-//! lanes 0–2 with lane 3 zero. The zero lanes are enforced on the bus as
-//! constant tuple entries, never as trace columns, so a base value cannot
-//! smuggle a phantom extension element.
+//! A machine word holds four Goldilocks felts. Digests use all four lanes. Base words use lane 0
+//! and cubic extensions use lanes 0–2; typed memory bus tokens enforce zero in the other lanes.
 
 use crate::tables::types::{FE, FEE, GoldilocksField};
 use math::field::traits::IsPrimeField;

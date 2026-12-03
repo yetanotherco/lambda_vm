@@ -1,49 +1,6 @@
-//! `claim_reduce::verify` as a machine leg — the last step of a table's
-//! argument, and the one that hands the stacked opening its claims.
-//!
-//! The mirror is `multilinear::claim_reduce::verify`
-//! (`crypto/multilinear/src/claim_reduce.rs:262-321`). The main sumcheck leaves
-//! one claim per FACTOR, and a factor is a column read at a frame offset; this
-//! reduces all of them to one claim per COLUMN, at a single point, so the whole
-//! epoch settles in one stacked opening.
-//!
-//! # What it does, in the order the transcript sees it
-//!
-//! Absorb every factor value; draw γ and raise it to the factor count; batch
-//! the factor values by those weights into one claim; run a DEGREE-2 sumcheck
-//! over the table's variables (`:291` — two, always, because the summand is a
-//! kernel times a column and each is multilinear); rebuild that sumcheck's
-//! residual as `Σ_offset shift_k(α, y)·(Σ_{factors at that offset} γ^i·c_i)`;
-//! refuse if it disagrees; then absorb the column values.
-//!
-//! # ★ The kernel is per OFFSET, not per factor
-//!
-//! `shift_eval(α, y, k)` (`:308`) is evaluated once per DISTINCT offset, and
-//! every factor reading that offset shares it. The VM's tables read at two
-//! offsets — the row and the row after — so a table with dozens of factors
-//! spends two kernels, and the per-factor cost is one `MulAdd`. That is the
-//! whole reason this leg is cheap, and it is why the form below is a function
-//! of the offset SET rather than of the factor count alone.
-//!
-//! # The refusal
-//!
-//! `rebuilt != claim.expected_evaluation` is `Error::ShiftedReadMismatch` on
-//! the host (`:310-312`) and an `assert_eq_ext` here — a division with no
-//! satisfying assignment, so a proof the host rejects has no execution.
-//!
-//! # ⛔ A non-mutation, recorded rather than dropped (instance 52)
-//!
-//! Moving the column-value absorbs from AFTER the refusal to before it was run
-//! as a mutation and passed every gate — because it is a rewrite. The refusal
-//! emits no transcript operation, so carrying the absorbs across it leaves the
-//! absorb sequence, every drawn challenge and every row exactly as they were;
-//! a straight-line program is a DAG and the order two independent groups are
-//! emitted in is not a property of it. The claim written down before running it
-//! — "it moves every challenge a later leg draws" — was simply false.
-//!
-//! The mutation that IS one moves the absorbs above the SUMCHECK, where a draw
-//! sits between: every round challenge then comes from a transcript that
-//! already holds the column values, and three of the four gates fail.
+//! Emit `claim_reduce::verify`, which reduces the factor claims left by the table's sumcheck to
+//! column claims for the stacked opening. A shifted factor needs this reduction because its claim
+//! is about a different read of the same column.
 
 use multilinear::claim_reduce::FactorSource;
 
@@ -132,11 +89,8 @@ pub fn claim_reduce_rows(sources: &[FactorSource], num_columns: usize, num_vars:
     rows + ASSERT_ROWS + num_columns * absorb_unpack_rows()
 }
 
-/// ★ `claim_reduce::verify`, emitted.
-///
-/// `alpha` is the point the main sumcheck left the factors claimed at; the
-/// point this returns is the one every COLUMN is claimed at, which is what the
-/// stacked opening settles.
+/// Reduce from the factor claim point `alpha` to the returned point shared by all column claims.
+/// The stacked opening must settle those returned claims.
 pub fn emit_claim_reduce_verify(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,

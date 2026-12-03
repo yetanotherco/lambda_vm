@@ -1,34 +1,6 @@
-//! The BLAKE3 compression function the LFM chips are built from.
-//!
-//! **This module is a re-export.** The implementation lives at
-//! [`crypto::hash::blake3`], which is the only crate the three callers that must
-//! not disagree can all reach: the Merkle commitment backends (in `crypto`), the
-//! `LFM_BLAKE3` chip and the `LFM_HASH` socket (here), and the CUDA kernels'
-//! parity reference (in `math-cuda`, which `prover` depends on). A chip and a
-//! commitment that hash identically because they call one function is a
-//! different claim from two that agree today.
-//!
-//! Everything the chips used before is still reachable under this path and means
-//! the same thing: [`blake3_compress_rounds`], [`blake3_compress_6round`],
-//! [`BLAKE3_IV`], [`BLAKE3_MSG_PERMUTATION`], [`BLAKE3_ROUNDS`],
-//! [`CANONICAL_VECTORS`] and [`canonical_expected_out`].
-//!
-//! The round count travels with it: this crate's `blake3-6round` feature now
-//! forwards to `crypto`'s, so [`BLAKE3_ROUNDS`] — and therefore
-//! `blake3_socket::SOCKET_ROUNDS`, which is an alias of it — is one symbol for
-//! the whole tree. Enabling `crypto/blake3-6round` alone would leave the chip at
-//! 6 rounds and is caught by the `SOCKET_ROUNDS == BLAKE3_ROUNDS` assertion,
-//! which is why that assertion stays.
-//!
-//! # Why the tests stayed here
-//!
-//! The falsification suite below — the negative controls that break one
-//! convention at a time, and the `blake3` crate anchor — tests the primitive
-//! *through this path*, which is the path the chips use. Keeping it here means
-//! the re-export itself is covered: a shim that resolved to the wrong thing
-//! would fail these, and moving them down would have made the chips' view of the
-//! primitive untested. `crypto` has its own tests for the construction layer
-//! ([`crypto::hash::blake3::chain`]) that this module does not use.
+//! Re-export [`crypto::hash::blake3`] so the commitment backends, LFM chips and CUDA parity
+//! reference use the same compression and round count. The tests exercise the re-export the chips
+//! actually call.
 
 pub use crypto::hash::blake3::*;
 

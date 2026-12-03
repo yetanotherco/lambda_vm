@@ -1,17 +1,9 @@
-//! The LFM instruction set: eight algebra-shaped operations, no control flow.
+//! Straight-line LFM instructions. Dense addresses follow emission order, and the admission
+//! validator checks that operands precede their writes. The compiler fills each output's static
+//! read multiplicity.
 //!
-//! Addresses are dense indices assigned in emission order, so every operand
-//! address is strictly below its destination (acyclicity by construction —
-//! the validator re-checks it anyway). Every write carries its statically
-//! known read count `mult`, backfilled by the compiler from the builder's
-//! read counters. There is no pc, no branch, no computed address, no halt:
-//! the program is a straight line and the dataflow is the execution.
-//!
-//! Assertions are deliberately not an instruction: `assert_eq(a, b)` lowers
-//! to `diff = a - b; _ = diff / ZERO` under the division convention
-//! `0/0 = 1, x/0 = error` — the AIR's division constraint `in2·out = in1`
-//! with `in2 = 0` forces `in1 = 0`, and the executor errors on a nonzero
-//! numerator.
+//! An equality assertion divides the difference by zero. The AIR equation `in2·out = in1` and the
+//! executor require that numerator to vanish.
 
 use crate::tables::types::FE;
 
@@ -92,11 +84,8 @@ pub enum HashMode {
 }
 
 impl HashMode {
-    /// Whether this mode is the two-cells-in, one-cell-out shape — true for
-    /// `Compress` and `Transcript`, which differ only in hash domain.
-    ///
-    /// Every place that used to match `Compress` for a *shape* reason routes
-    /// through here, so adding a domain cannot silently take the permute arm.
+    /// Match the shared two-input, one-output shape of Compress and Transcript. Each keeps its own
+    /// domain.
     pub const fn is_two_to_one(self) -> bool {
         matches!(self, HashMode::Compress | HashMode::Transcript)
     }
@@ -158,14 +147,8 @@ pub struct KeccakReversedDigest {
     pub mults: [u64; 2],
 }
 
-/// The adapter's two modes.
-///
-/// `Permute` is the bare permutation (R1b). `Absorb` XORs a 136-byte rate block
-/// into the state's rate region first — the sponge step, with the XOR done by
-/// `BYTE_ALU[XOR]` lookups into the same BITWISE table the round chip uses.
-/// Doing the XOR here rather than on the LFM side (bit-decompose, recombine) is
-/// orders of magnitude cheaper: the adapter already owns byte-granular columns
-/// and already talks to BITWISE.
+/// `Absorb` XORs one 136-byte rate block into the state using the round family's BITWISE table
+/// before permutation. `Permute` takes the state directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeccakMode {
     Permute,
@@ -234,14 +217,8 @@ pub enum B3lBlock {
     Felts([Addr; layout::b3l::FELT_WORDS]),
 }
 
-/// Operands of an [`Instr::B3l`]: one standard 7-round BLAKE3 compression at
-/// counter 0 on the lean tables, its 256-bit digest written as two words of
-/// four `u32` lanes (`out[0..8]`, the chaining value of a next block), and
-/// optionally the digest byte-reversed as two more.
-///
-/// `block_len` and `flags` are the compression's own (BLAKE3's `b` and `d`):
-/// constants of the program, as the framing (`chain::block_flags`,
-/// `block_len_of`) decides them at emit time.
+/// [`Instr::B3l`] uses standard seven-round BLAKE3 at counter zero. It writes two digest words and
+/// optionally two byte-reversed words. Program constants fix the frame's length and flags.
 #[derive(Debug, Clone)]
 pub struct B3lOperands {
     pub cv: B3lCv,
@@ -455,18 +432,9 @@ pub enum Instr {
 }
 
 impl Instr {
-    /// The addresses this instruction writes, appended to `out` in ascending
-    /// order.
-    ///
-    /// ⛔ **This, not [`Instr::writes`], is where the operand conventions are
-    /// written down.** A whole-program dataflow pass visits every instruction
-    /// once and cannot afford a `Vec` per visit — 5.3–7.4 M allocations per
-    /// recursion proof — but a private copy of "which operands are live under
-    /// which selector" is exactly the kind of duplicate that drifts and then
-    /// reports a dependency structure the machine does not have. So the caller
-    /// brings its own buffer and there is still only one transcription.
-    ///
-    /// Does NOT clear `out`; the caller owns it.
+    /// Append writes in ascending address order to the caller's buffer. Keep the operand
+    /// conventions here so dependency walks avoid per-instruction allocations and use the same
+    /// writes as [`Instr::writes`].
     pub fn writes_into(&self, out: &mut Vec<Addr>) {
         match self {
             Instr::Const { out: a, .. }

@@ -1,69 +1,25 @@
-//! `B3L` — a lean, NARROW BLAKE3 compression chip: one round a row.
+//! W-LFM tables proving seven-round BLAKE3 for [`Instr::B3l`](super::instr::Instr::B3l) on the
+//! `LfmMem` bus.
 //!
-//! The tables that prove [`Instr::B3l`](super::instr::Instr::B3l), standard
-//! 7-round BLAKE3, on the real `LfmMem` bus. They are tables of a W-LFM proof
-//! only ([`super::b3l_tables`]): the fixed STARK chip set never carries them.
-//! The probes (`blake3_lean_probe`, `blake3_lean_block`) prove them
-//! standalone against a test mirror of the memory bus.
+//! [`head`] reads the chaining value and message, sends round 0, receives round 7 and writes the
+//! eight-word feed-forward digest. Each [`round`] receives `(tag, r, state, m)` and sends
+//! `(tag, r + 1, state', P(m))` on [`ROUND_BUS`]. Chunks can cut at any row because that bus binds
+//! the round boundary. [`table`] provides XOR, split-XOR, byte and halfword checks. Zero padding is
+//! inert.
 //!
-//! # Shape
+//! A G uses 40 cells and 16 lookups. Rotations by 8 and 16 relabel bytes. Rotation by 12 uses the
+//! split-XOR nibbles. Rotation by 7 uses the rotated bytes and boolean top bits. Every recomposed
+//! byte reaches a downstream XOR, which rejects the out-of-range byte from a wrong top bit.
 //!
-//! Three AIRs prove one compression:
+//! The carry polynomial assumes `u32` operands and outputs: then `a + b + m < 3·2^32 < p` and the
+//! allowed carry differences are exactly the integer ones. XOR bounds each add output and the
+//! internal XOR words. Split-XOR bounds the nibbles. The head bounds the message and `h[0..4]`;
+//! first-round XOR bounds `h[4..8]` and the IV is constant. The round token transfers bounds across
+//! chunks by enforcing equality to the next receiver.
 //!
-//! - [`round`] (`B3L_ROUND`): seven rows, one a round, and **no transition
-//!   constraints**. A row receives `(tag, r, state, m)` on [`ROUND_BUS`] and
-//!   sends `(tag, r + 1, state', P(m))`, the way `KECCAK_RND` chains its 24
-//!   rounds (`chunking.rs`). So the table splits into chunks with no pairing
-//!   logic, and an all-zero padding row satisfies every constraint.
-//! - [`head`] (`B3L_HEAD`): one row a compression. It reads the chaining value
-//!   and the message block from `LfmMem`, range-checks them, sends the round-0
-//!   token, receives the round-7 token and computes the feed-forward of a
-//!   **256-bit digest** (`out[i] = v[i] ⊕ v[i+8]`, `i < 8`), which it writes
-//!   back to `LfmMem`.
-//! - [`table`] (`B3L_XOR`): the fixed 2^16-row byte table every lookup closes
-//!   against — XOR, XOR split into nibbles, byte pair, 16-bit value.
-//!
-//! # The G-function, 40 cells and 16 lookups
-//!
-//! Limbs are bytes. The four XORs are lookups; every rotation is linear wiring:
-//!
-//! | step | cells | how |
-//! |---|---|---|
-//! | `a' = a + b + m₀` | 4 | the carry is implicit: `s·(s − 2³²)·(s − 2·2³²) = 0`, `s = a + b + m − a'` |
-//! | `d' = (d ⊕ a') ⋙ 16` | 4 | four XOR lookups; the rotation is a byte relabel |
-//! | `c' = c + d'` | 4 | implicit carry, quadratic |
-//! | `b' = (b ⊕ c') ⋙ 12` | 8 | the SPLIT lookup returns each XOR byte as (low, high) nibbles; `b'` bytes are linear in them |
-//! | `a'' = a' + b' + m₁` | 4 | as `a'` |
-//! | `d'' = (d' ⊕ a'') ⋙ 8` | 4 | relabel |
-//! | `c'' = c' + d''` | 4 | as `c'` |
-//! | `b'' = (b' ⊕ c'') ⋙ 7` | 8 | `z = b' ⊕ c''`, then `⋙7 = (⋙8)⋘1`: byte `i` is `2·y_i − 256·t_i + t_{i−1}` with `y = z ⋙ 8` and four committed top bits |
-//!
-//! # Why the implicit carries are exact
-//!
-//! `s = a + b + m − out` is an integer identity only when every operand is
-//! below 2³²: then `a + b + m < 3·2³² < p`, so `s ∈ {0, 2³², 2·2³²}` as field
-//! elements means exactly the true carry. Every operand is bounded by a lookup:
-//!
-//! - every add OUTPUT is an XOR operand in the same G (`a'` in `x1`, `c'` in
-//!   `x2`, `a''` in `x3`, `c''` in `z`);
-//! - `b'`'s bytes are sums of table nibbles; `d'`, `d''` are table outputs;
-//! - `b''`'s bytes are in range only for the true top bits (the bits are
-//!   boolean, and a wrong bit pushes its byte below 0 or above 255), and every
-//!   `b''` is an XOR operand — in the next G of its row, in the next round's row
-//!   (through the token, which forces the receiving columns equal), or in the
-//!   head's feed-forward;
-//! - the message words and `h[0..4]` are range-checked in the head; `h[4..8]`
-//!   are round 0's `x2` operands; `IV` is constant.
-//!
-//! # What crosses a row boundary, and what it costs
-//!
-//! A bus value reads only its own row, so the next round's row cannot look up
-//! the previous row's bytes. Each G is two XOR chains (`d → x1 → x3`,
-//! `b → x2 → z`), so the round's input `b`, `d` words come in as bytes and the
-//! add-chain words `a`, `c` as one cell each — 40 cells a row, for the four
-//! column G's only: the diagonal G's read the column G's outputs in the same
-//! row. The message travels as 16 word cells a row. That is what the narrow
-//! layout pays over one row a compression.
+//! The column Gs take `b` and `d` as bytes for their local XORs and `a` and `c` as words. The
+//! diagonal Gs read those outputs in the same row. The sixteen message words travel on the round
+//! bus.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
@@ -1375,12 +1331,7 @@ pub fn invert_heads(rows: &mut [FE]) {
     }
 }
 
-/// TEST-ONLY (the probes and the tests of the tail rule): the greedy cut the
-/// tail rule replaced. Chunk sizes for `rows` round rows: the largest power
-/// of two at or under the remainder, capped at `2^max_log`; a remainder under
-/// `2^min_log` is padded up to it. No production code cuts a W-LFM program's
-/// lean tables with it: the format's cut is [`chunk_rows_tail`] under
-/// `b3l_tables::TAIL_LOG` (`b3l_tables::B3lShape`).
+/// Test-only greedy chunking. W-LFM proofs use [`chunk_rows_tail`] with the format's tail rule.
 #[cfg(test)]
 pub(super) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> {
     let mut left = rows;
@@ -1394,16 +1345,9 @@ pub(super) fn chunk_rows(rows: usize, max_log: u32, min_log: u32) -> Vec<usize> 
     out
 }
 
-/// The lean tables' cut: greedy pieces (the largest power of two at or under
-/// the rows left, capped at `2^max_log`) until the rows left are under
-/// `2^tail_log`, then ONE chunk of the next power of two at or above them (at
-/// least `2^min_log`, at most `2^max_log`), its rows past them padding. So a
-/// family's tail is one table; from 8 rows left up it pads fewer rows than it
-/// holds, at most `2^(tail_log − 1) − 1` (2,047 at a log of 12). A
-/// `tail_log` at or under `min_log` is the greedy cut exactly (a remainder
-/// under `2^min_log` padded to it). Called with the format's constants only
-/// through `b3l_tables::B3lShape::cut`, the one lean cut; tests call it with
-/// others.
+/// Take the largest fitting power-of-two chunk up to `2^max_log` until fewer than `2^tail_log` rows
+/// remain. Then pad the remainder to one power-of-two chunk within the configured bounds. This
+/// avoids charging a full argument for several small tables.
 pub(super) fn chunk_rows_tail(
     rows: usize,
     max_log: u32,

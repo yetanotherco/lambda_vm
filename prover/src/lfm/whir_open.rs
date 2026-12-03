@@ -1,122 +1,19 @@
-//! A WHIR query opening as a machine leg — the hashing half of the chain's
-//! dominant term.
+//! Verify WHIR openings with the configured leaf hash and Merkle walk. RPX hashes one felt per base
+//! value or three coordinates per extension value. Key its leaf capacity on the felt count; using
+//! the value count gives the wrong digest on short extension blocks.
 //!
-//! `whir_commit::verify_opening` (`crypto/multilinear/src/whir_commit.rs:416`)
-//! is one line: `opening.proof.verify::<Backend<F, H>>(root, index, &values)`.
-//! Under the RPX pin that unfolds into exactly two primitives this machine
-//! already has —
+//! Round-zero values are hinted into full words and lifted into the fold. RPX and Poseidon1 leaves
+//! pack them via a base-token receive. The memory bus balances that receive only when the arena
+//! word's upper lanes are zero. BLAKE3's `BitDec` input enforces the same rule while rendering each
+//! value as eight canonical big-endian bytes. Keep the folded base values in the authenticated
+//! leaf; a standalone hint does not enforce the upper-lane bound.
 //!
-//! - the LEAF is `sponge_leaf` over the block's felts
-//!   (`merkle_tree/backends/rpx.rs:80-87`), which is
-//!   [`WrapHash::Algebraic`](super::edsl::WrapHash)'s leaf hash; and
-//! - a PARENT is `compress`, one permutation of `[left ‖ right ‖ 0⁴]`
-//!   (`:116-126`), which is `b.compress`
+//! The lean Poseidon1 path hashes rate words directly and folds their [`BlockValues::BaseWords`]
+//! unpacks. `Unpack` sends base tokens for those same lanes. In the four-ary walk, the executor
+//! reads siblings in the required hint order and selects their placement from the index bits.
 //!
-//! — walked by `verify_merkle_path_from_leaf_hash`
-//! (`crypto/crypto/src/merkle_tree/proof.rs:30-50`): level by level, the
-//! current node is the LEFT child when the index's low bit is zero, then the
-//! index shifts right. That is [`edsl::wrap_merkle_walk`]'s contract verbatim,
-//! so the walk is a reuse and not a port.
-//!
-//! # ⚠ The felt decomposition, and why it is not a choice
-//!
-//! The leaf hashes `element_felts` of each value in order (`rpx/mod.rs:470`),
-//! which streams the element's big-endian bytes: ONE felt for a base element,
-//! THREE for a cubic extension element in coordinate order. Coordinate order is
-//! the order `unpack` returns lanes 0–2 in, which is why an extension value
-//! costs one `Unpack` here and no byte work at all.
-//!
-//! ★ **The capacity is keyed on the FELT count, not the value count.** A block
-//! of sixteen extension values is forty-eight felts, and `leaf_capacity` reads
-//! `len % 8` off that (`rpx/mod.rs:349-354`). The two counts agree modulo eight
-//! for a sixteen-wide block and DISAGREE for the two-wide tail block the last
-//! round opens (six felts against two values), which is the shape that catches
-//! the mistake.
-//!
-//! # ★ Why a round-0 base value may be lifted into the fold, and what pins it
-//!
-//! Round 0's current codeword is base-field (`whir_chain.rs:983` rejects any
-//! other arrangement), so its opened values arrive as hinted felts and the fold
-//! then treats them as extension elements through [`Felt::as_ext`]. That lift
-//! is only sound if lanes 1–3 of the hinted word are zero, and a hint
-//! constrains nothing: `hint_felt` is `hint_word` retyped
-//! (`builder.rs:632-634`) and the arena chip sends a full `word_token`
-//! (`chips.rs:105`).
-//!
-//! What pins them is the leaf hash itself, and it is pinned TWICE by two
-//! independent mechanisms. `algebraic_leaf_hash` feeds every value to
-//! `pack_word`; in the AIR, `Pack` RECEIVES each lane as a `base_token`,
-//! `(addr, v, 0, 0, 0)` with three tuple-constant zeros (`chips.rs:64-66`,
-//! `:1934-1937`), and the memory bus is a multiset, so the arena's send of
-//! `(addr, l0, l1, l2, l3)` can only balance against that receive when
-//! `l1 = l2 = l3 = 0` — that is the one that carries the soundness. In the
-//! executor, the same `Pack` reads each lane through `read_base`, which refuses
-//! a word with a nonzero upper lane outright (`executor.rs:871` → `:398-401`,
-//! `LfmExecError::NotBaseWord`) — that is the one a test can watch, and
-//! `whir_open_tests::the_leaf_pins_a_hinted_base_value_to_its_low_lane` names
-//! the variant rather than settling for `is_err`. The block is leaf-hashed in
-//! full by construction here, so every base value the fold reads has been
-//! pinned before it reads it.
-//!
-//! ⚠ The obligation that follows, written down because it is exactly the kind a
-//! later caller can forget: **a base value that is NOT part of a leaf this leg
-//! hashes is not pinned, and must not be lifted.** The bad state is unreachable
-//! only while the values folded and the values hashed are the same slice.
-//!
-//! # Under Poseidon1
-//!
-//! A [`WrapHash::Poseidon1`](super::edsl::WrapHash) builder verifies a
-//! Poseidon1 base's 4-ary trees: the leaf is `poseidon1_stark::linear_hash`
-//! (rate 12, the width tag; [`edsl::wrap_leaf_hash`] dispatches), and the walk
-//! is [`super::p1w16_emit::walk4_child`] over the path in the proof's own child
-//! order, three siblings a 4-ary level and one at an uncapped odd top
-//! ([`super::merkle_cap::child_path_to_cap`] lays the arena out). The `Pack`
-//! pin above holds the same way: the leaf packs every value lane.
-//!
-//! # Under the lean query
-//!
-//! A lean leaf (`LeafQuery::Lean`) hints round 0's base values four to a word
-//! ([`BlockValues::BaseWords`]): the leaf hash takes the words as its rate
-//! words ([`super::p1w16_emit::leaf_hash_words`]) and the fold reads the felts
-//! each word's `Unpack` writes. The pin moves from `Pack` to `Unpack`, which
-//! receives the word token and sends each lane as a `base_token`
-//! `(addr, v, 0, 0, 0)` from the same value columns (`chips::lanes`): every
-//! felt the fold lifts is a base cell and a lane of a hashed word. A word's
-//! lanes past the block's last value are hashed as given: a nonzero fill is
-//! bound by the leaf hash, though no committer's zero-filled leaf matches it,
-//! and the fold never reads it. No block chain has such lanes (round 0's block
-//! is 16, 32 or 64 values). The obligation above holds unchanged: the felts
-//! folded are the unpacked lanes of the words hashed.
-//!
-//! Its paths stay in the arena in the proof's child order until their walk,
-//! which hints each level's siblings in hint order — the executor picks the
-//! word on the level's `b1` (`Instr::HintOn`) — and places them with
-//! [`super::p1w16_emit::walk4`]'s three `Select`s ([`Siblings::Rotated`]).
-//! Which word a hint reads is witness: every placement is still a `Select` on
-//! an index bit, so the node hashed is the one the index names.
-//!
-//! # Under 7-round BLAKE3
-//!
-//! A [`WrapHash::Blake3`](super::edsl::WrapHash) builder verifies a
-//! `Blake3Whir` base's binary trees (`BatchBlake3StdBackend`): the leaf is
-//! `Blake3Std` over the block's values, each its canonical eight big-endian
-//! bytes and an extension value its three coordinates in order
-//! (`FieldElementVectorBackend::hash_data`'s `stream_bytes`), and a parent is
-//! one compression of `left ‖ right`. A digest is two words of `u32` lanes, so
-//! a root is compared as two words ([`RootLanes`]). The joint leaf of a run is
-//! `Blake3Std(prefix ‖ blocks)` (`blake3_joint::joint_leaf`); the prefix is one
-//! 64-byte block of verifier constants, so the chain starts from its midstate,
-//! a program constant chosen by the run's width from the shape and never read
-//! from the proof ([`emit_joint_block_leaf`]).
-//!
-//! The pin of a hinted round-0 base value holds here too, by another row:
-//! [`edsl::leaf_stream`] renders each value with one `BitDec`
-//! ([`super::transcript_replay::felt_be_halves`]), which RECEIVES its input as
-//! a base token `(addr, Σ 2^i·bit_i, 0, 0, 0)` (`chips::bitdec`), so the
-//! arena's send balances only when lanes 1–3 are zero; and the executor reads
-//! the input through `read_base`, which refuses a word with a nonzero upper lane
-//! (`LfmExecError::NotBaseWord`). Every felt the fold lifts is a value the leaf
-//! rendered.
+//! BLAKE3 uses binary trees and two digest words. A joint opening starts from the constant prefix
+//! midstate, derived from the chain's shape by [`emit_joint_block_leaf`].
 
 use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
 use super::edsl::{self, MAX_DIGEST_CELLS, WrapDigest, WrapHash};
@@ -192,12 +89,8 @@ pub(super) const RATE_FELTS: usize = 8;
 /// Felts a `Pack` assembles into one sponge word.
 const FELTS_PER_WORD: usize = 4;
 
-/// A queried block's values, in the field the round holds them in.
-///
-/// Two variants rather than one slice of `Ext`, because the FIELD is what the
-/// leaf hash reads: a base block is one felt per value and an extension block
-/// is three, and hashing sixteen base values as though they were extension
-/// elements produces a digest no committer ever computed.
+/// Preserve whether a block is base or extension. A base leaf absorbs one felt per value and an
+/// extension leaf absorbs three.
 #[derive(Clone, Copy)]
 pub enum BlockValues<'a> {
     /// Round 0's current codeword, before any extension challenge has touched
@@ -324,11 +217,8 @@ pub const fn cap_check_rows(cap: usize) -> usize {
     }
 }
 
-/// ★ The block's Merkle leaf: `sponge_leaf` over its felts.
-///
-/// Goes through [`edsl::wrap_leaf_hash`] rather than restating the duplex, so
-/// the leaf this authenticates against and the leaf the commitment builder
-/// computes have one definition between them.
+/// Share [`edsl::wrap_leaf_hash`] with the commitment builder so the same element stream gives the
+/// same digest.
 pub fn emit_block_leaf(b: &mut LfmBuilder, values: BlockValues<'_>) -> WrapDigest {
     match values {
         BlockValues::Base(felts) => edsl::wrap_leaf_hash(b, felts),
@@ -380,17 +270,9 @@ pub fn emit_joint_block_leaf(
     }
 }
 
-/// ★ The BLAKE3 joint leaf, `blake3_joint::joint_leaf(values, blocks)`:
-/// `Blake3Std(prefix ‖ values)`, each value its canonical eight big-endian
-/// bytes, the 64-byte prefix `joint_leaf_prefix(blocks, per_block, 8)`.
-///
-/// The prefix is one whole block of verifier constants, so the chain starts at
-/// block 1 from the prefix's midstate (`joint_leaf_midstate`), interned as two
-/// constant words: the same digest by the chain's definition, one compression
-/// a leaf cheaper. ⚠ The midstate is computed HERE from `blocks` and the block
-/// width, which the caller takes from the chain's shape (the run's polynomial
-/// count and `2^k0`), never from the proof: a chaining value the prover could
-/// pick would leave the leaf binding nothing about its prefix.
+/// Hash the joint prefix followed by canonical big-endian values. The prefix fills a whole block,
+/// so start from its interned midstate. Derive the prefix from the number and width of blocks in
+/// the verifier shape; a hinted midstate would leave the prefix unbound.
 pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize) -> WrapDigest {
     use crypto::merkle_tree::backends::blake3_joint::{JOINT_LEAF_PREFIX_LEN, joint_leaf_midstate};
     assert!(
@@ -408,21 +290,9 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
 /// Bytes a base value streams as in a leaf: its canonical `u64`, big-endian.
 const BYTES_PER_BASE: usize = 8;
 
-/// ★ `whir_commit::verify_opening`, emitted — as a REFUSAL rather than a bool.
-///
-/// The host returns `false` and its caller turns that into
-/// `Error::OpeningRejected`. Here the comparison IS the rejection:
-/// `assert_digest_eq_lanes` lowers to `diff / 0`, which has no satisfying
-/// assignment unless the two agree (`builder.rs:283-292`), so an opening that
-/// does not authenticate has no execution rather than a `false` somebody could
-/// forget to branch on.
-///
-/// `index_bits` are the leaf index low-to-high with one bit per level, which is
-/// both what `sample_u64_pow2` hands back and what the walk consumes; `depth`
-/// is therefore `index_bits.len()` and is not passed separately. `root_lanes`
-/// is the root unpacked ONCE by the caller: a round opens `Q` blocks against
-/// the same root, and unpacking it per query would charge `Q − 1` rows for a
-/// value that never changes.
+/// Verify a WHIR opening using the transcript's low-to-high leaf bits and the caller's shared root
+/// lanes. `assert_digest_eq_lanes` makes root equality a constraint, so a mismatched path has no
+/// satisfying witness.
 pub fn emit_verify_opening(
     b: &mut LfmBuilder,
     values: BlockValues<'_>,
@@ -497,12 +367,8 @@ impl TreeAuth {
         }
     }
 
-    /// ★ `whir_commit::verify_opening_capped`, emitted as a refusal.
-    ///
-    /// `index_bits` is the WHOLE leaf index, low first, one bit per tree
-    /// level; `siblings` is the path to the cap, `index_bits.len() − c` long.
-    /// The low bits are walked and the top `c` pick the cap node. With a
-    /// [`TreeAuth::Root`] this is [`emit_verify_opening`] exactly.
+    /// Walk the low index bits to the cap and select its node with the high bits. For
+    /// [`TreeAuth::Root`] use [`emit_verify_opening`].
     pub fn verify_opening(
         &self,
         b: &mut LfmBuilder,
@@ -546,11 +412,8 @@ impl TreeAuth {
         }
     }
 
-    /// [`Self::verify_opening`] of a JOINT round-0 tree's leaf
-    /// (`whir_commit::verify_joint_opening_capped`): `values` is `blocks`
-    /// blocks end to end, hashed under the joint tag (Poseidon1, 4-ary) or the
-    /// joint prefix (BLAKE3, binary); the walk and the cap or root comparison
-    /// are a plain leaf's.
+    /// Hash all round-zero blocks in order under the joint leaf domain, then authenticate at the
+    /// shared index. Poseidon1 uses a joint tag; BLAKE3 uses a prefix.
     pub fn verify_joint_opening(
         &self,
         b: &mut LfmBuilder,

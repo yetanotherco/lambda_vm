@@ -72,17 +72,8 @@ use super::word::{LfmWord, ext_word};
 type Aff = Affine<GoldilocksExtension>;
 type Shape = InteractionShape<GoldilocksExtension>;
 
-/// What a leg costs: its operation rows, and the DISTINCT constants it interns.
-///
-/// Constants are pooled per PROGRAM (`builder.rs:180-190`), so counting them
-/// per sub-form and adding would charge a shared value twice. This carries the
-/// values and deduplicates once, the way `whir_program::steps_rows` counts a
-/// DAG's `Fixed` steps.
-///
-/// It lives here because the bus statements were the first leg that needed it,
-/// and it is the accumulator every later per-table form uses — the whole table
-/// shares one constant pool, so the terms have to be added into one of these
-/// rather than summed as numbers.
+/// Track operation rows and distinct constant values. The builder pools constants per program, so
+/// summing per-leg counts double-counts shared words.
 #[derive(Default, Debug, Clone)]
 pub struct Cost {
     operations: usize,
@@ -156,12 +147,8 @@ fn read(values: &[Ext], slot: usize) -> Ext {
     })
 }
 
-/// `Σ c_j·v_{s_j} + k` over the factor wires, with the coefficients interned.
-///
-/// A coefficient of ONE is folded away exactly as the host's
-/// `Builder::weighted_sum` folds it (`program.rs:304-316`): it needs no
-/// constant, and when it is the term that opens the fold it needs no row
-/// either — the wire is already the running value.
+/// Fold the affine expression as the host does. Coefficient one needs no constant and its leading
+/// term needs no multiply.
 pub fn emit_affine(b: &mut LfmBuilder, affine: &Aff, values: &[Ext]) -> Ext {
     let mut accumulated: Option<Ext> = None;
     for (slot, coefficient) in affine.terms() {
@@ -222,16 +209,8 @@ pub fn affine_cost(affine: &Aff, cost: &mut Cost) {
     }
 }
 
-/// ★ One interaction's two values: the signed multiplicity, and
-/// `z − fingerprint`.
-///
-/// `alpha_powers[p]` must be `alpha^p`; the element at index `p` rides
-/// `alpha^{p+1}`, which is `fingerprint_at`'s `power` counter starting at one
-/// with the bus id at `alpha^0`.
-///
-/// Panics if an element has no power to ride — an emit-time length, so a
-/// mismatch is a bug in the caller rather than a condition to carry at
-/// runtime.
+/// Emit the signed multiplicity and `z − fingerprint`. Use `α⁰` for the bus ID and `α^{p+1}` for
+/// element `p`. The supplied powers must come from the sampled `α`.
 pub fn emit_interaction(
     b: &mut LfmBuilder,
     shape: &Shape,
@@ -272,19 +251,8 @@ pub fn interaction_cost(shape: &Shape, cost: &mut Cost) {
     cost.op();
 }
 
-/// How many powers of alpha [`emit_interaction`] READS over a whole bus:
-/// `1 + max |elements|`.
-///
-/// ⚠ ONE FEWER than the host builds. `interactions` sizes its ladder at
-/// `width + 1` where `width` is the largest `num_bus_elements`, and
-/// `num_bus_elements` COUNTS THE BUS ID (`lookup.rs:1779-1787`) — so the host
-/// holds `max |elements| + 2` powers and its last is never read. The values
-/// are identical; only the dead tail is missing, which is the same
-/// relationship `challenge_powers_rows` already records.
-///
-/// ⚠ `alpha^0` is in both ladders and read by neither: `fingerprint_at` seeds
-/// its sum with the bus id directly rather than with `alpha_powers[0]·bus_id`.
-/// It is kept so the index arithmetic stays the host's.
+/// Read powers through exponent `max |elements|`, inclusive. The host allocates one extra power
+/// because its width includes the bus ID.
 pub fn alpha_powers_read(shapes: &[Shape]) -> usize {
     1 + shapes
         .iter()
@@ -293,12 +261,8 @@ pub fn alpha_powers_read(shapes: &[Shape]) -> usize {
         .unwrap_or(0)
 }
 
-/// ★ `multilinear::eq::eq_evals`, emitted: the weight of every interaction
-/// slot, live and padding alike.
-///
-/// The host's own doubling (`eq.rs:49-61`): seed the table with one, then per
-/// variable taken in REVERSE scale the live half by `r_i` into the upper half
-/// and by `1 − r_i` in place.
+/// Match `eq_evals`: extend the table in reverse variable order, assigning each parent to branches
+/// weighted by `1 − r_i` and `r_i`. Include padded interaction slots.
 pub fn emit_eq_evals(b: &mut LfmBuilder, point: &[Ext]) -> Vec<Ext> {
     let one = b.ext_const(&FEE::one());
     let mut table = vec![one; 1usize << point.len()];
@@ -334,12 +298,7 @@ pub fn eq_evals_cost(n: usize, cost: &mut Cost) {
     cost.ops(2 * ((1usize << n) - 1));
 }
 
-/// Everything the bus statements read besides the bus itself.
-///
-/// Grouped because they travel together: item 2e's per-table assembly builds
-/// this once from what the transcript has handed it, and a wide positional
-/// argument list is exactly where a caller swaps two factor slots without the
-/// compiler noticing.
+/// Shared bus inputs derived from the transcript and the table's factor wires.
 #[derive(Clone, Copy)]
 pub struct BusInputs<'a> {
     /// The GKR claim's point, interaction half first.
@@ -372,25 +331,8 @@ pub fn claim_point_vars(interactions: usize, num_row_vars: usize) -> usize {
     multilinear::logup::input_layer_vars(interactions, num_row_vars)
 }
 
-/// ★ `logup::claim_statements`' two rules, emitted as their VALUES at the
-/// factor wires.
-///
-/// The host returns two `Program`s and `constraint_argument::verify_core` runs
-/// them through `Rule::apply` (`batch.rs:79-96`); a straight-line emitter has
-/// no reason to build the program and then walk it, so this is the walk.
-///
-/// `claim_point` is the GKR claim's point as wires, interaction half first;
-/// `weight` is the factor slot holding `eq(row_point, ·)`, which the caller
-/// registers as a public factor. The row half of the claim point is the
-/// caller's to turn into that factor, exactly as the host hands `row_point`
-/// back.
-///
-/// Panics on an empty bus, and on a claim point of the wrong arity. Both are
-/// emit-time lengths. The empty case is where this REFUSES what the host
-/// merely computes: `claim_statements` would return `row · 0` and `row · 1`,
-/// but `TableLayout::new` rejects a table with no interactions (`EmptyPolynomial`,
-/// measured by V1d), so there is no such table to emit and a zero-length bus
-/// here is a caller's bug.
+/// Evaluate both `logup::claim_statements` rules directly at the supplied factors. Include the
+/// padding weights in the denominator rule.
 pub fn emit_claim_statements(
     b: &mut LfmBuilder,
     shapes: &[Shape],

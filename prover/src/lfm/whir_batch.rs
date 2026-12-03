@@ -1,20 +1,7 @@
-//! The batched argue as a machine leg (D-BATCH B-4a): the in-guest mirror of
-//! `stark::multilinear_table::batched::verify_argue`.
-//!
-//! One lockstep GKR ladder per bin, one front-loaded constraint sumcheck over
-//! every table, and a claim reduction only for a table with a shifted read —
-//! where the per-table leg ([`super::whir_table::emit_table_verify`]) runs all
-//! three per table. The plan is the host's own `argue_plan`, called, never
-//! restated: the bins are part of the transcript.
-//!
-//! Like the per-table leg this DERIVES every challenge from the transcript it
-//! drives, so executing an honest proof is the challenge-stream comparison:
-//! a wrong challenge anywhere leaves one of the refusals below unsatisfiable —
-//! each ladder step's relation, the constraint sumcheck's final equation, a
-//! shifted table's reduction, and a column read twice claimed twice the same.
-//!
-//! ⛔ `check_preprocessed`, the bus balance and the openings are the caller's,
-//! exactly as the host's `verify_argue` leaves them.
+//! Replay `verify_argue` with the host's `argue_plan`. Each bin shares a GKR ladder and all tables
+//! share one constraint sumcheck. Only shifted tables need a reduction. The bins fix the transcript
+//! order, so derive challenges from that transcript. The caller checks preprocessing, bus balance
+//! and openings.
 
 use multilinear::claim_reduce::FactorSource;
 use multilinear::constraint_argument::FactorKind;
@@ -209,11 +196,8 @@ fn emit_add_fractions(b: &mut LfmBuilder, outputs: &[(Ext, Ext)]) -> (Ext, Ext) 
     (p, q)
 }
 
-/// ★ `verify_argue`, emitted.
-///
-/// `z`, `alpha_powers` and `beta` are the proof's shared challenges, drawn by
-/// the roots block before this leg. `shapes` are the tables' structures, in
-/// table order, and `plan` the host's `argue_plan` over them.
+/// Emit `verify_argue` using the shared challenges drawn by the roots block and the host plan over
+/// the table shapes.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_batched_argue(
     b: &mut LfmBuilder,
@@ -285,12 +269,8 @@ pub(crate) struct TablePairWires<'a> {
 /// `p̃` and `q̃`.
 pub(crate) type ClassClaim = (Vec<Ext>, Ext, Ext);
 
-/// ★ Phase G over one LogUp class, emitted — the host's `verify_ladders`: per
-/// bin of `plan`, its trees' outputs absorbed, its ladder, each cut table's
-/// chunks combined at its `s'`. Returns per plan entry its claim
-/// `(point, p̃, q̃)` and its output (a cut table's chunks added as one
-/// fraction). `plan` is over the class's members, so its entry `k` is the
-/// class's `k`-th member.
+/// For each bin, absorb its tree outputs, verify the ladder and combine each cut table's chunk
+/// claims at its own `s'`. Return each plan entry's point, claim and output.
 pub(crate) fn emit_ladders(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -465,16 +445,10 @@ struct LadderWires<'a> {
     gkr: &'a [Vec<LadderStepWires>],
 }
 
-/// ★ Phases C and Rd of the host's `verify_argue_classed`, emitted, from the
-/// claims every table's pairs left: `ξ`, every global claim then every local
-/// claim (table order each), `λ`, one front-loaded sumcheck of
-/// `Σ_t w_t·f_t` with `w_t = λ^{5t}` when `local` (the group argues local
-/// lookups) and `λ^{3t}` otherwise, each table's rules rebuilt at the
-/// sumcheck's point (`C`, then its global pair at `λ, λ²` and its local pair
-/// at `λ³, λ⁴` when present, each pair at its own `eq` weight slot), the
-/// factor values absorbed, then each table's reduction. `plan` is the plan
-/// over every table of the group (its `n_max`, `D_max` and shifts; the
-/// host's `full_shapes`). Returns each table's point and column claims.
+/// Match `verify_argue_classed`: draw `ξ`, absorb the global and then local claims in table order,
+/// and draw `λ`. Batch with `λ^{5t}` for local lookups and `λ^{3t}` otherwise. At the sumcheck
+/// point, rebuild each table's rules with its own equality weights, absorb factor values and reduce
+/// shifted claims.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_argue_rest(
     b: &mut LfmBuilder,
@@ -1361,12 +1335,9 @@ pub(crate) struct LocalPairs<'a> {
     pub(crate) alpha_powers: &'a [Ext],
 }
 
-/// ★ A block group's tables under local lookups: G over the global class on
-/// the group's fork (`global`), then C and Rd over every table with its
-/// local pair (`local`, from the group's own ladders) — the host's
-/// `verify_argue_classed` — and each table's preprocessed leg, as
-/// [`emit_batched_walk`]. The walk's outputs are the global class's members'
-/// (the block's bus), in member order.
+/// Verify the group's global ladder on its fork, then batch and reduce table claims using the local
+/// pairs from the group's own ladders. Check each table's preprocessing and return global outputs
+/// in member order.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_batched_walk_classed(

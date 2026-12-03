@@ -1,56 +1,17 @@
-//! The DEEP leg: reconstructing the deep-composition polynomial at one query
-//! point, in LFM instructions.
-//!
-//! This is where the values opened by a FRI query meet the out-of-domain frame
-//! the [constraint leg](super::constraints) evaluates. For a query point `υ` the
-//! verifier computes
+//! Reconstruct the DEEP composition at the query point using authenticated row openings and the
+//! same OOD frame as the constraint leg:
 //!
 //! ```text
 //!   DEEP(υ) = Σ_r  (Σ_c coeff[c][r]·opened[c] − oodRowSum[r]) / (υ − g^r·z)
 //!           +      (Σ_j γ^{T+j}·H_j(υ) − hSumZpow) / (υ − z^P)
 //! ```
 //!
-//! and the same at the symmetric point `−υ`, which shares every query-invariant
-//! term. `crypto/stark/src/verifier.rs`'s
-//! `reconstruct_deep_composition_poly_evaluation_pair` is the definition and the
-//! oracle; nothing here re-derives it.
+//! Derive the coefficients from the transcript's one `γ`. In the host's column-major order, each
+//! row folds via Horner in `γ^stride` scaled by `γ^start`. The block's row count determines the
+//! stride. Reuse the OOD sums at `υ` and `−υ`. Base openings already occupy the extension layout.
 //!
-//! # The coefficients are powers, so nothing has to be stored
-//!
-//! `replay_rounds_after_round_1` samples ONE challenge γ and expands a single
-//! geometric run of `num_surviving() + num_parts` powers, handing the leading
-//! `num_surviving()` to `build_trace_term_coeffs` and the rest to `gammas`. So
-//! `coeff[c][r]` is `γ^p` for a position-determined `p`, and every sum here is a
-//! **Horner fold** — one `MulAdd` per opened value, with no coefficient table to
-//! materialize, hint or authenticate. That is the single biggest structural
-//! saving in this leg, and it comes from a property of the transcript rather
-//! than from anything the machine does.
-//!
-//! The power index runs COLUMN-MAJOR within each block: for every column, each
-//! row of the block. So along a fixed row the exponent advances by the block's
-//! row count, and a row folds as a Horner in `γ^stride` scaled by `γ^start`.
-//! Both strides are one for every production AIR, which is exactly why the
-//! stride is carried explicitly rather than assumed — see [`DeepShape::block`].
-//!
-//! The query POINT is an input here, not something this leg derives. Production
-//! reaches it through a bit-reversal of the query index into the LDE coset
-//! (`query_challenge_to_evaluation_point`), which belongs to the FRI/query leg.
-//!
-//! # Base openings need no conversion
-//!
-//! Precomputed and main-trace openings are BASE field elements; aux openings are
-//! extension. Both enter the same `MulAdd`: a base word `(v, 0, 0, 0)` already
-//! IS its extension embedding, so a base column costs exactly what an aux column
-//! costs and no `MulBase` routing or repacking appears anywhere in this leg.
-//!
-//! # Reciprocals, not divisions
-//!
-//! Production batch-inverts the denominators and REJECTS the proof if any is
-//! zero (`inplace_batch_inverse(...).ok()?`). Under the machine's `0/0 = 1`
-//! convention a direct divide would instead return 1 whenever the numerator
-//! vanished too — accepting exactly the malformed proof the production guard
-//! exists to reject. So each denominator is inverted against the interned one,
-//! which is unprovable at zero, and the quotient is a multiply.
+//! Invert each denominator against one before multiplying. The host rejects zero denominators; a
+//! direct division could accept `0/0` under the machine convention.
 
 use math::field::traits::IsFFTField;
 
@@ -58,11 +19,8 @@ use crate::tables::types::{FEE, GoldilocksField};
 
 use super::builder::{Ext, Felt, LfmBuilder};
 
-/// The compile-time shape of one sub-proof's DEEP reconstruction.
-///
-/// Every field is program SHAPE: it fixes how many `MulAdd` rows a query costs
-/// and which columns are folded. A machine that read any of it from an arena
-/// would let the prover choose the sum it is checked against.
+/// Fix the column set and part count in program shape. An arena-controlled shape could change which
+/// sum the verifier checks.
 #[derive(Clone, Debug)]
 pub struct DeepShape {
     /// `AIR::step_size`. Rows below this open every column; rows at or above it
@@ -102,17 +60,8 @@ impl DeepShape {
         self.num_total_cols * self.step_size + self.next_row_cols.len() * next_rows
     }
 
-    /// Row `r`'s coefficient run: which columns it opens, the γ exponent of its
-    /// first term, and the STRIDE between consecutive terms' exponents.
-    ///
-    /// The stride is not always one. `build_pruned_trace_term_coeffs` walks
-    /// column-major within each block — for each column, every row of the block
-    /// — so along a fixed row the exponent advances by the block's row count,
-    /// not by one. Every production AIR has `step_size = 1` and a single next
-    /// row, which collapses both strides to one; folding a row as a plain Horner
-    /// in γ would therefore pass every test we have and be wrong for the first
-    /// AIR that widened a step. Carrying the stride costs one extra power per
-    /// distinct value and removes the assumption.
+    /// The host enumerates coefficients column-major within each block. At a fixed row the exponent
+    /// stride equals that block's row count.
     pub(crate) fn block(&self, row: usize) -> (Vec<usize>, usize, usize) {
         let next_rows = self.num_eval_points - self.step_size;
         if row < self.step_size {
@@ -131,12 +80,7 @@ impl DeepShape {
     }
 }
 
-/// Terms shared by every query of one sub-proof, and by a query's two points.
-///
-/// Hoisting these is not an optimization the machine invents: production hoists
-/// exactly this set into `QueryInvariantDeepTerms`, for the same reason (they do
-/// not depend on the query index). Emitting them once per sub-proof rather than
-/// once per query is what keeps a 219-query proof affordable.
+/// Share the query-invariant OOD sums and coefficients across both points and all queries.
 pub struct DeepInvariants {
     /// `Σ_c coeff[c][r]·oodFull[r][c]`, one per OOD row.
     pub ood_row_sum: Vec<Ext>,
@@ -207,13 +151,8 @@ fn pow_const(b: &mut LfmBuilder, x: Ext, n: usize) -> Ext {
     result.expect("n > 0 sets at least one bit")
 }
 
-/// Emit the per-sub-proof terms every query reuses.
-///
-/// `ood_steps[r]` is the reconstructed OOD grid's row `r` — the same full-width
-/// `[main | aux]` row the constraint leg reads, with pruned next-row entries
-/// already the pooled zero. Those zeros are load-bearing here too: the verifier
-/// pairs them with zero COEFFICIENTS, so folding the window alone is exact, and
-/// a machine that hinted values into pruned slots would compute a different sum.
+/// Fold the same full-width OOD grid as the constraint leg. The verifier prunes next-row columns
+/// and pairs their zero entries with zero coefficients, so fold only the opened window.
 pub fn emit_deep_invariants(
     b: &mut LfmBuilder,
     shape: &DeepShape,
@@ -352,12 +291,8 @@ pub fn emit_deep_invariants_bound(
     }
 }
 
-/// One query point's opened values, in the order the proof carries them.
-///
-/// `trace` is the concatenation `precomputed ‖ main ‖ aux` — the same order
-/// `reconstruct_deep_composition_poly_evaluation_pair`'s `base_at` walks, with
-/// base and aux openings alike presented as extension cells because a base word
-/// is already one.
+/// Preserve the verifier's `precomputed ‖ main ‖ aux` opening order. Base words already have the
+/// extension layout.
 pub struct DeepOpening {
     /// The query's domain point, a base-field element.
     pub point: Felt,
@@ -367,12 +302,8 @@ pub struct DeepOpening {
     pub parts: Vec<Ext>,
 }
 
-/// Emit `DEEP(υ)` for one query point.
-///
-/// Returns the reconstructed value; the caller feeds it to the FRI leg, which
-/// is where it is finally checked. Cost is `num_surviving() + num_parts`
-/// `MulAdd` rows plus a small constant per row, so this is the leg that scales
-/// with query count and trace width.
+/// Reconstruct `DEEP(υ)` from the opened trace values and composition parts. The FRI leg checks the
+/// result.
 pub fn emit_deep_point(
     b: &mut LfmBuilder,
     shape: &DeepShape,
@@ -474,12 +405,8 @@ fn answers_term_on() -> bool {
     }
 }
 
-/// The two points of one query — the domain point and its symmetric partner —
-/// sharing every invariant.
-///
-/// `υ_sym = −υ`, which is why the pair costs no extra invariants: production
-/// splits the term as `denom·(coeff·base − coeff·ood)` precisely so the OOD walk
-/// and the coefficient run are done once for both.
+/// Use the same OOD sums and coefficient run for `υ` and `−υ`. Only the denominators change with
+/// the point.
 pub fn emit_deep_query(
     b: &mut LfmBuilder,
     shape: &DeepShape,

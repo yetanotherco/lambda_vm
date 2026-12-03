@@ -1,10 +1,5 @@
-//! Where level 1's streamed execution ran: the driver thread's CPU and its
-//! last-level cache (the L3 a CPU shares with its neighbours) at each wave,
-//! how the waves' hash jobs spread over the L3s, and the driver thread's and
-//! the process's page faults and context switches over the execution
-//! (`LAMBDA_VM_LEVELS_PLACEMENT=1`). A report: nothing it reads changes what
-//! runs. Off by default (and for any word but `1`); read once a process.
-//! Linux only; elsewhere every reading is empty.
+//! With `LAMBDA_VM_LEVELS_PLACEMENT=1`, report the streamed waves' CPU and shared-cache placement,
+//! page faults and context switches on Linux. The instrumentation leaves the schedule untouched.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

@@ -1,66 +1,25 @@
-//! One sub-proof's query verification: DEEP reconstruction over the SAME arena
-//! cells the Merkle authentication authenticates.
+//! Authenticate each group's opening and fold DEEP from the same cells. A second arena for DEEP
+//! would let the proof fold values the Merkle walk never checked.
 //!
-//! The [constraint](super::constraints) and [DEEP](super::deep) legs consume
-//! opened values; the [Merkle walk](super::edsl::wrap_merkle_walk)
-//! authenticates them. Built separately the two are each correct and neither
-//! says anything about the other — a program could fold one set of values and
-//! authenticate a different set, and every test that fed both halves the same
-//! data would pass. This module is the join, and it is a join by CONSTRUCTION
-//! rather than by convention: [`emit_group_authentication`] takes cells and
-//! cannot hint, so the only values it can authenticate are the caller's, and
-//! [`emit_query`] hands those same cells to the DEEP fold.
-//!
-//! # The two consumers disagree about layout, which is the whole difficulty
-//!
-//! A query opens four committed matrices — precomputed, main, aux, composition
-//! — and each is a SEPARATE Merkle tree with its own root and its own path. The
-//! leaf of one tree is that matrix's own row pair:
+//! A row-pair opening groups values by matrix for hashing and by point for DEEP:
 //!
 //! ```text
 //!   leaf(main) = keccak( main[υ] ‖ main[−υ] )
 //! ```
 //!
-//! while DEEP walks one POINT across all matrices:
-//!
 //! ```text
 //!   DEEP(υ) folds  precomputed[υ] ‖ main[υ] ‖ aux[υ]
 //! ```
 //!
-//! So the authentication groups by matrix and the fold groups by point. The
-//! two orders cross, which is exactly the situation that invites two parallel
-//! copies of the same values in two arenas — sound only as long as the host
-//! filling them agrees with itself, which no in-machine constraint requires.
-//! Here `values` is one vector of cells per matrix, in LEAF order, and DEEP
-//! indexes into it: column `c` at the regular point is `values[c]`, at the
-//! symmetric point `values[num_columns + c]`.
+//! Use one vector per matrix in leaf order. DEEP reads column `c` from offset `c` or
+//! `num_columns + c` for the symmetric row.
 //!
-//! # The query point is derived from the index bits, not hinted
+//! Derive `υ = offset · g^{br(2·iota)}` from the bits used by the walks. The symmetric point is
+//! `−υ` since bit reversal shifts the paired position by half the LDE order. An independently
+//! hinted point could evaluate DEEP at a different leaf.
 //!
-//! `DEEP(υ)` is meaningless unless `υ` is the point the authenticated leaf
-//! sits at. Production derives both from one challenge `iota`
-//! (`query_challenge_to_evaluation_point`); a machine that hinted the point
-//! separately would let a prover authenticate a leaf at one index and evaluate
-//! DEEP at another. [`emit_query`] decomposes the hinted index ONCE and uses
-//! the same bits for the walk and for the point, so the two cannot disagree.
-//!
-//! `υ = offset · g^{br(2·iota)}` where `br` is the bit reversal over the LDE
-//! domain. Reversing `2·iota` maps index bit `i` to weight `2^{depth-1-i}`, so
-//! the point is `offset · Π (g^{2^{depth-1-i}})^{b_i}` — one `Select` and one
-//! `Mul` per bit against program constants, via [`super::edsl::pow_bits`]. The
-//! symmetric point is `−υ`: `br(2·iota+1) = br(2·iota) + L/2` and `g^{L/2} =
-//! −1`, so it costs one subtraction rather than a second derivation.
-//!
-//! # One-row leaves (S2)
-//!
-//! Under [`SubProofShape::layout`] = `LeafLayout::Row` every committed matrix
-//! holds ONE row per leaf: a query index `r` has `log2(lde)` bits (uniform over
-//! the whole LDE, not a pair index), every tree is `log2(lde)` deep, a group's
-//! opening is `num_columns` cells (no symmetric row), the point is
-//! `x_r = offset · g^{br(r)}` alone ([`emit_point_from_row_bits`]), and DEEP
-//! is evaluated ONCE. The FRI leg then starts at the committed DEEP codeword
-//! (the input tree) with the input-slot check `group₀[slot] == DEEP(x_r)`
-//! (`super::fri::emit_query_fri`).
+//! With [`SubProofShape::layout`] set to `LeafLayout::Row`, use the full LDE index and derive just
+//! `x_r` with [`emit_point_from_row_bits`]. FRI's input slot must equal `DEEP(x_r)`.
 
 use math::field::traits::IsFFTField;
 
@@ -79,13 +38,8 @@ use super::merkle_cap::CapCells;
 /// points. One-row leaves (S2) are [`SubProofShape::layout`]'s other value.
 pub const ROWS_PER_LEAF: usize = 2;
 
-/// The compile-time shape of one committed matrix of a sub-proof.
-///
-/// `is_ext` is the element kind, and it is not cosmetic: a base element is
-/// rendered into the leaf as 8 big-endian bytes and an extension element as 24
-/// (components 0, 1, 2, each big-endian — `write_bytes_be` for
-/// `FieldElement<Degree3GoldilocksExtensionField>`). Getting it wrong changes
-/// the byte string and therefore the leaf.
+/// A base element streams eight big-endian bytes. An extension element streams its three big-endian
+/// coordinates in order, for 24 bytes. Using the wrong kind changes the leaf digest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupShape {
     /// Columns at ONE point. A leaf covers `ROWS_PER_LEAF · num_columns`.
@@ -118,12 +72,8 @@ impl GroupShape {
     }
 }
 
-/// One sub-proof's per-query verification shape.
-///
-/// Every field is program SHAPE. In particular the group list is: a proof that
-/// carried an aux opening where the program expects none would not match the
-/// arena schema, which is the straight-line discipline standing in for
-/// production's `(Some(root), Some(opening)) | (None, None)` presence check.
+/// The committed-group list is program shape. The arena schema enforces the verifier's root/opening
+/// presence rule for groups such as aux.
 #[derive(Clone, Debug)]
 pub struct SubProofShape {
     /// The DEEP fold's shape — column count, OOD grid, part count.
@@ -141,27 +91,14 @@ pub struct SubProofShape {
     pub log2_lde_length: u32,
     /// The LDE coset offset, `ProofOptions::coset_offset`.
     pub coset_offset: FE,
-    /// The Merkle-cap height of every committed matrix's tree (they share a
-    /// depth and an opening count, so one height): `0` = uncapped, today's
-    /// format. With `c > 0` each tree's `2^c` cap digests are hinted ONCE per
-    /// sub-proof and authenticated against the root ([`CapCells`]), and every
-    /// query's path stops `c` levels short. A verifier
-    /// constant: `CapPolicy::height(num_queries, merkle_depth)` of the inner
-    /// proof's options, never read from the proof.
+    /// Verifier options fix the shared cap height. For a positive height, authenticate each cap
+    /// once and stop each query walk at the cap.
     pub trace_cap: usize,
-    /// Children per node of every committed matrix's tree: 2, or 4 for a proof
-    /// committed under an arity-4 configuration (Poseidon1). `trace_cap` then
-    /// counts 4-ary levels, the host's units, and a path carries three
-    /// siblings per walked 4-ary level ([`super::merkle_cap::path_hints`]), in
-    /// the walk's hint order. A verifier constant: the child's configuration
-    /// (`stark::config::TreeGeometry`), never the proof.
+    /// The child's verifier configuration fixes the tree arity. Four-ary cap heights count whole
+    /// four-ary levels, with three siblings per walked level.
     pub arity: usize,
-    /// The trace trees' leaf layout (S2): today's row
-    /// pairs, or one row per leaf. A verifier constant — the table's
-    /// `stark::leaf_layout::table_leaf_layout`, resolved from the AIR's
-    /// widths and the trace length, never read from the proof. Under
-    /// [`LeafLayout::Row`] a query opens ONE row per tree, its index ranges
-    /// over the whole LDE, and DEEP is evaluated at the one point `x_r`.
+    /// Resolve [`LeafLayout::Row`] from the AIR widths and trace length. It opens one row at the
+    /// full LDE index and evaluates DEEP at `x_r`.
     pub layout: LeafLayout,
 }
 
@@ -207,12 +144,8 @@ impl SubProofShape {
         1 + self.opening_words(digest_words)
     }
 
-    /// [`Self::query_words`] WITHOUT the index word.
-    ///
-    /// The assembled verifier's stride: its query index is not proof data at
-    /// all but the transcript's own bits, so the arena carries only the opened
-    /// values and the paths. An arena that still carried an index would be
-    /// offering the prover a second one.
+    /// The assembled query arena carries the values and paths only. The transcript supplies the
+    /// index bits, so an arena index would introduce a second claim.
     pub fn opening_words(&self, digest_words: usize) -> usize {
         let values: usize = self.groups().iter().map(|g| self.group_values(g)).sum();
         let siblings = digest_words * self.path_len() * self.groups().len();
@@ -284,40 +217,14 @@ impl SubProofShape {
             self.log2_lde_length,
             self.layout
         );
-        // ⚠ NO `merkle_depth >= 1`. A ONE-PAIR domain — a one-row trace at blowup
-        // 2 — has a single leaf, so the tree has no levels and the LEAF HASH IS
-        // THE ROOT. That is a legitimate degenerate shape, and both sides already
-        // handle it without a special case:
-        //
-        // · the host's `verify_merkle_path_from_leaf_hash` loops over an empty
-        //   path and returns `root_hash == hashed_value`;
-        // · `emit_group_authentication` hashes the leaf, walks zero levels, and
-        //   asserts the result equals the committed root.
-        //
-        // So the walk at depth 0 is NOT a no-op — it is exactly the binding, and
-        // the old assert refused a shape the code below verifies correctly. It
-        // read "a tree with no levels has no path to walk", which is true and
-        // beside the point: there is no path, none is walked, and the leaf-versus
-        // -root compare still happens.
-        //
-        // Found by the leaf-node gate at a real continuation epoch's sub-proof
-        // #10; gated by
-        // `per_table_aggregator_tests::a_depth_zero_walk_still_binds_leaf_to_root`,
-        // whose REJECTION arm is what proves the compare survives.
+        // Allow zero depth for a one-leaf tree. Its empty path still compares the leaf digest to
+        // the root.
     }
 }
 
-/// A committed matrix's root, unpacked once and shared by every query.
-///
-/// Hoisting the unpack is what `fri_toy_program` already does per query: the
-/// root is a per-sub-proof value and a 219-query proof would otherwise pay
-/// 219 redundant `Unpack`s per group.
+/// Unpack each matrix root once and share it across queries.
 pub struct GroupCommitment {
-    /// The root's two words as lanes.
-    /// ⚠ A `Vec`, ONE ENTRY PER DIGEST CELL, not `[_; 2]`: the array wrote the
-    /// byte digest's cell COUNT into the type, and an algebraic root is one cell
-    /// of four felts. `edsl::assert_digest_eq_lanes` zips a digest against these
-    /// and asserts the widths agree, so it works at either width unchanged.
+    /// One lane array per digest cell, at the configured digest width.
     pub root_lanes: Vec<[Felt; 4]>,
     pub shape: GroupShape,
     /// The tree's authenticated Merkle cap, when the format caps it: every
@@ -351,17 +258,8 @@ impl GroupCommitment {
         }
     }
 
-    /// A commitment over lanes the caller already holds — the assembled
-    /// verifier's route, where a root reaches this leg as the SAME cells the
-    /// transcript absorbed rather than as a second hint.
-    ///
-    /// A root has two consumers (`epoch::RootCells`' doc comment names them):
-    /// the Fiat-Shamir absorb and this comparison. Hinting it twice is the
-    /// two-consumer hazard — a prover would absorb one root and authenticate
-    /// against another, and no differential over honest data could see it,
-    /// because the host packs the same bytes into both. This constructor is the
-    /// join, and it takes lanes rather than words precisely so there is nothing
-    /// left to hint.
+    /// Reuse the root lanes already absorbed by the transcript. A fresh hint could make the walk
+    /// authenticate against a different root.
     pub fn from_lanes(root_lanes: Vec<[Felt; 4]>, shape: GroupShape) -> Self {
         GroupCommitment {
             root_lanes,
@@ -397,11 +295,7 @@ impl GroupCommitment {
     }
 }
 
-/// One query's opening of one committed matrix, as CELLS.
-///
-/// There is deliberately no constructor that hints: the values are whatever the
-/// caller already holds, which is what makes the authentication and the fold
-/// share them rather than agree about them.
+/// Receive the caller's cells so DEEP and authentication consume the same opened values.
 pub struct GroupOpening {
     /// `evaluations ‖ evaluations_sym` in LEAF order — the row pair written
     /// column by column, the regular point first.
@@ -411,20 +305,10 @@ pub struct GroupOpening {
     pub siblings: Vec<WrapDigest>,
 }
 
-/// The leaf hash of one group's row pair, in the production commitment layout.
-///
-/// Base groups go through [`edsl::wrap_leaf_hash`] unchanged. Extension
-/// groups render each element as its three components, each big-endian —
-/// `write_bytes_be` writes components 0, 1, 2 in that order, so the machine
-/// unpacks the word and byteswaps lanes 0, 1, 2.
-///
-/// Lane 3 is NOT hashed, which is correct (production hashes three components)
-/// and worth stating: an extension cell whose lane 3 is nonzero would hash the
-/// same as one whose lane 3 is zero. It cannot arise here because every
-/// extension value a query opens is also consumed as an ext operand by the DEEP
-/// fold, and an ext read of a word with a nonzero lane 3 is unprovable. A
-/// caller that authenticated an extension group WITHOUT folding it would owe
-/// that check itself.
+/// Hash the row pair in host leaf order. Each extension element streams lanes 0–2 in big-endian
+/// order. The DEEP fold's extension operand check forces lane 3 to zero, although the hash does not
+/// read it. Any caller authenticating such a group without that fold must enforce the unused lane
+/// itself.
 pub fn emit_leaf_hash(b: &mut LfmBuilder, shape: GroupShape, values: &[Cell]) -> WrapDigest {
     emit_leaf_hash_rows(b, shape, ROWS_PER_LEAF, values)
 }
@@ -453,12 +337,8 @@ pub fn emit_leaf_hash_rows(
         return edsl::wrap_leaf_hash(b, &felts);
     }
 
-    // ★ The ALGEBRAIC path absorbs the felts. The byte stream below exists only
-    // because the incumbent hashes are byte-oriented: what it serialises IS
-    // three field elements per value, so an algebraic leaf deletes the
-    // serialisation rather than reimplementing it. ✓ The host's decomposition
-    // agrees by construction — `write_bytes_be` for an Fp3 element writes
-    // components 0, 1, 2 in order, which is the lane order `unpack` returns.
+    // Algebraic leaves absorb the original coordinate felts in unpack order, which matches the
+    // host's three-coordinate big-endian stream.
     let Some(byte_hash) = b.wrap_hash().byte_hash() else {
         let mut felts = Vec::with_capacity(3 * values.len());
         for v in values {
@@ -480,12 +360,8 @@ pub fn emit_leaf_hash_rows(
     edsl::wrap_hash_bytes(b, byte_hash, &stream, len_bytes)
 }
 
-/// Authenticate one group's opened values against its committed root.
-///
-/// Takes the caller's cells and never hints a value, so what it authenticates
-/// is what the caller folds. The assert is the binding; `bits` are shared with
-/// every other group of the same query, which is what makes the four trees
-/// agree about WHICH leaf they opened.
+/// Authenticate the same cells the caller folds. Use the shared query bits so each group's walk
+/// checks the same position.
 pub fn emit_group_authentication(
     b: &mut LfmBuilder,
     commitment: &GroupCommitment,
@@ -586,16 +462,8 @@ pub fn emit_point_from_row_bits(
     )
 }
 
-/// `(υ, −υ)` from the query index bits, for the LDE domain given by its size and
-/// coset offset. Shape-only inputs: the factors are program constants.
-///
-/// Keyed on the domain rather than on a [`SubProofShape`] because the FRI leg
-/// needs the same derivation and has no trace shape to hand — it holds a
-/// [`super::fri::FriShape`], which carries both of these fields. One derivation
-/// serves both, which is the point: `join_tests::the_join_premises_hold_on_a_real_proof`
-/// checks THIS function against production's
-/// `query_challenge_to_evaluation_point` at every index of a real proof, and a
-/// second copy would not be covered by that check.
+/// Derive both query points from the common LDE size and coset offset. The same formula serves
+/// trace and FRI.
 pub fn emit_points_from_bits(
     b: &mut LfmBuilder,
     log2_lde_length: u32,

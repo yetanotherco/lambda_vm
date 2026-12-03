@@ -1,13 +1,5 @@
-//! The per-table verify as a machine leg.
-//!
-//! The mirror is `stark::multilinear_table::verify`
-//! (`multilinear_table.rs:721-785`): the bus output absorbed, the GKR ladder,
-//! the row challenges, the bus statements, the zerocheck rule, one batched
-//! sumcheck over all three, and `claim_reduce` to leave every COLUMN claimed at
-//! one point.
-//!
-//! This module starts with the one kernel none of the earlier legs has: the row
-//! SELECTOR, which is what a public factor's value is.
+//! Replay `stark::multilinear_table::verify`: absorb the bus output, verify GKR, batch the
+//! zerocheck and bus rules in one sumcheck, then reduce factors to column claims.
 
 use multilinear::claim_reduce::FactorSource;
 use multilinear::constraint_argument::FactorKind;
@@ -36,36 +28,19 @@ use super::whir_transcript::{
     sample_ext_rows,
 };
 
-/// ★ `Selector::evaluate` (`crypto/multilinear/src/selector.rs:61-100`),
-/// emitted.
-///
-/// A constraint that reads the next row cannot apply on the last one, so it
-/// carries `Selector { end_exemptions }` and the verifier needs that
-/// indicator's value at the point its sumcheck settled on. The host computes it
-/// in `O(num_vars)` rather than over the cube:
+/// Evaluate the multilinear row selector so constraints with next-row reads skip their exempt tail:
 ///
 /// ```text
 ///     s(x) = 1 − geq(x, cutoff),      cutoff = 2^n − end_exemptions
 /// ```
 ///
-/// where `geq` is the multilinear indicator of `index(x) >= cutoff`: either `x`
-/// matches `cutoff` bit for bit, or the two first differ at a position where
-/// `cutoff` has a zero and `x` a one. `prefix` is the running "everything above
-/// this bit matched"; VARIABLE 0 IS THE MOST SIGNIFICANT BIT.
+/// Read the most significant variable first. Track whether the prefix matches the cutoff and add
+/// the branch where the index first exceeds it. Keep the initial zero and one implicit to avoid
+/// identity operations.
 ///
-/// # ⚠ Why the literal values are tracked rather than emitted
+/// # Panics
 ///
-/// `prefix` starts at ONE and `geq` at ZERO. A row that multiplies a wire by a
-/// literal one, or adds a literal zero to it, computes nothing — so this
-/// carries each as `Option<Ext>`, where `None` IS the literal the host starts
-/// from, and spends a row only once the value is a wire. It is not an
-/// optimisation bolted onto the host's expression; it is the host's expression
-/// with the identity steps left out, and the cost form below counts the same
-/// cases.
-///
-/// Panics when there are more exemptions than rows — the host returns
-/// `TooManyExemptions`, and here the two are emit-time numbers, so a mismatch
-/// is a bug in the caller.
+/// If exemptions exceed the number of rows, matching the host's shape refusal.
 pub fn emit_selector(b: &mut LfmBuilder, selector: Selector, point: &[Ext]) -> Ext {
     let num_vars = point.len();
     let size = 1usize << num_vars;
@@ -246,12 +221,8 @@ pub struct TableVerdictWires {
     pub column_values: Vec<Ext>,
 }
 
-/// `constraint_argument::weave` (`:103-136`), at emit time.
-///
-/// The committed factors' values come out of the proof and the public ones are
-/// computed; this puts them back in factor order, with any weight tables a
-/// statement appended landing at the end. Costs NO rows: it is a reordering of
-/// wires that already exist.
+/// Weave proof-supplied committed factors and computed public factors in rule order. Append any
+/// weight tables at the end, as on the host.
 pub(crate) fn weave(kinds: &[FactorKind], committed: &[Ext], public: &[Ext]) -> Vec<Ext> {
     let want_committed = kinds.iter().filter(|k| k.source().is_some()).count();
     assert_eq!(
@@ -280,50 +251,13 @@ pub(crate) fn weave(kinds: &[FactorKind], committed: &[Ext], public: &[Ext]) -> 
     values
 }
 
-/// ★ `stark::multilinear_table::verify` (`multilinear_table.rs:721-785`),
-/// emitted.
+/// Use the epoch's shared `z`, `α` powers and `β`. Draw other challenges from this table's replay.
+/// The GKR arithmetic can follow all ladder draws because every absorbed value is proof data and
+/// the absorb order is unchanged.
 ///
-/// `z`, `alpha_powers` and `beta` are the LogUp and batching challenges, drawn
-/// ONCE for the whole epoch and shared by every table, so they arrive as wires.
-/// Everything else this leg needs it draws itself.
-///
-/// # ★ The challenges are DERIVED, which is what makes an honest proof the gate
-///
-/// The leg drives the transcript, so a wrong challenge anywhere leaves a
-/// refusal the machine cannot satisfy: the GKR layer relation, the batch's
-/// residual, and `claim_reduce`'s shifted read are three independent
-/// divisions-by-zero. Executing a real proof is therefore the challenge-stream
-/// comparison, and the verdict compared against the host's is the value gate.
-///
-/// # ⚠ One reordering, stated so it is not mistaken for a difference
-///
-/// The host interleaves the GKR ladder's transcript operations with its
-/// arithmetic; this draws a layer's challenges and then runs
-/// [`emit_gkr_verify`] over all the layers. The ORDER OF TRANSCRIPT OPERATIONS
-/// is unchanged, which is the only order that is a property of the protocol:
-/// `gkr::verify` absorbs nothing it computed — every absorb is proof data — so
-/// where the arithmetic sits between the absorbs is not observable. A
-/// straight-line program is a DAG, and this is the same non-difference V1d
-/// recorded when moving two independent emissions past each other.
-///
-/// # ⛔ `check_preprocessed` IS NOT EMITTED, and this is the seam
-///
-/// The host evaluates each preprocessed column's MLE at the reduced point
-/// (`check_preprocessed`), a full pass per column. A verifier that is itself
-/// proven cannot pay it. The caller supplies the replacement and the two are
-/// named here rather than anywhere else: BITWISE by
-/// [`super::preprocessed::emit_bitwise_preprocessed`], DECODE by its own pinned
-/// commitment group. A table with no preprocessed columns owes nothing, and the
-/// gate below is on such a table — said so rather than left to read as
-/// coverage.
-///
-/// ★ The host now names half of that itself: `verify`'s `settled_out_of_band`
-/// is how many LEADING preprocessed columns a prepared opening already settled
-/// at this very point, and those are skipped. So DECODE's replacement is not a
-/// thing this emitter invents — it is the argument the host takes, and the two
-/// sides have to agree on the same count. What stays owed here is the
-/// REMAINDER: every preprocessed column past that prefix is still an MLE pass
-/// the host makes and this leg does not.
+/// The caller must match the host's prepared-opening prefix and check every remaining preprocessed
+/// column at the reduced point. Skipping an unsettled column would omit the host's
+/// `check_preprocessed`.
 pub fn emit_table_verify(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -467,12 +401,7 @@ const RULES: usize = 3;
 /// (`builder.rs:289-292`).
 const ASSERT_ROWS: usize = 2;
 
-/// What a table's verify costs: the straight-line rows, and the sponge.
-///
-/// Two halves because they are two different measurements — the leg's rows are
-/// a function of the shape alone, the sponge's of what the transcript was
-/// holding when the table started, which is why [`table_verify_cost`] takes an
-/// entry and hands one back.
+/// Count operation rows from table shape and sponge work from the incoming transcript state.
 pub struct TableCost {
     pub leg: Cost,
     pub schedule: SpongeSchedule,
@@ -600,13 +529,8 @@ pub fn table_verify_cost(shape: &TableShape<'_>, entry: SpongeEntry) -> TableCos
     for value in table_constants(shape, degree) {
         leg.constant(value);
     }
-    // ★ And the SPONGE's own: `algebraic_leaf_hash` interns
-    // `leaf_capacity(felts)` for the leaf it is about to hash
-    // (`edsl.rs:676-692`), so the program pays one `LFM_CONST` per DISTINCT
-    // leaf length it ever hashes. No per-hash form can carry this — the pool is
-    // per PROGRAM and a hash does not know what other lengths the program will
-    // use — which is why it is added here, off the finished schedule, and why
-    // `SpongeHash::rows()` is right to leave it out.
+    // Add one capacity constant per distinct hashed leaf width. The program's pooled count is a set
+    // of values, so repeated widths cost one row.
     for hash in schedule.hashes() {
         leg.constant_word(leaf_capacity(hash.felts()));
     }
@@ -630,13 +554,8 @@ fn draw_ext(leg: &mut Cost, schedule: &mut SpongeSchedule, count: usize) {
     }
 }
 
-/// `u_j = (r − j)/(j + 1)`'s two interned constants, for `j = 1 .. d−1` — the
-/// same values `whir_poly::emit_newton_step` interns, written out here so the
-/// pool can be predicted BY VALUE rather than by count.
-///
-/// Counting them would not do: `claim_reduce` runs at degree 2 and the GKR
-/// ladder at 3, so `j = 1`'s pair is the same pair twice and the program pays
-/// for it once. `sumcheck_round_consts` is the count for a leg standing alone.
+/// Collect the Newton pairs by value so rounds of different degrees share their common prefix
+/// constants.
 pub(crate) fn newton_constants(degree: usize) -> Vec<FEE> {
     let d = degree.max(1);
     let mut values = Vec::with_capacity(2 * d.saturating_sub(1));

@@ -1,9 +1,5 @@
-//! The LogUp-GKR closure as a machine leg: `gkr::verify`, layer by layer.
-//!
-//! This is the WHIR verifier's largest fixed term per epoch — one tree per
-//! table, `m = n + ceil_log2(I)` layers each — and it is where the degree-3
-//! sumcheck round and `eq` earn their keep, so it is built on top of them
-//! rather than beside them.
+//! Emit the LogUp GKR closure with one layer per tree depth. Each layer uses the shared sumcheck
+//! and equality polynomial helpers.
 
 use super::builder::{Ext, LfmBuilder};
 use super::whir_poly::{
@@ -82,28 +78,15 @@ pub const fn gkr_verify_consts(layers: usize) -> usize {
     eq_one_and_assert_zero + newton
 }
 
-/// ★ `gkr::verify` (`crypto/multilinear/src/gkr.rs:505-546`), emitted.
-///
-/// Per layer: draw λ and form the batched claim `p + λ·q`; run the layer's
-/// sumcheck; check the residual against the layer relation
+/// Draw `λ`, batch the claim `p + λ·q` and run the layer's sumcheck. Check its residual against the
+/// layer relation:
 ///
 /// ```text
 ///     eq(point, r) · (p_lo·q_hi + p_hi·q_lo + λ·q_lo·q_hi)
 /// ```
 ///
-/// absorb the four values and draw `c`; and fold each half at `c`. The point
-/// the next layer carries is `c` followed by this layer's sumcheck challenges,
-/// which is why layer `i`'s sumcheck has exactly `i` rounds.
-///
-/// ⚠ The challenges are INPUTS, as in [`super::whir_poly::emit_sumcheck_round`]
-/// — this leg neither absorbs nor draws. What the replay owes it, in order:
-/// draw λ; per round absorb the three evaluations then draw; absorb `p_lo`,
-/// `p_hi`, `q_lo`, `q_hi` in that order; draw `c`.
-///
-/// ★ The layer-relation check is a REAL REJECT, and the only one in the legs so
-/// far: `assert_eq_ext` has no satisfying assignment when the two differ
-/// (`builder.rs:289-292`), so a proof whose relation fails cannot be executed,
-/// let alone proven.
+/// Absorb the four evaluations before drawing `c` so they cannot adapt to it. Fold the halves at
+/// `c` and prepend it to the sumcheck point for the next layer.
 pub fn emit_gkr_verify(
     b: &mut LfmBuilder,
     output: (Ext, Ext),

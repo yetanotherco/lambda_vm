@@ -1,46 +1,5 @@
-//! ZisK's Poseidon1 constructions as emitted programs — what a level-0 program
-//! runs to verify a Poseidon1 base proof (P3a).
-//!
-//! Every construction here mirrors a host function the base prover and its
-//! verifier already run, and each is pinned to it by an execution test
-//! (`p1w16_emit_tests`):
-//!
-//! | here | host |
-//! |---|---|
-//! | [`leaf_hash`] | `poseidon1_stark::linear_hash` (ZisK's chain with the width tag) |
-//! | [`node4`], [`walk4`], [`tree_root4`] | `poseidon1_w16::compress4`, `Merkle4` (zero-digest padding) |
-//! | [`P1SpongeVar`] | `poseidon1_stark::Transcript` under `p1_commit::P1Transcript`'s encodings |
-//! | [`w8_permute`] | `poseidon1_w8::permute` (the grinding permutation) |
-//!
-//! The width-16 permutation runs on the socket (`Instr::Hash16`); the width-8
-//! one, needed only by the grinding check, is emulated with ALU instructions
-//! (two per check, ≈ 2,300 instructions each).
-//!
-//! # A 4-ary level's hints
-//!
-//! ZisK's path lists a level's three siblings in child order. The walk takes them
-//! in a different order, which the host arranges when it fills the arena
-//! ([`hint_order`]): the current node's PARTNER (the other child of its pair),
-//! then the OTHER PAIR in child order. Then the bit `b0` orders the current pair
-//! with one `Select` per digest cell and `b1` orders the two pairs with two, all
-//! outputs used. Hint order is the prover's to choose; the root equality is what
-//! binds every sibling.
-//!
-//! An odd-depth tree's top level holds two real children and two zero digests
-//! (`Merkle4`'s padding). There the index's phantom bit is zero, the walk takes
-//! ONE hint (the partner), and the two padding children are constant zero cells,
-//! not hints, so they cannot be anything else.
-//!
-//! [`walk4_child`] takes the siblings in ZisK's child order instead, as the
-//! proof carries them, and spends two more `Select`s a full level placing
-//! them: its arena needs no leaf index (the WHIR leaf's, whose arena is filled
-//! from the proof alone).
-//!
-//! [`hint_path_rotated`] keeps the arena in child order and [`walk4`]'s three
-//! `Select`s: the EXECUTOR reads each level's hints in hint order, choosing the
-//! arena word on the level's `b1` (`Instr::Hint`'s alternative index). Which
-//! word a hint reads is witness, so this binds nothing the walk's `Select`s do
-//! not.
+//! Emit the host ZisK Poseidon1 leaf, four-ary Merkle path, transcript and width-eight grinding
+//! permutation in LFM.
 
 use crate::tables::types::FE;
 use crypto::hash::poseidon1_w8 as w8;
@@ -96,12 +55,9 @@ fn rate_cells(b: &mut LfmBuilder, lanes: &[Lane]) -> [Cell; 3] {
     })
 }
 
-/// The P1 leaf hash over `felts` (`poseidon1_stark::linear_hash`): blocks of
-/// twelve (the last zero-filled), the capacity the width tag
-/// `[len, LEAF_DOMAIN, 0, 0]` (a program constant: the leaf's width is program
-/// shape) for the first block and the previous output's cell 0 for every later
-/// one; the digest is the last output's cell 0. No felts hash to the zero
-/// digest, as on the host.
+/// Absorb twelve felts per block, zero-padding the last block. Start with
+/// `[len, LEAF_DOMAIN, 0, 0]` and carry output cell 0 to the next block. Empty input returns the
+/// host's zero digest.
 pub fn leaf_hash(b: &mut LfmBuilder, felts: &[Felt]) -> WrapDigest {
     if felts.is_empty() {
         return WrapDigest::from_cell(zero_cell(b));
@@ -130,12 +86,8 @@ fn leaf_hash_from(b: &mut LfmBuilder, felts: &[Felt], tag: [FE; 4]) -> WrapDiges
     WrapDigest::from_cell(carry)
 }
 
-/// [`leaf_hash`] over `felts` felts arriving as WORDS, four a word in order,
-/// the last zero-filled: each word is the rate word [`leaf_hash`] would pack
-/// from the same four felts, so the digest is the same — the same width tag
-/// and twelve-felt block schedule, three words a block, constant zero words
-/// past the last. A word's lanes past `felts` are hashed as given, so anything
-/// but zero there gives a digest no committer computed.
+/// Hash the same leaf with four felts prepacked per word. Keep unused lanes of the last word zero;
+/// this emitter hashes those lanes as supplied, so a nonzero lane cannot match the host leaf.
 pub fn leaf_hash_words(b: &mut LfmBuilder, words: &[Cell], felts: usize) -> WrapDigest {
     assert_eq!(
         words.len(),
@@ -291,12 +243,9 @@ pub fn tree_root4(b: &mut LfmBuilder, leaves: &[WrapDigest]) -> WrapDigest {
     WrapDigest::from_cell(level[0])
 }
 
-/// Hints a 4-ary path that `arena` holds in CHILD order from word `at` (as the
-/// proof carries it, [`walk4_child`]'s layout) in [`hint_order`], for
-/// [`walk4`] over `bits`: per full level the executor reads the siblings
-/// `(s0, s1, s2)` when the level's `b1` is 0 and `(s2, s0, s1)` when it is 1
-/// (the partner, then the other pair); at an odd top the one word, the
-/// partner either way. The bits must be written before the hints.
+/// Read child-order path hints as partner followed by the other pair. With high bit zero the order
+/// is `(s0, s1, s2)`; otherwise use `(s2, s0, s1)`. An odd top reads just the partner. Write the
+/// index bits before hinting.
 pub fn hint_path_rotated(
     b: &mut LfmBuilder,
     arena: ArenaId,

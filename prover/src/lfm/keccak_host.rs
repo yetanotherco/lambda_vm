@@ -1,11 +1,5 @@
-//! Host side of the machine's keccak256: the byte-stream packing convention
-//! and the padding the emitter bakes in as program constants.
-//!
-//! The machine has no bytes — its cells are felts — so a byte stream reaches
-//! `edsl::keccak256` pre-packed as `u32` halves, four bytes each, little-endian.
-//! That is the same convention the state itself uses (`keccak_adapter`), which
-//! is what lets a rate block be assembled with plain `Pack` instructions and no
-//! per-byte arithmetic.
+//! Host packing and padding for machine Keccak. Pack four little-endian bytes per felt, as in the
+//! state adapter, so the rate words need no byte shifts.
 
 use crate::tables::types::FE;
 
@@ -14,13 +8,9 @@ use super::layout::keccak::RATE_BYTES;
 /// Bytes carried by one `u32`-half felt.
 pub const BYTES_PER_HALF: usize = 4;
 
-/// Packs a byte stream into `u32`-half felts, four bytes each, little-endian.
-///
-/// The final half is zero-padded when `bytes.len()` is not a multiple of four.
-/// The emitter relies on exactly that: where a half straddles the end of the
-/// message it adds the padding constant to the stream half, and addition equals
-/// bitwise-or only because the stream half's high bytes are known zero.
-/// [`assert_high_bytes_zero`] is the executable statement of that obligation.
+/// Pack four bytes per felt and zero-pad a partial final half. The emitter adds the pad constant to
+/// that half, which equals bitwise OR only when the unused high bytes are zero. See
+/// [`assert_high_bytes_zero`].
 pub fn pack_stream(bytes: &[u8]) -> Vec<FE> {
     bytes
         .chunks(BYTES_PER_HALF)
@@ -111,13 +101,8 @@ pub fn keccak256(bytes: &[u8]) -> [u8; 32] {
 /// Bytes in one squeeze; the duplex output buffer hands them out 8 at a time.
 pub const SQUEEZE_LEN: usize = 32;
 
-/// Host mirror of the production `DefaultTranscript` (post-#841), tracking the
-/// same state the machine emitter tracks at emit time.
-///
-/// This exists so the emitter's static consumption schedule — which candidate
-/// comes from which squeeze, and where absorbs invalidate the buffer — can be
-/// derived and tested without a machine proof. It is checked against the real
-/// `DefaultTranscript` in `machine_tests`.
+/// Model the host `DefaultTranscript` buffer and cursor so tests can check squeeze consumption and
+/// absorb invalidation without a machine proof.
 #[derive(Clone)]
 pub struct TranscriptModel {
     /// Bytes absorbed since the last finalize (the hasher's pending input).
@@ -177,21 +162,8 @@ impl TranscriptModel {
     }
 }
 
-/// THE IDENTITY THE MACHINE EMITTER RELIES ON.
-///
-/// The four big-endian candidates carved out of a reversed digest are exactly
-/// the ORIGINAL digest's first four `u64` lanes, in reverse lane order — so the
-/// machine never has to reverse anything to read candidates.
-///
-/// Candidate `i` is `Σ_{k<8} reversed[8i+k]·2^(8(7−k))`, and `reversed[j]` is
-/// `digest[31−j]`, so substituting `m = 7−k` gives
-/// `Σ_{m<8} digest[24−8i+m]·2^(8m)` — the LITTLE-endian `u64` at digest byte
-/// offset `24−8i`, i.e. keccak state lane `3−i`. The big-endian read and the
-/// byte reversal cancel exactly.
-///
-/// Consequence: candidates come straight off the plain digest words (state
-/// lanes, already `u32` halves on the bus), and the reversed digest is needed
-/// only for the RE-ABSORB. Verified by `be_candidates_are_plain_state_lanes`.
+/// Read candidate `i` as little-endian lane `3 − i` of the plain digest. The host's big-endian read
+/// from the reversed digest gives the same integer.
 pub fn candidate_from_state(state: &[u64; 25], index: usize) -> u64 {
     debug_assert!(index < 4);
     state[3 - index]

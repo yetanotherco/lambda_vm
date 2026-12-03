@@ -1,36 +1,13 @@
-//! A Poseidon1 width-16 `LFM_HASH`-style chip — a MEASUREMENT chip for the
-//! D-HASH track, not wired into the machine.
+//! Width-16 Poseidon1 measurement AIR with two witness layouts, checked against
+//! [`crypto::hash::poseidon1_w16`].
 //!
-//! The socket today is 12 felts wide (`HASH_STATE_FELTS`), so a width-16
-//! permutation cannot be a `HasherKind` arm without a new tuple contract. What
-//! the base-hash decision needs first is the chip's WIDTH (cells per
-//! permutation), which decides most of the recursion side of D-HASH's model
-//! (§2.3). This module builds the width-16 constraint set in two layouts,
-//! fills rows for it, and pins both to the host reference
-//! [`crypto::hash::poseidon1_w16`]:
+//! [`Layout::Rule`] witnesses `x²` and `x³` per S-box and commits each round's state.
+//! [`Layout::Compact`] witnesses `x³` and `x⁷` and uses affine forms for round inputs. Its two
+//! S-box constraints have degree three.
 //!
-//! - [`Layout::Rule`] — our W12 chip's rule at width 16 (`chips::hash::
-//!   poseidon_cols`): per round `x²`, `x³` for each S-boxed lane plus a fresh
-//!   16-lane post-MDS output block (the last round's output is `OUT`).
-//! - [`Layout::Compact`] — per S-boxed lane `x³ = a³` and `x⁷ = (x³)²·a`, and
-//!   NO state columns: every round's input is an affine form in the earlier
-//!   `x⁷` columns and the prefix, carried symbolically. Both constraints are
-//!   degree 3. Plonky3's `poseidon1-air` commits a post-round state per full
-//!   round on top of this (444 value columns at width 16); we skip it.
-//!
-//! # The socket prefix (width 16)
-//!
-//! Preprocessed ([`PREP_WIDTH`] = 16, not counted as cells): four input and
-//! four output addresses, the four mode selectors, four multiplicities.
-//! Value prefix (36): `IN0..16`, the capacity copies `S12..16`, `OUT0..16`.
-//! The bus would carry four input and four output word tuples (8 interactions,
-//! 4 LogUp aux columns); the aux columns are counted, not built.
-//!
-//! Modes: `MODE_P` (permutation) and `MODE_C` (4-ary node: the four child
-//! digests fill all 16 lanes, so it takes its capacity lanes from `IN` like a
-//! permutation) copy `S_k = IN_{12+k}`; `MODE_T` and `MODE_L` take a domain
-//! capacity `[0, domain, 0, 0]`. The round constants are scaled by the mode
-//! sum, so an all-zero padding row satisfies every constraint.
+//! The preview prefix reserves four input addresses, four output addresses, mode selectors and
+//! multiplicities. Permutations and parents take capacity from input. Transcript and leaf modes use
+//! domain capacity. Scale constants by the real-mode sum so zero padding satisfies the constraints.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 

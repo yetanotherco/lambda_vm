@@ -225,14 +225,7 @@ pub fn range_group() -> ColumnGroup {
     }
 }
 
-/// Which row walk [`chip_trace`] runs.
-///
-/// Production is always [`Walk::Parallel`], and it is the only variant a
-/// production build has: `SerialReference` is the two-loop walk this module had
-/// before the rows were split across threads, kept verbatim under `cfg(test)` so
-/// the identity gate in `trace_identity_tests` compares against the code the
-/// parallel walk replaced rather than a second spelling of the walk under test.
-/// Gating it means no shipped build can reach the old walk by accident.
+/// Compare the parallel fill with an independently written serial reference under tests.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Walk {
     Parallel,
@@ -271,13 +264,8 @@ pub(super) fn chip_trace(
         "a column group's real rows ({}) cannot outrun its padded rows ({rows})",
         group.real_rows
     );
-    // calloc rather than `vec![FE::zero(); n]`'s element-wise sweep. A chip
-    // trace runs to gigabytes — `LFM_HASH` at 2^20 rows is 2.6 GiB — and the
-    // sweep writes every one of those bytes before the fill overwrites most of
-    // them. The calloc path hands back demand-zeroed pages instead, so the only
-    // cost is the faults the fill would take anyway. `zeroed_fe_vec` carries the
-    // soundness argument (`FE` is `repr(transparent)` over `u64` and Goldilocks
-    // has no Montgomery form) and its own guard test.
+    // Allocate demand-zeroed pages so padding needs no initialization sweep and real rows can write
+    // their values directly.
     let mut data = zeroed_fe_vec(rows * num_columns);
     match walk {
         Walk::Parallel => fill_rows(&mut data, group, num_columns, &fill),
@@ -336,12 +324,8 @@ fn fill_rows(
     }
 }
 
-/// [`Walk::SerialReference`]: the pre-parallel body, verbatim — the whole
-/// table's prefixes in one loop, then the real rows' values in a second.
-///
-/// It deliberately does not go through [`chip_row`]. The gate's whole value is
-/// that the two sides were written independently, so a bug introduced into the
-/// shared row body would have to be introduced twice to go unnoticed.
+/// The serial reference fills prefixes first and real values second, independently of [`chip_row`]
+/// so the differential can catch a shared fill bug.
 #[cfg(test)]
 fn fill_rows_serial_reference(
     data: &mut [FE],
@@ -359,18 +343,8 @@ fn fill_rows_serial_reference(
     }
 }
 
-/// Writes the RPX round witness into a hash row whose `IN`/`S`/`OUT` columns are
-/// already filled.
-///
-/// The permutation input is read back out of the row's own `IN`/`S` columns —
-/// the exact cells round 0's constraints read — rather than from the executor
-/// record, so the witness cannot describe a different input than the one the
-/// AIR constrains.
-///
-/// The one thing that differs is that RPX's rounds are not alike — the FB rounds
-/// write two ladders per lane, the E rounds two extension intermediates per
-/// triple, and the M round writes only `OUT` — so this walks the schedule rather
-/// than a uniform loop.
+/// Read the permutation input from the row's `IN` and `S` columns. Round zero uses those cells, so
+/// the witness must follow the row's mode-dependent input.
 pub(super) fn fill_rpx_witness(out: &mut [FE]) {
     use super::chips::hash::rpx_cols as rc;
     use super::rpx::{
@@ -419,13 +393,8 @@ pub(super) fn fill_rpx_witness(out: &mut [FE]) {
     );
 }
 
-/// Writes one `LFM_HASH` row: the record's state in and out, the capacity cells
-/// its MODE calls for, and then the hasher's round witness.
-///
-/// A free function rather than a closure inside [`build_traces_walked`] so the
-/// scale probe in `trace_identity_tests` times the filler production runs
-/// instead of a copy of it. Row-local, like every other chip's fill: it reads
-/// one record and writes only `out`.
+/// Fill the shared hash prefix and its mode-dependent capacity, then write the selected hasher's
+/// witness.
 pub(super) fn fill_hash_row(
     hasher: HasherKind,
     r: &super::executor::HashRow,
@@ -465,12 +434,8 @@ pub fn build_traces(program: &LfmProgram, records: &LfmRecords) -> LfmTraces {
     build_traces_with_hasher(program, records, HasherKind::default())
 }
 
-/// [`build_traces`] for a proof under `hasher`.
-///
-/// `hasher` must be the one the executor ran (`proof::lfm_prove_with_hasher`
-/// passes the same value to both) and the one the AIR set was built with: the
-/// hash chip's width and witness columns are its layout's, and the constraints
-/// bake its round constants.
+/// Use the same hasher for execution, trace and AIR construction. The choice determines witness
+/// widths and round constants.
 pub fn build_traces_with_hasher(
     program: &LfmProgram,
     records: &LfmRecords,
@@ -503,12 +468,7 @@ pub(crate) fn build_traces_chips_held(
     build_traces_merged(program, records, hasher, Walk::Parallel, &Vec::new(), true)
 }
 
-/// [`build_traces_with_hasher`] with the row walk named.
-///
-/// The walk is a parameter for exactly one reason: so `trace_identity_tests` can
-/// build the whole `LfmTraces` both ways, through these closures and no others,
-/// and compare the results cell for cell. Nothing outside this module chooses;
-/// every production entry point above takes [`Walk::Parallel`].
+/// Let tests compare complete serial and parallel traces through the same production fill closures.
 pub(super) fn build_traces_walked(
     program: &LfmProgram,
     records: &LfmRecords,
@@ -544,11 +504,8 @@ pub(super) fn build_traces_merged(
         })
         .collect();
 
-    // The keccak family's traces are driven by the executor's records; the tag
-    // is the row ordinal, exactly as the compiler emitted it into the
-    // preprocessed group (one rule, `layout::keccak::tag_for_row`, two callers).
-    // The family sees `perm_in` — post-XOR on absorb rows — not the state as
-    // read from memory.
+    // Use the compiler's `layout::keccak::tag_for_row` for the matching Keccak bus tags. The family
+    // sees the post-XOR permutation input on absorb rows.
     let keccak_ops: Vec<KeccakAdapterOperation> = records
         .keccak
         .iter()
@@ -571,11 +528,8 @@ pub(super) fn build_traces_merged(
         .map(keccak_rnd::generate_keccak_rnd_trace)
         .collect();
 
-    // `LFM_BLAKE3` splits on the same principle, with one step `KECCAK_RND` does
-    // not need: the chip carries a preprocessed instruction group, so a chunk is
-    // its own slice of that group as well as its own slice of the records. Each
-    // chunk's group is materialized, copied into the trace and dropped, so peak
-    // residency is one chunk rather than a second whole group.
+    // Slice BLAKE3 records and their preprocessed instruction group at the same chunk boundaries.
+    // Materialize each group only while filling its trace.
     let blake3_traces: Vec<TraceTable<F, E>> = (0..program.blake3_chunk_count())
         .map(|c| {
             let group = program.blake3_chunk_group(c);
@@ -625,12 +579,8 @@ pub(super) fn build_traces_merged(
             .map(|(r, mode)| {
                 let cell =
                     |k: usize| -> super::word::LfmWord { core::array::from_fn(|i| r.ins[k + i]) };
-                // The message lanes, read the way this row's MODE reads them:
-                // digest cells throughout, or an accumulator cell followed by
-                // four felts split into halves. A leaf row sends lookups over
-                // its halves, so the histogram has to split the row exactly the
-                // way the witness filler does — which is why both come through
-                // `lanes_from_cells` instead of each carrying its own split.
+                // Split lanes through the same function as the BLAKE3 filler so leaf halves and
+                // digest lanes produce the matching lookup multiplicities.
                 let lanes = blake3_socket::lanes_from_cells(
                     *mode == HashMode::Leaf,
                     &[cell(0), cell(4), cell(8)],
@@ -647,11 +597,8 @@ pub(super) fn build_traces_merged(
             .collect();
         histogram.add_ops(&blake3_socket::bitwise_ops_for(&rows));
     }
-    // A program whose mask drops BITWISE skips the `2^20`-row fill, and an
-    // empty placeholder stands in the struct. The histogram above is empty in
-    // exactly that case — the mask drops the table only when no instantiated
-    // chip sends it a lookup — so the table it stands for is all zero, which is
-    // what `LfmAirs::air_trace_pairs` pairs if the artifacts keep BITWISE.
+    // Omit BITWISE only if no instantiated chip sends to it. The empty placeholder then represents
+    // the zero histogram.
     let bitwise_trace = if super::airs::ChipSet::for_program_with_hasher(program, hasher).bitwise {
         let mut trace = bitwise::generate_bitwise_trace();
         histogram.fill_multiplicities(&mut trace);

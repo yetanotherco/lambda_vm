@@ -1,11 +1,5 @@
-//! The levels verifier's seconds by step, for `verify --time`.
-//!
-//! A recorder is armed on the calling thread for one call ([`record`]); while
-//! it is armed, each step of the verifier's derivation stamps its seconds
-//! ([`stamp`]), with the process's resident set and its peak read right after
-//! the step. Unarmed (every prover, and every verifier nobody asked to time)
-//! a stamp records nothing. A report only: nothing reads the stamps but the
-//! caller of [`record`].
+//! Per-step wall time and resident memory for levels verification. [`record`] arms one thread for
+//! the duration of its verifier call.
 
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
@@ -132,12 +126,8 @@ fn push(step: &str, secs: f64, resident: Option<u64>, peak: Option<u64>) {
     });
 }
 
-/// Leaves level `index`'s program census on this thread's armed recorder,
-/// if any: its size (instructions, addresses, constants, the size of one
-/// instruction, the bytes its instructions hold on the heap), its rows by
-/// chip, and each part's instructions, constants and heap bytes, the parts
-/// cut where the emitter marked them ([`mark_part_end`]: the front, then each
-/// group; the rest is the tail). Takes the marks either way.
+/// Record level `index`'s size, chip counts and part sizes using the boundaries from
+/// [`mark_part_end`]. Consume the marks even when recording is disabled.
 pub(crate) fn census_program(index: usize, program: &super::compiler::LfmProgram) {
     use super::instr::Instr;
     let ends = take_part_ends();

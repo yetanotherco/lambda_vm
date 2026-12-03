@@ -125,13 +125,7 @@ pub struct ArenaSchema {
 pub struct LfmProgramSource {
     pub instrs: Vec<Instr>,
     pub num_addrs: u64,
-    /// Reads per address, indexed BY address.
-    ///
-    /// Dense rather than a map because [`LfmBuilder::alloc`] hands out
-    /// addresses sequentially from zero, so the key space is exactly
-    /// `0..num_addrs` with no holes — a `HashMap` was paying ~16 bytes plus
-    /// control per entry, and its bucket array is the emitter's second-largest
-    /// allocation at production query counts.
+    /// Count reads in a dense array because [`LfmBuilder::alloc`] assigns contiguous addresses.
     pub read_counts: Vec<u64>,
     pub arena_schema: ArenaSchema,
     pub public_len: u32,
@@ -146,18 +140,8 @@ pub struct LfmBuilder {
     read_counts: Vec<u64>,
     arena_schema: ArenaSchema,
     public_len: u32,
-    /// The byte hash this program's commitment layer runs.
-    ///
-    /// ★ A property of the PROGRAM, held here rather than threaded through
-    /// every construction, and that placement is the safety argument. The
-    /// campaign's standing risk is that a missed emitter site keeps hashing
-    /// keccak after the flip and produces a valid proof of the wrong digest;
-    /// with the choice on the builder there is no site to miss, because every
-    /// `edsl::wrap_*` construction reads this one value. What remains visible
-    /// is the opposite and much smaller list: the emitters that must NOT follow
-    /// it still name `keccak256` explicitly (`programs::emit_program_id`, the
-    /// R1c instruments), so a grep for the pinned hash in `lfm/` returns
-    /// exactly the deliberate exceptions.
+    /// The wrap hash belongs to the whole program. Every Merkle and transcript emitter reads this
+    /// choice so commitments and replay stay aligned.
     wrap_hash: WrapHash,
     /// D-HASH stage-0 census geometry (tests only; `None` everywhere else):
     /// the arena the width-16 walk's third sibling is hinted from. See
@@ -229,13 +213,8 @@ impl LfmBuilder {
         Self::default()
     }
 
-    /// Build under an explicitly chosen wrap hash.
-    ///
-    /// Program-level and set once, before anything is emitted: the hash decides
-    /// what the program's Merkle and transcript constructions compute, so a
-    /// program half-emitted under one and half under the other is not a
-    /// program. It is taken by value for that reason — there is no setter that
-    /// can run mid-emission.
+    /// Choose the program's wrap hash before emitting instructions. Its leaf, parent and transcript
+    /// constructions must use the same configuration.
     pub fn with_wrap_hash(mut self, wrap_hash: WrapHash) -> Self {
         assert!(
             self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
@@ -245,14 +224,7 @@ impl LfmBuilder {
         self
     }
 
-    /// Emit a [`WrapHash::Blake3`] program's BLAKE3 compressions as the lean
-    /// tables' rows ([`Self::b3_compress`]): every hash the byte constructions
-    /// emit (`edsl`'s chain, leaf and parent) computes the same standard
-    /// 7-round digest either way; what moves is the chip that proves it. A
-    /// leaf then takes its felts as `Felts` blocks (no `BitDec` a value) and a
-    /// parent its two digests' words as one `Lanes` block. Program shape, so
-    /// chosen before emission like the wrap hash; only the block prover
-    /// (W-LFM) proves the lean rows.
+    /// Enable lean tables for a BLAKE3 wrap. [`Self::b3_compress`] proves the same standard digest.
     pub fn with_b3_lean(mut self, lean: bool) -> Self {
         assert!(
             self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
@@ -370,16 +342,8 @@ impl LfmBuilder {
         &self.arena_schema
     }
 
-    /// ★ Hands over what was emitted since the last seal (or since the
-    /// start) and keeps emitting: the instructions, the addresses they
-    /// allocated, how often each of those was read so far, and how often
-    /// each address below them was read since the last seal. Later reads of
-    /// the sealed addresses are counted as reads from outside by the next
-    /// seal. The pieces of one builder, in order, are the unsealed program:
-    /// the same instructions, and each address's reads, its own piece's and
-    /// the later pieces', are the unsealed builder's count. Constants stay
-    /// interned across seals. A sealing builder is never finished
-    /// ([`Self::finish`]).
+    /// Seal the current instruction and address range, with its own reads and its reads below the
+    /// range. Keep later reads of sealed outputs available for the final multiplicity recount.
     #[cfg(feature = "parallel")]
     pub(crate) fn seal(&mut self) -> super::pieces::SealedPiece {
         let first = self.base;
@@ -399,14 +363,8 @@ impl LfmBuilder {
         }
     }
 
-    /// ⚠ CENSUS ONLY — the emitted program is NOT executable. Emit the
-    /// algebraic constructions in a Poseidon1 width-16 geometry (rate-12
-    /// leaves and transcript, 4-ary Merkle walks and cap roots) so the
-    /// program's per-chip rows are the ones that geometry would cost
-    /// (D-HASH stage 0). The socket is still 12 felts wide, so each width-16
-    /// hash is emitted as ONE stand-in `permute` row over three of its cells:
-    /// the row counts are exact, the values are not. Test-only by
-    /// construction: nothing outside `cfg(test)` can set it.
+    /// Census only. Emit rate-12 leaves and transcripts and four-ary paths to count the width-16
+    /// geometry. This mode does not produce an executable width-16 program.
     #[cfg(test)]
     pub fn with_p1w16_census(mut self) -> Self {
         assert!(
@@ -604,12 +562,8 @@ impl LfmBuilder {
         handles
     }
 
-    /// The two BIG-ENDIAN `u32` halves of `x`'s 8-byte rendering —
-    /// `[byteswap32(high word), byteswap32(low word)]` — as one `BitDec` row
-    /// and NOTHING else: the halves are bus sends that are linear forms over
-    /// the row's own bit columns, so the 64 base-ALU rows the in-program
-    /// recomposition used to cost are gone. Canonicity (`< p`) is enforced by
-    /// the row, exactly as production renders `canonical_u64()`.
+    /// Emit `byteswap32(hi)` and `byteswap32(lo)` via linear forms in the `BitDec` bus sends. This
+    /// produces the felt's big-endian bytes without separate ALU rows.
     pub fn bit_dec_be_halves(&mut self, x: Felt) -> [Felt; 2] {
         self.read(x.0);
         let halves = [(self.alloc(), 0), (self.alloc(), 0)];
@@ -628,20 +582,8 @@ impl LfmBuilder {
         self.two_to_one(HashMode::Compress, a, b)
     }
 
-    /// One step of a Merkle LEAF chain: absorb one cell, read as four FIELD
-    /// ELEMENTS, into the running accumulator `acc`.
-    ///
-    /// The only mode whose second input is not a digest: each felt is split into
-    /// a checked `lo`/`hi` `u32` pair inside the chip, so arbitrary Goldilocks
-    /// data can be hashed by a socket whose lanes must be `u32`. The `"LFML"`
-    /// domain keeps a leaf un-replayable as a parent whatever the tree's shape.
-    ///
-    /// **One call absorbs four felts AND chains**, because the accumulator rides
-    /// in the message rather than being folded in afterwards: a wide leaf over
-    /// `k` cells costs `k` hashes against the `2k − 1` a felts-only leaf plus a
-    /// fold of the results costs (COMMIT.md §1.2). The chain binds cell ORDER
-    /// for free; what it does not bind is the leaf's SHAPE, which is the header
-    /// cell's job in the commitment layer above this.
+    /// Absorb a felt cell into the leaf accumulator. Checked `u32` halves let a lane-restricted
+    /// hash accept all canonical Goldilocks values.
     pub fn leaf(&mut self, acc: DigestVal, felts: Cell) -> DigestVal {
         self.read(acc.0);
         self.read(felts.0);
@@ -655,15 +597,8 @@ impl LfmBuilder {
         DigestVal(out)
     }
 
-    /// One step of the Fiat–Shamir transcript chain: two cells → one cell, in
-    /// the TRANSCRIPT hash domain.
-    ///
-    /// The same socket and the same columns as [`LfmBuilder::compress`]; the
-    /// row's preprocessed mode selects the domain tag, so a transcript step and
-    /// a Merkle parent over the same two cells are different digests. Callers
-    /// go through [`super::edsl::SpongeVar`] rather than here — the chain's
-    /// operand sequence is what its security argument rests on, and a raw step
-    /// is an easy way to break it.
+    /// Emit a transcript step through the shared hash socket. Its preprocessed selector supplies
+    /// domain separation from a Merkle parent.
     pub fn transcript_step(&mut self, a: DigestVal, b: DigestVal) -> DigestVal {
         self.two_to_one(HashMode::Transcript, a, b)
     }
@@ -752,14 +687,8 @@ impl LfmBuilder {
 
     // ---- keccak-f[1600] (LFM_KECCAK) ----
 
-    /// One `keccak-f[1600]` permutation over 13 state words.
-    ///
-    /// The 25 `u64` lanes travel as 50 `u32` halves packed four to a word:
-    /// word `j` carries halves `4j..4j+3`, half `h` is the low (`h` even) or
-    /// high (`h` odd) 32 bits of lane `h / 2`. The last word's top two lanes
-    /// are unused and must be zero — the bus pins them as tuple constants, and
-    /// the executor errors on a nonzero one. Every lane of every input word
-    /// must be a canonical value below `2^32`.
+    /// A Keccak state is 50 low/high `u32` halves packed into 13 words in lane order. Zero the last
+    /// word's unused two lanes so the adapter and permutation agree on the state.
     pub fn keccak_f(&mut self, state: [Cell; layout::keccak::NUM_WORDS]) -> [Cell; 13] {
         self.emit_keccak(KeccakMode::Permute, state, [Cell(Addr(0)); 9], false)
             .0
@@ -1056,15 +985,8 @@ impl LfmBuilder {
 
     // ---- an authenticated cap read at a computed index (lean programs) ----
 
-    /// ★ `nodes` as a lookup table: one `LEAN_CAP` row a node, each reading
-    /// its node's cell once, so every word a read returns IS one of these
-    /// cells. Call it where the cap is authenticated, on the cells that were
-    /// checked against the root (one word a node: a packed digest, or one
-    /// word of each). Returns the handle reads name it by.
-    ///
-    /// Lean programs only ([`Self::with_b3_lean`] under BLAKE3, with lean
-    /// compressions): the W-LFM prover's lean tables prove the table and its
-    /// reads, and the admission validator refuses them anywhere else.
+    /// Create cap table rows from the same packed nodes authenticated against the root. A separate
+    /// node hint could decouple cap reads from authentication.
     pub fn cap_table(&mut self, nodes: &[Cell]) -> CapHandle {
         assert!(
             self.b3_lean(),

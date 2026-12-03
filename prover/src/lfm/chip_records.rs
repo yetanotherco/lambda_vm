@@ -1,24 +1,6 @@
-//! The LFM chips' tables held as their records, for the W-LFM prover
-//! (`wlfm_knobs::CHIP_RECORDS_ENV`): a chip table is its program's
-//! preprocessed prefix, packed narrow once a program at build time, followed by
-//! value columns copied from one executor record a row. The fill keeps the
-//! executor's value vectors as they are ([`LfmChipValues`]) instead of building
-//! the chips' row-major traces, and each table goes to the prove as
-//! [`LfmChipRecords`]: the card writes its prefix (the narrow widen) and its
-//! values (`math_cuda::fill`, `fill_lfm_values` / `fill_lfm_bitdec`) into the
-//! table's columns as the group uploads it; a host reader gets this module's
-//! fill of the same columns.
-//!
-//! Both fills write `trace.rs`'s `chip_trace` columns word for word (canonical),
-//! so no proof byte depends on which ran or on the holding: the prepared
-//! opening binds the prefix the records carry, as it binds a trace's.
-//!
-//! The value records are the executor's own: `BaluRow`, `XaluRow`, `SelectRow`
-//! and `LfmWord` are `#[repr(C)]` rows of `FE` in their chips' value-column
-//! order, read as `u64` words with no copy. `LFM_BITDEC` is the one chip whose
-//! record shrinks: the decomposed value, one word a row, from which the fill
-//! makes the 64 bits, `Z` and `GINV`. `LFM_CONST` and `LFM_RANGE` have no
-//! values (their one value column is zero).
+//! Keep value records from execution and the packed preprocessed prefix separately. The W-LFM
+//! prover forms each table from its prefix and one record per row, avoiding a host row-major
+//! materialization.
 
 // The W-LFM prover (and so everything here but the fill's hand-over) is built
 // with the `parallel` feature only.

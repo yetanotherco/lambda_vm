@@ -1,41 +1,18 @@
-//! A no-epoch BLOCK NODE — verifies block leaves (or other block nodes) and
-//! binds them into one statement about one block; at the top of the tree it
-//! closes the block's bus.
+//! Verify each child with [`super::per_table_aggregator::emit_leg`] and its program ID fixed at
+//! emission. Compare the children's transcript state digests so they share the statement, roots and
+//! challenges. Compare attestation IDs and public output halves so they describe the same block.
 //!
-//! # The checks (D-NOEPOCH §12.3)
-//!
-//! Each child is verified exactly as an epoch node verifies its children
-//! ([`super::per_table_aggregator::emit_leg`]: the child's LFM statement over its
-//! claimed words, its `program_id` absorbed as an emit-time constant, every
-//! sub-proof verified). Then, on the children's published words:
-//!
-//! 1. **One challenge set** — the transcript state digest equal across children,
-//!    so every leaf forked every instance from the same statement and the same
-//!    roots (and drew the same `z, α`).
-//! 2. **The same block** — the attestation id and the public output halves equal
-//!    across children.
-//! 3. **The bus** — the children's sums added; a non-top node publishes the
-//!    total, the TOP node asserts it is zero: Σ over every instance of its bus
-//!    contribution equals the COMMIT-bus target, which exactly one leaf
-//!    subtracted (the plan's carrier, `block_plan::BlockTreePlan::carrier`).
-//!    This is the monolithic verifier's bus check (`verifier.rs`, "Σ
-//!    table_contribution = expected_bus_balance"), moved to where every
-//!    contribution is in scope.
-//!
-//! Coverage is not a check here: the children's ids are constants of this
-//! program, a leaf's id commits to its instance list, and the lists were
-//! validated when the leaves were emitted (`block_leaf::BlockPartition`).
+//! Non-top nodes publish the sum of child bus contributions; the top node requires zero. The
+//! validated partition designates exactly one leaf to subtract the COMMIT target. Each child
+//! program ID binds its instance list, whose coverage is checked during emission.
 
 use crate::tables::types::{FE, FEE};
 
 use super::builder::{Ext, LfmBuilder};
 use super::per_table_aggregator::{HintedPublicWord, LegCells, assert_words_equal};
 
-/// Where each field sits in a block leaf's or block node's published words.
-///
-/// `[id₀, id₁, state…, out halves…, sum]` — a leaf and a non-top node publish
-/// the same layout, so a node reads either kind of child alike. The top node
-/// publishes the block's claim without the sum it has just closed.
+/// Child public words are `[id₀, id₁, state…, output halves…, bus share]`. The top node omits the
+/// bus share after checking it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockLayout {
     /// Words the transcript state digest occupies: one on an algebraic hash, two

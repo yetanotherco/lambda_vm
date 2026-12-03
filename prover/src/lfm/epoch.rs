@@ -1,51 +1,16 @@
-//! Assembly — the per-table challenge replay that turns the legs into a
-//! verifier.
+//! Replay the per-table verifier transcript. Fork the shared Phase A state, absorb the table
+//! separator when there is more than one table, then absorb the aux root and `L`. Draw `β` before
+//! the composition root and `z` before both column-major OOD blocks and the claimed parts.
 //!
-//! Every leg so far took its challenges as ARENA WORDS: `emit_sub_proof` hints
-//! `γ` and `ζ`, `declare_fri` hints the folding challenges, and the query index
-//! arrives as a hinted felt that the walk decomposes. That is fine for a
-//! differential against production, which supplies the true values, and it is
-//! fatal in a verifier: a prover who chooses `γ` chooses the DEEP fold, one who
-//! chooses `ζ_k` chooses the FRI fold, and one who chooses `ι` chooses which
-//! rows are ever opened. This module is where those words stop being data.
+//! After `γ`, interleave the FRI challenges and roots in verifier order, then absorb terminal
+//! coefficients and handle grinding before drawing query indices. A root omitted from the
+//! transcript leaves queries independent of its codeword. See [`emit_table_challenges`] for the
+//! one-row input tree's position.
 //!
-//! ## What it replays
-//!
-//! `verifier.rs`'s per-table body, in production's order and nothing else:
-//!
-//! - the FORK (`:1263-1266`) — clone the shared post-Phase-A transcript, then a
-//!   domain separator `idx.to_le_bytes()` when the epoch has more than one
-//!   table;
-//! - the aux root (`:1269-1271`) and the bus contribution `L` (`:1274-1276`);
-//! - Round 2 (`:1380-1404`): sample `β`, then absorb the composition root;
-//! - Round 3 (`:1411-1434`): sample `z`, then absorb the two pruned OOD blocks
-//!   COLUMN-major, then the claimed composition parts;
-//! - Round 4 (`:1445-1504`): sample `γ`; then per committed FRI layer sample
-//!   `ζ_k` and absorb root `k`; then `ζ_C` if and only if the codeword folds;
-//!   then every terminal coefficient; then grinding; then the query indices.
-//!
-//! The interleaving in Round 4 is the part no leg-side test could catch, and it
-//! is load-bearing in both directions: a `ζ_k` sampled after its own layer root
-//! is a challenge the prover can answer, and a layer root that is never absorbed
-//! leaves the query indices independent of the codeword they index.
-//!
-//! ## Why the values are returned as CELLS
-//!
-//! The point of the module is that there is exactly ONE cell per value and both
-//! consumers read it. `L` is absorbed here and summed by the LogUp closure; the
-//! OOD block cells are absorbed here and folded by the constraint leg and by
-//! DEEP; the composition parts likewise; the layer roots are absorbed here and
-//! compared against the FRI walk. Nothing is hinted twice, which is the
-//! assembly obligation (`others/lfm-assembly-obligations.md`, OPEN 3) stated as
-//! a construction rather than as a rule to remember.
-//!
-//! ## Zero-rejection, one level up
-//!
-//! `sample_z_ood_with_domain_params` REJECTS a `z` that lands in the trace
-//! domain or on the LDE coset and draws again. A straight-line program cannot,
-//! so [`emit_z_ood`] draws once and CONSTRAINS both rejection predicates to be
-//! false — the same disposition as the sampler's canonicity guard, and the same
-//! completeness-only cost (`SOUNDNESS.md` §6.3).
+//! Share the absorbed cells with the LogUp, quotient, DEEP and opening checks. Hinted copies would
+//! let the prover check a value different from the one that fixed the challenges. [`emit_z_ood`]
+//! draws once and enforces both domain exclusions, so a draw the host would reject cannot produce a
+//! proof.
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
@@ -65,36 +30,16 @@ pub type DynVmAir<'a> = dyn stark::traits::AIR<
 /// The grinding prefix, `crypto/stark/src/grinding.rs`'s `PREFIX`.
 const GRINDING_PREFIX: [u8; 8] = 0x0123_4567_89ab_cded_u64.to_be_bytes();
 
-/// A commitment root as the machine holds it: eight `u32` lanes, produced ONCE.
-///
-/// Both consumers of a root — the transcript absorb and the Merkle comparison —
-/// want a different view of the same 32 bytes, and a root that was hinted twice
-/// (or unpacked twice) would let those views drift. So there is one unpack per
-/// root and every consumer reads its lanes.
-///
-/// The three constructors are the three SOURCES a root can have, which is
-/// assembly ledger entry 7's whole content: program text ([`Self::constant`]),
-/// an in-machine derivation ([`Self::from_digest`]) or the proof's arena
-/// ([`Self::hint`]). Which one a given commitment may use is a property of what
-/// the commitment is a function of, not a convenience.
+/// Share one commitment root and unpacking between transcript absorption and Merkle comparison. Its
+/// provenance determines whether to use [`Self::constant`], [`Self::from_digest`] or
+/// [`Self::hint`].
 #[derive(Clone)]
 pub struct RootCells {
     /// The root as the configuration's digest cells — TWO on a byte hash, ONE on
     /// an algebraic one.
     digest: super::edsl::WrapDigest,
-    /// Those cells unpacked, ONE ENTRY PER CELL, hoisted so every consumer reads
-    /// the same lanes.
-    ///
-    /// ⚠ A `Vec` rather than `[_; DIGEST_WORDS]`, and that is the whole shape
-    /// change: the array wrote the byte digest's cell COUNT into the type, so an
-    /// algebraic root — one cell of four felts, not two of 32 bytes — could not
-    /// be one of these. `edsl::assert_digest_eq_lanes` already zips a digest
-    /// against these and asserts the widths match, so it works at either width
-    /// unchanged once this stops being fixed at two.
-    ///
-    /// ⚠ On the algebraic arm these lanes are FULL FELTS, not `u32` halves.
-    /// Nothing may hand them to a byte-stream absorb; [`RootCells::absorb`]
-    /// exists so no caller has to know which it is holding.
+    /// Cache the unpacked lanes with one entry per digest cell. The configured hash determines the
+    /// width.
     pub lanes: Vec<[Felt; 4]>,
 }
 
@@ -111,11 +56,8 @@ impl RootCells {
         }
     }
 
-    /// Read a root out of an arena at `base` and hoist its unpack.
-    ///
-    /// ⚠ Consumes [`RootCells::words_per_root`] words, not always two: an
-    /// algebraic root is ONE arena word of four felts. Callers that advance a
-    /// cursor across several roots must step by the same function.
+    /// Read and unpack a root at `base`. Advance arena cursors by [`RootCells::words_per_root`] to
+    /// match the configured width.
     pub fn hint(b: &mut LfmBuilder, arena: super::instr::ArenaId, base: u32) -> Self {
         let n = Self::words_per_root(b);
         let words: Vec<_> = (0..n).map(|i| b.hint_word(arena, base + i)).collect();
@@ -136,22 +78,12 @@ impl RootCells {
         self.digest
     }
 
-    /// Absorb this root into a transcript.
-    ///
-    /// ★ The reason `halves()` is gone: nine call sites spelled
-    /// `t.append_halves(&root.halves())`, which writes "a root is eight `u32`
-    /// halves" into every one of them. It is one cell of four felts on an
-    /// algebraic hash, and the absorb is FREE there.
+    /// Absorb a root using the transcript's configured digest layout.
     pub fn absorb(&self, b: &mut LfmBuilder, t: &mut TranscriptReplay) {
         t.append_root_cells(b, self.digest.cells());
     }
 
-    /// A BYTE-hash root from its eight `u32` halves — the instruments' shape.
-    ///
-    /// ⚠ Byte arm only by construction: eight halves IS the byte digest's
-    /// layout, and a caller holding them is by that fact not on the algebraic
-    /// arm. Kept for the hash-pinned instruments and the tests that build a root
-    /// half by half; production reads roots through [`RootCells::hint`].
+    /// Construct a byte-hash root for callers that already hold its eight halves.
     pub fn from_halves(b: &mut LfmBuilder, halves: &[Felt]) -> Self {
         assert_eq!(
             halves.len(),
@@ -165,25 +97,8 @@ impl RootCells {
         Self::from_cells(b, &cells)
     }
 
-    /// The root's 32 BYTES as the eight `u32` halves a byte-stream fold takes —
-    /// correct on both arms.
-    ///
-    /// ★ Needed because `program_id` is **deliberately** keccak over bytes
-    /// whatever the configuration commits under: its host counterpart
-    /// `recursion::program_id_from_digest` names `PlatformKeccak256` explicitly,
-    /// since it identifies a program to CONSUMERS rather than being part of the
-    /// proof system's commitment layer. So one fold on this path still wants
-    /// bytes after everything around it became felts.
-    ///
-    /// On a byte hash the lanes ARE those halves and this is free. On an
-    /// algebraic one each of the four felts renders as its eight big-endian
-    /// bytes — `felt_be_halves`, one `LFM_BITDEC` row each — which is exactly
-    /// the serialisation `digest_to_commitment` performs host-side, so the two
-    /// agree by construction rather than by coincidence.
-    ///
-    /// ⚠ Not [`RootCells::lanes_flat`]: that yields FELTS on the algebraic arm,
-    /// and handing them to a byte fold would hash four values as if they were
-    /// eight — silently, since the count would still look plausible.
+    /// Serialize a root for the byte-stream `program_id` fold. `recursion::program_id_from_digest`
+    /// uses Keccak regardless of the proof hash, so keep the canonical byte encoding on both arms.
     pub fn byte_halves(&self, b: &mut LfmBuilder) -> Vec<Felt> {
         if b.wrap_hash().one_cell_digest() {
             let mut out = Vec::with_capacity(4 * DIGEST_WORDS);
@@ -197,13 +112,8 @@ impl RootCells {
         self.lanes_flat()
     }
 
-    /// The lanes flattened, in order.
-    ///
-    /// ⚠ These are `u32` HALVES on a byte hash and FULL FELTS on an algebraic
-    /// one, so this is meaningful only to a caller that already knows which it
-    /// is holding — which is why the transcript absorbs go through
-    /// [`RootCells::absorb`] instead. It exists for the hash-pinned instruments
-    /// and for tests that publish or compare a root's cells directly.
+    /// Flatten lanes in the configured order. A byte hash yields `u32` halves and an algebraic hash
+    /// yields whole felts. For absorption use [`RootCells::absorb`].
     pub fn lanes_flat(&self) -> Vec<Felt> {
         self.lanes.iter().flatten().copied().collect()
     }
@@ -213,20 +123,8 @@ impl RootCells {
         t.append_root_cells_misaligned(b, self.digest.cells());
     }
 
-    /// A root that is PROGRAM TEXT — its eight halves interned as constants.
-    ///
-    /// Admissible only for a commitment that is a function of the proof OPTIONS
-    /// and nothing else, because a program constant is part of program identity:
-    /// interning a root derived from per-proof data (an ELF, a register file)
-    /// would give the machine one program per proof instead of one per epoch
-    /// SHAPE. The two that qualify are BITWISE and KECCAK_RC
-    /// (`bitwise::preprocessed_commitment(options)`,
-    /// `tables::keccak_rc::preprocessed_commitment(options)`), plus PAGE's
-    /// zero-init root, which every zero-initialised page shares.
-    ///
-    /// Half `h` is bytes `4h..4h+4` little-endian —
-    /// `proof_arena::commitment_words`' layout, which is how a keccak digest
-    /// reaches the chip.
+    /// Intern roots that depend only on proof options, such as BITWISE and KECCAK_RC. A per-proof
+    /// root in program text would change program identity with each proof.
     pub fn constant(b: &mut LfmBuilder, root: &[u8; 4 * 4 * DIGEST_WORDS]) -> Self {
         // A Poseidon1 digest serialises the same way (`p1_commit`'s node
         // encoding is `digest_to_commitment`), so one conversion serves both.
@@ -256,14 +154,8 @@ impl RootCells {
         Self::from_cells(b, &cells)
     }
 
-    /// A root the machine COMPUTED — the derivation's two digest words, unpacked
-    /// once so every consumer reads the same lanes.
-    ///
-    /// This is REGISTER's source: the commitment is a function of the previous
-    /// epoch's `reg_fini`, and computing it from those cells is what binds them
-    /// (`programs::emit_register_commitment`). A hinted REGISTER root would leave
-    /// the register boundary — the carried commit index among it — a free arena
-    /// word.
+    /// Unpack the machine's computed root once. The REGISTER commitment must derive from the
+    /// carried `reg_fini` cells. A hinted root would leave the register boundary unbound.
     pub fn from_digest(b: &mut LfmBuilder, digest: super::edsl::WrapDigest) -> Self {
         Self::from_cells(b, digest.cells())
     }
@@ -304,14 +196,9 @@ pub struct TableChallengeShape {
 }
 
 impl TableChallengeShape {
-    /// The challenge replay's shape for `air`'s sub-proof over `trace_length`
-    /// rows, at position `index` of `num_tables` — from the AIR, the trace
-    /// length and the AIR's options, never from a proof. Every field is the
-    /// value the host verifier pins the proof's copy to: the part count to the
-    /// AIR's degree bound (`verifier.rs:1730`), the OOD blocks to
-    /// `ood_blocks_well_formed`, the `L` presence to `has_trace_interaction`.
-    ///
-    /// `trace_length` must be a power of two; the caller bounds it.
+    /// Derive the replay shape from the AIR, proof options and a power-of-two trace length. The
+    /// verifier checks part count against the AIR degree bound, OOD blocks against their shape and
+    /// `L` against `has_trace_interaction`.
     pub fn derive(
         air: &DynVmAir<'_>,
         index: usize,
@@ -357,11 +244,8 @@ impl TableChallengeShape {
         self.log2_trace_length + self.log2_blowup
     }
 
-    /// Bits one query index carries — `sample_u64(lde_length >> 1)`
-    /// (`verifier.rs:138-141`), so one bit narrower than the domain, for row
-    /// pairs; `sample_u64(lde_length)`, the whole domain, under one-row leaves
-    /// (S2, `LeafLayout::query_bound`). Either way exactly the Merkle depth the
-    /// walk consumes — the FRI shape's [`FriShape::index_bits`], one definition.
+    /// Use [`FriShape::index_bits`] so the sample bound matches the Merkle walk. Row-pair leaves
+    /// halve the bound and one-row leaves use the full domain.
     pub fn index_bits(&self) -> usize {
         self.fri.index_bits()
     }
@@ -384,11 +268,8 @@ impl TableChallengeShape {
     }
 }
 
-/// The proof-carried cells one table's replay absorbs.
-///
-/// These are the caller's cells, hinted once and handed here — never re-hinted.
-/// The struct is the assembly join surface: the same values go on to the
-/// constraint leg, the DEEP fold, the FRI walk and the LogUp closure.
+/// Share these proof-carried cells with the constraint, DEEP, FRI and LogUp checks so they consume
+/// the same values the transcript absorbed.
 pub struct TableAbsorbs<'a> {
     /// The aux trace root, present exactly when the AIR has an aux trace.
     pub aux_root: Option<&'a RootCells>,
@@ -407,13 +288,8 @@ pub struct TableAbsorbs<'a> {
     pub fri_roots: &'a [RootCells],
     /// The terminal polynomial's coefficients, low-to-high.
     pub fri_coeffs: &'a [Ext],
-    /// The grinding nonce, present exactly when `grinding_factor > 0`.
-    ///
-    /// Carried as a FELT, so a nonce at or above `p` cannot be expressed. That
-    /// is a completeness restriction and not a soundness one — such a nonce
-    /// yields no LFM proof, never a wrong verdict — and it is unreachable in
-    /// practice: the prover searches nonces upward from zero, so reaching `p`
-    /// would mean grinding 64 bits.
+    /// Present when grinding is enabled. The nonce is a felt, so a host nonce at or above `p` has
+    /// no LFM witness.
     pub nonce: Option<Felt>,
 }
 
@@ -428,20 +304,13 @@ pub struct TableChallenges {
     pub gamma: Ext,
     /// `ζ₀ .. ζ_C`, or empty when the codeword never folds.
     pub zetas: Vec<Ext>,
-    /// Per query, the index bits low-to-high — `index_bits()` of them.
-    ///
-    /// Bits, never a felt: production draws `sample_u64(lde >> 1)`, whose
-    /// output is `nbits` bits by construction, and the walk consumes bits. A
-    /// felt would readmit the standalone driver's aliasing (ledger entry 5),
-    /// where `ι` and `ι + 2^(n−1)` are the same query.
+    /// Query bits in low-to-high order. Keep the sampled width through the Merkle walk so a hinted
+    /// felt cannot alias the same index through its discarded high bits.
     pub iota_bits: Vec<Vec<Bit>>,
 }
 
-/// Fork the shared transcript for table `index` — `verifier.rs:1263-1266`.
-///
-/// The clone emits nothing: the shared prefix's keccak rows were emitted once,
-/// when Phase A ran, and every fork carries the same cells for them. The
-/// separator is a program constant because the table index is shape.
+/// Fork the shared transcript. The prefix already emitted its rows, and the table index is a
+/// program constant.
 pub fn fork_table(shared: &TranscriptReplay, index: usize, num_tables: usize) -> TranscriptReplay {
     assert!(index < num_tables, "the table index must be in range");
     let mut fork = shared.clone();
@@ -451,17 +320,8 @@ pub fn fork_table(shared: &TranscriptReplay, index: usize, num_tables: usize) ->
     fork
 }
 
-/// `z ∉ trace domain ∪ LDE coset`, drawn once and constrained.
-///
-/// Production loops until both predicates fail
-/// (`is_transcript.rs:61-74`). This machine draws one `z` and proves the two
-/// non-memberships, which is the same accepted set — a `z` production would
-/// have rejected makes the program unprovable rather than making it accept.
-///
-/// Both predicates are equalities over `z^N`, so one `N`-power chain
-/// (`log2_trace_length` extension squarings) serves both, and each
-/// non-equality is one extension division: `1/(a − b)` is provable exactly when
-/// `a ≠ b`, the idiom `assert_canonical` uses on the candidate halves.
+/// Draw `z` once and require it to lie outside the trace domain and LDE coset. The host would
+/// redraw on a miss. Both exclusions use `z^N`, so they share the same squaring chain.
 pub fn emit_z_ood(
     b: &mut LfmBuilder,
     t: &mut TranscriptReplay,
@@ -472,12 +332,8 @@ pub fn emit_z_ood(
     z
 }
 
-/// The two non-memberships alone, so they can be driven with a chosen `z`.
-///
-/// A transcript-derived `z` is generic with overwhelming probability, so the
-/// guard is unreachable from [`emit_z_ood`] — the reason it lives in its own
-/// function is that `the_z_guard_rejects_a_point_in_either_domain` can then
-/// feed it the points production would have rejected.
+/// Check both domain exclusions independently of sampling so tests can exercise points the host
+/// would reject.
 pub fn assert_z_outside_domains(b: &mut LfmBuilder, z: Ext, shape: &TableChallengeShape) {
     assert_z_outside_domains_raw(
         b,
@@ -741,18 +597,14 @@ fn emit_algebraic_grinding_check(
     }
 }
 
-/// `nonce.to_be_bytes()` as the two `u32` halves the transcript absorbs.
-///
-/// The transcript reads halves as four LITTLE-endian bytes, so the big-endian
-/// rendering is the felt's two halves in reversed ORDER, each byte-swapped —
-/// which is exactly what `felt_be_halves` produces.
+/// Encode the nonce as big-endian bytes using `felt_be_halves`. The transcript reads each half
+/// little-endian, so the high word comes first and both words are byte-swapped.
 pub(super) fn nonce_halves(b: &mut LfmBuilder, nonce: Felt) -> [Felt; 2] {
     super::transcript_replay::felt_be_halves(b, nonce)
 }
 
-// The transcript-order mutation (tamper T6, in-guest): a test build can
-// replay a one-row table with a ζ drawn BEFORE the input root and watch the
-// challenge differential go red. Production has no switch.
+// Lets rejection tests draw a folding challenge before the one-row input root and check transcript
+// divergence.
 #[cfg(test)]
 thread_local! {
     pub(super) static ZETA_BEFORE_INPUT_ROOT: core::cell::Cell<bool> =
@@ -853,15 +705,9 @@ pub fn emit_table_challenges(
 
     let mut zetas = Vec::with_capacity(shape.fri.num_zetas());
     for (j, root) in absorbs.fri_roots.iter().enumerate() {
-        // Sample FIRST, absorb SECOND — a ζ drawn after its own layer root is a
-        // challenge the prover answers rather than one that binds them.
-        //
-        // ★ Except the one-row INPUT tree (S2): root 0 is
-        // the DEEP codeword itself, committed BEFORE any folding challenge —
-        // absorbed right after γ, with no ζ ahead of it. A ζ drawn before it
-        // would let the prover pick the codeword after seeing λ₁; the host
-        // replay (`verifier.rs`, `replay_rounds_after_round_1`)
-        // is the same loop.
+        // Match the host FRI order. Draw each folding challenge before absorbing the resulting
+        // layer root. For one-row leaves, absorb the DEEP input root before any folding challenge
+        // so the prover cannot choose the input codeword after seeing the first challenge.
         if !(shape.fri.one_row() && j == 0) || zeta_before_input_root() {
             zetas.push(t.sample_ext(b));
         }
@@ -877,9 +723,8 @@ pub fn emit_table_challenges(
     if let Some(nonce) = absorbs.nonce {
         let seed = t.state(b);
         emit_grinding_check(b, seed, nonce, shape.grinding_factor);
-        // `append_felt` IS `append_halves(&felt_be_halves(nonce))` on the byte
-        // arm — the same two halves this used to build by hand — and on the
-        // algebraic arm it is the free lane-0 cell.
+        // The byte transcript absorbs the nonce's big-endian halves. The algebraic transcript uses
+        // the felt in lane 0.
         t.append_felt(b, nonce);
     }
 
@@ -896,29 +741,9 @@ pub fn emit_table_challenges(
     }
 }
 
-/// Rebuild the full OOD grid from the two pruned blocks the proof carries.
-///
-/// The in-machine analogue of `ood::reconstruct_ood_full`
-/// (`crypto/stark/src/ood.rs`), and the seam between the spine and the two legs
-/// that fold the grid: the same cells [`emit_table_challenges`] absorbed
-/// column-major come back here as `num_eval_points × num_total_cols` rows, which
-/// is the shape `constraints::emit_analyzed` reads `Op::Var{offset, col}` out of
-/// and the shape `deep::emit_deep_invariants` sums.
-///
-/// ## The zeros are program text, not arena data
-///
-/// A pruned next-row entry is reconstructed as ZERO by the real verifier — no
-/// transition constraint reads a pruned column at the next row, and DEEP pairs
-/// those positions with zero coefficients. Emitting the pooled zero constant
-/// makes the pruning part of the program rather than a property of the supplied
-/// arena, which is the standing decision ("next-row pruning likewise, because the
-/// verifier reconstructs an undeclared column as ZERO"). The permissive
-/// direction is the dangerous one: a machine that hinted a value into a pruned
-/// slot would fold a frame the real verifier cannot see.
-///
-/// This emits no instruction beyond interning that zero — it is cell plumbing,
-/// which is the point. The blocks are the transcript's own cells, so there is no
-/// second copy of the grid for a prover to disagree with.
+/// Reconstruct the OOD grid from the same column-major cells the transcript absorbed. The
+/// constraint and DEEP folds share that grid. Supply constant zero for pruned entries, as the
+/// verifier does, so a prover cannot inject a value into a pruned slot.
 pub fn emit_reconstruct_ood(
     b: &mut LfmBuilder,
     deep: &super::deep::DeepShape,
@@ -968,25 +793,9 @@ pub(super) fn append_ext_cell(b: &mut LfmBuilder, t: &mut TranscriptReplay, v: E
     t.append_ext(b, [coords[0], coords[1], coords[2]]);
 }
 
-/// Constrain `v < 2^32` — the felt-width guard assembly ledger entry 1 owes.
-///
-/// An LFM arena is untyped felts; production's `reg_fini` and `register_init` are
-/// `Vec<u32>`, and that TYPE is the whole enforcement on their side. So without
-/// this the machine's accepted set is strictly wider than production's: a prover
-/// could derive the REGISTER preprocessed commitment over a boundary value no
-/// production epoch can hold.
-///
-/// One `BitDec` plus one recomposition: `bit_dec` exposes the low 32 bits, and
-/// asserting `v` equals their weighted sum has no witness above `2^32 − 1`. The
-/// same idiom `emit_output_bytes` uses on the public-output halves, and for the
-/// same reason.
-///
-/// Deliberately at the ASSEMBLY call site rather than inside
-/// `programs::emit_register_commitment`: the isolated derivation's width gap is
-/// pinned by a guard test that asserts the hazard still exists
-/// (`machine_tests::the_derivation_extends_a_non_u32_register_value_demonstrating_
-/// hazard`), which is correct — an isolated derivation binds nothing, and closing
-/// the gap is what assembly is for.
+/// Match the host's `u32` register width. `BitDec` exposes the low 32 bits and recomposition forces
+/// the whole felt to equal their sum. Keep this guard at assembly so a REGISTER root cannot bind a
+/// register value the host cannot represent.
 pub fn assert_u32(b: &mut LfmBuilder, v: Felt) {
     let bits = b.bit_dec(v, 32);
     let two = b.felt_const(FE::from(2u64));
@@ -998,34 +807,15 @@ pub fn assert_u32(b: &mut LfmBuilder, v: Felt) {
     b.assert_eq(v, acc);
 }
 
-/// `β⁰ .. β^{n−1}` — production's `compute_alpha_powers(&beta, n)`, which the
-/// quotient fold consumes as transition coefficients then boundary ones.
-///
-/// Derived in-machine from the ONE `β` the transcript produced, for the reason
-/// `constraints::emit_alpha_powers` exists: a hinted power run is a prover's
-/// free choice of every constraint coefficient.
+/// Derive quotient coefficients from the sampled `β`. Hinted powers would let the prover choose
+/// each transition or boundary coefficient.
 pub fn emit_beta_powers(b: &mut LfmBuilder, beta: Ext, n: usize) -> Vec<Ext> {
     super::constraints::emit_alpha_powers(b, beta, n)
 }
 
-/// The public output as one cell per BYTE, derived from the `u32` halves the
-/// statement absorbed.
-///
-/// The output has two consumers with incompatible shapes: the statement absorb
-/// wants four-byte halves, and the COMMIT-bus target folds one term per byte
-/// (`logup::emit_commit_bus_target`). Two arenas would be two claims about the
-/// same string — the assembly obligation's fifth instance. So the halves are
-/// the arena, and the bytes are DERIVED here.
-///
-/// Each half costs one `BitDec` and one `MulAdd`, and the recomposition assert
-/// is what makes it a range check as well: a hinted half at or above `2^32`
-/// cannot equal the sum of the four bytes read out of its low 32 bits, so the
-/// program is unprovable rather than absorbing one string and folding another.
-///
-/// A trailing partial half is masked the same way the transcript masks it: only
-/// `len_bytes` bytes are returned, and the unused high bytes of the last half
-/// are pinned to zero — without that a prover could absorb one string while the
-/// length prefix claimed another.
+/// Derive COMMIT-bus bytes from the same halves the statement absorbed. Recompose each half from
+/// its four `BitDec` bytes to enforce `u32`. Zero the unused high bytes of a partial half so the
+/// absorbed bytes agree with the statement length.
 pub fn emit_output_bytes(b: &mut LfmBuilder, halves: &[Felt], len_bytes: usize) -> Vec<Felt> {
     assert_eq!(
         halves.len(),
@@ -1039,8 +829,6 @@ pub fn emit_output_bytes(b: &mut LfmBuilder, halves: &[Felt], len_bytes: usize) 
         let bytes: Vec<Felt> = (0..4)
             .map(|k| super::edsl::bits_to_felt(b, &bits[8 * k..8 * k + 8]))
             .collect();
-        // half = Σ byteₖ·2^{8k}, which pins the half to its four bytes AND to
-        // the range `[0, 2^32)`.
         let mut acc = bytes[3];
         for k in (0..3).rev() {
             let shift = b.felt_const(FE::from(256u64));

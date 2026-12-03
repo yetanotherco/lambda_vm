@@ -1,14 +1,6 @@
-//! The LFM executor / witness generator.
-//!
-//! One `for` over the straight-line program, against write-once memory and
-//! the host-supplied arenas. Produces per-chip **value-only** records —
-//! addresses, selectors and multiplicities come from the program (they are
-//! preprocessed data), so records carry values only, and the executor ignores
-//! `mult` entirely: execution semantics never depend on it.
-//!
-//! Defense in depth the reference machine omits: double-writes and
-//! read-before-write are checked at runtime here, independently of both the
-//! compiler's tripwire panics and the admission validator.
+//! Execute the straight-line LFM program against write-once memory and supplied arenas. Record
+//! per-chip witness values. The preprocessed program supplies addresses, selectors and
+//! multiplicities. Check duplicate writes and early reads independently of compiler admission.
 
 use std::time::Instant;
 
@@ -38,11 +30,8 @@ pub enum LfmExecError {
     NotBaseWord(u64),
     /// An ext-typed read found a nonzero lane 3.
     NotExtWord(u64),
-    /// A `KeccakF` or `Blake3` input word lane held a value at or above `2^32`,
-    /// so it is not a `u32` half of a keccak lane (respectively a BLAKE3 input
-    /// word). Both chips recompose each `u32` from four BITWISE-constrained byte
-    /// columns, so no such value exists on the AIR side — the program would be
-    /// unprovable.
+    /// A Keccak or BLAKE3 input lane exceeds `u32`. The hash chips' BITWISE-bound recompositions
+    /// would reject it.
     NotU32Half {
         addr: u64,
         lane: usize,
@@ -66,12 +55,8 @@ pub enum LfmExecError {
         arena: u32,
         index: u32,
     },
-    /// An `Instr::Hash` outside the selected hasher's domain, with the reason
-    /// the hasher gave (`LfmHasher::admits`). BLAKE3 raises both of its: a
-    /// `Permute` row, for which it has no socket, and a `Compress` input lane
-    /// at or above `2^32`, which its chip cannot decompose into bytes. In both
-    /// cases the program is unprovable under that hasher, so failing here — with
-    /// a reason — beats failing later inside the prover.
+    /// The selected hasher rejected the hash mode or input representation through
+    /// `LfmHasher::admits`.
     HasherRejected(&'static str),
     /// A cap read's handle names no cap table executed before it (`tag`).
     NoCapTable(u64),
@@ -84,14 +69,8 @@ pub enum LfmExecError {
     Internal(&'static str),
 }
 
-// ---- per-chip value records (values only; the program carries the rest) ----
-//
-// `BaluRow`, `XaluRow` and `SelectRow` are `#[repr(C)]` and their fields are
-// in their chips' value-column order (`chips::{balu, xalu, select}::cols`), so
-// a vector of them reads as its rows' value columns, row-major, one `u64` a
-// cell (`FE` is `repr(transparent)` over its `u64`): what the W-LFM prover
-// hands the card as the chips' records (`chip_records`). The asserts below
-// pin the layout.
+// `BaluRow`, `XaluRow` and `SelectRow` use `repr(C)` and preserve the chips' value-column order for
+// row-major trace reads.
 
 #[repr(C)]
 #[derive(Debug, Clone)]
@@ -233,19 +212,8 @@ pub struct LfmRecords {
 }
 
 impl LfmRecords {
-    /// Records sized from the census the compiler already holds.
-    ///
-    /// Pass 2 opens exactly one column-group row per instruction, and this
-    /// executor pushes exactly one record per instruction of the same chip — so
-    /// `ColumnGroup::real_rows` *is* each vector's final length, not an upper
-    /// bound. The trace fill already depends on that identity: it fills rows
-    /// `0..group.real_rows` by indexing the record vector
-    /// ([`super::trace`]), so a vector short of its group's row count is
-    /// already a panic there.
-    ///
-    /// Growing these by `push` instead re-allocated and copied every one of them
-    /// ~log2(rows) times per proof — a few hundred MB of memcpy and ~20 large
-    /// `mremap`s under the process allocator, on every concurrent worker at once.
+    /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
+    /// that chip contributes one record.
     fn with_capacity(groups: &LfmColumnGroups, hash16: bool) -> Self {
         let (narrow, wide) = if hash16 {
             (0, groups.hash.real_rows)
@@ -354,14 +322,8 @@ impl LfmRecords {
     }
 }
 
-/// Where an executed instruction puts its record.
-///
-/// ⛔ **The level schedule does not run instructions in program order, but the
-/// records must end up in it** — the trace fill indexes a chip's vector by row
-/// and the row is the instruction's ordinal within its chip. So the serial loop
-/// appends, as it always has, and the level loop writes the slot the schedule
-/// assigned. One set of arms serves both; the only thing that differs is where
-/// the row lands.
+/// Preserve per-chip program order for trace fill. The serial loop appends and the level loop
+/// writes each instruction's assigned slot.
 #[derive(Debug, Clone, Copy)]
 enum Sink {
     /// Program order is the walk order: append.
@@ -416,25 +378,8 @@ impl Sink {
     }
 }
 
-/// The executor's write-once memory: one value array plus one occupancy bit per
-/// address.
-///
-/// This used to be a single `Vec<Option<LfmWord>>`. `LfmWord` is `[F; 4]` = 32
-/// bytes and `F` has no niche, so `Option<LfmWord>` is **40** bytes: the
-/// occupancy flag cost 8 bytes per address *and* pushed the stride off the
-/// cache line, so half of all cells spanned two lines. Splitting the flag out
-/// restores the 32-byte stride (a cell never spans two lines) and puts the whole
-/// occupancy map in `num_addrs / 8` bytes, which stays cache-resident where the
-/// value array cannot.
-///
-/// The write-once rules are unchanged and still checked here, independently of
-/// the compiler's tripwire panics and of the admission validator: a second write
-/// to an address is [`LfmExecError::DoubleWrite`], and a read of an address no
-/// instruction has written yet is [`LfmExecError::ReadBeforeWrite`]. ⚠ The bit
-/// is the *only* thing that separates "unwritten" from "written zero" now — the
-/// value array is zero-filled, so dropping the check would silently hand out
-/// zeros instead of failing. The `executor_rejects_read_before_write` test is
-/// what makes that unreachable.
+/// Store write-once values and occupancy bits separately. A clear bit makes an unwritten location
+/// an error before its value is read.
 #[derive(Debug)]
 pub struct WriteOnceMemory {
     words: Vec<LfmWord>,
@@ -578,22 +523,8 @@ impl Machine<'_> {
     }
 }
 
-/// The READ-ONLY half of a hash instruction: gather its input cells, check the
-/// hasher admits the row, run the permutation, and hand back the record.
-///
-/// ⛔ **This half takes `&WriteOnceMemory` and that is the whole safety argument
-/// of the parallel schedule.** A level's hashes are mutually independent
-/// ([`super::exec_schedule`]), so they may run at once — but only because
-/// nothing in this function can write. The borrow checker, not a comment and not
-/// a runtime check, is what stops a worker from publishing a cell another worker
-/// in the same level might read: there is no `&mut` to do it with. A hash
-/// launched too early therefore reads a cell nobody has written and gets
-/// [`LfmExecError::ReadBeforeWrite`] deterministically, on every run, instead of
-/// a race whose outcome depends on the thread schedule.
-///
-/// It is also the one transcription of the hash semantics. The serial loop and
-/// the level loop both call it, so the two schedules cannot drift apart in what
-/// they compute — only in when they compute it.
+/// Compute a hash using shared memory reads. Hashes at one level are independent, and only the
+/// owning thread applies their outputs.
 fn hash_compute(
     memory: &WriteOnceMemory,
     hasher: &impl LfmHasher,
@@ -603,11 +534,8 @@ fn hash_compute(
     let mut state: [FE; HASH_STATE_FELTS] = core::array::from_fn(|_| FE::zero());
     let mut in_cols: [FE; HASH_STATE_FELTS] = core::array::from_fn(|_| FE::zero());
     if mode.num_input_cells() == 2 {
-        // Two cells, whatever they MEAN: two digests under Compress and
-        // Transcript, a chaining accumulator and four field elements under Leaf.
-        // What each cell is read AS belongs to the hasher and to the chip's lane
-        // split; what the executor owes is the memory reads the `LfmMem`
-        // receives claim, and those are the same two under all three.
+        // Read the two cells consumed by the `LfmMem` tuples. The hasher and the chip determine
+        // whether cell 1 is a digest or a leaf's felts.
         let a = memory.read(ins[0])?;
         let b = memory.read(ins[1])?;
         state[0..4].clone_from_slice(&a);
@@ -632,11 +560,8 @@ fn hash_compute(
         .admits(mode, &state)
         .map_err(LfmExecError::HasherRejected)?;
     let out_state = match mode {
-        // Through `compress_out`/`transcript_out`, NOT `permute`: a hasher that
-        // overrides the two-to-one construction — BLAKE3 does, its IV entering
-        // through `h` rather than the capacity lanes, and its transcript domain
-        // differing from its Merkle one — must have both overrides reach the
-        // `OUT` columns.
+        // Use the socket's mode-specific output methods. BLAKE3 injects the IV through `h` and uses
+        // distinct transcript and parent domains.
         HashMode::Compress | HashMode::Transcript => {
             let a: LfmWord = core::array::from_fn(|i| state[i]);
             let b: LfmWord = core::array::from_fn(|i| state[4 + i]);
@@ -659,14 +584,8 @@ fn hash_compute(
     })
 }
 
-/// The WRITING half: publish a computed row's output cells.
-///
-/// Always on the thread that owns the memory, under both schedules, so
-/// [`LfmExecError::DoubleWrite`] stays exactly the check it has always been and
-/// the occupancy bitset is never touched from two threads at once. That is why
-/// the parallel path needs no atomics: making `written` an `AtomicU64` would put
-/// a read-modify-write on every one of a wrap's ~6–9 M writes, on the serial
-/// path too, to protect a word this design never shares.
+/// Apply hash outputs on the memory-owning thread. The occupancy bitset and duplicate-write check
+/// need no synchronization.
 fn hash_apply(
     memory: &mut WriteOnceMemory,
     mode: HashMode,
@@ -787,14 +706,8 @@ fn hash16_apply(
     Ok(())
 }
 
-/// One instruction, against the machine — the body the serial loop always had,
-/// lifted out so the level schedule runs the SAME arms rather than a second copy
-/// of them.
-///
-/// The level schedule calls this only for non-hash instructions; its hash rows
-/// go through [`hash_compute`] and [`hash_apply`], which this function's own
-/// `Hash` arm is itself built from. So both schedules execute one transcription
-/// of every arm.
+/// Execute one instruction using the shared serial and level-schedule arms. The level schedule
+/// computes and applies hash rows separately.
 fn step(
     m: &mut Machine<'_>,
     records: &mut LfmRecords,
@@ -1261,13 +1174,7 @@ fn step(
     Ok(())
 }
 
-/// Which order [`execute_scheduled`] evaluates a program in.
-///
-/// ⛔ **A schedule may not change one word of the witness.** The program is a
-/// DAG and every instruction is a pure function of the cells it reads, so the
-/// result is schedule-independent by construction; `exec_identity_tests` is
-/// what shows the construction was implemented, and the tree-scale `IDENTITY:`
-/// diff is what shows it at production shapes.
+/// Select the execution schedule. Both must write identical witness words and record slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
     /// The plain `for instr in &program.instrs` loop. The reference, kept in the
@@ -1277,32 +1184,16 @@ pub enum Schedule {
     /// Level-scheduled: the mutually independent hash instructions of each
     /// depth level run on rayon's global pool, everything else stays serial.
     LevelParallel {
-        /// Levels narrower than this run on the calling thread instead of being
-        /// handed to rayon.
-        ///
-        /// ⓘ A parameter rather than a constant because it decides whether a
-        /// test can see the parallel path at all: the laptop cases are 15 wide
-        /// at their widest, so anything at or above 16 sends every level of
-        /// every case down the serial branch and the gate goes quiet. The gate
-        /// runs at 2; production runs at [`PRODUCTION_COALESCE_BELOW`].
+        /// Run levels narrower than this on the caller to avoid the Rayon dispatch overhead. Tests
+        /// can lower the threshold to exercise the pool.
         coalesce_below: usize,
     },
 }
 
-/// Where a level stops being worth a fork/join, on the 09-12 wrap histogram:
-/// 1,767 of 2,237 levels are ≤ 16 wide and hold 7,303 hashes (1.1%). Serially
-/// those cost 7,303 × 2,356 ns ≈ 17 ms; on rayon they would cost ≈ 4 ms of
-/// permutation plus 1,767 fork/joins, which at 2–5 µs is 3.5–8.8 ms. So the two
-/// are within ~10 ms of each other on a ~450 ms budget and the serial branch
-/// wins on the tie-breaker that matters: it removes 79% of this executor's
-/// interactions with a pool that up to four sibling proofs are sharing.
+/// Default width threshold for dispatching a hash level to Rayon.
 pub const PRODUCTION_COALESCE_BELOW: usize = 16;
 
-/// Where `execute`'s time went, so a lever aimed at one phase can be read.
-///
-/// ⚠ The phases are recorded, not derived: a number obtained by subtracting two
-/// others assumes there is nothing else between them, which is how a lever gets
-/// credited with a stage it never touched.
+/// Record execution phases individually so each reported duration measures that phase's own work.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ExecSplit {
     /// Levels in the schedule; `0` under [`Schedule::Serial`].
@@ -1315,14 +1206,7 @@ pub struct ExecSplit {
     pub parallel_hashes: usize,
     /// Building the schedule: one forward pass plus a counting sort.
     pub depth_pass: f64,
-    /// Allocating the machine and the records.
-    ///
-    /// ⚠ Its own field, and not because it is interesting. The level walk writes
-    /// record SLOTS, so its vectors are filled with blanks up front — one extra
-    /// pass of stores over a few hundred MiB that the serial walk never makes.
-    /// Left out of the split, that cost would appear only as the gap between
-    /// `execute` and the sum of the phases below, which is the shape of a number
-    /// nobody can attribute.
+    /// Time memory and record allocation separately from instruction processing.
     pub setup: f64,
     /// Computing the permutations, whether on the pool or coalesced.
     pub hash_phase: f64,
@@ -1332,15 +1216,7 @@ pub struct ExecSplit {
     pub residue: f64,
     /// Bytes the record vectors occupy — the size of what `setup` touches.
     pub record_bytes: usize,
-    /// Hashes run on the calling thread because their level was too narrow to
-    /// hand to rayon, and the seconds they took.
-    ///
-    /// ★ Together these are a per-permutation cost measured IN THIS PROCESS, on
-    /// THIS box, under THIS load, with no rayon in the path — so
-    /// `parallel_hashes × (serial_hash_secs / serial_hashes) / hash_phase` is
-    /// the effective width the pool actually gave, as a reading rather than an
-    /// argument. A wall alone cannot separate "the box is busy" from "the
-    /// schedule is wrong", and those want opposite fixes.
+    /// Count and time hashes evaluated on the current thread at levels too narrow for Rayon.
     pub serial_hashes: usize,
     pub serial_hash_secs: f64,
     /// A streamed execution's own setup, by step: the forward pass that
@@ -1371,14 +1247,8 @@ impl ExecSplit {
     }
 }
 
-/// The witness, under whichever schedule the caller names.
-///
-/// `Schedule::Serial` is the reference loop, unchanged. The level schedule
-/// evaluates, for each depth level in order, the level's hashes (on rayon when
-/// the level is wide enough) and then the level's non-hash instructions in
-/// program order — which is sound for the reason spelled out in
-/// [`super::exec_schedule`] and safe for the reason spelled out on
-/// [`hash_compute`].
+/// Emit the witness in serial or by depth level. See [`super::exec_schedule`] for dependency order
+/// and [`hash_compute`] for the read-only parallel phase.
 pub fn execute_scheduled(
     program: &LfmProgram,
     arenas: &[Vec<LfmWord>],
@@ -1399,13 +1269,8 @@ pub fn execute(
     execute_inner(program, arenas, hasher, default_schedule(), 1)
 }
 
-/// `LFM_EXEC_PARALLEL=0` selects the serial reference; unset or `1` selects the
-/// level schedule.
-///
-/// ⚠ Cached, so one process sees one value — which is why it is NOT how the
-/// identity gate reaches the two arms (a test flipping this would gate whichever
-/// arm ran first). The gate calls [`execute_scheduled`]; this exists so a box arm
-/// can pick a schedule without a rebuild.
+/// `LFM_EXEC_PARALLEL=0` selects the serial loop. The setting is cached per process, so tests
+/// select both schedules through [`execute_scheduled`].
 pub fn default_schedule() -> Schedule {
     static ON: std::sync::OnceLock<Schedule> = std::sync::OnceLock::new();
     *ON.get_or_init(
@@ -1422,14 +1287,8 @@ pub fn default_schedule() -> Schedule {
     )
 }
 
-/// ⛔ Test-only: run the level schedule over a DELIBERATELY MERGED set of
-/// levels, so a hash and one of its own inputs share a level.
-///
-/// The executor must then fail with [`LfmExecError::ReadBeforeWrite`], at the
-/// same address, on every run — see [`super::exec_schedule::build_merged`]. A
-/// gate that still passed with the level boundary removed would not be a gate.
-/// [`execute`] on the serial schedule, whatever `LFM_EXEC_PARALLEL` says — the
-/// reference the level schedule is compared against.
+/// Run merged levels in a rejection test. A hash with an input from its own batch must fail with
+/// [`LfmExecError::ReadBeforeWrite`].
 #[cfg(test)]
 pub fn execute_serial(
     program: &LfmProgram,
@@ -1495,15 +1354,8 @@ fn execute_inner(
         ..ExecSplit::default()
     };
 
-    // The serial walk IS program order, so it appends into empty vectors exactly
-    // as it always did; the level walk is not, so it writes slots that already
-    // exist. Same bytes reserved either way.
-    // ⛔ ONE allocation path for both walks, and the records are NOT pre-filled.
-    // They used to be, so the level walk could assign into a live element — and
-    // that cost a full pass of stores over half a gigabyte of rows the walk was
-    // about to overwrite anyway, plus first-touching every one of those pages
-    // here instead of where the work is. The slots are written once, into spare
-    // capacity, and `commit_slots` publishes them.
+    // Reserve the same capacity for both schedules. Serial execution appends; level execution
+    // writes assigned spare-capacity slots and publishes them after every slot is initialized.
     let t = Instant::now();
     let mut m = Machine {
         memory: WriteOnceMemory::new(program.num_addrs as usize),
@@ -1561,19 +1413,7 @@ fn execute_inner(
         }
     }
 
-    // The sizing above is exact, not an estimate: assert it on the success path
-    // so a chip whose emitter and executor arm drift apart says so here, where
-    // the two are written, instead of as an index panic inside the parallel
-    // fill. Chip order: const, balu, xalu, select, bitdec, hash, keccak,
-    // blake3, lanes, hint, public. (A `?` above returns early with short
-    // vectors by design — that program did not finish.)
-    //
-    // ⓘ This is a real check on the SERIAL walk, where the lengths are push
-    // counts. The level walk sizes its vectors up front, so on that path the
-    // nine row counts are true by construction and `num_consts` is the only one
-    // still saying anything; the check that replaces them there is
-    // `ChipRows::assert_matches_census`, which compares the rows the SCHEDULE
-    // hands out against the same census before a single instruction runs.
+    // Check record counts against the compiler's chip census before trace fill indexes them.
     debug_assert_eq!(
         [
             records.num_consts,
@@ -1635,24 +1475,8 @@ pub struct ArenaPiece {
     pub group: usize,
 }
 
-/// An execution that runs as its arenas arrive, a group at a time: the
-/// instructions that read only landed groups run as soon as the last of those
-/// groups lands, the rest wait. A tree node's children land at different times,
-/// and most of a node is the verification of one child, so most of it can run
-/// before its last child is proved.
-///
-/// The witness is [`execute`]'s, word for word (the gate:
-/// `exec_identity_tests`): each instruction runs exactly once, in the level
-/// schedule's order restricted to a wave, writes the record slot the schedule
-/// gives it, and reads memory that write-once [`WriteOnceMemory`] guards — so a
-/// wrong `need` (an instruction run before an input exists) is
-/// `ReadBeforeWrite` or `ArenaOutOfBounds`, never a different value.
-///
-/// `need[i]` is the set of groups instruction `i` reads, through any chain of
-/// memory: a [`Instr::Hint`] reads its arena's group, every instruction the
-/// union of its inputs' sets (one forward pass: every operand address is below
-/// its destination). Instruction `i` runs in the wave in which its last group
-/// lands; the ones that read no arena run before any lands.
+/// Execute a wave as soon as its last required arena group lands. The remaining instructions wait
+/// for their own inputs.
 pub struct StreamedExecution<'p, 'a, H: LfmHasher + Sync> {
     program: &'p LfmProgram,
     hasher: &'p H,
@@ -1681,12 +1505,8 @@ pub struct StreamedExecution<'p, 'a, H: LfmHasher + Sync> {
     buckets: Option<WaveBuckets>,
 }
 
-/// A streamed execution's instructions bucketed by their `need` — the set of
-/// groups each waits for — kept as positions into the schedule's per-level
-/// lists, in level order and, within a level, in the level's own order. A
-/// wave runs exactly the buckets whose set has just landed whole, merged back
-/// into each level's order: the instructions `keep` would pick, in the order
-/// it would pick them.
+/// Group instructions by required arena mask as positions in each level. Merge the newly ready
+/// positions back into schedule order for each wave.
 struct WaveBuckets {
     /// Each bucket's set of groups.
     masks: Vec<u64>,
@@ -1704,11 +1524,8 @@ struct WaveBuckets {
 }
 
 impl WaveBuckets {
-    /// The buckets of `need` with each bucket's instructions in program order
-    /// and no level positions: what an in-order wave reads
-    /// ([`StreamedExecution::wave_in_order`]). One pass over `need`; the same
-    /// buckets (the same sets, each holding the same instructions) as
-    /// [`Self::build`]'s. `cached`: as there.
+    /// Group instructions by the same arena masks, keeping indices in program order for
+    /// [`StreamedExecution::wave_in_order`].
     fn build_in_order(need: &[u64], cached: bool) -> Self {
         let mut index: std::collections::BTreeMap<u64, usize> = std::collections::BTreeMap::new();
         let mut b = Self {
@@ -1891,12 +1708,8 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         Self::pieced_with(program, pieces, hasher, lean_tap, bucketed, false, false)
     }
 
-    /// [`Self::new_pieced_bucketed`] with its setup made the fast way when
-    /// `setup_fast`: the level schedule built on a thread of its own while
-    /// this one makes the need pass, and the wave buckets built with each
-    /// instruction's bucket found from the one before it when they share
-    /// their groups. The same schedule, needs and buckets: the same
-    /// execution.
+    /// Optionally build the level schedule alongside the arena dependency pass. The fast setup must
+    /// produce the same groups and order.
     pub fn new_pieced_setup(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
@@ -1910,12 +1723,8 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         )
     }
 
-    /// [`Self::new_pieced_setup`] whose bucketed waves run their instructions
-    /// in program order when `in_order` ([`Self::wave_in_order`]): each wave on
-    /// this thread, hashing inline, instead of level by level of the whole
-    /// program's schedule with its hashes on the pool. The same instructions
-    /// each wave, in another order that respects every dependency, so the same
-    /// execution. Without `bucketed` the flag does nothing.
+    /// Optionally execute a wave in program order instead of by hash levels. In both cases a wave
+    /// runs exactly the newly ready instructions.
     pub fn new_pieced_in_order(
         program: &'p LfmProgram,
         pieces: Vec<ArenaPiece>,
@@ -2362,15 +2171,8 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         Ok(())
     }
 
-    /// [`Self::wave`] over in-order buckets ([`WaveBuckets::build_in_order`]):
-    /// the picked buckets' instructions merged by program index and run in
-    /// that order on this thread, each hash computed and applied in place.
-    /// Program order is a topological order (every operand address is below
-    /// its destination), and an input's writer either ran in an earlier wave
-    /// or is picked in this one at a lower index; memory is write-once and
-    /// every instruction writes its own record slot, so the order changes no
-    /// value. The hashes count as the thread's own; the wave's whole time is
-    /// its residue.
+    /// Merge ready buckets by instruction index and execute on the caller. Program order respects
+    /// dependencies, and earlier waves have published inputs outside this wave.
     fn wave_in_order(&mut self, before: Option<u64>) -> Result<(), LfmExecError> {
         let Some(b) = self.buckets.as_ref() else {
             return Err(LfmExecError::Internal("an in-order wave without buckets"));
@@ -2529,35 +2331,12 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     }
 }
 
-/// The level schedule: for each depth level, its hashes, then its non-hash work.
+/// Compute independent hashes at each level with shared reads. Apply outputs and record slots on
+/// the owner before running that level's non-hash instructions. An incorrect schedule that reads an
+/// early input fails with [`LfmExecError::ReadBeforeWrite`] before any worker writes memory.
 ///
-/// # The protocol, and why it needs no lock, no atomic and no `unsafe`
-///
-/// A level's hashes are mutually independent, so they may be computed in any
-/// order. They are computed and NOT applied: the workers see `&WriteOnceMemory`
-/// and hand back rows, and this thread then publishes every output cell and
-/// every record slot before the next level starts. Three things fall out of
-/// that, and each of them is a bug that did not have to be prevented:
-///
-/// * **No data race is expressible.** No `&mut` to the memory exists while the
-///   level runs, so the borrow checker rejects a worker that tried to write.
-/// * **A wrong schedule is a deterministic error, not a race.** A hash launched
-///   before its input is applied reads an unwritten cell and gets
-///   [`LfmExecError::ReadBeforeWrite`] — the same error, at the same address, on
-///   every run. That is what the merged-level mutation gate rides on.
-/// * **`DoubleWrite` and the occupancy bitset are untouched.** Both still go
-///   through the one `WriteOnceMemory::write` on one thread.
-///
-/// # Order
-///
-/// Rows are applied in ascending row number, which inside a level is program
-/// order, so `records.hash` ends up exactly the vector the serial loop would
-/// have pushed. The row numbers come from the schedule, so a row is written once
-/// and read once and the vector is never searched.
-///
-/// `keep`, when given, runs only the instructions it keeps — a streamed
-/// execution's wave ([`StreamedExecution`]) — in the same order; returns how many
-/// instructions ran.
+/// Apply rows in ascending slot order. For a streamed wave, `keep` restricts the instructions while
+/// preserving schedule order. Return the number executed.
 #[allow(clippy::too_many_arguments)]
 fn run_levels(
     program: &LfmProgram,
@@ -2652,11 +2431,7 @@ fn run_level(
             let instr = &program.instrs[levels.instr_of_row(row)];
             computed.push(hash_one(&m.memory, hasher, instr));
         }
-        // ★ The same permutation, on this thread, with no pool in the path —
-        // so the ratio of this to the parallel phase is the width the pool
-        // actually gave, measured in the same process on the same box under
-        // the same load. Free: this work runs either way, and it is 1.1% of
-        // the hashes.
+        // Time the hashes evaluated on this thread as a serial reference for the parallel phase.
         split.serial_hashes += rows.len();
         split.serial_hash_secs += t.elapsed().as_secs_f64();
     } else {
@@ -2773,12 +2548,7 @@ fn hash_one(
     }
 }
 
-/// A level's permutations, on rayon's GLOBAL pool.
-///
-/// ⚠ The global pool on purpose, and never a private one. With four sibling
-/// proofs live at level 0 a private pool per executor would be 120 threads on 30
-/// cores; the global pool shares itself between them instead, which is the
-/// oversubscription finding turned into a default rather than a knob.
+/// Use Rayon's global pool so concurrent sibling proofs share the worker budget.
 #[cfg(feature = "parallel")]
 fn compute_level(
     memory: &WriteOnceMemory,
@@ -2825,18 +2595,8 @@ fn compute_level(
     );
 }
 
-/// ★ Which instruction WROTE `addr`, with a window of its neighbours — the map
-/// from a [`LfmExecError::DivByZero`] address back to the assert that failed.
-///
-/// ⚠ **This is more generally useful than it looks.** `assert_eq` lowers to
-/// `diff = a − b; _ = diff / ZERO` (`builder.rs`), and the executor reports the
-/// NUMERATOR's address. So a `DivByZero` is never an inversion gone wrong — it
-/// is always a failing equality assert, and the address always names the `diff`
-/// cell. Given the address, the `Sub` that produced it and the two operands
-/// feeding that `Sub` identify the assert exactly, without bisecting the
-/// emitter.
-///
-/// Returns a human-readable report; for diagnostics, not for proving.
+/// Map a failing [`LfmExecError::DivByZero`] address back to its writer and nearby instructions.
+/// Assertions lower to a difference divided by zero.
 pub fn locate_addr(program: &LfmProgram, addr: u64) -> String {
     use core::fmt::Write as _;
 

@@ -1,25 +1,5 @@
-//! The table and commitment-group walks of `multilinear_table::multi_verify`,
-//! as machine legs: the shared emitters a block leaf assembles its verify from
-//! ([`super::whir_block`]).
-//!
-//! Every leg is gated on its own against the host function it replaces — a
-//! table against `multilinear_table::verify`, a commitment group against
-//! `stacked_eval::verify`, a preprocessed column against `Mle::evaluate_in`.
-//! What a caller adds is the ORDER, and the order is the only part of a
-//! Fiat-Shamir verifier that no per-leg gate can see: each leg derives its own
-//! challenges from the transcript it is handed, so a leg run at the wrong point
-//! in the stream is internally consistent and globally wrong.
-//!
-//! The order, read from `multilinear_table::multi_verify`:
-//!
-//! 1. the CARRIED group roots, then the DERIVED roots ([`emit_absorb_roots`]),
-//!    then `z`, `alpha`, `beta`;
-//! 2. per table, in sub-proof order and threading the sponge table to table,
-//!    `emit_table_verify` ([`emit_table_walk`]), with `settled_out_of_band`
-//!    for the tables a prepared opening covers;
-//! 3. the bus balance against the expected value ([`emit_expected`]);
-//! 4. per commitment group, in group order, its opening
-//!    ([`emit_group_walk_chains`]).
+//! Emit the table and commitment-group checks of `multilinear_table::multi_verify`. Use the same
+//! transcript and reduced claims across the two walks.
 
 use multilinear::constraint_argument::FactorKind;
 use multilinear::stacking::StackedLayout;
@@ -36,13 +16,8 @@ use super::whir_table::{TableProofWires, TableShape, TableVerdictWires, emit_tab
 use super::whir_transcript::WhirTranscript;
 use super::word::LfmWord;
 
-/// The shapes a group's wrapper needs, derived from what the epoch states.
-///
-/// `heights` is one entry per COLUMN — a table of width `w` at `v` variables
-/// contributes `w` entries of `v` — and `group_of` names which columns share a
-/// claimed point, which in an epoch is the table they belong to. Both are read
-/// off `(width, num_vars)` and nothing else, which is why a census can run on a
-/// laptop from a shape log while the proof itself is the box's.
+/// Derive one height per committed column. Columns from one table share a reduced point and
+/// therefore a group ID.
 pub fn group_columns(shapes: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
     let mut heights = Vec::new();
     let mut group_of = Vec::new();
@@ -122,14 +97,8 @@ pub(crate) fn emit_expected(
 // The per-table walk
 // =============================================================================
 
-/// How one table's preprocessed columns are discharged.
-///
-/// The host has ONE route — rebuild each column's multilinear extension and
-/// evaluate it at the reduced point (`multilinear_table.rs:959`) — and the
-/// machine cannot take it: BITWISE alone is eleven columns of `2^20`. So the
-/// machine has four, and which one a table takes is a property of the TABLE and
-/// never of its position: they are selected by `air.name()`, the same rule
-/// `block_whir::decode_table_index` applies.
+/// Select the preprocessing check by AIR name, as in the host's DECODE lookup. A table's position
+/// need not identify its preprocessing layout.
 pub enum PreprocessedRoute<'a> {
     /// Nothing left to check — either the table has no preprocessed columns, or
     /// a prepared opening settled all of them.
@@ -139,30 +108,14 @@ pub enum PreprocessedRoute<'a> {
     /// KECCAK_RC and REGISTER: one shared `eq(point, ·)` per table with each
     /// column folded against it, one row per NONZERO entry.
     ConstMle(&'a [&'a [FE]]),
-    /// ★ A CROSS-EPOCH PAGE TABLE, and the only route an epoch never takes.
+    /// Check GLOBAL_MEMORY's OFFSET ramp and its INIT columns at the table's reduced point. INIT is
+    /// the ELF's genesis data and the cross-epoch proof has no prepared opening, so use
+    /// [`super::preprocessed::emit_sparse_mle_at`]. PAGE has one INIT byte column and PAGE_W has
+    /// four 16-bit INIT columns.
     ///
-    /// `GLOBAL_MEMORY` carries OFFSET — the identity ramp, whose extension is
-    /// `Σ_k 2^k · r_k` and costs `num_vars − 1` rows — and, on any page that is
-    /// not a private-input page, INIT: that page's genesis bytes, discharged by
-    /// [`super::preprocessed::emit_sparse_mle_at`] because they are a function
-    /// of the program rather than of the row index and the cross-epoch proof
-    /// has no prepared opening to settle them with.
-    ///
-    /// ⚠ BOTH COLUMNS ARE CARRIED, not just the one that needs deciding. The
-    /// leg asserts each against the table's own claimed value through
-    /// [`preprocessed_targets`], and the cost form reads `num_vars` off OFFSET's
-    /// own length rather than taking it from a caller — a page whose columns
-    /// were not `2^num_vars` tall would be a table nobody meant to build.
-    ///
-    /// `init` is the page's INIT columns after OFFSET, in the table's
-    /// preprocessed order: PAGE's one byte column, or PAGE_W's four 16-bit
-    /// halves of the initial word (`tables::page_w`), on an ELF or a zero
-    /// page. It is EMPTY exactly on a private-input page, where INIT is
-    /// committed main columns the verifier never recomputes
-    /// (`continuation.rs:241-251`). That emptiness is the ROUTE TABLE's
-    /// decision, taken from the page's own config, and never inferred from
-    /// how many columns the AIR happened to present; the route table also
-    /// holds the count to the AIR's own (`whir_block::route_of`).
+    /// Determine whether INIT belongs in preprocessing from the page config and check the expected
+    /// AIR width. Private-input pages commit INIT as main columns instead. Keep OFFSET in this
+    /// check even for those pages.
     Page {
         offset: &'a [FE],
         init: &'a [&'a [FE]],
@@ -178,13 +131,8 @@ pub enum PreprocessedRoute<'a> {
     LocalBytes,
 }
 
-/// One table's preprocessed plan: what a prepared opening settled, and how
-/// whatever is left is checked.
-///
-/// ⚠ `settled` must be the SAME value that drives the opening, never a knob a
-/// caller sets on its own — the host's own warning at
-/// `multilinear_table.rs:943`. A second, independent knob would be a way to
-/// switch off a check with nothing put in its place.
+/// Use the same `settled` count as the prepared opening. An independent count could skip a column
+/// without authenticating it.
 pub struct PreprocessedPlan<'a> {
     /// Leading columns the prepared opening covers: `settled_out_of_band`.
     pub settled: usize,
@@ -192,23 +140,9 @@ pub struct PreprocessedPlan<'a> {
     pub route: PreprocessedRoute<'a>,
 }
 
-/// Where each preprocessed column's claimed value sits among a table's reduced
-/// column values.
-///
-/// ★ THIS IS THE HOST'S OWN INDIRECTION, AND IT IS NOT THE IDENTITY.
-/// `check_preprocessed` does not compare preprocessed column `c` against
-/// `column_values[c]`. It reads `slot(slot_of, c)` to get a factor, takes that
-/// factor's SOURCE, requires the source unshifted, and indexes
-/// `column_values[source.column]` (`multilinear_table.rs:1060-1080`). A leg that
-/// indexed by `c` would agree with the host on every table whose layout happens
-/// to be the identity and disagree silently on the rest, which is why the
-/// mapping is derived here from the same two slices the host reads rather than
-/// assumed.
-///
-/// Both of the host's refusals are EMIT-TIME assertions, the
-/// `epoch_verify.rs:171-179` idiom: a column with no factor slot, or a factor
-/// read at an offset, describes a layout nobody meant to build, and a program
-/// emitted for it could not be supplied a proof of the right shape anyway.
+/// Follow `check_preprocessed`'s indirection through each column's factor slot to its source
+/// column. Require an unshifted source. Direct indexing could check the wrong claim when factor
+/// order differs from column order.
 pub fn preprocessed_targets(slot_of: &[usize], kinds: &[FactorKind], columns: usize) -> Vec<usize> {
     (0..columns)
         .map(|column| {
@@ -233,14 +167,8 @@ pub fn preprocessed_targets(slot_of: &[usize], kinds: &[FactorKind], columns: us
         .collect()
 }
 
-/// What the per-table walk leaves for the two legs below it.
-///
-/// The collections are the host's own under the host's names: `outputs` is what
-/// the closure sums, `points` and `values` are what each commitment group
-/// settles. ⚠ `points` is kept ONE PER TABLE and expanded to one per COLUMN by
-/// [`Self::column_points`], because one per column is the shape
-/// `emit_stacked_verify` takes and the expansion is where the host's
-/// `for _ in 0..statement.slot_of.len()` (`multilinear_table.rs:1226`) lives.
+/// Keep one point per table, expanding it to one per column for each commitment group. The closure
+/// sums the outputs.
 pub struct TableWalk {
     /// `(p, q)` per table, in table order.
     pub outputs: Vec<(Ext, Ext)>,
@@ -272,16 +200,8 @@ impl TableWalk {
     }
 }
 
-/// ★ The per-table walk, emitted: `multi_verify`'s first loop
-/// (`multilinear_table.rs:1218`).
-///
-/// Per table in index order, [`emit_table_verify`] with the sponge entry
-/// threaded table to table, then that table's preprocessed leg IMMEDIATELY
-/// after. The leg sits inside the same step rather than in a pass of its own
-/// because `check_preprocessed` is the LAST statement of the host's `verify`
-/// (`multilinear_table.rs:936`) and moves no transcript operation — a pass of
-/// its own would compute the same values and say something different about
-/// where they belong.
+/// Verify tables in host order, threading the transcript and immediately checking each table's
+/// preprocessing at its reduced point.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_table_walk(
     b: &mut LfmBuilder,
@@ -528,14 +448,8 @@ pub fn emit_group_walk_chains(
 // The tables a verify settles by name
 // =============================================================================
 
-/// The four tables whose preprocessed columns a block carries, and the route
-/// each one takes.
-///
-/// ⛔ A TABLE WITH PREPROCESSED COLUMNS AND NONE OF THESE NAMES IS A REFUSAL,
-/// not a skip. Skipping it would drop a `check_preprocessed` with nothing put in
-/// its place, which is exactly what `settled_out_of_band` is documented never to
-/// become (`multilinear_table.rs:943`). A fifth preprocessed table added
-/// upstream must fail this build rather than go quietly unchecked.
+/// Refuse any unhandled AIR with preprocessed columns. Skipping it would omit `check_preprocessed`
+/// without an opening to replace it.
 pub const BITWISE_NAME: &str = "BITWISE";
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) const DECODE_NAME: &str = "DECODE";
@@ -548,11 +462,8 @@ pub(crate) const REGISTER_NAME: &str = "REGISTER";
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) const CPU_NAME_PREFIX: &str = "CPU[";
 
-/// One table's proof words, in the order a leaf hints them.
-///
-/// ⚠ The order is a CONTRACT with [`hint_table_wires_shaped`]: a second
-/// spelling of it is exactly the drift that hands the machine somebody else's
-/// field element with every value gate still green.
+/// Keep proof-word order synchronized with [`hint_table_wires_shaped`] so each hint names its
+/// intended proof value.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn push_table_words(
     words: &mut Vec<LfmWord>,
@@ -621,13 +532,8 @@ pub(crate) fn table_words(shape: &TableShape<'_>) -> usize {
         + shape.num_columns
 }
 
-/// A table's wires, hinted with every count taken from the table's SHAPE — the
-/// AIR at the stated height — rather than from a proof: what an emitter that
-/// derives its program from the statement alone hints. The counts are
-/// `emit_table_verify`'s own (one GKR layer per input variable, layer `i` with
-/// `i` rounds; one main round per row variable at the batch's degree; one factor
-/// value per committed source; one reduce round per row variable; one value per
-/// committed column), so a proof of another shape cannot be read into it.
+/// Derive hint counts from the AIR and stated table height. A proof cannot choose how many
+/// constraints or rounds this program reads.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) fn hint_table_wires_shaped(
     b: &mut LfmBuilder,
@@ -706,12 +612,8 @@ pub(crate) fn hint_group_chains_shaped(
     }
 }
 
-/// One commitment group's hinted chains, OWNED for the same reason.
-///
-/// ⛔ The ROOTS ARE NOT HERE. A group's roots are the cells the roots block
-/// already hinted, and [`Self::polys`] takes them by reference: a second copy
-/// would let a prover absorb one root into the transcript and open the chain
-/// against another, with an honest arena looking identical to every value gate.
+/// Store only the group's hinted chains. Pass the roots already absorbed by the transcript to
+/// [`Self::polys`], so the Merkle walks cannot read independent hints.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 pub(crate) struct GroupChains {
     pub(crate) finals: Vec<Ext>,

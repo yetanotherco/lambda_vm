@@ -1,23 +1,12 @@
-//! `stacked_eval::verify` as a machine leg: the weight, and the wrapper over it.
-//!
-//! `stacked_eval::verify` hands `whir_chain::verify_weighted` a closure — the
-//! weight of one stacked polynomial at the chain's final point — and that
-//! closure is `weight_at` (`crypto/multilinear/src/stacked_eval.rs:287-317`):
+//! Emit `stacked_eval::verify`. Absorb column values before drawing their batching challenge, then
+//! pass the stacked weight into each opening chain.
 //!
 //! ```text
 //!     Σ_c  w_c · eq(corner_c, high) · eq(point_c, low)
 //! ```
 //!
-//! where `corner_c` is the column's prefix bits and `(high, low)` splits the
-//! point at the prefix length. Written naively that is two `eq`s per column per
-//! chain, which the sizing note priced as the term to collapse. Two structural
-//! facts collapse it.
-//!
-//! [`emit_stacked_verify`] is the whole of `stacked_eval::verify`
-//! (`stacked_eval.rs:409-459`) around it: the column values absorbed, one
-//! batching draw, and one chain per stacked polynomial with this weight as its
-//! `W`. It is the boundary an epoch's group is verified at, and the place the
-//! transcript is THREADED — see [`stacked_verify_cost`].
+//! The corner is the column's constant prefix; the claim point supplies the low-coordinate
+//! equality. Keep one transcript across the chains.
 
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
@@ -37,13 +26,8 @@ use super::whir_poly::{
     challenge_powers_rows, emit_challenge_powers, emit_eq_eval, eq_eval_rows_again,
 };
 
-/// A stack's commit-time out-of-domain claims as wires
-/// (`stacked_eval::CommitOod`): the point over the stack, `z0^(2^j)` for
-/// `j < n_stack`, and one answer per stacked polynomial in commitment order.
-///
-/// ⛔ The answers are the CELLS the leaf's front absorbed before `(z, α, β)`,
-/// never a second hint: a chain reading another copy could open a value the
-/// transcript never bound.
+/// Use the same commit-time point, powers and answer cells as the roots block. Separate answer
+/// hints would let the weighted opening settle a different claim from the transcript.
 #[derive(Clone, Copy)]
 pub struct OodWires<'a> {
     pub point: &'a [Ext],
@@ -55,13 +39,8 @@ use super::whir_transcript::{
 };
 use super::word::{LfmWord, ext_word};
 
-/// One column's claim, as wires: the point it is claimed at and the batching
-/// weight it carries (`gamma^column`).
-///
-/// ⚠ The weights are INPUTS here: whoever assembles the group emits the `n − 1`
-/// multiplies. `multilinear::challenge_powers` is the host function that leg is
-/// gated against — it was `pub(crate)` when this type was written, which is why
-/// the weights arrive from outside rather than being built in place.
+/// Use the caller's shared `γ` powers as column weights. They must come from the challenge drawn
+/// after the column-value absorbs.
 #[derive(Clone, Copy)]
 pub struct ColumnClaim<'a> {
     pub point: &'a [Ext],
@@ -129,20 +108,9 @@ pub const fn weight_at_consts() -> usize {
     1
 }
 
-/// ★ `weight_at` for one stacked polynomial, emitted.
-///
-/// ★ **Why this is not two `eq`s per column.** First, `corner_c` is a CONSTANT
-/// zero/one vector, so its `eq` is just the prefix indicator
-/// `Π_j (at_j or 1 − at_j)` — `p` factors, not a `5p`-row `eq` — and `1 − at_j`
-/// depends only on the position, so every column that reads position `j` as
-/// zero shares one `Sub`. Second, columns claimed at the same point share their
-/// whole low-half `eq`; one table's sumcheck leaves all of its columns at one
-/// point, so a real epoch pays one `eq` per (table, polynomial), not one per
-/// column. Grouping is by the point's WIRES, which is exact at emit time and
-/// needs no notion of a table.
-///
-/// The total is then `Σ_groups eq_low · Σ_{c in group} w_c · indicator_c`, which
-/// also saves one multiply per column against multiplying each term out.
+/// Form each constant corner indicator from `at_j` or `1 − at_j`. Share complements by position and
+/// share the low equality by identical claim-point wires. Sum weighted indicators before
+/// multiplying by the group's common low equality.
 pub fn emit_weight_at(
     b: &mut LfmBuilder,
     layout: &StackedLayout,
@@ -280,29 +248,15 @@ impl<'a> StackedPolyWires<'a> {
 pub struct StackedChainWires<'a> {
     /// Its rounds, one entry per scheduled round of the run's shape.
     pub rounds: &'a [ChainRoundWires<'a>],
-    /// The roots of the polynomials it opens, as words, in slot order: the
-    /// run's slice of the group's carried roots, so tree `p` is checked against
-    /// the root at a position the program fixes (REV-B2-JUDGE B2-4). Each root
-    /// is `shape.digest_words` consecutive cells: one under the felt hashes,
-    /// two under BLAKE3.
+    /// Polynomials authenticate against the group's previously absorbed roots in program-fixed slot
+    /// order. Each root spans `shape.digest_words` cells.
     pub roots: &'a [Cell],
     /// The value its chain folds down to.
     pub final_value: Ext,
 }
 
-/// `claimed` (`stacked_eval.rs:320-331`): one stacked polynomial's columns,
-/// batched by their `gamma` powers.
-///
-/// ⚠ The first term is a MULTIPLY and not a free wire, even though
-/// `weights[0]` is the literal one: the weights arrive as WIRES out of
-/// [`emit_challenge_powers`], and a polynomial past the first does not begin at
-/// column zero anyway. This is where the analogy with `challenge_powers` — whose
-/// first power IS free — misleads, so the form says `|columns|` and not
-/// `|columns| − 1`.
-///
-/// A grouped chain's claim is its run's polynomials' claims summed, which is
-/// the same accumulation over the run's columns in order: one `γ` for the
-/// whole group, its powers indexed by the group's columns (D-ONECHAIN §3.2).
+/// Batch the run's columns with one sequence of `γ` powers. Count a multiply for the first column
+/// too: its weight is a wire, and a later run need not start at `γ⁰`.
 fn emit_claimed(
     b: &mut LfmBuilder,
     layout: &StackedLayout,
@@ -320,36 +274,10 @@ fn emit_claimed(
     claimed.unwrap_or_else(|| b.ext_const(&FEE::zero()))
 }
 
-/// ★ `stacked_eval::verify` (`stacked_eval.rs:409-459`), emitted.
-///
-/// Every column value is absorbed BEFORE the batching challenge is drawn, which
-/// is the host's order and the reason the claims cannot be picked after seeing
-/// it; then one [`emit_verify_weighted`] per stacked polynomial, with
-/// [`emit_weight_at`] as its `W` and [`emit_claimed`] as its claim.
-///
-/// ★ **One transcript, threaded.** The chains share `transcript`: the γ draw
-/// precedes the first of them, so a chain here enters holding the digest that
-/// draw re-absorbed rather than an empty sponge, and each chain enters where
-/// the previous one left off. That is a cost as well as a value — see
-/// [`stacked_verify_cost`].
-///
-/// `points` is the emitter's `Claimed`: one entry per COLUMN. Columns settled at
-/// the same point pass the same WIRES, which is what [`emit_weight_at`] groups
-/// on, so `Claimed::Shared` and `Claimed::PerColumn` are one object here.
-///
-/// The host's three shape refusals are emit-time assertions, the
-/// `epoch_verify.rs:171-179` idiom: a proof of another shape has no way to be
-/// supplied to a program that reads a fixed number of wires.
-///
-/// Returns the batching challenge. `stacked_eval::verify` returns only its
-/// verdict, and every refusal here is already a division with no satisfying
-/// assignment; γ comes back so a gate can compare it against the element the
-/// HOST verifier sampled, which turns "the draw is in the right place" from an
-/// absence of execution into a named assertion.
-///
-/// One chain per polynomial: [`emit_stacked_verify_chains`] over
-/// [`StackedPolyWires::as_chain`], whose rows at one polynomial a chain are
-/// these.
+/// Absorb all column values before drawing `γ` so the claims cannot adapt to the batching
+/// challenge. Pass the same transcript from that draw through every chain. Give each column its
+/// claim-point wires so [`emit_weight_at`] can share equality factors. Returns `γ` for the host
+/// replay comparison.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stacked_verify(
     b: &mut LfmBuilder,
@@ -372,18 +300,12 @@ pub fn emit_stacked_verify(
     )
 }
 
-/// ★ [`emit_stacked_verify`] over the stack's CHAINS: one per run of
-/// [`ChainShape::chains`], the host's own split (`stacked_eval::index_chains`,
-/// REV-B2-JUDGE B2-1). A run of one is [`emit_verify_weighted`] with
-/// [`emit_weight_at`] as its `W`, today's chain; a run of `P' ≥ 2` under
-/// `GroupFold::Indexed` is ONE [`emit_verify_grouped`] whose claim is the run's
-/// columns batched and whose weight is `Σ_p eq(ρ, p)·weight_at_p` read at the
-/// data challenges `at[..k0] ‖ at[k0+m..]` (REV-B2-JUDGE B1-3, B2-5).
+/// Follow the host's `stacked_eval::index_chains`. A singleton uses [`emit_verify_weighted`]. A
+/// grouped run uses [`emit_verify_grouped`] with the batched claim and slot-weighted sum of its
+/// polynomial weights, evaluated at the data coordinates.
 ///
-/// With `ood` (`stacked_eval::verify_ood`): after the batching draw one more,
-/// `γ'`; polynomial `i`'s answer rides its chain's claim at `γ'^(i+1)`, and its
-/// weight gains `γ'^(i+1)·eq(point, ·)` — at the data challenges, under
-/// `eq(ρ, p)`, in a run of several.
+/// Commit-time answers add a challenge `γ'` after the batching draw. Weight each answer and its
+/// point equality by `γ'^(i+1)` at polynomial slot `i`.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stacked_verify_chains(
     b: &mut LfmBuilder,
@@ -580,16 +502,8 @@ fn absent_slot_fault(b: &mut LfmBuilder, rho: &[Ext], trees: usize, total: Ext) 
         .fold(total, |acc, eq| b.eadd(acc, *eq))
 }
 
-/// What [`emit_stacked_verify`] costs: its rows, its permutations, and the
-/// sponge it hands on.
-///
-/// ⚠ **The row count is CONST-FREE**, in exactly the sense `chain_rows` is —
-/// [`operations`](Self::operations) counts rows that are neither `LFM_CONST` nor
-/// the arena's hints (`whir_chain_tests.rs:1062`). The per-table form
-/// (`whir_table::table_verify_cost`) is the OTHER convention and includes its
-/// constants, so a census that sums the two must say which it is in.
-/// [`own_constants`](Self::own_constants) is the constants this leg is
-/// responsible for, by VALUE, so a caller can union them into one pool.
+/// Operation rows, permutations and outgoing sponge state. Constants and arena hints are counted by
+/// the caller.
 pub struct StackedCost {
     ops: usize,
     /// The openings' and grinds' permutations, summed over the polynomials.

@@ -32,19 +32,8 @@ pub struct ColumnGroup {
     pub data: Vec<FE>,
 }
 
-/// Accumulates one chip's rows directly into the flat row-major buffer the
-/// finished [`ColumnGroup`] holds.
-///
-/// The emitter used to collect `Vec<Vec<FE>>` and copy it row by row. That kept
-/// two full materializations of every group alive at once and paid a heap
-/// allocation per instruction — and the per-row `Vec`s over-allocate badly,
-/// because they are grown by `extend`/`push` rather than sized: a 10-wide BALU
-/// row lands at capacity 18. Appending into one buffer removes the second
-/// materialization, the headers, the rounding waste and the ~271M malloc/free
-/// pairs.
-///
-/// Rows come out bit-identical: the same values are written at the same
-/// row-major offsets, and the tail is zero-padded to the same height.
+/// Accumulate rows directly in the finished [`ColumnGroup`]'s flat row-major buffer, avoiding a
+/// second materialization.
 pub(crate) struct ColumnGroupBuilder {
     pub(crate) width: usize,
     /// The ordinal of this builder's first row in the whole group: 0, or a
@@ -280,24 +269,15 @@ pub struct LfmProgram {
     /// instances. Program shape, not a runtime knob: it is fixed here, bound
     /// into the program digest and pinned in the registry.
     pub chunking: KeccakChunking,
-    /// How this program's compressions are spread over `LFM_BLAKE3` instances.
-    /// Program shape on the same terms as [`Self::chunking`] — and with one
-    /// consequence that policy does not have: `LFM_BLAKE3` carries a
-    /// preprocessed instruction group, so each chunk commits its own root.
-    /// Defaults to a single table, which is the machine as it stood before
-    /// chunking existed.
+    /// BLAKE3 chunking affects program shape because each chunk has its own instruction commitment.
     pub blake3_chunking: Blake3Chunking,
     /// How this program's hash rows are spread over `LFM_HASH` instances — one
     /// table unless the hash split divides it ([`HashChunking`]). Program shape on
     /// [`Self::blake3_chunking`]'s terms: each chunk commits its own
     /// instruction group, and the split is bound into `program_id`.
     pub hash_chunking: HashChunking,
-    /// Whether this program's `LFM_HASH` rows are width-16 (`Instr::Hash16`):
-    /// it then proves under `HasherKind::Poseidon1W16`
-    /// ([`LfmProgram::hasher`]). Program shape, read off the instructions at
-    /// compile time; the admission validator refuses a program that mixes the
-    /// two widths. Private: only [`compile`] sets it, from the instructions
-    /// (the socket review's A4); read it through [`LfmProgram::hash16`].
+    /// Derive width-16 hash use from `Instr::Hash16`. The admission validator refuses a program
+    /// mixing widths.
     hash16: bool,
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
@@ -327,25 +307,15 @@ impl LfmProgram {
         }
     }
 
-    /// Replaces the `KECCAK_RND` chunking policy.
-    ///
-    /// Chunking affects only how the round-chip rows are distributed over AIR
-    /// instances — never what is compiled — so it is safe to set after
-    /// compilation. Tests use it to force several chunks out of a program with
-    /// a handful of permutations; retuning uses it to size chunks per preset.
+    /// Change how the Keccak round rows are distributed across AIR instances. The compiled rows
+    /// stay the same.
     pub fn with_keccak_chunking(mut self, chunking: KeccakChunking) -> Self {
         self.chunking = chunking;
         self
     }
 
-    /// Replaces the `LFM_BLAKE3` chunking policy.
-    ///
-    /// Safe after compilation for [`Self::with_keccak_chunking`]'s reason —
-    /// chunking redistributes rows over AIR instances and never changes what is
-    /// compiled — but note the extra consequence: this chip's chunks each commit
-    /// their own instruction group, so a program re-chunked after
-    /// `build_artifacts` has been called needs FRESH artifacts, and its
-    /// `program_id` differs from the unchunked one's.
+    /// Change the BLAKE3 partition after compilation. Recompute each chunk's instruction-group root
+    /// because the partition changes those commitments.
     pub fn with_blake3_chunking(mut self, chunking: Blake3Chunking) -> Self {
         self.blake3_chunking = chunking;
         self
@@ -416,18 +386,8 @@ impl LfmProgram {
             .collect()
     }
 
-    /// One `LFM_BLAKE3` chunk's instruction column group: the rows the policy
-    /// assigns it, re-padded to its own power-of-two height.
-    ///
-    /// Built one chunk at a time rather than returned as a `Vec` because the
-    /// aggregation program's group is ~1.39M rows x 20 columns; the artifact
-    /// builder and the trace builder each commit or copy a chunk and drop it, so
-    /// peak residency stays one chunk instead of a second whole group.
-    ///
-    /// # Panics
-    ///
-    /// On a chunk index at or past [`Self::blake3_chunk_count`] — a caller bug,
-    /// and this runs at program-build time, never on a verify path.
+    /// Re-pad just the requested chunk's rows to its power-of-two height. Materialize one group at
+    /// a time to keep the whole partition out of memory.
     pub fn blake3_chunk_group(&self, chunk: usize) -> ColumnGroup {
         let count = self.blake3_chunk_count();
         assert!(
@@ -667,14 +627,8 @@ fn join_slices(slices: Vec<ColumnGroupBuilder>) -> ColumnGroup {
     }
 }
 
-/// [`compile`] with both passes cut into slices run in parallel: the same
-/// program, instruction for instruction and row for row, for every source
-/// the admission validator accepts. Its invariant checks are left to the
-/// validator: a source with an address written twice, or read and never
-/// written, compiles to a program [`super::validator::validate`] refuses,
-/// where [`compile`] panics. For a prover that validates the program anyway
-/// before it proves (the levels' driver, `levels::PROGRAM_FAST_ENV`); a
-/// verifier compiles with [`compile`].
+/// Compile slices in parallel, preserving serial row order for admitted programs. The admission
+/// validator checks writes and reads after assembly.
 #[cfg(feature = "parallel")]
 pub fn compile_parallel(source: LfmProgramSource) -> LfmProgram {
     compile_parallel_sliced(source, 1 << 20)
@@ -686,11 +640,8 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Take the most recent [`compile_parallel`]'s split ON THIS THREAD, clearing
-/// it: the seconds of its multiplicity pass, of its rows (each slice's), and
-/// of the join (the slices' rows into each chip's group). `None` when nothing
-/// compiled in parallel here since the last take. A report: nothing reads it
-/// but the levels' stamps.
+/// Take and clear the thread's latest parallel compilation timings for backfill, slice emission and
+/// join.
 pub fn take_compile_split() -> Option<[f64; 3]> {
     LAST_COMPILE_SPLIT.with(std::cell::Cell::take)
 }

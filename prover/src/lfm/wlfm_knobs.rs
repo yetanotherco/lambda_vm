@@ -2,11 +2,8 @@
 //! prove holds its tables, never what the proof is; [`super::wlfm`] holds the
 //! format and reads no environment.
 
-/// `LAMBDA_VM_WLFM_NARROW_CHIPS=1`: the LFM chips' traces packed narrow
-/// ([`multilinear::narrow::NarrowColumns`]) before the prove takes them, so
-/// their columns go up at the bytes their words need and the card widens
-/// them, as the lean tables' do. Off by default; a prover's choice, never the
-/// proof's: the card widens the same words. Read once a process.
+/// `LAMBDA_VM_WLFM_NARROW_CHIPS=1` packs chip columns before upload. The device widens the same
+/// values, so proof bytes stay fixed. Off by default and read once per process.
 pub const NARROW_CHIPS_ENV: &str = "LAMBDA_VM_WLFM_NARROW_CHIPS";
 
 /// Whether the prove packs the LFM chips narrow: [`NARROW_CHIPS_ENV`], or a
@@ -20,13 +17,8 @@ pub fn narrow_chips() -> bool {
     *ON.get_or_init(|| std::env::var(NARROW_CHIPS_ENV).is_ok_and(|v| v.trim() == "1"))
 }
 
-/// `LAMBDA_VM_WLFM_CHIP_RECORDS=1`: the LFM chips but `LFM_HASH` held as their
-/// records ([`super::chip_records`]) instead of filled on the host: the fill
-/// keeps the executor's value records, the build packs each chip table's
-/// preprocessed prefix narrow once, and the card writes both into the table's
-/// columns as its group uploads it. Off by default (and for any word but
-/// `1`); a prover's choice, never the proof's: the card writes the words the
-/// host's trace holds. Read once a process.
+/// `LAMBDA_VM_WLFM_CHIP_RECORDS=1` uploads packed prefixes and executor records for non-hash LFM
+/// chips. The device reconstructs the same table values. Off by default and read once per process.
 pub const CHIP_RECORDS_ENV: &str = "LAMBDA_VM_WLFM_CHIP_RECORDS";
 
 /// The environment's word for knob `name` (`None` when unset or not
@@ -60,12 +52,8 @@ pub fn knob_word_two_card(word: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Whether this process proves over two cards: the base's two-card split
-/// (`LAMBDA_VM_TWO_CARD_SPLIT`) or the levels' (`LAMBDA_VM_TWO_CARD_LEVELS`)
-/// places a second driver. Both default to `auto`, so this is true on a box
-/// with two cards or more; false with one card and without a device build.
-/// The levels' chain knobs default to it: they pay where the base's phase B
-/// and the levels' split over two cards, and one card proves as before.
+/// Whether the base or levels driver places work on a second card. Their `auto` defaults require at
+/// least two devices.
 pub fn two_cards() -> bool {
     multilinear::gpu::two_card_split_on() || multilinear::gpu::two_card_levels_on()
 }
@@ -81,13 +69,8 @@ pub fn chip_records() -> bool {
     *ON.get_or_init(|| !knob_word_off(std::env::var(CHIP_RECORDS_ENV).ok().as_deref()))
 }
 
-/// `LAMBDA_VM_WLFM_LEAN_BESIDE=1`: the level driver fills level 1's lean round
-/// tables while level 1 executes, a wave at a time on a thread of its own
-/// ([`super::b3l_tables::LeanFillBeside`]), so after the execution only the
-/// head chunks and the byte table are left to fill. Taken only when the round
-/// chunks are held as their records (`LAMBDA_VM_B3L_RECORDS=1`). Off by
-/// default (and for any word but `1`); a prover's choice, never the proof's:
-/// the tables are the records path's, column for column. Read once a process.
+/// `LAMBDA_VM_WLFM_LEAN_BESIDE=1` fills lean round tables as execution waves finish. It requires
+/// `LAMBDA_VM_B3L_RECORDS=1`. The head and byte tables still finish afterward.
 pub const LEAN_BESIDE_ENV: &str = "LAMBDA_VM_WLFM_LEAN_BESIDE";
 
 /// `LAMBDA_VM_LEVELS_TAIL`: the levels' tail after the base taken off the

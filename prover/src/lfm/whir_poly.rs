@@ -1,9 +1,4 @@
-//! Polynomial primitives the WHIR verifier's legs share.
-//!
-//! `eq` is the one everything reaches for: the GKR layer relation multiplies by
-//! it once per layer, the stacked-evaluation weight is a product of two of
-//! them per column, and every sumcheck closes against one. So it is worth
-//! emitting once, in the cheapest shape, with its cost written down.
+//! Shared WHIR polynomial operations for GKR, stacked evaluation and sumcheck.
 
 use crate::tables::types::{FE, FEE};
 
@@ -39,12 +34,7 @@ pub const fn eq_eval_rows(n: usize) -> usize {
     INTERNED_ONE + eq_eval_rows_again(n)
 }
 
-/// INSTRUCTIONS a FURTHER [`emit_eq_eval`] emits in a program that already has
-/// one: the same rows less the constant, which is already interned.
-///
-/// This is the form the assembled verifier's census adds up — it emits `eq`
-/// once per GKR layer, twice per stacked column and once per sumcheck close,
-/// and only the first of those pays for the `1`.
+/// Operation rows for another [`emit_eq_eval`] once the program has interned one.
 pub const fn eq_eval_rows_again(n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -57,16 +47,8 @@ pub const fn eq_eval_rows_again(n: usize) -> usize {
 /// The `LFM_CONST` row holding `1`, paid once per program.
 const INTERNED_ONE: usize = 1;
 
-/// ★ `eq(r, x) = Π_i [ r_i·x_i + (1−r_i)(1−x_i) ]`, emitted.
-///
-/// The factor is written as `(1−r)(1−x) + r·x` rather than as the sum of two
-/// products, so the join is one `MulAdd` and a variable costs four rows instead
-/// of five. `MulAdd` is the same one row as `Mul` on `LFM_XALU`, which is what
-/// makes the shape free to choose.
-///
-/// Panics if the two points differ in length — the host returns an error there,
-/// but a straight-line program's lengths are emit-time constants, so a mismatch
-/// is a bug in the emitter rather than a condition to carry at runtime.
+/// Evaluate the equality polynomial. Form each factor with one `MulAdd` and multiply the factors
+/// together.
 pub fn emit_eq_eval(b: &mut LfmBuilder, r: &[Ext], x: &[Ext]) -> Ext {
     assert_eq!(
         r.len(),
@@ -110,48 +92,20 @@ pub const fn sumcheck_round_rows(degree: usize) -> usize {
     recover_g0 + triangle + newton_steps + nest
 }
 
-/// `LFM_CONST` rows a degree-`d` round interns, paid once per program however
-/// many rounds share the degree: the pair `(1/(j+1), −j/(j+1))` for each Newton
-/// step `u_1 .. u_{d−1}`.
-///
-/// ⛔⛔ **NEVER SUM THIS ACROSS ROUNDS OR LEGS**, and that is not a style note —
-/// it is the reason a program-level pool could not be formed from it for as long
-/// as this function was the only one here. Counts ADD where values MERGE: the
-/// builder interns on the canonical word, so a degree-13 round and a degree-3
-/// round in one program SHARE the steps `u_1, u_2`, and adding their counts
-/// charges those four words twice. There is no scalar that composes.
-///
-/// ⇒ The program-level answer is [`sumcheck_round_constants`] at the program's
-/// MAXIMUM degree — see that function for why the max alone is the whole pool.
-/// This form remains correct for exactly one thing: what ONE round of this
-/// degree would intern in a program containing nothing else.
+/// Count constants for one degree only. Programs pool values, so use [`sumcheck_round_constants`]
+/// at the largest degree instead of adding counts across rounds.
 pub const fn sumcheck_round_consts(degree: usize) -> usize {
     2 * (clamp_degree(degree) - 1)
 }
 
-/// ★★ THE NEWTON PAIRS A DEGREE-`d` ROUND INTERNS, BY VALUE — and, at a
-/// program's maximum degree, THE WHOLE PROGRAM'S NEWTON POOL.
-///
-/// ★ **THE NESTING LAW, which is what makes one call enough.** Step `j` interns
-/// `(1/(j+1), −j/(j+1))` and a degree-`d` round runs steps `u_1 .. u_{d−1}`, so
-/// the set for `d` is a SUBSET of the set for any larger degree. The union over
-/// every round of every leg is therefore exactly the set for the largest degree
-/// among them, and no summation is involved anywhere:
+/// Return distinct Newton pairs for steps `1..d`. Lower degrees use a prefix, so one call at the
+/// maximum degree gives the program-wide set.
 ///
 /// ```text
 ///     pool(program) = sumcheck_round_constants(max over rounds of d)
 /// ```
 ///
-/// ⚠ **`≤ 2(d − 1)`, NOT `=`, AND THIS RETURNS A SET.** These are field
-/// elements: nothing forbids `1/(a+1) == −b/(b+1)` for some pair in Goldilocks,
-/// and a collision would make the true pool smaller than the count form says.
-/// So the words are deduplicated here and a caller compares SETS. The identity
-/// against [`sumcheck_round_consts`] is worth asserting precisely because it is
-/// a claim that can fail rather than a restatement.
-///
-/// ⚠ `u_0` is the challenge itself and interns nothing, which is why the range
-/// starts at 1 — a form that started at 0 would name `1/1` and `−0/1`, the
-/// already-interned `one` and `zero`, and over-count every program by two.
+/// Equal field values share a constant row. Step zero is the challenge itself and interns no pair.
 pub fn sumcheck_round_constants(degree: usize) -> Vec<LfmWord> {
     let d = clamp_degree(degree);
     let mut words: Vec<LfmWord> = Vec::new();
@@ -166,13 +120,8 @@ pub fn sumcheck_round_constants(degree: usize) -> Vec<LfmWord> {
     words
 }
 
-/// The two constants Newton step `j` interns: `(1/(j+1), −j/(j+1))`.
-///
-/// ★ **ONE DERIVATION, TWO CALLERS.** [`emit_newton_step`] interns exactly these
-/// and [`sumcheck_round_constants`] names exactly these, so the pool a program
-/// PAYS and the pool a form PREDICTS are the same expression rather than two
-/// that have to be kept in step. The gap this closes existed because the only
-/// form here returned a count, and a count cannot be compared against a value.
+/// Share this Newton pair derivation with [`emit_newton_step`] so the predicted constant pool
+/// matches emission.
 fn newton_step_constants(j: usize) -> [FEE; 2] {
     let inv = FE::from((j + 1) as u64)
         .inv()
@@ -194,42 +143,13 @@ const fn clamp_degree(degree: usize) -> usize {
     if degree == 0 { 1 } else { degree }
 }
 
-/// ★ One sumcheck round's claim recursion, as `sumcheck::verify_rounds`
-/// computes it (`crypto/multilinear/src/sumcheck.rs:357-397`).
-///
-/// The round polynomial travels as its evaluations at `1 .. d`; `g(0)` is not
-/// sent, because `g(0) + g(1)` is the claim carried in. So the nodes are
-/// `0 .. d` with values `[claim − e_0, e_0, …, e_{d−1}]`, and the new claim is
-/// that polynomial at the round's challenge.
-///
-/// ★ **Why Newton rather than Lagrange.** The nodes are `0 .. d`, equally
-/// spaced and known at emit time, so
+/// Recover `g(0)` from the incoming claim minus `g(1)`. Interpolate the round polynomial from that
+/// value and the supplied evaluations, then evaluate at the transcript's challenge for the next
+/// claim:
 ///
 /// ```text
 ///     g(r) = y_0 + u_0·(Δ¹ + u_1·(Δ² + u_2·(Δ³ + …))),   u_j = (r − j)/(j + 1)
 /// ```
-///
-/// with `Δ^k` the forward differences of the values. `u_0 = r`, and every other
-/// `u_j` is `r·(1/(j+1)) + (−j/(j+1))` — one `MulAdd` against two interned
-/// constants, not a subtract and a scale. The host's `interpolate`
-/// (`sumcheck.rs:71-92`) rebuilds Lagrange denominators and batch-inverts them
-/// every round; that is a host inefficiency this does not copy. Newton and
-/// Lagrange are the same polynomial through the same `d + 1` points, so the two
-/// agree identically — and unlike a barycentric form this never divides by
-/// `r − node`, so there is no special case when a challenge lands on one.
-///
-/// ⚠ **The challenge is an INPUT here: this leg neither absorbs nor draws.**
-/// What the transcript replay owes it, stated so the two cannot drift: absorb
-/// `e_0 … e_{d−1}` in that order, as field elements, then draw exactly one
-/// challenge. Until the replay supplies it, a caller's challenge is hinted, and
-/// a hinted challenge is a forgery by the arena rule (`builder.rs:617-620`:
-/// never derive challenges from arenas) — test-only, never a verifier.
-///
-/// The host's length check (`evaluations.len() == degree`) has no counterpart
-/// here and needs none: the emitter reads exactly `d` words at fixed offsets,
-/// so a proof carrying a different count has no way to be supplied. That is the
-/// `epoch_verify.rs:171-179` idiom — the absence of a second value, not an
-/// assert somebody could forget.
 pub fn emit_sumcheck_round(
     b: &mut LfmBuilder,
     claim: Ext,
@@ -496,23 +416,12 @@ pub fn emit_shift_eval(b: &mut LfmBuilder, x: &[Ext], y: &[Ext], k: usize) -> Ex
     }
 }
 
-/// INSTRUCTIONS [`emit_challenge_powers`] emits, once the program has interned
-/// its `1`: one multiply per power past the first.
-///
-/// ⚠ One FEWER than the host runs. `multilinear::challenge_powers`
-/// (`lib.rs:60-69`) multiplies once per element and throws the last product
-/// away, because it accumulates before returning the current power. The values
-/// are identical; only the dead row is missing.
+/// Count one multiply per power after the first. The host discards its last product.
 pub const fn challenge_powers_rows(count: usize) -> usize {
     count.saturating_sub(1)
 }
 
-/// ★ `[1, γ, γ², …]` — `multilinear::challenge_powers`, emitted.
-///
-/// The batching weights of every batched statement in the verifier: the three
-/// rules of the main sumcheck, the factor values of `claim_reduce`, and the
-/// stacked evaluation's columns. It starts at ONE and not at γ, which is what
-/// makes the first term of every batch free.
+/// Derive the verifier's batching weights as powers of the sampled challenge, starting from one.
 pub fn emit_challenge_powers(b: &mut LfmBuilder, gamma: Ext, count: usize) -> Vec<Ext> {
     let mut powers = Vec::with_capacity(count);
     let mut acc = b.ext_const(&FEE::one());

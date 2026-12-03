@@ -1,92 +1,20 @@
-//! The WHIR Fiat–Shamir transcript replayed inside the machine.
+//! Replay the WHIR Fiat–Shamir transcript inside the machine. The emitter tracks absorbs and output
+//! cursors so the program reproduces the host schedule.
 //!
-//! The mirror is `DefaultTranscript<E, RpxTranscriptHash>`
-//! (`crypto/crypto/src/fiat_shamir/default_transcript.rs`): a BUFFERING sponge
-//! — every absorb appends to a byte buffer, and a squeeze hashes the whole
-//! accumulated buffer with `rpx::sponge_leaf_bytes`, clears it, and re-absorbs
-//! the digest to advance the chain.
+//! RPX uses `DefaultTranscript<E, RpxTranscriptHash>`. Each squeeze hashes the buffer, clears it
+//! and reabsorbs the digest. Candidates are canonical felt lanes in order. Big-endian serialization
+//! and parsing cancel for runtime values on eight-byte boundaries. Pack constant runs in eight-byte
+//! groups with low-side zero padding. [`WhirTranscript::absorb_felts`] rejects a runtime value that
+//! would straddle groups; the statement provides alignment padding.
 //!
-//! Like [`super::transcript_replay`] this is an eDSL library rather than a chip:
-//! ordinary Rust tracking the transcript's state AT EMIT TIME and emitting the
-//! instructions that reproduce its VALUES at run time. Which squeeze a challenge
-//! comes from, where a refill lands, which absorb invalidates the output buffer
-//! — all decided by the emitter and baked into the program's shape.
+//! Poseidon1 follows `P1Transcript` through [`P1SpongeVar`]. `append_bytes` emits the call's length
+//! and its big-endian felt groups. Preserve each call boundary so roots, nonces and constants get
+//! their own length. Field elements enter as coordinates.
 //!
-//! # Why this replay is nearly free
-//!
-//! Three facts, each read off the host rather than assumed.
-//!
-//! 1. **The squeeze is not reversed and needs no rejection.**
-//!    `RpxTranscriptHash` sets `REVERSES_SQUEEZE = false` and
-//!    `CANDIDATES_PER_COORDINATE = Some(1)` (`transcript_hash.rs:169-180`): a
-//!    squeeze is four canonical felts and one candidate per coordinate is
-//!    structural, not probabilistic. The transcript never leaves the field.
-//!
-//! 2. **An absorbed value IS its felts.** The cubic extension streams 24 bytes
-//!    big-endian in coordinate order (`extensions_goldilocks.rs:566-572`), the
-//!    base field streams `canonical_u64().to_be_bytes()`, and
-//!    `sponge_leaf_bytes` reads 8-byte groups with `u64::from_be_bytes`
-//!    (`rpx/mod.rs:404`). So three felts per extension element and four per
-//!    32-byte commitment, with no byte work — provided a runtime value starts at
-//!    an offset that is a multiple of eight.
-//!
-//! 3. **The machine's leaf hash IS the host's sponge.**
-//!    `WrapHash::algebraic_leaf_hash` (`edsl.rs:676-708`) is `rpx::sponge_leaf`
-//!    structurally: rate-8 overwrite, `leaf_capacity` with the padding flag in
-//!    lane 0, only the capacity carried between blocks, the digest from the last
-//!    permutation, the same empty case. The replay needs no new hash operation.
-//!
-//! # Constants are free; runtime values must be aligned
-//!
-//! A run of constant bytes is packed into felts at emit time by exactly
-//! `sponge_leaf_bytes`' rule — 8-byte big-endian groups, the trailing partial
-//! group zero-extended on the LOW side — at any length. So the epoch statement's
-//! fixed part costs no rows and imposes no alignment.
-//!
-//! What needs alignment is the first RUNTIME value after such a run, which in
-//! the epoch statement is the roots. [`WhirTranscript::absorb_felts`] REFUSES an
-//! unaligned runtime absorb rather than emitting a byte shift: a value straddling
-//! two felts would have to be bit-decomposed, and a shape-dependent shift
-//! computed from three lengths is the bug class that is correct on a fixture and
-//! wrong on a block. The statement padding that makes the offset a multiple of
-//! eight is W1's, computed from the accumulated length.
-//!
-//! # The Poseidon1 arm
-//!
-//! A [`WrapHash::Poseidon1`] builder replays ZisK's field sponge instead
-//! ([`WhirTranscript::for_builder`]), the host's `P1Transcript`
-//! (`crypto/crypto/src/fiat_shamir/p1_transcript.rs`), through
-//! [`P1SpongeVar`]. That sponge has no byte buffer: every `append_bytes` is the
-//! LENGTH felt, then the bytes as 8-byte big-endian felts (the last zero-padded
-//! on the low side, `felts_from_bytes`), and every `append_field_element` its
-//! three coordinates. So the call boundaries are part of the stream, and the
-//! callers name what they absorb: [`WhirTranscript::absorb_digest`] and
-//! [`WhirTranscript::absorb_root_lanes`] are a 32-byte `append_bytes`,
-//! [`WhirTranscript::absorb_nonce`] an 8-byte one, and each
-//! [`WhirTranscript::absorb_const_bytes`] call is one `append_bytes` of its
-//! bytes. A candidate is one squeezed lane; `state()` is the sponge's digest
-//! after flushing a copy. The byte arm above is unchanged, call for call.
-//!
-//! # The BLAKE3 arm
-//!
-//! A [`WrapHash::Blake3`] builder replays `DefaultTranscript<_,
-//! Blake3StdTranscriptHash>`, the sponge of the 7-round BLAKE3 base
-//! (`multilinear::whir_hash::Blake3Whir`), through
-//! [`TranscriptReplay`]'s byte arm: a byte sponge again, but over `Blake3Std`
-//! and with the BYTE conventions this module's own sponge dropped. A squeeze is
-//! reversed (`REVERSES_SQUEEZE = true`), and a coordinate draws two candidates
-//! (`CANDIDATES_PER_COORDINATE = Some(2)`). Both are the build's
-//! `Blake3TranscriptHash`'s too, which differs from the standard one by its
-//! round count alone, and the default build runs seven, so the replay that
-//! already verifies the STARK wrap's BLAKE3 transcript IS this one.
-//!
-//! What crosses the seam: a felt is its eight big-endian bytes
-//! ([`super::transcript_replay::felt_be_halves`], one `BitDec` row), an
-//! extension element its three coordinates in order, a 32-byte digest its two
-//! words of `u32` lanes as they stand (the byte digest's lanes ARE its bytes,
-//! little-endian), and the nonce its eight big-endian bytes. There is no felt
-//! boundary to keep: the byte sponge has none, so a constant of any length may
-//! sit anywhere before a runtime value of whole `u32` halves.
+//! BLAKE3 follows `Blake3StdTranscriptHash` through [`TranscriptReplay`]. It reverses the squeeze
+//! and consumes two candidates per coordinate. Stream canonical field values and nonces big-endian,
+//! and stream byte digest lanes little-endian. The byte packer splices runtime halves at an
+//! unaligned cursor.
 
 use crate::tables::types::{FE, FEE};
 
@@ -167,11 +95,8 @@ impl WhirTranscript {
         }
     }
 
-    /// The transcript of a program built by `b`: [`Self::new`], or under a
-    /// [`WrapHash::Poseidon1`] builder the empty `P1Transcript` (`P1Whir`'s
-    /// `WhirHash::sponge()`, which absorbs no seed), or under a
-    /// [`WrapHash::Blake3`] builder the empty `DefaultTranscript<_,
-    /// Blake3StdTranscriptHash>` (`Blake3Whir`'s, `DefaultTranscript::new(&[])`).
+    /// Start the configured WHIR transcript. Poseidon1 and BLAKE3 start empty, matching their host
+    /// `WhirHash::sponge` implementations.
     pub fn for_builder(b: &mut LfmBuilder) -> Self {
         let mut t = Self::new();
         match b.wrap_hash() {
@@ -192,11 +117,8 @@ impl WhirTranscript {
         self.bytes.is_some()
     }
 
-    /// `append_bytes` of a PROGRAM CONSTANT: free, and unconstrained in length.
-    ///
-    /// Under Poseidon1 it is ONE `append_bytes` call: the length, then the
-    /// bytes' felts, all program constants. Under BLAKE3 the bytes join the
-    /// segment as they stand.
+    /// Append a constant byte run. Poseidon1 prefixes its length for this call, while BLAKE3
+    /// appends the raw bytes.
     pub fn absorb_const_bytes(&mut self, bytes: &[u8]) {
         if let Some(arm) = &mut self.p1 {
             arm.consts.push(FE::from(bytes.len() as u64));
@@ -211,14 +133,9 @@ impl WhirTranscript {
         self.invalidate();
     }
 
-    /// `append_bytes` / `append_field_element` of RUNTIME felts.
-    ///
-    /// Panics when the constant run before it does not end on a felt boundary:
-    /// see the module header. Under Poseidon1 these are field-element lanes
-    /// with no length: a byte string goes through the named absorbs below.
-    /// Under BLAKE3 each felt is its eight big-endian bytes, so felts absorbed
-    /// one by one and an extension element's coordinates absorbed at once are
-    /// the same stream.
+    /// Absorb runtime felts. RPX requires the preceding constants to end at a felt boundary.
+    /// Poseidon1 absorbs field lanes without a length; BLAKE3 streams eight big-endian bytes per
+    /// felt.
     pub fn absorb_felts(&mut self, b: &mut LfmBuilder, felts: &[Felt]) {
         if let Some(arm) = &mut self.p1 {
             let sponge = arm.ready(b);
@@ -274,11 +191,8 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, std::slice::from_ref(lanes));
     }
 
-    /// `append_bytes(root, 32)` of a root already unpacked, one `[Felt; 4]` a
-    /// digest cell: one under the felt sponges, whose 32 bytes are the four
-    /// canonical felts big-endian; two under BLAKE3, whose 32 bytes are the
-    /// eight `u32` lanes little-endian, so they enter the segment as they
-    /// stand.
+    /// Absorb one 32-byte root. Felt hashes use four big-endian felts and BLAKE3 uses eight
+    /// little-endian halves.
     pub fn absorb_digest_lanes(&mut self, b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
         if let Some(t) = &mut self.bytes {
             assert_eq!(
@@ -320,16 +234,9 @@ impl WhirTranscript {
         self.absorb_felts(b, felts);
     }
 
-    /// `DefaultTranscript::sample()` — hash the accumulated buffer, clear it,
-    /// re-absorb the digest, and refill the output buffer.
-    ///
-    /// ⚠ The re-absorb is the chain advance, and it is what makes consecutive
-    /// draws differ. Dropping it leaves every draw after the first identical,
-    /// which a single pinned value cannot see.
-    ///
-    /// The felt sponges' primitive: a BLAKE3 squeeze is 32 uniform bytes, not
-    /// four felts, and its draws go through [`Self::sample_ext`] and
-    /// [`Self::sample_u64_pow2`].
+    /// Hash, clear and reabsorb the digest to refill. Keep the reabsorption: without it successive
+    /// draws can repeat, even if the first pinned value matches. BLAKE3 draws use
+    /// [`Self::sample_ext`] and [`Self::sample_u64_pow2`].
     pub fn squeeze(&mut self, b: &mut LfmBuilder) -> [Felt; CANDIDATES_PER_SQUEEZE] {
         assert!(
             self.bytes.is_none(),
@@ -372,18 +279,9 @@ impl WhirTranscript {
         lane
     }
 
-    /// `sample_field_element` on the cubic extension: three candidates, no
-    /// rejection.
-    ///
-    /// Every candidate is a canonical felt of an RPX squeeze, so
-    /// `candidate_in_range` holds by construction and the host's single-draw
-    /// schedule (`CANDIDATES_PER_COORDINATE = Some(1)`) has no rejected branch
-    /// to emit.
-    ///
-    /// Under BLAKE3 a coordinate draws TWO 64-bit candidates and keeps the
-    /// first below `p` ([`TranscriptReplay::sample_felt`]): the program is
-    /// unprovable only when both miss, ≈ 2⁻⁶⁴ a coordinate, and then the host
-    /// draws again where the machine has no execution (completeness only).
+    /// Draw three coordinates. Felt sponge lanes are already canonical. BLAKE3 consumes two
+    /// candidates per coordinate, and [`TranscriptReplay::sample_felt`] rejects only if both miss,
+    /// where the host would draw again.
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
         if let Some(t) = &mut self.bytes {
             return t.sample_ext(b);
@@ -394,16 +292,8 @@ impl WhirTranscript {
         b.pack_ext(a0, a1, a2)
     }
 
-    /// `sample_u64(2^nbits)`, as the BITS the Merkle walk consumes.
-    ///
-    /// The bound is always a power of two here — `domain.size() >> k` — so
-    /// `threshold = (-2^k) mod 2^k = 0` and no candidate is ever rejected: the
-    /// schedule is fixed and there is no branch to emit. The answer is
-    /// `candidate mod 2^nbits`, the low `nbits` bits, which is one `BitDec` row
-    /// and needs no recomposition because its consumer wants bits.
-    ///
-    /// Under BLAKE3 the candidate is a 64-bit integer, and the answer is the
-    /// low `nbits ≤ 32` bits of its low `u32` half.
+    /// Sample the low `nbits` for the Merkle walk. The power-of-two bound gives threshold zero. On
+    /// BLAKE3 the requested bits are in the low `u32` half.
     pub fn sample_u64_pow2(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
         if let Some(t) = &mut self.bytes {
             return t.sample_u64_pow2(b, nbits);
@@ -412,16 +302,9 @@ impl WhirTranscript {
         b.bit_dec(candidate, nbits)
     }
 
-    /// `state()` — the digest of everything absorbed so far, WITHOUT advancing
-    /// the chain: production finalizes a clone, with no reset and no re-absorb
-    /// (`default_transcript.rs:236-239`). Only grinding needs it.
-    ///
-    /// Neither the buffer nor the output position moves, so a later squeeze
-    /// hashes the same bytes again. The packing is therefore emitted twice,
-    /// which is redundant work and never a different value.
-    ///
-    /// One cell: the felt sponges' digest. A BLAKE3 state is two words, and
-    /// [`Self::state_digest`] returns it.
+    /// Observe the state for grinding without advancing the transcript. A subsequent squeeze still
+    /// hashes the same buffer plus new absorbs. Use [`Self::state_digest`] for the two-word BLAKE3
+    /// digest.
     pub fn state(&mut self, b: &mut LfmBuilder) -> Cell {
         assert!(
             self.bytes.is_none(),
@@ -464,11 +347,8 @@ impl WhirTranscript {
         self.out_pos
     }
 
-    /// Felts currently in the sponge's stream: what has been absorbed so far,
-    /// then the trailing constant run packed by `sponge_leaf_bytes`' rule —
-    /// pending constants come AFTER the felts, never before. Does not mutate, so
-    /// `state` can call it without disturbing a partial constant group that a
-    /// later absorb will continue.
+    /// Read buffered felts followed by the pending constants packed as in `sponge_leaf_bytes`.
+    /// Preserve the pending run so later absorbs can extend a partial group.
     fn felts_now(&self, b: &mut LfmBuilder) -> Vec<Felt> {
         let mut felts = self.buf.clone();
         felts.extend(pack_const_bytes(b, &self.pending));
@@ -493,11 +373,8 @@ impl WhirTranscript {
     }
 }
 
-/// Machine `u32` halves into the BLAKE3 segment: as they stand when the
-/// segment is on a 4-byte boundary (no row), spliced byte-wise by the packer
-/// when a constant run before them left it off one
-/// (`TranscriptReplay::append_halves_misaligned`). Either way the bytes are the
-/// host's: the byte sponge has no boundary of its own.
+/// Append BLAKE3 halves directly when aligned. The byte packer splices them when a constant run
+/// leaves the cursor unaligned.
 fn append_runtime_halves(t: &mut TranscriptReplay, halves: &[Felt]) {
     if t.segment_len().is_multiple_of(4) {
         t.append_halves(halves);
@@ -530,12 +407,8 @@ fn const_byte_felts(bytes: &[u8]) -> Vec<FE> {
         .collect()
 }
 
-/// INSTRUCTIONS a squeeze emits over `felts` buffered felts.
-///
-/// `ceil(felts/4)` `Pack` rows to build the sponge's words, `ceil(felts/8)`
-/// permutations (a block is two words), and one `Unpack` to read the digest's
-/// four lanes. An empty buffer never permutes — `sponge_leaf_bytes` returns the
-/// zero digest — so only the `Unpack` remains.
+/// Count `ceil(felts/4)` packs, `ceil(felts/8)` permutations and one unpack. The empty buffer's
+/// zero digest needs only the unpack.
 pub const fn squeeze_rows(felts: usize) -> usize {
     felts.div_ceil(4) + felts.div_ceil(8) + 1
 }
@@ -546,13 +419,8 @@ pub const fn state_rows(felts: usize) -> usize {
     felts.div_ceil(4) + felts.div_ceil(8)
 }
 
-/// PERMUTATIONS a transcript hash over `felts` buffered felts costs, whether it
-/// is a squeeze or a `state()`: one per rate-8 block, and NONE for an empty
-/// buffer, which returns the zero digest without permuting
-/// (`edsl.rs:694-697`).
-///
-/// The rate is [`super::whir_open::RATE_FELTS`] rather than a literal, because
-/// it is the same sponge the leaves are hashed with.
+/// Count one permutation per rate block via [`super::whir_open::RATE_FELTS`]. The empty hash
+/// returns zero.
 pub const fn sponge_perms(felts: usize) -> usize {
     felts.div_ceil(super::whir_open::RATE_FELTS)
 }
@@ -576,13 +444,8 @@ pub const fn sample_u64_rows() -> usize {
 /// Felts a squeeze's digest occupies when it is re-absorbed: 32 bytes.
 pub const DIGEST_FELTS: usize = 4;
 
-/// The transcript state a chain is ENTERED with.
-///
-/// The schedule below is a function of the round structure and of this, and of
-/// nothing else. A standalone chain enters [`SpongeEntry::fresh`]; a chain
-/// inside an assembled verifier enters whatever the statement and the tables
-/// before it left behind, which is why this is a parameter rather than an
-/// assumption.
+/// Start the cost schedule from the caller's transcript state. A nested verifier inherits the
+/// statement and earlier tables' absorbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpongeEntry {
     /// Felts the sponge is holding but has not hashed.
@@ -664,11 +527,8 @@ impl SpongeEntry {
     }
 }
 
-/// One hash the transcript performs, and how many felts it hashes.
-///
-/// Told apart because they cost differently and because a `state()` does NOT
-/// advance the chain: the buffer it hashed is still there for the next squeeze
-/// to hash again.
+/// Distinguish state observations from squeezes. A state observation leaves the buffer for the next
+/// squeeze to hash again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpongeHash {
     /// `sample()`: hash the buffer, hand out four candidates, re-absorb the
@@ -917,30 +777,9 @@ pub fn ext_from_lanes(a0: FE, a1: FE, a2: FE) -> FEE {
     FEE::new([a0, a1, a2])
 }
 
-/// ★ `whir_chain::check_grind` (`crypto/multilinear/src/whir_chain.rs:125-139`),
-/// emitted — and it is a REUSE, not a port.
-///
-/// The check is
-/// `is_valid_nonce::<GrindingDigest<H>>(&transcript.state(), nonce, bits)`, and
-/// `GrindingDigest<H>` is the TRANSCRIPT's digest (`whir_hash.rs:54`), which on
-/// this arm is `Rpx256Digest` — the same leaf-domain sponge the replay above
-/// uses. So `H(H(PREFIX ‖ seed ‖ factor) ‖ nonce_be)` is exactly what
-/// [`super::epoch::emit_grinding_check`]'s algebraic arm already computes: both
-/// preimages are already felts (41 bytes is six big-endian groups, 40 is five),
-/// the inner digest cell IS the outer preimage's first rate cell so nothing
-/// repacks it, and the range check is one `BitDec` whose top `bits` bits are
-/// asserted zero. ⚠ My own sizing note called this "a port, not a reuse"; that
-/// was wrong, and reusing it is also what keeps ONE definition of the lane
-/// placement rather than two.
-///
-/// `bits == 0` returns immediately, as the host does — with NO state read and
-/// NO nonce absorb. Both are observable: a state read is counted separately
-/// from a squeeze, and an absorb would move every later challenge.
-///
-/// ⚠ A nonce at or above `p` reduces, on both sides: the host's sponge reads the
-/// eight big-endian bytes through `Fp::from(u64)` exactly as the machine holds
-/// the felt. It is a completeness restriction, not a disagreement — and search
-/// returns small nonces, so it is unreachable in practice.
+/// Reuse [`super::epoch::emit_grinding_check`] for RPX's transcript digest. The host hashes
+/// `PREFIX ‖ seed ‖ factor` and then `inner ‖ nonce_be`. The inner digest is already the outer
+/// input's first rate cell. Check the top `bits` bits of the canonical first outer lane.
 pub fn emit_grind_check(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,
@@ -956,18 +795,8 @@ pub fn emit_grind_check(
     transcript.absorb_nonce(b, nonce);
 }
 
-/// INSTRUCTIONS [`emit_grind_check`] emits beyond the transcript state's own
-/// hash, which costs [`state_rows`] of whatever the buffer holds.
-///
-/// One `Unpack` of the seed; two `Pack`s and one permutation for the inner
-/// hash; one `Pack` and one permutation for the outer hash; one `Unpack` of the
-/// result; and the range check, one `BitDec` plus two rows per asserted zero
-/// bit. The nonce absorb is free — it is already a felt. So `8 + 2·bits`.
-///
-/// ★ The inner digest is NEVER unpacked, and that is the shape's one real
-/// saving: it IS the outer preimage's first rate cell, so nothing repacks it
-/// (`epoch.rs:624-626`). An earlier version of this form charged an `Unpack`
-/// for it, and F1 said so.
+/// Beyond the state hash, grinding costs `8 + 2·bits` instructions. The inner digest is reused as a
+/// cell without unpacking it.
 pub const fn grind_check_rows(bits: usize) -> usize {
     if bits == 0 {
         return 0;
@@ -980,21 +809,8 @@ pub const fn grind_check_rows(bits: usize) -> usize {
     seed_unpack + inner + outer + digest_unpack + range
 }
 
-/// `LFM_CONST` rows the grind interns BEYOND the capacity words of its two
-/// hashes (which are `leaf_capacity(6)` for the 41-byte inner preimage and
-/// `leaf_capacity(5)` for the 40-byte outer one, and are shared with any other
-/// hash of those widths): the PREFIX felt and the factor felt.
-///
-/// ⛔⛔ **NEVER SUM THIS ACROSS GRINDS, AND NEVER USE IT FOR A POOL.** It is a
-/// COUNT, and counts ADD where values MERGE: nineteen grinds at one width share
-/// all four words and pay for them once. Worse, the factor felt is keyed on the
-/// BIT COUNT, so two widths intern five words and not eight — an arithmetic no
-/// scalar can express.
-///
-/// ⇒ The values form is the words themselves, and the program-level answer is
-/// their union over the distinct bit counts. This
-/// function stays correct for exactly one thing: what ONE grind of a width no
-/// other leg shares would intern.
+/// Count the prefix and factor constants for one grind. For a program pool, union the values across
+/// distinct bit counts. Repeated grinds share these and their capacity words.
 pub const fn grind_check_const_felts() -> usize {
     2
 }
