@@ -1811,6 +1811,23 @@ pub fn top_claims(plan: &WhirBlockPlan, words: &[(u32, LfmWord)]) -> bool {
             .all(|(i, v)| words[layout.out_half(i)].1 == base_word(*v))
 }
 
+/// The final proof's public statement with placeholders for its state. The
+/// block id and output follow the same derivation as `top_claims`, and the
+/// caller supplies the instruction-column digests computed from its points.
+pub(crate) fn tight_public_words(
+    plan: &WhirBlockPlan,
+    digests: &[LfmWord],
+) -> (Vec<LfmWord>, std::ops::Range<usize>) {
+    let layout = plan.top_layout();
+    let mut words = Vec::with_capacity(layout.total() + digests.len());
+    words.extend(id_words(plan.id()));
+    let state = layout.state(0)..layout.state(layout.state_words);
+    words.resize(state.end, base_word(FE::zero()));
+    words.extend(out_halves(&plan.public_output).into_iter().map(base_word));
+    words.extend_from_slice(digests);
+    (words, state)
+}
+
 /// The levels verifier's presets: [`BlockFormat::pinned_with`] `group`
 /// with the named choices set (the GKR packing through
 /// [`BlockFormat::with_pack`], the memory format through

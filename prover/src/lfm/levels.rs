@@ -41,7 +41,7 @@
 
 use super::LfmWord;
 use super::compiler::LfmProgram;
-use super::last_level::LastLevel;
+use super::last_level::{LastLevel, MiddleLevel, ProofCompression};
 use super::merkle_cap::CapMux;
 use super::verify_stamps::{self, Lap};
 use super::whir_block::{WhirBlockPlan, block_leaf_arena, top_claims};
@@ -317,15 +317,16 @@ pub(crate) fn prepare_as_level_bound(
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_format(last)?;
     let format_at = |is_last: bool| {
+        let mut levers = levers_bound(last, bound.is_some(), index, is_last);
         let rate = if is_last && last.rate != LEVEL_RATE {
             last.rate
+        } else if !is_last && index == 2 && last.middle != MiddleLevel::Ordinary {
+            levers.shrink = (last.middle == MiddleLevel::FourShrinkTwo).then_some(2);
+            WlfmRate::FourRound
         } else {
             level_rate()
         };
-        (
-            rate,
-            levers_bound(last, bound.is_some(), index, is_last),
-        )
+        (rate, levers)
     };
     let (rate, levers) = format_at(known_last(stop, index));
     let pre = prepare(rate, levers)?;
@@ -3562,6 +3563,50 @@ pub fn verify_blake3_block_levels_file_as(
     }
 }
 
+/// Verify a version-5 file under the profile named by its header.
+pub fn verify_blake3_block_compression(
+    elf: &[u8],
+    statement: crate::block_whir::BlockStatement<'_>,
+    file: &[u8],
+    compression: ProofCompression,
+) -> Result<(), String> {
+    use super::last_level::{
+        LAST_FILE_VERSION_COMPRESSION, compression_file_parts, take_group_point_sets,
+    };
+
+    check_default_block_words()?;
+    check_process_format(DEFAULT_BLOCK_LAST)?;
+    let mut lap = Lap::start();
+    let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
+    let (sets, body) = take_group_point_sets(body, 1, MAX_LEVELS - 1)?;
+    lap.stamp("decode group points");
+    let points: Vec<_> = sets.iter().map(Vec::as_slice).collect();
+    let format = blake3_block_format()?;
+    let last = compression.last();
+    check_last_level_format(last)?;
+    refuse_a_panic(|| {
+        let plan = verifier_level_plan(
+            elf,
+            &format,
+            statement,
+            CapMux::Packed,
+        )?;
+        stamp_plan(lap.take());
+        let verdict = verify_levels_with_points(
+            &plan,
+            compression.stop(),
+            last,
+            LastProof::Tight(body),
+            &points,
+            true,
+        );
+        lap.take();
+        drop(plan);
+        lap.stamp("free plan");
+        verdict
+    })
+}
+
 /// The default block's last-level file for `run`, as `prove-block` writes it:
 /// in the default block's binding's version ([`DEFAULT_BLOCK_BINDING`],
 /// [`block_last_level_file`]).
@@ -4119,40 +4164,74 @@ pub(crate) fn verify_levels_with_digests(
     last: &WlfmProof,
     points: &[&[Vec<crate::tables::types::FEE>]],
 ) -> Result<(), String> {
-    check_binding(Level1Binding::Evaluated, family, stop)?;
+    verify_levels_with_points(
+        plan,
+        stop,
+        last_level,
+        LastProof::Legacy(last),
+        points,
+        false,
+    )
+}
+
+enum LastProof<'a> {
+    Legacy(&'a WlfmProof),
+    Tight(&'a [u8]),
+}
+
+fn verify_levels_with_points(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    last: LastProof<'_>,
+    points: &[&[Vec<crate::tables::types::FEE>]],
+    grouped: bool,
+) -> Result<(), String> {
+    check_binding(Level1Binding::Evaluated, stop)?;
     let top = plan.top_layout().total();
     let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
-    if !(1..MAX_LEVELS).contains(&points.len())
-        || last.public_words.len() != top + digest_words * points.len()
+    if !(1..MAX_LEVELS).contains(&points.len()) {
+        return Err("invalid digested level count".into());
+    }
+    if let LastProof::Legacy(proof) = last
+        && proof.public_words.len() != top + digest_words * points.len()
     {
         return Err(format!(
             "the last level publishes {} words; with level 1 bound by evaluation it publishes the block's {top} and the columns digests' {}",
-            last.public_words.len(),
+            proof.public_words.len(),
             digest_words * points.len()
         ));
     }
-    let published = |index: usize| {
+    let published = |proof: &WlfmProof, index: usize| {
         let from = top + digest_words * (index - 1);
-        last.public_words[from..from + digest_words]
+        proof.public_words[from..from + digest_words]
             .iter()
             .map(|(_, w)| *w)
             .collect::<Vec<_>>()
     };
+    let mut digests = Vec::with_capacity(points.len() * digest_words);
     let mut lap = Lap::start();
-    let (level1, tables, values) =
-        level1_in_pieces(plan, stop, last_level, points[0], &mut lap)?;
+    let ((level1, tables, values), level1_points) =
+        level1_with_points(plan, stop, last_level, points[0], grouped, &mut lap)?;
     #[cfg(test)]
     let skip = test_hooks::get().skip_digested_check;
     #[cfg(not(test))]
     let skip = false;
-    if !skip {
-        super::wlfm::compare_digested(
+    match last {
+        LastProof::Legacy(proof) if !skip => super::wlfm::compare_digested(
             &level1.artifacts,
             &tables,
-            points[0],
+            &level1_points,
             &values,
-            &published(1),
-        )?;
+            &published(proof, 1),
+        )?,
+        LastProof::Tight(_) => digests.extend(super::wlfm::digest_of_values(
+            &level1.artifacts,
+            &tables,
+            &level1_points,
+            &values,
+        )?),
+        LastProof::Legacy(_) => {}
     }
     lap.stamp("level 1 digested check");
     let mut child = child_of_build(plan, &level1, 1);
@@ -4183,6 +4262,16 @@ pub(crate) fn verify_levels_with_digests(
                     points.len()
                 ));
             }
+            let decoded;
+            let last = match last {
+                LastProof::Legacy(proof) => proof,
+                LastProof::Tight(body) => {
+                    let shape = super::wire::TightShape::of(&build.artifacts)?;
+                    let (words, state) = super::whir_block::tight_public_words(plan, &digests);
+                    decoded = super::wire::decode_tight(body, &shape, words, state)?;
+                    &decoded
+                }
+            };
             verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
                 format!(
                     "the last level does not verify (this verifier checks the last level's format: \
@@ -4201,8 +4290,16 @@ pub(crate) fn verify_levels_with_digests(
         let at = points
             .get(index - 1)
             .ok_or_else(|| format!("the file carries no points for digested level {index}"))?;
-        super::wlfm::check_digested(&build.artifacts, at, &published(index))
-            .map_err(|e| format!("level {index} digested check: {e}"))?;
+        let at = points_for_tables(&build.artifacts, at, grouped)?;
+        match last {
+            LastProof::Legacy(proof) => {
+                super::wlfm::check_digested(&build.artifacts, &at, &published(proof, index))
+                    .map_err(|e| format!("level {index} digested check: {e}"))?
+            }
+            LastProof::Tight(_) => {
+                digests.extend(super::wlfm::derive_digest_words(&build.artifacts, &at)?)
+            }
+        }
         lap.stamp(&format!("level {index} digested check"));
         child = child_of_build(plan, &build, index);
     }
@@ -4245,6 +4342,7 @@ const PIECES_WAITING: usize = 2;
 /// Returns level 1's shape-only build, its tables with instruction columns
 /// and each one's column values at its point, in table order. Every refusal
 /// is an error.
+#[cfg(test)]
 pub(crate) fn level1_in_pieces(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -4252,6 +4350,33 @@ pub(crate) fn level1_in_pieces(
     points: &[Vec<crate::tables::types::FEE>],
     lap: &mut Lap,
 ) -> Result<Level1Pieces, String> {
+    level1_with_points(plan, stop, last_level, points, false, lap).map(|(pieces, _)| pieces)
+}
+
+type PointsForTables<'a> = std::borrow::Cow<'a, [Vec<crate::tables::types::FEE>]>;
+
+fn points_for_tables<'a>(
+    artifacts: &super::wlfm::WlfmArtifacts,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+) -> Result<PointsForTables<'a>, String> {
+    if grouped {
+        Ok(std::borrow::Cow::Owned(super::wlfm::expand_group_points(
+            artifacts, points,
+        )?))
+    } else {
+        Ok(std::borrow::Cow::Borrowed(points))
+    }
+}
+
+fn level1_with_points<'a>(
+    plan: &WhirBlockPlan,
+    stop: LevelStop,
+    last_level: LastLevel,
+    points: &'a [Vec<crate::tables::types::FEE>],
+    grouped: bool,
+    lap: &mut Lap,
+) -> Result<(Level1Pieces, PointsForTables<'a>), String> {
     use super::pieces::{Joiner, LevelFrame, consume, plan_pieces};
     #[cfg(test)]
     let fault = test_hooks::get().pieces;
@@ -4294,11 +4419,12 @@ pub(crate) fn level1_in_pieces(
         last_level,
         bound_of(Level1Binding::Evaluated, plan),
     )?;
-    let tables = super::wlfm::check_digested_points(&build.artifacts, points)?;
+    let points = points_for_tables(&build.artifacts, points, grouped)?;
+    let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
     let frame = LevelFrame::new(
         super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log()).0,
         &build.artifacts.counts,
-        points,
+        &points,
         pieces.totals,
         pieces.hash16,
         b3_lean,
@@ -4525,7 +4651,7 @@ pub(crate) fn level1_in_pieces(
     }
     let values = tables.iter().map(|&(t, _, _)| sums[t].clone()).collect();
     lap.stamp("level 1 join");
-    Ok((build, tables, values))
+    Ok(((build, tables, values), points))
 }
 
 // ============================ the block's driver ===========================
@@ -4829,6 +4955,50 @@ pub fn prove_blake3_block_levels_as(
         true,
         true,
         binding,
+    )
+}
+
+/// Prove a block under a fixed compression profile. The streaming choice
+/// changes when the wrap executes and leaves its proof format unchanged.
+pub fn prove_blake3_block_compression(
+    elf: &[u8],
+    input: &[u8],
+    compression: ProofCompression,
+    stream_wrap: bool,
+) -> Result<LevelsRun, String> {
+    #[cfg(test)]
+    if std::env::var_os(DEFAULT_BLOCK_CHILD_ENV).is_none() {
+        return Err(format!(
+            "block compression proving requires a test subprocess with {DEFAULT_BLOCK_CHILD_ENV}"
+        ));
+    }
+    check_default_block_words()?;
+    let format = blake3_block_format()?;
+    check_process_format(DEFAULT_BLOCK_LAST)?;
+    if knob_word(
+        super::merkle_cap::CAP_MUX_ENV,
+        super::merkle_cap::cap_mux_setting,
+    )? != CapMux::Packed
+    {
+        return Err("block compression requires the packed cap check".into());
+    }
+    if !super::whir_block::share_inverse() {
+        return Err("block compression requires LFM_WHIR_SHARE_INVERSE=1".into());
+    }
+    ZfFormat::install(format.zf)?;
+    prove_block_levels_format(
+        elf,
+        input,
+        &super::proof::block_base_options_under(&format.zf),
+        &format,
+        &crate::block_whir::BlockOptions::production(),
+        compression.stop(),
+        true,
+        true,
+        Level1Binding::Evaluated,
+        false,
+        compression.last(),
+        stream_wrap,
     )
 }
 
@@ -6121,7 +6291,8 @@ pub(super) fn prove_block_levels_format(
                     let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
                     let filled =
                         super::wlfm::execute_and_fill_unmerged(&program, &[arena], hasher)?;
-                    (filled, now(), 0.0)
+                    let (_, fill) = filled.execute_and_fill_secs();
+                    (filled, now() - fill, fill)
                 }
             };
             let mut program = program;

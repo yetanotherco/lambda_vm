@@ -126,12 +126,12 @@ For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
 checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
-proof format.
+proof format. Each compression level has fixed recursion parameters at the 128-bit production target.
 
 `prove-block` does not verify the file it writes; run `verify-block` on it.
 
 ```sh
-cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--digest]
+cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--compression 1|2|3|4] [--time] [--digest]
 ```
 
 | Flag | Description |
@@ -140,7 +140,19 @@ cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--time] [--dig
 | `-o, --output <FILE>` | Output path for the block proof. Required. |
 | `--time` | Print the proving time from the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. It includes the process's first lock of the pinned-memory pool, which the base takes at its entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED` line on stderr gives them), and leaves out reading the files and writing the proof, so it is not the process's wall time. |
 | `--digest` | Print the BLAKE3 digest of the last level's file. |
+| `--compression <1\|2\|3\|4>` | Select a fixed compression level. The flag overrides `LAMBDA_VM_COMPRESSION`. |
 | `--pipeline levels` | Explicit spelling for the default. |
+
+Compression level 1 uses two recursion levels and the file grows with the block.
+Levels 2–4 stop when the final recursion program fits one group of at most two
+stacked polynomials. Usually this takes three recursion levels. Larger inputs
+can add an ordinary level. The wrap uses blowup 4, 8 or 16 (levels 2, 3 and 4
+respectively) and produces near-constant file sizes. Run `cli prove-block --help`
+for representative file sizes and times.
+
+The levels files use a flat statement and a tight version-5 proof encoding.
+The verifier reads the compression level from the file header. The
+environment only selects a level when proving.
 
 stdout carries the public output and the requested numbers; the run's progress lines go to stderr.
 
@@ -173,7 +185,7 @@ name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 ### Verify a block
 
 ```sh
-cli verify-block <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--time]
+cli verify-block <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
 ```
 
 The ELF is the trusted ethrex guest built from this tree
@@ -194,19 +206,14 @@ cd tooling/ethrex-tests && cargo run --release --example chain_config_hash -- <g
 
 The verifier prints `Chain configuration hash: 0x…` and then `Output: …`.
 
-It derives both recursion programs from the trusted ELF and the claimed block
-statement under the CLI's fixed BLAKE3 format. It evaluates the first level's
-instruction columns at the file's points and compares them with the digest the
-last proof publishes (no commitment is recomputed), verifies the last proof
-against the derived second program, checks the statement's claim, and prints
-the public output. The comparison runs first, so a file whose statement is not
-the one proved is refused there, as a columns digest that differs. The default
-verifier reads last-level version 4 and refuses older versions by name before
-derivation. Version 1 predates binding the first level by evaluation. Version 2
-predates folding the lean BLAKE3 tables' tails into one chunk. Version 3 used
-32-bit decompositions for the challenge sampler's range test. `--time` prints
-one `VERIFY STEP:` line a step. Returns exit code `0` on success and `1` on failure.
-Proofs from the removed tree pipeline must be reproved to use this verifier.
+The verifier derives the recursion programs from the trusted ELF and the claimed
+block statement. It evaluates the instruction columns of each ordinary level
+at the group's point and compares the resulting digest with the one the final
+proof publishes. It then verifies the final proof and checks the statement's
+claim. An optional `--compression` requires the file to declare that level.
+Unknown levels and older formats are refused before decoding the proof.
+`--time` prints one `VERIFY STEP:` line per step. The command exits 0 on success
+and 1 on failure.
 
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a
 large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the

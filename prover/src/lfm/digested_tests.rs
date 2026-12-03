@@ -875,6 +875,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     let body = |name: &str| -> String {
         let at = src
             .find(&format!("fn {name}("))
+            .or_else(|| src.find(&format!("fn {name}<")))
             .unwrap_or_else(|| panic!("levels.rs defines {name}"));
         let rest = &src[at..];
         let end = rest.find("\n}\n").expect("a body's end");
@@ -918,31 +919,31 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "verify_levels_digested(&plan, stop, last_level, last, points)",
         ),
         (
-            "verify_levels_with_digests",
-            "level1_in_pieces(plan, stop, last_level, points[0], &mut lap)?;",
+            "verify_levels_with_points",
+            "level1_with_points(plan, stop, last_level, points[0], grouped, &mut lap)?;",
         ),
         (
-            "level1_in_pieces",
+            "level1_with_points",
             "bound_of(Level1Binding::Evaluated, plan)",
         ),
         (
-            "level1_in_pieces",
-            "super::wlfm::check_digested_points(&build.artifacts, points)?;",
+            "level1_with_points",
+            "super::wlfm::check_digested_points(&build.artifacts, &points)?;",
         ),
         (
-            "verify_levels_with_digests",
-            "&level1.artifacts, &tables, points[0], &values, &published(1)",
+            "verify_levels_with_points",
+            "&level1.artifacts, &tables, &level1_points, &values, &published(proof, 1)",
         ),
         (
-            "verify_levels_with_digests",
+            "verify_levels_with_points",
             "verify_wlfm(&build.artifacts, last, &last.public_words)",
         ),
         (
-            "verify_levels_with_digests",
+            "verify_levels_with_points",
             "top_claims(plan, &last.public_words[..top])",
         ),
         (
-            "verify_levels_with_digests",
+            "verify_levels_with_points",
             "#[cfg(not(test))] let skip = false;",
         ),
         // The bound entry is the levels driver with the greedy lean tail off;
@@ -987,7 +988,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "wlfm_leg.rs holds `{line}` once"
         );
     }
-    let digested = body("verify_levels_with_digests");
+    let digested = body("verify_levels_with_points");
     let check = digested.find("compare_digested(").expect("the check");
     let level2 = digested.find("levels_leg_program(").expect("level 2");
     assert!(
@@ -997,7 +998,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     // Level 1 is derived in pieces: the verifier's path holds neither the
     // whole program nor its columns, and checks the file's points before it
     // folds anything.
-    let pieces = body("level1_in_pieces");
+    let pieces = body("level1_with_points");
     for whole in [
         "closed_block_program(",
         "check_digested(",
@@ -1087,7 +1088,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
     // split, as `compile` reads it for the whole program; the public entries
     // refuse a process whose split word is set (`check_process_format`).
     assert_eq!(
-        body("level1_in_pieces")
+        body("level1_with_points")
             .matches("super::chunking::HashChunking::for_process(")
             .count(),
         1,
@@ -1119,7 +1120,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         "verify_blake3_block_levels_file_as",
         "verify_block_levels_pinned_digested",
         "verify_levels_digested",
-        "level1_in_pieces",
+        "level1_with_points",
         "build_level_shape",
         "derive_levels_bound",
         "build_level_bound",

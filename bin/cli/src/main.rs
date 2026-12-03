@@ -3,13 +3,23 @@
 prover::require_production_build!();
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use prover::lfm::last_level::{ProofCompression, compression_setting};
+
 use clap::{Parser, Subcommand, ValueHint};
-use executor::ethrex_output::ChainConfigHash;
+use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
+
+fn compression_parser() -> impl TypedValueParser<Value = ProofCompression> {
+    PossibleValuesParser::new(
+        ProofCompression::ALL.map(|level| PossibleValue::new(level.word()).help(level.help())),
+    )
+    .try_map(|word| word.parse::<ProofCompression>())
+}
 
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -406,6 +416,10 @@ enum Commands {
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
 
+        /// Proof compression profile. The flag overrides LAMBDA_VM_COMPRESSION.
+        #[arg(long, value_parser = compression_parser())]
+        compression: Option<ProofCompression>,
+
         /// Print the proving time from the levels
         /// driver's clock, from its start (after the allocator's purge and the
         /// card's settle) to the last level's end. It includes the process's
@@ -443,6 +457,10 @@ enum Commands {
         /// Recursion pipeline (levels)
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
+
+        /// Require this compression profile.
+        #[arg(long, value_parser = compression_parser())]
+        compression: Option<ProofCompression>,
 
         /// Print the verifier's time: the verification alone, after the
         /// file and the ELF are read. It also prints one
@@ -636,6 +654,7 @@ fn main() -> ExitCode {
             output,
             time,
             digest,
+            compression,
             ..
         } => report_block_levels(cmd_prove_block_levels(
             &elf,
@@ -643,18 +662,21 @@ fn main() -> ExitCode {
             &output,
             time,
             digest,
+            compression,
         )),
         Commands::VerifyBlock {
             proof,
             elf,
             chain_config_hash,
             time,
+            compression,
             ..
         } => report_block_levels(cmd_verify_block_levels(
             &proof,
             &elf,
             time,
             chain_config_hash,
+            compression,
         )),
         Commands::ProveBlockBase {
             elf,
@@ -783,19 +805,41 @@ fn cmd_prove_block_levels(
     output: &Path,
     time: bool,
     digest: bool,
+    compression: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::{check_default_block_words, prove_blake3_block_levels};
+    use prover::lfm::levels::{
+        check_default_block_words, prove_blake3_block_compression, prove_blake3_block_levels,
+    };
     use prover::lfm::levels_file::BlockLevelsFile;
 
-    // The format is the default block's: a format word in the environment is
-    // refused before anything is read (the prover refuses it again).
     check_default_block_words()?;
+    let compression = compression_setting(compression)?.or(ProofCompression::DEFAULT);
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
-    let run =
-        prove_blake3_block_levels(&elf, &input).map_err(|e| format!("Block proof failed: {e}"))?;
-    let file = BlockLevelsFile::of_run(&run)?;
-    let bytes = file.to_bytes()?;
+    let run = match compression {
+        Some(level) => {
+            let stream_wrap = match std::env::var("LAMBDA_VM_WRAP_STREAM").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("1") => true,
+                Ok("0") => false,
+                _ => return Err("LAMBDA_VM_WRAP_STREAM must be 0 or 1".into()),
+            };
+            prove_blake3_block_compression(&elf, &input, level, stream_wrap)
+        }
+        None => prove_blake3_block_levels(&elf, &input),
+    }
+    .map_err(|e| format!("Block proof failed: {e}"))?;
+    let (file, bytes) = match compression {
+        Some(level) => {
+            let file = BlockLevelsFile::of_compression(&run, level)?;
+            let bytes = file.to_published_bytes(level)?;
+            (file, bytes)
+        }
+        None => {
+            let file = BlockLevelsFile::of_run(&run)?;
+            let bytes = file.to_bytes()?;
+            (file, bytes)
+        }
+    };
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
@@ -831,10 +875,7 @@ fn cmd_prove_block_levels(
             .levels
             .last()
             .map_or(run.times.base, |level| level.end);
-        println!(
-            "Proving time: {end:.3}s (the levels driver's clock, base and both levels; not the \
-             process's wall time)"
-        );
+        println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
     Ok(())
 }
@@ -844,19 +885,50 @@ fn cmd_verify_block_levels(
     elf: &Path,
     time: bool,
     chain_config_hash: Option<ChainConfigHash>,
+    expected: Option<ProofCompression>,
 ) -> Result<(), String> {
     use prover::lfm::levels::check_default_block_words;
-    use prover::lfm::levels_file::BlockLevelsFile;
+    use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
     use prover::lfm::verify_stamps;
 
     check_default_block_words()?;
     let read = Instant::now();
-    let bytes = read_aligned_file(proof).map_err(|e| format!("Failed to read block proof: {e}"))?;
-    let file = BlockLevelsFile::from_bytes(&bytes)?;
+    let mut bytes = Vec::new();
+    File::open(proof)
+        .and_then(|file| {
+            file.take(MAX_PUBLISHED_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("Failed to read block proof: {e}"))?;
+    if bytes.len() > MAX_PUBLISHED_BYTES {
+        return Err(format!(
+            "the block proof exceeds {MAX_PUBLISHED_BYTES} bytes"
+        ));
+    }
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let verify = || file.verify_ethrex(&elf, chain_config_hash);
+    let (level, file) = if ProofCompression::DEFAULT.is_none()
+        && expected.is_none()
+        && !bytes.starts_with(b"LVBLOCK3")
+    {
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(&bytes);
+        (None, BlockLevelsFile::from_bytes(&aligned)?)
+    } else {
+        let (level, file) = BlockLevelsFile::from_published(&bytes, expected)?;
+        (Some(level), file)
+    };
+    // The public output's chain configuration is checked before the proof.
+    let verify = || -> Result<EthrexOutput, String> {
+        let output = EthrexOutput::decode(&file.statement.public_output)?;
+        output.check_chain_config(chain_config_hash)?;
+        match level {
+            Some(level) => file.verify_compression(&elf, level)?,
+            None => file.verify(&elf)?,
+        }
+        Ok(output)
+    };
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);

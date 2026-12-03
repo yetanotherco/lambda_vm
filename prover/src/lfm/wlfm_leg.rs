@@ -169,7 +169,11 @@ fn child_frame(
             );
         }
     }
-    if a.shrink.is_some() || a.rate == super::wlfm::WlfmRate::Eight {
+    use super::wlfm::WlfmRate;
+    if a.argue_bin.is_some()
+        || a.shrink.is_some() && a.rate != WlfmRate::FourRound
+        || matches!(a.rate, WlfmRate::Eight)
+    {
         return Err("a W-leg refuses a child with an explicit shrink or blowup 8".into());
     }
     if a.final_poly != FinalPoly::Off || a.fold.is_some() || a.first_fold.is_some() {

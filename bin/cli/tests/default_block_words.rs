@@ -3,14 +3,14 @@
 //! (`prover::lfm::levels::default_block_refused_words`) by name, before they
 //! read a file. Both commands run the block's production posture.
 
-use prover::lfm::levels::default_block_refused_words;
+use prover::lfm::{last_level::COMPRESSION_ENV, levels::default_block_refused_words};
 use std::process::Command;
 
 /// The CLI on the default pipeline, every refused word removed from its
 /// environment and then `extra` set.
 fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
-    cmd.args(args);
+    cmd.args(args).env_remove(COMPRESSION_ENV);
     for word in default_block_refused_words() {
         cmd.env_remove(word);
     }
@@ -114,6 +114,29 @@ fn the_base_command_refuses_poseidon1() {
     assert!(!ok);
     assert!(
         stderr.contains("the Poseidon1 block base was removed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    let extra = [(COMPRESSION_ENV, "unlisted")];
+    let (ok, stderr) = run(&["prove-block", missing, "-o", missing], &extra);
+    assert!(!ok && stderr.contains("LAMBDA_VM_COMPRESSION: unknown proof compression level"));
+    let (ok, stderr) = run(
+        &["prove-block", missing, "-o", missing, "--compression", "3"],
+        &extra,
+    );
+    assert!(
+        !ok && stderr.contains("Failed to read ELF file"),
+        "{stderr}"
+    );
+    let (ok, stderr) = run(&["verify-block", missing, missing], &extra);
+    assert!(
+        !ok && stderr.contains("Failed to read block proof"),
         "{stderr}"
     );
 }

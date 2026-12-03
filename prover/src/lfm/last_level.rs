@@ -90,39 +90,131 @@ pub const LAST_FIRST_FOLD_MEASURED: u8 = 4;
 /// base's own (`block_whir::B3_BASE_FINAL_VARS`).
 pub const LAST_FINAL_MEASURED: u8 = 9;
 
-/// A reviewed block proof profile.
+/// The fixed block proof compression profiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProofSize {
-    /// The two-level chain.
-    Fast,
-    /// The shape-selected final wrap at blowup 4.
-    Balanced,
-    /// The shape-selected final wrap at blowup 8.
-    Compact,
-    /// The shape-selected final wrap at blowup 16.
-    Smallest,
+#[repr(u8)]
+pub enum ProofCompression {
+    /// Two levels, final blowup 4.
+    One = 1,
+    /// Wrap at blowup 4.
+    Two = 2,
+    /// Wrap at blowup 8.
+    Three = 3,
+    /// Wrap at blowup 16.
+    Four = 4,
 }
 
-impl ProofSize {
+/// The ordinary level immediately below a three-level wrap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MiddleLevel {
+    #[default]
+    Ordinary,
+    Four,
+    FourShrinkTwo,
+}
+
+impl ProofCompression {
+    /// All file formats, in their wire order.
+    pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
+    /// The default when neither the flag nor the environment selects a level.
+    pub const DEFAULT: Option<Self> = None;
+
+    /// Stable file tag.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The word shared by CLI help, parsing and format diagnostics.
+    pub const fn word(self) -> &'static str {
+        ["1", "2", "3", "4"][self.code() as usize - 1]
+    }
+
+    /// The profile named by a file header.
+    pub fn from_compression_code(code: u8) -> Result<Self, String> {
+        code.checked_sub(1)
+            .and_then(|index| Self::ALL.get(usize::from(index)))
+            .copied()
+            .ok_or_else(|| format!("unknown proof compression level {code}; expected 1 through 4"))
+    }
+
     /// The recursion stopping rule for this profile.
     pub const fn stop(self) -> super::levels::LevelStop {
         match self {
-            Self::Fast => super::levels::LevelStop::DEFAULT,
+            Self::One => super::levels::LevelStop::DEFAULT,
             _ => super::levels::LevelStop::Wrap { polys: 2 },
         }
     }
 
-    /// The final proof's fixed WHIR settings.
-    pub const fn last(self) -> LastLevel {
+    fn middle(self) -> MiddleLevel {
+        [MiddleLevel::Ordinary; 4][self.code() as usize - 1]
+    }
+
+    /// The profile's fixed final and middle parameters.
+    pub fn last(self) -> LastLevel {
         LastLevel {
             rate: match self {
-                Self::Fast | Self::Balanced => WlfmRate::Four,
-                Self::Compact => WlfmRate::Eight,
-                Self::Smallest => WlfmRate::Sixteen,
+                Self::One | Self::Two => WlfmRate::Four,
+                Self::Three => WlfmRate::Eight,
+                Self::Four => WlfmRate::Sixteen,
             },
             shrink: Some(2),
+            argue_bin: matches!(self, Self::Three | Self::Four).then_some(30),
+            middle: self.middle(),
             ..LastLevel::ON
         }
+    }
+
+    /// The profile description for command help.
+    pub const fn help(self) -> &'static str {
+        match self {
+            Self::One => {
+                "Two levels. File size grows with the block, about 429 KB on the median block and 715 KB on the large block. Added time is 0 s on both (reference)."
+            }
+            Self::Two => {
+                "Near-constant size, wrap at blowup 4. About 328 KB median and 374 KB large. Adds 0.21 s median and 0.24 s large."
+            }
+            Self::Three => {
+                "Near-constant size, wrap at blowup 8. About 288 KB median and 317 KB large. Adds 0.33 s median and 0.40 s large."
+            }
+            Self::Four => {
+                "Near-constant size, wrap at blowup 16. About 266 KB median and 294 KB large. Adds 0.46 s median and 0.53 s large."
+            }
+        }
+    }
+}
+
+impl std::str::FromStr for ProofCompression {
+    type Err = String;
+
+    fn from_str(word: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|mode| mode.word() == word)
+            .ok_or_else(|| {
+                format!("unknown proof compression level {word:?}; expected 1 through 4")
+            })
+    }
+}
+
+impl std::fmt::Display for ProofCompression {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.word())
+    }
+}
+
+/// Env selection for the proving command.
+pub const COMPRESSION_ENV: &str = "LAMBDA_VM_COMPRESSION";
+
+/// Use the explicit choice, otherwise parse the process's setting.
+pub fn compression_setting(
+    explicit: Option<ProofCompression>,
+) -> Result<Option<ProofCompression>, String> {
+    match explicit {
+        Some(level) => Ok(Some(level)),
+        None => env_word(COMPRESSION_ENV)?
+            .map(|word| word.trim().parse())
+            .transpose()
+            .map_err(|error| format!("{COMPRESSION_ENV}: {error}")),
     }
 }
 
@@ -140,6 +232,10 @@ pub struct LastLevel {
     pub rate: WlfmRate,
     /// The round domain shrink; absent inherits the chain's round form.
     pub shrink: Option<u8>,
+    /// The final proof's batched-argue bin override.
+    pub argue_bin: Option<u8>,
+    /// The first ordinary recursion level after L1.
+    pub middle: MiddleLevel,
 }
 
 impl LastLevel {
@@ -150,6 +246,8 @@ impl LastLevel {
         final_poly: FinalPoly::Off,
         rate: WlfmRate::Two,
         shrink: None,
+        argue_bin: None,
+        middle: MiddleLevel::Ordinary,
     };
 
     /// The BLAKE3 levels' pinned format, with the ordinary rate and shrink.
@@ -182,9 +280,14 @@ impl LastLevel {
         .iter()
         .filter(|&&b| b)
         .count();
+        let legacy = Self {
+            argue_bin: None,
+            middle: MiddleLevel::Ordinary,
+            ..*self
+        };
         let measured = self.rate != Self::ON.rate || self.shrink != Self::ON.shrink;
-        *self == ProofSize::Smallest.last()
-            || (if measured { on == 3 } else { on != 2 }) && self.code().is_some()
+        (on == 3 && self.rate == WlfmRate::Sixteen && self.shrink == Some(2))
+            || (if measured { on == 3 } else { on != 2 }) && legacy.code().is_some()
     }
 
     /// The levers the last level proves under: every level's
@@ -203,6 +306,7 @@ impl LastLevel {
                 on => on,
             },
             shrink: self.shrink,
+            argue_bin: self.argue_bin,
             ..every
         }
     }
@@ -211,6 +315,9 @@ impl LastLevel {
     /// Bit 3 encodes blowup 8, bit 4 shrink 2 and bit 5 blowup 4.
     /// Returns no code for settings the file cannot represent.
     pub fn code(&self) -> Option<u8> {
+        if self.argue_bin.is_some() || self.middle != MiddleLevel::Ordinary {
+            return None;
+        }
         let first = match self.first_fold {
             None => 0,
             Some(LAST_FIRST_FOLD_MEASURED) => 2,
@@ -246,6 +353,8 @@ impl LastLevel {
         (code < 64).then_some(Self {
             rate,
             shrink: (code & 16 != 0).then_some(2),
+            argue_bin: None,
+            middle: MiddleLevel::Ordinary,
             evaluated: code & 1 != 0,
             first_fold: (code & 2 != 0).then_some(LAST_FIRST_FOLD_MEASURED),
             final_poly: if code & 4 != 0 {
@@ -308,6 +417,7 @@ impl LastLevelKnobs {
             final_poly: self.final_poly.unwrap_or(pinned.final_poly),
             rate: self.rate.unwrap_or(pinned.rate),
             shrink: self.shrink.unwrap_or(pinned.shrink),
+            ..pinned
         }
     }
 }
@@ -474,6 +584,10 @@ pub const LAST_FILE_VERSION: u8 = 1;
 /// is derived.
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
+/// Inner compression-profile file: an ordered group-point list for every
+/// digested level, followed by a deduplicated final proof.
+pub const LAST_FILE_VERSION_COMPRESSION: u8 = 5;
+
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions (the programs before the nonzero test). No reader reads
@@ -546,7 +660,7 @@ pub const CLUSTER_POINTS_FILE_VERSION_INDEXED: u8 = 5;
 pub const LAST_FILE_HEADER: usize = LAST_FILE_MAGIC.len() + 3;
 
 /// An encoding's code in the file header.
-fn wire_code(wire: WireFormat) -> u8 {
+pub(crate) fn wire_code(wire: WireFormat) -> u8 {
     match wire {
         WireFormat::Rkyv => 0,
         WireFormat::Compact => 1,
@@ -659,10 +773,228 @@ fn file_of(
     Ok(file)
 }
 
+pub(crate) type GroupPointSets = Vec<Vec<Vec<FEE>>>;
+
+/// A prefix node remembers the first earlier point that reaches it.
+#[derive(Default)]
+struct PointPrefixes {
+    edges: std::collections::HashMap<(usize, [u64; 3]), usize>,
+    first: Vec<usize>,
+}
+
+impl PointPrefixes {
+    fn insert(&mut self, point: &[FEE], index: usize) -> (usize, usize) {
+        use math::field::traits::IsPrimeField;
+        let mut best = (0, 0);
+        let mut node = 0;
+        for (depth, value) in point.iter().enumerate() {
+            let lanes = value
+                .value()
+                .map(|f| crate::tables::types::GoldilocksField::canonical(f.value()));
+            node = *self.edges.entry((node, lanes)).or_insert_with(|| {
+                self.first.push(index);
+                self.first.len()
+            });
+            let earlier = self.first[node - 1];
+            if earlier < index {
+                best = (earlier, depth + 1);
+            }
+        }
+        best
+    }
+}
+
+pub(crate) fn put_group_point_sets(
+    out: &mut Vec<u8>,
+    sets: &[Vec<Vec<FEE>>],
+) -> Result<(), String> {
+    use super::wire::{Out, Wire};
+    let mut writer = Out::new(false);
+    (sets.len() as u64).put(&mut writer);
+    let mut total = 0;
+    for points in sets {
+        total += points.len();
+        if total > MAX_FILE_POINTS {
+            return Err("too many group points".into());
+        }
+        (points.len() as u64).put(&mut writer);
+        let mut prefixes = PointPrefixes::default();
+        for (index, point) in points.iter().enumerate() {
+            if point.len() > MAX_POINT_COORDINATES {
+                return Err("a group point is too long".into());
+            }
+            let (prior, len) = prefixes.insert(point, index + 1);
+            (point.len() as u64).put(&mut writer);
+            (prior as u64).put(&mut writer);
+            if prior != 0 {
+                (len as u64).put(&mut writer);
+            }
+            point[len..]
+                .iter()
+                .for_each(|coordinate| coordinate.put(&mut writer));
+        }
+    }
+    out.extend_from_slice(&writer.into_bytes());
+    Ok(())
+}
+
+pub(crate) fn take_group_point_sets(
+    bytes: &[u8],
+    min: usize,
+    max: usize,
+) -> Result<(GroupPointSets, &[u8]), String> {
+    use super::wire::{Reader, Wire};
+    let mut r = Reader::new(bytes);
+    let count = r.length(max)?;
+    if count < min {
+        return Err(format!(
+            "file carries {count} group-point sets, expected at least {min}"
+        ));
+    }
+    let mut total = 0;
+    let mut sets = Vec::with_capacity(count);
+    for _ in 0..count {
+        let groups = r.length(MAX_FILE_POINTS - total)?;
+        total += groups;
+        let mut points: Vec<Vec<FEE>> = Vec::new();
+        let mut prefixes = PointPrefixes::default();
+        for index in 0..groups {
+            let height = r.length(MAX_POINT_COORDINATES)?;
+            let prior = r.length(index)?;
+            let mut point = Vec::new();
+            let len = if prior == 0 {
+                0
+            } else {
+                let len = r.length(points[prior - 1].len().min(height))?;
+                point.extend_from_slice(&points[prior - 1][..len]);
+                len
+            };
+            for _ in len..height {
+                point.push(FEE::get(&mut r)?);
+            }
+            if prefixes.insert(&point, index + 1) != (prior, len) {
+                return Err("noncanonical group-point prefix reference".into());
+            }
+            points.push(point);
+        }
+        sets.push(points);
+    }
+    Ok((sets, r.rest()))
+}
+
+#[cfg(test)]
+#[test]
+fn tight_points_require_the_longest_backward_prefix() {
+    let coordinates = [FEE::from(1u64), FEE::from(2u64), FEE::from(3u64)];
+    let all = vec![vec![
+        coordinates[..2].to_vec(),
+        coordinates.to_vec(),
+        coordinates[..1].to_vec(),
+    ]];
+    let mut encoded = Vec::new();
+    put_group_point_sets(&mut encoded, &all).expect("encode points");
+    assert_eq!(
+        take_group_point_sets(&encoded, 1, 1).unwrap(),
+        (all, &[][..])
+    );
+    for end in 0..encoded.len() {
+        assert!(
+            take_group_point_sets(&encoded[..end], 1, 1).is_err(),
+            "accepted a group-point file truncated to {end} bytes"
+        );
+    }
+    let mut invalid = encoded.clone();
+    invalid[3] = 1; // A reference in the first point.
+    assert!(take_group_point_sets(&invalid, 1, 1).is_err());
+    let mut invalid = encoded.clone();
+    invalid[4..12].copy_from_slice(&GOLDILOCKS.to_le_bytes());
+    assert!(take_group_point_sets(&invalid, 1, 1).is_err());
+    let mut invalid = encoded;
+    let tail = invalid.len() - 1;
+    invalid[tail] = 2; // The final point has only one coordinate.
+    assert!(take_group_point_sets(&invalid, 1, 1).is_err());
+}
+
+pub(crate) const TIGHT_WIRE_CODE: u8 = 3;
+
+pub(crate) fn compression_file(
+    run: &super::levels::LevelsRun,
+    compression: ProofCompression,
+) -> Result<Vec<u8>, String> {
+    let final_proof = run.proofs.last().ok_or("no final proof")?;
+    let points = run
+        .levels
+        .iter()
+        .zip(&run.digested_points)
+        .map(|(level, points)| super::wlfm::compress_group_points(&level.build.artifacts, points))
+        .collect::<Result<Vec<_>, _>>()?;
+    if points.len() + 1 != run.proofs.len() {
+        return Err("the compression file needs the points of every digested level".into());
+    }
+    let mut file = LAST_FILE_MAGIC.to_vec();
+    file.extend_from_slice(&[
+        LAST_FILE_VERSION_COMPRESSION,
+        compression.code(),
+        TIGHT_WIRE_CODE,
+    ]);
+    put_group_point_sets(&mut file, &points)?;
+    let final_level = &run.levels.last().ok_or("no final level")?.build.artifacts;
+    let top = run.plan.top_layout().total();
+    let digests: Vec<_> = final_proof
+        .public_words
+        .get(top..)
+        .ok_or("missing block public words")?
+        .iter()
+        .map(|(_, word)| *word)
+        .collect();
+    if digests.len() != points.len() * super::wlfm_leg::DIGEST_PUBLIC_WORDS {
+        return Err("missing digested level words".into());
+    }
+    let shape = super::wire::TightShape::of(final_level)?;
+    let (words, state) = super::whir_block::tight_public_words(&run.plan, &digests);
+    let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
+    if cfg!(test) || option_env!("LAMBDA_VM_CHECK_TIGHT_ROUNDTRIP").is_some() {
+        let decoded = super::wire::decode_tight(&wire, &shape, words, state)?;
+        if super::wire::encode(&decoded) != super::wire::encode(final_proof) {
+            return Err("the tight proof did not round trip byte-for-byte".into());
+        }
+    }
+    file.extend_from_slice(&wire);
+    Ok(file)
+}
+
+pub(crate) fn compression_file_parts(
+    file: &[u8],
+    expected: ProofCompression,
+    version: u8,
+) -> Result<&[u8], String> {
+    let (header, rest) = file
+        .split_at_checked(LAST_FILE_HEADER)
+        .ok_or("truncated LVLF compression header")?;
+    if header[..4] != LAST_FILE_MAGIC {
+        return Err("missing LVLF compression header".into());
+    }
+    if header[4] != version {
+        return Err(format!(
+            "LVLF version {}, expected version {version}",
+            header[4]
+        ));
+    }
+    let actual = ProofCompression::from_compression_code(header[5])?;
+    if actual != expected {
+        return Err(format!(
+            "LVLF compression level {actual}, expected {expected}"
+        ));
+    }
+    if header[6] != TIGHT_WIRE_CODE {
+        return Err(format!("LVLF wire code {}, expected tight (3)", header[6]));
+    }
+    Ok(rest)
+}
+
 /// Level 1's points as a points file ([`LAST_FILE_VERSION_POINTS`]) carries
 /// them.
 fn put_points(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
-    use math::field::traits::IsPrimeField;
     if points.len() > MAX_FILE_POINTS {
         return Err(format!(
             "{} points, more than a file carries ({MAX_FILE_POINTS})",
@@ -670,6 +1002,11 @@ fn put_points(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
         ));
     }
     out.extend_from_slice(&(points.len() as u32).to_le_bytes());
+    put_point_values(out, points)
+}
+
+fn put_point_values(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
+    use math::field::traits::IsPrimeField;
     for point in points {
         if point.len() > MAX_POINT_COORDINATES {
             return Err(format!(
@@ -692,7 +1029,7 @@ fn put_points(out: &mut Vec<u8>, points: &[Vec<FEE>]) -> Result<(), String> {
 /// Refused, never panicked on: a count or a point above its cap, a truncated
 /// point, a coordinate value at or above the modulus.
 fn take_points(bytes: &[u8]) -> Result<(Vec<Vec<FEE>>, &[u8]), String> {
-    let Some((count, mut rest)) = bytes.split_at_checked(4) else {
+    let Some((count, rest)) = bytes.split_at_checked(4) else {
         return Err("the last-level file's points: no count".into());
     };
     let count = u32::from_le_bytes(count.try_into().map_err(|_| "a count")?) as usize;
@@ -701,6 +1038,10 @@ fn take_points(bytes: &[u8]) -> Result<(Vec<Vec<FEE>>, &[u8]), String> {
             "the last-level file carries {count} points, more than any level 1 has ({MAX_FILE_POINTS})"
         ));
     }
+    take_point_values(rest, count)
+}
+
+fn take_point_values(mut rest: &[u8], count: usize) -> Result<(Vec<Vec<FEE>>, &[u8]), String> {
     let mut points = Vec::with_capacity(count);
     for p in 0..count {
         let Some((&len, after)) = rest.split_first() else {

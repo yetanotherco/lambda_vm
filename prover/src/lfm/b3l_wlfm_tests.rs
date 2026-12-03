@@ -1203,7 +1203,7 @@ fn assert_the_streamed_next_level() {
     let err = stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0)
         .err()
         .expect("a short piece refuses");
-    assert!(err.contains("words"), "BLAKE3: {err}");
+    assert!(err.contains("ArenaLenMismatch"), "BLAKE3: {err}");
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send((0, piece(0))).expect("sends");
     drop(tx);

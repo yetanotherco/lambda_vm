@@ -296,6 +296,9 @@ type Case = (
 #[test]
 fn chips_as_records_prove_the_same_bytes() {
     let _fast = test_format::set(Some(2));
+    // The counters include lean BLAKE3 tables. Hold them wide to isolate
+    // the three storage choices for the fixed chips below.
+    let _lean = super::b3l_tables::test_hold::set(super::b3l_tables::B3lHold::Wide);
     let cases: Vec<Case> = vec![
         ("every chip", every_chip(5, 9), arenas(), None),
         (
