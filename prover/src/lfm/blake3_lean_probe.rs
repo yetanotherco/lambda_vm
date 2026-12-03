@@ -33,7 +33,7 @@ use crate::tables::types::{
 };
 
 use super::blake3_lean::{
-    self as lean, Drops, Fault, FaultKind, HeadConstraints, LeanOp, Lin, ROUNDS, RoundConstraints,
+    self as lean, Drops, Fault, FaultKind, HeadConstraints, LeanOp, ROUNDS, RoundConstraints,
     TableHist, head, round, table,
 };
 use super::commit::{commit_lde_columns_under, lde_columns};
@@ -1191,94 +1191,6 @@ fn s4_shape_tables(log_n: u32, max_chunk_log: u32) -> (Airs, Vec<usize>) {
     let mut rows = chunks;
     rows.extend([n, table::ROWS, mirror_rows]);
     (a, rows)
-}
-
-/// BLAKE3 compressions to verify one table's sub-proof (every query's leaves
-/// and paths, its FRI, its caps), binary trees at the LFM format.
-fn child_check_compressions(air: DynAir<'_>, rows: usize) -> usize {
-    use super::epoch_verify::{TableVerifyShape, table_permutations_for};
-    let (shape, _) = TableVerifyShape::derive_with(air, rows, stark::config::TreeGeometry::BINARY)
-        .expect("a shape at the LFM format");
-    table_permutations_for(&shape, super::edsl::WrapHash::Blake3)
-}
-
-/// ★ What a parent pays to check a child's BLAKE3 tables, from the widths and
-/// the query count alone (the closed form the emitted legs are pinned against,
-/// `epoch_verify::table_permutations_for`), at S4's two sizes and two chunk
-/// caps. The non-hash tables of a real leaf are added in the re-price.
-#[test]
-fn the_child_check_of_the_lean_tables() {
-    let opts = options();
-    println!(
-        "\nB3R CHILD CHECK: format blowup {} · queries {} · binary BLAKE3 trees",
-        opts.blowup_factor, opts.fri_number_of_queries
-    );
-    for log_n in [17u32, 18] {
-        for cap in [19u32, 21] {
-            let (a, rows) = s4_shape_tables(log_n, cap);
-            let refs = a.refs();
-            let mut total = 0usize;
-            let mut parts = Vec::new();
-            for (air, &r) in refs.iter().zip(&rows) {
-                let c = child_check_compressions(*air, r);
-                total += c;
-                parts.push(format!("{}@2^{}={c}", air_name(*air), r.trailing_zeros()));
-            }
-            println!(
-                "B3R CHILD CHECK 2^{log_n} compressions, chunk cap 2^{cap}: {total} compressions \
-                 ({:.3} G cells at 4,323) · {}",
-                total as f64 * 4_323.0 / 1e9,
-                parts.join(" · ")
-            );
-        }
-    }
-    // The same leg for one wide row a compression at today's socket width
-    // (3,460 main + 13 preprocessed + 695 aux), 2^18 rows: the width effect.
-    let wide = synthetic("WIDE_5545", 3_460 + 13, 13, 1_390, &opts);
-    let w = child_check_compressions(&wide, 1 << 18);
-    println!(
-        "B3R CHILD CHECK WIDE (today's socket shape, one row a compression, 2^18 rows): {w} \
-         compressions ({:.3} G cells at 5,545)",
-        w as f64 * 5_545.0 / 1e9
-    );
-}
-
-/// A table of the given shape with no constraints and `interactions` sends,
-/// for the closed form only.
-fn synthetic(
-    name: &str,
-    main: usize,
-    prep: usize,
-    interactions: usize,
-    opts: &ProofOptions,
-) -> PlainAir {
-    let air = AirWithBuses::<F, E, NullBoundaryConstraintBuilder, (), EmptyConstraints>::new(
-        main,
-        AuxiliaryTraceBuildData {
-            interactions: (0..interactions)
-                .map(|i| {
-                    BusInteraction::sender(
-                        0xB3_FFu64,
-                        Multiplicity::Column(0),
-                        vec![Lin::col(prep + i % (main - prep)).bus()],
-                    )
-                })
-                .collect(),
-        },
-        opts,
-        1,
-        EmptyConstraints,
-    )
-    .with_name(name);
-    if prep > 0 {
-        air.with_preprocessed([0u8; 32], prep)
-    } else {
-        air
-    }
-}
-
-fn air_name(air: DynAir<'_>) -> String {
-    air.name().to_string()
 }
 
 // =========================================================================

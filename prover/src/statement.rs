@@ -384,4 +384,5 @@ pub(crate) const MULTILINEAR_BLOCK_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_BLOCK_STA
 /// additions. V6 with it: the shared count list gained `is_wh`, V7 `ecrec`. The GLOBAL tag
 /// stays at V2 — the cross-epoch statement binds no per-table counts, so
 /// nothing in its encoding moved.
+#[cfg(test)]
 pub(crate) const CONTINUATION_EPOCH_TAG: &[u8] = b"LAMBDAVM_CONTINUATION_EPOCH_V7";
