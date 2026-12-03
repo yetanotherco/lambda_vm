@@ -23,4 +23,4 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
 
 [patch."https://github.com/lambdaclass/ethrex.git"]
-ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "03c0fbd6b4266039c002fb08c00a861aa182cd19" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }

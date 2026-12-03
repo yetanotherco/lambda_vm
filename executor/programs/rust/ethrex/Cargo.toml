@@ -114,11 +114,11 @@ lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # that the fork's base below is the pinned rev and refuses to move the pin past it.
 # ethrex-fork-base: 797df5540c7d35cafd69b6971a74b2a49c67d1dd
 [patch."https://github.com/lambdaclass/ethrex.git"]
-ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-guest-program = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-l2-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
-ethrex-vm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "f0f76a9ba6b5cb01656e2d3bf6b567dcd2f6e780" }
+ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-guest-program = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-l2-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-vm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }

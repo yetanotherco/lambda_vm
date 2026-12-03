@@ -17,6 +17,11 @@
 //! - `sha256`: one SHA-256 compression call per 64-byte block (riscv64).
 //! - `mulmod256` and `modexp`: arithmetic calls on riscv64, with the trait's
 //!   software defaults on the host and for buffers the calls cannot serve.
+//! - The opcode hooks `addmod256_le`, `mulmod256_le`, `div256_le`,
+//!   `rem256_le`, `sdiv256_le` and `smod256_le` (ADDMOD, MULMOD, DIV, MOD,
+//!   SDIV, SMOD): one arithmetic call each on riscv64 (MULMOD two when neither
+//!   operand is below the modulus); the cheap divisions and the host stay in
+//!   ethrex's interpreter.
 //! - BN254 G1 add, G1 mul and the pairing check (`0x06`-`0x08`) use the VM's
 //!   BN254 field calls.
 //! - `verify_kzg_proof`: the KZG point evaluation precompile `0x0a` uses VM
@@ -47,9 +52,9 @@ mod bn254;
 mod curve;
 mod ecrecover;
 mod keccak256;
+mod kzg;
 #[cfg(target_arch = "riscv64")]
 mod sha256;
-mod kzg;
 // The guest's KZG check on the VM's field calls; the host builds it for tests.
 #[cfg(any(target_arch = "riscv64", test))]
 mod kzg_fast;
@@ -157,10 +162,45 @@ impl Crypto for LambdaVmEcsmCrypto {
     }
 
     // riscv64 guest: the MULMOD opcode's 256-bit multiply-mod through one or two
-    // ARITH256 calls (`arith`); on host the trait's software default.
+    // ARITH256 calls (`arith`); on host the trait's software default. The
+    // handler asks `mulmod256_le` first and comes here only when that leaves
+    // the opcode to it.
     #[cfg(target_arch = "riscv64")]
     fn mulmod256(&self, a: &[u8; 32], b: &[u8; 32], m: &[u8; 32]) -> [u8; 32] {
         arith::mulmod256(a, b, m, &mut arith::Vm)
+    }
+
+    // riscv64 guest: the 256-bit opcode hooks on the stack's own little-endian
+    // limbs, one arithmetic call each (`arith`); on host the trait's defaults,
+    // which leave each opcode to ethrex's interpreter.
+    #[cfg(target_arch = "riscv64")]
+    fn addmod256_le(&self, a: &[u64; 4], b: &[u64; 4], m: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::addmod_le(a, b, m, &mut arith::Vm)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn mulmod256_le(&self, a: &[u64; 4], b: &[u64; 4], m: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::mulmod_le(a, b, m, &mut arith::Vm)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn div256_le(&self, a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::div_le(a, b, &mut arith::Vm)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn rem256_le(&self, a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::rem_le(a, b, &mut arith::Vm)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn sdiv256_le(&self, a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::sdiv_le(a, b, &mut arith::Vm)
+    }
+
+    #[cfg(target_arch = "riscv64")]
+    fn smod256_le(&self, a: &[u64; 4], b: &[u64; 4]) -> Option<[u64; 4]> {
+        arith::smod_le(a, b, &mut arith::Vm)
     }
 
     // riscv64 guest: MODEXP through the arithmetic calls.

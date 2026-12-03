@@ -1,5 +1,7 @@
-//! 256-bit modular arithmetic over the three 256-bit VM calls: the MULMOD
-//! opcode's hook (`Crypto::mulmod256`) and MODEXP.
+//! 256-bit modular arithmetic over the three 256-bit VM calls: the opcode
+//! hooks of ADDMOD, MULMOD, DIV, SDIV, MOD and SMOD (`Crypto::addmod256_le`,
+//! `mulmod256_le`, `div256_le`, `rem256_le`, and the big-endian
+//! `Crypto::mulmod256`) and MODEXP.
 //!
 //! - ARITH256 (`ECALL −13`): `D = N mod M`, `N = X·Y` or `X + Y`.
 //! - ARITH256_WIDE (`ECALL −14`): `X·Y + C + E` split at `2^256`.
@@ -203,6 +205,177 @@ pub(crate) fn mulmod256(
         return Software.mulmod256(a, b, m);
     }
     be_bytes(&x)
+}
+
+// The opcode hooks on little-endian limbs. Each answers the opcode's EVM
+// result, or `None` (a call the addresses cannot take) to leave the opcode to
+// the interpreter's own code. The divisions a few instructions answer (a
+// divisor of at most 32 bits, a power of two, one limb by one limb) make no
+// call and no row. A zero modulus or divisor never reaches a call.
+
+/// ADDMOD: `(a + b) mod m`, one ARITH256 add (both operands may be
+/// unreduced; the 257-bit sum is the call's own).
+#[inline(always)]
+pub(crate) fn addmod_le(a: &U256, b: &U256, m: &U256, call: &mut impl Call) -> Option<U256> {
+    if *m == ZERO {
+        return Some(ZERO);
+    }
+    let mut x = *a;
+    call.op(&mut x, b, m, OP_ADD).then_some(x)
+}
+
+/// MULMOD: `(a · b) mod m`, one ARITH256 multiply with the operand below `m`
+/// in `X`, after an add-zero reduction of `a` when neither is.
+#[inline(always)]
+pub(crate) fn mulmod_le(a: &U256, b: &U256, m: &U256, call: &mut impl Call) -> Option<U256> {
+    if *m == ZERO {
+        return Some(ZERO);
+    }
+    let (mut x, y) = if lt(a, m) {
+        (*a, b)
+    } else if lt(b, m) {
+        (*b, a)
+    } else {
+        let mut x = *a;
+        if !call.op(&mut x, &ZERO, m, OP_ADD) {
+            return None;
+        }
+        (x, b)
+    };
+    call.op(&mut x, y, m, OP_MUL).then_some(x)
+}
+
+/// Whether a division is cheaper in a few instructions than a call (and its
+/// row): a divisor of at most 32 bits (zero included) or a power of two that
+/// fits a limb, or a one-limb dividend over a one-limb divisor.
+#[inline(always)]
+fn division_is_cheap(a: &U256, b: &U256) -> bool {
+    (b[1] | b[2] | b[3]) == 0
+        && (b[0] <= u64::from(u32::MAX) || (a[1] | a[2] | a[3]) == 0 || b[0].is_power_of_two())
+}
+
+/// DIV (and SDIV's magnitudes): `a / b`, one ARITH256_DIV call with a zero
+/// high half (below any nonzero divisor), or [`div_cheap`].
+#[inline(always)]
+pub(crate) fn div_le(a: &U256, b: &U256, call: &mut impl Call) -> Option<U256> {
+    if division_is_cheap(a, b) {
+        return Some(div_cheap(a, b));
+    }
+    if lt(a, b) {
+        return Some(ZERO);
+    }
+    let mut hi = ZERO;
+    let mut lo = *a;
+    call.div(&mut hi, &mut lo, b).then_some(hi)
+}
+
+/// MOD (and SMOD's magnitudes): `a mod b`, one ARITH256 add of zero, or
+/// [`rem_cheap`].
+#[inline(always)]
+pub(crate) fn rem_le(a: &U256, b: &U256, call: &mut impl Call) -> Option<U256> {
+    if division_is_cheap(a, b) {
+        return Some(rem_cheap(a, b));
+    }
+    if lt(a, b) {
+        return Some(*a);
+    }
+    let mut x = *a;
+    call.op(&mut x, &ZERO, b, OP_ADD).then_some(x)
+}
+
+/// `-v` in two's complement.
+#[inline(always)]
+fn negate(v: &U256) -> U256 {
+    let mut out = [0u64; 4];
+    let mut carry = true;
+    for i in 0..4 {
+        let (d, c) = (!v[i]).overflowing_add(u64::from(carry));
+        out[i] = d;
+        carry = c;
+    }
+    out
+}
+
+/// `|v|` of a two's-complement value, and whether `v` was negative.
+#[inline(always)]
+fn magnitude(v: &U256) -> (U256, bool) {
+    if v[3] >> 63 == 1 {
+        (negate(v), true)
+    } else {
+        (*v, false)
+    }
+}
+
+/// `a / b` for [`division_is_cheap`]'s cases, in a few instructions.
+#[inline(always)]
+fn div_cheap(a: &U256, b: &U256) -> U256 {
+    let d = b[0];
+    if d == 0 {
+        ZERO
+    } else if (a[1] | a[2] | a[3]) == 0 {
+        [a[0] / d, 0, 0, 0]
+    } else if d.is_power_of_two() {
+        // Shift right by k < 64 bits.
+        let k = d.trailing_zeros();
+        if k == 0 {
+            return *a;
+        }
+        core::array::from_fn(|i| (a[i] >> k) | if i < 3 { a[i + 1] << (64 - k) } else { 0 })
+    } else {
+        // d < 2^32: long division by base-2^32 digits; each partial
+        // remainder is below d, so it and the next digit fit in 64 bits.
+        let mut q = ZERO;
+        let mut r = 0u64;
+        for i in (0..4).rev() {
+            let hi = (r << 32) | (a[i] >> 32);
+            r = hi % d;
+            let lo = (r << 32) | (a[i] & u64::from(u32::MAX));
+            q[i] = ((hi / d) << 32) | (lo / d);
+            r = lo % d;
+        }
+        q
+    }
+}
+
+/// `a mod b` for [`division_is_cheap`]'s cases, in a few instructions.
+#[inline(always)]
+fn rem_cheap(a: &U256, b: &U256) -> U256 {
+    let d = b[0];
+    if d == 0 {
+        ZERO
+    } else if (a[1] | a[2] | a[3]) == 0 {
+        [a[0] % d, 0, 0, 0]
+    } else if d.is_power_of_two() {
+        [a[0] & (d - 1), 0, 0, 0]
+    } else {
+        // d < 2^32, as in `div_cheap`.
+        let mut r = 0u64;
+        for i in (0..4).rev() {
+            r = ((r << 32) | (a[i] >> 32)) % d;
+            r = ((r << 32) | (a[i] & u64::from(u32::MAX))) % d;
+        }
+        [r, 0, 0, 0]
+    }
+}
+
+/// SDIV: `a / b` on two's-complement operands, rounded toward zero (zero for
+/// a zero divisor; `−2^255 / −1` wraps to `−2^255`): the magnitudes' DIV.
+#[inline(always)]
+pub(crate) fn sdiv_le(a: &U256, b: &U256, call: &mut impl Call) -> Option<U256> {
+    let (ma, na) = magnitude(a);
+    let (mb, nb) = magnitude(b);
+    let q = div_le(&ma, &mb, call)?;
+    Some(if na != nb { negate(&q) } else { q })
+}
+
+/// SMOD: the remainder of SDIV, with the dividend's sign (zero for a zero
+/// divisor): the magnitudes' MOD.
+#[inline(always)]
+pub(crate) fn smod_le(a: &U256, b: &U256, call: &mut impl Call) -> Option<U256> {
+    let (ma, na) = magnitude(a);
+    let (mb, _) = magnitude(b);
+    let r = rem_le(&ma, &mb, call)?;
+    Some(if na { negate(&r) } else { r })
 }
 
 /// MODEXP: `base^exp mod modulus` as `modulus.len()` big-endian bytes, as
@@ -876,6 +1049,539 @@ mod tests {
             }
             out
         }
+    }
+
+    /// The EVM's answers, from ethrex's own 256- and 512-bit integers (zero
+    /// for a zero modulus or divisor).
+    mod evm_answer {
+        use super::U256;
+        use ethrex_common::{U256 as Word, U512};
+
+        fn limbs512(v: U512) -> U256 {
+            assert!(v.0[4..].iter().all(|&l| l == 0));
+            [v.0[0], v.0[1], v.0[2], v.0[3]]
+        }
+
+        pub fn addmod(a: &U256, b: &U256, m: &U256) -> U256 {
+            if Word(*m).is_zero() {
+                return [0; 4];
+            }
+            limbs512((U512::from(Word(*a)) + U512::from(Word(*b))) % U512::from(Word(*m)))
+        }
+
+        pub fn mulmod(a: &U256, b: &U256, m: &U256) -> U256 {
+            if Word(*m).is_zero() {
+                return [0; 4];
+            }
+            limbs512(Word(*a).full_mul(Word(*b)) % U512::from(Word(*m)))
+        }
+
+        pub fn div(a: &U256, b: &U256) -> U256 {
+            Word(*a).checked_div(Word(*b)).unwrap_or_default().0
+        }
+
+        pub fn rem(a: &U256, b: &U256) -> U256 {
+            Word(*a).checked_rem(Word(*b)).unwrap_or_default().0
+        }
+
+        /// Two's complement: the magnitude and the sign.
+        fn signed(v: &U256) -> (Word, bool) {
+            let v = Word(*v);
+            if v.bit(255) {
+                ((!v).overflowing_add(Word::one()).0, true)
+            } else {
+                (v, false)
+            }
+        }
+
+        fn neg(v: Word, negative: bool) -> U256 {
+            if negative {
+                (!v).overflowing_add(Word::one()).0 .0
+            } else {
+                v.0
+            }
+        }
+
+        pub fn sdiv(a: &U256, b: &U256) -> U256 {
+            let ((ma, sa), (mb, sb)) = (signed(a), signed(b));
+            neg(ma.checked_div(mb).unwrap_or_default(), sa != sb)
+        }
+
+        pub fn smod(a: &U256, b: &U256) -> U256 {
+            let ((ma, sa), (mb, _)) = (signed(a), signed(b));
+            neg(ma.checked_rem(mb).unwrap_or_default(), sa)
+        }
+    }
+
+    /// Operands at the boundaries the calls and the handlers branch on: zero,
+    /// one, two, a limb's and half a limb's edges, the sign bit, all ones, and
+    /// `m − 1`, `m`, `m + 1` of each modulus; then random ones of one to four
+    /// limbs.
+    fn opcode_operands(rng: &mut Rng) -> (Vec<U256>, Vec<U256>) {
+        let max = [u64::MAX; 4];
+        let sign = [0, 0, 0, 1 << 63];
+        let mut moduli = vec![
+            ZERO,
+            ONE,
+            [2, 0, 0, 0],
+            [3, 0, 0, 0],
+            [u32::MAX as u64, 0, 0, 0],
+            [u32::MAX as u64 + 2, 0, 0, 0],
+            [u64::MAX, 0, 0, 0],
+            [1 << 63, 0, 0, 0],
+            [1, 1, 0, 0],
+            [0, 0, 1, 0],
+            [u64::MAX, u64::MAX, 0, 0],
+            [0x1234_5678_9abc_def1, 0x0fed_cba9_8765_4321, 0, 0],
+            sign,
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1],
+            max,
+            [u64::MAX - 1, u64::MAX, u64::MAX, u64::MAX],
+        ];
+        for limbs in 1..=4 {
+            for _ in 0..6 {
+                let mut m = ZERO;
+                for l in m.iter_mut().take(limbs) {
+                    *l = rng.next();
+                }
+                moduli.push(m);
+            }
+        }
+        let mut operands = vec![
+            ZERO,
+            ONE,
+            [2, 0, 0, 0],
+            max,
+            sign,
+            [u64::MAX, 0, 0, 0],
+            [0, 1, 0, 0],
+        ];
+        let neg = |v: &U256| -> U256 {
+            let mut out = [0u64; 4];
+            let mut borrow = 0u64;
+            for i in 0..4 {
+                let (d, b1) = 0u64.overflowing_sub(v[i]);
+                let (d, b2) = d.overflowing_sub(borrow);
+                out[i] = d;
+                borrow = u64::from(b1 || b2);
+            }
+            out
+        };
+        for m in moduli.clone() {
+            let mut dec = m;
+            let mut inc = m;
+            // m − 1 and m + 1, wrapping.
+            for i in 0..4 {
+                let (d, borrow) = dec[i].overflowing_sub(1);
+                dec[i] = d;
+                if !borrow {
+                    break;
+                }
+            }
+            for i in 0..4 {
+                let (d, carry) = inc[i].overflowing_add(1);
+                inc[i] = d;
+                if !carry {
+                    break;
+                }
+            }
+            operands.extend([dec, m, inc, neg(&m)]);
+        }
+        for limbs in 1..=4 {
+            for _ in 0..4 {
+                let mut v = ZERO;
+                for l in v.iter_mut().take(limbs) {
+                    *l = rng.next();
+                }
+                operands.push(v);
+            }
+        }
+        (moduli, operands)
+    }
+
+    /// ★ The six opcode hooks answer the EVM's result on every boundary and
+    /// random operand: ADDMOD with its 257-bit sum and both operands
+    /// unreduced, MULMOD with either, both or neither operand below the
+    /// modulus, DIV and MOD by divisors of one to four limbs, SDIV and SMOD on
+    /// the same words read as two's complement. A zero modulus makes no call;
+    /// each hook makes at most its calls (one, MULMOD two), none for the
+    /// divisions a few instructions answer; and a refused call leaves the
+    /// opcode to the interpreter (`None`), never a wrong answer.
+    #[test]
+    fn opcode_hooks_are_the_evms() {
+        let mut rng = Rng(0x0DD_5EED);
+        let (moduli, operands) = opcode_operands(&mut rng);
+        let mut checked = 0usize;
+        for m in &moduli {
+            for (i, a) in operands.iter().enumerate() {
+                // Every operand as `a`; a stride of them as `b`, so the run stays short.
+                for b in operands.iter().skip(i % 7).step_by(7) {
+                    checked += 1;
+                    let mut model = Model::default();
+                    assert_eq!(
+                        addmod_le(a, b, m, &mut model),
+                        Some(evm_answer::addmod(a, b, m)),
+                        "addmod {a:x?} {b:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= usize::from(*m != ZERO));
+
+                    let mut model = Model::default();
+                    assert_eq!(
+                        mulmod_le(a, b, m, &mut model),
+                        Some(evm_answer::mulmod(a, b, m)),
+                        "mulmod {a:x?} {b:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= if *m == ZERO { 0 } else { 2 });
+
+                    let mut model = Model::default();
+                    assert_eq!(
+                        div_le(a, m, &mut model),
+                        Some(evm_answer::div(a, m)),
+                        "div {a:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= usize::from(!division_is_cheap(a, m)));
+
+                    let mut model = Model::default();
+                    assert_eq!(
+                        rem_le(a, m, &mut model),
+                        Some(evm_answer::rem(a, m)),
+                        "rem {a:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= usize::from(!division_is_cheap(a, m)));
+
+                    // The signed forms on the same words read as two's complement.
+                    let mut model = Model::default();
+                    assert_eq!(
+                        sdiv_le(a, m, &mut model),
+                        Some(evm_answer::sdiv(a, m)),
+                        "sdiv {a:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= 1);
+                    let mut model = Model::default();
+                    assert_eq!(
+                        smod_le(a, m, &mut model),
+                        Some(evm_answer::smod(a, m)),
+                        "smod {a:x?} {m:x?}"
+                    );
+                    assert!(model.calls <= 1);
+
+                    for at in 1..=2 {
+                        let refusing = || Model {
+                            calls: 0,
+                            refuse_at: Some(at),
+                        };
+                        let ok = |got: Option<U256>, want: U256| got.is_none() || got == Some(want);
+                        assert!(ok(
+                            addmod_le(a, b, m, &mut refusing()),
+                            evm_answer::addmod(a, b, m)
+                        ));
+                        assert!(ok(
+                            mulmod_le(a, b, m, &mut refusing()),
+                            evm_answer::mulmod(a, b, m)
+                        ));
+                        assert!(ok(div_le(a, m, &mut refusing()), evm_answer::div(a, m)));
+                        assert!(ok(rem_le(a, m, &mut refusing()), evm_answer::rem(a, m)));
+                        assert!(ok(sdiv_le(a, m, &mut refusing()), evm_answer::sdiv(a, m)));
+                        assert!(ok(smod_le(a, m, &mut refusing()), evm_answer::smod(a, m)));
+                    }
+                }
+            }
+        }
+        assert!(checked > 10_000, "{checked}");
+    }
+
+    /// Runs EVM bytecode through ethrex's interpreter (levm) with a chosen
+    /// provider: one transaction calling a contract that holds the code.
+    mod evm {
+        use std::sync::Arc;
+
+        use ethrex_common::types::{
+            Account, AccountState, ChainConfig, Code, CodeMetadata, EIP1559Transaction, Fork,
+            Transaction, TxKind,
+        };
+        use ethrex_common::{constants::EMPTY_TRIE_HASH, Address, Bytes, H256, U256};
+        use ethrex_crypto::Crypto;
+        use ethrex_levm::db::{gen_db::GeneralizedDatabase, Database};
+        use ethrex_levm::environment::{EVMConfig, Environment};
+        use ethrex_levm::errors::{DatabaseError, TxResult};
+        use ethrex_levm::tracing::LevmCallTracer;
+        use ethrex_levm::vm::{VMType, VM};
+
+        /// Every account comes from the cache the database is built with.
+        struct Empty;
+
+        impl Database for Empty {
+            fn get_account_state(&self, _: Address) -> Result<AccountState, DatabaseError> {
+                Ok(AccountState {
+                    storage_root: *EMPTY_TRIE_HASH,
+                    ..Default::default()
+                })
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                Ok(Code::default())
+            }
+            fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                Ok(CodeMetadata { length: 0 })
+            }
+        }
+
+        /// What the transaction did: whether it succeeded, its output, and
+        /// the gas it used.
+        #[derive(Debug, PartialEq, Eq)]
+        pub struct Run {
+            pub success: bool,
+            pub output: Vec<u8>,
+            pub gas_used: u64,
+        }
+
+        /// One transaction of `gas` gas calling `code`, under Osaka.
+        pub fn run(code: &[u8], gas: u64, crypto: &dyn Crypto) -> Run {
+            let fork = Fork::Osaka;
+            let sender = Address::from_low_u64_be(0x5E4D);
+            let contract = Address::from_low_u64_be(0xC0DE);
+            let accounts = [
+                (
+                    sender,
+                    Account::new(U256::from(u64::MAX), Code::default(), 0, Default::default()),
+                ),
+                (
+                    contract,
+                    Account::new(
+                        U256::zero(),
+                        Code::from_bytecode(Bytes::copy_from_slice(code), crypto),
+                        1,
+                        Default::default(),
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect();
+            let mut db = GeneralizedDatabase::new_with_account_state(Arc::new(Empty), accounts);
+            let env = Environment {
+                origin: sender,
+                gas_limit: gas,
+                config: EVMConfig::new(fork, EVMConfig::canonical_values(fork)),
+                block_number: 1,
+                coinbase: Address::from_low_u64_be(0xCCC),
+                timestamp: 1000,
+                prev_randao: Some(H256::zero()),
+                difficulty: U256::zero(),
+                slot_number: U256::zero(),
+                chain_id: U256::from(1),
+                base_fee_per_gas: U256::from(7),
+                base_blob_fee_per_gas: U256::from(1),
+                gas_price: U256::from(7),
+                block_excess_blob_gas: None,
+                block_blob_gas_used: None,
+                tx_blob_hashes: vec![],
+                tx_max_priority_fee_per_gas: Some(U256::zero()),
+                tx_max_fee_per_gas: Some(U256::from(7)),
+                tx_max_fee_per_blob_gas: None,
+                tx_nonce: 0,
+                block_gas_limit: 1 << 30,
+                is_privileged: false,
+                fee_token: None,
+                disable_balance_check: false,
+                disable_nonce_check: false,
+                is_system_call: false,
+            };
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                nonce: 0,
+                to: TxKind::Call(contract),
+                gas_limit: gas,
+                max_fee_per_gas: 7,
+                max_priority_fee_per_gas: 0,
+                ..Default::default()
+            });
+            let report = VM::new(
+                env,
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                VMType::L1,
+                crypto,
+                None,
+            )
+            .and_then(|mut vm| vm.execute())
+            .expect("the transaction executes");
+            Run {
+                success: matches!(report.result, TxResult::Success),
+                output: report.output.to_vec(),
+                gas_used: report.gas_used,
+            }
+        }
+    }
+
+    /// ethrex's interpreter alone: every hook at its default.
+    #[derive(Debug)]
+    struct Interpreter;
+
+    impl Crypto for Interpreter {}
+
+    /// The provider's hooks on the call's model, counting the calls.
+    #[derive(Default)]
+    struct Counted(std::sync::Mutex<Model>);
+
+    impl core::fmt::Debug for Counted {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("Counted")
+        }
+    }
+
+    impl Counted {
+        fn calls(&self) -> usize {
+            self.0.lock().unwrap().calls
+        }
+    }
+
+    impl Crypto for Counted {
+        fn addmod256_le(&self, a: &U256, b: &U256, m: &U256) -> Option<U256> {
+            addmod_le(a, b, m, &mut *self.0.lock().unwrap())
+        }
+        fn mulmod256_le(&self, a: &U256, b: &U256, m: &U256) -> Option<U256> {
+            mulmod_le(a, b, m, &mut *self.0.lock().unwrap())
+        }
+        fn div256_le(&self, a: &U256, b: &U256) -> Option<U256> {
+            div_le(a, b, &mut *self.0.lock().unwrap())
+        }
+        fn rem256_le(&self, a: &U256, b: &U256) -> Option<U256> {
+            rem_le(a, b, &mut *self.0.lock().unwrap())
+        }
+        fn sdiv256_le(&self, a: &U256, b: &U256) -> Option<U256> {
+            sdiv_le(a, b, &mut *self.0.lock().unwrap())
+        }
+        fn smod256_le(&self, a: &U256, b: &U256) -> Option<U256> {
+            smod_le(a, b, &mut *self.0.lock().unwrap())
+        }
+    }
+
+    const ADDMOD: u8 = 0x08;
+    const MULMOD: u8 = 0x09;
+    const DIV: u8 = 0x04;
+    const SDIV: u8 = 0x05;
+    const MOD: u8 = 0x06;
+    const SMOD: u8 = 0x07;
+
+    /// `op(operands…)` with the first operand on top, its result returned as
+    /// 32 bytes: `PUSH32`s, the opcode, `PUSH0 MSTORE PUSH1 32 PUSH0 RETURN`.
+    fn opcode_program(op: u8, operands: &[U256]) -> Vec<u8> {
+        let mut code = Vec::new();
+        for v in operands.iter().rev() {
+            code.push(0x7f);
+            code.extend_from_slice(&be_bytes(v));
+        }
+        code.extend_from_slice(&[op, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        code
+    }
+
+    /// The opcode through levm with the provider's hooks and with the
+    /// interpreter alone: same success, output and gas. Returns the hooks'
+    /// calls.
+    fn same_as_the_interpreter(op: u8, operands: &[U256], gas: u64) -> usize {
+        let code = opcode_program(op, operands);
+        let counted = Counted::default();
+        let hooked = evm::run(&code, gas, &counted);
+        let plain = evm::run(&code, gas, &Interpreter);
+        assert_eq!(hooked, plain, "opcode {op:#x} on {operands:x?}");
+        counted.calls()
+    }
+
+    /// ★ At a zero modulus or divisor (and ADDMOD at modulus one) each of
+    /// ADDMOD, MULMOD, DIV, SDIV, MOD and SMOD returns zero with the
+    /// interpreter's gas and makes no call; out of gas at the opcode, no call
+    /// either.
+    #[test]
+    fn opcode_hooks_make_no_call_at_modulus_zero() {
+        let max = [u64::MAX; 4];
+        let wide = [7, 7, 7, 7];
+        let zero_output = vec![0u8; 32];
+        for (op, operands) in [
+            (ADDMOD, vec![max, max, ZERO]),
+            (ADDMOD, vec![max, max, ONE]),
+            (ADDMOD, vec![wide, max, ONE]),
+            (MULMOD, vec![max, max, ZERO]),
+            (DIV, vec![max, ZERO]),
+            (SDIV, vec![max, ZERO]),
+            (SDIV, vec![[0, 0, 0, 1 << 63], ZERO]),
+            (MOD, vec![max, ZERO]),
+            (SMOD, vec![max, ZERO]),
+            (SMOD, vec![[0, 0, 0, 1 << 63], ZERO]),
+        ] {
+            let code = opcode_program(op, &operands);
+            let counted = Counted::default();
+            let run = evm::run(&code, 100_000, &counted);
+            assert!(run.success, "{op:#x}");
+            assert_eq!(run.output, zero_output, "{op:#x}");
+            assert_eq!(run, evm::run(&code, 100_000, &Interpreter), "{op:#x}");
+            assert_eq!(
+                counted.calls(),
+                0,
+                "opcode {op:#x} at a zero modulus made a call"
+            );
+        }
+        // Out of gas at the opcode: the intrinsic 21,000 and the pushes (3 a
+        // push) are paid, the opcode's 8 (ADDMOD, MULMOD) or 5 is not. The
+        // operands are ones that take a call once the gas is there.
+        let two_limbs = [5, 1, 0, 0];
+        for (op, operands, opgas) in [
+            (ADDMOD, vec![max, max, wide], 8),
+            (MULMOD, vec![max, max, wide], 8),
+            (DIV, vec![wide, two_limbs], 5),
+            (SDIV, vec![wide, two_limbs], 5),
+            (MOD, vec![wide, two_limbs], 5),
+            (SMOD, vec![wide, two_limbs], 5),
+        ] {
+            let gas = 21_000 + 3 * operands.len() as u64 + opgas - 1;
+            let code = opcode_program(op, &operands);
+            let counted = Counted::default();
+            let run = evm::run(&code, gas, &counted);
+            assert!(!run.success, "{op:#x}");
+            assert_eq!(run.gas_used, gas, "{op:#x}");
+            assert_eq!(run, evm::run(&code, gas, &Interpreter), "{op:#x}");
+            assert_eq!(counted.calls(), 0, "opcode {op:#x} out of gas made a call");
+            // With its gas, it runs, with one call or more.
+            assert!(
+                same_as_the_interpreter(op, &operands, 100_000) > 0,
+                "{op:#x}"
+            );
+        }
+    }
+
+    /// ★ ADDMOD, MULMOD, DIV, SDIV, MOD and SMOD through ethrex's handlers
+    /// with the provider's hooks give the interpreter's output and gas on the
+    /// boundary operands (signed extremes for SDIV and SMOD: −2^255, −1,
+    /// 2^255 − 1), and the nontrivial ones go through a call.
+    #[test]
+    fn opcode_hooks_through_levm_are_the_interpreters() {
+        let mut rng = Rng(0x1E7_0DD5);
+        let (moduli, mut operands) = opcode_operands(&mut rng);
+        operands.extend([
+            [u64::MAX, u64::MAX, u64::MAX, u64::MAX >> 1],
+            [1, 0, 0, 1 << 63],
+        ]);
+        let mut calls = 0;
+        for (k, m) in moduli.iter().enumerate() {
+            for a in operands.iter().skip(k % 5).step_by(5) {
+                let b = &operands[(k * 7).wrapping_add(a[0] as usize) % operands.len()];
+                for op in [DIV, SDIV, MOD, SMOD] {
+                    calls += same_as_the_interpreter(op, &[*a, *m], 100_000);
+                }
+                for op in [ADDMOD, MULMOD] {
+                    calls += same_as_the_interpreter(op, &[*a, *b, *m], 100_000);
+                }
+            }
+        }
+        assert!(calls > 1_000, "{calls}");
     }
 
     #[test]

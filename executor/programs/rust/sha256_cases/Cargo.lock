@@ -22,6 +22,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "ark-bls12-381"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3df4dcc01ff89867cd86b0da835f23c3f02738353aaee7dde7495af71363b8d5"
+dependencies = [
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
+ "ark-std",
+]
+
+[[package]]
 name = "ark-bn254"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -350,7 +362,7 @@ dependencies = [
 [[package]]
 name = "ethrex-crypto"
 version = "23.0.0"
-source = "git+https://github.com/yetanotherco/ethrex.git?rev=03c0fbd6b4266039c002fb08c00a861aa182cd19#03c0fbd6b4266039c002fb08c00a861aa182cd19"
+source = "git+https://github.com/yetanotherco/ethrex.git?rev=b65f285921f069244947c26fce867a57b3ac3e95#b65f285921f069244947c26fce867a57b3ac3e95"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -516,6 +528,11 @@ dependencies = [
 name = "lambda-vm-ethrex-crypto"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff",
+ "ark-serialize",
  "ethrex-crypto",
  "k256",
  "lambda-vm-syscalls",
