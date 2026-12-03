@@ -92,7 +92,7 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    /// Fitted on N11 two-machine cut sweeps of blocks 25475471 / 25481021
+    /// Fitted on two-machine cut sweeps of blocks 25475471 / 25481021
     /// on the stack with the early leaf fill (cl22: cuts 48 / 96 down to
     /// 40 / 72) and the leaf in pieces (cl23, at 46 / 90), against this
     /// pass's counts of those blocks (`.cluster-head-check/cut1.txt`, fitted
