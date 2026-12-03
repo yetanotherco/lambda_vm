@@ -143,7 +143,6 @@ lambda-vm-prover tests::block_batched_tests::a_batched_group_argued_wrongly_is_r
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_filled_from_records_moves_no_byte  # 358 s
 lambda-vm-prover tests::block_whir_tests::row_records_chunks_drop_as_records_and_come_back  # 352 s
 lambda-vm-prover tests::block_whir_tests::phase_b_overlap_failures_are_the_proves_error_and_a_refusal_turns_it_serial  # 351 s
-lambda-vm-prover tests::block_whir_tests::phase_b_led_by_a_leaf_proves_the_same_bytes  # not timed: four proves of the streamed keccak block, as the 351 s test above
 lambda-vm-prover lfm::machine_tests::tampered_program_id_inputs_change_the_id  # 346 s
 lambda-vm-prover tests::block_whir_tests::keccak_and_ecsm_split_into_chunks_prove_and_verify  # 324 s
 lambda-vm-prover tests::block_whir_tests::a_block_with_keccak256_calls_across_keccak_tables_proves_and_verifies  # not timed on GitHub: 21 s on a 9950X box, a block of KECCAK tables cut to a few rows, as the 324 s test above
@@ -388,7 +387,7 @@ lambda-vm-prover lfm::round_form_level_tests::a_streamed_round_form_base_proves_
 lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_first_fold  # Pass 3: CPU 68.336 s, N12 CUDA 2.322 s
 lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_uniform_folds  # Pass 3: CPU 66.645 s, N12 CUDA 2.221 s
 lambda-vm-prover lfm::round_form_level_tests::the_levels_follow_the_bases_round_form  # Pass 3: CPU 113.042 s, N12 CUDA 6.541 s
-lambda-vm-prover lfm::wlfm_leg_tests::the_leg_proved_at_blowup_64_with_evaluated_instructions_verifies  # Pass 3: CPU 53.341 s, N12 CUDA 0.398 s
+lambda-vm-prover lfm::wlfm_leg_tests::the_leg_proved_at_blowup_64_with_evaluated_instructions_verifies  # Pass 3: CPU 53.341 s, CUDA 0.398 s
 lambda-vm-prover lfm::wlfm_place_tests::a_store_promise_refused_at_admission_opens_the_group_alone_with_the_same_bytes  # Pass 3: CPU 40.991 s, N12 CUDA 0.890 s
 lambda-vm-prover lfm::wlfm_place_tests::a_store_refused_inside_an_overlapped_opening_proves_the_same_bytes  # Pass 3: CPU 57.787 s, N12 CUDA 1.122 s
 lambda-vm-prover lfm::wlfm_place_tests::narrow_commit_moves_no_bytes::blake3_host  # Pass 3: CPU 41.290 s, N12 CUDA 1.085 s
@@ -517,9 +516,6 @@ lambda-vm-prover lfm::cluster_levels::tests::three_leaves_refuse_a_tamper_in_the
 lambda-vm-prover lfm::cluster_levels::tests::two_leaf_program_ids_are_pinned  # pins the clang 18.1.3 fixture ELF
 lambda-vm-prover lfm::default_block_tests::the_verifiers_level_columns_read_no_word  # 44.523 s on a 4-CPU runner
 lambda-vm-prover lfm::lean_beside_tests::the_level_proof_is_the_same_bytes_with_the_lean_fill_beside  # 47.588 s on a 4-CPU runner
-lambda-vm-prover lfm::machine_tests::supplied_preprocessed_roots_are_embedded_in_the_blob  # 52.648 s on a 4-CPU runner
-lambda-vm-prover lfm::machine_tests::tampered_l2g_binding_rejects  # 73.382 s on a 4-CPU runner
-lambda-vm-prover lfm::machine_tests::the_fixture_register_boundary_is_mostly_zeros  # 83.965 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_block_with_sha256_and_arithmetic_calls_proves_through_the_default_entry  # 57.697 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_block_with_sha256_calls_proves_through_the_default_entry  # 54.614 s on a 4-CPU runner
 lambda-vm-prover tests::sha256_block_tests::a_word_block_with_sha256_and_arithmetic_calls_proves_with_both_finishes  # 53.289 s on a 4-CPU runner
