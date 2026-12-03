@@ -1134,6 +1134,7 @@ fn streamed_word_families_are_the_finish_built_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_streamed_word_families_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_streamed_word_families(&STREAMED, &[7, 33, 4096]);
 }
 
@@ -1196,6 +1197,7 @@ fn record_mode_with_streamed_word_families_builds_the_finish_built_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_record_mode_streamed_word_families_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_record_mode_with_streamed_word_families(&STREAMED, &[7, 33]);
 }
 

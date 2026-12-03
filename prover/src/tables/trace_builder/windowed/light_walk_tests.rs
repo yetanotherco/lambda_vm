@@ -708,6 +708,7 @@ fn the_light_walk_builds_the_same_tables_in_each_register_format() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_light_walk_table_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for format in [RegisterFormat::InRow, RegisterFormat::Tokens32] {
         for window in [7, 33, 4096] {
             assert_light_walk_builds_the_same_tables(format, window, &PROGRAMS);

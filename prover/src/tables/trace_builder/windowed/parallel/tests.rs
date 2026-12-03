@@ -251,6 +251,7 @@ fn windows_walked_from_their_entries_build_the_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_entries_window_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     assert_windows_walked_from_their_entries(&PROGRAMS, |len| vec![1, 7, 32, 33, 1000, len]);
 }
 
@@ -327,6 +328,7 @@ fn windows_counted_where_made_build_the_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_entries_counted_where_made_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for max_rows in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
         assert_windows_walked_from_their_entries_counting_where_made(&max_rows, &PROGRAMS, |len| {
             vec![1, 7, 33, len]
@@ -926,6 +928,7 @@ fn word_windows_walked_on_threads_build_the_windowed_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_word_parallel_window_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_word_windows_walked_on_threads(
         &[
             "fused_mem_cases",

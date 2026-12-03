@@ -412,6 +412,7 @@ fn history_windows_build_the_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_history_window_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     check_history_windows(&PROGRAMS, &[1, 7, 33, 4096]);
 }
 
@@ -522,6 +523,7 @@ fn history_windows_counted_where_made_build_the_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_history_counted_where_made_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for cap in [MaxRowsConfig::small(), MaxRowsConfig::uniform(4)] {
         assert_windows_walked_from_history_counting_where_made(&cap, &PROGRAMS, &[1, 7, 33, 4096]);
     }

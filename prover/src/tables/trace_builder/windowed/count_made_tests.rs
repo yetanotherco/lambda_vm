@@ -157,6 +157,7 @@ fn counting_where_made_builds_whole_run_tables() {
 #[test]
 #[ignore = "nightly trace-builder equivalence matrix"]
 fn nightly_counting_where_made_matrix() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     for config in 0..configs().len() {
         assert_counting_where_made_builds_the_whole_run_tables(
             &[1, 7, 33, 1000],
