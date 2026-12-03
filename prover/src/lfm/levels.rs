@@ -2697,7 +2697,13 @@ fn legacy_levels_preserve_primary_budget_and_settle_counts() {
     assert_eq!(original(), base_budgets);
 
     let untrimmed = super::wlfm_knobs::levels_untrimmed();
-    let drains_per_settle = if stacks_by_card() { 2 } else { 1 };
+    // A settle drains the second card too whenever either commit path
+    // places work there, as `card_settle_on` decides.
+    let drains_per_settle = if stacks_by_card_acts() || commits_by_card_acts() {
+        2
+    } else {
+        1
+    };
     let drains = device::trims();
     let readings = untrimmed_readings();
     let (reading, _, trimmed) = settle_base_end(untrimmed);
@@ -3010,6 +3016,7 @@ pub(super) fn stream_level_over_arenas(
         return Err(format!("{} pieces do not stream", arena_pieces.len()));
     }
     let npieces = arena_pieces.len();
+    let lens: Vec<u32> = arena_pieces.iter().map(|piece| piece.len).collect();
     let held: Vec<std::cell::OnceCell<Vec<LfmWord>>> =
         (0..npieces).map(|_| std::cell::OnceCell::new()).collect();
     let mut times = NextStream {
@@ -3036,6 +3043,13 @@ pub(super) fn stream_level_over_arenas(
             slot.set(words)
                 .map_err(|_| "a piece landed twice".to_string())?;
             let words = slot.get().ok_or("the piece")?;
+            let want = lens[i];
+            if words.len() != want as usize {
+                return Err(format!(
+                    "piece {i} has {} words, its mark {want}",
+                    words.len()
+                ));
+            }
             ex.land_piece(i, words)
                 .map_err(|e| format!("piece {i}: {e:?}"))?;
             landed_piece(i);
