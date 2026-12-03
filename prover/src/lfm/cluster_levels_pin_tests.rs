@@ -295,7 +295,14 @@ fn capability_range_format_cells_and_sizes() {
         )
         .unwrap();
         let (cells, tables) = cost(&level.build.artifacts);
-        let (join, points) = prove_built_join(&level, &children, proofs, Clock::default()).unwrap();
+        let (join, points, _) = prove_built_join(
+            &level,
+            &children,
+            proofs,
+            Clock::default(),
+            JoinFormat::legacy(last),
+        )
+        .unwrap();
         drop(level);
         eprintln!(
             "CLFMT {arm} join cells={cells} tables={tables} bytes={} {:.3}s",

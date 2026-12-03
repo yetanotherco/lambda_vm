@@ -136,6 +136,11 @@ compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a lev
 passing the flag. The verifier reads the level from the file, and
 `cli verify-block --compression` can require a specific level.
 
+The BLAKE3 range coordinator and the single-process range reference take
+`--compression 1|2|3|4` after their positional arguments. Both also read
+`LAMBDA_VM_COMPRESSION`. Their version-`0x83` archives verify with
+`cli verify-block`. Workers keep the same leaf proof settings for every level.
+
 For the full CLI reference — including private inputs, blowup factor tuning, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program

@@ -1202,11 +1202,7 @@ fn cmd_prove_block_levels(
 
     check_default_block_words()?;
     let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
-    let stream_wrap = match std::env::var("LAMBDA_VM_WRAP_STREAM").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("1") => true,
-        Ok("0") => false,
-        _ => return Err("LAMBDA_VM_WRAP_STREAM must be 0 or 1".into()),
-    };
+    let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
     let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
@@ -1261,8 +1257,19 @@ fn cmd_verify_block_levels(
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (level, file) = BlockLevelsFile::from_published(&bytes, expected)?;
-    let verify = || file.verify_compression(&elf, level);
+    let range = BlockLevelsFile::is_range_published(&bytes);
+    let (level, file) = if range {
+        BlockLevelsFile::from_range_published(&bytes, expected)?
+    } else {
+        BlockLevelsFile::from_published(&bytes, expected)?
+    };
+    let verify = || {
+        if range {
+            file.verify_range_compression(&elf, level)
+        } else {
+            file.verify_compression(&elf, level)
+        }
+    };
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);
         print_verify_steps(read, &stamps);

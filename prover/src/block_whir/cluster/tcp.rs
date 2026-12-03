@@ -9,7 +9,7 @@ use super::{super::*, HostAirs, Owned, Pass, Plan, range};
 use crate::lfm::{
     block_node::BlockLayout,
     cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
-    last_level::LastLevel,
+    last_level::{LastLevel, ProofCompression},
     levels::level_rounds,
     merkle_cap::CapMux,
     whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
@@ -1340,6 +1340,7 @@ pub(in crate::block_whir) struct Coordinator<'a> {
     peers: Vec<Connection>,
     commit_deadline: Instant,
     clock: Clock,
+    compression: Option<ProofCompression>,
 }
 
 impl<'a> Coordinator<'a> {
@@ -1453,6 +1454,7 @@ impl<'a> Coordinator<'a> {
             peers,
             commit_deadline: Instant::now() + topology.commit,
             clock,
+            compression: None,
         })
     }
 
@@ -1614,6 +1616,13 @@ type RangeLevels = (
     WlfmProof,
     cluster_levels::LeafPoints,
     Option<cluster_levels::JoinLevel>,
+    Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
+);
+
+type OpenedLevels = (
+    WlfmProof,
+    cluster_levels::LeafPoints,
+    Option<Box<crate::lfm::whir_block::WhirBlockPlan>>,
 );
 
 enum Proved {
@@ -2360,7 +2369,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             Ok(plan)
         };
         let mut join_level = None;
-        let (proof, points) = open_levels(
+        let (proof, points, wrap_plan) = open_levels(
             coordinator,
             derive_plan,
             &owners,
@@ -2377,6 +2386,7 @@ fn prove_as<H: multilinear::whir_hash::WhirHash>(
             proof,
             points,
             join_level,
+            wrap_plan,
         )));
     }
     let open = Phase {
@@ -2928,7 +2938,7 @@ fn build_join_from_artifacts(
     owners: &[usize],
     local_leaf: usize,
     workers: usize,
-    last: LastLevel,
+    format: cluster_levels::JoinFormat,
     clock: Clock,
     proofs: Option<mpsc::Receiver<cluster_levels::JoinInput>>,
     pieces: bool,
@@ -2977,7 +2987,7 @@ fn build_join_from_artifacts(
         &children,
         &layout,
         rounds,
-        last,
+        format,
         Some(bounds.join),
         clock,
         setting(VALIDATE_BESIDE).as_deref() != Some("0"),
@@ -3020,7 +3030,7 @@ fn open_levels(
     open_local: impl FnOnce(LeafGroups) -> Result<(), Error> + Send,
     own_leaf: Option<Assigned<'_>>,
     retained: &mut Option<cluster_levels::JoinLevel>,
-) -> Result<(WlfmProof, cluster_levels::LeafPoints), Error> {
+) -> Result<OpenedLevels, Error> {
     let clock = coordinator.clock;
     let local = coordinator.peers.len();
     let local_leaf = owners
@@ -3032,6 +3042,10 @@ fn open_levels(
         coordinator.peers.iter().map(|_| None).collect();
     let mut received_artifacts = vec![None; coordinator.peers.len()];
     let last = LastLevel::pinned(WlfmFamily::B3);
+    let join_format = coordinator.compression.map_or_else(
+        || cluster_levels::JoinFormat::legacy(last),
+        cluster_levels::JoinFormat::compression,
+    );
     enum Local {
         Closed(WlfmProof),
         Leaf(Box<(WlfmChild, WlfmProof)>),
@@ -3079,7 +3093,7 @@ fn open_levels(
                         owners,
                         local_leaf,
                         local,
-                        last,
+                        join_format,
                         clock,
                         stream_join.then_some(proof_rx),
                         leaf_pieces,
@@ -3342,11 +3356,22 @@ fn open_levels(
             .transpose()?;
         Ok::<_, Error>((plan, local, join))
     })?;
+    let with_plan = |result: Result<(WlfmProof, cluster_levels::LeafPoints), String>, plan| {
+        result
+            .map(|(proof, points)| {
+                (
+                    proof,
+                    points,
+                    coordinator.compression.map(|_| Box::new(plan)),
+                )
+            })
+            .map_err(fail)
+    };
     let local = match local {
-        Local::Closed(proof) => return Ok((proof, Vec::new())),
+        Local::Closed(proof) => return Ok((proof, Vec::new(), None)),
         Local::Streamed => {
             let (_, join) = built_join.ok_or_else(|| fail("missing early join"))?;
-            return join.prove_streamed(clock, retained).map_err(fail);
+            return with_plan(join.prove_streamed(clock, retained), plan);
         }
         Local::Leaf(local) => local,
     };
@@ -3355,9 +3380,7 @@ fn open_levels(
         Ok(proof)
     })?;
     if let Some((children, level)) = built_join {
-        return level
-            .prove_whole(&children, proofs, clock, retained)
-            .map_err(fail);
+        return with_plan(level.prove_whole(&children, proofs, clock, retained), plan);
     }
     let rounds = level_rounds(&plan);
     let layout = plan.child_layout();
@@ -3382,16 +3405,16 @@ fn open_levels(
     #[cfg(test)]
     WORKER_JOIN_BUILDS.fetch_add(1, Ordering::SeqCst);
     let leaves = children.into_iter().zip(proofs).collect();
-    cluster_levels::prove_join_staged(
+    let result = cluster_levels::prove_join_staged(
         &layout,
         rounds,
         leaves,
-        last,
+        join_format,
         Some(bounds.join),
         clock,
         retained,
-    )
-    .map_err(fail)
+    );
+    with_plan(result, plan)
 }
 
 /// The frame kinds a worker's range counts may arrive in: the compact kind
@@ -4921,6 +4944,7 @@ pub(crate) enum RangeRun<A> {
 /// pass finds small is proved by `alone` instead, on this thread, from the
 /// decision on (given the attempt's clock), while the workers' connections
 /// go on beside it and end in `StandDown`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_range_levels<A>(
     topology: &Topology,
     elf: &[u8],
@@ -4928,6 +4952,7 @@ pub(crate) fn prove_range_levels<A>(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
+    compression: Option<ProofCompression>,
     alone: impl FnOnce(Clock) -> Result<A, String>,
 ) -> Result<RangeRun<A>, String> {
     let cuts = topology
@@ -4972,7 +4997,7 @@ pub(crate) fn prove_range_levels<A>(
                 topology, elf, input, opts, format, options, true, on_checked, rule,
             )
         };
-        let (coordinator, early) = match rule {
+        let (mut coordinator, early) = match rule {
             None => {
                 let mut early = None;
                 let coordinator = start(&mut |clock| {
@@ -5030,6 +5055,7 @@ pub(crate) fn prove_range_levels<A>(
                 }
             }
         };
+        coordinator.compression = compression;
         let _close = CloseOnDrop(&coordinator.peers);
         let beside = coordinator.start.input_shipped && input_beside();
         let result = std::thread::scope(|scope| {
@@ -6797,6 +6823,7 @@ mod repeat_tests {
                 peers: vec![socket],
                 commit_deadline: Instant::now() + topology.commit,
                 clock: Clock::default(),
+                compression: None,
             });
             worker.join().unwrap().unwrap();
         });

@@ -151,6 +151,69 @@ fn options() -> BlockOptions {
     options
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "card: prove and verify every tight range profile"]
+fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
+    for compression in ProofCompression::ALL {
+        let shipment = prove_range_compression_reference_unchecked(
+            &elf,
+            &[],
+            &options(),
+            FAMILY,
+            &[2],
+            compression,
+        )
+        .expect("two-leaf reference proof");
+        let bytes = shipment.to_archive_bytes().unwrap();
+        let (level, mut file) =
+            BlockLevelsFile::from_range_published(&bytes, Some(compression)).expect("range header");
+        assert_eq!(level, compression);
+        let verified = check_shipment(shipment).expect("check the range under its own map");
+        assert_eq!(verified.into_archive_bytes().unwrap(), bytes);
+        let mut retired = bytes.clone();
+        retired[8] = super::CLUSTER_COMPRESSION_FILE_VERSION - 1;
+        let error = BlockLevelsFile::from_range_published(&retired[..10], None).unwrap_err();
+        assert!(error.contains("0x82"), "{error}");
+        let mut unknown = bytes.clone();
+        unknown[9] = 5;
+        let error = BlockLevelsFile::from_range_published(&unknown[..10], None).unwrap_err();
+        assert!(
+            error.contains("unknown proof compression level 5"),
+            "{error}"
+        );
+        let rest =
+            compression_file_parts(&file.last_level, level, CLUSTER_COMPRESSION_FILE_VERSION)
+                .unwrap();
+        let mut reader = Reader::new(rest);
+        let map_size = reader.length(file.statement.groups.len()).unwrap();
+        assert!(map_size > 0, "the fixture must take two leaves");
+        let map =
+            LeafMap::decode(reader.take(map_size).unwrap(), file.statement.groups.len()).unwrap();
+        assert_eq!(map.num_leaves(), 2);
+        let (mut points, wire) =
+            take_group_point_sets(reader.rest(), 2, levels::MAX_LEVELS).unwrap();
+        eprintln!(
+            "RANGE COMPRESSION {level} bytes={} digest_sets={}",
+            bytes.len(),
+            points.len()
+        );
+        if compression == ProofCompression::Three {
+            points[0][0][0] += crate::tables::types::FEE::one();
+            let mut wrong_point = range_compression_header(level, Some(&map));
+            put_group_point_sets(&mut wrong_point, &points).unwrap();
+            wrong_point.extend_from_slice(wire);
+            let error = verify_range_compression(&elf, file.statement.view(), &wrong_point, level)
+                .expect_err("a changed leaf point is refused");
+            assert!(!error.is_empty());
+            file.last_level.push(0);
+            assert!(file.verify_range_compression(&elf, level).is_err());
+        }
+    }
+}
+
 /// A range block: the ELF, its base as the one-process range reference
 /// proves it (each group committed under its label by owner) and the map the
 /// owners number (none for one leaf). A base verifies only under its own map.
@@ -757,7 +820,14 @@ fn mutant_join_file(plan: &WhirBlockPlan, leaves: [ProvedLeaf; 2], check: &str) 
     .unwrap();
     let artifacts = level.build.artifacts.clone();
     let proofs = leaves.map(|leaf| leaf.1).to_vec();
-    let (proof, points) = prove_built_join(&level, &children, proofs, Clock::default()).unwrap();
+    let (proof, points, _) = prove_built_join(
+        &level,
+        &children,
+        proofs,
+        Clock::default(),
+        JoinFormat::legacy(LAST),
+    )
+    .unwrap();
     drop(level);
     verify_wlfm(&artifacts, &proof, &proof.public_words).expect("mutant verifier accepts");
     let top = proof.public_words.len() - 2 * super::super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -2435,7 +2505,7 @@ fn the_join_build_cost_of_every_admitted_worker_shape() {
             &children,
             &layout,
             rounds,
-            LAST,
+            JoinFormat::legacy(LAST),
             Some(cluster_bounds(&f.plan).unwrap().join),
             Clock::default(),
         );

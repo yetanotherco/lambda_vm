@@ -215,6 +215,16 @@ impl std::fmt::Display for ProofCompression {
 /// Env selection for the proving command.
 pub const COMPRESSION_ENV: &str = "LAMBDA_VM_COMPRESSION";
 
+/// Stream wrap execution as its child's proof opens.
+pub fn wrap_stream_setting() -> Result<bool, String> {
+    const WORD: &str = "LAMBDA_VM_WRAP_STREAM";
+    match env_word(WORD)?.as_deref() {
+        None | Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => Err(format!("{WORD} must be 0 or 1")),
+    }
+}
+
 /// Use the explicit choice, otherwise parse the process's setting.
 pub fn compression_setting(
     explicit: Option<ProofCompression>,
@@ -662,6 +672,9 @@ pub const CLUSTER_LAST_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 1;
 /// one.
 pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 
+/// A canonical leaf map, group points and the tight host-verified wrap.
+pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 3;
+
 /// A retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions. No reader reads it; it is named so that its refusal says
@@ -968,8 +981,18 @@ pub(crate) fn compression_file(
     if digests.len() != points.len() * super::wlfm_leg::DIGEST_PUBLIC_WORDS {
         return Err("missing digested level words".into());
     }
-    let shape = super::wire::TightShape::of(final_level)?;
-    let (words, state) = super::whir_block::tight_public_words(&run.plan, &digests);
+    file.extend_from_slice(&encode_wrap(&run.plan, final_level, final_proof, &digests)?);
+    Ok(file)
+}
+
+pub(crate) fn encode_wrap(
+    plan: &super::whir_block::WhirBlockPlan,
+    artifacts: &super::wlfm::WlfmArtifacts,
+    final_proof: &super::wlfm::WlfmProof,
+    digests: &[super::LfmWord],
+) -> Result<Vec<u8>, String> {
+    let shape = super::wire::TightShape::of(artifacts)?;
+    let (words, state) = super::whir_block::tight_public_words(plan, digests);
     let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
     if cfg!(test) || option_env!("LAMBDA_VM_CHECK_TIGHT_ROUNDTRIP").is_some() {
         let decoded = super::wire::decode_tight(&wire, &shape, words, state)?;
@@ -977,8 +1000,7 @@ pub(crate) fn compression_file(
             return Err("the tight proof did not round trip byte-for-byte".into());
         }
     }
-    file.extend_from_slice(&wire);
-    Ok(file)
+    Ok(wire)
 }
 
 pub(crate) fn compression_file_parts(

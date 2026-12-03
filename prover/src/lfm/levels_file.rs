@@ -200,6 +200,39 @@ impl BlockLevelsFile {
         Self::read_published(bytes, expected, LAST_FILE_VERSION_COMPRESSION)
     }
 
+    /// Read a version-0x83 published range archive.
+    pub fn from_range_published(
+        bytes: &[u8],
+        expected: Option<ProofCompression>,
+    ) -> Result<(ProofCompression, Self), String> {
+        Self::read_published(
+            bytes,
+            expected,
+            super::last_level::CLUSTER_COMPRESSION_FILE_VERSION,
+        )
+    }
+
+    /// Whether the flat header identifies a current published range archive.
+    pub fn is_range_published(bytes: &[u8]) -> bool {
+        bytes.starts_with(FILE_MAGIC)
+            && bytes.get(FILE_MAGIC.len())
+                == Some(&super::last_level::CLUSTER_COMPRESSION_FILE_VERSION)
+    }
+
+    /// Verify the range map and each carried digest against the statement.
+    pub fn verify_range_compression(
+        &self,
+        elf: &[u8],
+        compression: ProofCompression,
+    ) -> Result<(), String> {
+        super::cluster_levels::verify_range_compression(
+            elf,
+            self.statement.view(),
+            &self.last_level,
+            compression,
+        )
+    }
+
     pub(crate) fn read_published(
         bytes: &[u8],
         expected: Option<ProofCompression>,

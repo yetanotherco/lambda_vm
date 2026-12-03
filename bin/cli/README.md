@@ -183,6 +183,11 @@ block statement. It evaluates the instruction columns of each ordinary level
 at the group's point and compares the resulting digest with the one the final
 proof publishes. It then verifies the final proof and checks the statement's
 claim. An optional `--compression` requires the file to declare that level.
+
+The same verifier accepts tight range archives from the BLAKE3 cluster prover.
+The coordinator's `prove` and `reference` commands use the same compression
+flag, environment word and default. The range archive carries its canonical
+leaf map and each leaf's grouped evaluation points.
 Unknown levels and older formats are refused before decoding the proof.
 `--time` prints one `VERIFY STEP:` line per step. The command exits 0 on success
 and 1 on failure. Use `--pipeline tree` for files made with the tree pipeline.
