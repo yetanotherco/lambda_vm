@@ -358,6 +358,165 @@ pub(crate) fn regen_reserve_bytes() -> u64 {
     gib_knob("LAMBDA_VM_BLOCK_REGEN_RESERVE_GIB", 10.0)
 }
 
+/// Peak RSS for the one-card streamed production block and its levels. The
+/// Peak measurements of the two anchor blocks and the mainnet timing suite
+/// give a pageable peak fit of 4 GiB + 74 bytes per guest cycle at a 30 GiB
+/// pool. Keep 2 GiB above the fit and allow for more pageable uploads when
+/// the locked pool is smaller.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MemoryPlan {
+    pub(super) hold: u64,
+    pub(super) full_regen: u64,
+    pub(super) regen_workspace: u64,
+    pub(super) drop_bytes: u64,
+}
+
+impl MemoryPlan {
+    pub(super) fn new(
+        cycles: u64,
+        mapped_pool: u64,
+        locked_pool: u64,
+        observed: u64,
+        regen_workspace: u64,
+        target: u64,
+    ) -> Self {
+        let gib = 1u64 << 30;
+        let pageable_spill =
+            ((16 * gib).saturating_sub(locked_pool) + (12 * gib).saturating_sub(locked_pool)) / 2;
+        // A short execution cannot fill the whole pool or the finish gate.
+        // Reach the intercept before the smallest block in the calibration.
+        let fixed_pageable = 2 * gib + cycles.saturating_mul(96).min(4 * gib);
+        let pageable_spill = pageable_spill.min(cycles.saturating_mul(160));
+        // A smaller pool still holds the median block's working buffers, but
+        // the large anchor put another 9.5 GiB outside a 16 GiB pool. Charge
+        // the larger working set as the workload grows, up to the pool
+        // capacity lost against the 30 GiB calibration runs.
+        let displaced_pool = (30 * gib)
+            .saturating_sub(locked_pool)
+            .min(cycles.saturating_sub(128 << 20).saturating_mul(96));
+        // The 318-million-cycle KZG and pairing benchmark had a higher
+        // pageable peak than the original fit. Increase the allowance above
+        // 256 Mi cycles, outside both memory-matrix anchors.
+        let large_workload = cycles.saturating_sub(256 << 20).saturating_mul(96);
+        // The pool is prefaulted before registration. Pieces the driver
+        // refuses can stay resident even though they cannot serve DMA.
+        let fixed = mapped_pool
+            .saturating_add(fixed_pageable + pageable_spill + displaced_pool)
+            .saturating_add(large_workload);
+        let modeled_hold = fixed.saturating_add(cycles.saturating_mul(74));
+        let hold = modeled_hold.max(observed);
+        // Give at most 42 bytes/cycle of credit for dropping pageable packed
+        // columns. Phase A inputs, non-replayable traces, host commitments,
+        // retained tops and recursion are still present in this forecast.
+        let reducible = cycles.saturating_mul(42);
+        let phase_a_floor = fixed.saturating_add(cycles.saturating_mul(36));
+        let full_regen = modeled_hold
+            .saturating_sub(reducible)
+            .saturating_add(regen_workspace)
+            .max(phase_a_floor)
+            .max(observed);
+        let drop_bytes = if hold > target && full_regen <= target {
+            modeled_hold
+                .saturating_add(regen_workspace)
+                .saturating_sub(target)
+        } else {
+            0
+        };
+        Self {
+            hold,
+            full_regen,
+            regen_workspace,
+            drop_bytes,
+        }
+    }
+
+    pub(super) fn floor(self) -> u64 {
+        self.hold.min(self.full_regen)
+    }
+
+    pub(super) fn check_target(self, target: u64) -> Result<(), Error> {
+        if self.floor() <= target {
+            return Ok(());
+        }
+        Err(Error::Prover(format!(
+            "block memory target {:.2} GiB is below the estimated floor {:.2} GiB (full regeneration {:.2} GiB)",
+            target as f64 / GIB,
+            self.floor() as f64 / GIB,
+            self.full_regen as f64 / GIB,
+        )))
+    }
+}
+
+#[test]
+fn memory_plan_keeps_measured_work_when_it_fits() {
+    let gib = 1u64 << 30;
+    for (cycles, pool, target) in [
+        (121_000_000, 16, 54),
+        (245_000_000, 16, 54),
+        (121_000_000, 12, 38),
+    ] {
+        let plan = MemoryPlan::new(cycles, pool * gib, pool * gib, 0, 24 * gib, target * gib);
+        assert!(plan.hold <= target * gib, "{plan:?}");
+        assert_eq!(plan.drop_bytes, 0);
+    }
+}
+
+#[test]
+fn memory_plan_counts_the_large_blocks_pageable_spill() {
+    let gib = 1u64 << 30;
+    let ample = MemoryPlan::new(245_000_000, 16 * gib, 16 * gib, 0, 25 * gib, 54 * gib);
+    assert!(ample.hold >= 48 * gib && ample.hold <= 54 * gib);
+    assert_eq!(ample.drop_bytes, 0);
+    let tight = MemoryPlan::new(245_000_000, 12 * gib, 12 * gib, 0, 25 * gib, 38 * gib);
+    assert!(tight.floor() >= 44 * gib);
+    assert_eq!(tight.drop_bytes, 0);
+}
+
+#[test]
+fn memory_plan_does_not_charge_short_blocks_for_a_full_finish() {
+    let gib = 1u64 << 30;
+    let plan = MemoryPlan::new(1 << 20, 0, 0, 0, 18 * gib, 4 * gib);
+    assert!(plan.hold < 3 * gib);
+    assert_eq!(plan.drop_bytes, 0);
+}
+
+#[test]
+fn memory_plan_covers_the_largest_measured_pageable_peak() {
+    let gib = 1u64 << 30;
+    let plan = MemoryPlan::new(318_301_512, 30 * gib, 30 * gib, 0, 26 * gib, 102 * gib);
+    assert!(plan.hold >= 62 * gib && plan.hold <= 63 * gib, "{plan:?}");
+    assert_eq!(plan.drop_bytes, 0);
+}
+
+#[test]
+fn memory_plan_budgets_only_feasible_savings() {
+    let gib = 1u64 << 30;
+    let target = 135 * gib;
+    let plan = MemoryPlan::new(800_000_000, 16 * gib, 16 * gib, 40 * gib, 26 * gib, target);
+    assert!(plan.hold > target);
+    assert!(plan.full_regen <= target);
+    assert_eq!(plan.drop_bytes, plan.hold + plan.regen_workspace - target);
+    let impossible = MemoryPlan::new(800_000_000, 16 * gib, 16 * gib, 137 * gib, 26 * gib, target);
+    assert!(impossible.floor() >= 137 * gib);
+    assert_eq!(impossible.drop_bytes, 0);
+}
+
+/// Replay state, outstanding log windows and generator outputs, plus the
+/// two deposit windows. Generator space covers the frontier of each window,
+/// which may admit a single table larger than its configured byte limit.
+pub(super) fn memory_workspace_bytes(cycles: u64, windows: [u64; 2]) -> u64 {
+    let workers = (regen_generators() + rest_generators()) as u64;
+    let generator = cycles
+        .saturating_mul(74)
+        .min(18 << 30)
+        .saturating_mul(workers)
+        .div_ceil((REGEN_GENERATORS + REGEN_REST_GENERATORS) as u64);
+    regen_reserve_bytes()
+        .max(generator)
+        .saturating_add(windows[0])
+        .saturating_add(windows[1])
+}
+
 fn gib_knob(var: &str, default: f64) -> u64 {
     let gib = std::env::var(var)
         .ok()

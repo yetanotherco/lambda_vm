@@ -11,7 +11,8 @@
 //! and, once it is spent, plain pageable memory, which is slower and never
 //! wrong.
 //!
-//! With `LAMBDA_VM_PINNED_POOL_GIB=<n>` (read once; unset or 0 is off) and the
+//! With a nonzero `LAMBDA_VM_PINNED_POOL_GIB` (read once; unset sizes the pool
+//! from available host memory) and the
 //! pool locked, a producer allocates a buffer the card will read inside
 //! [`scope`]: the thread is bound to one of [`ARENAS`] arenas of ours for that
 //! allocation alone, and the buffer is an ordinary allocation of the global
@@ -59,37 +60,70 @@ pub const PIECE: usize = 1 << 30;
 const MAX_CHUNKS: usize = 1 << 14;
 
 /// The pool's size, `LAMBDA_VM_PINNED_POOL_GIB` GiB; 0 is off. Unset, it is
-/// sized from the host's memory: [`DEFAULT_POOL_GIB`] GiB on a host with at
-/// least four times that, a quarter of the memory below it, 0 where the
-/// memory cannot be read.
+/// sized from the smaller of physical RAM and the process's cgroup limit.
 pub fn pool_gib() -> usize {
     *POOL_GIB.get_or_init(|| match std::env::var("LAMBDA_VM_PINNED_POOL_GIB") {
         Ok(v) => v.trim().parse().unwrap_or(0),
-        Err(_) => default_pool_gib(host_memory_gib()),
+        Err(_) => default_pool_gib(host_memory_bytes().map(|bytes| (bytes >> 30) as usize)),
     })
 }
 
-/// The pool the timed one-card prover locks: 32 GiB.
-pub const DEFAULT_POOL_GIB: usize = 32;
+/// The pool used to calibrate the one-card prover's memory policy.
+pub const DEFAULT_POOL_GIB: usize = 30;
 
-/// The default pool for a host with `memory_gib` GiB: [`DEFAULT_POOL_GIB`],
-/// or a quarter of the memory on a smaller host.
+/// Use the measured pool at 112 GiB and up. Below 112 GiB keep three
+/// quarters of RAM available for pageable prover allocations and the OS.
 pub fn default_pool_gib(memory_gib: Option<usize>) -> usize {
-    memory_gib.map_or(0, |gib| DEFAULT_POOL_GIB.min(gib / 4))
+    match memory_gib {
+        Some(gib) if gib >= 112 => DEFAULT_POOL_GIB,
+        Some(gib) => gib / 4,
+        None => 0,
+    }
 }
 
-/// The host's memory in whole GiB (`MemTotal` of `/proc/meminfo`), if known.
-fn host_memory_gib() -> Option<usize> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kib: usize = info
+/// The smaller of physical RAM and the process's cgroup limit.
+pub fn host_memory_bytes() -> Option<u64> {
+    let physical = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|info| {
+            let kib = info
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?;
+            kib.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|kib| kib << 10)
+        });
+    physical.into_iter().chain(cgroup_limit()).min()
+}
+
+fn cgroup_limit() -> Option<u64> {
+    let cgroups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroups
         .lines()
-        .find_map(|line| line.strip_prefix("MemTotal:"))?
-        .trim()
-        .trim_end_matches("kB")
-        .trim()
-        .parse()
-        .ok()?;
-    Some(kib >> 20)
+        .filter_map(|line| {
+            let (_, controllers, path) = {
+                let mut parts = line.splitn(3, ':');
+                (parts.next()?, parts.next()?, parts.next()?)
+            };
+            let (root, file) = if controllers.is_empty() {
+                ("/sys/fs/cgroup", "memory.max")
+            } else if controllers.split(',').any(|name| name == "memory") {
+                ("/sys/fs/cgroup/memory", "memory.limit_in_bytes")
+            } else {
+                return None;
+            };
+            let root = std::path::Path::new(root);
+            root.join(path.trim_start_matches('/'))
+                .ancestors()
+                .take_while(|dir| dir.starts_with(root))
+                .filter_map(|dir| std::fs::read_to_string(dir.join(file)).ok())
+                .filter_map(|value| value.trim().parse::<u64>().ok())
+                .filter(|&bytes| bytes < (1 << 60)) // cgroup v1's unlimited sentinel
+                .min()
+        })
+        .min()
 }
 
 static POOL_GIB: OnceLock<usize> = OnceLock::new();
@@ -1204,6 +1238,14 @@ unsafe extern "C" fn hook_merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_pool_leaves_room_for_pageable_memory() {
+        for (host, pool) in [(112, 30), (120, 30), (64, 16), (48, 12), (32, 8)] {
+            assert_eq!(default_pool_gib(Some(host)), pool);
+        }
+        assert_eq!(default_pool_gib(None), 0);
+    }
 
     /// The arena jemalloc says `ptr` belongs to.
     fn arena_of(ptr: *mut c_void) -> u32 {
