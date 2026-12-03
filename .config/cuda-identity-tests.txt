@@ -1,4 +1,3 @@
-cuda lfm::levels_tests::the_blake3_driver_with_its_plan_lean_proves_the_same_level_bytes
 cuda lfm::levels_tests::the_blake3_driver_with_its_statement_early_proves_the_same_level_bytes
 cuda lfm::levels_tests::early_fault_doubled_rows_falls_back_to_final_bytes
 cuda lfm::levels_tests::early_fault_short_replay_falls_back_to_final_bytes

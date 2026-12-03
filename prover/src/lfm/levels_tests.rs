@@ -447,7 +447,7 @@ fn the_blake3_driver_with_retired_stacks_proves_the_held_levels_bytes() {
 #[test]
 #[ignore = "proves a small BLAKE3 block and its levels twice; box tier, deterministic grind"]
 fn the_blake3_driver_with_its_program_fast_proves_the_same_level_bytes() {
-    use super::levels::{prove_block_levels, set_program_fast_for_test};
+    use super::levels::prove_block_levels;
     assert!(
         std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
         "the identity needs the deterministic grind"
@@ -456,7 +456,6 @@ fn the_blake3_driver_with_its_program_fast_proves_the_same_level_bytes() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
     let run = {
-        let _beside = set_program_fast_for_test(true);
         prove_block_levels(
             &elf,
             &[],
@@ -493,9 +492,7 @@ fn the_blake3_driver_with_its_program_fast_proves_the_same_level_bytes() {
 #[test]
 #[ignore = "proves a small BLAKE3 block seven times; run alone with deterministic grind and fixed trace hash"]
 fn the_blake3_driver_on_each_program_pool_proves_the_same_bytes() {
-    use super::levels::{
-        PROGRAM_POOL_ENV, PROGRAM_POOL_FOR_TEST, prove_block_levels, set_program_fast_for_test,
-    };
+    use super::levels::{PROGRAM_POOL_ENV, PROGRAM_POOL_FOR_TEST, prove_block_levels};
     assert!(crypto::grinding::deterministic());
     assert_eq!(
         std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").as_deref(),
@@ -504,7 +501,6 @@ fn the_blake3_driver_on_each_program_pool_proves_the_same_bytes() {
     assert!(std::env::var_os(PROGRAM_POOL_ENV).is_none());
     let _serial = super::device_permit::serial_for_test();
     let _options = super::wlfm::test_format::set_driver_options();
-    let _fast = set_program_fast_for_test(true);
     let format = b3_format();
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
@@ -560,13 +556,7 @@ fn the_blake3_driver_on_each_program_pool_proves_the_same_bytes() {
 #[test]
 #[ignore = "proves a small BLAKE3 block and its levels twice; box tier, deterministic grind"]
 fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
-    use super::levels::{prove_block_levels, set_fill_beside_for_test};
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_fill_beside_for_test(None);
-        }
-    }
+    use super::levels::prove_block_levels;
     assert!(
         std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
         "the identity needs the deterministic grind"
@@ -575,8 +565,6 @@ fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
     let run = {
-        let _restore = Restore;
-        set_fill_beside_for_test(Some(true));
         prove_block_levels(
             &elf,
             &[],
@@ -617,13 +605,7 @@ fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
 #[test]
 #[ignore = "proves a small BLAKE3 block and its levels twice; box tier, deterministic grind"]
 fn the_blake3_driver_with_level_2_streamed_proves_the_same_level_bytes() {
-    use super::levels::{prove_block_levels, set_stream_next_for_test};
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_stream_next_for_test(None);
-        }
-    }
+    use super::levels::prove_block_levels;
     assert!(
         std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
         "the identity needs the deterministic grind"
@@ -632,8 +614,6 @@ fn the_blake3_driver_with_level_2_streamed_proves_the_same_level_bytes() {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let opts = ProofOptions::default_test_options();
     let run = {
-        let _restore = Restore;
-        set_stream_next_for_test(Some(true));
         prove_block_levels(
             &elf,
             &[],
@@ -683,10 +663,9 @@ struct ChainSteps {
     next_beside: bool,
     /// `LAMBDA_VM_LEVELS_WAVES_IN_ORDER`.
     waves_in_order: bool,
-    /// `LAMBDA_VM_LEVELS_PLAN_LEAN`.
-    plan_lean: bool,
-    /// `LAMBDA_VM_LEVELS_STATEMENT_EARLY`.
-    statement_early: bool,
+    /// The pipelined block options, where the base states its statement
+    /// early and level 1 makes its program from it.
+    pipelined: bool,
 }
 
 /// The levels' chain steps forced as given (the first two on this thread,
@@ -696,8 +675,7 @@ struct ChainSteps {
 fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
     use super::levels::{
         prove_block_levels, set_commit_next_early_for_test, set_fill_parts_for_test,
-        set_next_beside_for_test, set_packs_beside_for_test, set_plan_lean_for_test,
-        set_statement_early_for_test, set_waves_in_order_for_test,
+        set_next_beside_for_test, set_packs_beside_for_test, set_waves_in_order_for_test,
     };
     use super::wlfm::set_columns_tiled_for_test;
     struct Restore;
@@ -709,8 +687,6 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
             set_packs_beside_for_test(None);
             set_next_beside_for_test(None);
             set_waves_in_order_for_test(None);
-            set_plan_lean_for_test(None);
-            set_statement_early_for_test(None);
         }
     }
     let ChainSteps {
@@ -720,8 +696,7 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
         packs,
         next_beside,
         waves_in_order,
-        plan_lean,
-        statement_early,
+        pipelined,
     } = steps;
 
     assert!(
@@ -742,14 +717,12 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
         set_commit_next_early_for_test(Some(commit_early));
         set_next_beside_for_test(Some(next_beside));
         set_waves_in_order_for_test(Some(waves_in_order));
-        set_plan_lean_for_test(Some(plan_lean));
-        set_statement_early_for_test(Some(statement_early));
         prove_block_levels(
             &elf,
             &[],
             &opts,
             &format,
-            &if statement_early {
+            &if pipelined {
                 pipelined_options()
             } else {
                 streamed_options()
@@ -763,28 +736,22 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
     let probes = super::whir_block::plan_probes_for_test() - probes;
     // Check both speculative paths against a fresh plan from the final base
     // statement, with its prepared roots derived on the host.
-    let measured = (plan_lean || statement_early).then(|| {
-        super::levels::level_plan_measured(
-            &elf,
-            &opts,
-            &format,
-            run.base_proof.statement(),
-            None,
-            true,
-        )
-        .expect("the measured plan derives")
-    });
-    if plan_lean {
-        assert!(
-            run.plan.chip_loads().0.is_empty(),
-            "the driver's plan measured nothing"
-        );
-        assert_eq!(probes, 0, "no probe ran in the driver's plan");
-    } else {
-        assert!(probes > 0, "the driver's plan measured");
-    }
-    match (statement_early, run.times.early) {
-        (false, early) => assert!(early.is_none(), "off: no early statement came"),
+    let measured = super::levels::level_plan_measured(
+        &elf,
+        &opts,
+        &format,
+        run.base_proof.statement(),
+        None,
+        true,
+    )
+    .expect("the measured plan derives");
+    assert!(
+        run.plan.chip_loads().0.is_empty(),
+        "the driver's plan measured nothing"
+    );
+    assert_eq!(probes, 0, "no probe ran in the driver's plan");
+    match (pipelined, run.times.early) {
+        (false, early) => assert!(early.is_none(), "streamed: no early statement came"),
         (true, Some(note)) => {
             println!(
                 "LEVELS EARLY STATEMENT NOTE: {note:?} · level 1 emitted at {:.3}",
@@ -796,9 +763,9 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
                 "level 1's program published before the statement was confirmed: {note:?}"
             );
         }
-        (true, None) => panic!("on: no early statement came"),
+        (true, None) => panic!("pipelined: no early statement came"),
     }
-    let reference = measured.as_ref().unwrap_or(&run.plan);
+    let reference = &measured;
     let held = derive_levels(reference, false).expect("the levels derive");
     let (proofs, _) = prove_levels(reference, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
@@ -1017,55 +984,30 @@ fn the_blake3_driver_under_every_chain_step_proves_the_same_level_bytes() {
         packs: true,
         next_beside: true,
         waves_in_order: true,
-        plan_lean: false,
-        statement_early: false,
+        pipelined: false,
     });
     assert!(run.times.next_commit.is_some_and(|c| c.early));
     assert!(run.times.next_stream.is_some_and(|s| s.prebuilt.is_some()));
 }
 
-/// ★ Level 1's plan without its measuring probes
-/// (`LAMBDA_VM_LEVELS_PLAN_LEAN`) makes the same program: a small BLAKE3
-/// block driven with the knob on proves each level's bytes as
-/// [`prove_levels`] does over a plan that measured, its plan's chip rows
-/// empty and its probe-call count zero. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`;
-/// an untimed identity check.
-#[test]
-#[ignore = "proves a small BLAKE3 block and its levels twice; box tier, deterministic grind"]
-fn the_blake3_driver_with_its_plan_lean_proves_the_same_level_bytes() {
-    let _options = super::wlfm::test_format::set_driver_options();
-    let run = driven_under_chain_steps(ChainSteps {
-        plan_lean: true,
-        ..ChainSteps::default()
-    });
-    assert!(run.proofs.len() >= 2, "level 2 over the lean level 1");
-}
-
-/// ★ Level 1's program made from the base's early statement
-/// (`LAMBDA_VM_LEVELS_STATEMENT_EARLY`), confirmed against the final one, is
-/// the same program: a small BLAKE3 block driven with the knob on proves each
-/// level's bytes as [`prove_levels`] does, the early program was used, and
-/// nothing of level 1 was published before the final statement came. With
-/// the plan lean too, the same. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an
+/// ★ Level 1's program made from the base's early statement, confirmed
+/// against the final one, is the same program: a small BLAKE3 block driven
+/// with the pipelined options proves each level's bytes as [`prove_levels`]
+/// does over a measured plan, the early program was used, and nothing of
+/// level 1 was published before the final statement came. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an
 /// untimed identity check.
 #[test]
 #[ignore = "proves a small BLAKE3 block and its levels four times; box tier, deterministic grind"]
 fn the_blake3_driver_with_its_statement_early_proves_the_same_level_bytes() {
-    for plan_lean in [false, true] {
-        let before = super::levels::early_mismatches();
-        let run = driven_under_chain_steps(ChainSteps {
-            statement_early: true,
-            plan_lean,
-            ..ChainSteps::default()
-        });
-        let note = run.times.early.expect("an early statement came");
-        assert!(
-            note.used,
-            "plan lean {plan_lean}: the early program was used"
-        );
-        assert_eq!(super::levels::early_mismatches(), before, "no mismatch");
-        assert!(run.proofs.len() >= 2, "level 2 over level 1");
-    }
+    let before = super::levels::early_mismatches();
+    let run = driven_under_chain_steps(ChainSteps {
+        pipelined: true,
+        ..ChainSteps::default()
+    });
+    let note = run.times.early.expect("an early statement came");
+    assert!(note.used, "the early program was used");
+    assert_eq!(super::levels::early_mismatches(), before, "no mismatch");
+    assert!(run.proofs.len() >= 2, "level 2 over level 1");
 }
 
 /// An early fault falls back to the proof bytes derived from the final
@@ -1084,7 +1026,7 @@ fn assert_early_fault_fallback(fault: crate::block_whir::EarlyFault) {
     let before_level = super::levels::early_mismatches();
     let before_base = crate::block_whir::early_statement_mismatches();
     let run = driven_under_chain_steps(ChainSteps {
-        statement_early: true,
+        pipelined: true,
         ..ChainSteps::default()
     });
     let note = run.times.early.expect("an early statement came");
@@ -1268,16 +1210,7 @@ fn the_finish_starting_its_late_tables_first_proves_the_same_base_bytes() {
 #[test]
 #[ignore = "proves two small BLAKE3 blocks' bases; box tier"]
 fn a_lean_level_plan_emits_the_measured_plans_program() {
-    use super::levels::{
-        level_plan_measured, set_plan_lean_for_test, verifier_level_plan_for_test,
-    };
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_plan_lean_for_test(None);
-        }
-    }
-    let _restore = Restore;
+    use super::levels::{level_plan_measured, verifier_level_plan_for_test};
     let digest = |text: String| -> String {
         use digest::Digest;
         crypto::hash::platform_keccak::PlatformKeccak256::digest(text.as_bytes())
@@ -1328,35 +1261,29 @@ fn a_lean_level_plan_emits_the_measured_plans_program() {
             digest(format!("{b:?}")),
             "{name}: the program, instruction for instruction"
         );
-        // The knob off and on: a verifier's plan measures nothing, and emits
-        // the measured plan's program; with the knob on a prover's plan (its
-        // roots in) is lean and a plan without roots measures.
-        for knob in [Some(false), Some(true)] {
-            set_plan_lean_for_test(knob);
-            let verifier = verifier_level_plan_for_test(&elf, &opts, &format, proof.statement())
-                .expect("the verifier's plan");
-            assert!(
-                verifier.chip_loads().0.is_empty(),
-                "{name}: a verifier measures nothing (plan lean {knob:?})"
-            );
-            assert_eq!(verifier.costs(), measured.costs(), "{name}: the costs");
-            assert_eq!(
-                digest(format!(
-                    "{:?}",
-                    verifier.closed_block_program().expect("emits")
-                )),
-                digest(format!("{b:?}")),
-                "{name}: the verifier's program is the measured plan's"
-            );
-        }
-        set_plan_lean_for_test(Some(true));
+        // A verifier's plan measures nothing, and emits the measured plan's
+        // program; a plan without the prover's roots measures.
+        let verifier = verifier_level_plan_for_test(&elf, &opts, &format, proof.statement())
+            .expect("the verifier's plan");
+        assert!(
+            verifier.chip_loads().0.is_empty(),
+            "{name}: a verifier measures nothing"
+        );
+        assert_eq!(verifier.costs(), measured.costs(), "{name}: the costs");
+        assert_eq!(
+            digest(format!(
+                "{:?}",
+                verifier.closed_block_program().expect("emits")
+            )),
+            digest(format!("{b:?}")),
+            "{name}: the verifier's program is the measured plan's"
+        );
         let rootless =
             level_plan(&elf, &opts, &format, proof.statement(), None).expect("the plan derives");
         assert!(
             !rootless.chip_loads().0.is_empty(),
             "{name}: a plan without the prover's roots measures"
         );
-        set_plan_lean_for_test(None);
     }
 }
 
@@ -1560,16 +1487,16 @@ fn the_blake3_driver_with_its_stacks_by_card_on_card_1_proves_the_same_level_byt
     assert!(second > 0, "no level group proved on card 1");
 }
 
-/// The three level defaults preserve the base and both recursion proofs
-/// when compared with the opt-outs.
+/// The early statement and the lean plan, with the level stacks by card on
+/// and off: the same base and both recursion proofs.
 /// Forced split exercises both CUDA backends on a single physical card.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "card: run alone with deterministic grind and fixed trace hash"]
 fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
     use super::levels::{
-        prove_block_levels, set_plan_lean_for_test, set_stacks_by_card_for_test,
-        set_stacks_for_test, set_statement_early_for_test, verify_block_levels_under,
+        prove_block_levels, set_stacks_by_card_for_test, set_stacks_for_test,
+        verify_block_levels_under,
     };
     use math_cuda::device::{
         TwoCardSplit, set_two_card_levels_for_test, set_two_card_split_for_test,
@@ -1578,8 +1505,6 @@ fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
-            set_statement_early_for_test(None);
-            set_plan_lean_for_test(None);
             set_stacks_by_card_for_test(None);
             set_two_card_levels_for_test(None);
             set_two_card_split_for_test(None);
@@ -1602,8 +1527,6 @@ fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
     let opts = ProofOptions::default_test_options();
     let options = pipelined_options();
     let prove = |setting: Option<bool>| {
-        set_statement_early_for_test(setting);
-        set_plan_lean_for_test(setting);
         set_stacks_by_card_for_test(setting);
         let on = setting.is_none();
         let before = super::whir_block::plan_probes_for_test();
@@ -1619,8 +1542,8 @@ fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
         )
         .expect("the small block proves through level 2");
         assert_eq!(run.proofs.len(), 2);
-        assert_eq!(run.times.early.map(|note| note.used), on.then_some(true));
-        assert_eq!(super::whir_block::plan_probes_for_test() == before, on);
+        assert_eq!(run.times.early.map(|note| note.used), Some(true));
+        assert_eq!(super::whir_block::plan_probes_for_test(), before);
         let second_holds_a_stack = run.levels[0]
             .build
             .artifacts
@@ -2095,19 +2018,6 @@ fn the_blake3_driver_with_level_2_beside_its_prepare_proves_the_same_level_bytes
     }
 }
 
-/// The level-2 streaming knob's name; it is on by default, and only `0`
-/// turns it off.
-#[test]
-fn the_stream_next_knob_is_named_and_on_by_default() {
-    use super::levels::{STREAM_NEXT_ENV, stream_next};
-    use super::wlfm_knobs::knob_word_off;
-    assert_eq!(STREAM_NEXT_ENV, "LAMBDA_VM_LEVELS_STREAM_NEXT");
-    if std::env::var_os(STREAM_NEXT_ENV).is_none() {
-        assert!(stream_next());
-    }
-    assert!(knob_word_off(Some("0")) && !knob_word_off(Some("1")) && !knob_word_off(None));
-}
-
 /// The BLAKE3 driver with every level's prepared stacks retired and each group
 /// opened beside the next group's argue where the plan fits
 /// (`LAMBDA_VM_LEVELS_OVERLAP_PLANNED`) proves the same level bytes as
@@ -2347,19 +2257,6 @@ fn the_blake3_driver_with_a_narrow_store_proves_the_same_level_bytes() {
             a.len()
         );
     }
-}
-
-/// The fill-beside knob's name; it is on by default, and only `0` turns it
-/// off.
-#[test]
-fn the_fill_beside_knob_is_named_and_on_by_default() {
-    use super::levels::{FILL_BESIDE_ENV, fill_beside};
-    use super::wlfm_knobs::knob_word_off;
-    assert_eq!(FILL_BESIDE_ENV, "LAMBDA_VM_LEVELS_FILL_BESIDE");
-    if std::env::var_os(FILL_BESIDE_ENV).is_none() {
-        assert!(fill_beside());
-    }
-    assert!(knob_word_off(Some("0")) && !knob_word_off(Some("1")) && !knob_word_off(None));
 }
 
 /// The validator-at-once and free-beside knobs' names and defaults.
@@ -2936,16 +2833,14 @@ fn print_level_chains(t: &super::levels::LevelsTimes, l1_prove_from: f64) {
     let p = t.plan_split;
     println!(
         "RTA LEVEL1 PLAN: frame {:.3}s · local {:.3}s · prepared {:.3}s · costs {:.3}s · receivers {:.3}s · \
-         probes {:.3}s · plan lean {} · stacks by card {} · statement early {}",
+         probes {:.3}s · stacks by card {}",
         p[0],
         p[1],
         p[2],
         p[3],
         p[4],
         p[5],
-        super::levels::plan_lean(),
         super::levels::stacks_by_card(),
-        super::levels::statement_early()
     );
     match t.early {
         Some(e) => println!(
@@ -2958,14 +2853,7 @@ fn print_level_chains(t: &super::levels::LevelsTimes, l1_prove_from: f64) {
             if e.used { "used" } else { "NOT USED" },
             super::levels::early_mismatches()
         ),
-        None => println!(
-            "RTA LEVEL1 EARLY: {}",
-            if super::levels::statement_early() {
-                "none came"
-            } else {
-                "off"
-            }
-        ),
+        None => println!("RTA LEVEL1 EARLY: none came"),
     }
     let c = t.compile_split;
     println!(

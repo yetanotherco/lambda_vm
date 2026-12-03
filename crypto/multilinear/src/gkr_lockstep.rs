@@ -1727,43 +1727,22 @@ static HOST_PARALLEL_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 
 /// Whether a ladder round with at least [`HOST_PARALLEL_MIN_STEPS`] steps runs
 /// its host steps' rounds and binds side by side on the calling thread's pool
-/// (on by default; `LAMBDA_VM_ARGUE_HOST_PARALLEL=0` turns it off, and so
-/// does a build without the `parallel` feature). Each step's message and
+/// (always, except in a build without the `parallel` feature, which runs
+/// them one after another). Each step's message and
 /// bind are its own and the round's sum still adds the messages in tree
-/// order, so the proof is the same. Read once, with a banner.
+/// order, so the proof is the same.
 pub fn argue_host_parallel() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = match test_setting!(unit HOST_PARALLEL_FORCED.load(std::sync::atomic::Ordering::Relaxed), 0)
     {
         1 => true,
         2 => false,
-        _ => *ON.get_or_init(|| {
-            let on = host_parallel_from(
-                std::env::var("LAMBDA_VM_ARGUE_HOST_PARALLEL")
-                    .ok()
-                    .as_deref(),
-            );
-            eprintln!(
-                "★ ARGUE HOST PARALLEL: {}",
-                if on {
-                    "on (the default; a ladder round's host steps side by side when it has many)"
-                } else {
-                    "off (one host step after another)"
-                }
-            );
-            on
-        }),
+        _ => true,
     };
     on && cfg!(feature = "parallel")
 }
 
-/// The knob's word: off for `0` only.
-fn host_parallel_from(value: Option<&str>) -> bool {
-    value.is_none_or(|v| v.trim() != "0")
-}
-
-/// Overrides `LAMBDA_VM_ARGUE_HOST_PARALLEL` for the whole process — for a
-/// test that proves both ways in one binary. `None` restores the environment's.
+/// Overrides the side-by-side host steps for the whole process — for a test
+/// that proves both ways in one binary. `None` restores the default.
 #[doc(hidden)]
 #[cfg(test)]
 pub fn force_argue_host_parallel(on: Option<bool>) {
@@ -3779,17 +3758,6 @@ mod tests {
 
     fn layers_of_two() -> Vec<FractionLayer<F>> {
         layers(random_layer(2, 202))
-    }
-
-    /// The knob is on by default and off for `0` only.
-    #[test]
-    fn the_host_parallel_knob_is_on_by_default_and_off_for_zero_only() {
-        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("yes")] {
-            assert!(host_parallel_from(on), "{on:?}");
-        }
-        for off in [Some("0"), Some(" 0\n")] {
-            assert!(!host_parallel_from(off), "{off:?}");
-        }
     }
 
     /// A probe, never a gate: a ladder of `n` host trees over the cubic

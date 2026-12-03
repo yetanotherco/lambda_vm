@@ -387,8 +387,9 @@ pub fn check_base(base: &BaseFormat) -> Result<(), String> {
 
 /// Level 1's plan has one leaf over every group. The prover hands
 /// its prepared roots in; a verifier passes `None` and commits them on the
-/// host. A prover's plan skips the chip rows' measuring under
-/// [`PLAN_LEAN_ENV`] ([`level_plan_measured`]).
+/// host. A prover's plan, its prepared roots in, skips measuring the chip
+/// rows ([`level_plan_measured`]): a level's leaf count is fixed at one, so
+/// nothing reads them, and the program is the same.
 pub fn level_plan(
     elf: &[u8],
     proof_options: &crate::ProofOptions,
@@ -396,7 +397,7 @@ pub fn level_plan(
     statement: crate::block_whir::BlockStatement<'_>,
     prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
 ) -> Result<WhirBlockPlan, String> {
-    let measure = !(plan_lean() && prepared_roots.is_some());
+    let measure = prepared_roots.is_none();
     level_plan_measured(
         elf,
         proof_options,
@@ -680,37 +681,6 @@ impl Drop for StacksForTest {
     }
 }
 
-/// `LAMBDA_VM_LEVELS_PROGRAM_FAST`: level 1's program is ready sooner, so
-/// more of its execution runs beside the base's phase B. The driver compiles
-/// it in parallel ([`super::compiler::compile_parallel`], the same program
-/// row for row) and does not validate it before executing: the admission
-/// validator runs on a thread of its own beside the execution, and level 1
-/// is refused before anything is filled or proved when the program is not
-/// admissible. On by default; `0` (and only `0`) turns it off, and the
-/// program is then compiled and validated before the execution. The same
-/// program and the same proofs either way; a verifier derives its own copy,
-/// compiled and validated as before.
-pub const PROGRAM_FAST_ENV: &str = "LAMBDA_VM_LEVELS_PROGRAM_FAST";
-
-/// Whether the driver makes level 1's program the fast way:
-/// [`PROGRAM_FAST_ENV`], or a test's override.
-pub fn program_fast() -> bool {
-    #[cfg(test)]
-    if let Some(on) = *PROGRAM_FAST_FOR_TEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-    {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(PROGRAM_FAST_ENV).ok().as_deref())
-    })
-}
-
-#[cfg(test)]
-static PROGRAM_FAST_FOR_TEST: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
-
 /// `LAMBDA_VM_LEVELS_PROGRAM_POOL=<threads>`: run level 1's parallel host
 /// work beside the base on a dedicated pool of this size. Unset or empty
 /// uses six threads. `0` restores the shared pool scheduling. The base and
@@ -775,37 +745,6 @@ pub const BESIDE_NICE_ENV: &str = "LAMBDA_VM_LEVELS_BESIDE_NICE";
 /// The nice value [`BESIDE_NICE_ENV`]'s threads run at on Linux.
 pub const BESIDE_NICE: i32 = 10;
 
-/// `LAMBDA_VM_LEVELS_FILL_BESIDE`: level 1's fill (its traces filled from
-/// its execution) runs on level 1's own thread as soon as the execution ends,
-/// beside the stacks' commit on the card at the base's end, where it otherwise
-/// runs after that commit. Level 1's prove then starts at the later of the two
-/// rather than after both. The same fill, so the same proofs. On by default;
-/// only `0` turns it off. Read once a process.
-pub const FILL_BESIDE_ENV: &str = "LAMBDA_VM_LEVELS_FILL_BESIDE";
-
-std::thread_local! {
-    /// A test's [`fill_beside`] on this thread.
-    static FILL_BESIDE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests only: [`fill_beside`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
-#[doc(hidden)]
-pub fn set_fill_beside_for_test(on: Option<bool>) {
-    FILL_BESIDE_FOR_TEST.with(|c| c.set(on));
-}
-
-/// Whether [`FILL_BESIDE_ENV`] is on (or this thread's test override).
-pub fn fill_beside() -> bool {
-    if let Some(on) = FILL_BESIDE_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(FILL_BESIDE_ENV).ok().as_deref())
-    })
-}
-
 /// `LAMBDA_VM_LEVELS_FILL_PARTS=1`: each level's fill runs its three parts at
 /// once (the chips' traces, the lean BLAKE3 tables, the one-output selects'
 /// and cap tables), each on a thread of its own, where they otherwise run one
@@ -841,7 +780,7 @@ pub fn fill_parts() -> bool {
 }
 
 /// `LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY=1`: when level 2 executes beside level
-/// 1's prove ([`stream_next`]), its prepared stacks are committed on the card
+/// 1's prove (level 2 streamed over level 1's prove), its prepared stacks are committed on the card
 /// the moment level 1's prove returns, beside the end of level 2's execution
 /// and its fill on the host, where they are otherwise committed after that
 /// fill. The same commit of the same columns, earlier: the same proofs. `0`
@@ -872,73 +811,6 @@ pub fn commit_next_early() -> bool {
         super::wlfm_knobs::knob_word_two_card(std::env::var(COMMIT_NEXT_EARLY_ENV).ok().as_deref())
     })
     .unwrap_or(true)
-}
-
-/// `LAMBDA_VM_LEVELS_PLAN_LEAN`: level 1's plan, made by the prover from its
-/// own prepared roots, skips measuring each group's chip rows by emitting it
-/// alone ([`WhirBlockPlan::chip_loads`]): a level's leaf count is fixed at
-/// one, so nothing reads them. The program is emitted once, over every
-/// group, either way: the same proofs. A verifier's plan always measures.
-/// On by default, `0` turns it off. Read once a process, on the driver's thread.
-pub const PLAN_LEAN_ENV: &str = "LAMBDA_VM_LEVELS_PLAN_LEAN";
-
-std::thread_local! {
-    /// A test's [`plan_lean`] on this thread.
-    static PLAN_LEAN_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests only: [`plan_lean`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
-#[doc(hidden)]
-pub fn set_plan_lean_for_test(on: Option<bool>) {
-    PLAN_LEAN_FOR_TEST.with(|c| c.set(on));
-}
-
-/// Whether [`PLAN_LEAN_ENV`] is on (or this thread's test override).
-pub fn plan_lean() -> bool {
-    if let Some(on) = PLAN_LEAN_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(PLAN_LEAN_ENV).ok().as_deref())
-    })
-}
-
-/// `LAMBDA_VM_LEVELS_STATEMENT_EARLY`: the base predicts its statement
-/// once every table's shape is known, before its last commits
-/// (`block_whir::prove_block_whir_local_observed_early`), and level 1 makes
-/// its plan and program from the prediction while phase A ends. They are used
-/// only if the final statement equals the prediction in every field and the
-/// prepared roots are equal; else they are made again from the final
-/// statement, as without the knob. Nothing of level 1 is published before.
-/// The same program from an equal statement: the same proofs. Acts only
-/// where level 1 runs beside the base with its program validated beside its
-/// execution. On by default, `0` turns it off. Read once a process, on the
-/// driver's thread.
-pub const STATEMENT_EARLY_ENV: &str = "LAMBDA_VM_LEVELS_STATEMENT_EARLY";
-
-std::thread_local! {
-    /// A test's [`statement_early`] on this thread.
-    static STATEMENT_EARLY_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests only: [`statement_early`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
-#[doc(hidden)]
-pub fn set_statement_early_for_test(on: Option<bool>) {
-    STATEMENT_EARLY_FOR_TEST.with(|c| c.set(on));
-}
-
-/// Whether [`STATEMENT_EARLY_ENV`] is on (or this thread's test override).
-pub fn statement_early() -> bool {
-    if let Some(on) = STATEMENT_EARLY_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(STATEMENT_EARLY_ENV).ok().as_deref())
-    })
 }
 
 /// A statement and its prepared roots, as the base hands them to level 1.
@@ -1033,19 +905,9 @@ pub(super) struct StreamOpts {
     pub(super) in_order: bool,
 }
 
-/// Level 1's execution as its thread hands it on: executed, for the driver to
-/// fill after the stacks' commit, or already filled beside it
-/// ([`fill_beside`]).
-#[allow(clippy::large_enum_variant)] // moved once, from level 1's thread to the driver
+/// Level 1's execution as its thread hands it on: already filled, beside the
+/// stacks' commit.
 enum Level1Out {
-    Executed(
-        super::executor::LfmExecution,
-        Option<(
-            Result<super::b3l_tables::LeanPrefilled, String>,
-            super::b3l_tables::LeanBesideStats,
-            f64,
-        )>,
-    ),
     Filled {
         filled: super::proof::LfmFilled,
         split: super::executor::ExecSplit,
@@ -1059,14 +921,9 @@ enum Level1Out {
     },
 }
 
-/// Level 1's execution as the driver takes it after the base: to fill, or
-/// filled ([`Level1Out`]).
-#[allow(clippy::large_enum_variant)] // moved once, from level 1's thread to the driver
+/// Level 1's execution as the driver takes it after the base: filled
+/// ([`Level1Out`]).
 enum Level1Ready {
-    Executed(
-        super::executor::LfmExecution,
-        Option<super::b3l_tables::LeanPrefilled>,
-    ),
     Filled(super::proof::LfmFilled, f64),
 }
 
@@ -1204,28 +1061,6 @@ fn prepare_level_watching(
     on_program_pool(pool, run)
 }
 
-/// A test's [`program_fast`] for every thread until the guard drops.
-#[cfg(test)]
-pub(crate) fn set_program_fast_for_test(on: bool) -> ProgramFastForTest {
-    let before = PROGRAM_FAST_FOR_TEST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replace(on);
-    ProgramFastForTest(before)
-}
-
-#[cfg(test)]
-pub(crate) struct ProgramFastForTest(Option<bool>);
-
-#[cfg(test)]
-impl Drop for ProgramFastForTest {
-    fn drop(&mut self) {
-        *PROGRAM_FAST_FOR_TEST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = self.0;
-    }
-}
-
 /// `LAMBDA_VM_LEVELS_VALIDATE_AT_ONCE=1`: level 1's admission validator runs
 /// its five checks at once, each on a thread of its own
 /// ([`super::validator::validate_at_once`]), where they otherwise run one
@@ -1263,12 +1098,12 @@ pub fn validate_at_once() -> bool {
 }
 
 /// `LAMBDA_VM_LEVELS_VALIDATE_AFTER_FILL=1`: level 1's admission validator,
-/// run beside the execution ([`program_fast`]), is joined after level 1's
-/// fill beside the base ([`fill_beside`]) instead of before it, so the fill
+/// run beside the execution (level 1's program validated beside its execution), is joined after level 1's
+/// fill beside the base (level 1 filled beside the stacks' commit) instead of before it, so the fill
 /// no longer waits for the verdict. The verdict is still read on level 1's
 /// thread before it hands anything to the prove: an inadmissible program is
-/// refused before a byte of level 1 is proved. Without [`program_fast`] or
-/// [`fill_beside`] it does nothing. Off by default (and for any word but
+/// refused before a byte of level 1 is proved. Without level 1's program validated beside its execution or
+/// level 1's fill beside the stacks' commit it does nothing. Off by default (and for any word but
 /// `1`). Read once a process.
 pub const VALIDATE_AFTER_FILL_ENV: &str = "LAMBDA_VM_LEVELS_VALIDATE_AFTER_FILL";
 
@@ -1888,7 +1723,7 @@ fn next_program(
 }
 
 /// `LAMBDA_VM_LEVELS_NEXT_BESIDE=1`: when level 2 executes beside level 1's
-/// prove ([`stream_next`]), its execution is set up and streamed as soon as
+/// prove (level 2 streamed over level 1's prove), its execution is set up and streamed as soon as
 /// its program exists, its host preparation (columns, stacks, packs) on a
 /// thread of its own beside it ([`stream_next_level_beside`]), where today the
 /// execution waits for that preparation. The same program, prebuild and
@@ -1925,42 +1760,8 @@ pub fn next_beside() -> bool {
 /// [`prepare_next`]'s level: its program, its prebuild and its arena's marks.
 type PreparedNext = (LfmProgram, WlfmPrebuild, Vec<u32>);
 
-/// `LAMBDA_VM_LEVELS_STREAM_NEXT`: level 2's execution streams over level 1's
-/// prove, beside it: the arena's front lands as soon as level 1 has opened its
-/// first group, each group's words as level 1 opens that group
-/// ([`super::wlfm::prove_wlfm_traces_observed`],
-/// [`super::wlfm_leg::wlfm_leg_group`]), each running the instructions that
-/// read it; level 2 fills at its last piece. Without it, level 2 executes over
-/// the arena written from level 1's whole proof once that proof is done. The
-/// same words, so the same execution and proofs. On by default; only `0` turns
-/// it off. Read once a process.
-pub const STREAM_NEXT_ENV: &str = "LAMBDA_VM_LEVELS_STREAM_NEXT";
-
-std::thread_local! {
-    /// A test's [`stream_next`] on this thread.
-    static STREAM_NEXT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Tests only: [`stream_next`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
-#[doc(hidden)]
-pub fn set_stream_next_for_test(on: Option<bool>) {
-    STREAM_NEXT_FOR_TEST.with(|c| c.set(on));
-}
-
-/// Whether [`STREAM_NEXT_ENV`] is on (or this thread's test override).
-pub fn stream_next() -> bool {
-    if let Some(on) = STREAM_NEXT_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(STREAM_NEXT_ENV).ok().as_deref())
-    })
-}
-
 /// Level 2's program and prebuild, and its execution filled beside level 1's
-/// prove when it streamed ([`stream_next`]). No prebuild when it was handed
+/// prove when it streamed (level 2 streamed over level 1's prove). No prebuild when it was handed
 /// on to be committed early ([`commit_next_early`]).
 pub(super) type StreamedNext = (
     LfmProgram,
@@ -2772,7 +2573,7 @@ pub(super) fn prepare_level_program(
 /// The most pieces a streamed execution lands (one bit a piece).
 pub(super) const MAX_STREAM_PIECES: usize = 64;
 
-/// Level 2 beside level 1's prove ([`stream_next`]): its program and prebuild
+/// Level 2 beside level 1's prove (level 2 streamed over level 1's prove): its program and prebuild
 /// from `prepared` (joined here), and its execution streamed over the pieces
 /// `pieces` hands on ([`stream_level_over_pieces_parts`]); `None` for the execution
 /// when its arena has more pieces than a streamed execution lands (level 2
@@ -4700,7 +4501,7 @@ pub struct LevelsTimes {
     /// Under [`Level1Binding::Evaluated`]: level 1's points' replay and the
     /// prover's own digest check ([`Level1PointsTimes`]).
     pub level1_points: Option<Level1PointsTimes>,
-    /// Under [`STATEMENT_EARLY_ENV`], when the base's early statement came
+    /// When the base's early statement came
     /// and what level 1 made of it ([`EarlyNote`]); `None` when none came.
     pub early: Option<EarlyNote>,
     /// Under `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`, what level 1's builder
@@ -4733,7 +4534,7 @@ pub struct LevelsTimes {
     /// applying and the rest. `None` before level 1 executes.
     pub level1_exec: Option<super::executor::ExecSplit>,
     pub execute_tail: f64,
-    /// Under [`PROGRAM_FAST_ENV`] (the default), level 1's validator beside
+    /// level 1's validator beside
     /// its execution: its seconds, and when the execution's end found it done
     /// (the driver's clock). `None` when off.
     pub validated_beside: Option<(f64, f64)>,
@@ -4760,7 +4561,7 @@ pub struct LevelsTimes {
     pub lean_prefilled: bool,
     pub fill_split: (f64, f64),
     pub lean_parts: (f64, f64),
-    /// Under [`STREAM_NEXT_ENV`], level 2's execution streamed over level 1's
+    /// level 2's execution streamed over level 1's
     /// prove; `None` when it ran after it.
     pub next_stream: Option<NextStream>,
     /// Level 3's execution streamed behind level 2, when selected.
@@ -4768,7 +4569,7 @@ pub struct LevelsTimes {
     /// When level 2's stacks' commit started, early or not
     /// ([`COMMIT_NEXT_EARLY_ENV`]); `None` without a level 2.
     pub next_commit: Option<NextCommit>,
-    /// Under [`FILL_BESIDE_ENV`], level 1's fill on its own thread beside the
+    /// level 1's fill on its own thread beside the
     /// stacks' commit: its seconds and when it ended (the driver's clock).
     /// `None` when the driver filled after the commit.
     pub fill_beside: Option<(f64, f64)>,
@@ -5223,7 +5024,7 @@ pub(super) fn prove_block_levels_format(
             let _ = tx.send(Stated::Final((statement.to_owned(), roots.to_vec())));
         }
     };
-    // The base's predicted statement (`LAMBDA_VM_LEVELS_STATEMENT_EARLY`),
+    // The base's predicted statement (the early statement),
     // stamped with the driver's clock.
     let observe_early = |statement: crate::block_whir::BlockStatement<'_>,
                          roots: &[crate::block_whir::PreparedRoots]| {
@@ -5295,18 +5096,16 @@ pub(super) fn prove_block_levels_format(
         (Option<[f64; 6]>, Option<[f64; 3]>),
     );
     // Read on the driver's thread (a test's override is that thread's).
-    let fill_beside_on = fill_beside();
     let fill_parts_on = fill_parts();
     let commit_next_early_on = commit_next_early();
-    let plan_lean_on = plan_lean();
     // The early statement: only where level 1 runs beside the base and
     // validates its program beside its execution.
-    let statement_early_on = statement_early() && beside && program_fast();
+    let statement_early_on = beside;
     let next_beside_on = next_beside();
     let waves_in_order_on = waves_in_order();
     // The validator joined after the fill: only where it runs beside the
     // execution and the fill is level 1's thread's.
-    let validate_after_fill_on = validate_after_fill() && fill_beside_on;
+    let validate_after_fill_on = validate_after_fill();
     // The builder's columns and packs on the whole pool from the base's
     // return (`LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`): the driver raises this
     // as the base returns; the builder reads it between tables.
@@ -5375,7 +5174,6 @@ pub(super) fn prove_block_levels_format(
         // Level 1's thread: the plan, the program, then its execute, a piece
         // landed as soon as phase B has finished its groups.
         let level1 = scope.spawn(move || -> Result<Level1, String> {
-            let beside_check = program_fast();
             // The plan and the program from a statement and its roots.
             let make = |statement: &crate::block_whir::OwnedBlockStatement,
                         roots: &[crate::block_whir::PreparedRoots]| {
@@ -5386,13 +5184,13 @@ pub(super) fn prove_block_levels_format(
                         format_ref,
                         statement.view(),
                         Some(roots),
-                        !plan_lean_on,
+                        false,
                     )?;
                     plan.greedy_lean_tail = greedy_lean_tail;
                     let planned = now();
                     let plan_split = super::whir_block::take_plan_split();
                     let (program, marks, (walk, compiled)) =
-                        plan.closed_block_program_marked_timed(beside_check)?;
+                        plan.closed_block_program_marked_timed(true)?;
                     let compile_split = super::compiler::take_compile_split();
                     Ok(Made {
                         plan,
@@ -5409,7 +5207,7 @@ pub(super) fn prove_block_levels_format(
             let first = srx.recv().map_err(|_| "the prover never stated")?;
             let made = match first {
                 Stated::Final((statement, roots)) => make(&statement, &roots)?,
-                // ★ The early statement (`LAMBDA_VM_LEVELS_STATEMENT_EARLY`):
+                // ★ The early statement (the early statement):
                 // the plan and the program made from it while phase A ends,
                 // used only if the final statement is the same in every field
                 // with the same roots; else made again from the final one, as
@@ -5466,12 +5264,7 @@ pub(super) fn prove_block_levels_format(
                 program if carried.forges(1) => forged_for_test(program),
                 program => program,
             };
-            // Off the knob, validated before the execution, as always.
             let t = std::time::Instant::now();
-            if !beside_check {
-                validate_level(&program)
-                    .map_err(|e| format!("level 1's program is not admissible: {e:?}"))?;
-            }
             let emit_split = (walk, compiled, t.elapsed().as_secs_f64());
             let emitted = now();
             let _ = plan_ref.set(plan);
@@ -5479,9 +5272,9 @@ pub(super) fn prove_block_levels_format(
             let _ = program_ref.set(program);
             let program = program_ref.get().ok_or("the program is set")?;
             let _ = btx.send(());
-            // Under the knob, the admission validator runs beside the
-            // execution; level 1 is refused at the execution's end if it fails.
-            let checker = beside_check.then(|| spawn_validation(scope, program));
+            // The admission validator runs beside the execution; level 1 is
+            // refused at the execution's end if it fails.
+            let checker = Some(spawn_validation(scope, program));
             let pieces = level1_pieces(&marks);
             let npieces = pieces.len();
             let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
@@ -5656,10 +5449,10 @@ pub(super) fn prove_block_levels_format(
                 }
                 None => None,
             };
-            // Under the knob, level 1 filled here, beside the stacks' commit
+            // Level 1 filled here, beside the stacks' commit
             // the driver makes at the base's end. Phase B has closed the
             // parts channel, so this final fill can use the global pool.
-            let execution = if fill_beside_on {
+            let execution = {
                 let split = execution.split;
                 let (prefilled, lean) = match lean {
                     Some((prefilled, stats, done)) => (
@@ -5690,8 +5483,6 @@ pub(super) fn prove_block_levels_format(
                     fill,
                     done: now(),
                 }
-            } else {
-                Level1Out::Executed(execution, lean)
             };
             // The verdict, when it waited for the fill: read here, before
             // level 1 leaves this thread, so an inadmissible program is
@@ -5867,18 +5658,6 @@ pub(super) fn prove_block_levels_format(
     // refused here (or on level 1's thread, filled beside): never a wrong
     // count handed to the prove.
     let execution = match execution {
-        Level1Out::Executed(execution, lean) => {
-            times.level1_exec = Some(execution.split);
-            let lean = match lean {
-                Some((prefilled, stats, done)) => {
-                    let prefilled = prefilled.map_err(|e| format!("level 1: {e}"))?;
-                    times.lean_beside = Some((stats, (done - executed).max(0.0)));
-                    Some(prefilled)
-                }
-                None => None,
-            };
-            Level1Ready::Executed(execution, lean)
-        }
         Level1Out::Filled {
             filled,
             split,
@@ -5970,7 +5749,6 @@ pub(super) fn prove_block_levels_format(
     let mut level1_claims: Option<Level1Claims> = None;
     let mut deeper_claims = Vec::new();
     // Read on the driver's thread (a test's override is that thread's).
-    let stream_next_on = stream_next();
     std::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
             let child = child_of_build(&plan, build, count);
@@ -6015,7 +5793,7 @@ pub(super) fn prove_block_levels_format(
         // Under [`next_beside`], level 2's thread starts here with its program
         // alone and prepares beside its execution; otherwise its program and
         // preparation run here and its stream waits for both.
-        let beside = next_beside_on && stream_next_on && level_more(stop, 1, &levels[0].build);
+        let beside = next_beside_on && level_more(stop, 1, &levels[0].build);
         let mut next = if beside {
             let child = child_of_build(&plan, &levels[0].build, 1);
             let early_tx = early_channel();
@@ -6040,24 +5818,6 @@ pub(super) fn prove_block_levels_format(
             spawn_next(&levels[0].build, 1)
         };
         let (filled, fill) = match execution {
-            Level1Ready::Executed(execution, lean) => {
-                let t = std::time::Instant::now();
-                let filled = super::proof::lfm_fill_executed_parts(
-                    &levels[0].program,
-                    execution,
-                    levels[0].build.artifacts.hasher,
-                    executed - execute_from,
-                    &Vec::new(),
-                    super::wlfm::chip_records(),
-                    lean,
-                    fill_parts_on,
-                );
-                let fill = t.elapsed().as_secs_f64();
-                times.lean_prefilled = filled.lean_prefilled();
-                times.fill_split = super::proof::take_fill_split().unwrap_or_default();
-                times.lean_parts = super::proof::take_lean_parts().unwrap_or_default();
-                (filled, fill)
-            }
             Level1Ready::Filled(filled, fill) => (filled, fill),
         };
         // Level 1's program let go: here, or under the knob on the purge's
@@ -6084,8 +5844,7 @@ pub(super) fn prove_block_levels_format(
         }
         let _ = super::wlfm::take_wlfm_stamps();
         if !beside {
-            if stream_next_on
-                && let Some(prepared) = next.take()
+            if let Some(prepared) = next.take()
                 && let Some(rx) = piece_rx.take()
             {
                 let early_tx = early_channel();

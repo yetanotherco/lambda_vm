@@ -1,4 +1,4 @@
-//! Level 1's program made the fast way (`LAMBDA_VM_LEVELS_PROGRAM_FAST`):
+//! Level 1's program made the fast way:
 //! the parallel compile is the sequential one, instruction for instruction and
 //! row for row, at every slicing; the admission validator's verdict beside the
 //! execution is the validator's, and an inadmissible program is refused by it;
@@ -8,7 +8,7 @@
 
 use super::compiler::{LfmProgram, compile, compile_parallel_sliced};
 use super::instr::Instr;
-use super::levels::{PROGRAM_FAST_ENV, joined_validation, spawn_validation};
+use super::levels::{joined_validation, spawn_validation};
 
 fn verdict(program: &LfmProgram) -> Result<f64, String> {
     std::thread::scope(|scope| joined_validation(spawn_validation(scope, program)))
@@ -45,26 +45,6 @@ fn an_inadmissible_program_is_refused_by_the_beside_validator() {
     );
     let err = verdict(&program).expect_err("the beside verdict refuses it");
     assert!(err.contains("not admissible"), "{err}");
-}
-
-/// The knob's name; it is on by default, and only `0` turns it off.
-#[test]
-fn the_program_fast_knob_is_named_and_value_based() {
-    use super::wlfm_knobs::knob_word_off;
-    assert_eq!(PROGRAM_FAST_ENV, "LAMBDA_VM_LEVELS_PROGRAM_FAST");
-    assert!(knob_word_off(Some("0")) && knob_word_off(Some(" 0 ")));
-    for on in [None, Some(""), Some("1"), Some("yes"), Some("00")] {
-        assert!(!knob_word_off(on), "{on:?} leaves it on");
-    }
-}
-
-/// With no word in the environment the driver makes level 1's program the
-/// fast way (unless a test overrides it).
-#[test]
-fn the_program_fast_knob_is_on_by_default() {
-    if std::env::var_os(PROGRAM_FAST_ENV).is_none() {
-        assert!(super::levels::program_fast());
-    }
 }
 
 /// A program source, made afresh at each call.
