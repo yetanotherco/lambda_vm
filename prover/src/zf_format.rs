@@ -1954,13 +1954,9 @@ mod tests {
 
         let base = crate::recursion::Preset::Blowup4.options();
         let refused = |opts: &ProofOptions| {
-            for result in [
-                crate::recursion::verify_and_attest_blob(&[], opts),
-                crate::recursion::verify_continuation_and_attest(&[], opts),
-            ] {
-                let err = result.expect_err("a non-legacy format must be refused");
-                assert!(format!("{err:?}").contains("legacy-format"), "{err:?}");
-            }
+            let err = crate::recursion::verify_and_attest_blob(&[], opts)
+                .expect_err("a non-legacy format must be refused");
+            assert!(format!("{err:?}").contains("legacy-format"), "{err:?}");
         };
         for f in [
             ZfFormat::DEFAULT,
@@ -1990,10 +1986,7 @@ mod tests {
         }
         // The legacy format gets past the guard (and fails on the empty blob).
         for opts in [base.clone(), ZfFormat::LEGACY.options(base.clone())] {
-            for result in [
-                crate::recursion::verify_and_attest_blob(&[], &opts),
-                crate::recursion::verify_continuation_and_attest(&[], &opts),
-            ] {
+            for result in [crate::recursion::verify_and_attest_blob(&[], &opts)] {
                 if let Err(err) = result {
                     assert!(!format!("{err:?}").contains("legacy-format"), "{err:?}");
                 }

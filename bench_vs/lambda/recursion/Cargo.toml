@@ -17,10 +17,6 @@ min = []
 blowup2 = []
 blowup4 = []
 blowup8 = []
-# Orthogonal to the presets: verify a ContinuationProof bundle (multi-epoch,
-# memory-bounded inner prove) instead of a monolithic VmProof. Selects the
-# `recursion-cont-<preset>-bench` bins below.
-continuation = []
 # Also orthogonal: let the guest's BLAKE3 hashing reach the chained-absorb
 # ecall, so a leaf costs one ecall per run of blocks instead of one per block.
 #
@@ -57,21 +53,6 @@ required-features = ["blowup4"]
 name = "recursion-blowup8-bench"
 path = "src/main.rs"
 required-features = ["blowup8"]
-
-[[bin]]
-name = "recursion-cont-min-bench"
-path = "src/main.rs"
-required-features = ["continuation", "min"]
-
-[[bin]]
-name = "recursion-cont-blowup2-bench"
-path = "src/main.rs"
-required-features = ["continuation", "blowup2"]
-
-[[bin]]
-name = "recursion-cont-blowup4-bench"
-path = "src/main.rs"
-required-features = ["continuation", "blowup4"]
 
 [dependencies]
 lambda-vm-prover = { path = "../../../prover", default-features = false, features = [

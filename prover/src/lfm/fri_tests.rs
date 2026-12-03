@@ -100,7 +100,7 @@ pub(super) fn folding_fixture_with(
         "the trace is padded to a power of two, so a non-power-of-two row count \
          would not be the shape asked for"
     );
-    let air = crate::continuation::l2g_memory_air(&opts, EPOCH_TEST_LABEL);
+    let air = crate::epoch_air_fixtures::l2g_memory_air(&opts, EPOCH_TEST_LABEL);
 
     let boundaries: Vec<CellBoundary> = (0..num_boundaries as u64)
         .map(|i| CellBoundary {

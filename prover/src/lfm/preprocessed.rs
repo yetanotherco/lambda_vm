@@ -647,7 +647,7 @@ pub fn emit_sparse_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) 
          emits {} rows for; the cap is {MAX_SPARSE_INIT_ENTRIES} entries. A column this \
          dense has no closed form here, and the prepared genesis opening is the route \
          it belongs on. ⛔ THE ROUTING RULE SHOULD ALREADY HAVE TAKEN IT: \
-         `continuation::genesis_stack_plan` leaves a genesis page sparse only up to \
+         `genesis::genesis_stack_plan` leaves a genesis page sparse only up to \
          {} entries at this height when the run stands at the block's bracket ({} \
          stacked variables; a run with fewer genesis pages is charged less and leaves \
          a slightly sparser page), so a column arriving here this dense is not a page \
@@ -657,11 +657,8 @@ pub fn emit_sparse_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) 
          `whir_chain_tests::every_page_the_threshold_leaves_sparse_is_one_the_sparse_leg_will_emit` \
          is the assertion that they overlap",
         entries * num_vars,
-        crate::continuation::densest_sparse_entries(
-            num_vars,
-            crate::continuation::BLOCK_STACK_VARS
-        ),
-        crate::continuation::BLOCK_STACK_VARS,
+        crate::genesis::densest_sparse_entries(num_vars, crate::genesis::BLOCK_STACK_VARS),
+        crate::genesis::BLOCK_STACK_VARS,
     );
 
     let one = b.ext_const(&FEE::one());

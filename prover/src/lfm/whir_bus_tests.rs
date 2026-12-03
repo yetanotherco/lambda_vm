@@ -106,8 +106,10 @@ impl BusCase {
 /// `TableLayout::new` both sides of a real proof call.
 fn production_case() -> BusCase {
     let opts = options();
-    let air =
-        crate::continuation::l2g_memory_air(&opts, crate::tables::local_to_global::epoch_label(1));
+    let air = crate::epoch_air_fixtures::l2g_memory_air(
+        &opts,
+        crate::tables::local_to_global::epoch_label(1),
+    );
     let layout = TableLayout::<F, E>::new(
         air.constraint_program(),
         air.constraints_meta(),

@@ -11,7 +11,7 @@
 # Options:
 #   --out DIR         output dir (default reports/flame_<elf>_<sha>_<stamp>)
 #   --no-build        reuse ./target/release/cli as-is
-#   --continuations   prove with --continuations
+#   --block           profile the BLAKE3 block prover
 #   --skip-offcpu     only the on-CPU graph (off-CPU needs sudo + bpfcc-tools)
 #   --offcpu-secs N   override the off-CPU capture window (default: the
 #                     measured on-CPU run duration + 15s, so offcputime exits
@@ -28,12 +28,12 @@ set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
-OUT="" BUILD=1 CONT=0 SKIP_OFFCPU=0 OFFCPU_SECS="" ELF="" INPUT=""
+OUT="" BUILD=1 BLOCK=0 SKIP_OFFCPU=0 OFFCPU_SECS="" ELF="" INPUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
-    --continuations) CONT=1; shift ;;
+    --block) BLOCK=1; shift ;;
     --skip-offcpu) SKIP_OFFCPU=1; shift ;;
     --offcpu-secs) OFFCPU_SECS="$2"; shift 2 ;;
     --private-input) INPUT="$2"; shift 2 ;;
@@ -54,9 +54,13 @@ OUT="${OUT:-reports/flame_${NAME}_${SHA}_${STAMP}}"
 mkdir -p "$OUT"
 
 FEATURES="${PROFILE_FEATURES:-nvtx,jemalloc-stats}"
-PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
-[[ -n "$INPUT" ]] && PROVE_ARGS+=(--private-input "$INPUT")
-[[ "$CONT" == 1 ]] && PROVE_ARGS+=(--continuations)
+if [[ "$BLOCK" == 1 ]]; then
+  PROVE_ARGS=(prove-block "$ELF" -o "$OUT/proof.bin" --time)
+  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
+else
+  PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
+  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--private-input "$INPUT")
+fi
 # shellcheck disable=SC2206  # intentional word-split of extra args
 PROVE_ARGS+=(${EXTRA_PROVE_ARGS:-})
 

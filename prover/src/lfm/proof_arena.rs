@@ -1,7 +1,6 @@
 //! Host-side arena filler: real proof BYTES → LFM arena words.
 //!
 //! Input is the guest's wire-format blob, not an in-memory bundle — see
-//! [`super::proof_fixture`] for why that fidelity matters. Everything here reads
 //! the archived view in place, exactly as the recursion guest does.
 //!
 //! ## The packing rule this module exists to enforce
@@ -23,7 +22,6 @@ use stark::config::Commitment;
 use crate::tables::types::GoldilocksField;
 
 use super::keccak_host::pack_stream;
-use super::proof_fixture::FixtureArchive;
 use super::word::{LfmWord, base_word};
 
 type FE = FieldElement<GoldilocksField>;
@@ -49,43 +47,6 @@ type MainBackend = BlockBatched<GoldilocksField>;
 
 /// Halves in one 32-byte commitment.
 pub const ROOT_HALVES: usize = 8;
-
-/// The main-trace Merkle roots an epoch's sub-proofs commit to, in air order.
-///
-/// These are the roots Phase A absorbs and, more importantly for R1f, the roots
-/// a Merkle opening is authenticated AGAINST. They come straight off the proof.
-///
-/// NOTE for the Phase-A leg: the verifier also absorbs each air's PREPROCESSED
-/// commitment, and that one does NOT live in the proof — it comes from the AIR
-/// set (`air.precomputed_commitment()`), which means replaying Phase A over a
-/// real proof needs the epoch's AIRs rebuilt, not just its bytes. Out of scope
-/// here and flagged rather than papered over.
-pub fn epoch_main_roots(archive: &FixtureArchive, epoch: usize) -> Vec<Commitment> {
-    let bundle = &archive.guest_input().bundle;
-    assert!(
-        epoch < bundle.num_epochs(),
-        "epoch {epoch} out of range ({} epochs)",
-        bundle.num_epochs()
-    );
-    let proofs = bundle.epoch_proof(epoch);
-    (0..proofs.len())
-        .map(|i| *proofs.get(i).lde_trace_main_merkle_root())
-        .collect()
-}
-
-/// Number of sub-proofs (tables) in an epoch.
-pub fn epoch_num_tables(archive: &FixtureArchive, epoch: usize) -> usize {
-    archive.guest_input().bundle.epoch_proof(epoch).len()
-}
-
-pub fn num_epochs(archive: &FixtureArchive) -> usize {
-    archive.guest_input().bundle.num_epochs()
-}
-
-/// Bytes epoch `epoch` committed — the statement's `public_output` field.
-pub fn epoch_public_output(archive: &FixtureArchive, epoch: usize) -> &[u8] {
-    archive.guest_input().bundle.epoch_public_output(epoch)
-}
 
 /// Packs commitments into arena halves, each root into its OWN eight halves.
 pub fn roots_to_halves(roots: &[Commitment]) -> Vec<FE> {
@@ -202,18 +163,16 @@ pub struct MainTraceOpening {
 }
 
 impl MainTraceOpening {
-    /// Reads query `query` of sub-proof `table` in epoch `epoch`.
+    /// Reads a main-trace opening from an existing FRI proof.
     pub fn extract(
-        archive: &FixtureArchive,
-        epoch: usize,
-        table: usize,
+        proof: stark::proof::view::StarkProofView<
+            '_,
+            GoldilocksField,
+            crate::tables::types::GoldilocksExtension,
+            (),
+        >,
         query: usize,
     ) -> MainTraceOpening {
-        let bundle = &archive.guest_input().bundle;
-        assert!(epoch < bundle.num_epochs(), "epoch {epoch} out of range");
-        let proofs = bundle.epoch_proof(epoch);
-        assert!(table < proofs.len(), "table {table} out of range");
-        let proof = proofs.get(table);
         assert!(
             query < proof.deep_poly_openings_len(),
             "query {query} out of range ({} openings)",
@@ -380,37 +339,6 @@ pub fn walk_to_root(leaf: Commitment, index: usize, siblings: &[Commitment]) -> 
 
 // ==================== the cross-epoch L2G binding ====================
 
-/// Each epoch's own committed L2G table root, in epoch order.
-///
-/// The left-hand side of `verify_l2g_commitment_binding_view`: epoch `i`'s
-/// `EpochProof::l2g_root`, which that epoch's own proof commits to.
-pub fn epoch_l2g_roots(archive: &FixtureArchive) -> Vec<Commitment> {
-    let bundle = &archive.guest_input().bundle;
-    (0..bundle.num_epochs())
-        .map(|i| bundle.epoch_l2g_root(i))
-        .collect()
-}
-
-/// The global proof's first `count` sub-proof main-trace roots — the right-hand
-/// side of the same binding.
-///
-/// The global proof carries one L2G sub-proof per epoch FIRST, then
-/// GLOBAL_MEMORY, so sub-proof `i` is epoch `i`'s L2G table. Production also
-/// checks `final_proof.len() >= epoch_l2g_roots.len()`; here that is structural,
-/// since a machine program compiled for `n` epochs reads exactly `n` roots and
-/// this function panics rather than short-reading.
-pub fn global_l2g_roots(archive: &FixtureArchive, count: usize) -> Vec<Commitment> {
-    let global = archive.guest_input().bundle.global_proof();
-    assert!(
-        global.len() >= count,
-        "the global proof has {} sub-proofs, need {count}",
-        global.len()
-    );
-    (0..count)
-        .map(|i| *global.get(i).lde_trace_main_merkle_root())
-        .collect()
-}
-
 /// Commitments as arena words, two per root, in order.
 pub fn commitments_to_arena(roots: &[Commitment]) -> Vec<LfmWord> {
     roots.iter().flat_map(commitment_words).collect()
@@ -449,53 +377,4 @@ pub fn commitment_words_for(c: &Commitment, hash: super::edsl::WrapHash) -> Vec<
 
 // ==================== the attestation's program id ====================
 
-/// The inner ELF bytes the guest input carries.
-pub fn inner_elf(archive: &FixtureArchive) -> &[u8] {
-    archive.guest_input().inner_elf.as_slice()
-}
-
-/// The supplied DECODE preprocessed root.
-pub fn decode_commitment(archive: &FixtureArchive) -> Commitment {
-    archive.guest_input().decode_commitment
-}
-
-/// The supplied per-page genesis roots, `(base, commitment)`.
-///
-/// ⚠ EMPTY for the `continuation-fixture` guest — it touches no data pages — so
-/// any test that only uses the fixture leaves the page path unexercised. Drive
-/// it with a synthetic shape rather than treating it as covered.
-pub fn page_commitments(archive: &FixtureArchive) -> Vec<(u64, Commitment)> {
-    archive
-        .guest_input()
-        .page_commitments
-        .iter()
-        .map(|p| (p.0.to_native(), p.1))
-        .collect()
-}
-
 // ============ the cross-epoch REGISTER boundary ============
-
-/// Epoch `i`'s `(register_init, reg_fini)` — the pair
-/// `register::compute_precomputed_commitment` turns into that epoch's
-/// preprocessed REGISTER commitment.
-///
-/// INIT is the VERIFIER's derivation, never a bundled value: epoch 0's comes
-/// from the inner ELF's entry point and every later epoch's is the previous
-/// epoch's `reg_fini`. That is the whole point of the chaining obligation, so
-/// reading INIT off the proof here would quietly test a different mechanism —
-/// the walk below is the same one `verify_continuation_archived` performs.
-pub fn register_boundary(archive: &FixtureArchive, epoch: usize) -> (Vec<u32>, Vec<u32>) {
-    let bundle = &archive.guest_input().bundle;
-    assert!(
-        epoch < bundle.num_epochs(),
-        "epoch {epoch} out of range ({} epochs)",
-        bundle.num_epochs()
-    );
-    let elf = executor::elf::Elf::load(inner_elf(archive)).expect("the inner ELF must load");
-    let mut init = crate::tables::register::register_init_from_entry_point(elf.entry_point);
-    for i in 0..epoch {
-        init = bundle.epoch_reg_fini(i).expect("reg_fini deserializes");
-    }
-    let fini = bundle.epoch_reg_fini(epoch).expect("reg_fini deserializes");
-    (init, fini)
-}

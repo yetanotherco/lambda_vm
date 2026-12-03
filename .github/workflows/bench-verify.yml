@@ -41,12 +41,7 @@ jobs:
     # understands that ref's own guest syscalls). Cached in /tmp; build-std and the host
     # cargo target are both per ref (see the recursion step's env), so a ref's second and
     # later presets reuse its own compiled deps — but the two refs never share a dir.
-    # 125 rather than 90 to absorb the continuation arms: a 20-tx continuation prove per
-    # ref on each side of the verifier bench, plus a 20-tx (was 4-tx) block for the cycle
-    # comparison. Keep this ABOVE the sum of the step caps below (50 + 70 = 120) so a
-    # runaway step always trips its OWN timeout first: a step timeout still runs the
-    # `always()` Post result step, whereas hitting the job cap is a cancellation and is far
-    # less dependable about doing so — which would lose the comment entirely.
+    # The verifier and guest benchmarks share this job.
     timeout-minutes: 125
     steps:
       - name: Acknowledge (react + occupancy notice)
@@ -61,7 +56,7 @@ jobs:
             await github.rest.issues.createComment({
               owner: context.repo.owner, repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: '⏳ **Benchmark started** on the bench server. Two verifier arms (monolithic + continuations over an ethrex 20-tx block), then the recursion-guest cycle comparison, which adds guest builds on top — longer on a cold runner. The bench server is occupied until it finishes.'
+              body: '⏳ **Benchmark started** on the bench server. FRI verification over an ethrex 20-tx block, then the recursion-guest cycle comparison, which adds guest builds on top — longer on a cold runner. The bench server is occupied until it finishes.'
             });
 
       - name: Resolve PR head + pair count
@@ -110,17 +105,10 @@ jobs:
 
       - name: Run verifier benchmark
         id: run
-        # Own cap so a hung continuation prove/verify can't eat the whole job budget and
-        # starve the recursion step. On timeout `always()` still posts the failure tail.
         timeout-minutes: 50
         env:
           HEAD_SHA: ${{ steps.cfg.outputs.head_sha }}
           PAIRS: ${{ steps.cfg.outputs.pairs }}
-          # The script defaults to the real block; this job pins the synthetic one.
-          # /bench-verify reports TWO arms and the real path runs only the continuation
-          # one (a real block does not fit monolithically), so inheriting the default
-          # would silently drop an arm and break comparability with every verify number
-          # recorded so far.
           WORKLOAD: synthetic
         run: |
           export SYSROOT_DIR="$HOME/.lambda-vm-sysroot"
@@ -128,12 +116,6 @@ jobs:
           scripts/bench_verify.sh "$HEAD_SHA" origin/main "$PAIRS" 2>&1 | tee /tmp/verify_out.txt
           sed -n '/<!-- verify-abba-report -->/,$p' /tmp/verify_out.txt > /tmp/verify_result.txt
 
-      # Additive: deterministic recursion-guest cycle+accelerator diff (PR vs main), in
-      # two regimes: `min` (cheap canary over the empty diagnostic program) and
-      # `blowup2-block` (the same verifier over a REAL ethrex 20-tx block proved with
-      # continuations, via the `continuation` guest). One exact `execute --cycles`
-      # reading per ref (no ABBA); blowup2-block's dumped blob is cached by ref SHA
-      # (bench_recursion_cycles.sh), so a repeat run skips re-proving.
       # GUEST_TARGET_DIR and HOST_TARGET_DIR are BASE paths — bench_recursion_cycles.sh
       # appends the ref SHA so each worktree owns its target dirs. Sharing one dir across
       # refs made cargo mix rlibs from both worktrees: loudly on the guest side (broke
@@ -174,7 +156,7 @@ jobs:
             // can't dump the entire build log into the PR comment.
             const tail = (s, n) => s.split('\n').slice(-n).join('\n');
             const head = (process.env.HEAD_SHA || '').slice(0, 10), pairs = process.env.PAIRS;
-            let body = `## Verifier benchmark — \`${head}\` vs \`main\` (${pairs} pairs, monolithic + continuations)\n\n`;
+            let body = `## Verifier benchmark — \`${head}\` vs \`main\` (${pairs} pairs, FRI)\n\n`;
             if (process.env.OUTCOME === 'success') {
               const res = read('/tmp/verify_result.txt') || tail(read('/tmp/verify_out.txt'), 30);
               body += res + '\n';
@@ -185,15 +167,6 @@ jobs:
               body += 'and exact Wilcoxon — trust the verdict when the two agree. Proof sizes are ';
               body += 'single exact readings (no averaging). - = PR faster.</sub>\n';
             } else {
-              // A step timeout or OOM kill takes the whole script down, so the graceful
-              // CONT_SKIP path never runs. bench_verify.sh renders the monolithic report as
-              // soon as that arm finishes, so post it rather than throwing away a verdict
-              // that was already measured. Path is $WORK/result_mono.txt in that script.
-              const mono = read('/tmp/verify_run/result_mono.txt');
-              if (mono) {
-                body += '⚠️ Run did not complete — the monolithic arm had already finished, ';
-                body += 'so its result is below. The continuation arm is missing.\n\n' + mono + '\n';
-              }
               body += `❌ Run failed. Last log lines:\n\n` + '```\n' + tail(read('/tmp/verify_out.txt'), 30) + '\n```\n';
             }
             // Additive recursion-guest cycle section, kept clearly separated from the

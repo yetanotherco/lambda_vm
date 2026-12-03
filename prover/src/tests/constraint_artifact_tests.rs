@@ -1106,13 +1106,13 @@ fn parameterized_airs_vary_per_parameter_value() {
         ),
         (
             "L2G_GLOBAL",
-            ConstraintArtifact::capture(&crate::continuation::l2g_global_air(&opts, 1)),
-            ConstraintArtifact::capture(&crate::continuation::l2g_global_air(&opts, 7)),
+            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_global_air(&opts, 1)),
+            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_global_air(&opts, 7)),
         ),
         (
             "L2G_MEMORY",
-            ConstraintArtifact::capture(&crate::continuation::l2g_memory_air(&opts, 1)),
-            ConstraintArtifact::capture(&crate::continuation::l2g_memory_air(&opts, 7)),
+            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_memory_air(&opts, 1)),
+            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_memory_air(&opts, 7)),
         ),
         (
             "CPU",
@@ -1204,12 +1204,12 @@ fn global_memory_private_input_is_a_second_shape_not_a_second_program() {
     let mut private_page = PageConfig::zero_init(PAGE_TEST_BASE);
     private_page.is_private_input = true;
 
-    let elf = ConstraintArtifact::capture(&crate::continuation::global_memory_air(
+    let elf = ConstraintArtifact::capture(&crate::epoch_air_fixtures::global_memory_air(
         &opts,
         &elf_page,
         Some([0u8; 32]),
     ));
-    let private = ConstraintArtifact::capture(&crate::continuation::global_memory_air(
+    let private = ConstraintArtifact::capture(&crate::epoch_air_fixtures::global_memory_air(
         &opts,
         &private_page,
         Some([0u8; 32]),

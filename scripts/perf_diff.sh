@@ -14,7 +14,6 @@
 # USAGE (on the bench server):
 #   scripts/perf_diff.sh REF_A [REF_B=origin/main]
 #   Env: WORKLOAD=real|synthetic (default real) picks the block to profile;
-#        EPOCH_SIZE_LOG2=<n> (default 22) sizes the epoch, WORKLOAD=real only.
 #          22 is the calibrated bench-runner tier, matching /bench; use 23 on a
 #          128 GiB box (tooling/ethrex-block-converter/README.md, "Choosing the epoch size").
 #
@@ -48,10 +47,6 @@ fi
 REF_A="$1"
 REF_B="${2:-origin/main}"
 WORKLOAD="${WORKLOAD:-real}"
-# 2^22: the calibrated tier for the bench server this script targets, same as
-# /bench's real-block arm. Memory picks it, not speed — that server peaks at ~52 GB on
-# a >=64 GiB floor, and 2^23 measured 60 GiB on a roomier box, so it would not fit here.
-EPOCH_SIZE_LOG2="${EPOCH_SIZE_LOG2:-22}"
 case "$WORKLOAD" in
   synthetic|real) ;;
   *) echo "ERROR: WORKLOAD must be 'synthetic' or 'real' (got '$WORKLOAD')." >&2; exit 2 ;;
@@ -69,10 +64,10 @@ cd "$ROOT"
 # benchmark to a different block never needs an edit here.
 if [ "$WORKLOAD" = "real" ]; then
   INPUT_REL="$(make -s print-real-block-fixture)"
-  CONT_ARGS="--continuations --epoch-size-log2 $EPOCH_SIZE_LOG2"
+  PROVE=(prove-block "$ELF_REL" --input "$INPUT_REL")
 else
   INPUT_REL="executor/tests/ethrex_bench_20.bin"
-  CONT_ARGS=""
+  PROVE=(prove "$ELF_REL" --private-input "$INPUT_REL")
 fi
 
 command -v perf >/dev/null 2>&1 || { echo "ERROR: perf not installed (linux-tools)." >&2; exit 1; }
@@ -88,7 +83,7 @@ elif [ ! -f "$INPUT_REL" ]; then
   echo "ERROR: missing $INPUT_REL — run WORKLOAD=synthetic scripts/bench_abba.sh once (it generates the synthetic fixture; the default workload is real and would not)." >&2
   exit 1
 fi
-echo "==> Workload: $WORKLOAD ($INPUT_REL${CONT_ARGS:+, continuations epoch 2^$EPOCH_SIZE_LOG2})"
+echo "==> Workload: $WORKLOAD ($INPUT_REL)"
 
 echo "==> Refs"
 git fetch origin --quiet || echo "WARNING: 'git fetch origin' failed -- resolving against possibly-stale local refs." >&2
@@ -133,16 +128,15 @@ fi
 
 # --- Record: warmup, then B A B A (interleaved so drift hits both sides) ---
 record() { # $1=binary $2=out.data
-  # shellcheck disable=SC2086  # CONT_ARGS is a deliberate multi-word flag list (empty when synthetic)
   perf record -F 599 -o "$WORK/$2" -- \
-    "$WORK/$1" prove "$ELF_REL" --private-input "$INPUT_REL" $CONT_ARGS -o "$PROOF" --time \
+    "$WORK/$1" "${PROVE[@]}" -o "$PROOF" --time \
     >"$WORK/$2.log" 2>&1
   rm -f "$PROOF"
   grep -o 'Proving time: [0-9.]*' "$WORK/$2.log" || true
 }
 echo "==> Warmup (B, not recorded)"
 # shellcheck disable=SC2086
-"$WORK/cli_B" prove "$ELF_REL" --private-input "$INPUT_REL" $CONT_ARGS -o "$PROOF" --time >/dev/null 2>&1
+"$WORK/cli_B" "${PROVE[@]}" -o "$PROOF" --time >/dev/null 2>&1
 rm -f "$PROOF"
 echo "==> Recording B (main), run 1";  record cli_B B1.data
 echo "==> Recording A (PR),   run 1";  record cli_A A1.data

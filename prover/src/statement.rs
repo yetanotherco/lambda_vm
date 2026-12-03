@@ -56,6 +56,7 @@ pub(crate) enum StatementKind {
     Monolithic,
     /// One continuation epoch proof, pinned to its position by `epoch_label` and
     /// to its role by `is_final`.
+    #[cfg(test)]
     ContinuationEpoch { epoch_label: u64, is_final: bool },
 }
 
@@ -108,6 +109,7 @@ pub(crate) fn absorb_statement_with_digest(
     // a continuation epoch proof can never share a transcript prefix.
     let domain_tag = match kind {
         StatementKind::Monolithic => DOMAIN_TAG,
+        #[cfg(test)]
         StatementKind::ContinuationEpoch { .. } => CONTINUATION_EPOCH_TAG,
     };
     t.append_bytes(domain_tag);
@@ -149,17 +151,8 @@ pub(crate) fn absorb_statement_with_digest(
     // derives `is_final` from the epoch's position in the bundle, so a spliced
     // bundle re-reads an epoch under the other role and diverges here.
     //
-    // Defense in depth, not a plugged hole: a role flip is already rejected
-    // without this byte, and by more than one check. Re-reading an epoch under
-    // the other role moves the expected sub-proof count by one (`verify_epoch`'s
-    // `FIXED_TABLE_COUNT - 1` arm); deleting HALT's sub-proof to compensate
-    // drops its main Merkle root from the Phase A absorption and re-randomizes
-    // every downstream challenge; and HALT's own bus interactions are hardcoded
-    // `Multiplicity::One`, so its contribution cannot be absent from a balanced
-    // sum. Binding the role here makes it an explicit statement field instead of
-    // an emergent consequence of those three — do not weaken any of them on the
-    // strength of this byte. Monolithic proofs append nothing, so their encoding
-    // is unchanged.
+    // Bind the role in the epoch transcript used by replay fixtures.
+    #[cfg(test)]
     if let StatementKind::ContinuationEpoch {
         epoch_label,
         is_final,
@@ -386,39 +379,3 @@ pub(crate) const MULTILINEAR_BLOCK_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_BLOCK_STA
 /// stays at V2 — the cross-epoch statement binds no per-table counts, so
 /// nothing in its encoding moved.
 pub(crate) const CONTINUATION_EPOCH_TAG: &[u8] = b"LAMBDAVM_CONTINUATION_EPOCH_V7";
-pub(crate) const CONTINUATION_GLOBAL_TAG: &[u8] = b"LAMBDAVM_CONTINUATION_GLOBAL_V2";
-
-/// Statement bound into the cross-epoch **global** proof's transcript before
-/// Phase A: the ELF (so the global proof is program-bound), the epoch count (so a
-/// global proof from a run with a different number of epochs cannot be spliced in),
-/// the private-input page count (so the global proof's AIR layout — which touched pages
-/// are built non-preprocessed — is canonically pinned, like the monolithic path's
-/// `absorb_statement`), `fri_final_poly_log_degree` (which sets the FRI transcript
-/// shape, exactly as the monolithic and epoch statements bind it), and the touched
-/// page-base set (which GLOBAL_MEMORY tables exist).
-/// Prove and verify must call this with identical arguments.
-pub(crate) fn absorb_continuation_global_statement(
-    t: &mut impl IsTranscript<E>,
-    elf_bytes: &[u8],
-    num_epochs: usize,
-    num_private_input_pages: usize,
-    fri_final_poly_log_degree: u8,
-    touched_page_bases: &[u64],
-) {
-    t.append_bytes(CONTINUATION_GLOBAL_TAG);
-    t.append_bytes(&elf_digest(elf_bytes));
-    t.append_bytes(&(num_epochs as u64).to_le_bytes());
-    t.append_bytes(&(num_private_input_pages as u64).to_le_bytes());
-
-    // fri_final_poly_log_degree: single byte, no endianness concern.
-    t.append_bytes(&[fri_final_poly_log_degree]);
-
-    // Touched page-base set: count-prefixed, each fixed-width u64. Binds the exact set
-    // (and order) of GLOBAL_MEMORY tables the verifier rebuilds, so a tampered list
-    // diverges the challenges. Prover and verifier pass the identical canonical
-    // (ascending, deduped) list.
-    t.append_bytes(&(touched_page_bases.len() as u64).to_le_bytes());
-    for base in touched_page_bases {
-        t.append_bytes(&base.to_le_bytes());
-    }
-}

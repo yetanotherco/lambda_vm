@@ -43,15 +43,8 @@ where
     /// LDE did not run for this table.
     #[cfg(feature = "cuda")]
     pub(crate) main_trace_dev: Option<ResidentMainTrace>,
-    /// Row-major main trace pre-uploaded to device off the prove critical path
-    /// (by the epoch pipeline's builder thread, which finishes ~1s before the
-    /// prover consumes the epoch). The R1 main commit D2D-copies from it
-    /// instead of paying the H2D inside its chain.
-    #[cfg(feature = "cuda")]
-    pub(crate) main_rowmajor_dev: Option<PreUploadedMainTrace>,
     /// Builds the row-major main trace on the device from fewer bytes than the
-    /// whole trace (see [`MainDevProducer`]); the R1 main commit calls it, inside
-    /// the prove, when nothing was pre-uploaded.
+    /// whole trace (see [`MainDevProducer`]). The R1 main commit calls it.
     #[cfg(feature = "cuda")]
     pub(crate) main_dev_producer: Option<MainDevProducer>,
     /// The main trace packed at the bytes its columns need
@@ -135,8 +128,8 @@ impl MainDevProducer {
     }
 }
 
-/// Excluded from logical trace equality, like [`PreUploadedMainTrace`]: it
-/// produces data the host trace already holds.
+/// Excluded from logical trace equality because it produces data the host
+/// trace already holds.
 #[cfg(feature = "cuda")]
 impl PartialEq for MainDevProducer {
     fn eq(&self, _other: &Self) -> bool {
@@ -156,81 +149,6 @@ pub(crate) static MAIN_DEV_PRODUCER_CALLS: std::sync::atomic::AtomicU64 =
 #[cfg(feature = "cuda")]
 pub fn main_dev_producer_calls() -> u64 {
     MAIN_DEV_PRODUCER_CALLS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Device-resident row-major main trace, pre-uploaded ahead of the prove.
-/// Opaque in `Debug` like [`ResidentMainTrace`], and fully excluded from
-/// logical trace equality: this is a cache of data the host trace still owns,
-/// so two traces that differ only here are equal. (`ResidentMainTrace` still
-/// compares its row count, because it can be the sole owner of the data.)
-#[cfg(feature = "cuda")]
-#[derive(Clone)]
-pub(crate) struct PreUploadedMainTrace {
-    pub(crate) buf: std::sync::Arc<math_cuda::CudaSlice<u64>>,
-}
-
-#[cfg(feature = "cuda")]
-impl core::fmt::Debug for PreUploadedMainTrace {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PreUploadedMainTrace")
-            .finish_non_exhaustive()
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl PartialEq for PreUploadedMainTrace {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Eq for PreUploadedMainTrace {}
-
-// Separate impl: the `TypeId` tower check needs `'static`, which the main
-// `TraceTable` impl does not require of its parameters.
-#[cfg(feature = "cuda")]
-impl<F, E> TraceTable<F, E>
-where
-    E: IsField + 'static,
-    F: IsSubFieldOf<E> + IsFFTField + 'static,
-{
-    /// Pre-upload the row-major main trace to device, off the prove critical
-    /// path (called from the epoch pipeline's builder thread). Returns the
-    /// bytes uploaded (0 = skipped: non-Goldilocks tower, empty, below the
-    /// size floor, or upload failure — the commit then does its own H2D).
-    /// The upload stream is synchronized before publishing, so any stream may
-    /// read the buffer afterwards.
-    pub fn preupload_main_to_device(&mut self, min_bytes: usize) -> usize {
-        use std::any::TypeId;
-        if self.main_rowmajor_dev.is_some() {
-            return 0;
-        }
-        if TypeId::of::<F>() != TypeId::of::<math::field::goldilocks::GoldilocksField>() {
-            return 0;
-        }
-        let (data, cols) = self.main_data_row_major();
-        let bytes = std::mem::size_of_val(data);
-        if cols == 0 || data.is_empty() || bytes < min_bytes {
-            return 0;
-        }
-        let Ok(be) = math_cuda::device::backend() else {
-            return 0;
-        };
-        let stream = be.next_stream();
-        // SAFETY: F == Goldilocks per the TypeId check; FieldElement<Gl> is
-        // #[repr(transparent)] over u64.
-        let raw: &[u64] =
-            unsafe { core::slice::from_raw_parts(data.as_ptr() as *const u64, data.len()) };
-        let Ok(buf) = stream.clone_htod(raw) else {
-            return 0;
-        };
-        if stream.synchronize().is_err() {
-            return 0;
-        }
-        self.main_rowmajor_dev = Some(PreUploadedMainTrace { buf: Arc::new(buf) });
-        bytes
-    }
 }
 
 /// Device-resident trace-domain main columns (column-major `[col*rows + row]`),
@@ -292,8 +210,6 @@ where
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
             #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
-            #[cfg(feature = "cuda")]
             main_dev_producer: None,
             narrow_main: None,
             records_main: None,
@@ -326,8 +242,6 @@ where
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
             #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
-            #[cfg(feature = "cuda")]
             main_dev_producer: None,
             narrow_main: None,
             records_main: None,
@@ -352,8 +266,6 @@ where
             resident_aux_ok: true,
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_rowmajor_dev: None,
             #[cfg(feature = "cuda")]
             main_dev_producer: None,
             narrow_main: None,
@@ -521,12 +433,6 @@ where
         self.main_trace_dev = None;
     }
 
-    /// The pre-uploaded row-major main trace, if the builder produced one.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn main_rowmajor_dev(&self) -> Option<&math_cuda::CudaSlice<u64>> {
-        self.main_rowmajor_dev.as_ref().map(|p| p.buf.as_ref())
-    }
-
     /// Attach a [`MainDevProducer`]: the R1 main commit builds this table's
     /// row-major trace on the card with it instead of uploading the host buffer.
     #[cfg(feature = "cuda")]
@@ -547,18 +453,17 @@ where
         self.main_dev_producer = None;
     }
 
-    /// The row-major main trace on the card from the attached producer, when
-    /// there is one, nothing was pre-uploaded, and the host trace is held whole
-    /// as 64-bit words. `None` means the commit uploads the host buffer.
+    /// The row-major main trace on the card from the attached producer when
+    /// the host trace is held as 64-bit words. `None` means the commit uploads
+    /// the host buffer.
     #[cfg(feature = "cuda")]
     pub(crate) fn produce_main_dev(&self) -> Option<math_cuda::CudaSlice<u64>>
     where
         F: 'static,
     {
         let producer = self.main_dev_producer.as_ref()?;
-        if self.main_rowmajor_dev.is_some()
-            || std::any::TypeId::of::<F>()
-                != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
+        if std::any::TypeId::of::<F>()
+            != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
         {
             return None;
         }
@@ -577,14 +482,6 @@ where
         }
         MAIN_DEV_PRODUCER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(buf)
-    }
-
-    /// Drop the pre-uploaded row-major trace. Its only consumer is the R1 main
-    /// commit, so the prover clears it alongside `clear_main_trace_dev` to
-    /// reclaim the VRAM before the aux-commit + DEEP/FRI peak.
-    #[cfg(feature = "cuda")]
-    pub fn clear_main_rowmajor_dev(&mut self) {
-        self.main_rowmajor_dev = None;
     }
 
     /// Free the auxiliary columns, keeping the declared aux width.

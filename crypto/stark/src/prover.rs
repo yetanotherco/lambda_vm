@@ -2213,7 +2213,7 @@ pub trait IsStarkProver<
                     table,
                     "R1 main commit",
                     trace_slice,
-                    trace.main_rowmajor_dev().or(produced.as_ref()),
+                    produced.as_ref(),
                     n,
                     num_cols,
                     domain.blowup_factor,
@@ -2287,7 +2287,7 @@ pub trait IsStarkProver<
                 >(
                     table,
                     trace_slice,
-                    trace.main_rowmajor_dev().or(produced.as_ref()),
+                    produced.as_ref(),
                     n,
                     num_cols,
                     domain.blowup_factor,
@@ -5498,7 +5498,6 @@ pub trait IsStarkProver<
             #[cfg(feature = "cuda")]
             {
                 trace.clear_main_trace_dev();
-                trace.clear_main_rowmajor_dev();
                 if let Some(handle) = gpu_main_cells[idx].lock().unwrap().as_mut() {
                     handle.trace_dev = None;
                     handle.trace_rows = 0;

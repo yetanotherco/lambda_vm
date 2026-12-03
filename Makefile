@@ -71,17 +71,8 @@ RECURSION_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/, $(addsuffix .elf
 # ProofOptions — see main.rs). Each preset builds its own distinctly named
 # [[bin]] (recursion-<preset>-bench) to its own artifact, via the
 # define/foreach/eval below rather than the generic %.elf pattern rule.
-# `required-features` is a subset match, so e.g. `--features "continuation min"`
-# also satisfies plain `recursion-min-bench`'s `required-features = ["min"]`,
-# racing a concurrent `make -j` build of `recursion-min.elf` for the same
-# shared-target-dir path. `--bin $(2)` in build_guest_elf pins each invocation
-# to its one target bin.
 RECURSION_VERIFIER_PRESETS := min blowup2 blowup4 blowup8
-# `continuation` feature: verify a multi-epoch ContinuationProof bundle instead
-# of a monolithic VmProof. Only the presets the benchmarks actually measure.
-RECURSION_CONT_PRESETS := min blowup2 blowup4
-RECURSION_VERIFIER_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-, $(addsuffix .elf, $(RECURSION_VERIFIER_PRESETS))) \
-	$(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-cont-, $(addsuffix .elf, $(RECURSION_CONT_PRESETS)))
+RECURSION_VERIFIER_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-, $(addsuffix .elf, $(RECURSION_VERIFIER_PRESETS)))
 
 # Override with: make ... SYSROOT_DIR=$HOME/.lambda-vm-sysroot
 # to install the sysroot in a user-writable location and avoid sudo.
@@ -255,13 +246,6 @@ $(RECURSION_ARTIFACTS_DIR)/recursion-$(1).elf: FORCE | prepare-sysroot $(RECURSI
 endef
 $(foreach preset,$(RECURSION_VERIFIER_PRESETS),$(eval $(call recursion_verifier_rule,$(preset))))
 
-# Continuation variants: same crate, `continuation` feature on top of the preset
-# feature -> recursion-cont-<preset>-bench -> recursion-cont-<preset>.elf.
-define recursion_cont_verifier_rule
-$(RECURSION_ARTIFACTS_DIR)/recursion-cont-$(1).elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$$(call build_guest_elf,$$(RECURSION_GUESTS_DIR)/recursion,recursion-cont-$(1)-bench,--features "continuation $(1) $$(RECURSION_GUEST_FEATURES)")
-endef
-$(foreach preset,$(RECURSION_CONT_PRESETS),$(eval $(call recursion_cont_verifier_rule,$(preset))))
 
 clean-asm:
 	-rm -rf $(ASM_ARTIFACTS_DIR)
@@ -490,27 +474,6 @@ test-profile-recursion-single: compile-recursion-elfs
 
 test-profile-recursion-multi: compile-recursion-elfs
 	cargo test --package lambda-vm-prover --lib test_recursion_profile_multiquery -- --ignored --nocapture
-
-# Pre-proved continuation input for test_recursion_profile_blowup4_block: proving
-# a real ethrex block is real prover work, not the verifier-guest cost the test
-# profiles, so it's built ONCE here rather than re-proven on every test run.
-# Epoch=2^21 matches scripts/bench_recursion_scaling.sh's default.
-RECURSION_PROFILE_BLOCK_INPUT := $(RECURSION_ARTIFACTS_DIR)/recursion-cont-blowup4-block4.bin
-
-recursion-profile-block-input: $(RECURSION_PROFILE_BLOCK_INPUT)
-
-$(RECURSION_PROFILE_BLOCK_INPUT): $(RUST_ARTIFACTS_DIR)/ethrex.elf executor/tests/ethrex_bench_4.bin | $(RECURSION_ARTIFACTS_DIR)
-	rm -f /tmp/recursion_input.bin /tmp/recursion_input.bin.expected
-	RECURSION_DUMP_PRESET=blowup4 RECURSION_DUMP_EPOCH_LOG2=21 \
-		RECURSION_DUMP_INNER_ELF=$(CURDIR)/$(RUST_ARTIFACTS_DIR)/ethrex.elf \
-		RECURSION_DUMP_INNER_INPUT=$(CURDIR)/executor/tests/ethrex_bench_4.bin \
-		cargo test --release -p lambda-vm-prover --lib test_dump_recursion_input -- --ignored --nocapture
-	mv /tmp/recursion_input.bin $@
-	mv /tmp/recursion_input.bin.expected $@.expected
-
-# Real-block profile (ethrex, blowup=4/4 transfers), via the `continuation` guest.
-test-profile-recursion-block: compile-recursion-elfs $(RECURSION_PROFILE_BLOCK_INPUT)
-	cargo test --package lambda-vm-prover --lib --release test_recursion_profile_blowup4_block -- --ignored --nocapture
 
 # Regenerate the committed ethrex block fixtures (see tooling/ethrex-fixtures).
 # Run after bumping the ethrex rev; README checksums are refreshed automatically.

@@ -131,9 +131,6 @@ harness = false
 name = "profile_vm_prover"
 harness = false
 
-[[bench]]
-name = "bench_continuation"
-harness = false
 
 [[bin]]
 name = "cluster"

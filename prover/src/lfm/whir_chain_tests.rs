@@ -1320,7 +1320,7 @@ fn the_production_chain_costs_what_the_census_quotes() {
 
 /// ⛔ THE GENESIS THRESHOLD'S BUDGET, ASSERTED WHERE IT CAN BE COMPUTED.
 ///
-/// `crate::continuation::PREPARED_LEG_ROWS` is PART 2's term: the rows the
+/// `crate::genesis::PREPARED_LEG_ROWS` is PART 2's term: the rows the
 /// stacked chain costs ONCE, which the candidate set's total savings must
 /// exceed before any page is carried. It is a CONSTANT there rather than a
 /// call, because that module sits below `crate::lfm` — a routing rule the
@@ -1329,7 +1329,7 @@ fn the_production_chain_costs_what_the_census_quotes() {
 /// in the one place the form exists.
 ///
 /// ⚠ IT IS NOT WHAT A PAGE IS CHARGED. What one more carried page adds to the
-/// leg is `continuation::marginal_stacked_rows`, a form evaluated at the run's
+/// leg is `genesis::marginal_stacked_rows`, a form evaluated at the run's
 /// own bracket whose pin lives in `whir_stacked_tests`. The two terms are separate because the
 /// costs are: one chain, however many pages ride it.
 ///
@@ -1355,7 +1355,7 @@ fn the_production_chain_costs_what_the_census_quotes() {
 fn the_genesis_threshold_budget_is_in_band_at_the_production_shape() {
     let at = |vars| chain_shape_rows(&ChainShape::new(&config(112, 20), vars));
     let (at_20, at_24) = (at(20), at(24));
-    let budget = crate::continuation::PREPARED_LEG_ROWS;
+    let budget = crate::genesis::PREPARED_LEG_ROWS;
     println!(
         "GENESIS BUDGET: {budget} rows against a chain of {at_20} at 20 variables and \
          {at_24} at 24, Q=112 grind=20 blowup=2 fold=4"
@@ -1422,7 +1422,7 @@ fn the_blocks_genesis_routing_is_insensitive_to_the_chain_figure() {
 /// charged its own marginal on top of the chain. ⚠ BOTH ARE `<= 60,000`, so a
 /// test left at the old number stays GREEN while measuring a rule that no
 /// longer exists — which is the only reason this is worth saying twice.
-/// [`crate::continuation::densest_sparse_entries`] is where the quantity now
+/// [`crate::genesis::densest_sparse_entries`] is where the quantity now
 /// lives, so it moves when the rule does.
 ///
 /// ★ THIS IS THE STATE THE BLOCK WAS ACTUALLY IN. V1j's block bundle arm
@@ -1435,7 +1435,7 @@ fn the_blocks_genesis_routing_is_insensitive_to_the_chain_figure() {
 /// cap; it is these two constants having drifted apart.
 #[test]
 fn every_page_the_threshold_leaves_sparse_is_one_the_sparse_leg_will_emit() {
-    use crate::continuation::{
+    use crate::genesis::{
         BLOCK_STACK_VARS, PAGE_NUM_VARS, PREPARED_LEG_ROWS, chain_is_paid, densest_sparse_entries,
         fixed_stack_vars, marginal_stacked_rows, page_savings, sparse_leg_rows,
     };
@@ -1524,7 +1524,7 @@ fn every_page_the_threshold_leaves_sparse_is_one_the_sparse_leg_will_emit() {
 /// ⛔⛔ A LOWER BOUND ON PART 1's MARGINAL, READ OFF THE EMITTER — AND
 /// DELIBERATELY NOT A PIN.
 ///
-/// `crate::continuation::marginal_stacked_rows` is a FORM whose last term is a
+/// `crate::genesis::marginal_stacked_rows` is a FORM whose last term is a
 /// BOUND, and its pin — the form read against the differenced
 /// `stacked_verify_cost` — lives in `whir_stacked_tests` and belongs to the lane
 /// that owns that cost form.
@@ -1553,7 +1553,7 @@ fn every_page_the_threshold_leaves_sparse_is_one_the_sparse_leg_will_emit() {
 #[test]
 fn the_marginal_is_at_least_what_the_weight_term_bills() {
     use super::whir_stacked::weight_at_rows;
-    use crate::continuation::{
+    use crate::genesis::{
         BLOCK_STACK_VARS, MAX_SPONGE_MARGINAL, PAGE_NUM_VARS, PAGE_PREPROCESSED_COLUMNS,
         STACKED_ROWS_PER_COLUMN, marginal_stacked_rows,
     };
@@ -1617,7 +1617,7 @@ fn the_marginal_is_at_least_what_the_weight_term_bills() {
 
 /// ⚠ A LIMIT OF PART 2's SINGLE CHAIN TERM, STATED WHERE IT CAN BE MEASURED.
 ///
-/// [`crate::continuation::PREPARED_LEG_ROWS`] prices ONE chain, and one chain
+/// [`crate::genesis::PREPARED_LEG_ROWS`] prices ONE chain, and one chain
 /// is what the stack costs while its columns fit one polynomial.
 /// `global_layout` caps a stack at the production format's stack (`whir_stack`)
 /// and spills the rest into another polynomial, each of which runs its own
@@ -1635,7 +1635,7 @@ fn the_marginal_is_at_least_what_the_weight_term_bills() {
 /// format's 27, because `2 * pages * 2^18` cells must fit one polynomial.
 #[test]
 fn the_single_chain_term_prices_a_stack_of_at_most_two_hundred_fifty_six_pages() {
-    use crate::continuation::{PAGE_NUM_VARS, PAGE_PREPROCESSED_COLUMNS};
+    use crate::genesis::{PAGE_NUM_VARS, PAGE_PREPROCESSED_COLUMNS};
     let per_page = PAGE_PREPROCESSED_COLUMNS;
     let max_stack_vars = crate::zf_format::ZfFormat::DEFAULT.whir_stack.get();
 
@@ -1888,7 +1888,7 @@ fn the_genesis_threshold_budget_still_bounds_the_chain_under_the_auto_cap() {
         ))
     };
     let (at_20, at_24) = (auto(20), auto(24));
-    let budget = crate::continuation::PREPARED_LEG_ROWS;
+    let budget = crate::genesis::PREPARED_LEG_ROWS;
     println!(
         "GENESIS BUDGET cap=auto: {budget} rows against {at_20} at 20 variables, {at_24} at 24"
     );
@@ -2381,7 +2381,7 @@ const GRIND_ALL_CHAIN_PINS: ChainPins = ChainPins {
 /// default schedule's only.
 #[test]
 fn the_genesis_threshold_budget_still_covers_the_stack_under_each_first_fold() {
-    let budget = crate::continuation::PREPARED_LEG_ROWS;
+    let budget = crate::genesis::PREPARED_LEG_ROWS;
     for k0 in [5, 6] {
         let rows = chain_shape_rows(&ChainShape::new(&first_fold_config(112, 20, k0), 20));
         println!("GENESIS BUDGET first{k0}: {budget} rows against a chain of {rows} at 20");

@@ -5,8 +5,8 @@
 //! run. A per-cell `HashMap` is wasteful for that: per cell it also stores the
 //! 8-byte address key, hashing metadata, and ~30% empty load-factor slack.
 //!
-//! Measurement (ethrex 1-tx, `bench_continuation footprint`) showed the touched
-//! footprint is ~98% two big *contiguous* blocks — i.e. dense. For dense data a
+//! In an ethrex one-transaction measurement, two contiguous blocks made up
+//! about 98% of the touched footprint. For dense data a
 //! flat array indexed by offset is far cheaper: no keys, no hashing, no slack,
 //! and cache-friendly. This stores one dense `[T; PAGE_SIZE]` array per touched
 //! 256 KB page, in a small `Vec` sorted by page base (few entries — binary-search

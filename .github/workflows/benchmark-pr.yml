@@ -52,9 +52,7 @@ env:
   # screen that used to run alongside it was removed deliberately — if you are about
   # to add it back, these are the two reasons it went:
   #
-  #   1. Its only unique coverage was the MONOLITHIC prove path, which is vestigial
-  #      (reportedly slower than a 1-epoch continuation). Coverage of a path we intend
-  #      to delete is not a reason to spend runner time.
+  #   1. It covered the generic FRI prover instead of the real-block pipeline.
   #   2. Its crypto mix is one no real block has: 9.16 ECSM per Mcycle against a real
   #      block's 2.28. Screening against it tunes the prover for a worst case that
   #      cannot occur.
@@ -83,38 +81,7 @@ env:
   # (see "Fetch ethrex real-block fixture"); while that URL is unset the whole
   # section degrades to a warning rather than failing the job.
   #
-  # Continuations are mandatory here, not a preference: a monolithic prove costs
-  # ~4.9 GB of peak heap per million cycles on this workload family (from the
-  # measured growth fit, 10,728 MB + 2,007 MB/transfer at R^2 = 0.998), so the
-  # current default would need ~240 GB and a heavier candidate far more.
-  # `--continuations` makes peak heap a function of the epoch size instead of the
-  # trace length. Costs move with the block; the per-candidate table is in
-  # tooling/ethrex-block-converter/README.md.
-  #
-  # Budget ~1.2 GB of disk for the bundle each run — hence the `rm -f` after every
-  # prove. A heavier block pushes it past 2 GiB, which needs rkyv `pointer_width_64`;
-  # a PR branch predating that fix fails at write time rather than mismeasuring.
-  #
-  # Epoch 2^22, from the CPU sweep on 2026-07-31 (124 GiB / 32-core box, real block,
-  # branch vintage; full table in tooling/ethrex-block-converter/README.md):
-  #
-  #   2^21   464.26 s   18.43 GiB RSS   26 epochs   1.72 GB proof
-  #   2^22   397.88 s   32.21 GiB RSS   13 epochs   1.15 GB proof
-  #   2^23   356.47 s   60.01 GiB RSS    7 epochs   0.90 GB proof
-  #
-  # Those RSS figures are the CALIBRATION BOX's, and memory does not transfer between
-  # machines any better than seconds do: this runner measured ~52 GB of peak heap for
-  # the same block at 2^22 — over 1.5x the calibration box's 32.21 GiB, and close
-  # enough to its >=64 GiB floor that 2^23 (60 GiB on the roomier box, so more here)
-  # is out of the question. Memory, not speed, is what picks 2^22. Moving off 2^21 is
-  # worth ~14% wall on the calibration box; treat that ratio as transferable and
-  # neither the absolute seconds nor the RSS column as such. This runner's own
-  # measured time at 2^22 is 158.8 s (median of 3, 2.8% spread, 13 epochs).
-  #
-  # Deliberately NOT the CLI's DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2, which stays 20 so
-  # a laptop can still prove; and not the GPU path's 2^22, which happens to coincide
-  # but is chosen by VRAM rather than host RAM (see benchmark-gpu.yml).
-  REAL_BLOCK_EPOCH_LOG2: "22"
+
   # Sampled 3 times and reported as median + spread. Three rather than five because
   # each run is minutes rather than seconds; enough that one slow run shows up as
   # spread instead of moving the median.
@@ -404,11 +371,9 @@ jobs:
           fi
           TIMES=""
           HEAPS=""
-          EPOCHS=""
           for i in $(seq 1 "$RUNS"); do
-            echo "--- Real block run $i/$RUNS (continuations, epoch 2^$REAL_BLOCK_EPOCH_LOG2) ---"
-            ./target/release/cli prove "$ELF" --private-input "$REAL_INPUT" \
-              --continuations --epoch-size-log2 "$REAL_BLOCK_EPOCH_LOG2" \
+            echo "--- Real block run $i/$RUNS (BLAKE3 levels) ---"
+            ./target/release/cli prove-block "$ELF" --input "$REAL_INPUT" \
               -o /tmp/real_proof.bin --time | tee /tmp/real_output_$i.txt
             rm -f /tmp/real_proof.bin
 
@@ -418,7 +383,6 @@ jobs:
             # baseline built from an older main prints no such line. Missing heap
             # degrades one table cell; a missing time makes the run meaningless.
             H=$(grep -o 'Peak heap: [0-9]*' /tmp/real_output_$i.txt | awk '{print $3}')
-            E=$(grep -o 'Epochs: [0-9]*' /tmp/real_output_$i.txt | awk '{print $2}')
 
             if [ -z "$T" ]; then
               echo "::error::Failed to parse real-block proving time from run $i"
@@ -431,7 +395,6 @@ jobs:
 
             TIMES="$TIMES $T"
             if [ -n "$H" ]; then HEAPS="$HEAPS $H"; fi
-            EPOCHS="$E"
           done
 
           # Median for the headline, spread so a single slow run is visible rather than
@@ -459,7 +422,6 @@ jobs:
           {
             echo "real_time_s=$TIME_MEDIAN"
             echo "real_peak_mb=$HEAP_MEDIAN"
-            echo "real_epochs=$EPOCHS"
             echo "real_runs=$RUNS"
             echo "real_time_spread=$TIME_SPREAD"
             echo "real_all_times=$ALL_TIMES"
@@ -608,7 +570,7 @@ jobs:
           echo "growth_r2=$R2" >> "$GITHUB_OUTPUT"
           fi  # end run_growth check
 
-          # --- Real block (continuations, sampled to the PR side's count) ---
+          # --- Real block (BLAKE3 levels, sampled to the PR side's count) ---
           # Only reached when no cached baseline exists, which is the expensive case:
           # push-to-main normally publishes the real-block numbers, so a /bench comment
           # pays for the PR side alone. $REAL_INPUT was resolved before this
@@ -621,9 +583,8 @@ jobs:
             # sampling exists to avoid.
             RTIMES=""; RHEAPS=""
             for i in $(seq 1 "$RUNS"); do
-              echo "--- Baseline real block run $i/$RUNS (epoch 2^$REAL_BLOCK_EPOCH_LOG2) ---"
-              ./target/release/cli prove "$ELF" --private-input "$REAL_INPUT" \
-                --continuations --epoch-size-log2 "$REAL_BLOCK_EPOCH_LOG2" \
+              echo "--- Baseline real block run $i/$RUNS (BLAKE3 levels) ---"
+              ./target/release/cli prove-block "$ELF" --input "$REAL_INPUT" \
                 -o /tmp/real_proof.bin --time | tee /tmp/baseline_real_$i.txt
               rm -f /tmp/real_proof.bin
               T=$(grep -o 'Proving time: [0-9.]*' /tmp/baseline_real_$i.txt | awk '{print $3}')
@@ -675,7 +636,6 @@ jobs:
           # PR real-block outputs
           PR_REAL_TIME: ${{ steps.pr-real.outputs.real_time_s }}
           PR_REAL_PEAK: ${{ steps.pr-real.outputs.real_peak_mb }}
-          PR_REAL_EPOCHS: ${{ steps.pr-real.outputs.real_epochs }}
           PR_REAL_INPUT: ${{ steps.pr-real.outputs.real_input }}
           PR_REAL_INPUT_SHA: ${{ steps.pr-real.outputs.real_input_sha }}
           PR_REAL_RUNS: ${{ steps.pr-real.outputs.real_runs }}
@@ -725,7 +685,6 @@ jobs:
           # would invent a regression out of a fixture swap.
           echo "pr_real_time=$PR_REAL_TIME" >> "$GITHUB_OUTPUT"
           echo "pr_real_peak=$PR_REAL_PEAK" >> "$GITHUB_OUTPUT"
-          echo "pr_real_epochs=$PR_REAL_EPOCHS" >> "$GITHUB_OUTPUT"
           echo "pr_real_input=$PR_REAL_INPUT" >> "$GITHUB_OUTPUT"
           echo "pr_real_runs=$PR_REAL_RUNS" >> "$GITHUB_OUTPUT"
           echo "pr_real_time_spread=$PR_REAL_TIME_SPREAD" >> "$GITHUB_OUTPUT"
@@ -802,7 +761,6 @@ jobs:
           GROWTH_SLOPE_PCT: ${{ steps.compare.outputs.growth_slope_pct }}
           PR_REAL_TIME: ${{ steps.compare.outputs.pr_real_time }}
           PR_REAL_PEAK: ${{ steps.compare.outputs.pr_real_peak }}
-          PR_REAL_EPOCHS: ${{ steps.compare.outputs.pr_real_epochs }}
           PR_REAL_INPUT: ${{ steps.compare.outputs.pr_real_input }}
           BASE_REAL_TIME: ${{ steps.compare.outputs.baseline_real_time }}
           BASE_REAL_PEAK: ${{ steps.compare.outputs.baseline_real_peak }}
@@ -812,7 +770,6 @@ jobs:
           REAL_PEAK_DIFF: ${{ steps.compare.outputs.real_peak_diff }}
           REAL_PEAK_PCT: ${{ steps.compare.outputs.real_peak_pct }}
           REAL_MISMATCH: ${{ steps.compare.outputs.real_mismatch }}
-          REAL_EPOCH_LOG2: ${{ env.REAL_BLOCK_EPOCH_LOG2 }}
           REAL_RUNS: ${{ steps.compare.outputs.pr_real_runs }}
           REAL_TIME_SPREAD: ${{ steps.compare.outputs.pr_real_time_spread }}
           REAL_ALL_TIMES: ${{ steps.compare.outputs.pr_real_all_times }}
@@ -843,7 +800,6 @@ jobs:
             // Real-block data
             const realTime = process.env.PR_REAL_TIME;
             const realPeak = process.env.PR_REAL_PEAK;
-            const realEpochs = process.env.PR_REAL_EPOCHS;
             const realInput = process.env.PR_REAL_INPUT;
             const baseRealTime = process.env.BASE_REAL_TIME;
             const baseRealPeak = process.env.BASE_REAL_PEAK;
@@ -853,7 +809,6 @@ jobs:
             const realPeakDiff = process.env.REAL_PEAK_DIFF;
             const realPeakPct = process.env.REAL_PEAK_PCT;
             const realMismatch = process.env.REAL_MISMATCH;
-            const realEpochLog2 = process.env.REAL_EPOCH_LOG2;
             const realRuns = process.env.REAL_RUNS || '1';
             const realTimeSpread = process.env.REAL_TIME_SPREAD;
             const realAllTimes = process.env.REAL_ALL_TIMES;
@@ -868,8 +823,6 @@ jobs:
               body += `## Benchmark — real block${realInput ? ` (\`${realInput}\`)` : ''}${parseInt(realRuns) > 1 ? ` (median of ${realRuns})` : ''}\n\n`;
               // Run count lives in the heading ("median of N"); the subheading carries
               // only the prove configuration.
-              body += `<sub>continuations · epoch 2^${realEpochLog2}`;
-              if (realEpochs) body += ` · ${realEpochs} epochs`;
               body += `</sub>\n\n`;
 
               if (realMismatch) {

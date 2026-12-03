@@ -12,12 +12,6 @@
 //! `recursion::verify_and_attest_blob` — no deserialization pass, no owned
 //! `VmProof`.
 //!
-//! The `continuation` feature swaps the monolithic proof for a multi-epoch
-//! `ContinuationProof` bundle (`recursion::ContinuationGuestInput`, built by
-//! `recursion::encode_continuation_guest_input`), verified via
-//! `recursion::verify_continuation_and_attest` — same trust model, one rkyv
-//! deserialize pass (zero-copy epoch verify is follow-up work).
-//!
 //! `ProofOptions` is fixed by exactly one preset Cargo feature
 //! (`min`/`blowup2`/`blowup4`/`blowup8` — a `Preset`), not private input — an
 //! attacker could otherwise pick trivially weak options and have the guest
@@ -88,15 +82,9 @@ pub fn main() -> ! {
     // not self-enforcing here.
     let options = PRESET.options();
 
-    #[cfg(not(feature = "continuation"))]
     let attestation = lambda_vm_prover::recursion::verify_and_attest_blob(blob, &options)
         .expect("verify errored")
         .expect("inner proof failed verification");
-
-    #[cfg(feature = "continuation")]
-    let attestation = lambda_vm_prover::recursion::verify_continuation_and_attest(blob, &options)
-        .expect("verify errored")
-        .expect("inner continuation proof failed verification");
 
     lambda_vm_syscalls::syscalls::commit(&attestation);
     lambda_vm_syscalls::syscalls::sys_halt();

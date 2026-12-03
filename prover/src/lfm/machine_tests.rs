@@ -3085,128 +3085,12 @@ fn default_policy_beats_a_single_table_at_wrap_scale() {
     assert_eq!(single_table_rows, 1 << 24);
 }
 
-// ================= R1f slice b: real continuation-proof bytes =================
-
-use super::proof_fixture;
-
-/// Cache path for the fixture blob. Outside the repository on purpose: a
-/// checked-in binary can drift from the encoder silently, so the generation path
-/// is what a cold run exercises.
-///
-/// ★ **Keyed on the configuration, not only on the name.** `load_or_generate`
-/// hands back whatever sits at this path if the file exists, so a fixed name
-/// meant the first run after any fixture change read the PREVIOUS
-/// configuration's proof — four tests below failing on epoch count and passing
-/// on a second run, which reads as flakiness rather than as a stale blob. Both
-/// inputs that decide the blob's shape are in the name, so a change to either
-/// simply misses the cache.
-fn fixture_cache() -> std::path::PathBuf {
-    let elf = proof_fixture::FIXTURE_INNER_ELF.replace(['/', '\\', '.'], "_");
-    // The format key keeps branches that encode differently off each other's
-    // blob — see `proof_fixture::cache_format_key`.
-    let fmt = proof_fixture::cache_format_key().replace(['/', '\\', '.'], "_");
-    std::env::temp_dir().join(format!(
-        "lfm-r1f-continuation-fixture-{elf}-log2_{}-{fmt}.bin",
-        proof_fixture::FIXTURE_EPOCH_LOG2
-    ))
-}
-
-/// R1f(b): the machine's fixture is a REAL two-epoch continuation proof, encoded
-/// by the same function that builds the recursion guest's private input.
-#[test]
-fn continuation_fixture_generates_two_epochs() {
-    let (blob, num_epochs) = proof_fixture::generate();
-    println!(
-        "R1f fixture: inner={} epoch_log2={} epochs={} blob={} bytes",
-        proof_fixture::FIXTURE_INNER_ELF,
-        proof_fixture::FIXTURE_EPOCH_LOG2,
-        num_epochs,
-        blob.len()
-    );
-    assert!(
-        proof_fixture::has_recursion_prefix(&blob),
-        "the blob must carry the recursion input wire format's magic prefix"
-    );
-    assert!(
-        num_epochs >= 2,
-        "a CONTINUATION fixture needs more than one epoch, got {num_epochs} — \
-         lower FIXTURE_EPOCH_LOG2"
-    );
-    // Cache it for the slices that consume it. Atomic: this test runs in
-    // parallel with readers of the same path, and blobs are not reproducible,
-    // so a torn write would hand someone a truncated proof.
-    proof_fixture::write_cache(&fixture_cache(), &blob);
-}
-
-/// R1f(a): the arena filler reads a REAL proof's committed roots out of the
-/// guest's wire-format blob, in place, exactly as the recursion guest would.
-#[test]
-fn arena_filler_reads_real_committed_roots() {
-    use super::proof_arena;
-    use super::proof_fixture::FixtureArchive;
-
-    let blob = proof_fixture::load_or_generate(&fixture_cache());
-    let archive = FixtureArchive::open(&blob);
-
-    let epochs = proof_arena::num_epochs(&archive);
-    assert_eq!(epochs, 2, "the fixture is a two-epoch continuation");
-
-    for epoch in 0..epochs {
-        let tables = proof_arena::epoch_num_tables(&archive, epoch);
-        let roots = proof_arena::epoch_main_roots(&archive, epoch);
-        assert_eq!(roots.len(), tables, "one main root per sub-proof");
-        assert!(tables > 0, "epoch {epoch} must have sub-proofs");
-        // Real commitments, not defaults: an all-zero root would mean the reader
-        // is looking at the wrong bytes rather than at the proof.
-        assert!(
-            roots.iter().all(|r| *r != [0u8; 32]),
-            "epoch {epoch}: every committed root must be nonzero"
-        );
-        let halves = proof_arena::roots_to_halves(&roots);
-        assert_eq!(halves.len(), tables * proof_arena::ROOT_HALVES);
-        println!(
-            "R1f arena: epoch {epoch} -> {tables} sub-proofs, {} arena halves, output {} bytes",
-            halves.len(),
-            proof_arena::epoch_public_output(&archive, epoch).len()
-        );
-    }
-}
-
-/// Verifies the team lead's ruling premise directly against the blob: the
-/// SUPPLIED preprocessed roots really are embedded, so replaying Phase A does
-/// not need `build_epoch_airs` reachable.
-///
-/// Checked here rather than taken on trust, because the whole leg's shape
-/// depends on it.
-#[test]
-fn supplied_preprocessed_roots_are_embedded_in_the_blob() {
-    use super::proof_fixture::FixtureArchive;
-
-    let blob = proof_fixture::load_or_generate(&fixture_cache());
-    let archive = FixtureArchive::open(&blob);
-    let gi = archive.guest_input();
-
-    // DECODE: one commitment, directly in the guest input.
-    assert_ne!(
-        gi.decode_commitment, [0u8; 32],
-        "the DECODE root must be embedded and nonzero"
-    );
-    // Per-page genesis roots: (base, commitment) pairs, also directly embedded.
-    println!(
-        "R1f supplied roots: decode present, {} page commitments",
-        gi.page_commitments.len()
-    );
-    for pair in gi.page_commitments.iter() {
-        assert_ne!(pair.1, [0u8; 32], "page genesis roots must be nonzero");
-    }
-}
-
 // ============ R1f (c)+(d): a REAL Merkle opening, in the machine ============
 //
 // Everything up to here ran on data this machine produced. This is the first
 // leg that authenticates production-committed data: one FRI query's main-trace
-// opening from a real two-epoch continuation proof, walked under the production
-// keccak Merkle conventions, against that proof's own committed root.
+// opening from a real VM proof, walked under the production
+// Merkle conventions, against that proof's own committed root.
 //
 // The oracle is the proof's root. Nothing here recomputes an expected answer
 // with a local model and compares the machine against itself.
@@ -3214,25 +3098,6 @@ fn supplied_preprocessed_roots_are_embedded_in_the_blob() {
 use super::programs::{MerkleOpeningShape, keccak_merkle_opening_program, merkle_opening_program};
 use super::proof_arena::MainTraceOpening;
 
-/// Which opening the leg authenticates.
-///
-/// Epoch 0's first sub-proof, chosen on measured grounds. Two things make it
-/// the right target, and only the first is stable across blobs.
-///
-/// **Depth.** It is one of exactly two depth-20 trees in the fixture (the other
-/// is epoch 1's table 0); everything else is depth 7 or less, and half the
-/// sub-proofs are depth 2. Depth is SHAPE, so it does not move when the blob
-/// does — see `fixture_generation_is_not_reproducible`.
-///
-/// **A unique leaf index.** Measured on one blob, 24 of the 49 sub-proofs have
-/// exactly one index that verifies and 25 have several: a table whose trace is
-/// mostly padding commits identical rows, so identical leaves sit under
-/// identical subtrees and every index checks out. On one of those, "flip an
-/// index bit" is not a tamper at all and the (d) vector would pass while
-/// testing nothing. That split is blob-dependent, so it is NOT pinned as a
-/// constant — `real_opening_is_a_usable_tamper_target` asserts uniqueness at
-/// run time on whatever blob it is handed.
-const R1F_EPOCH: usize = 0;
 const R1F_TABLE: usize = 0;
 const R1F_QUERY: usize = 0;
 
@@ -3253,9 +3118,17 @@ fn r1f_opening() -> &'static (MainTraceOpening, usize) {
     use std::sync::OnceLock;
     static CELL: OnceLock<(MainTraceOpening, usize)> = OnceLock::new();
     CELL.get_or_init(|| {
-        let blob = proof_fixture::load_or_generate(&fixture_cache());
-        let archive = super::proof_fixture::FixtureArchive::open(&blob);
-        let opening = MainTraceOpening::extract(&archive, R1F_EPOCH, R1F_TABLE, R1F_QUERY);
+        let elf = super::proof_fixture::read_inner_elf();
+        let proof = crate::prove_with_options(
+            &elf,
+            &super::proof_fixture::fixture_options(),
+            &Default::default(),
+        )
+        .expect("the FRI fixture proves");
+        let opening = MainTraceOpening::extract(
+            stark::proof::view::StarkProofView::Owned(&proof.proof.proofs[R1F_TABLE]),
+            R1F_QUERY,
+        );
         let hits = opening.indices_that_verify();
         assert_eq!(
             hits.len(),
@@ -3315,7 +3188,7 @@ fn real_opening_is_a_usable_tamper_target() {
     assert_eq!(prefix.indices_that_verify(), want, "prefix index search");
 
     println!(
-        "R1f target: epoch {R1F_EPOCH} table {R1F_TABLE} query {R1F_QUERY} — \
+        "R1f target: table {R1F_TABLE} query {R1F_QUERY} — \
          {} columns, row pair = {} values, depth {}, index {index}",
         opening.num_columns,
         opening.values.len(),
@@ -3738,275 +3611,6 @@ fn keccak_merkle_opening_cost() {
     assert_eq!(opening.values.len(), R1F_SHAPE.leaf_values);
 }
 
-/// ⚠ STANDING EVIDENCE that the fixture is not reproducible.
-///
-/// Two `generate()` calls on identical inputs — same ELF, same empty input,
-/// same epoch size, same options — produce different blobs, and the difference
-/// is semantic rather than archive padding: sub-proof roots move, which moves
-/// the Fiat-Shamir challenges, which opens different leaves. Measured at ~65k
-/// of 587k bytes differing.
-///
-/// This is why R1f pins SHAPE (`R1F_SHAPE`) and RECOVERS per-blob values
-/// (`r1f_opening`) instead of pinning a query index or a root. A pinned index
-/// would pass for exactly as long as the cache survived and then fail on the
-/// next cold run, which is the worst possible failure mode for a fixture.
-///
-/// `#[ignore]`d because it costs two full continuation proofs (~17 s) and
-/// asserts nothing the rest of the suite depends on. Run it with
-/// `--ignored` when the question comes up again; it is here so the claim has
-/// evidence attached rather than being folklore in a status log.
-#[test]
-#[ignore]
-fn fixture_generation_is_not_reproducible() {
-    let (a, _) = proof_fixture::generate();
-    let (b, _) = proof_fixture::generate();
-    let differing = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
-    println!(
-        "two fixture generations: {} vs {} bytes, {differing} differing",
-        a.len(),
-        b.len()
-    );
-    assert_ne!(
-        a, b,
-        "if this ever passes, the prover became reproducible \
-                      and the no-pinning rule in proof_fixture can be relaxed"
-    );
-
-    // The difference reaches the committed data, so it is not archive padding.
-    let (aa, bb) = (
-        super::proof_fixture::FixtureArchive::open(&a),
-        super::proof_fixture::FixtureArchive::open(&b),
-    );
-    assert_ne!(
-        super::proof_arena::epoch_main_roots(&aa, 0),
-        super::proof_arena::epoch_main_roots(&bb, 0),
-        "the divergence must be semantic — if the roots match, this is padding \
-         and the no-pinning rule is too strong"
-    );
-
-    // The tree this leg authenticates keeps its SHAPE across runs, which is the
-    // property R1F_SHAPE relies on, while its opened values do not.
-    let oa = MainTraceOpening::extract(&aa, 0, 0, 0);
-    let ob = MainTraceOpening::extract(&bb, 0, 0, 0);
-    assert_eq!(
-        oa.depth(),
-        ob.depth(),
-        "tree depth is shape and must be stable"
-    );
-    assert_eq!(
-        oa.num_columns, ob.num_columns,
-        "column count is shape and must be stable"
-    );
-    println!(
-        "table 0 across runs: depth {} stable, same root = {}, same opened values = {}",
-        oa.depth(),
-        oa.root == ob.root,
-        oa.values == ob.values
-    );
-}
-
-// ============ R1g (ii): the cross-epoch L2G commitment binding ============
-//
-// The first obligation of the chaining leg, and the first time the machine
-// reads ACROSS structures: each epoch's own committed L2G root against the
-// corresponding sub-proof of the one global proof. R1f stayed inside a single
-// epoch's own sub-proof.
-
-use super::programs::l2g_binding_program;
-
-/// Epochs the binding program is compiled for. SHAPE, not a blob-derived
-/// constant: the epoch count follows from the inner ELF and
-/// `FIXTURE_EPOCH_LOG2`, not from anything the prover chooses per run. Asserted
-/// against the real bundle rather than read from it, so a fixture change is
-/// loud — the same discipline `R1F_SHAPE` uses.
-const R1G_EPOCHS: usize = 2;
-
-/// The `i`-th 32-byte root in a program's published words, at the root's own
-/// width — the L2G binding follows the configuration, so a root is
-/// `words_per_root()` words: two byte words or one algebraic word.
-fn published_root(public: &[(u32, LfmWord)], i: usize) -> [u8; 32] {
-    let w = super::proof_arena::words_per_root();
-    digest_bytes(&public[w * i..w * (i + 1)])
-}
-
-fn l2g_arenas(
-    epoch: &[stark::config::Commitment],
-    global: &[stark::config::Commitment],
-) -> Vec<Vec<LfmWord>> {
-    use super::proof_arena::commitments_to_arena;
-    vec![commitments_to_arena(epoch), commitments_to_arena(global)]
-}
-
-/// The real bundle's L2G roots, resolved once.
-fn r1g_l2g_roots() -> &'static (
-    Vec<stark::config::Commitment>,
-    Vec<stark::config::Commitment>,
-) {
-    use std::sync::OnceLock;
-    static CELL: OnceLock<(
-        Vec<stark::config::Commitment>,
-        Vec<stark::config::Commitment>,
-    )> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let blob = proof_fixture::load_or_generate(&fixture_cache());
-        let archive = super::proof_fixture::FixtureArchive::open(&blob);
-        let epoch = super::proof_arena::epoch_l2g_roots(&archive);
-        let global = super::proof_arena::global_l2g_roots(&archive, epoch.len());
-        (epoch, global)
-    })
-}
-
-/// Scrutinises the oracle before building on it: production's binding really
-/// does hold on the real bundle, and — the part that matters for (d) — the
-/// per-epoch roots are DISTINCT, so swapping two of them is a real tamper.
-///
-/// Without that second check the position-swap vector would pass while testing
-/// nothing, exactly as an index-bit flip would have on a degenerate tree in R1f.
-#[test]
-fn l2g_binding_holds_on_the_real_bundle() {
-    let (epoch, global) = r1g_l2g_roots();
-    assert_eq!(
-        epoch.len(),
-        R1G_EPOCHS,
-        "the fixture's epoch count moved; R1G_EPOCHS is program shape"
-    );
-    assert_eq!(epoch, global, "production's own L2G binding must hold");
-    assert!(
-        epoch.iter().all(|r| *r != [0u8; 32]),
-        "every L2G root must be nonzero"
-    );
-    for i in 0..epoch.len() {
-        for j in (i + 1)..epoch.len() {
-            assert_ne!(
-                epoch[i], epoch[j],
-                "epochs {i} and {j} share an L2G root, so swapping them is not a tamper"
-            );
-        }
-    }
-    println!(
-        "R1g(ii): {} epochs, binding holds, roots pairwise distinct",
-        epoch.len()
-    );
-}
-
-/// ★ The binding, emitted and PROVED against the real bundle.
-#[test]
-fn l2g_binding_proves_and_verifies() {
-    let opts = options();
-    let (epoch, global) = r1g_l2g_roots();
-    let program = l2g_binding_program(R1G_EPOCHS);
-    // A production() program: proved under the pin's tenant, as above.
-    let artifacts = super::registry::build_artifacts_with_hasher(
-        &program,
-        &opts,
-        crate::hash_pin::BLOCK_HASHER,
-    );
-    let proved = lfm_prove(&program, &artifacts, &l2g_arenas(epoch, global), &opts)
-        .expect("the honest binding must execute and prove");
-
-    for (i, root) in epoch.iter().enumerate().take(R1G_EPOCHS) {
-        assert_eq!(
-            published_root(&proved.public_words, i),
-            *root,
-            "published root {i} must be epoch {i}'s committed L2G root"
-        );
-    }
-    assert!(
-        verify_against(
-            &artifacts.roots,
-            &artifacts.program_id,
-            artifacts.keccak_rnd_chunks,
-            &proved.proof,
-            &proved.public_words,
-            &opts,
-            artifacts.hasher,
-            artifacts.chip_set,
-        ),
-        "the L2G binding must verify"
-    );
-}
-
-/// ★ (d) Tamper. Same two-mode structure as R1f: incoherent trips the assert,
-/// coherent satisfies every assert and then fails on the published roots.
-///
-/// The SWAP vector is the one that matters — it is what "position-sensitive"
-/// means. Epoch `i`'s root must meet global sub-proof `i` and no other, so a
-/// bundle whose L2G roots are correct as a SET but wrong in ORDER must reject.
-#[test]
-fn tampered_l2g_binding_rejects() {
-    let opts = options();
-    let (epoch, global) = r1g_l2g_roots();
-    let program = l2g_binding_program(R1G_EPOCHS);
-    // A production() program: proved under the pin's tenant, as above.
-    let artifacts = super::registry::build_artifacts_with_hasher(
-        &program,
-        &opts,
-        crate::hash_pin::BLOCK_HASHER,
-    );
-    let honest =
-        lfm_prove(&program, &artifacts, &l2g_arenas(epoch, global), &opts).expect("honest prove");
-
-    // Incoherent: one side changed, the other left honest — the assert must fire.
-    //
-    // The two byte positions are chosen, not arbitrary. A digest spans TWO
-    // machine words (bytes 0-15 and 16-31) and each needs its own
-    // `assert_word_eq`; vectors that all land in byte 0 would leave an emitter
-    // that compares only the first word completely uncaught. Byte 31 covers the
-    // second word. Falsification F32 confirmed the gap was real before this.
-    let mut bad_epoch = epoch.clone();
-    bad_epoch[0][0] ^= 1;
-    let mut bad_global = global.clone();
-    bad_global[1][31] ^= 1;
-    let swapped_one_side = {
-        let mut s = epoch.clone();
-        s.swap(0, 1);
-        s
-    };
-    for (what, arenas) in [
-        ("wrong epoch root", l2g_arenas(&bad_epoch, global)),
-        ("wrong global root", l2g_arenas(epoch, &bad_global)),
-        (
-            "epoch roots swapped on one side",
-            l2g_arenas(&swapped_one_side, global),
-        ),
-    ] {
-        let err = super::executor::execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
-            .err()
-            .unwrap_or_else(|| panic!("{what}: must not execute"));
-        println!("R1g tamper {what}: rejected with {err:?}");
-    }
-
-    // Coherent: BOTH sides swapped consistently. Every assert passes — the
-    // bundle's roots are the right set — but the order is wrong, so the
-    // published roots are not the ones the real bundle commits to.
-    let mut swapped = epoch.clone();
-    swapped.swap(0, 1);
-    let proved = lfm_prove(&program, &artifacts, &l2g_arenas(&swapped, &swapped), &opts)
-        .expect("the coherent swap must prove — every assert is satisfied");
-    assert_eq!(
-        published_root(&proved.public_words, 0),
-        epoch[1],
-        "the coherent forgery publishes the swapped order"
-    );
-    assert_ne!(
-        proved.public_words, honest.public_words,
-        "a reordered binding must not publish the honest roots"
-    );
-    assert!(
-        !verify_against(
-            &artifacts.roots,
-            &artifacts.program_id,
-            artifacts.keccak_rnd_chunks,
-            &proved.proof,
-            &honest.public_words,
-            &opts,
-            artifacts.hasher,
-            artifacts.chip_set,
-        ),
-        "claiming the real per-epoch roots for a reordered binding must reject"
-    );
-}
-
 // ============ R1g (iii): the attestation's program id ============
 
 use super::programs::{ProgramIdShape, program_id_program};
@@ -4035,16 +3639,16 @@ fn r1g_program_id_inputs() -> (
     stark::config::Commitment,
     Vec<(u64, stark::config::Commitment)>,
 ) {
-    use super::proof_arena;
-    let blob = proof_fixture::load_or_generate(&fixture_cache());
-    let archive = super::proof_fixture::FixtureArchive::open(&blob);
-    let elf_bytes = proof_arena::inner_elf(&archive).to_vec();
-    let elf = executor::elf::Elf::load(&elf_bytes).expect("the fixture's inner ELF must load");
+    let bytes = super::proof_fixture::read_inner_elf();
+    let elf = executor::elf::Elf::load(&bytes).expect("fixture ELF");
+    let (decode, pages) =
+        crate::recursion::precomputed_commitments(&bytes, &super::proof_fixture::fixture_options())
+            .expect("fixture commitments");
     (
-        crate::statement::elf_digest(&elf_bytes),
+        crate::statement::elf_digest(&bytes),
         elf.entry_point,
-        proof_arena::decode_commitment(&archive),
-        proof_arena::page_commitments(&archive),
+        decode,
+        pages,
     )
 }
 
@@ -4055,11 +3659,6 @@ fn r1g_program_id_inputs() -> (
 fn program_id_matches_production_on_the_real_fixture() {
     let opts = options();
     let (elf_digest, pc_start, decode, pages) = r1g_program_id_inputs();
-    assert!(
-        pages.is_empty(),
-        "the continuation fixture is expected to touch no data pages; if this \
-         changes, the shape below must change with it"
-    );
     let shape = ProgramIdShape {
         num_pages: pages.len(),
     };
@@ -4096,15 +3695,9 @@ fn program_id_matches_production_on_the_real_fixture() {
     );
 }
 
-/// ★ The page loop, exercised. The fixture has ZERO page commitments, so the
-/// sorted-page path is present-but-untested on real data — the caveat the team
-/// lead flagged for the supplied roots applies here too. This drives it with a
-/// synthetic shape against the same production oracle, so "it compiles" is not
-/// mistaken for "it is covered".
-///
-/// Proved, not just executed: the fold's byte length changes with the page
-/// count, which moves every padding position, and only a proof sees the keccak
-/// chip agree with the executor about that.
+/// Compare the emitted page loop against the production program ID with
+/// one and three synthetic pages. The byte length and padding depend on
+/// the page count.
 #[test]
 fn program_id_folds_pages_in_the_production_layout() {
     let opts = options();
@@ -4262,8 +3855,7 @@ fn inner_options(blowup: usize) -> ProofOptions {
 }
 
 /// Deterministic pseudo-random `u32`s (splitmix64, high word) — a register file
-/// whose rows are pairwise distinct and all nonzero, asserted by
-/// [`the_fixture_register_boundary_is_mostly_zeros`] rather than assumed.
+/// whose rows are pairwise distinct and nonzero.
 fn synthetic_register_file(seed: u64) -> Vec<u32> {
     let mut state = seed;
     (0..crate::tables::register::NUM_REGISTER_ADDRESSES)
@@ -4406,12 +3998,18 @@ fn the_register_derivation_matches_production() {
     }
 }
 
+fn fixture_register_boundary() -> (Vec<u32>, Vec<u32>) {
+    let front = super::epoch_tests::EpochFront::build(
+        super::proof_fixture::fixture_options(),
+        super::epoch_tests::EpochInputs::fixture(),
+    );
+    (front.register_init, front.reg_fini)
+}
+
 /// The register files the differential runs on: the fixture's real boundary
 /// pair, plus synthetics that exercise every row.
 fn register_file_cases() -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
-    let (init, fini) = fixture_register_boundary();
     vec![
-        ("the fixture's real epoch boundary", init, fini),
         (
             "a synthetic file with every row distinct",
             synthetic_register_file(1),
@@ -4423,72 +4021,6 @@ fn register_file_cases() -> Vec<(&'static str, Vec<u32>, Vec<u32>)> {
             synthetic_register_file(3),
         ),
     ]
-}
-
-/// Epoch 0's real `(register_init, reg_fini)` from the proof fixture — the
-/// verifier-derived INIT from the entry point and the epoch's bound FINI.
-fn fixture_register_boundary() -> (Vec<u32>, Vec<u32>) {
-    use std::sync::OnceLock;
-    static CELL: OnceLock<(Vec<u32>, Vec<u32>)> = OnceLock::new();
-    CELL.get_or_init(|| {
-        let blob = proof_fixture::load_or_generate(&fixture_cache());
-        let archive = super::proof_fixture::FixtureArchive::open(&blob);
-        super::proof_arena::register_boundary(&archive, 0)
-    })
-    .clone()
-}
-
-/// ★ Scrutinise the fixture boundary before trusting the differential that
-/// runs on it.
-///
-/// A register file is mostly zeros and `init` differs from `fini` in only a
-/// handful of places, so "the real case passed" is weak evidence on its own.
-/// This says exactly how weak, in numbers, which is what justifies the
-/// synthetic cases carrying the load in
-/// [`the_register_derivation_matches_production`].
-#[test]
-fn the_fixture_register_boundary_is_mostly_zeros() {
-    use crate::tables::register::{NUM_REGISTER_ADDRESSES, PC_LO_INDEX};
-    let (init, fini) = fixture_register_boundary();
-    assert_eq!(init.len(), NUM_REGISTER_ADDRESSES);
-    assert_eq!(fini.len(), NUM_REGISTER_ADDRESSES);
-
-    let nonzero = |v: &[u32]| v.iter().filter(|&&x| x != 0).count();
-    let differing = init.iter().zip(&fini).filter(|(a, b)| a != b).count();
-    println!(
-        "R1g(i) fixture boundary: init {}/{} nonzero, fini {}/{} nonzero, \
-         {differing} rows differ (pc {} -> {})",
-        nonzero(&init),
-        NUM_REGISTER_ADDRESSES,
-        nonzero(&fini),
-        NUM_REGISTER_ADDRESSES,
-        init[PC_LO_INDEX],
-        fini[PC_LO_INDEX],
-    );
-    assert_ne!(
-        init, fini,
-        "an epoch that changed no register would be a degenerate case"
-    );
-    assert!(
-        nonzero(&fini) > 0,
-        "an all-zero fini would make the differential blind to the FINI column"
-    );
-    // Nonzero is not enough: rows that share a value are still indistinguishable
-    // to a differential, so the synthetic file has to be pairwise DISTINCT for
-    // "it exercises every row" to mean anything.
-    let synthetic = synthetic_register_file(1);
-    assert_eq!(
-        nonzero(&synthetic),
-        NUM_REGISTER_ADDRESSES,
-        "the synthetic file must exercise every row, which the real one does not"
-    );
-    let distinct: std::collections::HashSet<u32> = synthetic.iter().copied().collect();
-    assert_eq!(
-        distinct.len(),
-        NUM_REGISTER_ADDRESSES,
-        "the synthetic file's rows must be pairwise distinct, else a dropped or \
-         duplicated row could still agree with production"
-    );
 }
 
 /// ★ The measurement the leg was asked for: permutations against the predicted
@@ -4638,7 +4170,7 @@ fn select_cells() -> u64 {
 #[test]
 fn the_register_derivation_proves_and_verifies() {
     let opts = options();
-    let inner = proof_fixture::fixture_options();
+    let inner = super::proof_fixture::fixture_options();
     let shape = RegisterDerivationShape {
         blowup: inner.blowup_factor as usize,
         coset_offset: inner.coset_offset,

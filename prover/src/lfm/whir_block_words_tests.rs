@@ -241,7 +241,7 @@ fn the_page_w_leg_computes_what_the_hosts_rebuild_computes() {
 /// rows, OFFSET alone on a private-input page).
 #[test]
 fn the_page_leg_under_the_split_format_is_unchanged() {
-    let num_vars = crate::continuation::PAGE_NUM_VARS;
+    let num_vars = crate::genesis::PAGE_NUM_VARS;
     for (kind, config) in page_kinds() {
         let air = crate::test_utils::create_page_air(&opts(), config.page_base);
         let columns = page_columns(MemoryFormat::Split, &config, air.name()).expect("a route");

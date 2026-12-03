@@ -88,13 +88,22 @@ fn the_default_block_commands_run_the_posture() {
 }
 
 #[test]
-fn the_generic_commands_refuse_whir() {
-    for args in [
-        ["prove", "missing", "-o", "proof", "--whir"].as_slice(),
-        ["verify", "proof", "missing", "--whir"].as_slice(),
+fn the_generic_commands_refuse_retired_proof_flags() {
+    for prefix in [
+        ["prove", "missing", "-o", "proof"].as_slice(),
+        ["verify", "proof", "missing"].as_slice(),
     ] {
-        let (ok, stderr) = run(args, &[]);
-        assert!(!ok);
-        assert!(stderr.contains("--whir was removed"), "{stderr}");
+        for (flag, value) in [
+            ("--whir", None),
+            ("--continuations", None),
+            ("--epoch-size-log2", Some("20")),
+        ] {
+            let mut args = prefix.to_vec();
+            args.push(flag);
+            args.extend(value);
+            let (ok, stderr) = run(&args, &[]);
+            assert!(!ok);
+            assert!(stderr.contains(&format!("{flag} was removed")), "{stderr}");
+        }
     }
 }

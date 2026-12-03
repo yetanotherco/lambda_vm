@@ -645,31 +645,6 @@ fn test_keccak_state_across_64k_boundary_verifies() {
     }));
 }
 
-/// Continuations ship IS_WH per epoch: the epoch that runs the keccak ecall
-/// has an IS_WH table and the others do not, and the bundle verifies.
-#[test]
-fn test_keccak_continuation_carries_is_wh_in_its_epoch() {
-    let elf_bytes = asm_elf_bytes("test_keccak_64k");
-    let opts = crate::recursion::MIN_PROOF_OPTIONS;
-    let bundle = crate::continuation::prove_continuation(&elf_bytes, &[], 4, &opts)
-        .expect("continuation prove");
-    let is_wh: Vec<usize> = bundle
-        .epoch_table_counts()
-        .iter()
-        .map(|c| c.is_wh)
-        .collect();
-    assert!(is_wh.len() > 1, "16-cycle epochs must split the program");
-    assert_eq!(
-        is_wh.iter().filter(|&&n| n == 1).count(),
-        1,
-        "exactly the keccak epoch ships IS_WH: {is_wh:?}"
-    );
-    assert!(is_wh.iter().all(|&n| n <= 1));
-    crate::continuation::verify_continuation(&elf_bytes, &bundle, &opts)
-        .expect("verify_continuation errored")
-        .expect("a keccak bundle must verify");
-}
-
 /// The recursion guest's verify path (mirrored on the host) on an inner proof
 /// that contains IS_WH: the blob carries `is_wh = 1` and still verifies and
 /// attests.

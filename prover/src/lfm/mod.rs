@@ -87,6 +87,7 @@ pub mod program_census;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
+#[cfg(test)]
 pub mod proof_fixture;
 pub mod registry;
 pub mod rpo;

@@ -13,7 +13,7 @@
 #                     growth make it slower by construction)
 #   --nsys            add one run under `nsys profile` + sqlite phase report
 #   --gpu-metrics     add --gpu-metrics-devices=0 to nsys (needs profiling perms)
-#   --continuations   prove with --continuations
+#   --block           profile the BLAKE3 block prover
 #   --out DIR         output dir (default reports/<elf>_<sha>_<timestamp>)
 #   --no-build        reuse ./target/release/cli as-is
 # Env:
@@ -25,13 +25,13 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 HERE="$ROOT/scripts/profiling"
 
-RUNS=3 NSYS=0 GPU_METRICS=0 CONT=0 OUT="" BUILD=1 ELF="" INPUT=""
+RUNS=3 NSYS=0 GPU_METRICS=0 BLOCK=0 OUT="" BUILD=1 ELF="" INPUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --runs) RUNS="$2"; shift 2 ;;
     --nsys) NSYS=1; shift ;;
     --gpu-metrics) GPU_METRICS=1; shift ;;
-    --continuations) CONT=1; shift ;;
+    --block) BLOCK=1; shift ;;
     --out) OUT="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     --private-input) INPUT="$2"; shift 2 ;;
@@ -47,9 +47,13 @@ OUT="${OUT:-reports/$(basename "${ELF%.elf}")_${SHA}_${STAMP}}"
 mkdir -p "$OUT"
 
 FEATURES="${PROFILE_FEATURES:-nvtx,jemalloc-stats}"
-PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
-[[ -n "$INPUT" ]] && PROVE_ARGS+=(--private-input "$INPUT")
-[[ "$CONT" == 1 ]] && PROVE_ARGS+=(--continuations)
+if [[ "$BLOCK" == 1 ]]; then
+  PROVE_ARGS=(prove-block "$ELF" -o "$OUT/proof.bin" --time)
+  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
+else
+  PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
+  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--private-input "$INPUT")
+fi
 # shellcheck disable=SC2206  # intentional word-split of extra args
 PROVE_ARGS+=(${EXTRA_PROVE_ARGS:-})
 
@@ -73,6 +77,9 @@ for i in $(seq 1 "$RUNS"); do
     | grep -E "Proving time|TIMELINE" || true
   kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null || true
   rm -f "$OUT/proof.bin"
+  if [[ "$BLOCK" == 1 ]]; then
+    continue
+  fi
   if [[ ! -f "$TL" ]]; then
     echo "    WARNING: run $i produced no timeline JSON (binary built without instruments?)"
   elif [[ "$i" == 1 ]]; then

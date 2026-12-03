@@ -1006,56 +1006,6 @@ fn test_l2g_design_y_orphan_mu_zero_rejects() {
 // Soundness regression tests: private-input continuation
 // =========================================================================
 
-/// (4) Private-input continuation: `test_private_input_xpage` spans multiple
-/// epochs and verifies with non-empty private inputs.
-///
-/// Property guarded: the continuation prover correctly handles private-input
-/// pages (which are touched in the first epoch and potentially persist across
-/// epoch boundaries) and the resulting multi-epoch L2G chain verifies end-to-end.
-///
-/// The fixture reads 16 bytes of private input from 0xFF000000, then commits
-/// bytes 4..12 (8 bytes after the 4-byte length prefix). With `epoch_size_log2=2`
-/// (4 cycles) the 11-cycle program spans three epochs: epoch 0 reads the private-input
-/// page (touching 0xFF000000..), epoch 1 performs the commit syscall, epoch 2
-/// halts. The private-input page's L2G entry (epoch 0 fini → epoch 1+ init)
-/// is the cross-epoch link under test.
-///
-/// Modelled on `continuation::tests::test_prove_and_verify_continuation`
-/// (continuation.rs:896) and `prove_elfs_tests::test_prove_private_input_xpage`
-/// (prove_elfs_tests.rs:2649).
-#[test]
-fn test_continuation_private_input_spans_epochs() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-
-    // 16-byte private input: 4-byte length prefix (=16) + 8 bytes of payload
-    // that will be committed + 4 padding bytes (the fixture commits bytes 4..12).
-    let mut input: Vec<u8> = Vec::with_capacity(16);
-    // Length prefix: 16 as little-endian u32.
-    input.extend_from_slice(&16u32.to_le_bytes());
-    // 8-byte payload that will be committed.
-    input.extend_from_slice(&[0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-    // 4 trailing padding bytes (not committed).
-    input.extend_from_slice(&[0x00u8, 0x00, 0x00, 0x00]);
-    assert_eq!(input.len(), 16);
-
-    let result = crate::continuation::prove_and_verify_continuation(
-        &elf_bytes,
-        &input,
-        2,
-        &ProofOptions::default_test_options(),
-    );
-
-    // The continuation must prove and verify without error.
-    let output = result.expect("prove_and_verify_continuation must not error");
-
-    // The fixture commits bytes 4..12 of private input (the 8-byte payload).
-    assert_eq!(
-        output.as_deref(),
-        Some(&input[4..12]),
-        "committed output must equal private input bytes 4..12"
-    );
-}
-
 #[test]
 fn test_local_memory_bus_balances() {
     // For each touched byte, L2G's init-receive (ts=0) + fini-send cancel the

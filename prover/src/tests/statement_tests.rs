@@ -3,7 +3,7 @@
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 
-use crate::statement::{StatementKind, absorb_continuation_global_statement, absorb_statement};
+use crate::statement::{StatementKind, absorb_statement};
 use crate::test_utils::E;
 use crate::{RuntimePageRange, TableCounts};
 
@@ -308,59 +308,4 @@ fn continuation_epoch_differs_from_monolithic_statement() {
     // transcript seed, even with the same base statement.
     let monolithic = state_after_absorb(b"elf", b"out", &sample_counts(), 1, &sample_ranges(), 7);
     assert_ne!(monolithic, epoch_state(b"elf", 1));
-}
-
-fn global_state(
-    elf: &[u8],
-    num_epochs: usize,
-    num_private_input_pages: usize,
-    fri_final_poly_log_degree: u8,
-    touched_page_bases: &[u64],
-) -> [u8; 32] {
-    let mut t = DefaultTranscript::<E>::new(&[]);
-    absorb_continuation_global_statement(
-        &mut t,
-        elf,
-        num_epochs,
-        num_private_input_pages,
-        fri_final_poly_log_degree,
-        touched_page_bases,
-    );
-    t.state()
-}
-
-#[test]
-fn continuation_global_state_binds_program_epoch_count_pages_and_touched_set() {
-    let baseline = global_state(b"elf", 3, 1, 7, &[0x1000, 0x2000]);
-    assert_eq!(baseline, global_state(b"elf", 3, 1, 7, &[0x1000, 0x2000])); // deterministic
-    assert_ne!(
-        baseline,
-        global_state(b"elf", 4, 1, 7, &[0x1000, 0x2000]),
-        "must bind epoch count"
-    );
-    assert_ne!(
-        baseline,
-        global_state(b"other-elf", 3, 1, 7, &[0x1000, 0x2000]),
-        "must bind the ELF"
-    );
-    assert_ne!(
-        baseline,
-        global_state(b"elf", 3, 2, 7, &[0x1000, 0x2000]),
-        "must bind the private-input page count"
-    );
-    assert_ne!(
-        baseline,
-        global_state(b"elf", 3, 1, 8, &[0x1000, 0x2000]),
-        "must bind fri_final_poly_log_degree"
-    );
-    assert_ne!(
-        baseline,
-        global_state(b"elf", 3, 1, 7, &[0x1000, 0x3000]),
-        "must bind the touched page-base set"
-    );
-    assert_ne!(
-        baseline,
-        global_state(b"elf", 3, 1, 7, &[0x1000]),
-        "must bind the touched page-base count"
-    );
 }

@@ -1169,7 +1169,7 @@ fn a_zero_row_fixed_table_carries_some_zero_not_none() {
             fini: &reg_fini,
         },
     );
-    let l2g_air = crate::continuation::l2g_memory_air(&opts, label);
+    let l2g_air = crate::epoch_air_fixtures::l2g_memory_air(&opts, label);
     let mut l2g_trace = local_to_global::generate_local_to_global_trace(&boundary);
 
     // The real epoch statement, so the challenges are the ones a production

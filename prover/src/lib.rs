@@ -19,9 +19,10 @@ pub mod base_only;
 pub mod block_whir;
 pub mod call_tables;
 pub mod constraints;
-pub mod continuation;
 #[cfg(feature = "debug-checks")]
 mod debug_report;
+mod epoch_air_fixtures;
+mod genesis;
 pub mod hash_pin;
 #[cfg(feature = "instruments")]
 pub mod instruments;
@@ -532,8 +533,7 @@ pub fn recursion_archive_bytes(blob: &[u8]) -> Option<&[u8]> {
 }
 
 /// Validate a recursion-input blob's wire prefix and bytecheck-validate its
-/// archive, in place. Shared by [`verify_recursion_blob`] and
-/// [`crate::recursion::verify_continuation_and_attest`].
+/// archive in place for [`verify_recursion_blob`].
 ///
 /// Returns the archived value, the original (possibly-unaligned) archive
 /// bytes, and the base pointer `archived` reads from — callers rebasing
@@ -692,13 +692,6 @@ pub enum Error {
     Prover(String),
     /// Proof contains invalid table_counts (e.g. zero for a required table)
     InvalidTableCounts(String),
-    /// Continuation epoch size exponent is invalid.
-    InvalidContinuationEpochSize(String),
-    /// Continuation proof construction hit an internal invariant failure.
-    ContinuationInvariant(String),
-    /// Continuation bundle is structurally malformed (fails validation before
-    /// any proof is checked).
-    MalformedContinuationBundle(String),
     /// A non-final continuation epoch contains the program-terminating
     /// instruction. The terminating instruction must be in the final epoch.
     HaltInNonFinalEpoch,
@@ -725,15 +718,6 @@ impl fmt::Display for Error {
             Error::Execution(msg) => write!(f, "execution error: {msg}"),
             Error::Prover(msg) => write!(f, "proving error: {msg}"),
             Error::InvalidTableCounts(msg) => write!(f, "invalid table_counts: {msg}"),
-            Error::InvalidContinuationEpochSize(msg) => {
-                write!(f, "invalid continuation epoch size: {msg}")
-            }
-            Error::ContinuationInvariant(msg) => {
-                write!(f, "continuation invariant failed: {msg}")
-            }
-            Error::MalformedContinuationBundle(msg) => {
-                write!(f, "malformed continuation bundle: {msg}")
-            }
             Error::HaltInNonFinalEpoch => {
                 write!(
                     f,
@@ -2170,8 +2154,7 @@ pub(crate) fn compute_expected_commit_bus_balance_view<'p>(
 /// `final_proof` is a [`MultiProofView`] (owned or archived-in-place), so this
 /// reads straight off either representation with no `MultiProof` deserialization.
 ///
-/// Called by `continuation::verify_continuation_view`; also exercised by the
-/// local-to-global bus tests.
+#[cfg(test)]
 pub(crate) fn verify_l2g_commitment_binding_view(
     epoch_l2g_roots: &[Commitment],
     final_proof: MultiProofView<'_, F, E, ()>,
@@ -2360,7 +2343,7 @@ pub fn prove_with_options_and_inputs(
     let __sp = stark::instruments::span("proving");
     let pairs = airs.air_trace_pairs(&mut traces);
     // ★ The block path's PIN, not `stark`'s default alias — the monolithic
-    // production prove, the twin of the batched one in `continuation.rs`.
+    // production prove uses the same pin as its verifier.
     let proof = crate::hash_pin::BlockProver::multi_prove(
         pairs,
         &mut transcript,

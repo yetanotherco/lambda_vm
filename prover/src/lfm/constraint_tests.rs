@@ -924,7 +924,7 @@ pub(super) fn real_fixture() -> (BoxedAir, MultiProof<Gl, Ext3, ()>) {
     use crate::test_utils::{EPOCH_TEST_LABEL, multi_prove_ram};
 
     let opts = options();
-    let air = crate::continuation::l2g_memory_air(&opts, EPOCH_TEST_LABEL);
+    let air = crate::epoch_air_fixtures::l2g_memory_air(&opts, EPOCH_TEST_LABEL);
 
     let boundaries: Vec<CellBoundary> = (0..4u64)
         .map(|i| CellBoundary {

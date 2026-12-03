@@ -896,7 +896,7 @@ fn the_decode_groups_threaded_schedule_reproduces_the_box() {
 /// stack BILLS for one — read off [`stacked_verify_cost`], never asserted
 /// against the form's own arithmetic.
 ///
-/// `continuation::marginal_stacked_rows` is part 1's whole term, and until this
+/// `genesis::marginal_stacked_rows` is part 1's whole term, and until this
 /// ran it was four terms READ off this file's cost form by hand. Two earlier
 /// readings of it disagreed, each missing a term the other had, so the form is
 /// pinned here by DIFFERENCING the cost of one more carried page — the only
@@ -908,7 +908,7 @@ fn the_decode_groups_threaded_schedule_reproduces_the_box() {
 /// columns, six felts, which divides neither 4 nor 8 — so the cost STEPS
 /// irregularly as pages are added and the per-page marginal is a SPREAD, not a
 /// number. The form charges the dearest position, which is what
-/// `continuation::MAX_SPONGE_MARGINAL` bounds; this walks every position in a
+/// `genesis::MAX_SPONGE_MARGINAL` bounds; this walks every position in a
 /// bracket and reads the spread out loud.
 ///
 /// ⛔ AND A MARGINAL IS ONLY DEFINED INSIDE A BRACKET. The prefix-indicator term
@@ -924,7 +924,7 @@ fn the_decode_groups_threaded_schedule_reproduces_the_box() {
 /// bracket that fits one polynomial).
 #[test]
 fn the_marginal_the_routing_rule_charges_is_the_one_the_stack_bills() {
-    use crate::continuation::{
+    use crate::genesis::{
         BLOCK_STACK_VARS, MAX_SPONGE_MARGINAL, PAGE_NUM_VARS, PAGE_PREPROCESSED_COLUMNS,
         STACKED_ROWS_PER_COLUMN, candidate_threshold_entries, fixed_stack_vars,
         marginal_stacked_rows,

@@ -98,29 +98,19 @@ fn execute_outer_and_commit(label: &str, recursion_elf_bytes: &[u8], blob: &[u8]
     committed
 }
 
-/// Epoch size for the outer prove: 2^16 ≈ 65K cycles. Small so one epoch's
-/// trace+LDE stays under the ~16GiB CI runners.
-const OUTER_EPOCH_SIZE_LOG2: u32 = 16;
-
-/// Prove the guest's execution via continuations, verify on host, return the
-/// committed bytes.
+/// Prove the guest's execution and verify it on the host.
 fn prove_outer_and_commit(label: &str, recursion_elf_bytes: &[u8], blob: &[u8]) -> Vec<u8> {
     let opts =
         crate::GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 is always valid");
-    eprintln!(
-        "[{label}] proving outer (recursion guest) via continuations \
-         (epoch=2^{OUTER_EPOCH_SIZE_LOG2} cycles) ..."
+    eprintln!("[{label}] proving outer (recursion guest) ...");
+    let proof =
+        crate::prove_with_options_and_inputs(recursion_elf_bytes, blob, &opts, &Default::default())
+            .expect("outer proof generated");
+    assert!(
+        crate::verify_with_options(&proof, recursion_elf_bytes, &opts, None, None)
+            .expect("outer verify")
     );
-    let committed = crate::continuation::prove_and_verify_continuation(
-        recursion_elf_bytes,
-        blob,
-        OUTER_EPOCH_SIZE_LOG2,
-        &opts,
-    )
-    .expect("outer continuation prove/verify errored")
-    .expect("outer continuation proof must verify on host");
-    eprintln!("[{label}] outer continuation proof generated and verified");
-    committed
+    proof.public_output
 }
 
 /// Stream a guest's execution via `Executor::resume()` without buffering the log
@@ -194,52 +184,6 @@ fn setup_guest_run(
         0,
         "recursion-{} ELF has entry_point=0 — build artifact is malformed",
         preset.name()
-    );
-    let executor =
-        executor::vm::execution::Executor::new(&program, blob).expect("Executor::new failed");
-    (guest_elf_bytes, program, executor, expected)
-}
-
-/// [`setup_guest_run`]'s fixture-based counterpart for a real ethrex block:
-/// reads a pre-proved continuation input (`make recursion-profile-block-input`)
-/// instead of proving one in-process, so this test only ever measures the
-/// verifier guest, never the inner prove.
-fn setup_block4_blowup4_guest_run() -> (
-    Vec<u8>,
-    executor::elf::Elf,
-    executor::vm::execution::Executor,
-    ExpectedAttestation,
-) {
-    let root = workspace_root();
-    let guest_elf_bytes = read_guest_elf(&root, "recursion-cont-blowup4");
-
-    let art = root.join("executor/program_artifacts/recursion");
-    let blob_path = art.join("recursion-cont-blowup4-block4.bin");
-    let blob = std::fs::read(&blob_path).unwrap_or_else(|e| {
-        panic!(
-            "failed to read {} — run `make recursion-profile-block-input`: {e}",
-            blob_path.display()
-        )
-    });
-    let expected_path = art.join("recursion-cont-blowup4-block4.bin.expected");
-    let expected_bytes = std::fs::read(&expected_path).unwrap_or_else(|e| {
-        panic!(
-            "failed to read {} — run `make recursion-profile-block-input`: {e}",
-            expected_path.display()
-        )
-    });
-    let (id_bytes, output) = expected_bytes.split_at(32);
-    let expected = ExpectedAttestation {
-        id: id_bytes
-            .try_into()
-            .expect("expected sidecar id is 32 bytes"),
-        output: output.to_vec(),
-    };
-
-    let program = executor::elf::Elf::load(&guest_elf_bytes).expect("ELF load failed");
-    assert_ne!(
-        program.entry_point, 0,
-        "recursion-cont-blowup4 ELF has entry_point=0 — build artifact is malformed",
     );
     let executor =
         executor::vm::execution::Executor::new(&program, blob).expect("Executor::new failed");
@@ -688,143 +632,6 @@ fn test_recursion_blob_decodes_and_verifies_on_host() {
     test_recursion_rejects_corrupted_commitment(&empty_elf_bytes, &inner);
 }
 
-/// Continuation flavor of the roundtrip guard: prove the empty program via
-/// continuations (split into two epochs), encode
-/// the [`recursion::ContinuationGuestInput`] blob, decode it exactly as the
-/// intended `continuation`-feature guest would, and mirror its
-/// `verify_continuation_and_attest` call — a cheap host-side check of the
-/// encode/decode/verify/attest contract without running the VM.
-#[test]
-fn test_recursion_continuation_blob_decodes_and_verifies_on_host() {
-    let root = workspace_root();
-    let fib_elf_bytes = read_guest_elf(&root, "fibonacci");
-    let inner_input = 10u64.to_le_bytes();
-    let elf = executor::elf::Elf::load(&fib_elf_bytes).unwrap();
-    let cycles = executor::vm::execution::Executor::new(&elf, inner_input.to_vec())
-        .unwrap()
-        .run()
-        .unwrap()
-        .logs
-        .len();
-    let epoch_size_log2 = (cycles - 1).ilog2();
-
-    let bundle = crate::continuation::prove_continuation(
-        &fib_elf_bytes,
-        &inner_input,
-        epoch_size_log2,
-        &MIN_PROOF_OPTIONS,
-    )
-    .expect("continuation prove should succeed");
-    assert!(
-        bundle.num_epochs() > 1,
-        "the round-trip must exercise multiple epochs"
-    );
-    // Ground truth: the trustless recompute path must accept the bundle.
-    let expected_output =
-        crate::continuation::verify_continuation(&fib_elf_bytes, &bundle, &MIN_PROOF_OPTIONS)
-            .expect("verify_continuation errored")
-            .expect("bundle must verify with recomputed roots");
-    // Consumer re-bind values, computed before the encode consumes the bundle:
-    // recompute the roots from the bundle + trusted ELF and compare ids (the
-    // continuation analog of check_attestation).
-    let (expected_decode, expected_pages) =
-        crate::continuation::continuation_precomputed_commitments(
-            &fib_elf_bytes,
-            &bundle,
-            &MIN_PROOF_OPTIONS,
-        )
-        .expect("continuation_precomputed_commitments errored");
-    let expected_id =
-        recursion::program_id_from_elf(&fib_elf_bytes, &expected_decode, &expected_pages)
-            .expect("program_id_from_elf errored");
-
-    let blob =
-        recursion::encode_continuation_guest_input(bundle, &fib_elf_bytes, &MIN_PROOF_OPTIONS)
-            .expect("encode_continuation_guest_input failed");
-
-    // Verify exactly as the guest does (built with `continuation` + `min`):
-    // prefix validation + rkyv access + deserialize + verify + attest.
-    let attestation = recursion::verify_continuation_and_attest(&blob, &MIN_PROOF_OPTIONS)
-        .expect("verify_continuation_and_attest errored")
-        .expect("continuation proof did not survive the rkyv round-trip");
-    let (id, output) = recursion::split_attestation(&attestation).expect("attestation too short");
-    assert_eq!(
-        id, expected_id,
-        "attested id must match the honest recompute"
-    );
-    assert_eq!(
-        output,
-        &expected_output[..],
-        "supplied-roots output must match the recompute path's output"
-    );
-}
-
-/// The recursion path over a bundle whose epochs carry *different* table sets.
-///
-/// Every other continuation fixture here proves fibonacci, whose epochs all do
-/// the same work and therefore all declare the same tables. A uniform bundle
-/// cannot tell a per-epoch table set from a whole-run one, and it never
-/// exercises `verify_epoch`'s cross-check against a count that changes from one
-/// epoch to the next — which is the arithmetic this change rewrote.
-/// `all_loadstore_32` at 8-cycle epochs has a table that is present, goes away
-/// and comes back.
-#[test]
-fn test_recursion_accepts_a_bundle_whose_epochs_carry_different_tables() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("all_loadstore_32");
-
-    let bundle = crate::continuation::prove_continuation(&elf_bytes, &[], 3, &MIN_PROOF_OPTIONS)
-        .expect("continuation prove should succeed");
-    assert!(
-        bundle.num_epochs() > 1,
-        "8-cycle epochs must split all_loadstore_32 for this test to bite"
-    );
-
-    // The premise: the epochs really do disagree. Without this the test is the
-    // fibonacci one again, with a slower program.
-    let present_per_epoch: Vec<Vec<bool>> = bundle
-        .epoch_table_counts()
-        .iter()
-        .map(|c| vec![c.load > 0, c.store > 0, c.memw > 0, c.lt > 0, c.branch > 0])
-        .collect();
-    let disagrees = (0..present_per_epoch[0].len()).any(|i| {
-        present_per_epoch
-            .iter()
-            .any(|row| row[i] != present_per_epoch[0][i])
-    });
-    assert!(
-        disagrees,
-        "every epoch declares the same tables, so this bundle does not exercise \
-         a variable table set: {present_per_epoch:?}"
-    );
-
-    // Ground truth from the host path, then the same bundle through the guest's.
-    let expected_output =
-        crate::continuation::verify_continuation(&elf_bytes, &bundle, &MIN_PROOF_OPTIONS)
-            .expect("verify_continuation errored")
-            .expect("a mixed-shape bundle must verify");
-    let (expected_decode, expected_pages) =
-        crate::continuation::continuation_precomputed_commitments(
-            &elf_bytes,
-            &bundle,
-            &MIN_PROOF_OPTIONS,
-        )
-        .expect("continuation_precomputed_commitments errored");
-    let expected_id = recursion::program_id_from_elf(&elf_bytes, &expected_decode, &expected_pages)
-        .expect("program_id_from_elf errored");
-
-    let blob = recursion::encode_continuation_guest_input(bundle, &elf_bytes, &MIN_PROOF_OPTIONS)
-        .expect("encode_continuation_guest_input failed");
-    let attestation = recursion::verify_continuation_and_attest(&blob, &MIN_PROOF_OPTIONS)
-        .expect("verify_continuation_and_attest errored")
-        .expect("a mixed-shape bundle must survive the guest path too");
-    let (id, output) = recursion::split_attestation(&attestation).expect("attestation too short");
-    assert_eq!(
-        id, expected_id,
-        "attested id must match the honest recompute"
-    );
-    assert_eq!(output, &expected_output[..], "attested output must match");
-}
-
 /// Corrupting a private-input commitment on an *honest* proof makes
 /// verification fail (`Ok(false)`). Necessary but not sufficient alone — a
 /// custom prover can supply consistent mismatched roots (see
@@ -1006,9 +813,6 @@ fn test_recursion_prove_1query() {
 ///   `min`) — must match the `recursion-<preset>.elf` the blob is fed to.
 /// * `RECURSION_DUMP_INNER_ELF` (path, default the `empty` guest).
 /// * `RECURSION_DUMP_INNER_INPUT` (path, default none).
-/// * `RECURSION_DUMP_EPOCH_LOG2` (int, default unset = monolithic) — prove via
-///   continuations with `2^n`-cycle epochs and encode a
-///   [`recursion::ContinuationGuestInput`] blob for `recursion-cont-<preset>.elf`.
 #[test]
 #[ignore = "diagnostic: writes recursion private input to /tmp/recursion_input.bin"]
 fn test_dump_recursion_input() {
@@ -1038,66 +842,12 @@ fn test_dump_recursion_input() {
         Err(_) => Vec::new(),
     };
 
-    // Continuation dumps also get an `.expected` sidecar (32-byte id || inner
-    // public output), computed here while the `ContinuationProof` bundle
-    // still exists (`encode_continuation_guest_input` consumes it) — lets a
-    // consumer check the pre-proved fixture without re-deriving it.
-    let (blob, expected_sidecar) = match std::env::var("RECURSION_DUMP_EPOCH_LOG2") {
-        Ok(s) => {
-            // No recursion-cont-blowup8.elf is built (RECURSION_CONT_PRESETS
-            // stops at blowup4).
-            assert_ne!(
-                preset,
-                Preset::Blowup8,
-                "RECURSION_DUMP_PRESET=blowup8 has no recursion-cont-blowup8.elf guest; \
-                 continuation mode only supports min|blowup2|blowup4"
-            );
-            let epoch_log2: u32 = s
-                .parse()
-                .unwrap_or_else(|e| panic!("bad RECURSION_DUMP_EPOCH_LOG2 '{s}': {e}"));
-            let opts = preset.options();
-            eprintln!(
-                "[dump-input] proving inner continuation (blowup={}, fri_queries={}, epoch=2^{epoch_log2}) ...",
-                opts.blowup_factor, opts.fri_number_of_queries
-            );
-            let bundle = crate::continuation::prove_continuation(
-                &inner_elf_bytes,
-                &inner_input,
-                epoch_log2,
-                &opts,
-            )
-            .expect("inner continuation prove should succeed");
-            eprintln!("[dump-input] continuation epochs: {}", bundle.num_epochs());
-
-            let expected_output =
-                crate::continuation::verify_continuation(&inner_elf_bytes, &bundle, &opts)
-                    .expect("verify_continuation errored")
-                    .expect("continuation bundle must verify on host before dumping");
-            let (expected_decode, expected_pages) =
-                crate::continuation::continuation_precomputed_commitments(
-                    &inner_elf_bytes,
-                    &bundle,
-                    &opts,
-                )
-                .expect("continuation_precomputed_commitments errored");
-            let expected_id =
-                recursion::program_id_from_elf(&inner_elf_bytes, &expected_decode, &expected_pages)
-                    .expect("program_id_from_elf errored");
-
-            let blob = recursion::encode_continuation_guest_input(bundle, &inner_elf_bytes, &opts)
-                .expect("recursion::encode_continuation_guest_input failed");
-            (blob, Some((expected_id, expected_output)))
-        }
-        Err(_) => {
-            let (_inner_proof, blob) = prove_inner_and_encode_blob(
-                "dump-input",
-                &inner_elf_bytes,
-                &inner_input,
-                &preset.options(),
-            );
-            (blob, None)
-        }
-    };
+    let (_, blob) = prove_inner_and_encode_blob(
+        "dump-input",
+        &inner_elf_bytes,
+        &inner_input,
+        &preset.options(),
+    );
     assert!(
         blob.len() <= executor::vm::memory::MAX_PRIVATE_INPUT_SIZE as usize,
         "recursion input exceeds MAX_PRIVATE_INPUT_SIZE"
@@ -1110,23 +860,11 @@ fn test_dump_recursion_input() {
         preset.name(),
         blob.len()
     );
-
-    if let Some((id, output)) = expected_sidecar {
-        let mut sidecar_data = Vec::with_capacity(32 + output.len());
-        sidecar_data.extend_from_slice(&id);
-        sidecar_data.extend_from_slice(&output);
-        let sidecar_path = format!("{path}.expected");
-        std::fs::write(&sidecar_path, &sidecar_data).expect("write expected sidecar");
-        eprintln!(
-            "[dump-input] wrote {} bytes to {sidecar_path}",
-            sidecar_data.len()
-        );
-    }
 }
 
 /// Count the keccak hashes done to VERIFY the dumped recursion blob — a
 /// prover-change metric: fewer hashes ⇒ a cheaper recursion guest. Runs the exact
-/// guest verify (`verify_continuation_and_attest`) on `/tmp/recursion_input.bin`
+/// guest verify (`verify_and_attest_blob`) on `/tmp/recursion_input.bin`
 /// (override with `RECURSION_INPUT_PATH`) with `crypto::hash_metrics` counting
 /// every keccak-256 finalize, and reports the grinding proof-of-work hashes apart
 /// so the headline `total` excludes them.
@@ -1134,8 +872,6 @@ fn test_dump_recursion_input() {
 /// Requires:
 /// * the `hash-metrics` cargo feature — without it counting is a no-op (all zeros
 ///   → this test asserts and tells you to add the feature);
-/// * a CONTINUATION dump: `test_dump_recursion_input` with `RECURSION_DUMP_EPOCH_LOG2`
-///   set (this path verifies via `verify_continuation_and_attest`);
 /// * `RECURSION_DUMP_PRESET` matching the dump (default `min`), else the verify fails.
 ///
 /// Loop: change the prover → re-run `test_dump_recursion_input` (re-proves + dumps
@@ -1159,8 +895,8 @@ fn test_count_recursion_hashes() {
     // Counting is always-on under the `hash-metrics` feature, so just zero the
     // counters, verify, and read — no enable/disable, nothing in the verifier.
     crypto::hash_metrics::reset();
-    let attestation = recursion::verify_continuation_and_attest(&blob, &preset.options()).expect(
-        "verify_continuation_and_attest errored — needs a CONTINUATION dump \
+    let attestation = recursion::verify_and_attest_blob(&blob, &preset.options()).expect(
+        "verify_and_attest_blob errored — needs a CONTINUATION dump \
          (RECURSION_DUMP_EPOCH_LOG2 set) under a matching RECURSION_DUMP_PRESET",
     );
     let c = crypto::hash_metrics::snapshot();
@@ -1262,25 +998,6 @@ fn test_recursion_cycles_blowup2() {
 #[ignore = "diagnostic: recursion guest cycle count (blowup=4, 110 queries)"]
 fn test_recursion_cycles_blowup4() {
     run_profile(Preset::Blowup4, 500, false);
-}
-
-/// Full profile (top-25 + per-step) of the recursion `continuation` guest
-/// verifying a REAL ethrex block (4 transfers), blowup=4 — not the
-/// `empty`-program diagnostic floor `test_recursion_profile_1query`/
-/// `_multiquery` measure. Requires `make recursion-profile-block-input`.
-#[test]
-#[ignore = "diagnostic: heavy; recursion guest histogram + steps over a real ethrex block (blowup=4)"]
-fn test_recursion_profile_blowup4_block() {
-    let (guest_elf_bytes, program, executor, expected) = setup_block4_blowup4_guest_run();
-    run_profile_from(
-        Preset::Blowup4,
-        &guest_elf_bytes,
-        &program,
-        executor,
-        500,
-        true,
-        &expected,
-    );
 }
 
 /// Full profile (top-25 + per-step) of the 1-query run.

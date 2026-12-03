@@ -14,7 +14,7 @@
 //! the program's initial memory to the ELF binary.
 //!
 //! Private-input pages are the exception: the AIR is built NON-preprocessed (see
-//! `continuation::global_memory_air`), so INIT is a committed main-trace column the
+//! the global-memory AIR fixture), so INIT is a committed main-trace column the
 //! verifier never recomputes from the ELF — the raw private input is neither bundled nor
 //! reconstructed by the verifier, and correctness is enforced by the GlobalMemory bus,
 //! exactly as the monolithic PAGE does. (This is not zero-knowledge: the committed column

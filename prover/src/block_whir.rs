@@ -5332,7 +5332,7 @@ pub(crate) fn decode_table_index(
 /// the columns each opening settles:
 /// - DECODE: its ELF-derived columns, all of them;
 /// - every genesis page the cross-epoch rule stacks
-///   ([`crate::continuation::genesis_stack_plan`]): both its columns.
+///   ([`crate::genesis::genesis_stack_plan`]): both its columns.
 ///
 /// These are the columns an in-guest verifier cannot evaluate: five columns of
 /// 2^20, and a dense page whose sparse form is millions of rows. So the block
@@ -5368,11 +5368,11 @@ pub(crate) fn prepared_tables(
     let num_vars = if words {
         crate::tables::page_w::NUM_VARS
     } else {
-        crate::continuation::PAGE_NUM_VARS
+        crate::genesis::PAGE_NUM_VARS
     };
     // The rule reads the pages, never the tables: the page count it is
     // charged at and each page's candidacy are the same at any page run.
-    let plan = crate::continuation::genesis_stack_plan(page_configs, 0, num_vars);
+    let plan = crate::genesis::genesis_stack_plan(page_configs, 0, num_vars);
     #[cfg(test)]
     let forced = DENSE_PAGES_FORCED.with(std::cell::Cell::get);
     #[cfg(not(test))]

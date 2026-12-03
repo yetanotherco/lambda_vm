@@ -70,7 +70,7 @@ pub(crate) fn vm_airs() -> Vec<(VmAir, &'static str)> {
         (Box::new(create_ecsm_air(&opts)), "ECSM"),
         (Box::new(create_ecdas_air(&opts)), "ECDAS"),
         (
-            Box::new(crate::continuation::l2g_memory_air(
+            Box::new(crate::epoch_air_fixtures::l2g_memory_air(
                 &opts,
                 crate::tables::local_to_global::epoch_label(1),
             )),

@@ -51,10 +51,6 @@
 #            than let the guest reject the blob in-VM. Different artifact
 #            names across refs (e.g. recursion.elf vs recursion-min.elf) is
 #            expected — both verify under the SAME preset options.
-#            `blowup2-block`/`blowup4-block` aren't build presets: they are the
-#            `continuation` guest (recursion-cont-<blowup>.elf) verifying a real
-#            ethrex block instead of the `empty` diagnostic program — real
-#            prover minutes per ref (see the blob cache below), not seconds.
 #   Env:
 #     REBUILD=1            force rebuild of each ref's measuring CLI and re-run of every
 #                          ref (guest build + blob dump + measurement); ignore caches.
@@ -77,24 +73,6 @@
 #                          the same PR without a cold rebuild). See
 #                          prune_ref_target_dirs for why they need their own sweep.
 #     HOST_TARGET_KEEP=<n> same cap for the per-ref HOST target dirs (default 3).
-#     BLOCK_TXS=20         PRESET=blowup<N>-block only: ethrex block size. Reads
-#                          executor/tests/ethrex_bench_<BLOCK_TXS>.bin when present
-#                          (only _4 is committed) and generates any other size via
-#                          tooling/ethrex-fixtures (see resolve_block_fixture).
-#     BLOCK_EPOCH_LOG2=21  PRESET=blowup<N>-block only: inner continuation epoch size.
-#                          Smaller epochs mean MORE of them, and the whole bundle has to
-#                          fit the guest's MAX_PRIVATE_INPUT_SIZE (512 MiB), so check the
-#                          blob size if you lower it for a big block. Measured room at
-#                          the defaults: an ethrex 20-tx block is 9,073,658 cycles
-#                          (`cli execute --cycles`), so 2^21 is 5 epochs; the CI 4-tx
-#                          blob was 70.6 MB for 2 epochs, i.e. ~35 MB/epoch, putting 20
-#                          txs near 175 MB at blowup4 and ~350 MB at blowup2 — both
-#                          inside the cap. (An earlier version of this comment claimed
-#                          ~335 MB at blowup4 and that blowup2 would not fit; that was
-#                          extrapolated from the stale ~4M cycles/transfer figure in
-#                          tooling/ethrex-fixtures/README.md, which predates the
-#                          ecrecover accelerator and overstates the block by ~9x.)
-#
 # Caching: each ref's result is cached in $WORK keyed on its resolved SHA + preset. The
 # measuring CLI is built from that same SHA, so the SHA already identifies the counter (no
 # separate CLI-SHA key component). Result files are written ATOMICALLY (tmp + mv) and VALIDATED on
@@ -158,8 +136,6 @@ SYSROOT_DIR="${SYSROOT_DIR:-$HOME/.lambda-vm-sysroot}"
 PRUNE_KEEP="${PRUNE_KEEP:-10}"
 GUEST_TARGET_KEEP="${GUEST_TARGET_KEEP:-3}"
 HOST_TARGET_KEEP="${HOST_TARGET_KEEP:-3}"
-BLOCK_TXS="${BLOCK_TXS:-20}"
-BLOCK_EPOCH_LOG2="${BLOCK_EPOCH_LOG2:-21}"
 
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
@@ -337,59 +313,12 @@ valid_result() {
 # is rebuilt here. A ref that bumps the pinned ethrex rev makes these bytes undecodable
 # for that side; the blob dump then fails loudly rather than silently benching a
 # different block.
-resolve_block_fixture() {
-  local txs="$1"
-  # The checkout copy WINS over the $WORK cache whenever it exists. $WORK lives forever on
-  # the bench runner, so a cache that outranked the checkout would keep verifying an old
-  # block after the committed fixture or the generator changed — and since both sections of
-  # the comment say "ethrex <N>-tx block", one comment would silently be comparing two
-  # different workloads. scripts/bench_verify.sh generates the 20-tx fixture into the
-  # checkout earlier in the same CI job, so this is the normal path there too.
-  local committed="$ROOT/executor/tests/ethrex_bench_${txs}.bin"
-  if [ -f "$committed" ]; then
-    printf '%s\n' "$committed"
-    return 0
-  fi
-  local cached="$WORK/ethrex_bench_${txs}.bin"
-  if [ "${REBUILD:-0}" != "1" ] && [ -s "$cached" ]; then
-    printf '%s\n' "$cached"
-    return 0
-  fi
-  echo "==> Generating missing ${txs}-tx ethrex fixture (tooling/ethrex-fixtures)" >&2
-  local flog="$WORK/build_fixtures.log"
-  if ! ( cd "$ROOT/tooling/ethrex-fixtures" && cargo build --release ) >"$flog" 2>&1; then
-    echo "ERROR: ethrex-fixtures build failed. Tail of $flog:" >&2
-    tail -40 "$flog" >&2
-    exit 1
-  fi
-  if ! "$ROOT/tooling/ethrex-fixtures/target/release/ethrex-fixtures" \
-         "$txs" "$cached.tmp" distinct >>"$flog" 2>&1; then
-    echo "ERROR: ethrex-fixtures failed to generate a ${txs}-tx block. Tail of $flog:" >&2
-    tail -40 "$flog" >&2
-    exit 1
-  fi
-  mv -f "$cached.tmp" "$cached"
-  printf '%s\n' "$cached"
-}
-
 # --- 2. Per-ref: worktree + guest build + blob dump + measurement ---------------
 # Prints progress to stderr; emits the parseable result block (key=value lines) to
 # stdout so the caller can capture it.
 measure_ref() {
   local ref="$1" sha="$2" role="$3"
   local sha8="${sha:0:8}"
-  # `blowup<N>-block`: same cache/worktree/measure plumbing, but a real ethrex
-  # block through the continuation guest instead of the `min`/`blowup*`
-  # presets' `empty`-program blob. block_preset is the underlying build preset;
-  # BLOCK_TXS/BLOCK_EPOCH_LOG2 pin the fixture and epoch size.
-  local is_block=0 block_preset=""
-  case "$PRESET" in
-    blowup2-block) is_block=1; block_preset="blowup2" ;;
-    blowup4-block) is_block=1; block_preset="blowup4" ;;
-  esac
-  local block_txs="$BLOCK_TXS"
-  local block_epoch_log2="$BLOCK_EPOCH_LOG2"
-
   # HOST_TARGET_DIR, like GUEST_TARGET_DIR, is a BASE path: this ref's host builds go to
   # ${HOST_TARGET_DIR}_<sha8>. Never the bare base — that is one dir for two source roots,
   # and cargo then declares the second ref fresh and hands it the first ref's binary (see
@@ -399,16 +328,7 @@ measure_ref() {
     host_target="${HOST_TARGET_DIR}_${sha8}"
   fi
 
-  # Blob cache: keyed on sha + preset (+ block fixture/epoch), persists across runs.
   local blob_key="$PRESET"
-  if [ "$is_block" = 1 ]; then
-    blob_key="${PRESET}_txs${block_txs}_epoch${block_epoch_log2}"
-  fi
-  # Key the result cache on ref SHA + blob_key (so a BLOCK_TXS/BLOCK_EPOCH_LOG2
-  # override never reuses a stale measurement). The counter is now built from this same
-  # ref SHA, so the SHA already identifies the counter — no separate CLI-SHA component is
-  # needed. This new key shape also naturally ignores any caches written by the old
-  # single-main-CLI scheme (which carried a `_m<head_sha>` suffix).
   local result="$WORK/result_${sha8}_${blob_key}.txt"
   local wt="$WORK/wt_${sha8}"
 
@@ -456,9 +376,6 @@ measure_ref() {
   echo "==> [$role] make compile-recursion-elfs @ $sha8 (slow the first time) ..." >&2
   local glog="$WORK/build_guest_${sha8}.log"
   local -a make_goals=(compile-recursion-elfs)
-  if [ "$is_block" = 1 ] && [ "$need_dump" = 1 ]; then
-    make_goals+=(executor/program_artifacts/rust/ethrex.elf)
-  fi
   local -a make_args=("${make_goals[@]}")
   if [ -n "${GUEST_TARGET_DIR:-}" ]; then
     make_args+=("SHARED_TARGET_DIR=${GUEST_TARGET_DIR}_${sha8}")
@@ -490,17 +407,10 @@ measure_ref() {
     touch "$host_target" 2>/dev/null || true
   fi
 
-  # 2b. Detect the guest ELF: block mode always wants recursion-cont-<preset>.elf;
-  # otherwise prefer recursion-<PRESET>.elf, else recursion.elf.
+  # 2b. Locate the guest ELF for this preset.
   local artdir="$wt/executor/program_artifacts/recursion"
   local guest_elf=""
-  if [ "$is_block" = 1 ]; then
-    guest_elf="$artdir/recursion-cont-${block_preset}.elf"
-    if [ ! -f "$guest_elf" ]; then
-      echo "ERROR: [$role] no $guest_elf for $ref ($sha8) — ref predates the continuation guest." >&2
-      exit 1
-    fi
-  elif [ -f "$artdir/recursion-${PRESET}.elf" ]; then
+  if [ -f "$artdir/recursion-${PRESET}.elf" ]; then
     guest_elf="$artdir/recursion-${PRESET}.elf"
   elif [ -f "$artdir/recursion.elf" ]; then
     guest_elf="$artdir/recursion.elf"
@@ -543,20 +453,7 @@ measure_ref() {
       echo "ERROR: [$role] ref $ref ($sha8) predates the preset-aware dump test (no RECURSION_DUMP_PRESET) — only PRESET=min is measurable for it." >&2
       exit 1
     fi
-    local -a dump_env=("RECURSION_DUMP_PRESET=${block_preset:-$PRESET}")
-    if [ "$is_block" = 1 ]; then
-      if ! grep -rq "RECURSION_DUMP_EPOCH_LOG2" "$wt/prover/src/tests/" 2>/dev/null; then
-        echo "ERROR: [$role] ref $ref ($sha8) predates RECURSION_DUMP_EPOCH_LOG2 — blowup<N>-block is not measurable for it." >&2
-        exit 1
-      fi
-      local block_fixture
-      block_fixture="$(resolve_block_fixture "$block_txs")"
-      dump_env+=(
-        "RECURSION_DUMP_EPOCH_LOG2=$block_epoch_log2"
-        "RECURSION_DUMP_INNER_ELF=$wt/executor/program_artifacts/rust/ethrex.elf"
-        "RECURSION_DUMP_INNER_INPUT=$block_fixture"
-      )
-    fi
+    local -a dump_env=("RECURSION_DUMP_PRESET=$PRESET")
     echo "==> [$role] dumping recursion input blob (cargo test test_dump_recursion_input, preset=$PRESET) ..." >&2
     rm -f /tmp/recursion_input.bin
     local dlog="$WORK/dump_${sha8}_${PRESET}.log"
@@ -578,16 +475,8 @@ measure_ref() {
       exit 1
     fi
     mv /tmp/recursion_input.bin "$blob"
-    # Epoch count comes from the dump test's own log line. Persist it beside the blob:
-    # a blob cache hit skips the dump entirely, so the log is not a reliable source at
-    # report time. Empty for the non-block presets, which prove monolithically.
-    awk -F': ' '/continuation epochs:/{print $NF; exit}' "$dlog" > "$blob.epochs"
   fi
-  local epochs=""
-  if [ -s "$blob.epochs" ]; then
-    epochs="$(head -1 "$blob.epochs" | tr -d '[:space:]')"
-  fi
-  echo "==> [$role] blob: $(wc -c <"$blob" | tr -d '[:space:]') bytes${epochs:+, $epochs epochs} -> $blob" >&2
+  echo "==> [$role] blob: $(wc -c <"$blob" | tr -d '[:space:]') bytes -> $blob" >&2
 
   # 2c2. Build the measuring CLI FROM THIS REF's worktree (native release `cli`) and keep
   # it at a per-ref stable path. This is the crux of the per-ref design: the guest ELF
@@ -655,10 +544,6 @@ measure_ref() {
     printf 'keccak=%s\n' "$kec"
     printf 'wall=%s\n' "$dt"
     printf 'elf=%s\n' "$(basename "$guest_elf")"
-    # Optional: only the block presets have epochs, and caches written before this line
-    # existed have none. valid_result deliberately does not require it, so a missing
-    # value degrades to omitting the count rather than reporting a wrong one.
-    printf 'epochs=%s\n' "$epochs"
   } > "$result.tmp"
   mv -f "$result.tmp" "$result"
   cat "$result"
@@ -686,23 +571,6 @@ CYC_B="$(getv "$RES_B" cycles)"; KEC_B="$(getv "$RES_B" keccak)"
 WALL_B="$(getv "$RES_B" wall)"; ELF_B="$(getv "$RES_B" elf)"
 CYC_A="$(getv "$RES_A" cycles)"; KEC_A="$(getv "$RES_A" keccak)"
 WALL_A="$(getv "$RES_A" wall)"; ELF_A="$(getv "$RES_A" elf)"
-EPO_B="$(getv "$RES_B" epochs)"; EPO_A="$(getv "$RES_A" epochs)"
-
-# Epoch COUNT next to the epoch SIZE in the regime label: the size alone doesn't say how
-# many epochs the bundle holds, which is what drives both its size and the verifier work.
-# Show both sides when they differ — a PR that changes epoch splitting should be visible
-# here, not hidden behind one number. Empty when unknown (non-block preset, or a result
-# cached before `epochs=` existed): a missing count beats a wrong one.
-if [ -n "$EPO_A" ] && [ -n "$EPO_B" ]; then
-  if [ "$EPO_A" = "$EPO_B" ]; then
-    EPOCHS_LABEL=" ($EPO_A epochs)"
-  else
-    EPOCHS_LABEL=" (main $EPO_B / PR $EPO_A epochs)"
-  fi
-else
-  EPOCHS_LABEL=""
-fi
-
 # signed integer delta (A - B); 0 prints bare, >0 gets a leading '+'
 sd() { local d=$(( $1 - $2 )); if [ "$d" -gt 0 ]; then printf '+%d' "$d"; else printf '%d' "$d"; fi; }
 # A single guest-cycle count rendered in millions, one decimal, e.g. 5239.7M.
@@ -730,8 +598,6 @@ case "$PRESET" in
   blowup2) REGIME="empty program · monolithic · blowup=2, 219 queries (128-bit)" ;;
   blowup4) REGIME="empty program · monolithic · blowup=4, 110 queries (128-bit)" ;;
   blowup8) REGIME="empty program · monolithic · blowup=8, 73 queries (128-bit)" ;;
-  blowup2-block) REGIME="ethrex ${BLOCK_TXS}-tx block · continuations, epoch 2^$BLOCK_EPOCH_LOG2$EPOCHS_LABEL · blowup=2, 219 queries (128-bit)" ;;
-  blowup4-block) REGIME="ethrex ${BLOCK_TXS}-tx block · continuations, epoch 2^$BLOCK_EPOCH_LOG2$EPOCHS_LABEL · blowup=4, 110 queries (128-bit)" ;;
   *)       REGIME="$PRESET" ;;
 esac
 

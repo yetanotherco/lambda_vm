@@ -99,8 +99,6 @@ pub(crate) fn recount_is_half(program: &Elf, traces: &mut Traces) -> usize {
     let stale = in_range(&nets_in(program, traces, &|_| None, RegisterFormat::InRow));
     let col = bitwise::cols::MU_IS_HALF;
     let table = &mut traces.bitwise;
-    #[cfg(feature = "cuda")]
-    table.clear_main_rowmajor_dev();
     for &(value, net) in &stale {
         let row = bitwise::row_index((value & 0xFF) as u8, (value >> 8) as u8, 0);
         let recount = |have: u64| {

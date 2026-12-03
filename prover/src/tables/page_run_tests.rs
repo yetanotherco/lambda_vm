@@ -1238,7 +1238,7 @@ fn every_page_of_data_is_a_table_of_its_own_at_every_run() {
         for run_log2 in 0..=MAX_PAGE_RUN_LOG2 {
             let tables = page_tables(list, run_log2).expect("cut");
             for (i, config) in list.iter().enumerate() {
-                if crate::continuation::nonzero_entries(config) > 0 && !config.is_private_input {
+                if crate::genesis::nonzero_entries(config) > 0 && !config.is_private_input {
                     assert!(
                         tables.iter().any(|t| t.first == i
                             && t.kind == PageTableKind::Page

@@ -3788,7 +3788,7 @@ pub(super) fn words_statement_calling(
             } else if air.name().starts_with(page_w::NAME_PREFIX) {
                 page_w::NUM_VARS as u8
             } else if air.name().starts_with("PAGE:") {
-                crate::continuation::PAGE_NUM_VARS as u8
+                crate::genesis::PAGE_NUM_VARS as u8
             } else if air.name() == "SHA256_K[0]" {
                 super::sha256_k::NUM_ROWS.trailing_zeros() as u8
             } else {

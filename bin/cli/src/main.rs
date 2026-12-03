@@ -156,9 +156,6 @@ use executor::{elf::Elf, flamegraph::FlamegraphGenerator, vm::execution::Executo
 use prover::VmProof;
 use stark::proof::options::GoldilocksCubicProofOptions;
 
-const DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2: u32 = 20;
-const MIN_CONTINUATION_EPOCH_SIZE_LOG2: u32 = 18;
-
 /// Read a file into a buffer aligned for `rkyv::from_bytes`. A plain
 /// `Vec<u8>` from `std::fs::read` is align-1 by the type system even though
 /// the allocator happens to return well-aligned memory in practice — read
@@ -320,25 +317,17 @@ enum Commands {
 
         /// Build traces and print total main-trace field elements (rows × columns summed across
         /// all tables) and aux-trace field elements (committed EF columns × rows)
-        #[arg(long, conflicts_with = "continuations")]
+        #[arg(long)]
         elements: bool,
 
-        /// Prove with continuations (split execution into epochs; flat peak memory)
-        #[arg(long)]
+        #[arg(long, hide = true)]
         continuations: bool,
 
         #[arg(long, hide = true)]
         whir: bool,
 
-        /// Continuation epoch size as log2(cycles); e.g. 20 means 1,048,576 cycles.
-        #[arg(
-            long,
-            value_name = "N",
-            requires = "continuations",
-            value_parser = parse_epoch_size_log2,
-            long_help = "Continuation epoch size as log2(cycles); e.g. 20 means 1,048,576 cycles.\n\nDefault when omitted: 20. Values below 18 are rejected for the CLI because tiny epochs are dominated by fixed overhead. Indicative ethrex 10-transfer distinct-account peak heap from a local sweep: 19 ~= 6.9 GB, 20 ~= 9.5 GB, 21 ~= 15.8 GB, 22 ~= 26.8 GB. Higher values reduce epoch count, continuation bundle size, and fixed per-epoch overhead, but increase peak memory. For a new workload, try the highest value your machine can run without swapping."
-        )]
-        epoch_size_log2: Option<u32>,
+        #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
+        epoch_size_log2: Option<String>,
     },
 
     /// Verify a proof bundle
@@ -359,12 +348,14 @@ enum Commands {
         #[arg(long)]
         time: bool,
 
-        /// Verify a continuation proof bundle (produced by `prove --continuations`)
-        #[arg(long)]
+        #[arg(long, hide = true)]
         continuations: bool,
 
         #[arg(long, hide = true)]
         whir: bool,
+
+        #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
+        epoch_size_log2: Option<String>,
     },
 
     /// Prove a block with a BLAKE3 WHIR base and two BLAKE3 recursion levels
@@ -574,15 +565,9 @@ fn main() -> ExitCode {
             if whir {
                 removed_flag("--whir")
             } else if continuations {
-                cmd_prove_continuation(
-                    elf,
-                    output,
-                    private_input,
-                    epoch_size_log2,
-                    blowup,
-                    time,
-                    cycles,
-                )
+                removed_flag("--continuations")
+            } else if epoch_size_log2.is_some() {
+                removed_flag("--epoch-size-log2")
             } else {
                 cmd_prove(elf, output, private_input, blowup, time, cycles, elements)
             }
@@ -593,12 +578,15 @@ fn main() -> ExitCode {
             blowup,
             time,
             continuations,
+            epoch_size_log2,
             whir,
         } => {
             if whir {
                 removed_flag("--whir")
             } else if continuations {
-                cmd_verify_continuation(proof, elf, blowup, time)
+                removed_flag("--continuations")
+            } else if epoch_size_log2.is_some() {
+                removed_flag("--epoch-size-log2")
             } else {
                 cmd_verify(proof, elf, blowup, time)
             }
@@ -1704,190 +1692,6 @@ fn cmd_verify(proof_path: PathBuf, elf_path: PathBuf, blowup: u8, time: bool) ->
     }
 }
 
-fn cmd_prove_continuation(
-    elf_path: PathBuf,
-    output_path: PathBuf,
-    private_input_path: Option<PathBuf>,
-    epoch_size_log2: Option<u32>,
-    blowup: u8,
-    time: bool,
-    cycles: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let cycle_count = if cycles {
-        match count_cycles(&elf_data, &private_inputs) {
-            Ok(count) => Some(count),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    let epoch_size_log2 = epoch_size_log2.unwrap_or(DEFAULT_CONTINUATION_EPOCH_SIZE_LOG2);
-    let epoch_size = match continuation_epoch_size(epoch_size_log2) {
-        Ok(size) => size,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!(
-        "Generating continuation proof (blowup={blowup}, epoch_size_log2={epoch_size_log2}, epoch_size={epoch_size})...",
-    );
-    // Same tracker as the monolithic path: the peak here is the flat per-epoch
-    // working set rather than a whole-trace high-water mark, and it is the metric
-    // that decides which epoch size a machine can run, so the benchmarks need it
-    // reported identically on both paths.
-    #[cfg(feature = "jemalloc-stats")]
-    let tracker = heap_tracker::HeapTracker::start();
-    let start = Instant::now();
-    let bundle = match prover::continuation::prove_continuation(
-        &elf_data,
-        &private_inputs,
-        epoch_size_log2,
-        &opts,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Continuation proof generation failed: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let prove_elapsed = start.elapsed();
-
-    eprintln!("Writing proof...");
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Failed to create output file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut writer = BufWriter::new(file);
-    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&bundle) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to serialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    if let Err(e) = writer.write_all(&bytes) {
-        eprintln!("Failed to write proof: {}", e);
-        return ExitCode::FAILURE;
-    }
-
-    eprintln!("Proof written to {:?}", output_path);
-    if let Some(c) = cycle_count {
-        println!("Cycles: {}", c);
-    }
-    println!("Epochs: {}", bundle.num_epochs());
-    if time {
-        println!("Proving time: {:.3}s", prove_elapsed.as_secs_f64());
-    }
-    #[cfg(feature = "jemalloc-stats")]
-    {
-        let peak_bytes = tracker.stop();
-        println!("Peak heap: {} MB", peak_bytes / (1024 * 1024));
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_verify_continuation(
-    proof_path: PathBuf,
-    elf_path: PathBuf,
-    blowup: u8,
-    time: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Reading proof...");
-    let proof_bytes = match read_aligned_file(&proof_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read proof file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let bundle: prover::continuation::ContinuationProof =
-        match rkyv::from_bytes::<prover::continuation::ContinuationProof, rkyv::rancor::Error>(
-            &proof_bytes,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("Failed to deserialize proof: {}", e);
-                return ExitCode::FAILURE;
-            }
-        };
-
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Verifying continuation proof...");
-    let start = Instant::now();
-    let result = prover::continuation::verify_continuation(&elf_data, &bundle, &opts);
-    let verify_elapsed = start.elapsed();
-
-    match result {
-        Ok(Some(output)) => {
-            eprintln!("Verification succeeded!");
-            let hex: String = output.iter().map(|b| format!("{:02x}", b)).collect();
-            println!("Output: {}", hex);
-            if time {
-                println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-            }
-            ExitCode::SUCCESS
-        }
-        Ok(None) => {
-            eprintln!("Verification failed! Ensure --blowup matches the value used for proving.");
-            ExitCode::FAILURE
-        }
-        Err(e) => {
-            eprintln!("Verification error: {}", e);
-            ExitCode::FAILURE
-        }
-    }
-}
-
 fn cmd_count_elements(elf_path: PathBuf, private_input_path: Option<PathBuf>) -> ExitCode {
     let elf_data = match std::fs::read(&elf_path) {
         Ok(data) => data,
@@ -1918,31 +1722,6 @@ fn cmd_count_elements(elf_path: PathBuf, private_input_path: Option<PathBuf>) ->
     }
 }
 
-fn continuation_epoch_size(epoch_size_log2: u32) -> Result<usize, String> {
-    if epoch_size_log2 < MIN_CONTINUATION_EPOCH_SIZE_LOG2 {
-        return Err(format!(
-            "--epoch-size-log2 must be at least {MIN_CONTINUATION_EPOCH_SIZE_LOG2} for CLI proving"
-        ));
-    }
-    let max = prover::tables::cpu::MAX_EPOCH_SIZE_LOG2;
-    if epoch_size_log2 > max {
-        return Err(format!(
-            "--epoch-size-log2 must be at most {max} (an epoch has fewer than 2^30 CPU rows)"
-        ));
-    }
-    1usize.checked_shl(epoch_size_log2).ok_or_else(|| {
-        format!("--epoch-size-log2 {epoch_size_log2} is too large for this platform")
-    })
-}
-
-fn parse_epoch_size_log2(value: &str) -> Result<u32, String> {
-    let epoch_size_log2 = value
-        .parse::<u32>()
-        .map_err(|_| format!("--epoch-size-log2 must be an integer, got `{value}`"))?;
-    continuation_epoch_size(epoch_size_log2)?;
-    Ok(epoch_size_log2)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1952,122 +1731,6 @@ mod tests {
     #[test]
     fn cli_command_is_valid() {
         Cli::command().debug_assert();
-    }
-
-    // The continuation epoch flag requires --continuations.
-    #[test]
-    fn epoch_size_log2_requires_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--epoch-size-log2",
-            "20",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn epoch_size_log2_accepts_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size-log2",
-            "20",
-        ]);
-        assert!(r.is_ok());
-    }
-
-    #[test]
-    fn cycles_accepts_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--cycles",
-        ]);
-        assert!(r.is_ok());
-    }
-
-    #[test]
-    fn elements_conflicts_with_continuations() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--elements",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn epoch_size_log2_rejects_tiny_cli_values() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size-log2",
-            "17",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn old_epoch_size_flag_is_rejected() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--epoch-size",
-            "1048576",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn old_num_epochs_flag_is_rejected() {
-        let r = Cli::command().try_get_matches_from([
-            "cli",
-            "prove",
-            "prog.elf",
-            "-o",
-            "out",
-            "--continuations",
-            "--num-epochs",
-            "4",
-        ]);
-        assert!(r.is_err());
-    }
-
-    #[test]
-    fn prove_help_omits_removed_epoch_flags() {
-        let mut cmd = Cli::command();
-        let prove = cmd.find_subcommand_mut("prove").unwrap();
-        let mut help = Vec::new();
-        prove.write_long_help(&mut help).unwrap();
-        let help = String::from_utf8(help).unwrap();
-
-        assert!(help.contains("--epoch-size-log2 <N>"));
-        assert!(!help.contains("--num-epochs"));
-        assert!(!help.contains("--epoch-size <"));
     }
 
     /// `prove-block` takes the ELF, an optional input and a required output;
@@ -2313,22 +1976,6 @@ mod tests {
             retained >> 20,
             purged >> 20
         );
-    }
-
-    #[test]
-    fn continuation_epoch_size_rejects_tiny_cli_values() {
-        assert!(continuation_epoch_size(17).is_err());
-    }
-
-    #[test]
-    fn continuation_epoch_size_rejects_epochs_over_the_cpu_row_bound() {
-        assert!(continuation_epoch_size(prover::tables::cpu::MAX_EPOCH_SIZE_LOG2).is_ok());
-        assert!(continuation_epoch_size(prover::tables::cpu::MAX_EPOCH_SIZE_LOG2 + 1).is_err());
-    }
-
-    #[test]
-    fn continuation_epoch_size_uses_exact_power_of_two() {
-        assert_eq!(continuation_epoch_size(20).unwrap(), 1 << 20);
     }
 
     /// The chip each syscall must drive, written out here rather than read back

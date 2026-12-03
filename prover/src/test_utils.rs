@@ -1698,14 +1698,14 @@ pub fn production_airs(proof_options: &ProofOptions) -> Vec<LabeledAir> {
         // ---- continuation-only tables (no monolithic proof contains these) ----
         (
             "L2G_GLOBAL",
-            Box::new(crate::continuation::l2g_global_air(
+            Box::new(crate::epoch_air_fixtures::l2g_global_air(
                 proof_options,
                 EPOCH_TEST_LABEL,
             )),
         ),
         (
             "L2G_MEMORY",
-            Box::new(crate::continuation::l2g_memory_air(
+            Box::new(crate::epoch_air_fixtures::l2g_memory_air(
                 proof_options,
                 EPOCH_TEST_LABEL,
             )),
@@ -1729,7 +1729,7 @@ pub fn create_global_memory_air(
     page_base: u64,
 ) -> ConcreteVmAir<EmptyConstraints> {
     let config = crate::tables::page::PageConfig::zero_init(page_base);
-    crate::continuation::global_memory_air(proof_options, &config, Some([0u8; 32]))
+    crate::epoch_air_fixtures::global_memory_air(proof_options, &config, Some([0u8; 32]))
 }
 
 /// The number of production table AIRs [`production_airs`] yields: 28 monolithic
