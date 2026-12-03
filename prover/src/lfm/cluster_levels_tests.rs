@@ -157,14 +157,9 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
     use crate::lfm::levels_file::BlockLevelsFile;
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     for compression in ProofCompression::ALL {
-        let shipment = prove_range_compression_reference_unchecked(
-            &elf,
-            &[],
-            &options(),
-            &[2],
-            compression,
-        )
-        .expect("two-leaf reference proof");
+        let shipment =
+            prove_range_compression_reference_unchecked(&elf, &[], &options(), &[2], compression)
+                .expect("two-leaf reference proof");
         let bytes = shipment.to_archive_bytes().unwrap();
         let (level, mut file) =
             BlockLevelsFile::from_range_published(&bytes, Some(compression)).expect("range header");
@@ -200,7 +195,7 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
         );
         if compression == ProofCompression::Three {
             points[0][0][0] += crate::tables::types::FEE::one();
-            let mut wrong_point = range_compression_header(level, Some(&map));
+            let mut wrong_point = range_compression_header(level, &map);
             put_group_point_sets(&mut wrong_point, &points).unwrap();
             wrong_point.extend_from_slice(wire);
             let error = verify_range_compression(&elf, file.statement.view(), &wrong_point, level)

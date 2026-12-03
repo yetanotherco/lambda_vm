@@ -324,6 +324,52 @@ fn the_last_level_is_the_stops() {
     assert!(is_last_level(LevelStop::Groups(1), MAX_LEVELS, 5));
 }
 
+#[test]
+fn a_wrap_that_never_fits_is_refused_at_level_eight() {
+    use super::builder::LfmBuilder;
+    use super::compiler::compile;
+    use super::last_level::ProofCompression;
+    use super::levels::{build_level_shape, prepare_level_program};
+    use super::wlfm::{ProgramRows, test_format};
+
+    let _stack = test_format::set_stack_log(12);
+    let mut builder = LfmBuilder::new().with_b3_lean(true);
+    let arena = builder.declare_arena(1);
+    let mut value = builder.hint_felt(arena, 0);
+    let step = builder.felt_const(FE::one());
+    for _ in 0..4096 {
+        value = builder.add(value, step);
+    }
+    builder.public(value.as_cell());
+    let program = compile(builder.finish());
+    let rows = ProgramRows::of(&program);
+    let profile = ProofCompression::Two;
+    let stop = profile.stop();
+    let last = profile.last();
+    let bound = Some([0; 32]);
+
+    // Give every candidate the same unfit layout. Both preparation paths
+    // can build the digested levels, then must refuse the eighth candidate.
+    for index in 1..=MAX_LEVELS {
+        let at = (stop, index);
+        let prover = prepare_level_program(&program, Some(SHRINK), at, last, bound)
+            .map(|pre| pre.artifacts().prep);
+        let verifier = build_level_shape(&rows, Some(SHRINK), at, last, bound)
+            .map(|build| build.artifacts.prep);
+        for (path, result) in [("prover", prover), ("verifier", verifier)] {
+            if index < MAX_LEVELS {
+                assert_eq!(result, Ok(WlfmPrep::Digested), "{path} level {index}");
+            } else {
+                assert_eq!(
+                    result.as_ref().err().map(String::as_str),
+                    Some("no wrap of at most 2 polynomials in 8 levels"),
+                    "{path} level {index}"
+                );
+            }
+        }
+    }
+}
+
 // =============================================================================
 // The chain config
 // =============================================================================

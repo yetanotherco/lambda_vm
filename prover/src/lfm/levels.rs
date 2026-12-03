@@ -41,7 +41,7 @@
 
 use super::LfmWord;
 use super::compiler::LfmProgram;
-use super::last_level::{LastLevel, MiddleLevel, ProofCompression};
+use super::last_level::{LastLevel, ProofCompression};
 use super::merkle_cap::CapMux;
 use super::verify_stamps::{self, Lap};
 use super::whir_block::{WhirBlockPlan, block_leaf_arena, top_claims};
@@ -317,12 +317,9 @@ pub(crate) fn prepare_as_level_bound(
 ) -> Result<WlfmPrebuild, String> {
     check_last_level_format(last)?;
     let format_at = |is_last: bool| {
-        let mut levers = levers_bound(last, bound.is_some(), index, is_last);
+        let levers = levers_bound(last, bound.is_some(), index, is_last);
         let rate = if is_last && last.rate != LEVEL_RATE {
             last.rate
-        } else if !is_last && index == 2 && last.middle != MiddleLevel::Ordinary {
-            levers.shrink = (last.middle == MiddleLevel::FourShrinkTwo).then_some(2);
-            WlfmRate::FourRound
         } else {
             level_rate()
         };
@@ -1658,14 +1655,7 @@ pub(crate) fn prepare_level_packs(
     rounds: Option<u8>,
     beside: bool,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_packs_as(
-        program,
-        level_rate(),
-        level_levers(),
-        rounds,
-        beside,
-        false,
-    )
+    prepare_level_packs_as(program, level_rate(), level_levers(), rounds, beside, false)
 }
 
 /// [`prepare_level_as`] with its two packs made at once under `beside`
@@ -3529,7 +3519,8 @@ pub fn verify_blake3_block_levels_file_as(
     binding: Level1Binding,
 ) -> Result<(), String> {
     check_default_block_words()?;
-    let last_format = block_last_level_format()?;
+    check_published_last_level_words()?;
+    let last_format = DEFAULT_BLOCK_LAST;
     let mut lap = Lap::start();
     match binding {
         Level1Binding::Prepared => {
@@ -3563,6 +3554,20 @@ pub fn verify_blake3_block_levels_file_as(
     }
 }
 
+/// Refuse measurement settings before reading a published proof's format.
+pub fn check_published_last_level_words() -> Result<(), String> {
+    use super::last_level::{LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV};
+
+    for name in [LAST_LEVEL_BLOWUP_ENV, LAST_LEVEL_SHRINK_ENV] {
+        if std::env::var_os(name).is_some() {
+            return Err(format!(
+                "{name} is a prover measurement setting and must be unset for verification"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Verify a version-5 file under the profile named by its header.
 pub fn verify_blake3_block_compression(
     elf: &[u8],
@@ -3575,6 +3580,7 @@ pub fn verify_blake3_block_compression(
     };
 
     check_default_block_words()?;
+    check_published_last_level_words()?;
     check_process_format(DEFAULT_BLOCK_LAST)?;
     let mut lap = Lap::start();
     let body = compression_file_parts(file, compression, LAST_FILE_VERSION_COMPRESSION)?;
@@ -3585,12 +3591,7 @@ pub fn verify_blake3_block_compression(
     let last = compression.last();
     check_last_level_format(last)?;
     refuse_a_panic(|| {
-        let plan = verifier_level_plan(
-            elf,
-            &format,
-            statement,
-            CapMux::Packed,
-        )?;
+        let plan = verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
         stamp_plan(lap.take());
         let verdict = verify_levels_with_points(
             &plan,
@@ -4269,6 +4270,7 @@ fn verify_levels_with_points(
                     let shape = super::wire::TightShape::of(&build.artifacts)?;
                     let (words, state) = super::whir_block::tight_public_words(plan, &digests);
                     decoded = super::wire::decode_tight(body, &shape, words, state)?;
+                    lap.stamp("decode final proof");
                     &decoded
                 }
             };
@@ -5395,7 +5397,8 @@ pub(super) fn prove_block_levels_format(
                         )?;
                         note.set(n);
                         Ok(pre)
-                    })?;
+                    },
+                )?;
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 Ok((pre, now()))
             })
@@ -5944,13 +5947,10 @@ pub(super) fn prove_block_levels_format(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
-            let pre = prepare_as_level_bound(
-                stop,
-                1,
-                last,
-                bound_of(binding, &plan),
-                |rate, levers| prepare_level_as(&program, rate, levers, rounds),
-            )?;
+            let pre =
+                prepare_as_level_bound(stop, 1, last, bound_of(binding, &plan), |rate, levers| {
+                    prepare_level_as(&program, rate, levers, rounds)
+                })?;
             let (prepare, cells) = ((pre.secs(), pre.prepare_split()), pre.prepared_cells());
             let (settled, settle_secs, trimmed) =
                 settle_base_end(settle_late() || super::wlfm_knobs::levels_untrimmed());

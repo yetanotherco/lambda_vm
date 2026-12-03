@@ -7,13 +7,25 @@ use super::levels::{
     verify_blake3_block_levels_file,
 };
 use super::wire::{Out, Reader, Wire};
-use crate::block_whir::OwnedBlockStatement;
+use crate::block_whir::{
+    BLOCK_MAX_GROUPS, BLOCK_MAX_TABLES, BLOCK_PAGE_RUN_LOG2, OwnedBlockStatement,
+};
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
+use executor::vm::memory::MAX_PUBLIC_OUTPUT_TOTAL_SIZE;
 
 const FILE_MAGIC: &[u8; 8] = b"LVBLOCK3";
 
 /// Maximum published proof size, including the statement.
-pub const MAX_PUBLISHED_BYTES: usize = super::wire::MAX_WIRE_BYTES;
+pub const MAX_PUBLISHED_BYTES: usize = 8 << 20;
+
+pub(crate) fn check_published_len(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() > MAX_PUBLISHED_BYTES {
+        return Err(format!(
+            "the published proof exceeds {MAX_PUBLISHED_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
 
 fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
     let put_bytes = |bytes: &[u8], out: &mut Out| {
@@ -40,9 +52,15 @@ fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
 }
 
 fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
-    let n = r.length(r.left())?;
+    let n = r.length(BLOCK_MAX_TABLES.min(r.left()))?;
     let table_num_vars = r.take(n)?.to_vec();
-    let n = r.length(r.left() / 2)?;
+    // Each nonempty runtime range uses at least one page, and every
+    // published page table holds at most 2^BLOCK_PAGE_RUN_LOG2 pages.
+    let max_ranges = table_num_vars.len() << BLOCK_PAGE_RUN_LOG2;
+    let n = r.length(max_ranges.min(r.left() / 2))?;
+    if n > r.left() / 2 {
+        return Err("truncated runtime page ranges".into());
+    }
     let runtime_page_ranges = (0..n)
         .map(|_| {
             let page = u64::get(r)?;
@@ -105,18 +123,31 @@ fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
         is_wh,
         ecrec,
     };
-    let n = r.length(r.left())?;
+    let n = r.length((MAX_PUBLIC_OUTPUT_TOTAL_SIZE as usize).min(r.left()))?;
     let public_output = r.take(n)?.to_vec();
+    let num_private_input_pages = r.length(crate::tables::page::max_private_input_pages())?;
+    let mut remaining_tables = table_num_vars.len();
+    let group_count = r.length(BLOCK_MAX_GROUPS.min(remaining_tables).min(r.left()))?;
+    let groups = (0..group_count)
+        .map(|_| {
+            let group = r.vec::<u32>(remaining_tables)?;
+            if group.is_empty() {
+                return Err("a published statement has an empty group".into());
+            }
+            remaining_tables -= group.len();
+            Ok(group)
+        })
+        .collect::<Result<_, String>>()?;
     Ok(OwnedBlockStatement {
         table_num_vars,
         runtime_page_ranges,
         table_counts,
         public_output,
-        num_private_input_pages: r.length(usize::MAX)?,
-        groups: Wire::get(r)?,
+        num_private_input_pages,
+        groups,
         fused_memory: Wire::get(r)?,
         word_memory: Wire::get(r)?,
-        call_tables: Wire::get(r)?,
+        call_tables: r.vec(crate::call_tables::CallTable::ALL.len())?,
     })
 }
 
@@ -189,7 +220,7 @@ impl BlockLevelsFile {
         put_statement(statement, &mut out)?;
         out.extend_from_slice(last_level);
         let bytes = out.into_bytes();
-        super::wire::check_wire_len(&bytes)?;
+        check_published_len(&bytes)?;
         Ok(bytes)
     }
 
@@ -211,6 +242,11 @@ impl BlockLevelsFile {
             expected,
             super::last_level::CLUSTER_COMPRESSION_FILE_VERSION,
         )
+    }
+
+    /// Whether the file begins with the flat published-proof header.
+    pub fn is_published(bytes: &[u8]) -> bool {
+        bytes.starts_with(FILE_MAGIC)
     }
 
     /// Whether the flat header identifies a current published range archive.
@@ -239,7 +275,7 @@ impl BlockLevelsFile {
         expected: Option<ProofCompression>,
         version: u8,
     ) -> Result<(ProofCompression, Self), String> {
-        super::wire::check_wire_len(bytes)?;
+        check_published_len(bytes)?;
         let mut reader = Reader::new(bytes);
         if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
             return Err(
@@ -460,6 +496,40 @@ mod tests {
                 .unwrap_err()
                 .contains("overlong varint")
         );
+    }
+
+    #[test]
+    fn published_statements_refuse_many_empty_groups() {
+        use super::{MAX_PUBLISHED_BYTES, ProofCompression};
+        use crate::block_whir::BLOCK_MAX_GROUPS;
+
+        let mut file = BlockLevelsFile {
+            magic: BlockLevelsFile::MAGIC,
+            statement: statement(),
+            last_level: Vec::new(),
+        };
+        let level = ProofCompression::One;
+        file.statement.groups = vec![Vec::new(); BLOCK_MAX_GROUPS + 1];
+        let bytes = file.to_published_bytes(level).unwrap();
+        let err = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "a length of {}, past the limit",
+                BLOCK_MAX_GROUPS + 1
+            )),
+            "{err}"
+        );
+
+        file.statement.groups = vec![Vec::new()];
+        let mut bytes = file.to_published_bytes(level).unwrap();
+        let err = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
+        assert!(err.contains("empty group"), "{err}");
+
+        bytes.resize(MAX_PUBLISHED_BYTES + 1, 0);
+        let err = BlockLevelsFile::from_published(&bytes, None).unwrap_err();
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
+        let err = BlockLevelsFile::from_range_published(&bytes, None).unwrap_err();
+        assert!(err.contains("exceeds 8388608 bytes"), "{err}");
     }
 
     /// ★ The file reads back its statement, call tables included; a file of

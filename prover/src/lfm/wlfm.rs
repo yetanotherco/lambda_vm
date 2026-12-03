@@ -140,8 +140,6 @@ pub enum WlfmRate {
     /// Blowup 4 at [`WLFM_B4_QUERIES`]: fewer queries for every parent, a
     /// twice-larger codeword for the prover.
     Four,
-    /// Blowup 4 at the round-form calculator count for a digested middle level.
-    FourRound,
     /// Blowup 8 at the calculator's query count, for host verification.
     Eight,
     /// Blowup 16 at the production query rule (128 conjectured bits, the
@@ -159,7 +157,7 @@ impl WlfmRate {
     pub const fn factor(self) -> usize {
         match self {
             WlfmRate::Two => 2,
-            WlfmRate::Four | WlfmRate::FourRound => 4,
+            WlfmRate::Four => 4,
             WlfmRate::Eight => 8,
             WlfmRate::Sixteen => 16,
             WlfmRate::SixtyFour => 64,
@@ -568,7 +566,7 @@ fn wlfm_config_first(
             zf.whir_stack = multilinear::whir_chain::StackVars::new(WLFM_B64_STACK)
                 .expect("the blowup-64 stack is in range");
         }
-        WlfmRate::Two | WlfmRate::Four | WlfmRate::FourRound | WlfmRate::Eight => {}
+        WlfmRate::Two | WlfmRate::Four | WlfmRate::Eight => {}
     }
     #[cfg(all(test, feature = "cuda", feature = "test-security"))]
     if test_format::small_card_stack() {
@@ -662,12 +660,7 @@ pub fn wlfm_config_levers(
         ..
     } = *levers;
     let host_only = matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound);
-    let middle = rate == WlfmRate::FourRound && prep == WlfmPrep::Digested && rounds.is_some();
-    if rate == WlfmRate::FourRound && !middle {
-        return Err("round-form blowup 4 at the middle level requires digested binding".into());
-    }
-    if !host_only && (shrink.is_some() && !middle || rate == WlfmRate::Eight || argue_bin.is_some())
-    {
+    if !host_only && (shrink.is_some() || rate == WlfmRate::Eight || argue_bin.is_some()) {
         return Err("an explicit shrink or blowup 8 requires a host-verified level".into());
     }
     if shrink.is_some() && rounds.is_none() {
@@ -701,7 +694,6 @@ pub fn wlfm_config_levers(
         return Ok(config);
     };
     if rate != WlfmRate::Two
-        && !middle
         && !(host_only && matches!(rate, WlfmRate::Four | WlfmRate::Eight | WlfmRate::Sixteen))
     {
         return Err(format!(

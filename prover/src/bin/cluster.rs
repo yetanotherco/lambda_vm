@@ -66,7 +66,7 @@ use lambda_vm_prover::{
             verify_cluster_vm_file,
         },
         last_level::{ProofCompression, compression_setting},
-        levels_file::BlockLevelsFile,
+        levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES},
         proof::block_base_options_under,
     },
     zf_format::ZfFormat,
@@ -470,9 +470,20 @@ fn verify_published(
     file: &Path,
 ) -> Result<OwnedBlockStatement, RunError> {
     type Published = (OwnedBlockStatement, Vec<u8>);
-    let file = fs::read(file)?;
+    let mut file_bytes = Vec::new();
+    use std::io::Read;
+    fs::File::open(file)?
+        .take(MAX_PUBLISHED_BYTES as u64 + 1)
+        .read_to_end(&mut file_bytes)?;
+    if file_bytes.len() > MAX_PUBLISHED_BYTES {
+        return Err(format!("the published proof exceeds {MAX_PUBLISHED_BYTES} bytes").into());
+    }
+    let file = file_bytes;
     let (published, proof, compression) = if BlockLevelsFile::is_range_published(&file) {
         let (compression, file) = BlockLevelsFile::from_range_published(&file, None)?;
+        (file.statement, file.last_level, Some(compression))
+    } else if BlockLevelsFile::is_published(&file) {
+        let (compression, file) = BlockLevelsFile::from_published(&file, None)?;
         (file.statement, file.last_level, Some(compression))
     } else {
         let (statement, proof) =
@@ -493,12 +504,21 @@ fn verify_published(
         expected
     };
     if let Some(compression) = compression {
-        lambda_vm_prover::lfm::cluster_levels::verify_range_compression(
-            elf,
-            statement.view(),
-            &proof,
-            compression,
-        )?;
+        if BlockLevelsFile::is_range_published(&file) {
+            lambda_vm_prover::lfm::cluster_levels::verify_range_compression(
+                elf,
+                statement.view(),
+                &proof,
+                compression,
+            )?;
+        } else {
+            lambda_vm_prover::lfm::levels::verify_blake3_block_compression(
+                elf,
+                statement.view(),
+                &proof,
+                compression,
+            )?;
+        }
     } else {
         verify_cluster_vm_file(elf, statement.view(), &proof)?;
     }
@@ -527,13 +547,7 @@ fn prove_runs(
         let fallbacks = local_fallbacks();
         let alone = alone_runs();
         let mut shipment = if let Some(compression) = settings.compression {
-            prove_cluster_block_compression_unchecked(
-                elf,
-                input,
-                options,
-                topology,
-                compression,
-            )?
+            prove_cluster_block_compression_unchecked(elf, input, options, topology, compression)?
         } else if cuts.is_some() {
             prove_cluster_block_levels_unchecked(elf, input, options, topology)?
         } else {
@@ -579,12 +593,10 @@ fn prove_runs(
                                 compression,
                             )
                         }
-                        (Some(cuts), None) => prove_range_levels_reference_unchecked(
-                            elf, input, options, cuts,
-                        ),
-                        (None, _) => {
-                            prove_replica_levels_unchecked(elf, input, options, None)
+                        (Some(cuts), None) => {
+                            prove_range_levels_reference_unchecked(elf, input, options, cuts)
                         }
+                        (None, _) => prove_replica_levels_unchecked(elf, input, options, None),
                     }?;
                     let checked = check_replacement(number, output, local)?;
                     checked.into_archive_bytes()

@@ -17,11 +17,10 @@ use super::{
     compiler::LfmProgram,
     executor::ArenaPiece,
     last_level::{
-        CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_MAGIC,
-        LAST_FILE_VERSION_COMPRESSION, LastLevel, ProofCompression, TIGHT_WIRE_CODE,
-        cluster_file_parts, compression_file, compression_file_parts, decode_body, encode_file,
-        encode_wrap, last_level_file, last_wire, put_group_point_sets, take_group_point_sets,
-        wrap_stream_setting,
+        CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_MAGIC, LAST_FILE_VERSION_COMPRESSION,
+        LastLevel, ProofCompression, TIGHT_WIRE_CODE, cluster_file_parts, compression_file,
+        compression_file_parts, decode_body, encode_file, encode_wrap, last_level_file, last_wire,
+        put_group_point_sets, take_group_point_sets, wrap_stream_setting,
     },
     levels::{self, Level, LevelStop, check_process_format, is_last_level, level_rounds},
     merkle_cap::CapMux,
@@ -32,8 +31,8 @@ use super::{
     },
     wire::{Reader, TightShape, decode_tight},
     wlfm::{
-        StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof,
-        WlfmProving, compress_group_points, derive_digest_words, expand_group_points, verify_wlfm,
+        StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
+        compress_group_points, derive_digest_words, expand_group_points, verify_wlfm,
     },
     wlfm_leg::{
         DIGEST_PUBLIC_WORDS, WlfmChild, cluster_join_leg, emit_wlfm_leg, levels_leg_program,
@@ -228,6 +227,7 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
 /// The range coordinator, workers and verifier share the default BLAKE3 block format.
 pub fn range_block_format() -> Result<BlockFormat, String> {
     levels::check_default_block_words()?;
+    levels::check_published_last_level_words()?;
     check_process_format(LastLevel::pinned())?;
     levels::blake3_block_format()
 }
@@ -1183,7 +1183,7 @@ impl JoinFormat {
     }
 }
 
-fn range_compression_header(compression: ProofCompression, map: Option<&LeafMap>) -> Vec<u8> {
+fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec<u8> {
     use super::wire::{Out, Wire};
     let mut out = Out::new(false);
     out.extend_from_slice(&LAST_FILE_MAGIC);
@@ -1192,7 +1192,7 @@ fn range_compression_header(compression: ProofCompression, map: Option<&LeafMap>
         compression.code(),
         TIGHT_WIRE_CODE,
     ]);
-    let map = map.map_or(&[][..], LeafMap::as_bytes);
+    let map = map.as_bytes();
     (map.len() as u64).put(&mut out);
     out.extend_from_slice(map);
     out.into_bytes()
@@ -1234,7 +1234,7 @@ fn prove_range_wrap(
                 .iter()
                 .map(|(_, word)| *word)
                 .collect();
-            let mut file = range_compression_header(compression, Some(map));
+            let mut file = range_compression_header(compression, map);
             let header_and_map = file.len();
             put_group_point_sets(&mut file, &points)?;
             let point_bytes = file.len() - header_and_map;
@@ -1341,52 +1341,53 @@ fn check_range_compression(
     compression: ProofCompression,
     check: FileCheck<'_>,
 ) -> Result<(), String> {
-    super::wire::check_wire_len(file)?;
+    let mut lap = super::verify_stamps::Lap::start();
     let body = compression_file_parts(file, compression, CLUSTER_COMPRESSION_FILE_VERSION)?;
     let mut body = Reader::new(body);
     let size = body.length(statement.groups.len())?;
-    let map = (size != 0)
-        .then(|| LeafMap::decode(body.take(size)?, statement.groups.len()))
-        .transpose()?;
-    let (map, on_host) = match check {
-        FileCheck::Public => (map.as_ref(), true),
+    if size == 0 {
+        return Err("a published range file needs a nonempty leaf map".into());
+    }
+    let map = LeafMap::decode(body.take(size)?, statement.groups.len())?;
+    let on_host = match check {
+        FileCheck::Public => true,
         FileCheck::Shipment {
             map: expected,
             on_host,
         } => {
-            if map.as_ref() != expected {
+            if Some(&map) != expected {
                 return Err(
                     "the range file's leaf map disagrees with the coordinator's map".into(),
                 );
             }
-            (expected, on_host)
+            on_host
         }
-    };
-    let Some(map) = map else {
-        let mut single = file[..LAST_FILE_HEADER].to_vec();
-        single[LAST_FILE_MAGIC.len()] = LAST_FILE_VERSION_COMPRESSION;
-        single.extend_from_slice(body.rest());
-        return levels::verify_blake3_block_compression(elf, statement, &single, compression);
     };
     let (points, wire) = take_group_point_sets(
         body.rest(),
         map.num_leaves(),
         map.num_leaves() + levels::MAX_LEVELS - 2,
     )?;
+    lap.stamp("range decode leaf map and points");
     let format = range_block_format()?;
     let options = super::proof::block_base_options_under(&format.zf);
+    lap.stamp("range format check");
     levels::refuse_a_panic(|| {
-        let plan = cluster_plan(elf, &options, &format, statement, None, Some(map))?;
+        let plan = cluster_plan(elf, &options, &format, statement, None, Some(&map))?;
         let bounds = cluster_bounds(&plan)?;
+        lap.stamp("range derive plan");
         let mut digests = Vec::new();
         let mut children = Vec::with_capacity(map.num_leaves());
         for (leaf, points) in points.iter().take(map.num_leaves()).enumerate() {
             let level = build_leaf(&plan, leaf, true)?;
+            lap.stamp(&format!("range derive leaf {leaf}"));
             let artifacts = &level.build.artifacts;
             let expanded = expand_group_points(artifacts, points)
                 .map_err(|error| format!("range leaf {leaf}: {error}"))?;
             digests.extend(derive_digest_words(artifacts, &expanded)?);
             children.push(leaf_child(&plan, &level.build));
+            drop(level);
+            lap.stamp(&format!("range check leaf {leaf} digest"));
         }
         let last = compression.last();
         let stop = compression.stop();
@@ -1401,6 +1402,7 @@ fn check_range_compression(
         )?
         .build
         .artifacts;
+        lap.stamp("range derive join");
         let mut remaining = points[map.num_leaves()..].iter();
         for index in 2..=levels::MAX_LEVELS {
             if artifacts.prep != WlfmPrep::Digested {
@@ -1409,11 +1411,14 @@ fn check_range_compression(
                 }
                 let (words, state) = tight_public_words(&plan, &digests);
                 let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;
+                lap.stamp("range decode final proof");
                 verify_wlfm(&artifacts, &proof, &proof.public_words)
                     .map_err(|error| format!("the range wrap does not verify: {error}"))?;
+                lap.stamp("range check final proof");
                 if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) {
                     return Err("the range wrap does not claim this block".into());
                 }
+                lap.stamp("range check claims");
                 return Ok(());
             }
             let points = remaining
@@ -1423,6 +1428,7 @@ fn check_range_compression(
             let expanded = expand_group_points(&artifacts, points)?;
             digests.extend(derive_digest_words(&artifacts, &expanded)?);
             drop(artifacts);
+            lap.stamp(&format!("range check level {index} digest"));
             artifacts = levels::build_level_bound(
                 levels_leg_program(&child)?,
                 child.artifacts.rounds,
@@ -1433,6 +1439,7 @@ fn check_range_compression(
             )?
             .build
             .artifacts;
+            lap.stamp(&format!("range derive level {}", index + 1));
         }
         Err("the range chain did not reach a wrap".into())
     })
@@ -2209,13 +2216,7 @@ fn prove_join_program(
     last: LastLevel,
     clock: Clock,
 ) -> Result<WlfmProof, String> {
-    let level = build_join_program(
-        program,
-        rounds,
-        JoinFormat::legacy(last),
-        None,
-        clock,
-    )?;
+    let level = build_join_program(program, rounds, JoinFormat::legacy(last), None, clock)?;
     prove_level_staged(&level, arenas, clock, "join")
 }
 
@@ -2230,14 +2231,8 @@ fn build_join_program(
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let level = levels::build_level_bound(
-        program,
-        rounds,
-        false,
-        (format.stop, 2),
-        format.last,
-        bound,
-    )?;
+    let level =
+        levels::build_level_bound(program, rounds, false, (format.stop, 2), format.last, bound)?;
     clock.mark("join-build-end");
     Ok(level)
 }
@@ -2501,7 +2496,7 @@ pub struct VerifiedClusterFile {
     statement: OwnedBlockStatement,
     file: Vec<u8>,
     clock: Clock,
-    compression: Option<ProofCompression>,
+    published: Option<(ProofCompression, u8)>,
 }
 
 impl VerifiedClusterFile {
@@ -2515,12 +2510,12 @@ impl VerifiedClusterFile {
 
     /// The archive accepted by the coordinator's verifier.
     pub fn into_archive_bytes(self) -> Result<Vec<u8>, String> {
-        if let Some(compression) = self.compression {
+        if let Some((compression, version)) = self.published {
             super::levels_file::BlockLevelsFile::write_published(
                 &self.statement,
                 &self.file,
                 compression,
-                CLUSTER_COMPRESSION_FILE_VERSION,
+                version,
             )
         } else {
             legacy_archive_bytes(&(self.statement, self.file))
@@ -2624,12 +2619,16 @@ impl<'elf> UncheckedClusterFile<'elf> {
     /// Serialize the exact proof and statement used in the shipment check.
     pub fn to_archive_bytes(&self) -> Result<Vec<u8>, String> {
         match &self.check {
-            ShipmentCheck::Compressed { compression, .. } => {
+            ShipmentCheck::Compressed { compression, map } => {
                 super::levels_file::BlockLevelsFile::write_published(
                     &self.contents.0,
                     &self.contents.1,
                     *compression,
-                    CLUSTER_COMPRESSION_FILE_VERSION,
+                    if map.is_some() {
+                        CLUSTER_COMPRESSION_FILE_VERSION
+                    } else {
+                        LAST_FILE_VERSION_COMPRESSION
+                    },
                 )
             }
             _ => legacy_archive_bytes(&self.contents),
@@ -2670,7 +2669,7 @@ pub fn check_shipment(
         clock,
         join_level: _,
     } = shipment;
-    let compression = match check {
+    let published = match check {
         ShipmentCheck::Replica => {
             levels::verify_block_levels_file(elf, statement.view(), &file)?;
             None
@@ -2679,7 +2678,17 @@ pub fn check_shipment(
             check_shipment_file(elf, statement.view(), map.as_ref(), &file)?;
             None
         }
-        ShipmentCheck::Compressed { map, compression } => {
+        ShipmentCheck::Compressed {
+            map: None,
+            compression,
+        } => {
+            levels::verify_blake3_block_compression(elf, statement.view(), &file, compression)?;
+            Some((compression, LAST_FILE_VERSION_COMPRESSION))
+        }
+        ShipmentCheck::Compressed {
+            map: Some(map),
+            compression,
+        } => {
             let start = Instant::now();
             let verify = |on_host| {
                 check_range_compression(
@@ -2687,7 +2696,10 @@ pub fn check_shipment(
                     statement.view(),
                     &file,
                     compression,
-                    FileCheck::Shipment { map: map.as_ref(), on_host },
+                    FileCheck::Shipment {
+                        map: Some(&map),
+                        on_host,
+                    },
                 )
             };
             if check_on_card() {
@@ -2704,7 +2716,7 @@ pub fn check_shipment(
                 "CLUSTER RANGE FILE VERIFY {:.6}s",
                 start.elapsed().as_secs_f64()
             );
-            Some(compression)
+            Some((compression, CLUSTER_COMPRESSION_FILE_VERSION))
         }
     };
     #[cfg(test)]
@@ -2713,7 +2725,7 @@ pub fn check_shipment(
         statement,
         file,
         clock,
-        compression,
+        published,
     })
 }
 
@@ -2860,15 +2872,7 @@ fn prove_cluster_block_levels_as<'elf>(
     // range, from the decision on, on the attempt's clock.
     let alone = |clock: Clock| {
         clock.mark("alone-prove-start");
-        prove_one_range(
-            elf,
-            input,
-            &opts,
-            &format,
-            options,
-            compression,
-            clock,
-        )
+        prove_one_range(elf, input, &opts, &format, options, compression, clock)
     };
     let ((statement, map, proof, points, join_level, plan), clock) =
         match cluster_tcp::prove_range_levels(
@@ -2891,13 +2895,7 @@ fn prove_cluster_block_levels_as<'elf>(
                 );
                 #[cfg(test)]
                 FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.clone()));
-                return prove_range_levels_reference_as(
-                    elf,
-                    input,
-                    options,
-                    &cuts,
-                    compression,
-                );
+                return prove_range_levels_reference_as(elf, input, options, &cuts, compression);
             }
             Err(error) => return Err(error),
         };
@@ -3048,9 +3046,7 @@ fn prove_one_range<'elf>(
             wrap_stream_setting()?,
         )?;
         clock.mark("file-encode-start");
-        let single = compression_file(&run, compression)?;
-        let mut file = range_compression_header(compression, None);
-        file.extend_from_slice(&single[LAST_FILE_HEADER..]);
+        let file = compression_file(&run, compression)?;
         return Ok(UncheckedClusterFile::compressed(
             elf,
             run.base_proof.statement().to_owned(),
@@ -3135,15 +3131,7 @@ fn prove_range_levels_reference_as<'elf>(
     if map.is_none() && compression.is_some() {
         drop(base);
         drop(prepared);
-        return prove_one_range(
-            elf,
-            input,
-            &opts,
-            &format,
-            options,
-            compression,
-            clock,
-        );
+        return prove_one_range(elf, input, &opts, &format, options, compression, clock);
     }
     let plan = cluster_plan(
         elf,

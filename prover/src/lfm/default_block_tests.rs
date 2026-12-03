@@ -417,7 +417,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
                 "read_last_level_file_with_points(file, last_format)?",
                 "&blake3_block_format()?",
                 "LevelStop::DEFAULT",
-                "let last_format = block_last_level_format()?;",
+                "let last_format = DEFAULT_BLOCK_LAST;",
                 "CapMux::Packed",
             ][..],
         ),
@@ -671,7 +671,10 @@ fn the_default_block_refuses_mismatched_last_level_rate_or_shrink() {
         let file = dir.join(rate).display().to_string();
         for (mode, selected_rate, shrink) in [
             ("prove", Some(rate), Some("2")),
-            ("accept", Some(rate), Some("2")),
+            ("refuse", Some(rate), Some("2")),
+            ("refuse", Some("2"), None),
+            ("refuse", None, Some("3")),
+            ("refuse", Some(""), None),
             ("refuse", None, None),
             ("refuse", Some(other_rate), Some("2")),
             ("refuse", Some(rate), Some("3")),
@@ -728,18 +731,23 @@ fn last_level_rate_and_shrink_child() {
     }
     let bytes = std::fs::read(path).expect("read the file");
     let mut file = BlockLevelsFile::from_bytes(&bytes).expect("decode the outer file");
-    if mode == "accept" {
-        file.verify(&elf).expect("matching verifier");
-        println!("LAST LEVEL KNOBS accepted format {code}");
-        return;
-    }
     assert_eq!(mode, "refuse");
     let err = file.verify(&elf).expect_err("wrong verifier");
-    assert!(
-        err.contains(&format!("proof is in format {code} (")),
-        "{err}"
-    );
-    assert!(err.contains("this verifier checks format "), "{err}");
+    let measurement_word = [
+        super::last_level::LAST_LEVEL_BLOWUP_ENV,
+        super::last_level::LAST_LEVEL_SHRINK_ENV,
+    ]
+    .into_iter()
+    .find(|name| std::env::var_os(name).is_some());
+    if let Some(name) = measurement_word {
+        assert!(err.contains(name), "{err}");
+    } else {
+        assert!(
+            err.contains(&format!("proof is in format {code} (")),
+            "{err}"
+        );
+        assert!(err.contains("this verifier checks format "), "{err}");
+    }
     file.last_level.truncate(LAST_FILE_HEADER);
     assert_eq!(file.verify(&elf).expect_err("header only"), err);
     println!("LAST LEVEL KNOBS refused {err}");

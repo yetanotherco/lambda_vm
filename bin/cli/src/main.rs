@@ -867,11 +867,12 @@ fn cmd_verify_block_levels(
     chain_config_hash: Option<ChainConfigHash>,
     expected: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::check_default_block_words;
+    use prover::lfm::levels::{check_default_block_words, check_published_last_level_words};
     use prover::lfm::levels_file::{BlockLevelsFile, MAX_PUBLISHED_BYTES};
     use prover::lfm::verify_stamps;
 
     check_default_block_words()?;
+    check_published_last_level_words()?;
     let read = Instant::now();
     let mut bytes = Vec::new();
     File::open(proof)

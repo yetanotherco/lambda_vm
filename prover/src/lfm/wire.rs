@@ -166,6 +166,17 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
+    /// Decode a list bounded by its format and by the bytes left.
+    pub(crate) fn vec<T: Wire>(&mut self, max: usize) -> Result<Vec<T>, String> {
+        let n = self.length(max.min(self.left() / T::MIN_BYTES.max(1)))?;
+        if n > self.left() / T::MIN_BYTES.max(1) {
+            return Err(format!("{n} elements in {} bytes", self.left()));
+        }
+        // Grow as complete elements arrive so invalid elements near the
+        // front cannot force the full allocation.
+        (0..n).map(|_| T::get(self)).collect()
+    }
+
     /// Refused unless every byte was read.
     pub fn finish(self) -> Result<(), String> {
         if self.left() != 0 {
@@ -177,6 +188,8 @@ impl<'a> Reader<'a> {
 
 /// A value with one compact encoding.
 pub trait Wire: Sized {
+    const MIN_BYTES: usize = 1;
+
     fn put(&self, out: &mut Out);
     fn get(r: &mut Reader<'_>) -> Result<Self, String>;
 }
@@ -232,6 +245,8 @@ impl Wire for u32 {
 }
 
 impl Wire for Commitment {
+    const MIN_BYTES: usize = 32;
+
     fn put(&self, out: &mut Out) {
         out.extend_from_slice(self);
     }
@@ -243,6 +258,8 @@ impl Wire for Commitment {
 }
 
 impl Wire for FE {
+    const MIN_BYTES: usize = 8;
+
     fn put(&self, out: &mut Out) {
         use math::field::traits::IsPrimeField;
         out.extend_from_slice(&F::canonical(self.value()).to_le_bytes());
@@ -259,6 +276,8 @@ impl Wire for FE {
 }
 
 impl Wire for FEE {
+    const MIN_BYTES: usize = 24;
+
     fn put(&self, out: &mut Out) {
         for c in self.value() {
             c.put(out);
@@ -274,6 +293,8 @@ impl Wire for FEE {
 }
 
 impl<A: Wire, B: Wire> Wire for (A, B) {
+    const MIN_BYTES: usize = A::MIN_BYTES + B::MIN_BYTES;
+
     fn put(&self, out: &mut Out) {
         self.0.put(out);
         self.1.put(out);
@@ -284,6 +305,8 @@ impl<A: Wire, B: Wire> Wire for (A, B) {
 }
 
 impl<T: Wire, const N: usize> Wire for [T; N] {
+    const MIN_BYTES: usize = N.saturating_mul(T::MIN_BYTES);
+
     fn put(&self, out: &mut Out) {
         for x in self {
             x.put(out);
@@ -305,13 +328,7 @@ impl<T: Wire> Wire for Vec<T> {
         }
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, String> {
-        let n = usize::try_from(get_varint(r)?).map_err(|_| "a length out of range")?;
-        // Every element takes at least one byte, so a longer claim is a lie
-        // and never an allocation.
-        if n > r.left() {
-            return Err(format!("{n} elements in {} bytes", r.left()));
-        }
-        (0..n).map(|_| T::get(r)).collect()
+        r.vec(usize::MAX)
     }
 }
 
@@ -475,6 +492,16 @@ fn take_factors(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
 wire_struct!(LockstepLayer<E> { sumcheck, halves });
 wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 
+#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+thread_local! {
+    static FIRST_TIGHT_PATH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, feature = "parallel", feature = "test-security"))]
+pub(crate) fn take_first_tight_path_offset() -> Option<usize> {
+    FIRST_TIGHT_PATH.with(std::cell::Cell::take)
+}
+
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
 /// its 32 bytes for a digest not sent before, `i ≥ 1` for the `i`-th distinct
 /// sibling sent so far. A sibling is referenced whenever it was sent before —
@@ -546,6 +573,10 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
         }
         if n > r.left() {
             return Err(format!("{n} siblings in {} bytes", r.left()));
+        }
+        #[cfg(all(test, feature = "parallel", feature = "test-security"))]
+        if r.tight && n != 0 {
+            FIRST_TIGHT_PATH.with(|first| first.set(first.get().or(Some(r.at))));
         }
         let tight = r.tight.then(|| Bitmap::read(r, n)).transpose()?;
         let mut merkle_path = Vec::with_capacity(n);
@@ -1622,6 +1653,48 @@ mod tests {
                 .unwrap_err()
                 .contains("noncanonical")
         );
+    }
+
+    #[test]
+    fn tight_merkle_paths_refuse_noncanonical_encodings() {
+        type Path = crypto::merkle_tree::proof::Proof<Commitment>;
+
+        let a = [0u8; 32];
+        let proof = Path {
+            merkle_path: vec![a, a],
+        };
+        let mut out = Out::new(true);
+        out.tight = true;
+        out.path_len = Some(2);
+        proof.put(&mut out);
+        let honest = out.into_bytes();
+        assert_eq!(honest, [&[2][..], &a, &[0]].concat());
+
+        let decode = |bytes: &[u8]| {
+            let mut reader = Reader::dedup(bytes);
+            reader.tight = true;
+            reader.path_len = Some(2);
+            let proof = Path::get(&mut reader)?;
+            reader.finish()?;
+            Ok::<_, String>(proof)
+        };
+        assert_eq!(decode(&honest).unwrap().merkle_path, proof.merkle_path);
+
+        let mut flipped = honest.clone();
+        flipped[0] |= 1;
+        let mut out_of_range = honest.clone();
+        *out_of_range.last_mut().unwrap() = 1;
+        let duplicated = [&[0][..], &a, &a].concat();
+        let overlong = [&honest[..honest.len() - 1], &[0x80, 0]].concat();
+        for (bytes, reason) in [
+            (flipped, "reference to sibling 1 of 0"),
+            (out_of_range, "reference to sibling 2 of 1"),
+            (duplicated, "sibling sent twice"),
+            (overlong, "overlong varint"),
+        ] {
+            let err = decode(&bytes).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
     }
 
     /// A Merkle path longer than [`MAX_PATH_SIBLINGS`] is refused by both

@@ -397,4 +397,163 @@ mod tests {
             result.expect_err("production refuses the test-security levels proof");
         }
     }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    fn published_fixture() -> (&'static [u8], crate::lfm::levels_file::BlockLevelsFile) {
+        use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
+        let elf = include_bytes!("lfm/testdata/basic-program.elf");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
+        let (_, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::One))
+            .expect("the shipped profile-1 file");
+        (elf, file)
+    }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[test]
+    fn v5_refuses_a_changed_level_one_point() {
+        use crate::lfm::last_level::{
+            LAST_FILE_HEADER, ProofCompression, put_group_point_sets, take_group_point_sets,
+        };
+        use crate::tables::types::FEE;
+
+        let (elf, mut file) = published_fixture();
+        let (mut points, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
+            .expect("profile 1 carries one point set");
+        points[0][0][0] += FEE::one();
+        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
+        put_group_point_sets(&mut edited, &points).unwrap();
+        edited.extend_from_slice(body);
+        file.last_level = edited;
+        let err = file
+            .verify_compression(elf, ProofCompression::One)
+            .unwrap_err();
+        assert!(err.contains("the last level does not verify"), "{err}");
+    }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[test]
+    fn v5_refuses_a_duplicated_or_dropped_point_set() {
+        use crate::lfm::last_level::{
+            LAST_FILE_HEADER, ProofCompression, put_group_point_sets, take_group_point_sets,
+        };
+
+        let (elf, mut file) = published_fixture();
+        let (mut points, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
+            .expect("profile 1 carries one point set");
+        points.push(points[0].clone());
+        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
+        put_group_point_sets(&mut edited, &points).unwrap();
+        edited.extend_from_slice(body);
+        file.last_level = edited;
+        let err = file
+            .verify_compression(elf, ProofCompression::One)
+            .unwrap_err();
+        assert!(
+            err.contains("the chain has 1 digested levels, file carries 2"),
+            "{err}"
+        );
+
+        // The one point set dropped: the reader needs at least one.
+        let (_, mut file) = published_fixture();
+        let (_, body) = take_group_point_sets(&file.last_level[LAST_FILE_HEADER..], 1, 1)
+            .expect("profile 1 carries one point set");
+        let mut edited = file.last_level[..LAST_FILE_HEADER].to_vec();
+        put_group_point_sets(&mut edited, &[]).unwrap();
+        edited.extend_from_slice(body);
+        file.last_level = edited;
+        let err = file
+            .verify_compression(elf, ProofCompression::One)
+            .unwrap_err();
+        assert!(
+            err.contains("file carries 0 group-point sets, expected at least 1"),
+            "{err}"
+        );
+    }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[test]
+    fn v5_binds_the_proof_to_the_compression_parameters() {
+        use crate::lfm::{
+            last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file_parts},
+            levels_file::BlockLevelsFile,
+        };
+
+        let (elf, file) = published_fixture();
+        for level in [
+            ProofCompression::Two,
+            ProofCompression::Three,
+            ProofCompression::Four,
+        ] {
+            let mut relabelled = file.clone();
+            relabelled.last_level[5] = level.code();
+            let bytes = relabelled.to_published_bytes(level).unwrap();
+            let (actual, relabelled) =
+                BlockLevelsFile::from_published(&bytes, Some(level)).unwrap();
+            compression_file_parts(&relabelled.last_level, level, LAST_FILE_VERSION_COMPRESSION)
+                .expect("both headers carry the expected profile");
+            let verdict = relabelled.verify_compression(elf, actual);
+            if level == ProofCompression::Two {
+                verdict
+                    .expect("this fixture fits the same two-level layout under profiles 1 and 2");
+            } else {
+                let err = verdict.expect_err("the final proof is for profile 1");
+                assert!(
+                    !err.contains("compression level") && !err.contains("LVLF"),
+                    "{err}"
+                );
+                println!("v5 profile 1 relabelled as {level}: {err}");
+            }
+        }
+    }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[test]
+    fn v5_refuses_a_tampered_merkle_path() {
+        use crate::lfm::{last_level::ProofCompression, wire::take_first_tight_path_offset};
+
+        let (elf, mut file) = published_fixture();
+        take_first_tight_path_offset();
+        file.verify_compression(elf, ProofCompression::One)
+            .expect("control proof");
+        let path = take_first_tight_path_offset().expect("a tight path with siblings");
+        let (body_len, _) = file.tight_body_sizes().unwrap();
+        let offset = file.last_level.len() - body_len + path;
+        assert_eq!(
+            file.last_level[offset] & 1,
+            0,
+            "the first sibling is a literal"
+        );
+        file.last_level[offset] |= 1;
+        let err = file
+            .verify_compression(elf, ProofCompression::One)
+            .unwrap_err();
+        assert!(
+            err.contains("reference to sibling") || err.contains("varint"),
+            "{err}"
+        );
+    }
+
+    #[cfg(all(feature = "parallel", feature = "test-security"))]
+    #[test]
+    fn range_83_refuses_a_v5_proof_with_an_empty_map() {
+        use crate::lfm::{
+            last_level::{CLUSTER_COMPRESSION_FILE_VERSION, LAST_FILE_HEADER, ProofCompression},
+            levels_file::BlockLevelsFile,
+        };
+
+        let (elf, mut file) = published_fixture();
+        file.last_level[4] = CLUSTER_COMPRESSION_FILE_VERSION;
+        file.last_level.insert(LAST_FILE_HEADER, 0);
+        let level = ProofCompression::One;
+        let bytes = BlockLevelsFile::write_published(
+            &file.statement,
+            &file.last_level,
+            level,
+            CLUSTER_COMPRESSION_FILE_VERSION,
+        )
+        .unwrap();
+        let (_, range) = BlockLevelsFile::from_range_published(&bytes, Some(level)).unwrap();
+        let err = range.verify_range_compression(elf, level).unwrap_err();
+        assert!(err.contains("nonempty leaf map"), "{err}");
+    }
 }

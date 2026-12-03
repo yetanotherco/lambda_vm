@@ -24,8 +24,8 @@
 //!
 //! [`LastLevel::ON`] is the pinned BLAKE3 last-level format. The process
 //! knobs can select the supported alternate settings for measurements.
-//! The legacy default block verifier selects the rate and shrink from the
-//! process. The other levers stay pinned.
+//! Published block verifiers select these settings from their fixed format.
+//! The rate and shrink environment words are for prover measurements.
 //!
 //! # The file
 //!
@@ -104,15 +104,6 @@ pub enum ProofCompression {
     Four = 4,
 }
 
-/// The ordinary level immediately below a three-level wrap.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MiddleLevel {
-    #[default]
-    Ordinary,
-    Four,
-    FourShrinkTwo,
-}
-
 impl ProofCompression {
     /// All file formats, in their wire order.
     pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
@@ -145,11 +136,7 @@ impl ProofCompression {
         }
     }
 
-    fn middle(self) -> MiddleLevel {
-        [MiddleLevel::Ordinary; 4][self.code() as usize - 1]
-    }
-
-    /// The profile's fixed final and middle parameters.
+    /// The profile's fixed final-level parameters.
     pub fn last(self) -> LastLevel {
         LastLevel {
             rate: match self {
@@ -159,7 +146,6 @@ impl ProofCompression {
             },
             shrink: Some(2),
             argue_bin: matches!(self, Self::Three | Self::Four).then_some(30),
-            middle: self.middle(),
             ..LastLevel::ON
         }
     }
@@ -244,8 +230,6 @@ pub struct LastLevel {
     pub shrink: Option<u8>,
     /// The final proof's batched-argue bin override.
     pub argue_bin: Option<u8>,
-    /// The first ordinary recursion level after L1.
-    pub middle: MiddleLevel,
 }
 
 impl LastLevel {
@@ -257,7 +241,6 @@ impl LastLevel {
         rate: WlfmRate::Two,
         shrink: None,
         argue_bin: None,
-        middle: MiddleLevel::Ordinary,
     };
 
     /// The BLAKE3 levels' pinned format, with the ordinary rate and shrink.
@@ -292,7 +275,6 @@ impl LastLevel {
         .count();
         let legacy = Self {
             argue_bin: None,
-            middle: MiddleLevel::Ordinary,
             ..*self
         };
         let measured = self.rate != Self::ON.rate || self.shrink != Self::ON.shrink;
@@ -325,7 +307,7 @@ impl LastLevel {
     /// Bit 3 encodes blowup 8, bit 4 shrink 2 and bit 5 blowup 4.
     /// Returns no code for settings the file cannot represent.
     pub fn code(&self) -> Option<u8> {
-        if self.argue_bin.is_some() || self.middle != MiddleLevel::Ordinary {
+        if self.argue_bin.is_some() {
             return None;
         }
         let first = match self.first_fold {
@@ -364,7 +346,6 @@ impl LastLevel {
             rate,
             shrink: (code & 16 != 0).then_some(2),
             argue_bin: None,
-            middle: MiddleLevel::Ordinary,
             evaluated: code & 1 != 0,
             first_fold: (code & 2 != 0).then_some(LAST_FIRST_FOLD_MEASURED),
             final_poly: if code & 4 != 0 {
@@ -976,11 +957,19 @@ pub(crate) fn encode_wrap(
     let shape = super::wire::TightShape::of(artifacts)?;
     let (words, state) = super::whir_block::tight_public_words(plan, digests);
     let wire = super::wire::encode_tight(final_proof, &shape, &words, state.clone())?;
-    if cfg!(test) || option_env!("LAMBDA_VM_CHECK_TIGHT_ROUNDTRIP").is_some() {
-        let decoded = super::wire::decode_tight(&wire, &shape, words, state)?;
-        if super::wire::encode(&decoded) != super::wire::encode(final_proof) {
-            return Err("the tight proof did not round trip byte-for-byte".into());
-        }
+    // The prover decodes what it wrote and re-encodes it in the full wire
+    // format before publishing, so a writer bug fails here instead of at a
+    // verifier. It costs about 0.5-2 ms on a real block's final proof.
+    let check_start = std::time::Instant::now();
+    let decoded = super::wire::decode_tight(&wire, &shape, words, state)?;
+    if super::wire::encode(&decoded) != super::wire::encode(final_proof) {
+        return Err("the tight proof did not round trip byte-for-byte".into());
+    }
+    if option_env!("LAMBDA_VM_CHECK_TIGHT_ROUNDTRIP").is_some() {
+        eprintln!(
+            "TIGHT ROUND TRIP {:.3} ms",
+            check_start.elapsed().as_secs_f64() * 1000.0
+        );
     }
     Ok(wire)
 }
@@ -990,6 +979,7 @@ pub(crate) fn compression_file_parts(
     expected: ProofCompression,
     version: u8,
 ) -> Result<&[u8], String> {
+    super::levels_file::check_published_len(file)?;
     let (header, rest) = file
         .split_at_checked(LAST_FILE_HEADER)
         .ok_or("truncated LVLF compression header")?;

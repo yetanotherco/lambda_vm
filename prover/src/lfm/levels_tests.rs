@@ -5442,13 +5442,8 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
         assert_eq!(run.levels.len(), count);
         assert_eq!(run.digested_points.len(), count - 1);
         assert_eq!(run.times.wrap_stream.is_some(), stream);
-        let plan = verifier_level_plan(
-            &elf,
-            &format,
-            run.base_proof.statement(),
-            CapMux::Packed,
-        )
-        .expect("derive the verifier's own plan");
+        let plan = verifier_level_plan(&elf, &format, run.base_proof.statement(), CapMux::Packed)
+            .expect("derive the verifier's own plan");
         let proof = run.proofs.last().expect("last proof");
         assert_eq!(
             proof.public_words.len(),
@@ -5470,26 +5465,15 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
                 "the verifier accepted the two digests in reverse order"
             );
             assert!(
-                verify_levels_with_digests(
-                    &plan,
-                    stop,
-                    last,
-                    proof,
-                    &[points[1], points[0]],
-                )
-                .is_err(),
+                verify_levels_with_digests(&plan, stop, last, proof, &[points[1], points[0]],)
+                    .is_err(),
                 "the verifier accepted the two point sets in reverse order"
             );
             let mut changed = run.digested_points[1].clone();
             changed[0][0] += crate::tables::types::FEE::one();
-            let error = verify_levels_with_digests(
-                &plan,
-                stop,
-                last,
-                proof,
-                &[points[0], &changed],
-            )
-            .expect_err("changed second point");
+            let error =
+                verify_levels_with_digests(&plan, stop, last, proof, &[points[0], &changed])
+                    .expect_err("changed second point");
             assert!(error.contains("level 2 digested check"), "{error}");
             let artifacts = &run.levels[1].build.artifacts;
             let mut grouped = super::wlfm::compress_group_points(artifacts, points[1])

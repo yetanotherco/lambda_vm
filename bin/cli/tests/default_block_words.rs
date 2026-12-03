@@ -140,3 +140,15 @@ fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() 
         "{stderr}"
     );
 }
+
+#[test]
+fn verify_block_refuses_last_level_measurement_words() {
+    for (name, value) in [
+        ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "8"),
+        ("LAMBDA_VM_LAST_LEVEL_SHRINK", "3"),
+        ("LAMBDA_VM_LAST_LEVEL_BLOWUP", ""),
+    ] {
+        let (ok, stderr) = run(&["verify-block", "missing", "missing"], &[(name, value)]);
+        assert!(!ok && stderr.contains(name), "{stderr}");
+    }
+}
