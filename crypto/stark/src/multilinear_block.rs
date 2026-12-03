@@ -1340,6 +1340,9 @@ pub struct BlockSpill {
 /// regeneration slot before the group's upload (`restore_group`).
 struct Parked {
     len: u64,
+    /// Packed bytes outside the page-locked pool. Records can refer to pooled
+    /// windows shared with other tables, so they do not count toward savings.
+    pageable: bool,
     /// The main cells committed once it was, its own included
     /// ([`BlockRegen::keep_cells`]).
     cells: u64,
@@ -1409,6 +1412,23 @@ impl BlockSpill {
             regen.drop_back(need);
         }
         true
+    }
+
+    /// Select enough pageable columns to cover the estimated excess. Start
+    /// with parked tables, then take later candidates as they commit.
+    pub fn plan_drops(&self, bytes: u64) {
+        if bytes > 0
+            && let Some(regen) = &self.regen
+        {
+            regen.arm_at(self.cells.load(Relaxed));
+            let mut state = regen.lock();
+            state.remaining_drop_bytes = bytes;
+            let mut candidates = std::mem::take(&mut state.candidates);
+            candidates.sort_by_key(|parked| parked.rank);
+            for parked in candidates {
+                regen.park_candidate(&mut state, parked, true);
+            }
+        }
     }
 
     /// Phase A's end: joins live regeneration's drops.
@@ -1492,6 +1512,8 @@ struct RegenState {
     producers: Vec<Option<RegenProducer>>,
     /// Parked droppable tables, for drop-back at arming.
     candidates: Vec<Arc<Parked>>,
+    /// Bytes a planned hand-off still needs from pageable columns.
+    remaining_drop_bytes: u64,
     tx: Option<std::sync::mpsc::Sender<DropJob>>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Every drop, in the order made: its class and rank, its slot, its bytes
@@ -1778,11 +1800,19 @@ impl BlockRegen {
         let mut state = self.lock();
         if self.always || (state.armed.is_some() && !self.partial) {
             Self::queue(&state, parked, false);
+        } else {
+            self.park_candidate(&mut state, parked, false);
+        }
+    }
+
+    fn park_candidate(&self, state: &mut RegenState, parked: Arc<Parked>, back: bool) {
+        if parked.pageable && state.remaining_drop_bytes > 0 {
+            state.remaining_drop_bytes = state.remaining_drop_bytes.saturating_sub(parked.len);
+            Self::queue(state, parked, back);
         } else if self.partial && state.settled {
             if let Some(rank) = parked.rank {
                 state.kept.insert(rank);
             }
-            drop(state);
             self.decided.notify_all();
         } else {
             state.candidates.push(parked);
@@ -2086,6 +2116,8 @@ where
         };
         let parked = Arc::new(Parked {
             len: len as u64,
+            pageable: matches!(&held, ParkedState::Resident(packed)
+                if !multilinear::pinned::is_pinned(packed.data().as_ptr(), packed.data().len())),
             cells,
             rank,
             state: std::sync::Mutex::new(held),
@@ -8155,6 +8187,38 @@ mod spill_tests {
         assert_eq!(one_class([Some(0), None, Some(1)]), None);
     }
 
+    #[test]
+    fn a_planned_drop_budget_prefers_pageable_tables_and_stops_when_met() {
+        use super::{BlockRegen, BlockSpill, Parked, ParkedState, RankDecision};
+        use std::sync::Arc;
+        let packed = || NarrowColumns::pack_row_major(&[1, 2, 3, 4], 2).expect("packs");
+        let bytes = packed().data().len() as u64;
+        let parked = |rank, pageable| {
+            Arc::new(Parked {
+                len: bytes,
+                pageable,
+                cells: 0,
+                rank: Some((0, rank)),
+                state: std::sync::Mutex::new(ParkedState::Resident(packed())),
+            })
+        };
+        let regen = BlockRegen::new(Arc::new(|_| None), &[1 << 30], false).partial();
+        let _producer = regen.take_producer(0);
+        let spill = BlockSpill::new(Arc::new(|_, _, _| false)).with_regen(regen.clone());
+        regen.parked(parked(0, false));
+        regen.parked(parked(1, true));
+        spill.plan_drops(bytes + 1);
+        regen.settle();
+        regen.parked(parked(2, true));
+        regen.parked(parked(3, true));
+        regen.close_drops();
+        assert!(matches!(regen.await_rank(0, 0).0, RankDecision::Kept));
+        assert!(matches!(regen.await_rank(0, 1).0, RankDecision::Dropped(_)));
+        assert!(matches!(regen.await_rank(0, 2).0, RankDecision::Dropped(_)));
+        assert!(matches!(regen.await_rank(0, 3).0, RankDecision::Kept));
+        assert_eq!(regen.report().bytes, 2 * bytes);
+    }
+
     /// The decision feed a regenerator started before phase A's end reads
     /// (N4c): a table dropped after the wait began is handed over with its
     /// slot; a held table is kept; a table never dropped is kept only once
@@ -8171,6 +8235,7 @@ mod spill_tests {
         let parked = |class: usize, rank: u64| {
             Arc::new(Parked {
                 len: packed().data().len() as u64,
+                pageable: true,
                 cells: 0,
                 rank: Some((class, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -8236,6 +8301,7 @@ mod spill_tests {
         let parked = |rank: u64| {
             Arc::new(Parked {
                 len,
+                pageable: true,
                 cells: 0,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -8341,6 +8407,7 @@ mod spill_tests {
         let parked = |rank: u64, cells: u64| {
             Arc::new(Parked {
                 len,
+                pageable: true,
                 cells,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -8489,6 +8556,7 @@ mod spill_tests {
         let parked = |rank: u64, cells: u64| {
             Arc::new(Parked {
                 len,
+                pageable: true,
                 cells,
                 rank: Some((0, rank)),
                 state: std::sync::Mutex::new(ParkedState::Resident(packed())),
@@ -8590,6 +8658,7 @@ mod spill_tests {
         let held = records(5);
         let parked = Arc::new(Parked {
             len: held.bytes() as u64,
+            pageable: false,
             cells: 0,
             rank: Some((0, 4)),
             state: std::sync::Mutex::new(ParkedState::ResidentRecords(held.clone())),

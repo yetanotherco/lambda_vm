@@ -1412,6 +1412,9 @@ pub fn memory_target_bytes() -> u64 {
     if let Some(bytes) = memory_target_knob(|name| std::env::var(name).ok()) {
         return bytes;
     }
+    if let Some(bytes) = multilinear::pinned::host_memory_bytes() {
+        return memory_target_from(Some(bytes), None);
+    }
     let limit = cgroup_memory(
         &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
         std::path::Path::new(CGROUP_ROOT),
@@ -1986,6 +1989,23 @@ impl BlockOptions {
             && self.finish_cuts
             && self.finish_keccak_rnd_chunks
             && self.keccak_rnd_rows_log2 >= 5
+    }
+
+    // The peak model was calibrated for the narrow CUDA streamed finish.
+    fn calibrated_memory(&self, format: &BlockFormat) -> bool {
+        cfg!(feature = "cuda")
+            && self.window_log2 == Some(BLOCK_WINDOW_LOG2)
+            && self.rest_streams()
+            && self.gpack
+            && self.drop_streamed_ops
+            && matches!(self.narrow, multilinear_block::Narrowing::CARD)
+            && format.zf.base == BaseFormat::B3_WHIR
+            && format.memory == crate::tables::fused_memory::MemoryFormat::Words
+            && !multilinear::gpu::two_card_split_on()
+            && !multilinear::gpu::two_card_levels_on()
+            && !multilinear::gpu::two_card_openings()
+            && std::env::var_os("LAMBDA_VM_NO_GPU_WHIR_COMMIT").is_none()
+            && multilinear::gpu::card_memory(0).is_some()
     }
 
     /// Every chunked table at 2^21 rows, KECCAK_RND at 2^16, ECDAS at 2^17,
@@ -6220,6 +6240,23 @@ fn prove_block_whir_inner(
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
     let (tcp, inproc) = cluster::tcp::dispatch()?;
+    if tcp.is_none()
+        && inproc.is_none()
+        && options.calibrated_memory(format)
+        && deviations.memory_target.is_none()
+        && !deviations.hand_off_all
+        && options.regen.map_or_else(regen::regen_mode, Ok)? == regen::RegenMode::Auto
+    {
+        let pool = multilinear::pinned::configured_pool_bytes();
+        let target = memory_target_bytes();
+        if pool > target {
+            return Err(Error::Prover(format!(
+                "block memory target {:.2} GiB is below the estimated floor {:.2} GiB (pinned pool alone)",
+                target as f64 / (1u64 << 30) as f64,
+                pool as f64 / (1u64 << 30) as f64,
+            )));
+        }
+    }
     lock_block_pool();
     // `LAMBDA_VM_CARD_ROWS` (the card-built rows): the card keeps no logs from
     // another prove, keeps this one's only until it ends, and the line below
@@ -10273,6 +10310,24 @@ fn prove_streamed_on_host<'a>(
         Some(mode) => mode,
         None => regen::regen_mode()?,
     };
+    let calibrated = !replicated && options.calibrated_memory(format);
+    let planned_auto = calibrated
+        && regen_mode == regen::RegenMode::Auto
+        && deviations.memory_target.is_none()
+        && !deviations.hand_off_all;
+    let regen_ahead = match deviations.regen_windows {
+        Some((streamed, _)) => regen::AheadPolicy::Fixed(streamed),
+        None => match (planned_auto, regen::ahead_policy()) {
+            (true, regen::AheadPolicy::Adaptive) => regen::AheadPolicy::Fixed(regen::AHEAD_FLOOR),
+            (_, policy) => policy,
+        },
+    };
+    let regen_windows = [
+        regen_ahead.initial(),
+        deviations
+            .regen_windows
+            .map_or_else(regen::rest_ahead_bytes, |(_, rest)| rest),
+    ];
     // A streamed chunk held as its records parks and drops like any chunk,
     // unless records are kept: then it has no recipe and no rank.
     // Live regeneration parks and drops a streamed chunk held as its records
@@ -10302,8 +10357,8 @@ fn prove_streamed_on_host<'a>(
     // the host (`always`: every one). The streamed chunks are placed first, in
     // hand-out order, so the table at block index `t` is the `t`-th chunk
     // handed out when there was one.
-    let keep_cells = block_keep_cells()?;
-    let keep_below = block_keep_below()?;
+    let keep_cells = block_keep_cells()?.filter(|_| !planned_auto);
+    let keep_below = block_keep_below()?.filter(|_| !planned_auto);
     let live_regen = regen_recorder
         .as_ref()
         .filter(|_| regen_mode.live())
@@ -10328,10 +10383,7 @@ fn prove_streamed_on_host<'a>(
                         .and_then(|r| recorder.chunk_at(r).map(|_| (0, r as u64)))
                         .or_else(|| recorder.rest_at(t).map(|_| (1, t as u64)))
                 }),
-                &match deviations.regen_windows {
-                    Some((streamed, rest)) => [streamed, rest],
-                    None => [regen::ahead_policy().initial(), regen::rest_ahead_bytes()],
-                },
+                &regen_windows,
                 regen_mode == regen::RegenMode::Always,
             )
         })
@@ -10406,6 +10458,15 @@ fn prove_streamed_on_host<'a>(
         )
     );
     let target = deviations.memory_target.unwrap_or_else(memory_target_bytes);
+    let (mapped_pool, locked_pool) = if calibrated {
+        multilinear::pinned::stats().map_or((0, 0), |stats| (stats.pool_bytes, stats.locked_bytes))
+    } else {
+        (0, 0)
+    };
+    let walk_refused = std::sync::atomic::AtomicBool::new(false);
+    let walk_refused = &walk_refused;
+    let planned_drops = std::sync::atomic::AtomicU64::new(0);
+    let planned_drops_at_walk = &planned_drops;
     // The largest host reading the rule decided on, for the BLOCK DROPS line
     // (#1013's `Spill::host_most`).
     let host_most: std::sync::Arc<std::sync::Mutex<Option<HostReading>>> =
@@ -10425,8 +10486,7 @@ fn prove_streamed_on_host<'a>(
     // Once live regeneration has armed, its phase-B reserve counts. Partial
     // drops, once armed, weigh what the host holds now, and purge what they
     // dropped.
-    let drop_purges = live_regen
-        .is_some()
+    let drop_purges = (live_regen.is_some() && !planned_auto)
         .then(|| DropPurges::new(crate::alloc_purge::purge_now));
     let wanted: std::sync::Arc<multilinear_block::SpillWanted> = {
         let host_most = std::sync::Arc::clone(&host_most);
@@ -10436,6 +10496,9 @@ fn prove_streamed_on_host<'a>(
         let reserve = regen::regen_reserve_bytes();
         let per_g = memory_reserve_per_g();
         std::sync::Arc::new(move |_kept, cells, bytes| {
+            if planned_auto {
+                return false;
+            }
             let reading = HostReading::now();
             {
                 let mut most = host_most.lock().unwrap_or_else(|e| e.into_inner());
@@ -10635,7 +10698,14 @@ fn prove_streamed_on_host<'a>(
                 std::sync::Arc::new(|_| true) as crate::tables::trace_builder::RecordsRoom
             }
             None => {
-                let line = no_disk_room(true, target);
+                let line = if planned_auto {
+                    Some(crate::alloc_purge::NoDisk {
+                        line: target,
+                        headroom: regen_windows[0].saturating_add(regen_windows[1]),
+                    })
+                } else {
+                    no_disk_room(true, target)
+                };
                 let armed = live_regen.clone();
                 std::sync::Arc::new(move |bytes: usize| {
                     !armed.as_ref().is_some_and(|regen| regen.is_armed())
@@ -10913,6 +10983,26 @@ fn prove_streamed_on_host<'a>(
                     }
                     let first_cycle = cycles;
                     cycles += window_cycles as u64;
+                    // Both modeled paths grow with the workload. If the
+                    // prefix already exceeds the budget, stop before the
+                    // rest of the walk can materialize its traces.
+                    if planned_auto && own.windows.is_multiple_of(16) {
+                        let rss = crate::lfm::program_budget::resident_bytes().unwrap_or(0);
+                        let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                        let memory = regen::MemoryPlan::new(
+                            cycles, mapped_pool, locked_pool, rss, workspace, target,
+                        );
+                        if let Err(error) = memory.check_target(target) {
+                            walk_refused.store(true, std::sync::atomic::Ordering::Release);
+                            let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                            eprintln!(
+                                "BLOCK MEMORY PLAN: during walk · target {:.2} GiB · rss {:.2} GiB · \
+                                 estimate {:.2} GiB · full regeneration {:.2} GiB · {cycles} cycles known",
+                                g(target), g(rss), g(memory.floor()), g(memory.full_regen),
+                            );
+                            return Err(error);
+                        }
+                    }
                     own.cycles += window_cycles as u64;
                     own.log_bytes +=
                         (logs.len() * std::mem::size_of::<executor::vm::logs::Log>()) as u64;
@@ -11315,6 +11405,9 @@ fn prove_streamed_on_host<'a>(
                             .map_err(|_| Error::Prover("the block's walker panicked".into()))?
                     })?
                 };
+                if walk_refused.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::Prover("the memory plan stopped the initial walk".into()));
+                }
                 // The hand-out's counting thread, if it ran, done counting and
                 // its counts the builder's: the windows end with it, as they
                 // end with the count on the accumulator's thread.
@@ -11330,13 +11423,44 @@ fn prove_streamed_on_host<'a>(
                     ledger.parts("builder", builder.heap_parts());
                     ledger.largest("builder", builder.largest_parts());
                 }
-                // The walk is done and the block's size known: when the
-                // finish's forecast passes the pressure share, live
-                // regeneration arms now, before its hump builds.
-                if let Some(spill) = walk_spill.as_ref() {
+                // The input's workload becomes known from the initial walk.
+                // Decide before laying out the finish or starting a replay.
+                let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
+                if calibrated {
+                    // The finish still owns the last window, whose allocation
+                    // needs room even when its trace is shorter than a window.
+                    let cycles = cycles.saturating_add(window as u64);
+                    let reading = HostReading::now();
+                    let workspace = regen::memory_workspace_bytes(cycles, regen_windows);
+                    let memory = regen::MemoryPlan::new(
+                        cycles, mapped_pool, locked_pool, reading.raw_hwm, workspace, target,
+                    );
+                    let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                    let floor = memory.floor();
+                    let selected = if planned_auto && memory.drop_bytes > 0 {
+                        target
+                    } else {
+                        memory.hold
+                    };
+                    eprintln!(
+                        "BLOCK MEMORY PLAN: target {:.2} GiB · pool {:.2} GiB ({:.2} locked) · walked peak {:.2} GiB · \
+                         hold {:.2} GiB · full regeneration {:.2} GiB · floor {:.2} GiB · \
+                         regeneration workspace {:.2} GiB · estimate {:.2} GiB · drop budget {:.2} GiB · {cycles} cycles",
+                        g(target), g(mapped_pool), g(locked_pool), g(reading.raw_hwm), g(memory.hold), g(memory.full_regen),
+                        g(floor), g(memory.regen_workspace), g(selected),
+                        g(if planned_auto { memory.drop_bytes } else { 0 }),
+                    );
+                    if planned_auto {
+                        memory.check_target(target)?;
+                        if let Some(spill) = &walk_spill {
+                            planned_drops_at_walk.store(memory.drop_bytes, Relaxed);
+                            spill.plan_drops(memory.drop_bytes);
+                        }
+                    }
+                }
+                if let Some(spill) = walk_spill.as_ref().filter(|_| !planned_auto) {
                     let reading = HostReading::now();
                     let hwm = reading.hwm;
-                    let cycles = (window_stamps.windows as u64).saturating_mul(window as u64);
                     let forecast = hand_off_need(hwm, cycles, target);
                     let real = real_hand_off_need(reading.raw_hwm, target);
                     hand_off_guard.note(reading.real_bytes(), real > 0 && forecast == 0);
@@ -11411,10 +11535,7 @@ fn prove_streamed_on_host<'a>(
                                     registers: format.registers,
                                     memory: format.memory,
                                     faults: deviations.regen_faults,
-                                    policy: deviations.regen_windows.map_or_else(
-                                        regen::ahead_policy,
-                                        |(streamed, _)| regen::AheadPolicy::Fixed(streamed),
-                                    ),
+                                    policy: regen_ahead,
                                 },
                                 std::sync::Arc::clone(&early_gate_in),
                                 std::sync::Arc::clone(&early_paced),
@@ -12481,6 +12602,21 @@ fn prove_streamed_on_host<'a>(
         // are placed first, in hand-out order), or the prove stops here.
         // The streamed chunks' regenerator started at the finish's end, when it
         // did (N4c).
+        let requested = planned_drops.load(std::sync::atomic::Ordering::Relaxed);
+        if requested > 0 {
+            let dropped = block.regen().map_or(0, |regen| regen.report().bytes);
+            if dropped < requested {
+                let g = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+                return Err(Error::Prover(format!(
+                    "block memory target {:.2} GiB is below the estimated floor {:.2} GiB after all available drops",
+                    g(target),
+                    g(target.saturating_add(requested - dropped)),
+                )));
+            }
+            // The drop worker has finished. Return free pageable extents before
+            // opening groups beside the generators.
+            crate::alloc_purge::purge_now();
+        }
         let early = early_owned.lock().unwrap_or_else(|e| e.into_inner()).take();
         let early_spawned = early.as_ref().map(regen::EarlyStart::started);
         let (early_runs, early_pacer) = match early.map(regen::EarlyStart::join) {
@@ -12591,11 +12727,7 @@ fn prove_streamed_on_host<'a>(
                                 format.registers,
                                 format.memory,
                                 deviations.regen_faults,
-                                deviations
-                                    .regen_windows
-                                    .map_or_else(regen::ahead_policy, |(streamed, _)| {
-                                        regen::AheadPolicy::Fixed(streamed)
-                                    }),
+                                regen_ahead,
                                 None,
                             ))
                         }

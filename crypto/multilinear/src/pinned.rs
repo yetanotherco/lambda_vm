@@ -84,6 +84,22 @@ pub fn ready() -> bool {
     false
 }
 
+/// Bytes requested for the pool at the next prove's entry (zero without CUDA).
+pub fn configured_pool_bytes() -> u64 {
+    #[cfg(feature = "cuda")]
+    return (math_cuda::pinned::pool_gib() as u64).saturating_mul(1 << 30);
+    #[cfg(not(feature = "cuda"))]
+    0
+}
+
+/// Host capacity as seen by the CUDA pool, including enclosing cgroups.
+pub fn host_memory_bytes() -> Option<u64> {
+    #[cfg(feature = "cuda")]
+    return math_cuda::pinned::host_memory_bytes();
+    #[cfg(not(feature = "cuda"))]
+    None
+}
+
 /// The upload bytes by source so far in this process, and how many of them
 /// came from the pool: `(source's name, bytes, from the pool)`
 /// (`math_cuda::pinned::upload_sources`); empty without the card.
