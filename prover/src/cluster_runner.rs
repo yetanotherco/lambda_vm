@@ -1,8 +1,9 @@
-//! Process runner for the block levels over a configured TCP topology.
+//! Process runner for the block levels over a configured TCP topology: the
+//! `cli worker` and `cli prove --topology` roles and `cli verify --statement`.
 //!
-//! `cluster prove` publishes each run's proof file at OUTPUT first and checks
-//! it right after, including when a range join uses early leaf artifacts. Neither
-//! OUTPUT nor its marker carries trust. A consumer reads the
+//! `cli prove --topology` publishes each run's proof file at OUTPUT first and
+//! checks it right after, including when a range join uses early leaf
+//! artifacts. Neither OUTPUT nor its marker carries trust. A consumer reads the
 //! `(OwnedBlockStatement, file)` pair, compares the statement with the one it
 //! expects (program, input, outputs), and verifies the file itself:
 //! `verify_cluster_block_levels_file` for a range topology's file (it also
@@ -11,8 +12,8 @@
 //! against the known networks before the proof (the `_with_chain_config`
 //! forms take a trusted hash for any other chain). `verify_cluster_vm_file`
 //! and `verify_block_levels_file` check the proof alone.
-//! `cluster verify ELF STATEMENT FILE` checks a published range file and the
-//! statement the consumer expects on the command line with
+//! `cli verify FILE ELF --statement STATEMENT` ([`verify`]) checks a published
+//! range file and the statement the consumer expects on the command line with
 //! `verify_cluster_vm_file`: the proof only, for any guest. It applies no
 //! chain configuration policy; its accept line names the chain configuration
 //! the verified output states ([`chain_config_report`]), which an ethrex
@@ -42,17 +43,17 @@
 //! derivation for the check would compete with the next block for CPU time.
 
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
     num::NonZeroUsize,
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
-    process::{Command, ExitCode},
+    process::Command,
     time::Instant,
 };
 
-use lambda_vm_prover::{
+use crate::{
     block_whir::{
         BlockFormat, BlockOptions, OwnedBlockStatement,
         cluster_tcp::{Topology, alone_runs, local_fallbacks, serve_attempts},
@@ -72,225 +73,16 @@ use lambda_vm_prover::{
     zf_format::ZfFormat,
 };
 
-type RunError = Box<dyn std::error::Error>;
+/// A runner error, printed by the CLI.
+pub type RunError = Box<dyn std::error::Error>;
 
 #[cfg(all(test, feature = "test-security"))]
-use lambda_vm_prover::lfm::cluster_levels::prove_range_levels_reference;
-
-const USAGE: &str = "usage: cluster [--family blake3] worker TOPOLOGY ID [--attempts N] | \
-                     cluster [--family blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] [--compression 1|2|3|4] | \
-                     cluster [--family blake3] reference WINDOWS|- ELF INPUT|- OUTPUT [--compression 1|2|3|4] | \
-                     cluster [--family blake3] verify ELF STATEMENT|- FILE";
-
-// The CLI's allocator posture (`bin/cli/src/main.rs`): jemalloc, never
-// purging, and on Linux transparent huge pages
-// ([`lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF`]). Without it this binary
-// ran the platform allocator, unlike the one-machine prover it is timed
-// against. Not in the lib's test build, which installs its own.
-#[cfg(not(test))]
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
-#[cfg(not(test))]
-#[allow(non_upper_case_globals)]
-#[unsafe(export_name = "_rjem_malloc_conf")]
-pub static malloc_conf: Option<&'static core::ffi::c_char> = Some(unsafe {
-    &*(lambda_vm_prover::alloc_purge::NEVER_PURGE_CONF.as_ptr() as *const core::ffi::c_char)
-});
-
-/// This binary's jemalloc for the prover's purge points and statistics
-/// (`lambda_vm_prover::alloc_purge`), as the CLI installs it, and the line
-/// that reads its posture back.
-#[cfg(not(test))]
-mod allocator {
-    use lambda_vm_prover::alloc_purge::{AllocStats, AllocatorHooks};
-
-    pub const HOOKS: AllocatorHooks = AllocatorHooks { stats, purge_all };
-
-    /// jemalloc's statistics, the epoch turned first.
-    fn stats() -> Option<AllocStats> {
-        use tikv_jemalloc_ctl::{epoch, stats};
-        epoch::advance().ok()?;
-        Some(AllocStats {
-            allocated: stats::allocated::read().ok()?,
-            active: stats::active::read().ok()?,
-            resident: stats::resident::read().ok()?,
-            mapped: stats::mapped::read().ok()?,
-            retained: stats::retained::read().ok()?,
-        })
-    }
-
-    /// `arena.<MALLCTL_ARENAS_ALL>.purge`, a control that neither reads nor
-    /// writes.
-    fn purge_all() -> bool {
-        // SAFETY: the name is NUL-terminated, and a control that takes no
-        // value is called with null pointers and zero lengths.
-        let rc = unsafe {
-            tikv_jemalloc_sys::mallctl(
-                c"arena.4096.purge".as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            eprintln!("ALLOC PURGE: arena.4096.purge returned {rc}");
-        }
-        rc == 0
-    }
-
-    /// `CLUSTER ALLOCATOR: jemalloc dirty_decay_ms=.. muzzy_decay_ms=.. thp=..`,
-    /// read back from the running allocator.
-    pub fn posture() -> String {
-        // SAFETY: NUL-terminated names of `ssize_t` options.
-        let decay = |name: &[u8]| unsafe { tikv_jemalloc_ctl::raw::read::<isize>(name) }.ok();
-        let thp = || {
-            // SAFETY: a NUL-terminated name of a `const char *` option jemalloc
-            // keeps for the process's life.
-            let ptr: *const std::ffi::c_char =
-                unsafe { tikv_jemalloc_ctl::raw::read(b"opt.thp\0") }.ok()?;
-            (!ptr.is_null()).then(|| {
-                // SAFETY: a non-null option string is NUL-terminated.
-                unsafe { std::ffi::CStr::from_ptr(ptr) }
-                    .to_string_lossy()
-                    .into_owned()
-            })
-        };
-        // Whether jemalloc serves this process's allocations: its count of
-        // live bytes grows by a probe's 16 MiB.
-        let serves = || {
-            use tikv_jemalloc_ctl::{epoch, stats};
-            epoch::advance().ok()?;
-            let before = stats::allocated::read().ok()?;
-            let probe = std::hint::black_box(Vec::<u8>::with_capacity(16 << 20));
-            epoch::advance().ok()?;
-            let after = stats::allocated::read().ok()?;
-            drop(probe);
-            Some(after >= before + (16 << 20))
-        };
-        format!(
-            "CLUSTER ALLOCATOR: jemalloc serves={:?} dirty_decay_ms={:?} muzzy_decay_ms={:?} thp={:?}",
-            serves(),
-            decay(b"opt.dirty_decay_ms\0"),
-            decay(b"opt.muzzy_decay_ms\0"),
-            thp()
-        )
-    }
-}
-
-/// The block's production posture, as the CLI's `apply_posture` sets it
-/// (`lambda_vm_prover::lfm::block_settings::POSTURE`): each knob the
-/// environment leaves unset, the precomputed-tree cache's cap by the host
-/// target. Every role sets it in its own process. Returns its line.
-///
-/// # Safety
-///
-/// Sets environment variables: no other thread may exist.
-#[cfg(not(test))]
-unsafe fn apply_posture() -> String {
-    use lambda_vm_prover::lfm::block_settings::{
-        POSTURE, POSTURE_TREE_CACHE_KNOB, posture_tree_cache_cap,
-    };
-    let (mut set, mut kept) = (Vec::new(), Vec::new());
-    for &(name, value) in POSTURE {
-        if let Ok(v) = std::env::var(name) {
-            kept.push(format!("{name}={v}"));
-            continue;
-        }
-        let value = if name == POSTURE_TREE_CACHE_KNOB {
-            posture_tree_cache_cap(lambda_vm_prover::block_whir::memory_target_bytes())
-        } else {
-            value
-        };
-        // SAFETY: the caller's: no other thread exists.
-        unsafe { std::env::set_var(name, value) };
-        set.push(format!("{name}={value}"));
-    }
-    let words = |w: Vec<String>| {
-        if w.is_empty() {
-            "none".to_string()
-        } else {
-            w.join(" ")
-        }
-    };
-    format!(
-        "CLUSTER POSTURE SET: {} · from the environment: {}",
-        words(set),
-        words(kept)
-    )
-}
-
-fn main() -> ExitCode {
-    #[cfg(not(test))]
-    {
-        lambda_vm_prover::alloc_purge::install(allocator::HOOKS);
-        eprintln!("{}", allocator::posture());
-        // SAFETY: still single-threaded: nothing has been spawned.
-        eprintln!("{}", unsafe { apply_posture() });
-    }
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("cluster: {e}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn repetitions(args: &[OsString], flag: &str) -> Result<NonZeroUsize, RunError> {
-    match args {
-        [] => Ok(NonZeroUsize::MIN),
-        [option, count] if option == flag => count
-            .to_str()
-            .and_then(|count| count.parse().ok())
-            .ok_or_else(|| format!("{flag} must be a positive integer").into()),
-        _ => Err(USAGE.into()),
-    }
-}
+use crate::lfm::cluster_levels::prove_range_levels_reference;
 
 #[derive(Clone, Copy)]
 struct ProveSettings {
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
-}
-
-fn prove_settings(
-    args: &[OsString],
-    range: bool,
-    repeats: bool,
-) -> Result<ProveSettings, RunError> {
-    let mut runs = None;
-    let mut compression = None;
-    let mut options = args.chunks_exact(2);
-    for pair in &mut options {
-        match pair[0].to_str() {
-            Some("--runs") if repeats && runs.is_none() => {
-                runs = Some(repetitions(pair, "--runs")?);
-            }
-            Some("--compression") if range && compression.is_none() => {
-                compression = Some(
-                    pair[1]
-                        .to_str()
-                        .ok_or("compression level must be text")?
-                        .parse()?,
-                );
-            }
-            _ => return Err(USAGE.into()),
-        }
-    }
-    if !options.remainder().is_empty() {
-        return Err(USAGE.into());
-    }
-    Ok(ProveSettings {
-        runs: runs.unwrap_or(NonZeroUsize::MIN),
-        compression: if range {
-            Some(compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT))
-        } else {
-            None
-        },
-    })
 }
 
 /// The range format, installed as the process format before anything reads
@@ -303,115 +95,77 @@ fn install_range_format() -> Result<BlockFormat, RunError> {
     Ok(format)
 }
 
-fn run(args: &[OsString]) -> Result<(), RunError> {
-    let command = match args {
-        [flag, family, command @ ..] if flag == "--family" => match family.to_str() {
-            Some("blake3" | "b3") => command,
-            Some("poseidon" | "p1") => {
-                return Err("the Poseidon1 cluster family was removed".into());
-            }
-            _ => return Err("--family supports blake3".into()),
-        },
-        _ => args,
-    };
-    match command {
-        [mode, topology, id, rest @ ..] if mode == "worker" => {
-            let attempts = repetitions(rest, "--attempts")?;
-            let topology = Topology::read(Path::new(topology))?;
-            let id = id
-                .to_str()
-                .ok_or("worker index must be a number")?
-                .parse()?;
-            let cards = topology.worker_cards(id)?;
-            if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(&cards) {
-                // CUDA and Rayon read their environment at initialization.
-                return Err(Command::new(std::env::current_exe()?)
-                    .args(args)
-                    .env("LAMBDA_VM_CARDS", cards)
-                    .exec()
-                    .into());
-            }
-            let format = if topology.range_cuts().is_some() {
-                install_range_format()?
-            } else {
-                replica_block_format()?
-            };
-            let opts = block_base_options_under(&format.zf);
-            serve_attempts(&topology, id, &opts, &format, attempts)?;
-        }
-        [mode, topology, elf, input, output, rest @ ..] if mode == "prove" => {
-            // The flags' shape is checked before any file is read; whether
-            // `--compression` is allowed depends on the topology's kind.
-            prove_settings(rest, true, true)?;
-            let topology = Topology::read(Path::new(topology))?;
-            let range = topology.range_cuts().is_some();
-            let settings = prove_settings(rest, range, true)?;
-            if range {
-                install_range_format()?;
-            }
-            let options = BlockOptions::production();
-            let elf = fs::read(elf)?;
-            let input = if input == OsStr::new("-") {
-                Vec::new()
-            } else {
-                fs::read(input)?
-            };
-            prove_runs(
-                &topology,
-                &elf,
-                &input,
-                &options,
-                settings,
-                Path::new(output),
-            )?;
-        }
-        [mode, cuts, elf, input, output, rest @ ..] if mode == "reference" => {
-            let compression = prove_settings(rest, true, false)?
-                .compression
-                .ok_or("range compression level missing")?;
-            let cuts = cuts.to_str().ok_or("window boundaries must be text")?;
-            let cuts = if cuts == "-" {
-                Vec::new()
-            } else {
-                cuts.split(',')
-                    .map(str::parse)
-                    .collect::<Result<Vec<usize>, _>>()?
-            };
-            install_range_format()?;
-            let elf = fs::read(elf)?;
-            let input = if input == OsStr::new("-") {
-                Vec::new()
-            } else {
-                fs::read(input)?
-            };
-            let shipment = prove_range_compression_reference_unchecked(
-                &elf,
-                &input,
-                &BlockOptions::production(),
-                &cuts,
-                compression,
-            )?;
-            let verified = check_shipment(shipment)?;
-            let clock = verified.stage_clock();
-            let file = verified.into_archive_bytes()?;
-            clock.mark("outer-encode-done");
-            publish(Path::new(output), &file)?;
-            clock.mark("PUBLISHED");
-        }
-        [mode, elf, statement, file] if mode == "verify" => {
-            // As every range command: the range format is the process's.
-            install_range_format()?;
-            println!(
-                "{}",
-                verify_line(&fs::read(elf)?, statement, Path::new(file))?
-            );
-        }
-        _ => return Err(USAGE.into()),
+/// `cli worker TOPOLOGY ID [--runs N]`: serve `attempts` proofs as worker
+/// `id` of `topology`. Under CUDA the process re-executes itself with the
+/// worker's cards in `LAMBDA_VM_CARDS` first (CUDA and Rayon read their
+/// environment at initialization).
+pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), RunError> {
+    let topology = Topology::read(topology)?;
+    let cards = topology.worker_cards(id)?;
+    if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(&cards) {
+        return Err(Command::new(std::env::current_exe()?)
+            .args(std::env::args_os().skip(1))
+            .env("LAMBDA_VM_CARDS", cards)
+            .exec()
+            .into());
     }
+    let format = if topology.range_cuts().is_some() {
+        install_range_format()?
+    } else {
+        replica_block_format()?
+    };
+    let opts = block_base_options_under(&format.zf);
+    serve_attempts(&topology, id, &opts, &format, attempts)?;
     Ok(())
 }
 
-/// `cluster verify`'s verdict: the accept line ([`accepted_line`]) of the
+/// `cli prove ELF --topology TOPOLOGY [--input INPUT] -o OUTPUT [--runs N]
+/// [--compression N]`: this process coordinates `topology` and publishes
+/// each run's file at `output`, checks it, and replaces a refused file with a
+/// checked local proof (the module's description). `--compression` needs a
+/// range topology; a range topology without it takes `LAMBDA_VM_COMPRESSION`,
+/// else the default profile.
+pub fn prove(
+    topology: &Path,
+    elf: &Path,
+    input: Option<&Path>,
+    output: &Path,
+    runs: NonZeroUsize,
+    compression: Option<ProofCompression>,
+) -> Result<(), RunError> {
+    let topology = Topology::read(topology)?;
+    let range = topology.range_cuts().is_some();
+    if !range && compression.is_some() {
+        return Err("--compression needs a range topology (a `windows` line)".into());
+    }
+    let settings = ProveSettings {
+        runs,
+        compression: if range {
+            Some(compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT))
+        } else {
+            None
+        },
+    };
+    if range {
+        install_range_format()?;
+    }
+    let options = BlockOptions::production();
+    let elf = fs::read(elf)?;
+    let input = match input {
+        Some(input) => fs::read(input)?,
+        None => Vec::new(),
+    };
+    prove_runs(&topology, &elf, &input, &options, settings, output)
+}
+
+/// `cli verify FILE ELF --statement STATEMENT`: [`verify_published`]'s check
+/// under the range format (as every range command), and its accept line.
+pub fn verify(elf: &Path, statement: &OsStr, file: &Path) -> Result<String, RunError> {
+    install_range_format()?;
+    verify_line(&fs::read(elf)?, statement, file)
+}
+
+/// `cli verify --statement`'s verdict: the accept line ([`accepted_line`]) of the
 /// statement [`verify_published`] accepted, or its refusal, which carries
 /// nothing about the chain configuration.
 fn verify_line(elf: &[u8], statement: &OsStr, file: &Path) -> Result<String, RunError> {
@@ -419,7 +173,7 @@ fn verify_line(elf: &[u8], statement: &OsStr, file: &Path) -> Result<String, Run
     Ok(accepted_line(&statement.public_output))
 }
 
-/// `cluster verify`'s line for an accepted file: the chain configuration the
+/// `cli verify --statement`'s line for an accepted file: the chain configuration the
 /// verified public output states ([`chain_config_report`]), as a fixed status
 /// word (`chain_config_status=canonical|not_canonical|unknown|none`, for
 /// scripts) and in words, then the output. Built only from the statement
@@ -438,7 +192,7 @@ fn accepted_line(public_output: &[u8]) -> String {
 }
 
 /// What a verified public output says about the chain configuration it was
-/// executed under, for `cluster verify`, which checks the proof only and
+/// executed under, for `cli verify --statement`, which checks the proof only and
 /// applies no configuration policy (`verify` and the
 /// `_with_chain_config` library entries do). Meaningful for the ethrex guest
 /// only: the consumer supplies the ELF, and another guest's 192-byte output
@@ -479,8 +233,8 @@ fn chain_config_report(public_output: &[u8]) -> (&'static str, String) {
     }
 }
 
-/// `cluster verify ELF STATEMENT FILE`: FILE as `cluster prove` and `cluster
-/// reference` publish it (one archive of the statement and the proof file),
+/// `cli verify FILE ELF --statement STATEMENT`: FILE as `cli prove
+/// --topology` publishes it (one archive of the statement and the proof file),
 /// STATEMENT the statement the caller expects in the same encoding (an
 /// archived `OwnedBlockStatement`), or `-` for the statement published with
 /// FILE, whose public output the caller then compares with what it expects
@@ -534,14 +288,14 @@ fn verify_published(
     };
     if let Some(compression) = compression {
         if BlockLevelsFile::is_range_published(&file) {
-            lambda_vm_prover::lfm::cluster_levels::verify_range_compression(
+            crate::lfm::cluster_levels::verify_range_compression(
                 elf,
                 statement.view(),
                 &proof,
                 compression,
             )?;
         } else {
-            lambda_vm_prover::lfm::levels::verify_blake3_block_compression(
+            crate::lfm::levels::verify_blake3_block_compression(
                 elf,
                 statement.view(),
                 &proof,
@@ -900,13 +654,13 @@ mod tests {
     /// names neither the configuration nor the chain.
     #[test]
     fn a_refused_file_says_nothing_about_the_chain_configuration() {
+        use crate::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
         use executor::ethrex_output::KNOWN_CHAINS;
-        use lambda_vm_prover::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
         let (_, _, mainnet) = KNOWN_CHAINS[0];
         let statement = OwnedBlockStatement {
             table_num_vars: vec![21, 16, 6],
             runtime_page_ranges: Vec::new(),
-            table_counts: lambda_vm_prover::TableCounts {
+            table_counts: crate::TableCounts {
                 cpu: 1,
                 lt: 1,
                 memw: 0,
@@ -1137,65 +891,10 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn repeat_counts_default_to_one_and_accept_positive_values() {
-        for flag in ["--attempts", "--runs"] {
-            assert_eq!(repetitions(&[], flag).unwrap().get(), 1);
-            assert_eq!(
-                repetitions(&[flag.into(), "2".into()], flag).unwrap().get(),
-                2
-            );
-        }
-    }
-
-    #[test]
-    fn repeat_counts_reject_invalid_arguments() {
-        for flag in ["--attempts", "--runs"] {
-            for count in ["0", "-1", "two", "999999999999999999999999999999999999"] {
-                let error = repetitions(&[flag.into(), count.into()], flag).unwrap_err();
-                assert!(error.to_string().contains("positive integer"), "{error}");
-            }
-            for args in [
-                vec![flag.into()],
-                vec!["--unknown".into(), "2".into()],
-                vec![flag.into(), "2".into(), flag.into(), "3".into()],
-            ] {
-                assert_eq!(repetitions(&args, flag).unwrap_err().to_string(), USAGE);
-            }
-        }
-
-        for args in [
-            ["worker", "missing-topology", "0", "--runs", "2"].as_slice(),
-            [
-                "prove",
-                "missing-topology",
-                "elf",
-                "-",
-                "out",
-                "--attempts",
-                "2",
-            ]
-            .as_slice(),
-        ] {
-            let args: Vec<_> = args.iter().map(OsString::from).collect();
-            assert_eq!(run(&args).unwrap_err().to_string(), USAGE);
-        }
-        // The Poseidon family is refused by name before any file is read.
-        let args: Vec<_> = ["--family", "poseidon", "verify", "elf", "-", "file"]
-            .iter()
-            .map(OsString::from)
-            .collect();
-        assert_eq!(
-            run(&args).unwrap_err().to_string(),
-            "the Poseidon1 cluster family was removed",
-            "the Poseidon family"
-        );
-    }
-
     #[cfg(feature = "test-security")]
     pub(super) mod tcp {
         use super::*;
-        use lambda_vm_prover::lfm::levels::verify_block_levels_file;
+        use crate::lfm::levels::verify_block_levels_file;
         use std::{cell::RefCell, io::Read, net::TcpListener, os::unix::fs::MetadataExt};
 
         /// The forced reason holds a line break and a fake entry, so every
@@ -1263,19 +962,10 @@ mod tests {
         }
 
         #[test]
-        #[ignore = "GPU tier: cluster worker subprocess entry"]
+        #[ignore = "GPU tier: runner worker subprocess entry"]
         fn worker_process() {
             let path = std::env::var_os("LAMBDA_VM_TEST_REPEAT_TOPOLOGY").unwrap();
-            run(&[
-                "--family".into(),
-                "blake3".into(),
-                "worker".into(),
-                path,
-                "0".into(),
-                "--attempts".into(),
-                "2".into(),
-            ])
-            .unwrap();
+            worker(Path::new(&path), 0, NonZeroUsize::new(2).unwrap()).unwrap();
         }
 
         /// `windows auto` with `LAMBDA_VM_CLUSTER_ALONE=1` (the caller's
@@ -1292,10 +982,10 @@ mod tests {
             // As the runner: the range format installed before the production
             // options read the process format (the replica format's is the same).
             install_range_format().unwrap();
-            let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
+            let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
             let mut options = BlockOptions::production();
-            if lambda_vm_prover::security_posture::TEST_POSTURE {
-                options.max_rows = lambda_vm_prover::MaxRowsConfig::small();
+            if crate::security_posture::TEST_POSTURE {
+                options.max_rows = crate::MaxRowsConfig::small();
             }
             if !cuts.is_empty() {
                 options.window_log2 = Some(2);
@@ -1307,7 +997,7 @@ mod tests {
             let alone = cuts == ALONE_AUTO;
             // Proved alone: the one-range file, the reference with no cut.
             let reference_cuts = if alone { &[][..] } else { cuts };
-            let expected = (!lambda_vm_prover::security_posture::TEST_POSTURE).then(|| {
+            let expected = (!crate::security_posture::TEST_POSTURE).then(|| {
                 let reference = if cuts.is_empty() {
                     check_shipment(
                         prove_replica_levels_unchecked(&elf, &[], &options, None).unwrap(),
@@ -1323,7 +1013,7 @@ mod tests {
             let coordinator = reserve();
             let worker = reserve();
             let address = worker.local_addr().unwrap();
-            let open_ms = if lambda_vm_prover::security_posture::TEST_POSTURE {
+            let open_ms = if crate::security_posture::TEST_POSTURE {
                 240000
             } else {
                 90000
@@ -1369,13 +1059,13 @@ mod tests {
                 worker.env("LAMBDA_VM_CLUSTER_TEST_FAULT", "leaf-proof-altered");
             }
             let worker_log = dir.join("worker.log");
-            if lambda_vm_prover::security_posture::TEST_POSTURE {
+            if crate::security_posture::TEST_POSTURE {
                 // Keep the two processes' writes to stderr from interleaving
                 // inside a stamp. Forward the worker log after it exits.
                 worker.stderr(fs::File::create(&worker_log).unwrap());
             }
             let mut child = worker.spawn().unwrap();
-            let runs = repetitions(&["--runs".into(), "2".into()], "--runs").unwrap();
+            let runs = NonZeroUsize::new(2).unwrap();
             PROBE.with_borrow_mut(|probe| match refusal {
                 Refusal::None => {}
                 #[cfg(feature = "test-faults")]
@@ -1396,7 +1086,7 @@ mod tests {
                 let _ = child.kill();
             }
             let status = child.wait().unwrap();
-            if lambda_vm_prover::security_posture::TEST_POSTURE {
+            if crate::security_posture::TEST_POSTURE {
                 eprint!("{}", fs::read_to_string(worker_log).unwrap());
             }
 
@@ -1518,7 +1208,7 @@ mod tests {
             (map, point, at)
         }
 
-        /// ★ `cluster verify ELF STATEMENT FILE`: the range file of two
+        /// ★ `cli verify FILE ELF --statement STATEMENT`: the range file of two
         /// leaves the one-process range prover publishes is accepted, under
         /// the statement given and under `-` (the statement published with
         /// it); one byte flipped in its leaf map, in leaf 0's first point or
@@ -1530,12 +1220,12 @@ mod tests {
         fn verify_accepts_a_published_range_file_and_refuses_each_flipped_part() {
             install_range_format().unwrap();
             let dir = scratch("verify");
-            let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
+            let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
             let elf_path = dir.join("elf");
             fs::write(&elf_path, &elf).unwrap();
             let mut options = BlockOptions::production();
-            if lambda_vm_prover::security_posture::TEST_POSTURE {
-                options.max_rows = lambda_vm_prover::MaxRowsConfig::small();
+            if crate::security_posture::TEST_POSTURE {
+                options.max_rows = crate::MaxRowsConfig::small();
             }
             let replica_options = options.clone();
             options.window_log2 = Some(2);
@@ -1556,13 +1246,9 @@ mod tests {
             let verify = |statement: &Path, published: &[u8]| -> Result<(), String> {
                 let output = dir.join("published");
                 fs::write(&output, published).unwrap();
-                run(&[
-                    "verify".into(),
-                    elf_path.clone().into(),
-                    statement.into(),
-                    output.into(),
-                ])
-                .map_err(|e| e.to_string())
+                verify(&elf_path, statement.as_os_str(), &output)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
             };
             verify(&statement_path, &published).expect("the published file");
             verify(Path::new("-"), &published).expect("under its published statement");
@@ -1794,11 +1480,11 @@ mod tests {
 
         #[cfg(not(feature = "cuda"))]
         fn stage_order(cuts: bool, tail: Tail, drops: bool) {
-            use lambda_vm_prover::block_whir::cluster_tcp::EARLY_JOIN_ENV;
+            use crate::block_whir::cluster_tcp::EARLY_JOIN_ENV;
             use std::collections::BTreeMap;
 
             assert!(
-                std::hint::black_box(lambda_vm_prover::security_posture::TEST_POSTURE),
+                std::hint::black_box(crate::security_posture::TEST_POSTURE),
                 "run this test in the prover lib-test binary with test-security"
             );
             let counts_at_finish =

@@ -29,6 +29,9 @@ pub mod base_only;
 #[cfg(feature = "parallel")]
 pub mod block_whir;
 pub mod call_tables;
+// The `cli worker` / `cli prove --topology` / `cli verify --statement` roles.
+#[cfg(feature = "parallel")]
+pub mod cluster_runner;
 pub mod constraints;
 #[cfg(feature = "debug-checks")]
 mod debug_report;
@@ -51,25 +54,6 @@ pub mod tests;
 pub mod whir_hash_knob;
 pub mod whir_identity;
 pub mod zf_format;
-
-// Exercise the real runner with the lib-test proof posture and allocator on
-// the host. The separately built runner always uses the production posture.
-#[cfg(all(
-    test,
-    feature = "parallel",
-    feature = "test-security",
-    not(feature = "cuda")
-))]
-extern crate self as lambda_vm_prover;
-#[cfg(all(
-    test,
-    feature = "parallel",
-    feature = "test-security",
-    not(feature = "cuda")
-))]
-#[path = "bin/cluster.rs"]
-#[allow(dead_code)]
-mod cluster_stage_runner;
 
 // The lib's test harness runs the allocator the shipped binary runs
 // (`bin/cli/src/main.rs` installs the same one), so every host-memory number a

@@ -906,11 +906,10 @@ test-cluster-cuda: compile-programs-asm
 	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
 	logs=$$(mktemp -d) || exit 1; trap 'find "$$logs" -mindepth 1 -delete; rmdir "$$logs"' EXIT; \
 	output="$$logs/output"; summary="$$logs/summary"; \
-	cargo test --release -p lambda-vm-prover --lib --bin cluster --features cuda,test-security --no-run \
+	cargo test --release -p lambda-vm-prover --lib --features cuda,test-security --no-run \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	binary=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
-	runner=$$(sed -n 's|.*Executable unittests src/bin/cluster.rs (\(.*\))$$|\1|p' "$$output"); \
-	test -x "$$binary" && test -x "$$runner" || { cat "$$output"; exit 1; }; \
+	test -x "$$binary" || { cat "$$output"; exit 1; }; \
 	run_tests() ( \
 	    label=$$1; harness=$$2; shift 2; \
 	    export LAMBDA_VM_PINNED_POOL_GIB="$${LAMBDA_VM_PINNED_POOL_GIB:-$(CLUSTER_PROCESS_POOL_GIB)}"; \
@@ -945,17 +944,17 @@ test-cluster-cuda: compile-programs-asm
 	    $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_ALONE_TESTS)); \
 	run_tests alone-refused-pass "$$binary" LV_CUT_PASS_REFUSES=1 -- \
 	    lfm::cluster_levels::tests::tcp::alone_with_a_refused_pass_splits_at_once; \
-	run_tests alone-runner "$$runner" LAMBDA_VM_CLUSTER_ALONE=1 -- \
-	    tests::tcp::alone_runs_match_the_one_range_reference; \
+	run_tests alone-runner "$$binary" LAMBDA_VM_CLUSTER_ALONE=1 -- \
+	    cluster_runner::tests::tcp::alone_runs_match_the_one_range_reference; \
 	run_tests ecrec "$$binary" -- \
 	    $(addprefix lfm::cluster_levels::tests::,$(CLUSTER_ECREC_TESTS)); \
 	export LAMBDA_VM_CARDS=0; \
 	run_tests repeat-worker "$$binary" -- \
 	    $(addprefix block_whir::cluster::tcp::repeat_tests::,$(CLUSTER_REPEAT_WORKER_TESTS)); \
-	run_tests repeat-runner "$$runner" -- \
-	    $(addprefix tests::tcp::,$(CLUSTER_REPEAT_RUNNER_TESTS)); \
-	run_tests cuts-runner "$$runner" $(CLUSTER_CUT_KNOBS) -- \
-	    $(addprefix tests::tcp::,$(CLUSTER_CUT_RUNNER_TESTS)); \
+	run_tests repeat-runner "$$binary" -- \
+	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_REPEAT_RUNNER_TESTS)); \
+	run_tests cuts-runner "$$binary" $(CLUSTER_CUT_KNOBS) -- \
+	    $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_CUT_RUNNER_TESTS)); \
 	for word in $(CLUSTER_NEWER_WORDS); do \
 	    run_tests "$$word" "$$binary" "$$word" -- \
 	        lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference; \
@@ -1000,13 +999,13 @@ test-cluster-host: compile-programs-asm
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	runner=$$(sed -n 's|.*Executable unittests src/lib.rs (\(.*\))$$|\1|p' "$$output"); \
 	test -x "$$runner" || { cat "$$output"; exit 1; }; \
-	"$$runner" --ignored --exact --test-threads=1 $(addprefix cluster_stage_runner::tests::tcp::,$(CLUSTER_STAGE_ORDER_TESTS)) \
+	"$$runner" --ignored --exact --test-threads=1 $(addprefix cluster_runner::tests::tcp::,$(CLUSTER_STAGE_ORDER_TESTS)) \
 	    > "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	cat "$$output"; \
 	grep -Fq 'test result: ok. $(words $(CLUSTER_STAGE_ORDER_TESTS)) passed;' "$$output"; \
 	env LAMBDA_VM_CLUSTER_EARLY_JOIN=1 LAMBDA_VM_CLUSTER_LEAF_PIECES=1 LAMBDA_VM_CLUSTER_JOIN_PROOFS_AFTER_FILL=1 \
 	    "$$runner" --ignored --exact --test-threads=1 \
-	    cluster_stage_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
+	    cluster_runner::tests::tcp::an_altered_deferred_leaf_never_publishes \
 	    >> "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	tail -n 5 "$$output"; \
 	grep -Fq 'test result: ok. 1 passed;' "$$output"
@@ -1118,7 +1117,7 @@ check-production-binaries:
 	if printf '%s\n' "$$features" | grep -Eq '(^|[ ,])test-(cuda-)?faults(,|$$)'; then \
 	    echo "a shipped binary enables test fault hooks" >&2; exit 1; \
 	fi
-	cargo build --locked --release -p cli -p lambda-vm-prover --bin cli --bin cluster
+	cargo build --locked --release -p cli --bin cli
 
 # Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs.
 .PHONY: bench-mainnet-blocks

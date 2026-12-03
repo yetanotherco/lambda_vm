@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run on the CUDA box with the CUDA-enabled prover lib test executable.
 # Set LAMBDA_VM_TEST_CLUSTER_ETHREX_ELF for the Ethereum seed gate.
-# Set LAMBDA_VM_TEST_CLUSTER_RUNNER to also test the cluster binary.
+# Set LAMBDA_VM_TEST_CLUSTER_RUNNER to a `cli` binary to also test its worker and `prove --topology`.
 # Pass review as the second argument to run just the stage-4 review cases.
 set -euo pipefail
 binary=$(realpath "${1:?CUDA-enabled prover lib test binary}")
@@ -208,11 +208,11 @@ runner() {
     runner=$(realpath "$LAMBDA_VM_TEST_CLUSTER_RUNNER")
     mkdir "$dir"
     topology "$dir" 1 30000
-    env LAMBDA_VM_CARDS=0 timeout 40s "$runner" --family blake3 worker "$dir/worker-0.conf" 0 \
+    env LAMBDA_VM_CARDS=0 timeout 40s "$runner" worker "$dir/worker-0.conf" 0 \
         > "$dir/worker-0.log" 2>&1 &
     pids+=("$!")
-    if ! time timeout 40s "$runner" --family blake3 prove "$dir/topology" \
-        executor/program_artifacts/asm/test_commit_4.elf - "$dir/proof" \
+    if ! time timeout 40s "$runner" prove --topology "$dir/topology" -o "$dir/proof" \
+        executor/program_artifacts/asm/test_commit_4.elf \
         > "$dir/coordinator.log" 2>&1; then
         show_fail "$dir"
         return 1

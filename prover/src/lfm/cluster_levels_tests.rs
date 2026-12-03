@@ -1338,7 +1338,7 @@ fn verifying_process_words() -> Vec<String> {
         include_str!("../block_whir/cluster/range.rs"),
         include_str!("../block_whir/cluster/cut.rs"),
         include_str!("../block_whir/cluster/wire.rs"),
-        include_str!("../bin/cluster.rs"),
+        include_str!("../cluster_runner.rs"),
         include_str!("../../../crypto/stark/src/multilinear_block/inproc.rs"),
     ];
     let mut words = std::collections::BTreeSet::new();

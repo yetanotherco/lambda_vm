@@ -4,11 +4,13 @@ prover::require_production_build!();
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
+use prover::cluster_runner;
 use prover::lfm::last_level::{ProofCompression, compression_setting};
 
 use clap::{Parser, Subcommand, ValueHint};
@@ -309,6 +311,11 @@ enum Commands {
     /// and extension field calls. An unsupported syscall stops the proof with
     /// an error naming it. Run `verify` on the written proof. Proving on a GPU
     /// needs a `--features cuda` build.
+    ///
+    /// With `--topology`, this process coordinates the TCP topology's workers
+    /// (`worker`): each run's file is published at the output, then checked;
+    /// a refused file is recorded in `OUTPUT.refused` and replaced with a
+    /// checked local proof. Run `verify --statement` on that file.
     #[command(alias = "prove-block")]
     Prove {
         /// Path to the guest ELF
@@ -339,12 +346,38 @@ enum Commands {
         /// entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED`
         /// line gives them), and leaves out reading the files and writing the
         /// proof, so it is not the process's wall time.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "topology")]
         time: bool,
 
         /// Print the BLAKE3 digest of the last level's file
-        #[arg(long)]
+        #[arg(long, conflicts_with = "topology")]
         digest: bool,
+
+        /// Coordinate this TCP topology's workers (the file `worker` reads)
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        topology: Option<PathBuf>,
+
+        /// Prove the block this many times with `--topology`, each run
+        /// published and checked before the next starts
+        #[arg(long, requires = "topology", default_value = "1")]
+        runs: NonZeroUsize,
+    },
+
+    /// Serve a TCP topology's `prove --topology` coordinator as one worker
+    ///
+    /// Proves the attempts the coordinator assigns this worker. Under CUDA the
+    /// process re-executes itself with the worker's cards from the topology.
+    Worker {
+        /// Path to the topology file
+        #[arg(value_hint = ValueHint::FilePath)]
+        topology: PathBuf,
+
+        /// This worker's index in the topology
+        id: usize,
+
+        /// How many of the coordinator's runs to serve
+        #[arg(long, alias = "attempts", default_value = "1")]
+        runs: NonZeroUsize,
     },
 
     /// Verify an ethrex block proof produced by `prove`
@@ -366,22 +399,29 @@ enum Commands {
         elf: PathBuf,
 
         /// Trusted chain configuration hash for a chain outside the public network table
-        #[arg(long, value_name = "HEX")]
+        #[arg(long, value_name = "HEX", conflicts_with = "statement")]
         chain_config_hash: Option<ChainConfigHash>,
+
+        /// Verify a `prove --topology` file for this statement (an archived
+        /// statement, or `-` for the one published with the file): the
+        /// proof only, for any guest. Prints `CLUSTER VERIFY ACCEPTED` with
+        /// the chain configuration the output states; no policy is checked
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        statement: Option<PathBuf>,
 
         /// Recursion pipeline (levels)
         #[arg(long, value_parser = block_pipeline, default_value = "levels")]
         pipeline: String,
 
         /// Require this compression profile.
-        #[arg(long, value_parser = compression_parser())]
+        #[arg(long, value_parser = compression_parser(), conflicts_with = "statement")]
         compression: Option<ProofCompression>,
 
         /// Print the verifier's time: the verification alone, after the
         /// file and the ELF are read. It also prints one
         /// `VERIFY STEP:` line a step of the verifier's derivation, with its
         /// seconds and the process's resident set and peak after it
-        #[arg(long)]
+        #[arg(long, conflicts_with = "statement")]
         time: bool,
     },
 
@@ -520,7 +560,10 @@ fn main() -> ExitCode {
     // posture bounds the block prover's memory and selects its grind search.
     if matches!(
         cli.command,
-        Commands::Prove { .. } | Commands::Verify { .. } | Commands::ProveBase { .. }
+        Commands::Prove { .. }
+            | Commands::Verify { .. }
+            | Commands::ProveBase { .. }
+            | Commands::Worker { .. }
     ) {
         // SAFETY: no thread but this one exists yet.
         for line in unsafe { apply_posture() } {
@@ -564,9 +607,26 @@ fn main() -> ExitCode {
             elf,
             input,
             output,
+            compression,
+            topology: Some(topology),
+            runs,
+            ..
+        } => report_runner(cluster_runner::prove(
+            &topology,
+            &elf,
+            input.as_deref(),
+            &output,
+            runs,
+            compression,
+        )),
+        Commands::Prove {
+            elf,
+            input,
+            output,
             time,
             digest,
             compression,
+            topology: None,
             ..
         } => report_block_levels(cmd_prove_block_levels(
             &elf,
@@ -576,12 +636,25 @@ fn main() -> ExitCode {
             digest,
             compression,
         )),
+        Commands::Worker { topology, id, runs } => {
+            report_runner(cluster_runner::worker(&topology, id, runs))
+        }
+        Commands::Verify {
+            proof,
+            elf,
+            statement: Some(statement),
+            ..
+        } => report_runner(
+            cluster_runner::verify(&elf, statement.as_os_str(), &proof)
+                .map(|line| println!("{line}")),
+        ),
         Commands::Verify {
             proof,
             elf,
             chain_config_hash,
             time,
             compression,
+            statement: None,
             ..
         } => report_block_levels(cmd_verify_block_levels(
             &proof,
@@ -699,6 +772,17 @@ unsafe fn apply_posture() -> Vec<String> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The TCP runner's exit: its error on stderr, prefixed `cluster:`.
+fn report_runner(result: Result<(), cluster_runner::RunError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("cluster: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn report_block_levels(result: Result<(), String>) -> ExitCode {
@@ -1554,6 +1638,66 @@ mod tests {
             concat!("verify_range_compression", "_ethrex(&elf"),
         ] {
             assert_eq!(source.matches(checked).count(), 1, "`{checked}`");
+        }
+    }
+
+    /// The TCP roles: `prove --topology` (with `--runs`, which needs it),
+    /// `worker TOPOLOGY ID` (`--attempts` the old name of its `--runs`), and
+    /// `verify --statement`, which checks the proof only and so takes none of
+    /// the chain or profile flags.
+    #[test]
+    fn the_cluster_roles_take_their_arguments() {
+        let ok = |args: &[&str]| Cli::command().try_get_matches_from(args).is_ok();
+        let prove = ["cli", "prove", "guest.elf", "-o", "block.proof"];
+        assert!(ok(
+            &[&prove[..], &["--topology", "t", "--runs", "2"]].concat()
+        ));
+        assert!(ok(&[
+            &prove[..],
+            &["--topology", "t", "--compression", "2", "--input", "in"]
+        ]
+        .concat()));
+        assert!(
+            !ok(&[&prove[..], &["--runs", "2"]].concat()),
+            "--runs needs --topology"
+        );
+        for flag in ["--time", "--digest"] {
+            assert!(
+                !ok(&[&prove[..], &["--topology", "t", flag]].concat()),
+                "{flag}"
+            );
+        }
+        assert!(!ok(
+            &[&prove[..], &["--topology", "t", "--runs", "0"]].concat()
+        ));
+        for runs in [&[][..], &["--runs", "2"], &["--attempts", "2"]] {
+            assert!(ok(&[&["cli", "worker", "t", "0"][..], runs].concat()));
+        }
+        for bad in [
+            &["cli", "worker", "t"][..],
+            &["cli", "worker", "t", "x"],
+            &["cli", "worker", "t", "0", "--runs", "0"],
+        ] {
+            assert!(!ok(bad), "{bad:?}");
+        }
+        let verify = ["cli", "verify", "block.proof", "guest.elf", "--statement"];
+        assert!(ok(&[&verify[..], &["-"]].concat()));
+        assert!(ok(&[&verify[..], &["statement.bin"]].concat()));
+        let hash = "11".repeat(32);
+        assert!(ok(&[
+            "cli",
+            "verify",
+            "block.proof",
+            "guest.elf",
+            "--chain-config-hash",
+            &hash
+        ]));
+        for extra in [
+            &["--time"][..],
+            &["--compression", "2"],
+            &["--chain-config-hash", &hash],
+        ] {
+            assert!(!ok(&[&verify[..], &["-"], extra].concat()), "{extra:?}");
         }
     }
 

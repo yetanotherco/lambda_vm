@@ -237,7 +237,7 @@ impl TailWords {
 }
 /// How long a repeated worker waits for the coordinator's next attempt unless
 /// the topology says otherwise (`next-attempt-ms`). Between two attempts the
-/// `cluster prove` runner proves the join, publishes the file and checks it;
+/// `cli prove --topology` runner proves the join, publishes the file and checks it;
 /// after a refusal it also proves the block locally and checks that proof
 /// before it starts the next run. The check alone took 47 s on a median block
 /// and 90 s on a large one, so the worker's startup limit (5 s by default) is
@@ -269,7 +269,7 @@ struct Endpoint {
 /// handshake. Worker copies may replace every other token with `-`.
 /// The optional `deadlines-ms` line sets startup, commit and opening limits
 /// (defaults: 5 s, 30 s and 30 s). Set larger limits for larger workloads.
-/// A worker serving several attempts (`worker --attempts N`) waits startup
+/// A worker serving several attempts (`cli worker --runs N`) waits startup
 /// for the first and the optional `next-attempt-ms` limit (default 600 s)
 /// for each later one, from the end of the attempt before: long enough for
 /// the coordinator to prove the join and check its file in between (after a
@@ -286,7 +286,7 @@ struct Endpoint {
 /// Range builds hold their own witnesses through the commitment.
 /// Use a private network or a tunnel if the input needs confidentiality.
 ///
-/// The `cluster prove` runner publishes each file before checking it, so a
+/// The `cli prove --topology` runner publishes each file before checking it, so a
 /// published file may not have been checked yet. Consumers must compare the
 /// file's statement with the one they expect and verify the file themselves
 /// (`verify_cluster_block_levels_file` for a range file,

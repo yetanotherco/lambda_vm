@@ -188,10 +188,9 @@ at the group's point and compares the resulting digest with the one the final
 proof publishes. It then verifies the final proof and checks the statement's
 claim. An optional `--compression` requires the file to declare that level.
 
-The same verifier accepts tight range archives from the BLAKE3 cluster prover.
-The coordinator's `prove` and `reference` commands use the same compression
-flag, environment word and default. The range archive carries its canonical
-leaf map and each leaf's grouped evaluation points.
+The same verifier accepts tight range archives from `prove --topology`, which
+uses the same compression flag, environment word and default. The range archive
+carries its canonical leaf map and each leaf's grouped evaluation points.
 Unknown levels and older formats are refused before decoding the proof.
 `--time` prints one `VERIFY STEP:` line per step. The command exits 0 on success
 and 1 on failure.
@@ -199,6 +198,23 @@ and 1 on failure.
 The derivation runs before the proof is checked and its work grows with the block the statement states, so a
 large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
 file and the ELF are read.
+
+### Prove across machines
+
+```sh
+cli worker <TOPOLOGY> <ID> [--runs N]          # on each worker
+cli prove <PROGRAM.elf> --topology <TOPOLOGY> [--input <INPUT.bin>] --output <FILE>
+    [--runs N] [--compression 1|2|3|4]         # on the coordinator
+cli verify <FILE> <PROGRAM.elf> --statement <STATEMENT|->
+```
+
+The coordinator splits the block over the topology's TCP workers, publishes
+each run's file at `<FILE>`, then checks it. A refused file is recorded in
+`<FILE>.refused` and replaced with a checked local proof. `verify --statement`
+checks such a file against an archived statement (`-`: the one published with
+it). It checks the proof only, for any guest, and prints `CLUSTER VERIFY
+ACCEPTED` with the chain configuration the output states; it applies no chain
+configuration policy.
 
 ### Prove a WHIR base
 
