@@ -58,7 +58,8 @@ use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};
 use stark::trace::TraceTable;
 
 use crate::tables::bitwise::{BitwiseOperation, BitwiseOperationType};
-use crate::tables::keccak_rnd::KeccakRoundOperation;
+use crate::tables::keccak_rnd::{KeccakRndForm, KeccakRoundOperation};
+use crate::tables::trace_builder::emit_keccak_rnd_rounds;
 use crate::tables::types::BusId;
 use crate::tables::types::{
     FE, GoldilocksExtension, GoldilocksField, VmTable, dword_wl, zeroed_fe_vec,
@@ -303,214 +304,14 @@ pub fn round_operations(ops: &[KeccakAdapterOperation]) -> Vec<KeccakRoundOperat
         .collect()
 }
 
-/// BITWISE lookups the `KECCAK_RND` rows of `ops` send: exactly `24 * 1028` per
-/// permutation.
-///
-/// This is the per-round half of `trace_builder::collect_bitwise_from_keccak`,
-/// forked rather than called: the original also emits the 105 address-shaped
-/// lookups (1 `BYTE_ALU[AND]` alignment check, 4 `ARE_BYTES` on the address
-/// bytes, 100 `IS_HALF` on the lane pointers) that belong to the dropped core
-/// chip. Calling it with a synthetic address and subtracting would depend on
-/// those counts staying fixed; forking the loop keeps the coupling explicit.
-///
-/// The θ/ρ halfword shifts no longer emit HWSL lookups (120 sends/round removed:
-/// 20 in θ, 100 in ρ) — they are enforced by inline μ-gated linear identities on
-/// the round chip, matching main's `keccak_rnd::bus_interactions` /
-/// `KeccakRndConstraints` and `trace_builder::collect_bitwise_from_keccak`. Per
-/// round: 1148 − 120 = 1028.
-#[allow(clippy::needless_range_loop)]
+/// The full round chip's BITWISE lookups: 24 rounds of 1,028 lookups each.
+/// The adapter has no VM address or memory lookups.
 pub fn bitwise_ops_for(ops: &[KeccakAdapterOperation]) -> Vec<BitwiseOperation> {
-    use executor::vm::instruction::execution::{KECCAK_RC, KECCAK_RHO};
-
     let mut out = Vec::with_capacity(ops.len() * 24 * 1028);
-
     for op in ops {
-        let mut state = op.input;
-        for round in 0..24 {
-            // --- theta: Cxz chain BYTE_ALU[XOR] (160) ---
-            let mut cxz = [[[0u8; 8]; 4]; 5];
-            for x in 0..5 {
-                for b in 0..8 {
-                    let v0 = ((state[x] >> (b * 8)) & 0xFF) as u8;
-                    let v1 = ((state[x + 5] >> (b * 8)) & 0xFF) as u8;
-                    cxz[x][0][b] = v0 ^ v1;
-                    out.push(BitwiseOperation::byte_op(
-                        BitwiseOperationType::ByteAluXor,
-                        v0,
-                        v1,
-                    ));
-                }
-                for stage in 1..4usize {
-                    let y = stage + 1;
-                    for b in 0..8 {
-                        let prev = cxz[x][stage - 1][b];
-                        let sv = ((state[x + 5 * y] >> (b * 8)) & 0xFF) as u8;
-                        cxz[x][stage][b] = prev ^ sv;
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::ByteAluXor,
-                            prev,
-                            sv,
-                        ));
-                    }
-                }
-            }
-
-            // theta: ARE_BYTES on Cxz_left (20 pairs). The rotate-C-by-1 halfword
-            // shift no longer emits an HWSL lookup — it is enforced by an inline
-            // μ-gated linear identity on the round chip (matching main's
-            // `KeccakRndConstraints`; the HWSL sends were dropped from
-            // `keccak_rnd::bus_interactions`). Cxz_right is range-checked by
-            // IS_BIT polynomial constraints on the round chip (spec d75944ee).
-            let mut rotated_c = [[0u8; 8]; 5];
-            for x in 0..5 {
-                let c = cxz[x][3];
-                for hw in 0..4 {
-                    let halfword = (c[hw * 2] as u16) | ((c[hw * 2 + 1] as u16) << 8);
-                    let shifted = halfword << 1; // u16 wraps
-                    out.push(BitwiseOperation::byte_op(
-                        BitwiseOperationType::AreBytes,
-                        (shifted & 0xFF) as u8,
-                        ((shifted >> 8) & 0xFF) as u8,
-                    ));
-                }
-                let mut left_bytes = [0u8; 8];
-                let mut right_bits = [0u8; 4];
-                for hw in 0..4 {
-                    let halfword = (c[hw * 2] as u16) | ((c[hw * 2 + 1] as u16) << 8);
-                    let shifted = halfword << 1;
-                    left_bytes[hw * 2] = (shifted & 0xFF) as u8;
-                    left_bytes[hw * 2 + 1] = ((shifted >> 8) & 0xFF) as u8;
-                    right_bits[hw] = (halfword >> 15) as u8;
-                }
-                for b in 0usize..8 {
-                    let right_contribution = if b.is_multiple_of(2) {
-                        right_bits[(b / 2 + 3) % 4]
-                    } else {
-                        0
-                    };
-                    rotated_c[x][b] = left_bytes[b].wrapping_add(right_contribution);
-                }
-            }
-
-            // theta: Dxz BYTE_ALU[XOR] (40)
-            let mut d_bytes = [[0u8; 8]; 5];
-            for x in 0..5 {
-                for b in 0..8 {
-                    let a = cxz[(x + 4) % 5][3][b];
-                    let rb = rotated_c[(x + 1) % 5][b];
-                    d_bytes[x][b] = a ^ rb;
-                    out.push(BitwiseOperation::byte_op(
-                        BitwiseOperationType::ByteAluXor,
-                        a,
-                        rb,
-                    ));
-                }
-            }
-
-            // theta final: BYTE_ALU[XOR] (200)
-            let mut theta_lanes = [0u64; 25];
-            for x in 0..5 {
-                for y in 0..5 {
-                    let lane = state[x + 5 * y];
-                    let mut d_lane = 0u64;
-                    for b in 0..8 {
-                        d_lane |= (d_bytes[x][b] as u64) << (b * 8);
-                    }
-                    theta_lanes[x + 5 * y] = lane ^ d_lane;
-                    for b in 0..8 {
-                        let s = ((lane >> (b * 8)) & 0xFF) as u8;
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::ByteAluXor,
-                            s,
-                            d_bytes[x][b],
-                        ));
-                    }
-                }
-            }
-
-            // rho: ARE_BYTES (200 pairs). The ρ halfword shifts no longer emit
-            // HWSL lookups — enforced by inline μ-gated identities on the round
-            // chip (matching main's `KeccakRndConstraints`).
-            for x in 0..5 {
-                for y in 0..5 {
-                    let rho_offset = KECCAK_RHO[x][y] as usize;
-                    let rnc_val = (rho_offset % 16) as u8;
-                    let theta_lane = theta_lanes[x + 5 * y];
-                    for hw in 0..4 {
-                        let halfword = ((theta_lane >> (hw * 16)) & 0xFFFF) as u16;
-                        let (shifted, carry) = if rnc_val == 0 {
-                            (halfword, 0u16)
-                        } else {
-                            (halfword << rnc_val, halfword >> (16 - rnc_val))
-                        };
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::AreBytes,
-                            (shifted & 0xFF) as u8,
-                            (carry & 0xFF) as u8,
-                        ));
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::AreBytes,
-                            ((shifted >> 8) & 0xFF) as u8,
-                            ((carry >> 8) & 0xFF) as u8,
-                        ));
-                    }
-                }
-            }
-
-            // pi
-            let mut pi_lanes = [0u64; 25];
-            for x in 0..5 {
-                for y in 0..5 {
-                    let rotated = theta_lanes[x + 5 * y].rotate_left(KECCAK_RHO[x][y]);
-                    let dst_x = y;
-                    let dst_y = (2 * x + 3 * y) % 5;
-                    pi_lanes[dst_x + 5 * dst_y] = rotated;
-                }
-            }
-
-            // chi: BYTE_ALU[AND] (200) + BYTE_ALU[XOR] (200)
-            let mut chi_lanes = [0u64; 25];
-            for x in 0..5 {
-                for y in 0..5 {
-                    let not_next = !pi_lanes[(x + 1) % 5 + 5 * y];
-                    let next2 = pi_lanes[(x + 2) % 5 + 5 * y];
-                    let and_val = not_next & next2;
-                    chi_lanes[x + 5 * y] = pi_lanes[x + 5 * y] ^ and_val;
-                    for b in 0..8 {
-                        let not_byte = ((not_next >> (b * 8)) & 0xFF) as u8;
-                        let n2_byte = ((next2 >> (b * 8)) & 0xFF) as u8;
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::ByteAluAnd,
-                            not_byte,
-                            n2_byte,
-                        ));
-                        let pi_byte = ((pi_lanes[x + 5 * y] >> (b * 8)) & 0xFF) as u8;
-                        let and_byte = ((and_val >> (b * 8)) & 0xFF) as u8;
-                        out.push(BitwiseOperation::byte_op(
-                            BitwiseOperationType::ByteAluXor,
-                            pi_byte,
-                            and_byte,
-                        ));
-                    }
-                }
-            }
-
-            // iota: BYTE_ALU[XOR] (8)
-            let rc_val = KECCAK_RC[round];
-            for b in 0..8 {
-                let chi_byte = ((chi_lanes[0] >> (b * 8)) & 0xFF) as u8;
-                let rc_byte = ((rc_val >> (b * 8)) & 0xFF) as u8;
-                out.push(BitwiseOperation::byte_op(
-                    BitwiseOperationType::ByteAluXor,
-                    chi_byte,
-                    rc_byte,
-                ));
-            }
-
-            chi_lanes[0] ^= rc_val;
-            state = chi_lanes;
-        }
+        emit_keccak_rnd_rounds(&op.input, KeccakRndForm::Full, 0..24, &mut |lookup| {
+            out.push(lookup);
+        });
     }
-
     out
 }
