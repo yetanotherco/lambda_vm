@@ -890,6 +890,11 @@ CLUSTER_CALL_TESTS := calls_on_both_sides_of_the_cut_match_the_reference \
 	calls_in_the_workers_range_alone_match_the_reference \
 	calls_in_the_coordinators_range_alone_match_the_reference \
 	calls_in_both_workers_ranges_and_none_in_the_coordinators_match_the_reference
+# The cluster tests run up to six prover processes at once on one host. Each
+# would lock its own default page-locked pool (30 GiB from 112 GiB of RAM up),
+# which together outgrow the host: unless the pool is set already, every
+# process of a TCP case locks this many GiB instead.
+CLUSTER_PROCESS_POOL_GIB := 8
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
@@ -908,6 +913,7 @@ test-cluster-cuda: compile-programs-asm
 	test -x "$$binary" && test -x "$$runner" || { cat "$$output"; exit 1; }; \
 	run_tests() ( \
 	    label=$$1; harness=$$2; shift 2; \
+	    export LAMBDA_VM_PINNED_POOL_GIB="$${LAMBDA_VM_PINNED_POOL_GIB:-$(CLUSTER_PROCESS_POOL_GIB)}"; \
 	    while [ "$$1" != -- ]; do export "$$1"; shift; done; shift; \
 	    printf "CLUSTER CUDA RUN %s %s\n" "$$label" "$$*"; \
 	    $(GPU_TEST_TIMEOUT) "$$harness" --ignored --exact --test-threads=1 "$$@" \
@@ -922,7 +928,7 @@ test-cluster-cuda: compile-programs-asm
 	test "$$(grep -c '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) .*\.\.\. ok$$' "$$output")" = 2; \
 	grep -q '^test .* - $(CLUSTER_DOC_TESTS) (line [0-9]*) - compile fail \.\.\. ok$$' "$$output"; \
 	sed -n 's/^test \(.*\) \.\.\. ok$$/PASS doctest \1/p' "$$output" > "$$summary"; \
-	$(GPU_TEST_TIMEOUT) prover/tests/cluster_stage5a_ranges.sh "$$binary"; \
+	CLUSTER_PROCESS_POOL_GIB=$(CLUSTER_PROCESS_POOL_GIB) $(GPU_TEST_TIMEOUT) prover/tests/cluster_stage5a_ranges.sh "$$binary"; \
 	printf "PASS archives prover/tests/cluster_stage5a_ranges.sh\n" >> "$$summary"; \
 	for test in $(addprefix lfm::cluster_levels::tests::tcp::,$(CLUSTER_TCP_TESTS)); do \
 	    run_tests default "$$binary" -- "$$test"; \

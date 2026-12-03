@@ -13,6 +13,12 @@ unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS LAMBDA_VM_CARDS LAMBDA_VM_CARD
 unset LAMBDA_VM_TEST_CLUSTER_TOPOLOGY LAMBDA_VM_TEST_CLUSTER_ETHREX_ELF
 unset LAMBDA_VM_TEST_CLUSTER_BASE_ONLY LAMBDA_VM_TEST_CLUSTER_BOUNDARY_WORDS
 unset LAMBDA_VM_TWO_CARD_SPLIT LAMBDA_VM_TWO_CARD_LEVELS LAMBDA_VM_TWO_CARD_OPENINGS
+# The TCP cases run up to four prover processes at once on this host. Each
+# would lock its own default page-locked pool (30 GiB from 112 GiB of RAM up),
+# which together outgrow the host: unless the pool is set already, each of
+# those processes locks this many GiB instead (the one-process cases keep the
+# default).
+process_pool_gib=${LAMBDA_VM_PINNED_POOL_GIB:-${CLUSTER_PROCESS_POOL_GIB:-8}}
 coordinator=lfm::levels_tests::cluster_stage2_test_commit_4
 worker=lfm::levels_tests::cluster_stage4_worker
 parts=(base level-1 level-2 shipped)
@@ -87,13 +93,15 @@ tcp() {
         if ((id == faulty_worker)); then injected=$fault; fi
         env RAYON_NUM_THREADS=2 LAMBDA_VM_CARDS=0 \
             LAMBDA_VM_FIXED_TRACE_HASH="$seed" LAMBDA_VM_VRAM_BUDGET_MB="${WORKER_VRAM_MB:-4096}" \
+            LAMBDA_VM_PINNED_POOL_GIB="$process_pool_gib" \
             LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/worker-$id.conf" \
             LAMBDA_VM_TEST_CLUSTER_WORKER="$id" LAMBDA_VM_CLUSTER_TEST_FAULT="$injected" \
             timeout 40s "$binary" "$worker" --exact --ignored --nocapture --test-threads=1 \
             > "$logs/$name/worker-$id.log" 2>&1 &
         pids+=("$!")
     done
-    if run "$name" LAMBDA_VM_FIXED_TRACE_HASH="$seed" LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/topology"; then
+    if run "$name" LAMBDA_VM_FIXED_TRACE_HASH="$seed" LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/topology" \
+        LAMBDA_VM_PINNED_POOL_GIB="$process_pool_gib"; then
         [[ -z $fault ]] || return 1
         for pid in "${pids[@]}"; do
             if ! wait "$pid"; then
@@ -131,14 +139,15 @@ killed_worker_falls_back() {
     local name=killed-worker i coordinator_pid worker_pid
     mkdir -p "$logs/$name"
     topology "$logs/$name" 1 local
-    env RAYON_NUM_THREADS=2 LAMBDA_VM_CARDS=0 \
+    env RAYON_NUM_THREADS=2 LAMBDA_VM_CARDS=0 LAMBDA_VM_PINNED_POOL_GIB="$process_pool_gib" \
         LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/worker-0.conf" \
         LAMBDA_VM_TEST_CLUSTER_WORKER=0 LAMBDA_VM_CLUSTER_TEST_FAULT=range-build \
         timeout 40s "$binary" "$worker" --exact --ignored --nocapture --test-threads=1 \
         > "$logs/$name/worker-0.log" 2>&1 &
     worker_pid=$!
     pids+=("$worker_pid")
-    run "$name" LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/topology" &
+    run "$name" LAMBDA_VM_TEST_CLUSTER_TOPOLOGY="$logs/$name/topology" \
+        LAMBDA_VM_PINNED_POOL_GIB="$process_pool_gib" &
     coordinator_pid=$!
     for ((i=0; i<300; i++)); do
         if grep -q 'CLUSTER TEST READY range-build' "$logs/$name/worker-0.log"; then
