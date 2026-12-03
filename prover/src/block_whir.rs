@@ -8688,6 +8688,94 @@ impl PackPlan {
     }
 }
 
+/// Pack counted shapes without creating trace columns or commitments.
+pub(crate) fn estimate_groups(
+    format: &BlockFormat,
+    opts: &ProofOptions,
+    tables: &mut Vec<crate::tables::trace_builder::estimate::TableShape>,
+    streamed: Vec<(StreamTable, usize)>,
+) -> Result<usize, Error> {
+    use crate::tables::{local_bytes, trace_builder::estimate::TableShape};
+    use stark::traits::AIR;
+
+    let shapes: Vec<_> = tables
+        .iter()
+        .map(|t| (t.main, t.padded_rows.trailing_zeros() as usize))
+        .collect();
+    let stack = format.chain_config(&shapes).format.stack;
+    let mut plan = PackPlan::new(
+        stack,
+        format.group_polys,
+        format.max_groups,
+        format.local_lookups(),
+        true,
+    );
+    let indices: std::collections::HashMap<_, _> = tables
+        .iter()
+        .enumerate()
+        .map(|(i, table)| (table.name.clone(), i))
+        .collect();
+    let mut placed = vec![false; shapes.len()];
+    for (table, chunk) in streamed {
+        let name = stream_name(table, chunk);
+        let i = *indices
+            .get(name.as_str())
+            .ok_or_else(|| Error::Prover(format!("missing streamed table {name}")))?;
+        plan.place(
+            Key::Streamed(table, chunk),
+            shapes[i],
+            format.local_lookups() && table == StreamTable::KeccakRnd,
+        )?;
+        placed[i] = true;
+    }
+    let is_keccak_rnd = |i: usize| tables[i].name.starts_with("KECCAK_RND[");
+    let is_page = |i: usize| tables[i].name.starts_with("PAGE");
+    let rest = 0..shapes.len();
+    for i in rest
+        .clone()
+        .filter(|&i| is_keccak_rnd(i))
+        .chain(rest.clone().filter(|&i| is_page(i)))
+        .chain(rest.filter(|&i| !is_keccak_rnd(i) && !is_page(i)))
+        .filter(|&i| !placed[i] && tables[i].name != "BITWISE")
+        .chain(indices.get("BITWISE").copied())
+    {
+        plan.place(
+            Key::Air(i),
+            shapes[i],
+            format.local_lookups() && is_keccak_rnd(i),
+        )?;
+    }
+    let keys = plan.finish()?;
+    let base = tables.len();
+    let local_count = keys
+        .iter()
+        .flatten()
+        .filter(|key| matches!(key, Key::Local(_)))
+        .count();
+    let groups = group_indices(keys, &indices, base)?;
+    let air = crate::test_utils::create_local_bytes_air(opts);
+    let (main, aux) = air.trace_layout();
+    for i in 0..local_count {
+        tables.push(TableShape {
+            name: format!("LOCAL_BYTES[{i}]"),
+            rows: local_bytes::NUM_ROWS,
+            padded_rows: local_bytes::NUM_ROWS,
+            chunk_rows: local_bytes::NUM_ROWS,
+            main,
+            aux,
+            lookups: air.bus_interactions().len(),
+            constraints: air.context().num_transition_constraints,
+            group: 0,
+        });
+    }
+    for (group, indices) in groups.iter().enumerate() {
+        for &i in indices {
+            tables[i as usize].group = group;
+        }
+    }
+    Ok(groups.len())
+}
+
 /// Each group's tables as indices into the block's tables: a streamed
 /// chunk's AIR by its name in `names`, a rest table's AIR index, the `j`-th
 /// LOCAL_BYTES at `base + j` ([`prove_streamed`]'s final layout does the same).

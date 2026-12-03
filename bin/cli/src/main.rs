@@ -249,8 +249,25 @@ struct Cli {
     command: Commands,
 }
 
+mod estimate;
+
 #[derive(Subcommand)]
 enum Commands {
+    /// Estimate proving cost from a guest run
+    Estimate {
+        /// ELF to run
+        #[arg(value_hint = ValueHint::FilePath)]
+        elf: PathBuf,
+        /// Private input for ELF
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        input: Option<PathBuf>,
+        /// Second ELF to run for comparison
+        #[arg(long, value_hint = ValueHint::FilePath)]
+        compare: Option<PathBuf>,
+        /// Private input for the second ELF
+        #[arg(long, requires = "compare", value_hint = ValueHint::FilePath)]
+        input2: Option<PathBuf>,
+    },
     /// Execute an ELF program without generating a proof
     Execute {
         /// Path to the ELF file
@@ -720,6 +737,18 @@ fn main() -> ExitCode {
     }
 
     match cli.command {
+        Commands::Estimate {
+            elf,
+            input,
+            compare,
+            input2,
+        } => match estimate::run(&elf, input.as_ref(), compare.as_ref(), input2.as_ref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Execute {
             elf,
             private_input,

@@ -43,6 +43,45 @@ cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--
 | `--flamegraph <FILE>` | Generate folded-stack flamegraph output. See [Guest Program Flamegraphs](#guest-program-flamegraphs). |
 | `--cycles` | Count instructions during execution and print the dynamic instruction count. Also reports `Keccak calls` / `Ecsm calls` / `Dma calls` (accelerator syscall invocations), plus `Dma bytes` copied and the `Dma rows` those copies add to the trace before its power-of-two padding. One guest `memcpy` is chunked into several DMA ecalls, so the byte and row lines, not the call count, are what the copies cost. The lines cover `memcpy`, `memmove` and `memset`, which share one ecall path and one table; the commit byte loop lives in that same table but is not tallied here. Combined with `--flamegraph`, the accelerator lines are omitted (the flamegraph path exposes no per-log data). |
 
+### Estimate proving cost
+
+Use a release build of the CLI. Estimation runs the guest and counts rows for the default single-card `prove-block` pipeline. It works with the CPU-only CLI and creates no proof.
+
+```sh
+cli estimate before.elf --input block.bin
+cli estimate before.elf --input block.bin --compare after.elf --input2 block.bin
+```
+
+The score is estimated proving seconds on the reference RTX 5090 and Ryzen 9
+9950X. Lower is better. In comparison mode, a total of `0.90x` means the
+second run is estimated to cost 10% less. The per-part ratios show where the
+work changed. The score models padded main cells and lookup work, with a
+fixed term for the final recursion tail. The first recursion level overlaps
+the base proof and its work grows with the base shape. Across the 12 recorded
+production blocks, leave-one-out estimates had 6.6% mean absolute error,
+31.0% maximum error and Spearman rank correlation of 0.986. Small differences
+are best checked against a proof timing. The largest miss was a pairing and
+KZG-heavy workload with unusually high host execution cost for its trace size.
+
+The table view shows real rows, padded rows, rows of headroom before the
+height grows, the AIR widths and lookup counts, and the commitment group.
+A dash means the table is fixed-size or at its chunk cap. A full cut may still have empty rows, and
+filling those rows can avoid adding another table. Deduplication happens
+before padding, so a change in operands can affect rows even when cycles stay
+the same. The Aux column is the AIR's legacy LogUp width. The default WHIR
+pipeline instead argues lookups with GKR.
+
+The instruction equivalents are marginal estimates before padding, grouping
+and fixed tables. Use them to compare, for example, the cost of an additional
+SHA-256 compression with extra guest instructions. One compression costs about
+160 plain RISC-V instructions. Keccak-256 of 136 aligned bytes costs about
+1,950 instructions, including the padding block. A typical successful
+ECRECOVER costs about 8,400. Aligned 64-bit and 32-bit loads cost about 1.2 and
+1.6 instructions respectively, including their CPU row. The estimator counts
+the actual ECRECOVER helper rows for each execution. The score can move in
+steps at padding or grouping boundaries, and GPU overlap can differ between
+runs.
+
 ### Prove
 
 Generate a STARK proof for a RISC-V ELF program execution.
