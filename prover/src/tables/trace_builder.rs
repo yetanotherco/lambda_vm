@@ -986,6 +986,8 @@ mod table_count_tests {
 #[cfg(test)]
 mod cut_padding_tests;
 mod delta;
+#[cfg(feature = "parallel")]
+pub mod estimate;
 mod finish;
 pub mod finish_early;
 #[cfg(test)]
@@ -2603,7 +2605,7 @@ fn collect_ops_from_cpu_into(
     out: &mut WalkOutputs,
     lookups: bool,
 ) -> Result<(), Error> {
-    walk_cpu_ops::<true>(
+    walk_cpu_ops::<true, false>(
         cpu_ops,
         decode,
         memory_state,
@@ -2634,7 +2636,7 @@ fn collect_window_ops_into(
     defer_ecrec: ecrec::EcrecDefer<'_>,
     slot_counts: Option<&mut bitwise::BitwiseHistogram>,
 ) -> Result<(), Error> {
-    walk_cpu_ops::<true>(
+    walk_cpu_ops::<true, false>(
         cpu_ops,
         decode,
         memory_state,
@@ -2659,7 +2661,7 @@ fn collect_streamed_ops_from_cpu_into(
     register_state: &mut RegisterState,
     out: &mut WalkOutputs,
 ) -> Result<(), Error> {
-    walk_cpu_ops::<false>(
+    walk_cpu_ops::<false, false>(
         cpu_ops,
         decode,
         memory_state,
@@ -2676,7 +2678,7 @@ fn collect_streamed_ops_from_cpu_into(
 /// The state advances the same either way. With `slot_counts` the in-row
 /// register slots' lookups are counted there, not listed.
 #[allow(clippy::too_many_arguments)]
-fn walk_cpu_ops<const REST: bool>(
+fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
     cpu_ops: &[CpuOperation],
     decode: &DecodeTable,
     memory_state: &mut MemoryState,
@@ -2853,6 +2855,9 @@ fn walk_cpu_ops<const REST: bool>(
             let side = if op.decode.fields.word_instr {
                 collect_register_ops_from_cpu(op, register_state, memw);
                 super::cpu::CpuSide::default()
+            } else if SHAPES_ONLY {
+                collect_register_ops_in_row(op, register_state, memw, &mut IgnoreLookups);
+                super::cpu::CpuSide::default()
             } else {
                 match slot_counts.as_deref_mut() {
                     Some(histogram) => {
@@ -2861,7 +2866,9 @@ fn walk_cpu_ops<const REST: bool>(
                     None => collect_register_ops_in_row(op, register_state, memw, bitwise_ops),
                 }
             };
-            cpu_side.push(side);
+            if !SHAPES_ONLY {
+                cpu_side.push(side);
+            }
         } else {
             collect_register_ops_from_cpu(op, register_state, memw);
         }
@@ -4740,6 +4747,12 @@ pub(crate) fn in_row_prev(slot_ts: u64, old_ts: u64) -> u64 {
 /// (a sum, so the counts are the list's counted).
 trait LookupSink {
     fn take(&mut self, op: BitwiseOperation);
+}
+
+struct IgnoreLookups;
+
+impl LookupSink for IgnoreLookups {
+    fn take(&mut self, _: BitwiseOperation) {}
 }
 
 impl LookupSink for Vec<BitwiseOperation> {
