@@ -14,7 +14,12 @@ use std::process::Command;
 
 #[test]
 fn the_cluster_binary_runs_the_clis_allocator_posture() {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cluster"));
+    // Run from a nextest archive on another machine, the compile-time path
+    // names the build machine's target directory; nextest sets the binary's
+    // path inside the extracted archive at run time.
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_cluster")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_cluster").into());
+    let mut command = Command::new(binary);
     command
         .env_remove("_RJEM_MALLOC_CONF")
         .env_remove("MALLOC_CONF");
