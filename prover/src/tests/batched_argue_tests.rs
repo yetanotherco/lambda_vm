@@ -7,10 +7,7 @@
 //! cargo test --release -p lambda-vm-prover --lib tests::batched_argue_tests -- --ignored --nocapture
 //! ```
 //!
-//! The per-table path's entry points are followed step for step
-//! (`multilinear_prove::prove_with_options_and_inputs` /
-//! `verify_with_options`), with the argue swapped for the batched one: the
-//! statement, the commitment and the openings are today's.
+//! This harness exercises the batched argument on real VM traces.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;

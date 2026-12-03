@@ -2784,9 +2784,7 @@ pub const BLOCK_LAYOUT_AHEAD: usize = 8;
 
 /// A block proved in one proof.
 ///
-/// The statement is [`crate::multilinear_prove::MultilinearVmProof`]'s; the
-/// proof is read under the block's forked schedule, and only by
-/// [`verify_block_whir`].
+/// The verifier reads the proof under the block's forked schedule.
 ///
 /// `L` is what the proof carries for local lookups ([`LocalPart`]): nothing
 /// (`()`, today's format and type, archived byte for byte as before it), or

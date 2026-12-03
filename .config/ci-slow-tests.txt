@@ -473,7 +473,6 @@ lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verif
 lambda-vm-prover tests::fused_memory_block_tests::a_fused_block_proves_and_verifies::test_keccak_multi  # Pass 3: CPU 58.892 s, N12 CUDA 0.705 s
 lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_is_the_bytes_before_the_fused_pair_then_the_pair  # Pass 3: CPU 63.899 s, N12 CUDA 0.454 s
 lambda-vm-prover tests::fused_memory_block_tests::a_split_proof_stating_fused_tables_is_refused  # Pass 3: CPU 55.111 s, N12 CUDA 0.582 s
-lambda-vm-prover tests::multilinear_prove_tests::a_program_proves_and_verifies  # Pass 3: CPU 42.905 s, N12 CUDA 0.510 s
 lambda-vm-prover tests::prove_elfs_tests::test_crafted_zero_count_proof_must_not_verify  # Pass 3: CPU 53.366 s, N12 CUDA 0.455 s
 lambda-vm-prover tests::prove_elfs_tests::test_epoch_memory_bus_with_l2g_bookend  # Pass 3: CPU 54.486 s, N12 CUDA 0.574 s
 lambda-vm-prover tests::prove_elfs_tests::test_prove_dma_memset_cases_rust_guest  # Pass 3: CPU 42.418 s, N12 CUDA 0.968 s

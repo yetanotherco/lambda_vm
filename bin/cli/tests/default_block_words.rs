@@ -86,3 +86,15 @@ fn the_default_block_commands_run_the_posture() {
         );
     }
 }
+
+#[test]
+fn the_generic_commands_refuse_whir() {
+    for args in [
+        ["prove", "missing", "-o", "proof", "--whir"].as_slice(),
+        ["verify", "proof", "missing", "--whir"].as_slice(),
+    ] {
+        let (ok, stderr) = run(args, &[]);
+        assert!(!ok);
+        assert!(stderr.contains("--whir was removed"), "{stderr}");
+    }
+}

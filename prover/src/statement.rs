@@ -361,13 +361,12 @@ pub(crate) fn absorb_table_counts(
     counts.len() * size_of::<u64>()
 }
 
-/// Domain tag for the multilinear path. A WHIR proof and a FRI proof must
-/// never share a transcript prefix. V3: the count list gained `is_wh`.
+/// Domain tag for the standalone WHIR transcript fixture.
+#[cfg(test)]
 pub(crate) const MULTILINEAR_TAG: &[u8] = b"LAMBDAVM_MULTILINEAR_STATEMENT_V3";
 
-/// The block prover's statement tag (`crate::block_whir`): the monolithic
-/// multilinear statement, proved in groups on forks of one transcript. Distinct
-/// from [`MULTILINEAR_TAG`] so a block proof is never read as a monolithic one.
+/// The block prover's statement tag (`crate::block_whir`). The block
+/// statement is proved in groups on forks of one transcript.
 /// V2: the count list gained `is_wh`. V3: under the word memory format the
 /// statement states its call tables after the word counts
 /// (`crate::call_tables`); the tag moves under every memory format, so no

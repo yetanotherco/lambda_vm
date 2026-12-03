@@ -8,10 +8,8 @@
 //! `batch::prove` over the rules `multilinear_table::prove` builds —
 //! `IrShape::program` for the constraint, `logup::claim_statements` for the
 //! bus. The laptop runs the reference on random columns, with the grid's
-//! corners computed: random columns break every AIR. The corner skip needs a
-//! trace that satisfies its AIR, and getting one means proving a program, so
-//! that half is `#[ignore]`d and the box runs it
-//! ([`the_stage1_reference_on_real_traces`]).
+//! corners computed. The card cases also exercise the corner skip on tables
+//! without constraint roots.
 //!
 //! ```text
 //! cargo test -p lambda-vm-prover --lib tests::argue_stage1_tests
@@ -25,9 +23,7 @@ use multilinear::batch::{self, Rule};
 use multilinear::claim_reduce;
 use multilinear::constraint_argument::FactorKind;
 use multilinear::eq::eq_mle;
-use multilinear::fused::{
-    self, Constraints, Counters, Mix, Options, Proved, Shape, Statement, Variant,
-};
+use multilinear::fused::{self, Constraints, Counters, Options, Proved, Shape, Statement, Variant};
 use multilinear::logup::{self, Interaction};
 use multilinear::mle::Mle;
 use multilinear::sumcheck::SumcheckProof;
@@ -197,6 +193,7 @@ impl Table {
         Session {
             table: self,
             factors: self.factors_from(&columns),
+            #[cfg(feature = "cuda")]
             columns,
             r,
             claim_point,
@@ -207,6 +204,7 @@ impl Table {
 /// One table's batch over one set of columns and points.
 struct Session<'t> {
     table: &'t Table,
+    #[cfg(feature = "cuda")]
     columns: Vec<Mle<Gl>>,
     factors: Vec<Mle<Gl>>,
     r: Vec<EE>,
@@ -601,168 +599,6 @@ fn the_corner_skip_parts_on_random_columns_of_the_q1_tables() {
             "{label}"
         );
     }
-}
-
-// ── the real-trace half (box) ────────────────────────────────────────────────
-
-/// ★ (b) + (c), on traces that satisfy their AIRs: KECCAK_RND and CPU captured
-/// from a WHIR proof of `test_keccak` (`multilinear_table::argue_capture`).
-///
-/// Each captured table, from a fresh transcript at its own GKR claim and
-/// zerocheck point: today's claims `(0, p̃, q̃)` are the batch's true sums (the
-/// trace satisfies its AIR and the GKR claim is the input layer's); every
-/// variant sends today's messages, the corners skipped and then checked. Then
-/// the controls: a cell the constraints read flipped — the corner check names
-/// its row and the corner skip parts from today by round 1; and a wrong bus
-/// coefficient, parting at round 0.
-///
-/// A proving test, so not on the laptop:
-///
-/// ```text
-/// cargo test --release -p lambda-vm-prover --lib \
-///     tests::argue_stage1_tests::the_stage1_reference_on_real_traces -- --ignored --exact --nocapture
-/// ```
-#[test]
-#[ignore = "proves a program to capture real traces: a box run"]
-fn the_stage1_reference_on_real_traces() {
-    use crate::tables::MaxRowsConfig;
-    use stark::multilinear_table::argue_capture::{self, Captured};
-    use stark::proof::options::ProofOptions;
-
-    let options = ProofOptions::default_test_options();
-    let vm = vm_airs();
-    let named: Vec<(DynAir<'_>, String)> = every_air(&vm)
-        .into_iter()
-        .filter(|(_, label)| THE_Q1_TABLES.contains(&label.as_str()))
-        .collect();
-    let width = |air: DynAir<'_>| {
-        TableLayout::<Gl, Ext3>::new(
-            air.constraint_program(),
-            air.constraints_meta(),
-            air.bus_interactions(),
-            air.trace_layout().0,
-            4,
-            Uniforms::default(),
-        )
-        .unwrap()
-        .num_columns()
-    };
-    let widths: Vec<usize> = named.iter().map(|(air, _)| width(*air)).collect();
-    argue_capture::arm(&widths);
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak");
-    crate::multilinear_prove::prove_with_options(&elf, &options, &MaxRowsConfig::default())
-        .expect("test_keccak proves");
-    argue_capture::arm(&[]);
-
-    let mut seen: Vec<String> = Vec::new();
-    for captured in argue_capture::take() {
-        let captured = captured
-            .downcast::<Captured<Gl, Ext3>>()
-            .expect("a Goldilocks table");
-        let num_vars = captured.columns[0].num_vars();
-        // Which of the Q1 tables: the same layout, the same constraint DAG.
-        let dag = Mix::of(&captured.shape.steps_as_ops());
-        let Some((_, label)) = named.iter().find(|(air, label)| {
-            let mut rng = Rng::new(1);
-            let candidate = Table::from_air(*air, label, num_vars, &mut rng);
-            candidate.kinds == captured.kinds
-                && candidate.num_columns == captured.columns.len()
-                && candidate.interactions.len() == captured.interactions.len()
-                && Mix::of(&candidate.shape.steps_as_ops()) == dag
-        }) else {
-            continue;
-        };
-        let table = Table::new(
-            label,
-            captured.shape.clone(),
-            captured.kinds.clone(),
-            captured.columns.len(),
-            captured.interactions.clone(),
-            &captured.beta,
-        );
-        let session = Session {
-            table: &table,
-            factors: table.factors_from(&captured.columns),
-            columns: captured.columns.clone(),
-            r: captured.r.clone(),
-            claim_point: captured.claim.point.clone(),
-        };
-        let claims = [EE::zero(), captured.claim.p, captured.claim.q];
-        assert_eq!(
-            session.true_claims(),
-            claims,
-            "{label} 2^{num_vars}: the captured claims are the batch's sums"
-        );
-        let mut every = on_random_columns();
-        every.push(skipped());
-        every.push(checked());
-        for options in every {
-            assert_eq!(
-                session.parts_at(&claims, options),
-                None,
-                "{label} 2^{num_vars}: {options:?}"
-            );
-        }
-
-        // ⛔ A flipped cell of a column the constraints read: the first that
-        // breaks the AIR, which the corner check refuses.
-        let mut flipped = None;
-        'cells: for &slot in &table.constraints.reads() {
-            let FactorKind::Committed(source) = table.kinds[slot] else {
-                continue;
-            };
-            for row in [0usize, 1, 5, (1 << num_vars) / 2 + 3] {
-                let mut columns = session.columns.clone();
-                let mut values = columns[source.column].evals().to_vec();
-                let row = row % values.len();
-                values[row] += FB::one();
-                columns[source.column] = Mle::new(values).unwrap();
-                let broken = Session {
-                    table: &table,
-                    factors: table.factors_from(&columns),
-                    columns,
-                    r: session.r.clone(),
-                    claim_point: session.claim_point.clone(),
-                };
-                if let Err(multilinear::Error::ConstraintViolated { row: at }) =
-                    broken.fused(&claims, checked()).0
-                {
-                    flipped = Some((broken, source.column, at));
-                    break 'cells;
-                }
-            }
-        }
-        let (broken, column, at) =
-            flipped.unwrap_or_else(|| panic!("{label}: no flipped cell broke the AIR"));
-        let mut claims_broken = broken.true_claims();
-        claims_broken[0] = EE::zero();
-        let parted = broken.parts_at(&claims_broken, skipped());
-        assert!(
-            matches!(parted, Some(0) | Some(1)),
-            "{label}: a flipped cell of column {column} (the check refused row {at}) parted at {parted:?}"
-        );
-        eprintln!(
-            "argue stage 1: {label} 2^{num_vars}: {} variants send today's messages; a flipped cell of \
-             column {column} refused at row {at}, parted at round {}; a wrong bus coefficient parted at round 0",
-            on_random_columns().len() + 2,
-            parted.unwrap_or(usize::MAX)
-        );
-
-        // ⛔ A wrong bus coefficient.
-        let faulty = Options {
-            bus_fault: Some(0),
-            ..skipped()
-        };
-        assert_eq!(session.parts_at(&claims, faulty), Some(0), "{label}");
-        seen.push(label.clone());
-    }
-    seen.sort();
-    seen.dedup();
-    assert_eq!(
-        seen,
-        ["CPU", "KECCAK_RND"],
-        "every one of the Q1 tables captured"
-    );
 }
 
 // ── Q1b: the card (`multilinear::gpu_fused`) ─────────────────────────────────
@@ -1290,47 +1126,6 @@ fn the_fused_rounds_skip_the_corners_of_every_table_without_roots() {
     eprintln!(
         "argue Q1b: {runs} tables without roots sent today's messages with the corners skipped"
     );
-}
-
-/// ★ A proof made with the fused rounds verifies: `test_keccak` under the
-/// production switches of the B arm (fused, integer nodes, no cross-check),
-/// then with the cross-check, each proved and verified
-/// (`multilinear_prove::verify_with_options`), each taking the card's fused
-/// rounds on the tables tall enough (n ≥ 7) — among them tables without roots.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "flips process-global argue switches and proves a program: run alone, --ignored --test-threads=1"]
-fn a_proof_made_with_the_fused_rounds_verifies() {
-    use crate::tables::MaxRowsConfig;
-    use multilinear::gpu_fused::*;
-    use stark::proof::options::ProofOptions;
-    let options = ProofOptions::default_test_options();
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak");
-    for xcheck in [false, true] {
-        let _switches = CardSwitches::set(FusedFaults::default(), xcheck);
-        math_cuda::sumcheck::force_int_nodes(Some(true));
-        let (sessions, checks) = (fused_sessions(), fused_xchecks());
-        let proof =
-            crate::multilinear_prove::prove_with_options(&elf, &options, &MaxRowsConfig::default())
-                .unwrap_or_else(|e| panic!("xcheck {xcheck}: test_keccak proves: {e:?}"));
-        let fused = fused_sessions() - sessions;
-        assert!(fused > 0, "xcheck {xcheck}: the fused rounds ran");
-        if xcheck {
-            assert_eq!(
-                fused_xchecks() - checks,
-                fused,
-                "every fused table confirmed"
-            );
-        }
-        assert!(
-            crate::multilinear_prove::verify_with_options(&proof, &elf, &options)
-                .unwrap_or_else(|e| panic!("xcheck {xcheck}: verify: {e:?}")),
-            "xcheck {xcheck}: the proof verifies"
-        );
-        eprintln!(
-            "argue Q1b: test_keccak proved with {fused} fused tables (xcheck {xcheck}) and verified"
-        );
-    }
 }
 
 /// ★ S1-1 on today's kernel (`sumcheck::int_nodes`): the device rounds

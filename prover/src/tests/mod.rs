@@ -139,7 +139,6 @@ pub mod memw_tests;
 pub mod mul_mu_carrier_poc;
 #[cfg(test)]
 pub mod mul_tests;
-pub mod multilinear_prove_tests;
 #[cfg(test)]
 pub mod multilinear_table_tests;
 pub mod multiplicity_forgery_poc;
