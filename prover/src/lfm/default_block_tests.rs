@@ -472,8 +472,8 @@ fn the_default_entries_and_the_cli_name_one_format() {
     for call in [
         "check_default_block_words()?;",
         "BlockLevelsFile::from_published(&bytes, expected)?",
-        "output.check_chain_config(chain_config_hash)?;",
-        "file.verify_compression(&elf, level)",
+        "file.verify_range_compression_ethrex(&elf, level, chain_config_hash)",
+        "file.verify_compression_ethrex(&elf, level, chain_config_hash)",
     ] {
         assert!(verify.contains(call), "verify-block must contain `{call}`");
     }

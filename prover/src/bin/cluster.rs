@@ -401,22 +401,35 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
         [mode, elf, statement, file] if mode == "verify" => {
             // As every range command: the range format is the process's.
             install_range_format()?;
-            let statement = verify_published(&fs::read(elf)?, statement, Path::new(file))?;
-            println!("{}", accepted_line(&statement.public_output));
+            println!(
+                "{}",
+                verify_line(&fs::read(elf)?, statement, Path::new(file))?
+            );
         }
         _ => return Err(USAGE.into()),
     }
     Ok(())
 }
 
+/// `cluster verify`'s verdict: the accept line ([`accepted_line`]) of the
+/// statement [`verify_published`] accepted, or its refusal, which carries
+/// nothing about the chain configuration.
+fn verify_line(elf: &[u8], statement: &OsStr, file: &Path) -> Result<String, RunError> {
+    let statement = verify_published(elf, statement, file)?;
+    Ok(accepted_line(&statement.public_output))
+}
+
 /// `cluster verify`'s line for an accepted file: the chain configuration the
-/// verified public output states ([`chain_config_report`]), then the output.
-/// Built only from the statement [`verify_published`] accepted, after it
-/// accepted; a refusal prints nothing about the configuration.
+/// verified public output states ([`chain_config_report`]), as a fixed status
+/// word (`chain_config_status=canonical|not_canonical|unknown|none`, for
+/// scripts) and in words, then the output. Built only from the statement
+/// [`verify_published`] accepted, after it accepted; a refusal prints nothing
+/// about the configuration.
 fn accepted_line(public_output: &[u8]) -> String {
+    let (status, report) = chain_config_report(public_output);
     format!(
-        "CLUSTER VERIFY ACCEPTED chain_config={} public_output={}",
-        chain_config_report(public_output),
+        "CLUSTER VERIFY ACCEPTED chain_config_status={status} chain_config={report} \
+         public_output={}",
         public_output
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -431,24 +444,37 @@ fn accepted_line(public_output: &[u8]) -> String {
 /// only: the consumer supplies the ELF, and another guest's 192-byte output
 /// also decodes. A network is named only when both its chain ID and its hash
 /// match the public table; a known chain ID under another hash says so, and
-/// never names that network alone.
-fn chain_config_report(public_output: &[u8]) -> String {
+/// never names that network alone. Returns the status word (`canonical`: a
+/// known chain under its own hash; `not_canonical`: a known chain ID under
+/// another hash; `unknown`: a chain ID not in the table; `none`: not an
+/// ethrex output) and the words.
+fn chain_config_report(public_output: &[u8]) -> (&'static str, String) {
     use executor::ethrex_output::{EthrexOutput, KNOWN_CHAINS};
     let Ok(output) = EthrexOutput::decode(public_output) else {
-        return "none (not an ethrex output: no chain configuration to report)".to_string();
+        return (
+            "none",
+            "none (not an ethrex output: no chain configuration to report)".to_string(),
+        );
     };
     let (id, hash) = (output.chain_id, output.chain_config_hash);
     match KNOWN_CHAINS.iter().find(|&&(known, _, _)| known == id) {
-        Some(&(_, name, canonical)) if canonical == hash => {
-            format!("{hash} ({name}, chain ID {id}; no policy checked)")
-        }
-        Some(&(_, name, _)) => format!(
-            "{hash} (chain ID {id} is {name}'s, but this is NOT {name}'s configuration; no \
-             policy checked)"
+        Some(&(_, name, canonical)) if canonical == hash => (
+            "canonical",
+            format!("{hash} ({name}, chain ID {id}; no policy checked)"),
         ),
-        None => format!(
-            "{hash} (chain ID {id}: NOT A KNOWN PUBLIC CHAIN; compare it with the chain's trusted \
-             hash)"
+        Some(&(_, name, _)) => (
+            "not_canonical",
+            format!(
+                "{hash} (chain ID {id} is {name}'s, but this is NOT {name}'s configuration; no \
+                 policy checked)"
+            ),
+        ),
+        None => (
+            "unknown",
+            format!(
+                "{hash} (chain ID {id}: NOT A KNOWN PUBLIC CHAIN; compare it with the chain's \
+                 trusted hash)"
+            ),
         ),
     }
 }
@@ -808,8 +834,8 @@ mod tests {
         let line = accepted_line(&ethrex_output(1, mainnet));
         assert!(
             line.starts_with(&format!(
-                "CLUSTER VERIFY ACCEPTED chain_config={mainnet} (mainnet, chain ID 1; no policy \
-                 checked) public_output=1111"
+                "CLUSTER VERIFY ACCEPTED chain_config_status=canonical chain_config={mainnet} \
+                 (mainnet, chain ID 1; no policy checked) public_output=1111"
             )),
             "{line}"
         );
@@ -824,12 +850,21 @@ mod tests {
             "{line}"
         );
         assert!(!line.contains("(mainnet"), "{line}");
+        assert!(
+            line.contains(" chain_config_status=not_canonical "),
+            "{line}"
+        );
         for &(id, name, hash) in &KNOWN_CHAINS[1..] {
             let line = accepted_line(&ethrex_output(id, hash));
             assert!(line.contains(&format!("({name}, chain ID {id};")), "{line}");
+            assert!(line.contains(" chain_config_status=canonical "), "{line}");
             // Another network's hash under mainnet's chain ID names neither.
             let line = accepted_line(&ethrex_output(1, hash));
             assert!(line.contains("NOT mainnet's configuration"), "{line}");
+            assert!(
+                line.contains(" chain_config_status=not_canonical "),
+                "{line}"
+            );
             assert!(!line.contains(&format!("({name}")), "{line}");
         }
         let unknown = ChainConfigHash([0x5a; 32]);
@@ -840,6 +875,7 @@ mod tests {
             )),
             "{line}"
         );
+        assert!(line.contains(" chain_config_status=unknown "), "{line}");
         // A known network's hash under an unknown chain ID names no network.
         let line = accepted_line(&ethrex_output(424_242, mainnet));
         assert!(line.contains("NOT A KNOWN PUBLIC CHAIN"), "{line}");
@@ -849,12 +885,90 @@ mod tests {
             let line = accepted_line(output);
             assert!(
                 line.starts_with(
-                    "CLUSTER VERIFY ACCEPTED chain_config=none (not an ethrex output: no chain \
-                     configuration to report) public_output="
+                    "CLUSTER VERIFY ACCEPTED chain_config_status=none chain_config=none (not an \
+                     ethrex output: no chain configuration to report) public_output="
                 ),
                 "{line}"
             );
         }
+    }
+
+    /// A refused file prints nothing about the chain configuration: a file
+    /// whose statement states mainnet's output, published as a range file
+    /// (0x83), as a one-machine file (version 5) and as the older range
+    /// archive (0x82), each over a junk proof, is refused, and the refusal
+    /// names neither the configuration nor the chain.
+    #[test]
+    fn a_refused_file_says_nothing_about_the_chain_configuration() {
+        use executor::ethrex_output::KNOWN_CHAINS;
+        use lambda_vm_prover::lfm::last_level::CLUSTER_COMPRESSION_FILE_VERSION;
+        let (_, _, mainnet) = KNOWN_CHAINS[0];
+        let statement = OwnedBlockStatement {
+            table_num_vars: vec![21, 16, 6],
+            runtime_page_ranges: Vec::new(),
+            table_counts: lambda_vm_prover::TableCounts {
+                cpu: 1,
+                lt: 1,
+                memw: 0,
+                memw_aligned: 0,
+                load: 0,
+                mul: 0,
+                dvrm: 0,
+                shift: 0,
+                branch: 0,
+                memw_register: 0,
+                eq: 0,
+                bytewise: 0,
+                store: 0,
+                cpu32: 0,
+                keccak: 0,
+                keccak_rnd: 0,
+                ecsm: 0,
+                ecdas: 0,
+                hint: 0,
+                copy: 0,
+                blake3: 0,
+                is_wh: 0,
+                ecrec: 0,
+            },
+            public_output: ethrex_output(1, mainnet),
+            num_private_input_pages: 0,
+            groups: vec![vec![0, 1], vec![2]],
+            fused_memory: [0; 2],
+            word_memory: [0; 7],
+            call_tables: Vec::new(),
+        };
+        let junk = vec![9u8; 64];
+        let one = BlockLevelsFile {
+            magic: BlockLevelsFile::MAGIC,
+            statement: statement.clone(),
+            last_level: junk.clone(),
+        }
+        .to_published_bytes(ProofCompression::One)
+        .unwrap();
+        let mut range = one.clone();
+        range[8] = CLUSTER_COMPRESSION_FILE_VERSION;
+        let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&(statement, junk))
+            .unwrap()
+            .to_vec();
+        let dir = scratch("refused-config");
+        for (name, bytes) in [("0x83", range), ("v5", one), ("0x82", archive)] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let error = verify_line(b"not an elf", OsStr::new("-"), &path)
+                .expect_err(name)
+                .to_string();
+            for word in [
+                "chain_config",
+                "chain configuration",
+                "mainnet",
+                &mainnet.to_string(),
+                "CLUSTER VERIFY ACCEPTED",
+            ] {
+                assert!(!error.contains(word), "{name}: `{word}` in {error}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A fresh directory for one test, named by the test and the pid.

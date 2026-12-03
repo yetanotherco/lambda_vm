@@ -12,7 +12,7 @@ use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use prover::lfm::last_level::{ProofCompression, compression_setting};
 
 use clap::{Parser, Subcommand, ValueHint};
-use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
+use executor::ethrex_output::ChainConfigHash;
 
 fn compression_parser() -> impl TypedValueParser<Value = ProofCompression> {
     PossibleValuesParser::new(
@@ -896,15 +896,12 @@ fn cmd_verify_block_levels(
         BlockLevelsFile::from_published(&bytes, expected)?
     };
     // The public output's chain configuration is checked before the proof.
-    let verify = || -> Result<EthrexOutput, String> {
-        let output = EthrexOutput::decode(&file.statement.public_output)?;
-        output.check_chain_config(chain_config_hash)?;
+    let verify = || {
         if range {
-            file.verify_range_compression(&elf, level)?;
+            file.verify_range_compression_ethrex(&elf, level, chain_config_hash)
         } else {
-            file.verify_compression(&elf, level)?;
+            file.verify_compression_ethrex(&elf, level, chain_config_hash)
         }
-        Ok(output)
     };
     let verdict = if time {
         let (verdict, stamps, census) = verify_stamps::record_with_census(verify);

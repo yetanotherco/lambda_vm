@@ -393,6 +393,36 @@ impl BlockLevelsFile {
         self.verify(elf)?;
         Ok(output)
     }
+
+    /// [`Self::verify_compression`] for the ethrex guest: its chain
+    /// configuration is checked as [`Self::verify_ethrex`] checks it, before
+    /// the proof.
+    pub fn verify_compression_ethrex(
+        &self,
+        elf: &[u8],
+        compression: ProofCompression,
+        chain_config_hash: Option<ChainConfigHash>,
+    ) -> Result<EthrexOutput, String> {
+        let output = EthrexOutput::decode(&self.statement.public_output)?;
+        output.check_chain_config(chain_config_hash)?;
+        self.verify_compression(elf, compression)?;
+        Ok(output)
+    }
+
+    /// [`Self::verify_range_compression`] for the ethrex guest: its chain
+    /// configuration is checked as [`Self::verify_ethrex`] checks it, before
+    /// the proof.
+    pub fn verify_range_compression_ethrex(
+        &self,
+        elf: &[u8],
+        compression: ProofCompression,
+        chain_config_hash: Option<ChainConfigHash>,
+    ) -> Result<EthrexOutput, String> {
+        let output = EthrexOutput::decode(&self.statement.public_output)?;
+        output.check_chain_config(chain_config_hash)?;
+        self.verify_range_compression(elf, compression)?;
+        Ok(output)
+    }
 }
 
 #[cfg(test)]
@@ -594,11 +624,13 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify-block`'s entry, the two-machine
-    /// library entry for a range file and the one for a replica file.
+    /// without the hash is refused. `verify-block`'s entries (version 4,
+    /// version 5 and the 0x83 range file), the two-machine library entry for
+    /// a range file and the one for a replica file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {
         use crate::lfm::cluster_levels::verify_cluster_block_levels_file_with_chain_config;
+        use crate::lfm::last_level::ProofCompression;
         use crate::lfm::levels::verify_block_levels_file_with_chain_config;
         use executor::ethrex_output::{ChainConfigHash, KNOWN_CHAINS};
 
@@ -634,7 +666,12 @@ mod tests {
                 flag,
             )
             .map(|_| ());
-            [levels, cluster, replica]
+            let level = ProofCompression::One;
+            let one = file.verify_compression_ethrex(&[], level, flag).map(|_| ());
+            let range = file
+                .verify_range_compression_ethrex(&[], level, flag)
+                .map(|_| ());
+            [levels, cluster, replica, one, range]
         };
         let (_, _, mainnet) = KNOWN_CHAINS[0];
         let mut doctored = mainnet;
