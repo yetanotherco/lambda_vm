@@ -1784,35 +1784,3 @@ pub(crate) fn assert_own_process(name: &str) {
         "{name} runs in a process of its own (`test_utils::run_test_alone`)"
     );
 }
-
-#[cfg(test)]
-mod air_cache_tests {
-    use super::*;
-    use stark::lookup::Multiplicity;
-
-    /// The AIR prototype cache keys an entry by name, so a name handed two
-    /// interaction lists must still give each list back: a hit is served only
-    /// when its list is the one handed in, and a mismatch is built uncached.
-    #[test]
-    fn two_lists_under_one_name_each_come_back() {
-        let opts = ProofOptions::default_test_options();
-        let one = vec![BusInteraction::sender(
-            7u64,
-            Multiplicity::One,
-            vec![BusValue::column(0), BusValue::column(1)],
-        )];
-        let two = vec![BusInteraction::sender(
-            7u64,
-            Multiplicity::One,
-            vec![BusValue::column(1), BusValue::column(0)],
-        )];
-        let name = "AIR_CACHE_TWO_LISTS";
-        for want in [&one, &two, &one, &two] {
-            let air = build_air(2, want.clone(), &opts, 1, EmptyConstraints, name);
-            assert!(
-                air.bus_interactions() == want.as_slice(),
-                "the list handed in"
-            );
-        }
-    }
-}

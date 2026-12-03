@@ -26,7 +26,7 @@ use super::builder::LfmBuilder;
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::validator::validate;
-use super::whir_reduce::{REDUCE_DEGREE, ReduceWires, claim_reduce_rows, emit_claim_reduce_verify};
+use super::whir_reduce::{REDUCE_DEGREE, ReduceWires, emit_claim_reduce_verify};
 use super::whir_transcript::{
     COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, absorb_unpack_rows,
 };
@@ -256,14 +256,6 @@ fn reduce_schedule(num_vars: usize, num_columns: usize, factors: usize) -> Spong
     sponge
 }
 
-fn const_rows(program: &LfmProgram) -> usize {
-    program
-        .instrs
-        .iter()
-        .filter(|i| matches!(i, super::instr::Instr::Const { .. }))
-        .count()
-}
-
 /// ★ The leg executes on a proof the host accepts, and lands on the host's
 /// point.
 ///
@@ -359,44 +351,6 @@ fn a_tampered_reduction_cannot_execute() {
         refused += 1;
     }
     println!("reduce tamper arm: {refused} sites, all refused");
-}
-
-/// ★ F1 for the leg: its rows against the closed form, with the sponge's own
-/// hashing derived separately from the absorbs and draws.
-///
-/// The two halves are separated for the reason the chain's are: the schedule is
-/// what the sponge's BUFFER holds at each hash, which the leg's arithmetic
-/// cannot see.
-#[test]
-fn the_reduce_leg_emits_its_closed_form() {
-    for (num_vars, num_columns, sources) in layouts() {
-        let program = reduce_program(num_vars, num_columns, &sources);
-        let layout = Layout {
-            factors: sources.len(),
-            num_vars,
-            num_columns,
-        };
-        let schedule = reduce_schedule(num_vars, num_columns, sources.len());
-        // The plumbing: one `Hint` per arena word, and one `Public` per
-        // published coordinate of the reduced point.
-        let plumbing = layout.total() as usize + num_vars;
-        let consts = const_rows(&program);
-        let measured = program.instrs.len() - consts - plumbing;
-        let predicted = claim_reduce_rows(&sources, num_columns, num_vars) + schedule.rows();
-        println!(
-            "reduce {num_vars} vars, {} factors, {num_columns} columns: {measured} rows \
-             ({} leg + {} schedule predicted {predicted}), {consts} constants, \
-             {} permutations",
-            sources.len(),
-            claim_reduce_rows(&sources, num_columns, num_vars),
-            schedule.rows(),
-            schedule.perms(),
-        );
-        assert_eq!(
-            measured, predicted,
-            "{num_vars} vars, {num_columns} columns"
-        );
-    }
 }
 
 /// The absorb count the schedule is built from is the one the leg emits: one

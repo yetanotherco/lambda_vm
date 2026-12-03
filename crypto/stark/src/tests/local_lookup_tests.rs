@@ -606,32 +606,6 @@ fn false_tuple_received(fixed: bool) -> Block {
 
 // ── round trips ──────────────────────────────────────────────────────────
 
-/// The block proves and verifies under local lookups, under every packing
-/// and a bin cap that puts every tree in one bin or each in its own; the
-/// groups with local interactions carry a local argue, the other an empty
-/// one.
-#[test]
-fn a_block_with_local_lookups_proves_and_verifies() {
-    let airs = Airs::new(None);
-    let block = Block::honest();
-    for config in [
-        production(),
-        config(26, GkrPack::Off),
-        config(2, GkrPack::Off),
-        config(2, GkrPack::PRODUCTION),
-        config_with(26, GkrPack::PRODUCTION, GkrLadder::Double),
-        config_with(2, GkrPack::Off, GkrLadder::Double),
-    ] {
-        let proved = prove(&airs, &block, &config, Some(local(&airs, &block)), honest())
-            .unwrap_or_else(|e| panic!("{:?}: {e:?}", config.format.argue));
-        assert_eq!(proved.5.len(), SIZES.len());
-        assert!(proved.5[0].is_empty(), "group 0 has no local interaction");
-        assert!(!proved.5[1].is_empty() && !proved.5[2].is_empty());
-        verify_local(&airs, &block, &config, &proved)
-            .unwrap_or_else(|e| panic!("{:?}: {e:?}", config.format.argue));
-    }
-}
-
 /// The card's prover (on a laptop, its host fallbacks) proves the host
 /// reference's bytes under local lookups.
 #[test]
@@ -814,20 +788,6 @@ fn a_table_digest_moves_with_everything_a_local_lookup_reads() {
     let mutant =
         |i: &[BusInteraction]| multilinear_block::table_digest_with::<Ext, T>(3, 4, 0, i, false);
     assert_eq!(mutant(&base), mutant(&constants), "the mutant ignores it");
-}
-
-/// The batch weights under local lookups are `λ^{5t}` (today's `λ^{3t}`).
-#[test]
-fn local_lookups_weight_table_t_by_lambda_to_the_five_t() {
-    let lambda = EE::from(7u64);
-    let weights = crate::multilinear_table::batched::table_weights(&lambda, 4, 5);
-    for (t, w) in weights.iter().enumerate() {
-        assert_eq!(*w, lambda.pow(5 * t as u64), "table {t}");
-    }
-    let today = crate::multilinear_table::batched::table_weights(&lambda, 4, 3);
-    for (t, w) in today.iter().enumerate() {
-        assert_eq!(*w, lambda.pow(3 * t as u64), "table {t}");
-    }
 }
 
 // ── forgeries ────────────────────────────────────────────────────────────

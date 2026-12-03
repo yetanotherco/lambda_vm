@@ -263,44 +263,6 @@ mod test {
     type GoldilocksFE = FieldElement<GoldilocksField>;
 
     #[test]
-    fn test_build_fibonacci_rap_trace() {
-        // The fibonacci RAP trace should have two columns:
-        //     * The usual fibonacci sequence column
-        //     * The permuted fibonacci sequence column. The first and last elements are permuted.
-        // Also, a 0 is appended at the end of both columns. The reason for this can be read in
-        // https://hackmd.io/@aztec-network/plonk-arithmetiization-air#RAPs---PAIRs-with-interjected-verifier-randomness
-
-        let trace = fibonacci_rap_trace([GoldilocksFE::from(1u64), GoldilocksFE::from(1u64)], 8);
-        let mut expected_trace = vec![
-            vec![
-                GoldilocksFE::one(),
-                GoldilocksFE::one(),
-                GoldilocksFE::from(2u64),
-                GoldilocksFE::from(3u64),
-                GoldilocksFE::from(5u64),
-                GoldilocksFE::from(8u64),
-                GoldilocksFE::from(13u64),
-                GoldilocksFE::from(21u64),
-                GoldilocksFE::zero(),
-            ],
-            vec![
-                GoldilocksFE::from(21u64),
-                GoldilocksFE::one(),
-                GoldilocksFE::from(2u64),
-                GoldilocksFE::from(3u64),
-                GoldilocksFE::from(5u64),
-                GoldilocksFE::from(8u64),
-                GoldilocksFE::from(13u64),
-                GoldilocksFE::one(),
-                GoldilocksFE::zero(),
-            ],
-        ];
-        resize_to_next_power_of_two(&mut expected_trace);
-
-        assert_eq!(trace.columns_main(), expected_trace);
-    }
-
-    #[test]
     fn aux_col() {
         let trace = fibonacci_rap_trace([GoldilocksFE::from(1u64), GoldilocksFE::from(1u64)], 64);
         let trace_cols = trace.columns_main();

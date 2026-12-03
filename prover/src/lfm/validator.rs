@@ -154,29 +154,6 @@ pub fn validate_at_once(program: &LfmProgram) -> Result<(), LfmViolation> {
     verdicts.into_iter().collect()
 }
 
-/// [`validate`]'s checks one by one, each with its seconds — an instrument
-/// (`node_emit_timing_tests`), test-only.
-#[cfg(test)]
-pub(crate) fn validate_split(program: &LfmProgram) -> Vec<(&'static str, f64)> {
-    let mut out = Vec::new();
-    let mut time = |name: &'static str, f: &dyn Fn() -> Result<(), LfmViolation>| {
-        let t = std::time::Instant::now();
-        f().expect("the program is admissible");
-        out.push((name, t.elapsed().as_secs_f64()));
-    };
-    time("writes_and_reads", &|| check_writes_and_reads(program));
-    time("multiplicities (map)", &|| {
-        check_multiplicities_with(program, false)
-    });
-    time("multiplicities (dense)", &|| {
-        check_multiplicities_with(program, true)
-    });
-    time("arenas", &|| check_arenas(program));
-    time("groups", &|| check_groups(program));
-    time("keccak_tags", &|| check_keccak_tags(&program.groups.keccak));
-    out
-}
-
 /// Check 8: `LFM_KECCAK` tags are well-formed and pairwise distinct.
 ///
 /// Padding rows are skipped: their `IS_REAL` is zero, so they emit no bus

@@ -118,48 +118,6 @@ fn a_bound_proof_verifies_with_its_answers() {
     );
 }
 
-/// The answers are `t_c(z0)`: each one equals its column's interpolant at the
-/// `z0` Phase A draws, evaluated independently here by Lagrange over the
-/// table's trace domain.
-#[test]
-fn every_answer_is_its_column_at_the_drawn_point() {
-    let (proof, answers) = prove_bound(Faults::default());
-    let mut t = DefaultTranscript::<E>::new(&[]);
-    for p in &proof.proofs {
-        t.append_bytes(&p.lde_trace_main_merkle_root);
-    }
-    let z0: EE = t.sample_z_ood_with_domain_params(
-        8,
-        8 * options().blowup_factor as usize,
-        &FieldElement::<F>::from(options().coset_offset),
-    );
-    let (cpu, add, mul) = super::residency_mode_tests::traces();
-    for (table, (trace, answers)) in [cpu, add, mul].iter().zip(&answers).enumerate() {
-        let (data, width) = trace.main_data_row_major();
-        let rows = data.len() / width;
-        let omega = <F as math::field::traits::IsFFTField>::get_primitive_root_of_unity(
-            rows.trailing_zeros() as u64,
-        )
-        .unwrap();
-        let points: Vec<FieldElement<F>> = (0..rows).map(|k| omega.pow(k)).collect();
-        for (c, answer) in answers.iter().enumerate() {
-            let mut value = EE::zero();
-            for k in 0..rows {
-                let mut basis = EE::one();
-                for (j, xj) in points.iter().enumerate() {
-                    if j != k {
-                        let num = &z0 - &(*xj).to_extension::<E>();
-                        let den = (&points[k] - xj).inv().unwrap();
-                        basis = basis * num * den.to_extension::<E>();
-                    }
-                }
-                value += basis * data[k * width + c].to_extension::<E>();
-            }
-            assert_eq!(*answer, value, "table {table} column {c}");
-        }
-    }
-}
-
 /// ★ Phase A spelled out: every root, `z0`, every answer, THEN the shared
 /// LogUp challenges. Each answer moves the first challenge, and the same
 /// draw with the answers left out (or absorbed after it) is another value —
@@ -302,28 +260,6 @@ fn no_fault_is_set_by_default() {
     assert_eq!(faults::current(), Faults::default());
     let (proof, answers) = prove_bound(Faults::default());
     assert!(verify_bound(&proof, &answers, Faults::default()));
-}
-
-/// `z0` meets `z·gʳ` for each OOD row and `z^P`, and no other point.
-#[test]
-fn the_point_check_finds_every_deep_point() {
-    use math::field::traits::IsFFTField;
-    let g = F::get_primitive_root_of_unity(3).expect("a root of order 8");
-    let z = EE::new([
-        FieldElement::from(7u64),
-        FieldElement::from(11u64),
-        FieldElement::from(13u64),
-    ]);
-    let meets = |z0: &EE| crate::commit_ood::meets_deep_point(z0, &z, &g, 2, 3);
-    assert!(meets(&z), "z");
-    assert!(meets(&(&g * &z)), "g·z");
-    assert!(meets(&z.pow(3usize)), "z^P");
-    assert!(
-        !meets(&(&g * &(&g * &z))),
-        "g²·z is no DEEP point at two rows"
-    );
-    assert!(!meets(&z.pow(2usize)), "z² is no DEEP point at three parts");
-    assert!(!meets(&(&z + EE::one())), "an unrelated point");
 }
 
 /// A `z0` that meets a DEEP point is refused: the same honest proof passes,

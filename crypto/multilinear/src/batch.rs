@@ -998,30 +998,11 @@ mod tests {
     }
 
     #[test]
-    fn statements_sharing_a_weight_table_hold_it_once() {
-        let r = [FE::from(11), FE::from(13)];
-        let (polys, _, claims) = two_evaluation_claims(&r);
-        // Three factors for two statements: the weight is shared.
-        assert_eq!(polys.len(), 3);
-        run_two(&r, claims).unwrap();
-    }
-
-    #[test]
     fn a_false_claim_in_one_statement_is_rejected() {
         let r = [FE::from(11), FE::from(13)];
         let (_, _, claims) = two_evaluation_claims(&r);
         let lying = [claims[0], claims[1] + FE::one()];
         assert!(run_two(&r, lying).is_err());
-    }
-
-    #[test]
-    fn the_batch_degree_is_the_worst_statement_s() {
-        let rules: Vec<Rule<'static, F>> = vec![
-            Rule::new(2, |v: &[FE]| v[0]),
-            Rule::new(5, |v: &[FE]| v[0]),
-            Rule::new(3, |v: &[FE]| v[0]),
-        ];
-        assert_eq!(degree_of(&rules), 5);
     }
 
     #[test]

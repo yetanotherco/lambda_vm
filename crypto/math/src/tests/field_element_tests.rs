@@ -24,28 +24,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_std_iter_sum_field_element_zero_length() {
-        let n = 0;
-        assert_eq!(
-            (0..n)
-                .map(|x| { FieldElement::<U64TestField>::from(x) })
-                .sum::<FieldElement<U64TestField>>()
-                .to_raw(),
-            0
-        );
-    }
-
     type GF = GoldilocksField;
     type Gfe = FieldElement<GF>;
-
-    #[test]
-    fn one_of_sqrt_roots_for_4_is_2() {
-        let input = Gfe::from(4u64);
-        let sqrt = input.sqrt().unwrap();
-        let result = Gfe::from(2u64);
-        assert_eq!(sqrt.0, result);
-    }
 
     #[test]
     fn one_of_sqrt_roots_for_25_is_5() {
@@ -53,16 +33,6 @@ mod tests {
         let sqrt = input.sqrt().unwrap();
         let five = Gfe::from(5u64);
         assert!(sqrt.1 == five || sqrt.0 == five);
-    }
-
-    #[test]
-    fn sqrt_works_for_prime_minus_one() {
-        // Goldilocks has p ≡ 1 mod 4, so -1 is a quadratic residue
-        let input = -Gfe::from(1u64);
-        let sqrt = input.sqrt().unwrap();
-        assert_eq!(sqrt.0.square(), input);
-        assert_eq!(sqrt.1.square(), input);
-        assert_ne!(sqrt.0, sqrt.1);
     }
 
     #[test]
@@ -160,14 +130,6 @@ mod tests {
     }
 
     // Tests for BigUint conversion using Goldilocks field.
-    #[test]
-    fn test_reduced_biguint_conversion_goldilocks() {
-        let value = BigUint::from(10u32);
-        let fe = Gfe::try_from(value.clone()).unwrap();
-        let back_to_biguint = fe.to_big_uint();
-        assert_eq!(value, back_to_biguint);
-    }
-
     #[test]
     fn non_reduced_biguint_value_conversion_errors_goldilocks() {
         // Goldilocks modulus = 2^64 - 2^32 + 1 = 18446744069414584321

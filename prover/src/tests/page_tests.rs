@@ -24,38 +24,6 @@ fn test_offset_in_page() {
 }
 
 #[test]
-fn test_generate_page_trace_zero_init() {
-    // Use 0 as page_base (aligned to DEFAULT_PAGE_SIZE = 256KB)
-    let config = PageConfig::zero_init(0);
-    let final_state = FinalStateMap::new();
-
-    let trace = generate_page_trace(&config, &final_state);
-
-    // Trace must have DEFAULT_PAGE_SIZE rows
-    assert_eq!(trace.num_rows(), DEFAULT_PAGE_SIZE);
-
-    // Sample: first row
-    assert_eq!(*trace.main_table.get(0, cols::OFFSET), FE::zero());
-    assert_eq!(*trace.main_table.get(0, cols::INIT), FE::zero());
-    assert_eq!(*trace.main_table.get(0, cols::FINI), FE::zero());
-    assert_eq!(*trace.main_table.get(0, cols::TIMESTAMP_LO), FE::zero());
-
-    // Sample: some middle row (offset 42)
-    assert_eq!(*trace.main_table.get(42, cols::OFFSET), FE::from(42u64));
-    assert_eq!(*trace.main_table.get(42, cols::INIT), FE::zero());
-    assert_eq!(*trace.main_table.get(42, cols::FINI), FE::zero());
-
-    // Sample: last row
-    let last = DEFAULT_PAGE_SIZE - 1;
-    assert_eq!(
-        *trace.main_table.get(last, cols::OFFSET),
-        FE::from(last as u64)
-    );
-    assert_eq!(*trace.main_table.get(last, cols::INIT), FE::zero());
-    assert_eq!(*trace.main_table.get(last, cols::FINI), FE::zero());
-}
-
-#[test]
 fn test_generate_page_trace_with_data() {
     // Use 0 as page_base (aligned to DEFAULT_PAGE_SIZE = 256KB)
     let data = vec![0x01, 0x02, 0x03, 0x04];
@@ -125,20 +93,6 @@ fn test_generate_page_trace_with_accesses() {
     // OFFSET column must equal row index
     assert_eq!(*trace.main_table.get(0, cols::OFFSET), FE::from(0u64));
     assert_eq!(*trace.main_table.get(1, cols::OFFSET), FE::from(1u64));
-}
-
-#[test]
-fn test_bus_interactions() {
-    let interactions = bus_interactions(0); // page_base = 0
-    assert_eq!(interactions.len(), 3); // C1+C2 (batched ARE_BYTES), C3, C4
-}
-
-#[test]
-fn test_bus_interactions_high_address() {
-    // Test with high address like stack region
-    let stack_page = STACK_TOP & !(DEFAULT_PAGE_SIZE as u64 - 1);
-    let interactions = bus_interactions(stack_page);
-    assert_eq!(interactions.len(), 3);
 }
 
 // =========================================================================

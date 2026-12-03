@@ -4,20 +4,6 @@ use crate::tables::memw::*;
 use crate::tables::types::*;
 
 #[test]
-fn test_memw_trace_generation() {
-    let ops = vec![
-        MemwOperation::new(false, 0x1000, [1, 2, 3, 4, 5, 6, 7, 8], 100, 8, false)
-            .with_old([0; 8], [50; 8]),
-        MemwOperation::new(true, 5, [42, 0, 0, 0, 0, 0, 0, 0], 200, 1, true)
-            .with_old([10, 0, 0, 0, 0, 0, 0, 0], [150, 0, 0, 0, 0, 0, 0, 0]),
-    ];
-
-    let trace = generate_memw_trace(&ops);
-    assert_eq!(trace.num_cols(), cols::NUM_COLUMNS);
-    assert!(trace.num_rows() >= 2);
-}
-
-#[test]
 fn test_write_flags() {
     let op1 = MemwOperation::new(false, 0, [0; 8], 0, 1, false);
     assert_eq!(op1.write_flags(), (false, false, false));

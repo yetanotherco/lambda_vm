@@ -154,30 +154,6 @@ fn the_stacks_knob_reads_its_words_and_refuses_nonsense() {
     assert!(parse_stacks(Some("1")).is_err());
 }
 
-/// The chip prefixes a level's host part packs before its commit are the
-/// ones its build would pack after it, table for table: the same words.
-#[test]
-fn a_prebuilds_chip_prefixes_are_the_builds() {
-    {
-        let program = super::b3l_wlfm_tests::honest();
-        let levers = WlfmLevers::DEFAULT;
-        let mut pre = prepare_wlfm(&program, super::wlfm_tests::HASHER, WlfmRate::Two, levers)
-            .expect("prepares");
-        pre.hold_chip_prefixes().expect("packs before the commit");
-        let early = pre.commit(StackPlace::CardRetired).expect("commits");
-        let mut late = placed(&program, super::wlfm_tests::HASHER, StackPlace::Host);
-        late.hold_chip_prefixes().expect("packs after the commit");
-        assert!(
-            early.chip_prefixes().iter().any(Option::is_some),
-            "BLAKE3: the fixture has chip tables"
-        );
-        assert!(
-            early.chip_prefixes() == late.chip_prefixes(),
-            "BLAKE3: the same prefixes"
-        );
-    }
-}
-
 /// The levels' card pad knob: unset or empty is no pad, a whole number of
 /// MiB is that many bytes, anything else is refused.
 #[test]

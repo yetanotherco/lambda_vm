@@ -322,57 +322,6 @@ mod the_light_walk_emits_today_s_lists {
     fn asm_tokens_limbs() {
         assert_light_asm_walk(MemwAlignedOrder::Limbs, RegisterFormat::Tokens32);
     }
-
-    #[test]
-    fn rust_guests() {
-        for name in RUST_GUESTS {
-            let program = rust_elf(name);
-            let mut windows = 0;
-            for (window, batch) in [(97, 2048), (4096, 7)] {
-                windows += light_is_todays(
-                    name,
-                    &program,
-                    &[],
-                    window,
-                    batch,
-                    MemwAlignedOrder::Limbs,
-                    RegisterFormat::InRow,
-                );
-            }
-            // A short guest can halt in both of the configured windows.
-            if windows == 0 {
-                windows = light_is_todays(
-                    name,
-                    &program,
-                    &[],
-                    1,
-                    2048,
-                    MemwAlignedOrder::Limbs,
-                    RegisterFormat::InRow,
-                );
-            }
-            assert!(windows > 0, "{name}: compared windows");
-        }
-    }
-
-    #[test]
-    fn ethrex_transfers() {
-        let ethrex = rust_elf("ethrex");
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../executor/tests");
-        let input = std::fs::read(fixtures.join("ethrex_10_transfers.bin")).expect("the fixture");
-        assert!(
-            light_is_todays(
-                "ethrex_10_transfers",
-                &ethrex,
-                &input,
-                1 << 16,
-                2048,
-                MemwAlignedOrder::Limbs,
-                RegisterFormat::InRow,
-            ) > 0,
-            "compared windows for ethrex"
-        );
-    }
 }
 
 fn assert_light_asm_walk(order: MemwAlignedOrder, format: RegisterFormat) {

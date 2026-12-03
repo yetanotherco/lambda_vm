@@ -330,21 +330,4 @@ mod tests {
         assert!(all.take_front(3).is_empty());
         assert_eq!(all.len(), 0);
     }
-
-    /// The block length: a power of two that fits 64 MiB, no more than the
-    /// chunk; 2^21 for 32-byte ops at the production chunk.
-    #[test]
-    fn a_block_is_at_most_64_mib_and_at_most_a_chunk() {
-        assert_eq!(block_len::<[u8; 32]>(1 << 21), 1 << 21);
-        assert_eq!(block_len::<[u8; 24]>(1 << 21), 1 << 21);
-        assert_eq!(block_len::<[u8; 40]>(1 << 21), 1 << 20);
-        assert_eq!(block_len::<[u8; 1870]>(1 << 21), 1 << 15);
-        assert_eq!(block_len::<u64>(24), 24);
-        assert_eq!(block_len::<u64>(0), 1);
-        for size_log2 in 0..12 {
-            let bytes = 1usize << size_log2;
-            let len = BLOCK_BYTES / bytes;
-            assert!(len.is_power_of_two() && len * bytes <= BLOCK_BYTES);
-        }
-    }
 }

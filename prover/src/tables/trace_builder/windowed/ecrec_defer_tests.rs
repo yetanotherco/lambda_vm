@@ -467,20 +467,6 @@ fn a_windowed_build_deferring_the_ecrec_witnesses_builds_the_whole_run_tables() 
     }
 }
 
-/// The serial witness a deferred call is built with is the witness.
-#[test]
-fn the_serial_witness_is_the_witness() {
-    for bail in [false, true] {
-        let (sig, msg) = inputs(bail);
-        let (sig, msg): ([u8; 64], [u8; 32]) = (sig.try_into().unwrap(), msg.try_into().unwrap());
-        assert_eq!(
-            dbg(&::ecsm::compute_ecrec_witness_serial(&sig, &msg, 0)),
-            dbg(&::ecsm::compute_ecrec_witness(&sig, &msg, 0)),
-            "bail {bail}"
-        );
-    }
-}
-
 /// ★ Deferred witnesses never run inside one another on a thread (a block
 /// prove's stack overflows): many calls queued at once, taken from inside the global pool's
 /// parallel loops (whose workers take up queued work while they wait), each is

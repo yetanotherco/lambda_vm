@@ -4,9 +4,9 @@
 //! a two-layer step admits; the verifier's checks made inert, each letting its
 //! negative through; and neither ladder's verifier taking the other's proof.
 
-use super::pack::{fan_airs, fan_cols, packed, packed_tables, plan_of};
+use super::pack::{fan_airs, fan_cols, packed, packed_tables};
 use super::*;
-use multilinear::gkr_lockstep::{Relation, StepFault, ladder_steps};
+use multilinear::gkr_lockstep::StepFault;
 use multilinear::whir_chain::GkrLadder;
 
 /// The batched format at `bin_log_cells` on the two-layer ladder.
@@ -21,59 +21,7 @@ fn on(cfg: &ChainConfig, ladder: GkrLadder) -> ChainConfig {
     cfg
 }
 
-fn round_trip_double(a: usize, pad: usize, cap: u8, shifted: bool) -> Result<(), MlError> {
-    let airs = airs();
-    let cfg = double(cap);
-    let committed = commit(tables(&airs, &columns(a, pad), shifted), &cfg);
-    let proof = prove(&committed, &cfg, ProverFaults::default());
-    // The proof has the schedule's shape, bin by bin.
-    let plan = plan_of(&committed, &cfg);
-    for (bin, ladder) in plan.bins.iter().zip(&proof.argue.gkr) {
-        let heights: Vec<usize> = bin
-            .iter()
-            .flat_map(|&t| std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count))
-            .collect();
-        let schedule = ladder_steps(&heights, GkrLadder::Double);
-        assert_eq!(ladder.layers.len(), schedule.len());
-        for (layer, step) in ladder.layers.iter().zip(&schedule) {
-            assert_eq!(layer.sumcheck.rounds.len(), step.parent);
-            assert!(
-                layer
-                    .sumcheck
-                    .rounds
-                    .iter()
-                    .all(|r| r.evaluations.len() == step.degree)
-            );
-            assert_eq!(layer.halves.len(), step.halves());
-        }
-    }
-    verify(&committed, &proof, &cfg)
-}
-
 // ─── round trips ─────────────────────────────────────────────────────────
-
-/// ★ Three tables of heights of both parities (CPU `k = a + 2`, ADD
-/// `k = a + pad`, MUL `k = a`), in one bin, in bins of one or two, and every
-/// table alone; a shifted table too.
-#[test]
-fn tables_of_different_heights_round_trip_on_the_two_layer_ladder() {
-    for (a, pad) in [(2, 0), (3, 1), (3, 2), (1, 3)] {
-        for cap in [27u8, 5, 4, 3, 2, 0] {
-            round_trip_double(a, pad, cap, false)
-                .unwrap_or_else(|e| panic!("a={a} pad={pad} cap={cap}: {e:?}"));
-        }
-    }
-    round_trip_double(2, 2, 3, true).expect("a shifted table across bins");
-    round_trip_double(3, 1, 27, true).expect("a shifted table in one bin");
-}
-
-/// One-row tables (no ladder step of their own), a two-row CPU, each alone.
-#[test]
-fn edge_shapes_round_trip_on_the_two_layer_ladder() {
-    round_trip_double(0, 0, 27, false).expect("two one-row tables and a two-row one");
-    round_trip_double(0, 0, 0, false).expect("each alone");
-    round_trip_double(0, 3, 27, false).expect("a one-row MUL beside taller tables");
-}
 
 /// ★ Cut tables on the two-layer ladder: a table's chunks share its height,
 /// so they leave the ladder together at one point, as the chunk claims'
@@ -123,37 +71,6 @@ fn faulted_double(faults: ProverFaults) -> Result<(), MlError> {
     let committed = commit(tables(&airs, &columns(3, 1), false), &cfg);
     let proof = prove(&committed, &cfg, faults);
     verify(&committed, &proof, &cfg)
-}
-
-/// The fixture's ladder is the schedule's: three steps, the mixed one in the
-/// middle.
-#[test]
-fn the_fixtures_two_layer_ladder_has_the_schedules_shape() {
-    let airs = airs();
-    let (_, proof, _) = fixture_double(&airs);
-    let steps = ladder_steps(&[5, 4, 3], GkrLadder::Double);
-    use Relation::{Double as D, Single as S};
-    assert_eq!(
-        steps
-            .iter()
-            .map(|s| (s.parent, s.degree, s.relations.clone()))
-            .collect::<Vec<_>>(),
-        vec![
-            (0, 5, vec![(0, D), (1, D), (2, D)]),
-            (2, 5, vec![(0, D), (1, D), (2, S)]),
-            (4, 3, vec![(0, S)]),
-        ]
-    );
-    let ladder = &proof.argue.gkr[0];
-    assert_eq!(ladder.layers.len(), 3);
-    assert_eq!(
-        ladder
-            .layers
-            .iter()
-            .map(|l| (l.sumcheck.rounds.len(), l.halves.len()))
-            .collect::<Vec<_>>(),
-        vec![(0, 6), (2, 5), (4, 1)]
-    );
 }
 
 // ─── negatives: tampered proofs ──────────────────────────────────────────

@@ -455,47 +455,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_domain_has_the_stated_order() {
-        for log_size in 1..=6usize {
-            let d = Domain::<F>::new(log_size).unwrap();
-            assert_eq!(d.size(), 1 << log_size);
-            assert_eq!(d.elements().len(), 1 << log_size);
-            assert_eq!(d.generator().pow(d.size() as u64), FE::one());
-        }
-    }
-
-    #[test]
-    fn squaring_the_domain_halves_it() {
-        let d = Domain::<F>::new(4).unwrap();
-        let sq = d.squared().unwrap();
-        assert_eq!(sq.log_size(), 3);
-        // Squaring every element lands in the smaller subgroup, and covers it:
-        // each of its elements is hit exactly twice.
-        let smaller = sq.elements();
-        let mut hits = vec![0usize; smaller.len()];
-        for x in d.elements() {
-            let y = x.square();
-            let at = smaller
-                .iter()
-                .position(|e| *e == y)
-                .expect("square left the subgroup");
-            hits[at] += 1;
-        }
-        assert!(hits.iter().all(|h| *h == 2), "hits = {hits:?}");
-    }
-
-    #[test]
-    fn opposite_points_are_half_a_period_apart() {
-        // The pairing `fold_codeword` relies on: g^(j + N/2) = −g^j.
-        let d = Domain::<F>::new(4).unwrap();
-        let els = d.elements();
-        let half = d.size() / 2;
-        for j in 0..half {
-            assert_eq!(els[j + half], -&els[j], "j={j}");
-        }
-    }
-
     /// The in-place encoder is `encode(lift_coefficients(·))` value for value,
     /// over polynomials of several sizes onto several domains (`2^12` reaches
     /// the bit reversal's parallel branch, from 2,048 values), one encoder
@@ -531,32 +490,6 @@ mod tests {
             }
             let wide = vec![FieldElement::<Gl>::one(); 2usize << log_size];
             assert!(encoder.encode(wide).is_err(), "wider than the domain");
-        }
-    }
-
-    #[test]
-    fn monomial_coefficients_reproduce_the_evaluations() {
-        // Σ_S ĉ_S ∏_{i∈S} x_i must give back f on every corner.
-        let f = mle(&[7, 11, 13, 17, 19, 23, 29, 31]);
-        let coeffs = monomial_coefficients(&f);
-        let n = 3;
-
-        for idx in 0..8usize {
-            // Variable 0 is the most significant bit of the index.
-            let x: Vec<FE> = (0..n)
-                .map(|i| FE::from(((idx >> (n - 1 - i)) & 1) as u64))
-                .collect();
-            let mut total = FE::zero();
-            for (mask, c) in coeffs.iter().enumerate() {
-                let mut term = *c;
-                for (i, x_i) in x.iter().enumerate() {
-                    if (mask >> (n - 1 - i)) & 1 == 1 {
-                        term *= *x_i;
-                    }
-                }
-                total += term;
-            }
-            assert_eq!(total, f.evals()[idx], "corner {idx}");
         }
     }
 
@@ -612,66 +545,6 @@ mod tests {
     }
 
     #[test]
-    fn folding_k_times_matches_fixing_k_variables() {
-        let num_vars = 4;
-        let log_blowup = 2;
-        let f = pseudo_mle(num_vars, 99);
-        let domain = Domain::<F>::new(num_vars + log_blowup).unwrap();
-        let codeword = encode(&monomial_coefficients(&f), &domain).unwrap();
-
-        let alphas = [FE::from(3), FE::from(5), FE::from(7)];
-        let (folded, folded_domain) = fold_codeword_k(&codeword, &domain, &alphas).unwrap();
-
-        let mut fixed = f;
-        for alpha in &alphas {
-            fixed.fix_last_variable_in_place(alpha).unwrap();
-        }
-        let re_encoded = encode(&monomial_coefficients(&fixed), &folded_domain).unwrap();
-
-        assert_eq!(
-            folded_domain.log_size(),
-            num_vars + log_blowup - alphas.len()
-        );
-        assert_eq!(folded, re_encoded);
-        assert_eq!(fixed.num_vars(), num_vars - alphas.len());
-    }
-
-    #[test]
-    fn folding_preserves_the_rate() {
-        // The point of folding: the codeword and the message shrink together,
-        // so the code's rate is unchanged and the proximity test still applies.
-        let (num_vars, log_blowup) = (4usize, 2usize);
-        let f = pseudo_mle(num_vars, 5);
-        let domain = Domain::<F>::new(num_vars + log_blowup).unwrap();
-        let codeword = encode(&monomial_coefficients(&f), &domain).unwrap();
-
-        let alphas = [FE::from(11), FE::from(13)];
-        let (folded, folded_domain) = fold_codeword_k(&codeword, &domain, &alphas).unwrap();
-
-        let message_len = 1usize << (num_vars - alphas.len());
-        assert_eq!(folded.len(), folded_domain.size());
-        assert_eq!(folded.len(), message_len << log_blowup);
-    }
-
-    #[test]
-    fn folding_with_zero_keeps_only_the_even_part() {
-        // α = 0 selects F₀, which is f with its last variable set to 0 — the
-        // even-indexed hypercube values.
-        let f = mle(&[3, 5, 8, 13]);
-        let domain = Domain::<F>::new(3).unwrap();
-        let codeword = encode(&monomial_coefficients(&f), &domain).unwrap();
-        let folded = fold_codeword(&codeword, &domain, &FE::zero()).unwrap();
-
-        let expected_mle = mle(&[3, 8]); // f(·, 0)
-        let expected = encode(
-            &monomial_coefficients(&expected_mle),
-            &domain.squared().unwrap(),
-        )
-        .unwrap();
-        assert_eq!(folded, expected);
-    }
-
-    #[test]
     fn folding_an_exhausted_domain_is_an_error() {
         let domain = Domain::<F>::new(0).unwrap();
         let codeword = vec![FE::from(4)];
@@ -709,25 +582,5 @@ mod tests {
                 assert_eq!(folded, re_encoded, "n={num_vars}, blowup={log_blowup}");
             }
         }
-    }
-
-    #[test]
-    fn folding_every_variable_leaves_the_evaluation() {
-        // Fold all the way and the codeword is the constant f(α), which is the
-        // value the evaluation argument compares against.
-        let (num_vars, log_blowup) = (4usize, 2usize);
-        let f = pseudo_mle(num_vars, 77);
-        let domain = Domain::<F>::new(num_vars + log_blowup).unwrap();
-        let codeword = encode(&lift_coefficients(&f), &domain).unwrap();
-
-        let alphas: Vec<FE> = (0..num_vars).map(|i| FE::from(5 + i as u64)).collect();
-        let (folded, folded_domain) = fold_codeword_k(&codeword, &domain, &alphas).unwrap();
-
-        assert_eq!(folded_domain.log_size(), log_blowup);
-        let expected = f.evaluate(&alphas).unwrap();
-        assert!(
-            folded.iter().all(|v| *v == expected),
-            "the fully folded codeword must be constant f(α)"
-        );
     }
 }

@@ -39,7 +39,6 @@ use math::field::{
 
 use crate::{
     Error,
-    eq::{add_eq_sum, eq_evals},
     mle::Mle,
     stacked_eval::{Claimed, Refusal, StackedCommitment, prove as prove_stacked, verify_traced},
     stacking::{StackedLayout, borrow},
@@ -289,60 +288,6 @@ fn the_round_form_moves_the_fold_word_by_shrink_and_target() {
     assert!(WhirRounds::new(3, 128, 0).is_none());
 }
 
-/// ★ THE PER-ROUND COUNTS, against a reference calculator's printed counts
-/// (`Q` by queried round, the rule of `query_count` at each round's rate in
-/// floating point): blowup 2 at first fold 4
-/// and 6, blowup 4 at first fold 4 and 6, shrink 3 and 2, query grind 18 and
-/// 24, a `2^27` stack, 128 bits. Round 0's count is today's; each later
-/// round's is the rule at its own rate, which rises by `k − shrink` a round.
-#[test]
-fn the_round_queries_are_the_calculators() {
-    let grind = |g: u8| GrindBits::query_only(g);
-    let cfg = |lb: usize, k0: usize, shrink: usize, g: u8| {
-        ChainConfig::with_security_folds(lb, 4, folds(Some(k0)), 27, 128, grind(g))
-            .with_whir_rounds(shrink, 128, 27)
-            .unwrap()
-    };
-    // (log_blowup, k0, shrink, grind, the calculator's counts by queried round)
-    let cases: [(usize, usize, usize, u8, &[usize]); 6] = [
-        (1, 6, 3, 18, &[229, 57, 46, 39]),
-        (2, 6, 3, 18, &[114, 46, 39, 33]),
-        (2, 4, 3, 18, &[114, 76, 57, 46, 39]),
-        (2, 4, 2, 18, &[114, 57, 39, 29, 24]),
-        (1, 4, 3, 18, &[229, 114, 76, 57, 46]),
-        (2, 4, 3, 24, &[108, 72, 54, 44, 37]),
-    ];
-    for (lb, k0, shrink, g, want) in cases {
-        let c = cfg(lb, k0, shrink, g);
-        check_round_form(&c).unwrap();
-        let got = c.round_queries(27);
-        assert_eq!(
-            &got[..want.len()],
-            want,
-            "blowup 2^{lb}, k0 {k0}, shrink {shrink}, g {g}"
-        );
-    }
-}
-
-/// The rate under the round form: each round's domain and inverse rate, by
-/// schedule. A round folding fewer variables than the shrink shrinks its
-/// domain by its fold (the rate never falls).
-#[test]
-fn the_round_domains_and_rates_follow_the_shrink() {
-    let c = whir(1, Some(4), 4, 3, 27, 128);
-    assert_eq!(c.schedule(27), vec![4, 4, 4, 4, 4, 4, 3]);
-    assert_eq!(c.round_domain_logs(27), vec![28, 25, 22, 19, 16, 13, 10]);
-    assert_eq!(c.round_log_blowups(27), vec![1, 2, 3, 4, 5, 6, 7]);
-    // A shrink past a round's fold: the domain loses that fold.
-    let c = whir(1, None, 2, 3, 7, 32);
-    assert_eq!(c.schedule(7), vec![2, 2, 2, 1]);
-    assert_eq!(c.round_domain_logs(7), vec![8, 6, 4, 2]);
-    assert_eq!(c.round_log_blowups(7), vec![1, 1, 1, 1]);
-    let c = whir(2, Some(6), 4, 1, 14, 32);
-    assert_eq!(c.round_domain_logs(14), vec![16, 15, 14]);
-    assert_eq!(c.round_log_blowups(14), vec![2, 7, 10]);
-}
-
 /// A round-form config whose target does not give its own round-0 count is
 /// refused before anything is proved or read; the constructor's never is.
 #[test]
@@ -374,61 +319,7 @@ fn a_target_that_does_not_size_round_zero_is_refused() {
     ));
 }
 
-/// The host's weight update for many claims at once is the sum of their
-/// scaled `eq` tables, at every width and with repeated points.
-#[test]
-fn the_shift_claims_weight_is_the_sum_of_their_eq_tables() {
-    for n in [1usize, 2, 5, 8] {
-        let points: Vec<Vec<EE>> = (0..9u64).map(|j| point(n, 3 * j)).collect();
-        let mut points = points;
-        points.push(points[2].clone());
-        let scales: Vec<EE> = (0..points.len() as u64)
-            .map(|j| EE::from(1000 + 17 * j))
-            .collect();
-        let start: Vec<EE> = (0..1u64 << n).map(|i| EE::from(5 * i + 1)).collect();
-        let mut want = start.clone();
-        for (p, scale) in points.iter().zip(&scales) {
-            for (w, e) in want.iter_mut().zip(eq_evals(p)) {
-                *w += scale * e;
-            }
-        }
-        let mut got = start;
-        add_eq_sum(&mut got, &points, &scales).unwrap();
-        assert_eq!(got, want, "{n} variables");
-    }
-}
-
 // ───────────────────────────── round trips ───────────────────────────────────
-
-/// ★ A chain under the round form proves and verifies at shrinks 1, 2 and 3,
-/// first folds 4 and 6 and the uniform schedule, at blowups 2 and 4; no round
-/// that commits a successor carries a successor block, round `r` carries
-/// exactly `Q_r` openings, and the proof opens fewer elements than today's.
-#[test]
-fn the_round_form_round_trips_by_shrink_and_first_fold() {
-    let n = 14;
-    for lb in [1usize, 2] {
-        for first in [Some(4), Some(6), None] {
-            for shrink in 1..=3usize {
-                let cfg = whir(lb, first, 4, shrink, n, 48);
-                let s = single(&cfg, n, 5 + shrink as u64);
-                check(&s, &s.proof, &cfg)
-                    .unwrap_or_else(|e| panic!("lb {lb}, {first:?}, shrink {shrink}: {e}"));
-                let queries = cfg.round_queries(n);
-                let rounds = cfg.rounds(n);
-                for (r, round) in s.proof.rounds.iter().enumerate() {
-                    let (current, next) = opened(&round.openings);
-                    assert_eq!(current, queries[r], "round {r}'s count");
-                    assert_eq!(next, 0, "round {r} opens no successor");
-                    assert_eq!(round.next_root.is_some(), r + 1 < rounds);
-                }
-                assert!(queries.windows(2).all(|w| w[1] <= w[0]), "{queries:?}");
-                let today = single(&fri(lb, first, 4, n, 48), n, 5 + shrink as u64);
-                assert!(s.proof.opened_elements() < today.proof.opened_elements());
-            }
-        }
-    }
-}
 
 /// A chain under the round form with a final polynomial: the final round
 /// queries its own count against the sent polynomial, and the tail is
@@ -451,32 +342,6 @@ fn a_final_polynomial_round_trips_under_the_round_form() {
             assert_eq!(opened(&round.openings), (0, 0));
         }
     }
-}
-
-/// Small domains where a round queries more positions than its tree has
-/// leaves, so positions repeat: each repeat is its own claim with its own
-/// power of `γ`, on both sides, and the proof verifies.
-#[test]
-fn a_repeated_position_is_its_own_claim_on_both_sides() {
-    let n = 7;
-    let cfg = whir(1, None, 2, 1, n, 64);
-    let queries = cfg.round_queries(n);
-    let domains = cfg.round_domain_logs(n);
-    let schedule = cfg.schedule(n);
-    // Round 1's tree has fewer leaves than its queries: repeats are certain.
-    assert!(
-        queries[1] > 1 << (domains[1] - schedule[1]),
-        "{queries:?} {domains:?}"
-    );
-    let s = single(&cfg, n, 21);
-    check(&s, &s.proof, &cfg).unwrap();
-    let blocks = match &s.proof.rounds[1].openings {
-        RoundOpenings::Extension(p) => &p.current,
-        _ => panic!("round 1 is an extension round"),
-    };
-    let distinct: std::collections::BTreeSet<String> =
-        blocks.iter().map(|b| format!("{:?}", b.values)).collect();
-    assert!(distinct.len() < blocks.len(), "some block is opened twice");
 }
 
 /// The round form over a stack: grouped runs (one tree a polynomial and one

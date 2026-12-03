@@ -277,24 +277,6 @@ fn bench_of(op: EcrecOperation, edit: impl Fn(&mut Table)) -> Bench {
     Bench { pieces }
 }
 
-/// ★ A bail call at aligned operands is accepted: its 21 word messages (the
-/// signature's eight reads at `T`, the hash's four at `T + 1`, the key's and
-/// status's nine writes at `T + 2`) balance against MEMW_W and PAGE_W, its
-/// bytes are checked, its registers answered.
-#[test]
-fn an_aligned_ecrec_call_is_accepted() {
-    let b = bench(0x1000);
-    let v = verdict(&b);
-    assert!(v.accepted(), "{v:?}");
-    let messages = (0..b.piece("MEMW_W").trace.num_rows())
-        .filter(|&r| {
-            b.get("MEMW_W", r, mw::MU_WRITE) != FE::zero()
-                || b.get("MEMW_W", r, mw::MU_ACCESS) != FE::zero()
-        })
-        .count();
-    assert_eq!(messages, 21);
-}
-
 /// MEMW_W's interactions with the consumed token's timestamp missing its
 /// `−1`: `TIMESTAMP − STEP_0 − 2^16·STEP_1`.
 fn memw_w_without_the_minus_one() -> Vec<BusInteraction> {

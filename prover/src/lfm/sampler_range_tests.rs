@@ -10,8 +10,8 @@ use crate::tables::types::FE;
 use super::builder::{Felt, LfmBuilder};
 use super::chips::balu::{BaluConstraints, test_mutant};
 use super::compiler::{LfmProgram, compile};
-use super::edsl::{self, WrapHash};
-use super::executor::{LfmExecError, LfmExecution, execute, execute_serial, test_alu};
+use super::edsl::WrapHash;
+use super::executor::{LfmExecError, LfmExecution, execute_serial, test_alu};
 use super::hash::HasherKind;
 use super::instr::{Addr, BaseOp, Instr};
 use super::transcript_replay::{
@@ -19,8 +19,7 @@ use super::transcript_replay::{
 };
 use super::validator::validate;
 use super::wlfm::{
-    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, prove_wlfm, prove_wlfm_traces, test_format,
-    verify_wlfm,
+    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, prove_wlfm_traces, test_format, verify_wlfm,
 };
 use super::word::{LfmWord, base_word};
 
@@ -45,18 +44,6 @@ fn published(exec: &LfmExecution) -> u64 {
 fn prove_execution(build: &WlfmBuild, program: &LfmProgram, exec: LfmExecution) -> WlfmProof {
     let filled = super::proof::lfm_fill_executed_under(program, exec, HASHER, 0.0, &Vec::new());
     prove_wlfm_traces(build, filled, true).unwrap_or_else(|e| panic!("the prover proves: {e}"))
-}
-
-/// One hinted felt `x`, `is_nonzero(x)` published.
-fn nonzero_program() -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
-    let a = b.declare_arena(1);
-    let x = b.hint_felt(a, 0);
-    let n = edsl::is_nonzero(&mut b, x);
-    b.public(n.as_cell());
-    let program = compile(b.finish());
-    validate(&program).expect("admissible");
-    program
 }
 
 /// A candidate's halves hinted (`lo`, then `hi`), its out-of-range bit
@@ -132,39 +119,6 @@ fn first_select_bit(program: &LfmProgram) -> Addr {
         .expect("the selection selects")
 }
 
-/// ★ `is_nonzero` is the bit `[x ≠ 0]` at zero, one, two, `p − 1` and the
-/// `u32` edges, executed and proved: three `LFM_BALU` rows and nothing else.
-#[test]
-fn is_nonzero_is_the_bit_executed_and_proved() {
-    let _fast = test_format::set(Some(2));
-    let program = nonzero_program();
-    let alu = program
-        .instrs
-        .iter()
-        .filter(|i| matches!(i, Instr::BaseAlu { .. }))
-        .count();
-    assert_eq!(alu, 3, "the gadget is three base ALU rows");
-    assert!(
-        !program
-            .instrs
-            .iter()
-            .any(|i| matches!(i, Instr::BitDec { .. })),
-        "the gadget decomposes nothing"
-    );
-    let build = build(&program);
-    for x in [0, 1, 2, P - 1, HI_MAX, HI_MAX + 1] {
-        let arenas = [arena(&[x])];
-        let exec = execute(&program, &arenas, &HASHER)
-            .unwrap_or_else(|e| panic!("{x:#x}: executes: {e:?}"));
-        assert_eq!(published(&exec), u64::from(x != 0), "{x:#x}: the bit");
-        let proof =
-            prove_wlfm(&program, &build, &arenas).unwrap_or_else(|e| panic!("{x:#x}: proves: {e}"));
-        assert_eq!(proof.public_words[0].1[0].canonical(), u64::from(x != 0));
-        verify_wlfm(&build.artifacts, &proof, &proof.public_words)
-            .unwrap_or_else(|e| panic!("{x:#x}: verifies: {e}"));
-    }
-}
-
 /// ★ THE FREE QUOTIENT GIVES NOTHING. Every `0 / 0` of the range test written
 /// as `0`, `1`, `7` or `p − 1` instead of the executor's `1`: each is an honest
 /// witness (the division constraint holds for any quotient there), the
@@ -224,45 +178,6 @@ fn the_free_quotient_gives_nothing() {
             verify_wlfm(&build.artifacts, &proof, &proof.public_words)
                 .unwrap_or_else(|e| panic!("({hi:#x}, {lo:#x}) at 0/0 = {v}: verifies: {e}"));
         }
-    }
-}
-
-/// ★ COUNT PIN: a sampled coordinate costs exactly 12 `LFM_BALU` rows, no
-/// `LFM_BITDEC` row and two selects: the range test's nine, the assert's two
-/// and the recomposition's one. Pinned on the selection alone and on an
-/// extension challenge drawn from the transcript under both BLAKE3 lowerings
-/// (whose squeezes emit no base ALU row), where a lean program's selects are
-/// one-output muxes.
-#[test]
-fn a_coordinate_costs_twelve_balu_rows_no_bitdec_and_two_selects() {
-    let count = |program: &LfmProgram| {
-        let mut balu = 0usize;
-        let mut bitdec = 0usize;
-        let mut selects = 0usize;
-        for i in &program.instrs {
-            match i {
-                Instr::BaseAlu { .. } => balu += 1,
-                Instr::BitDec { .. } => bitdec += 1,
-                Instr::Select { .. } | Instr::Mux { .. } => selects += 1,
-                _ => {}
-            }
-        }
-        (balu, bitdec, selects)
-    };
-    assert_eq!(count(&selection_program()), (12, 0, 2), "one coordinate");
-    for lean in [false, true] {
-        let mut b = LfmBuilder::new()
-            .with_wrap_hash(WrapHash::Blake3)
-            .with_b3_lean(lean);
-        let mut t = TranscriptReplay::new(b"seed");
-        let e = t.sample_ext(&mut b);
-        b.public(e.as_cell());
-        let program = compile(b.finish());
-        assert_eq!(
-            count(&program),
-            (36, 0, 6),
-            "lean {lean}: an extension challenge is three coordinates"
-        );
     }
 }
 
@@ -448,4 +363,43 @@ fn a_forged_range_bit_through_the_lean_mux_is_refused() {
         "the multiplication constraint refuses the forged bit under the lean mux"
     );
     run(true).unwrap_or_else(|e| panic!("with it dropped the forgery is accepted: {e}"));
+}
+
+/// ★ COUNT PIN: a sampled coordinate costs exactly 12 `LFM_BALU` rows, no
+/// `LFM_BITDEC` row and two selects: the range test's nine, the assert's two
+/// and the recomposition's one. Pinned on the selection alone and on an
+/// extension challenge drawn from the transcript under both BLAKE3 lowerings
+/// (whose squeezes emit no base ALU row), where a lean program's selects are
+/// one-output muxes.
+#[test]
+fn a_coordinate_costs_twelve_balu_rows_no_bitdec_and_two_selects() {
+    let count = |program: &LfmProgram| {
+        let mut balu = 0usize;
+        let mut bitdec = 0usize;
+        let mut selects = 0usize;
+        for i in &program.instrs {
+            match i {
+                Instr::BaseAlu { .. } => balu += 1,
+                Instr::BitDec { .. } => bitdec += 1,
+                Instr::Select { .. } | Instr::Mux { .. } => selects += 1,
+                _ => {}
+            }
+        }
+        (balu, bitdec, selects)
+    };
+    assert_eq!(count(&selection_program()), (12, 0, 2), "one coordinate");
+    for lean in [false, true] {
+        let mut b = LfmBuilder::new()
+            .with_wrap_hash(WrapHash::Blake3)
+            .with_b3_lean(lean);
+        let mut t = TranscriptReplay::new(b"seed");
+        let e = t.sample_ext(&mut b);
+        b.public(e.as_cell());
+        let program = compile(b.finish());
+        assert_eq!(
+            count(&program),
+            (36, 0, 6),
+            "lean {lean}: an extension challenge is three coordinates"
+        );
+    }
 }

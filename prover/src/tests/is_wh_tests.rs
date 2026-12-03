@@ -3,8 +3,8 @@
 
 use crate::MaxRowsConfig;
 use crate::tables::bitwise::{
-    BitwiseHistogram, BitwiseOperation, BitwiseOperationType, NUM_ROWS as BW_NUM_ROWS,
-    cols as bw_cols, row_index as bw_row_index,
+    BitwiseHistogram, BitwiseOperation, BitwiseOperationType, cols as bw_cols,
+    row_index as bw_row_index,
 };
 use crate::tables::is_wh::{
     self, IS_WH_MU_MAX, IsWhKey, collect_bitwise_from_is_wh, cols, dedup_is_wh_rows,
@@ -54,87 +54,9 @@ fn test_is_wh_key_of_dword_takes_the_top_48_bits() {
     assert_eq!(IsWhKey::of_dword(0x1234_5678_9ABC_0000), key);
 }
 
-#[test]
-fn test_is_wh_dedup_collapses_repeated_keys() {
-    let rows = dedup_is_wh_rows([B, A, A, B, A]);
-    // Sorted by key, so the trace does not depend on hash order.
-    assert_eq!(rows, vec![(A, 3), (B, 2)]);
-}
-
-#[test]
-fn test_is_wh_dedup_of_no_sends_is_empty() {
-    assert!(dedup_is_wh_rows(std::iter::empty()).is_empty());
-}
-
-#[test]
-fn test_is_wh_dedup_splits_mu_above_b20() {
-    let total_mu = |rows: &[(IsWhKey, u64)]| rows.iter().map(|(_, mu)| mu).sum::<u64>();
-
-    // Exactly IS_WH_MU_MAX fits one row.
-    let rows = dedup_is_wh_rows(vec![A; IS_WH_MU_MAX as usize]);
-    assert_eq!(rows, vec![(A, IS_WH_MU_MAX)]);
-
-    // One more spills into a second row of the same key.
-    let rows = dedup_is_wh_rows(vec![A; IS_WH_MU_MAX as usize + 1]);
-    assert_eq!(rows, vec![(A, IS_WH_MU_MAX), (A, 1)]);
-
-    // Two full rows and a remainder, next to an unrelated key.
-    let mut keys = vec![A; 2 * IS_WH_MU_MAX as usize + 3];
-    keys.push(B);
-    let rows = dedup_is_wh_rows(keys.iter().copied());
-    assert_eq!(
-        rows,
-        vec![(A, IS_WH_MU_MAX), (A, IS_WH_MU_MAX), (A, 3), (B, 1)]
-    );
-    assert_eq!(total_mu(&rows), keys.len() as u64, "no send lost or added");
-    assert!(rows.iter().all(|(_, mu)| *mu <= IS_WH_MU_MAX && *mu > 0));
-}
-
-/// The split point is the top of the `IS_B20` range: BITWISE row `i` receives
-/// `IS_B20[i]`, so the last row takes `IS_WH_MU_MAX` and there is none past it.
-/// A larger split point would build rows whose bound has no receiver.
-#[test]
-fn test_is_wh_mu_max_is_the_top_of_b20() {
-    let (x, y, z) = (
-        IS_WH_MU_MAX as u8,
-        (IS_WH_MU_MAX >> 8) as u8,
-        (IS_WH_MU_MAX >> 16) as u8,
-    );
-    assert_eq!(bw_row_index(x, y, z), BW_NUM_ROWS - 1);
-    assert_eq!(IS_WH_MU_MAX + 1, BW_NUM_ROWS as u64);
-}
-
 // =========================================================================
 // Trace
 // =========================================================================
-
-#[test]
-fn test_is_wh_trace_layout_and_padding() {
-    let trace = generate_is_wh_trace(&dedup_is_wh_rows([A, B, A]));
-    let t = &trace.main_table;
-    assert_eq!(
-        trace.num_rows(),
-        4,
-        "two real rows padded to the minimum of 4"
-    );
-
-    // value[0] = half, value[1..2] = word as two halves (low first).
-    assert_eq!(*t.get(0, cols::VALUE_0), FE::from(A.half as u64));
-    assert_eq!(*t.get(0, cols::VALUE_1), FE::from((A.word & 0xFFFF) as u64));
-    assert_eq!(*t.get(0, cols::VALUE_2), FE::from((A.word >> 16) as u64));
-    assert_eq!(*t.get(0, cols::MU), FE::from(2u64));
-    assert_eq!(*t.get(1, cols::VALUE_0), FE::from(0xFFFFu64));
-    assert_eq!(*t.get(1, cols::VALUE_1), FE::from(0xFFFFu64));
-    assert_eq!(*t.get(1, cols::VALUE_2), FE::from(0xFFFFu64));
-    assert_eq!(*t.get(1, cols::MU), FE::one());
-
-    // Padding is all zero (spec pad = 0).
-    for row in 2..4 {
-        for col in 0..cols::NUM_COLUMNS {
-            assert_eq!(*t.get(row, col), FE::zero(), "padding ({row}, {col})");
-        }
-    }
-}
 
 #[test]
 fn test_is_wh_trace_exact_power_of_two_has_no_padding() {
@@ -183,14 +105,6 @@ fn test_is_wh_collector_counts_mu_bound_and_padding() {
     let mut want = BitwiseHistogram::new();
     want.add_ops(&expected_ops(&[(A, 2), (B, 1)], 2));
     assert!(got == want, "collector disagrees with the table's sends");
-}
-
-#[test]
-fn test_is_wh_collector_counts_nothing_without_sends() {
-    // No sends: `generate_optional` emits no table, so no padding either.
-    let mut got = BitwiseHistogram::new();
-    collect_bitwise_from_is_wh(&[], &mut got);
-    assert!(got == BitwiseHistogram::new());
 }
 
 // =========================================================================

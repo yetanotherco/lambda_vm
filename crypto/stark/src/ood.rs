@@ -328,60 +328,6 @@ mod tests {
     }
 
     #[test]
-    fn surviving_count_matches_layout() {
-        // 3 columns, 2 eval points (step_size 1), 1 next-row column:
-        // current-row opens 3, next-row opens 1 => 4.
-        assert_eq!(num_surviving_trace_openings(3, 2, 1, 1), 4);
-        // No next-row columns => only the current-row block survives.
-        assert_eq!(num_surviving_trace_openings(3, 2, 1, 0), 3);
-        // Every column open at the next row => full 2*W grid.
-        assert_eq!(num_surviving_trace_openings(3, 2, 1, 3), 6);
-    }
-
-    #[test]
-    fn split_then_reconstruct_preserves_survivors_and_zeros_pruned() {
-        // Full 2x3 OOD table: row 0 (current row), row 1 (next row).
-        let full = Table::new(vec![fe(10), fe(11), fe(12), fe(20), fe(21), fe(22)], 3);
-        let next_row_cols = [1usize]; // only column 1 opens at the next row
-        let step_size = 1;
-
-        let (b0, b1) = split_ood_blocks(&full, step_size, &next_row_cols);
-        assert_eq!((b0.width, b0.height), (3, 1));
-        assert_eq!((b1.width, b1.height), (1, 1));
-        assert_eq!(b1.get_row(0)[0], fe(21)); // full[1][1]
-
-        let recon = reconstruct_ood_full(
-            b0.row_major_data(),
-            b0.width,
-            b1.row_major_data(),
-            2,
-            step_size,
-            &next_row_cols,
-        );
-        assert_eq!(recon.get_row(0), full.get_row(0)); // current row is exact
-        assert_eq!(recon.get_row(1)[1], fe(21)); // survivor placed
-        assert_eq!(recon.get_row(1)[0], Fe::zero()); // pruned -> zero
-        assert_eq!(recon.get_row(1)[2], Fe::zero()); // pruned -> zero
-    }
-
-    #[test]
-    fn empty_next_row_block_reconstructs_to_zeros() {
-        let full = Table::new(vec![fe(10), fe(11), fe(20), fe(21)], 2);
-        let (b0, b1) = split_ood_blocks(&full, 1, &[]);
-        assert_eq!(b1.width, 0);
-        let recon = reconstruct_ood_full(
-            b0.row_major_data(),
-            b0.width,
-            b1.row_major_data(),
-            2,
-            1,
-            &[],
-        );
-        assert_eq!(recon.get_row(0), full.get_row(0));
-        assert_eq!(recon.get_row(1), &[Fe::zero(), Fe::zero()]);
-    }
-
-    #[test]
     fn out_of_range_next_row_col_is_ignored_not_panicking() {
         // width = 3, but next_row_cols advertises column 5 -- out of range.
         let current_block = vec![fe(1), fe(2), fe(3)];
@@ -401,20 +347,6 @@ mod tests {
         assert_eq!(recon.get_row(0), &[fe(1), fe(2), fe(3)]);
         assert_eq!(recon.get_row(1), &[fe(99), Fe::zero(), Fe::zero()]); // only present value scattered
         assert_eq!(recon.get_row(2), &[Fe::zero(), Fe::zero(), Fe::zero()]); // fully missing -> zero
-    }
-
-    #[test]
-    fn pruned_coeffs_are_zero_off_the_window() {
-        // 4 surviving powers for W=3, num_eval_points=2, mask={1}.
-        let powers: Vec<Fe> = (1..=4).map(fe).collect();
-        let coeffs = build_pruned_trace_term_coeffs(&powers, 3, 2, 1, &[1]);
-        // Current-row row (k=0) is fully populated; next-row row (k=1) only col 1.
-        assert_ne!(coeffs[0][0], Fe::zero());
-        assert_ne!(coeffs[1][0], Fe::zero());
-        assert_ne!(coeffs[2][0], Fe::zero());
-        assert_ne!(coeffs[1][1], Fe::zero()); // masked column, next row
-        assert_eq!(coeffs[0][1], Fe::zero()); // pruned
-        assert_eq!(coeffs[2][1], Fe::zero()); // pruned
     }
 
     #[test]

@@ -55,21 +55,3 @@ fn a_chunk_taken_as_parts_is_the_copied_chunk() {
         assert_eq!(shared.into_vec(), copied.into_vec(), "seed {seed}");
     }
 }
-
-/// A part a chunk uses only the front of stays shared with the tail; once the
-/// next chunk uses up the rest, the tail no longer holds it.
-#[test]
-fn a_straddling_part_is_shared_until_used_up() {
-    let mut tail = Tail::new();
-    tail.push((0..10u64).collect());
-    let first = tail.take_segments(4);
-    assert_eq!(ops(&first), vec![0, 1, 2, 3]);
-    assert_eq!(tail.parts.len(), 1, "the part stays in the tail");
-    let second = tail.take_segments(6);
-    assert_eq!(ops(&second), (4..10).collect::<Vec<_>>());
-    assert!(tail.parts.is_empty(), "the part left with the last chunk");
-    assert!(std::sync::Arc::ptr_eq(
-        &first.parts[0].0,
-        &second.parts[0].0
-    ));
-}

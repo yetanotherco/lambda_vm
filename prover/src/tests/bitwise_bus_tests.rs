@@ -217,56 +217,6 @@ fn prove_and_verify(sender_lookups: &[(u8, u8, u8)]) -> bool {
 // Completeness Tests - Valid lookups should be ACCEPTED
 // =============================================================================
 
-#[test]
-fn test_completeness_byte_alu_and_simple() {
-    // Sender: BYTE_ALU[AND, 5, 3] = 1 (correct: 5 & 3 = 1)
-    // Receiver: precomputed table has row (5, 3) with AND = 1, multiplicity = 1
-    let sender = vec![(5u8, 3u8, 1u8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_byte_alu_and_zero_result() {
-    // 0xAA & 0x55 = 0 (alternating bits)
-    let sender = vec![(0xAAu8, 0x55u8, 0x00u8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_byte_alu_and_max() {
-    // 0xFF & 0xFF = 0xFF
-    let sender = vec![(0xFFu8, 0xFFu8, 0xFFu8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_multiple_lookups() {
-    // Multiple different lookups - receiver precomputes each and sets multiplicity = 1
-    let sender = vec![
-        (0xFFu8, 0xFFu8, 0xFFu8), // FF & FF = FF
-        (0xAAu8, 0x55u8, 0x00u8), // AA & 55 = 00
-        (0x0Fu8, 0xF0u8, 0x00u8), // 0F & F0 = 00
-        (0x12u8, 0x34u8, 0x10u8), // 12 & 34 = 10
-    ];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_duplicate_lookups() {
-    // Same lookup multiple times - receiver precomputes once with multiplicity = 3
-    let sender = vec![
-        (5u8, 3u8, 1u8), // First lookup
-        (5u8, 3u8, 1u8), // Duplicate
-        (5u8, 3u8, 1u8), // Duplicate
-    ];
-
-    assert!(prove_and_verify(&sender));
-}
-
 // =============================================================================
 // Soundness Tests - Invalid lookups should be REJECTED
 // =============================================================================

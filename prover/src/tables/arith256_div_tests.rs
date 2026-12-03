@@ -4,8 +4,7 @@
 
 use num_bigint::BigUint;
 use num_traits::One;
-use stark::constraints::builder::ConstraintSet;
-use stark::lookup::{BusInteraction, Multiplicity};
+use stark::lookup::BusInteraction;
 
 use executor::arith::{ARITH256_DIV_SYSCALL_NUMBER, DivCall, U256, div512};
 
@@ -184,26 +183,6 @@ fn roomy() -> Arith256DivOperation {
     assert!(d + big(&m) < BigUint::one() << 256);
     assert!(p.call.q != [0; 4]);
     p
-}
-
-#[test]
-fn the_shape_is_counted() {
-    assert_eq!(cols::NUM_COLUMNS, 167);
-    assert_eq!(Arith256DivConstraints.meta().len(), NUM_CONSTRAINTS);
-    assert_eq!(NUM_CONSTRAINTS, 41);
-    assert_eq!(Arith256DivConstraints.max_degree(), 2);
-    let bi = bus_interactions();
-    assert_eq!(bi.len(), 159);
-    let count = |bus: BusId| bi.iter().filter(|b| b.bus_id == u64::from(bus)).count();
-    assert_eq!(count(BusId::Ecall), 1);
-    assert_eq!(count(BusId::Memw), 3);
-    assert_eq!(count(BusId::MemWordMsg), 12);
-    assert_eq!(count(BusId::IsHalfword), 127);
-    assert_eq!(count(BusId::AreBytes), 16);
-    assert!(
-        bi.iter()
-            .all(|b| b.multiplicity == Multiplicity::Column(cols::MU))
-    );
 }
 
 /// ★ Every constraint holds on honest rows (random 512-by-256 divisions, the

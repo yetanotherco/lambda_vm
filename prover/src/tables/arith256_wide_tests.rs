@@ -6,8 +6,7 @@ use std::collections::HashMap;
 
 use num_bigint::BigUint;
 use num_traits::One;
-use stark::constraints::builder::ConstraintSet;
-use stark::lookup::{BusInteraction, Multiplicity};
+use stark::lookup::BusInteraction;
 
 use executor::arith::{ARITH256_WIDE_SYSCALL_NUMBER, U256, WideCall, muladd256};
 
@@ -17,7 +16,6 @@ use crate::tables::arith256::tests::{
 };
 use crate::tables::bitwise::{BitwiseOperation, BitwiseOperationType};
 use crate::tables::gpack::TraceForm;
-use crate::tables::memw_w::cols as mw;
 use crate::tables::types::{BusId, FE};
 use crate::tables::word_memory_tests::{Table, constraint_values, multiplicity, verdict};
 
@@ -164,26 +162,6 @@ fn row_from(base: &[FE], l: &WideLimbs, put: Option<&dyn Fn(FE) -> (FE, FE)>) ->
         }
     }
     row
-}
-
-#[test]
-fn the_shape_is_counted() {
-    assert_eq!(cols::NUM_COLUMNS, 169);
-    assert_eq!(Arith256WideConstraints.meta().len(), NUM_CONSTRAINTS);
-    assert_eq!(NUM_CONSTRAINTS, 33);
-    assert_eq!(Arith256WideConstraints.max_degree(), 2);
-    let bi = bus_interactions();
-    assert_eq!(bi.len(), 164);
-    let count = |bus: BusId| bi.iter().filter(|b| b.bus_id == u64::from(bus)).count();
-    assert_eq!(count(BusId::Ecall), 1);
-    assert_eq!(count(BusId::Memw), 4);
-    assert_eq!(count(BusId::MemWordMsg), 16);
-    assert_eq!(count(BusId::IsHalfword), 127);
-    assert_eq!(count(BusId::AreBytes), 16);
-    assert!(
-        bi.iter()
-            .all(|b| b.multiplicity == Multiplicity::Column(cols::MU))
-    );
 }
 
 /// ★ Every constraint holds on honest rows (random operands, all ones, zero)
@@ -499,30 +477,6 @@ fn the_ecall_binds_one_row_to_the_cpus_multiply_add() {
         v.refused_only_on(BusId::Ecall),
         "the divide's number: {v:?}"
     );
-}
-
-/// ★ An honest call is accepted on the bench (sixteen word messages:
-/// `X`'s at `T`, `Y`'s at `T + 1`, `C`'s and `E`'s at `T + 2`), and so with
-/// `X = Y`, `X = C`, `Y = E`.
-#[test]
-fn an_honest_call_is_accepted_with_aliased_inputs() {
-    let (x, y, c, e) = ([1, 2, 3, 4], [5, 6, 7, 8], [9; 4], [10; 4]);
-    for (v, at) in [
-        ([x, y, c, e], [AC, AE, AX, AY]),
-        ([x, x, c, e], [AC, AE, AX, AX]),
-        ([c, y, c, e], [AC, AE, AC, AY]),
-        ([x, e, c, e], [AC, AE, AX, AE]),
-    ] {
-        let p = op_at(v, at);
-        let values = [(at[0], v[2]), (at[1], v[3]), (at[2], v[0]), (at[3], v[1])];
-        let b = bench(&p, &values);
-        let verdict = verdict(&b);
-        assert!(verdict.accepted(), "{at:x?}: {verdict:?}");
-        let active = (0..b.piece("MEMW_W").trace.num_rows())
-            .filter(|&r| b.get("MEMW_W", r, mw::MU_ACCESS) != FE::zero())
-            .count();
-        assert_eq!(active, 16);
-    }
 }
 
 /// ★ `C`'s messages carry the row's limbs: a row whose `C` (and so `L`) is

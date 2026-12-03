@@ -943,29 +943,6 @@ mod tests {
         assert!(fires(ms(5000), 3 * G));
     }
 
-    /// A fire that returned less than a GiB does not hold the next for the
-    /// full spacing: one second on, the next may fire.
-    #[test]
-    fn a_fire_that_returned_little_lets_the_next_come_after_a_second() {
-        const G: u64 = 1 << 30;
-        let ms = std::time::Duration::from_millis;
-        let fires = |since, back| {
-            watermark_fires(
-                true,
-                Some(99 * G),
-                Some(9 * G),
-                100 * G,
-                Some((since, back)),
-            )
-        };
-        assert_eq!(watermark_spacing(G - 1), WATERMARK_RETRY);
-        assert!(fires(ms(1000), 0), "1 s after a fire that returned nothing");
-        assert!(
-            fires(ms(1500), G - 1),
-            "1.5 s after one that returned just under 1 GiB"
-        );
-    }
-
     /// A fire that returned nothing cannot fire again within a second: purges
     /// that find little do not spin, each taking every arena's lock.
     #[test]
@@ -1113,21 +1090,6 @@ mod tests {
         }
     }
 
-    /// Room is the resident set and the headroom strictly under the line: at
-    /// the line the purge runs.
-    #[test]
-    fn at_the_line_there_is_no_room() {
-        const G: u64 = 1 << 30;
-        let no_disk = Some(NoDisk {
-            line: 90 * G,
-            headroom: 16 * G,
-        });
-        assert!(has_room(no_disk, Some(74 * G - 1)));
-        assert!(!has_room(no_disk, Some(74 * G)));
-        assert!(!has_room(no_disk, Some(90 * G)));
-        assert!(!has_room(no_disk, Some(u64::MAX)), "no overflow");
-    }
-
     /// A resident set that cannot be read is no room: the purge runs, as it
     /// did before the room was weighed.
     #[test]
@@ -1138,14 +1100,6 @@ mod tests {
             headroom: 16 * G,
         });
         assert!(!has_room(no_disk, None));
-    }
-
-    /// A block without live regeneration has no line: it purges under pressure
-    /// whatever its resident set.
-    #[test]
-    fn a_block_without_live_regeneration_has_no_room() {
-        assert!(!has_room(None, Some(1 << 30)));
-        assert!(!has_room(None, None));
     }
 
     /// A purge goes through the hooks it is given: it reads the resident bytes

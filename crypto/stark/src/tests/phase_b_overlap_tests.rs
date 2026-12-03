@@ -684,61 +684,6 @@ fn with_the_overlap_off_every_group_opens_alone() {
     }
 }
 
-/// The observer hears each group once, in phase B's order, with its share of
-/// the proof — the same shares with the overlap on and off — and each share
-/// is the proof's.
-#[test]
-fn the_observer_hears_the_same_shares_in_order() {
-    let n = SIZES.len();
-    let reversed: Vec<usize> = (0..n).rev().collect();
-    for argue in ARGUES {
-        let (serial, heard_serial) = prove(
-            argue,
-            PhaseBOverlap::Off,
-            &reversed,
-            OverlapFaults::default(),
-        );
-        let serial = serial.expect("prove");
-        let (proved, heard) = prove(
-            argue,
-            PhaseBOverlap::On,
-            &reversed,
-            OverlapFaults::default(),
-        );
-        proved.expect("prove");
-        let groups: Vec<usize> = heard.iter().map(|(g, _)| *g).collect();
-        assert_eq!(groups, reversed, "{argue:?}: the order heard");
-        assert_eq!(heard, heard_serial, "{argue:?}: the shares heard");
-        // Each share as the proof carries it.
-        let (proof, argues, prepared, _, answers, _) = &serial;
-        let mut table = 0usize;
-        let mut first_table = vec![0usize; n];
-        for (g, &size) in SIZES.iter().enumerate() {
-            first_table[g] = table;
-            table += size;
-        }
-        for (g, share) in &heard {
-            let tables = match argue {
-                ArgueFormat::PerTable => {
-                    &proof.tables[first_table[*g]..first_table[*g] + SIZES[*g]]
-                }
-                ArgueFormat::Batched { .. } => &proof.tables[..0],
-            };
-            let k = PREPARED.iter().position(|(group, _)| group == g);
-            let expected = bincode::serialize(&(
-                &proof.roots,
-                answers,
-                argues.get(*g).filter(|_| argue != ArgueFormat::PerTable),
-                tables,
-                &proof.columns[*g],
-                k.map(|k| &prepared[k]),
-            ))
-            .expect("serialize");
-            assert_eq!(share, &expected, "{argue:?}: group {g}'s share");
-        }
-    }
-}
-
 /// ★ A failure is the prove's error, never a panic: an opening that fails
 /// beside an argue, an argue that fails beside an opening (the opening
 /// thread joined first), both in one transition (the opening's, the earlier

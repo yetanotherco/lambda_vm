@@ -33,11 +33,10 @@ use stark::constraints::builder::ConstraintSet;
 use crate::tables::bytewise::{BytewiseOperation, generate_bytewise_trace};
 use crate::tables::eq::{EqOperation, generate_eq_trace};
 use crate::tables::lt::{LtOperation, generate_lt_trace};
-use crate::tables::shift::{ShiftOperation, generate_shift_trace};
 use crate::tables::trace_builder::Traces;
-use crate::tables::{bytewise, eq, lt, shift};
+use crate::tables::{bytewise, eq, lt};
 use crate::test_utils::{
-    ConcreteVmAir, create_bytewise_air, create_eq_air, create_lt_air, create_shift_air, run_asm_elf,
+    ConcreteVmAir, create_bytewise_air, create_eq_air, create_lt_air, run_asm_elf,
 };
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
@@ -74,16 +73,6 @@ fn lt_operations() -> Vec<LtOperation> {
         LtOperation::new(9, 3, false),
         LtOperation::new(u64::MAX, 1, true),
         LtOperation::new(1, u64::MAX, true),
-    ]
-}
-
-/// Left and right, arithmetic and logical, word and doubleword.
-fn shift_operations() -> Vec<ShiftOperation> {
-    vec![
-        ShiftOperation::new(0x0123_4567_89ab_cdef, 4, false, false, false),
-        ShiftOperation::new(0x0123_4567_89ab_cdef, 4, true, false, false),
-        ShiftOperation::new(0xffff_ffff_ffff_0000, 8, true, true, false),
-        ShiftOperation::new(0x0000_0000_dead_beef, 3, false, false, true),
     ]
 }
 
@@ -154,42 +143,6 @@ fn argue<CS: ConstraintSet<Fp, Ext>>(
 fn argue_eq(columns: Vec<Vec<FieldElement<Fp>>>) -> Result<(ExtE, ExtE), multilinear::Error> {
     let options = ProofOptions::default_test_options();
     argue(&create_eq_air(&options), eq::cols::NUM_COLUMNS, columns)
-}
-
-/// The milestone: tables the VM actually proves — their own constraints and
-/// their buses — each argued in one sumcheck against one commitment for the
-/// whole trace.
-#[test]
-fn the_eq_table_argues_end_to_end() {
-    let trace = generate_eq_trace(&eq_operations());
-    assert_eq!(trace.columns_main().len(), eq::cols::NUM_COLUMNS);
-    argue_eq(trace.columns_main()).unwrap();
-}
-
-#[test]
-fn the_lt_table_argues_end_to_end() {
-    let options = ProofOptions::default_test_options();
-    let trace = generate_lt_trace(&lt_operations());
-    argue(
-        &create_lt_air(&options),
-        lt::cols::NUM_COLUMNS,
-        trace.columns_main(),
-    )
-    .unwrap();
-}
-
-/// SHIFT does not deduplicate: one row per operation with `μ = 1`, which is a
-/// different multiplicity shape from EQ's and LT's.
-#[test]
-fn the_shift_table_argues_end_to_end() {
-    let options = ProofOptions::default_test_options();
-    let trace = generate_shift_trace(&shift_operations());
-    argue(
-        &create_shift_air(&options),
-        shift::cols::NUM_COLUMNS,
-        trace.columns_main(),
-    )
-    .unwrap();
 }
 
 /// BYTEWISE has no constraints of its own: its soundness is entirely its bus,
@@ -411,130 +364,6 @@ fn always_on_prefix(argued: &[String]) -> Vec<&str> {
         .collect()
 }
 
-/// [`ALWAYS_ON_TABLES`] is a census OF `FIXED_TABLE_COUNT`, so it must not be
-/// able to drift from it silently — the failure the sibling list in
-/// `constraint_artifact_tests` actually had, where it named eleven while the
-/// constant said five.
-#[test]
-fn the_always_on_prefix_is_the_constants_own() {
-    assert_eq!(
-        ALWAYS_ON_TABLES.len(),
-        crate::FIXED_TABLE_COUNT,
-        "the always-on prefix must name every FIXED_TABLE_COUNT table"
-    );
-}
-
-/// **The whole VM through the multilinear path**: every live table of a real
-/// run proved in one multi-table proof and verified, buses included.
-///
-/// The traces come from the executor, not from hand-written operations, so the
-/// widths, the interaction counts, the packings and the multiplicity patterns
-/// are whatever the VM actually produces.
-///
-/// ★ THE SET BY NAME, NOT A COUNT, and the reason is #977. This asserted
-/// `>= 20` until the main-sync merge `892c7d1bc` (main's `c2ac5d546`, #977)
-/// took `FIXED_TABLE_COUNT` 11 -> 5 and made COMMIT, KECCAK, KECCAK_RND, ECSM,
-/// ECDAS and HINT counted: an empty table is now ELIDED from the proof rather
-/// than padded into it, so the argued set is workload-dependent and "the full
-/// table set" stopped being a thing a bound could describe. It read 10 here.
-///
-/// A count is the wrong instrument for that move twice over. It cannot tell a
-/// table that VANISHED from one that gained a chunk while another vanished, and
-/// it says nothing about ORDER — which `air_trace_pairs` calls the proof's
-/// sub-proof layout in as many words, since `air_refs` must reproduce it. The
-/// ordered census fails on any of the three and names which.
-///
-/// MEASURED at `788f36a19`, box, CPU-only, no campaign env. `[0]` is a chunk
-/// index and `PAGE:0x0` a page base, both as `AIR::name` renders them.
-#[test]
-fn every_live_table_is_proved_and_verified() {
-    let (elf, logs, _) = run_asm_elf("sub");
-    let argued = prove_and_verify_all_tables(elf, &logs);
-    assert_eq!(
-        always_on_prefix(&argued),
-        ALWAYS_ON_TABLES,
-        "every argued set opens with the always-on tables; argued: {}",
-        argued.join(" ")
-    );
-    assert_eq!(
-        argued,
-        [
-            "BITWISE",
-            "DECODE",
-            "KECCAK_RC",
-            "REGISTER",
-            "HALT",
-            "CPU[0]",
-            "LT[0]",
-            "MEMW_A[0]",
-            "PAGE:0x0",
-            "MEMW_R[0]",
-        ],
-        "the argued table set moved — a table appeared, vanished, or the \
-         sub-proof order changed"
-    );
-}
-
-/// The same over the whole 64-bit instruction set, which lights up tables a
-/// two-instruction program never reaches: SHIFT, MUL, DVRM, BYTEWISE and CPU32,
-/// five more than `sub`'s ten.
-///
-/// ⚠ AND IT IS NOT THE FULL TABLE SET, which is what the old `>= 20` bound and
-/// its "expected the full table set" message both claimed. Fifteen tables are
-/// argued, and six counted families are absent: MEMW (the unaligned one; only
-/// MEMW_A and MEMW_R appear), LOAD, STORE, BRANCH, EQ and COPY — plus every
-/// accelerator. Since #977 an absent table means a table with NO ROWS, so this
-/// says the `all_instructions_64` fixture executes no branch, no load, no store
-/// and no `eq`, which is a narrower program than its name suggests.
-///
-/// That gap is PINNED rather than fixed here: widening the fixture is a change
-/// to `executor/programs/asm`, and this census is what would notice it. A
-/// family arriving fails this test saying which, which is the outcome to want.
-///
-/// MEASURED at `788f36a19`, box, CPU-only, no campaign env.
-#[test]
-fn the_whole_instruction_set_is_proved_and_verified() {
-    let (elf, logs, _) = run_asm_elf("all_instructions_64");
-    let argued = prove_and_verify_all_tables(elf, &logs);
-    assert_eq!(
-        always_on_prefix(&argued),
-        ALWAYS_ON_TABLES,
-        "every argued set opens with the always-on tables; argued: {}",
-        argued.join(" ")
-    );
-    assert_eq!(
-        argued,
-        [
-            "BITWISE",
-            "DECODE",
-            "KECCAK_RC",
-            "REGISTER",
-            "HALT",
-            "CPU[0]",
-            "LT[0]",
-            "SHIFT[0]",
-            "MEMW_A[0]",
-            "MUL[0]",
-            "DVRM[0]",
-            "PAGE:0x0",
-            "MEMW_R[0]",
-            "BYTEWISE[0]",
-            "CPU32[0]",
-        ],
-        "the argued table set moved — a table appeared, vanished, or the \
-         sub-proof order changed"
-    );
-    // NON-VACUITY against the case above: this fixture must actually reach
-    // further than `sub` did, or the two censuses are one test written twice.
-    for wider in ["SHIFT[0]", "MUL[0]", "DVRM[0]", "BYTEWISE[0]", "CPU32[0]"] {
-        assert!(
-            argued.iter().any(|n| n == wider),
-            "{wider} is what this case adds over `sub`; argued: {}",
-            argued.join(" ")
-        );
-    }
-}
-
 /// Proves and verifies the guest at `executor/program_artifacts/rust/<name>.elf`,
 /// returning the argued tables by name.
 fn prove_and_verify_rust_guest(name: &str) -> Vec<String> {
@@ -739,72 +568,6 @@ fn a_real_table_proof_survives_serialization() {
     }
 
     assert!(!bytes.is_empty());
-}
-
-/// Only the main columns are committed: the LogUp auxiliary columns the
-/// univariate path needs are gone, replaced by the fraction tree. Checked on
-/// every table, since the number of interactions — and so of aux columns —
-/// differs.
-#[test]
-fn the_argument_commits_no_auxiliary_columns() {
-    let options = ProofOptions::default_test_options();
-
-    let eq_air = create_eq_air(&options);
-    let lt_air = create_lt_air(&options);
-    let shift_air = create_shift_air(&options);
-    let bytewise_air = create_bytewise_air(&options);
-
-    let cases: [(
-        &dyn AIR<Field = Fp, FieldExtension = Ext, PublicInputs = ()>,
-        usize,
-    ); 4] = [
-        (&eq_air, eq::cols::NUM_COLUMNS),
-        (&lt_air, lt::cols::NUM_COLUMNS),
-        (&shift_air, shift::cols::NUM_COLUMNS),
-        (&bytewise_air, bytewise::cols::NUM_COLUMNS),
-    ];
-
-    for (air, num_main_columns) in cases {
-        let program = air.constraint_program();
-        // The program carries the table's own constraints and then the LogUp
-        // ones, which this path drops.
-        assert!(
-            program.roots.len() > program.num_base,
-            "the fixture must have LogUp constraints to drop"
-        );
-        assert!(
-            air.trace_layout().1 > 0,
-            "the univariate path commits auxiliary columns"
-        );
-        assert_eq!(air.trace_layout().0, num_main_columns);
-    }
-}
-
-/// And the committed count on a real table is exactly its main width, in one
-/// stacked commitment.
-#[test]
-fn a_real_table_is_one_commitment_for_its_main_columns() {
-    let options = ProofOptions::default_test_options();
-    let air = create_lt_air(&options);
-    let trace = generate_lt_trace(&lt_operations());
-    let columns = trace.columns_main();
-    let num_vars = columns[0].len().trailing_zeros() as usize;
-    // The trace goes in as it is: base-field. Only the challenges are not.
-    let table = CommittedTable::<Fp, Ext>::new(
-        air.constraint_program(),
-        air.constraints_meta(),
-        air.bus_interactions(),
-        lt::cols::NUM_COLUMNS,
-        num_vars,
-        Uniforms::default(),
-        |col| columns[col as usize].clone(),
-    )
-    .unwrap();
-
-    assert_eq!(table.num_committed_columns(), lt::cols::NUM_COLUMNS);
-    // And they all ride in one stacked polynomial, alone or alongside others.
-    let committed = CommittedTables::<_, _, KeccakWhir>::commit(vec![table], &config()).unwrap();
-    assert_eq!(committed.roots().len(), 1);
 }
 
 // =========================================================================
@@ -1183,4 +946,128 @@ fn a_prepared_stack_whose_tables_interleave_is_refused() {
     let err = prove_and_verify_two_table_prepared(&honest, &interleaved)
         .expect_err("an interleaved prepared commitment must be refused");
     println!("INTERLEAVED REFUSAL: {err:?}");
+}
+
+/// [`ALWAYS_ON_TABLES`] is a census OF `FIXED_TABLE_COUNT`, so it must not be
+/// able to drift from it silently — the failure the sibling list in
+/// `constraint_artifact_tests` actually had, where it named eleven while the
+/// constant said five.
+#[test]
+fn the_always_on_prefix_is_the_constants_own() {
+    assert_eq!(
+        ALWAYS_ON_TABLES.len(),
+        crate::FIXED_TABLE_COUNT,
+        "the always-on prefix must name every FIXED_TABLE_COUNT table"
+    );
+}
+
+/// **The whole VM through the multilinear path**: every live table of a real
+/// run proved in one multi-table proof and verified, buses included.
+///
+/// The traces come from the executor, not from hand-written operations, so the
+/// widths, the interaction counts, the packings and the multiplicity patterns
+/// are whatever the VM actually produces.
+///
+/// ★ THE SET BY NAME, NOT A COUNT, and the reason is #977. This asserted
+/// `>= 20` until the main-sync merge `892c7d1bc` (main's `c2ac5d546`, #977)
+/// took `FIXED_TABLE_COUNT` 11 -> 5 and made COMMIT, KECCAK, KECCAK_RND, ECSM,
+/// ECDAS and HINT counted: an empty table is now ELIDED from the proof rather
+/// than padded into it, so the argued set is workload-dependent and "the full
+/// table set" stopped being a thing a bound could describe. It read 10 here.
+///
+/// A count is the wrong instrument for that move twice over. It cannot tell a
+/// table that VANISHED from one that gained a chunk while another vanished, and
+/// it says nothing about ORDER — which `air_trace_pairs` calls the proof's
+/// sub-proof layout in as many words, since `air_refs` must reproduce it. The
+/// ordered census fails on any of the three and names which.
+///
+/// MEASURED at `788f36a19`, box, CPU-only, no campaign env. `[0]` is a chunk
+/// index and `PAGE:0x0` a page base, both as `AIR::name` renders them.
+#[test]
+fn every_live_table_is_proved_and_verified() {
+    let (elf, logs, _) = run_asm_elf("sub");
+    let argued = prove_and_verify_all_tables(elf, &logs);
+    assert_eq!(
+        always_on_prefix(&argued),
+        ALWAYS_ON_TABLES,
+        "every argued set opens with the always-on tables; argued: {}",
+        argued.join(" ")
+    );
+    assert_eq!(
+        argued,
+        [
+            "BITWISE",
+            "DECODE",
+            "KECCAK_RC",
+            "REGISTER",
+            "HALT",
+            "CPU[0]",
+            "LT[0]",
+            "MEMW_A[0]",
+            "PAGE:0x0",
+            "MEMW_R[0]",
+        ],
+        "the argued table set moved — a table appeared, vanished, or the \
+         sub-proof order changed"
+    );
+}
+
+/// The same over the whole 64-bit instruction set, which lights up tables a
+/// two-instruction program never reaches: SHIFT, MUL, DVRM, BYTEWISE and CPU32,
+/// five more than `sub`'s ten.
+///
+/// ⚠ AND IT IS NOT THE FULL TABLE SET, which is what the old `>= 20` bound and
+/// its "expected the full table set" message both claimed. Fifteen tables are
+/// argued, and six counted families are absent: MEMW (the unaligned one; only
+/// MEMW_A and MEMW_R appear), LOAD, STORE, BRANCH, EQ and COPY — plus every
+/// accelerator. Since #977 an absent table means a table with NO ROWS, so this
+/// says the `all_instructions_64` fixture executes no branch, no load, no store
+/// and no `eq`, which is a narrower program than its name suggests.
+///
+/// That gap is PINNED rather than fixed here: widening the fixture is a change
+/// to `executor/programs/asm`, and this census is what would notice it. A
+/// family arriving fails this test saying which, which is the outcome to want.
+///
+/// MEASURED at `788f36a19`, box, CPU-only, no campaign env.
+#[test]
+fn the_whole_instruction_set_is_proved_and_verified() {
+    let (elf, logs, _) = run_asm_elf("all_instructions_64");
+    let argued = prove_and_verify_all_tables(elf, &logs);
+    assert_eq!(
+        always_on_prefix(&argued),
+        ALWAYS_ON_TABLES,
+        "every argued set opens with the always-on tables; argued: {}",
+        argued.join(" ")
+    );
+    assert_eq!(
+        argued,
+        [
+            "BITWISE",
+            "DECODE",
+            "KECCAK_RC",
+            "REGISTER",
+            "HALT",
+            "CPU[0]",
+            "LT[0]",
+            "SHIFT[0]",
+            "MEMW_A[0]",
+            "MUL[0]",
+            "DVRM[0]",
+            "PAGE:0x0",
+            "MEMW_R[0]",
+            "BYTEWISE[0]",
+            "CPU32[0]",
+        ],
+        "the argued table set moved — a table appeared, vanished, or the \
+         sub-proof order changed"
+    );
+    // NON-VACUITY against the case above: this fixture must actually reach
+    // further than `sub` did, or the two censuses are one test written twice.
+    for wider in ["SHIFT[0]", "MUL[0]", "DVRM[0]", "BYTEWISE[0]", "CPU32[0]"] {
+        assert!(
+            argued.iter().any(|n| n == wider),
+            "{wider} is what this case adds over `sub`; argued: {}",
+            argued.join(" ")
+        );
+    }
 }

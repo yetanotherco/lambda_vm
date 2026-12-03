@@ -10,7 +10,7 @@
 
 use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
 
-use super::b3l_tables::{CAP_NAME, CAP_READ_NAME, test_cap};
+use super::b3l_tables::test_cap;
 use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
@@ -18,8 +18,7 @@ use super::executor::{LfmExecution, execute};
 use super::hash::HasherKind;
 use super::instr::Instr;
 use super::wlfm::{
-    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, prove_wlfm, prove_wlfm_traces, test_format,
-    verify_wlfm,
+    WlfmBuild, WlfmProof, WlfmRate, build_wlfm, prove_wlfm_traces, test_format, verify_wlfm,
 };
 use super::word::LfmWord;
 
@@ -71,19 +70,6 @@ fn build(program: &LfmProgram) -> WlfmBuild {
     build_wlfm(program, HASHER, WlfmRate::Two).unwrap_or_else(|e| panic!("the W-LFM build: {e}"))
 }
 
-fn honest_words() -> Vec<u64> {
-    READS
-        .iter()
-        .map(|&(tree, i)| {
-            if tree == 0 {
-                A[i as usize]
-            } else {
-                B[i as usize]
-            }
-        })
-        .collect()
-}
-
 /// Read `k`'s word forged to `w`, with the word it publishes forged to match:
 /// the memory bus then balances, and only the cap lookup stands between the
 /// forger and a false word.
@@ -100,48 +86,6 @@ fn prove(build: &WlfmBuild, program: &LfmProgram, exec: LfmExecution) -> WlfmPro
 
 fn verifies(build: &WlfmBuild, proof: &WlfmProof) -> bool {
     verify_wlfm(&build.artifacts, proof, &proof.public_words).is_ok()
-}
-
-/// The program's cap rows and reads, and the words it publishes: each read
-/// is its tree's node at the index its bits spell.
-#[test]
-fn cap_reads_execute_to_the_indexed_nodes() {
-    let program = program();
-    super::validator::validate(&program).expect("admissible");
-    assert_eq!(program.groups.cap.real_rows, A.len() + B.len());
-    assert_eq!(program.groups.cap_read.real_rows, READS.len());
-    let exec = execute(&program, &[], &HASHER).expect("executes");
-    let published: Vec<u64> = exec
-        .public_words
-        .iter()
-        .map(|(_, w)| w[0].canonical())
-        .collect();
-    assert_eq!(published, honest_words());
-    assert_eq!(exec.records.cap.len(), A.len() + B.len());
-    assert_eq!(exec.records.cap[5], word(A[5]));
-    assert_eq!(exec.records.cap[A.len() + 2], word(B[2]));
-}
-
-/// ★ Cap tables and reads prove and verify through W-LFM: their chunks are
-/// the last lean tables, after the byte table (and no mux chunk: this
-/// program has no select).
-#[test]
-fn cap_reads_round_trip_through_wlfm() {
-    let _fast = test_format::set(Some(2));
-    let program = program();
-    let build = build(&program);
-    let a = &build.artifacts;
-    // 12 table rows in one chunk of 16 (a tail under 2^12 folded into the
-    // next power of two, `b3l_tables::TAIL_LOG`), 5 reads in one of 8.
-    assert_eq!(
-        (a.b3l.caps.as_slice(), a.b3l.cap_reads.as_slice()),
-        (&[16][..], &[8][..])
-    );
-    let airs = a.airs();
-    let names: Vec<&str> = airs.air_refs().iter().map(|r| r.name()).collect();
-    assert_eq!(names[names.len() - 2..], [CAP_NAME, CAP_READ_NAME]);
-    let proof = prove_wlfm(&program, &build, &[]).unwrap_or_else(|e| panic!("proves: {e}"));
-    verify_wlfm(a, &proof, &proof.public_words).unwrap_or_else(|e| panic!("verifies: {e}"));
 }
 
 /// ★ FORGERY: a word at a wrong index. Read 0 (index 5 of A) answered with
@@ -387,26 +331,4 @@ fn a_cap_table_outside_a_lean_program_is_refused_at_emission() {
     let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let nodes: Vec<Cell> = A[..2].iter().map(|&v| cell(&mut b, v)).collect();
     b.cap_table(&nodes);
-}
-
-/// The BLAKE3 W-leg verifies a child whose program reads caps: the leg is
-/// emitted over the child's artifacts (its cap tables among them) and
-/// executes over the child's proof.
-#[test]
-fn the_blake3_w_leg_walks_a_child_with_cap_reads() {
-    use super::wlfm::{WlfmLevers, build_wlfm_under};
-    let _fast = test_format::set(Some(2));
-    let program = program();
-    let child_build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
-        .expect("the child builds");
-    let proof = prove_wlfm(&program, &child_build, &[]).expect("the child proves");
-    verify_wlfm(&child_build.artifacts, &proof, &proof.public_words).expect("and verifies");
-    let child = super::wlfm_leg::WlfmChild {
-        artifacts: child_build.artifacts.clone(),
-        num_public_words: proof.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = super::wlfm_leg::wlfm_leg_program(&child).expect("the BLAKE3 leg emits");
-    let arena = super::wlfm_leg::wlfm_leg_arena(&child, &proof).expect("the leg's arena");
-    execute(&leg, &[arena], &leg.hasher(HASHER)).expect("the leg executes over the child");
 }

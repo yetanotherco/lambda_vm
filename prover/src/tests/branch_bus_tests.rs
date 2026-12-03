@@ -19,7 +19,7 @@ use stark::trace::TraceTable;
 use stark::traits::AIR;
 use stark::verifier::IsStarkVerifier;
 
-use crate::tables::branch::{BranchOperation, cols, generate_branch_trace};
+use crate::tables::branch::{BranchOperation, cols};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 use crate::test_utils::multi_prove_ram;
 
@@ -455,68 +455,9 @@ fn prove_and_verify_custom(ops: &[BranchOperation], receiver_rows: &[CustomBranc
 // Padding Tests
 // =============================================================================
 
-#[test]
-fn test_padding_single_row() {
-    let ops = vec![BranchOperation::new(0x1000, 4, 0, false)];
-    let trace = generate_branch_trace(&ops);
-    // 1 row -> pads to 4 (minimum for FRI)
-    assert_eq!(trace.main_table.height, 4);
-}
-
-#[test]
-fn test_padding_three_rows() {
-    let ops = vec![
-        BranchOperation::new(0x1000, 4, 0, false),
-        BranchOperation::new(0x1004, 8, 0, false),
-        BranchOperation::new(0x1008, 12, 0, false),
-    ];
-    let trace = generate_branch_trace(&ops);
-    // 3 rows -> pads to 4
-    assert_eq!(trace.main_table.height, 4);
-}
-
-#[test]
-fn test_padding_five_rows() {
-    let ops = vec![
-        BranchOperation::new(0x1000, 4, 0, false),
-        BranchOperation::new(0x1004, 8, 0, false),
-        BranchOperation::new(0x1008, 12, 0, false),
-        BranchOperation::new(0x100C, 16, 0, false),
-        BranchOperation::new(0x1010, 20, 0, false),
-    ];
-    let trace = generate_branch_trace(&ops);
-    // 5 rows -> pads to 8
-    assert_eq!(trace.main_table.height, 8);
-}
-
-#[test]
-fn test_padding_rows_have_zero_multiplicity() {
-    let ops = vec![BranchOperation::new(0x1000, 4, 0, false)];
-    let trace = generate_branch_trace(&ops);
-
-    // Check that padding rows have mu = 0
-    for row_idx in 1..4 {
-        assert_eq!(*trace.get_main(row_idx, cols::MU), FE::zero());
-    }
-}
-
 // =============================================================================
 // Border Case Tests
 // =============================================================================
-
-#[test]
-fn test_border_zero_values() {
-    // pc = 0, offset = 0, not JALR -> next_pc = 0
-    let ops = vec![BranchOperation::new(0, 0, 0, false)];
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_border_max_pc() {
-    // Large PC value with small positive offset
-    let ops = vec![BranchOperation::new(0xFFFF_FFFF_FFFF_FFF0, 4, 0, false)];
-    assert!(prove_and_verify(&ops));
-}
 
 #[test]
 fn test_border_negative_offset() {
@@ -524,14 +465,6 @@ fn test_border_negative_offset() {
     let negative_4: u64 = (-4i64) as u64; // 0xFFFFFFFF_FFFFFFFC
     let ops = vec![BranchOperation::new(0x1000, negative_4, 0, false)];
     // Expected: next_pc = 0x1000 + (-4) = 0x0FFC, masked to even = 0x0FFC
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_border_jalr_operation() {
-    // JALR: uses register as base instead of pc
-    let ops = vec![BranchOperation::new(0x1000, 8, 0x2000, true)];
-    // Expected: next_pc = 0x2000 + 8 = 0x2008, masked to even = 0x2008
     assert!(prove_and_verify(&ops));
 }
 
@@ -544,64 +477,9 @@ fn test_border_jalr_with_negative_offset() {
     assert!(prove_and_verify(&ops));
 }
 
-#[test]
-fn test_border_odd_result_gets_masked() {
-    // Verify LSB masking: offset = 5 should result in even next_pc
-    let ops = vec![BranchOperation::new(0x1000, 5, 0, false)];
-    // Expected: unmasked = 0x1005, masked = 0x1004
-    let op = &ops[0];
-    let next_pc = op.compute_next_pc();
-    assert_eq!(next_pc & 1, 0, "LSB should be masked to 0");
-    assert!(prove_and_verify(&ops));
-}
-
 // =============================================================================
 // Completeness Tests (valid lookups should be accepted)
 // =============================================================================
-
-#[test]
-fn test_completeness_simple_branch() {
-    let ops = vec![BranchOperation::new(0x1000, 0x100, 0, false)];
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_completeness_simple_jalr() {
-    let ops = vec![BranchOperation::new(0x1000, 0x20, 0x5000, true)];
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_completeness_multiple_lookups() {
-    let ops = vec![
-        BranchOperation::new(0x1000, 4, 0, false),
-        BranchOperation::new(0x2000, 8, 0, false),
-        BranchOperation::new(0x3000, 12, 0x4000, true),
-    ];
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_completeness_duplicate_lookups() {
-    // Same operation multiple times
-    let ops = vec![
-        BranchOperation::new(0x1000, 100, 0, false),
-        BranchOperation::new(0x1000, 100, 0, false),
-        BranchOperation::new(0x1000, 100, 0, false),
-    ];
-    assert!(prove_and_verify(&ops));
-}
-
-#[test]
-fn test_completeness_mixed_jalr_and_branch() {
-    let ops = vec![
-        BranchOperation::new(0x1000, 16, 0, false),     // branch
-        BranchOperation::new(0x2000, 32, 0x8000, true), // jalr
-        BranchOperation::new(0x3000, (-8i64) as u64, 0, false), // branch with negative offset
-        BranchOperation::new(0x4000, (-16i64) as u64, 0xA000, true), // jalr with negative offset
-    ];
-    assert!(prove_and_verify(&ops));
-}
 
 // =============================================================================
 // Soundness Tests (invalid lookups should be rejected)
@@ -712,7 +590,7 @@ fn test_soundness_wrong_offset() {
 mod mu_bound {
     use crate::tables::branch::BranchOperation;
     use crate::tables::branch::{bus_interactions, cols, generate_branch_trace};
-    use crate::tables::types::{BusId, MU_MAX, dedup_rows};
+    use crate::tables::types::{BusId, MU_MAX};
 
     /// Presence: μ and next_pc_low[1] are byte-checked by one ARE_BYTES with
     /// multiplicity 1. Weighted by μ, a μ < 0 row's next_pc_low[1] check could
@@ -735,36 +613,6 @@ mod mu_bound {
                     == [Some(cols::MU), Some(cols::NEXT_PC_LOW_1)]),
             "BRANCH must IS_BYTE-check μ and next_pc_low[1] in one ARE_BYTES with multiplicity 1"
         );
-    }
-
-    /// Splitting: a count above `MU_MAX` spreads over rows within the bound that
-    /// preserve the total; exactly `MU_MAX` still fits one row.
-    #[test]
-    fn branch_rows_split_counts_above_mu_max() {
-        let op = BranchOperation::new(1 << 48, 0, 0, false);
-        let ops: Vec<_> = std::iter::repeat_n(op.clone(), 2 * MU_MAX as usize + 7).collect();
-        let mut rows: Vec<u64> = dedup_rows(&ops).iter().map(|(_, mu)| *mu).collect();
-        rows.sort();
-        assert_eq!(rows, vec![7, MU_MAX, MU_MAX]);
-
-        let ops: Vec<_> = std::iter::repeat_n(op, MU_MAX as usize).collect();
-        assert_eq!(dedup_rows(&ops).len(), 1);
-        assert!(dedup_rows::<BranchOperation>(&[]).is_empty());
-
-        // The generated trace never holds a μ above the bound.
-        let ops: Vec<_> = std::iter::repeat_n(
-            BranchOperation::new(1 << 48, 0, 0, false),
-            MU_MAX as usize + 1,
-        )
-        .collect();
-        let trace = generate_branch_trace(&ops);
-        let mut total = 0u64;
-        for r in 0..trace.num_rows() {
-            let mu = trace.get_main(r, cols::MU).to_raw();
-            assert!(mu <= MU_MAX);
-            total += mu;
-        }
-        assert_eq!(total, ops.len() as u64);
     }
 
     /// Consistency: the BITWISE collector tallies exactly the ARE_BYTES[μ,

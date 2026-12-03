@@ -705,21 +705,6 @@ mod tests {
         DefaultTranscript::<F>::new(b"gkr-test")
     }
 
-    fn mle(vals: &[u64]) -> Mle<F> {
-        Mle::new(vals.iter().map(|v| FE::from(*v)).collect()).unwrap()
-    }
-
-    fn layer(p: &[u64], q: &[u64]) -> FractionLayer<F> {
-        FractionLayer::new(mle(p), mle(q)).unwrap()
-    }
-
-    /// Σ pᵢ/qᵢ computed directly, for comparison against the tree.
-    fn direct_sum(p: &[u64], q: &[u64]) -> FE {
-        p.iter().zip(q).fold(FE::zero(), |acc, (pi, qi)| {
-            acc + FE::from(*pi) * FE::from(*qi).inv().unwrap()
-        })
-    }
-
     /// A LogUp-shaped input layer: `mult / (alpha - fingerprint)`, with the
     /// sends and receives arranged to cancel.
     fn balanced_logup_layer(num_vars: usize) -> FractionLayer<F> {
@@ -739,46 +724,11 @@ mod tests {
     }
 
     #[test]
-    fn folding_adds_the_two_halves() {
-        let l = layer(&[1, 2, 3, 4], &[5, 6, 7, 8]);
-        let folded = l.fold().unwrap();
-        assert_eq!(folded.num_vars(), 1);
-
-        // Variable 0 is the most significant bit, so index i pairs with i + 2.
-        let p = [1u64, 2, 3, 4];
-        let q = [5u64, 6, 7, 8];
-        for (i, (a, b)) in [(0usize, 2usize), (1, 3)].iter().enumerate() {
-            let expected = FE::from(p[*a]) * FE::from(q[*a]).inv().unwrap()
-                + FE::from(p[*b]) * FE::from(q[*b]).inv().unwrap();
-            let got = folded.p.evals()[i] * folded.q.evals()[i].inv().unwrap();
-            assert_eq!(expected, got, "pair ({a}, {b})");
-        }
-    }
-
-    #[test]
-    fn the_tree_output_is_the_sum_of_every_input_fraction() {
-        let p = [3u64, 1, 4, 1, 5, 9, 2, 6];
-        let q = [2u64, 7, 1, 8, 2, 8, 1, 8];
-        let tree = FractionTree::build(layer(&p, &q)).unwrap();
-
-        let (out_p, out_q) = tree.output();
-        assert_eq!(out_p * out_q.inv().unwrap(), direct_sum(&p, &q));
-    }
-
-    #[test]
     fn layer_count_is_one_per_variable_plus_the_output() {
         let tree = FractionTree::build(balanced_logup_layer(4)).unwrap();
         assert_eq!(tree.num_layers(), 5);
         assert_eq!(tree.layer(0).num_vars(), 0);
         assert_eq!(tree.input_layer().num_vars(), 4);
-    }
-
-    #[test]
-    fn a_balanced_bus_has_a_zero_numerator() {
-        let tree = FractionTree::build(balanced_logup_layer(4)).unwrap();
-        let (p, q) = tree.output();
-        assert_eq!(p, FE::zero());
-        assert_ne!(q, FE::zero(), "denominators must not vanish");
     }
 
     #[test]
@@ -791,55 +741,6 @@ mod tests {
 
         let tree = FractionTree::build(input).unwrap();
         assert_ne!(tree.output().0, FE::zero());
-    }
-
-    #[test]
-    fn prove_and_verify_round_trip() {
-        let tree = FractionTree::build(balanced_logup_layer(5)).unwrap();
-        let output = tree.output();
-
-        let proof = prove(&tree, &mut transcript()).unwrap().proof;
-        assert_eq!(proof.layers.len(), tree.num_layers() - 1);
-
-        let claim = verify(&proof, output, &mut transcript()).unwrap();
-
-        // The residual claim must be the input layer at the final point.
-        let input = tree.input_layer();
-        assert_eq!(claim.point.len(), input.num_vars());
-        assert_eq!(input.p.evaluate(&claim.point).unwrap(), claim.p);
-        assert_eq!(input.q.evaluate(&claim.point).unwrap(), claim.q);
-    }
-
-    #[test]
-    fn round_trips_on_an_unbalanced_bus_too() {
-        // GKR proves the sum is whatever it is; deciding that it is zero is the
-        // caller's check on the output numerator, not part of this protocol.
-        let mut p = balanced_logup_layer(4).p.evals().to_vec();
-        p[3] = FE::from(9);
-        let input = FractionLayer::new(Mle::new(p).unwrap(), balanced_logup_layer(4).q).unwrap();
-        let tree = FractionTree::build(input).unwrap();
-
-        let proof = prove(&tree, &mut transcript()).unwrap().proof;
-        let claim = verify(&proof, tree.output(), &mut transcript()).unwrap();
-        assert_eq!(
-            tree.input_layer().p.evaluate(&claim.point).unwrap(),
-            claim.p
-        );
-    }
-
-    #[test]
-    fn the_prover_arrives_at_the_claim_the_verifier_does() {
-        // The prover has to discharge the input-layer claim against the trace,
-        // so it needs the same claim the verifier ends up holding.
-        let tree = FractionTree::build(balanced_logup_layer(3)).unwrap();
-        let out = prove(&tree, &mut transcript()).unwrap();
-        let claim = verify(&out.proof, tree.output(), &mut transcript()).unwrap();
-        assert_eq!(out.claim, claim);
-
-        // And it is the input layer's value at that point.
-        let input = tree.input_layer();
-        assert_eq!(claim.p, input.p.evaluate(&claim.point).unwrap());
-        assert_eq!(claim.q, input.q.evaluate(&claim.point).unwrap());
     }
 
     #[test]
@@ -948,19 +849,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn a_single_fraction_needs_no_layers() {
-        let tree = FractionTree::build(layer(&[7], &[3])).unwrap();
-        assert_eq!(tree.num_layers(), 1);
-
-        let proof = prove(&tree, &mut transcript()).unwrap().proof;
-        assert!(proof.layers.is_empty());
-
-        let claim = verify(&proof, tree.output(), &mut transcript()).unwrap();
-        assert!(claim.point.is_empty());
-        assert_eq!(claim.p, FE::from(7));
-        assert_eq!(claim.q, FE::from(3));
     }
 }

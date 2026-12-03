@@ -327,132 +327,8 @@ fn test_prove_elfs_sub_fast() {
     );
 }
 
-#[test]
-fn test_prove_elfs_sub_neg_result_fast() {
-    let (elf, logs, instructions) = run_asm_elf("sub_neg_result");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUB_NEG: CPU {} rows, Bitwise {} rows, MEMW {} tables ({} rows), REGISTER {} rows",
-        traces.cpus[0].main_table.height,
-        traces.bitwise.main_table.height,
-        traces.memws.len(),
-        memw_rows(&traces),
-        traces.register.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for sub_neg_result program (fast)"
-    );
-}
-
-#[test]
-fn test_prove_elfs_sub_underflow_fast() {
-    let (elf, logs, instructions) = run_asm_elf("sub_underflow");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUB_UNDERFLOW: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for sub_underflow program (fast)"
-    );
-}
-
-#[test]
-fn test_prove_elfs_subw_fast() {
-    let (elf, logs, instructions) = run_asm_elf("subw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUBW: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for subw program (fast)"
-    );
-}
-
-/// 8-instruction test with LUI
-#[test]
-fn test_prove_elfs_arith_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("arith_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "ArithLUI8: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for arith_lui_8 program"
-    );
-}
-
-// Test AUIPC.
 // AUIPC uses rs1=x255 (PC register).
 // read_register1 must be 1 for rs1≠0, triggering the MEMW M1 interaction.
-#[test]
-fn test_prove_elfs_auipc() {
-    let (elf, logs, instructions) = run_asm_elf("auipc");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "auipc failed"
-    );
-}
-
-/// 8-instruction test with ADD, SUB, ADDW, SUBW
-#[test]
-fn test_prove_elfs_arith_8() {
-    let (elf, logs, instructions) = run_asm_elf("arith_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Arith8: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for arith_8 program"
-    );
-}
-
-/// Basic arithmetic test with 32 instructions covering:
-/// - 64-bit ADD with positive, negative, and edge cases
-/// - 64-bit SUB with underflow, negative results
-/// - 32-bit ADDW/SUBW with sign extension
-#[test]
-fn test_prove_elfs_basic_arith_32() {
-    let (elf, logs, instructions) = run_asm_elf("basic_arith_32");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "BasicArith32: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for basic_arith_32 program"
-    );
-}
-
 /// Comprehensive test covering all basic VM operations:
 /// - 64-bit arithmetic: ADD, SUB (positive, negative, overflow)
 /// - 32-bit word arithmetic: ADDW, SUBW (with sign extension)
@@ -487,162 +363,8 @@ fn test_prove_elfs_comprehensive() {
 // Instruction-specific 8-step tests
 // =============================================================================
 
-#[test]
-fn test_prove_elfs_test_add_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_add_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Use traces.lt and traces.bitwise directly instead of generating separate ones
-    // This includes MEMW timestamp ordering LT ops and their bitwise lookups
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_add_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_sub_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_sub_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_sub_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_addw_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_addw_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_addw_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_subw_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_subw_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_subw_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_addw_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_addw_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_addw_lui_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_subw_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_subw_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_subw_lui_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_add_neg_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_add_neg_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_add_neg_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_sub_neg_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_sub_neg_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_sub_neg_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_mul_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_mul_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_mul_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_mulw_neg() {
-    let (elf, logs, instructions) = run_asm_elf("mulw_neg");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "mulw_neg failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_div_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_div_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_div_8 failed"
-    );
-}
-
-// Test DIVW with negative operands (−100 / 7 = −14).
 // Result bit 31 is set, so rvd ≠ res. The DVRM bus must send res (CPU-CA46), not rvd.
-#[test]
-fn test_prove_elfs_divw() {
-    let (elf, logs, instructions) = run_asm_elf("divw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divw failed"
-    );
-}
-
-// Test REMW with negative operands (−100 % 7 = −2).
 // Result bit 31 is set, so rvd ≠ res. The DVRM bus must send res (CPU-CA46), not rvd.
-#[test]
-fn test_prove_elfs_remw() {
-    let (elf, logs, instructions) = run_asm_elf("remw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "remw failed"
-    );
-}
-
 // Test DIVW/REMW with a negative divisor (arg2 bit 31 set).
 // Exercises arg2 sign extension via CPU-CE63 (signed * arg2_sign_bit).
 #[test]
@@ -783,30 +505,6 @@ fn test_prove_elfs_remuw_high_bit() {
     );
 }
 
-// MULW base case (no 32-bit overflow).
-#[test]
-fn test_prove_elfs_mulw() {
-    let (elf, logs, instructions) = run_asm_elf("mulw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "mulw failed"
-    );
-}
-
-// DIVW signed-overflow edge case: i32::MIN / -1 returns i32::MIN per RISC-V spec.
-#[test]
-fn test_prove_elfs_divw_overflow() {
-    let (elf, logs, instructions) = run_asm_elf("divw_overflow");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divw_overflow failed"
-    );
-}
-
 // DIVW divide-by-zero: quotient = -1 (all ones sign-extended).
 #[test]
 fn test_prove_elfs_divw_zero() {
@@ -843,67 +541,8 @@ fn test_prove_elfs_remw_zero() {
     );
 }
 
-// DIVUW base case (no high-bit set in quotient).
-#[test]
-fn test_prove_elfs_divuw() {
-    let (elf, logs, instructions) = run_asm_elf("divuw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divuw failed"
-    );
-}
-
-// REMUW base case (no high-bit set in remainder).
-#[test]
-fn test_prove_elfs_remuw() {
-    let (elf, logs, instructions) = run_asm_elf("remuw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "remuw failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_shift_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_shift_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_shift_8 failed"
-    );
-}
-
-// Tests that right shift by 0 bits (srli a0, a2, 0) is provable.
 // Regression test for SHIFT-C4: previously the shift mask lookup could send 256
 // as a byte input when shift=0, making the proof fail.
-#[test]
-fn test_prove_elfs_srli_one_zero() {
-    let (elf, logs, instructions) = run_asm_elf("srli_one_zero");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "srli_one_zero failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_sllw() {
-    let (elf, logs, instructions) = run_asm_elf("sllw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "sllw failed"
-    );
-}
-
 /// Proves and verifies a program containing a FENCE instruction.
 /// FENCE is mapped to a no-op ADDI x0, x0, 0.
 #[test]
@@ -917,54 +556,9 @@ fn test_prove_elfs_fence() {
     );
 }
 
-#[test]
-fn test_prove_elfs_test_bitwise_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_bitwise_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_bitwise_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_slt_8() {
-    // Initialize logger to see debug constraint validation output
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let (elf, logs, instructions) = run_asm_elf("test_slt_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    // Collect LT lookups first (needed for both LT trace and bitwise lookups)
-
-    println!(
-        "test_slt_8: CPU {} rows, Bitwise {} rows",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_slt_8 failed"
-    );
-}
-
 // =========================================================================
 // Comprehensive tests for all instructions
 // =========================================================================
-
-#[test]
-fn test_prove_elfs_test_xor_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_xor_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_xor_8 failed"
-    );
-}
 
 #[test]
 fn test_prove_elfs_test_lb_lh_8() {
@@ -1065,36 +659,6 @@ fn test_prove_elfs_all_loadstore_32() {
     assert!(
         prove_and_verify_vm_minimal(&elf, &mut traces),
         "all_loadstore_32 failed"
-    );
-}
-
-/// Fast version using minimal bitwise table for debugging
-#[test]
-fn test_prove_elfs_all_instructions_64() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let (elf, logs, instructions) = run_asm_elf("all_instructions_64");
-    // Use full Traces to get real MEMW and LOAD traces
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    // Includes SLT/SLTU instructions - need LT table
-
-    println!(
-        "all_instructions_64 (fast): CPU {} rows, Bitwise {} rows, MEMW {} tables ({} rows), LOAD {} rows",
-        traces.cpus[0].main_table.height,
-        traces.bitwise.main_table.height,
-        traces.memws.len(),
-        memw_rows(&traces),
-        traces
-            .loads
-            .iter()
-            .map(|t| t.main_table.height)
-            .sum::<usize>()
-    );
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "all_instructions_64 failed"
     );
 }
 

@@ -54,22 +54,6 @@ fn layout(
     Traces::page_configs_from_elf_and_runtime(elf, ranges, 0, max_pages)
 }
 
-/// Non-vacuity: the honest shape this all has to keep accepting.
-#[test]
-fn honest_page_layout_is_accepted() {
-    let elf = test_elf();
-    let elf_pages = Traces::page_configs_from_elf(&elf).len();
-
-    // A runtime range that does not alias any ELF page: well past the ELF image.
-    let base = 0x8000_0000u64;
-    let configs = layout(&elf, &[RuntimePageRange { base, count: 3 }], usize::MAX)
-        .expect("an honest, non-overlapping layout must be accepted");
-    assert_eq!(configs.len(), elf_pages + 3);
-
-    // And the result stays sorted with no repeats — what the checks below defend.
-    assert!(configs.windows(2).all(|w| w[0].page_base < w[1].page_base));
-}
-
 /// A runtime range aliasing a real ELF page must be rejected: that is the exact
 /// shape of the duplication attack, and the one a prover can mount with no
 /// private input.

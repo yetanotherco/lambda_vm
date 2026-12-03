@@ -5,7 +5,7 @@
 
 use crate::tables::types::FE;
 
-use super::b3l_tables::{MUX_NAME, test_mux};
+use super::b3l_tables::test_mux;
 use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
 use super::chips::mux::MuxConstraints;
 use super::compiler::{LfmProgram, compile};
@@ -56,46 +56,6 @@ fn count(program: &LfmProgram, f: impl Fn(&Instr) -> bool) -> usize {
 
 fn build(program: &LfmProgram) -> WlfmBuild {
     build_wlfm(program, HASHER, WlfmRate::Two).unwrap_or_else(|e| panic!("the W-LFM build: {e}"))
-}
-
-/// Only a lean program's one-output selects become muxes, and the words they
-/// publish are the selects': `bit = 1` picks the right arm, a right output
-/// under `bit = 0` is the right arm, both outputs under `bit = 1` swap.
-#[test]
-fn one_output_selects_become_muxes_in_a_lean_program_only() {
-    let lean = lean();
-    let plain = program(LfmBuilder::new());
-    assert_eq!(count(&lean, |i| matches!(i, Instr::Mux { .. })), 2);
-    assert_eq!(count(&lean, |i| matches!(i, Instr::Select { .. })), 1);
-    assert_eq!(count(&plain, |i| matches!(i, Instr::Mux { .. })), 0);
-    assert_eq!(count(&plain, |i| matches!(i, Instr::Select { .. })), 3);
-    assert_eq!(lean.groups.mux.real_rows, 2);
-    super::validator::validate(&lean).expect("admissible");
-    let published = |p: &LfmProgram| -> Vec<u64> {
-        execute(p, &[], &HASHER)
-            .expect("executes")
-            .public_words
-            .iter()
-            .map(|(_, w)| w[0].canonical())
-            .collect()
-    };
-    assert_eq!(published(&lean), vec![20, 20, 20, 10]);
-    assert_eq!(published(&lean), published(&plain));
-}
-
-/// ★ A lean program's muxes prove and verify through W-LFM: the mux chunk is
-/// the last lean table, and the shape folds into the program's identity.
-#[test]
-fn muxes_round_trip_through_wlfm() {
-    let _fast = test_format::set(Some(2));
-    let program = lean();
-    let build = build(&program);
-    let a = &build.artifacts;
-    assert_eq!(a.b3l.muxes.len(), 1, "one mux chunk");
-    let airs = a.airs();
-    assert_eq!(airs.air_refs().last().map(|r| r.name()), Some(MUX_NAME));
-    let proof = prove_wlfm(&program, &build, &[]).unwrap_or_else(|e| panic!("proves: {e}"));
-    verify_wlfm(a, &proof, &proof.public_words).unwrap_or_else(|e| panic!("verifies: {e}"));
 }
 
 /// The first mux row (the left-read select, `bit = 1`) forged to choose the

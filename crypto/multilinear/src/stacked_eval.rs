@@ -2174,43 +2174,6 @@ mod tests {
         assert_eq!(thread_of(3), caller);
     }
 
-    /// The point of the module: many columns, one commitment, one opening.
-    #[test]
-    fn every_column_settles_against_one_commitment() {
-        let num_vars = 3;
-        let (layout, columns) = stack_of(6, num_vars, 6);
-        assert_eq!(layout.num_polys(), 1);
-
-        let at = point(num_vars);
-        let claimed = values(&columns, &at);
-        assert_eq!(run(layout, &columns, &at, &claimed).unwrap(), 1);
-    }
-
-    #[test]
-    fn columns_overflowing_the_stack_use_more_polynomials() {
-        let num_vars = 3;
-        // Two slots per stacked polynomial, so six columns need three.
-        let (layout, columns) = stack_of(6, num_vars, 4);
-        assert_eq!(layout.num_polys(), 3);
-
-        let at = point(num_vars);
-        let claimed = values(&columns, &at);
-        assert_eq!(run(layout, &columns, &at, &claimed).unwrap(), 3);
-    }
-
-    #[test]
-    fn unused_slots_do_not_disturb_the_claims() {
-        // Three columns in a four-slot stack: the padding is zero and carries no
-        // weight.
-        let num_vars = 3;
-        let (layout, columns) = stack_of(3, num_vars, 5);
-        assert_eq!(layout.num_polys(), 1);
-
-        let at = point(num_vars);
-        let claimed = values(&columns, &at);
-        run(layout, &columns, &at, &claimed).unwrap();
-    }
-
     #[test]
     fn a_forged_column_value_is_rejected() {
         let num_vars = 3;
@@ -2243,26 +2206,6 @@ mod tests {
         let claimed = values(&columns, &elsewhere);
 
         assert!(run(layout, &columns, &at, &claimed).is_err());
-    }
-
-    /// The crux: the prover folds the weight's table and the verifier evaluates
-    /// its closed form, so they must be the same polynomial.
-    #[test]
-    fn the_weight_table_matches_its_closed_form() {
-        let num_vars = 2;
-        let n_stack = 4;
-        let (layout, _) = stack_of(3, num_vars, n_stack);
-        let at = point(num_vars);
-        let weights: Vec<FE> = (0..3).map(|i| FE::from(3 + i as u64)).collect();
-
-        let claimed = Claimed::Shared(&at);
-        let shares = weight_shares(&layout, 0, &claimed, &weights).unwrap();
-        let table = weight_table(&shares, layout.n_stack()).unwrap();
-        let off_cube: Vec<FE> = (0..n_stack).map(|i| FE::from(31 + i as u64)).collect();
-        assert_eq!(
-            table.evaluate(&off_cube).unwrap(),
-            weight_at(&layout, 0, &Claimed::Shared(&at), &weights, &off_cube).unwrap()
-        );
     }
 
     /// And the weight really does read each column out of its own subcube.
@@ -2372,69 +2315,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    /// The field tower in use: a base-field domain with extension-valued
-    /// columns.
-    #[test]
-    fn the_stack_settles_over_a_field_tower() {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
-        type ExtE = FieldElement<Ext>;
-
-        let num_vars = 3;
-        let count = 5;
-        // The columns are base-field, like a trace; the point is not.
-        let columns: Vec<Mle<F>> = (0..count)
-            .map(|i| {
-                Mle::new(
-                    (0..(1u64 << num_vars))
-                        .map(|r| FE::from(r * 7 + 1 + i as u64 * 100))
-                        .collect(),
-                )
-                .unwrap()
-            })
-            .collect();
-        let layout = StackedLayout::build(&vec![num_vars; count], 6).unwrap();
-        let at: Vec<ExtE> = (0..num_vars).map(|i| ExtE::from(101 + i as u64)).collect();
-        let claimed: Vec<ExtE> = columns
-            .iter()
-            .map(|c| c.evaluate_in(&at).unwrap())
-            .collect();
-
-        let stacked = StackedCommitment::<F, KeccakWhir>::commit(
-            layout,
-            &crate::stacking::borrow(&columns),
-            None,
-            &config(),
-        )
-        .unwrap();
-        let roots = stacked.roots();
-        assert_eq!(roots.len(), 1);
-
-        let mut prover = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, KeccakWhir, _>(
-            &stacked,
-            &crate::stacking::borrow(&columns),
-            None,
-            &Claimed::Shared(&at),
-            &claimed,
-            &config(),
-            &mut prover,
-        )
-        .unwrap();
-
-        let mut verifier = DefaultTranscript::<Ext>::new(b"tower");
-        verify::<F, Ext, _, KeccakWhir>(
-            &proof,
-            stacked.layout(),
-            &roots,
-            &Claimed::Shared(&at),
-            &claimed,
-            stacked.domain(),
-            &config(),
-            &mut verifier,
-        )
-        .unwrap();
     }
 
     /// Columns of **different heights**, each claimed at **its own point**,

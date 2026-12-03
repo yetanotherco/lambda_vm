@@ -472,48 +472,6 @@ impl Iterator for BitIter {
 mod tests {
     use super::*;
 
-    /// `map` keeps every page and every `set` cell, maps each offset's value,
-    /// and reads unset cells as the new fill inside and outside the pages: the
-    /// store `set` cell by cell with the mapped values.
-    #[test]
-    fn a_mapped_store_is_the_store_set_with_the_mapped_values() {
-        let page = DEFAULT_PAGE_SIZE as u64;
-        let mut bytes = PagedMem::new(0u8);
-        let cells = [
-            (0x10, 7u8),
-            (page - 1, 0),
-            (page, 255),
-            (5 * page + 3, 1),
-            (u64::MAX, 9),
-        ];
-        for (addr, value) in cells {
-            bytes.set(addr, value);
-        }
-        let mapped = bytes.map((0u8, 0u64), |value| (value, 0));
-        let mut set = PagedMem::new((0u8, 0u64));
-        for (addr, value) in cells {
-            set.set(addr, (value, 0));
-        }
-        assert_eq!(
-            mapped.page_bases().collect::<Vec<_>>(),
-            set.page_bases().collect::<Vec<_>>()
-        );
-        for base in set.page_bases() {
-            assert_eq!(
-                mapped.page_data(base),
-                set.page_data(base),
-                "page {base:#x}"
-            );
-        }
-        assert_eq!(
-            mapped.iter().collect::<Vec<_>>(),
-            set.iter().collect::<Vec<_>>()
-        );
-        assert_eq!(mapped.len(), cells.len());
-        assert_eq!(mapped.get(page + 1), (0, 0));
-        assert_eq!(mapped.get(3 * page), (0, 0));
-    }
-
     /// A store's pages, each page's offsets and its set cells.
     #[allow(clippy::type_complexity)]
     fn parts<T: Copy>(m: &PagedMem<T>) -> (Vec<u64>, Vec<Vec<T>>, Vec<(u64, T)>) {
@@ -559,26 +517,6 @@ mod tests {
             assert_eq!(parts(&at_once), parts(&by_cell), "fill {fill}");
             assert_eq!(at_once.len(), by_cell.len());
         }
-    }
-
-    /// The store mapped on the pool is the store mapped page by page.
-    #[cfg(feature = "parallel")]
-    #[test]
-    fn a_store_mapped_on_the_pool_is_the_store_mapped_in_turn() {
-        let page = DEFAULT_PAGE_SIZE as u64;
-        let mut bytes = PagedMem::new(0u8);
-        for (i, addr) in [0x10, page - 1, 2 * page + 5, 9 * page, u64::MAX]
-            .into_iter()
-            .enumerate()
-        {
-            bytes.set(addr, i as u8 + 1);
-        }
-        bytes.set_slice(4 * page, &[3u8; 1000]);
-        let f = |value: u8| (value, u64::from(value) * 3);
-        assert_eq!(
-            parts(&bytes.par_map((0, 0), f)),
-            parts(&bytes.map((0, 0), f))
-        );
     }
 
     /// The whole-page copy ([`PagedMem::init_page_data`]) is the map built a

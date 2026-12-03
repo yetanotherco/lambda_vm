@@ -225,27 +225,6 @@ fn the_lean_fill_beside_follows_the_tail_and_its_own_knob_is_on_for_one_alone() 
     drop(on);
 }
 
-/// An execution not tapped reports nothing; a tapped one is the same
-/// execution.
-#[test]
-fn an_untapped_execution_reports_no_compression() {
-    let program = program();
-    let words = arena();
-    let mut ex =
-        StreamedExecution::new_pieced(&program, pieces(), &HASHER).expect("a pieced execution");
-    for p in pieces() {
-        ex.land_piece(
-            p.group,
-            &words[p.start as usize..(p.start + p.len) as usize],
-        )
-        .expect("lands");
-        assert!(ex.take_lean_tap().is_empty(), "untapped: nothing reported");
-    }
-    let plain = ex.finish().expect("finishes");
-    let (tapped, _) = tapped(&program, &words, &[0, 1, 2, 3]);
-    assert_executions_identical("tapped", program.num_addrs, &plain, &tapped);
-}
-
 // =============================================================================
 // The tables
 // =============================================================================

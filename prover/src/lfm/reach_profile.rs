@@ -44,8 +44,6 @@
 //! honest use is "this is the most the lever could ever be worth", and a
 //! measured arm still has to earn it.
 
-use std::collections::BTreeMap;
-
 use super::compiler::LfmProgram;
 use super::instr::Instr;
 
@@ -80,90 +78,10 @@ pub struct ReachProfile {
 /// Whether the level structure was computed over a program that has any hashes
 /// at all — a program with none is legal and its ladder is empty.
 impl ReachProfile {
-    /// Permutation STEPS at `workers` parallel workers: `Σ ceil(level / W)`.
-    ///
-    /// At `workers = 1` this is exactly [`Self::hash_rows`] (what the executor
-    /// does today); as `workers → ∞` it falls to [`Self::hash_depth`].
-    pub fn steps_at(&self, workers: usize) -> u64 {
-        assert!(workers >= 1, "a schedule has at least one worker");
-        self.hash_levels
-            .iter()
-            .map(|&n| u64::from(n).div_ceil(workers as u64))
-            .sum()
-    }
-
     /// The widest level — the most permutations that are ever simultaneously
     /// available.
     pub fn widest_level(&self) -> u32 {
         self.hash_levels.iter().copied().max().unwrap_or(0)
-    }
-
-    /// Mean available width, `hash_rows / hash_depth`.
-    pub fn mean_width(&self) -> f64 {
-        if self.hash_depth == 0 {
-            return 0.0;
-        }
-        self.hash_rows as f64 / self.hash_depth as f64
-    }
-
-    /// The report. `ns_per_perm` is the measured host cost of one permutation
-    /// (2,356 on Zen 5, 3,000 on Zen 4) so the ladder reads in seconds rather
-    /// than in steps.
-    pub fn describe(&self, label: &str, ns_per_perm: f64) -> String {
-        use std::fmt::Write as _;
-        let mut s = String::new();
-        let secs = |steps: u64| steps as f64 * ns_per_perm / 1e9;
-        let _ = writeln!(
-            s,
-            "   ★ REACH {label}: {} instrs · {} addrs · {} hash rows ({:.1}%)",
-            self.instrs,
-            self.num_addrs,
-            self.hash_rows,
-            100.0 * self.hash_rows as f64 / self.instrs.max(1) as f64,
-        );
-        let _ = writeln!(
-            s,
-            "     depth: hash {} · any-instr {} · mean width {:.0} · widest level {}",
-            self.hash_depth,
-            self.instr_depth,
-            self.mean_width(),
-            self.widest_level(),
-        );
-        let _ = write!(s, "     ideal hash wall:");
-        for w in [1usize, 2, 4, 8, 16, 30, 64] {
-            let _ = write!(s, "  W={w} {:.2}s", secs(self.steps_at(w)));
-        }
-        let _ = writeln!(
-            s,
-            "\n     floor (W=∞) {:.3}s = {} steps · speedup ceiling {:.1}×",
-            secs(self.hash_depth as u64),
-            self.hash_depth,
-            if self.hash_depth == 0 {
-                0.0
-            } else {
-                self.hash_rows as f64 / self.hash_depth as f64
-            },
-        );
-        let _ = writeln!(
-            s,
-            "     const pool: {} consts, {} reads of them (the cross-block edges a \
-             hoist removes) · unwritten reads {}",
-            self.consts, self.const_reads, self.unwritten_reads,
-        );
-        // A coarse shape of the ladder: where the work sits, not every level.
-        let mut buckets: BTreeMap<u32, (u32, u64)> = BTreeMap::new();
-        for &n in &self.hash_levels {
-            let bucket = if n == 0 { 0 } else { n.next_power_of_two() };
-            let e = buckets.entry(bucket).or_default();
-            e.0 += 1;
-            e.1 += u64::from(n);
-        }
-        let _ = write!(s, "     level widths (≤2^k → levels, hashes):");
-        for (b, (levels, hashes)) in buckets {
-            let _ = write!(s, "  {b}→{levels}/{hashes}");
-        }
-        s.push('\n');
-        s
     }
 }
 
@@ -249,58 +167,6 @@ mod tests {
         core::array::from_fn(|i| FE::from(v + i as u64))
     }
 
-    /// ★★ The gate: a program whose parallel structure is known by
-    /// construction, and the profile must report exactly it.
-    ///
-    /// Four independent chains of three compressions. The right answer is three
-    /// levels of four, a speedup ceiling of 4×, and a W=4 schedule that takes
-    /// three steps where W=1 takes twelve.
-    #[test]
-    fn the_profile_reports_a_known_chain_structure() {
-        let mut b = LfmBuilder::new();
-        let seed = b.digest_const(word(1));
-        for chain in 0..4u64 {
-            let mut acc = b.digest_const(word(100 + chain));
-            for _ in 0..3 {
-                acc = b.compress(acc, seed);
-            }
-        }
-        let p = profile(&compile(b.finish()));
-
-        assert_eq!(p.hash_rows, 12, "twelve compressions");
-        assert_eq!(p.hash_depth, 3, "three deep");
-        assert_eq!(
-            p.hash_levels,
-            vec![4, 4, 4],
-            "four independent at each depth"
-        );
-        assert_eq!(p.widest_level(), 4);
-        assert_eq!(p.steps_at(1), 12, "one worker does every permutation");
-        assert_eq!(p.steps_at(2), 6);
-        assert_eq!(p.steps_at(4), 3, "four workers reach the critical path");
-        assert_eq!(p.steps_at(30), 3, "and cannot beat it");
-        assert_eq!(p.unwritten_reads, 0, "every read has a writer");
-    }
-
-    /// The counter-case, so the test above is not passing for a shape-blind
-    /// reason: ONE chain of twelve is depth twelve and width one, and no worker
-    /// count helps.
-    #[test]
-    fn a_single_chain_has_no_parallelism_to_find() {
-        let mut b = LfmBuilder::new();
-        let seed = b.digest_const(word(1));
-        let mut acc = b.digest_const(word(7));
-        for _ in 0..12 {
-            acc = b.compress(acc, seed);
-        }
-        let p = profile(&compile(b.finish()));
-
-        assert_eq!(p.hash_rows, 12);
-        assert_eq!(p.hash_depth, 12, "a chain is as deep as it is long");
-        assert_eq!(p.hash_levels, vec![1; 12]);
-        assert_eq!(p.steps_at(30), 12, "thirty workers buy nothing");
-    }
-
     /// ★ The const-pool hazard, resolved as a property rather than a hope.
     ///
     /// `builder.rs` interns constants across the WHOLE program, so a contiguous
@@ -333,22 +199,5 @@ mod tests {
         }
         assert!(consts > 0, "the program must contain constants to check");
         assert_eq!(profile(&program).consts, consts, "the profile counts them");
-    }
-
-    /// The describe() line renders, carries the ladder, and does not panic on a
-    /// program with no hashes at all.
-    #[test]
-    fn a_program_without_hashes_profiles_to_an_empty_ladder() {
-        let mut b = LfmBuilder::new();
-        let x = b.felt_const(FE::from(7));
-        let y = b.felt_const(FE::from(5));
-        let _ = b.add(x, y);
-        let p = profile(&compile(b.finish()));
-
-        assert_eq!(p.hash_rows, 0);
-        assert_eq!(p.hash_depth, 0);
-        assert_eq!(p.steps_at(4), 0);
-        assert_eq!(p.mean_width(), 0.0);
-        assert!(p.describe("empty", 2356.0).contains("0 hash rows"));
     }
 }

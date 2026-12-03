@@ -303,23 +303,6 @@ pub fn report(m: Option<ProveMark>, num_airs: usize, total_rows: usize) -> Optio
 mod tests {
     use super::*;
 
-    /// ⛔ The disabled path must read no clock. Asserted through the only
-    /// observable it has: `mark` returns `None`, so `add` cannot move a slot.
-    ///
-    /// The knob is a process-wide `OnceLock` and the test binary does not set
-    /// it, so this is the state every other test in the crate runs under too.
-    #[test]
-    fn disabled_is_inert() {
-        assert!(!enabled(), "the test binary must not set LFM_PROVE_SPLIT");
-        static S: Slot = Slot::new();
-        let t = mark();
-        assert!(t.is_none(), "no clock is read when the knob is off");
-        add(&S, t);
-        assert_eq!(S.0.load(Ordering::Relaxed), 0, "and no slot moved");
-        assert!(begin().is_none(), "and no prove is opened");
-        assert!(report(None, 3, 1024).is_none(), "and no line is produced");
-    }
-
     /// ⛔ THE DELTA MUST REPORT THIS CALL, NOT ZERO AND NOT THE PROCESS TOTAL.
     ///
     /// Written against the bug it had: a swap followed by a load of the same

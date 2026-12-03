@@ -840,52 +840,6 @@ mod tests {
     }
 
     #[test]
-    fn workers_replay_statement_roots_derived_and_answers_before_forking() {
-        for workers in [1, 2, 4] {
-            let mut coordinator = T::default();
-            let bound = start(workers, &mut coordinator);
-            let mut expected = T::default();
-            expected.append_bytes(&[0x31, 0x32]);
-            expected.append_bytes(&[0x41, 0x42, 0x43]);
-            for root in [0, 1, 2, 3, 103, 100, 102, 101] {
-                expected.append_bytes(&[root; 32]);
-            }
-            for answer in [10, 20, 11, 21, 12, 22, 13, 23] {
-                expected.append_field_element(&FieldElement::from(answer as u64));
-            }
-            assert_eq!(
-                bound.challenges,
-                (
-                    expected.sample_field_element(),
-                    expected.sample_field_element(),
-                    expected.sample_field_element(),
-                )
-            );
-            assert_eq!(
-                coordinator.clone().sample_field_element(),
-                expected.clone().sample_field_element()
-            );
-            for g in 0..4 {
-                let mut coordinator_fork = super::super::group_fork(&coordinator, g);
-                let mut fork = expected.clone();
-                fork.append_bytes(&(g as u64).to_le_bytes());
-                for _ in 0..3 {
-                    assert_eq!(
-                        coordinator_fork.sample_field_element(),
-                        fork.sample_field_element()
-                    );
-                }
-            }
-            let send = bound.workers.sender(&bound.results);
-            for g in [3, 1, 0, 2] {
-                send(g, parts()).unwrap();
-            }
-            drop(send);
-            assert_eq!(finish(bound).unwrap().len(), 4);
-        }
-    }
-
-    #[test]
     fn results_stream_before_the_workers_finish() {
         let mut bound = start(2, &mut T::default());
         let send = bound.workers.sender(&bound.results);

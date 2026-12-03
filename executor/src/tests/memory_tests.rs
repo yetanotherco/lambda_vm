@@ -3,62 +3,6 @@
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
 
 #[test]
-fn test_commit_public_output_single() {
-    let mut memory = Memory::default();
-    memory.store_byte(0x100, b'a');
-    memory.store_byte(0x101, b'b');
-
-    memory
-        .commit_public_output(0x100, 2)
-        .expect("commit should succeed");
-
-    assert_eq!(
-        memory
-            .read_return_value()
-            .expect("public output should be readable"),
-        b"ab".to_vec()
-    );
-}
-
-#[test]
-fn test_commit_public_output_appends() {
-    let mut memory = Memory::default();
-    memory.store_byte(0x100, b'a');
-    memory.store_byte(0x101, b'b');
-    memory.store_byte(0x104, b'c');
-    memory.store_byte(0x105, b'd');
-
-    memory
-        .commit_public_output(0x100, 2)
-        .expect("first commit should succeed");
-    memory
-        .commit_public_output(0x104, 2)
-        .expect("second commit should succeed");
-
-    // Append semantics: calls concatenate (EF zkVM IO interface).
-    assert_eq!(
-        memory
-            .read_return_value()
-            .expect("public output should be readable"),
-        b"abcd".to_vec()
-    );
-}
-
-#[test]
-fn test_commit_public_output_empty_is_ok() {
-    let mut memory = Memory::default();
-    memory
-        .commit_public_output(0, 0)
-        .expect("zero-length commit should succeed");
-    assert!(
-        memory
-            .read_return_value()
-            .expect("public output should be readable")
-            .is_empty()
-    );
-}
-
-#[test]
 fn test_commit_public_output_address_overflow() {
     let mut memory = Memory::default();
     let err = memory

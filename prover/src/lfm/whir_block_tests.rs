@@ -1032,54 +1032,6 @@ fn a_block_leaf_at_one_blowup_refuses_a_block_at_the_other() {
     }
 }
 
-/// I-GRIND2 instrument (not a gate): a block group's in-guest opening cost
-/// ([`super::whir_stacked::stacked_verify_cost`], what the plan charges a
-/// group for its stacked opening and each prepared one) at 20 grind bits
-/// (Q 112) and at `LAMBDA_VM_ZF_WHIR_GRIND_BITS=18` (Q 114), per stack height
-/// and polynomial count. The per-group deltas predict the W3 plan's costs and
-/// leaf count under the arm; the argue's cost does not read Q.
-///
-/// cargo test -p lambda-vm-prover --lib grind_bits_group_cost_census -- --ignored --nocapture
-#[test]
-#[ignore = "instrument: prints the group opening cost per setting, asserts nothing"]
-fn grind_bits_group_cost_census() {
-    for bits in crate::zf_format::WHIR_GRIND_BITS {
-        let format = ZfFormat {
-            whir_grind_bits: bits,
-            ..ZfFormat::DEFAULT
-        };
-        for (polys, n) in [1usize, 2, 3]
-            .into_iter()
-            .map(|p| (p, 27usize))
-            .chain((15..=26).map(|n| (1, n)))
-        {
-            // Tables of 2^n cells, one per polynomial: at 27 the stack cap
-            // keeps them apart, below it one table is one polynomial.
-            let height = n.min(21);
-            let shapes = vec![(1usize << (n - height), height); polys];
-            let config = crate::multilinear_prove::chain_config_under(&format, &shapes);
-            let layout = stark::multilinear_table::global_layout(&shapes, config.format.stack)
-                .expect("a layout");
-            let (_, group_of) = super::whir_epoch::group_columns(&shapes);
-            let chain = super::whir_chain::ChainShape::new(&config, layout.n_stack());
-            let cost = super::whir_stacked::stacked_verify_cost(
-                &layout,
-                &group_of,
-                &chain,
-                super::whir_transcript::SpongeEntry::fresh(),
-            );
-            println!(
-                "GRINDGROUP bits={bits} Q={} n_stack={} polys={} perms={} instrs={}",
-                config.num_queries,
-                layout.n_stack(),
-                layout.num_polys(),
-                cost.perms(),
-                cost.operations(),
-            );
-        }
-    }
-}
-
 /// Check the leaf front against the BLAKE3 host transcript. The host takes the words the format's statement absorbs after the
 /// table counts (none under the split format).
 pub(crate) fn front_draws_the_hosts_challenges(

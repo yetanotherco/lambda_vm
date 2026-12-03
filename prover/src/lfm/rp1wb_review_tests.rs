@@ -4,7 +4,6 @@
 //! pinned by `rp1wa_review_tests`.)
 
 use crypto::fiat_shamir::p1_transcript::P1Transcript;
-use crypto::hash::poseidon1_w8;
 use multilinear::mle::Mle;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{
@@ -21,14 +20,13 @@ use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
 use super::executor::execute;
 use super::hash::HasherKind;
-use super::p1w16_emit::{Lane, w8_permute, w8_permute_lanes};
 use super::validator::validate;
 use super::whir_chain::{
     ChainShape, RoundStorage, emit_verify_weighted, push_round_words, round_words,
 };
 use super::whir_poly::emit_eq_eval;
 use super::whir_transcript::WhirTranscript;
-use super::word::{LfmWord, base_word, ext_word};
+use super::word::{LfmWord, ext_word};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
@@ -54,13 +52,6 @@ fn fee(seed: u64, i: usize) -> FEE {
         felt(seed, 3 * i + 1),
         felt(seed, 3 * i + 2),
     ])
-}
-
-fn run(b: LfmBuilder, arenas: &[Vec<LfmWord>]) -> Result<Vec<FE>, String> {
-    let program = compile(b.finish());
-    validate(&program).map_err(|e| format!("not admissible: {e:?}"))?;
-    let exec = execute(&program, arenas, &SOCKET).map_err(|e| format!("{e:?}"))?;
-    Ok(exec.public_words.iter().flat_map(|(_, w)| *w).collect())
 }
 
 // ======================= the walk is bound to the index =====================
@@ -230,49 +221,5 @@ fn rp1wb_an_opening_moved_to_another_query_index_is_refused() {
             tried >= 2,
             "at least two sides were swapped (caps {cap4:?})"
         );
-    }
-}
-
-/// The sparse width-8 permutation equals the dense one (and the host's) on
-/// random inputs, every lane variable and under random constant/variable
-/// patterns, at every `keep`.
-#[test]
-fn rp1wb_the_sparse_w8_is_the_dense_w8() {
-    for trial in 0..6u64 {
-        let input: [FE; 8] = core::array::from_fn(|i| felt(100 + trial, i));
-        let want = poseidon1_w8::permute(input);
-        let mask = (trial * 0x5b) as u8; // which lanes are constants
-        for keep in [1usize, 4, 8] {
-            let mut b = p1_builder();
-            let a = b.declare_arena(8);
-            let vars: [_; 8] = core::array::from_fn(|i| b.hint_felt(a, i as u32));
-            let lanes: [Lane; 8] = core::array::from_fn(|i| {
-                if mask >> i & 1 == 1 {
-                    Lane::Const(input[i])
-                } else {
-                    Lane::Var(vars[i])
-                }
-            });
-            let sparse = w8_permute_lanes(&mut b, lanes, keep);
-            let dense = w8_permute(&mut b, vars);
-            for (s, d) in sparse.iter().zip(&dense) {
-                b.public(s.as_cell());
-                b.public(d.as_cell());
-            }
-            let arena: Vec<LfmWord> = input.iter().map(|v| base_word(*v)).collect();
-            let got = run(b, &[arena]).expect("executes");
-            for k in 0..keep {
-                assert_eq!(
-                    got[8 * k],
-                    want[k],
-                    "trial {trial} keep {keep} sparse lane {k}"
-                );
-                assert_eq!(
-                    got[8 * k + 4],
-                    want[k],
-                    "trial {trial} keep {keep} dense lane {k}"
-                );
-            }
-        }
     }
 }

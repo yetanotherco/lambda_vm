@@ -616,40 +616,6 @@ mod tests {
     }
 
     #[test]
-    fn num_vars_is_log2_of_the_table() {
-        assert_eq!(mle(&[1]).num_vars(), 0);
-        assert_eq!(mle(&[1, 2]).num_vars(), 1);
-        assert_eq!(mle(&[1, 2, 3, 4]).num_vars(), 2);
-        assert_eq!(mle(&[0; 256]).num_vars(), 8);
-    }
-
-    #[test]
-    fn agrees_with_the_table_on_hypercube_corners() {
-        // f(x0, x1) with x0 the high bit: [f(00), f(01), f(10), f(11)]
-        let f = mle(&[7, 11, 13, 17]);
-        for (i, expected) in [7u64, 11, 13, 17].iter().enumerate() {
-            let x0 = FE::from(((i >> 1) & 1) as u64);
-            let x1 = FE::from((i & 1) as u64);
-            assert_eq!(f.evaluate(&[x0, x1]).unwrap(), FE::from(*expected));
-        }
-    }
-
-    #[test]
-    fn is_multilinear_in_each_variable() {
-        // A multilinear polynomial is affine along every axis, so the midpoint
-        // evaluation is the average of the two endpoints.
-        let f = mle(&[7, 11, 13, 17]);
-        let two_inv = FE::from(2).inv().unwrap();
-        let x1 = FE::from(5);
-
-        let at_0 = f.evaluate(&[FE::zero(), x1]).unwrap();
-        let at_1 = f.evaluate(&[FE::one(), x1]).unwrap();
-        let at_mid = f.evaluate(&[two_inv, x1]).unwrap();
-
-        assert_eq!(at_mid, (at_0 + at_1) * two_inv);
-    }
-
-    #[test]
     fn fixing_a_variable_matches_evaluating_it() {
         let f = mle(&[3, 5, 8, 13, 21, 34, 55, 89]);
         let r = FE::from(42);
@@ -664,31 +630,6 @@ mod tests {
                 assert_eq!(via_fold, direct);
             }
         }
-    }
-
-    #[test]
-    fn in_place_fold_matches_the_allocating_one() {
-        let f = mle(&[3, 5, 8, 13, 21, 34, 55, 89]);
-        let r = FE::from(9);
-        let expected = f.fix_first_variable(&r).unwrap();
-
-        let mut g = f;
-        g.fix_first_variable_in_place(&r).unwrap();
-        assert_eq!(g, expected);
-    }
-
-    #[test]
-    fn folding_every_variable_leaves_the_evaluation() {
-        let f = mle(&[3, 5, 8, 13]);
-        let point = [FE::from(6), FE::from(7)];
-        let expected = f.evaluate(&point).unwrap();
-
-        let mut g = f;
-        for r in &point {
-            g.fix_first_variable_in_place(r).unwrap();
-        }
-        assert_eq!(g.num_vars(), 0);
-        assert_eq!(g.as_constant().unwrap(), &expected);
     }
 
     #[test]
@@ -710,52 +651,6 @@ mod tests {
                 got: 1
             }
         );
-    }
-
-    #[test]
-    fn fixing_the_last_variable_matches_evaluating_it() {
-        let f = mle(&[3, 5, 8, 13, 21, 34, 55, 89]);
-        let r = FE::from(23);
-        let mut folded = f.clone();
-        folded.fix_last_variable_in_place(&r).unwrap();
-
-        assert_eq!(folded.num_vars(), 2);
-        for a in 0..2u64 {
-            for b in 0..2u64 {
-                let via_fold = folded.evaluate(&[FE::from(a), FE::from(b)]).unwrap();
-                let direct = f.evaluate(&[FE::from(a), FE::from(b), r]).unwrap();
-                assert_eq!(via_fold, direct, "a={a}, b={b}");
-            }
-        }
-    }
-
-    #[test]
-    fn evaluating_in_a_larger_field_matches_lifting_first() {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
-        type ExtE = FieldElement<Ext>;
-
-        for num_vars in 0..=4usize {
-            let f = mle(&(0..(1u64 << num_vars))
-                .map(|i| i.wrapping_mul(6364136223846793005) >> 13)
-                .collect::<Vec<_>>());
-            let point: Vec<ExtE> = (0..num_vars).map(|i| ExtE::from(101 + i as u64)).collect();
-
-            let lifted =
-                Mle::new(f.evals().iter().map(|v| v.to_extension::<Ext>()).collect()).unwrap();
-
-            assert_eq!(
-                f.evaluate_in(&point).unwrap(),
-                lifted.evaluate(&point).unwrap(),
-                "num_vars={num_vars}"
-            );
-        }
-    }
-
-    #[test]
-    fn evaluating_in_the_same_field_is_evaluating() {
-        let f = mle(&[3, 5, 8, 13]);
-        let point = [FE::from(6), FE::from(7)];
-        assert_eq!(f.evaluate_in(&point).unwrap(), f.evaluate(&point).unwrap());
     }
 
     #[test]

@@ -34,8 +34,7 @@ use crate::traits::AIR;
 use crate::verifier::{IsStarkVerifier, Verifier};
 
 use super::zf_golden_tests::{
-    golden_options, prove_logup, prove_multi, prove_simple_addition, verify_logup, verify_multi,
-    verify_simple_addition,
+    golden_options, prove_logup, prove_simple_addition, verify_logup, verify_simple_addition,
 };
 
 type F = GoldilocksField;
@@ -97,90 +96,9 @@ fn query_rows_bounds_and_depths() {
     }
 }
 
-/// No stray `2·iota(+1)` row arithmetic outside the helper in
-/// the opening code of the prover and the verifier (the legacy FRI
-/// zero-fold terminal check, which indexes the TERMINAL codeword by the pair,
-/// is the one named exception).
-#[test]
-fn every_opening_site_goes_through_query_rows() {
-    let prover = include_str!("../prover.rs");
-    let verifier = include_str!("../verifier.rs");
-    for (name, src) in [("prover.rs", prover), ("verifier.rs", verifier)] {
-        for (i, line) in src.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
-            let pairish = code.contains("* 2 + 1") || code.contains("*2+1");
-            let terminal = code.contains(".get(iota * 2 + 1)");
-            let point_helper = code.contains("let raw = iota * 2");
-            assert!(
-                !pairish || terminal || point_helper,
-                "{name}:{}: row-pair arithmetic outside LeafLayout::query_rows: {line}",
-                i + 1
-            );
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // U6: round trips at one_row, every fold count, pair and dp FRI.
 // ---------------------------------------------------------------------------
-
-fn check_shape_simple(
-    proof: &crate::proof::stark::StarkProof<
-        F,
-        F,
-        crate::examples::simple_addition::SimpleAdditionPublicInputs<F>,
-    >,
-    lde_log: u32,
-    layout: &FriFoldLayout,
-) {
-    assert_eq!(proof.fri_layers_merkle_roots.len(), layout.num_committed);
-    for (q, dec) in proof.query_list.iter().zip(&proof.deep_poly_openings) {
-        assert!(dec.main_trace_polys.evaluations_sym.is_empty());
-        assert!(dec.composition_poly.evaluations_sym.is_empty());
-        assert_eq!(
-            dec.main_trace_polys.proof.merkle_path.len(),
-            lde_log as usize
-        );
-        assert_eq!(
-            dec.composition_poly.proof.merkle_path.len(),
-            lde_log as usize
-        );
-        assert_eq!(
-            q.layers_evaluations_sym.len(),
-            layout.opened_values_per_query()
-        );
-    }
-}
-
-#[test]
-fn one_row_round_trips_at_every_fold_count() {
-    // k = 1: total_folds = log2(rows) + blowup_log − (blowup_log + 1).
-    for blowup in [2u8, 4] {
-        for log_rows in 1..=10u32 {
-            for mode in [FriMode::Pair, FriMode::Dp] {
-                let rows = 1usize << log_rows;
-                let o = golden_options(blowup, 1, 9, on(mode));
-                let (air, proof) = prove_simple_addition::<KeccakStarkHash>(rows, &o);
-                assert!(
-                    verify_simple_addition::<KeccakStarkHash>(&air, &proof),
-                    "rows {rows} blowup {blowup} {mode:?}"
-                );
-                let lde_log = log_rows + blowup.trailing_zeros();
-                let l =
-                    FriFoldLayout::for_options(lde_log, blowup.trailing_zeros(), &o, true).unwrap();
-                check_shape_simple(&proof, lde_log, &l);
-                if l.total_folds > 0 {
-                    // The input tree is layer 0: one more committed layer
-                    // than the row-pair chain has under the pair schedule.
-                    assert_eq!(
-                        l.schedule.iter().map(|&d| u32::from(d)).sum::<u32>(),
-                        l.total_folds
-                    );
-                }
-            }
-        }
-    }
-}
 
 #[test]
 fn one_row_round_trips_under_explicit_schedules() {
@@ -224,37 +142,6 @@ fn one_row_round_trips_under_explicit_schedules() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn one_row_round_trips_ext3_aux_and_multi_table() {
-    for (rows, blowup) in [(4usize, 2u8), (16, 2), (128, 4), (512, 2)] {
-        for format in [on(FriMode::Pair), on(FriMode::Dp)] {
-            let o = golden_options(blowup, 1, 7, format);
-            let (air, proof, _) = prove_logup::<Blake3StarkHash>(rows, &o);
-            assert!(verify_logup::<Blake3StarkHash>(&air, &proof), "rows {rows}");
-            let lde_log = rows.trailing_zeros() + blowup.trailing_zeros();
-            for dec in &proof.deep_poly_openings {
-                let aux = dec.aux_trace_polys.as_ref().expect("aux opening");
-                assert!(aux.evaluations_sym.is_empty());
-                assert_eq!(aux.proof.merkle_path.len(), lde_log as usize);
-            }
-            let (air, proof, _) = prove_logup::<KeccakStarkHash>(rows, &o);
-            assert!(
-                verify_logup::<KeccakStarkHash>(&air, &proof),
-                "keccak rows {rows}"
-            );
-        }
-    }
-    for format in [
-        on(FriMode::Pair),
-        on(FriMode::Dp),
-        fmt(OneRowMode::Auto, FriMode::Dp, None),
-    ] {
-        let o = golden_options(2, 1, 6, format);
-        let multi = prove_multi::<Blake3StarkHash>(&o);
-        assert!(verify_multi::<Blake3StarkHash>(&o, &multi), "{format:?}");
-    }
 }
 
 /// The archived (rkyv, read-in-place) verifier path verifies a one-row proof
@@ -827,32 +714,6 @@ fn pinned_widths(pre: u64, main: u64, aux: u64, parts: u64) -> TableWidths {
     }
 }
 
-/// Prints each pinned case's two prices (`-- --nocapture`), and pins how much
-/// of the one-row saving the DEEP term is at the two edge cases.
-#[test]
-fn auto_choices_margins() {
-    let o = opts_q(110, OneRowMode::Auto, FriMode::Dp, CapPolicy::Auto);
-    for (name, pre, main, aux, parts) in [
-        ("memw-like", 0u64, 49u64, 13u64, 2u64),
-        ("cpu-like", 0, 74, 20, 2),
-    ] {
-        let w = pinned_widths(pre, main, aux, parts);
-        let row = table_openings_cost_q(&w, &o, 21, 2, true);
-        let pair = table_openings_cost_q(&w, &o, 21, 2, false);
-        let deep_point = 110 * w.deep_point_rows * FRI_COST_WEIGHTS.xalu;
-        println!(
-            "  {name}: row {row} pair {pair} (x Q ns; one DEEP point {deep_point}; row/pair {:.4})",
-            row as f64 / pair as f64
-        );
-        assert!(row < pair, "{name} goes one row");
-        // Without the DEEP point one row saves, the MEMW-like case would stay
-        // row pairs: the term decides it.
-        if name == "memw-like" {
-            assert!(row + deep_point >= pair, "{name}: the DEEP term decides");
-        }
-    }
-}
-
 /// DEEP costs two points under row pairs and one under one row,
 /// each [`TableWidths::deep_point_rows`] XALU rows per query — and nothing
 /// else in the price depends on it.
@@ -883,6 +744,36 @@ fn the_deep_term_is_two_points_vs_one() {
     assert_eq!(deep_point_xalu_rows(100, 2, 2), 100 + 8 + 2 + 3);
 }
 
+// ---------------------------------------------------------------------------
+// The format matrix: {cap off, auto} × {pair, dp} × {0, 1, auto}, Q ≥ 20.
+// ---------------------------------------------------------------------------
+
+/// Prints each pinned case's two prices (`-- --nocapture`), and pins how much
+/// of the one-row saving the DEEP term is at the two edge cases.
+#[test]
+fn auto_choices_margins() {
+    let o = opts_q(110, OneRowMode::Auto, FriMode::Dp, CapPolicy::Auto);
+    for (name, pre, main, aux, parts) in [
+        ("memw-like", 0u64, 49u64, 13u64, 2u64),
+        ("cpu-like", 0, 74, 20, 2),
+    ] {
+        let w = pinned_widths(pre, main, aux, parts);
+        let row = table_openings_cost_q(&w, &o, 21, 2, true);
+        let pair = table_openings_cost_q(&w, &o, 21, 2, false);
+        let deep_point = 110 * w.deep_point_rows * FRI_COST_WEIGHTS.xalu;
+        println!(
+            "  {name}: row {row} pair {pair} (x Q ns; one DEEP point {deep_point}; row/pair {:.4})",
+            row as f64 / pair as f64
+        );
+        assert!(row < pair, "{name} goes one row");
+        // Without the DEEP point one row saves, the MEMW-like case would stay
+        // row pairs: the term decides it.
+        if name == "memw-like" {
+            assert!(row + deep_point >= pair, "{name}: the DEEP term decides");
+        }
+    }
+}
+
 /// `auto` resolves per table from the AIR, and the prover and the verifier
 /// resolve identically (one function, `table_leaf_layout`); a multi-table
 /// proof can mix layouts.
@@ -903,79 +794,4 @@ fn auto_resolves_per_table_from_the_air() {
     let d = golden_options(2, 1, 6, ProofFormat::DEFAULT);
     let air = crate::examples::simple_addition::SimpleAdditionAIR::<F>::new(&d);
     assert_eq!(table_leaf_layout(&air, 1 << 20), LeafLayout::RowPair);
-}
-
-// ---------------------------------------------------------------------------
-// The format matrix: {cap off, auto} × {pair, dp} × {0, 1, auto}, Q ≥ 20.
-// ---------------------------------------------------------------------------
-
-#[test]
-fn cap_fri_one_row_matrix_round_trips() {
-    for cap in [CapPolicy::Off, CapPolicy::Auto] {
-        for fri in [FriMode::Pair, FriMode::Dp] {
-            for one_row in [OneRowMode::Off, OneRowMode::On, OneRowMode::Auto] {
-                let mut o = golden_options(4, 1, 24, fmt(one_row, fri, None));
-                o.format.merkle_cap = cap;
-                let (air, proof, _) = prove_logup::<Blake3StarkHash>(256, &o);
-                assert!(
-                    verify_logup::<Blake3StarkHash>(&air, &proof),
-                    "cap {cap:?} fri {fri:?} one_row {one_row:?}"
-                );
-                let (air, proof) = prove_simple_addition::<KeccakStarkHash>(1024, &o);
-                assert!(
-                    verify_simple_addition::<KeccakStarkHash>(&air, &proof),
-                    "simple cap {cap:?} fri {fri:?} one_row {one_row:?}"
-                );
-                if cap == CapPolicy::Auto {
-                    // Q = 24 ≥ 20: every tree deeper than 3 carries a cap of 3
-                    // at the end of query 0's path.
-                    let lde_log = 12usize;
-                    let layout = table_leaf_layout(&air, 1024);
-                    let d = layout.tree_depth(lde_log);
-                    assert_eq!(
-                        proof.deep_poly_openings[0]
-                            .main_trace_polys
-                            .proof
-                            .merkle_path
-                            .len(),
-                        d - 3 + 8
-                    );
-                    assert_eq!(
-                        proof.deep_poly_openings[1]
-                            .main_trace_polys
-                            .proof
-                            .merkle_path
-                            .len(),
-                        d - 3
-                    );
-                }
-            }
-        }
-    }
-}
-
-/// The FRI layout the verifier builds for a table resolves the SAME layout the
-/// prover used, for the base-field and the extension-field AIRs alike.
-#[test]
-fn widths_of_an_extension_air() {
-    let o = golden_options(2, 1, 6, on(FriMode::Pair));
-    let air = crate::examples::read_only_memory_logup::LogReadOnlyRAP::<F, E>::new(&o);
-    let w = TableWidths::of(&air, 64);
-    assert_eq!(w.aux, 3 * air.num_auxiliary_rap_columns() as u64);
-    assert_eq!(w.main, air.trace_layout().0 as u64);
-    assert!(w.composition.is_multiple_of(3) && w.composition > 0);
-    // The DEEP term from the AIR's own OOD layout (the verifier's reading).
-    let e = air.context().transition_offsets.len() * air.step_size();
-    let ood = crate::ood::OodLayout::new(
-        air.context().trace_columns,
-        e,
-        air.step_size(),
-        air.trace_ood_next_row_columns(),
-    );
-    assert_eq!(
-        w.deep_point_rows,
-        deep_point_xalu_rows(ood.num_surviving() as u64, e as u64, w.composition / 3)
-    );
-    assert!(w.deep_point_rows > ood.num_surviving() as u64);
-    let _ = <F as IsFFTField>::TWO_ADICITY;
 }

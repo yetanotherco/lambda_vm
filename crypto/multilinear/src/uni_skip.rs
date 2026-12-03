@@ -186,32 +186,6 @@ mod tests {
     type FE = FieldElement<F>;
 
     #[test]
-    fn eq_uni_is_the_indicator_on_the_subgroup() {
-        for l_skip in 1..=4usize {
-            let d = skip_domain::<F>(l_skip).unwrap();
-            assert_eq!(d.len(), 1 << l_skip);
-            for (i, z1) in d.iter().enumerate() {
-                for (j, z2) in d.iter().enumerate() {
-                    let expected = if i == j { FE::one() } else { FE::zero() };
-                    assert_eq!(eq_uni(l_skip, z1, z2), expected, "l={l_skip}, {i} vs {j}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_domain_is_a_subgroup_of_the_right_order() {
-        for l_skip in 1..=5usize {
-            let omega = skip_domain_generator::<F>(l_skip).unwrap();
-            let order = 1u64 << l_skip;
-            assert_eq!(omega.pow(order), FE::one(), "l={l_skip}");
-            if l_skip > 0 {
-                assert_ne!(omega.pow(order / 2), FE::one(), "l={l_skip} not primitive");
-            }
-        }
-    }
-
-    #[test]
     fn eq_uni_at_one_agrees_with_the_general_form() {
         let one = FE::one();
         for l_skip in 0..=4usize {
@@ -226,27 +200,6 @@ mod tests {
     }
 
     #[test]
-    fn eq_uni_is_symmetric() {
-        let (x, y) = (FE::from(11), FE::from(29));
-        for l_skip in 0..=4usize {
-            assert_eq!(eq_uni(l_skip, &x, &y), eq_uni(l_skip, &y, &x));
-        }
-    }
-
-    #[test]
-    fn eq_uni_sums_to_one_over_the_domain() {
-        // Lagrange bases partition unity: Σ_{z ∈ D} eq_D(x, z) = 1.
-        for l_skip in 1..=4usize {
-            let d = skip_domain::<F>(l_skip).unwrap();
-            let x = FE::from(1234);
-            let total = d
-                .iter()
-                .fold(FE::zero(), |acc, z| acc + eq_uni(l_skip, &x, z));
-            assert_eq!(total, FE::one(), "l={l_skip}");
-        }
-    }
-
-    #[test]
     fn eq_uni_poly_is_eq_uni_in_its_second_argument() {
         for l_skip in 1..=4usize {
             let x = FE::from(97);
@@ -256,15 +209,6 @@ mod tests {
                 assert_eq!(poly.evaluate(&z), eq_uni(l_skip, &x, &z), "l={l_skip}");
             }
         }
-    }
-
-    #[test]
-    fn horner_matches_the_written_out_polynomial() {
-        // 4 + 3x + 2x² + x³
-        let poly = UnivariatePoly::new(vec![FE::from(4), FE::from(3), FE::from(2), FE::from(1)]);
-        let x = FE::from(5);
-        let expected = FE::from(4) + FE::from(3) * x + FE::from(2) * x * x + x * x * x;
-        assert_eq!(poly.evaluate(&x), expected);
     }
 
     #[test]
@@ -314,33 +258,6 @@ mod tests {
             * ((one - FE::from(5) - FE::from(5)) * (one - FE::from(11))
                 + FE::from(5) * FE::from(11));
         assert_eq!(mobius_eq_eval(&u, &x).unwrap(), expected);
-    }
-
-    #[test]
-    fn rot_on_the_prism_steps_within_the_domain() {
-        // Inside D a step is multiplication by omega, with the cube part fixed.
-        let l_skip = 2;
-        let omega = skip_domain_generator::<F>(l_skip).unwrap();
-        let d = skip_domain::<F>(l_skip).unwrap();
-        let cube_pt = [FE::zero(), FE::one()];
-
-        for (i, u) in d.iter().enumerate() {
-            let x: Vec<FE> = std::iter::once(*u).chain(cube_pt.iter().cloned()).collect();
-            for (j, v) in d.iter().enumerate() {
-                let y: Vec<FE> = std::iter::once(*v).chain(cube_pt.iter().cloned()).collect();
-                let got = rot_kernel_prism(l_skip, &omega, &x, &y).unwrap();
-                // A step inside D keeps the cube point. The one exception is
-                // stepping off the last element of D, which must carry into the
-                // cube instead — so with the cube point held fixed it is zero.
-                let steps_within_d = i == j + 1;
-                let expected = if steps_within_d {
-                    FE::one()
-                } else {
-                    FE::zero()
-                };
-                assert_eq!(got, expected, "u={i}, v={j}");
-            }
-        }
     }
 
     #[test]

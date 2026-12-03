@@ -75,23 +75,6 @@ fn the_fused_pair_is_read_under_the_verifiers_format() {
     assert_eq!(BlockFormat::production().memory, MemoryFormat::Fused);
 }
 
-/// ★ The split format's statement is the one before the fused format: it
-/// absorbs no fused word; the fused format's absorbs `MEMFUSED` and its two
-/// counts right after the table counts.
-#[test]
-fn only_the_fused_format_absorbs_its_pair() {
-    assert!(block_whir::fused_statement_words(MemoryFormat::Split, [3, 4], [0; 7], &[]).is_empty());
-    assert_eq!(
-        block_whir::fused_statement_words(MemoryFormat::Fused, [3, 4], [0; 7], &[]),
-        vec![block_whir::FUSED_MEMORY_WORD, 3, 4]
-    );
-    assert_eq!(
-        block_whir::FUSED_MEMORY_WORD.to_le_bytes(),
-        *b"MEMFUSED",
-        "the word reads as its name"
-    );
-}
-
 /// ★ Fused blocks prove and verify: every width, sign and alignment of the
 /// CPU's loads and stores with bytes of mixed timestamps (`fused_mem_cases`),
 /// every instruction, KECCAK's and the commit syscall's memory rows (MEMW_A's
@@ -457,5 +440,22 @@ fn a_split_proof_is_the_bytes_before_the_fused_pair_then_the_pair() {
         &moved_before[..],
         &before[..],
         "a moved byte parts the prefix"
+    );
+}
+
+/// ★ The split format's statement is the one before the fused format: it
+/// absorbs no fused word; the fused format's absorbs `MEMFUSED` and its two
+/// counts right after the table counts.
+#[test]
+fn only_the_fused_format_absorbs_its_pair() {
+    assert!(block_whir::fused_statement_words(MemoryFormat::Split, [3, 4], [0; 7], &[]).is_empty());
+    assert_eq!(
+        block_whir::fused_statement_words(MemoryFormat::Fused, [3, 4], [0; 7], &[]),
+        vec![block_whir::FUSED_MEMORY_WORD, 3, 4]
+    );
+    assert_eq!(
+        block_whir::FUSED_MEMORY_WORD.to_le_bytes(),
+        *b"MEMFUSED",
+        "the word reads as its name"
     );
 }

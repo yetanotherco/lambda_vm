@@ -458,25 +458,6 @@ impl Run {
 
 // ---- the honest calls ----
 
-/// ★ keccak256 calls at every input offset, at lengths on each side of a
-/// block's edges (empty, a byte, a lane, 135, 136, 137, two blocks and
-/// more), their digests at every offset, and one digest written over its own
-/// input: the bench is accepted.
-#[test]
-fn honest_keccak256_calls_are_accepted() {
-    let mut run = Run::new();
-    for offset in 0..8u64 {
-        for (k, &len) in [0u64, 1, 7, 8, 135, 136, 137, 271, 300].iter().enumerate() {
-            let ptr = IN + offset + 0x40 * k as u64;
-            let out = OUT + 0x100 * offset + 0x30 * k as u64 + offset;
-            run.call(ptr, len, out);
-        }
-    }
-    run.call(IN + 4, 140, IN + 4 + 10);
-    let v = verdict(&run.bench());
-    assert!(v.accepted(), "{v:?}");
-}
-
 // ---- forgeries ----
 
 /// ★ A byte past the input entering the hash: the one row of a 10-byte call

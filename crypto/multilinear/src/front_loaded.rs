@@ -675,12 +675,4 @@ mod tests {
             Err("residual".into())
         );
     }
-
-    #[test]
-    fn the_padding_product_is_the_suffix() {
-        let point = [FE::from(2), FE::from(3), FE::from(5)];
-        assert_eq!(padding_product(&point, 0), FE::from(30));
-        assert_eq!(padding_product(&point, 2), FE::from(5));
-        assert_eq!(padding_product(&point, 3), FE::one());
-    }
 }

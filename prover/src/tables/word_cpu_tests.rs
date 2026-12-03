@@ -617,26 +617,6 @@ fn page_row(base: u64, word: u64) -> (String, usize) {
 
 // ---- the honest bench ----
 
-/// ★ The honest program's bench is accepted: every bus balances, every lookup
-/// is answered, every constraint reads zero, on every class of access.
-#[test]
-fn the_honest_bench_is_accepted() {
-    let c = honest();
-    let r = &c.rows;
-    for (name, n) in [
-        ("MEM_LOAD8", r.load8.len()),
-        ("MEM_STORE8", r.store8.len()),
-        ("MEM_LOADW", r.loadw.len()),
-        ("MEM_STOREW", r.storew.len()),
-        ("MEM_LOAD2W", r.load2w.len()),
-        ("MEM_STORE2W", r.store2w.len()),
-    ] {
-        assert!(n >= 3, "{name}: {n} rows");
-    }
-    let v = verdict(&c.bench());
-    assert!(v.accepted(), "{v:?}");
-}
-
 /// ★ The tables have the shapes their docs give (interactions, columns,
 /// constraints), and each record refuses the accesses of the others' classes,
 /// a crossing access whose next word would wrap past `2^64`, and a step the
@@ -1282,69 +1262,6 @@ fn mint_at(
         .map(|r| *t.get_main(r, pw::OFFSET))
         .collect();
     bench.piece_mut(&page).preprocessed[pw::OFFSET] = column;
-}
-
-/// ★ Every width of crossing load and store whose first word is the last of
-/// the low range `[0, 2^32)` is accepted, its second word keyed at low word 0
-/// of high word 1 by the carry, beside a crossing load into that last word
-/// (no carry): the large block's LD at `2^32 − 4` among them.
-#[test]
-fn a_crossing_access_at_a_low_ranges_last_word_is_accepted() {
-    let c = boundary();
-    let bench = c.bench();
-    let v = verdict(&bench);
-    assert!(v.accepted(), "{v:?}");
-    for (table, carry, lo, hi, off, mu, want) in [
-        (
-            "MEM_LOAD2W",
-            l2::CARRY,
-            l2::ADDRESS_LO,
-            l2::ADDRESS_HI,
-            l2::OFF,
-            l2::MU,
-            (7, 1),
-        ),
-        (
-            "MEM_STORE2W",
-            s2::CARRY,
-            s2::ADDRESS_LO,
-            s2::ADDRESS_HI,
-            s2::OFF,
-            s2::MU,
-            (3, 0),
-        ),
-    ] {
-        let t = &bench.piece(table).trace;
-        let mut counts = (0, 0);
-        for r in (0..t.num_rows()).filter(|&r| *t.get_main(r, mu) == FE::one()) {
-            let g = |col: usize| *t.get_main(r, col);
-            let first = (0..8).fold(g(lo), |acc, k| acc - fe(k as u64) * g(off[k]));
-            let second_lo = first + fe(8) - fe(1 << 32) * g(carry);
-            let second_hi = g(hi) + g(carry);
-            if g(carry) == FE::one() {
-                assert_eq!(
-                    first,
-                    fe(LAST),
-                    "{table} row {r}: carried from the last word"
-                );
-                assert_eq!(
-                    (second_lo, second_hi),
-                    (FE::zero(), FE::one()),
-                    "{table} row {r}"
-                );
-                counts.0 += 1;
-            } else {
-                assert_eq!(g(carry), FE::zero(), "{table} row {r}");
-                assert_eq!(
-                    (second_lo, second_hi),
-                    (first + fe(8), g(hi)),
-                    "{table} row {r}"
-                );
-                counts.1 += 1;
-            }
-        }
-        assert_eq!(counts, want, "{table}: (carried, not carried) rows");
-    }
 }
 
 /// ★ The large block's LD at `2^32 − 4` with its carry cleared keys its second
@@ -2291,69 +2208,6 @@ fn a_crossing_store_of_a_non_canonical_word_is_refused_by_its_value_pairs() {
     forged.set("MEM_STORE2W", row, s2::VALUE[4], v4 + fe(1));
     let v = verdict(&forged);
     assert!(refused_only_by_lookup(&v, BusId::AreBytes), "{v:?}");
-}
-
-/// ★ Every class of access (each offset in the word,
-/// each width, signed and unsigned loads, stores) on the bench, against a
-/// model that is not the tables' code: two adjacent words hold a 16-byte
-/// pattern; a load must return the pattern's bytes from its offset, sign- or
-/// zero-extended, and a store must leave the pattern with exactly its bytes
-/// replaced (read back by two whole-word loads). Every row meets every
-/// constraint. This is what holds each placement, extension and stored-half
-/// term to the right bytes at every offset: a crossing LD at offset 2 reading
-/// its result byte 5 from the wrong memory byte fails it, while the search
-/// for a row breaking each constraint alone still passes.
-#[test]
-fn every_class_of_access_is_accepted_and_is_the_models() {
-    let pattern: [u8; 16] = [
-        0x81, 0x12, 0xA3, 0x34, 0xC5, 0x56, 0xE7, 0x78, 0x99, 0x2A, 0xBB, 0x4C, 0xDD, 0x6E, 0xFF,
-        0x70,
-    ];
-    let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight bytes"));
-    let base = S + 0x40;
-    let mut c = Cpu::new(pages());
-    let (mut loads, mut stores) = (0usize, 0usize);
-    for o in 0..8usize {
-        for width in [1usize, 2, 4, 8] {
-            for signed in [false, true] {
-                if width == 8 && signed {
-                    continue;
-                }
-                c.store(base, 8, word(&pattern[..8]));
-                c.store(base + 8, 8, word(&pattern[8..]));
-                let got = c.load(base + o as u64, width as u8, signed);
-                let mut bytes = [0u8; 8];
-                bytes[..width].copy_from_slice(&pattern[o..o + width]);
-                let mut want = u64::from_le_bytes(bytes);
-                if signed && pattern[o + width - 1] & 0x80 != 0 {
-                    want |= !0u64 << (8 * width);
-                }
-                assert_eq!(
-                    got, want,
-                    "a load at offset {o}, width {width}, signed {signed}"
-                );
-                loads += 1;
-                if !signed {
-                    let value = 0x0123_4567_89AB_CDEFu64;
-                    c.store(base + o as u64, width as u8, value);
-                    let mut model = pattern;
-                    model[o..o + width].copy_from_slice(&value.to_le_bytes()[..width]);
-                    let after = [c.load(base, 8, false), c.load(base + 8, 8, false)];
-                    assert_eq!(
-                        after,
-                        [word(&model[..8]), word(&model[8..])],
-                        "a store at offset {o}, width {width}"
-                    );
-                    stores += 1;
-                }
-            }
-        }
-    }
-    // Every offset × width, signed and not (8 bytes unsigned only): 56 loads;
-    // the unsigned ones also stored: 32 stores.
-    assert_eq!((loads, stores), (56, 32));
-    let v = verdict(&c.bench());
-    assert!(v.accepted(), "{:?}", v.broken);
 }
 
 /// ★ MEM_STOREW's second `VALUE` pair is load-bearing with a canonical

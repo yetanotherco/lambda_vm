@@ -4123,6 +4123,24 @@ pub(crate) mod local_faults {
 mod pack_tests {
     use multilinear::whir_chain::{ArgueFormat, ChainConfig, ChainFormat, GkrPack, GrindBits};
 
+    /// The recursion plans a batched group by the format's GKR ladder too:
+    /// a two-layer ladder is carried to the leg, never read as one layer a
+    /// step.
+    #[test]
+    fn the_recursion_plans_by_the_formats_ladder() {
+        use multilinear::whir_chain::GkrLadder;
+        for ladder in [GkrLadder::Single, GkrLadder::Double] {
+            let planning = super::batched_cap(&config(ArgueFormat::BATCHED.with_ladder(ladder)))
+                .expect("batched")
+                .expect("a batched plan");
+            assert_eq!(planning.ladder(), ladder);
+        }
+        assert_eq!(
+            super::batched_cap(&config(ArgueFormat::BATCHED.with_ladder(GkrLadder::Single))),
+            super::batched_cap(&config(ArgueFormat::BATCHED))
+        );
+    }
+
     fn config(argue: ArgueFormat) -> ChainConfig {
         ChainConfig {
             log_blowup: 1,
@@ -4163,24 +4181,6 @@ mod pack_tests {
                 pack,
                 ladder: multilinear::whir_chain::GkrLadder::Single,
             }))
-        );
-    }
-
-    /// The recursion plans a batched group by the format's GKR ladder too:
-    /// a two-layer ladder is carried to the leg, never read as one layer a
-    /// step.
-    #[test]
-    fn the_recursion_plans_by_the_formats_ladder() {
-        use multilinear::whir_chain::GkrLadder;
-        for ladder in [GkrLadder::Single, GkrLadder::Double] {
-            let planning = super::batched_cap(&config(ArgueFormat::BATCHED.with_ladder(ladder)))
-                .expect("batched")
-                .expect("a batched plan");
-            assert_eq!(planning.ladder(), ladder);
-        }
-        assert_eq!(
-            super::batched_cap(&config(ArgueFormat::BATCHED.with_ladder(GkrLadder::Single))),
-            super::batched_cap(&config(ArgueFormat::BATCHED))
         );
     }
 }

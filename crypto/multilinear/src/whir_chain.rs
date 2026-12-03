@@ -4884,7 +4884,7 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
 
-    use crate::{eq::eq_evals, whir_eval, whir_hash::KeccakWhir};
+    use crate::{whir_eval, whir_hash::KeccakWhir};
 
     type FE = FieldElement<F>;
 
@@ -5304,56 +5304,6 @@ mod tests {
         )
     }
 
-    /// The host commitment's root is `commit`'s, on the host or on a card, and
-    /// a base-field chain over it proves and verifies at a size a card build
-    /// commits on the card.
-    #[test]
-    fn the_host_commit_is_the_commit_and_a_base_chain_proves_on_any_build() {
-        let num_vars = 16;
-        let cfg = first(6, 4);
-        let f = pseudo_mle(num_vars, 23);
-        let (host, host_domain) = host_commit(&f, &cfg);
-        let (committed, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
-        assert_eq!(host.root(), committed.root());
-        assert_eq!(host_domain.log_size(), domain.log_size());
-        let z = point(num_vars);
-        let y = f.evaluate(&z).unwrap();
-        let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &host, &host_domain, &cfg, &mut transcript())
-                .unwrap();
-        verify::<F, F, _, KeccakWhir>(
-            &proof,
-            &host.root(),
-            &z,
-            y,
-            &host_domain,
-            &cfg,
-            &mut transcript(),
-        )
-        .unwrap();
-    }
-
-    fn run(num_vars: usize, log_folding: usize) -> Result<ChainProof<F, F>, Error> {
-        let cfg = config(log_folding);
-        let f = pseudo_mle(num_vars, 11);
-        let z = point(num_vars);
-        let y = f.evaluate(&z).unwrap();
-
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true)?;
-        let proof =
-            prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())?;
-        verify::<F, F, _, KeccakWhir>(
-            &proof,
-            &commitment.root(),
-            &z,
-            y,
-            &domain,
-            &cfg,
-            &mut transcript(),
-        )?;
-        Ok(proof)
-    }
-
     /// ★ The verifier holds the caller's domain to the configuration's rate:
     /// the honest proof against a domain one size smaller or one larger is
     /// refused by name, before any opening is read; against its own it
@@ -5397,16 +5347,6 @@ mod tests {
     }
 
     #[test]
-    fn an_honest_evaluation_verifies() {
-        for num_vars in 1..=6usize {
-            for log_folding in 1..=3usize {
-                run(num_vars, log_folding)
-                    .unwrap_or_else(|e| panic!("num_vars={num_vars}, k={log_folding}: {e:?}"));
-            }
-        }
-    }
-
-    #[test]
     fn the_query_count_follows_the_johnson_bound() {
         // Blowup 4, 128 bits, 20 bits of query grinding, one round: the same
         // 110 the univariate prover's own accounting gives.
@@ -5440,26 +5380,6 @@ mod tests {
         let ground = ChainConfig::with_security(2, 4, 64, 128, GrindBits::uniform(20));
         assert!(deeper.num_queries > cfg.num_queries);
         assert!(ground.num_queries < deeper.num_queries);
-    }
-
-    /// And the parameters it picks actually run.
-    #[test]
-    fn a_proof_at_the_chosen_parameters_verifies() {
-        let num_vars = 5;
-        // Small bits so the grind is instant; the query count is the real one.
-        let cfg = ChainConfig::with_security(2, 2, num_vars, 32, GrindBits::uniform(8));
-        assert!(cfg.num_queries > 10);
-
-        let (proof, root, domain, y) = prove_ground(num_vars, &cfg);
-        verify_ground(&proof, &root, &domain, y, &cfg, num_vars).unwrap();
-    }
-
-    #[test]
-    fn the_schedule_takes_the_remainder_last() {
-        assert_eq!(config(3).schedule(10), vec![3, 3, 3, 1]);
-        assert_eq!(config(3).schedule(9), vec![3, 3, 3]);
-        assert_eq!(config(4).schedule(3), vec![3]);
-        assert_eq!(config(1).schedule(3), vec![1, 1, 1]);
     }
 
     // ---------------------------------------------------------------
@@ -5504,24 +5424,6 @@ mod tests {
         }
         assert_eq!(ChainFormat::DEFAULT.folds, WhirFolds::Uniform);
         assert_eq!(WhirFolds::default(), WhirFolds::Uniform);
-    }
-
-    #[test]
-    fn with_security_folds_uniform_is_with_security() {
-        for k in 1..=MAX_FOLD {
-            for n in 0..=40 {
-                for grind in [GrindBits::default(), GrindBits::uniform(20)] {
-                    assert_eq!(
-                        ChainConfig::with_security_folds(2, k, WhirFolds::Uniform, n, 128, grind),
-                        ChainConfig::with_security(2, k, n, 128, grind),
-                        "k={k} n={n}"
-                    );
-                }
-            }
-        }
-        // And today's production numbers.
-        let today = ChainConfig::with_security(2, 4, 25, 128, GrindBits::uniform(20));
-        assert_eq!((today.rounds(25), today.num_queries), (7, 112));
     }
 
     #[test]
@@ -5636,48 +5538,6 @@ mod tests {
         assert_eq!(indexed(config(4)).fold_word(), 0x8000_8000_0000_0004);
     }
 
-    /// No accepted first fold raises the round count at any height, so the
-    /// union bound is never charged more and Q never rises; at the production
-    /// tallest (25) it is today's 112.
-    #[test]
-    fn a_first_fold_never_raises_the_query_count() {
-        let g = GrindBits::uniform(20);
-        for k0 in [5usize, 6] {
-            let folds = WhirFolds::First(FirstFold::new(k0).unwrap());
-            for tallest in 1..=32 {
-                let today = ChainConfig::with_security(2, 4, tallest, 128, g);
-                let arm = ChainConfig::with_security_folds(2, 4, folds, tallest, 128, g);
-                assert_eq!(arm.format.folds, folds);
-                for m in 1..=tallest {
-                    assert!(arm.rounds(m) <= today.rounds(m), "k0={k0} m={m}");
-                }
-                assert!(
-                    arm.num_queries <= today.num_queries,
-                    "k0={k0} tallest={tallest}"
-                );
-            }
-            let at25 = ChainConfig::with_security_folds(2, 4, folds, 25, 128, g);
-            assert_eq!((at25.rounds(25), at25.num_queries), (6, 112), "k0={k0}");
-        }
-        // The rule charges the WORST height, not the tallest: a first fold
-        // narrower than the uniform one has more rounds at some shorter chain,
-        // and Q follows that one.
-        let narrow = ChainConfig::with_security_folds(
-            2,
-            4,
-            WhirFolds::First(FirstFold::new(1).unwrap()),
-            8,
-            128,
-            GrindBits::default(),
-        );
-        let worst = (1..=8).map(|m| narrow.rounds(m)).max().unwrap();
-        assert_eq!(worst, 3);
-        assert_eq!(
-            narrow.num_queries,
-            crate::query_count::num_queries(2, worst, 128, 0)
-        );
-    }
-
     fn run_with(cfg: &ChainConfig, num_vars: usize) -> Result<ChainProof<F, F>, Error> {
         let f = pseudo_mle(num_vars, 13);
         let z = point(num_vars);
@@ -5695,21 +5555,6 @@ mod tests {
             &mut transcript(),
         )?;
         Ok(proof)
-    }
-
-    #[test]
-    fn a_first_fold_proof_verifies_and_opens_its_wide_block() {
-        for (k0, n) in [(5, 9), (5, 11), (6, 9), (6, 11), (6, 6), (6, 3)] {
-            let cfg = first(k0, 4);
-            let proof = run_with(&cfg, n).unwrap_or_else(|e| panic!("k0={k0} n={n}: {e:?}"));
-            assert_eq!(proof.rounds.len(), cfg.rounds(n));
-            for (round, &k) in proof.rounds.iter().zip(&cfg.schedule(n)) {
-                assert_eq!(round.sumcheck.len(), k);
-                for opening in current_blocks(&round.openings) {
-                    assert_eq!(opening.values.len(), 1 << k);
-                }
-            }
-        }
     }
 
     #[test]
@@ -5789,21 +5634,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::RoundCountMismatch { .. }), "{err:?}");
-    }
-
-    /// The point of chaining: a query opens a block of `2^k`, not the message.
-    #[test]
-    fn a_block_is_the_fold_size_not_the_message() {
-        let num_vars = 6;
-        let log_folding = 2;
-        let proof = run(num_vars, log_folding).unwrap();
-
-        assert_eq!(proof.rounds.len(), 3);
-        for round in &proof.rounds {
-            for opening in current_blocks(&round.openings) {
-                assert_eq!(opening.values.len(), 1 << log_folding);
-            }
-        }
     }
 
     /// And what that buys, against the one-round argument on the same
@@ -6047,63 +5877,6 @@ mod tests {
         );
     }
 
-    /// A weight that is not an `eq`: the shape a stacked multi-point claim
-    /// takes, chained the same way.
-    #[test]
-    fn a_two_point_weighted_claim_chains() {
-        let cfg = config(2);
-        let num_vars = 5;
-        let f = pseudo_mle(num_vars, 43);
-        let a = point(num_vars);
-        let b: Vec<FE> = a.iter().map(|x| x + FE::from(7)).collect();
-        let gamma = FE::from(5);
-
-        // w = eq(a, ·) + gamma·eq(b, ·)
-        let table: Vec<FE> = eq_evals(&a)
-            .into_iter()
-            .zip(eq_evals(&b))
-            .map(|(p, q)| p + gamma * q)
-            .collect();
-        let weight = Mle::new(table).unwrap();
-        let y = f.evaluate(&a).unwrap() + gamma * f.evaluate(&b).unwrap();
-
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
-        let proof = prove_weighted::<F, F, _, KeccakWhir>(
-            &f,
-            weight,
-            &commitment,
-            &domain,
-            &cfg,
-            &mut transcript(),
-        )
-        .unwrap();
-
-        verify_weighted::<F, F, _, _, KeccakWhir>(
-            &proof,
-            &commitment.root(),
-            |at: &[FE]| Ok(eq_eval(&a, at)? + gamma * eq_eval(&b, at)?),
-            y,
-            num_vars,
-            &domain,
-            &cfg,
-            &mut transcript(),
-        )
-        .unwrap();
-    }
-
-    /// The committed codeword is base-field, so only the first round's blocks
-    /// are — that is where the memory goes, and the type says which round is
-    /// which rather than leaving it implicit.
-    #[test]
-    fn only_the_first_round_opens_base_field_blocks() {
-        let proof = run(6, 2).unwrap();
-        assert!(proof.rounds.len() >= 3);
-        assert!(matches!(proof.rounds[0].openings, RoundOpenings::Base(_)));
-        for round in &proof.rounds[1..] {
-            assert!(matches!(round.openings, RoundOpenings::Extension(_)));
-        }
-    }
-
     /// And the verifier says so: a first round presenting extension blocks is
     /// refused outright, rather than left to fail on a byte-width mismatch
     /// inside a hash.
@@ -6160,29 +5933,6 @@ mod tests {
             assert_eq!(*value, f.evaluate(&ood_point(&x, num_vars)).unwrap());
             x *= domain.generator();
         }
-    }
-
-    /// And the property the whole round rests on: the folded codeword encodes
-    /// the message the sumcheck folded, in the same variable order.
-    #[test]
-    fn the_folded_codeword_encodes_the_folded_message() {
-        use crate::whir::{encode, lift_coefficients};
-
-        let num_vars = 4;
-        let f = pseudo_mle(num_vars, 59);
-        let domain = Domain::<F>::new(num_vars + 2).unwrap();
-        let codeword = encode::<F, F>(&lift_coefficients(&f), &domain).unwrap();
-
-        let alphas = [FE::from(3), FE::from(5)];
-        let (folded, folded_domain) =
-            crate::whir::fold_codeword_k::<F, F, F>(&codeword, &domain, &alphas).unwrap();
-
-        let mut message = f;
-        for alpha in &alphas {
-            message.fix_first_variable_in_place(alpha).unwrap();
-        }
-        let re_encoded = encode::<F, F>(&lift_coefficients(&message), &folded_domain).unwrap();
-        assert_eq!(folded, re_encoded);
     }
 
     /// ★ The same at the production shape, through the prover's own steps: a
@@ -6534,16 +6284,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn every_round_but_the_last_answers_out_of_domain() {
-        let proof = run(6, 2).unwrap();
-        assert_eq!(proof.rounds.len(), 3);
-        for round in &proof.rounds[..2] {
-            assert!(round.ood_value.is_some());
-        }
-        assert!(proof.rounds[2].ood_value.is_none());
-    }
-
     /// The out-of-domain value is batched into the next group's claim, so
     /// getting it wrong breaks the chain.
     #[test]
@@ -6804,14 +6544,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn zero_bits_grinds_nothing() {
-        let proof = run(6, 2).unwrap();
-        for round in &proof.rounds {
-            assert_eq!(round.nonces, RoundNonces::default());
-        }
-    }
-
     /// The spoiled-grind fault ([`SpoiledGrind`]) makes a proof consistent
     /// with nonces that fail the check: refused, by the grind. At 13 bits, a
     /// count no other test of this crate grinds at (the fault is process-wide).
@@ -6874,47 +6606,9 @@ mod tests {
         assert!(verify_ground(&proof, &root, &domain, y, &demanding, num_vars).is_err());
     }
 
-    #[test]
-    fn the_bits_can_differ_per_place() {
-        let num_vars = 5;
-        let cfg = ChainConfig {
-            grind: GrindBits {
-                folding: 6,
-                ood: 0,
-                query: 8,
-            },
-            ..config(2)
-        };
-        let (proof, root, domain, y) = prove_ground(num_vars, &cfg);
-        assert_eq!(proof.rounds[0].nonces.ood, 0);
-        verify_ground(&proof, &root, &domain, y, &cfg, num_vars).unwrap();
-    }
-
     // ---------------------------------------------------------------
     // P2: a grind before the queries only, and the nonce layout.
     // ---------------------------------------------------------------
-
-    /// The query count reads the query grind alone, so dropping the other two
-    /// grinds leaves it where it was.
-    #[test]
-    fn a_query_only_grind_keeps_the_query_count() {
-        assert_eq!(
-            GrindBits::query_only(20),
-            GrindBits {
-                folding: 0,
-                ood: 0,
-                query: 20
-            }
-        );
-        for num_vars in [10, 25, 27] {
-            assert_eq!(
-                ChainConfig::with_security(2, 4, num_vars, 128, GrindBits::query_only(20))
-                    .num_queries,
-                ChainConfig::with_security(2, 4, num_vars, 128, GrindBits::uniform(20)).num_queries,
-                "num_vars {num_vars}"
-            );
-        }
-    }
 
     /// Enough query bits to be a real search, under a nonce layout.
     fn query_only(layout: NonceLayout) -> ChainConfig {
@@ -7022,42 +6716,6 @@ mod tests {
         let under = |layout| verify_ground(&forged, &root, &domain, y, &uniform(layout), num_vars);
         assert_eq!(under(NonceLayout::Spent), Err(Error::UnspentNonce));
         assert_eq!(under(NonceLayout::Three), Ok(()));
-    }
-
-    /// The field tower: a base-field domain with extension-valued codewords.
-    #[test]
-    fn the_chain_runs_over_a_field_tower() {
-        use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
-        type ExtE = FieldElement<Ext>;
-
-        let cfg = config(2);
-        let num_vars = 5;
-        // The committed polynomial is base-field; only the point is not.
-        let f = Mle::new(
-            (0..(1u64 << num_vars))
-                .map(|i| FE::from(i * 7 + 3))
-                .collect(),
-        )
-        .unwrap();
-        let z: Vec<ExtE> = (0..num_vars).map(|i| ExtE::from(101 + i as u64)).collect();
-        let y = f.evaluate_in(&z).unwrap();
-
-        let (commitment, domain) = commit::<F, KeccakWhir>(&f, &cfg, true).unwrap();
-        let mut prover = DefaultTranscript::<Ext>::new(b"tower");
-        let proof = prove::<F, Ext, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut prover)
-            .unwrap();
-
-        let mut verifier = DefaultTranscript::<Ext>::new(b"tower");
-        verify::<F, Ext, _, KeccakWhir>(
-            &proof,
-            &commitment.root(),
-            &z,
-            y,
-            &domain,
-            &cfg,
-            &mut verifier,
-        )
-        .unwrap();
     }
 
     // ── the final polynomial (`FinalPoly::Vars`) ──

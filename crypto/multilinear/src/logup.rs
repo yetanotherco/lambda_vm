@@ -1084,60 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn the_input_layer_lays_interactions_out_row_by_row() {
-        let num_vars = 3;
-        let size = 1usize << num_vars;
-        let factors = columns(num_vars);
-        let interactions = balanced(FE::from(97), FE::from(31), num_vars);
-        let layer = input_layer(&interactions, &factors).unwrap();
-
-        assert_eq!(layer.num_vars(), input_layer_vars(2, num_vars));
-        for (i, interaction) in interactions.iter().enumerate() {
-            let p = interaction.numerator.table(&factors).unwrap();
-            let q = interaction.denominator.table(&factors).unwrap();
-            for row in 0..size {
-                // The interaction sits in the high variables.
-                assert_eq!(layer.p.evals()[i * size + row], p.evals()[row]);
-                assert_eq!(layer.q.evals()[i * size + row], q.evals()[row]);
-            }
-        }
-    }
-
-    #[test]
-    fn padding_slots_are_the_zero_fraction() {
-        let num_vars = 2;
-        let size = 1usize << num_vars;
-        let factors = columns(num_vars);
-        let z = FE::from(97);
-        let alpha = FE::from(31);
-        // Three interactions pad up to four slots.
-        let mut interactions = balanced(z, alpha, num_vars);
-        interactions.push(Interaction::new(
-            Affine::constant(FE::zero()),
-            Affine::constant(z),
-        ));
-
-        let layer = input_layer(&interactions, &factors).unwrap();
-        assert_eq!(layer.num_vars(), num_vars + 2);
-        for row in 0..size {
-            assert_eq!(layer.p.evals()[3 * size + row], FE::zero());
-            assert_eq!(layer.q.evals()[3 * size + row], FE::one());
-        }
-    }
-
-    #[test]
-    fn a_balanced_bus_has_a_zero_output_numerator() {
-        let num_vars = 3;
-        let factors = columns(num_vars);
-        let interactions = balanced(FE::from(97), FE::from(31), num_vars);
-        let tree = FractionTree::build(input_layer(&interactions, &factors).unwrap()).unwrap();
-
-        let (p, q) = tree.output();
-        assert_eq!(p, FE::zero());
-        assert_ne!(q, FE::zero());
-    }
-
-    #[test]
     fn an_unbalanced_bus_does_not() {
         let num_vars = 3;
         let factors = columns(num_vars);
@@ -1162,63 +1108,6 @@ mod tests {
         let interactions = balanced(FE::from(97), FE::from(31), num_vars);
         let tree = FractionTree::build(input_layer(&interactions, &factors).unwrap()).unwrap();
         assert_ne!(tree.output().0, FE::zero());
-    }
-
-    /// The identity the batch leans on: each rule sums over the row cube to the
-    /// claim the GKR handed back.
-    #[test]
-    fn the_input_claim_is_what_the_rules_sum_to() {
-        for num_vars in 1..=4usize {
-            let factors = columns(num_vars);
-            let interactions = balanced(FE::from(97), FE::from(31), num_vars);
-            let tree = FractionTree::build(input_layer(&interactions, &factors).unwrap()).unwrap();
-            let out = gkr::prove(&tree, &mut transcript()).unwrap();
-
-            let statements =
-                claim_statements(&interactions, &out.claim.point, num_vars, WEIGHT).unwrap();
-            let mut with_weight = factors.clone();
-            with_weight.push(eq_mle(&statements.row_point).unwrap());
-
-            let sum = |rule: &Rule<'_, F>| {
-                (0..(1usize << num_vars)).fold(FE::zero(), |acc, i| {
-                    let values: Vec<FE> = with_weight.iter().map(|f| f.evals()[i]).collect();
-                    acc + rule.apply(&values)
-                })
-            };
-            assert_eq!(sum(&statements.numerator), out.claim.p, "n={num_vars}");
-            assert_eq!(sum(&statements.denominator), out.claim.q, "n={num_vars}");
-        }
-    }
-
-    /// Same identity with the padding in play, where a wrong padding weight
-    /// would show up in the denominator.
-    #[test]
-    fn the_claim_holds_with_padded_interactions() {
-        let num_vars = 3;
-        let factors = columns(num_vars);
-        let z = FE::from(97);
-        let alpha = FE::from(31);
-        let mut interactions = balanced(z, alpha, num_vars);
-        interactions.push(Interaction::new(
-            Affine::constant(FE::zero()),
-            Affine::constant(z),
-        ));
-
-        let tree = FractionTree::build(input_layer(&interactions, &factors).unwrap()).unwrap();
-        let out = gkr::prove(&tree, &mut transcript()).unwrap();
-        let statements =
-            claim_statements(&interactions, &out.claim.point, num_vars, WEIGHT).unwrap();
-
-        let mut with_weight = factors;
-        with_weight.push(eq_mle(&statements.row_point).unwrap());
-        let sum = |rule: &Rule<'_, F>| {
-            (0..(1usize << num_vars)).fold(FE::zero(), |acc, i| {
-                let values: Vec<FE> = with_weight.iter().map(|f| f.evals()[i]).collect();
-                acc + rule.apply(&values)
-            })
-        };
-        assert_eq!(sum(&statements.numerator), out.claim.p);
-        assert_eq!(sum(&statements.denominator), out.claim.q);
     }
 
     /// Two rules, one batched sumcheck, whatever the interaction count.

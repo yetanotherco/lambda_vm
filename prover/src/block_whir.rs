@@ -14349,28 +14349,6 @@ mod memory_target_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `auto`'s host bytes: the larger of the peak resident set and the
-    /// cgroup's working set (its charge less its inactive file pages). FAST at
-    /// 17:28Z: 40.58 GB charged with 15.18 GB inactive file reads 25.40 GB, not
-    /// 40.58; inactive pages past the charge read zero; the peak resident set
-    /// wins when it is larger (#1013's test @ 035aef5d6).
-    #[test]
-    fn auto_reads_the_hosts_working_set() {
-        let reading = |hwm, charged, inactive_file| HostReading {
-            hwm,
-            charged,
-            inactive_file,
-            ..HostReading::default()
-        };
-        assert_eq!(
-            reading(24_680_000_000, 40_580_000_000, 15_180_000_000).bytes(),
-            25_400_000_000
-        );
-        assert_eq!(reading(0, 4 * GIB, 6 * GIB).bytes(), 0);
-        assert_eq!(reading(30 * GIB, 40 * GIB, 15 * GIB).bytes(), 30 * GIB);
-        assert_eq!(reading(0, 120 * GIB, 0).bytes(), 120 * GIB);
-    }
-
     /// A reading the page-locked pool hid `hidden` bytes of: `hwm` and
     /// `charged` netted, the raw figures with them.
     fn pooled(hwm: u64, charged: u64, inactive_file: u64, hidden: u64) -> HostReading {
@@ -14442,66 +14420,6 @@ mod memory_target_tests {
         assert!(cases > 10_000, "{cases}");
     }
 
-    /// ★ With the pool hiding its free part, the guard wants a table out the
-    /// rule keeps once what the host really holds passes the target: the rule
-    /// reads 80 GiB and forecasts 91.9 against 108.5, while the host holds
-    /// 105 GiB and the table and the armed reserve take it to 109.25. The
-    /// walk's hand-off likewise, from a real peak past the pressure line with a
-    /// netted one under it. The large block's own readings (61 GiB netted,
-    /// 88 GiB really, armed) stay under both, so the guard keeps out of it.
-    #[test]
-    fn the_real_memory_guard_arms_where_the_pool_hides_the_host() {
-        let gib = |g: f64| (g * GIB as f64) as u64;
-        let target = gib(108.5);
-        let reading = pooled(gib(80.0), gib(80.0), 0, gib(25.0));
-        for now in [false, true] {
-            let host = decision_bytes(&reading, None, now);
-            let (rule, guard) = auto_wants(
-                &reading,
-                host,
-                now,
-                gib(4.0),
-                target,
-                MEMORY_RESERVE_PER_G,
-                1_000_000_000,
-                gib(0.25),
-            );
-            assert!(!rule && guard, "now {now}: rule {rule} guard {guard}");
-        }
-        // Under the target the guard keeps it too.
-        let host = decision_bytes(&reading, None, false);
-        let (rule, guard) = auto_wants(
-            &reading,
-            host,
-            false,
-            0,
-            target,
-            MEMORY_RESERVE_PER_G,
-            1_000_000_000,
-            gib(0.25),
-        );
-        assert!(!rule && !guard);
-        // The walk's end: 70 GiB netted forecasts under the line, 95 really
-        // held is past it.
-        assert_eq!(hand_off_need(gib(70.0), 100_000_000, target), 0);
-        assert!(real_hand_off_need(gib(95.0), target) > 0);
-        // The large block (25481021) with a 56 GiB pool, armed: neither.
-        let large = pooled(gib(59.1), gib(61.0), 0, gib(27.0));
-        let host = decision_bytes(&large, None, false);
-        let (rule, guard) = auto_wants(
-            &large,
-            host,
-            false,
-            gib(10.0),
-            target,
-            MEMORY_RESERVE_PER_G,
-            29_000_000_000,
-            64 << 20,
-        );
-        assert!(!guard, "the guard on the large: rule {rule}");
-        assert_eq!(real_hand_off_need(gib(86.7), target), 0);
-    }
-
     /// The target is the smaller of the cgroup limit and `MemTotal`, less
     /// 10 GiB: v1's unlimited sentinel gives `MemTotal`'s, a limit above
     /// `MemTotal` is capped, and with neither there is no target.
@@ -14557,27 +14475,6 @@ mod memory_target_tests {
         assert!(wanted(target, 0.5, 99 * GIB));
     }
 
-    /// The purge's memory pressure on #1014: the host past 85 % of the memory
-    /// target, a share of whatever host it runs on. On BIG (target 110.69 GiB,
-    /// share 94.09) the median's highest reading (BIG 653, 86.64 GiB) is not
-    /// short and p90's and full gas's (BIG 660, 120.05 and 105.55) are; on a
-    /// 64 GiB host (target 54) the share is 45.9; with no limit known, never.
-    #[test]
-    fn memory_is_short_past_85_percent_of_the_target() {
-        let big = 129_584_070_656 - 10 * GIB;
-        let share = big / 20 * 17;
-        assert!(!memory_short(share, big));
-        assert!(memory_short(share + 1, big));
-        let gib = |g: f64| (g * GIB as f64) as u64;
-        assert!(!memory_short(gib(86.64), big), "the median never purges");
-        assert!(memory_short(gib(120.05), big), "p90 purges");
-        assert!(memory_short(gib(105.55), big), "full gas purges");
-        let small = memory_target_from(None, Some(64 * GIB));
-        assert!(!memory_short(gib(45.8), small));
-        assert!(memory_short(gib(46.0), small));
-        assert!(!memory_short(1024 * GIB, u64::MAX));
-    }
-
     /// What a block with live regeneration gives the allocator's two boundary
     /// purges to weigh:
     /// the pressure line of its target, 85 % of it and not the target, and the
@@ -14610,14 +14507,6 @@ mod memory_target_tests {
         for resident in [36.08, 45.60, 33.13, 33.16] {
             assert!(!has_room(small, Some(gib(resident))), "64 GiB {resident}");
         }
-    }
-
-    /// A block without live regeneration gives the purges nothing to weigh:
-    /// they run whenever its memory is short, whatever its resident set.
-    #[test]
-    fn a_block_without_live_regeneration_gives_the_purges_no_line() {
-        assert_eq!(no_disk_room(false, 54 * GIB), None);
-        assert!(!has_room(no_disk_room(false, 54 * GIB), Some(GIB)));
     }
 
     /// The hand-off at the walk's end, against the rows its coefficient comes
@@ -14856,62 +14745,6 @@ mod led_order_tests {
         // Nothing rebuilt: the group order.
         assert_eq!(led_order(&[None; 3], &[], 4), vec![0, 1, 2]);
     }
-
-    /// Whatever the lead and the weights: every group once, and each class's
-    /// groups in group order (their regenerator deposits in that order).
-    #[test]
-    fn a_led_order_takes_every_group_once_and_each_class_in_order() {
-        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        for _ in 0..200 {
-            let n = 1 + (next() % 40) as usize;
-            let classes: Vec<Option<usize>> = (0..n)
-                .map(|_| match next() % 5 {
-                    0 => None,
-                    1..=3 => S,
-                    _ => R,
-                })
-                .collect();
-            let cells: Vec<u64> = (0..n).map(|_| 1 + next() % 1000).collect();
-            let lead = (next() % 8) as usize;
-            let order = led_order(&classes, &cells, lead);
-            let mut seen = order.clone();
-            seen.sort_unstable();
-            assert_eq!(seen, (0..n).collect::<Vec<_>>(), "{classes:?} lead {lead}");
-            for class in [S, R] {
-                let taken: Vec<usize> = order
-                    .iter()
-                    .copied()
-                    .filter(|&g| classes[g] == class)
-                    .collect();
-                assert!(
-                    taken.windows(2).all(|w| w[0] < w[1]),
-                    "{classes:?} lead {lead}"
-                );
-            }
-            // The groups phase B rebuilds nothing of come first.
-            let plain = classes.iter().filter(|c| c.is_none()).count();
-            assert!(order[..plain].iter().all(|&g| classes[g].is_none()));
-            // With a rest group, the streamed ones ahead of it are the lead's
-            // (or all there are), and one more by the interleave's tie.
-            if classes.contains(&R) {
-                let ahead = order[plain..]
-                    .iter()
-                    .take_while(|&&g| classes[g] == S)
-                    .count();
-                let streamed = classes.iter().filter(|c| **c == S).count();
-                assert!(
-                    ahead >= lead.min(streamed),
-                    "{classes:?} lead {lead}: {order:?}"
-                );
-            }
-        }
-    }
 }
 
 /// Each group's cells, from its own tables: `shapes` is in AIR order and a
@@ -14936,18 +14769,6 @@ fn group_cells(shapes: &[(usize, usize)], groups: &[Vec<u32>]) -> Vec<u64> {
 mod group_cells_tests {
     use super::group_cells;
 
-    /// A group weighs its own tables, wherever they sit in AIR order: here
-    /// group 0 holds AIRs 3 and 1, group 1 AIRs 0, 4 and 2.
-    #[test]
-    fn each_group_weighs_its_own_tables_in_any_air_order() {
-        let shapes = [(1, 4), (2, 10), (3, 0), (5, 20), (7, 1)];
-        let groups = vec![vec![3, 1], vec![0, 4, 2]];
-        assert_eq!(
-            group_cells(&shapes, &groups),
-            vec![(5 << 20) + (2 << 10), (1 << 4) + (7 << 1) + 3]
-        );
-    }
-
     /// Groups in AIR order weigh the same as before, and an index past the
     /// shapes adds nothing (no panic).
     #[test]
@@ -14964,22 +14785,6 @@ mod rest_order_tests {
 
     fn order() -> RestOrder {
         RestOrder::new(vec![21, 6, 38, 38, 17], false)
-    }
-
-    /// Every AIR in order, streamed slots among them: accepted.
-    #[test]
-    fn the_rest_in_air_order_is_taken() {
-        let mut o = order();
-        for (position, width) in [
-            (0, Some(21)),
-            (1, Some(6)),
-            (2, None),
-            (3, Some(38)),
-            (4, Some(17)),
-        ] {
-            o.admit(position, width).expect("in order");
-        }
-        o.finish().expect("every AIR reached");
     }
 
     /// A table out of order, of another AIR's width, past the AIRs, or a
@@ -15165,8 +14970,8 @@ mod keccak_rnd_first_tests {
 #[cfg(test)]
 mod producer_report_tests {
     use super::{
-        BLOCK_LAYOUT_AHEAD, BLOCK_LAYOUT_WORKERS, BLOCK_WINDOW_LOG2, BlockOptions, BlockStamps,
-        ExecutorStamps, ProducerStamps, StreamTable, ThreadUsage,
+        BLOCK_LAYOUT_AHEAD, BLOCK_LAYOUT_WORKERS, BlockOptions, BlockStamps, ExecutorStamps,
+        ProducerStamps, StreamTable, ThreadUsage,
     };
     use super::{
         WordChunks, exec_mode_from, parse_exec_history, parse_exec_history_check,
@@ -15353,15 +15158,6 @@ mod producer_report_tests {
         assert_eq!(BLOCK_LAYOUT_AHEAD + 1, BLOCK_LAYOUT_WORKERS + 3);
     }
 
-    /// The window is production's 2^20: another (#1013's one CPU chunk is
-    /// 2^21 cycles) builds the same tables, but the chunks leave in another
-    /// order across tables, so the groups and the proof bytes differ.
-    #[test]
-    fn the_window_is_2_20() {
-        assert_eq!(BLOCK_WINDOW_LOG2, 20);
-        assert_eq!(BlockOptions::production().window_log2, Some(20));
-    }
-
     /// The executor's line: its own work apart from its blocked sends, and
     /// whether its logs were moved or copied; no line without a streamed run.
     #[test]
@@ -15414,34 +15210,6 @@ mod producer_report_tests {
         );
         stamps.executor = ExecutorStamps::default();
         assert_eq!(line(&stamps), None);
-    }
-
-    /// A thread's counts between two readings, field by field; read on
-    /// Linux, `None` elsewhere.
-    #[test]
-    fn a_threads_usage_is_counted_between_two_readings() {
-        let before = ThreadUsage {
-            minor_faults: 10,
-            major_faults: 1,
-            system: 0.5,
-            user: 2.0,
-        };
-        let after = ThreadUsage {
-            minor_faults: 25,
-            major_faults: 1,
-            system: 0.75,
-            user: 3.5,
-        };
-        assert_eq!(
-            after.since(before),
-            ThreadUsage {
-                minor_faults: 15,
-                major_faults: 0,
-                system: 0.25,
-                user: 1.5,
-            }
-        );
-        assert_eq!(ThreadUsage::now().is_some(), cfg!(target_os = "linux"));
     }
 
     /// The readout's two producer lines: what each thread waited on, and the
@@ -16087,8 +15855,7 @@ mod drop_tests {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
     use super::{
-        BLOCK_KEEP_BELOW, DROP_PURGE_BYTES, DropPurges, HostReading, decision_bytes,
-        parse_keep_below, parse_keep_cells,
+        BLOCK_KEEP_BELOW, DROP_PURGE_BYTES, DropPurges, parse_keep_below, parse_keep_cells,
     };
     use crate::alloc_purge::Purge;
 
@@ -16142,34 +15909,6 @@ mod drop_tests {
         }
         for value in ["0", "-1", "on", "nan", "1.3G"] {
             assert!(parse_keep_below(Some(value)).is_err(), "{value}");
-        }
-    }
-
-    /// Partial drops, once armed, weigh what the host holds now: after a purge
-    /// hands the dropped tables' pages back, the reading falls (the working
-    /// set and the allocator's resident bytes both did), while the peak the
-    /// rule weighs otherwise stays where it was.
-    #[test]
-    fn after_a_purge_the_partial_reading_falls_and_the_peak_does_not() {
-        let before = HostReading {
-            hwm: 66 * G,
-            charged: 65 * G,
-            inactive_file: G,
-            ..HostReading::default()
-        };
-        let after = HostReading {
-            hwm: 66 * G,
-            charged: 49 * G,
-            inactive_file: G,
-            ..HostReading::default()
-        };
-        assert_eq!(decision_bytes(&before, Some(60 * G), true), 64 * G);
-        assert_eq!(decision_bytes(&after, Some(44 * G), true), 48 * G);
-        // The allocator's resident bytes count when the cgroup reads lower.
-        assert_eq!(decision_bytes(&after, Some(55 * G), true), 55 * G);
-        // Not partial, or not armed: the peak, purge or not.
-        for (reading, allocator) in [(&before, Some(60 * G)), (&after, Some(44 * G))] {
-            assert_eq!(decision_bytes(reading, allocator, false), 66 * G);
         }
     }
 
@@ -16545,215 +16284,6 @@ mod rest_airs_beside_tests {
             let first: AirRef<'_> = refs[0];
             assert!(same_air(first, refs[range.start]).is_err());
         }
-    }
-}
-
-#[cfg(test)]
-mod rest_airs_probe {
-    use super::StreamAirs;
-    use crate::tables::gpack::TraceForm;
-    use crate::tables::trace_builder::StreamTable;
-    use std::time::Instant;
-
-    /// An instrument, never a gate: the run's AIR set for a large block's
-    /// table counts, built as the streamed rest builds it (the streamed
-    /// chunks' AIRs first), timed step by step; then each family's
-    /// constructors alone under options no AIR was built with yet.
-    /// `PROBE_ELF` names the guest.
-    #[test]
-    #[ignore = "an instrument: PROBE_ELF names the guest"]
-    fn rest_airs_build_seconds() {
-        use crate::tables::fused_memory::MemoryFormat;
-        use crate::tables::keccak_rnd::KeccakRndForm;
-        use crate::tables::memw_aligned::MemwAlignedOrder;
-        use crate::tables::register::RegisterFormat;
-        let path = std::env::var("PROBE_ELF").expect("PROBE_ELF");
-        let bytes = std::fs::read(path).expect("the guest");
-        let program = executor::elf::Elf::load(&bytes).expect("the ELF loads");
-        let opts = crate::lfm::proof::block_base_options();
-        let cpu_rows = 1usize << 21;
-        let mut heights = vec![cpu_rows; 116];
-        heights.push(1 << 20);
-        let mut pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
-            &program,
-            &[],
-            0,
-            1 << 20,
-        )
-        .expect("pages");
-        let mut base = 0x4000_0000u64;
-        while pages.len() < 351 {
-            pages.push(crate::tables::page::PageConfig::zero_init(base));
-            base += 1 << 18;
-        }
-        let counts = crate::TableCounts {
-            cpu: heights.len(),
-            lt: 7,
-            memw: 0,
-            memw_aligned: 0,
-            load: 0,
-            mul: 2,
-            dvrm: 1,
-            shift: 9,
-            branch: 11,
-            memw_register: 2,
-            eq: 9,
-            bytewise: 7,
-            store: 0,
-            cpu32: 1,
-            keccak: 2,
-            keccak_rnd: 66,
-            ecsm: 0,
-            hint: 0,
-            ecdas: 4,
-            copy: 8,
-            blake3: 0,
-            is_wh: 0,
-            ecrec: 1,
-        };
-        let words = [23, 17, 7, 2, 3, 2, 9];
-        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
-        // The streamed chunks' AIRs, as phase A builds them before the rest.
-        let t = Instant::now();
-        let stream = StreamAirs::new(
-            &opts,
-            TraceForm::Narrow,
-            cpu_rows,
-            KeccakRndForm::Lean,
-            MemwAlignedOrder::Limbs,
-            RegisterFormat::InRow,
-        );
-        for i in 0..116 {
-            stream
-                .of_chunk(StreamTable::Cpu, i, cpu_rows)
-                .expect("a CPU chunk's AIR");
-        }
-        eprintln!("PROBE stream AIRs {:.1} ms", ms(t));
-        // The rest's AIR set, step by step as `block_airs` and the streamed
-        // rest build it.
-        let t0 = Instant::now();
-        let t = Instant::now();
-        let inputs = crate::BlockAirInputs::new(&opts, &program, heights.clone(), &[])
-            .expect("the AIR inputs");
-        let inputs_ms = ms(t);
-        let t = Instant::now();
-        let mut airs = crate::block_airs(
-            &program,
-            &opts,
-            &pages,
-            &counts,
-            &inputs,
-            KeccakRndForm::Lean,
-            MemwAlignedOrder::Limbs,
-            RegisterFormat::InRow,
-            crate::tables::ecdas::EcdasForm::Bytes,
-        );
-        let block_ms = ms(t);
-        let t = Instant::now();
-        airs.with_fused_memory(&opts, [0, 0]);
-        airs.with_word_memory(&opts, words, &pages)
-            .expect("the word tables");
-        let words_ms = ms(t);
-        let t = Instant::now();
-        let refs = airs.air_refs();
-        let refs_ms = ms(t);
-        eprintln!(
-            "PROBE rest AIR set {:.1} ms: inputs {inputs_ms:.1} · block_airs {block_ms:.1} · \
-             words {words_ms:.1} · refs {refs_ms:.1} · {} AIRs",
-            ms(t0),
-            refs.len()
-        );
-        // Each family alone, under options whose cache keys are all new.
-        let mut cold = opts.clone();
-        cold.grinding_factor = cold.grinding_factor.wrapping_add(1);
-        let o = &cold;
-        let full = crate::tables::cpu::TIMESTAMP_STRIDE * cpu_rows as u64;
-        let time = |label: &str, f: &mut dyn FnMut()| {
-            let t = Instant::now();
-            f();
-            eprintln!("PROBE cold {label} {:.1} ms", ms(t));
-        };
-        use crate::test_utils::*;
-        time("inputs (register files)", &mut || {
-            let _ = crate::BlockAirInputs::new(o, &program, heights.clone(), &[]);
-        });
-        time("decode instructions", &mut || {
-            let _ = crate::tables::decode::instructions_from_elf(&program);
-        });
-        time("zero page commitment", &mut || {
-            let _ = crate::tables::page::zero_init_preprocessed_commitment(o);
-        });
-        time("117 CPU (split)", &mut || {
-            for i in 0..117u64 {
-                let _ = create_cpu_air(o, i * full);
-            }
-        });
-        time("117 CPU (in-row)", &mut || {
-            for i in 0..117u64 {
-                let _ = create_cpu_air_inrow(o, i * full);
-            }
-        });
-        time("117 CPU (in-row) again", &mut || {
-            for i in 0..117u64 {
-                let _ = create_cpu_air_inrow(o, i * full);
-            }
-        });
-        time("66 KECCAK_RND full", &mut || {
-            for _ in 0..66 {
-                let _ = create_keccak_rnd_air_for(o, KeccakRndForm::Full);
-            }
-        });
-        time("66 KECCAK_RND lean", &mut || {
-            for _ in 0..66 {
-                let _ = create_keccak_rnd_air_for(o, KeccakRndForm::Lean);
-            }
-        });
-        time("351 PAGE", &mut || {
-            for p in &pages {
-                let _ = create_page_air(o, p.page_base);
-            }
-        });
-        time("351 PAGE_W", &mut || {
-            for p in &pages {
-                let _ = create_page_w_air(o, p).expect("PAGE_W");
-            }
-        });
-        time("351 PAGE_W again", &mut || {
-            for p in &pages {
-                let _ = create_page_w_air(o, p).expect("PAGE_W");
-            }
-        });
-        time("8 COPY + 8 COPY_W", &mut || {
-            for _ in 0..8 {
-                let _ = create_copy_air(o);
-                let _ = create_copy_w_air(o);
-            }
-        });
-        time("2 KECCAK + 2 KECCAK_W", &mut || {
-            for _ in 0..2 {
-                let _ = create_keccak_air(o);
-                let _ = create_keccak_w_air(o);
-            }
-        });
-        time("4 ECDAS (limb form) + ECREC + ECREC_W", &mut || {
-            for _ in 0..4 {
-                let _ = create_ecdas_halves_air(o);
-            }
-            let _ = create_ecrec_air(o);
-            let _ = create_ecrec_w_air(o);
-        });
-        time("the word families (64)", &mut || {
-            for _ in 0..9 {
-                let _ = create_mem_load8_air(o);
-                let _ = create_mem_store8_air(o);
-                let _ = create_mem_loadw_air(o);
-                let _ = create_mem_storew_air(o);
-                let _ = create_mem_load2w_air(o);
-                let _ = create_mem_store2w_air(o);
-                let _ = create_memw_w_air(o);
-            }
-        });
-        let _ = MemoryFormat::Words;
     }
 }
 

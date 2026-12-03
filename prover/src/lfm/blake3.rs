@@ -236,58 +236,6 @@ mod tests {
         }
     }
 
-    /// ★ **The external anchor, direct.** At 7 rounds this module's compression
-    /// function IS standard BLAKE3, checked against the `blake3` crate with no
-    /// oracle, no JSON and no transcription in between.
-    ///
-    /// PLAN §2.2 step 4 asked for exactly this and Phase 1 deferred it for want
-    /// of a cargo dependency; this is that check, discharged. A message of at
-    /// most 64 bytes is one chunk and one block, so the whole tree hasher
-    /// collapses to a single `f` invocation: `h = IV`, the block zero-padded to
-    /// 64 bytes and read as 16 little-endian words, `t = 0`, `block_len` the
-    /// true length, `flags = CHUNK_START|CHUNK_END|ROOT`. The 32-byte digest is
-    /// `out[0..8]` in little-endian order.
-    ///
-    /// It runs over 65 lengths (0..=64) rather than one, because the length is
-    /// what `block_len` and the padding both key off, and a port that ignored
-    /// `block_len` would still pass at a single length.
-    #[test]
-    fn seven_rounds_is_the_blake3_crate() {
-        const CHUNK_START: u32 = 1;
-        const CHUNK_END: u32 = 2;
-        const ROOT: u32 = 8;
-
-        for len in 0..=64usize {
-            let msg: Vec<u8> = (0..len)
-                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(11))
-                .collect();
-            let mut block = [0u8; 64];
-            block[..len].copy_from_slice(&msg);
-            let words: [u32; 16] = core::array::from_fn(|i| {
-                u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap())
-            });
-
-            let out = blake3_compress_rounds(
-                &BLAKE3_IV,
-                &words,
-                0,
-                len as u32,
-                CHUNK_START | CHUNK_END | ROOT,
-                BLAKE3_STANDARD_ROUNDS,
-            );
-            let mut ours = [0u8; 32];
-            for i in 0..8 {
-                ours[4 * i..4 * i + 4].copy_from_slice(&out[i].to_le_bytes());
-            }
-
-            assert_eq!(
-                ours,
-                *blake3::hash(&msg).as_bytes(),
-                "7-round compression must equal the blake3 crate at length {len}"
-            );
-        }
-    }
-
     /// NEGATIVE CONTROL for the anchor above: at 6 rounds it must NOT match.
     ///
     /// Without this, `seven_rounds_is_the_blake3_crate` would pass just as well

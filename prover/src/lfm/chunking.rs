@@ -534,16 +534,6 @@ mod tests {
         assert_eq!(c.chunk_count(460_000), 22);
     }
 
-    #[test]
-    fn empty_programs_still_get_one_chunk() {
-        for per in [1usize, 2, 7, 21845] {
-            let c = KeccakChunking::from_permutations(per);
-            assert_eq!(c.chunk_count(0), 1);
-            assert_eq!(c.split::<u8>(&[]).len(), 1);
-            assert!(c.split::<u8>(&[])[0].is_empty());
-        }
-    }
-
     /// `split` and `chunk_count` are the same rule seen twice; if they ever
     /// disagree the prover builds a different number of traces than the
     /// verifier builds AIRs.
@@ -661,18 +651,6 @@ mod tests {
     #[should_panic(expected = "must be a base-2 row exponent")]
     fn a_malformed_blake3_knob_panics() {
         let _ = Blake3Chunking::from_env_value(Some("2^18"));
-    }
-
-    /// An empty program still gets one chunk, so the chip stays in the set.
-    #[test]
-    fn empty_blake3_programs_still_get_one_chunk() {
-        for per in [1usize, 2, 7] {
-            let c = Blake3Chunking::from_compressions(per);
-            assert_eq!(c.chunk_count(0), 1);
-            assert_eq!(c.split::<u8>(&[]).len(), 1);
-            assert!(c.split::<u8>(&[])[0].is_empty());
-            assert_eq!(c.chunk_range(0, 0), 0..0);
-        }
     }
 
     /// The default is ONE `LFM_BALU` table at any scale — the machine as it

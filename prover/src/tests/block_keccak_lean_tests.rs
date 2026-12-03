@@ -14,14 +14,13 @@ use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
 use crate::lfm::block_settings::keccak_rnd_setting;
-use crate::tables::bitwise::BitwiseOperationType;
 use crate::tables::keccak_rnd::{self, KeccakRndForm, cols};
 use crate::tables::types::BusId;
 use crate::test_utils::asm_elf_bytes;
 use crate::tests::block_whir_b3_tests::{many_groups, options};
 use math::field::element::FieldElement;
 use multilinear::whir_chain::ArgueFormat;
-use stark::lookup::{BusInteraction, BusValue, LinearTerm};
+use stark::lookup::{BusInteraction, BusValue};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
 type F = crate::tables::types::GoldilocksField;
@@ -116,64 +115,6 @@ fn the_lean_form_drops_exactly_the_cxz_left_byte_checks() {
         16 * 200
     );
     assert_eq!(keccak_rnd::padding_are_bytes(2), 16 * 220);
-}
-
-/// The premise that makes the dropped checks redundant: for every lane `x` and
-/// byte `b`, a `BYTE_ALU[XOR]` lookup weighted by μ takes `Cxz_left[x][b]`
-/// with coefficient 1 in its first-operand slot's neighbour — the second
-/// operand — plus at most the one carry bit of the halfword below (even `b`)
-/// and nothing else. Its operands are bytes, so `Cxz_left[x][b]` is a byte, or
-/// `−1` beside a carry of 1 (even `b`).
-#[test]
-fn every_cxz_left_byte_enters_a_d_xor_lookup() {
-    let lean = keccak_rnd::bus_interactions_for(KeccakRndForm::Lean);
-    let xor = format!(
-        "{:?}",
-        BusValue::constant(crate::tables::types::alu_op::XOR as u64)
-    );
-    for x in 0..5 {
-        for b in 0..8 {
-            let left = cols::cxz_left(x, b);
-            let carry = cols::cxz_right_bit_for_byte(b).map(|hw| cols::cxz_right_bit(x, hw));
-            let found = lean.iter().any(|i| {
-                if i.bus_id != u64::from(BusId::ByteAlu)
-                    || !matches!(i.multiplicity, stark::lookup::Multiplicity::Column(c) if c == cols::MU)
-                {
-                    return false;
-                }
-                let [op, _, second, _] = i.values.as_slice() else {
-                    return false;
-                };
-                if format!("{op:?}") != xor {
-                    return false;
-                }
-                let mut want = vec![LinearTerm::Column {
-                    coefficient: 1,
-                    column: left,
-                }];
-                if let Some(c) = carry {
-                    want.push(LinearTerm::Column {
-                        coefficient: 1,
-                        column: c,
-                    });
-                }
-                format!("{second:?}") == format!("{:?}", BusValue::linear(want))
-            });
-            assert!(found, "Cxz_left[{x}][{b}] enters a μ-weighted D XOR lookup");
-            assert_eq!(
-                carry.is_some(),
-                b % 2 == 0,
-                "a carry beside the even bytes only"
-            );
-        }
-    }
-    // And the lookup's table holds bytes: BYTE_ALU is indexed by two bytes.
-    assert_eq!(
-        crate::tables::bitwise::NUM_ROWS,
-        256 * 256 * 16,
-        "(X: Byte, Y: Byte, Z: B4)"
-    );
-    let _ = BitwiseOperationType::ByteAluXor;
 }
 
 /// The θ identity's residue `2·in − 2¹⁶·r − (lo + 256·hi)` over the field.

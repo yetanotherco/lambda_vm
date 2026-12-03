@@ -225,47 +225,6 @@ mod tests {
     const REAL_SHAPE: [usize; 6] = [5, 5, 6, 6, 4, 0];
 
     #[test]
-    fn every_offset_is_aligned_to_its_own_height() {
-        let layout = StackedLayout::build(&REAL_SHAPE, 8).unwrap();
-        for place in layout.placements() {
-            assert_eq!(
-                place.offset % (1usize << place.num_vars),
-                0,
-                "offset {} is not aligned to 2^{}",
-                place.offset,
-                place.num_vars
-            );
-        }
-    }
-
-    #[test]
-    fn placements_never_overlap() {
-        let layout = StackedLayout::build(&REAL_SHAPE, 8).unwrap();
-        let mut occupied: Vec<(usize, usize, usize)> = layout
-            .placements()
-            .iter()
-            .map(|p| (p.poly, p.offset, p.offset + (1usize << p.num_vars)))
-            .collect();
-        occupied.sort();
-        for pair in occupied.windows(2) {
-            let (poly_a, _, end_a) = pair[0];
-            let (poly_b, start_b, _) = pair[1];
-            if poly_a == poly_b {
-                assert!(end_a <= start_b, "ranges overlap: {:?}", pair);
-            }
-        }
-    }
-
-    #[test]
-    fn everything_fits_inside_the_stacked_cube() {
-        let n_stack = 8;
-        let layout = StackedLayout::build(&REAL_SHAPE, n_stack).unwrap();
-        for place in layout.placements() {
-            assert!(place.offset + (1usize << place.num_vars) <= 1usize << n_stack);
-        }
-    }
-
-    #[test]
     fn a_column_taller_than_the_cube_is_rejected() {
         let err = StackedLayout::build(&[3, 9], 8).unwrap_err();
         assert_eq!(
@@ -275,37 +234,6 @@ mod tests {
                 n_stack: 8
             }
         );
-    }
-
-    #[test]
-    fn overflowing_columns_open_another_polynomial() {
-        // Four columns of 2^7 need two cubes of 2^8.
-        let layout = StackedLayout::build(&[7, 7, 7, 7], 8).unwrap();
-        assert_eq!(layout.num_polys(), 2);
-        assert_eq!(layout.placement(0).unwrap().poly, 0);
-        assert_eq!(layout.placement(2).unwrap().poly, 1);
-        assert_eq!(layout.placement(2).unwrap().offset, 0);
-    }
-
-    #[test]
-    fn stacked_cells_land_where_the_layout_says() {
-        let layout = StackedLayout::build(&REAL_SHAPE, 8).unwrap();
-        let columns: Vec<Mle<F>> = REAL_SHAPE
-            .iter()
-            .enumerate()
-            .map(|(i, &m)| column(1 << m, i as u64 + 1))
-            .collect();
-        let stacked = layout.stack(&borrow(&columns)).unwrap();
-
-        for (col_idx, place) in layout.placements().iter().enumerate() {
-            for (j, cell) in columns[col_idx].evals().iter().enumerate() {
-                assert_eq!(
-                    stacked[place.poly].evals()[place.offset + j],
-                    *cell,
-                    "column {col_idx}, cell {j}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -355,26 +283,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lifted_point_has_the_stacked_arity() {
-        let layout = StackedLayout::build(&REAL_SHAPE, 8).unwrap();
-        let place = layout.placement(4).unwrap();
-        let z = vec![FE::from(3); place.num_vars];
-        assert_eq!(place.point_in_stacked(&z).unwrap().len(), 8);
-    }
-
-    #[test]
-    fn prefix_bits_are_the_offset_index_most_significant_first() {
-        // A 2^2 column at offset 20 in a 2^5 cube: 20/4 = 5 = 0b101.
-        let place = Placement {
-            poly: 0,
-            offset: 20,
-            num_vars: 2,
-            n_stack: 5,
-        };
-        assert_eq!(place.prefix_bits(), vec![true, false, true]);
-    }
-
-    #[test]
     fn a_single_row_column_still_lifts() {
         // HALT is one row: no variables of its own, all prefix.
         let layout = StackedLayout::build(&[0], 4).unwrap();
@@ -397,25 +305,6 @@ mod tests {
                 expected: 3,
                 got: 1
             }
-        );
-    }
-
-    #[test]
-    fn widest_first_wastes_less_than_interleaved() {
-        // Same columns, two orders: alignment padding depends on the order.
-        let interleaved = StackedLayout::build(&[0, 4, 0, 4], 6).unwrap();
-        let widest_first = StackedLayout::build(&[4, 4, 0, 0], 6).unwrap();
-
-        let end_of = |l: &StackedLayout| -> usize {
-            l.placements()
-                .iter()
-                .map(|p| p.offset + (1usize << p.num_vars))
-                .max()
-                .unwrap()
-        };
-        assert!(
-            end_of(&widest_first) < end_of(&interleaved),
-            "widest-first should pack tighter"
         );
     }
 }

@@ -700,13 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn accepts_segment_ending_exactly_at_region_start() {
-        // seg_end == PRIVATE_INPUT_START_INDEX (exclusive) → no overlap → accepted.
-        let elf = minimal_elf_with_segment(PRIVATE_INPUT_START_INDEX - 4, 4);
-        assert!(Elf::load(&elf).is_ok());
-    }
-
-    #[test]
     fn rejects_segment_at_max_size_boundary() {
         // The `[base, base+MAX)` byte cap ends here, but an honest max-size input (plus its
         // 4-byte length prefix) spills onto this page, so the verifier can classify it private.

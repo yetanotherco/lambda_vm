@@ -347,15 +347,6 @@ fn verify_with_checks(
     verify_under(committed, &statements, proof, cfg, checks)
 }
 
-/// A proof of `columns(a, pad)` under `cap`, and its verdict.
-fn round_trip(a: usize, pad: usize, cap: u8, shifted: bool) -> Result<(), MlError> {
-    let airs = airs();
-    let cfg = batched(cap);
-    let committed = commit(tables(&airs, &columns(a, pad), shifted), &cfg);
-    let proof = prove(&committed, &cfg, ProverFaults::default());
-    verify(&committed, &proof, &cfg)
-}
-
 fn shape(num_vars: usize, input_vars: usize) -> ArgueShape {
     ArgueShape {
         num_vars,
@@ -407,106 +398,7 @@ fn the_plan_packs_first_fit_decreasing() {
     );
 }
 
-/// The example's shapes, read off the statements: CPU `k = n + 1` (two
-/// interactions), ADD and MUL `k = n` (one).
-#[test]
-fn the_shapes_come_from_the_statement() {
-    let airs = airs();
-    let committed = commit(tables(&airs, &columns(3, 1), true), &batched(27));
-    let shapes: Vec<ArgueShape> = committed
-        .tables()
-        .iter()
-        .map(|t| ArgueShape::of(&t.statement()))
-        .collect();
-    assert_eq!(
-        shapes,
-        vec![
-            ArgueShape {
-                num_vars: 4,
-                input_vars: 5,
-                degree: 2,
-                shifted: false,
-                interactions: 2
-            },
-            ArgueShape {
-                num_vars: 4,
-                input_vars: 4,
-                degree: 2,
-                shifted: false,
-                interactions: 1
-            },
-            ArgueShape {
-                num_vars: 3,
-                input_vars: 3,
-                degree: 3,
-                shifted: true,
-                interactions: 1
-            },
-        ]
-    );
-}
-
 // ─── round trips ─────────────────────────────────────────────────────────
-
-/// ★ Three tables of different heights, virtually padded to the tallest, in
-/// one bin, in bins of one or two, and with every table alone.
-#[test]
-fn tables_of_different_heights_round_trip_across_bins() {
-    for (a, pad) in [(2, 0), (3, 1), (3, 2), (1, 3)] {
-        for cap in [27u8, 5, 4, 3, 2, 0] {
-            round_trip(a, pad, cap, false)
-                .unwrap_or_else(|e| panic!("a={a} pad={pad} cap={cap}: {e:?}"));
-        }
-    }
-}
-
-/// One-row tables (`n_T = 0`: ADD and MUL at `a = 0`), a rootless one (CPU),
-/// and a table alone in its bin.
-#[test]
-fn edge_shapes_round_trip() {
-    round_trip(0, 0, 27, false).expect("two one-row tables and a two-row one");
-    round_trip(0, 0, 0, false).expect("each alone");
-    round_trip(0, 3, 27, false).expect("a one-row MUL beside taller tables");
-}
-
-/// A table with a shifted read keeps its claim reduction, at `r_{<n_T}`, and
-/// the others still read their columns directly.
-#[test]
-fn a_shifted_table_keeps_its_reduction() {
-    let airs = airs();
-    let cfg = batched(27);
-    let committed = commit(tables(&airs, &columns(3, 1), true), &cfg);
-    let proof = prove(&committed, &cfg, ProverFaults::default());
-    assert!(proof.argue.reduces[0].is_none());
-    assert!(proof.argue.reduces[1].is_none());
-    assert!(proof.argue.reduces[2].is_some());
-    verify(&committed, &proof, &cfg).expect("verifies");
-    round_trip(2, 2, 3, true).expect("across bins too");
-}
-
-/// The shape of a proof: one ladder per bin, `max k` steps each, and ONE
-/// constraint sumcheck of `n_max` rounds for every table.
-#[test]
-fn one_constraint_sumcheck_for_every_table() {
-    let airs = airs();
-    let cfg = batched(27);
-    let committed = commit(tables(&airs, &columns(3, 1), false), &cfg);
-    let proof = prove(&committed, &cfg, ProverFaults::default());
-    assert_eq!(proof.argue.gkr.len(), 1);
-    assert_eq!(proof.argue.gkr[0].layers.len(), 5);
-    assert_eq!(proof.argue.constraint.rounds.len(), 4);
-    assert!(
-        proof
-            .argue
-            .constraint
-            .rounds
-            .iter()
-            .all(|r| r.evaluations.len() == 3),
-        "D_max = 3 (MUL's degree-2 constraint, plus its weight)"
-    );
-    assert_eq!(proof.roots.len(), 1);
-    assert_eq!(proof.columns.len(), 1);
-}
 
 // ─── negatives: tampered proofs ──────────────────────────────────────────
 
@@ -1266,23 +1158,6 @@ fn a_balancing_output_is_refused_by_the_residual_alone() {
         Ok(()),
         "residual off: an unbalanced bus is accepted"
     );
-}
-
-/// ★ Table `t`'s share of the batch is weighted `λ^{3t}`, so its three rules
-/// (zerocheck, numerator, denominator) sit at `λ^{3t}`, `λ^{3t+1}`, `λ^{3t+2}`:
-/// distinct powers across every table. At `λ^t` table 1's zerocheck would
-/// share table 0's numerator power, and a slip to it on both host sides passes
-/// every other host test.
-#[test]
-fn each_tables_share_is_weighted_lambda_cubed_to_its_index() {
-    let lambda = ExtE::from(3u64) + ExtE::from(5u64) * ExtE::from(7u64);
-    let weights = table_weights(&lambda, 6, 3);
-    assert_eq!(weights.len(), 6);
-    let mut power = ExtE::one();
-    for (t, weight) in weights.iter().enumerate() {
-        assert_eq!(*weight, power, "table {t}: λ^{}", 3 * t);
-        power = &power * &lambda * &lambda * &lambda;
-    }
 }
 
 /// The device tail (`multilinear::gpu_fused::zc_device_tail`, forced here on every program

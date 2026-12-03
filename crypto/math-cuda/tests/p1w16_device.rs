@@ -278,11 +278,3 @@ fn the_device_zisk_grind_returns_the_smallest_valid_nonce() {
         );
     }
 }
-
-/// The kernels' ns a permutation (leaf, 4-ary node, grind) at every variant
-/// over a 2^29 codeword, `l2` beside `v2`: the `BENCH` lines. A measurement.
-#[test]
-#[ignore = "box tier: a measurement"]
-fn p1w16_microbench() {
-    p1w16::microbench(29, 7, 1 << 28).expect("microbench");
-}

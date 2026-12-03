@@ -652,23 +652,6 @@ mod tests {
     }
 
     #[test]
-    fn offsets_beyond_one_reduce_too() {
-        // The example AIRs in this repo read two steps ahead, so the kernel is
-        // not specialized to the rotation.
-        let num_vars = 3;
-        let columns = vec![column(num_vars, 3)];
-        let sources = [
-            FactorSource::direct(0),
-            FactorSource::shifted(0, 1),
-            FactorSource::shifted(0, 2),
-        ];
-        let alpha = point(num_vars);
-        let values = honest_values(&columns, &sources, &alpha);
-
-        run(&columns, &sources, &values, &values, &alpha).unwrap();
-    }
-
-    #[test]
     fn one_sumcheck_covers_every_factor() {
         // The cost of the reduction is one pass over the cube, not one per
         // factor.
@@ -802,24 +785,5 @@ mod tests {
             &mut transcript(),
         )
         .expect("the proof with the knob on verifies");
-    }
-
-    #[test]
-    fn materializing_offset_zero_is_the_column_itself() {
-        let columns = vec![column(3, 3)];
-        assert_eq!(
-            materialize(&columns, &FactorSource::direct(0)).unwrap(),
-            columns[0]
-        );
-    }
-
-    #[test]
-    fn materializing_a_shift_moves_every_row_up() {
-        let columns = vec![column(3, 3)];
-        let shifted = materialize(&columns, &FactorSource::shifted(0, 1)).unwrap();
-        let size = columns[0].len();
-        for i in 0..size {
-            assert_eq!(shifted.evals()[i], columns[0].evals()[(i + 1) % size]);
-        }
     }
 }

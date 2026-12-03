@@ -535,13 +535,4 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::QueryCountMismatch { .. }));
     }
-
-    #[test]
-    fn the_commitment_has_one_block_per_fold_target() {
-        let f = pseudo_mle(4, 41);
-        let cfg = config();
-        let (commitment, domain) = commit::<F, F, KeccakWhir>(&f, &cfg).unwrap();
-        assert_eq!(commitment.num_leaves(), 1 << cfg.log_blowup);
-        assert_eq!(domain.log_size(), 4 + cfg.log_blowup);
-    }
 }

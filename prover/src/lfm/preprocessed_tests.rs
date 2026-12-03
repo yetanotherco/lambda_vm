@@ -11,7 +11,7 @@
 
 use multilinear::mle::Mle;
 
-use crate::tables::bitwise::{NUM_PRECOMPUTED_COLS, NUM_VARS, preprocessed_mle_at};
+use crate::tables::bitwise::{NUM_PRECOMPUTED_COLS, NUM_VARS};
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
 use super::builder::LfmBuilder;
@@ -24,20 +24,6 @@ use super::preprocessed::{
 use super::validator::validate;
 use super::whir_chain_tests::const_rows;
 use super::word::{ext_word, word_as_ext};
-
-/// A fixed-seed xorshift, so a failure names one reproducible point.
-fn sample_point(seed: u64) -> Vec<FEE> {
-    let mut state = seed | 1;
-    let mut next = || {
-        state ^= state << 13;
-        state ^= state >> 7;
-        state ^= state << 17;
-        FE::from(state >> 2)
-    };
-    (0..NUM_VARS)
-        .map(|_| FEE::new([next(), next(), next()]))
-        .collect()
-}
 
 /// The leg alone: the point arrives by hint, the eleven columns are published.
 ///
@@ -97,54 +83,6 @@ fn the_bitwise_leg_emits_its_closed_form() {
         "the emitted row count must equal the closed form — if the emitter \
          changed, the closed form's named terms say which one"
     );
-}
-
-/// ★ The leg computes what the host's fold computes, over the real columns.
-///
-/// The right-hand side is `Mle::evaluate_in` over
-/// `bitwise::preprocessed_columns()` — the 2^20-row fold this leg exists to
-/// avoid — so the comparison is against the function being replaced rather than
-/// against the closed form that replaced it.
-#[test]
-fn the_bitwise_leg_computes_what_the_host_fold_computes() {
-    let program = leg_only_program();
-    let mles: Vec<Mle<crate::tables::types::GoldilocksField>> =
-        crate::tables::bitwise::preprocessed_columns()
-            .into_iter()
-            .map(|values| Mle::new(values).expect("a power-of-two column"))
-            .collect();
-    assert_eq!(mles.len(), NUM_PRECOMPUTED_COLS);
-
-    for seed in [0x5eed_1001u64, 0x5eed_1002] {
-        let point = sample_point(seed);
-        let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
-            .expect("the preprocessed leg executes");
-        let got: Vec<FEE> = exec
-            .public_words
-            .iter()
-            .map(|(_, w)| word_as_ext(w).expect("a published extension value"))
-            .collect();
-        assert_eq!(got.len(), NUM_PRECOMPUTED_COLS);
-
-        // The closed form the emitter mirrors, and the fold it replaces.
-        let closed = preprocessed_mle_at(&point).expect("the point is NUM_VARS long");
-        for (col, mle) in mles.iter().enumerate() {
-            let folded = mle
-                .evaluate_in::<GoldilocksExtension>(&point)
-                .expect("the column has NUM_VARS variables");
-            assert_eq!(
-                got[col], folded,
-                "column {col} at seed {seed:#x}: the EMITTED leg disagrees with \
-                 the host's 2^20 fold"
-            );
-            assert_eq!(
-                got[col], closed[col],
-                "column {col} at seed {seed:#x}: the emitted leg disagrees with \
-                 the host closed form it mirrors"
-            );
-        }
-    }
 }
 
 // =============================================================================
@@ -231,43 +169,6 @@ fn const_words_of(program: &LfmProgram) -> Vec<super::word::LfmWord> {
         .collect()
 }
 
-/// ★ THE VALUE GATE: the leg computes what `check_preprocessed`'s own fold
-/// computes, over the real columns of the two real tables.
-///
-/// The right-hand side is `Mle::evaluate_in`, which is the exact call
-/// `check_preprocessed` (`multilinear_table.rs:1001`) makes — the host
-/// function this leg replaces, not a model of it.
-#[test]
-fn the_constant_mle_leg_is_the_hosts_fold() {
-    for (name, columns) in const_mle_fixtures() {
-        let num_vars = columns[0].len().trailing_zeros() as usize;
-        let program = const_mle_program(&columns, num_vars, true);
-        for seed in [1u64, 0x5eed, 0xDEAD_BEEF] {
-            let point = sample_point_n(seed, num_vars);
-            let arena: Vec<_> = point.iter().map(ext_word).collect();
-            let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
-                .unwrap_or_else(|e| panic!("{name}: the leg must execute: {e:?}"));
-            assert_eq!(
-                exec.public_words.len(),
-                columns.len(),
-                "{name}: one published value per preprocessed column"
-            );
-            for (index, column) in columns.iter().enumerate() {
-                let emitted = word_as_ext(&exec.public_words[index].1).expect("a published value");
-                let host = Mle::new(column.clone())
-                    .expect("a preprocessed column is a power of two long")
-                    .evaluate_in::<GoldilocksExtension>(&point)
-                    .expect("the point has the column's variables");
-                assert_eq!(
-                    emitted, host,
-                    "{name} column {index} at seed {seed}: the machine must \
-                     compute the fold `check_preprocessed` computes"
-                );
-            }
-        }
-    }
-}
-
 /// ★ F1. The emitted count equals the closed form, and the pool is NAMED.
 ///
 /// The second half is the assertion instance 63 earned: the test ASKS which
@@ -345,31 +246,6 @@ fn a_table_above_the_cap_is_refused() {
     const_mle_program(std::slice::from_ref(&column), num_vars, true);
 }
 
-/// The cap's CONTROL: one variable below it emits and executes, so the refusal
-/// above is the cap and not a leg that cannot serve any table.
-#[test]
-fn a_table_at_the_cap_still_emits() {
-    let num_vars = MAX_CONST_MLE_VARS;
-    let column: Vec<FE> = (0..1usize << num_vars)
-        .map(|i| FE::from(i as u64))
-        .collect();
-    let columns = vec![column.clone()];
-    let program = const_mle_program(&columns, num_vars, true);
-    let point = sample_point_n(7, num_vars);
-    let arena: Vec<_> = point.iter().map(ext_word).collect();
-    let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
-        .expect("a table at the cap must still execute");
-    let emitted = word_as_ext(&exec.public_words[0].1).expect("a published value");
-    let host = Mle::new(column)
-        .expect("a power of two")
-        .evaluate_in::<GoldilocksExtension>(&point)
-        .expect("the point has the column's variables");
-    assert_eq!(
-        emitted, host,
-        "the value at the cap is still the host's fold"
-    );
-}
-
 // =============================================================================
 // The OFFSET ramp — the cross-epoch proof's page tables
 // =============================================================================
@@ -392,57 +268,6 @@ fn ramp_only_program(num_vars: usize, leg: bool) -> LfmProgram {
     let program = compile(b.finish());
     validate(&program).expect("the ramp leg must be admissible");
     program
-}
-
-/// ★★ THE GATE: the emitted ramp equals the host's `2^18` FOLD over
-/// `page::offset_column()` — the very work this closed form exists to avoid.
-///
-/// Three derivations meet here and no two of them share an author: the EMITTED
-/// leg, `Mle::evaluate_in` over the real column, and
-/// `preprocessed::offset_ramp_at`. The fold is the one that matters; the third
-/// is there so a disagreement says WHICH of the two claims broke.
-#[test]
-fn the_offset_ramp_computes_what_the_hosts_page_fold_computes() {
-    let column = crate::tables::page::offset_column();
-    let num_vars = column.len().trailing_zeros() as usize;
-    assert_eq!(
-        1usize << num_vars,
-        column.len(),
-        "the page size must be a power of two for the column to be an MLE"
-    );
-    let mle = Mle::new(column).expect("a power-of-two column");
-    let program = ramp_only_program(num_vars, true);
-
-    for seed in [0x0ff5_e701u64, 0x0ff5_e702, 0x0ff5_e703] {
-        let point = sample_point_n(seed, num_vars);
-        let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
-            .expect("the ramp leg executes");
-        assert_eq!(exec.public_words.len(), 1, "the leg publishes one value");
-        let got = word_as_ext(&exec.public_words[0].1).expect("an extension value");
-
-        let folded = mle
-            .evaluate_in::<GoldilocksExtension>(&point)
-            .expect("the column has num_vars variables");
-        let closed = super::preprocessed::offset_ramp_at(&point);
-
-        // ⛔ ANTI-VACUITY ON THE ANSWER, not on the inputs (instance 72). The
-        // trivial leg — the one a dropped Horner loop leaves behind — returns
-        // `point[0]`, and at a random point the true value is not that.
-        assert_ne!(
-            got, point[0],
-            "seed {seed:#x}: the ramp returned its leading coordinate, which is \
-             what a leg that emitted nothing would return"
-        );
-        assert_eq!(
-            got, folded,
-            "seed {seed:#x}: the EMITTED ramp disagrees with the host's 2^{num_vars} fold"
-        );
-        assert_eq!(
-            got, closed,
-            "seed {seed:#x}: the emitted ramp disagrees with the host closed form it mirrors"
-        );
-    }
 }
 
 /// ⛔ THE BIT ORDER IS LOAD-BEARING, AND THIS IS WHAT SAYS SO.

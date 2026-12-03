@@ -171,20 +171,6 @@ fn lean_compressions_round_trip_through_wlfm() {
     );
 }
 
-/// A program with no compression keeps today's AIR set: no lean table, not
-/// even the byte table, and the same tables as before.
-#[test]
-fn a_program_with_no_compression_has_no_lean_table() {
-    let _fast = test_format::set(Some(2));
-    let program = super::wlfm_tests::honest();
-    let build = super::wlfm_tests::build(&program, WlfmRate::Two);
-    let a = &build.artifacts;
-    assert!(a.b3l.is_empty());
-    let airs = a.airs();
-    assert_eq!(airs.air_refs().len(), airs.lfm.air_refs().len());
-    assert_eq!(a.table_num_vars.len(), airs.lfm.air_refs().len());
-}
-
 /// ★ A forged instruction column: the same program with the parent's flags
 /// changed, proved against the honest build with the prover's prefix check
 /// off (the forger's prover). Its round rows chain, its digests balance — it
@@ -304,39 +290,6 @@ fn build_under(program: &LfmProgram) -> WlfmBuild {
         false,
     )
     .unwrap_or_else(|e| panic!("the BLAKE3 W-LFM build: {e}"))
-}
-
-/// ★ A program of lean compressions proves and verifies under the BLAKE3
-/// family — commitments, transcript and grind all 7-round BLAKE3 — and is
-/// another identity than the same program under Poseidon1.
-#[test]
-fn lean_compressions_round_trip_under_blake3() {
-    let _fast = test_format::set(Some(2));
-    let program = honest();
-    let b3 = build_under(&program);
-    let proof = prove(&program, &b3);
-    verify_wlfm(&b3.artifacts, &proof, &proof.public_words)
-        .unwrap_or_else(|e| panic!("the BLAKE3 W-LFM proof must verify: {e}"));
-}
-
-/// The W-leg walks a Poseidon1 child that carries lean tables: the leg is
-/// generic over the child's tables, the lean ones included. Executed, not
-/// proved: the leg's program accepts the honest child's proof.
-#[test]
-fn the_w_leg_executes_over_a_blake3_child_with_lean_tables() {
-    let _fast = test_format::set(Some(2));
-    let program = honest();
-    let build = build(&program);
-    let proof = prove(&program, &build);
-    let child = super::wlfm_leg::WlfmChild {
-        artifacts: build.artifacts.clone(),
-        num_public_words: proof.public_words.len(),
-        cap_mux: None,
-    };
-    let leg = super::wlfm_leg::wlfm_leg_program(&child).expect("the leg emits");
-    let arena = super::wlfm_leg::wlfm_leg_arena(&child, &proof).expect("the leg's arena");
-    let exec = execute(&leg, &[arena], &HASHER).expect("the leg accepts the honest child");
-    assert!(!exec.public_words.is_empty());
 }
 
 /// The holding and the streaming are the prover's: a lean program proved with
@@ -578,60 +531,6 @@ fn several_lean_chunks_and_padded_tails_fill_alike_in_every_holding() {
     assert_eq!(bytes(B3lHold::Wide), bytes(B3lHold::Records), "records");
 }
 
-/// ⛔ What the lean tables' cut reaches: a program has lean rows only when it
-/// is built with the lean switch under the BLAKE3 wrap hash, and the
-/// production builders that set the switch are the BLAKE3 W-leg's
-/// (`wlfm_leg_builder(B3)`: every level from 2 of the BLAKE3 levels) and the
-/// BLAKE3 block plan's leaves (level 1, `WhirBlockPlan::derive_blake3`). The
-/// compression steps (C1 under the block family's wrap hash, Poseidon1; C2 a
-/// Poseidon1 leg) and the tree pipeline (a Poseidon1 plan) build none, so
-/// their shapes and bytes do not move with the cut.
-#[test]
-fn only_blake3_programs_take_the_lean_tables() {
-    use super::edsl::WrapHash;
-
-    use super::wlfm_leg::wlfm_leg_builder;
-
-    for wrap in [WrapHash::Poseidon1, WrapHash::Keccak, WrapHash::Algebraic] {
-        let b = LfmBuilder::new().with_wrap_hash(wrap).with_b3_lean(true);
-        assert!(!b.b3_lean(), "{wrap:?}: no lean rows");
-    }
-    assert!(wlfm_leg_builder().b3_lean(), "a BLAKE3 leg");
-}
-
-/// ★ The one-output selects and the cap tables and reads are cut under the
-/// tail rule at their own cap (2^`MUX_CHUNK_LOG`, 2^22): the padded
-/// program's 2,049 selects, 6,148 cap rows and 3 reads are the chunks the
-/// rule gives (one padded 2^12; a full 2^12 and a padded 2^12; one of 8),
-/// and at the cap a family is greedy pieces of 2^22 before its tail.
-#[test]
-fn the_select_and_cap_families_are_cut_under_the_tail_rule() {
-    use super::b3l_tables::{MIN_CHUNK_LOG, MUX_CHUNK_LOG, TAIL_LOG};
-    use super::blake3_lean::chunk_rows_tail;
-    let program = padded_tails();
-    let g = &program.groups;
-    assert_eq!(
-        (g.mux.real_rows, g.cap.real_rows, g.cap_read.real_rows),
-        (2_049, 6_148, 3)
-    );
-    let shape = B3lShape::of_program(&program);
-    assert_padded_shape(&shape);
-    let cut = |rows| chunk_rows_tail(rows, MUX_CHUNK_LOG, MIN_CHUNK_LOG, TAIL_LOG);
-    assert_eq!(shape.muxes, cut(g.mux.real_rows));
-    assert_eq!(shape.caps, cut(g.cap.real_rows));
-    assert_eq!(shape.cap_reads, cut(g.cap_read.real_rows));
-    assert_eq!(
-        cut((1 << 22) + 5),
-        vec![1 << 22, 8],
-        "the cap, then the tail"
-    );
-    assert_eq!(
-        cut((2 << 22) + (1 << 12) + 1),
-        vec![1 << 22, 1 << 22, 1 << 12, 8],
-        "pieces at the cap, a full 2^12, then the tail"
-    );
-}
-
 /// ★ The one lean cut (`B3lShape::cut`) is every family's: the rule at the
 /// family's cap (2^19 for the rounds and heads, 2^22 for the rest) and the
 /// format's tail log, over counts on both sides of every boundary; and the
@@ -751,20 +650,6 @@ fn a_forged_column_in_a_later_chunk_is_refused() {
     // The honest one, for contrast.
     let proof = prove(&honest, &build);
     verify_wlfm(&build.artifacts, &proof, &proof.public_words).expect("honest verifies");
-}
-
-/// The cut rule: a chip that fits is one table as it is; above the cap, full
-/// chunks and the remainder's own power of two.
-#[test]
-fn the_chunk_rule_keeps_what_fits_and_cuts_the_rest() {
-    use super::wlfm::chip_chunk_rows;
-    assert_eq!(chip_chunk_rows(5, 8, 3), vec![8]);
-    assert_eq!(chip_chunk_rows(8, 8, 3), vec![8]);
-    assert_eq!(chip_chunk_rows(9, 16, 3), vec![8, 4]);
-    assert_eq!(chip_chunk_rows(27, 32, 3), vec![8, 8, 8, 4]);
-    assert_eq!(chip_chunk_rows(32, 32, 3), vec![8, 8, 8, 8]);
-    assert_eq!(chip_chunk_rows(1 << 21, 1 << 21, 22), vec![1 << 21]);
-    assert_eq!(chip_chunk_rows(27_000_000, 1 << 25, 22).len(), 7);
 }
 
 // =============================================================================

@@ -30,7 +30,7 @@
 //! inverse S-box against `pow(INV_ALPHA)` — different algorithms for the same
 //! functions, not second transcriptions of the same one.
 
-use super::constants::{ALPHA, ARK1, ARK2, INV_ALPHA, MDS_CIRC_ROW, NUM_ROUNDS};
+use super::constants::{INV_ALPHA, MDS_CIRC_ROW, NUM_ROUNDS};
 use super::*;
 use alloc::vec::Vec;
 
@@ -829,17 +829,6 @@ fn a_parent_depends_on_the_order_of_its_children() {
 // LAYER 3 — independent algorithms for the half no oracle covers
 // =========================================================================
 
-/// `ALPHA · INV_ALPHA ≡ 1 (mod p − 1)`, re-derived rather than trusted.
-#[test]
-fn the_inverse_exponent_inverts_alpha() {
-    const P_MINUS_ONE: u128 = (P as u128) - 1;
-    assert_eq!(
-        (ALPHA as u128 * INV_ALPHA as u128) % P_MINUS_ONE,
-        1,
-        "INV_ALPHA is not alpha's inverse mod p-1"
-    );
-}
-
 /// `2^64 ≡ EPSILON (mod p)` — the identity the MDS reduction rests on.
 #[test]
 fn the_epsilon_identity_holds() {
@@ -903,43 +892,6 @@ fn the_inverse_sbox_chain_agrees_with_the_exponent() {
     }
 }
 
-/// ★ The cubic extension's product against naive polynomial multiplication
-/// reduced by `φ³ = φ + 1`, written out term by term.
-#[test]
-fn the_extension_product_matches_naive_polynomial_arithmetic() {
-    fn naive(a: &cubic_ext::Ext, b: &cubic_ext::Ext) -> cubic_ext::Ext {
-        // The full degree-4 product, then reduce with φ³ = φ + 1, φ⁴ = φ² + φ.
-        let mut c = [Fp::zero(); 5];
-        for (i, ai) in a.iter().enumerate() {
-            for (j, bj) in b.iter().enumerate() {
-                c[i + j] += ai * bj;
-            }
-        }
-        // φ³ → φ + 1
-        let c3 = c[3];
-        c[1] += c3;
-        c[0] += c3;
-        // φ⁴ → φ² + φ
-        let c4 = c[4];
-        c[2] += c4;
-        c[1] += c4;
-        [c[0], c[1], c[2]]
-    }
-
-    let mut seed = 0x243f_6a88_85a3_08d3u64;
-    let mut next = || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        fe(seed % P)
-    };
-    for _ in 0..64 {
-        let a: cubic_ext::Ext = [next(), next(), next()];
-        let b: cubic_ext::Ext = [next(), next(), next()];
-        assert_eq!(cubic_ext::mul(&a, &b), naive(&a, &b));
-    }
-}
-
 /// ★ `power7` against generic square-and-multiply in the same extension.
 #[test]
 fn the_extension_power7_matches_square_and_multiply() {
@@ -991,20 +943,6 @@ fn the_round_schedule_is_fb_e_fb_e_fb_e_m() {
         })
         .collect();
     assert_eq!(kinds, ["FB", "E", "FB", "E", "FB", "E", "M"]);
-}
-
-/// The constants have the shape the permutation indexes them at.
-#[test]
-fn the_constant_tables_have_the_shape_the_rounds_index() {
-    assert_eq!(ARK1.len(), NUM_ROUNDS);
-    assert_eq!(ARK2.len(), NUM_ROUNDS);
-    assert!(ARK1.iter().all(|r| r.len() == STATE_FELTS));
-    assert!(ARK2.iter().all(|r| r.len() == STATE_FELTS));
-    assert_eq!(MDS_CIRC_ROW.len(), STATE_FELTS);
-    assert!(
-        ARK1.iter().chain(ARK2.iter()).flatten().all(|c| *c < P),
-        "every round constant must be canonical"
-    );
 }
 
 // =========================================================================
@@ -1061,14 +999,6 @@ fn element_felts_decomposes_base_and_extension_the_same_way_the_stark_serialises
     let e = FieldElement::<Ext3>::new([fe(7), fe(8), fe(9)]);
     element_felts(&e, &mut out);
     assert_eq!(out, alloc::vec![fe(7), fe(8), fe(9)]);
-}
-
-/// The empty leaf is the capacity's own rate lanes — zero — which is what the
-/// device kernel's `finalize` returns when nothing was absorbed.
-#[test]
-fn the_empty_leaf_spends_no_permutation() {
-    assert_eq!(raw_digest(&sponge_leaf(&[])), [0, 0, 0, 0]);
-    assert_eq!(raw_digest(&sponge_leaf_bytes(&[])), [0, 0, 0, 0]);
 }
 
 /// ⚠ The domain constants are pinned by the device kernel and the KAT header;

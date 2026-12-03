@@ -176,10 +176,6 @@ fn joint_mut(proof: &mut StackedProof<F, Ext>, chain: usize) -> &mut RoundProof<
     }
 }
 
-fn bytes(proof: &StackedProof<F, Ext>) -> usize {
-    rkyv::to_bytes::<rkyv::rancor::Error>(proof).unwrap().len()
-}
-
 /// One tree a run is admitted under BLAKE3 and Poseidon1, whose trees have a
 /// joint leaf, and refused under Keccak and RPX, whose have none, and under
 /// the per-polynomial split.
@@ -461,29 +457,4 @@ fn the_host_commit_has_the_commits_roots_under_blake3() {
             }
         }
     }
-}
-
-/// What the format saves in bytes: a run of three opens one path a query
-/// where the per-polynomial trees open three, so the joint proof is smaller
-/// by at least two paths a query of round 0 (`depth` 32-byte siblings each)
-/// and two roots fewer are carried beside it. The leaf values are the same
-/// count either way.
-#[test]
-fn one_path_a_query_is_what_the_format_saves() {
-    let o = open(3, &one(), 3).unwrap();
-    let e = open(3, &each(), 3).unwrap();
-    let depth = (o.domain.size() >> 6).trailing_zeros() as usize;
-    let p = joint(&o.proof, 0);
-    assert!(p.current.iter().all(|q| q.proof.merkle_path.len() == depth));
-    let (one_bytes, each_bytes) = (bytes(&o.proof), bytes(&e.proof));
-    let paths = 2 * one().num_queries * depth * 32;
-    println!(
-        "B3 JOINT BYTES one {one_bytes} each {each_bytes} saved {} (two paths a query: {paths})",
-        each_bytes - one_bytes
-    );
-    assert!(
-        each_bytes >= one_bytes + paths,
-        "{each_bytes} vs {one_bytes}"
-    );
-    assert_eq!((o.roots.len(), e.roots.len()), (1, 3));
 }

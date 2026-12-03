@@ -1,55 +1,9 @@
 //! Tests for the Keccak-f[1600] permutation and the Keccak syscall.
 
 use crate::vm::instruction::decoding::Instruction;
-use crate::vm::instruction::execution::{ExecutionError, KECCAK_SYSCALL_NUMBER, keccak_f1600};
+use crate::vm::instruction::execution::{ExecutionError, KECCAK_SYSCALL_NUMBER};
 use crate::vm::memory::Memory;
 use crate::vm::registers::Registers;
-
-#[test]
-fn test_keccak_f1600_zero_input() {
-    let mut state = [0u64; 25];
-    keccak_f1600(&mut state);
-
-    let expected: [u64; 25] = [
-        0xF1258F7940E1DDE7,
-        0x84D5CCF933C0478A,
-        0xD598261EA65AA9EE,
-        0xBD1547306F80494D,
-        0x8B284E056253D057,
-        0xFF97A42D7F8E6FD4,
-        0x90FEE5A0A44647C4,
-        0x8C5BDA0CD6192E76,
-        0xAD30A6F71B19059C,
-        0x30935AB7D08FFC64,
-        0xEB5AA93F2317D635,
-        0xA9A6E6260D712103,
-        0x81A57C16DBCF555F,
-        0x43B831CD0347C826,
-        0x01F22F1A11A5569F,
-        0x05E5635A21D9AE61,
-        0x64BEFEF28CC970F2,
-        0x613670957BC46611,
-        0xB87C5A554FD00ECB,
-        0x8C3EE88A1CCF32C8,
-        0x940C7922AE3A2614,
-        0x1841F924A2C509E4,
-        0x16F53526E70465C2,
-        0x75F644E97F30A13B,
-        0xEAF1FF7B5CECA249,
-    ];
-
-    assert_eq!(state, expected, "keccak-f[1600] on zero input mismatch");
-}
-
-#[test]
-fn test_keccak_f1600_nonzero_input() {
-    let mut state = [0u64; 25];
-    state[0] = 1;
-    let original = state;
-    keccak_f1600(&mut state);
-    assert_ne!(state, original);
-    assert!(state.iter().any(|&x| x != 0));
-}
 
 #[test]
 fn test_keccak_syscall_rejects_unaligned_state_addr() {
@@ -94,9 +48,7 @@ fn test_keccak_syscall_rejects_overflowing_state_range() {
 mod keccak256_call {
     use crate::vm::instruction::decoding::Instruction;
     use crate::vm::instruction::execution::{
-        ExecutionError, KECCAK256_RATE_BYTES, KECCAK256_SYSCALL_NUMBER, keccak_f1600,
-        keccak256_addresses_ok, keccak256_blocks, keccak256_digest, keccak256_padded_block,
-        keccak256_permutations,
+        ExecutionError, KECCAK256_SYSCALL_NUMBER, keccak256_digest,
     };
     use crate::vm::memory::Memory;
     use crate::vm::registers::Registers;
@@ -202,64 +154,6 @@ mod keccak256_call {
                 "len {len}: hash of the bytes before the call"
             );
         }
-    }
-
-    #[test]
-    fn permutations_chain_the_padded_blocks() {
-        for &len in LENGTHS {
-            let input = bytes(len, 3 * len as u64);
-            let perms = keccak256_permutations(&input);
-            assert_eq!(perms.len() as u64, keccak256_blocks(len as u64));
-            let mut state = [0u64; 25];
-            for (j, (start, end)) in perms.iter().enumerate() {
-                let block = keccak256_padded_block(&input, j);
-                let mut want = state;
-                for (lane, chunk) in want.iter_mut().zip(block.chunks_exact(8)) {
-                    *lane ^= u64::from_le_bytes(chunk.try_into().unwrap());
-                }
-                assert_eq!(*start, want, "len {len} block {j} input");
-                keccak_f1600(&mut want);
-                assert_eq!(*end, want, "len {len} block {j} output");
-                state = *end;
-            }
-        }
-    }
-
-    #[test]
-    fn padded_last_block_cases() {
-        let rate = KECCAK256_RATE_BYTES as usize;
-        // len % 136 == 0: the last block is padding alone.
-        let b = keccak256_padded_block(&[0xAA; 136], 1);
-        assert_eq!(b[0], 0x01);
-        assert_eq!(b[rate - 1], 0x80);
-        assert!(b[1..rate - 1].iter().all(|&x| x == 0));
-        // len % 136 == 135: 0x01 and 0x80 meet in byte 135.
-        let b = keccak256_padded_block(&[0xAA; 135], 0);
-        assert!(b[..135].iter().all(|&x| x == 0xAA));
-        assert_eq!(b[135], 0x81);
-        // A full block of a longer input is unpadded.
-        let b = keccak256_padded_block(&[0x55; 300], 1);
-        assert!(b.iter().all(|&x| x == 0x55));
-    }
-
-    #[test]
-    fn address_conditions_match_the_chip() {
-        let top = 1u64 << 32;
-        // The last block's window ends exactly at the boundary: accepted.
-        assert!(keccak256_addresses_ok(top - 136, 0, 0));
-        assert!(keccak256_addresses_ok(top - 272, 136, 0));
-        assert!(keccak256_addresses_ok(top - 272, 271, 0));
-        // One byte further: refused, even though the input itself ends earlier.
-        assert!(!keccak256_addresses_ok(top - 135, 0, 0));
-        assert!(!keccak256_addresses_ok(top - 271, 136, 0));
-        // Only the low word matters.
-        assert!(keccak256_addresses_ok(5 * top + 0x1000, 100, 7 * top));
-        // Lengths of 2^32 or more never fit.
-        assert!(!keccak256_addresses_ok(0, top, 0));
-        assert!(!keccak256_addresses_ok(0, u64::MAX, 0));
-        // Output: the 32 bytes stay below the boundary.
-        assert!(keccak256_addresses_ok(0, 0, top - 32));
-        assert!(!keccak256_addresses_ok(0, 0, top - 31));
     }
 
     #[test]

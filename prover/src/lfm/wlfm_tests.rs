@@ -21,12 +21,12 @@ use super::builder::{Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::hash::HasherKind;
 #[cfg(not(feature = "test-security"))]
-use super::wlfm::WLFM_B64_STACK;
+use super::wlfm::{WLFM_B4_QUERIES, WLFM_B64_STACK};
 use super::wlfm::{
-    WLFM_B4_QUERIES, WLFM_B16_STACK, WlfmBuild, WlfmHash, WlfmLevers, WlfmPrep, WlfmProof,
-    WlfmRate, absorb_wlfm_statement, build_wlfm, build_wlfm_on_host, build_wlfm_under,
-    check_coverage, execute_and_fill_unmerged, prepare_wlfm, prove_wlfm, prove_wlfm_traces,
-    test_format, verify_wlfm, verify_wlfm_with, wlfm_config, wlfm_config_under, wlfm_program_id,
+    WLFM_B16_STACK, WlfmBuild, WlfmHash, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate,
+    absorb_wlfm_statement, build_wlfm, build_wlfm_on_host, build_wlfm_under, check_coverage,
+    execute_and_fill_unmerged, prepare_wlfm, prove_wlfm, prove_wlfm_traces, test_format,
+    verify_wlfm, verify_wlfm_with, wlfm_config, wlfm_config_under, wlfm_program_id,
 };
 use super::word::LfmWord;
 
@@ -316,39 +316,6 @@ fn the_host_build_is_the_provers_build() {
         verify_wlfm(&host.artifacts, &proof, &proof.public_words)
             .unwrap_or_else(|e| panic!("the proof verifies against the host build: {e}"));
     }
-}
-
-/// [`WLFM_B4_QUERIES`] is the fewest queries that keep the unique-decoding
-/// figure at blowup 4 at or above the base's 113.04 bits.
-#[test]
-fn the_blowup_4_query_count_keeps_the_proven_bits() {
-    let per_query = (8.0f64 / 5.0).log2();
-    let grind = f64::from(crate::zf_format::PRODUCTION_WHIR_GRIND_BITS);
-    let bits = |q: usize| q as f64 * per_query + grind;
-    assert!(bits(WLFM_B4_QUERIES) >= 113.04, "{}", bits(WLFM_B4_QUERIES));
-    assert!(bits(WLFM_B4_QUERIES - 1) < 113.04);
-}
-
-/// The format is the code's constant: neither module reads the environment or
-/// the process's format, so a verifier's environment cannot choose the config
-/// it checks a proof under.
-#[test]
-fn the_wlfm_format_reads_no_environment() {
-    for (name, src) in [("wlfm.rs", include_str!("wlfm.rs"))] {
-        for forbidden in ["std::env", "ZfFormat::global", "env::var"] {
-            assert!(!src.contains(forbidden), "{name} reads `{forbidden}`");
-        }
-    }
-    let shapes = [(329usize, 18usize), (23, 21), (25, 20)];
-    let config = wlfm_config(WlfmRate::Two, &shapes);
-    let base =
-        crate::multilinear_prove::chain_config_under(&crate::zf_format::ZfFormat::DEFAULT, &shapes);
-    assert_eq!(config.num_queries, base.num_queries);
-    assert_eq!(config.log_blowup, base.log_blowup);
-    assert_eq!(
-        config.format.argue,
-        multilinear::whir_chain::ArgueFormat::BATCHED
-    );
 }
 
 // =============================================================================
@@ -1121,4 +1088,26 @@ fn every_field_of_the_round_form_moves_the_wlfm_identity() {
     assert_eq!(ids[0], build.artifacts.program_id);
     let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
     assert_eq!(distinct.len(), ids.len(), "{ids:?}");
+}
+
+/// The format is the code's constant: neither module reads the environment or
+/// the process's format, so a verifier's environment cannot choose the config
+/// it checks a proof under.
+#[test]
+fn the_wlfm_format_reads_no_environment() {
+    for (name, src) in [("wlfm.rs", include_str!("wlfm.rs"))] {
+        for forbidden in ["std::env", "ZfFormat::global", "env::var"] {
+            assert!(!src.contains(forbidden), "{name} reads `{forbidden}`");
+        }
+    }
+    let shapes = [(329usize, 18usize), (23, 21), (25, 20)];
+    let config = wlfm_config(WlfmRate::Two, &shapes);
+    let base =
+        crate::multilinear_prove::chain_config_under(&crate::zf_format::ZfFormat::DEFAULT, &shapes);
+    assert_eq!(config.num_queries, base.num_queries);
+    assert_eq!(config.log_blowup, base.log_blowup);
+    assert_eq!(
+        config.format.argue,
+        multilinear::whir_chain::ArgueFormat::BATCHED
+    );
 }

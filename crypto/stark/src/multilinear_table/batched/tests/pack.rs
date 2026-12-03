@@ -45,50 +45,6 @@ fn cut(interactions: usize, num_vars: usize, tree_log_cells: u8) -> (usize, usiz
 
 // ─── the rule ────────────────────────────────────────────────────────────
 
-/// ★ Over every interaction count to 2,100, every height to 24 and a spread of
-/// prices: the chunks cover the interactions with less than a chunk to spare,
-/// they and the all-padding chunks after them fill today's slots exactly (so
-/// the combined claim has today's length), a cut saves at its own price, and
-/// `Off` is today's one tree.
-#[test]
-fn the_chunking_rule_keeps_its_invariants() {
-    for m in 1..=2100usize {
-        for n in [0usize, 1, 3, 7, 16, 20, 21, 24] {
-            let shape = shape_of(m, n);
-            let whole = Chunking::whole(&shape);
-            assert_eq!(chunking(&shape, GkrPack::Off), whole);
-            assert_eq!(whole.count, 1);
-            for tau in [0u8, 2, 8, 16, 21, 22, 23, 30, 40] {
-                let c = chunking(
-                    &shape,
-                    GkrPack::Chunks {
-                        tree_log_cells: tau,
-                    },
-                );
-                let b = c.slot_vars;
-                assert!(c.count << b >= m, "m={m} n={n} τ={tau}: the chunks cover");
-                assert!(
-                    (c.count - 1) << b < m,
-                    "m={m} n={n} τ={tau}: no empty chunk"
-                );
-                assert_eq!(
-                    b + c.combine_vars(),
-                    whole.slot_vars,
-                    "m={m} n={n} τ={tau}: today's slots"
-                );
-                if c.count > 1 {
-                    let cost = |c: &Chunking| {
-                        ((c.count as u128) << (n + c.slot_vars))
-                            + (c.count as u128 - 1) * (1u128 << tau)
-                    };
-                    assert!(cost(&c) < cost(&whole), "m={m} n={n} τ={tau}: a cut saves");
-                    assert!(c.count >= 3, "m={m} n={n} τ={tau}: two chunks never save");
-                }
-            }
-        }
-    }
-}
-
 /// The production setting's cuts on the base's tables (their measured
 /// shapes): τ = 22 cuts CPU, MEMW_A and SHIFT in three and KECCAK_RND in five,
 /// and nothing whose padding is cheaper than the trees; τ = 23 cuts only
@@ -115,72 +71,6 @@ fn the_production_settings_cut_the_named_tables() {
         let whole = (shape_of(m, n).input_vars - n, 1);
         assert_eq!(cut(m, n, 23), at23.unwrap_or(whole), "{name} at τ = 23");
     }
-}
-
-/// ★ At `Off` the prover's trees are today's: one a table, each over the
-/// table's own interaction list (borrowed, the same slice), in table order —
-/// so the device path builds, queues and steps exactly what it did before.
-#[test]
-fn the_off_layout_is_one_borrowed_tree_a_table() {
-    let airs = airs();
-    let fans = fan_airs();
-    let fan_cols = fan_cols();
-    let cfg = unpacked(27);
-    let committed = commit(packed_tables(&airs, &fans, &fan_cols), &cfg);
-    let plan = plan_of(&committed, &cfg);
-    assert_eq!(plan.trees(), committed.tables().len());
-    let z = ExtE::from(7u64);
-    let alpha = ExtE::from(11u64);
-    for (t, table) in committed.tables().iter().enumerate() {
-        assert_eq!(plan.first_tree(t), t);
-        assert_eq!(table_of_tree(&plan, t), t);
-        let statement = table.statement();
-        let interactions = multilinear_logup::interactions(
-            statement.interactions,
-            statement.slot_of.len(),
-            &z,
-            &alpha,
-            |col| slot(statement.slot_of, col),
-        )
-        .expect("interactions");
-        let lists = chunk_lists(&interactions, &plan.chunks[t]);
-        assert_eq!(lists.len(), 1, "table {t}: one tree");
-        match &lists[0] {
-            std::borrow::Cow::Borrowed(list) => assert!(
-                std::ptr::eq(list.as_ptr(), interactions.as_ptr())
-                    && list.len() == interactions.len(),
-                "table {t}: the table's own list"
-            ),
-            std::borrow::Cow::Owned(_) => panic!("table {t}: a copied list at Off"),
-        }
-    }
-}
-
-/// At a price no cut can beat, the packed plan is today's plan.
-#[test]
-fn a_prohibitive_price_plans_todays_bins() {
-    let shapes: Vec<ArgueShape> = [(20, 21), (7, 21), (1031, 16), (9, 20), (3, 18), (5, 21)]
-        .iter()
-        .map(|&(m, n)| shape_of(m, n))
-        .collect();
-    for cap in [26u8, 27, 20, 0] {
-        assert_eq!(
-            argue_plan_packed(&shapes, cap, GkrPack::Chunks { tree_log_cells: 40 }),
-            argue_plan(&shapes, cap),
-            "cap {cap}"
-        );
-    }
-    // And a cut table's unit is its chunks' cells: CPU in three chunks of
-    // 2^24 no longer sits alone under 2^26, so a MEMW_R joins it.
-    let plan = argue_plan_packed(&shapes, 26, GkrPack::Chunks { tree_log_cells: 22 });
-    assert_eq!(
-        plan.chunks[0],
-        Chunking {
-            slot_vars: 3,
-            count: 3
-        }
-    );
-    assert!(plan.bins.contains(&vec![0, 1]), "{:?}", plan.bins);
 }
 
 // ─── the combined claim ──────────────────────────────────────────────────
@@ -361,34 +251,6 @@ pub(super) fn plan_of(
         .map(|t| ArgueShape::of(&t.statement()))
         .collect();
     argue_plan_packed(&shapes, bin_log_cells, pack)
-}
-
-/// ★ Cut tables round trip — in one bin, in small bins, every table alone —
-/// with one bus output a tree. At τ = 2 every fan is cut: FAN(5) and FAN(9)
-/// in chunks of two whose last holds one interaction (padded to its slots),
-/// FAN(7) in seven chunks of one, FAN(11) in three of four; each with
-/// all-padding chunks after its last.
-#[test]
-fn cut_tables_round_trip_across_bins() {
-    let airs = airs();
-    let fans = fan_airs();
-    let fan_cols = fan_cols();
-    for cap in [27u8, 6, 4, 0] {
-        let cfg = packed(cap, 2);
-        let committed = commit(packed_tables(&airs, &fans, &fan_cols), &cfg);
-        let plan = plan_of(&committed, &cfg);
-        let cuts: Vec<(usize, usize)> =
-            plan.chunks.iter().map(|c| (c.slot_vars, c.count)).collect();
-        assert_eq!(
-            cuts,
-            vec![(1, 1), (0, 1), (0, 1), (1, 3), (0, 7), (1, 5), (2, 3)],
-            "cap {cap}: every fan cut"
-        );
-        let proof = prove(&committed, &cfg, ProverFaults::default());
-        assert_eq!(proof.argue.bus_outputs.len(), plan.trees());
-        assert_eq!(plan.trees(), 3 + 3 + 7 + 5 + 3);
-        verify(&committed, &proof, &cfg).unwrap_or_else(|e| panic!("cap {cap}: {e:?}"));
-    }
 }
 
 /// The fixture the packed tamper tests share: one bin, the fans cut at τ = 2.

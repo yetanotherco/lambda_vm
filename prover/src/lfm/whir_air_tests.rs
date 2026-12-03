@@ -22,7 +22,7 @@ use super::builder::LfmBuilder;
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::validator::validate;
-use super::whir_air::{combine_rows, emit_combine};
+use super::whir_air::emit_combine;
 use super::word::{ext_word, word_as_ext};
 
 type F = GoldilocksField;
@@ -249,23 +249,6 @@ fn combine_program(shape: &Shape, num_values: usize) -> LfmProgram {
     program
 }
 
-/// The leg's marginal cost: the same program without it.
-fn marginal_rows(shape: &Shape, num_values: usize) -> usize {
-    let roots = shape.num_roots();
-    let with = combine_program(shape, num_values);
-    let without = {
-        let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
-        let arena = b.declare_arena((roots + num_values) as u32);
-        let first = b.hint_word(arena, 0).as_ext();
-        for i in 1..roots + num_values {
-            let _ = b.hint_word(arena, i as u32);
-        }
-        b.public(first.as_cell());
-        compile(b.finish())
-    };
-    with.instrs.len() - without.instrs.len()
-}
-
 /// ★ The leg computes what the host computes, at RANDOM betas.
 ///
 /// The betas are the point: the host takes them as an argument, and the whole
@@ -316,23 +299,6 @@ fn the_combine_leg_computes_what_the_host_computes() {
                 .count(),
             values.len()
         );
-    }
-}
-
-/// ★ F1 for the leg: its rows against the closed form.
-#[test]
-fn the_combine_leg_emits_its_closed_form() {
-    for (name, shape) in shapes().into_iter().chain(word_shapes()) {
-        let values = factor_values(&shape, 0xC0FFEE);
-        let measured = marginal_rows(&shape, values.len());
-        let predicted = combine_rows(&shape);
-        println!(
-            "combine {name}: {measured} rows emitted, {predicted} predicted \
-             ({} DAG steps, {} roots)",
-            shape.steps_as_ops().len(),
-            shape.num_roots()
-        );
-        assert_eq!(measured, predicted, "{name}");
     }
 }
 

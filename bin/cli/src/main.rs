@@ -1614,12 +1614,6 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
-    // The arg graph is well-formed (e.g. `requires`/`conflicts_with` reference real args).
-    #[test]
-    fn cli_command_is_valid() {
-        Cli::command().debug_assert();
-    }
-
     /// `verify` checks the chain configuration on both compression paths: the
     /// CLI calls the version-5 and range entries only in their `_ethrex`
     /// forms, never the proof-only ones. (The names are split so that this

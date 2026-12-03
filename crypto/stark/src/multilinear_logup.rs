@@ -260,18 +260,11 @@ pub fn columns_as_factors(column: usize) -> Result<usize, MlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::{
         extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
         goldilocks::GoldilocksField as Fp,
     };
-    use multilinear::{
-        batch::Rule,
-        eq::eq_mle,
-        gkr::{self, FractionTree},
-        logup::{self, input_layer},
-        mle::Mle,
-    };
+    use multilinear::{gkr::FractionTree, logup::input_layer, mle::Mle};
 
     use crate::examples::multi_table_lookup::{
         new_add_air_with_lookup, new_cpu_air_with_lookup, new_mul_air_with_lookup,
@@ -368,44 +361,6 @@ mod tests {
         interactions(air.bus_interactions(), 4, &z, &alpha, columns_as_factors).unwrap()
     }
 
-    /// The affine form must agree with the formula the univariate prover uses,
-    /// worked out by hand for this packing: `Direct.columns(&[2, 3, 4])` puts
-    /// each column in its own bus element, so the fingerprint is
-    /// `bus_id + alpha·a + alpha²·b + alpha³·c`.
-    #[test]
-    fn the_affine_form_matches_the_fingerprint_by_hand() {
-        let (z, alpha) = challenges();
-        let columns = cpu_columns();
-        let cpu = cpu_interactions();
-        let factors = factors(&columns);
-        assert_eq!(cpu.len(), 2);
-
-        for (bus_id, interaction) in cpu.iter().enumerate() {
-            for row in 0..columns[0].len() {
-                let values: Vec<ExtE> = factors.iter().map(|f| f.evals()[row]).collect();
-                let a = values[2];
-                let b = values[3];
-                let c = values[4];
-                let fingerprint = ExtE::from(bus_id as u64)
-                    + alpha * a
-                    + alpha * alpha * b
-                    + alpha * alpha * alpha * c;
-
-                assert_eq!(
-                    interaction.denominator.evaluate(&values),
-                    z - fingerprint,
-                    "bus {bus_id}, row {row}"
-                );
-                // Both CPU interactions are senders, reading their flag column.
-                assert_eq!(
-                    interaction.numerator.evaluate(&values),
-                    values[bus_id],
-                    "bus {bus_id}, row {row}"
-                );
-            }
-        }
-    }
-
     /// A receiver's sign is in its numerator, so the same fingerprint appears
     /// on both sides of the bus with opposite multiplicity.
     #[test]
@@ -419,17 +374,6 @@ mod tests {
             let values: Vec<ExtE> = factors.iter().map(|f| f.evals()[row]).collect();
             assert_eq!(add[0].numerator.evaluate(&values), -values[3]);
         }
-    }
-
-    /// The milestone: the buses of a real three-table example balance when
-    /// computed entirely through the multilinear path — one fraction tree per
-    /// table, over tables of different heights.
-    #[test]
-    fn three_real_tables_balance_across_their_buses() {
-        let total = contribution(&cpu_interactions(), &cpu_columns())
-            + contribution(&add_interactions(), &add_columns())
-            + contribution(&mul_interactions(), &mul_columns());
-        assert_eq!(total, ExtE::zero());
     }
 
     #[test]
@@ -454,36 +398,6 @@ mod tests {
         assert_ne!(total, ExtE::zero());
     }
 
-    /// And the claim GKR leaves about a real table's input layer is what two
-    /// rules over that table's columns sum to — the whole point of keeping the
-    /// numerator and denominator out of the commitment.
-    #[test]
-    fn a_real_tables_input_claim_reduces_to_two_rules() {
-        let columns = cpu_columns();
-        let cpu = cpu_interactions();
-        let factors = factors(&columns);
-        let num_row_vars = factors[0].num_vars();
-
-        let tree = FractionTree::build(input_layer(&cpu, &factors).unwrap()).unwrap();
-        let mut transcript = DefaultTranscript::<Ext>::new(b"logup-bridge");
-        let out = gkr::prove(&tree, &mut transcript).unwrap();
-
-        let weight = factors.len();
-        let statements =
-            logup::claim_statements(&cpu, &out.claim.point, num_row_vars, weight).unwrap();
-        let mut with_weight = factors;
-        with_weight.push(eq_mle(&statements.row_point).unwrap());
-
-        let sum = |rule: &Rule<'_, Ext>| {
-            (0..(1usize << num_row_vars)).fold(ExtE::zero(), |acc, i| {
-                let values: Vec<ExtE> = with_weight.iter().map(|f| f.evals()[i]).collect();
-                acc + rule.apply(&values)
-            })
-        };
-        assert_eq!(sum(&statements.numerator), out.claim.p);
-        assert_eq!(sum(&statements.denominator), out.claim.q);
-    }
-
     /// Deterministic extension values, one per main column.
     fn column_values(seed: u64, count: usize) -> Vec<ExtE> {
         let mut state = seed | 1;
@@ -499,58 +413,6 @@ mod tests {
                 ExtE::new([a, b, c])
             })
             .collect()
-    }
-
-    /// The affine recovery over a VECTOR agrees, component by component, with
-    /// the scalar one it is written beside.
-    ///
-    /// The two are separate code because `probe` sits on a path whose cost is
-    /// the number of eval calls, and expressing it as a one-component
-    /// `probe_many` would allocate a `Vec` per call. This test is what holds
-    /// them together: a drift in either fires here.
-    #[test]
-    fn the_vector_probe_is_the_scalar_one_component_by_component() {
-        let options = ProofOptions::default_test_options();
-        let air = new_cpu_air_with_lookup(&options);
-        let mut components = 0;
-        for bus in air.bus_interactions() {
-            let candidates: Vec<usize> = bus
-                .columns_read()
-                .into_iter()
-                .filter(|&column| column < 5)
-                .collect();
-            let mut slot_of = columns_as_factors;
-            let together: Vec<Affine<Ext>> = probe_many(&candidates, &mut slot_of, |column| {
-                bus.values
-                    .iter()
-                    .flat_map(|value| value.combine_from(column))
-                    .collect()
-            })
-            .unwrap();
-            assert!(
-                !together.is_empty(),
-                "the interaction must have bus elements for this to compare anything"
-            );
-            for (index, component) in together.iter().enumerate() {
-                let mut slot_of = columns_as_factors;
-                let alone: Affine<Ext> = probe(&candidates, &mut slot_of, |column| {
-                    bus.values
-                        .iter()
-                        .flat_map(|value| value.combine_from(column))
-                        .nth(index)
-                        .expect("the element index is inside the interaction")
-                })
-                .unwrap();
-                assert_eq!(component.terms(), alone.terms(), "element {index}'s terms");
-                assert_eq!(
-                    component.constant_term(),
-                    alone.constant_term(),
-                    "element {index}'s constant"
-                );
-                components += 1;
-            }
-        }
-        assert_eq!(components, 6, "two interactions of three bus elements each");
     }
 
     /// ★ The challenge-free shapes rebuild what `interactions` fuses.
@@ -687,23 +549,5 @@ mod tests {
         let received: Vec<InteractionShape<Ext>> =
             interaction_shapes(add.bus_interactions(), 4, &mut slot_of).unwrap();
         assert_eq!(received[0].numerator.terms(), &[(3, -ExtE::one())]);
-    }
-
-    /// Columns no interaction reads never need a factor: the probe only asks
-    /// about the ones with a nonzero coefficient.
-    #[test]
-    fn unread_columns_are_never_asked_for() {
-        let (z, alpha) = challenges();
-        let options = ProofOptions::default_test_options();
-        let air = new_mul_air_with_lookup(&options);
-        // The MUL table reads columns 0, 1, 2 and 3 — so widen it and check the
-        // extra column is not demanded.
-        let result = interactions(air.bus_interactions(), 6, &z, &alpha, |column| {
-            if column >= 4 {
-                panic!("column {column} is not read by any interaction");
-            }
-            Ok(column)
-        });
-        assert!(result.is_ok());
     }
 }

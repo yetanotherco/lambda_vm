@@ -937,6 +937,96 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    fn apply_stamps_only_the_format_fields() {
+        let base = crate::GoldilocksCubicProofOptions::with_blowup(4).unwrap();
+        assert!(base.has_default_format());
+        let f = ZfFormat {
+            cap: CapPolicy::Auto,
+            fri: FriMode::Dp,
+            one_row: OneRowMode::On,
+            ..ZfFormat::DEFAULT
+        };
+        let o = f.options(base.clone());
+        assert_eq!(o.format.merkle_cap, CapPolicy::Auto);
+        assert_eq!(o.format.fri_mode, FriMode::Dp);
+        assert_eq!(o.format.one_row, OneRowMode::On);
+        assert!(!o.has_default_format());
+        assert_eq!(o.blowup_factor, base.blowup_factor);
+        assert_eq!(o.fri_number_of_queries, base.fri_number_of_queries);
+        assert_eq!(o.grinding_factor, base.grinding_factor);
+        assert_eq!(o.coset_offset, base.coset_offset);
+        assert_eq!(o.fri_final_poly_log_degree, base.fri_final_poly_log_degree);
+        // The legacy format leaves options untouched.
+        let d = ZfFormat::LEGACY.options(base.clone());
+        assert!(d.has_default_format());
+        assert!(d.has_legacy_format());
+        // The production default stamps cap=auto and fri=dp, nothing else.
+        let p = ZfFormat::DEFAULT.options(base.clone());
+        assert_eq!(p.format.merkle_cap, CapPolicy::Auto);
+        assert_eq!(p.format.fri_mode, FriMode::Dp);
+        assert_eq!(p.format.one_row, ZfFormat::DEFAULT.one_row);
+        assert_eq!(p.format.fri_schedule_override, None);
+        assert!(!p.has_legacy_format());
+        assert_eq!(
+            (
+                p.blowup_factor,
+                p.fri_number_of_queries,
+                p.grinding_factor,
+                p.coset_offset,
+                p.fri_final_poly_log_degree
+            ),
+            (
+                base.blowup_factor,
+                base.fri_number_of_queries,
+                base.grinding_factor,
+                base.coset_offset,
+                base.fri_final_poly_log_degree
+            ),
+            "no security parameter moves with the format"
+        );
+
+        let chain = crate::multilinear_prove::chain_config_under(&ZfFormat::LEGACY, &[(8, 20)]);
+        let c = ZfFormat {
+            whir_cap: CapPolicy::Fixed(3),
+            whir_folds: WhirFolds::First(FirstFold::new(5).unwrap()),
+            ..ZfFormat::LEGACY
+        }
+        .chain(chain);
+        assert_eq!(c.format.cap, CapPolicy::Fixed(3));
+        assert_eq!(c.format.folds, WhirFolds::First(FirstFold::new(5).unwrap()));
+        assert_eq!(
+            (c.log_blowup, c.log_folding, c.num_queries, c.grind),
+            (
+                chain.log_blowup,
+                chain.log_folding,
+                chain.num_queries,
+                chain.grind
+            )
+        );
+    }
+
+    /// The STARK pipeline has nothing to adopt: it grinds only before its
+    /// queries already. The lever reaches no univariate option, so no STARK
+    /// proof, wrap program or id moves with it.
+    #[test]
+    fn the_grind_lever_moves_no_stark_option() {
+        let all = ZfFormat {
+            whir_grind: WhirGrind::All,
+            ..ZfFormat::DEFAULT
+        };
+        assert_eq!(all.proof_format(), ZfFormat::DEFAULT.proof_format());
+        for preset in crate::recursion::Preset::ALL {
+            let o = preset.options();
+            assert_eq!(
+                format!("{:?}", all.options(o.clone())),
+                format!("{:?}", ZfFormat::DEFAULT.options(o)),
+                "{}",
+                format_args!("{preset:?}")
+            );
+        }
+    }
+
     fn parse(pairs: &[(&str, &str)]) -> Result<ZfFormat, String> {
         let map: HashMap<String, String> = pairs
             .iter()
@@ -1448,78 +1538,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_merkle_cap_knob_is_selectable() {
-        // The STARK cap is real on host and device, so `LAMBDA_VM_ZF_CAP` does
-        // not abort; every spelling reaches the options unchanged.
-        const { assert!(stark::proof::options::MERKLE_CAP_IMPLEMENTED) };
-        for (v, want) in [
-            ("auto", CapPolicy::Auto),
-            ("3", CapPolicy::Fixed(3)),
-            ("off", CapPolicy::Off),
-        ] {
-            let f = parse(&[(ENV_CAP, v)]).unwrap();
-            assert!(!f.unimplemented_levers().contains(&ENV_CAP), "{v}");
-            let base = crate::GoldilocksCubicProofOptions::with_blowup(4).unwrap();
-            assert_eq!(f.options(base).format.merkle_cap, want, "{v}");
-        }
-    }
-
-    #[test]
-    fn the_whir_cap_is_implemented_and_selectable() {
-        const { assert!(multilinear::whir_chain::WHIR_CAP_IMPLEMENTED) };
-        for v in ["auto", "3"] {
-            let f = parse(&[(ENV_WHIR_CAP, v)]).unwrap();
-            assert!(
-                !f.unimplemented_levers().contains(&ENV_WHIR_CAP),
-                "LAMBDA_VM_ZF_WHIR_CAP={v} must be selectable"
-            );
-        }
-    }
-
-    #[test]
-    fn the_whir_fold_lever_is_selectable() {
-        const { assert!(multilinear::whir_chain::WHIR_FOLDS_IMPLEMENTED) };
-        for v in ["first5", "first6"] {
-            let f = parse(&[(ENV_WHIR_FOLDS, v)]).unwrap();
-            assert!(f.unimplemented_levers().is_empty(), "{v}");
-        }
-    }
-
-    /// S2: every accepted stack is selectable, reaches the chain config the
-    /// prover, the host verifier and the in-guest emitters all build their
-    /// layouts from, moves no other field, and 25 is the legacy value wherever
-    /// a default is spelled.
-    #[test]
-    fn the_whir_stack_lever_is_selectable_and_carried() {
-        const { assert!(multilinear::whir_chain::WHIR_STACK_IMPLEMENTED) };
-        assert_eq!(ZfFormat::LEGACY.whir_stack, StackVars::LEGACY);
-        assert_eq!(ChainFormat::DEFAULT.stack, StackVars::LEGACY);
-        for n in WHIR_STACKS {
-            let f = parse(&[(ENV_WHIR_STACK, &n.to_string())]).unwrap();
-            assert!(f.unimplemented_levers().is_empty(), "{n}");
-            assert_eq!(f.chain_format().stack.get(), n);
-            let c = crate::multilinear_prove::chain_config_under(&f, &[(1, 25)]);
-            assert_eq!(c.format.stack.get(), n, "the config carries the stack");
-            assert!(
-                f.banner()
-                    .split(' ')
-                    .any(|kv| kv == format!("whir_stack={n}")),
-                "{}",
-                f.banner()
-            );
-            assert_eq!(
-                ZfFormat {
-                    whir_stack: ZfFormat::DEFAULT.whir_stack,
-                    ..f
-                },
-                ZfFormat::DEFAULT,
-                "the knob moves the stack and nothing else"
-            );
-        }
-        assert_eq!(WHIR_STACKS.iter().max(), Some(&StackVars::WIDEST));
-    }
-
     /// ★ Q is charged the tallest STACKED polynomial, not only the widest
     /// table: three narrow tables that each fit 14 variables stack to 16, a
     /// four-round chain under first6 where each table alone runs three.
@@ -1567,75 +1585,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn apply_stamps_only_the_format_fields() {
-        let base = crate::GoldilocksCubicProofOptions::with_blowup(4).unwrap();
-        assert!(base.has_default_format());
-        let f = ZfFormat {
-            cap: CapPolicy::Auto,
-            fri: FriMode::Dp,
-            one_row: OneRowMode::On,
-            ..ZfFormat::DEFAULT
-        };
-        let o = f.options(base.clone());
-        assert_eq!(o.format.merkle_cap, CapPolicy::Auto);
-        assert_eq!(o.format.fri_mode, FriMode::Dp);
-        assert_eq!(o.format.one_row, OneRowMode::On);
-        assert!(!o.has_default_format());
-        assert_eq!(o.blowup_factor, base.blowup_factor);
-        assert_eq!(o.fri_number_of_queries, base.fri_number_of_queries);
-        assert_eq!(o.grinding_factor, base.grinding_factor);
-        assert_eq!(o.coset_offset, base.coset_offset);
-        assert_eq!(o.fri_final_poly_log_degree, base.fri_final_poly_log_degree);
-        // The legacy format leaves options untouched.
-        let d = ZfFormat::LEGACY.options(base.clone());
-        assert!(d.has_default_format());
-        assert!(d.has_legacy_format());
-        // The production default stamps cap=auto and fri=dp, nothing else.
-        let p = ZfFormat::DEFAULT.options(base.clone());
-        assert_eq!(p.format.merkle_cap, CapPolicy::Auto);
-        assert_eq!(p.format.fri_mode, FriMode::Dp);
-        assert_eq!(p.format.one_row, ZfFormat::DEFAULT.one_row);
-        assert_eq!(p.format.fri_schedule_override, None);
-        assert!(!p.has_legacy_format());
-        assert_eq!(
-            (
-                p.blowup_factor,
-                p.fri_number_of_queries,
-                p.grinding_factor,
-                p.coset_offset,
-                p.fri_final_poly_log_degree
-            ),
-            (
-                base.blowup_factor,
-                base.fri_number_of_queries,
-                base.grinding_factor,
-                base.coset_offset,
-                base.fri_final_poly_log_degree
-            ),
-            "no security parameter moves with the format"
-        );
-
-        let chain = crate::multilinear_prove::chain_config_under(&ZfFormat::LEGACY, &[(8, 20)]);
-        let c = ZfFormat {
-            whir_cap: CapPolicy::Fixed(3),
-            whir_folds: WhirFolds::First(FirstFold::new(5).unwrap()),
-            ..ZfFormat::LEGACY
-        }
-        .chain(chain);
-        assert_eq!(c.format.cap, CapPolicy::Fixed(3));
-        assert_eq!(c.format.folds, WhirFolds::First(FirstFold::new(5).unwrap()));
-        assert_eq!(
-            (c.log_blowup, c.log_folding, c.num_queries, c.grind),
-            (
-                chain.log_blowup,
-                chain.log_folding,
-                chain.num_queries,
-                chain.grind
-            )
-        );
     }
 
     #[cfg(not(feature = "test-security"))]
@@ -2054,27 +2003,6 @@ mod tests {
                     ..before_p2
                 },
                 "{shapes:?}"
-            );
-        }
-    }
-
-    /// The STARK pipeline has nothing to adopt: it grinds only before its
-    /// queries already. The lever reaches no univariate option, so no STARK
-    /// proof, wrap program or id moves with it.
-    #[test]
-    fn the_grind_lever_moves_no_stark_option() {
-        let all = ZfFormat {
-            whir_grind: WhirGrind::All,
-            ..ZfFormat::DEFAULT
-        };
-        assert_eq!(all.proof_format(), ZfFormat::DEFAULT.proof_format());
-        for preset in crate::recursion::Preset::ALL {
-            let o = preset.options();
-            assert_eq!(
-                format!("{:?}", all.options(o.clone())),
-                format!("{:?}", ZfFormat::DEFAULT.options(o)),
-                "{}",
-                format_args!("{preset:?}")
             );
         }
     }

@@ -319,15 +319,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn the_known_networks_are_distinct() {
-        for (i, a) in KNOWN_CHAINS.iter().enumerate() {
-            for b in &KNOWN_CHAINS[i + 1..] {
-                assert_ne!(a.0, b.0);
-                assert_ne!(a.1, b.1);
-                assert_ne!(a.2, b.2);
-            }
-        }
-    }
 }

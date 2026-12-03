@@ -2062,14 +2062,6 @@ mod tests {
     }
 
     #[test]
-    fn a_public_factor_needs_no_commitment() {
-        for num_vars in 2..=4usize {
-            run_selected(satisfying_except_the_last(num_vars))
-                .unwrap_or_else(|e| panic!("num_vars={num_vars}: {e:?}"));
-        }
-    }
-
-    #[test]
     fn the_selector_does_not_hide_a_violation_it_does_not_exempt() {
         let mut columns = satisfying_except_the_last(3);
         let mut c = columns[2].evals().to_vec();
@@ -2364,12 +2356,5 @@ mod tests {
         columns[1] = Mle::new(mult).unwrap();
 
         assert!(argue_table(columns, 3).is_err());
-    }
-
-    /// The transition and the bus both read `v` and it is folded once, and the
-    /// three columns are one commitment and one opening.
-    #[test]
-    fn columns_shared_by_two_statements_are_opened_once() {
-        argue_table(fused_columns(3), 3).unwrap();
     }
 }

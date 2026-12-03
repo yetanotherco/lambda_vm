@@ -2444,63 +2444,7 @@ mod pad_probe_tests {
 }
 
 #[cfg(test)]
-mod walk_times_tests {
-    use super::{WalkTimes, walk_times_word};
-
-    /// The knob is on for `1` alone; unset or any other word, nothing is
-    /// timed.
-    #[test]
-    fn the_walk_times_knob_is_on_for_1_alone() {
-        assert!(walk_times_word(Some("1")) && walk_times_word(Some(" 1\n")));
-        for value in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("2"),
-            Some("on"),
-            Some("true"),
-        ] {
-            assert!(!walk_times_word(value), "{value:?}");
-        }
-    }
-
-    /// Parts add part by part.
-    #[test]
-    fn walk_times_add_part_by_part() {
-        let one = WalkTimes {
-            prescan: 1.0,
-            lists: 2.0,
-            collect: 3.0,
-            walk: 4.0,
-            count: 5.0,
-            route: 6.0,
-            count_loop: 0.5,
-            count_rows: 1.5,
-            count_shift: 2.5,
-            count_listed: 0.25,
-            regrown_word_row_bytes: 32,
-        };
-        let mut sum = WalkTimes::default();
-        sum.add(&one);
-        sum.add(&one);
-        assert_eq!(
-            sum,
-            WalkTimes {
-                prescan: 2.0,
-                lists: 4.0,
-                collect: 6.0,
-                walk: 8.0,
-                count: 10.0,
-                route: 12.0,
-                count_loop: 1.0,
-                count_rows: 3.0,
-                count_shift: 5.0,
-                count_listed: 0.5,
-                regrown_word_row_bytes: 64,
-            }
-        );
-    }
-}
+mod walk_times_tests {}
 
 /// A window walk's parts, in seconds: the pre-scan for a halting cycle, the
 /// lists' allocation, and per batch the operations collected from the logs,
@@ -7179,26 +7123,6 @@ mod tail_tests;
 
 #[cfg(all(test, feature = "parallel"))]
 mod block_tests {
-    /// The kept ECDAS ops' blocks are the block proof's ECDAS cut, so a cut is
-    /// one block.
-    #[test]
-    fn the_ecdas_block_is_the_blocks_ecdas_cut() {
-        assert_eq!(
-            super::ECDAS_BLOCK_ROWS,
-            1usize << crate::block_whir::BLOCK_ECDAS_ROWS_LOG2
-        );
-    }
-
-    /// The kept COPY ops' blocks are the block proof's COPY cut, so a cut is
-    /// one block.
-    #[test]
-    fn the_copy_block_is_the_blocks_copy_cut() {
-        assert_eq!(
-            super::COPY_BLOCK_ROWS,
-            1usize << crate::block_whir::BLOCK_COPY_ROWS_LOG2
-        );
-    }
-
     /// The kept ECSM ops' size counts the steps' buffer each witness owns, so
     /// the memory log names it.
     #[test]

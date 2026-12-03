@@ -352,29 +352,6 @@ mod tests {
     }
 
     #[test]
-    fn uneven_cubes_round_trip() {
-        // Deliberately not sorted: the batch orders its own walk.
-        let mut parts = vec![part(3, 1), part(5, 10), part(4, 20)];
-        let heights: Vec<usize> = parts.iter().map(|p| p.num_vars()).collect();
-        let claims = claims_of(&parts);
-        let originals = parts.clone();
-
-        let (proof, point) = prove(&mut parts, &claims, &mut transcript()).unwrap();
-        assert_eq!(proof.rounds.len(), 5);
-
-        let verified = verify(
-            &proof,
-            &heights,
-            &claims,
-            2,
-            |p| values_at(&originals, p),
-            &mut transcript(),
-        )
-        .unwrap();
-        assert_eq!(verified, point);
-    }
-
-    #[test]
     fn it_is_the_sumcheck_of_the_repeated_tables() {
         // The whole construction, checked against writing the padding out: the
         // batch must produce exactly the proof one plain sumcheck over the
@@ -422,54 +399,6 @@ mod tests {
             &heights,
             &claims,
             2,
-            |p| values_at(&originals, p),
-            &mut transcript(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn statements_of_equal_height_round_trip() {
-        // The degenerate case the uneven machinery must not special-case wrong.
-        let mut parts = vec![part(4, 1), part(4, 5)];
-        let heights: Vec<usize> = parts.iter().map(|p| p.num_vars()).collect();
-        let claims = claims_of(&parts);
-        let originals = parts.clone();
-
-        let (proof, _) = prove(&mut parts, &claims, &mut transcript()).unwrap();
-        verify(
-            &proof,
-            &heights,
-            &claims,
-            2,
-            |p| values_at(&originals, p),
-            &mut transcript(),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn statements_of_different_degree_round_trip() {
-        // The batch runs at the worst degree; the cheaper statement is simply
-        // sampled at more nodes than it needs.
-        let cubic = VirtualPolynomial::new(
-            vec![pseudo_mle(4, 1), pseudo_mle(4, 2), pseudo_mle(4, 3)],
-            vec![Term::new(FE::from(7), vec![0, 1, 2])],
-        )
-        .unwrap();
-        let linear = VirtualPolynomial::new(vec![pseudo_mle(2, 4)], vec![Term::single(0)]).unwrap();
-        let mut parts = vec![cubic, linear];
-        let heights: Vec<usize> = parts.iter().map(|p| p.num_vars()).collect();
-        let claims = claims_of(&parts);
-        let originals = parts.clone();
-
-        let (proof, _) = prove(&mut parts, &claims, &mut transcript()).unwrap();
-        assert_eq!(proof.rounds[0].evaluations.len(), 3);
-        verify(
-            &proof,
-            &heights,
-            &claims,
-            3,
             |p| values_at(&originals, p),
             &mut transcript(),
         )

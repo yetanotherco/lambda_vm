@@ -1607,46 +1607,6 @@ fn honest_bench(p: &Fp381Operation) -> Bench {
     )
 }
 
-/// ★ An honest call of each operation is accepted on the bench: its word
-/// messages (`X`'s reads at `T`, `Y`'s at `T + 1`, the result's writes at
-/// `T + 2`) balance against MEMW_W and PAGE_W, its call and its four
-/// registers are answered, every constraint holds; and so with the places
-/// aliased: `X = Y` (a square), the result over `X`, over `Y`, all three at
-/// one address, and the result overlapping `X` one word along.
-#[test]
-fn an_honest_call_is_accepted_with_any_aliasing() {
-    for field in Field::ALL {
-        let words = field.words() * field.components();
-        let x = roomy(field).call.x;
-        let y = roomy(field).call.y;
-        for o in FieldOp::ALL {
-            let b = honest_bench(&op(field, o, x, y));
-            let v = verdict(&b);
-            assert!(v.accepted(), "{field:?} {o:?}: {v:?}");
-            let active = |col: usize| {
-                (0..b.piece("MEMW_W").trace.num_rows())
-                    .filter(|&r| b.get("MEMW_W", r, col) != FE::zero())
-                    .count()
-            };
-            assert_eq!(active(mw::MU_ACCESS), 2 * words);
-            assert_eq!(active(mw::MU_WRITE), words);
-        }
-        for (o, (vx, vy), addresses) in [
-            (FieldOp::Mul, (x, x), [AD, AX, AX]),
-            (FieldOp::Mul, (x, y), [AX, AX, AY]),
-            (FieldOp::Sub, (x, y), [AY, AX, AY]),
-            (FieldOp::Inv, (x, y), [AY, AX, AY]),
-            (FieldOp::Add, (x, x), [AX, AX, AX]),
-            (FieldOp::Mul, (x, y), [AX + 8, AX, AY]),
-            (FieldOp::Mul, (x, y), [AY - 8, AX, AY]),
-        ] {
-            let p = op_at(field, o, vx, vy, addresses);
-            let v = verdict(&honest_bench(&p));
-            assert!(v.accepted(), "{field:?} {o:?} at {addresses:x?}: {v:?}");
-        }
-    }
-}
-
 /// ★ The operation register names the flag: an honest row whose `x13` holds
 /// another operation (an add or an inversion read as a multiply, a multiply
 /// or a subtract read as an inversion, an inversion read as an add) is

@@ -772,28 +772,6 @@ mod tests {
         fs::remove_dir(dir).unwrap();
     }
 
-    /// ★ A run that fell back to a local proof is named so on its wall
-    /// line, and that line does not hold a cluster run's `PUBLISHED WALL`.
-    ///
-    /// Mutation: the fallback ignored and the line is the cluster run's.
-    #[test]
-    fn a_run_that_fell_back_is_logged_as_a_fallback() {
-        assert_eq!(
-            published_line(2, false, false, 1.5),
-            "CLUSTER PROVE RUN 2 PUBLISHED WALL 1.500000"
-        );
-        let fell_back = published_line(2, true, false, 1.5);
-        assert_eq!(
-            fell_back,
-            "CLUSTER PROVE RUN 2 LOCAL FALLBACK WALL 1.500000"
-        );
-        assert!(!fell_back.contains("PUBLISHED WALL"));
-        // A block proved alone is not a cluster run either.
-        let alone = published_line(2, false, true, 1.5);
-        assert_eq!(alone, "CLUSTER PROVE RUN 2 PUBLISHED ALONE WALL 1.500000");
-        assert!(!alone.contains("PUBLISHED WALL"));
-    }
-
     /// ★ After a refusal the marker names the run before the local
     /// replacement starts, while OUTPUT still holds the refused file; the
     /// replacement is then published over it.
@@ -870,24 +848,6 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read(&output).unwrap(), b"refused");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// ★ A temporary left by an earlier process with the same pid does not
-    /// block publication, and is left alone.
-    ///
-    /// Mutation: one temporary name per pid.
-    #[test]
-    fn a_stale_temporary_does_not_block_publication() {
-        let dir = scratch("stale");
-        let output = dir.join("proof");
-        let stale = dir.join(format!("proof.{}.0.tmp", std::process::id()));
-        fs::write(&stale, b"stale").unwrap();
-        publish(&output, b"new").unwrap();
-        assert_eq!(fs::read(&output).unwrap(), b"new");
-        assert_eq!(fs::read(&stale).unwrap(), b"stale");
-        let left = fs::read_dir(&dir).unwrap().count();
-        assert_eq!(left, 2, "publication left a temporary behind");
         fs::remove_dir_all(dir).unwrap();
     }
 

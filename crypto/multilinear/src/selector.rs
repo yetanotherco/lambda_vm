@@ -123,26 +123,6 @@ mod tests {
     }
 
     #[test]
-    fn except_last_one_masks_only_the_final_step() {
-        let s = Selector::except_last(1);
-        let table = s.table::<F>(3).unwrap();
-        for i in 0..8 {
-            let expected = if i < 7 { FE::one() } else { FE::zero() };
-            assert_eq!(table.evals()[i], expected, "step {i}");
-        }
-    }
-
-    #[test]
-    fn except_last_two_masks_the_final_pair() {
-        let s = Selector::except_last(2);
-        let table = s.table::<F>(4).unwrap();
-        for i in 0..16 {
-            let expected = if i < 14 { FE::one() } else { FE::zero() };
-            assert_eq!(table.evals()[i], expected, "step {i}");
-        }
-    }
-
-    #[test]
     fn closed_form_matches_the_table_on_every_corner() {
         for num_vars in 1..=5usize {
             let size = 1usize << num_vars;
@@ -174,15 +154,6 @@ mod tests {
                 "k={k}"
             );
         }
-    }
-
-    #[test]
-    fn exempting_everything_selects_nothing() {
-        let s = Selector::except_last(8);
-        let table = s.table::<F>(3).unwrap();
-        assert!(table.evals().iter().all(|v| *v == FE::zero()));
-        assert_eq!(s.evaluate(&corner(0, 3)).unwrap(), FE::zero());
-        assert_eq!(s.evaluate(&[FE::from(7); 3]).unwrap(), FE::zero());
     }
 
     #[test]

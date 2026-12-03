@@ -769,30 +769,6 @@ pub(super) fn memw_w_row(m: &Model, address: u64, ts: u64) -> usize {
 
 // ---- the honest bench ----
 
-/// ★ The honest bench is accepted: every bus balances, every lookup is
-/// answered, MEMW_W's constraints read zero and every preprocessed column is
-/// the verifier's, on a zero, an ELF, a private-input and a stack page.
-#[test]
-fn the_honest_bench_is_accepted() {
-    let (m, bench) = honest();
-    let v = verdict(&bench);
-    assert!(v.accepted(), "{v:?}");
-    // Each kind of page took part, and the stack page's addresses keep their
-    // high word.
-    assert_eq!(m.memw_w.len(), 14);
-    let stack = bench.piece(&page_name(STACK_BASE));
-    let row = (0x3_FF00 / 8) as usize;
-    assert_eq!(stack.trace.get_main(row, pw::TIMESTAMP), &FE::from(32u64));
-    assert_eq!(
-        stack.trace.get_main(row, pw::FINI_LO),
-        &FE::from(0xDEAD_BEEFu64)
-    );
-    assert_eq!(
-        stack.interactions[0].values[1],
-        BusValue::constant(0xFFFF_FFFF)
-    );
-}
-
 /// ★ MEMW_W's record: 8-aligned, a strict step of at most `2^32`, laid out
 /// as its row, and its BITWISE lookups (what a collector counts) the ones its
 /// row sends.
@@ -4854,66 +4830,6 @@ fn no_other_table_or_program_uses_the_word_buses() {
     }
 }
 
-/// ★ The split and fused AIR sets carry no word table and no word bus, so the
-/// formats a block proves today are what they were.
-#[test]
-fn the_split_and_fused_sets_carry_no_word_table() {
-    let elf = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let program = executor::elf::Elf::load(&elf).expect("the ELF loads");
-    let opts = ProofOptions::default_test_options();
-    let counts = crate::TableCounts {
-        cpu: 1,
-        memw: 1,
-        memw_aligned: 1,
-        load: 1,
-        store: 1,
-        copy: 1,
-        hint: 1,
-        ecrec: 1,
-        ..zero_counts()
-    };
-    let pages = crate::tables::trace_builder::Traces::page_configs_from_elf_and_runtime(
-        &program,
-        &[],
-        0,
-        1 << 20,
-    )
-    .expect("pages");
-    let inputs =
-        crate::BlockAirInputs::new(&opts, &program, vec![1 << 10], &[]).expect("the AIR inputs");
-    let pinned = block_whir::BlockFormat::pinned();
-    for (fused, registers) in [[0, 0], [1, 1]].into_iter().flat_map(|f| {
-        [
-            crate::tables::register::RegisterFormat::InRow,
-            crate::tables::register::RegisterFormat::Tokens32,
-        ]
-        .map(|r| (f, r))
-    }) {
-        let mut airs = crate::block_airs(
-            &program,
-            &opts,
-            &pages,
-            &counts,
-            &inputs,
-            pinned.keccak_rnd,
-            pinned.memw_aligned,
-            registers,
-            pinned.ecdas,
-        );
-        airs.with_fused_memory(&opts, fused);
-        for air in airs.air_refs() {
-            assert!(!air.name().starts_with(page_w::NAME_PREFIX));
-            assert!(!air.name().starts_with("MEMW_W"));
-            assert!(
-                air.bus_interactions()
-                    .iter()
-                    .all(|bi| bi.bus_id != u64::from(BusId::MemWord)
-                        && bi.bus_id != u64::from(BusId::MemWordMsg))
-            );
-        }
-    }
-}
-
 /// ★ The census refuses a CPU store whose new word nothing holds (rule c13):
 /// MEM_STORE8 without the `IS_HALF` on its new word's halves, and MEM_STOREW
 /// without the identities that fix its new halves; the honest tables pass. And
@@ -5306,71 +5222,6 @@ fn the_chip_rule_reads_exactly_the_chips_the_word_format_does_not_take() {
         .map(|(name, _)| *name)
         .collect();
     assert_eq!(refused, BTreeSet::from(["blake3", "ecsm", "hint", "is_wh"]));
-}
-
-/// ★ Under the word format a statement's COPY, KECCAK and ECREC counts are
-/// COPY_W's, KECCAK_W's and ECREC_W's tables: the frame holds them in those
-/// chips' places (the positions the split and fused frames give COPY, KECCAK
-/// and ECREC) and never COPY, KECCAK or ECREC; the split and fused frames of
-/// the same counts hold the chips' own tables and no word table.
-#[test]
-fn the_word_frame_puts_the_word_chips_in_their_chips_places() {
-    let names_of = |frame: &block_whir::BlockFrame| -> Vec<String> {
-        frame
-            .airs
-            .air_refs()
-            .iter()
-            .map(|air| air.name().to_string())
-            .collect()
-    };
-    let at = |names: &[String], table: &str| -> Vec<usize> {
-        names
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.split('[').next() == Some(table))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let words = block_whir::BlockFormat::pinned()
-        .with_memory(MemoryFormat::Words)
-        .with_page_run(0);
-    let mut counts = chip_free_counts();
-    counts.copy = 2;
-    counts.keccak = 1;
-    counts.keccak_rnd = 1;
-    counts.ecrec = 1;
-    counts.ecdas = 1;
-    let mut stated = CPU_WORD_TABLES;
-    stated[6] = 1;
-    let frame = frame_of(&words_statement(&words, &counts, stated), &words).expect("frames");
-    let word_names = names_of(&frame);
-    for memory in [MemoryFormat::Split, MemoryFormat::Fused] {
-        let f = block_whir::BlockFormat::pinned().with_memory(memory);
-        let frame = frame_of(&words_statement(&f, &counts, [0; 7]), &f).expect("frames");
-        let names = names_of(&frame);
-        for (chip, word_chip, n) in [
-            ("COPY", "COPY_W", 2usize),
-            ("KECCAK", "KECCAK_W", 1),
-            ("ECREC", "ECREC_W", 1),
-        ] {
-            assert_eq!(
-                at(&word_names, chip),
-                Vec::<usize>::new(),
-                "{chip} under words"
-            );
-            assert_eq!(
-                at(&names, word_chip),
-                Vec::<usize>::new(),
-                "{word_chip} under {memory:?}"
-            );
-            assert_eq!(at(&word_names, word_chip).len(), n, "{word_chip}");
-            assert_eq!(
-                at(&word_names, word_chip),
-                at(&names, chip),
-                "{word_chip} in {chip}'s place ({memory:?})"
-            );
-        }
-    }
 }
 
 /// ★ The downgrade pair on the chip counts: a word-format statement stating

@@ -102,8 +102,6 @@ pub mod hint_tests;
 #[cfg(feature = "parallel")]
 pub mod host_hoist_block_tests;
 #[cfg(test)]
-pub mod ir_stats_dump;
-#[cfg(test)]
 pub mod is_wh_tests;
 #[cfg(test)]
 pub mod keccak_rnd_tests;
@@ -192,8 +190,6 @@ pub mod statement_alignment_tests;
 pub mod statement_tests;
 #[cfg(test)]
 pub mod store_tests;
-#[cfg(test)]
-pub mod templates_tests;
 #[cfg(test)]
 pub mod test_rng;
 #[cfg(test)]

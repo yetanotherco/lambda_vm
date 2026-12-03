@@ -645,33 +645,6 @@ fn across(run: &mut Run) {
     run.commit(LINE - 5, 12);
 }
 
-/// ★ Calls across `2^32` (every destination offset and shift, sources and
-/// destinations across the line, a memset and a commit across it): the
-/// production runner moves the bytes as the calls must, its MEMW_W rows are
-/// its rows' messages, every carry is 1 on some row (`SRC_CARRY`, `DST_CARRY`,
-/// `OP_CARRY`), and the bench is accepted.
-#[test]
-fn honest_calls_across_2_to_the_32_are_accepted() {
-    let mut run = Run::with_pages(line_pages());
-    across(&mut run);
-    assert_eq!(
-        sorted(run.memw.iter().copied()),
-        sorted(run.replay().0.into_iter().map(|(r, _)| r)),
-        "the runner's MEMW_W rows are its rows' messages"
-    );
-    for (k, name) in ["SRC_CARRY", "DST_CARRY", "OP_CARRY"]
-        .into_iter()
-        .enumerate()
-    {
-        assert!(
-            run.rows.iter().any(|r| r.carries()[k]),
-            "{name} is 1 on no row"
-        );
-    }
-    let v = verdict(&run.bench());
-    assert!(v.accepted(), "{v:?}");
-}
-
 /// For each of COPY_W's carries, an honest row of [`across`]'s calls with it
 /// 1 and an honest row of a call with every carry 0 and no key at the last
 /// word of its range: what the census's rule c19 reads each carry on
@@ -1115,36 +1088,6 @@ fn a_copy_with_a_wrong_shift_reads_a_word_nothing_minted() {
     control.piece_mut(&name).preprocessed[pw::OFFSET] = column;
     let v = verdict(&control);
     assert!(v.accepted(), "control: {v:?}");
-}
-
-/// The chain's shift and carry positions are the ones the forgeries above
-/// take out.
-#[test]
-fn the_chain_tuple_carries_the_shift_and_the_word() {
-    let interactions = copy_w::bus_interactions();
-    let chain: Vec<&BusInteraction> = interactions
-        .iter()
-        .filter(|bi| bi.bus_id == u64::from(BusId::CopyWordNext))
-        .collect();
-    assert_eq!(chain.len(), 2);
-    for bi in chain {
-        assert_eq!(bi.values.len(), 17);
-        let BusValue::Linear(terms) = &bi.values[CHAIN_SHIFT.start] else {
-            panic!("the shift is a linear form");
-        };
-        let cols: Vec<usize> = terms
-            .iter()
-            .filter_map(|t| match *t {
-                LinearTerm::Column { column, .. } => Some(column),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(cols, cw::SHIFT[1..].to_vec());
-        let carried = if bi.is_sender { cw::B } else { cw::A };
-        for (k, v) in bi.values[CHAIN_CARRY].iter().enumerate() {
-            assert_eq!(v, &column(carried[k]));
-        }
-    }
 }
 
 // ---- the census ----

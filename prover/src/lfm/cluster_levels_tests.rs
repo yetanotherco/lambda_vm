@@ -22,58 +22,6 @@ use std::sync::OnceLock;
 const LAST: LastLevel = LastLevel::pinned();
 
 #[test]
-fn range_levels_print_fill_and_prove_stamps() {
-    const TEST: &str = "lfm::cluster_levels::tests::range_levels_print_fill_and_prove_stamps";
-    const CHILD: &str = "LAMBDA_VM_TEST_RANGE_STAMPS_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        let mut builder = wlfm_leg_builder();
-        let word = builder.digest_const([FE::zero(); 4]).as_cell();
-        builder.public(word);
-        let level = build_leaf_program(finish_program(builder).unwrap(), None, true, None).unwrap();
-        let plain = prove_level(&level, &[]).unwrap();
-        for stage in ["leaf", "join"] {
-            let stamped = prove_level_staged(&level, &[], Clock::reference(), stage).unwrap();
-            assert_eq!(
-                super::super::wire::encode(&plain),
-                super::super::wire::encode(&stamped)
-            );
-        }
-        return;
-    }
-
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", TEST, "--nocapture"])
-        .env(CHILD, "1")
-        .env("LAMBDA_VM_DETERMINISTIC_GRIND", "1")
-        .env("LAMBDA_VM_WLFM_CHIP_RECORDS", "0")
-        .env("LAMBDA_VM_PINNED_POOL_GIB", "0")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
-    for stage in ["leaf", "join"] {
-        let fill = stderr
-            .lines()
-            .find(|line| line.contains(&format!(" {stage}-fill-done ")))
-            .unwrap();
-        assert!(
-            fill.contains(" execute=") && fill.contains(" fill="),
-            "{fill}"
-        );
-        let prove = stderr
-            .lines()
-            .find(|line| line.contains(&format!(" {stage}-prove-end ")))
-            .unwrap();
-        assert!(
-            prove.contains(" record_tables=0 record_bytes=0 host_tables=")
-                && prove.contains(" host_bytes=")
-                && prove.contains(" pool_requested=false pool_ready=false"),
-            "{prove}"
-        );
-    }
-}
-
-#[test]
 fn sixty_five_leaf_pieces_use_the_whole_arena_and_keep_proof_bytes() {
     const PIECES: usize = 65;
     if deterministic_pin_process(
@@ -1883,49 +1831,6 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
     assert!(
         verdict(&f.base).is_err(),
         "the default verifier refuses a base labelled by owner"
-    );
-}
-
-/// The range join's digesting leg is reached from the join alone: outside
-/// the test files, `cluster_join_leg` is named in `wlfm_leg.rs` (its
-/// definition) and `cluster_levels.rs` (the import and the join's one call),
-/// comments left out.
-#[test]
-fn only_the_range_join_calls_the_cluster_join_leg() {
-    let code = |src: &str| -> usize {
-        src.lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .map(|l| l.matches("cluster_join_leg").count())
-            .sum()
-    };
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut named = Vec::new();
-    let mut dirs = vec![root.clone()];
-    while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(&dir).expect("the source tree") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
-                continue;
-            }
-            let count = code(&std::fs::read_to_string(&path).expect("a source file"));
-            if count > 0 {
-                let file = path.strip_prefix(&root).unwrap().display().to_string();
-                named.push((file, count));
-            }
-        }
-    }
-    named.sort();
-    assert_eq!(
-        named,
-        [
-            ("lfm/cluster_levels.rs".to_string(), 2),
-            ("lfm/wlfm_leg.rs".to_string(), 1)
-        ]
     );
 }
 

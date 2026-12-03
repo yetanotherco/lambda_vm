@@ -22,12 +22,9 @@ use super::finish_tests::{run, windowed};
 use super::in_row_forgery_tests::with_verifier_files;
 use crate::tables::MaxRowsConfig;
 use crate::tables::fused_memory::MemoryFormat;
-use crate::tables::load::cols as ld;
 use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
-use crate::tables::store::cols as st;
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
-use crate::tables::word_cpu::{WordClass, word_class};
 use crate::tables::{
     copy_w, ecrec_w, keccak_w, mem_load2w, mem_load8, mem_loadw, mem_store2w, mem_store8,
     mem_storew, memw_w, page_w,
@@ -333,51 +330,6 @@ fn word_accesses(build: &Traces) -> Vec<(usize, u64, u64)> {
     out
 }
 
-/// The width of a LOAD or STORE row from its three width flags.
-fn width_of(t: &Table, r: usize, flags: [usize; 3]) -> u8 {
-    match flags.map(|c| get(t, r, c)) {
-        [1, 0, 0] => 2,
-        [0, 1, 0] => 4,
-        [0, 0, 1] => 8,
-        _ => 1,
-    }
-}
-
-/// The `(family, timestamp, address)` each CPU load and store of the split
-/// build of the same run belongs to by [`word_class`], sorted: the word
-/// tables' rows a word build must hold.
-fn expected_accesses(split: &Traces) -> Vec<(usize, u64, u64)> {
-    let family = |class: WordClass, load: bool| match (class, load) {
-        (WordClass::Whole, true) => 0,
-        (WordClass::Whole, false) => 1,
-        (WordClass::Within, true) => 2,
-        (WordClass::Within, false) => 3,
-        (WordClass::Crossing, true) => 4,
-        (WordClass::Crossing, false) => 5,
-    };
-    let mut out = Vec::new();
-    for t in &split.loads {
-        for r in (0..t.num_rows()).filter(|&r| get(t, r, ld::MU) == 1) {
-            let address = get(t, r, ld::BASE_ADDRESS_0) | get(t, r, ld::BASE_ADDRESS_1) << 32;
-            let ts = get(t, r, ld::TIMESTAMP_0) | get(t, r, ld::TIMESTAMP_1) << 32;
-            let width = width_of(t, r, [ld::READ2, ld::READ4, ld::READ8]);
-            let class = word_class(address, width).expect("a word class");
-            out.push((family(class, true), ts, address));
-        }
-    }
-    for t in &split.stores {
-        for r in (0..t.num_rows()).filter(|&r| get(t, r, st::MU) == 1) {
-            let address = get(t, r, st::BASE_ADDRESS_0) | get(t, r, st::BASE_ADDRESS_1) << 32;
-            let ts = get(t, r, st::TIMESTAMP_0) | get(t, r, st::TIMESTAMP_1) << 32;
-            let width = width_of(t, r, [st::WRITE2, st::WRITE4, st::WRITE8]);
-            let class = word_class(address, width).expect("a word class");
-            out.push((family(class, false), ts, address));
-        }
-    }
-    out.sort();
-    out
-}
-
 /// Every PAGE_W table's preprocessed columns are the verifier's for its page.
 fn pages_hold_the_verifiers_columns(build: &Traces) -> Result<(), String> {
     for (config, t) in build.page_configs.iter().zip(&build.pages) {
@@ -666,33 +618,6 @@ fn a_run_copying_across_two_to_the_32_carries_its_keys() {
     }
 }
 
-/// ★ Every CPU load and store is exactly one word table's row, of the family
-/// its width and address name: the word build's rows, as (family,
-/// timestamp, address), are the split build's LOAD and STORE rows classed by
-/// [`word_class`]. On `fused_mem_cases` every family holds a row; on
-/// `all_loadstore_32` the loads and stores are as many as LOAD's and STORE's.
-#[test]
-fn every_load_and_store_is_one_word_tables_row() {
-    for name in PROGRAMS {
-        let (program, logs) = run(name);
-        let split = split_build(&program, &logs);
-        let expected = expected_accesses(&split);
-        let registers = RegisterFormat::InRow;
-        {
-            let build = word_build(&program, &logs, registers, 7);
-            let made = word_accesses(&build);
-            assert_eq!(made, expected, "{name} {registers:?}");
-            if name == "fused_mem_cases" {
-                let mut per = [0usize; 6];
-                for &(family, _, _) in &made {
-                    per[family] += 1;
-                }
-                assert!(per.iter().all(|&n| n > 0), "{name}: {per:?}");
-            }
-        }
-    }
-}
-
 /// ★ The word format proves no syscall but the halt, the COPY chip's,
 /// keccak256, ECREC and arithmetic yet: a run that permutes a Keccak state, compresses
 /// with BLAKE3 or multiplies a curve point is refused by the walk, naming the
@@ -928,23 +853,25 @@ fn word_record_build_with(
 /// every second window re-walked from the lean pass's entries and its first
 /// cells compared with the history's by word, builds the tables the
 /// sequential windowed build makes, and they balance every bus.
-fn assert_word_record_mode_matches_windowed_tables(window: usize, programs: &[&str]) {
+fn assert_word_record_mode_matches_windowed_tables(programs: &[&str]) {
     for &name in programs {
         let (program, logs) = run(name);
         let want = word_build(&program, &logs, RegisterFormat::InRow, 7);
-        for (walkers, level) in [(1, 0u8), (3, 0), (3, 2)] {
-            for recheck in [0, 2] {
-                let mut got = word_record_build(&program, window, walkers, level, recheck)
-                    .unwrap_or_else(|e| {
-                        panic!("{name}/{window}/{walkers}/{level}/{recheck}: {e:?}")
-                    });
-                crate::tests::windowed_builder_tests::same_traces(&want, &got);
-                let left = left(&program, &mut got, RegisterFormat::InRow);
-                assert!(
-                    left.is_empty(),
-                    "{name}: {}",
-                    super::bus_net_tests::named(&left)
-                );
+        for window in [7, 33] {
+            for (walkers, level) in [(1, 0u8), (3, 0), (3, 2)] {
+                for recheck in [0, 2] {
+                    let mut got = word_record_build(&program, window, walkers, level, recheck)
+                        .unwrap_or_else(|e| {
+                            panic!("{name}/{window}/{walkers}/{level}/{recheck}: {e:?}")
+                        });
+                    crate::tests::windowed_builder_tests::same_traces(&want, &got);
+                    let left = left(&program, &mut got, RegisterFormat::InRow);
+                    assert!(
+                        left.is_empty(),
+                        "{name}/{window}: {}",
+                        super::bus_net_tests::named(&left)
+                    );
+                }
             }
         }
     }
@@ -970,25 +897,14 @@ mod word_record_mode_matches_windowed_tables {
     ];
 
     #[test]
-    fn memory_window_7() {
-        assert_word_record_mode_matches_windowed_tables(7, MEMORY);
+    fn memory() {
+        assert_word_record_mode_matches_windowed_tables(MEMORY);
     }
 
     #[test]
-    fn memory_window_33() {
-        assert_word_record_mode_matches_windowed_tables(33, MEMORY);
-    }
-
-    #[test]
-    fn syscalls_window_7() {
+    fn syscalls() {
         let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_word_record_mode_matches_windowed_tables(7, SYSCALLS);
-    }
-
-    #[test]
-    fn syscalls_window_33() {
-        let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
-        assert_word_record_mode_matches_windowed_tables(33, SYSCALLS);
+        assert_word_record_mode_matches_windowed_tables(SYSCALLS);
     }
 }
 

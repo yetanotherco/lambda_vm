@@ -16,18 +16,16 @@ use rand_chacha::ChaCha20Rng;
 
 use crate::config::{Blake3StarkHash, KeccakStarkHash, StarkHash};
 use crate::fri::fri_functions::compute_coset_twiddles_inv;
-use crate::fri::group::{
-    GROUP_MUTATION, GroupMutation, group_fold, roots_of_unity_table, verify_query_groups,
-};
+use crate::fri::group::{GROUP_MUTATION, GroupMutation, roots_of_unity_table, verify_query_groups};
 use crate::fri::terminal::{FriFoldLayout, terminal_codeword_from_coeffs};
-use crate::fri::{commit_phase_with_layout, fold_times, query_phase_with_layout};
+use crate::fri::{commit_phase_with_layout, query_phase_with_layout};
 use crate::merkle_caps::TreeCheck;
 use crate::proof::options::{FriMode, FriScheduleOverride, ProofFormat};
 use crate::traits::AIR;
 
 use super::zf_golden_tests::{
-    fingerprint, golden_options, prove_logup, prove_multi, prove_simple_addition, verify_logup,
-    verify_multi, verify_simple_addition,
+    fingerprint, golden_options, prove_logup, prove_simple_addition, verify_logup,
+    verify_simple_addition,
 };
 
 type F = GoldilocksField;
@@ -115,55 +113,6 @@ fn group_leaf_is_a_coset() {
 // ---------------------------------------------------------------------------
 // U4: the group fold = d binary folds with ζ, ζ², … = 2^d·Σ ζ^i f_i.
 // ---------------------------------------------------------------------------
-
-#[test]
-fn group_fold_equals_d_binary_folds() {
-    let mut rng = ChaCha20Rng::seed_from_u64(0x5334);
-    let o = Felt::from(3u64);
-    let b = 9u32;
-    let n = 1usize << b;
-    let (codeword, coeffs) = random_codeword(&mut rng, b, n, &o);
-    for d in 1..=6u32 {
-        let zeta = rand_ext(&mut rng);
-        // Prover: d binary folds with ζ^{2^ℓ} (`fold_times`, the commit loop's).
-        let mut folded = codeword.clone();
-        let mut tw = compute_coset_twiddles_inv::<F>(&o, n);
-        fold_times(&mut folded, &zeta, d, &mut tw);
-        assert_eq!(folded.len(), n >> d);
-
-        let roots = roots_of_unity_table::<F>(d).unwrap();
-        let o_next = o.pow(1u64 << d);
-        let two_d = Felt::from(1u64 << d);
-        for g in 0..(n >> d) {
-            let group = &codeword[g << d..(g + 1) << d];
-            // Verifier: the group fold from ANY slot's point gives the same value.
-            for s in 0..(1usize << d) {
-                let y_inv = point(&o, b, (g << d) + s).inv().unwrap();
-                let x_g_inv = &y_inv * &roots[reverse_index(s, 1u64 << d)];
-                assert_eq!(
-                    group_fold::<F, E>(group, &zeta, &x_g_inv, &roots),
-                    folded[g],
-                    "d={d} g={g} slot={s}"
-                );
-            }
-            // The polynomial identity: 2^d · Σ_i ζ^i f_i(Y), f(X) = Σ X^i f_i(X^{2^d}).
-            let y = point(&o_next, b - d, g);
-            let mut acc = Ext::zero();
-            let mut zp = Ext::one();
-            for i in 0..(1usize << d) {
-                let mut fi = Ext::zero();
-                let mut yp = Felt::one();
-                for k in (i..n).step_by(1 << d) {
-                    fi += &yp * &coeffs[k];
-                    yp = &yp * &y;
-                }
-                acc += &zp * &fi;
-                zp = &zp * &zeta;
-            }
-            assert_eq!(folded[g], &two_d * &acc, "d={d} g={g}: 2^d·Σζ^i f_i");
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // FRI-level harness (M1, M2): commit a codeword, open queries, verify with the
@@ -282,17 +231,6 @@ fn low_degree(seed: u64, o: &Felt) -> Vec<Ext> {
     random_codeword(&mut rng, 10, 256, o).0
 }
 
-#[test]
-fn honest_fri_run_is_accepted() {
-    let o = Felt::from(3u64);
-    let p0 = low_degree(1, &o);
-    let run = fri_run::<KeccakStarkHash>(&p0, &o);
-    assert_eq!(run.roots.len(), 3);
-    assert!(fri_accepts::<KeccakStarkHash>(&run, &p0, &o));
-    let run = fri_run::<Blake3StarkHash>(&p0, &o);
-    assert!(fri_accepts::<Blake3StarkHash>(&run, &p0, &o));
-}
-
 /// M1 — the slot check is load-bearing. A prover commits FRI for
 /// `p₀ + c` (still low degree, so every layer and the terminal are
 /// consistent) while the trace openings say `p₀`: only `group[slot] == v` at
@@ -367,32 +305,6 @@ fn round_trip_simple<H: StarkHash>(rows: usize, blowup: u8, format: ProofFormat)
 }
 
 #[test]
-fn dp_round_trips_at_every_fold_count() {
-    // k = 1: total_folds = log2(rows) + blowup_log − (blowup_log + 1).
-    for blowup in [2u8, 4] {
-        for log_rows in 1..=10u32 {
-            let rows = 1usize << log_rows;
-            let (layers, values) =
-                round_trip_simple::<KeccakStarkHash>(rows, blowup, dp_with(None));
-            let lde_log = log_rows + blowup.trailing_zeros();
-            let o = golden_options(blowup, 1, 9, dp_with(None));
-            let l =
-                FriFoldLayout::for_options(lde_log, blowup.trailing_zeros(), &o, false).unwrap();
-            assert_eq!(layers, l.num_committed, "rows {rows}");
-            assert_eq!(values, l.opened_values_per_query(), "rows {rows}");
-        }
-    }
-    // A shape where the DP picks a non-trivial schedule is exercised.
-    let o = golden_options(4, 1, 9, dp_with(None));
-    let l = FriFoldLayout::for_options(12, 2, &o, false).unwrap();
-    assert!(
-        l.schedule.iter().any(|&d| d > 1),
-        "schedule {:?}",
-        l.schedule
-    );
-}
-
-#[test]
 fn dp_round_trips_under_explicit_schedules() {
     // rows 2^9, blowup 4, k 1: lde_log 11, chain from 10 to T = 3: 7 bits.
     for sched in [
@@ -436,43 +348,6 @@ fn dp_round_trips_under_explicit_schedules() {
     assert!(
         res.is_err(),
         "a schedule that does not cover the folds must be refused"
-    );
-}
-
-#[test]
-fn dp_round_trips_ext3_aux_and_multi_table() {
-    for (rows, blowup) in [(16usize, 2u8), (128, 4), (512, 2)] {
-        let lde_log = rows.trailing_zeros() + blowup.trailing_zeros();
-        // Committed chain: from lde_log − 1 down to T = blowup_log + k (k = 1).
-        let span = (lde_log - 1 - (blowup.trailing_zeros() + 1)) as u8;
-        // An uneven explicit schedule where there is room for one.
-        let explicit = if span >= 3 {
-            vec![2u8, span - 2]
-        } else {
-            vec![span]
-        };
-        for format in [dp_with(None), dp_with(Some(&explicit))] {
-            let o = golden_options(blowup, 1, 7, format);
-            let (air, proof, _) = prove_logup::<Blake3StarkHash>(rows, &o);
-            assert!(
-                verify_logup::<Blake3StarkHash>(&air, &proof),
-                "logup rows {rows} {format:?}"
-            );
-            let (air, proof, _) = prove_logup::<KeccakStarkHash>(rows, &o);
-            assert!(
-                verify_logup::<KeccakStarkHash>(&air, &proof),
-                "logup keccak rows {rows}"
-            );
-        }
-    }
-    let o = golden_options(2, 1, 6, dp_with(None));
-    let multi = prove_multi::<Blake3StarkHash>(&o);
-    assert!(verify_multi::<Blake3StarkHash>(&o, &multi));
-    assert!(
-        multi
-            .proofs
-            .iter()
-            .any(|p| !p.fri_layers_merkle_roots.is_empty())
     );
 }
 

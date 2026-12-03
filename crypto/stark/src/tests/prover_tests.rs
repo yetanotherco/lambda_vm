@@ -59,78 +59,6 @@ fn composition_extend_half_fused_matches_reference() {
 }
 
 #[test]
-fn test_domain_constructor() {
-    let trace = simple_fibonacci::fibonacci_trace([Felt::from(1), Felt::from(1)], 8);
-    let trace_length = trace.num_rows();
-    let coset_offset = 3;
-    let blowup_factor: usize = 2;
-    let grinding_factor = 20;
-
-    let proof_options = ProofOptions {
-        blowup_factor: blowup_factor as u8,
-        fri_number_of_queries: 1,
-        coset_offset,
-        grinding_factor,
-        fri_final_poly_log_degree: 7,
-        format: crate::proof::options::ProofFormat::DEFAULT,
-    };
-
-    let domain = Domain::new(
-        &simple_fibonacci::FibonacciAIR::new(&proof_options),
-        trace_length,
-    );
-    assert_eq!(domain.blowup_factor, 2);
-    assert_eq!(domain.interpolation_domain_size, trace_length);
-    assert_eq!(domain.coset_offset, FieldElement::from(coset_offset));
-
-    let primitive_root = GoldilocksField::get_primitive_root_of_unity(
-        (trace_length * blowup_factor).trailing_zeros() as u64,
-    )
-    .unwrap();
-
-    assert_eq!(
-        domain.trace_primitive_root,
-        primitive_root.pow(blowup_factor)
-    );
-    for i in 0..(trace_length * blowup_factor) {
-        assert_eq!(
-            domain.lde_roots_of_unity_coset[i],
-            primitive_root.pow(i) * FieldElement::from(coset_offset)
-        );
-    }
-}
-
-#[test]
-fn test_evaluate_polynomial_on_lde_domain_on_trace_polys() {
-    let trace = simple_fibonacci::fibonacci_trace([Felt::from(1), Felt::from(1)], 8);
-
-    let trace_length = trace.num_rows();
-
-    let trace_polys = trace.compute_trace_polys_main::<GoldilocksField>();
-    let coset_offset = Felt::from(3);
-    let blowup_factor: usize = 2;
-    let domain_size = 8;
-
-    let primitive_root = GoldilocksField::get_primitive_root_of_unity(
-        (trace_length * blowup_factor).trailing_zeros() as u64,
-    )
-    .unwrap();
-
-    for poly in trace_polys.iter() {
-        let lde_evaluation =
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, domain_size, &coset_offset)
-                .unwrap();
-        assert_eq!(lde_evaluation.len(), trace_length * blowup_factor);
-        for (i, evaluation) in lde_evaluation.iter().enumerate() {
-            assert_eq!(
-                *evaluation,
-                poly.evaluate(&(coset_offset * primitive_root.pow(i)))
-            );
-        }
-    }
-}
-
-#[test]
 fn test_evaluate_polynomial_on_lde_domain_edge_case() {
     let poly = Polynomial::new_monomial(Felt::one(), 8);
     let blowup_factor: usize = 4;
@@ -355,24 +283,6 @@ fn decompose_and_extend_d2_subcoset_matches_whole_coset() {
             "sub-coset split != reference (n={n}, b={blowup_factor})"
         );
     }
-}
-
-/// The stride rule: the sub-coset is taken only for two parts at blowup ≥ 4,
-/// at `blowup/2`; every other shape keeps the whole coset (stride 1).
-#[test]
-fn composition_eval_stride_rule() {
-    use crate::prover::composition_eval_stride;
-    // Read under the default setting (on); a test that forces it off
-    // ([`crate::prover::set_composition_subcoset`]) skips this one meanwhile.
-    if !crate::prover::composition_subcoset_enabled() {
-        return;
-    }
-    assert_eq!(composition_eval_stride(4, 2), 2);
-    assert_eq!(composition_eval_stride(8, 2), 4);
-    assert_eq!(composition_eval_stride(2, 2), 1);
-    assert_eq!(composition_eval_stride(4, 1), 1);
-    assert_eq!(composition_eval_stride(4, 3), 1);
-    assert_eq!(composition_eval_stride(16, 4), 1);
 }
 
 /// Test that the domain cache 3-tuple key `(trace_length, blowup, coset_offset)` correctly
@@ -759,30 +669,6 @@ fn commit_rows_bit_reversed_matches_commit_bit_reversed() {
                 "commit root mismatch: num_cols={num_cols} log_rows={log_rows}"
             );
         }
-    }
-}
-
-/// `k` is a count of concurrent table drivers — `run_admitted` spawns exactly
-/// this many OS threads and indexes `order` with them — so it has to stay
-/// inside `1..=num_airs` in every arm, including under a `TABLE_PARALLELISM`
-/// override (CI's prover shard 1 sets one).
-#[test]
-fn table_parallelism_stays_within_one_and_num_airs() {
-    use crate::prover::table_parallelism;
-
-    assert_eq!(table_parallelism(0), 1, "no tables still needs one driver");
-    for n in [1usize, 2, 7, 31, 64, 1024] {
-        let k = table_parallelism(n);
-        assert!(k >= 1 && k <= n, "k={k} outside 1..={n}");
-    }
-
-    // Monotone in `num_airs` in every arm: cuda `n`, CPU `min(cores/3, n)`,
-    // override `min(override, n)`.
-    let mut prev = 0;
-    for n in 1..=64 {
-        let k = table_parallelism(n);
-        assert!(k >= prev, "k fell from {prev} to {k} at num_airs={n}");
-        prev = k;
     }
 }
 

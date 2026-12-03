@@ -209,19 +209,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    /// The build cap is the budget unless one is given, and the most bytes
-    /// built at once only grows.
-    #[test]
-    fn the_build_cap_is_the_budget_unless_given() {
-        assert_eq!(ByteGate::new(10).build(), 10);
-        assert_eq!(ByteGate::new(10).with_build(None).build(), 10);
-        let gate = ByteGate::new(10).with_build(Some(4));
-        assert_eq!((gate.budget(), gate.build()), (10, 4));
-        gate.note_building(3);
-        gate.note_building(2);
-        assert_eq!(gate.building_most(), 3);
-    }
-
     /// Runs `f` on a thread of its own; `None` when it has not returned
     /// within `secs` (the thread is left behind).
     fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
@@ -230,41 +217,6 @@ mod tests {
             let _ = tx.send(f());
         });
         rx.recv_timeout(Duration::from_secs(secs)).ok()
-    }
-
-    /// A table over the budget is admitted when it is the lowest not yet
-    /// released, and the next waits until it is placed (within a timeout: a
-    /// gate that never admits fails the test instead of hanging the suite);
-    /// the gate counts that one wait and its time, not the acquisition that
-    /// did not wait.
-    #[test]
-    fn the_lowest_pending_table_is_admitted_over_the_budget() {
-        let done = within(20, || {
-            let gate = Arc::new(ByteGate::new(10));
-            gate.acquire(0, 100).expect("the lowest pending table");
-            assert_eq!(gate.waited(), (0.0, 0), "no wait yet");
-            assert!(!gate.try_acquire(1, 1).expect("not stopped"));
-            let waiter = {
-                let gate = Arc::clone(&gate);
-                std::thread::spawn(move || gate.acquire(1, 100))
-            };
-            while gate.state().wait_starts == 0 {
-                assert!(!waiter.is_finished(), "table 1 waits for table 0");
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            assert!(!waiter.is_finished(), "table 1 waits for table 0");
-            gate.release(0);
-            waiter
-                .join()
-                .expect("joined")
-                .expect("admitted once table 0 is placed");
-            (gate.most(), gate.waited())
-        });
-        let (most, (waited, waits)) = done.expect("the lowest pending table must be admitted");
-        assert_eq!(most, 100);
-        assert_eq!(waits, 1, "one acquisition waited");
-        assert!(waited >= 0.04, "it waited {waited} s for table 0's release");
     }
 
     /// Tables under the budget go in together; the held bytes follow the

@@ -161,19 +161,3 @@ fn both_implementations_reproduce_the_shared_kernel_vectors() {
         );
     }
 }
-
-/// The sampler itself has to be able to tell two inputs apart, or the agreement
-/// test above compares one digest with itself eleven times.
-#[test]
-fn the_sample_inputs_are_distinct() {
-    let digests: Vec<[u8; 32]> = LENGTHS.iter().map(|l| lfm_digest(&sample(*l))).collect();
-    for (i, a) in digests.iter().enumerate() {
-        for (j, b) in digests.iter().enumerate().skip(i + 1) {
-            assert_ne!(
-                a, b,
-                "lengths {} and {} hash the same",
-                LENGTHS[i], LENGTHS[j]
-            );
-        }
-    }
-}

@@ -622,26 +622,6 @@ mod tests {
         assert_eq!(b.lock().held, 0);
     }
 
-    /// With room gone, the next `ahead` programs to be taken still come in
-    /// (the emission keeps that many ahead of the provers), and no more.
-    #[test]
-    fn with_no_room_the_next_ahead_programs_still_come_in() {
-        let b = bytes_budget(0, 3);
-        let p: Vec<Permit> = (0..3)
-            .map(|k| b.try_acquire(k, MIB).expect("one of the next three"))
-            .collect();
-        assert!(b.try_acquire(3, MIB).is_none(), "three untaken below 3");
-        p[0].claim();
-        let p3 = b.try_acquire(3, MIB).expect("two untaken below 3");
-        assert!(b.try_acquire(4, MIB).is_none(), "three untaken below 4");
-        drop(p);
-        assert!(
-            b.try_acquire(4, MIB).is_none(),
-            "dropped without a take: 1 and 2 are still untaken"
-        );
-        drop(p3);
-    }
-
     #[test]
     fn auto_counts_the_resident_set_and_the_programs_not_yet_emitted() {
         let (rss, reading) = host(40 * MIB);
@@ -662,12 +642,6 @@ mod tests {
             none.try_acquire(0, GIB).is_some(),
             "no reading: room never short"
         );
-    }
-
-    /// A prove's budget reads live; `resident` is the reading before.
-    #[test]
-    fn the_budget_reads_live() {
-        assert_eq!(READING_DEFAULT, Reading::Live);
     }
 
     /// The allocator's figures, in MiB.

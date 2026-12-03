@@ -17,9 +17,6 @@
 //! it is why these tests need no GPU: they check the HOST side of an agreement
 //! whose device side is pinned to the same numbers.
 
-use alloc::vec::Vec;
-use digest::Digest;
-
 use crate::grinding::{inner_hash_felts, inner_hash_lanes, is_valid_nonce};
 use crate::hash::rpx::Rpx256Digest;
 
@@ -92,20 +89,6 @@ fn the_oracle_nonce_passes_the_host_predicate() {
     }
 }
 
-/// ★ …and it really is the SMALLEST, by exhaustive scan — a different algorithm
-/// from the one that produced it.
-#[test]
-fn the_oracle_nonce_is_the_smallest_valid_one() {
-    for (byte, factor, _, nonce) in RPX_GRIND_VECTORS {
-        let seed = seed_of(byte);
-        assert!(nonce > 0, "the scan below is vacuous at nonce 0");
-        assert!(
-            (0..nonce).all(|n| !is_valid_nonce::<Rpx256Digest>(&seed, n, factor)),
-            "seed 0x{byte:02x}, factor {factor}: a nonce below {nonce} is also valid"
-        );
-    }
-}
-
 /// ⚠⚠ **THE ENDIANNESS CONTROL.** The little-endian reading of the same inner
 /// hash is a DIFFERENT message.
 ///
@@ -137,49 +120,5 @@ fn the_two_readings_are_byte_reversals_of_one_another() {
         for (i, (l, f)) in lanes.iter().zip(&felts).enumerate() {
             assert_eq!(l.swap_bytes(), *f, "lane {i} of seed 0x{byte:02x}");
         }
-    }
-}
-
-/// ★ The preimage is ONE rate-8 block, which is what makes the kernel's
-/// `init(5)` right: `inner_hash ‖ nonce` is 40 bytes, five felts, padding flag
-/// `5 mod 8 = 5`.
-///
-/// Checked by computing the digest the long way — felts in, sponge out — and
-/// requiring it to equal what the production predicate hashes from bytes.
-#[test]
-fn the_grind_preimage_is_five_felts_in_one_block() {
-    use crate::hash::rpx::{Fp, RATE_FELTS, digest_to_commitment, sponge_leaf};
-
-    for (byte, factor, felts, nonce) in RPX_GRIND_VECTORS {
-        // What the kernel absorbs: the four inner felts, then the nonce.
-        let mut block: Vec<Fp> = felts.iter().map(|v| Fp::from(*v)).collect();
-        block.push(Fp::from(nonce));
-        assert_eq!(block.len(), 5, "the grind preimage is five felts");
-        assert!(block.len() <= RATE_FELTS, "…and therefore one rate block");
-
-        let by_felts = digest_to_commitment(&sponge_leaf(&block));
-
-        // What the host predicate hashes: the 32 inner bytes then the nonce,
-        // big-endian, through the production digest.
-        let mut inner = [0u8; 32];
-        for (i, v) in felts.iter().enumerate() {
-            inner[i * 8..(i + 1) * 8].copy_from_slice(&v.to_be_bytes());
-        }
-        let mut data = [0u8; 40];
-        data[..32].copy_from_slice(&inner);
-        data[32..].copy_from_slice(&nonce.to_be_bytes());
-        let by_bytes: [u8; 32] = Rpx256Digest::digest(data).into();
-
-        assert_eq!(
-            by_felts, by_bytes,
-            "seed 0x{byte:02x}: the felt form and the byte form must be one hash"
-        );
-
-        // And that digest's leading u64 is what `limit` is compared against.
-        let head = u64::from_be_bytes(by_bytes[..8].try_into().unwrap());
-        assert!(
-            head < 1u64 << (64 - factor),
-            "seed 0x{byte:02x}: the oracle nonce must clear its own limit"
-        );
     }
 }

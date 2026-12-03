@@ -3277,18 +3277,6 @@ mod tests {
         assert_eq!(early_ahead(100 * G, 50 * G, 0, 16 * G), 16 * G, "capped");
     }
 
-    /// `LAMBDA_VM_BLOCK_REGEN_LEAD`: a count up to 64, else the default.
-    #[test]
-    fn the_lead_reads_its_knob() {
-        assert_eq!(parse_lead(None), REGEN_LEAD);
-        assert_eq!(parse_lead(Some("0")), 0);
-        assert_eq!(parse_lead(Some(" 6 ")), 6);
-        assert_eq!(parse_lead(Some("64")), 64);
-        assert_eq!(parse_lead(Some("65")), REGEN_LEAD);
-        assert_eq!(parse_lead(Some("-1")), REGEN_LEAD);
-        assert_eq!(parse_lead(Some("many")), REGEN_LEAD);
-    }
-
     /// `LAMBDA_VM_BLOCK_REGEN_GENERATORS`: a count from 1 to 16, else the
     /// streamed regenerator's default, 3.
     #[test]

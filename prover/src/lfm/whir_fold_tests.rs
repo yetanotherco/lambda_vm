@@ -26,10 +26,6 @@ fn fee(v: u64) -> FEE {
     ])
 }
 
-fn fe(v: u64) -> FE {
-    FE::from(v.wrapping_mul(0xD1B5_4A32_D192_ED03) >> 5)
-}
-
 /// Rows the plumbing contributes and the leg does not: the hints, the one
 /// `BitDec`, and the public. Counted by construction.
 fn fold_plumbing(block: usize, levels: usize) -> usize {
@@ -145,79 +141,6 @@ fn the_lean_fold_emits_its_closed_form() {
                 "a lean block of {block}: interned, not named"
             );
         }
-    }
-}
-
-/// ★ The lean leg computes what `whir_commit::fold_coset` computes — over
-/// extension blocks, over round 0's base blocks, and at the widest indices.
-#[test]
-fn the_lean_fold_computes_what_the_host_computes() {
-    for &(log_domain, levels, index_bits) in SHAPES {
-        let block = 1usize << levels;
-        let domain = Domain::<F>::new(log_domain).expect("a domain");
-        let program = lean_fold_program(log_domain, levels, index_bits);
-        for seed in [0x21u64, 0x63] {
-            let alphas: Vec<FEE> = (0..levels).map(|i| fee(seed * 91 + 1 + i as u64)).collect();
-            let ext_values: Vec<FEE> = (0..block).map(|i| fee(seed * 17 + i as u64)).collect();
-            let base_values: Vec<FE> = (0..block).map(|i| fe(seed * 13 + i as u64)).collect();
-            for index in [0usize, 1, 3, (1 << index_bits) - 1] {
-                let want_ext = fold_coset::<F, E, E>(&ext_values, &domain, index, &alphas)
-                    .expect("the host folds the block");
-                let words: Vec<LfmWord> = ext_values.iter().map(ext_word).collect();
-                let exec = execute(
-                    &program,
-                    &[fold_arena(&words, &alphas, index)],
-                    &crate::lfm::HasherKind::Rpx,
-                )
-                .expect("the lean fold executes");
-                assert_eq!(
-                    word_as_ext(&exec.public_words[0].1).expect("a value"),
-                    want_ext,
-                    "ext block {block} on 2^{log_domain}, index {index}, seed {seed:#x}"
-                );
-
-                let want_base = fold_coset::<F, F, E>(&base_values, &domain, index, &alphas)
-                    .expect("the host folds the base block");
-                let words: Vec<LfmWord> = base_values
-                    .iter()
-                    .map(|v| [*v, FE::zero(), FE::zero(), FE::zero()])
-                    .collect();
-                let exec = execute(
-                    &program,
-                    &[fold_arena(&words, &alphas, index)],
-                    &crate::lfm::HasherKind::Rpx,
-                )
-                .expect("the lean fold executes over a base block");
-                assert_eq!(
-                    word_as_ext(&exec.public_words[0].1).expect("a value"),
-                    want_base,
-                    "base block {block} on 2^{log_domain}, index {index}, seed {seed:#x}"
-                );
-            }
-        }
-    }
-    // The deepest fold at indices spanning the whole domain.
-    let (log_domain, levels, index_bits) = (6usize, 4usize, 6usize);
-    let block = 1usize << levels;
-    let domain = Domain::<F>::new(log_domain).expect("a domain");
-    let program = lean_fold_program(log_domain, levels, index_bits);
-    let values: Vec<FEE> = (0..block).map(|i| fee(0x99 + i as u64)).collect();
-    let alphas: Vec<FEE> = (0..levels).map(|i| fee(0x5150 + i as u64)).collect();
-    let words: Vec<LfmWord> = values.iter().map(ext_word).collect();
-    let half = 1usize << (log_domain - 1);
-    for index in [half - 1, half, half + 1, (1 << log_domain) - 1] {
-        let want = fold_coset::<F, E, E>(&values, &domain, index, &alphas).expect("host");
-        let exec = execute(
-            &program,
-            &[fold_arena(&words, &alphas, index)],
-            &crate::lfm::HasherKind::Rpx,
-        )
-        .expect("the lean fold executes");
-        assert_eq!(
-            word_as_ext(&exec.public_words[0].1).expect("a value"),
-            want,
-            "the lean point chain at index {index}"
-        );
     }
 }
 

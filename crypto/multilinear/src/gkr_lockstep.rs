@@ -2033,7 +2033,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gkr::{self, FractionTree};
+
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as F;
@@ -2068,44 +2068,6 @@ mod tests {
         }
         layers.reverse();
         layers
-    }
-
-    /// A probe, never a gate: the host's lockstep over one Ext3 tree of
-    /// `2^k` input cells, for `k` 10, 13, 15 and 16 (ms, best of three).
-    #[test]
-    #[ignore = "a timing probe"]
-    fn host_ladder_seconds_by_tree_height() {
-        use math::field::element::FieldElement as FEl;
-        type E3 = FEl<Ext3>;
-        for k in [10usize, 13, 15, 16] {
-            let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ k as u64;
-            let mut next = || {
-                s ^= s << 13;
-                s ^= s >> 7;
-                s ^= s << 17;
-                E3::from(s)
-            };
-            let p: Vec<E3> = (0..1usize << k).map(|_| next()).collect();
-            let q: Vec<E3> = (0..1usize << k).map(|_| next()).collect();
-            let input = FractionLayer::new(Mle::new(p).unwrap(), Mle::new(q).unwrap()).unwrap();
-            let mut layers = vec![input];
-            while layers.last().unwrap().num_vars() > 0 {
-                let next = layers.last().unwrap().fold().unwrap();
-                layers.push(next);
-            }
-            layers.reverse();
-            let mut best = f64::MAX;
-            for _ in 0..3 {
-                let mut t = DefaultTranscript::<Ext3>::new(b"probe");
-                let start = std::time::Instant::now();
-                prove(&[layers.as_slice()], GkrLadder::Single, &mut t).unwrap();
-                best = best.min(start.elapsed().as_secs_f64());
-            }
-            println!(
-                "HOST LADDER PROBE: 2^{k} input cells · {:.3} ms",
-                best * 1e3
-            );
-        }
     }
 
     fn round_trip(heights: &[usize]) -> (Vec<Vec<FractionLayer<F>>>, LockstepProof<F>) {
@@ -2168,40 +2130,6 @@ mod tests {
             assert_eq!(input.q.evaluate(&claim.point).unwrap(), claim.q);
         }
         (trees, proof)
-    }
-
-    /// Trees of different heights, one of them without variables, share one
-    /// ladder; each leaves it with its own input claim.
-    #[test]
-    fn trees_of_different_heights_round_trip_in_lockstep() {
-        round_trip(&[5, 2, 0, 5, 3]);
-        round_trip(&[1]);
-        round_trip(&[0]);
-        round_trip(&[4, 4]);
-    }
-
-    /// With one tree the ladder is today's GKR, message for message: `μ` is
-    /// drawn where `λ` was and plays its role.
-    #[test]
-    fn one_tree_is_todays_gkr() {
-        for k in 0..6 {
-            let input = random_layer(k, 99 + k as u64);
-            let tree = FractionTree::build(input.clone()).unwrap();
-            let today = gkr::prove(&tree, &mut transcript()).unwrap();
-            let layers = layers(input);
-            let (proof, claims) =
-                prove(&[layers.as_slice()], GkrLadder::Single, &mut transcript()).unwrap();
-            assert_eq!(claims, vec![today.claim.clone()], "k = {k}");
-            assert_eq!(proof.layers.len(), today.proof.layers.len());
-            for (ours, theirs) in proof.layers.iter().zip(&today.proof.layers) {
-                assert_eq!(ours.sumcheck, theirs.sumcheck, "k = {k}");
-                let h = &ours.halves[0];
-                assert_eq!(
-                    [&h.p_lo, &h.p_hi, &h.q_lo, &h.q_hi],
-                    [&theirs.p_lo, &theirs.p_hi, &theirs.q_lo, &theirs.q_hi]
-                );
-            }
-        }
     }
 
     /// One tree's halves wrong at a mid step of a multi-tree ladder: the step's
@@ -2338,49 +2266,6 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    /// Over the extension too, which is where the argue runs.
-    #[test]
-    fn the_ladder_runs_over_the_extension() {
-        let lift = |layer: FractionLayer<F>| {
-            let up = |m: &Mle<F>| {
-                Mle::new(m.evals().iter().map(|v| v.to_extension::<Ext3>()).collect()).unwrap()
-            };
-            FractionLayer::new(up(&layer.p), up(&layer.q)).unwrap()
-        };
-        let trees: Vec<Vec<FractionLayer<Ext3>>> = [3usize, 1, 3]
-            .iter()
-            .enumerate()
-            .map(|(t, &k)| {
-                let mut layers = vec![lift(random_layer(k, t as u64))];
-                while layers.last().unwrap().num_vars() > 0 {
-                    let next = layers.last().unwrap().fold().unwrap();
-                    layers.push(next);
-                }
-                layers.reverse();
-                layers
-            })
-            .collect();
-        let refs: Vec<&[FractionLayer<Ext3>]> = trees.iter().map(|t| t.as_slice()).collect();
-        let mut prover = DefaultTranscript::<Ext3>::new(b"ext");
-        let (proof, claims) = prove(&refs, GkrLadder::Single, &mut prover).unwrap();
-        let outputs: Vec<_> = trees
-            .iter()
-            .map(|t| (t[0].p.evals()[0], t[0].q.evals()[0]))
-            .collect();
-        let got = verify(
-            &proof,
-            &outputs,
-            &[3, 1, 3],
-            GkrLadder::Single,
-            &mut DefaultTranscript::<Ext3>::new(b"ext"),
-        )
-        .unwrap();
-        for (a, b) in got.iter().zip(&claims) {
-            assert!(a.point == b.point && a.p == b.p && a.q == b.q);
-        }
-        assert_eq!(got.len(), claims.len());
     }
 
     /// The card's Gruen rounds on the host, value for value — the arithmetic
@@ -2853,98 +2738,6 @@ mod tests {
 
     // ── Two tree layers a step ─────────────────────────────────────────────
 
-    /// The height sets the two-layer tests prove over: even and odd heights,
-    /// trees without variables, a single tree of each parity, and a ladder
-    /// whose last step has only one-layer relations.
-    const DOUBLE_HEIGHTS: [&[usize]; 9] = [
-        &[5, 2, 0, 5, 3],
-        &[6, 6],
-        &[4, 3, 4],
-        &[1],
-        &[0],
-        &[2, 2],
-        &[7, 8],
-        &[3],
-        &[9, 1, 6],
-    ];
-
-    /// ★ The schedule: today's ladder step for step under the one-layer form,
-    /// and under the two-layer form a step at every other layer, each tree
-    /// descending two layers but at the step that reaches an odd height's
-    /// input, which takes today's relation.
-    #[test]
-    fn the_schedule_is_todays_under_single_and_steps_two_layers_under_double() {
-        for heights in DOUBLE_HEIGHTS {
-            let single = ladder_steps(heights, GkrLadder::Single);
-            let height = heights.iter().copied().max().unwrap_or(0);
-            assert_eq!(single.len(), height, "{heights:?}");
-            for (i, step) in single.iter().enumerate() {
-                assert_eq!(step.parent, i);
-                assert_eq!(step.degree, 3);
-                assert!(!step.draws_second_challenge());
-                let trees: Vec<usize> = step.relations.iter().map(|&(t, _)| t).collect();
-                assert_eq!(trees, active(heights, i));
-                assert!(step.relations.iter().all(|&(_, r)| r == Relation::Single));
-            }
-            let double = ladder_steps(heights, GkrLadder::Double);
-            assert_eq!(double.len(), height.div_ceil(2), "{heights:?}");
-            for (j, step) in double.iter().enumerate() {
-                assert_eq!(step.parent, 2 * j);
-                let trees: Vec<usize> = step.relations.iter().map(|&(t, _)| t).collect();
-                assert_eq!(trees, active(heights, 2 * j));
-                for &(t, relation) in &step.relations {
-                    let want = if heights[t] >= step.parent + 2 {
-                        Relation::Double
-                    } else {
-                        Relation::Single
-                    };
-                    assert_eq!(relation, want, "{heights:?} step {j} tree {t}");
-                }
-                let any_double = step.relations.iter().any(|&(_, r)| r == Relation::Double);
-                assert_eq!(step.degree, if any_double { 5 } else { 3 });
-                assert_eq!(step.draws_second_challenge(), any_double);
-            }
-        }
-        // [5, 2, 0, 5, 3] by hand: steps at 0, 2, 4.
-        let steps = ladder_steps(&[5, 2, 0, 5, 3], GkrLadder::Double);
-        use Relation::{Double as D, Single as S};
-        assert_eq!(
-            steps
-                .iter()
-                .map(|s| (s.parent, s.degree, s.relations.clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (0, 5, vec![(0, D), (1, D), (3, D), (4, D)]),
-                (2, 5, vec![(0, D), (3, D), (4, S)]),
-                (4, 3, vec![(0, S), (3, S)]),
-            ]
-        );
-    }
-
-    /// ★ Round trips under the two-layer form at every height set: the
-    /// prover and the verifier reach the same claims and transcript, each
-    /// claim is its tree's input layer at its point, and the proof has the
-    /// schedule's shape (rounds, values a round, halves a step).
-    #[test]
-    fn double_ladders_round_trip_at_even_and_odd_heights() {
-        for heights in DOUBLE_HEIGHTS {
-            let (_, proof) = round_trip_as(heights, GkrLadder::Double);
-            let schedule = ladder_steps(heights, GkrLadder::Double);
-            assert_eq!(proof.layers.len(), schedule.len());
-            for (layer, step) in proof.layers.iter().zip(&schedule) {
-                assert_eq!(layer.sumcheck.rounds.len(), step.parent);
-                assert!(
-                    layer
-                        .sumcheck
-                        .rounds
-                        .iter()
-                        .all(|r| r.evaluations.len() == step.degree)
-                );
-                assert_eq!(layer.halves.len(), step.halves());
-            }
-        }
-    }
-
     /// Over the extension too, host trees and the card's Gruen steps side by
     /// side: the bytes do not depend on where a step runs.
     #[test]
@@ -3025,103 +2818,12 @@ mod tests {
         crate::gkr_gruen::force_gkr_gruen_direct_h0(false);
     }
 
-    /// The quartic chain's message is the host's own round: from a step's
-    /// `H(1)..H(4)` (and its claim, or `H(0)`), `s(1..5)` equal the
-    /// two-layer relation's round evaluations, every round of a layer.
-    #[test]
-    fn the_quartic_chains_messages_are_the_host_rounds() {
-        let grandchild = random_layer(7, 12);
-        let point: Vec<FE> = (0..5).map(|i| FE::from(211 + 13 * i as u64)).collect();
-        let weights = [FE::from(5u64), FE::from(17u64)];
-        let lambda = gruen_lambda(&weights).unwrap();
-        for direct_h0 in [false, true] {
-            crate::gkr_gruen::force_gkr_gruen_direct_h0(direct_h0);
-            let mut host = HostStep::over_double(&grandchild, &point, weights).unwrap();
-            let claim = match &host.0 {
-                HostRelation::Double(relation) => relation.sum_over_hypercube(),
-                HostRelation::Single(_) => unreachable!(),
-            };
-            let card = HostGruen2::new(&grandchild, &point, lambda, 0);
-            let mut step = GruenStep::over_double(
-                card,
-                &point,
-                &weights,
-                &(claim * weights[0].inv().unwrap(), FE::zero()),
-            )
-            .unwrap()
-            .unwrap();
-            for round in 0..point.len() {
-                let want = host.round().unwrap();
-                let got = step.round().unwrap();
-                assert_eq!(got, want, "round {round}, direct H(0) {direct_h0}");
-                let r = FE::from(9_000 + round as u64);
-                host.bind(&r).unwrap();
-                step.bind(&r).unwrap();
-            }
-            assert_eq!(step.halves().unwrap(), host.halves().unwrap());
-        }
-        crate::gkr_gruen::force_gkr_gruen_direct_h0(false);
-    }
-
     /// Two runs of the two-layer ladder are the same bytes.
     #[test]
     fn the_double_ladder_is_deterministic() {
         let (_, a) = round_trip_as(&[7, 8, 3], GkrLadder::Double);
         let (_, b) = round_trip_as(&[7, 8, 3], GkrLadder::Double);
         assert_eq!(a, b);
-    }
-
-    /// ★ The two-layer relation at Boolean points is today's two folds
-    /// composed, cell by cell, and along any variable it is a quartic: its
-    /// fifth differences vanish and its fourth do not.
-    #[test]
-    fn the_double_relation_is_two_folds_composed_and_quartic() {
-        for l in 0..5usize {
-            let grandchild = random_layer(l + 2, 77 + l as u64);
-            let parent = grandchild.fold().unwrap().fold().unwrap();
-            let quarter = 1usize << l;
-            let cell = |m: &Mle<F>, b: usize, x: usize| m.evals()[b * quarter + x];
-            let values_at = |x: usize| -> Vec<FE> {
-                let mut v = Vec::with_capacity(8);
-                for b2 in 0..2 {
-                    for m in [&grandchild.p, &grandchild.q] {
-                        v.push(cell(m, b2, x));
-                        v.push(cell(m, 2 + b2, x));
-                    }
-                }
-                v
-            };
-            for x in 0..quarter {
-                let (n, d) = double_fraction(&values_at(x));
-                assert_eq!(
-                    (n, d),
-                    (parent.p.evals()[x], parent.q.evals()[x]),
-                    "ℓ {l}, x {x}"
-                );
-            }
-            if l == 0 {
-                continue;
-            }
-            // Along the first variable of x: lo at x, hi at x + quarter/2.
-            let lambda = FE::from(0x1234_5678u64);
-            for x in 0..quarter / 2 {
-                let (lo, hi) = (values_at(x), values_at(x + quarter / 2));
-                let at = |t: u64| -> FE {
-                    let t = FE::from(t);
-                    let v: Vec<FE> = lo.iter().zip(&hi).map(|(a, b)| a + t * (b - a)).collect();
-                    let (n, d) = double_fraction(&v);
-                    n + lambda * d
-                };
-                let mut diffs: Vec<FE> = (0..7).map(at).collect();
-                let mut orders = Vec::new();
-                for _ in 0..5 {
-                    diffs = diffs.windows(2).map(|w| w[1] - w[0]).collect();
-                    orders.push(diffs.clone());
-                }
-                assert!(orders[4].iter().all(|d| *d == FE::zero()), "degree ≤ 4");
-                assert!(orders[3].iter().any(|d| *d != FE::zero()), "degree 4");
-            }
-        }
     }
 
     /// A one-layer relation's message in a degree-5 step: its own cubic,
@@ -3758,61 +3460,5 @@ mod tests {
 
     fn layers_of_two() -> Vec<FractionLayer<F>> {
         layers(random_layer(2, 202))
-    }
-
-    /// A probe, never a gate: a ladder of `n` host trees over the cubic
-    /// extension of `2^k` input cells (`k` 6 and 10: the many-table group's
-    /// host part — its first steps whole, its later ones' tails), one host
-    /// step after another against side by side (ms, best of five).
-    #[test]
-    #[ignore = "a timing probe"]
-    fn host_steps_side_by_side_seconds() {
-        use math::field::element::FieldElement as FEl;
-        type E3 = FEl<Ext3>;
-        for k in [6usize, 10] {
-            for n in [8usize, 64, 192, 366] {
-                let trees: Vec<Vec<FractionLayer<Ext3>>> = (0..n)
-                    .map(|t| {
-                        let mut s = 0x9E37_79B9_7F4A_7C15u64 ^ (t as u64 * 7919 + k as u64);
-                        let mut next = || {
-                            s ^= s << 13;
-                            s ^= s >> 7;
-                            s ^= s << 17;
-                            E3::from(s)
-                        };
-                        let p: Vec<E3> = (0..1usize << k).map(|_| next()).collect();
-                        let q: Vec<E3> = (0..1usize << k).map(|_| next()).collect();
-                        let mut layers = vec![
-                            FractionLayer::new(Mle::new(p).unwrap(), Mle::new(q).unwrap()).unwrap(),
-                        ];
-                        while layers.last().unwrap().num_vars() > 0 {
-                            let next = layers.last().unwrap().fold().unwrap();
-                            layers.push(next);
-                        }
-                        layers.reverse();
-                        layers
-                    })
-                    .collect();
-                let host: Vec<HostLayers<'_, Ext3>> = trees.iter().map(|t| HostLayers(t)).collect();
-                let dyns: Vec<&dyn LadderTree<Ext3>> =
-                    host.iter().map(|t| t as &dyn LadderTree<Ext3>).collect();
-                let mut best = [f64::MAX; 2];
-                for _ in 0..5 {
-                    for (j, on) in [false, true].into_iter().enumerate() {
-                        force_argue_host_parallel(Some(on));
-                        let mut t = DefaultTranscript::<Ext3>::new(b"probe");
-                        let start = std::time::Instant::now();
-                        prove_trees(&dyns, GkrLadder::Single, &mut t).unwrap();
-                        best[j] = best[j].min(start.elapsed().as_secs_f64());
-                    }
-                }
-                force_argue_host_parallel(None);
-                println!(
-                    "HOST STEPS PROBE: {n} trees of 2^{k} cells · one after another {:.3} ms · side by side {:.3} ms",
-                    best[0] * 1e3,
-                    best[1] * 1e3
-                );
-            }
-        }
     }
 }

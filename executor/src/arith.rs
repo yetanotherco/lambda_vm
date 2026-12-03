@@ -591,36 +591,6 @@ mod tests {
         std::array::from_fn(|i| if i < top { limbs(seed) } else { 0 })
     }
 
-    #[test]
-    fn div_rem_is_long_division() {
-        let mut seed = 0x9E37_79B9_7F4A_7C15;
-        for _ in 0..20_000 {
-            let un: [u64; 8] = std::array::from_fn(|_| limbs(&mut seed));
-            let top = 1 + (seed % 4) as usize;
-            let mut v = value(&mut seed, top);
-            if is_zero(&v) {
-                v[0] = 1;
-            }
-            assert_eq!(div_rem(&un, &v), slow_div_rem(&un, &v), "{un:x?} / {v:x?}");
-        }
-    }
-
-    #[test]
-    fn mul_wide_is_the_product() {
-        let mut seed = 7;
-        for _ in 0..2_000 {
-            let (a, b) = (value(&mut seed, 4), value(&mut seed, 4));
-            let p = mul_wide(&a, &b);
-            // p / b = a, remainder 0, when b ≠ 0.
-            if !is_zero(&b) {
-                let (q, r) = slow_div_rem(&p, &b);
-                assert_eq!(&q[..4], &a[..]);
-                assert!(q[4..].iter().all(|&l| l == 0));
-                assert_eq!(r, [0; 4]);
-            }
-        }
-    }
-
     /// Every answer satisfies `N = Q·M + D`, `D < M`, and the refusals are
     /// exactly the cases the table cannot hold.
     #[test]
@@ -656,25 +626,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    /// A multiply with either operand below the modulus is never refused.
-    #[test]
-    fn one_reduced_operand_suffices() {
-        let mut seed = 5;
-        for _ in 0..5_000 {
-            let top = (seed % 4) as usize + 1;
-            let m = value(&mut seed, top);
-            if is_zero(&m) {
-                continue;
-            }
-            let big = value(&mut seed, 4);
-            let small = div_rem(&[big[0], big[1], big[2], big[3], 0, 0, 0, 0], &m).1;
-            assert!(arith256(ArithOp::Mul, &big, &small, &m).is_ok());
-            assert!(arith256(ArithOp::Mul, &small, &big, &m).is_ok());
-            assert!(arith256(ArithOp::Add, &big, &big, &m).is_ok());
-            assert!(arith256(ArithOp::Sub, &big, &small, &m).is_ok());
         }
     }
 

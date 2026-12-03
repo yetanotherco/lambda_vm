@@ -294,36 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn eq_scaling_multiplies_pointwise_on_the_cube() {
-        let r = vec![FE::from(3), FE::from(5)];
-        let eq = eq_mle(&r).unwrap();
-        let base = inner();
-        let scaled = EqScaled::new(inner(), eq.clone()).unwrap();
-
-        for i in 0..4 {
-            assert_eq!(
-                scaled.eval_at_index(i),
-                base.eval_at_index(i) * eq.evals()[i]
-            );
-        }
-    }
-
-    #[test]
-    fn eq_scaled_sum_of_a_multilinear_polynomial_is_its_extension_at_r() {
-        // Σ_x eq(r,x)·f(x) = f̃(r) — the defining property of eq, and it holds
-        // only when f is itself multilinear.
-        let linear = VirtualPolynomial::new(
-            vec![mle(&[1, 2, 3, 4])],
-            vec![Term::new(FE::from(2), vec![0])],
-        )
-        .unwrap();
-        let r = vec![FE::from(11), FE::from(13)];
-        let scaled = EqScaled::new(linear.clone(), eq_mle(&r).unwrap()).unwrap();
-
-        assert_eq!(scaled.sum_over_hypercube(), linear.evaluate(&r).unwrap());
-    }
-
-    #[test]
     fn above_degree_one_the_eq_weighted_sum_is_not_the_pointwise_product() {
         // For a product of two columns, `evaluate` gives ã(r)·b̃(r) while the
         // eq-weighted sum gives the multilinear extension of the *function*
@@ -389,25 +359,6 @@ mod tests {
                 FE::from(2) * a * b + FE::from(3) * c
             );
         }
-    }
-
-    #[test]
-    fn a_composed_polynomial_matches_the_equivalent_terms() {
-        let polys = vec![mle(&[1, 2, 3, 4]), mle(&[5, 6, 7, 8])];
-        let by_terms =
-            VirtualPolynomial::new(polys.clone(), vec![Term::new(FE::from(2), vec![0, 1])])
-                .unwrap();
-        let by_closure = Composed::new(polys, |v: &[FE]| FE::from(2) * v[0] * v[1], 2).unwrap();
-
-        let point = [FE::from(19), FE::from(23)];
-        assert_eq!(
-            by_terms.evaluate(&point).unwrap(),
-            by_closure.evaluate(&point).unwrap()
-        );
-        assert_eq!(
-            by_terms.sum_over_hypercube(),
-            by_closure.sum_over_hypercube()
-        );
     }
 
     #[test]

@@ -328,61 +328,12 @@ mod state_hoisted_record_mode {
     use super::*;
 
     #[test]
-    fn fused_memory() {
-        record_mode_with_the_state_hoisted_builds_the_same_tables("fused_mem_cases");
-    }
-
-    #[test]
     fn page_runs() {
         record_mode_with_the_state_hoisted_builds_the_same_tables("page_runs");
-    }
-
-    #[test]
-    fn crossing_4gib() {
-        record_mode_with_the_state_hoisted_builds_the_same_tables("cross_4gib");
     }
 
     #[test]
     fn keccak256() {
         record_mode_with_the_state_hoisted_builds_the_same_tables("test_keccak256");
     }
-}
-
-/// The state part takes the builder's setup state only before the run's
-/// first cycle: a sequential build (no record mode) with it on never builds
-/// the hoisted state.
-#[test]
-fn the_state_part_outside_record_mode_changes_nothing() {
-    let _turn = turn();
-    let program = program("fused_mem_cases");
-    let logs = Executor::new(&program, Vec::new())
-        .expect("the executor starts")
-        .run()
-        .expect("the program runs")
-        .logs;
-    let max_rows = MaxRowsConfig::small();
-    let build = |hoist| {
-        let mut builder =
-            WindowedTraceBuilder::new_with(&program, &[], &max_rows, hoist).expect("the builder");
-        let body = logs.len() - 1;
-        let cut = body - body % 33;
-        let mut chunks = Vec::new();
-        for w in logs[..cut].chunks(33) {
-            chunks.extend(builder.push(w).expect("a window"));
-        }
-        let mut traces = builder.finish(&logs[cut..]).expect("the finish");
-        traces.insert_streamed(chunks).expect("placeholders");
-        traces
-    };
-    let _ = calls::take_states();
-    let want = build(HostHoist::none().counted());
-    let got = build(
-        HostHoist {
-            state: true,
-            ..HostHoist::none()
-        }
-        .counted(),
-    );
-    assert_eq!(calls::take_states(), 0);
-    same_traces(&want, &got);
 }

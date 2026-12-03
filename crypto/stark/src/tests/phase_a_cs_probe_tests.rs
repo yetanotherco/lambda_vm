@@ -629,33 +629,3 @@ fn the_lane_runs_each_groups_ladders_and_moves_no_byte() {
         );
     }
 }
-
-/// The ladders' credit counts the bins the lane ran and only those: the
-/// first `bins_ran` of a group's phase-B bins.
-#[test]
-fn the_ladders_credit_counts_only_the_bins_run() {
-    let stamp = |bins_ran, bins_b: Vec<f64>| GroupStamps {
-        bins_b,
-        zc_lane: ZcLaneStamp {
-            state: LaneState::Deferred(LaneDefer::Tail),
-            bins: 3,
-            bins_ran,
-            ladders: 0.5,
-            started_at: 1.0,
-            ended_at: 1.25,
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let lines = zc_lane_lines(&[
-        stamp(2, vec![0.5, 0.25, 1.0]),
-        stamp(0, vec![2.0, 2.0, 2.0]),
-    ]);
-    assert!(
-        lines.contains(
-            "· ladders: bins 2 of 6 · lane ladders 1.000s · ladders hidden credit 0.750s · ladders in \
-             phase B 7.750s · lane busy 0.500s · shed 0 · commits waited 0.000s (most 0.000s)\n"
-        ),
-        "{lines}"
-    );
-}

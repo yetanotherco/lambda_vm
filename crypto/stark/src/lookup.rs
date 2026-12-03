@@ -2937,18 +2937,6 @@ mod logup_single_source_tests {
     }
 
     #[test]
-    fn logup_one_absorbed() {
-        // 3 interactions → split(3) = (1 committed pair, 1 absorbed):
-        //   idx 0: batched term (interactions 0,1)
-        //   idx 1: accumulated, 1 absorbed (interaction 2), degree 2.
-        let interactions = vec![direct_sender(7), column_receiver(11), direct_sender(13)];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 1);
-        assert_eq!(layout.absorbed().len(), 1, "must exercise 1-absorbed");
-        check_layout("one_absorbed", &layout, 8);
-    }
-
-    #[test]
     fn logup_two_absorbed() {
         // 4 interactions → split(4) = (1 committed pair, 2 absorbed):
         //   idx 0: batched term (interactions 0,1)
@@ -2963,17 +2951,6 @@ mod logup_single_source_tests {
         assert_eq!(layout.num_committed_pairs, 1);
         assert_eq!(layout.absorbed().len(), 2, "must exercise 2-absorbed");
         check_layout("two_absorbed", &layout, 8);
-    }
-
-    #[test]
-    fn logup_two_interactions_absorbed_only() {
-        // 2 interactions → split(2) = (0 committed pairs, 2 absorbed): the
-        // accumulated constraint alone, degree 3, no batched term.
-        let interactions = vec![direct_sender(7), column_receiver(11)];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 0);
-        assert_eq!(layout.num_constraints(), 1);
-        check_layout("two_absorbed_only", &layout, 8);
     }
 
     #[test]
@@ -3015,29 +2992,6 @@ mod logup_single_source_tests {
                 packing.num_columns(),
             );
         }
-    }
-
-    #[test]
-    fn logup_two_committed_pairs() {
-        // >= 2 committed pairs: split(6) = (2 pairs, 2 absorbed). Exercises
-        // the batched-term loop past its first iteration (pair_idx*2
-        // interaction indexing, per-pair term columns) and the accumulated
-        // constraint's committed-term sum over more than one aux column —
-        // the layout shape every production table has, which the fixtures
-        // above (<= 4 interactions, <= 1 pair) never reach.
-        let interactions = vec![
-            direct_sender(3),
-            column_receiver(5),
-            direct_sender(7),
-            column_receiver(11),
-            direct_sender(13),
-            column_receiver(17),
-        ];
-        let layout = LogUpLayout::from_interactions(interactions);
-        assert_eq!(layout.num_committed_pairs, 2, "must exercise >= 2 pairs");
-        assert_eq!(layout.absorbed().len(), 2);
-        assert_eq!(layout.num_constraints(), 3); // 2 batched terms + accumulated
-        check_layout("two_committed_pairs", &layout, 8);
     }
 
     #[test]

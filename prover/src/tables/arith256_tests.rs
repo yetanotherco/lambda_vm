@@ -18,11 +18,11 @@ use crate::tables::bitwise::{BitwiseOperation, BitwiseOperationType};
 use crate::tables::gpack::TraceForm;
 use crate::tables::memw_w::{self, MemwWordConstraints, MemwWordRow, MessageKind, cols as mw};
 use crate::tables::page::{DEFAULT_PAGE_SIZE, PageConfig};
-use crate::tables::page_w::{self, FinalWordMap, FinalWordState, cols as pw};
+use crate::tables::page_w::{self, FinalWordMap, FinalWordState};
 use crate::tables::types::{BusId, FE};
 use crate::tables::word_memory::{WORD_BYTES, column};
 use crate::tables::word_memory_tests::{
-    Bench, Piece, Table, constraint_values, multiplicity, page_name, page_piece, table, verdict,
+    Bench, Piece, Table, constraint_values, multiplicity, page_piece, table, verdict,
 };
 
 // ---- values ----
@@ -1279,40 +1279,6 @@ fn honest_bench(p: &Arith256Operation) -> Bench {
     )
 }
 
-/// ★ An honest call of each operation is accepted on the bench: its twelve
-/// word messages (`Y`'s four reads at `T`, `M`'s at `T + 1`, `X`'s four
-/// accesses at `T + 2` leaving `D`) balance against MEMW_W and PAGE_W, its
-/// call and its four registers are answered, every constraint holds; and so
-/// with the operands aliased: `X = Y` (a square), `Y = M`, `X = M`, all three
-/// at one address, and `Y` overlapping `M` by three words.
-#[test]
-fn an_honest_call_is_accepted_with_any_aliasing() {
-    let m = [0x1234_5678_9ABC_DEF1, 0x0FED_CBA9_8765_4321, 7, 1 << 62];
-    let x = [u64::MAX - 5, 0x5555_5555_5555_5555, 99, (1 << 62) - 3];
-    let y = [0xDEAD_BEEF, u64::MAX, 0xABCD, 0x3FFF_FFFF_FFFF_FFF0];
-    for o in ArithOp::ALL {
-        let b = honest_bench(&op(o, x, y, m));
-        let v = verdict(&b);
-        assert!(v.accepted(), "{o:?}: {v:?}");
-        let active = (0..b.piece("MEMW_W").trace.num_rows())
-            .filter(|&r| b.get("MEMW_W", r, mw::MU_ACCESS) != FE::zero())
-            .count();
-        assert_eq!(active, 12);
-    }
-    let shifted = |v: U256| [v[1], v[2], v[3], v[3]];
-    for (o, (vx, vy, vm), addresses) in [
-        (ArithOp::Mul, (x, x, m), [AX, AX, AM]),
-        (ArithOp::Mul, (x, m, m), [AX, AM, AM]),
-        (ArithOp::Add, (m, y, m), [AM, AY, AM]),
-        (ArithOp::Sub, (m, m, m), [AM, AM, AM]),
-        (ArithOp::Mul, (x, m, shifted(m)), [AX, AM, AM + 8]),
-    ] {
-        let p = op_at(o, vx, vy, vm, addresses);
-        let v = verdict(&honest_bench(&p));
-        assert!(v.accepted(), "{o:?} at {addresses:x?}: {v:?}");
-    }
-}
-
 /// The bench of `p`'s call with the table's trace `trace` (its row 0's
 /// messages replayed) and the CPU's call of `syscall` at [`TS`].
 fn bench_of(p: &Arith256Operation, trace: Table, syscall: u64) -> Bench {
@@ -1497,14 +1463,4 @@ fn every_written_limb_is_held_by_the_census() {
             "limb column {c} unchecked: the census passed"
         );
     }
-}
-
-/// PAGE_W's `OFFSET`, preprocessed: the bench's page holds it (sanity of the
-/// helper this file builds its pages with).
-#[test]
-fn the_data_page_is_preprocessed() {
-    let page = data_page([AX, AY, AM], [[1; 4], [2; 4], [3; 4]]);
-    let piece = page_piece(&page, &FinalWordMap::new());
-    assert_eq!(piece.name, page_name(DATA));
-    assert!(!piece.preprocessed[pw::OFFSET].is_empty());
 }

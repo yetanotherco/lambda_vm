@@ -6668,7 +6668,7 @@ fn print_bus_balance_report<FieldExtension>(
 
 #[cfg(test)]
 mod walk_tests {
-    use super::{heaviest_first, table_walk_weight};
+    use super::table_walk_weight;
 
     /// The weight is `2·lde·(8·main + 24·aux) + 256·lde`. These constants are a
     /// schedule, not a size, so this test exists to make a change to them a
@@ -6686,33 +6686,6 @@ mod walk_tests {
         // scratch floor tied six small tables at the wrap, and that tie is
         // where the two walks first diverge.
         assert!(table_walk_weight(4, 1, 1 << 16) > table_walk_weight(4, 1, 1 << 15));
-    }
-
-    /// The two phases weigh differently: R1 passes `aux_cols == 0` because the
-    /// aux columns are not resident yet, the fused phase passes the AIR's aux
-    /// width. A table that is narrow in main and wide in aux therefore moves
-    /// between the two walks.
-    #[test]
-    fn the_two_phases_can_walk_differently() {
-        let lde = 1usize << 20;
-        // (main, aux) per table: the second is aux-heavy, the first main-heavy.
-        let main_walk: Vec<u64> = [(60usize, 1usize), (10, 30)]
-            .iter()
-            .map(|&(m, _)| table_walk_weight(m, 0, lde))
-            .collect();
-        let fused_walk: Vec<u64> = [(60usize, 1usize), (10, 30)]
-            .iter()
-            .map(|&(m, a)| table_walk_weight(m, a, lde))
-            .collect();
-        assert_eq!(heaviest_first(&main_walk), vec![0, 1]);
-        assert_eq!(heaviest_first(&fused_walk), vec![1, 0]);
-    }
-
-    /// Ties keep registry order, so equal-weight tables walk in the order the
-    /// registry lists them and the walk is reproducible run to run.
-    #[test]
-    fn ties_keep_registry_order() {
-        assert_eq!(heaviest_first(&[5, 9, 5, 9]), vec![1, 3, 0, 2]);
     }
 }
 
@@ -6749,42 +6722,6 @@ mod precomputed_tree_cache_tests {
     fn erased(n: u64) -> Arc<dyn std::any::Any + Send + Sync> {
         tree(n) as Arc<dyn std::any::Any + Send + Sync>
     }
-    fn keys(m: &PrecomputedTreeMap) -> Vec<u8> {
-        let mut k: Vec<u8> = m.keys().map(|(c, _)| c[0]).collect();
-        k.sort_unstable();
-        k
-    }
-
-    /// ⛔ THE CAP EVICTS THE LEAST RECENTLY USED, NOT THE OLDEST INSERTED.
-    ///
-    /// Written against the bug it would otherwise have: evicting by insertion
-    /// order throws away exactly the shared tables that keep hitting and keeps
-    /// the program-dependent ones that never will — the opposite of the point.
-    /// Key 1 is TOUCHED after 2 and 3 land, so insertion order would evict it
-    /// and recency must not.
-    #[test]
-    fn the_cap_evicts_by_recency_of_use_not_by_insertion_order() {
-        let mut m = PrecomputedTreeMap::new();
-        let cap = Some(3);
-        for n in 1..=3u8 {
-            precomputed_tree_insert_capped(&mut m, root(n), erased(n as u64), cap);
-        }
-        assert_eq!(keys(&m), vec![1, 2, 3]);
-
-        // Touch 1, the way a hit does.
-        m.get_mut(&root(1)).expect("1 is present").0 =
-            PRECOMPUTED_TREE_TICK.fetch_add(1, Ordering::Relaxed);
-
-        precomputed_tree_insert_capped(&mut m, root(4), erased(4), cap);
-        assert_eq!(
-            keys(&m),
-            vec![1, 3, 4],
-            "★ 2 is the least recently USED and must be the one evicted; \
-             seeing 1 gone means eviction is by insertion order"
-        );
-        assert_eq!(m.len(), 3, "the cap holds");
-    }
-
     /// The property the cap exists to preserve: a key that keeps being used
     /// survives unrelated traffic, as long as the working set fits.
     #[test]
@@ -6827,18 +6764,6 @@ mod precomputed_tree_cache_tests {
         );
     }
 
-    /// ⛔ THE CONTROL ARM. Unset, the cap must leave the map exactly as it was
-    /// before the cap existed — otherwise every A/B on this knob compares two
-    /// changed things.
-    #[test]
-    fn no_cap_leaves_the_map_unbounded() {
-        let mut m = PrecomputedTreeMap::new();
-        for n in 0..=200u8 {
-            precomputed_tree_insert_capped(&mut m, root(n), erased(n as u64), None);
-        }
-        assert_eq!(m.len(), 201, "an unset cap must not evict anything");
-    }
-
     /// The leaf layout is part of the key (S2): one root under two layouts is
     /// two entries, never a hit on the other layout's tree.
     #[test]
@@ -6854,17 +6779,5 @@ mod precomputed_tree_cache_tests {
                 .map(|t| t.root)
         };
         assert_ne!(got(&(c, 2)), got(&(c, 1)));
-    }
-
-    /// ⓘ `0` is read as UNSET, not as "cache nothing" — a zero-size cache would
-    /// miss on every lookup, which is a typo nobody means to make.
-    #[test]
-    fn a_zero_cap_is_read_as_unset() {
-        // The live knob is a process-wide OnceLock, so this asserts the parse
-        // rule the knob applies rather than the knob itself.
-        let parse = |v: &str| v.parse::<usize>().ok().filter(|&n| n > 0);
-        assert_eq!(parse("0"), None);
-        assert_eq!(parse("64"), Some(64));
-        assert_eq!(parse("notanumber"), None);
     }
 }

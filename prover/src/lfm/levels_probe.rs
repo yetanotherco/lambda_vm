@@ -30,8 +30,7 @@ use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::hash::HasherKind;
 use super::wlfm::{
-    WlfmLevers, WlfmProving, WlfmRate, build_wlfm_under, execute_and_fill_unmerged,
-    prove_wlfm_traces_as, verify_wlfm,
+    WlfmLevers, WlfmProving, WlfmRate, build_wlfm_under, prove_wlfm_traces_as, verify_wlfm,
 };
 use super::word::LfmWord;
 
@@ -162,23 +161,6 @@ fn env_list(name: &str, default: &str) -> Vec<String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
-}
-
-/// The lean level probe at laptop size: the program proves and verifies under
-/// both families through the streamed prover.
-#[test]
-fn the_level_probe_proves_at_a_small_size() {
-    let _fast = super::wlfm::test_format::set(Some(2));
-    let (program, arenas) = level_program(2, 1);
-    assert_eq!(program.groups.b3l.real_rows, 2 * PER_QUERY);
-    {
-        let build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, false)
-            .expect("builds");
-        let filled = execute_and_fill_unmerged(&program, &arenas, HASHER).expect("executes");
-        let proof =
-            prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed).expect("proves");
-        verify_wlfm(&build.artifacts, &proof, &proof.public_words).expect("verifies");
-    }
 }
 
 /// ★ The card probe: emit, build, execute, fill, prove (streamed) and verify

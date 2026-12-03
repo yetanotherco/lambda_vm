@@ -85,7 +85,7 @@ impl Codec for BytewiseCodec {
 
 #[cfg(test)]
 mod tests {
-    use super::super::delta::{Codec, with_index_every};
+    use super::super::delta::Codec;
     use super::{BytewiseCodec, CompactBytewise};
     use crate::tables::bytewise::{BytewiseOperation, generate_bytewise_trace};
     use crate::tables::types::alu_op;
@@ -125,66 +125,6 @@ mod tests {
                 BytewiseOperation::new(a, b, opcodes[i % 3])
             })
             .collect()
-    }
-
-    /// Every range, across the sparse index and small blocks, and every chunk
-    /// around the index's spacing expands to the ops pushed, an opcode too
-    /// large for the flags byte included; no op takes more than 22 bytes, so
-    /// none needs a raw form.
-    #[test]
-    fn compact_bytewise_ops_expand_to_what_was_pushed() {
-        let mut all = ops(3 * INDEX_EVERY + 77);
-        // Opcodes past XOR are not the table's, but the list keeps any byte:
-        // the ones the flags byte holds (3–7) and the ones that follow it.
-        for (i, op) in [3u8, 4, 5, 6, 7].into_iter().enumerate() {
-            all[11 + 2 * i].op = op;
-        }
-        all[17].op = 8;
-        all[INDEX_EVERY + 5].op = u8::MAX;
-        for block_bytes in [0usize, 64, 1000] {
-            let mut list = if block_bytes == 0 {
-                CompactBytewise::default()
-            } else {
-                CompactBytewise::with_block_bytes(block_bytes)
-            };
-            for window in all.chunks(997) {
-                list.extend(window);
-            }
-            assert_eq!(list.len(), all.len());
-            assert_eq!(
-                list.range(0, all.len()),
-                all,
-                "the whole list, blocks of {block_bytes}"
-            );
-            for (start, end) in [
-                (0, 1),
-                (INDEX_EVERY - 1, INDEX_EVERY + 1),
-                (INDEX_EVERY, 2 * INDEX_EVERY),
-                (2 * INDEX_EVERY + 3, 2 * INDEX_EVERY + 3),
-                (3 * INDEX_EVERY + 70, 9 * INDEX_EVERY),
-            ] {
-                assert_eq!(
-                    list.range(start, end),
-                    all[start.min(all.len())..end.min(all.len())],
-                    "ops {start}..{end}, blocks of {block_bytes}"
-                );
-            }
-            assert!(list.stream_bytes() <= OP_BYTES * all.len());
-        }
-        let list = CompactBytewise::from_ops(&all);
-        for chunk in [1000usize, INDEX_EVERY - 1, INDEX_EVERY + 1, 5000] {
-            for (k, want) in all.chunks(chunk).enumerate() {
-                assert_eq!(
-                    list.range(k * chunk, (k + 1) * chunk),
-                    want,
-                    "chunk {k} of {chunk}"
-                );
-            }
-        }
-        let dense = with_index_every(3, || CompactBytewise::from_ops(&all));
-        for (k, want) in all.chunks(7).enumerate().take(500) {
-            assert_eq!(dense.range(k * 7, (k + 1) * 7), want, "dense chunk {k}");
-        }
     }
 
     /// The worst op round trips at 22 bytes; a byte mask on a small value

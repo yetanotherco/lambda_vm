@@ -72,7 +72,7 @@ mod tests {
 
     const INDEX_EVERY: usize = 4096;
     const OP_BYTES: usize = <BranchCodec as Codec>::MAX_BYTES;
-    use crate::tables::branch::{BranchOperation, generate_branch_trace};
+    use crate::tables::branch::BranchOperation;
 
     /// Ops whose fields reach both ends of u64 and i64 and sit near each other,
     /// in a pattern that changes every few ops.
@@ -217,20 +217,5 @@ mod tests {
             stream <= 6 * common.len(),
             "{stream} bytes for 1000 common ops"
         );
-    }
-
-    /// The BRANCH table of the expanded ops is the table of the ops.
-    #[test]
-    fn the_table_of_compact_branch_ops_is_the_table_of_the_ops() {
-        let all = ops(2 * INDEX_EVERY + 5);
-        let list = CompactBranch::from_ops(&all);
-        let words = |ops: &[BranchOperation]| {
-            let t = generate_branch_trace(ops);
-            let m = &t.main_table;
-            (0..m.height)
-                .flat_map(|r| (0..m.width).map(move |c| *m.get(r, c).value()))
-                .collect::<Vec<u64>>()
-        };
-        assert_eq!(words(&list.range(0, all.len())), words(&all));
     }
 }

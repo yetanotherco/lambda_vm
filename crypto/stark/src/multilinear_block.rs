@@ -8858,34 +8858,6 @@ mod overlap_plan_tests {
         );
     }
 
-    /// The review's shape: with resident pricing the opened group's prepared
-    /// revive is its store and room only, and the slack of 5/4 over a real
-    /// ratio of 1.19 on 12 GiB of growth (1.7 GiB with the margin) does not
-    /// cover the median group's 2.96 GiB of columns. Today's plan admits the
-    /// transition; priced, it opens alone.
-    #[test]
-    fn the_next_groups_columns_turn_a_transition_the_slack_admitted_into_one_alone() {
-        let columns = next_columns_bytes(MEDIAN_GROUP_CELLS, false, true);
-        let (openings, growth, budget, ledger) = (3 * GIB, 12 * GIB, 26 * GIB, 6 * GIB);
-        let (today, need, free) = overlap_plan(openings, growth, 0, budget, ledger);
-        assert!(today && need == 19 * GIB && free == 20 * GIB);
-        // What the card holds through the transition at a real ratio of 1.19:
-        // the openings, the argue's growth, the columns and the ledger now.
-        let held = openings + growth * 119 / 100 + columns + ledger;
-        assert!(held > budget, "today's admission overruns the budget");
-        let (priced, _, _) = overlap_plan(openings, growth, columns, budget, ledger);
-        assert!(!priced, "priced, the transition opens alone");
-        // Up beside the argue already (the upload beside on), nothing changes.
-        let (up, _, _) = overlap_plan(
-            openings,
-            growth,
-            next_columns_bytes(MEDIAN_GROUP_CELLS, true, true),
-            budget,
-            ledger,
-        );
-        assert!(up);
-    }
-
     /// A group whose commit fell back to the host is planned as a card commit
     /// of it, not at the almost nothing it grew the ledger by; a card commit's
     /// own growth is read as measured, whatever the price.

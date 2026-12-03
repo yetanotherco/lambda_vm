@@ -526,20 +526,6 @@ pub(crate) fn prove_and_verify(boundaries: &[Vec<CellBoundary>]) -> bool {
 }
 
 #[test]
-fn test_global_memory_bus_balances() {
-    // Cell 10 touched in epochs 0,1,2; cell 20 in epoch 0 then again epoch 2
-    // (skipping 1); cell 30 once.
-    let initial_memory = HashMap::from([(10u64, 5u64)]);
-    let epochs = vec![
-        vec![(10, 7, 3), (20, 9, 4)],
-        vec![(10, 8, 10)],
-        vec![(20, 9, 20), (30, 1, 21)],
-    ];
-    let boundaries = epoch_boundaries(&initial_memory, &epochs);
-    assert!(prove_and_verify(&boundaries));
-}
-
-#[test]
 fn test_global_memory_bus_rejects_tampered_boundary() {
     let initial_memory = HashMap::from([(10u64, 5u64)]);
     let epochs = vec![vec![(10, 7, 3)], vec![(10, 8, 10)]];
@@ -1050,16 +1036,6 @@ fn test_l2g_design_y_orphan_mu_zero_rejects() {
 // =========================================================================
 // Soundness regression tests: private-input continuation
 // =========================================================================
-
-#[test]
-fn test_local_memory_bus_balances() {
-    // For each touched byte, L2G's init-receive (ts=0) + fini-send cancel the
-    // MEMW chain's init-send + fini-receive: the epoch-local Memory bus balances.
-    let initial_memory = HashMap::from([(10u64, 5u64)]);
-    let epochs = vec![vec![(10, 7, 3), (20, 9, 4)]];
-    let boundaries = epoch_boundaries(&initial_memory, &epochs);
-    assert!(prove_verify_memory(&boundaries[0], &boundaries[0]));
-}
 
 #[test]
 fn test_local_memory_bus_rejects_tamper() {

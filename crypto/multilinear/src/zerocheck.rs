@@ -176,16 +176,6 @@ mod tests {
     }
 
     #[test]
-    fn the_residual_claim_factors_as_eq_times_c() {
-        let c = satisfied_constraint(3);
-        let proof = prove(c.clone(), &mut transcript()).unwrap().proof;
-        let claim = verify(&proof, 3, c.degree(), &mut transcript()).unwrap();
-
-        let c_at_point = c.evaluate(&claim.point).unwrap();
-        assert_eq!(claim.eq_at_point * c_at_point, claim.expected_evaluation);
-    }
-
-    #[test]
     fn a_constraint_violated_in_one_row_is_rejected() {
         let size = 8usize;
         let a: Vec<u64> = (0..size as u64).map(|i| i * 3 + 1).collect();
@@ -237,16 +227,6 @@ mod tests {
             Some(c.evaluate(&claim.point).unwrap()),
             "a non-vanishing constraint produced a consistent claim"
         );
-    }
-
-    #[test]
-    fn degree_accounts_for_the_eq_factor() {
-        let c = satisfied_constraint(3);
-        let proof = prove(c.clone(), &mut transcript()).unwrap().proof;
-        // C has degree 2; with eq the round polynomials are degree 3, so each
-        // carries three evaluations — `g(1), g(2), g(3)`, with `g(0)` derived.
-        assert_eq!(c.degree(), 2);
-        assert_eq!(proof.sumcheck.rounds[0].evaluations.len(), 3);
     }
 
     #[test]

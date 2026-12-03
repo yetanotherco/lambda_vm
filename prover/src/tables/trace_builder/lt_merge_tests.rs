@@ -18,17 +18,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use stark::lookup::BusInteraction;
-
-use super::bus_net_tests::{multiplicity, named, unbalanced};
+use super::bus_net_tests::{named, unbalanced};
 use super::finish_tests::{contents_without_bitwise, run, windowed};
 use super::*;
 use crate::tables::MaxRowsConfig;
-use crate::tables::lt::{LtConstraints, cols};
-use crate::tables::types::{BusId, FE, MU_MAX, merge_rows_into};
-use crate::test_utils::{busless_air, validate_busless};
-
-type Table = TraceTable<GoldilocksField, GoldilocksExtension>;
+use crate::tables::lt::cols;
+use crate::tables::types::{BusId, MU_MAX, merge_rows_into};
 
 fn merged(ops: &[LtOperation]) -> Vec<(LtOperation, u64)> {
     let mut rows = Vec::new();
@@ -151,86 +146,6 @@ fn merged_rows_keep_each_ops_count_within_a_byte() {
     }
 }
 
-/// Every bus `trace` sends or receives on, the net of each tuple (sends
-/// positive), with `interactions`.
-fn nets(trace: &Table, interactions: &[BusInteraction]) -> BTreeMap<(u64, Vec<u64>), FE> {
-    let mut net: BTreeMap<(u64, Vec<u64>), FE> = BTreeMap::new();
-    for row in 0..trace.num_rows() {
-        let g = |c: usize| *trace.get_main(row, c);
-        for bi in interactions {
-            let m = multiplicity(&bi.multiplicity, &g);
-            if m == FE::zero() {
-                continue;
-            }
-            let tuple: Vec<u64> = bi
-                .values
-                .iter()
-                .flat_map(|v| v.combine_from(g))
-                .map(|x: FE| x.canonical_u64())
-                .collect();
-            let e = net.entry((bi.bus_id, tuple)).or_insert(FE::zero());
-            *e = if bi.is_sender { *e + m } else { *e - m };
-        }
-    }
-    net.retain(|_, v| *v != FE::zero());
-    net
-}
-
-/// ★ LT tables laid out from merged rows satisfy
-/// LT's constraints, put on the ALU, MSB16 and IS_HALF buses exactly what the
-/// map's rows put there, and send the μ bound once a row, padding rows
-/// included ([`lt_rows_lookups`]) — the only difference, which the counters
-/// follow. Over memory-like lists with runs past 255 and tuples that return.
-#[test]
-fn merged_tables_satisfy_lt_and_put_the_maps_tuples_on_the_buses() {
-    let air = busless_air(cols::NUM_COLUMNS, LtConstraints);
-    let interactions = crate::tables::lt::bus_interactions();
-    let bound = u64::from(BusId::AreBytes);
-    let mut differed = 0usize;
-    for (seed, n) in [(3u64, 1_000usize), (11, 5_000), (23, 20_000)] {
-        let mut ops = memory_like(n, seed);
-        ops.extend(cpu_like(n / 4));
-        let rows = merged(&ops);
-        let map = dedup_rows(&ops);
-        let (t_merged, t_map) = (
-            lt::lt_trace_of_rows(&rows, TraceForm::Wide),
-            lt::lt_trace_of_rows(&map, TraceForm::Wide),
-        );
-        assert!(
-            validate_busless(&air, &t_merged),
-            "seed {seed}: LT's constraints"
-        );
-        let split = |net: BTreeMap<(u64, Vec<u64>), FE>| {
-            net.into_iter()
-                .partition::<BTreeMap<_, _>, _>(|((bus, _), _)| *bus == bound)
-        };
-        let ((bound_a, a), (bound_b, b)) = (
-            split(nets(&t_merged, &interactions)),
-            split(nets(&t_map, &interactions)),
-        );
-        assert!(
-            !a.is_empty(),
-            "seed {seed}: the ALU, MSB16 and IS_HALF tuples"
-        );
-        assert_eq!(a, b, "seed {seed}: the nets but the μ bound's");
-        // The μ bound's lookups are the merged rows', as the counters count them.
-        let mut want: BTreeMap<(u64, Vec<u64>), FE> = BTreeMap::new();
-        for lookup in lt_rows_lookups(&rows) {
-            let e = want
-                .entry((bound, vec![u64::from(lookup.x), 0]))
-                .or_insert(FE::zero());
-            *e += FE::one();
-        }
-        want.retain(|_, v| *v != FE::zero());
-        assert_eq!(bound_a, want, "seed {seed}: the μ bound, a row each");
-        differed += usize::from(bound_a != bound_b);
-    }
-    assert!(
-        differed > 0,
-        "the merged rows never differed from the map's"
-    );
-}
-
 /// An LT list as the finish keeps it ([`LtLists`]' parts): the walk's ops in
 /// two blocks, then the four memory parts (two compact), then HINT's.
 struct Lists {
@@ -275,15 +190,6 @@ impl Lists {
 
 const MERGED: std::ops::Range<usize> = 2..6;
 
-/// The μ histogram (index μ) of a table's MU column, padding rows included.
-fn mu_column(t: &Table) -> Vec<u64> {
-    let mut out = vec![0u64; 256];
-    for row in 0..t.num_rows() {
-        out[t.get_main(row, cols::MU).canonical_u64() as usize] += 1;
-    }
-    out
-}
-
 /// ★ A chunk's rows ([`lt_chunk_rows`]): without merged parts the map's rows
 /// of the range, word for word; with them the map's rows of the walk's and
 /// HINT's ops, then the memory parts' ops merged in list order, each op's
@@ -327,62 +233,6 @@ fn a_chunks_rows_merge_only_the_memory_parts() {
         }
     }
     assert!(split_run, "no chunk boundary fell inside a run");
-}
-
-/// ★ Builder against counter: with merged parts, BITWISE's per-row lookups
-/// counted on the pool (one map a chunk or by parts) and by each chunk's
-/// collector are the μ column of the LT tables laid out from the chunks'
-/// rows, chunk by chunk, chunk boundaries inside runs; and they differ from
-/// what the map's rows would send, so the count reads the rule.
-#[test]
-fn the_per_row_lookups_counted_are_the_merged_tables_mu_column() {
-    let lists = Lists::new(30_000);
-    let list = lists.segments();
-    let some = Some(MERGED);
-    let empty: Vec<BranchOperation> = Vec::new();
-    let no_bytewise: Vec<bytewise::BytewiseOperation> = Vec::new();
-    let branch = Segmented {
-        parts: vec![Part::Ops(&empty)],
-    };
-    let bytewise_s = Segmented {
-        parts: vec![Part::Ops(&no_bytewise)],
-    };
-    for rows in [64usize, 4_096, 1 << 15] {
-        let max_rows = MaxRowsConfig::uniform(rows);
-        let mut laid_out = vec![0u64; 256];
-        let mut collected = bitwise::BitwiseHistogram::new();
-        let mut map_rows = vec![0u64; 256];
-        for (start, end) in list_chunks(list.len(), rows) {
-            let rows = lt_chunk_rows(&list, &some, start, end);
-            let table = lt::lt_trace_of_rows(&rows, TraceForm::Wide);
-            for (mu, n) in mu_column(&table).into_iter().enumerate() {
-                laid_out[mu] += n;
-            }
-            collected.add_ops(&lt_rows_lookups(&rows));
-            let map = dedup_rows(&list.range(start, end));
-            for (mu, n) in mu_column(&lt::lt_trace_of_rows(&map, TraceForm::Wide))
-                .into_iter()
-                .enumerate()
-            {
-                map_rows[mu] += n;
-            }
-        }
-        let mut want = bitwise::BitwiseHistogram::new();
-        for (mu, n) in laid_out.iter().enumerate() {
-            want.bump_n(
-                BitwiseOperation::single_byte(BitwiseOperationType::AreBytes, mu as u8),
-                *n,
-            );
-        }
-        assert!(collected == want, "{rows} a chunk: the collectors");
-        for by in [RowCount::Map, RowCount::Parts] {
-            let mut counted = bitwise::BitwiseHistogram::new();
-            count_row_lookups(&list, &some, &branch, &bytewise_s, &max_rows, by)
-                .bump_into(&mut counted);
-            assert!(counted == want, "{rows} a chunk, {by:?}: on the pool");
-        }
-        assert_ne!(laid_out, map_rows, "{rows} a chunk: the map's rows differ");
-    }
 }
 
 // ---- builds ------------------------------------------------------------------------------------

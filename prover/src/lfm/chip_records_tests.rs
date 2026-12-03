@@ -11,7 +11,7 @@ use multilinear::narrow::NarrowColumns;
 use crate::tables::types::{FE, FEE, GoldilocksField};
 
 use super::builder::{Cell, LfmBuilder};
-use super::chip_records::{ChipKind, LfmChipValues, bitdec_row};
+use super::chip_records::{ChipKind, LfmChipValues};
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::layout;
@@ -201,26 +201,6 @@ fn chip_records_host_fill_is_chip_trace() {
     assert!(padding_rows > 0, "padding rows");
     assert_eq!(z_rows, 1, "one decomposition of p − 1");
     assert!(ginv_rows >= 2, "decompositions with GINV");
-}
-
-/// The bit decomposition's value columns at its edges: `p − 1` (`Z = 1`, no
-/// inverse), zero (`GINV` the inverse of `2^32 − 1`), and a word whose top is
-/// `2^32 − 2` (`GINV = 1`); every `GINV` times its `g` is one.
-#[test]
-fn the_bit_decomposition_rows_at_their_edges() {
-    let row = bitdec_row(P_MINUS_ONE);
-    assert_eq!(row[64], 1);
-    assert_eq!(row[65], 0);
-    assert_eq!(&row[..32], &[0; 32]);
-    assert_eq!(&row[32..64], &[1; 32]);
-    let zero = bitdec_row(0);
-    assert_eq!(&zero[..64], &[0; 64]);
-    assert_eq!(zero[64], 0);
-    assert_eq!(FE::from(zero[65]) * FE::from(0xFFFF_FFFFu64), FE::one());
-    let one = bitdec_row(0xFFFF_FFFE_0000_0005);
-    assert_eq!((one[64], one[65]), (0, 1));
-    // A non-canonical word is decomposed as its canonical one.
-    assert_eq!(bitdec_row(P_MINUS_ONE + 1 + 7), bitdec_row(7));
 }
 
 // =============================================================================

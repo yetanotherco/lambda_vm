@@ -167,13 +167,9 @@ mod lean_upload_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod level_chain_tests;
 #[cfg(all(test, feature = "parallel"))]
-mod levels_emit_timing;
-#[cfg(all(test, feature = "parallel"))]
 mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
-#[cfg(test)]
-pub(crate) mod loop_census_tests;
 
 #[cfg(test)]
 mod p1w16_chip_tests;

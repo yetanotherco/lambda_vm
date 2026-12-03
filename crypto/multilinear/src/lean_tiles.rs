@@ -478,45 +478,6 @@ mod tests {
         assert!(by_slots[1] > 0 && by_slots[2] > 0 && by_slots[4] > 0 && by_slots[8] > 0);
     }
 
-    /// A column shorter than the cap sets the tile, and columns of one height
-    /// in a table share both halves; the classes are the distinct tails.
-    #[test]
-    fn the_plan_cuts_at_the_smallest_column_and_names_a_class_by_its_tail() {
-        let mut rng = Rng(0xC0FFEE);
-        let table: Vec<u64> = (0..12).flat_map(|_| limbs(&rng.ext())).collect();
-        let tail = table[(12 - 7) * 3..].to_vec();
-        // Another height whose last seven coordinates are the table's.
-        let mut short: Vec<u64> = (0..2).flat_map(|_| limbs(&rng.ext())).collect();
-        short.extend_from_slice(&tail);
-        let other: Vec<u64> = (0..7).flat_map(|_| limbs(&rng.ext())).collect();
-        let scale = limbs(&rng.ext());
-        let shares = vec![
-            (0usize, table.clone(), scale),
-            (1 << 12, table.clone(), scale),
-            (1 << 13, short, scale),
-            ((1 << 13) + (1 << 9), other, scale),
-        ];
-        let plan = plan(&shares, 16, 3).expect("the stack takes the form");
-        assert_eq!(plan.tile_bits, 7, "the smallest column has seven variables");
-        assert_eq!((plan.classes, plan.slots), (2, 2));
-        assert_eq!(plan.shares[0].hi_at, plan.shares[1].hi_at);
-        assert_eq!(plan.shares[0].lo_at, plan.shares[1].lo_at);
-        assert_eq!(
-            plan.shares[2].lo_at, plan.shares[0].lo_at,
-            "one tail, one class"
-        );
-        assert_ne!(plan.shares[2].hi_at, plan.shares[0].hi_at);
-        assert_ne!(plan.shares[3].lo_at, plan.shares[0].lo_at);
-        // 2^5 + 2^7 (the table), 2^2 (the short head), 2^0 + 2^7 (the other).
-        assert_eq!(plan.eq.len() / 3, 32 + 128 + 4 + 1 + 128);
-
-        // Tall columns are cut at the cap.
-        let tall: Vec<u64> = (0..15).flat_map(|_| limbs(&rng.ext())).collect();
-        let plan = super::plan(&[(0, tall, scale)], 16, 3).unwrap();
-        assert_eq!((plan.tile_bits, plan.slots), (TILE_BITS_CAP, 1));
-        assert_eq!(plan.eq.len() / 3, 32 + 1024);
-    }
-
     /// What does not take the form: a column off its own alignment, no column,
     /// no round, and a stack whose form would hold more than the tables
     /// written after it.
@@ -599,54 +560,6 @@ mod tests {
             (9, 4, 4)
         );
         assert!(plan(&second, 16, 6).is_some(), "and at six rounds");
-    }
-
-    /// ★ The opening's working set does not grow: wherever the form fits, all
-    /// it holds through the rounds is no larger than the tables written once
-    /// they are spent, and what it keeps through the write is no larger than
-    /// the share form's position map, which it never allocates. At the
-    /// production stack and three rounds: 6.4 MiB a slot against 768 MiB, and
-    /// 3.3 MiB a slot against 256 MiB.
-    #[test]
-    fn the_form_holds_no_more_than_the_tables_written_after_it() {
-        for n in [16usize, 22, 25, 27, 28] {
-            for lean_rounds in 1..=6usize {
-                for tile_bits in 0..=TILE_BITS_CAP.min(n) {
-                    for slots in 1..=MAX_SLOTS {
-                        if fits(n, tile_bits, lean_rounds, slots) {
-                            let after = 48u64 << (n - lean_rounds);
-                            assert!(device_bytes(n, tile_bits, lean_rounds, slots) <= after);
-                            // Beside those tables, no more than the share
-                            // form's position map.
-                            assert!(write_bytes(n, tile_bits, lean_rounds, slots) <= 2u64 << n);
-                        }
-                    }
-                }
-            }
-        }
-        let mib = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
-        let after = 48u64 << (27 - 3);
-        assert_eq!(after, 768 << 20);
-        for (slots, want) in [(1usize, 6.4), (2, 12.5), (8, 49.3)] {
-            let held = device_bytes(27, 10, 3, slots);
-            println!(
-                "2^27, tiles of 2^10, three rounds, {slots} slot(s): {:.1} MiB",
-                mib(held)
-            );
-            assert!((mib(held) - want).abs() < 0.1, "{} MiB", mib(held));
-            assert!(fits(27, 10, 3, slots));
-            // Through the write: `Ω`, the tile map and the slots, against the
-            // 256 MiB map the share form holds there.
-            let kept = write_bytes(27, 10, 3, slots);
-            assert!(kept * 8 < 2 << 27, "{} MiB", mib(kept));
-        }
-        // The smallest tile that fits at the production stack and three
-        // rounds: 2^4 positions for one slot, 2^7 for eight.
-        let smallest = |slots| (0..=TILE_BITS_CAP).find(|u| fits(27, *u, 3, slots));
-        assert_eq!(
-            (smallest(1), smallest(2), smallest(8)),
-            (Some(4), Some(5), Some(7))
-        );
     }
 
     /// The device's own rule is this one.

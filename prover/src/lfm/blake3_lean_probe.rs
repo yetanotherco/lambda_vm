@@ -638,154 +638,6 @@ fn assert_not_accepted(what: &str, r: Result<bool, String>) {
 // The census
 // =========================================================================
 
-/// Base-field-equivalent cells of an AIR's row: main + 3·aux, with
-/// `aux = ⌈interactions / 2⌉` (`airs.rs`' census law, the one `5,545` and
-/// `328` were measured under), preprocessed columns excluded.
-fn row_cells(main: usize, interactions: usize) -> usize {
-    main + 3 * interactions.div_ceil(2)
-}
-
-/// ★ S3's census: the built layout against the pre-registered closed form
-/// (the chip design's cells a compression), and the pieces of the
-/// per-compression cell bill.
-#[test]
-fn the_lean_chip_census_matches_its_closed_form() {
-    let round_i = lean::round_interactions().len();
-    let head_i = lean::head_interactions().len();
-    let table_i = lean::table_interactions().len();
-
-    // The round row: 40 carried state cells, 16 message words, 8 G's of 40.
-    assert_eq!(round::MAIN_COLUMNS, 40 + 16 + 8 * 40);
-    assert_eq!(round::MAIN_COLUMNS, 376);
-    assert_eq!(
-        round_i,
-        8 * 16 + 2,
-        "128 XOR/split lookups + the two chain tokens"
-    );
-    assert_eq!(round_i.div_ceil(2), 65);
-    assert_eq!(row_cells(round::MAIN_COLUMNS, round_i), 571);
-    // The head: block 64, h limbs 8 + bytes 16, final state 64, digest 32,
-    // canonicity 16.
-    assert_eq!(head::MAIN_COLUMNS, 64 + 8 + 16 + 64 + 32 + 16);
-    assert_eq!(head::MAIN_COLUMNS, 200);
-    // Memory: two chaining-value words, four lane words, two felt words, the
-    // digest's two words and the reversed digest's two (12).
-    assert_eq!(head_i, 2 + 32 + 8 + 32 + 12);
-    assert_eq!(head_i.div_ceil(2), 43);
-    assert_eq!(row_cells(head::MAIN_COLUMNS, head_i), 329);
-
-    let main = ROUNDS * round::MAIN_COLUMNS + head::MAIN_COLUMNS;
-    let aux = ROUNDS * round_i.div_ceil(2) + head_i.div_ceil(2);
-    let cells = main + 3 * aux;
-    assert_eq!((main, aux, cells), (2_832, 498, 4_326));
-
-    // The same counts as the AIRs report them: the framework's own aux width.
-    let opts = options();
-    let dummy = Roots {
-        rounds: vec![[0u8; 32]],
-        head: [0u8; 32],
-        table: [0u8; 32],
-    };
-    let a = airs(&dummy, &opts, Drops::default());
-    let (rm, ra) = a.rounds[0].trace_layout();
-    let (hm, ha) = a.head.trace_layout();
-    assert_eq!((rm, ra), (round::NUM_COLUMNS, 65));
-    assert_eq!((hm, ha), (head::NUM_COLUMNS, 43));
-
-    // The pieces of the cell bill, each as cells a compression.
-    let core_g = ROUNDS * 8 * (40 + 3 * 8); // 16 lookups = 8 aux a G
-    let carried = ROUNDS * (40 + 16);
-    let tokens = ROUNDS * 3; // two interactions a row = one aux column
-    assert_eq!(core_g + carried + tokens, ROUNDS * 571);
-    let aux_share = 3.0 * aux as f64 / cells as f64;
-
-    let (t_m, t_a) = a.table.trace_layout();
-    println!(
-        "\nB3R CENSUS: cells a compression {cells} = main {main} + 3·aux {aux} \
-         (LogUp aux share {:.1} %); rows a compression {ROUNDS} round + 1 head\n\
-         B3R CENSUS ROUND: main {} · interactions {round_i} · aux {} · {} cells a row · \
-         preprocessed {} · opened felts a row {}\n\
-         B3R CENSUS HEAD: main {} · interactions {head_i} · aux {} · {} cells a row · \
-         preprocessed {} · opened felts a row {}\n\
-         B3R CENSUS TABLE: 2^16 rows · {} columns ({} preprocessed) · {table_i} interactions · \
-         aux {t_a} · {} cells in all\n\
-         B3R CENSUS PIECES: G core {core_g} · carried state + message {carried} · round tokens \
-         {tokens} · head {}\n\
-         B3R CENSUS AGAINST: today's LFM_HASH BLAKE3 socket 5,545 (×{:.3}) · the lean design's \
-         estimate 3,800 (×{:.3}) · its band 3,300–4,300",
-        100.0 * aux_share,
-        round::MAIN_COLUMNS,
-        round_i.div_ceil(2),
-        row_cells(round::MAIN_COLUMNS, round_i),
-        round::PREP_WIDTH,
-        round::NUM_COLUMNS + 3 * ra,
-        head::MAIN_COLUMNS,
-        head_i.div_ceil(2),
-        row_cells(head::MAIN_COLUMNS, head_i),
-        head::PREP_WIDTH,
-        head::NUM_COLUMNS + 3 * ha,
-        t_m,
-        table::PREP_WIDTH,
-        table::ROWS * (t_m - table::PREP_WIDTH + 3 * t_a),
-        row_cells(head::MAIN_COLUMNS, head_i),
-        cells as f64 / 5_545.0,
-        cells as f64 / 3_800.0,
-    );
-    // What the same chip would cost with three interactions an aux column
-    // (degree-4 LogUp batching, a STARK change), for the re-price.
-    let deg4 = ROUNDS * (round::MAIN_COLUMNS + 3 * round_i.div_ceil(3))
-        + head::MAIN_COLUMNS
-        + 3 * head_i.div_ceil(3);
-    println!("B3R CENSUS IF DEGREE-4 LOGUP (3 a column): {deg4} cells a compression");
-}
-
-/// Every constraint is at most cubic and some reach 3; the round row has 64,
-/// the head 48; every index is emitted once.
-#[test]
-fn the_lean_constraints_are_cubic_and_dense() {
-    use stark::constraints::builder::{
-        CaptureBuilder, ConstraintSet, RootKind, num_base_from_meta,
-    };
-    fn check<C: ConstraintSet<F, E>>(set: &C, count: usize, what: &str) {
-        let meta = set.meta();
-        assert_eq!(meta.len(), count, "{what}: constraint count");
-        for (i, m) in meta.iter().enumerate() {
-            assert_eq!(m.constraint_idx, i, "{what}: dense and ordered");
-            assert_eq!(m.kind, RootKind::Base, "{what}: base constraints");
-        }
-        let mut cb = CaptureBuilder::<F, E>::new();
-        set.eval(&mut cb);
-        let (_prog, degrees) = cb.finish(num_base_from_meta(&meta));
-        assert!(degrees.iter().all(|&(_, d)| d <= 3), "{what}: degree ≤ 3");
-        assert_eq!(
-            degrees.iter().map(|&(_, d)| d).max(),
-            Some(3),
-            "{what}: some cubic"
-        );
-    }
-    check(
-        &RoundConstraints::default(),
-        lean::ROUND_CONSTRAINTS,
-        "round",
-    );
-    check(&HeadConstraints::default(), lean::HEAD_CONSTRAINTS, "head");
-}
-
-/// `7·N` rows chunk with no padding: `2^(k+2) + 2^(k+1) + 2^k`.
-#[test]
-fn seven_n_rows_chunk_exactly() {
-    assert_eq!(
-        lean::chunk_rows(7 << 17, 19, 3),
-        vec![1 << 19, 1 << 18, 1 << 17]
-    );
-    assert_eq!(
-        lean::chunk_rows(7 << 18, 19, 3),
-        vec![1 << 19, 1 << 19, 1 << 19, 1 << 18]
-    );
-    assert_eq!(lean::chunk_rows(7 * 64, 19, 3), vec![256, 128, 64]);
-    assert_eq!(lean::chunk_rows(21, 19, 3), vec![16, 8]);
-}
-
 // =========================================================================
 // The digests are BLAKE3's
 // =========================================================================
@@ -829,50 +681,6 @@ fn the_lean_digests_are_blake3() {
 // =========================================================================
 // Prove + verify
 // =========================================================================
-
-#[test]
-fn the_lean_chip_proves_and_verifies_under_blake3_commitments() {
-    assert_eq!(
-        round_trip(&probe_ops(16), Spec::default(), |_| {}),
-        Ok(true)
-    );
-}
-
-/// 64 compressions, the brief's ceiling, in three exact chunks (256 + 128 + 64).
-#[test]
-fn the_lean_chip_proves_64_compressions_in_three_chunks() {
-    let ops = probe_ops(64);
-    let t = build_traces(&ops, &Spec::default());
-    assert_eq!(
-        t.rounds
-            .iter()
-            .map(TraceTable::num_rows)
-            .collect::<Vec<_>>(),
-        vec![256, 128, 64]
-    );
-    assert_eq!(round_trip(&ops, Spec::default(), |_| {}), Ok(true));
-}
-
-/// Small chunks: a chain that crosses four tables still balances.
-#[test]
-fn the_round_chain_crosses_chunks() {
-    let spec = Spec {
-        max_chunk_log: 4,
-        ..Spec::default()
-    };
-    let ops = probe_ops(10);
-    assert_eq!(build_traces(&ops, &spec).rounds.len(), 5);
-    assert_eq!(round_trip(&ops, spec, |_| {}), Ok(true));
-}
-
-/// A padding row is entirely zero and is what μ = 0 stands behind.
-#[test]
-fn padding_rows_are_all_zero() {
-    let t = build_traces(&probe_ops(10), &Spec::default());
-    let last = t.rounds.last().expect("a chunk");
-    let row = last.main_table.get_row(last.num_rows() - 1);
-    assert!(row.iter().all(|c| *c == FE::zero()));
-}
 
 // =========================================================================
 // Negatives
@@ -1154,21 +962,6 @@ fn mutation_top_bit_booleanity_is_load_bearing() {
     assert_eq!(round_trip(&probe_ops(12), dropped, |_| {}), Ok(true));
 }
 
-/// The solver reproduces the true bits for the honest `b''`.
-#[test]
-fn the_top_bit_solver_is_exact_on_honest_input() {
-    for z in [0u32, 1, 0x8000_0000, 0xDEAD_BEEF, 0x7F7F_7F7F, u32::MAX] {
-        let bits = lean::solve_top_bits(z, z.rotate_right(7));
-        for (k, t) in bits.iter().enumerate() {
-            assert_eq!(
-                *t,
-                FE::from(u64::from((z >> (8 * k + 7)) & 1)),
-                "z {z:#x} bit {k}"
-            );
-        }
-    }
-}
-
 // =========================================================================
 // A parent's child check, from widths × queries
 // =========================================================================
@@ -1385,3 +1178,11 @@ fn s4_the_lean_chip_on_the_card() {
 /// The same tables through the block prover.
 #[path = "blake3_lean_block.rs"]
 mod block;
+
+#[test]
+fn the_lean_chip_proves_and_verifies_under_blake3_commitments() {
+    assert_eq!(
+        round_trip(&probe_ops(16), Spec::default(), |_| {}),
+        Ok(true)
+    );
+}

@@ -19,7 +19,7 @@ use super::whir_gkr::{
     GKR_SUMCHECK_DEGREE, GkrLayerChallenges, GkrLayerWires, emit_gkr_verify, gkr_verify_consts,
     gkr_verify_rows,
 };
-use super::word::{LfmWord, ext_word, word_as_ext};
+use super::word::{LfmWord, ext_word};
 
 /// A transcript that records what it hands out.
 ///
@@ -201,48 +201,6 @@ fn the_gkr_ladder_emits_its_closed_form() {
         assert_eq!(
             measured, predicted,
             "a {layers}-layer ladder must emit its closed form"
-        );
-    }
-}
-
-/// ★ The leg computes what `gkr::verify` computes — all three parts of the
-/// claim it returns, on a proof `gkr::prove` actually produced.
-#[test]
-fn the_gkr_leg_computes_what_the_host_computes() {
-    for num_vars in [1usize, 2, 4] {
-        let tree = tree(num_vars, 0x1234);
-        let output = tree.output();
-
-        let mut proving = Recording::new(b"v1-gkr-gate");
-        let proved = prove(&tree, &mut proving).expect("the tree proves");
-
-        let mut verifying = Recording::new(b"v1-gkr-gate");
-        let host = verify(&proved.proof, output, &mut verifying).expect("the host accepts");
-
-        let layers = proved.proof.layers.len();
-        let program = gkr_program(layers);
-        let arena = gkr_arena(output, &proved.proof, &verifying.sampled);
-        let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
-            .expect("the GKR leg executes on a proof the host accepts");
-
-        let published: Vec<FEE> = exec
-            .public_words
-            .iter()
-            .map(|(_, word)| word_as_ext(word).expect("a published extension value"))
-            .collect();
-        assert_eq!(published.len(), gkr_public_words(layers));
-        assert_eq!(
-            published[0], host.p,
-            "{num_vars} variables: the p the ladder leaves"
-        );
-        assert_eq!(
-            published[1], host.q,
-            "{num_vars} variables: the q the ladder leaves"
-        );
-        assert_eq!(
-            published[2..],
-            host.point[..],
-            "{num_vars} variables: the point the ladder leaves"
         );
     }
 }

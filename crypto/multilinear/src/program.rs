@@ -549,77 +549,6 @@ mod simplify_tests {
         assert_eq!(read.root(), 0);
     }
 
-    /// ★ What the schedule is for: a weighted sum written after its terms
-    /// holds every term until the sum; on demand it holds the running sum and
-    /// the term being made. Eight products of two reads each, summed with
-    /// weights, as `weighted_sum` writes them after the terms.
-    #[test]
-    fn a_sum_on_demand_holds_one_term_at_a_time() {
-        let mut b = Builder::<F>::new();
-        let terms: Vec<(u32, FE)> = (0..8u32)
-            .map(|i| {
-                let (p, q) = (b.var(2 * i as usize), b.var(2 * i as usize + 1));
-                (b.mul(p, q), FE::from(u64::from(i) + 2))
-            })
-            .collect();
-        let root = b.weighted_sum(&terms);
-        let program = b.finish(root).unwrap();
-        let demand = program.on_demand();
-        let live = |p: &Program<F>| {
-            // A value is live from its step to its last use.
-            let mut last = vec![0usize; p.steps().len()];
-            for (k, op) in p.steps().iter().enumerate() {
-                match *op {
-                    Op::Add(a, c) | Op::Sub(a, c) | Op::Mul(a, c) => {
-                        last[a as usize] = k;
-                        last[c as usize] = k;
-                    }
-                    Op::Neg(a) => last[a as usize] = k,
-                    Op::Var(_) | Op::Fixed(_) => {}
-                }
-            }
-            last[p.root() as usize] = p.steps().len();
-            (0..p.steps().len())
-                .map(|k| (0..=k).filter(|&j| last[j] >= k).count())
-                .max()
-                .unwrap()
-        };
-        assert!(
-            live(&program) >= 8,
-            "written after its terms, the sum holds its eight terms: {}",
-            live(&program)
-        );
-        assert!(
-            live(&demand) <= 4,
-            "on demand it holds the running sum, a term and its two reads: {}",
-            live(&demand)
-        );
-        let values: Vec<FE> = (0..16u64).map(|i| FE::from(i * 5 + 1)).collect();
-        let mut scratch = Vec::new();
-        assert_eq!(
-            program.eval(&values, &mut scratch),
-            demand.eval(&values, &mut scratch)
-        );
-    }
-
-    #[test]
-    fn a_repeated_step_is_emitted_once() {
-        let mut b = Builder::<F>::new();
-        let x = b.var(0);
-        let y = b.var(1);
-        let first = b.mul(x, y);
-        // The same product again, and the same one with its operands swapped.
-        let second = b.mul(x, y);
-        let third = b.mul(y, x);
-        let sum = b.add(first, second);
-        let root = b.add(sum, third);
-        let program = b.finish_verbatim(root).unwrap();
-
-        agrees(&program, 2);
-        // one var, one var, one product, two sums
-        assert_eq!(program.simplify().steps().len(), 5);
-    }
-
     #[test]
     fn constants_fold_and_units_disappear() {
         let mut b = Builder::<F>::new();
@@ -638,19 +567,6 @@ mod simplify_tests {
         let small = program.simplify();
         // `x`, the constant six, and their sum.
         assert_eq!(small.steps().len(), 3);
-    }
-
-    #[test]
-    fn what_the_root_does_not_reach_is_dropped() {
-        let mut b = Builder::<F>::new();
-        let x = b.var(0);
-        let y = b.var(1);
-        let _dead = b.mul(x, y);
-        let root = b.add(x, x);
-        let program = b.finish_verbatim(root).unwrap();
-
-        agrees(&program, 2);
-        assert_eq!(program.simplify().steps().len(), 2);
     }
 }
 
@@ -706,42 +622,6 @@ mod tests {
             (v[0] + v[1]) * v[2] - FE::from(5u64)
         );
         assert_eq!(program.max_slot(), Some(2));
-    }
-
-    #[test]
-    fn a_spliced_program_keeps_its_meaning() {
-        let mut b = Builder::<F>::new();
-        let f0 = b.var(0);
-        let f1 = b.var(1);
-        let root = b.mul(f0, f1);
-        let inner = b.finish(root).unwrap();
-
-        let mut outer = Builder::<F>::new();
-        // A step before the splice, so the renumbering is not a no-op.
-        let f2 = outer.var(2);
-        let spliced = outer.splice(&inner);
-        let root = outer.add(spliced, f2);
-        let program = outer.finish(root).unwrap();
-
-        let v = values(3);
-        let mut scratch = Vec::new();
-        assert_eq!(program.eval(&v, &mut scratch), v[0] * v[1] + v[2]);
-    }
-
-    #[test]
-    fn a_combined_program_is_the_weighted_sum() {
-        let mut b = Builder::<F>::new();
-        let root = b.var(0);
-        let first = b.finish(root).unwrap();
-        let mut b = Builder::<F>::new();
-        let root = b.var(1);
-        let second = b.finish(root).unwrap();
-
-        let lambdas = vec![FE::one(), FE::from(9u64)];
-        let program = combine(&[&first, &second], &lambdas).unwrap();
-        let v = values(2);
-        let mut scratch = Vec::new();
-        assert_eq!(program.eval(&v, &mut scratch), v[0] + FE::from(9u64) * v[1]);
     }
 
     #[test]

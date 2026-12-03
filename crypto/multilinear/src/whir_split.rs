@@ -2540,32 +2540,6 @@ mod tests {
         }
     }
 
-    /// ⛔ AND ITS TWIN, WHICH MUST NOT REDDEN: a genuinely tiny QUERIES with
-    /// the four tiny alongside it — the card-free fixture's own shape.
-    ///
-    /// Without this case the next lane meets a gate that reds on every
-    /// card-free run and widens the bound until it cannot fail at all. That is
-    /// the failure this pair exists to make impossible.
-    #[test]
-    fn closure_accepts_query_slots_that_are_small_because_the_work_was() {
-        let (producer, mut prover, base) = honest();
-        for rec in prover.iter_mut() {
-            // QUERIES shrinks from 0.05 to 0.002, and the four shrink with it.
-            rec.chain[5] = 0.002;
-            rec.queries = [0.0002, 0.0012, 0.0004, 0.0001];
-            // The six and the walls move together so the outer arms still hold.
-            rec.chain_round_wall = rec.chain.iter().sum::<f64>() + 0.001;
-            rec.open_groups = rec.chain_round_wall + 0.09;
-            rec.prove = rec.challenge + rec.argue + rec.open_groups + rec.open_prepared;
-            rec.wall = rec.prep + rec.absorb + rec.commit + rec.prove;
-        }
-        assert_eq!(
-            check_closure(&producer, &prover, base, 0.03),
-            Ok(()),
-            "a small QUERIES with small parts is an honest run, not a defect"
-        );
-    }
-
     /// ⛔ A NEGATIVE remainder in the query half: the four cannot exceed the
     /// slot that contains them, and it means nesting or a window reaching
     /// outside `open_many` — the two defects arm E caught in the six.

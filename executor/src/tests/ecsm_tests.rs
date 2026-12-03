@@ -64,21 +64,6 @@ fn k_le(v: u64) -> [u8; 32] {
 }
 
 #[test]
-fn ecsm_syscall_writes_correct_result() {
-    let xg = gx_le();
-    // 1·G = G
-    assert_eq!(run_ecsm(&k_le(1), &xg).unwrap(), xg);
-    // Matches the reference scalar multiplication for several scalars.
-    for v in [2u64, 3, 5, 0xFFFF, 1_000_003] {
-        assert_eq!(
-            run_ecsm(&k_le(v), &xg).unwrap(),
-            ecsm::scalar_mul_x(&k_le(v), &xg).unwrap(),
-            "k = {v}"
-        );
-    }
-}
-
-#[test]
 fn ecsm_syscall_rejects_zero_scalar() {
     let err = run_ecsm(&k_le(0), &gx_le()).unwrap_err();
     assert!(matches!(

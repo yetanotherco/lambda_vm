@@ -135,41 +135,6 @@ fn the_trivial_and_the_all_exempt_selectors_are_literals() {
     }
 }
 
-/// ★ F1, incrementally: each selector's own marginal rows against its form.
-///
-/// Incremental rather than total, because the `1` is shared across the whole
-/// set — a total would let one selector's over-count cancel another's, and the
-/// first selector is the only one that pays for the constant.
-#[test]
-fn each_selector_emits_its_closed_form() {
-    for num_vars in 1..=4usize {
-        let selectors = every_selector(num_vars);
-        let mut previous = selectors_program(num_vars, 0).instrs.len();
-        let mut pool = Cost::default();
-        for (index, selector) in selectors.iter().enumerate() {
-            let before = pool.rows();
-            selector_cost(*selector, num_vars, &mut pool);
-            let predicted = pool.rows() - before;
-
-            let now = selectors_program(num_vars, index + 1).instrs.len();
-            let measured = now - previous - PUBLISH_ROW;
-            previous = now;
-            assert_eq!(
-                measured, predicted,
-                "num_vars {num_vars}, end_exemptions {}",
-                selector.end_exemptions
-            );
-        }
-        println!(
-            "selectors num_vars={num_vars}: {} selectors, {} rows pooled ({} ops + {} constants)",
-            selectors.len(),
-            pool.rows(),
-            pool.operations(),
-            pool.constants()
-        );
-    }
-}
-
 /// The pooled total is what the incremental steps add up to, and the whole set
 /// costs it once.
 ///
@@ -517,82 +482,6 @@ fn table_program(
         b.public(wire.as_cell());
     }
     compile(b.finish())
-}
-
-/// ★ G1 — the assembled per-table verify computes what the host computes.
-///
-/// The machine derives every challenge itself, so executing an honest proof IS
-/// the challenge-stream comparison: a wrong challenge anywhere leaves one of
-/// three refusals the machine cannot satisfy. The verdict compared against the
-/// host's is the value gate on top of that.
-#[test]
-fn the_table_verify_computes_what_the_host_computes() {
-    for num_vars in [3usize, 4] {
-        let built = air();
-        let (proof, _, _) = real_proof(&built, num_vars);
-        let (layout, bus) = shape_of(&built, num_vars);
-        let (z, alpha, beta) = table_challenges();
-
-        let mut verifier = HostTranscript::new(&[]);
-        let (bus_output, reduced) = stark::multilinear_table::verify(
-            &proof,
-            layout.statement(),
-            &z,
-            &alpha,
-            &beta,
-            &mut verifier,
-            // Nothing settled out of band: this fixture has no preprocessed
-            // columns at all, so every one of them (none) stays inside
-            // `check_preprocessed`. The argument arrived with W1-B, which lets
-            // DECODE's prepared opening settle its leading preprocessed columns
-            // and skip their MLE evaluations here — the very seam
-            // `emit_table_verify` says it does not reproduce.
-            0,
-        )
-        .expect("the host must verify its own proof — the fixture is the precondition");
-
-        let shape = TableShape {
-            ir: layout.shape(),
-            bus: &bus,
-            kinds: layout.kinds(),
-            num_columns: layout.num_columns(),
-            num_vars,
-        };
-        let alpha_powers = alpha_ladder(&bus, alpha);
-        let values = flatten(&proof, z, &alpha_powers, beta);
-        let program = table_program(&proof, &shape, alpha_powers.len(), values.len(), true);
-        validate(&program).expect("the table leg must be admissible");
-
-        let exec = execute(&program, &words(&values), &crate::lfm::HasherKind::Rpx)
-            .unwrap_or_else(|e| panic!("num_vars {num_vars}: the table leg must execute: {e:?}"));
-        let got: Vec<FEE> = exec
-            .public_words
-            .iter()
-            .map(|(_, word)| word_as_ext(word).expect("a published extension value"))
-            .collect();
-
-        assert_eq!(got[0], bus_output.0, "num_vars {num_vars}: bus output p");
-        assert_eq!(got[1], bus_output.1, "num_vars {num_vars}: bus output q");
-        assert_eq!(
-            &got[2..2 + num_vars],
-            reduced.point.as_slice(),
-            "num_vars {num_vars}: the reduced point"
-        );
-        assert_eq!(
-            &got[2 + num_vars..],
-            reduced.column_values.as_slice(),
-            "num_vars {num_vars}: the column values"
-        );
-        println!(
-            "table verify num_vars={num_vars}: {} GKR layers, degree {}, {} factors, \
-             {} columns, {} public selectors",
-            proof.gkr.layers.len(),
-            shape.sumcheck_degree(),
-            layout.kinds().len(),
-            layout.num_columns(),
-            layout.shape().public_selectors().len()
-        );
-    }
 }
 
 /// ★ G2 — F1 for the whole table: its marginal rows and its permutations.

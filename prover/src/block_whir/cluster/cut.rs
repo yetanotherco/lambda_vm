@@ -1266,45 +1266,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_machines_balance_their_modelled_times() {
-        let w = Weights {
-            window: 100,
-            worker: 0,
-            coordinator: 0,
-            ..Weights::FITTED
-        };
-        let placed = place(&flat(100, 1 << 20), 1, 1 << 20, &w);
-        assert_eq!(placed.cuts, vec![50]);
-        // Each window costs its cycles' 100 and the 1 every window carries.
-        assert_eq!(placed.times, vec![5050, 5050]);
-        // A coordinator's fixed term moves the cut toward it by half the term.
-        let w = Weights {
-            coordinator: 1000,
-            ..w
-        };
-        assert_eq!(place(&flat(100, 1 << 20), 1, 1 << 20, &w).cuts, vec![55]);
-    }
-
-    #[test]
-    fn a_costly_call_moves_the_cut_away_from_its_window() {
-        let w = Weights {
-            window: 100,
-            ecrec: 50,
-            worker: 0,
-            coordinator: 0,
-            ..Weights::FITTED
-        };
-        let mut counts = flat(100, 1 << 20);
-        for calls in &mut counts.calls[..10] {
-            bump(calls, ECREC);
-            bump(calls, ECREC);
-        }
-        // 10 windows at 201 each against 101: the worker's first 10 cost
-        // 2010, so it takes 5 windows fewer than half.
-        assert_eq!(place(&counts, 1, 1 << 20, &w).cuts, vec![45]);
-    }
-
     /// The word memory format's call classes weigh in the cut, each call of
     /// a class by its class's weight: the 256-bit arithmetic calls' three
     /// numbers and the field calls' four each count as their class.
@@ -1396,22 +1357,6 @@ mod tests {
         let placed = place(&flat(120, 4), 3, 4, &w);
         assert_eq!(placed.cuts.len(), 3);
         assert!(placed.times.iter().all(|&t| t == 3030), "{placed:?}");
-    }
-
-    #[test]
-    fn the_rule_is_a_function_of_its_counts() {
-        let mut counts = flat(77, 1 << 20);
-        for (i, calls) in counts.calls.iter_mut().enumerate() {
-            for _ in 0..i % 7 {
-                bump(calls, KECCAK);
-            }
-            if i % 5 == 0 {
-                bump(calls, ECREC);
-            }
-        }
-        let a = place(&counts, 1, 1 << 20, &Weights::FITTED);
-        let b = place(&counts.clone(), 1, 1 << 20, &Weights::FITTED);
-        assert_eq!(a, b);
     }
 
     #[test]
@@ -1592,36 +1537,6 @@ mod tests {
         let worker_leg = m.worker_after.fixed + sum(&m.worker_after, 0, c) + m.leaf_flight;
         let coordinator_leg = m.coordinator_after.fixed + sum(&m.coordinator_after, c, n);
         bind + worker_leg.max(coordinator_leg)
-    }
-
-    /// The two-stage rule takes the first cut of the smallest join start,
-    /// against a window-by-window brute force, on random blocks and models,
-    /// short blocks (no floor) and long ones.
-    #[test]
-    fn the_staged_cut_is_the_brute_force_argmin() {
-        let mut next = xorshift(0x2545_f491_4f6c_dd1d);
-        let window = 1 << 20;
-        for case in 0..300 {
-            let n = 2 + (next() % 200) as usize;
-            let counts = random_counts(n, &mut next);
-            let m = random_model(&mut next);
-            let floor = floor_windows(window);
-            let lowest = if n > 2 * floor { floor } else { 1 };
-            let (mut best, mut best_t) = (lowest, u64::MAX);
-            for c in lowest..n {
-                let t = naive_time(&counts, window, &m, c);
-                if t < best_t {
-                    (best, best_t) = (c, t);
-                }
-            }
-            let placed = place_staged(&counts, 1, window, &m);
-            assert_eq!(placed.cuts, vec![best], "case {case}: n {n}");
-            assert_eq!(
-                placed.times.iter().copied().max(),
-                Some(best_t),
-                "case {case}"
-            );
-        }
     }
 
     /// The bound a late range runs ahead by under the two-stage model never

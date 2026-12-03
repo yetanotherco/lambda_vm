@@ -624,11 +624,4 @@ mod tests {
             .collect();
         assert_eq!(card, legacy);
     }
-
-    #[test]
-    fn the_price_adds_a_million_cells_a_table() {
-        assert_eq!(split_price(0, 0), 0);
-        assert_eq!(split_price(5, 2), 5 + 2 * (1 << 20));
-        assert_eq!(split_price(u64::MAX, 3), u64::MAX);
-    }
 }

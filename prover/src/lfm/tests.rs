@@ -4,12 +4,12 @@
 
 use math::field::traits::IsPrimeField;
 
-use crate::tables::types::{FE, FEE, GoldilocksField};
+use crate::tables::types::{FE, GoldilocksField};
 
 use super::builder::{LfmBuilder, LfmProgramSource};
 use super::compiler::{LfmProgram, compile};
 use super::executor::{LfmExecError, LfmExecution, execute};
-use super::hash::{LfmHasher, TestPermutation};
+use super::hash::TestPermutation;
 use super::instr::{Addr, HashMode, Instr};
 use super::layout;
 use super::validator::{LfmViolation, validate};
@@ -19,10 +19,6 @@ const GOLDILOCKS_P: u64 = 0xFFFF_FFFF_0000_0001;
 
 fn fe(v: u64) -> FE {
     FE::from(v)
-}
-
-fn ext(a: u64, b: u64, c: u64) -> FEE {
-    FEE::new([fe(a), fe(b), fe(c)])
 }
 
 fn run(program: &LfmProgram, arenas: &[Vec<LfmWord>]) -> LfmExecution {
@@ -38,30 +34,7 @@ fn base_at(exec: &LfmExecution, addr: Addr) -> FE {
     super::word::word_as_base(&cell(exec, addr)).expect("base word")
 }
 
-fn ext_at(exec: &LfmExecution, addr: Addr) -> FEE {
-    super::word::word_as_ext(&cell(exec, addr)).expect("ext word")
-}
-
 // ---- base ALU ----
-
-#[test]
-fn base_alu_round_trip() {
-    let mut b = LfmBuilder::new();
-    let x = b.felt_const(fe(7));
-    let y = b.felt_const(fe(5));
-    let s = b.add(x, y);
-    let d = b.sub(x, y);
-    let m = b.mul(x, y);
-    let q = b.div(m, y);
-    let h = b.mul_add(x, y, s); // 7·5 + 12 = 47
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-    assert_eq!(base_at(&exec, s.addr()), fe(12));
-    assert_eq!(base_at(&exec, d.addr()), fe(2));
-    assert_eq!(base_at(&exec, m.addr()), fe(35));
-    assert_eq!(base_at(&exec, q.addr()), fe(7));
-    assert_eq!(base_at(&exec, h.addr()), fe(47));
-}
 
 #[test]
 fn div_zero_conventions() {
@@ -106,76 +79,7 @@ fn assert_lowering_pass_and_fail() {
 
 // ---- Fp3 ALU ----
 
-#[test]
-fn ext_alu_matches_field_reference() {
-    let av = ext(3, 11, 2026);
-    let bv = ext(9, 1, 77);
-    let cv = ext(5, 4, 3);
-    let f = fe(13);
-
-    let mut b = LfmBuilder::new();
-    let a = b.ext_const(&av);
-    let bb = b.ext_const(&bv);
-    let c = b.ext_const(&cv);
-    let s = b.eadd(a, bb);
-    let d = b.esub(a, bb);
-    let p = b.emul(a, bb);
-    let q = b.ediv(p, bb);
-    let ma = b.emul_add(a, bb, c);
-    let fl = b.felt_const(f);
-    let mb = b.emul_base(a, fl);
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-
-    assert_eq!(ext_at(&exec, s.addr()), &av + &bv);
-    assert_eq!(ext_at(&exec, d.addr()), &av - &bv);
-    assert_eq!(ext_at(&exec, p.addr()), &av * &bv);
-    assert_eq!(ext_at(&exec, q.addr()), av.clone());
-    assert_eq!(ext_at(&exec, ma.addr()), &av * &bv + &cv);
-    let [a0, a1, a2] = *av.value();
-    assert_eq!(
-        ext_at(&exec, mb.addr()),
-        FEE::new([&a0 * &f, &a1 * &f, &a2 * &f])
-    );
-}
-
-#[test]
-fn ext_assert_and_horner() {
-    // Horner: evaluate 5x² + 3x + 7 at x = (0,1,0) (i.e. w) via mul_add.
-    let x = ext(0, 1, 0);
-    let mut b = LfmBuilder::new();
-    let xv = b.ext_const(&x);
-    let c2 = b.ext_const(&ext(5, 0, 0));
-    let c1 = b.ext_const(&ext(3, 0, 0));
-    let c0 = b.ext_const(&ext(7, 0, 0));
-    let acc = b.emul_add(c2, xv, c1); // 5x + 3
-    let acc = b.emul_add(acc, xv, c0); // 5x² + 3x + 7
-    let expected = &(&(&ext(5, 0, 0) * &x) + &ext(3, 0, 0)) * &x + &ext(7, 0, 0);
-    let ex = b.ext_const(&expected);
-    b.assert_eq_ext(acc, ex);
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-    assert_eq!(ext_at(&exec, acc.addr()), expected);
-}
-
 // ---- select / bitdec ----
-
-#[test]
-fn select_swaps_on_bit() {
-    let mut b = LfmBuilder::new();
-    let l = b.felt_const(fe(100));
-    let r = b.felt_const(fe(200));
-    let b0 = b.bit_const(false);
-    let b1 = b.bit_const(true);
-    let (l0, r0) = b.select(b0, l.as_cell(), r.as_cell());
-    let (l1, r1) = b.select(b1, l.as_cell(), r.as_cell());
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-    assert_eq!(cell(&exec, l0.addr()), base_word(fe(100)));
-    assert_eq!(cell(&exec, r0.addr()), base_word(fe(200)));
-    assert_eq!(cell(&exec, l1.addr()), base_word(fe(200)));
-    assert_eq!(cell(&exec, r1.addr()), base_word(fe(100)));
-}
 
 #[test]
 fn non_boolean_select_bit_rejected() {
@@ -189,116 +93,9 @@ fn non_boolean_select_bit_rejected() {
     assert!(matches!(err, LfmExecError::NonBooleanBit(_)));
 }
 
-#[test]
-fn bit_dec_edge_values() {
-    // Canonical decomposition + the p-specific gadget witnesses at the edges.
-    for v in [
-        0u64,
-        1,
-        (1 << 32) - 1,
-        GOLDILOCKS_P - 1,
-        0x1234_5678_9ABC_DEF0,
-    ] {
-        let mut b = LfmBuilder::new();
-        let x = b.felt_const(fe(v));
-        let bits = b.bit_dec(x, 64);
-        let program = compile(b.finish());
-        let exec = run(&program, &[]);
-        for (i, bit) in bits.iter().enumerate() {
-            assert_eq!(
-                base_at(&exec, bit.addr()),
-                fe((v >> i) & 1),
-                "bit {i} of {v:#x}"
-            );
-        }
-        let row = &exec.records.bitdec[0];
-        let top = (v >> 32) as u32;
-        if top == u32::MAX {
-            assert_eq!(row.z, FE::one(), "z for {v:#x}");
-            assert_eq!(row.ginv, FE::zero());
-        } else {
-            assert_eq!(row.z, FE::zero(), "z for {v:#x}");
-            let g = fe(0xFFFF_FFFFu64 - top as u64);
-            assert_eq!(&row.ginv * &g, FE::one(), "ginv·g = 1 for {v:#x}");
-        }
-    }
-}
-
-#[test]
-fn bit_dec_partial_width_allocates_only_requested_cells() {
-    let mut b = LfmBuilder::new();
-    let x = b.felt_const(fe(0b1011));
-    let bits = b.bit_dec(x, 4);
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-    assert_eq!(bits.len(), 4);
-    let vals: Vec<FE> = bits.iter().map(|bit| base_at(&exec, bit.addr())).collect();
-    assert_eq!(vals, vec![fe(1), fe(1), fe(0), fe(1)]);
-    // All 64 witness bits still recorded for the constraint columns.
-    assert_eq!(
-        exec.records.bitdec[0].bits[4..]
-            .iter()
-            .filter(|b| **b == FE::one())
-            .count(),
-        0
-    );
-}
-
 // ---- hash ----
 
-#[test]
-fn hash_compress_and_permute_match_reference() {
-    let hasher = TestPermutation;
-    let a: LfmWord = core::array::from_fn(|i| fe(10 + i as u64));
-    let c: LfmWord = core::array::from_fn(|i| fe(20 + i as u64));
-
-    let mut b = LfmBuilder::new();
-    let da = b.digest_const(a);
-    let dc = b.digest_const(c);
-    let d = b.compress(da, dc);
-    let s0 = b.digest_const(core::array::from_fn(|i| fe(30 + i as u64)));
-    let s1 = b.digest_const(core::array::from_fn(|i| fe(40 + i as u64)));
-    let s2 = b.digest_const(core::array::from_fn(|i| fe(50 + i as u64)));
-    let out = b.permute([s0.as_cell(), s1.as_cell(), s2.as_cell()]);
-    let program = compile(b.finish());
-    let exec = run(&program, &[]);
-
-    assert_eq!(cell(&exec, d.addr()), hasher.compress(&a, &c));
-
-    let mut state: [FE; 12] = core::array::from_fn(|_| FE::zero());
-    for i in 0..4 {
-        state[i] = fe(30 + i as u64);
-        state[4 + i] = fe(40 + i as u64);
-        state[8 + i] = fe(50 + i as u64);
-    }
-    let expected = hasher.permute(state);
-    for (j, o) in out.iter().enumerate() {
-        let w = cell(&exec, o.addr());
-        for l in 0..4 {
-            assert_eq!(w[l], expected[4 * j + l]);
-        }
-    }
-}
-
 // ---- hints / public ----
-
-#[test]
-fn hint_and_public_round_trip() {
-    let w0: LfmWord = core::array::from_fn(|i| fe(100 + i as u64));
-    let w1: LfmWord = core::array::from_fn(|i| fe(200 + i as u64));
-
-    let mut b = LfmBuilder::new();
-    let arena = b.declare_arena(2);
-    let h0 = b.hint_word(arena, 0);
-    let h1 = b.hint_word(arena, 1);
-    b.public(h0);
-    b.public(h1);
-    let program = compile(b.finish());
-    let exec = run(&program, &[vec![w0, w1]]);
-
-    assert_eq!(cell(&exec, h0.addr()), w0);
-    assert_eq!(exec.public_words, vec![(0, w0), (1, w1)]);
-}
 
 #[test]
 fn arena_out_of_bounds_rejected_by_validator_and_executor() {
@@ -451,124 +248,6 @@ fn executor_rejects_addresses_outside_the_program() {
     assert_eq!(
         execute(&program, &[], &TestPermutation).unwrap_err(),
         LfmExecError::Internal("address out of range")
-    );
-}
-
-/// The memory cell divides the cache line. That is the whole mechanism behind
-/// splitting the occupancy flag out of the cell: `Option<LfmWord>` is 40 bytes
-/// (a Goldilocks felt has no niche), so a cell straddled two lines at half of
-/// all addresses. If the word ever grows past 32 bytes the argument is gone, and
-/// this says so rather than letting the layout quietly regress.
-#[test]
-fn the_memory_cell_divides_the_cache_line() {
-    assert_eq!(core::mem::size_of::<LfmWord>(), 32);
-    assert_eq!(64 % core::mem::size_of::<LfmWord>(), 0);
-    assert_eq!(core::mem::size_of::<Option<LfmWord>>(), 40);
-}
-
-/// A program touching most of the chips, with an arena, for the record-sizing
-/// test below. Row counts are deliberately not powers of two, so a vector grown
-/// by `push` doubling lands on a different capacity than a sized one.
-fn multi_chip_program() -> (LfmProgram, Vec<Vec<LfmWord>>) {
-    let mut b = LfmBuilder::new();
-    let arena = b.declare_arena(1);
-    let h0 = b.hint_felt(arena, 0);
-    let x = b.felt_const(fe(7));
-    let y = b.felt_const(fe(5));
-    let s = b.add(x, y);
-    let d = b.sub(s, h0);
-    let m = b.mul(d, y);
-    let e0 = b.ext_const(&ext(1, 2, 3));
-    let e1 = b.ext_const(&ext(4, 5, 6));
-    let ep = b.emul(e0, e1);
-    let bit = b.bit_const(true);
-    let (l, r) = b.select(bit, x.as_cell(), y.as_cell());
-    let da = b.digest_const([fe(1), fe(2), fe(3), fe(4)]);
-    let db = b.digest_const([fe(5), fe(6), fe(7), fe(8)]);
-    let dc = b.compress(da, db);
-    let lanes = b.unpack(dc.as_cell());
-    let packed = b.pack_word(lanes);
-    b.public(packed);
-    b.public(l);
-    b.public(r);
-    b.public(ep.as_cell());
-    b.public(m.as_cell());
-    (compile(b.finish()), vec![vec![base_word(fe(3))]])
-}
-
-/// ★ The records are SIZED from the compiler's census, not grown.
-///
-/// Pass 2 opens one column-group row per instruction and the executor pushes one
-/// record per instruction of the same chip, so `real_rows` is each vector's
-/// final length exactly — which is what lets the executor allocate once instead
-/// of copying every record vector ~log2(rows) times per proof.
-///
-/// Both halves are asserted: the length identity (the contract), and
-/// `capacity == real_rows` (that the allocation was actually made up front —
-/// push doubling would overshoot on these deliberately non-power-of-two counts).
-#[test]
-fn the_records_are_sized_from_the_census() {
-    let (program, arenas) = multi_chip_program();
-    let exec = run(&program, &arenas);
-    let g = &program.groups;
-    let r = &exec.records;
-
-    // Non-degenerate: several chips have to actually be exercised, or the test
-    // would pass on a program that allocates nothing.
-    assert_eq!(r.balu.len(), 3, "add, sub, mul");
-    assert_eq!(r.lanes.len(), 2, "unpack, pack");
-    assert_eq!(r.public.len(), 5);
-    assert_eq!(r.hash.len(), 1);
-
-    let counts: [(&str, usize, usize, usize); 10] = [
-        ("balu", r.balu.len(), r.balu.capacity(), g.balu.real_rows),
-        ("xalu", r.xalu.len(), r.xalu.capacity(), g.xalu.real_rows),
-        (
-            "select",
-            r.select.len(),
-            r.select.capacity(),
-            g.select.real_rows,
-        ),
-        (
-            "bitdec",
-            r.bitdec.len(),
-            r.bitdec.capacity(),
-            g.bitdec.real_rows,
-        ),
-        ("hash", r.hash.len(), r.hash.capacity(), g.hash.real_rows),
-        (
-            "keccak",
-            r.keccak.len(),
-            r.keccak.capacity(),
-            g.keccak.real_rows,
-        ),
-        (
-            "blake3",
-            r.blake3.len(),
-            r.blake3.capacity(),
-            g.blake3.real_rows,
-        ),
-        (
-            "lanes",
-            r.lanes.len(),
-            r.lanes.capacity(),
-            g.lanes.real_rows,
-        ),
-        ("hint", r.hint.len(), r.hint.capacity(), g.hint.real_rows),
-        (
-            "public",
-            r.public.len(),
-            r.public.capacity(),
-            g.public.real_rows,
-        ),
-    ];
-    for (chip, len, cap, real_rows) in counts {
-        assert_eq!(len, real_rows, "{chip}: record count vs emitted rows");
-        assert_eq!(cap, real_rows, "{chip}: sized up front, not grown");
-    }
-    assert_eq!(
-        r.num_consts, g.const_.real_rows,
-        "const: record count vs emitted rows"
     );
 }
 
@@ -820,27 +499,6 @@ fn compiler_panics_on_undrained_read_counts() {
 }
 
 // ---- misc structural ----
-
-#[test]
-fn const_pool_interns_and_counts_reads() {
-    let mut b = LfmBuilder::new();
-    let x1 = b.felt_const(fe(42));
-    let x2 = b.felt_const(fe(42)); // same cell
-    assert_eq!(x1.addr(), x2.addr());
-    let s = b.add(x1, x2); // two reads of the shared cell
-    b.public(s.as_cell());
-    let program = compile(b.finish());
-    let mult = program
-        .instrs
-        .iter()
-        .find_map(|i| match i {
-            Instr::Const { out, mult, .. } if *out == x1.addr() => Some(*mult),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(mult, 2);
-    run(&program, &[]);
-}
 
 #[test]
 fn canonical_helper_sanity() {

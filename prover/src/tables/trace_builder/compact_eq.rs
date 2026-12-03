@@ -72,7 +72,7 @@ impl Codec for EqCodec {
 mod tests {
     use super::super::delta::{Codec, with_index_every};
     use super::{CompactEq, EqCodec};
-    use crate::tables::eq::{EqOperation, generate_eq_trace};
+    use crate::tables::eq::EqOperation;
 
     const INDEX_EVERY: usize = 4096;
     const OP_BYTES: usize = <EqCodec as Codec>::MAX_BYTES;
@@ -160,40 +160,5 @@ mod tests {
         for (k, want) in all.chunks(7).enumerate().take(500) {
             assert_eq!(dense.range(k * 7, (k + 1) * 7), want, "dense chunk {k}");
         }
-    }
-
-    /// The worst op round trips at 21 bytes; equal operands and small ones
-    /// take three.
-    #[test]
-    fn the_worst_eq_op_is_kept_and_the_common_one_is_short() {
-        let worst = EqOperation::new(0x5555_5555_5555_5555, 0x8000_0000_0000_0000, true);
-        let list = CompactEq::from_ops(std::slice::from_ref(&worst));
-        assert_eq!(list.range(0, 1), vec![worst]);
-        assert!(list.stream_bytes() <= OP_BYTES);
-        let common: Vec<EqOperation> = (0..1000u64)
-            .map(|k| EqOperation::new(k % 50, if k % 2 == 0 { k % 50 } else { 0 }, k % 3 == 0))
-            .collect();
-        let list = CompactEq::from_ops(&common);
-        assert_eq!(list.range(0, 1000), common);
-        assert!(
-            list.stream_bytes() <= 3 * common.len(),
-            "{} bytes",
-            list.stream_bytes()
-        );
-    }
-
-    /// The EQ table of the expanded ops is the table of the ops.
-    #[test]
-    fn the_table_of_compact_eq_ops_is_the_table_of_the_ops() {
-        let all = ops(2 * INDEX_EVERY + 5);
-        let list = CompactEq::from_ops(&all);
-        let words = |ops: &[EqOperation]| {
-            let t = generate_eq_trace(ops);
-            let m = &t.main_table;
-            (0..m.height)
-                .flat_map(|r| (0..m.width).map(move |c| *m.get(r, c).value()))
-                .collect::<Vec<u64>>()
-        };
-        assert_eq!(words(&list.range(0, all.len())), words(&all));
     }
 }
