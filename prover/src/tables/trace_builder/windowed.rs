@@ -5956,82 +5956,62 @@ enum ChunkOps {
     Word(WordFamilyChunk),
 }
 
-/// A word family's chunk, its rows ([`StreamTable::WORDS`]' order).
-pub enum WordFamilyChunk {
-    Load8(Segments<mem_load8::Load8Row>),
-    Store8(Segments<mem_store8::Store8Row>),
-    LoadW(Segments<mem_loadw::LoadWRow>),
-    StoreW(Segments<mem_storew::StoreWRow>),
-    Load2W(Segments<mem_load2w::Load2WRow>),
-    Store2W(Segments<mem_store2w::Store2WRow>),
-    MemwW(Segments<memw_w::MemwWordRow>),
+macro_rules! word_family_chunks {
+    ($($variant:ident($row:ty) => $generate:path),+ $(,)?) => {
+        /// A word family's chunk, its rows ([`StreamTable::WORDS`]' order).
+        pub enum WordFamilyChunk {
+            $($variant(Segments<$row>)),+
+        }
+
+        impl WordFamilyChunk {
+            fn op_bytes(&self) -> usize {
+                match self {
+                    $(Self::$variant(rows) => rows.op_bytes()),+
+                }
+            }
+
+            fn len(&self) -> usize {
+                match self {
+                    $(Self::$variant(rows) => rows.len()),+
+                }
+            }
+
+            #[cfg(feature = "parallel")]
+            fn spans_parts(&self) -> bool {
+                match self {
+                    $(Self::$variant(rows) => rows.parts.len() > 1),+
+                }
+            }
+
+            #[cfg(feature = "parallel")]
+            fn write_rows(&self, writer: &mut impl std::fmt::Write) {
+                match self {
+                    $(Self::$variant(rows) => {
+                        for row in rows.iter() {
+                            let _ = writeln!(writer, "{row:?}");
+                        }
+                    }),+
+                }
+            }
+
+            /// Fill the table using the same generator as the finish.
+            fn generate_as(self, form: TraceForm) -> Table {
+                match self {
+                    $(Self::$variant(rows) => $generate(&rows.slices(), form)),+
+                }
+            }
+        }
+    };
 }
 
-impl WordFamilyChunk {
-    fn op_bytes(&self) -> usize {
-        match self {
-            WordFamilyChunk::Load8(r) => r.op_bytes(),
-            WordFamilyChunk::Store8(r) => r.op_bytes(),
-            WordFamilyChunk::LoadW(r) => r.op_bytes(),
-            WordFamilyChunk::StoreW(r) => r.op_bytes(),
-            WordFamilyChunk::Load2W(r) => r.op_bytes(),
-            WordFamilyChunk::Store2W(r) => r.op_bytes(),
-            WordFamilyChunk::MemwW(r) => r.op_bytes(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        match self {
-            WordFamilyChunk::Load8(r) => r.len(),
-            WordFamilyChunk::Store8(r) => r.len(),
-            WordFamilyChunk::LoadW(r) => r.len(),
-            WordFamilyChunk::StoreW(r) => r.len(),
-            WordFamilyChunk::Load2W(r) => r.len(),
-            WordFamilyChunk::Store2W(r) => r.len(),
-            WordFamilyChunk::MemwW(r) => r.len(),
-        }
-    }
-
-    #[cfg(feature = "parallel")]
-    fn spans_parts(&self) -> bool {
-        match self {
-            WordFamilyChunk::Load8(r) => r.parts.len() > 1,
-            WordFamilyChunk::Store8(r) => r.parts.len() > 1,
-            WordFamilyChunk::LoadW(r) => r.parts.len() > 1,
-            WordFamilyChunk::StoreW(r) => r.parts.len() > 1,
-            WordFamilyChunk::Load2W(r) => r.parts.len() > 1,
-            WordFamilyChunk::Store2W(r) => r.parts.len() > 1,
-            WordFamilyChunk::MemwW(r) => r.parts.len() > 1,
-        }
-    }
-
-    /// Its table in `form`: the finish's generator on its rows, so the chunk
-    /// is the table the finish would build.
-    fn generate_as(self, form: TraceForm) -> Table {
-        match self {
-            WordFamilyChunk::Load8(r) => {
-                mem_load8::generate_mem_load8_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::Store8(r) => {
-                mem_store8::generate_mem_store8_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::LoadW(r) => {
-                mem_loadw::generate_mem_loadw_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::StoreW(r) => {
-                mem_storew::generate_mem_storew_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::Load2W(r) => {
-                mem_load2w::generate_mem_load2w_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::Store2W(r) => {
-                mem_store2w::generate_mem_store2w_trace_segments_as(&r.slices(), form)
-            }
-            WordFamilyChunk::MemwW(r) => {
-                memw_w::generate_memw_w_trace_segments_as(&r.slices(), form)
-            }
-        }
-    }
+word_family_chunks! {
+    Load8(mem_load8::Load8Row) => mem_load8::generate_mem_load8_trace_segments_as,
+    Store8(mem_store8::Store8Row) => mem_store8::generate_mem_store8_trace_segments_as,
+    LoadW(mem_loadw::LoadWRow) => mem_loadw::generate_mem_loadw_trace_segments_as,
+    StoreW(mem_storew::StoreWRow) => mem_storew::generate_mem_storew_trace_segments_as,
+    Load2W(mem_load2w::Load2WRow) => mem_load2w::generate_mem_load2w_trace_segments_as,
+    Store2W(mem_store2w::Store2WRow) => mem_store2w::generate_mem_store2w_trace_segments_as,
+    MemwW(memw_w::MemwWordRow) => memw_w::generate_memw_w_trace_segments_as,
 }
 
 /// The word families' full chunks past the ones handed out (`done`, counted
@@ -6153,15 +6133,7 @@ impl DeferredChunk {
                 }
                 ChunkOps::MemLoad(rows) => digest.records(rows.iter()),
                 ChunkOps::MemStore(rows) => digest.records(rows.iter()),
-                ChunkOps::Word(rows) => match rows {
-                    WordFamilyChunk::Load8(r) => digest.records(r.iter()),
-                    WordFamilyChunk::Store8(r) => digest.records(r.iter()),
-                    WordFamilyChunk::LoadW(r) => digest.records(r.iter()),
-                    WordFamilyChunk::StoreW(r) => digest.records(r.iter()),
-                    WordFamilyChunk::Load2W(r) => digest.records(r.iter()),
-                    WordFamilyChunk::Store2W(r) => digest.records(r.iter()),
-                    WordFamilyChunk::MemwW(r) => digest.records(r.iter()),
-                },
+                ChunkOps::Word(rows) => rows.write_rows(&mut digest),
                 ChunkOps::Rows(_) | ChunkOps::Lt(_) => unreachable!("already handled at handout"),
             },
         }
