@@ -1183,6 +1183,43 @@ impl JoinFormat {
     }
 }
 
+/// A 0x83 file's leaf map, point sets and final body, after checking that it
+/// verifies under `level`; then each point set in `sets`, one coordinate
+/// changed, verified again: the refusals in order.
+#[cfg(test)]
+fn range_file_with_a_changed_point(
+    elf: &[u8],
+    bytes: &[u8],
+    level: ProofCompression,
+    sets: &[usize],
+) -> (usize, usize, Vec<String>) {
+    use crate::lfm::levels_file::BlockLevelsFile;
+    let (level, file) =
+        BlockLevelsFile::from_range_published(bytes, Some(level)).expect("read the range file");
+    file.verify_range_compression(elf, level)
+        .expect("the range file verifies");
+    let rest =
+        compression_file_parts(&file.last_level, level, CLUSTER_COMPRESSION_FILE_VERSION).unwrap();
+    let mut reader = Reader::new(rest);
+    let size = reader.length(file.statement.groups.len()).unwrap();
+    let map = LeafMap::decode(reader.take(size).unwrap(), file.statement.groups.len()).unwrap();
+    let leaves = map.num_leaves();
+    let (points, wire) = take_group_point_sets(reader.rest(), leaves, levels::MAX_LEVELS).unwrap();
+    let refusals = sets
+        .iter()
+        .map(|&set| {
+            let mut changed = points.clone();
+            changed[set][0][0] += crate::tables::types::FEE::one();
+            let mut body = range_compression_header(level, &map);
+            put_group_point_sets(&mut body, &changed).unwrap();
+            body.extend_from_slice(wire);
+            verify_range_compression(elf, file.statement.view(), &body, level)
+                .expect_err("a changed point is refused")
+        })
+        .collect();
+    (leaves, points.len(), refusals)
+}
+
 fn range_compression_header(compression: ProofCompression, map: &LeafMap) -> Vec<u8> {
     use super::wire::{Out, Wire};
     let mut out = Out::new(false);

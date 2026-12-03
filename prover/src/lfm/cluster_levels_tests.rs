@@ -207,6 +207,100 @@ fn tight_range_profiles_bind_the_map_and_the_leaf_points() {
     }
 }
 
+/// ★ The shipped 0x83 range fixture (two leaves at test security, its join
+/// the final proof; [`generate_range_v83_test_fixture`]) verifies, and one
+/// coordinate changed in either leaf's point set is refused by the final
+/// proof: each leaf's digest is derived on the host at the file's points
+/// and bound into the final proof's public words. A join digested before a
+/// further level carries its own point set; no small program's join is
+/// (two to five leaves, profiles 3 and 4: the join always fits the wrap),
+/// so that case is `production_pin::a_range_file_refuses_a_changed_join_point`,
+/// over a real block's file at the production posture.
+#[test]
+fn the_range_fixture_refuses_a_changed_point_in_either_leaf() {
+    let elf = include_bytes!("testdata/range-levels-v83.elf");
+    let bytes = include_bytes!("testdata/range-levels-v83.wproof");
+    let (leaves, sets, refusals) =
+        range_file_with_a_changed_point(elf, bytes, RANGE_FIXTURE_PROFILE, &[0, 1]);
+    assert_eq!(
+        (leaves, sets),
+        (2, 2),
+        "two leaves, the join the final proof"
+    );
+    for (leaf, error) in refusals.iter().enumerate() {
+        assert!(
+            error.contains("the range wrap does not verify"),
+            "leaf {leaf}: {error}"
+        );
+    }
+}
+
+/// Generates the shipped range fixture (`testdata/range-levels-v83.wproof`
+/// and its ELF, into `LAMBDA_VM_TEST_RANGE_FIXTURE_DIR`) at test security.
+/// With `LAMBDA_VM_TEST_RANGE_ELF`, `LAMBDA_VM_TEST_RANGE_INPUT` and
+/// `LAMBDA_VM_TEST_RANGE_CUTS` set it proves that block's range file instead
+/// (into `LAMBDA_VM_TEST_RANGE_FILE`, at `LAMBDA_VM_TEST_RANGE_PROFILE`), for
+/// `production_pin::a_range_file_refuses_a_changed_join_point` (whose join
+/// is digested at the production posture only). Each run prints its leaf
+/// and point-set counts.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "card: generates the range fixture"]
+fn generate_range_v83_test_fixture() {
+    let prove = |elf: &[u8], input: &[u8], cuts: &[usize], compression, options: &BlockOptions| {
+        let shipment =
+            prove_range_compression_reference_unchecked(elf, input, options, cuts, compression)
+                .expect("the range reference proof");
+        let bytes = shipment.to_archive_bytes().unwrap();
+        check_shipment(shipment).expect("the range proof checks");
+        let (leaves, sets, _) = range_file_with_a_changed_point(elf, &bytes, compression, &[]);
+        println!(
+            "RANGE FIXTURE cuts={cuts:?} profile={compression} leaves={leaves} point_sets={sets} \
+             bytes={}",
+            bytes.len()
+        );
+        bytes
+    };
+    if let Ok(elf) = std::env::var("LAMBDA_VM_TEST_RANGE_ELF") {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+        let elf = std::fs::read(elf).unwrap();
+        let input = std::fs::read(var("LAMBDA_VM_TEST_RANGE_INPUT")).unwrap();
+        let cuts: Vec<usize> = var("LAMBDA_VM_TEST_RANGE_CUTS")
+            .split(',')
+            .map(|cut| cut.parse().unwrap())
+            .collect();
+        let compression: ProofCompression = var("LAMBDA_VM_TEST_RANGE_PROFILE").parse().unwrap();
+        let bytes = prove(
+            &elf,
+            &input,
+            &cuts,
+            compression,
+            &BlockOptions::production(),
+        );
+        std::fs::write(var("LAMBDA_VM_TEST_RANGE_FILE"), bytes).unwrap();
+        return;
+    }
+    let dir = std::env::var_os("LAMBDA_VM_TEST_RANGE_FIXTURE_DIR").expect("fixture directory");
+    let dir = std::path::Path::new(&dir);
+    let elf = crate::test_utils::asm_elf_bytes(RANGE_FIXTURE_PROGRAM);
+    let bytes = prove(
+        &elf,
+        &[],
+        &RANGE_FIXTURE_CUTS,
+        RANGE_FIXTURE_PROFILE,
+        &options(),
+    );
+    std::fs::write(dir.join("range-levels-v83.elf"), elf).unwrap();
+    std::fs::write(dir.join("range-levels-v83.wproof"), bytes).unwrap();
+}
+
+/// The shipped range fixture's program, cuts and profile.
+#[cfg(feature = "cuda")]
+const RANGE_FIXTURE_PROGRAM: &str = "test_commit_4";
+#[cfg(feature = "cuda")]
+const RANGE_FIXTURE_CUTS: [usize; 1] = [2];
+const RANGE_FIXTURE_PROFILE: ProofCompression = ProofCompression::Three;
+
 /// A range block: the ELF, its base as the one-process range reference
 /// proves it (each group committed under its label by owner) and the map the
 /// owners number (none for one leaf). A base verifies only under its own map.
@@ -1187,6 +1281,27 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(at(derive, "leaf(&plan, i, ") < at(derive, "join_level("));
     let tight = body("check_range_compression");
     assert!(at(tight, "build_leaf(&plan, leaf, true)") < at(tight, "join_level("));
+    // Data flow in the tight reader, whitespace aside: every derived digest
+    // (each leaf's, then each digested level's) goes into `digests`, the
+    // final proof's public words are built from them and decoded into it,
+    // and the final proof's verdict and its claim are both acted on.
+    let flat = tight.split_whitespace().collect::<Vec<_>>().join(" ");
+    for anchor in [
+        "digests.extend(derive_digest_words(artifacts, &expanded)?);",
+        "digests.extend(derive_digest_words(&artifacts, &expanded)?);",
+        "let (words, state) = tight_public_words(&plan, &digests);",
+        "let proof = decode_tight(wire, &TightShape::of(&artifacts)?, words, state)?;",
+        "verify_wlfm(&artifacts, &proof, &proof.public_words) .map_err(|error| \
+         format!(\"the range wrap does not verify: {error}\"))?;",
+        "if !top_claims(&plan, &proof.public_words[..plan.top_layout().total()]) { return Err(",
+    ] {
+        assert_eq!(
+            flat.matches(anchor).count(),
+            1,
+            "check_range_compression: `{anchor}`"
+        );
+    }
+    assert_eq!(flat.matches("derive_digest_words(").count(), 2);
     assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
     assert_eq!(
         src.matches("verify_wlfm(").count(),

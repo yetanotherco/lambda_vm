@@ -321,3 +321,30 @@ fn capability_range_format_cells_and_sizes() {
         }
     }
 }
+
+/// ★ A real block's 0x83 file whose join is digested (a further level
+/// follows it; `LAMBDA_VM_TEST_RANGE_FILE`, `LAMBDA_VM_TEST_RANGE_ELF` and
+/// `LAMBDA_VM_TEST_RANGE_PROFILE`, proved at the production posture) verifies,
+/// and one coordinate changed in the join's point set, or in leaf 0's, is
+/// refused by the final proof.
+#[test]
+#[ignore = "a real block's range file, named by the environment"]
+fn a_range_file_refuses_a_changed_join_point() {
+    let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let elf = std::fs::read(var("LAMBDA_VM_TEST_RANGE_ELF")).unwrap();
+    let bytes = std::fs::read(var("LAMBDA_VM_TEST_RANGE_FILE")).unwrap();
+    let level: ProofCompression = var("LAMBDA_VM_TEST_RANGE_PROFILE").parse().unwrap();
+    let (leaves, sets, _) = range_file_with_a_changed_point(&elf, &bytes, level, &[]);
+    assert!(
+        sets > leaves,
+        "the join is digested: {sets} point sets, {leaves} leaves"
+    );
+    let (_, _, refusals) = range_file_with_a_changed_point(&elf, &bytes, level, &[leaves, 0]);
+    for (what, error) in ["the join", "leaf 0"].iter().zip(&refusals) {
+        assert!(
+            error.contains("the range wrap does not verify"),
+            "{what}: {error}"
+        );
+        println!("RANGE CHANGED POINT {what}: refused: {error}");
+    }
+}
