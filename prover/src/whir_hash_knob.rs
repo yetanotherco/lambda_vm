@@ -1,8 +1,4 @@
-//! Type dispatch for the block WHIR base and the retired hash-knob spelling.
-
-/// Former selector. The base diagnostic prints the name for operators who
-/// have it in their environment.
-pub const ENV: &str = "LAMBDA_VM_WHIR_HASH";
+//! Type dispatch for the block's pinned BLAKE3 WHIR base.
 
 /// ★ Run `$body` with `$h` bound to the block's WHIR base configuration
 /// ([`crate::hash_pin::BlockWhirHash`], the block proof family's hash) after

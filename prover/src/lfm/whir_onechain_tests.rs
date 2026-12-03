@@ -356,7 +356,7 @@ fn host_accepts(f: &Fixture, proof: &StackedProof<F, E>) -> bool {
 
 fn socket(base: Base) -> HasherKind {
     match base {
-        Base::Rpx => crate::hash_pin::BLOCK_HASHER,
+        Base::Rpx => crate::lfm::HasherKind::Rpx,
         Base::P1 => HasherKind::Poseidon1W16,
     }
 }

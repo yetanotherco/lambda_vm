@@ -605,7 +605,7 @@ impl RunView<'_> {
         execute(
             &program,
             &words(&self.values()),
-            &crate::hash_pin::BLOCK_HASHER,
+            &crate::lfm::HasherKind::Rpx,
         )
         .map(|exec| {
             exec.public_words

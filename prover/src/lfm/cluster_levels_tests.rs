@@ -399,7 +399,7 @@ fn fixture() -> &'static Fixture {
 }
 
 fn leaf_words(program: &LfmProgram, arena: &[Vec<LfmWord>]) -> Vec<LfmWord> {
-    execute(program, arena, &crate::hash_pin::BLOCK_HASHER)
+    execute(program, arena, &crate::lfm::HasherKind::Rpx)
         .unwrap()
         .public_words
         .into_iter()
@@ -437,7 +437,7 @@ fn bindings(
         .collect();
     bind_and_publish_with(&mut b, &legs, layout, true, checks);
     let program = finish_program(b)?;
-    execute(&program, words, &crate::hash_pin::BLOCK_HASHER)
+    execute(&program, words, &crate::lfm::HasherKind::Rpx)
         .map(|e| e.public_words.into_iter().map(|(_, word)| word).collect())
         .map_err(|e| format!("{e:?}"))
 }
@@ -756,7 +756,7 @@ fn the_join_refuses_a_root_changed_in_another_leafs_group() {
         crate::lfm::proof_arena::commitment_words_for(&other.proof.roots[root], f.plan.wrap_hash());
     arena[0][2 * root..2 * root + 2].copy_from_slice(&replacement);
     let program = f.plan.leaf_program(leaf).unwrap();
-    assert!(execute(&program, &arena, &crate::hash_pin::BLOCK_HASHER).is_err());
+    assert!(execute(&program, &arena, &crate::lfm::HasherKind::Rpx).is_err());
 
     let other_plan = plan_for(&f.elf, other, Some(&f.map));
     let mut mixed = f.words.clone();
@@ -818,7 +818,7 @@ fn run_join(
         .zip(proofs)
         .map(|(child, proof)| wlfm_leg_arena(child, proof))
         .collect::<Result<Vec<_>, _>>()?;
-    execute(program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+    execute(program, &arenas, &crate::lfm::HasherKind::Rpx)
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
 }
@@ -1703,7 +1703,7 @@ fn run_leaf(
     execute(
         &plan.leaf_program(leaf).unwrap(),
         &block_leaf_arena(plan, base, leaf).unwrap(),
-        &crate::hash_pin::BLOCK_HASHER,
+        &crate::lfm::HasherKind::Rpx,
     )
     .map(drop)
 }

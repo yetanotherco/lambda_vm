@@ -240,7 +240,13 @@ fn prove_and_verify(lt_rows: &[Row], cpu: &[Vec<u64>], victim: &[u64]) -> bool {
         (&msb16_air, &mut msb16_trace, &()),
         (&arebytes_air, &mut arebytes_trace, &()),
     ];
-    let proof = multi_prove_ram(pairs, &mut crate::hash_pin::block_transcript(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
         &cpu_air,
         &victim_air,
@@ -249,10 +255,12 @@ fn prove_and_verify(lt_rows: &[Row], cpu: &[Vec<u64>], victim: &[u64]) -> bool {
         &msb16_air,
         &arebytes_air,
     ];
-    crate::hash_pin::BlockVerifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut crate::hash_pin::block_transcript(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }

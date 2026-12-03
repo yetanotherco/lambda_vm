@@ -90,7 +90,7 @@ run_fixture test_commit_4 lfm::levels_tests::cluster_stage2_test_commit_4
 run_fixture ethrex_simple_tx lfm::levels_tests::rta_a_real_block_through_its_levels \
     BLOCK_WHIR_ELF="$ethrex" BLOCK_WHIR_INPUT="$PWD/executor/tests/ethrex_simple_tx.bin" \
     RTA_POSTURE=test RTA_FAMILY=b3 RTA_LEVELS=2 RTA_BESIDE=1 RTA_BUILD_BESIDE=1 RTA_RUNS=1 \
-    RAYON_NUM_THREADS=4 LAMBDA_VM_MAX_ROWS_LOG2=21 LFM_WHIR_RETENTION=1 LAMBDA_VM_WHIR_HASH=rpx \
+    RAYON_NUM_THREADS=4 LAMBDA_VM_MAX_ROWS_LOG2=21 LFM_WHIR_RETENTION=1 \
     LFM_PRECOMPUTED_TREE_CACHE_CAP=64 LFM_EXEC_PARALLEL=1 LAMBDA_VM_BASE_SPLIT=1 \
     LAMBDA_VM_GRIND_SCAN_FACTOR=8 LAMBDA_VM_GRIND_GRID=1024 TABLE_PARALLELISM=4 \
     LAMBDA_VM_CLAIMS_TILED=1 \

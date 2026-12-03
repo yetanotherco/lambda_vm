@@ -78,7 +78,7 @@ fn a_width16_program_compiles_admits_and_proves_under_the_socket() {
     let (program, _, _) = chained_program();
     assert!(program.hash16());
     assert_eq!(
-        program.hasher(crate::hash_pin::BLOCK_HASHER),
+        program.hasher(crate::lfm::HasherKind::Rpx),
         HasherKind::Poseidon1W16
     );
     assert_eq!(program.groups.hash.real_rows, 2);

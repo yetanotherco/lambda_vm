@@ -1,7 +1,5 @@
 //! Tests for the REGISTER table.
 
-use stark::proof::options::ProofOptions;
-
 use crate::tables::register::*;
 use crate::tables::types::*;
 
@@ -111,25 +109,16 @@ fn test_fini_from_trace_reads_every_register() {
 }
 
 #[test]
-fn test_precomputed_commitment_binds_fini() {
-    let opts = ProofOptions::default_test_options();
+fn test_preprocessed_fini_columns_change_with_the_public_file() {
     let init = register_init_from_entry_point(0x1000);
-    // Fini vectors in register_word_address_list order (index = address for a < 64).
     let mut fini_a = vec![0u32; NUM_REGISTER_ADDRESSES];
     fini_a[10] = 0x42;
-    fini_a[12] = 7;
     let mut fini_b = fini_a.clone();
-    fini_b[10] = 0x43; // a different final value at one address
-
-    let root_a = compute_precomputed_commitment(&opts, &init, &fini_a);
-    let root_a2 = compute_precomputed_commitment(&opts, &init, &fini_a);
-    let root_b = compute_precomputed_commitment(&opts, &init, &fini_b);
-
-    // Deterministic, and sensitive to every fini value: a tampered R_{i+1} yields a
-    // different preprocessed root, so a trace whose FINI != the committed R_{i+1}
-    // fails the verifier's preprocessed-root check.
-    assert_eq!(root_a, root_a2);
-    assert_ne!(root_a, root_b);
+    fini_b[10] = 0x43;
+    let a = preprocessed_columns(&init, &fini_a);
+    let b = preprocessed_columns(&init, &fini_b);
+    assert_ne!(a[cols::FINI][10], b[cols::FINI][10]);
+    assert_eq!(a[cols::INIT], b[cols::INIT]);
 }
 
 /// The columns the multilinear verifier checks are the ones the univariate

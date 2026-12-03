@@ -54,7 +54,7 @@ fn builder() -> LfmBuilder {
 
 fn run_program(program: &LfmProgram, arenas: &[Vec<LfmWord>]) -> Vec<LfmWord> {
     let exec =
-        execute(program, arenas, &crate::hash_pin::BLOCK_HASHER).expect("the replay must execute");
+        execute(program, arenas, &crate::lfm::HasherKind::Rpx).expect("the replay must execute");
     exec.public_words.iter().map(|(_, word)| *word).collect()
 }
 
@@ -565,7 +565,7 @@ fn a_double_miss_has_no_execution_and_every_other_draw_is_the_hosts() {
             .flat_map(|c| [*c & 0xFFFF_FFFF, *c >> 32])
             .map(|half| base_word(FE::from(half)))
             .collect();
-        execute(&program, &[words], &crate::hash_pin::BLOCK_HASHER)
+        execute(&program, &[words], &crate::lfm::HasherKind::Rpx)
             .ok()
             .map(|e| GoldilocksField::canonical(e.public_words[0].1[0].value()))
     };
@@ -649,7 +649,7 @@ fn the_blake3_grind_accepts_what_the_host_accepts_and_refuses_the_rest() {
                 let mut forged = arena.clone();
                 forged[seed_felts] = [FE::from(candidate), FE::zero(), FE::zero(), FE::zero()];
                 assert!(
-                    execute(&program, &[forged], &crate::hash_pin::BLOCK_HASHER).is_err(),
+                    execute(&program, &[forged], &crate::lfm::HasherKind::Rpx).is_err(),
                     "{bits} bits, nonce {candidate}: the host rejects it, so must the machine"
                 );
                 refused += 1;
@@ -716,7 +716,7 @@ fn a_grind_over_another_state_refuses_the_hosts_nonce() {
         // ≈ 2^-10 that the host's nonce is also valid for the other seed; this
         // seed and value are fixed, so the outcome is deterministic.
         assert!(
-            execute(&program, &[arena_words], &crate::hash_pin::BLOCK_HASHER).is_err(),
+            execute(&program, &[arena_words], &crate::lfm::HasherKind::Rpx).is_err(),
             "the nonce was ground for another state"
         );
     });
@@ -916,7 +916,7 @@ mod chain {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
-        execute(program, &[words], &crate::hash_pin::BLOCK_HASHER).is_ok()
+        execute(program, &[words], &crate::lfm::HasherKind::Rpx).is_ok()
     }
 
     /// The shapes: odd and even depths, one to three rounds, natural and coset
@@ -954,7 +954,7 @@ mod chain {
                 execute(
                     &program,
                     &[arena(&f, &f.proof)],
-                    &crate::hash_pin::BLOCK_HASHER,
+                    &crate::lfm::HasherKind::Rpx,
                 )
                 .unwrap_or_else(|e| {
                     panic!(
@@ -1184,10 +1184,9 @@ mod chain {
                 let f = fixture(num_vars, cfg);
                 assert_eq!(f.shape.final_at, Some((final_r, rem)));
                 let leg = program(&f.shape);
-                execute(&leg, &[arena(&f, &f.proof)], &crate::hash_pin::BLOCK_HASHER)
-                    .unwrap_or_else(|e| {
-                        panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}")
-                    });
+                execute(&leg, &[arena(&f, &f.proof)], &crate::lfm::HasherKind::Rpx).unwrap_or_else(
+                    |e| panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}"),
+                );
                 let (emitted, other) = hash_rows(&leg);
                 assert_eq!(other, 0);
                 assert_eq!(
@@ -1441,7 +1440,7 @@ mod chain {
             );
             let mut forged = words.clone();
             forged[at][2] = FE::one();
-            let err = execute(&program, &[forged], &crate::hash_pin::BLOCK_HASHER)
+            let err = execute(&program, &[forged], &crate::lfm::HasherKind::Rpx)
                 .expect_err("a lifted lane must be refused");
             assert!(
                 matches!(err, super::super::executor::LfmExecError::NotBaseWord(_)),
@@ -2080,7 +2079,7 @@ mod stacked {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> Result<FEE, String> {
-        let exec = execute(program, &[words], &crate::hash_pin::BLOCK_HASHER)
+        let exec = execute(program, &[words], &crate::lfm::HasherKind::Rpx)
             .map_err(|e| format!("{e:?}"))?;
         word_as_ext(&exec.public_words[0].1).ok_or_else(|| "no published draw".to_string())
     }
@@ -2928,7 +2927,7 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
         words.extend(digest_words(&leaf));
         words.extend(digest_words(&root));
         words.push(base_word(FE::from(idx)));
-        execute(&program, &[words], &crate::hash_pin::BLOCK_HASHER).is_ok()
+        execute(&program, &[words], &crate::lfm::HasherKind::Rpx).is_ok()
     };
     under_both(|_lowering| {
         for packed in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {

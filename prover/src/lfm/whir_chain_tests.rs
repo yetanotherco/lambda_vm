@@ -497,7 +497,7 @@ fn the_chain_executes_on_a_proof_the_host_accepts() {
             program.instrs.len(),
             chain_opening_perms(&f.shape)
         );
-        execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
+        execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
             panic!("S={num_vars} Q={num_queries}: the machine refused an accepted proof: {e:?}")
         });
     }
@@ -702,7 +702,7 @@ fn a_tampered_chain_cannot_execute() {
         execute(
             &program,
             &[chain_arena(&f, &f.proof)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the untouched proof must execute, or the arm below proves nothing"
@@ -768,7 +768,7 @@ fn a_tampered_chain_cannot_execute() {
             execute(
                 &program,
                 &[chain_arena(&f, forged)],
-                &crate::hash_pin::BLOCK_HASHER
+                &crate::lfm::HasherKind::Rpx
             )
             .is_err(),
             "{name}: the machine must refuse the forgery"
@@ -794,7 +794,7 @@ fn the_chain_spends_its_grinds_where_the_host_does() {
         execute(
             &program,
             &[chain_arena(&f, &f.proof)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the ground proof must execute"
@@ -818,7 +818,7 @@ fn the_chain_spends_its_grinds_where_the_host_does() {
                 execute(
                     &program,
                     &[chain_arena(&f, &forged)],
-                    &crate::hash_pin::BLOCK_HASHER
+                    &crate::lfm::HasherKind::Rpx
                 )
                 .is_err(),
                 "round {r}, the {spot} nonce: a wrong nonce must have no execution"
@@ -902,7 +902,7 @@ fn refusal_program(which: &str) -> LfmProgram {
 
 fn runs(program: &LfmProgram, words: [FEE; 3]) -> bool {
     let arena: Vec<LfmWord> = words.iter().map(ext_word).collect();
-    execute(program, &[arena], &crate::hash_pin::BLOCK_HASHER).is_ok()
+    execute(program, &[arena], &crate::lfm::HasherKind::Rpx).is_ok()
 }
 
 /// ★ The two refusals a chain-level gate CANNOT exercise, driven directly.
@@ -1687,7 +1687,7 @@ fn a_capped_chain_executes_on_a_proof_the_host_accepts() {
             );
             let program = chain_program(&f.shape);
             let arena = chain_arena(&f, &f.proof);
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
+            execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
                 panic!(
                     "S={num_vars} Q={num_queries} {cap} caps {:?}: the machine refused an \
                      accepted proof: {e:?}",
@@ -1759,7 +1759,7 @@ fn a_tampered_capped_chain_cannot_execute() {
         execute(
             &program,
             &[chain_arena(&f, &f.proof)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the untouched proof must execute, or the arm proves nothing"
@@ -1818,7 +1818,7 @@ fn a_tampered_capped_chain_cannot_execute() {
             execute(
                 &program,
                 &[chain_arena(&f, forged)],
-                &crate::hash_pin::BLOCK_HASHER
+                &crate::lfm::HasherKind::Rpx
             )
             .is_err(),
             "{name}: the machine must refuse the forgery"
@@ -1921,7 +1921,7 @@ fn a_first_fold_chain_executes_on_a_proof_the_host_accepts() {
         execute(
             &program,
             &[chain_arena(&f, &f.proof)],
-            &crate::hash_pin::BLOCK_HASHER,
+            &crate::lfm::HasherKind::Rpx,
         )
         .unwrap_or_else(|e| {
             panic!(
@@ -1949,7 +1949,7 @@ fn a_tampered_first_fold_chain_cannot_execute(
         execute(
             program,
             &[chain_arena(f, &f.proof)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the untouched proof must execute, or the arm below proves nothing"
@@ -2002,7 +2002,7 @@ fn a_tampered_first_fold_chain_cannot_execute(
             execute(
                 program,
                 &[chain_arena(f, forged)],
-                &crate::hash_pin::BLOCK_HASHER
+                &crate::lfm::HasherKind::Rpx
             )
             .is_err(),
             "{name}: the machine must refuse the forgery"
@@ -2417,7 +2417,7 @@ fn host_accepts(f: &Fixture, cfg: &ChainConfig, proof: &ChainProof<F, E>) -> boo
 }
 
 fn machine_accepts(program: &LfmProgram, arena: Vec<LfmWord>) -> bool {
-    execute(program, &[arena], &crate::hash_pin::BLOCK_HASHER).is_ok()
+    execute(program, &[arena], &crate::lfm::HasherKind::Rpx).is_ok()
 }
 
 /// ★ A query-only chain executes on a proof the host accepts, and a wrong query

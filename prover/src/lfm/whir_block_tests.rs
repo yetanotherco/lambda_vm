@@ -421,7 +421,7 @@ fn a_zero_denominator_has_no_satisfying_assignment() {
             super::word::ext_word(&FEE::from(p)),
             super::word::ext_word(&FEE::from(q)),
         ];
-        execute(&program, &[words], &crate::hash_pin::BLOCK_HASHER).map(|_| ())
+        execute(&program, &[words], &crate::lfm::HasherKind::Rpx).map(|_| ())
     };
     for inverse in [false, true] {
         assert!(run(7, 3, inverse).is_ok(), "inverse {inverse}: 7/3");
@@ -1538,7 +1538,7 @@ fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, k, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::hash_pin::BLOCK_HASHER);
+    let hasher = program.hasher(crate::lfm::HasherKind::Rpx);
     let honest = block_leaf_arena(&plan, &proof, k).expect("the honest arena");
     super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, k).expect("the forged arena");
@@ -1679,7 +1679,7 @@ fn forged_prepared_chain(
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, leaf, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::hash_pin::BLOCK_HASHER);
+    let hasher = program.hasher(crate::lfm::HasherKind::Rpx);
     let honest = block_leaf_arena(&plan, &proof, leaf).expect("the honest arena");
     super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, leaf).expect("the forged arena");

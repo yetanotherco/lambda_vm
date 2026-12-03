@@ -561,10 +561,8 @@ mod soundness_tests {
         // the same hash `multi_prove_ram` recomputes it with. The workspace
         // `Prover` alias is BLAKE3 whatever the pin says, and under an algebraic
         // pin it makes the honest arm fail with PrecomputedCommitmentMismatch.
-        crate::hash_pin::BlockProver::compute_precomputed_commitment_for_testing(
-            trace, &dummy_air, 3,
-        )
-        .expect("Failed to compute commitment")
+        stark::prover::Prover::compute_precomputed_commitment_for_testing(trace, &dummy_air, 3)
+            .expect("Failed to compute commitment")
     }
 
     fn create_sender_trace(x: u8, y: u8, claimed_result: u8) -> TraceTable<F, E> {
@@ -630,16 +628,23 @@ mod soundness_tests {
             (&receiver_air, &mut receiver_trace, &()),
         ];
 
-        let multi_proof =
-            multi_prove_ram(air_trace_pairs, &mut crate::hash_pin::block_transcript(&[])).unwrap();
+        let multi_proof = multi_prove_ram(
+            air_trace_pairs,
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
+        )
+        .unwrap();
 
         let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
             vec![&sender_air, &receiver_air];
 
-        let result = crate::hash_pin::BlockVerifier::multi_verify(
+        let result = stark::verifier::Verifier::multi_verify(
             &airs,
             &multi_proof,
-            &mut crate::hash_pin::block_transcript(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &FieldElement::zero(),
         );
 
@@ -678,16 +683,23 @@ mod soundness_tests {
             (&receiver_air, &mut receiver_trace, &()),
         ];
 
-        let multi_proof =
-            multi_prove_ram(air_trace_pairs, &mut crate::hash_pin::block_transcript(&[])).unwrap();
+        let multi_proof = multi_prove_ram(
+            air_trace_pairs,
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
+        )
+        .unwrap();
 
         let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
             vec![&sender_air, &receiver_air];
 
-        let result = crate::hash_pin::BlockVerifier::multi_verify(
+        let result = stark::verifier::Verifier::multi_verify(
             &airs,
             &multi_proof,
-            &mut crate::hash_pin::block_transcript(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &FieldElement::zero(),
         );
 
@@ -748,17 +760,24 @@ mod soundness_tests {
             (&prover_receiver_air, &mut malicious_trace, &()),
         ];
 
-        let multi_proof =
-            multi_prove_ram(air_trace_pairs, &mut crate::hash_pin::block_transcript(&[])).unwrap();
+        let multi_proof = multi_prove_ram(
+            air_trace_pairs,
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
+        )
+        .unwrap();
 
         // Verifier uses DIFFERENT AIR with honest commitment
         let verifier_airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
             vec![&sender_air, &verifier_receiver_air];
 
-        let result = crate::hash_pin::BlockVerifier::multi_verify(
+        let result = stark::verifier::Verifier::multi_verify(
             &verifier_airs,
             &multi_proof,
-            &mut crate::hash_pin::block_transcript(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &FieldElement::zero(),
         );
 

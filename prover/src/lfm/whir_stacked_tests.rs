@@ -232,7 +232,7 @@ fn the_weight_leg_computes_what_the_host_computes() {
 
                 let program = weight_program(&shape, poly);
                 let arena = weight_arena(&at, &points, &weights);
-                let exec = execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER)
+                let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
                     .expect("the weight leg executes");
                 let got = word_as_ext(&exec.public_words[0].1).expect("a published weight");
                 assert_eq!(
@@ -638,13 +638,12 @@ fn the_stacked_verify_executes_on_a_proof_the_host_accepts() {
         let fixture = fixture(&group);
         let program = stacked_program(&fixture);
         let arena = stacked_arena(&fixture);
-        let exec =
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
-                panic!(
-                    "{}: the machine must execute the host's proof: {e:?}",
-                    fixture.name
-                )
-            });
+        let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
+            panic!(
+                "{}: the machine must execute the host's proof: {e:?}",
+                fixture.name
+            )
+        });
         let gamma = word_as_ext(&exec.public_words[0].1).expect("a published challenge");
         assert_eq!(
             gamma, fixture.gamma,

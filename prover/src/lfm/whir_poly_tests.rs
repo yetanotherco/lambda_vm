@@ -170,7 +170,7 @@ fn eq_over_no_variables_is_the_empty_product() {
     );
 
     let program = eq_only_program(0);
-    let exec = execute(&program, &[Vec::new()], &crate::hash_pin::BLOCK_HASHER)
+    let exec = execute(&program, &[Vec::new()], &crate::lfm::HasherKind::Rpx)
         .expect("the eq leg executes over an empty point");
     let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
     let want = eq_eval::<GoldilocksExtension>(&[], &[]).expect("the host agrees on the width");
@@ -190,7 +190,7 @@ fn the_eq_leg_computes_what_the_host_computes() {
             let r = sample(seed, n);
             let x = sample(seed ^ 0xFFFF, n);
             let arenas = vec![r.iter().chain(x.iter()).map(ext_word).collect::<Vec<_>>()];
-            let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+            let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
                 .expect("the eq leg executes");
             let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
             let want = eq_eval(&r, &x).expect("the host agrees on the width");
@@ -220,7 +220,7 @@ fn eq_is_one_on_the_diagonal_and_zero_off_it() {
     };
     let run = |r: &[FEE], x: &[FEE]| -> FEE {
         let arenas = vec![r.iter().chain(x.iter()).map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER).expect("executes");
+        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx).expect("executes");
         word_as_ext(&exec.public_words[0].1).expect("a published extension value")
     };
     for mask in [0usize, 1, 0b101010, 0b111111] {
@@ -385,7 +385,7 @@ fn a_degree_zero_rule_is_verified_at_degree_one() {
         arena.push(ext_word(r));
     }
     let program = sumcheck_program(1, rounds);
-    let exec = execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER)
+    let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
         .expect("the sumcheck leg executes at the clamped width");
     let got = word_as_ext(&exec.public_words[0].1).expect("a published claim");
     assert_eq!(
@@ -429,7 +429,7 @@ fn the_sumcheck_leg_computes_what_the_host_computes() {
                     arena.push(ext_word(r));
                 }
                 let program = sumcheck_program(degree, rounds);
-                let exec = execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER)
+                let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
                     .expect("the sumcheck leg executes");
                 let got = word_as_ext(&exec.public_words[0].1).expect("a published claim");
                 assert_eq!(
@@ -542,7 +542,7 @@ fn the_shift_leg_computes_what_the_host_computes() {
             let x = sample(seed, n);
             let y = sample(seed ^ 0xFFFF, n);
             let arenas = vec![x.iter().chain(y.iter()).map(ext_word).collect::<Vec<_>>()];
-            let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+            let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
                 .expect("the shift leg executes");
             let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
             let want = shift_eval(&x, &y, k).expect("the host agrees on the width");
@@ -591,7 +591,7 @@ fn the_shift_is_one_exactly_where_the_index_advances() {
                 let x = corner(from);
                 let y = corner(to);
                 let arenas = vec![x.iter().chain(y.iter()).map(ext_word).collect::<Vec<_>>()];
-                let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+                let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
                     .expect("the shift leg executes");
                 let got = word_as_ext(&exec.public_words[0].1).expect("a published value");
                 let want = if to == (from + k) % size {

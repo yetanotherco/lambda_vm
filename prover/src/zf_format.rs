@@ -448,7 +448,7 @@ impl ZfFormat {
     /// Parse the ten knobs through `lookup` (the process environment in
     /// production, a map in tests). An unset knob is [`Self::DEFAULT`]'s value; a set one
     /// must be one of the accepted spellings (surrounding whitespace and case
-    /// are ignored, as for `LAMBDA_VM_WHIR_HASH`).
+    /// are ignored).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         let mut format = Self::DEFAULT;
         let get = |name: &str| lookup(name).map(|raw| raw.trim().to_ascii_lowercase());

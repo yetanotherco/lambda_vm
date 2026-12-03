@@ -136,11 +136,7 @@ pub fn multi_prove_ram<PI>(
 where
     PI: Send + Sync + Clone,
 {
-    // ★ The block path's PIN, not `stark`'s default alias. A test helper that
-    // proves through the alias while the pin names another hash produces a green
-    // suite that means nothing: the prover's recomputed preprocessed root then
-    // disagrees with the AIR's and it fails as `PrecomputedCommitmentMismatch`.
-    crate::hash_pin::BlockProver::<F, E, PI>::multi_prove(
+    stark::prover::Prover::<F, E, PI>::multi_prove(
         air_trace_pairs,
         transcript,
         stark::residency_mode::ResidencyMode::Retain,
@@ -230,12 +226,12 @@ pub fn is_halfword_sender_columns(interactions: &[BusInteraction]) -> Vec<usize>
 /// verifier build it.
 #[cfg(test)]
 pub(crate) fn halted_register_commitment(
-    options: &ProofOptions,
+    _options: &ProofOptions,
     elf: &Elf,
     public_output: &[u8],
 ) -> crate::RegisterFiles {
     let committed_bytes = u32::try_from(public_output.len()).expect("public output fits in u32");
-    crate::RegisterFiles::halted(options, elf.entry_point, committed_bytes)
+    crate::RegisterFiles::halted(elf.entry_point, committed_bytes)
 }
 
 /// REGISTER commitment matching `traces`: INIT `init` and FINI as the REGISTER
@@ -244,12 +240,12 @@ pub(crate) fn halted_register_commitment(
 /// verifier does not recompute).
 #[cfg(test)]
 pub(crate) fn trace_register_commitment(
-    options: &ProofOptions,
+    _options: &ProofOptions,
     init: &[u32],
     traces: &crate::tables::trace_builder::Traces,
 ) -> crate::RegisterFiles {
     let fini = crate::tables::register::fini_from_trace(&traces.register);
-    crate::RegisterFiles::new(options, init.to_vec(), fini)
+    crate::RegisterFiles::new(init.to_vec(), fini)
 }
 
 // =============================================================================

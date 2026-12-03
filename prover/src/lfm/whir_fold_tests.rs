@@ -167,7 +167,7 @@ fn the_lean_fold_computes_what_the_host_computes() {
                 let exec = execute(
                     &program,
                     &[fold_arena(&words, &alphas, index)],
-                    &crate::hash_pin::BLOCK_HASHER,
+                    &crate::lfm::HasherKind::Rpx,
                 )
                 .expect("the lean fold executes");
                 assert_eq!(
@@ -185,7 +185,7 @@ fn the_lean_fold_computes_what_the_host_computes() {
                 let exec = execute(
                     &program,
                     &[fold_arena(&words, &alphas, index)],
-                    &crate::hash_pin::BLOCK_HASHER,
+                    &crate::lfm::HasherKind::Rpx,
                 )
                 .expect("the lean fold executes over a base block");
                 assert_eq!(
@@ -210,7 +210,7 @@ fn the_lean_fold_computes_what_the_host_computes() {
         let exec = execute(
             &program,
             &[fold_arena(&words, &alphas, index)],
-            &crate::hash_pin::BLOCK_HASHER,
+            &crate::lfm::HasherKind::Rpx,
         )
         .expect("the lean fold executes");
         assert_eq!(
@@ -238,7 +238,7 @@ fn the_lean_fold_moves_with_every_input() {
         let exec = execute(
             &program,
             &[fold_arena(&words, alphas, index)],
-            &crate::hash_pin::BLOCK_HASHER,
+            &crate::lfm::HasherKind::Rpx,
         )
         .expect("the lean fold executes");
         word_as_ext(&exec.public_words[0].1).expect("a value")

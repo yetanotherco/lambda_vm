@@ -440,21 +440,6 @@ mod tests {
         compile(b.finish())
     }
 
-    /// ⛔ The STARK chip set has no lean tables: its prover refuses a program
-    /// that carries a compression, before anything reaches the card.
-    #[test]
-    fn the_stark_prover_refuses_a_lean_compression() {
-        let program = one_compression();
-        crate::lfm::validator::validate(&program).expect("admissible");
-        let opts =
-            stark::proof::options::GoldilocksCubicProofOptions::with_blowup(2).expect("options");
-        let artifacts = crate::lfm::registry::build_artifacts(&program, &opts);
-        let Err(err) = crate::lfm::proof::lfm_prove(&program, &artifacts, &[], &opts) else {
-            panic!("the STARK prover proved a lean compression");
-        };
-        assert!(format!("{err:?}").contains("lean BLAKE3"), "{err:?}");
-    }
-
     /// The validator re-checks the head group: a tag off its ordinal, a
     /// `block_len` past 64, a felt block with a third word, an IV row with a
     /// chaining-value word — each refused.

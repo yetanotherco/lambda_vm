@@ -118,7 +118,7 @@ fn the_bitwise_leg_computes_what_the_host_fold_computes() {
     for seed in [0x5eed_1001u64, 0x5eed_1002] {
         let point = sample_point(seed);
         let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
             .expect("the preprocessed leg executes");
         let got: Vec<FEE> = exec
             .public_words
@@ -245,7 +245,7 @@ fn the_constant_mle_leg_is_the_hosts_fold() {
         for seed in [1u64, 0x5eed, 0xDEAD_BEEF] {
             let point = sample_point_n(seed, num_vars);
             let arena: Vec<_> = point.iter().map(ext_word).collect();
-            let exec = execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER)
+            let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
                 .unwrap_or_else(|e| panic!("{name}: the leg must execute: {e:?}"));
             assert_eq!(
                 exec.public_words.len(),
@@ -357,7 +357,7 @@ fn a_table_at_the_cap_still_emits() {
     let program = const_mle_program(&columns, num_vars, true);
     let point = sample_point_n(7, num_vars);
     let arena: Vec<_> = point.iter().map(ext_word).collect();
-    let exec = execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER)
+    let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
         .expect("a table at the cap must still execute");
     let emitted = word_as_ext(&exec.public_words[0].1).expect("a published value");
     let host = Mle::new(column)
@@ -416,7 +416,7 @@ fn the_offset_ramp_computes_what_the_hosts_page_fold_computes() {
     for seed in [0x0ff5_e701u64, 0x0ff5_e702, 0x0ff5_e703] {
         let point = sample_point_n(seed, num_vars);
         let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
             .expect("the ramp leg executes");
         assert_eq!(exec.public_words.len(), 1, "the leg publishes one value");
         let got = word_as_ext(&exec.public_words[0].1).expect("an extension value");
@@ -581,7 +581,7 @@ fn the_timestamp_ramp_computes_what_the_hosts_cpu_fold_computes() {
         for seed in [0x7135_0001u64, 0x7135_0002, 0x7135_0003] {
             let point = sample_point_n(seed ^ num_vars as u64, num_vars);
             let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-            let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+            let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
                 .expect("the timestamp leg executes");
             assert_eq!(exec.public_words.len(), 1, "the leg publishes one value");
             let got = word_as_ext(&exec.public_words[0].1).expect("an extension value");
@@ -638,7 +638,7 @@ fn a_cpu_column_with_one_timestamp_moved_is_not_the_clock() {
     let program = timestamp_only_program(num_vars, true);
     let point = sample_point_n(0x7135_00b0, num_vars);
     let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-    let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+    let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
         .expect("the timestamp leg executes");
     let emitted = word_as_ext(&exec.public_words[0].1).expect("an extension value");
     for row in [0, 1, 37, (1 << num_vars) - 1] {
@@ -779,7 +779,7 @@ fn the_sparse_leg_computes_what_the_hosts_genesis_fold_computes() {
     for seed in [0x5a17_0001u64, 0x5a17_0002, 0x5a17_0003] {
         let point = sample_point_n(seed, num_vars);
         let arenas = vec![point.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
             .expect("the sparse leg executes");
         assert_eq!(exec.public_words.len(), 1, "the leg publishes one value");
         let got = word_as_ext(&exec.public_words[0].1).expect("an extension value");
@@ -829,7 +829,7 @@ fn the_sparse_legs_bit_order_is_observable() {
 
     let run = |p: &[FEE]| {
         let arenas = vec![p.iter().map(ext_word).collect::<Vec<_>>()];
-        let exec = execute(&program, &arenas, &crate::hash_pin::BLOCK_HASHER)
+        let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
             .expect("the sparse leg executes");
         word_as_ext(&exec.public_words[0].1).expect("an extension value")
     };

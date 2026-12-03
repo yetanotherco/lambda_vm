@@ -40,7 +40,6 @@ pub mod compiler;
 pub mod constraints;
 pub mod deep;
 pub mod device_permit;
-pub mod domain_warm;
 pub mod edsl;
 pub mod epoch;
 pub mod epoch_verify;
@@ -48,8 +47,6 @@ pub mod exec_schedule;
 pub mod executor;
 pub mod fixture;
 pub mod fri;
-#[cfg(test)]
-pub(crate) mod harvest;
 pub mod hash;
 pub mod instr;
 pub mod keccak_adapter;
@@ -83,13 +80,11 @@ mod pieces_tests;
 pub mod placement;
 pub mod preprocessed;
 pub mod program_budget;
-pub mod program_census;
 pub mod programs;
 pub mod proof;
 pub mod proof_arena;
 #[cfg(test)]
 pub mod proof_fixture;
-pub mod registry;
 pub mod rpo;
 pub mod rpx;
 pub mod statement;
@@ -97,8 +92,6 @@ pub mod statement_replay;
 pub mod sub_proof;
 pub mod trace;
 pub mod transcript_replay;
-#[cfg(test)]
-pub(crate) mod tree_run;
 pub mod validator;
 /// The levels verifier's seconds by step (`verify --time`).
 #[cfg(feature = "parallel")]
@@ -143,13 +136,7 @@ pub use compiler::{ColumnGroup, LfmColumnGroups, LfmProgram, compile};
 pub use executor::{LfmExecError, LfmExecution, LfmRecords, execute};
 pub use hash::{HasherKind, LfmHasher, TestPermutation};
 pub use instr::{Addr, ArenaId, BaseOp, ExtOp, HashMode, Instr};
-pub use program_census::build_artifacts_counted;
-pub use proof::{LfmProof, LfmProveError, lfm_prove, lfm_verify, verify_against_artifacts};
-pub use registry::{
-    LFM_REGISTRY, LfmArtifacts, LfmProgramKind, LfmRegistryEntry, LfmRegistryError,
-    build_artifacts, build_artifacts_with_hasher, resolve,
-};
-pub use statement::{LFM_MACHINE_VERSION, lfm_program_id};
+pub use statement::LFM_MACHINE_VERSION;
 pub use transcript_replay::{Candidate, TranscriptReplay};
 pub use validator::{LfmViolation, validate};
 pub use word::{LfmWord, base_word, ext_word, pack_digest, unpack_digest};
@@ -160,50 +147,20 @@ pub use word::{LfmWord, base_word, ext_word, pack_digest, unpack_digest};
 #[cfg(all(test, feature = "parallel"))]
 mod b3l_wlfm_tests;
 #[cfg(test)]
-mod blake3_chip_tests;
-#[cfg(test)]
 mod blake3_lean_probe;
-#[cfg(test)]
-mod blake3_probe;
-#[cfg(test)]
-mod blake3_socket_kats;
-#[cfg(test)]
-mod blake3_socket_tests;
 #[cfg(all(test, feature = "cuda", feature = "parallel"))]
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
 
-#[cfg(test)]
-mod constraint_tests;
 #[cfg(all(test, feature = "parallel"))]
 pub(crate) mod default_block_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod digested_tests;
 #[cfg(test)]
-mod epoch_tests;
-#[cfg(test)]
-mod epoch_verify_tests;
-#[cfg(test)]
 mod exec_identity_tests;
-#[cfg(test)]
-mod framework_probe;
-#[cfg(test)]
-mod fri_group_tests;
-#[cfg(test)]
-mod fri_tests;
-#[cfg(test)]
-mod hint_on_tests;
-#[cfg(test)]
-mod join_tests;
-#[cfg(test)]
-mod keccak_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod last_level_tests;
-#[cfg(test)]
-mod leaf_kats;
-#[cfg(test)]
-mod leaf_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod lean_beside_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -221,17 +178,7 @@ mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
 #[cfg(test)]
-mod logup_tests;
-#[cfg(test)]
 pub(crate) mod loop_census_tests;
-#[cfg(test)]
-mod machine_tests;
-#[cfg(test)]
-mod merge_tests;
-#[cfg(test)]
-mod one_row_guest_tests;
-#[cfg(test)]
-mod one_row_tests;
 
 #[cfg(test)]
 mod p1w16_chip_tests;
@@ -243,13 +190,9 @@ mod p1w16_machine_tests;
 #[cfg(test)]
 mod p1w16_socket_tests;
 #[cfg(test)]
-mod per_table_aggregator_tests;
-#[cfg(test)]
 mod preprocessed_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod program_fast_tests;
-#[cfg(test)]
-mod program_shape_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -262,8 +205,6 @@ mod rp1wa_review_tests;
 mod rp1wb_review_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
-#[cfg(test)]
-mod statement_halves_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod two_card_levels_tests;
 #[cfg(test)]
@@ -319,18 +260,8 @@ mod wlfm_tests;
 #[cfg(test)]
 mod reach_profile;
 #[cfg(test)]
-mod rpx_chip_tests;
-#[cfg(test)]
-mod step_size_tests;
-#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod trace_identity_tests;
 #[cfg(all(test, not(feature = "cuda")))]
 mod transcript_diff_tests;
-#[cfg(test)]
-mod transcript_kats;
-#[cfg(test)]
-mod transcript_tests;
-#[cfg(test)]
-mod wrap_tests;

@@ -34,11 +34,11 @@ type FE = FieldElement<GoldilocksField>;
 /// test comparing a machine leaf against that alias compares against BLAKE3
 /// whatever the branch pins.
 pub type BlockBatched<F> =
-    <crate::hash_pin::BlockStarkHash as stark::config::StarkHash>::Batched<F>;
+    <stark::config::DefaultStarkHash as stark::config::StarkHash>::Batched<F>;
 
 /// The PAIR backend FRI layers commit under. See [`BlockBatched`]; the alias it
 /// replaces is `stark::config::FriLayerMerkleTreeBackend` = `PairBlake3Backend`.
-pub type BlockPair<F> = <crate::hash_pin::BlockStarkHash as stark::config::StarkHash>::Pair<F>;
+pub type BlockPair<F> = <stark::config::DefaultStarkHash as stark::config::StarkHash>::Pair<F>;
 
 /// The Merkle backend the main trace is committed under — the BLOCK PATH's pin,
 /// not a locally chosen equivalent and no longer `stark`'s default alias, so a

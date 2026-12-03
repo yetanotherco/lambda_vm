@@ -97,8 +97,6 @@ pub mod grouped_run_claim_tests;
 #[cfg(test)]
 pub mod halt_pc_forgery_poc;
 #[cfg(test)]
-pub mod hash_pin_enumeration;
-#[cfg(test)]
 pub mod hint_tests;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
@@ -193,8 +191,6 @@ pub mod statement_alignment_tests;
 #[cfg(test)]
 pub mod statement_tests;
 #[cfg(test)]
-pub mod static_commitments_tests;
-#[cfg(test)]
 pub mod store_tests;
 #[cfg(test)]
 pub mod templates_tests;
@@ -203,8 +199,6 @@ pub mod test_rng;
 #[cfg(test)]
 pub mod trace_builder_tests;
 #[cfg(test)]
-pub mod trace_length_tests;
-#[cfg(test)]
 pub mod trace_test_helpers;
 #[cfg(test)]
 pub mod verifier_pin_tests;
@@ -212,13 +206,9 @@ pub mod verifier_pin_tests;
 pub mod whir_identity_tests;
 #[cfg(test)]
 pub mod zf_air_cache_tests;
-#[cfg(test)]
-pub mod zf_lfm_bytes_tests;
 #[cfg(all(test, feature = "cuda"))]
 pub mod zf_rpx_device_tests;
 #[cfg(test)]
 pub mod zf_rpx_golden_tests;
 #[cfg(test)]
 pub mod zf_rpx_vectors;
-#[cfg(test)]
-pub mod zf_vm_one_row_tests;

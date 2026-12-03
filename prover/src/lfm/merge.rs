@@ -530,20 +530,6 @@ impl ConstraintSet<F, E> for MergedConstraints {
 
     fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B) {
         for part in &self.parts {
-            #[cfg(test)]
-            if test_hooks::vacuous() == Some(part.body) {
-                // The mutant: the part's indices kept dense, every constraint
-                // of its body zero.
-                let shape = MERGE_CANDIDATES
-                    .into_iter()
-                    .map(PartShape::of)
-                    .find(|s| s.body == part.body);
-                for i in 0..shape.map_or(0, |s| s.num_base_constraints()) {
-                    let z = b.zero();
-                    b.emit_base(part.idx_offset + i, z);
-                }
-                continue;
-            }
             let mut r = Remap {
                 inner: &mut *b,
                 map: &part.map,
@@ -758,36 +744,4 @@ pub fn merged_groups(program: &LfmProgram, plan: &[Vec<MergeChip>]) -> Vec<Colum
             merged_group(&groups)
         })
         .collect()
-}
-
-/// The mutation hook of `merge_tests`: a merged AIR in which one part's body is
-/// VACUOUS (its constraint indices kept, every constraint zero), to show that
-/// body is what refuses a bad row of that part. Test builds only; a
-/// process-wide switch, so every test that builds a merged AIR holds
-/// `merge_tests`' lock.
-#[cfg(test)]
-pub(crate) mod test_hooks {
-    use std::sync::atomic::{AtomicU8, Ordering};
-
-    use super::PartBody;
-
-    /// 0 = none, 1 = `LFM_BALU`'s body, 2 = `LFM_SELECT`'s.
-    static VACUOUS: AtomicU8 = AtomicU8::new(0);
-
-    pub(crate) fn vacuous() -> Option<PartBody> {
-        match VACUOUS.load(Ordering::SeqCst) {
-            1 => Some(PartBody::Balu),
-            2 => Some(PartBody::Select),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn set_vacuous(body: Option<PartBody>) {
-        let v = match body {
-            Some(PartBody::Balu) => 1,
-            Some(PartBody::Select) => 2,
-            _ => 0,
-        };
-        VACUOUS.store(v, Ordering::SeqCst);
-    }
 }

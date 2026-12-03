@@ -108,28 +108,6 @@ fn the_chip_records_are_on_by_default_and_off_for_zero_alone() {
     assert!(filled.chips().is_some(), "on: the chips held as records");
 }
 
-/// A fill that holds its chips as records is refused by the STARK prove:
-/// their traces are empty there.
-#[test]
-fn the_stark_prove_refuses_chips_held_as_records() {
-    let program = every_chip(5, 9);
-    let _on = test_format::set_chip_records(true);
-    let filled = execute_and_fill_unmerged(&program, &arenas(), HASHER).expect("executes");
-    let options = stark::proof::options::GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup 2");
-    let artifacts = super::registry::build_artifacts_with_hasher(&program, &options, HASHER);
-    let err = filled
-        .prove(
-            &artifacts,
-            &options,
-            stark::residency_mode::ResidencyMode::Retain,
-        )
-        .err()
-        .expect("refused");
-    assert!(format!("{err:?}").contains("records"), "{err:?}");
-}
-
 // =============================================================================
 // The host fill is the chip traces
 // =============================================================================

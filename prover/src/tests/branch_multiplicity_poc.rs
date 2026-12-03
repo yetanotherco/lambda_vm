@@ -223,17 +223,25 @@ fn prove_and_verify(rows: &[Row], victim: Option<u64>) -> bool {
     for (a, t) in airs.iter().zip(traces.iter_mut()) {
         pairs.push((a, t, &()));
     }
-    let proof = multi_prove_ram(pairs, &mut crate::hash_pin::block_transcript(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
 
     let mut air_refs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
         vec![&branch_air];
     for a in &airs {
         air_refs.push(a);
     }
-    crate::hash_pin::BlockVerifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &air_refs,
         &proof,
-        &mut crate::hash_pin::block_transcript(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }

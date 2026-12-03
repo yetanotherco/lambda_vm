@@ -1011,8 +1011,8 @@ test-cluster-host: compile-programs-asm
 	tail -n 5 "$$output"; \
 	grep -Fq 'test result: ok. 1 passed;' "$$output"
 
-# Hand the generic LFM wrap and the default block file from the TEST binary
-# to the production binary.
+# Hand the default block file and a W-LFM chain from the TEST binary to the
+# production binary.
 test-cross-posture-cuda: CROSS_POSTURE_ARGS := --features cuda
 test-cross-posture-cuda: CROSS_POSTURE_RUN := $(GPU_TEST_TIMEOUT)
 test-cross-posture-cuda: test-cross-posture

@@ -202,17 +202,6 @@ pub fn halted_fini(committed_bytes: u32) -> Vec<u32> {
     fini
 }
 
-/// REGISTER preprocessed commitment for a monolithic proof: OFFSET, INIT from the
-/// entry point, and FINI pinned to [`halted_fini`].
-pub fn halted_commitment(
-    options: &ProofOptions,
-    entry_point: u64,
-    committed_bytes: u32,
-) -> Commitment {
-    let init = register_init_from_entry_point(entry_point);
-    compute_precomputed_commitment(options, &init, &halted_fini(committed_bytes))
-}
-
 /// Build the register init map from an epoch's boundary register snapshot: the
 /// executor `Registers` (x1-x31, including SP) plus the program counter (x255).
 /// x0 and the synthetic commit index (x254) are zero in the naive version.
@@ -390,30 +379,6 @@ pub fn preprocessed_columns(init: &[u32], fini: &[u32]) -> Vec<Vec<FE>> {
     vec![offset_col, init_col, fini_col, is_pc_col]
 }
 
-/// Computes the Merkle root commitment over the LDE of the REGISTER preprocessed
-/// columns ([`preprocessed_columns`]), so the univariate verifier recomputes it
-/// from the public `init` and `fini` and the proof's FINI column is locked to
-/// `fini`. The multilinear path never reads this root.
-pub fn compute_precomputed_commitment(
-    options: &ProofOptions,
-    init: &[u32],
-    fini: &[u32],
-) -> Commitment {
-    compute_precomputed_commitment_with(options, init, fini, LeafLayout::RowPair)
-}
-
-/// [`compute_precomputed_commitment`] under an explicit leaf layout (S2) — the
-/// host twin of the in-circuit register commitment
-/// (`lfm::programs::emit_register_commitment` at the same `rows_per_leaf`).
-pub fn compute_precomputed_commitment_with(
-    options: &ProofOptions,
-    init: &[u32],
-    fini: &[u32],
-    layout: LeafLayout,
-) -> Commitment {
-    commit_register_columns(options, preprocessed_columns(init, fini), layout)
-}
-
 /// LDE + bit-reverse + Merkle-commit the given preprocessed columns (in column
 /// order).
 fn commit_register_columns(
@@ -447,26 +412,6 @@ fn commit_register_columns(
     // a different hash than the path commits under fails at prove time with
     // `PrecomputedCommitmentMismatch` — which is exactly how it was found.
     crate::lfm::commit::commit_lde_columns_with(&lde_columns, layout)
-}
-
-/// REGISTER's commitment source for both leaf layouts, from `init` and `fini`:
-/// the row-pair root `row_pair` the caller holds, and the one-row root computed
-/// from the same files on first use.
-pub fn lazy_commitment(
-    options: &ProofOptions,
-    row_pair: Commitment,
-    init: &[u32],
-    fini: &[u32],
-) -> stark::lookup::LazyCommitment {
-    let (o, init, fini) = (options.clone(), init.to_vec(), fini.to_vec());
-    stark::lookup::LazyCommitment::ready(row_pair).with_one_row(move || {
-        Some(compute_precomputed_commitment_with(
-            &o,
-            &init,
-            &fini,
-            LeafLayout::Row,
-        ))
-    })
 }
 
 // =========================================================================

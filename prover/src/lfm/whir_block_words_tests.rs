@@ -138,7 +138,7 @@ fn leg_program(
 /// Executes the leg at `point` with `values`.
 fn run_leg(program: &LfmProgram, point: &[FEE], values: &[FEE]) -> bool {
     let arena: Vec<_> = point.iter().chain(values).map(ext_word).collect();
-    execute(program, &[arena], &crate::hash_pin::BLOCK_HASHER).is_ok()
+    execute(program, &[arena], &crate::lfm::HasherKind::Rpx).is_ok()
 }
 
 /// The host's values: each of `columns` (the table's own preprocessed

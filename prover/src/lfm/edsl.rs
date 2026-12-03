@@ -543,12 +543,13 @@ pub fn keccak_merkle_tree_root(b: &mut LfmBuilder, leaves: &[KeccakDigest]) -> K
 ///   honest-path control (keccak still proves and verifies through the same
 ///   code) is a real control rather than a different code path.
 ///
-/// [`Keccak`](WrapHash::Keccak) is the **unset** value, not the production one
-/// — see [`WrapHash::production`] and the header of `programs.rs`.
+/// The default is [`Blake3`](WrapHash::Blake3); every published builder still
+/// names its hash, see [`WrapHash::production`] and the header of
+/// `programs.rs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapHash {
-    #[default]
     Keccak,
+    #[default]
     Blake3,
     /// ★ **One variant for the whole ALGEBRAIC family**, and that is the point.
     ///
@@ -596,7 +597,7 @@ impl WrapHash {
         }
     }
 
-    /// ★ The wrap hash that matches the host's commitment configuration.
+    /// The wrap hash for the generic RPX host-proof helpers.
     ///
     /// **Any wrap program that AUTHENTICATES a host proof must hash the way the
     /// host committed.** Its Merkle walks re-derive roots the host built and its
@@ -610,25 +611,14 @@ impl WrapHash {
     /// this is a named function rather than a constant each site spells out,
     /// because the failure names neither the hash nor the site.
     ///
-    /// The match is exhaustive on purpose: a third commitment hash cannot be
-    /// added without deciding what the in-machine verifier does about it, the
-    /// same tripwire `commitment_hash_tag` carries for program identity.
+    /// The published block and W-LFM builders select BLAKE3 explicitly. This
+    /// helper keeps the generic RPX fixture paths on their host's hash.
     ///
     /// **Not for programs that are ABOUT a hash.** The R1b/R1c/R1d keccak
     /// instruments and `program_id_program_source` name their hash directly and
     /// must keep doing so.
     pub const fn production() -> Self {
-        match crate::hash_pin::BLOCK_COMMITMENT_HASH {
-            stark::config::CommitmentHash::Keccak256 => WrapHash::Keccak,
-            stark::config::CommitmentHash::Blake3 => WrapHash::Blake3,
-            // ★ The permutation is `HasherKind`, an orthogonal axis chosen
-            // when the AIR set is built.
-            stark::config::CommitmentHash::Rpx256 => WrapHash::Algebraic,
-            // The legacy pin is never Poseidon1: the block's programs, which
-            // verify Poseidon1 proofs, take the block family's wrap hash
-            // (`hash_pin::ProofFamily::WRAP`).
-            stark::config::CommitmentHash::Poseidon1 => WrapHash::Algebraic,
-        }
+        WrapHash::Algebraic
     }
 
     /// This configuration's BYTE-stream hash, when it has one.

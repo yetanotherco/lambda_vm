@@ -1,5 +1,6 @@
 //! Registered programs are deterministic. Arena values can vary while compiled instructions, column
-//! groups and program identities stay fixed.
+//! groups and program identities stay fixed. Every constructor that emits a hash names it:
+//! `WrapHash::default()` is `Blake3`, but none relies on the default.
 
 use crate::tables::types::{FE, FEE};
 

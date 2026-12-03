@@ -164,9 +164,8 @@ impl Knobs {
 /// printed as a read rather than left for the reader to multiply. A log with no
 /// `★ GRIND KNOBS:` line is a run that never reached the device search.
 ///
-/// Aborts on a value outside its range for the reason `LAMBDA_VM_WHIR_HASH`
-/// aborts on an unknown hash: a measurement taken under a silently ignored knob
-/// is worse than no measurement.
+/// Aborts on a value outside its range: a measurement taken under a silently
+/// ignored knob is worse than no measurement.
 pub fn knobs_in_effect() -> Knobs {
     static KNOBS: std::sync::OnceLock<Knobs> = std::sync::OnceLock::new();
     *KNOBS.get_or_init(|| {

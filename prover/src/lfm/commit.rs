@@ -74,12 +74,10 @@ pub fn commit_lde_columns(lde_columns: &[Vec<FE>]) -> Commitment {
 /// [`commit_lde_columns`] under an explicit trace-tree leaf layout (S2: a
 /// one-row table's preprocessed root is this at [`LeafLayout::Row`]).
 pub fn commit_lde_columns_with(lde_columns: &[Vec<FE>], layout: LeafLayout) -> Commitment {
-    // ★ Under the block path's PIN, not `stark`'s default aliases. These commit
-    // the production tables whose roots `lfm_program_id` names, so the hash that
-    // BUILDS them and the hash the program identity CLAIMS have to be the same
-    // one — `registry.rs` records that as the condition under which this read
-    // moves, and the pin is what moved it.
-    commit_lde_columns_under::<crate::hash_pin::BlockStarkHash>(lde_columns, layout)
+    // Under `stark`'s default commitment hash (BLAKE3): these roots serve the
+    // univariate prover's recomputation and the legacy helpers; the published
+    // WHIR path checks preprocessed columns by value and reads none of them.
+    commit_lde_columns_under::<stark::config::DefaultStarkHash>(lde_columns, layout)
 }
 
 /// [`commit_lde_columns_with`] under the commitment configuration `S` (a proof
@@ -203,7 +201,7 @@ pub fn commit_group_device_or_host_with(
     options: &ProofOptions,
     layout: LeafLayout,
 ) -> Commitment {
-    commit_group_device_or_host_under::<crate::hash_pin::BlockStarkHash>(
+    commit_group_device_or_host_under::<stark::config::DefaultStarkHash>(
         label, group, options, layout,
     )
 }

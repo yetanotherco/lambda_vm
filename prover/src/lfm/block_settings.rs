@@ -16,8 +16,7 @@ use crate::zf_format::WhirBlowup;
 /// and BIG's W3 env). The CLI sets each one the environment leaves unset, and
 /// the harness never does: its arms rely on unset meaning the library default.
 /// The base hash is not posture: it is the build's (`hash_pin::BLOCK_BASE`, the
-/// only base `block_whir::checked_base` admits), and `LAMBDA_VM_WHIR_HASH` is
-/// not read on the block path. The measurement-only `LAMBDA_VM_BASE_SPLIT` is not posture, and
+/// only base `block_whir::checked_base` admits). The measurement-only `LAMBDA_VM_BASE_SPLIT` is not posture, and
 /// the allocator's never-purge posture is compiled into the binary. Neither is
 /// `LAMBDA_VM_MAX_ROWS_LOG2`: the block cuts every chunked table at 2^21 rows
 /// ([`BlockOptions::production`]), a height its verifier bounds, and the word
@@ -56,14 +55,11 @@ pub fn posture_tree_cache_cap(target: u64) -> &'static str {
 }
 
 /// The `BLOCK BASE:` line: the base hash and 4-ary cap the format names, the
-/// block path's only source for its hash (`LAMBDA_VM_WHIR_HASH` is not read
-/// there, D-WHIR-P1 S7).
+/// block path's only source for its hash.
 pub fn base_line(base: &stark::proof::options::BaseFormat) -> String {
     format!(
-        "BLOCK BASE: {:?} · 4-ary cap {:?} · the format's ({} is not read on the block path)",
-        base.hash,
-        base.arity4_cap,
-        crate::whir_hash_knob::ENV
+        "BLOCK BASE: {:?} · 4-ary cap {:?}",
+        base.hash, base.arity4_cap
     )
 }
 

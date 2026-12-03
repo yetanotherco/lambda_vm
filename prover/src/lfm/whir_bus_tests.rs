@@ -306,7 +306,7 @@ fn empty_program(shape: &Inputs) -> LfmProgram {
 }
 
 fn run(program: &LfmProgram, shape: &Inputs, name: &str) -> Vec<FEE> {
-    let exec = execute(program, &shape.words(), &crate::hash_pin::BLOCK_HASHER)
+    let exec = execute(program, &shape.words(), &crate::lfm::HasherKind::Rpx)
         .unwrap_or_else(|e| panic!("{name}: the bus leg must execute: {e:?}"));
     exec.public_words
         .iter()

@@ -783,9 +783,13 @@ fn prove_without(left_out: &'static [SpongeCheck], build: fn() -> (Elf, Traces))
         );
     }
     let pairs = airs.air_trace_pairs(&mut traces);
-    let proof =
-        crate::test_utils::multi_prove_ram(pairs, &mut crate::hash_pin::block_transcript(&[]))
-            .unwrap_or_else(|e| panic!("prover failed, which is not a verifier rejection: {e:?}"));
+    let proof = crate::test_utils::multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap_or_else(|e| panic!("prover failed, which is not a verifier rejection: {e:?}"));
     let views: Vec<StarkProofView<_, _, ()>> =
         proof.proofs.iter().map(StarkProofView::Owned).collect();
     let refs = airs.air_refs();
@@ -794,14 +798,18 @@ fn prove_without(left_out: &'static [SpongeCheck], build: fn() -> (Elf, Traces))
         &views,
         &traces.public_output_bytes,
         0,
-        &mut crate::hash_pin::block_transcript(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("fingerprint collision in test");
     let verify = |target: &_| {
-        crate::hash_pin::BlockVerifier::multi_verify_views(
+        stark::verifier::Verifier::multi_verify_views(
             &refs,
             &views,
-            &mut crate::hash_pin::block_transcript(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             target,
         )
     };

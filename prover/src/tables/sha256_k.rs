@@ -70,7 +70,7 @@ pub fn compute_preprocessed_commitment_with(
     options: &ProofOptions,
     layout: LeafLayout,
 ) -> Commitment {
-    compute_preprocessed_commitment_under::<crate::hash_pin::BlockStarkHash>(options, layout)
+    compute_preprocessed_commitment_under::<stark::config::DefaultStarkHash>(options, layout)
 }
 
 /// [`compute_preprocessed_commitment_with`] under the commitment configuration

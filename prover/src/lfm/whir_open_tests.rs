@@ -308,7 +308,7 @@ fn the_opening_accepts_what_the_host_accepts() {
                 commitment_to_digest(&commitment.root()),
                 index,
             );
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
+            execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
                 panic!(
                     "{} base at {index}: the machine refused a valid opening: {e:?}",
                     shape.name
@@ -332,7 +332,7 @@ fn the_opening_accepts_what_the_host_accepts() {
                 commitment_to_digest(&commitment.root()),
                 index,
             );
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
+            execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
                 panic!(
                     "{} ext at {index}: the machine refused a valid opening: {e:?}",
                     shape.name
@@ -380,7 +380,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 index
             )],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the untouched opening must execute, or the arm below proves nothing"
@@ -398,7 +398,7 @@ fn a_tampered_opening_cannot_execute() {
         execute(
             &program,
             &[opening_arena(&values, &honest_siblings, honest_root, index)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_err(),
         "the machine must refuse a corrupted value"
@@ -420,7 +420,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 index
             )],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_err(),
         "the machine must refuse a corrupted sibling"
@@ -442,7 +442,7 @@ fn a_tampered_opening_cannot_execute() {
                 commitment_to_digest(&wrong_root),
                 index
             )],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_err(),
         "the machine must refuse a wrong root"
@@ -465,7 +465,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 elsewhere
             )],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_err(),
         "the machine must refuse an opening claimed at the wrong index"
@@ -511,7 +511,7 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
         execute(
             &program,
             &[opening_arena(&honest, &siblings, root, index)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the control must execute, or the refusal below is a refusal of nothing"
@@ -522,7 +522,7 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
     let refusal = execute(
         &program,
         &[opening_arena(&smuggled, &siblings, root, index)],
-        &crate::hash_pin::BLOCK_HASHER,
+        &crate::lfm::HasherKind::Rpx,
     )
     .expect_err(
         "a base opening value with a nonzero lane 1 must have no execution: the leaf's \
@@ -650,7 +650,7 @@ fn the_cap_mux_selects_every_index() {
         execute(
             &program,
             &[capped_arena(&commitment, c, &openings, &cap)],
-            &crate::hash_pin::BLOCK_HASHER,
+            &crate::lfm::HasherKind::Rpx,
         )
         .unwrap_or_else(|e| panic!("c={c}: the machine refused honest capped openings: {e:?}"));
 
@@ -680,7 +680,7 @@ fn the_cap_mux_selects_every_index() {
             execute(
                 &program,
                 &[capped_arena(&commitment, c, &forged, &cap)],
-                &crate::hash_pin::BLOCK_HASHER
+                &crate::lfm::HasherKind::Rpx
             )
             .is_err(),
             "c={c}: the machine must refuse the wrong subtree"
@@ -705,7 +705,7 @@ fn a_tampered_cap_word_cannot_execute() {
         execute(
             &program,
             std::slice::from_ref(&honest),
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the untouched arena must execute, or the arm proves nothing"
@@ -714,7 +714,7 @@ fn a_tampered_cap_word_cannot_execute() {
         let mut forged = honest.clone();
         forged[node][1] += FE::one();
         assert!(
-            execute(&program, &[forged], &crate::hash_pin::BLOCK_HASHER).is_err(),
+            execute(&program, &[forged], &crate::lfm::HasherKind::Rpx).is_err(),
             "cap word {node} tampered: the machine must refuse"
         );
     }

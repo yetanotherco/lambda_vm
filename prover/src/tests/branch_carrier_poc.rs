@@ -257,7 +257,12 @@ fn prove_and_verify(
         (&bytes_air, &mut bytes_trace, &()),
         (&balu_air, &mut balu_trace, &()),
     ];
-    let Ok(proof) = multi_prove_ram(pairs, &mut crate::hash_pin::block_transcript(&[])) else {
+    let Ok(proof) = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    ) else {
         panic!("prover failed: the harness must produce a proof for the verifier to judge");
     };
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
@@ -270,10 +275,12 @@ fn prove_and_verify(
         &bytes_air,
         &balu_air,
     ];
-    crate::hash_pin::BlockVerifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut crate::hash_pin::block_transcript(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }

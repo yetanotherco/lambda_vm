@@ -142,7 +142,6 @@ lambda-vm-prover tests::block_batched_tests::a_batched_group_argued_wrongly_is_r
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_filled_from_records_moves_no_byte  # 358 s
 lambda-vm-prover tests::block_whir_tests::row_records_chunks_drop_as_records_and_come_back  # 352 s
 lambda-vm-prover tests::block_whir_tests::phase_b_overlap_failures_are_the_proves_error_and_a_refusal_turns_it_serial  # 351 s
-lambda-vm-prover lfm::machine_tests::tampered_program_id_inputs_change_the_id  # 346 s
 lambda-vm-prover tests::block_whir_tests::keccak_and_ecsm_split_into_chunks_prove_and_verify  # 324 s
 lambda-vm-prover tests::block_whir_tests::a_block_with_keccak256_calls_across_keccak_tables_proves_and_verifies  # not timed on GitHub: 21 s on a 9950X box, a block of KECCAK tables cut to a few rows, as the 324 s test above
 lambda-vm-prover tests::block_whir_tests::ecrec_chains_are_keyed_apart_on_the_bus  # not timed on GitHub: the two ECREC block tests and two others took 102 s together on a 9950X box; ECDAS cut to a few rows, as the 324 s test above
@@ -155,167 +154,80 @@ lambda-vm-prover tests::block_whir_tests::a_wrong_row_records_table_is_refused_b
 lambda-vm-prover tests::block_whir_tests::a_regenerator_up_before_the_drops_proves_the_same_bytes  # 300 s
 lambda-vm-prover tests::block_whir_tests::one_byte_windows_take_each_class_in_its_order  # 291 s
 lambda-vm-prover tests::block_whir_tests::the_kept_tree_depth_moves_no_byte_of_the_proof  # 291 s
-lambda-vm-prover lfm::machine_tests::keccak_sponge_reference_lengths_prove_and_verify  # 274 s
 lambda-vm-prover tests::block_whir_tests::narrow_storage_moves_no_byte_of_the_proof  # 273 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_keccak_and_ecsm_chunks_proves_and_verifies  # 270 s
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_held_as_records_is_never_dropped  # 270 s
 lambda-vm-prover tests::block_whir_tests::a_hand_off_at_the_walk_arms_live_regeneration_and_moves_no_byte  # not timed: three proves, as the 269 s test it replaced
 lambda-vm-prover tests::is_wh_tests::test_is_wh_noncanonical_word_is_rejected  # 258 s
 lambda-vm-prover tests::block_whir_tests::uploading_ahead_moves_no_byte_of_the_proof  # 256 s
-lambda-vm-prover lfm::blake3_socket_tests::tampering_with_the_witness_is_not_accepted  # 250 s
 lambda-vm-prover tests::block_whir_tests::bitwise_from_tables_commits_bitwise_lasts_tables_and_verifies  # 248 s
-lambda-vm-prover lfm::blake3_chip_tests::the_blake3_chip_proves_and_verifies  # 235 s
 lambda-vm-prover tests::block_whir_tests::the_rest_regenerator_refuses_what_it_did_not_rebuild  # 222 s
 lambda-vm-prover tests::block_whir_tests::live_regeneration_refuses_what_it_did_not_rebuild  # 215 s
 lambda-vm-prover tests::block_whir_tests::a_block_without_its_is_wh_table_is_refused  # 208 s
-lambda-vm-prover lfm::blake3_chip_tests::the_reversed_digest_send_proves_and_verifies  # 208 s
 lambda-vm-prover tests::block_whir_tests::a_chunked_table_stated_over_its_cap_is_refused  # 204 s
 lambda-vm-prover tests::block_batched_tests::the_bus_balance_binds_the_batched_block  # 198 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_laid_out_on_three_threads_packs_the_same_groups  # 197 s
 lambda-vm-prover tests::block_whir_tests::ecdas_split_into_chunks_proves_and_verifies  # 190 s
-lambda-vm-prover lfm::machine_tests::machine_proves_the_sample_replay  # 190 s
 lambda-vm-prover tests::block_whir_tests::a_wrong_cpu_records_table_is_refused_by_the_verifier  # 189 s
 lambda-vm-prover tests::block_whir_tests::a_block_missing_an_instance_is_refused_on_the_bus  # 186 s
-lambda-vm-prover lfm::machine_tests::tampered_statement_or_root_rejects  # 181 s
 lambda-vm-prover tests::block_whir_tests::a_wrongly_committed_prepared_stack_is_refused  # 174 s
-lambda-vm-prover lfm::machine_tests::tampered_transcript_absorb_half_rejects  # 168 s
-lambda-vm-prover lfm::blake3_chip_tests::blake3_chunking_does_not_change_what_is_proved  # 167 s
 lambda-vm-prover tests::block_batched_tests::a_block_argued_batched_proves_and_verifies  # 163 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_coset_block_is_refused_by_a_natural_verifier  # 144 s
 lambda-vm-prover tests::block_whir_tests::the_prover_refuses_a_partition_over_the_group_maximum  # 142 s
-lambda-vm-prover lfm::machine_tests::tampering_the_register_files_moves_the_derived_root  # 142 s
 lambda-vm-prover tests::block_whir_tests::split_copy_chains_are_keyed_on_the_bus  # 140 s
 lambda-vm-prover tests::block_whir_tests::a_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4  # 134 s
-lambda-vm-prover lfm::machine_tests::program_id_folds_pages_in_the_production_layout  # 134 s
-lambda-vm-prover lfm::machine_tests::tampered_stream_half_rejects  # 132 s
-lambda-vm-prover lfm::leaf_tests::fri_toy_proves_and_verifies_under_every_hasher  # 131 s
-lambda-vm-prover lfm::blake3_chip_tests::both_blake3_surfaces_in_one_machine_balance_bitwise  # 131 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_uploading_ahead_proves_and_verifies  # 130 s
-lambda-vm-prover lfm::blake3_chip_tests::the_two_wrap_hashes_produce_mutually_unverifiable_proofs  # 130 s
 lambda-vm-prover tests::is_wh_tests::test_keccak_noncanonical_state_ptr_is_rejected  # 128 s
 lambda-vm-prover tests::block_batched_tests::prepared_openings_settle_under_the_batched_argue  # 128 s
-lambda-vm-prover lfm::wrap_tests::the_fixture_epoch_wraps  # 122 s
-lambda-vm-prover lfm::algebraic_transcript::tests::the_host_transcript_and_the_machine_replay_derive_the_same_challenges  # 119 s
 lambda-vm-prover tests::block_whir_tests::the_bounded_layout_holds_at_most_k_plus_one_chunks_unpacked  # 115 s
 lambda-vm-prover tests::block_whir_tests::a_memory_log_moves_no_byte_and_its_terms_close  # 114 s
-lambda-vm-prover lfm::program_shape_tests::dropping_bitwise_under_a_byte_lookup_family_is_refused  # 109 s
-lambda-vm-prover lfm::algebraic_transcript::tests::the_emitter_replay_derives_the_host_transcripts_challenges_and_state  # 107 s
-lambda-vm-prover lfm::transcript_tests::the_transcript_proves_and_verifies_under_every_hasher  # 106 s
 lambda-vm-prover tests::block_batched_tests::a_tampered_batched_argue_is_refused  # 103 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_keccak_chunks_proves_and_verifies  # 101 s
-lambda-vm-prover lfm::program_shape_tests::a_program_without_byte_lookups_proves_and_verifies_without_bitwise  # 99 s
-lambda-vm-prover lfm::algebraic_transcript::tests::phase_a_absorbs_derive_the_hosts_shared_pair  # 97 s
 lambda-vm-prover tests::cpu_timestamp_tests::cpu_proof_start_matches_air_refs_layout  # 96 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_block_round_trips_under_the_batched_argue  # 96 s
 lambda-vm-prover tests::block_whir_tests::a_wrong_records_table_is_refused_by_the_verifier  # 93 s
 lambda-vm-prover tests::is_wh_tests::test_is_wh_canonical_word_rewrite_verifies  # 93 s
 lambda-vm-prover tests::is_wh_tests::test_is_wh_negative_mu_is_rejected  # 93 s
-lambda-vm-prover lfm::algebraic_commit::tests::the_emitted_grinding_check_agrees_with_the_host_on_the_incident_nonces  # 93 s
 lambda-vm-prover tests::is_wh_tests::test_keccak_lane_on_its_own_is_wh_row_verifies  # 91 s
 lambda-vm-prover tests::block_onechain_tests::an_indexed_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4  # 90 s
-lambda-vm-prover lfm::blake3_chip_tests::a_tampered_non_first_blake3_chunk_rejects  # 89 s
-lambda-vm-prover lfm::machine_tests::chunking_does_not_change_what_is_proved  # 87 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_held_narrow_proves_and_verifies  # 86 s
-lambda-vm-prover lfm::machine_tests::the_derivation_extends_a_non_u32_register_value_demonstrating_hazard  # 85 s
 lambda-vm-prover tests::block_onechain_tests::a_coset_block_at_a_card_sized_stack_encodes_no_successor_on_the_host  # 84 s
-lambda-vm-prover lfm::machine_tests::preprocessed_tags_close_the_output_swap_hazard  # 83 s
-lambda-vm-prover lfm::machine_tests::tampered_keccak_input_half_rejects  # 83 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_with_ecdas_chunks_proves_and_verifies  # 83 s
-lambda-vm-prover lfm::blake3_chip_tests::chunked_blake3_proves_and_verifies  # 83 s
-lambda-vm-prover lfm::machine_tests::permute_row_cannot_substitute_the_permuted_state  # 77 s
 lambda-vm-prover tests::skip_empty_tables_tests::no_present_table_contributes_zero_to_the_bus  # 77 s
-lambda-vm-prover lfm::machine_tests::permutations_may_be_reassigned_across_chunk_boundaries  # 76 s
 lambda-vm-prover tests::block_onechain_tests::a_composed_block_is_refused_one_setting_away  # 76 s
 lambda-vm-prover tests::block_whir_tests::a_streamed_block_proves_and_verifies  # 76 s
-lambda-vm-prover lfm::machine_tests::statement_replay_proves_and_verifies  # 75 s
-lambda-vm-prover lfm::algebraic_transcript::tests::the_statement_replay_absorbs_the_hosts_calls_one_for_one  # 75 s
-lambda-vm-prover lfm::machine_tests::splice_proves_and_verifies  # 75 s
-lambda-vm-prover lfm::machine_tests::append_ext_proves_and_verifies  # 74 s
-lambda-vm-prover lfm::machine_tests::verify_rejects_a_chunk_count_that_does_not_match_the_proof  # 74 s
-lambda-vm-prover lfm::blake3_chip_tests::tampering_with_the_blake3_witness_is_not_accepted  # 73 s
-lambda-vm-prover lfm::algebraic_commit::tests::the_emitted_grinding_check_accepts_exactly_the_hosts_nonces  # 73 s
-lambda-vm-prover lfm::blake3_chip_tests::keccak_still_proves_and_verifies_through_the_switched_emitters  # 73 s
-lambda-vm-prover lfm::blake3_chip_tests::verify_rejects_a_blake3_chunk_list_that_does_not_match_the_proof  # 72 s
-lambda-vm-prover lfm::blake3_socket_tests::a_blake3_proof_does_not_verify_under_another_hasher  # 70 s
-lambda-vm-prover lfm::machine_tests::keccak_sponge_proves_and_verifies  # 70 s
-lambda-vm-prover lfm::machine_tests::tampered_second_chunk_permutation_rejects  # 68 s
 lambda-vm-prover tests::block_whir_tests::a_group_over_the_stack_budget_is_refused  # 68 s
 lambda-vm-prover tests::block_whir_tests::a_block_proof_survives_serialization  # 68 s
-lambda-vm-prover lfm::machine_tests::program_id_matches_production_on_the_real_fixture  # 68 s
-lambda-vm-prover lfm::transcript_tests::the_transcript_proves_and_verifies_under_blake3  # 67 s
 lambda-vm-prover tests::block_whir_tests::a_program_spread_over_many_groups_proves_and_verifies  # 66 s
-lambda-vm-prover lfm::machine_tests::tampered_absorb_xor_rejects  # 66 s
-lambda-vm-prover lfm::machine_tests::a_blake3_authenticating_program_carries_no_keccak_family  # 66 s
-lambda-vm-prover lfm::leaf_tests::fri_toy_proves_and_verifies_under_blake3  # 65 s
 lambda-vm-prover tests::block_batched_tests::a_batched_group_on_another_fork_is_refused  # 65 s
 lambda-vm-prover tests::block_whir_tests::a_host_only_build_drains_the_groups_the_prove_commits  # 64 s
-lambda-vm-prover lfm::blake3_chip_tests::the_env_knob_value_chunks_a_real_prove  # 63 s
 lambda-vm-prover tests::block_whir_tests::a_partition_over_the_group_maximum_is_refused  # 62 s
 lambda-vm-prover tests::block_whir_tests::a_group_proved_on_another_fork_is_refused  # 62 s
 lambda-vm-prover tests::block_whir_tests::a_block_with_another_final_register_file_is_refused  # 62 s
-lambda-vm-prover lfm::machine_tests::transcript_replay_proves_and_verifies  # 62 s
-lambda-vm-prover lfm::leaf_tests::fri_toy_rejects_a_fixture_built_under_another_hasher  # 61 s
 lambda-vm-prover tests::block_whir_tests::a_tampered_bus_output_is_refused  # 61 s
-lambda-vm-prover lfm::machine_tests::tampered_keccak_output_half_rejects  # 61 s
 lambda-vm-prover tests::block_whir_tests::a_block_with_a_negative_keccak_multiplicity_is_refused  # 58 s
 lambda-vm-prover tests::block_whir_tests::the_statement_bytes_are_what_absorb_block_appends  # 58 s
 lambda-vm-prover tests::block_batched_tests::keccak_chunks_argue_batched  # 58 s
 lambda-vm-prover tests::block_whir_tests::a_table_stated_over_the_table_cap_is_refused  # 58 s
 lambda-vm-prover tests::block_whir_tests::a_partition_missing_a_table_is_refused  # 57 s
-lambda-vm-prover lfm::blake3_socket_tests::the_trivial_program_proves_and_verifies_under_blake3  # 56 s
 lambda-vm-prover tests::is_wh_tests::test_is_wh_positive_split_verifies  # 56 s
 lambda-vm-prover tests::block_whir_tests::two_groups_prepared_openings_swapped_are_refused  # 56 s
-lambda-vm-prover lfm::machine_tests::dropping_the_second_chunks_permutation_rejects  # 56 s
 lambda-vm-prover tests::is_wh_tests::test_is_wh_honest_keccak_verifies  # 56 s
-lambda-vm-prover lfm::keccak_probe::adapter_probe_proves_real_permutations  # 55 s
 lambda-vm-prover tests::block_whir_tests::keccak_rnd_split_into_chunks_proves_and_verifies  # 54 s
-lambda-vm-prover lfm::program_shape_tests::a_split_hash_proves_and_verifies_as_its_own_program  # 53 s
-lambda-vm-prover lfm::keccak_probe::padding_row_multiplicity_rejects  # 50 s
-lambda-vm-prover lfm::machine_tests::different_arena_values_change_the_public_output_not_the_program  # 50 s
 lambda-vm-prover tests::block_whir_tests::a_page_opened_at_another_tables_point_is_refused  # 50 s
-lambda-vm-prover lfm::keccak_probe::duplicate_tag_output_swap_accepts_demonstrating_hazard  # 49 s
-lambda-vm-prover lfm::keccak_probe::tampered_input_byte_rejects  # 48 s
-lambda-vm-prover lfm::machine_tests::keccak_chain_proves_and_verifies  # 47 s
-lambda-vm-prover lfm::keccak_probe::tampered_output_byte_rejects  # 47 s
-lambda-vm-prover lfm::blake3_probe::falsification_control_the_untampered_proof_verifies  # 47 s
-lambda-vm-prover lfm::blake3_probe::the_hosted_chip_proves_and_verifies  # 47 s
-lambda-vm-prover lfm::machine_tests::chunked_sponge_proves_and_verifies  # 47 s
-lambda-vm-prover lfm::blake3_probe::a_tampered_message_byte_rejects  # 47 s
 lambda-vm-prover tests::prove_elfs_tests::test_prove_first_epoch_without_halt  # 47 s
 lambda-vm-prover tests::block_whir_tests::a_mixed_boundary_group_drops_one_class_only  # 47 s
 lambda-vm-prover tests::prove_elfs_tests::test_prove_second_epoch_from_snapshot  # 47 s
-lambda-vm-prover lfm::machine_tests::the_register_derivation_proves_and_verifies  # 110 s in run 40588562061
-lambda-vm-prover lfm::machine_tests::the_register_derivation_matches_production  # 71 s in run 40588562061
-lambda-vm-prover lfm::algebraic_commit::tests::the_host_grinding_digest_and_the_machine_agree  # 66 s in run 40588562061
-lambda-vm-prover lfm::blake3_socket_tests::the_blake3_socket_proves_and_verifies  # 61 s in run 40588562061
 lambda-vm-prover tests::block_whir_tests::a_tampered_partition_is_refused  # 58 s in run 40588562061
 lambda-vm-prover tests::block_whir_tests::a_block_with_a_moved_cpu_timestamp_is_refused  # 56 s in run 40588562061
 lambda-vm-prover tests::block_whir_tests::a_block_proved_without_the_provers_column_check_verifies  # 55 s in run 40588562061
-lambda-vm-prover tests::static_commitments_tests::bitwise_static_matches_recompute_for_all_blowups  # 52 s in run 40588562061
-lambda-vm-prover lfm::blake3_socket_tests::the_lane_range_check_is_load_bearing_on_its_own  # 48 s in run 40588562061
-lambda-vm-prover lfm::blake3_probe::a_tampered_output_byte_rejects  # 45 s in run 40588562061
 lambda-vm-prover tests::prove_elfs_tests::test_epoch_proof_commits_l2g  # 44 s in run 40588562061
 lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_two_pages  # 43 s in run 40588562061
 
 # Pass 4: complete block, epoch, or recursion proofs over 40 s in the CPU replay.
 lambda-vm-prover lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security  # Pass 4: CPU 169.139 s, N12 CUDA 3.327 s
 lambda-vm-prover lfm::b3l_wlfm_tests::an_observed_prove_hands_out_the_next_levels_arena_group_by_group  # Pass 3: CPU 51.817 s, N12 CUDA 1.034 s
-lambda-vm-prover lfm::epoch_tests::a_split_decode_cell_forges_the_attestation  # Pass 3: CPU 65.472 s, N12 CUDA 0.606 s
-lambda-vm-prover lfm::epoch_tests::the_assembled_verifier_declares_exactly_the_shape_words  # Pass 3: CPU 66.953 s, N12 CUDA 0.599 s
-lambda-vm-prover lfm::epoch_tests::the_closure_rejects_a_moved_index_or_output  # Pass 3: CPU 64.607 s, N12 CUDA 0.617 s
-lambda-vm-prover lfm::epoch_tests::the_derivation_binds_every_register_boundary_word  # Pass 3: CPU 66.222 s, N12 CUDA 0.597 s
-lambda-vm-prover lfm::epoch_tests::the_epoch_challenge_spine_matches_production  # Pass 3: CPU 66.166 s, N12 CUDA 0.598 s
-lambda-vm-prover lfm::epoch_tests::the_register_boundary_is_width_checked  # Pass 3: CPU 67.119 s, N12 CUDA 0.585 s
-lambda-vm-prover lfm::epoch_tests::the_spine_hints_each_proof_value_once  # Pass 3: CPU 66.661 s, N12 CUDA 0.588 s
-lambda-vm-prover lfm::epoch_verify_tests::the_assembled_epoch_verifier_runs  # Pass 3: CPU 61.893 s, N12 CUDA 0.620 s
-lambda-vm-prover lfm::epoch_verify_tests::the_assembled_verifier_contains_every_composition_and_terminal_check  # Pass 3: CPU 68.294 s, N12 CUDA 0.608 s
-lambda-vm-prover lfm::epoch_verify_tests::the_assembled_verifier_hints_each_proof_value_once  # Pass 3: CPU 60.237 s, N12 CUDA 0.608 s
-lambda-vm-prover lfm::epoch_verify_tests::the_assembled_verifier_rejects_tampered_leg_data  # Pass 3: CPU 58.623 s, N12 CUDA 0.676 s
-lambda-vm-prover lfm::epoch_verify_tests::the_boundary_terms_are_program_shape  # Pass 3: CPU 62.328 s, N12 CUDA 0.595 s
-lambda-vm-prover lfm::epoch_verify_tests::the_preprocessed_commitments_of_a_real_epoch  # Pass 3: CPU 58.894 s, N12 CUDA 0.604 s
 lambda-vm-prover lfm::level_chain_tests::the_fill_parts_at_once_are_the_fill_in_series  # Pass 3: CPU 48.993 s, N12 CUDA 1.883 s
-lambda-vm-prover lfm::logup_tests::a_zero_row_fixed_table_carries_some_zero_not_none  # Pass 3: CPU 55.375 s, N12 CUDA 0.602 s
-lambda-vm-prover lfm::per_table_aggregator_tests::the_aggregation_publish_profile_drops_only_diagnostics  # Pass 3: CPU 54.014 s, N12 CUDA 0.688 s
 lambda-vm-prover lfm::round_form_level_tests::a_level_round_form_the_host_refuses_is_never_built_or_emitted  # Pass 3: CPU 44.808 s, N12 CUDA 3.012 s
 lambda-vm-prover lfm::round_form_level_tests::a_streamed_round_form_base_proves_and_verifies  # Pass 3: CPU 70.499 s, N12 CUDA 0.840 s
 lambda-vm-prover lfm::round_form_level_tests::level_1_round_form_refuses_tampers_with_first_fold  # Pass 3: CPU 68.336 s, N12 CUDA 2.322 s
@@ -367,7 +279,6 @@ lambda-vm-prover tests::skip_empty_tables_tests::omitting_a_chip_dispatched_by_a
 lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_copy_table_and_its_output_fails_the_bus_balance  # Pass 3: CPU 40.759 s, N12 CUDA 0.816 s
 lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_copy_table_fails_the_bus_balance  # Pass 3: CPU 44.189 s, N12 CUDA 0.793 s
 lambda-vm-prover tests::skip_empty_tables_tests::omitting_the_ecrec_table_fails_the_bus_balance  # Pass 3: CPU 43.906 s, N12 CUDA 1.133 s
-lambda-vm-prover tests::trace_length_tests::an_out_of_range_trace_length_in_an_lfm_proof_is_refused  # Pass 3: CPU 45.306 s, N12 CUDA 0.479 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_keccak256_and_ecrec_proves_and_verifies::ecrec  # Pass 3: CPU 65.942 s, N12 CUDA 0.768 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_keccak256_and_ecrec_proves_and_verifies::keccak256  # Pass 3: CPU 65.543 s, N12 CUDA 2.572 s
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_calling_the_copy_chip_proves_and_verifies::commit  # Pass 3: CPU 40.769 s, N12 CUDA 0.732 s
@@ -418,7 +329,6 @@ lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecre
 # killed for memory, and the two pins of the range fixture ELF as clang 18.1.3 with lld 18 assemble it (the runner
 # image assembles the fixtures with a newer LLVM, so the ELF and every pin over it differ there).
 lambda-vm-prover lfm::b3l_wlfm_tests::a_padded_lean_rows_cells_are_bound_under_the_prepared_binding  # 52.644 s on a 4-CPU runner
-lambda-vm-prover lfm::blake3_probe::a_tampered_add3_carry_bit_rejects  # 49.604 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other  # 68.927 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_card_check_that_accepts_never_checks_a_file_the_host_refuses  # 58.114 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_file_is_refused_under_any_other_map  # 77.267 s on a 4-CPU runner

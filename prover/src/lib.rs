@@ -557,62 +557,26 @@ pub(crate) struct VmAirs {
     pub call_tables: Vec<VmAir>,
 }
 
-/// What REGISTER is preprocessed against: the commitment **and** the two public
-/// vectors it commits — a continuation epoch's INIT = `R_i` and FINI = `R_{i+1}`,
-/// or a monolithic proof's (a block's) entry file and halted file
-/// ([`RegisterFiles::halted`]).
-///
-/// ★ THE VECTORS TRAVEL WITH THE COMMITMENT BECAUSE THE TWO VERIFIERS BIND
-/// DIFFERENT THINGS. The univariate verifier recomputes the root and compares
-/// it; the multilinear one has no precomputed tree and instead checks the
-/// proof's claimed openings of columns `0..n` against the values the program
-/// implies, which it obtains from
-/// [`stark::traits::AIR::precomputed_columns`]. Handing an AIR a commitment
-/// with no columns closure therefore binds the first path and nothing at all on
-/// the second. Carrying both here makes "preprocessed" mean the same thing on
-/// both, and makes the omission a missing field rather than a silent `None`.
+/// The verifier-known register files used to rebuild REGISTER's preprocessed
+/// columns on the WHIR path.
 pub struct RegisterPreprocessed<'a> {
-    /// The root, for the univariate verifier.
-    pub commitment: Commitment,
-    /// `R_i`, the epoch's starting register file — the verifier's own value:
-    /// the ELF's entry point for epoch 0, the previous epoch's proved `reg_fini`
-    /// after that.
     pub init: &'a [u32],
-    /// `R_{i+1}`, the epoch's final register file as the proof states it.
     pub fini: &'a [u32],
 }
 
-/// REGISTER's preprocessing, owned: the two register files and their root, so a
-/// call site hands [`Self::preprocessed`] to [`VmAirs::new`]. A monolithic proof
-/// or a block takes [`Self::halted`]: INIT from the ELF's entry point, FINI
-/// pinned to the halted file (`register::halted_fini`: every register zero but
-/// x254, the committed byte count, and the PC at 1).
+/// The register files for a block's entry and halted state.
 pub(crate) struct RegisterFiles {
-    commitment: Commitment,
     init: Vec<u32>,
     fini: Vec<u32>,
 }
 
 impl RegisterFiles {
-    /// INIT `init`, FINI `fini`, and their root.
-    pub(crate) fn new(proof_options: &ProofOptions, init: Vec<u32>, fini: Vec<u32>) -> Self {
-        let commitment = register::compute_precomputed_commitment(proof_options, &init, &fini);
-        Self {
-            commitment,
-            init,
-            fini,
-        }
+    pub(crate) fn new(init: Vec<u32>, fini: Vec<u32>) -> Self {
+        Self { init, fini }
     }
 
-    /// The halted files of a run from `entry_point` that committed
-    /// `committed_bytes` bytes.
-    pub(crate) fn halted(
-        proof_options: &ProofOptions,
-        entry_point: u64,
-        committed_bytes: u32,
-    ) -> Self {
+    pub(crate) fn halted(entry_point: u64, committed_bytes: u32) -> Self {
         Self::new(
-            proof_options,
             register::register_init_from_entry_point(entry_point),
             register::halted_fini(committed_bytes),
         )
@@ -620,7 +584,6 @@ impl RegisterFiles {
 
     pub(crate) fn preprocessed(&self) -> RegisterPreprocessed<'_> {
         RegisterPreprocessed {
-            commitment: self.commitment,
             init: &self.init,
             fini: &self.fini,
         }
@@ -640,7 +603,7 @@ pub(crate) struct BlockAirInputs {
 
 impl BlockAirInputs {
     pub(crate) fn new(
-        opts: &ProofOptions,
+        _opts: &ProofOptions,
         program: &Elf,
         cpu_heights: Vec<usize>,
         public_output: &[u8],
@@ -652,7 +615,7 @@ impl BlockAirInputs {
         Ok(Self {
             cpu_heights,
             cpu_start: 0,
-            register: RegisterFiles::halted(opts, program.entry_point, committed),
+            register: RegisterFiles::halted(program.entry_point, committed),
         })
     }
 }
@@ -1370,13 +1333,15 @@ impl VmAirs {
         // checks exactly that list — an empty one in zero iterations. INIT and
         // FINI (the epoch's `R_i` and `R_{i+1}`, or a monolithic proof's entry
         // file and halted file) bind only through the columns on that path.
-        let RegisterPreprocessed {
-            commitment,
-            init,
-            fini,
-        } = register_preprocessed;
-        let root = register::lazy_commitment(proof_options, commitment, init, fini);
-        let (init, fini) = (init.to_vec(), fini.to_vec());
+        let RegisterPreprocessed { init, fini } = register_preprocessed;
+        let (init, fini) = (Arc::new(init.to_vec()), Arc::new(fini.to_vec()));
+        let root = {
+            let (init, fini) = (Arc::clone(&init), Arc::clone(&fini));
+            tables::page::deferred_root(
+                move || register::preprocessed_columns(&init, &fini),
+                proof_options,
+            )
+        };
         // Named "REGISTER" whatever `final_pc_ts` is, as CPU tables are named by
         // position: the block's routes, stream names and families read the name.
         let register: VmAir = Box::new(
@@ -1394,7 +1359,7 @@ impl VmAirs {
         // when shipped, else a single recompute) rather than per page. Every
         // program has at least one zero-init page (the stack is zero-
         // initialized), so this commitment is always used.
-        let zero_init_commitment = page::zero_init_preprocessed_commitment(proof_options);
+        let zero_init_commitment = page::zero_init_lazy_commitment(proof_options);
 
         #[cfg(test)]
         PAGE_AIRS_BUILT.with(|built| built.set(built.get() + page_configs.len()));
@@ -1426,7 +1391,7 @@ impl VmAirs {
                     // Zero-init pages: the shared commitment computed once above.
                     let config = config.clone();
                     Box::new(air.with_lazy_preprocessed_columns(
-                        page::zero_init_lazy_commitment_from(zero_init_commitment, proof_options),
+                        zero_init_commitment.clone(),
                         page::NUM_PREPROCESSED_COLS,
                         Arc::new(move || page::preprocessed_columns(&config)),
                     ))

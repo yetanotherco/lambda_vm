@@ -1028,23 +1028,6 @@ pub mod hash {
     /// some mode does not read.
     pub(crate) const NUM_UNREAD_INPUT_PINS: usize = 4 * unread_input_slots();
 
-    /// The first constraint index each arm places the unread-`IN` pins at.
-    ///
-    /// Each arm chooses where in its own numbering they land, so the one place
-    /// that knows all three is here, next to the emitter. The controls read it
-    /// to assert that a forged row's violated set IS the pins.
-    #[cfg(test)]
-    pub(crate) const fn unread_input_pin_base(kind: HasherKind) -> usize {
-        match kind {
-            HasherKind::Test => 17,
-            HasherKind::Blake3 => crate::lfm::blake3_socket::UNREAD_IDX,
-            HasherKind::Rpx => rpx_cols::NUM_CONSTRAINTS - NUM_UNREAD_INPUT_PINS,
-            // The width-16 socket reads every input cell on every row, so it
-            // has no unread-input pins; this index is past its constraints.
-            HasherKind::Poseidon1W16 => crate::lfm::p1w16_socket::SOCKET_FORM.num_constraints(),
-        }
-    }
-
     /// ★ **Pins the `IN` columns of every input cell a mode does not read.**
     ///
     /// **This is load-bearing on any arm whose constraints READ `IN`, and that

@@ -277,13 +277,12 @@ fn the_reduce_leg_executes_and_lands_where_the_host_does() {
         let f = fixture(num_vars, num_columns, &sources);
         let program = reduce_program(num_vars, num_columns, &sources);
         let arena = reduce_arena(&f, &f.proof, num_columns);
-        let exec =
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).unwrap_or_else(|e| {
-                panic!(
-                    "{num_vars} vars, {} factors: the machine refused an accepted proof: {e:?}",
-                    sources.len()
-                )
-            });
+        let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
+            panic!(
+                "{num_vars} vars, {} factors: the machine refused an accepted proof: {e:?}",
+                sources.len()
+            )
+        });
         let point: Vec<FEE> = exec
             .public_words
             .iter()
@@ -318,7 +317,7 @@ fn a_tampered_reduction_cannot_execute() {
         execute(
             &program,
             &[reduce_arena(&f, &f.proof, num_columns)],
-            &crate::hash_pin::BLOCK_HASHER
+            &crate::lfm::HasherKind::Rpx
         )
         .is_ok(),
         "the ground proof must execute"
@@ -354,7 +353,7 @@ fn a_tampered_reduction_cannot_execute() {
             arena[i] = ext_word(value);
         }
         assert!(
-            execute(&program, &[arena], &crate::hash_pin::BLOCK_HASHER).is_err(),
+            execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).is_err(),
             "the machine must refuse the forgery at {site}"
         );
         refused += 1;

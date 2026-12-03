@@ -1241,40 +1241,6 @@ impl LfmAirs {
         }
     }
 
-    /// This set with every preprocessed chip's ONE-ROW (S2) root attached:
-    /// what `precomputed_commitment_for(Row)` returns when the STARK prover or
-    /// verifier resolves that chip to one row. Without it a one-row chip is a
-    /// hard miss, never a recompute. `KECCAK_RND` has no preprocessed columns.
-    pub fn with_one_row_roots(mut self, one_row: &super::registry::LfmOneRowRoots) -> Self {
-        let r = &one_row.roots;
-        self.const_ = self.const_.with_one_row_commitment(r[0]);
-        self.balu = self.balu.with_one_row_commitment(r[1]);
-        self.xalu = self.xalu.with_one_row_commitment(r[2]);
-        self.select = self.select.with_one_row_commitment(r[3]);
-        self.bitdec = self.bitdec.with_one_row_commitment(r[4]);
-        self.hash = self.hash.with_one_row_commitment(r[5]);
-        self.hash_tail = std::mem::take(&mut self.hash_tail)
-            .into_iter()
-            .enumerate()
-            .map(|(i, air)| {
-                air.with_one_row_commitment(one_row.hash_chunk_roots.get(i + 1).copied())
-            })
-            .collect();
-        self.keccak = self.keccak.with_one_row_commitment(r[6]);
-        self.lanes = self.lanes.with_one_row_commitment(r[7]);
-        self.hint = self.hint.with_one_row_commitment(r[8]);
-        self.public = self.public.with_one_row_commitment(r[9]);
-        self.range = self.range.with_one_row_commitment(r[10]);
-        self.blake3 = std::mem::take(&mut self.blake3)
-            .into_iter()
-            .enumerate()
-            .map(|(i, air)| air.with_one_row_commitment(one_row.blake3_chunk_roots.get(i).copied()))
-            .collect();
-        self.keccak_rc = self.keccak_rc.with_one_row_commitment(r[13]);
-        self.bitwise = self.bitwise.with_one_row_commitment(r[14]);
-        self
-    }
-
     /// Number of `KECCAK_RND` instances this set was built with.
     pub fn keccak_rnd_chunks(&self) -> usize {
         self.keccak_rnd.len()
@@ -1315,31 +1281,6 @@ impl LfmAirs {
         self
     }
 
-    /// The AIR set a program's artifacts describe: roots, `KECCAK_RND` and
-    /// `LFM_BLAKE3` chunks, the `LFM_HASH` chunks, the hasher, the mask, the
-    /// one-row roots and the merged AIRs — every piece from the artifacts, none
-    /// from a proof. The same set `proof::verify_against_artifacts` builds piece
-    /// by piece; a caller holding artifacts (the node's child harvest) builds it
-    /// here. `Err` when the artifacts' merge is refused ([`Self::with_merge`]).
-    pub fn for_artifacts(
-        artifacts: &super::registry::LfmArtifacts,
-        options: &ProofOptions,
-    ) -> Result<Self, String> {
-        let mut airs = Self::new_chunked(
-            &artifacts.roots,
-            &artifacts.blake3_chunk_roots,
-            options,
-            artifacts.keccak_rnd_chunks,
-            artifacts.hasher,
-            artifacts.chip_set,
-        )
-        .with_hash_tail(&artifacts.hash_chunk_roots, options, artifacts.hasher);
-        if let Some(one_row) = &artifacts.one_row_roots {
-            airs = airs.with_one_row_roots(one_row);
-        }
-        airs.with_merge(&artifacts.merge, &artifacts.log_heights, options)
-    }
-
     /// Number of `LFM_HASH` instances this set was built with — one unless the
     /// hash split divided the table.
     pub fn hash_chunks(&self) -> usize {
@@ -1377,38 +1318,6 @@ impl LfmAirs {
             refs.push(&self.bitwise);
         }
         refs
-    }
-
-    /// Each sub-proof's trace log-height, in [`Self::air_refs`]' frozen order,
-    /// from `artifacts` alone — what a parent's emitter needs to derive its
-    /// child's shapes without the child's proof. `None` when the keccak family
-    /// is present: `KECCAK_RND`'s chunk heights are its workload's, which the
-    /// artifacts do not carry.
-    pub fn log_heights_in_air_order(artifacts: &super::registry::LfmArtifacts) -> Option<Vec<u8>> {
-        let set = artifacts.chip_set;
-        if set.keccak {
-            return None;
-        }
-        let h = &artifacts.log_heights;
-        // A merged AIR stands at its first chip and shares its chips' height;
-        // its later chips leave the order (`air_refs`).
-        let plan = artifacts.merge.plan();
-        let in_order = |slots: std::ops::Range<usize>| -> Vec<u8> {
-            slots
-                .filter(|&s| super::merge::role(&plan, s) != SlotRole::Member)
-                .map(|s| h[s])
-                .collect()
-        };
-        let mut out: Vec<u8> = in_order(0..HASH_SLOT);
-        out.extend(artifacts.hash_chunk_log_heights.iter().copied());
-        out.extend(in_order(KECCAK_SLOT + 1..BLAKE3_SLOT));
-        if set.blake3 {
-            out.extend(artifacts.blake3_chunk_log_heights.iter().copied());
-        }
-        if set.bitwise {
-            out.push(h[BITWISE_SLOT]);
-        }
-        Some(out)
     }
 
     /// Prove-side projection, frozen order (must match `air_refs`).
