@@ -1,9 +1,7 @@
 //! Tests for the IS_WH table and the IS_WHH template (spec #1003, #1015, #1017),
 //! and for the KECCAK `state_ptr` that is their first caller.
 
-use stark::prover::IsStarkProver;
-
-use crate::statement::{StatementKind, absorb_statement};
+use crate::MaxRowsConfig;
 use crate::tables::bitwise::{
     BitwiseHistogram, BitwiseOperation, BitwiseOperationType, NUM_ROWS as BW_NUM_ROWS,
     cols as bw_cols, row_index as bw_row_index,
@@ -20,7 +18,6 @@ use crate::tables::types::{BusId, FE};
 use crate::test_utils::{E, asm_elf_bytes, busless_air, validate_busless};
 use crate::tests::prove_elfs_tests::{BusOutcome, weigh_the_bus_with};
 use crate::tests::skip_empty_tables_tests::assert_only_the_bus_rejected;
-use crate::{MaxRowsConfig, VmAirs, VmProof};
 
 use executor::elf::Elf;
 use executor::vm::execution::Executor;
@@ -283,74 +280,8 @@ fn full_traces(name: &str) -> (Vec<u8>, Elf, Traces) {
     (elf_bytes, program, traces)
 }
 
-/// Proves `test_keccak` after letting `rewrite` reshape the IS_WH rows, and
-/// returns whether the verifier accepts. The prover is the malicious one: it
-/// skips no check of its own, it simply builds a proof over the rewritten trace.
 fn prove_keccak_with(rewrite: impl FnOnce(&mut Traces)) -> bool {
-    prove_asm_with("test_keccak", rewrite)
-}
-
-/// [`prove_keccak_with`] for any asm program.
-fn prove_asm_with(name: &str, rewrite: impl FnOnce(&mut Traces)) -> bool {
-    let options = crate::GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 is valid");
-    let (elf_bytes, program, mut traces) = full_traces(name);
-
-    rewrite(&mut traces);
-
-    let table_counts = traces.table_counts();
-    let airs = VmAirs::new(
-        &program,
-        &options,
-        false,
-        &traces.page_configs,
-        &table_counts,
-        &crate::cpu_heights_from_traces(&traces),
-        None,
-        true,
-        None,
-        // The prover commits to its own REGISTER trace. These rewrites leave the
-        // final register file halted, so this is the root the verifier recomputes.
-        crate::test_utils::trace_register_commitment(
-            &options,
-            &crate::tables::register::register_init_from_entry_point(program.entry_point),
-            &traces,
-        )
-        .preprocessed(),
-    );
-    let runtime_page_ranges = traces.runtime_page_ranges();
-    let num_private_input_pages = traces
-        .page_configs
-        .iter()
-        .filter(|c| c.is_private_input)
-        .count();
-    let mut transcript = crate::hash_pin::block_transcript(&[]);
-    absorb_statement(
-        &mut transcript,
-        StatementKind::Monolithic,
-        &elf_bytes,
-        &traces.public_output_bytes,
-        &table_counts,
-        num_private_input_pages,
-        &runtime_page_ranges,
-        options.fri_final_poly_log_degree,
-    );
-    let proof = crate::hash_pin::BlockProver::multi_prove(
-        airs.air_trace_pairs(&mut traces),
-        &mut transcript,
-        stark::residency_mode::ResidencyMode::Retain,
-    )
-    .expect("prover must build the crafted proof; a prover refusal is not a verifier rejection");
-    let proof = VmProof {
-        proof,
-        runtime_page_ranges,
-        table_counts,
-        public_output: traces.public_output_bytes.clone(),
-        num_private_input_pages,
-    };
-    crate::verify_with_options(&proof, &elf_bytes, &options, None, None)
-        .expect("verify must not error")
+    weigh_keccak_with(rewrite).accepted
 }
 
 /// The same forgery on `test_keccak`, weighed instead of only verified: tells a
@@ -415,10 +346,16 @@ fn test_is_wh_positive_split_verifies() {
 /// The carrier #1017 closes: a μ = −1 row with an honest twin at μ = m + 1
 /// leaves the IS_WH and IS_HALFWORD sums untouched, so without the IS_B20 bound
 /// the row would be free to receive range checks it never sends. The bound
-/// sends `IS_B20[p − 1]`, which BITWISE has no row for.
+/// sends `IS_B20[p − 1]`, which BITWISE has no row for: the bus balance alone
+/// refuses it.
 #[test]
 fn test_is_wh_negative_mu_is_rejected() {
-    assert!(!prove_keccak_with(|t| split_first_row(t, -FE::one())));
+    let what = "an IS_WH row at μ = −1";
+    assert!(
+        !prove_keccak_with(|t| split_first_row(t, -FE::one())),
+        "{what} must not verify"
+    );
+    assert_only_the_bus_rejected(&weigh_keccak_with(|t| split_first_row(t, -FE::one())), what);
 }
 
 /// The honest proof of the fixture, so the two above are not both vacuous.
@@ -619,56 +556,3 @@ fn test_keccak_noncanonical_state_ptr_is_rejected() {
 }
 
 // =========================================================================
-// End to end: more than one key, continuations and recursion
-// =========================================================================
-
-/// `test_keccak_64k` puts the state right across a 64 KiB boundary, so its
-/// lanes carry two keys: IS_WH ships two real rows, 12 lanes below the
-/// boundary and 13 above, and the proof verifies.
-#[test]
-fn test_keccak_state_across_64k_boundary_verifies() {
-    assert!(prove_asm_with("test_keccak_64k", |t| {
-        assert_eq!(t.is_whs.len(), 1);
-        let is_wh = &t.is_whs[0].main_table;
-        let rows: Vec<(u64, u64)> = (0..is_wh.height)
-            .map(|r| {
-                (
-                    is_wh.get(r, cols::VALUE_0).canonical_u64(),
-                    is_wh.get(r, cols::MU).canonical_u64(),
-                )
-            })
-            .filter(|&(_, mu)| mu > 0)
-            .collect();
-        assert_eq!(rows.len(), 2, "two keys: {rows:?}");
-        assert_eq!(rows[1].0, (rows[0].0 + 1) & 0xFFFF, "adjacent halves");
-        assert_eq!((rows[0].1, rows[1].1), (12, 13));
-    }));
-}
-
-/// The recursion guest's verify path (mirrored on the host) on an inner proof
-/// that contains IS_WH: the blob carries `is_wh = 1` and still verifies and
-/// attests.
-#[test]
-fn test_recursion_blob_with_is_wh_verifies_on_host() {
-    use crate::recursion::{self, MIN_PROOF_OPTIONS};
-
-    let elf_bytes = asm_elf_bytes("test_keccak_64k");
-    let inner = crate::prove_with_options_and_inputs(
-        &elf_bytes,
-        &[],
-        &MIN_PROOF_OPTIONS,
-        &MaxRowsConfig::default(),
-    )
-    .expect("inner prove");
-    assert_eq!(inner.table_counts.is_wh, 1);
-
-    let blob =
-        recursion::encode_guest_input(&inner, &elf_bytes, &MIN_PROOF_OPTIONS).expect("encode");
-    let attestation = recursion::verify_and_attest_blob(&blob, &MIN_PROOF_OPTIONS)
-        .expect("verify_and_attest_blob errored")
-        .expect("an inner proof with IS_WH must verify on the guest path");
-    let output = recursion::check_attestation(&attestation, &elf_bytes, &MIN_PROOF_OPTIONS)
-        .expect("check_attestation errored")
-        .expect("attestation must bind to the inner ELF");
-    assert_eq!(output, inner.public_output);
-}

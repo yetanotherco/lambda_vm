@@ -1,8 +1,7 @@
-//! Shared utilities for tests and benchmarks.
+//! Shared AIR and trace utilities.
 //!
 //! This module contains common helper functions used across:
 //! - Integration tests (`src/tests/prove_elfs_tests.rs`)
-//! - Benchmarks (`benches/vm_prover_benchmark.rs`)
 //!
 //! Functions include:
 //! - ELF execution helpers

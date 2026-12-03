@@ -1285,16 +1285,14 @@ pub const LFM_QUERIES: usize = 112;
 /// [`ZfFormat`](crate::zf_format::ZfFormat) stamped on — a PRODUCTION FORMAT
 /// SITE, like [`aggregation_wrap_options`].
 ///
-/// Not [`crate::recursion::Preset::options`] itself: that value also fixes
-/// the RV64 recursion guest's verifier, which stays on the LEGACY format
-/// (its presets name it).
 pub fn block_base_options() -> ProofOptions {
     block_base_options_under(crate::zf_format::ZfFormat::global())
 }
 
 /// [`block_base_options`] under the format `zf` rather than the process's.
 pub fn block_base_options_under(zf: &crate::zf_format::ZfFormat) -> ProofOptions {
-    crate::security_posture::stark_options(zf.options(crate::recursion::Preset::Blowup4.options()))
+    let options = crate::GoldilocksCubicProofOptions::with_blowup(4).expect("blowup=4 is valid");
+    crate::security_posture::stark_options(zf.options(options))
 }
 
 #[cfg(test)]

@@ -179,7 +179,8 @@ fn vm_round_trip_elf(
     );
 
     let digest = statement::elf_digest(&elf_bytes);
-    let verdict = crate::with_whir_hash!(|H| {
+    let verdict = {
+        type H = multilinear::whir_hash::KeccakWhir;
         type Tr = DefaultTranscript<E, <H as multilinear::whir_hash::WhirHash>::Transcript>;
         let absorb = |t: &mut Tr| {
             multilinear_prove::absorb(
@@ -275,7 +276,7 @@ fn vm_round_trip_elf(
             verdicts.push(verdict);
         }
         (verdicts, all_bytes)
-    });
+    };
     let (verdicts, bytes) = verdict;
     let verdict = verdicts
         .into_iter()

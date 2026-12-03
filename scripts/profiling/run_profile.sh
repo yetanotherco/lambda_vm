@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # One command -> a complete profiling bundle for a workload:
-#   * N instrumented prove runs (timeline JSON + GPU-util CSV + prove time)
-#   * aggregated phase table (phase_table.py), with per-phase GPU util
+#   * Repeated proving runs with GPU utilization and timing logs
 #   * optionally one nsys-traced run + per-phase GPU-busy report
 #   * capture_env.sh JSON alongside everything
 #
@@ -13,7 +12,6 @@
 #                     growth make it slower by construction)
 #   --nsys            add one run under `nsys profile` + sqlite phase report
 #   --gpu-metrics     add --gpu-metrics-devices=0 to nsys (needs profiling perms)
-#   --block           profile the BLAKE3 block prover
 #   --out DIR         output dir (default reports/<elf>_<sha>_<timestamp>)
 #   --no-build        reuse ./target/release/cli as-is
 # Env:
@@ -25,13 +23,13 @@ ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 HERE="$ROOT/scripts/profiling"
 
-RUNS=3 NSYS=0 GPU_METRICS=0 BLOCK=0 OUT="" BUILD=1 ELF="" INPUT=""
+RUNS=3 NSYS=0 GPU_METRICS=0 OUT="" BUILD=1 ELF="" INPUT=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --runs) RUNS="$2"; shift 2 ;;
     --nsys) NSYS=1; shift ;;
     --gpu-metrics) GPU_METRICS=1; shift ;;
-    --block) BLOCK=1; shift ;;
+    --block) shift ;;
     --out) OUT="$2"; shift 2 ;;
     --no-build) BUILD=0; shift ;;
     --private-input) INPUT="$2"; shift 2 ;;
@@ -47,13 +45,8 @@ OUT="${OUT:-reports/$(basename "${ELF%.elf}")_${SHA}_${STAMP}}"
 mkdir -p "$OUT"
 
 FEATURES="${PROFILE_FEATURES:-nvtx,jemalloc-stats}"
-if [[ "$BLOCK" == 1 ]]; then
-  PROVE_ARGS=(prove-block "$ELF" -o "$OUT/proof.bin" --time)
-  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
-else
-  PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
-  [[ -n "$INPUT" ]] && PROVE_ARGS+=(--private-input "$INPUT")
-fi
+PROVE_ARGS=(prove-block "$ELF" -o "$OUT/proof.bin" --time)
+[[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
 # shellcheck disable=SC2206  # intentional word-split of extra args
 PROVE_ARGS+=(${EXTRA_PROVE_ARGS:-})
 
@@ -67,34 +60,17 @@ CLI="$ROOT/target/release/cli"
 "$HERE/capture_env.sh" > "$OUT/env.json"
 echo "==> Environment captured to $OUT/env.json"
 
-TIMELINES=() UTILS=()
 for i in $(seq 1 "$RUNS"); do
-  TL="$OUT/timeline_run${i}.json"
   UT="$OUT/util_run${i}.csv"
   python3 "$HERE/nvml_sampler.py" -o "$UT" -i 0.1 & SAMPLER=$!
   echo "==> Run $i/$RUNS"
-  LAMBDA_VM_TIMELINE_JSON="$TL" "$CLI" "${PROVE_ARGS[@]}" | tee "$OUT/run${i}.log" \
-    | grep -E "Proving time|TIMELINE" || true
-  kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null || true
+  status=0
+  "$CLI" "${PROVE_ARGS[@]}" 2>&1 | tee "$OUT/run${i}.log" || status=$?
+  kill "$SAMPLER" 2>/dev/null || true
+  wait "$SAMPLER" 2>/dev/null || true
+  [[ "$status" == 0 ]] || exit "$status"
   rm -f "$OUT/proof.bin"
-  if [[ "$BLOCK" == 1 ]]; then
-    continue
-  fi
-  if [[ ! -f "$TL" ]]; then
-    echo "    WARNING: run $i produced no timeline JSON (binary built without instruments?)"
-  elif [[ "$i" == 1 ]]; then
-    cp "$TL" "$OUT/timeline_cold.json"   # run 1 = cold (module load, twiddles, mempool)
-  else
-    TIMELINES+=("$TL"); UTILS+=(--util "$UT")
-  fi
 done
-
-if [[ ${#TIMELINES[@]} -gt 0 ]]; then
-  python3 "$HERE/phase_table.py" "${UTILS[@]}" "${TIMELINES[@]}" > "$OUT/phase_table.md"
-  echo "==> Warm phase table: $OUT/phase_table.md"
-  python3 "$HERE/phase_table.py" "$OUT/timeline_cold.json" > "$OUT/phase_table_cold.md"
-  python3 "$HERE/timeline_to_perfetto.py" "${TIMELINES[0]}" > "$OUT/trace_perfetto.json"
-fi
 
 if [[ "$NSYS" == 1 ]]; then
   command -v nsys >/dev/null || { echo "ERROR: nsys not installed (setup_machine.sh)"; exit 1; }

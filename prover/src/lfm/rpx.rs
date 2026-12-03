@@ -570,15 +570,6 @@ mod tests {
         assert_eq!(s, [FE::zero(); HASH_STATE_FELTS]);
     }
 
-    /// ⚠ RPX must not accidentally BE RPO. The two share constants, an MDS and
-    /// three of seven rounds, so a schedule bug could plausibly collapse one
-    /// into the other; this is the check that says it did not.
-    #[test]
-    fn rpx_and_rpo_are_different_functions() {
-        let input: [FE; HASH_STATE_FELTS] = core::array::from_fn(|i| FE::from(i as u64));
-        assert_ne!(Rpx256.permute(input), Rpo256.permute(input));
-    }
-
     /// The three socket domains carry across from RPO unchanged, and remain
     /// three different functions.
     #[test]
@@ -591,6 +582,9 @@ mod tests {
         assert_ne!(parent, step);
         assert_ne!(parent, leaf);
         assert_ne!(step, leaf);
-        assert_eq!(Rpx256.compress_iv(), Rpo256.compress_iv());
+        assert_eq!(
+            Rpx256.compress_iv(),
+            domain_iv(DOMAIN_COMPRESS).map(FE::from)
+        );
     }
 }

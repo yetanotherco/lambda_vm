@@ -1916,68 +1916,6 @@ mod tests {
         assert_eq!(chain.log_folding, PRODUCTION_WHIR_LOG_FOLDING);
     }
 
-    /// ★ The RV64 guest verifier stays on
-    /// the LEGACY format after the default flip. Its presets NAME the legacy
-    /// format (not the process default), and both guest entries refuse every
-    /// other format — the production default included.
-    #[test]
-    fn the_recursion_guest_stays_on_the_legacy_format() {
-        for preset in crate::recursion::Preset::ALL {
-            let o = preset.options();
-            assert_eq!(o.format, ProofFormat::LEGACY, "{}", preset.name());
-            assert!(o.has_legacy_format(), "{}", preset.name());
-        }
-        assert_eq!(
-            crate::recursion::MIN_PROOF_OPTIONS.format,
-            ProofFormat::LEGACY
-        );
-        // The production default is NOT legacy, so the presets cannot have
-        // inherited their format from it.
-        assert!(!ZfFormat::DEFAULT.is_legacy());
-        assert!(!ZfFormat::DEFAULT.proof_format().is_legacy());
-
-        let base = crate::recursion::Preset::Blowup4.options();
-        let refused = |opts: &ProofOptions| {
-            let err = crate::recursion::verify_and_attest_blob(&[], opts)
-                .expect_err("a non-legacy format must be refused");
-            assert!(format!("{err:?}").contains("legacy-format"), "{err:?}");
-        };
-        for f in [
-            ZfFormat::DEFAULT,
-            ZfFormat {
-                cap: CapPolicy::Auto,
-                ..ZfFormat::LEGACY
-            },
-            ZfFormat {
-                fri: FriMode::Dp,
-                ..ZfFormat::LEGACY
-            },
-            ZfFormat {
-                one_row: OneRowMode::On,
-                ..ZfFormat::LEGACY
-            },
-            ZfFormat {
-                one_row: OneRowMode::Auto,
-                ..ZfFormat::LEGACY
-            },
-        ] {
-            refused(&f.options(base.clone()));
-        }
-        // The production STARK base options are refused whenever the process
-        // format is not legacy (always, with no knob set).
-        if !ZfFormat::global().proof_format().is_legacy() {
-            refused(&crate::lfm::proof::block_base_options());
-        }
-        // The legacy format gets past the guard (and fails on the empty blob).
-        for opts in [base.clone(), ZfFormat::LEGACY.options(base.clone())] {
-            for result in [crate::recursion::verify_and_attest_blob(&[], &opts)] {
-                if let Err(err) = result {
-                    assert!(!format!("{err:?}").contains("legacy-format"), "{err:?}");
-                }
-            }
-        }
-    }
-
     #[test]
     fn the_serialized_options_bytes_ignore_the_format_fields() {
         // The format fields are skipped by serde and rkyv, so a
@@ -2138,7 +2076,7 @@ mod tests {
                 format!("{:?}", all.options(o.clone())),
                 format!("{:?}", ZfFormat::DEFAULT.options(o)),
                 "{}",
-                preset.name()
+                format_args!("{preset:?}")
             );
         }
     }

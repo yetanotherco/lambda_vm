@@ -388,7 +388,7 @@ run_one() {
 
         echo -e "  ${GREEN}[Lambda VM] Proving...${NC}"
         local lambda_output
-        if ! lambda_output=$("$CLI" prove "$LAMBDA_ELF" -o "$proof_file" --private-input "$input_file" --time --cycles 2>"$stderr_file"); then
+        if ! lambda_output=$("$CLI" prove-block "$LAMBDA_ELF" -o "$proof_file" --input "$input_file" --time 2>"$stderr_file"); then
             echo -e "  ${RED}[Lambda VM] FAILED:${NC}"
             cat "$stderr_file"
             exit 1
@@ -396,7 +396,7 @@ run_one() {
         rm -f "$proof_file"
 
         lambda_time=$(printf "%s\n" "$lambda_output" | extract_proving_time)
-        lambda_cycles=$(printf "%s\n" "$lambda_output" | extract_cycles)
+        lambda_cycles=$("$CLI" execute "$LAMBDA_ELF" --private-input "$input_file" --cycles | extract_cycles)
         if [ -z "$lambda_time" ]; then
             echo -e "  ${RED}[Lambda VM] FAILED: could not parse proving time${NC}"
             printf "%s\n" "$lambda_output"

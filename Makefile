@@ -1,11 +1,11 @@
 .PHONY: deps deps-linux deps-macos compile-programs-asm compile-programs-rust compile-bench \
 compile-programs compile-recursion-elfs clean-asm clean-rust clean-bench clean-shared \
 clean-recursion-elfs clean test test-asm \
-test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover test-profile-recursion test-profile-recursion-single test-profile-recursion-multi \
-test-profile-recursion-block recursion-profile-block-input \
-test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-rpx-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source test-cuda-integration test-cuda-d1 test-cuda-fallback \
+test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
+\
+test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-rpx-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
 test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda \
-bench-math-cuda bench-prover bench-prover-cuda build check clippy fmt lint regen-ethrex-fixtures \
+bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
 print-real-block-fixture-url \
@@ -52,27 +52,13 @@ BENCH_PROGRAM_DIRS := $(dir $(wildcard $(BENCH_PROGRAMS_DIR)/*/Cargo.toml))
 BENCH_PROGRAMS := $(notdir $(basename $(BENCH_PROGRAM_DIRS:%/=%)))
 BENCH_ARTIFACTS := $(addprefix $(BENCH_ARTIFACTS_DIR)/, $(addsuffix .elf, $(BENCH_PROGRAMS)))
 
-# Recursion smoke-test guests, in bench_vs/lambda/ (shared with bench_vs/run.sh)
-# rather than executor/programs/. The recursion guest is the in-VM STARK verifier.
-#
-# `continuation-fixture` is the exception and the reason this comment grew: it has
-# no benchmark arm and run.sh does not build it. It lives here anyway because
-# `proof_fixture::read_inner_elf` reads the recursion artifact directory, and
-# because it is a sibling of `fibonacci` in everything but its tail — which is
-# precisely what must not be added to the benchmarked one, whose whole job is to
-# run the same program as bench_vs/sp1/fibonacci. See its own main.rs.
+# The remaining recursion fixture is used by the LFM tests.
 RECURSION_GUESTS_DIR=./bench_vs/lambda
 RECURSION_ARTIFACTS_DIR=./executor/program_artifacts/recursion
-RECURSION_GUESTS := empty fibonacci continuation-fixture
+RECURSION_GUESTS := continuation-fixture
 RECURSION_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/, $(addsuffix .elf, $(RECURSION_GUESTS)))
 
-# The recursion verifier itself (bench_vs/lambda/recursion) requires picking
-# exactly one of its preset Cargo features at build time (fixes the inner
-# ProofOptions — see main.rs). Each preset builds its own distinctly named
-# [[bin]] (recursion-<preset>-bench) to its own artifact, via the
-# define/foreach/eval below rather than the generic %.elf pattern rule.
-RECURSION_VERIFIER_PRESETS := min blowup2 blowup4 blowup8
-RECURSION_VERIFIER_ARTIFACTS := $(addprefix $(RECURSION_ARTIFACTS_DIR)/recursion-, $(addsuffix .elf, $(RECURSION_VERIFIER_PRESETS)))
+
 
 # Override with: make ... SYSROOT_DIR=$HOME/.lambda-vm-sysroot
 # to install the sysroot in a user-writable location and avoid sudo.
@@ -161,13 +147,9 @@ compile-programs-rust: prepare-sysroot $(RUST_ARTIFACTS)
 
 compile-bench: prepare-sysroot $(BENCH_ARTIFACTS)
 
-# NOTE: the recursion smoke tests read these prebuilt guest ELFs. The fast ones
-# run on every `cargo test` (so `make test`, which depends on this target, needs
-# them); the slow ones stay #[ignore]d (only `test-prover-all` runs them). We
-# compile the guest ELFs on every build so the tests always have them ready.
 compile-programs: compile-programs-asm compile-programs-rust compile-bench compile-recursion-elfs
 
-compile-recursion-elfs: prepare-sysroot $(RECURSION_ARTIFACTS) $(RECURSION_VERIFIER_ARTIFACTS)
+compile-recursion-elfs: prepare-sysroot $(RECURSION_ARTIFACTS)
 
 $(RECURSION_ARTIFACTS_DIR):
 	mkdir -p $@
@@ -220,32 +202,9 @@ $(BENCH_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(BENCH_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(BENCH_PROGRAMS_DIR)/$*,$*)
 
 # Recursion-suite guests (bench_vs/lambda/): the crate's binary is <name>-bench, so
-# copy <name>-bench -> <name>.elf. std-inclusive build-std covers both the no_std
-# inner guests and the std recursion verifier. Prover tests read these prebuilt
-# artifacts like every other program (see prover/src/tests/recursion_smoke_test.rs).
+# copy <name>-bench -> <name>.elf. the prover reads these prebuilt fixtures.
 $(RECURSION_ARTIFACTS_DIR)/%.elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
 	$(call build_guest_elf,$(RECURSION_GUESTS_DIR)/$*,$*-bench)
-
-# One differently named [[bin]] per preset (recursion-<preset>-bench, gated on
-# that preset's Cargo feature) -> a differently named artifact. define/foreach/
-# eval rather than a pattern rule (stem "recursion-min" wouldn't match crate
-# dir "recursion") or copy-paste (presets list is the single source of truth).
-# $(1) is the preset; the recipe uses $$ so `$$(call build_guest_elf,...)`
-# expands at recipe-run time (where $@ is defined).
-#
-# No preset enables `absorb`. That feature routes the verifier legs' coalesced
-# leaf hashing through the chained-absorb ecall, whose accelerator implements
-# six rounds only, so it turns `crypto/blake3-6round` on; every BLAKE3 in a
-# default build is standard 7-round now, and `stark::config` refuses a build of
-# the commitment configuration at six. Add `absorb` here only together with a
-# six-round configuration.
-RECURSION_GUEST_FEATURES :=
-define recursion_verifier_rule
-$(RECURSION_ARTIFACTS_DIR)/recursion-$(1).elf: FORCE | prepare-sysroot $(RECURSION_ARTIFACTS_DIR)
-	$$(call build_guest_elf,$$(RECURSION_GUESTS_DIR)/recursion,recursion-$(1)-bench,--features "$(1) $$(RECURSION_GUEST_FEATURES)")
-endef
-$(foreach preset,$(RECURSION_VERIFIER_PRESETS),$(eval $(call recursion_verifier_rule,$(preset))))
-
 
 clean-asm:
 	-rm -rf $(ASM_ARTIFACTS_DIR)
@@ -467,14 +426,6 @@ test-ethrex-offline: compile-programs-rust
 test-flamegraph:
 	cargo test -p executor --test flamegraph
 
-test-profile-recursion: test-profile-recursion-single test-profile-recursion-multi
-
-test-profile-recursion-single: compile-recursion-elfs
-	cargo test --package lambda-vm-prover --lib test_recursion_profile_1query -- --ignored --nocapture
-
-test-profile-recursion-multi: compile-recursion-elfs
-	cargo test --package lambda-vm-prover --lib test_recursion_profile_multiquery -- --ignored --nocapture
-
 # Regenerate the committed ethrex block fixtures (see tooling/ethrex-fixtures).
 # Run after bumping the ethrex rev; README checksums are refreshed automatically.
 regen-ethrex-fixtures:
@@ -556,15 +507,11 @@ test-fast: compile-recursion-elfs
 test-prover: compile-recursion-elfs
 	cargo test -p lambda-vm-prover --features test-security
 
-# Prover tests including slow ones. The recursion smoke tests read prebuilt
-# guest ELFs from executor/program_artifacts/recursion/ — the fast ones on every
-# run, the slow ones (still #[ignore]d) only under --include-ignored — so build
-# them first. The proof exchanges need both binaries and run in test-cross-posture.
+# Prover tests including slow ones. Cross-posture exchanges run separately.
 test-prover-all: compile-recursion-elfs
 	cargo test -p lambda-vm-prover -- --include-ignored --skip rejects_test_posture
 
-# Prover tests with debug-checks (shows bus balance report). Also unfiltered, so
-# it runs the non-ignored recursion tests that read prebuilt guest ELFs.
+# Prover tests with debug-checks (shows the bus balance report).
 test-prover-debug: compile-recursion-elfs
 	cargo test -p lambda-vm-prover --features debug-checks -- --nocapture
 
@@ -575,7 +522,6 @@ test-prover-debug: compile-recursion-elfs
 # 45 min is generous against their normal runtime; the SIGKILL follows 30s later, and
 # timeout's 124 exit fails the target so gpu_test.sh reports the group as failed.
 GPU_TEST_TIMEOUT := timeout -k 30 2700
-GPU_FAULT_CARGO = $(if $(GPU_CUDA_FAULT_TARGET_DIR),env CARGO_TARGET_DIR="$(GPU_CUDA_FAULT_TARGET_DIR)") cargo
 
 # math-cuda kernel tests (requires NVIDIA GPU + nvcc). Group 1 of gpu_test.sh,
 # so a hang here also costs Groups 2-6: they run after it, sequentially.
@@ -785,54 +731,10 @@ test-blake3-absorb-fv:
 	python3 formal_verification/blake3_absorb/test_ref.py
 	python3 formal_verification/blake3_absorb/z3_absorb_verify.py
 
-# End-to-end cuda dispatch coverage (requires NVIDIA GPU + nvcc).
-# Asserts the R1-R4 GPU dispatch counters fired on a real prove.
-# --test-threads=1: these tests reset and assert on process-global GPU call
-# counters, so they must run serially or one test's reset races another's read.
-test-cuda-integration:
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features cuda \
-	    --test cuda_path_integration -- --ignored --nocapture --test-threads=1
-
-# num_parts==1 (DECODE) device DEEP/FRI coverage (requires NVIDIA GPU + nvcc).
-# No fixture crosses the default LDE threshold (1<<14) for a num_parts==1 table,
-# so lower it here until DECODE engages the d=1 device path end to end.
-#
-# Threshold and fixture are one choice, because there are exactly two d=1 tables
-# (a d=1 table is one with a single bus interaction): DECODE, whose rows come from
-# the guest's instruction count, and KECCAK_RC, fixed at NUM_ROWS=32 => LDE 64.
-# DECODE's ROM is derived from the ELF, NOT from cycles, so the whole
-# fib_iterative_* family is 13 executable words (the variants differ only in the
-# `li a0, <count>` immediate) => 16 rows => LDE 32. That sits BELOW KECCAK_RC's 64,
-# so with a fib fixture no threshold isolates DECODE: <=32 engages both and
-# 33..=64 engages only KECCAK_RC.
-#
-# all_instructions_64 is 66 executable words => 128 rows => DECODE LDE 256. At 128,
-# DECODE engages with 2x margin and KECCAK_RC (64) declines, so a nonzero
-# gpu_comp_h_slabs_calls() uniquely attributes to DECODE. 128 is also ABOVE the
-# PR's original 64, so it sends strictly fewer tables onto the GPU-committed path
-# and narrows -- rather than widens -- the R4 gather_proofs_dev abort site that
-# crypto/stark/src/gpu_lde.rs warns about for lowered thresholds.
-#
-# Its own binary + a process-wide env because gpu_lde_threshold() caches the value
-# on first read (OnceLock), so it must be set before any prove in the process.
-test-cuda-d1:
-	LAMBDA_VM_GPU_LDE_THRESHOLD=128 $(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover \
-	    --release --features cuda \
-	    --test cuda_d1_path -- --ignored --nocapture --test-threads=1
-
-# GPU error-path coverage (requires NVIDIA GPU + nvcc).
-# Forces cuda dispatch errors and asserts the CPU fallback still produces a verifying proof.
-test-cuda-fallback:
-	$(GPU_TEST_TIMEOUT) $(GPU_FAULT_CARGO) test -p lambda-vm-prover --release --features test-cuda-faults \
-	    --test cuda_fallback_tests -- --ignored --nocapture --test-threads=1
-	$(GPU_TEST_TIMEOUT) cargo test -p lambda-vm-prover --release --features cuda,test-faults \
-	    --test gpu_force_downgrade -- --ignored --nocapture --test-threads=1
-
 # The GPU counterpart of CPU CI's prover suite (requires NVIDIA GPU, nvcc and nextest).
 # The cuda profile schedules fresh processes so dispatch counters and cached settings are
 # private to each test. It bounds the number of tests sharing the card.
-# compile-recursion-elfs: this unfiltered run executes the non-ignored recursion
-# smoke tests, which read prebuilt guest ELFs; scripts/gpu_test.sh otherwise never builds them.
+# Some LFM tests read the prebuilt guest fixture.
 test-prover-cuda: compile-recursion-elfs
 	$(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py --release \
 	    -p lambda-vm-prover -p stark -p crypto -p ecsm \
@@ -1120,15 +1022,6 @@ test-cross-posture: $(ASM_ARTIFACTS_DIR)/test_commit_4.elf
 # math-cuda quick microbench (median of 10 runs)
 bench-math-cuda:
 	cargo test -p math-cuda --release --test bench_quick -- --ignored --nocapture
-
-# Single-prove wall-time bench (warm-up + profiled run of fib_iterative_1M).
-bench-prover:
-	cargo test -p lambda-vm-prover --release --test bench_single -- --ignored --nocapture
-
-# Single-prove wall-time bench with the GPU LDE path enabled.
-# Needs an NVIDIA GPU + CUDA toolkit/driver.
-bench-prover-cuda:
-	cargo test -p lambda-vm-prover --release --features cuda --test bench_single -- --ignored --nocapture
 
 # Build all
 build:

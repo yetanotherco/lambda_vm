@@ -11230,37 +11230,6 @@ impl Traces {
         })
     }
 
-    /// Monolithic traces built from caller-supplied CPU operations, in the given
-    /// row order and with their own timestamps. Lets soundness tests feed the
-    /// trace builder a run no honest prover would produce.
-    #[cfg(test)]
-    pub(crate) fn from_elf_and_cpu_ops(
-        elf: &Elf,
-        cpu_ops: Vec<CpuOperation>,
-        max_rows: &super::MaxRowsConfig,
-    ) -> Result<Self, Error> {
-        let initial_image = build_initial_image(elf, &[]);
-        let register_init = register::register_init_from_entry_point(elf.entry_point);
-        let artifacts = DecodeArtifacts::from_elf(elf)?;
-        let collected = Self::collect_epoch_from_cpu_ops(
-            cpu_ops,
-            &artifacts,
-            &initial_image,
-            &register_init,
-            true,
-        )?;
-        Self::build_from_collected(
-            &artifacts,
-            collected,
-            Some(&initial_image),
-            &register_init,
-            max_rows,
-            &[],
-            true,
-            false,
-        )
-    }
-
     /// The epoch-local half of an epoch's trace build: table generation
     /// (Phases 3-5) over an already-collected epoch. Reads nothing sequential —
     /// continuation callers run this on a builder-pool thread while the

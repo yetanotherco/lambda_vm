@@ -13,8 +13,10 @@ use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use digest::Digest;
 
+#[cfg(test)]
+use crate::RuntimePageRange;
+use crate::TableCounts;
 use crate::test_utils::E;
-use crate::{RuntimePageRange, TableCounts};
 
 /// Domain-separation tag. Bump the suffix (`_V2`, ...) on any encoding change.
 /// V4 appended `TableCounts::blake3`, which made the BLAKE3 table conditional.
@@ -35,6 +37,7 @@ use crate::{RuntimePageRange, TableCounts};
 /// again, so this one takes the next number neither line has used.
 ///
 /// V7 appends `TableCounts::ecrec` (the ECDSA-recovery table).
+#[cfg(test)]
 pub(crate) const DOMAIN_TAG: &[u8] = b"LAMBDAVM_STARK_STATEMENT_V7";
 
 /// Canonical full-ELF identity digest — exactly what [`absorb_statement`] binds
@@ -51,6 +54,7 @@ pub(crate) fn elf_digest(elf: &[u8]) -> [u8; 32] {
 /// function while each starts with its own tag. `Monolithic` reproduces the
 /// original encoding byte-for-byte (no label), so existing proofs are unaffected.
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub(crate) enum StatementKind {
     /// Whole-program (monolithic) proof.
     Monolithic,
@@ -61,6 +65,7 @@ pub(crate) enum StatementKind {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn absorb_statement(
     t: &mut impl IsTranscript<E>,
     kind: StatementKind,
@@ -95,6 +100,7 @@ pub(crate) fn absorb_statement(
 /// univariate pipeline's, which the block identity lines pin. Padding here
 /// would move a record for nothing.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn absorb_statement_with_digest(
     t: &mut impl IsTranscript<E>,
     kind: StatementKind,

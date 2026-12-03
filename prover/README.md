@@ -8,34 +8,25 @@ Published as `lambda-vm-prover`. Consumed by [`bin/cli`](../bin/cli) and by the 
 
 ```rust
 use lambda_vm_prover as prover;
+use prover::lfm::levels::prove_blake3_block_levels;
+use prover::lfm::levels_file::BlockLevelsFile;
 
-let elf_bytes = std::fs::read("program.elf").unwrap();
+let elf = std::fs::read("program.elf").unwrap();
+let input = std::fs::read("input.bin").unwrap(); // or an empty slice
+let run = prove_blake3_block_levels(&elf, &input).unwrap();
+let bytes = BlockLevelsFile::of_run(&run).unwrap().to_bytes().unwrap();
 
-let proof = prover::prove(&elf_bytes).unwrap();
-assert!(prover::verify(&proof, &elf_bytes).unwrap());
-```
-
-With private inputs:
-
-```rust
-let private_inputs = std::fs::read("input.bin").unwrap();
-let proof = prover::prove_with_inputs(&elf_bytes, &private_inputs).unwrap();
+BlockLevelsFile::from_bytes(&bytes).unwrap().verify(&elf).unwrap();
 ```
 
 ## Public API
 
-| Function | Description |
+| Item | Description |
 |---|---|
-| `prove(elf)` | Generate a proof with default options (blowup = 2). |
-| `prove_with_inputs(elf, private)` | Same, with private input bytes. |
-| `prove_with_options(elf, opts, max_rows)` | Custom proof options and max-rows config. |
-| `prove_with_options_and_inputs(...)` | Most general entry point. |
-| `verify(proof, elf)` | Verify a proof with default options. |
-| `verify_with_options(proof, elf, opts)` | Verify with caller-chosen options (the verifier enforces its own security parameters, not the prover's). |
-| `prove_and_verify(elf)` | Prove + verify in one call (convenience). |
+| `lfm::levels::prove_blake3_block_levels(elf, input)` | Prove a run: the BLAKE3 WHIR base proof and its recursion levels, in the CLI's format. |
+| `lfm::levels_file::BlockLevelsFile` | The proof file: `of_run`, `to_bytes`, `from_bytes`, and `verify(elf)` against a trusted ELF. |
+| `BlockLevelsFile::verify_ethrex(elf, chain_config_hash)` | `verify`, after checking that the output is an ethrex block's and that its chain configuration is the expected one. |
 | `count_elements(elf, private)` | Build traces and return `(main, aux)` field-element counts without running the proof step. |
-
-The proof bundle type is `VmProof`, containing the multi-table STARK proof, the public output bytes committed by the guest, and the metadata the verifier needs to reconstruct the AIR configuration (table chunk counts, runtime page ranges, number of private-input pages).
 
 ## Features
 

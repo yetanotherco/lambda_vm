@@ -324,15 +324,12 @@ pub enum HasherKind {
     /// RPO's geometry with RPO's constants and a different round schedule:
     /// three of the seven rounds trade the ~2^63-dense inverse S-box for a
     /// seventh power in the degree-3 EXTENSION field, and the last round is
-    /// linear. Cheaper on the host and narrower in the AIR than RPO, at a
-    /// weaker provenance — miden publishes no known-answer table for it, so
-    /// [`super::rpo`]'s known-answer vectors anchor the constants the two
-    /// share.
+    /// linear. The constants and round primitives live in [`super::rpo`].
     Rpx = 4,
     /// ZisK's Poseidon1 at width 16 (`crypto::hash::poseidon1_w16`) behind
     /// the width-16 socket ([`super::p1w16_socket`]): four cells in, four out,
-    /// one mode, `Instr::Hash16` rows only. The recursion's verifier of
-    /// Poseidon1 base proofs (P3) proves under it; nothing else does.
+    /// one mode, `Instr::Hash16` rows only. Its tag and AIR geometry remain
+    /// part of the BLAKE3 levels program identity.
     Poseidon1W16 = 5,
 }
 

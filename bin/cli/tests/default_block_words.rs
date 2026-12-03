@@ -88,22 +88,16 @@ fn the_default_block_commands_run_the_posture() {
 }
 
 #[test]
-fn the_generic_commands_refuse_retired_proof_flags() {
-    for prefix in [
-        ["prove", "missing", "-o", "proof"].as_slice(),
-        ["verify", "proof", "missing"].as_slice(),
+fn the_fri_commands_refuse_without_reading_a_file() {
+    for (command, message) in [
+        ("prove", "the FRI prover was removed"),
+        ("verify", "the FRI verifier was removed"),
     ] {
-        for (flag, value) in [
-            ("--whir", None),
-            ("--continuations", None),
-            ("--epoch-size-log2", Some("20")),
-        ] {
-            let mut args = prefix.to_vec();
-            args.push(flag);
-            args.extend(value);
-            let (ok, stderr) = run(&args, &[]);
-            assert!(!ok);
-            assert!(stderr.contains(&format!("{flag} was removed")), "{stderr}");
+        for args in [&[][..], &["--help"][..], &["--blowup", "2", "missing"][..]] {
+            let (ok, stderr) = run(&[&[command], args].concat(), &[]);
+            assert!(!ok, "{command} {args:?}");
+            assert!(stderr.contains(message), "{stderr}");
+            assert!(!stderr.contains("Failed to read"), "{stderr}");
         }
     }
 }

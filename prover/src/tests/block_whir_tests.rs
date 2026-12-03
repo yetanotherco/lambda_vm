@@ -4260,7 +4260,8 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
         &frame.config,
         format.memory,
     );
-    let (a, b) = crate::with_whir_hash!(|H| {
+    let (a, b) = {
+        type H = multilinear::whir_hash::KeccakWhir;
         type T = DefaultTranscript<E, <H as multilinear::whir_hash::WhirHash>::Transcript>;
         let mut host = T::new(&[]);
         block_whir::absorb_block(
@@ -4284,7 +4285,7 @@ fn the_statement_bytes_are_what_absorb_block_appends() {
         let a: FieldElement<E> = host.sample_field_element();
         let b: FieldElement<E> = run.sample_field_element();
         (a, b)
-    });
+    };
     assert_eq!(a, b);
     assert_eq!(bytes.len() % 8, 0, "the run ends on a felt boundary");
 }

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Compare verifier times by alternating A/B/B/A measurements.
-# WORKLOAD=synthetic measures generic FRI proofs of an ethrex 20-tx fixture.
-# WORKLOAD=real measures BLAKE3 levels proofs of the pinned real block fixture.
+# Measures BLAKE3 levels proofs of the pinned ethrex block fixture.
 # Usage: scripts/bench_verify.sh REF_A [REF_B=origin/main] [PAIRS=20]
 
 set -euo pipefail
@@ -15,14 +14,7 @@ REF_A="$1"
 REF_B="${2:-origin/main}"
 N_PAIRS="${3:-20}"
 BENCH_FEATURES="${BENCH_FEATURES:-jemalloc-stats}"
-WORKLOAD="${WORKLOAD:-real}"
-case "$WORKLOAD" in
-  synthetic|real) ;;
-  *) echo "ERROR: WORKLOAD must be 'synthetic' or 'real' (got '$WORKLOAD')." >&2; exit 2 ;;
-esac
 ELF_REL="executor/program_artifacts/rust/ethrex.elf"
-# Resolved after the cd to the repo root (WORKLOAD=real reads it from the Makefile).
-INPUT_REL=""
 WORK="/tmp/verify_run"
 WT="/tmp/verify_wt"
 PROOF_B="$WORK/proof_b.bin"   # baseline's proof (cached in $WORK, keyed like the binaries)
@@ -47,20 +39,12 @@ fi
 if [ $((N_PAIRS % 2)) -ne 0 ]; then
   echo "   WARNING: N_PAIRS=$N_PAIRS is odd; use an even count so AB/BA orders balance."
 fi
-if [ "$WORKLOAD" = "real" ]; then
-  INPUT_REL="$(make -s print-real-block-fixture)"
-  BLOCK_LABEL="ethrex real block $(basename "$INPUT_REL") · BLAKE3 levels"
-  PROVE_COMMAND=prove-block
-  VERIFY_COMMAND=verify-block
-  INPUT_FLAG=--input
-else
-  INPUT_REL="executor/tests/ethrex_bench_20.bin"
-  BLOCK_LABEL="ethrex 20-tx block · FRI · blowup=2, 219 queries"
-  PROVE_COMMAND=prove
-  VERIFY_COMMAND=verify
-  INPUT_FLAG=--private-input
-fi
-echo "   workload=$WORKLOAD  $INPUT_REL"
+INPUT_REL="$(make -s print-real-block-fixture)"
+BLOCK_LABEL="ethrex real block $(basename "$INPUT_REL") · BLAKE3 levels"
+PROVE_COMMAND=prove-block
+VERIFY_COMMAND=verify-block
+INPUT_FLAG=--input
+echo "   fixture=$INPUT_REL"
 echo "   pairs=$N_PAIRS  (=$((N_PAIRS * 2)) verify runs)"
 
 mkdir -p "$WORK"
@@ -70,19 +54,8 @@ if [ ! -f "$ELF_REL" ]; then
   export SYSROOT_DIR="${SYSROOT_DIR:-$HOME/.lambda-vm-sysroot}"
   make "$ELF_REL"
 fi
-if [ "$WORKLOAD" = "real" ]; then
-  # ~1 MB, gitignored, never in a fresh checkout. Fetched by URL + sha256, not built:
-  # no converter and no ethrex host dependency tree on this path. Unconditional on
-  # purpose: the target hashes whatever is already on disk on every invocation, which
-  # is how a stale copy left by an earlier block or an interrupted fetch gets caught.
-  # A match costs ~35 ms, so there is nothing to gate it on.
-  echo "==> Verifying ethrex real-block fixture (fetches on a digest miss)"
-  make ethrex-real-block-fixture
-elif [ ! -f "$INPUT_REL" ]; then
-  echo "==> Generating ethrex 20-transfer fixture (missing)"
-  ( cd tooling/ethrex-fixtures && cargo build --release )
-  tooling/ethrex-fixtures/target/release/ethrex-fixtures 20 "$INPUT_REL" distinct
-fi
+echo "==> Verifying ethrex block fixture"
+make ethrex-real-block-fixture
 ELF="$(cd "$(dirname "$ELF_REL")" && pwd)/$(basename "$ELF_REL")"
 INPUT="$(cd "$(dirname "$INPUT_REL")" && pwd)/$(basename "$INPUT_REL")"
 

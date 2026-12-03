@@ -25,7 +25,7 @@ env_logger = "0.11"
 
 [features]
 test-faults = ["prover/test-faults"]
-# The GPU prover: `prove-block` needs it (the W3 block tree proves on the card).
+# Build the CUDA backend for the WHIR base and recursion levels.
 cuda = ["prover/cuda"]
 jemalloc-stats = []
 instruments = ["prover/instruments", "stark/instruments"]

@@ -166,27 +166,7 @@ mod allocator {
 use executor::vm::instruction::decoding::Instruction;
 use executor::vm::instruction::execution::{Accelerator, SyscallNumbers};
 use executor::{elf::Elf, flamegraph::FlamegraphGenerator, vm::execution::Executor};
-use prover::VmProof;
-use stark::proof::options::GoldilocksCubicProofOptions;
 
-/// Read a file into a buffer aligned for `rkyv::from_bytes`. A plain
-/// `Vec<u8>` from `std::fs::read` is align-1 by the type system even though
-/// the allocator happens to return well-aligned memory in practice — read
-/// straight into an `AlignedVec` instead of relying on that.
-fn read_aligned_file(path: &Path) -> std::io::Result<rkyv::util::AlignedVec<16>> {
-    use std::os::unix::fs::FileExt;
-
-    let file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len() as usize;
-    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(len);
-    aligned.resize(len, 0);
-    file.read_exact_at(&mut aligned, 0)?;
-    Ok(aligned)
-}
-
-/// Polls jemalloc `stats.allocated` every 10ms from a background thread,
-/// tracking the high-water mark. Near-zero overhead because jemalloc uses
-/// thread-local caches — `epoch::advance()` just merges cached counters.
 #[cfg(feature = "jemalloc-stats")]
 mod heap_tracker {
     use std::sync::Arc;
@@ -317,75 +297,6 @@ enum Commands {
         /// with --flamegraph (that path has no per-log data).
         #[arg(long)]
         cycles: bool,
-    },
-
-    /// Generate a proof for an ELF program
-    Prove {
-        /// Path to the ELF file
-        #[arg(value_parser, value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// Output path for the proof bundle
-        #[arg(short, long, value_hint = ValueHint::FilePath)]
-        output: PathBuf,
-
-        /// Path to the private input file
-        #[arg(long, value_hint = ValueHint::FilePath)]
-        private_input: Option<PathBuf>,
-
-        /// Blowup factor (power of 2). Higher = fewer queries, smaller proof, slower proving.
-        #[arg(long, default_value = "2")]
-        blowup: u8,
-
-        /// Print proving time
-        #[arg(long)]
-        time: bool,
-
-        /// Execute once outside the timer and print dynamic instruction count
-        #[arg(long)]
-        cycles: bool,
-
-        /// Build traces and print total main-trace field elements (rows × columns summed across
-        /// all tables) and aux-trace field elements (committed EF columns × rows)
-        #[arg(long)]
-        elements: bool,
-
-        #[arg(long, hide = true)]
-        continuations: bool,
-
-        #[arg(long, hide = true)]
-        whir: bool,
-
-        #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
-        epoch_size_log2: Option<String>,
-    },
-
-    /// Verify a proof bundle
-    Verify {
-        /// Path to the proof bundle file
-        #[arg(value_parser, value_hint = ValueHint::FilePath)]
-        proof: PathBuf,
-
-        /// Path to the ELF file (required for DECODE table verification)
-        #[arg(value_parser, value_hint = ValueHint::FilePath)]
-        elf: PathBuf,
-
-        /// Blowup factor used during proving (must match)
-        #[arg(long, default_value = "2")]
-        blowup: u8,
-
-        /// Print verification time
-        #[arg(long)]
-        time: bool,
-
-        #[arg(long, hide = true)]
-        continuations: bool,
-
-        #[arg(long, hide = true)]
-        whir: bool,
-
-        #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "")]
-        epoch_size_log2: Option<String>,
     },
 
     /// Prove a block with a BLAKE3 WHIR base and two BLAKE3 recursion levels
@@ -553,12 +464,22 @@ fn block_base_family(value: &str) -> Result<String, String> {
     }
 }
 
-fn removed_flag(flag: &str) -> ExitCode {
-    eprintln!("{flag} was removed");
-    ExitCode::FAILURE
-}
-
 fn main() -> ExitCode {
+    match std::env::args_os()
+        .nth(1)
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        Some("prove") => {
+            eprintln!("the FRI prover was removed. Use `prove-block`.");
+            return ExitCode::FAILURE;
+        }
+        Some("verify") => {
+            eprintln!("the FRI verifier was removed. Use `verify-block` for BLAKE3 proofs.");
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
     env_logger::init();
     prover::alloc_purge::install(allocator::HOOKS);
     let cli = Cli::parse();
@@ -608,47 +529,6 @@ fn main() -> ExitCode {
             cycle_budget,
             cycles,
         ),
-        Commands::Prove {
-            elf,
-            output,
-            private_input,
-            blowup,
-            time,
-            cycles,
-            elements,
-            continuations,
-            epoch_size_log2,
-            whir,
-        } => {
-            if whir {
-                removed_flag("--whir")
-            } else if continuations {
-                removed_flag("--continuations")
-            } else if epoch_size_log2.is_some() {
-                removed_flag("--epoch-size-log2")
-            } else {
-                cmd_prove(elf, output, private_input, blowup, time, cycles, elements)
-            }
-        }
-        Commands::Verify {
-            proof,
-            elf,
-            blowup,
-            time,
-            continuations,
-            epoch_size_log2,
-            whir,
-        } => {
-            if whir {
-                removed_flag("--whir")
-            } else if continuations {
-                removed_flag("--continuations")
-            } else if epoch_size_log2.is_some() {
-                removed_flag("--epoch-size-log2")
-            } else {
-                cmd_verify(proof, elf, blowup, time)
-            }
-        }
         Commands::ProveBlock {
             elf,
             input,
@@ -816,6 +696,9 @@ fn cmd_prove_block_levels(
     let stream_wrap = prover::lfm::last_level::wrap_stream_setting()?;
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
+    #[cfg(feature = "jemalloc-stats")]
+    let tracker = heap_tracker::HeapTracker::start();
+
     let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
         .map_err(|e| format!("Block proof failed: {e}"))?;
     let file = BlockLevelsFile::of_compression(&run, level)?;
@@ -857,6 +740,8 @@ fn cmd_prove_block_levels(
             .map_or(run.times.base, |level| level.end);
         println!("Proving time: {end:.3}s (the levels driver's clock, base and recursion levels)");
     }
+    #[cfg(feature = "jemalloc-stats")]
+    println!("Peak heap: {} MB", tracker.stop() / (1024 * 1024));
     Ok(())
 }
 
@@ -1271,17 +1156,6 @@ fn read_private_input(path: Option<&PathBuf>) -> Result<Vec<u8>, String> {
     }
 }
 
-fn count_cycles(elf_data: &[u8], private_inputs: &[u8]) -> Result<u64, String> {
-    let program =
-        Elf::load(elf_data).map_err(|e| format!("Failed to load ELF for cycle count: {e:?}"))?;
-    let executor = Executor::new(&program, private_inputs.to_vec())
-        .map_err(|e| format!("Failed to create executor for cycle count: {e:?}"))?;
-    executor
-        .run()
-        .map(|result| result.logs.len() as u64)
-        .map_err(|e| format!("Execution failed during cycle count: {e:?}"))
-}
-
 /// Write the flamegraph's current (possibly partial) folded output to
 /// `output_path`, replacing any previous contents. Used both for the final
 /// write and for periodic checkpoints during a long run.
@@ -1588,196 +1462,6 @@ fn cmd_execute(
     }
 
     ExitCode::SUCCESS
-}
-
-fn cmd_prove(
-    elf_path: PathBuf,
-    output_path: PathBuf,
-    private_input_path: Option<PathBuf>,
-    blowup: u8,
-    time: bool,
-    cycles: bool,
-    elements: bool,
-) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let private_inputs = match read_private_input(private_input_path.as_ref()) {
-        Ok(inputs) => inputs,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Pre-pass: execute once outside the timer to count dynamic instructions.
-    // Mirrors SP1's cycle-count pass so both provers report the same kind of
-    // number without inflating the measured proving time.
-    let cycle_count = if cycles {
-        match count_cycles(&elf_data, &private_inputs) {
-            Ok(count) => Some(count),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    // Pre-pass: build traces and count field elements without running the proof.
-    let element_count = if elements {
-        match prover::count_elements(&elf_data, &private_inputs) {
-            Ok(counts) => Some(counts),
-            Err(e) => {
-                eprintln!("Failed to count elements: {:?}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-
-    #[cfg(feature = "jemalloc-stats")]
-    let tracker = heap_tracker::HeapTracker::start();
-
-    #[cfg(all(feature = "jemalloc-stats", feature = "instruments"))]
-    stark::instruments::set_heap_reader(|| {
-        tikv_jemalloc_ctl::epoch::advance().ok();
-        tikv_jemalloc_ctl::stats::allocated::read().ok()
-    });
-
-    let start = Instant::now();
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    eprintln!(
-        "Generating proof (blowup={blowup}, queries={})...",
-        opts.fri_number_of_queries
-    );
-    let proof = prover::prove_with_options_and_inputs(
-        &elf_data,
-        &private_inputs,
-        &opts,
-        &Default::default(),
-    );
-    let prove_elapsed = start.elapsed();
-    let proof = match proof {
-        Ok(proof) => proof,
-        Err(e) => {
-            eprintln!("Proof generation failed: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Writing proof...");
-    let file = match File::create(&output_path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("Failed to create output file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut writer = BufWriter::new(file);
-
-    let bytes = match rkyv::to_bytes::<rkyv::rancor::Error>(&proof) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to serialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if let Err(e) = writer.write_all(&bytes) {
-        eprintln!("Failed to write proof: {}", e);
-        return ExitCode::FAILURE;
-    }
-
-    eprintln!("Proof written to {:?}", output_path);
-    if let Some(c) = cycle_count {
-        println!("Cycles: {}", c);
-    }
-    if let Some((main, aux)) = element_count {
-        println!("Elements: {}", main);
-        println!("Aux elements (EF-cols): {}", aux);
-    }
-    if time {
-        println!("Proving time: {:.3}s", prove_elapsed.as_secs_f64());
-    }
-    #[cfg(feature = "jemalloc-stats")]
-    {
-        let peak_bytes = tracker.stop();
-        println!("Peak heap: {} MB", peak_bytes / (1024 * 1024));
-    }
-    ExitCode::SUCCESS
-}
-
-fn cmd_verify(proof_path: PathBuf, elf_path: PathBuf, blowup: u8, time: bool) -> ExitCode {
-    eprintln!("Reading ELF file...");
-    let elf_data = match std::fs::read(&elf_path) {
-        Ok(data) => data,
-        Err(e) => {
-            eprintln!("Failed to read ELF file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Reading proof...");
-    let proof_bytes = match read_aligned_file(&proof_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to read proof file: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let proof: VmProof = match rkyv::from_bytes::<VmProof, rkyv::rancor::Error>(&proof_bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("Failed to deserialize proof: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    eprintln!("Verifying proof...");
-    let start = Instant::now();
-    let opts = match GoldilocksCubicProofOptions::with_blowup(blowup) {
-        Ok(opts) => opts,
-        Err(e) => {
-            eprintln!("Invalid proof options: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let result = prover::verify_with_options(&proof, &elf_data, &opts, None, None);
-    let verify_elapsed = start.elapsed();
-    let result = match result {
-        Ok(valid) => valid,
-        Err(e) => {
-            eprintln!("Verification error: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    if result {
-        eprintln!("Verification succeeded!");
-        if time {
-            println!("Verification time: {:.3}s", verify_elapsed.as_secs_f64());
-        }
-        ExitCode::SUCCESS
-    } else {
-        eprintln!("Verification failed! Ensure --blowup matches the value used for proving.");
-        ExitCode::FAILURE
-    }
 }
 
 fn cmd_count_elements(elf_path: PathBuf, private_input_path: Option<PathBuf>) -> ExitCode {

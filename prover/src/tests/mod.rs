@@ -139,7 +139,6 @@ pub mod mul_mu_carrier_poc;
 pub mod mul_tests;
 #[cfg(test)]
 pub mod multilinear_table_tests;
-pub mod multiplicity_forgery_poc;
 #[cfg(test)]
 pub mod ood_window_ir_tests;
 
@@ -149,18 +148,12 @@ pub mod page_layout_tests;
 pub mod page_offset_forgery_poc;
 #[cfg(test)]
 pub mod page_tests;
-#[cfg(test)]
-pub mod pc_double_read_poc;
 #[cfg(all(test, feature = "cuda"))]
 pub mod pinned_producer_tests;
 #[cfg(test)]
 pub mod pool_exec_logs_tests;
 #[cfg(test)]
 pub mod prove_elfs_tests;
-#[cfg(test)]
-pub mod recursion_smoke_test;
-#[cfg(test)]
-pub mod recursion_soundness_gap_poc;
 #[cfg(test)]
 pub mod register_tests;
 #[cfg(test)]
@@ -216,8 +209,6 @@ pub mod trace_test_helpers;
 #[cfg(test)]
 pub mod verifier_pin_tests;
 #[cfg(test)]
-pub mod whir_hash_tests;
-#[cfg(test)]
 pub mod whir_identity_tests;
 #[cfg(test)]
 pub mod zf_air_cache_tests;
@@ -229,7 +220,5 @@ pub mod zf_rpx_device_tests;
 pub mod zf_rpx_golden_tests;
 #[cfg(test)]
 pub mod zf_rpx_vectors;
-#[cfg(test)]
-pub mod zf_vm_dp_tests;
 #[cfg(test)]
 pub mod zf_vm_one_row_tests;

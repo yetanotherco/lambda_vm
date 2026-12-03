@@ -189,11 +189,7 @@ fi
 # --- 3. Interleaved A/B/B/A measurement (fresh CSV -- pre-committed batch) ---
 run_prove() {  # $1=binary -> echoes proving time (s)
   local out t
-  if [ "$WORKLOAD" = "real" ]; then
-    out="$("$1" prove-block "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
-  else
-    out="$("$1" prove "$ELF" --private-input "$INPUT" -o "$PROOF" --time 2>&1)"
-  fi
+  out="$("$1" prove-block "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
   rm -f "$PROOF"
   t="$(printf '%s\n' "$out" | grep -o 'Proving time: [0-9.]*' | awk '{print $3}')"
   if [ -z "$t" ]; then

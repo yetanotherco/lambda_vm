@@ -2,7 +2,7 @@
 
 A verifiable virtual machine developed in collaboration with [Lambdaclass](https://lambdaclass.com/) and [3MI Labs](https://www.3milabs.tech/).
 
-This open-source zkVM lets users prove the correct execution of a program over a given input stream. The current implementation generates base proofs using STARKs over the Goldilocks field, with 128 bits of security and LogUp as the lookup argument linking tables.
+This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in two BLAKE3 recursion levels. LogUp links the execution tables.
 
 Proof accelerators, GPU support, and proof compression are under development; see the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
 
@@ -120,7 +120,7 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 Generate a STARK proof of the execution:
 
 ```sh
-cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
+cargo run -p cli --release -- prove-block executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
 ```
 
 #### Verify
@@ -128,7 +128,7 @@ cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /t
 Verify a proof against the ELF it was generated from. The command exits `0` on success and `1` on failure:
 
 ```sh
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
+cargo run -p cli --release -- verify-block /tmp/proof.bin executor/program_artifacts/asm/add.elf
 ```
 
 For block proofs, `cli prove-block --compression 1|2|3|4` selects a
@@ -141,7 +141,7 @@ The BLAKE3 range coordinator and the single-process range reference take
 `LAMBDA_VM_COMPRESSION`. Their version-`0x83` archives verify with
 `cli verify-block`. Workers keep the same leaf proof settings for every level.
 
-For the full CLI reference — including private inputs, blowup factor tuning, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
+For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program
 
@@ -196,7 +196,6 @@ See [`spec/README.md`](./spec/README.md) for full setup instructions.
 | `make test-rust` | Compile and run Rust tests |
 | `make test-executor` | Compile all programs and run executor tests |
 | `make test-math-cuda` | math-cuda GPU kernel parity tests (requires NVIDIA GPU + nvcc; see GPU Tests) |
-| `make test-cuda-integration` | End-to-end GPU dispatch + proof verification (requires NVIDIA GPU + nvcc) |
 | `make test-cuda-fallback` | GPU error-path / CPU-fallback tests (requires NVIDIA GPU + nvcc) |
 | `make test-prover-cuda` | Prover/stark/crypto/ecsm suite on the GPU path (requires NVIDIA GPU + nvcc) |
 | `make test-prover-comprehensive-cuda` | Comprehensive all-instructions prove on the GPU path (requires NVIDIA GPU + nvcc) |
@@ -238,7 +237,6 @@ You can run it with
 The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 
 - `make test-math-cuda` — GPU-vs-CPU kernel parity (NTT, LDE, barycentric, FRI, …)
-- `make test-cuda-integration` — proves a guest on GPU and checks every dispatch fired + the proof verifies
 - `make test-cuda-fallback` — forces GPU dispatch errors and checks the CPU fallback still verifies
 - `make test-prover-cuda` — the prover/stark/crypto/ecsm suite with the GPU path enabled
 - `make test-prover-comprehensive-cuda` — the comprehensive all-instructions prove on the GPU path
@@ -264,10 +262,11 @@ You can create a flamegraph for proof generation using the following target:
 make flamegraph-prover
 ```
 
-This profiles the synthetic `fibonacci_multi_column` STARK example in `crypto/stark` (i.e. the STARK engine itself, not a real guest ELF). To profile the VM prover end-to-end on a real ELF, use the dedicated bench in the `prover` crate:
+This profiles the synthetic `fibonacci_multi_column` example in `crypto/stark`.
+To profile a RISC-V ELF through the CLI, use the profiling scripts.
 
 ```sh
-samply record cargo bench --bench profile_vm_prover --features parallel
+scripts/profiling/flamegraphs.sh program.elf
 ```
 
 For a quick GPU microbench (requires an NVIDIA GPU + `nvcc`):

@@ -387,7 +387,7 @@ impl ChainShape {
     /// ★ Whether round `r` is a tail round under [`LeafQuery::Lean`]: checked
     /// at every leaf of its current tree once instead of at each query. Round
     /// `r ≥ 1`, and it and every later round have a single current tree lying
-    /// wholly in its 4-ary cap (no walked level, `mux_bits` = the depth) with
+    /// wholly in its cap (no walked level, `mux_bits` = the depth) with
     /// at least [`TAIL_QUERIES_A_LEAF`] queries a leaf: a suffix of the chain,
     /// so a tail round's successor is a tail round too. Derived from the shape
     /// alone, so the arena, the leaf and the cost model agree.
@@ -400,14 +400,13 @@ impl ChainShape {
             && (r..self.rounds()).all(|t| self.tail_shaped(t))
     }
 
-    /// Round `r`'s current tree on its own: one tree, at arity 4 (Poseidon1)
-    /// or binary under BLAKE3 (two-word digests), capped, its every leaf a cap
-    /// node, and [`TAIL_QUERIES_A_LEAF`] queries a leaf. The binary felt
-    /// hashes keep their per-query checks: their programs are unchanged.
+    /// Round `r` has one binary BLAKE3 tree whose cap contains every leaf,
+    /// with at least [`TAIL_QUERIES_A_LEAF`] queries per leaf.
     fn tail_shaped(&self, r: usize) -> bool {
         let depth = self.current_depth(r);
         let c = self.caps[r];
-        (self.arity == 4 || self.digest_words == 2)
+        self.arity == 2
+            && self.digest_words == 2
             && self.trees_at(r) == 1
             && c > 0
             && super::merkle_cap::mux_bits(depth, c, self.arity) == depth
@@ -3115,21 +3114,9 @@ fn push_tail_blocks(
     r: usize,
 ) -> Result<(), String> {
     use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    type P1Leaf = <multilinear::whir_hash::P1Whir as multilinear::whir_hash::WhirHash>::Backend<
-        GoldilocksExtension,
-    >;
     type B3Leaf = <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Backend<
         GoldilocksExtension,
     >;
-    // The tree's leaf hash: Poseidon1's at arity 4, BLAKE3's under two-word
-    // digests (the only binary tail, [`ChainShape::tail_round`]).
-    let leaf_hash = |values: &Vec<math::field::element::FieldElement<GoldilocksExtension>>| {
-        if shape.digest_words == 2 {
-            B3Leaf::hash_data(values)
-        } else {
-            P1Leaf::hash_data(values)
-        }
-    };
     let before = &proof.rounds[r - 1];
     let cap = tail_cap(shape, before, r)?;
     let current: &[multilinear::whir_commit::CosetOpening<GoldilocksExtension>] =
@@ -3151,7 +3138,7 @@ fn push_tail_blocks(
                 opening.values.len()
             ));
         }
-        let digest = leaf_hash(&opening.values);
+        let digest = B3Leaf::hash_data(&opening.values);
         for (slot, node) in placed.iter_mut().zip(&cap) {
             if slot.is_none() && *node == digest {
                 *slot = Some(&opening.values);

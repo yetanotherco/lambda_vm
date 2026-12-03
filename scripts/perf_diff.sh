@@ -14,8 +14,6 @@
 # USAGE (on the bench server):
 #   scripts/perf_diff.sh REF_A [REF_B=origin/main]
 #   Env: WORKLOAD=real|synthetic (default real) picks the block to profile;
-#          22 is the calibrated bench-runner tier, matching /bench; use 23 on a
-#          128 GiB box (tooling/ethrex-block-converter/README.md, "Choosing the epoch size").
 #
 # Pick the workload that matches the run you are localizing, because the symbol
 # mix follows the block: the real default is 50.78M cycles, 10,478 keccak calls and
@@ -24,11 +22,6 @@
 # Both counts are from the same guest ELF (merge fdb92f67, main @ 9ccdaf2, clang 21);
 # they move with guest optimisation (#861's thin LTO) and ~2% with the clang major, so
 # pin the ELF when quoting one.
-#
-# WORKLOAD=real also switches to a continuation prove (monolithic would need ~240 GB
-# at that trace length), which is 158.8 s per recording on the bench runner — five
-# recordings, so budget ~13 min of proving, plus ~1.2 GB of disk per bundle and ~52 GB
-# of RAM at the default epoch.
 #
 # Produces:
 #   - two perf-diff tables (recorded twice per side, interleaved B A B A —
@@ -67,7 +60,7 @@ if [ "$WORKLOAD" = "real" ]; then
   PROVE=(prove-block "$ELF_REL" --input "$INPUT_REL")
 else
   INPUT_REL="executor/tests/ethrex_bench_20.bin"
-  PROVE=(prove "$ELF_REL" --private-input "$INPUT_REL")
+  PROVE=(prove-block "$ELF_REL" --input "$INPUT_REL")
 fi
 
 command -v perf >/dev/null 2>&1 || { echo "ERROR: perf not installed (linux-tools)." >&2; exit 1; }

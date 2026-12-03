@@ -6,15 +6,11 @@
 //! the per-instruction rows, the `pc = 1` padding entry, and the `pc_to_row` map.
 
 use crate::tables::cpu::CPU_PADDING_PC;
-use crate::tables::decode::{cols, commitment_from_elf, generate_decode_trace};
+use crate::tables::decode::{cols, generate_decode_trace};
 use crate::tables::types::DecodeEntry;
-use crate::test_utils::asm_elf_bytes;
-use crate::{prove, verify_with_options};
 
-use executor::elf::Elf;
 use executor::vm::instruction::decoding::{ArithOp, Comparison, Instruction, LoadStoreWidth};
 use executor::vm::memory::U64HashMap;
-use stark::proof::options::GoldilocksCubicProofOptions;
 
 // =========================================================================
 // DecodeEntry
@@ -179,149 +175,6 @@ fn test_decode_table_is_power_of_two() {
 // =========================================================================
 // verify_with_options: optional decode_commitment parameter (#640)
 // =========================================================================
-
-#[test]
-fn decode_commitment_some_matches_default_path() {
-    let elf_bytes = asm_elf_bytes("sub");
-    let vm_proof = prove(&elf_bytes).expect("prove failed");
-    let elf = Elf::load(&elf_bytes).expect("ELF load");
-    let options = GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 valid");
-
-    let decode_c = commitment_from_elf(&elf, &options).expect("decode commitment");
-
-    let default_ok = verify_with_options(&vm_proof, &elf_bytes, &options, None, None)
-        .expect("verify with None should not error");
-    let explicit_ok = verify_with_options(&vm_proof, &elf_bytes, &options, Some(decode_c), None)
-        .expect("verify with Some(correct) should not error");
-
-    assert!(default_ok, "default path must accept the proof");
-    assert!(
-        explicit_ok,
-        "Some(correct_commitment) must accept the proof"
-    );
-}
-
-#[test]
-fn decode_commitment_wrong_value_rejects() {
-    let elf_bytes = asm_elf_bytes("sub");
-    let vm_proof = prove(&elf_bytes).expect("prove failed");
-    let elf = Elf::load(&elf_bytes).expect("ELF load");
-    let options = GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 valid");
-
-    // Flip a byte in the correct commitment so the Fiat-Shamir transcripts diverge.
-    let mut wrong = commitment_from_elf(&elf, &options).expect("decode commitment");
-    wrong[0] ^= 0xFF;
-
-    let result = verify_with_options(&vm_proof, &elf_bytes, &options, Some(wrong), None)
-        .expect("verify must not return Err — Fiat-Shamir mismatch is Ok(false)");
-    assert!(
-        !result,
-        "tampered decode commitment must cause Fiat-Shamir rejection",
-    );
-}
-
-#[test]
-fn decode_commitment_zero_bytes_rejects() {
-    let elf_bytes = asm_elf_bytes("sub");
-    let vm_proof = prove(&elf_bytes).expect("prove failed");
-    let options = GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 valid");
-
-    // [0u8; 32] is the most plausible accidental default — passing it must
-    // not pass verification.
-    let result = verify_with_options(&vm_proof, &elf_bytes, &options, Some([0u8; 32]), None)
-        .expect("verify must not return Err — Fiat-Shamir mismatch is Ok(false)");
-    assert!(
-        !result,
-        "all-zero decode commitment must cause Fiat-Shamir rejection",
-    );
-}
-
-/// DECODE preprocessed commitment for the `sub` asm test ELF at blowup=2,
-/// computed offline once UNDER THE BLOCK PIN (`hash_pin::BLOCK_STARK_HASH`,
-/// RPX256 here), over rows in PC ORDER. Mirrors how the recursion guest embeds
-/// the commitment as a compile-time constant for its inner program.
-///
-/// ⚠ A fifth blessed constant, outside the four families
-/// `compute_static_commitments` regenerates: it moves with the pin exactly as
-/// they do, and `HASH-PINNING.md` lists it with them. If the pin, the AIR or the
-/// FFT pipeline changes, this drifts and the test fails — regenerate via the
-/// `print_decode_commitment_for_sub` helper below (`--ignored --nocapture`).
-///
-/// ⚠⚠ **THREE earlier values exist and none of them is this one.** The two
-/// inputs to this merge each carried their own, and the merged branch needs a
-/// fourth because it combines both changes:
-///
-/// | value | row order | commit hash |
-/// |---|---|---|
-/// | `e97168d6…` | `instructions.iter()` | stark's default aliases |
-/// | `0a710a9c…` | **pc order** | stark's default aliases |
-/// | `e6a99f70…` | `instructions.iter()` | **the block pin, RPX256** |
-/// | `858a103e…` (this one) | **pc order** | **the block pin, RPX256** |
-///
-/// Taking either side's constant would have failed, and for a reason the other
-/// side could not see. Regenerated here rather than copied.
-///
-/// ★ **Run the helper TWICE and diff its output against what you wrote.** The
-/// first transcription of this value read `0x55` where the helper had printed
-/// `85`; the second run is what caught it. A one-nibble error here is a
-/// constant that is wrong in a way no reasoning finds — the test fails, the
-/// value looks plausible, and the obvious conclusion is that the code drifted
-/// rather than that the pin was mistyped. The second run costs nothing and is
-/// the only check that covers the transcription step at all.
-///
-/// The pc sort is why the row order half can no longer move for a reason nobody
-/// chose: it was hashbrown's — a function of the hasher, the map's capacity and
-/// the insertion sequence rather than of the ELF. Under the sort it is a
-/// function of the ELF alone, which is what a constant pinned in a guest has to
-/// be. See [`the_decode_trace_does_not_depend_on_the_map_that_carried_it`].
-const SUB_DECODE_COMMITMENT_BLOWUP_2: [u8; 32] = [
-    0x85, 0x8a, 0x10, 0x3e, 0xe4, 0xe2, 0xe7, 0x9b, 0x08, 0x0b, 0x67, 0xf1, 0xa6, 0x38, 0x5a, 0xfe,
-    0x6d, 0xd9, 0x55, 0x7b, 0x5a, 0x0e, 0xac, 0xde, 0xa0, 0x9b, 0xd5, 0xe3, 0x99, 0xb6, 0xe7, 0x74,
-];
-
-#[test]
-fn decode_commitment_compile_time_const_accepts() {
-    let elf_bytes = asm_elf_bytes("sub");
-    let vm_proof = prove(&elf_bytes).expect("prove failed");
-    let options = GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 valid");
-
-    // Pass the OFFLINE-COMPUTED const directly — mimics the recursion guest's
-    // workflow where the value lives in the caller's compiled binary.
-    let result = verify_with_options(
-        &vm_proof,
-        &elf_bytes,
-        &options,
-        Some(SUB_DECODE_COMMITMENT_BLOWUP_2),
-        None,
-    )
-    .expect("verify must not return Err");
-    assert!(
-        result,
-        "verifier must accept the offline-computed decode commitment",
-    );
-}
-
-#[test]
-#[ignore = "prints decode commitment for the sub asm ELF so SUB_DECODE_COMMITMENT_BLOWUP_2 \
-            can be regenerated; run with --ignored --nocapture"]
-fn print_decode_commitment_for_sub() {
-    let elf_bytes = asm_elf_bytes("sub");
-    let elf = Elf::load(&elf_bytes).expect("ELF load");
-    let options = GoldilocksCubicProofOptions::with_blowup(2)
-        .map(crate::security_posture::stark_options)
-        .expect("blowup=2 valid");
-    let c = commitment_from_elf(&elf, &options).expect("decode commitment");
-    eprintln!("SUB_DECODE_COMMITMENT_BLOWUP_2 (sub.elf, blowup=2):");
-    eprintln!("{c:02x?}");
-}
 
 // =========================================================================
 // Row order is a function of the ELF alone

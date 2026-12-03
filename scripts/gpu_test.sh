@@ -4,16 +4,13 @@
 #
 # Exercises the CUDA path, which CPU CI can't (GitHub runners have no GPU):
 #   1. math-cuda kernel parity          (make test-math-cuda)
-#   2. end-to-end GPU dispatch + proof   (make test-cuda-integration)
-#   3. num_parts==1 (DECODE) device path (make test-cuda-d1)
-#   4. GPU error-path / CPU fallback     (make test-cuda-fallback)
-#   5. prover/stark/crypto/ecsm suite    (make test-prover-cuda) — CPU CI's prover tests on GPU
-#   6. production-posture coverage       (make test-prover-comprehensive-cuda)
-#   7. cross-posture proof rejection     (make test-cross-posture-cuda)
-#   8. fixed-seed proof identities      (make test-prover-identities-cuda)
-#   9. cluster ranges over TCP          (make test-cluster-cuda)
-#  10. multilinear device parity         (make test-multilinear-cuda)
-#  11. CLI, syscalls, and shipped binary builds
+#   2. prover/stark/crypto/ecsm suite    (make test-prover-cuda) — CPU CI's prover tests on GPU
+#   3. production-posture coverage       (make test-prover-comprehensive-cuda)
+#   4. cross-posture proof rejection     (make test-cross-posture-cuda)
+#   5. fixed-seed proof identities      (make test-prover-identities-cuda)
+#   6. cluster ranges over TCP          (make test-cluster-cuda)
+#   7. multilinear device parity         (make test-multilinear-cuda)
+#   8. CLI, syscalls, and shipped binary builds
 #
 # Runs on the rented Vast box from the gpu-tests.yml merge-queue workflow. All groups
 # run even if one fails (so the log shows every failure); the script exits non-zero if ANY
@@ -89,16 +86,12 @@ prepare_builds() (
     local parity=$!
     (
         export CARGO_TARGET_DIR="$build_root"
-        cargo test --release --no-run -p lambda-vm-prover --features cuda --test cuda_path_integration
-        cargo test --release --no-run -p lambda-vm-prover --features cuda --test cuda_d1_path
-        cargo test --release --no-run -p lambda-vm-prover --features cuda,test-faults --test gpu_force_downgrade
         cargo test --release --no-run -p lambda-vm-prover --features cuda --lib
         cargo test --release --no-run -p lambda-vm-prover --features cuda,test-security --lib
     ) > "$scratch/prover" 2>&1 &
     local prover=$!
     (
         export CARGO_TARGET_DIR="$GPU_CUDA_FAULT_TARGET_DIR"
-        cargo test --release --no-run -p lambda-vm-prover --features test-cuda-faults --test cuda_fallback_tests
         cargo test --release --no-run -p lambda-vm-prover --features test-cuda-faults,test-security --lib
     ) > "$scratch/faults" 2>&1 &
     local faults=$!
@@ -152,16 +145,13 @@ run() {  # $1 = make target
     rm -f "$output"
 }
 CARGO_TARGET_DIR="$build_root/gpu-parity" run test-math-cuda  # Group 1: kernel parity
-run test-cuda-integration           # Group 2: end-to-end GPU dispatch + proof verifies
-run test-cuda-d1                    # Group 3: num_parts==1 (DECODE) device DEEP/FRI + verify
-run test-cuda-fallback              # Group 4: GPU error -> CPU fallback still verifies
-CARGO_TARGET_DIR="$build_root/gpu-suite" run test-prover-cuda  # Group 5: multi-package CUDA suite
-run test-prover-comprehensive-cuda  # Group 6: production proofs and parameter pins
-run test-cross-posture-cuda         # Group 7: production refusal of TEST proofs
-run test-prover-identities-cuda     # Group 8: deterministic proofs under the host and card levers
-run test-cluster-cuda               # Group 9: range ownership, faults, fallback, range levels
-CARGO_TARGET_DIR="$build_root/gpu-multilinear" run test-multilinear-cuda  # Group 10
-run test-cli                       # Group 11: host landing checks
+CARGO_TARGET_DIR="$build_root/gpu-suite" run test-prover-cuda  # Group 2: multi-package CUDA suite
+run test-prover-comprehensive-cuda  # Group 3: production proofs and parameter pins
+run test-cross-posture-cuda         # Group 4: production refusal of TEST proofs
+run test-prover-identities-cuda     # Group 5: deterministic proofs under the host and card levers
+run test-cluster-cuda               # Group 6: range ownership, faults, fallback, range levels
+CARGO_TARGET_DIR="$build_root/gpu-multilinear" run test-multilinear-cuda  # Group 7
+run test-cli                       # Group 8: host landing checks
 run test-syscalls
 run check-production-binaries
 
