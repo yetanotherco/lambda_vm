@@ -37,6 +37,7 @@ ark-serialize = { version = "=0.5.0", default-features = false }
 # crypto methods fall back to pure-Rust k256 / software keccak, so this dep
 # (which pulls riscv-only allocator crates that don't link on host) is gated out.
 [target.'cfg(target_arch = "riscv64")'.dependencies]
+ark-bn254 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 lambda-vm-syscalls = { path = "../../syscalls" }
 
 [dev-dependencies]

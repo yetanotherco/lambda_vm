@@ -791,10 +791,9 @@ fn repeated(call: &Call, times: usize, gas: impl Fn(usize) -> u64) -> Call {
 /// pairs twice against once), so a pairing of any length is covered. A block
 /// of 60 M gas spent on the worst of them alone, the CALL and transaction gas
 /// left out (so an upper bound), fits each kind's 128 tables of 2^18 rows.
-/// The tightest is FP254's: a bn254 multiply by an all-ones scalar, 3,296
-/// rows a 6,000-gas call, 0.549 rows a gas, 126 tables; with a warm call's
-/// 100 gas added, 0.540 rows a gas, 124 tables (and a real 60 M gas block of
-/// such calls, four 15 M gas transactions, made 32,103,040 rows, 123 tables).
+/// The previous four-bit BN254 guest needed 3,296 FP254 rows for an all-ones
+/// scalar, or 0.549 rows per gas. A 60 M gas block with four 15 M gas
+/// transactions made 32,103,040 rows (123 tables) with that guest.
 /// Prints a `FIELD ROWS/GAS` line a precompile and kind, and one a kind.
 /// MSMs above 128 pairs pay the largest discount, as at 128, while their rows
 /// a pair do not grow (a model, not measured here).

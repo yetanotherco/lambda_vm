@@ -90,5 +90,12 @@ pub fn random_cases() -> Vec<(u8, Vec<u8>, Option<Vec<u8>>)> {
             }
         }
     }
+    // A nonzero 254-bit input can reduce to zero in the GLV decomposition.
+    let generator = g1(G1Affine::generator());
+    cases.push((
+        7,
+        [generator, Fr::MODULUS.to_bytes_be()].concat(),
+        Some(vec![0; 64]),
+    ));
     cases
 }
