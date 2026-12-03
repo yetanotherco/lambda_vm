@@ -132,7 +132,7 @@ cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/a
 ```
 
 For block proofs, `cli prove-block --compression 1|2|3|4` selects a
-compression level. Set `LAMBDA_VM_COMPRESSION` to choose a level without
+compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
 passing the flag. The verifier reads the level from the file, and
 `cli verify-block --compression` can require a specific level.
 
