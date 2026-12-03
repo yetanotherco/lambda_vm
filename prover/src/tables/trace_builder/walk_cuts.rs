@@ -1,25 +1,12 @@
-//! `LAMBDA_VM_WALK_CUTS`: work taken out of the window walkers' loop, part by
-//! part. Every part emits the same lists and counts the same lookups, so the
-//! tables and the proof's bytes are the same with any part on or off. An unset
-//! or blank value selects all six parts, as does `all`. `none` turns every
-//! part off, and an explicit list selects its named parts. The previous
-//! default is `prescan,const,one-loop,slots`.
+//! `LAMBDA_VM_WALK_CUTS` selects equivalent window-walk implementations. Unset, empty or `all`
+//! enables all parts. `none` disables them and a list selects named parts.
 //!
-//! - `prescan`: a window's logs are no longer read once ahead of the walk for
-//!   a halting cycle; the collect refuses such a cycle as it reads the log,
-//!   with the same error.
-//! - `const`: of a CPU row's seven lookups, the three its instruction alone
-//!   gives are no longer counted a cycle at a time where the walker routes:
-//!   each DECODE row's are added once, times the cycles the walker counted on
-//!   that row, at the walker's end.
-//! - `one-loop`: where the walker routes, its count's pass over a batch's
-//!   CPU ops (DECODE rows, last ECALL) and its routing pass are one loop.
-//! - `slots`: where the walker counts and lists none of the in-walk lookups,
-//!   each in-row register slot's range lookup is counted where it is made
-//!   instead of listed, counted after the batch and dropped.
-//! - `rows-sized`: size the seven word tables' lists from the last window
-//!   this walker walked.
-//! - `count-direct`: count word and shift lookups without heap lists.
+//! - `prescan` rejects halting cycles as the collector reads the log.
+//! - `const` counts instruction-only lookups per DECODE row, weighted by execution count.
+//! - `one-loop` counts CPU ops and routes them in one pass.
+//! - `slots` counts in-row register checks where they are emitted.
+//! - `rows-sized` sizes word-table lists from the previous window on the walker.
+//! - `count-direct` counts word and shift lookups without temporary lists.
 
 use crate::Error;
 

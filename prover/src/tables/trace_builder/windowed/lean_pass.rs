@@ -1,24 +1,8 @@
-//! The walk's timestamps alone, a window at a time: the serial stage that lets
-//! a run's windows be walked on several threads.
-//!
-//! From one window to the next the walk carries each memory byte's value and
-//! last-access timestamp and the 35 register cells. A window walked from the
-//! bytes it touches as they stood before it, and the registers, is the window
-//! the sequential walk walks. The values can come from the executor's memory
-//! at the window's start ([`executor::vm::memory::MemorySnapshot`]); this pass
-//! supplies the rest. Straight from each window's logs it keeps every byte's
-//! last-access timestamp and the register cells, and records each byte's
-//! address and timestamp at the byte's first access in the window (its
-//! ENTRIES), whatever the access: a load's or a store's eight bytes, an
-//! accelerator's state, ECSM's and HINT's inputs, a Keccak-256 call's input
-//! and digest.
-//!
-//! It builds each cycle's [`CpuOperation`] as the walk does, so the register
-//! values and addresses are the walk's, and keeps no memory value: no list is
-//! built, and no accelerator is computed again. Its memory is one `u64` a byte,
-//! the timestamp above the window that last touched the byte
-//! ([`WINDOW_BITS`]), in 64 KiB pages found through directories as the
-//! executor's are.
+//! Serial pass that supplies per-window first-access timestamps and initial register cells to
+//! parallel walkers. The executor's [`executor::vm::memory::MemorySnapshot`] supplies entry byte
+//! values. Derive addresses from the same CPU operations as the ordinary walk, including
+//! accelerator accesses, so a window can start from the identical state without recomputing
+//! accelerators.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

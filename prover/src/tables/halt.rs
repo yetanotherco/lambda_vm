@@ -1,35 +1,10 @@
-//! HALT (ECALL) table for program termination.
+//! HALT receives ECALL 93 on one row. MEMW zeroes the general-purpose registers at `2^32 - 1`
+//! and reads zero from x10 to enforce a successful exit. The CPU row limit
+//! ([`super::cpu::MAX_CPU_ROWS`]) keeps its accesses earlier than that timestamp.
 //!
-//! This is a single-row table that handles program termination via the `ecall`
-//! instruction with syscall number 93 (`sys_exit`).
-//!
-//! ## Columns
-//! - `timestamp`: DWordWL (2 columns) - timestamp at which to halt the program
-//! - `pc`: DWordWL (2 columns) - the `next_pc` the CPU wrote during the halting
-//!   instruction (consumed off the `memory` bus and replaced by the padding PC=1)
-//!
-//! ## Bus Interactions
-//! - **Receiver**: ECALL bus - receives `[timestamp, cast(rv1, DWordWL)]` from CPU
-//!   when the ECALL flag is set (rv1 must be 93 = sys_exit)
-//! - **Sender**: MEMW bus - 31 register finalization interactions at `ts = 2^32-1`:
-//!   - x1-x9: write 0 (zeroize lo GPRs)
-//!   - x10: read with old=0 (enforce exit_code=0; non-zero → bus imbalance → proof failure)
-//!   - x11-x31: write 0 (zeroize hi GPRs)
-//! - **`memory` bus (PC finalization, per spec halt:c:consume_pc/emit_pc)**: at
-//!   `ts = timestamp + 1` the chip *consumes* the real `next_pc` the CPU wrote for
-//!   the halting instruction and *re-emits* `pc = 1`. This bridges the last real PC
-//!   write to the CPU padding rows (which all carry PC=1); the padding chain then
-//!   carries PC=1 to the REGISTER table's final token. x255 is therefore NOT
-//!   finalized via MEMW at `2^32-1` anymore.
-//!
-//! `2^32-1` is the largest `Word` timestamp (spec `halt.toml`). Every CPU
-//! timestamp stays below it: an epoch has at most
-//! [`super::cpu::MAX_CPU_ROWS`] CPU rows, whose last access is at `4·N + 2`.
-//!
-//! Corresponding MEMW table rows are generated in trace_builder.
-//!
-//! ## Padding
-//! Single-row table (2^0 = 1), no padding needed.
+//! At `T+1`, consume the CPU's last next PC token and produce sentinel PC 1. This lets the
+//! padding chain reach REGISTER's final token. Omitting the bridge would leave the last real PC
+//! or the padding PC unmatched.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
@@ -173,11 +148,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     interactions
 }
 
-/// HALT's interactions under the register format that checks a CPU row's
-/// accesses in the row itself (`tables::register::RegisterFormat::InRow`):
-/// the ECALL receiver and the 31 MEMW finalizations as today (the residual register table receives
-/// them), and the PC bridge as one 64-bit token on [`BusId::Reg`]: consume
-/// `(255, T + 1, pc)`, produce `(255, T + 1, 1, 0)`.
+/// In-row register format sends the finalization requests to the residual register table and
+/// bridges the PC on [`BusId::Reg`]. Both old and sentinel tokens use x255 at `T+1`.
 pub fn bus_interactions_inrow() -> Vec<BusInteraction> {
     let mut interactions = finalization_interactions();
     let ts_plus_one = || {

@@ -1,38 +1,13 @@
-//! A run's windows walked from their entries, on several threads
-//! ([`walk_windows`], `LAMBDA_VM_BLOCK_WALKERS`).
+//! Walk independent windows from their entry state with [`walk_windows`].
+//! [`super::lean_pass::LeanPass`] supplies first-access timestamps and initial register cells.
+//! Executor snapshots supply byte values. The accumulator consumes results in window order.
 //!
-//! The lean pass ([`super::lean_pass::LeanPass`]) gives each window, before it
-//! is walked, its first cycle, its starting register cells and its entries
-//! (each byte it touches, with the byte's timestamp before it); the executor's
-//! snapshot at the window's start gives the entries' values. A
-//! [`WindowWalker`] seeds a window's state from them and walks the window with
-//! the walk's own code ([`super::walk_window`]), so the window is the one the
-//! sequential walk walks. Three checks keep a mistake from becoming a wrong
-//! trace:
-//! - a byte the window reads that its entries do not hold reads [`ABSENT`],
-//!   and the window is refused;
-//! - after the window, its registers must be the next window's starting
-//!   registers, and every byte it holds that the next window touches must hold
-//!   the next window's entry (the executor's value, the pass's timestamp);
-//! - the run's last walked window must agree, byte for byte, with the state
-//!   handed to the finish ([`super::lean_pass::LeanPass::walked_state`]);
-//! - the windows' boundaries must add up ([`cell_hash`]): each window's
-//!   seeded bytes A and the same bytes at its end B, hashed and summed, give
-//!   Σ (B − A) over the run equal to the sum, over every byte a window
-//!   touched, of its cell handed to the finish less its cell at the run's
-//!   start. That catches what the exit checks cannot see: an entry's
-//!   timestamp or value wrong on a byte the window then writes, whose end is
-//!   right. (An entry wrong on a byte the window only reads ends as it was
-//!   seeded and adds nothing to the sums: the exit checks see it where the
-//!   next window touches the byte, and the verifier refuses its rows where
-//!   none does.) An entry stamped 0 must carry the image's value.
-//!
-//! The threads: the executor (the caller's) sends each window with its
-//! snapshot; one thread runs the pass and hands out each window as a job as it
-//! arrives, but the one that halts, which is the run's last and the finish's;
-//! `walkers` threads walk the jobs; the calling thread absorbs the walked
-//! windows strictly in order. At most `walkers + 2` windows are handed out and
-//! not yet absorbed.
+//! Reject a read of [`ABSENT`], a register mismatch, or byte entry and exit mismatches between
+//! windows. The last window must agree with the state handed to the finish. [`cell_hash`] also
+//! compares the sum of all window entry-to-exit changes with the run's overall change. This catches
+//! a bad entry overwritten before an exit check can see it. A bad unmodified entry cancels in that
+//! sum, so the checks between windows and the proof's memory argument are still needed.
+//! Timestamp-zero entries must match the initial image.
 
 use std::collections::BTreeMap;
 use std::hash::BuildHasher;

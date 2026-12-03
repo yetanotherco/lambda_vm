@@ -1,21 +1,6 @@
-//! Page-bucketed dense memory store: `page_base -> [T; PAGE_SIZE]`.
-//!
-//! The prover's per-cell memory bookkeeping (the local-to-global `provenance`,
-//! and the carried memory `image`) is `O(footprint)` and held across the whole
-//! run. A per-cell `HashMap` is wasteful for that: per cell it also stores the
-//! 8-byte address key, hashing metadata, and ~30% empty load-factor slack.
-//!
-//! In an ethrex one-transaction measurement, two contiguous blocks made up
-//! about 98% of the touched footprint. For dense data a
-//! flat array indexed by offset is far cheaper: no keys, no hashing, no slack,
-//! and cache-friendly. This stores one dense `[T; PAGE_SIZE]` array per touched
-//! 256 KB page, in a small `Vec` sorted by page base (few entries — binary-search
-//! lookup + sorted insert, no hashing at all; the bulk lives in the arrays).
-//!
-//! Unset cells read back as `fill` (the genesis/default value) — pages are
-//! allocated filled — so callers that only `get`/`set` need no occupancy map.
-//! An occupancy bitmap is tracked so [`PagedMem::iter`] can yield exactly the
-//! cells that were explicitly `set`.
+//! Dense page storage for carried memory and provenance. A sorted vector maps each touched page
+//! base to a dense array, avoiding per-cell hash keys. Unset cells return the fill value. A bitmap
+//! distinguishes explicit writes for [`PagedMem::iter`].
 
 use std::collections::HashMap;
 

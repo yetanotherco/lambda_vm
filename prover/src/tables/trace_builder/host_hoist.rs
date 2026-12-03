@@ -1,19 +1,9 @@
-//! `LAMBDA_VM_HOST_HOIST`: serial host work taken off the block build's
-//! critical path, part by part. Every part builds the same tables, so the
-//! proof's bytes are the same with any part on or off. Unset (or empty),
-//! every part is on, the default; `none` turns every part off, and a list
-//! of parts turns on those alone.
+//! `LAMBDA_VM_HOST_HOIST` selects host scheduling options. Unset or empty enables all, `none`
+//! disables all, and a list selects named options. Each choice preserves table contents.
 //!
-//! - `pages`: the finish computes the page layout once, each initial page
-//!   copied whole from the image's pages instead of rebuilt a byte at a time
-//!   through a map, and reuses it for BITWISE's page lookups and the plan.
-//! - `image`: the builder writes the initial image a run of bytes at a time
-//!   (a copy a page) instead of a byte at a time, and maps the walk's memory
-//!   state from it on the pool, a page a job, so the walk starts sooner.
-//! - `state`: in record mode, the finish's memory state, the windows'
-//!   last step, is built on the builder's setup state instead of mapping the
-//!   image again, its new pages allocated and filled on the pool, and the
-//!   run's end read as the history keeps its timestamps.
+//! - `pages` reuses one page layout for the plan and BITWISE lookups.
+//! - `image` copies page runs and constructs the initial walk state in parallel.
+//! - `state` reuses the initial state and record history for the final memory state.
 
 use crate::Error;
 

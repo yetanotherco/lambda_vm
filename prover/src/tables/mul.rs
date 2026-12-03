@@ -431,15 +431,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // IS_BYTE[μ_lo], IS_BYTE[μ_hi] = ARE_BYTES[μ_lo, μ_hi] | 1.
-    // Every check below fires with μ_lo + μ_hi, so the multiplicities themselves
-    // must be bounded and non-negative. Otherwise μ_lo = 1, μ_hi = −1 receives a
-    // `lo` lookup with all range checks off (forged product),
-    // and an honest μ_hi = 1 copy of the row cancels the stray −1.
-    // Both checks share the spec's default `cond` (1), so they batch into one
-    // interaction; padding rows send ARE_BYTES[0, 0]. See `MU_MAX`.
-    // -------------------------------------------------------------------------
+    // Check both multiplicities with AreBytes at weight 1. Every range lookup below uses their sum.
+    // Opposite signed weights could otherwise receive a product on ALU while disabling all of its
+    // range checks. Padding sends AreBytes[0, 0]. See `MU_MAX`.
     interactions.push(BusInteraction::sender(
         BusId::AreBytes,
         Multiplicity::One,
@@ -455,11 +449,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // IS_HALF lookups for lhs/rhs INPUT range checks (multiplicity: mu_lo + mu_hi).
-    // The bus binds only the packed 32-bit words, so without these the input
-    // half-limbs are free (non-canonical halves re-packing to the same word).
-    // -------------------------------------------------------------------------
+    // IS_HALF bounds the input limbs at `mu_lo + mu_hi`. ALU matches only their packed words, so
+    // without these checks different half-limbs could encode the same input and change its product.
     for col in [
         cols::LHS_0,
         cols::LHS_1,

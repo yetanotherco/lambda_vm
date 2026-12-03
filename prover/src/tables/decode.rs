@@ -100,26 +100,9 @@ pub type PcToRow = U64HashMap<usize>;
 pub fn generate_decode_trace(
     instructions: &U64HashMap<Instruction>,
 ) -> (TraceTable<GoldilocksField, GoldilocksExtension>, PcToRow) {
-    // ★★ ROWS GO IN PC ORDER, and the sort is the whole point of this block.
-    //
-    // The rows used to come out of `instructions.iter()`, so their order was
-    // hashbrown's: a function of the hasher, the capacity the map happened to
-    // grow to, and the insertion sequence. Every one of those is stable for a
-    // given binary, which is why nothing has ever failed — prover and verifier
-    // both reach this through `instructions_from_elf`, so they agree with each
-    // other. What they agree on is a CONSTRUCTION PROCEDURE, not the ELF.
-    //
-    // That distinction is about to start mattering. These five columns are
-    // ELF-derived and their Merkle root is on its way to being a program
-    // constant pinned in a recursion guest (W1-B). A pinned root must be a
-    // function of the ELF ALONE: sorted by pc it is, and a hashbrown version
-    // bump, a capacity change or a reserve added upstream cannot move it.
-    // Unsorted it is not, and the failure mode is the bad kind — a toolchain
-    // update silently invalidates the pin, with no ELF change, no code change
-    // and no test that fails until a verifier rejects a valid proof.
-    //
-    // pc is unique (it is the map's key), so the order is total and the sort is
-    // not merely deterministic but canonical.
+    // Sort by the unique PC key so the ELF-derived commitment depends only on the program. Hash-map
+    // iteration would let a capacity or hasher change invalidate a verifier's pinned root for the
+    // same ELF.
     let mut entries: Vec<(u64, Instruction)> = instructions
         .iter()
         .map(|(&pc, &instr)| (pc, instr))
@@ -434,33 +417,9 @@ pub fn preprocessed_columns(instructions: &U64HashMap<Instruction>) -> Vec<Vec<F
         .collect()
 }
 
-/// Computes the LDE commitment for DECODE precomputed columns.
-///
-/// This builds a Merkle tree over the LDE (Low Degree Extension) of the precomputed
-/// columns (PC_0, PC_1, PACKED_DECODE, IMM_0, IMM_1), matching exactly how the prover
-/// commits to traces.
-///
-/// Used by both prover (sanity check) and verifier (soundness check). Pure
-/// library function — no caching, no side effects. Callers manage their own
-/// caching, hardcoding, or recomputation policy as needed:
-///
-/// * **Always recompute**: call this function (or [`commitment_from_elf`])
-///   on every verify. Simple and slow.
-/// * **Cache once per process**: wrap the call in a `OnceLock` /
-///   `HashMap<elf_hash, Commitment>` at the caller site. Useful for native
-///   verifiers that check many proofs of the same ELF in one process.
-/// * **Compile-time constant**: call this function once offline (e.g. from
-///   a one-off test in the consumer crate that prints the result), then
-///   store the resulting bytes as a `const [u8; 32]` in the caller's
-///   source. Useful for the recursion guest where in-VM recomputation is
-///   too expensive.
-///
-/// ## Arguments
-/// * `instructions` - The program's instruction map (PC → Instruction)
-/// * `options` - Proof options containing blowup factor and coset offset
-///
-/// ## Returns
-/// The Merkle root commitment over the LDE of precomputed columns.
+/// Commit the LDE of the five preprocessed DECODE columns using the trace options. Canonical PC
+/// order lets the verifier reconstruct the same root from the ELF. The verifier must match that
+/// root or the prover could choose the instruction stream.
 pub fn compute_precomputed_commitment(
     instructions: &U64HashMap<Instruction>,
     options: &ProofOptions,

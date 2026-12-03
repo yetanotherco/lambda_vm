@@ -1,30 +1,12 @@
-//! Fused loads and stores: how a block checks the CPU's memory accesses
-//! ([`MemoryFormat`]), and the memory check the two fused tables share.
+//! In [`MemoryFormat::Split`], LOAD and STORE receive MemoryOp and send MEMW messages. In
+//! [`MemoryFormat::Fused`], eligible CPU accesses are checked in one row by [`super::mem_load`] or
+//! [`super::mem_store`]. The shared row carries the values that the message would have tied
+//! together. Other CPU accesses and accelerator requests keep their separate memory tables.
 //!
-//! Under [`MemoryFormat::Split`] the CPU's memory dispatch (the `MemoryOp`
-//! bus) is received by LOAD or STORE, which send a MEMW message; MEMW_A (or
-//! MEMW) receives that message and consumes and produces the accessed bytes'
-//! tokens on the Memory bus. Under [`MemoryFormat::Fused`] an access MEMW_A
-//! would take (aligned to its width, its bytes of one old timestamp, the step
-//! two 16-bit limbs on one high word) is received by MEM_LOAD
-//! ([`super::mem_load`]) or MEM_STORE ([`super::mem_store`]) instead. The row
-//! carries LOAD's (STORE's) rule and MEMW_A's byte tokens, step limbs and span
-//! check, and the MEMW message between them is gone: each equality it carried
-//! is the row's own column. LOAD, STORE and MEMW keep the CPU's other accesses;
-//! MEMW_A keeps the ECALL chips'.
-//!
-//! The memory check ([`memory_check_interactions`]) is MEMW_A's in the limbs'
-//! form ([`super::memw_aligned::bus_interactions_for`] at
-//! [`MemwAlignedOrder::Limbs`](super::memw_aligned::MemwAlignedOrder::Limbs)),
-//! with the register flag the constant 0 and one multiplicity column for the
-//! row:
-//! - `IS_HALF[base_address[0] + write2 + 3·write4 + 7·write8]` (the span);
-//! - `IS_HALF[STEP_0]`, `IS_HALF[STEP_1]` (the step `ts − old_ts` is
-//!   `1 + STEP_0 + 2^16·STEP_1`, in `1..=2^32`, on the row's own high word);
-//! - per byte `k` a consumed token `(0, address + k, old_ts, old[k])` and a
-//!   produced one `(0, address + k, ts, new[k])`, byte 0 at `μ`, byte 1 at
-//!   `write2 + write4 + write8`, bytes 2 and 3 at `write4 + write8`, bytes 4 to
-//!   7 at `write8`.
+//! [`memory_check_interactions`] uses the MEMW_A limb checks. IsHalfword bounds the last byte of
+//! the address span so it cannot cross the low halfword. Two checked step limbs make `ts - old_ts =
+//! 1 + STEP_0 + 2^16·STEP_1` positive on the shared high timestamp word. The width flags gate
+//! matching old and new byte tokens, so bytes beyond the requested width cannot affect memory.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 

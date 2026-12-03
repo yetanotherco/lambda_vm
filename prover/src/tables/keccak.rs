@@ -1,76 +1,26 @@
-//! KECCAK core chip — handles ECALL, memory I/O, and delegation to the round chip.
+//! KECCAK binds permutation syscalls to memory and KECCAK_RND. [`KECCAK_SYSCALL_NUMBER`] reads 25
+//! lanes at x10, delegates 24 rounds, and writes the resulting state. [`KECCAK256_SYSCALL_NUMBER`]
+//! absorbs a buffer in 136-byte blocks, including a final padding block, and writes the first 32
+//! output bytes to x12. The mode bits are exclusive.
 //!
-//! One row per keccak permutation. The chip serves two syscalls, selected per
-//! row by two mutually exclusive mode bits, `MU = MU_P + MU_S`:
+//! ## Sponge chain
 //!
-//! * **`MU_P` — permute** ([`KECCAK_SYSCALL_NUMBER`]). One ecall, one row: reads
-//!   the 25 lanes of the state at `x10`, sends them to the round chip on the
-//!   Keccak bus, receives the output after 24 rounds and writes it back.
-//! * **`MU_S` — Keccak-256 of a buffer** ([`KECCAK256_SYSCALL_NUMBER`]). One
-//!   ecall of `len` bytes is `⌊len / 136⌋ + 1` rows, one per absorbed block: row
-//!   `j` reads block `j` from memory, XORs the padded block into the rate of the
-//!   state the previous row's permutation ended in, and sends that to the round
-//!   chip; the last row writes the first four lanes of its own output (the
-//!   digest) to `x12`.
+//! The Ecall and Memw buses bind the first row's timestamp and x10/x11/x12 operands.
+//! [`BusId::KeccakSponge`] carries the timestamp, next block index, remaining count, pointers and
+//! prior output state into the next row. The initial state is zero.
 //!
-//! ## The sponge mode
+//! The Keccak request and reply share the key `(T, j)`. Its uniqueness binds each row to its own
+//! round sequence. Memory uses `(T, 0)` for reads and `(T+1, 0)` for digest writes, so the block
+//! index cannot move memory accesses to different times.
 //!
-//! The rows of one call are linked by the [`BusId::KeccakSponge`] bus: a row
-//! that is not the call's last sends `(T, j + 1, count − 136, src + 136,
-//! src_hi, out, output state)` and the next row receives it as `(T, j, count,
-//! src, src_hi, out, previous state)`. The previous state's rate lands in
-//! `PREV`, its capacity directly in the capacity bytes of `INPUT_STATE`. The
-//! first row receives the call on the Ecall bus instead and reads `x10`, `x11`,
-//! `x12` (input address, length, output address) through the memory argument.
+//! The FULL and PART selectors form a byte prefix. They gate memory reads and force unused MSG
+//! cells to zero. The first gap inserts 0x01 and LAST inserts 0x80 on byte 135, combining when both
+//! land there. Thus the XOR absorbs exactly the padded input.
 //!
-//! On a sponge row `TIMESTAMP_0` is the call's timestamp `T` and `TIMESTAMP_1`
-//! is the block index `j`, so the Keccak-bus key `(T, j)` is distinct for every
-//! permutation of every call (a permute row's key is `(T', 0)` at its own
-//! ecall's timestamp). Nothing but that key binds a round-chip request to its
-//! reply, so its uniqueness is what makes the reply this row's permutation.
-//! Every memory access of a sponge row uses the call's own timestamps
-//! `(T, 0)` (reads) and `(T + 1, 0)` (the digest writes), never `TIMESTAMP_1`.
-//!
-//! Which bytes of a block are input is a prefix mask `s`: `s[8k + b] =
-//! FULL[k] + PART[k][b]` for `b < 7` and `s[8k + 7] = FULL[k]`. A full lane is
-//! one 8-byte read (multiplicity `FULL[k]`), a lane the input ends inside is
-//! read a byte at a time (`PART[k][b]`). No byte past the input is read, and
-//! its `MSG` cell is forced to 0. The padded block is then a linear form of
-//! the columns, `m'[i] = MSG[i] + (s[i−1] − s[i]) + [i = 135]·0x80·LAST`
-//! (`s[−1] = 1`): the `0x01` lands right after the input and the `0x80` on
-//! byte 135 (`0x81` when the two meet).
-//!
-//! The byte count `COUNT` starts at `x11` (its high word forced 0), falls by
-//! 136 per row, and the last row's mask must hold exactly `COUNT` bytes, at
-//! most 135. In integers `len − 136·J` is in `(−2^48, 2^32)` for any chain of
-//! `J <` [`SPONGE_MAX_ROWS`] rows, far inside the field, so `COUNT = Σ s` on the
-//! last row forces `J = ⌊len/136⌋`. The same bound keeps the block index `j`
-//! from wrapping, which the keys' uniqueness and the chain's acyclicity rest on.
-//! Both proof shapes stay below it: a block proof holds at most
-//! `BLOCK_MAX_KECCAK` tables of at most `2^BLOCK_KECCAK_MAX_VARS` rows (2^29,
-//! asserted at compile time in `block_whir`), and a STARK proof one KECCAK table
-//! (`TableCounts::validate`) of at most 2^32 rows (the field's two-adicity).
-//!
-//! ## Column layout (907 columns)
-//!
-//! | Group          | Size | Description                                    |
-//! |----------------|------|------------------------------------------------|
-//! | timestamp      |    2 | DWordWL; sponge: `(T, j)`                      |
-//! | addr           |    8 | State address as DWordBL (permute)             |
-//! | input_state    |  200 | Permutation input bytes [5][5][8]              |
-//! | output_state   |  200 | Permutation output bytes [5][5][8]             |
-//! | state_ptr      |   75 | Per-lane DWordWHH addresses [25][3] (permute)  |
-//! | mu             |    1 | Real row, `MU_P + MU_S`                        |
-//! | mu_p, mu_s     |    2 | Mode bits                                      |
-//! | first, last    |    2 | First / last row of a sponge call              |
-//! | count          |    1 | Input bytes left before this row               |
-//! | src, out       |    4 | Block address and digest address, DWordWL      |
-//! | src_end        |    2 | Halves of `src_lo + 135`                       |
-//! | out_end        |    2 | Halves of `out_lo + 31`                        |
-//! | prev           |  136 | Rate of the previous permutation's output      |
-//! | msg            |  136 | Block bytes read (0 past the input)            |
-//! | full           |   17 | Lane read as one 8-byte access                 |
-//! | part           |  119 | Byte `b < 7` of a lane read as a 1-byte access |
+//! The high length word is zero. COUNT drops by 136, and the last row's mask has COUNT bytes, at
+//! most 135. Both block and STARK table height caps keep the chain below [`SPONGE_MAX_ROWS`]. This
+//! keeps the count difference in integer range and the index from wrapping. Without that bound,
+//! field wrap could change the chain length or reuse a round key.
 
 use executor::vm::instruction::execution::{
     KECCAK_SYSCALL_NUMBER, KECCAK256_RATE_BYTES, KECCAK256_SYSCALL_NUMBER,
@@ -657,14 +607,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // 6. Range-check every addr byte (4 ARE_BYTES pairs). The addr columns are
-    // reconstructed as a linear combination (addr_lo = b0 + 256*b1 + 65536*b2 +
-    // 2^24*b3, etc.) for the MEMW lookup and the no-overflow / alignment
-    // constraints. Without an explicit byte range check on each cell, an
-    // attacker can keep the field-element value of that linear combination
-    // correct while encoding arbitrary non-byte values in the individual cells
-    // (e.g. addr[0]=0, addr[1]=V_lo * 256^{-1} mod p), bypassing the alignment
-    // check. Spec emits 8 IS_BYTE templates; we merge `(addr[2i], addr[2i+1])`.
+    // Check every address byte with AreBytes. Memw and the carry constraints see packed words, so
+    // the same packed address could otherwise have different limbs that bypass the low-byte
+    // alignment check.
     for i in 0..4 {
         interactions.push(BusInteraction::sender(
             BusId::AreBytes,
@@ -1070,11 +1015,9 @@ pub fn sponge_bus_interactions() -> Vec<BusInteraction> {
         ));
     }
 
-    // The link to the next row: (T, j + 1, COUNT − 136, SRC_END + 1, SRC_HI,
-    // OUT_LO, OUT_HI, OUTPUT_STATE). The next block's address is `SRC_END + 1`,
-    // which is `SRC_LO + 136` only through the equation on `SRC_END` (idx
-    // `AddressHalves`): without it a block could be read from anywhere
-    // (`keccak256_tests::the_block_end_defines_the_next_block_address`).
+    // KeccakSponge carries `SRC_END + 1` as the next address. The AddressHalves equation binds it
+    // to `SRC_LO + 136`. Without that equation, the next block could read from an unrelated address
+    // and still balance memory.
     {
         let mut v = Vec::with_capacity(7 + 200);
         v.push(direct(cols::TIMESTAMP_0));
@@ -1192,38 +1135,14 @@ pub fn sponge_bus_interactions() -> Vec<BusInteraction> {
 // Single-source constraint set (ConstraintBuilder front-end)
 // =========================================================================
 
-/// The KECCAK core table's transition constraints as a single [`ConstraintSet`].
+/// KECCAK constraints in [`ConstraintSet`] order. Permute uses 25 gated ADD pairs and a final carry
+/// pin, preventing wrapped lane addresses. The mode and boundary bits restrict sponge sends to
+/// sponge rows.
 ///
-/// Permute mode (as before the sponge mode, now gated on `MU_P`):
-/// - idx 0-49: for `lane_idx ∈ 0..25`, the `ADD` carry pair (gated on `MU_P`)
-///   enforcing `state_ptr[lane] = addr + 8·lane_idx` (`addr` DWordBL,
-///   `state_ptr` DWordWHH);
-/// - idx 50:   `MU_P · carry_1 = 0` (top-lane no-overflow), where `carry_1` is
-///   the high carry of `addr + 192 = state_ptr[24]`;
-/// - idx 51:   `μ · (1 − μ) = 0` (MuIsBit).
-///
-/// Modes (idx 52-57): `MU_P`, `MU_S`, `FIRST`, `LAST` bits; `μ = MU_P + MU_S`
-/// (with idx 51 a row is in at most one mode); `FIRST` and `LAST` only on
-/// sponge rows. Every multiplicity of the permute mode is `MU_P` and every one
-/// of the sponge mode is `FIRST`, `LAST`, `MU_S` (or a difference of these with
-/// `MU_S`) or a mask bit that idx 58+ forces to 0 off a sponge row, so a row
-/// sends nothing of the mode it is not in.
-///
-/// Sponge mode, from idx 58 (see [`SPONGE_CONSTRAINTS`] for the count):
-/// - `FULL_k`, `PART_{k,b}` bits; `FULL_k · PART_{k,b} = 0` (each `s_i` a bit);
-/// - prefix: `(1 − s_i) · s_{i+1} = 0`;
-/// - no read off a sponge row: `(1 − MU_S) · s_0 = 0`;
-/// - a row that is not last reads a whole block: `(MU_S − LAST)(1 − FULL_16) = 0`;
-/// - the last block holds at most 135 input bytes: `LAST · FULL_16 = 0`;
-/// - the last block holds exactly `COUNT` bytes: `LAST · (COUNT − Σ s_i) = 0`;
-/// - bytes past the input are 0: `(1 − s_i) · MSG_i = 0`;
-/// - the first row starts from the zero state at block 0:
-///   `FIRST · TIMESTAMP_1 = 0`, `FIRST · PREV_i = 0`, `FIRST · INPUT_i = 0` on
-///   the 64 capacity bytes;
-/// - `MU_S · (SRC_LO + 135 − SRC_END_0 − 2^16 SRC_END_1) = 0`, which both
-///   bounds the block below 2^32 and, through the link's `SRC_END + 1`, places
-///   the next block right after this one;
-///   `LAST · (OUT_LO + 31 − OUT_END_0 − 2^16 OUT_END_1) = 0`.
+/// The sponge mask is a prefix, full on interior rows and at most 135 bytes on LAST. Its size pins
+/// the terminal count and its complement pins unused message bytes to zero. FIRST fixes the block
+/// index and state to zero. IS_HALF bounds the input and output end limbs, so their address
+/// equations prove both the low-word span and the next block's exact address.
 #[derive(Clone, Copy)]
 pub struct KeccakConstraints;
 

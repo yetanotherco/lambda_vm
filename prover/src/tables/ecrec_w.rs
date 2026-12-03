@@ -1,34 +1,12 @@
-//! ECREC_W: the ECREC chip ([`super::ecrec`], one ECDSA public-key recovery a
-//! row) under [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words),
-//! where RAM is checked by aligned 8-byte words ([`super::word_memory`]).
+//! ECREC_W uses ECREC's recovery constraints with
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It reads the signature at x11
+//! at `T`, the hash at x12 at `T+1`, and writes the key and status at x10 at `T+2` through
+//! [`BusId::MemWordMsg`]. AreBytes fixes the byte decomposition of each read and makes each written
+//! word canonical. A constraint binds the status column to the recovery flags.
 //!
-//! ECREC reads the signature `r ‖ s` as eight doublewords at `x11 + 8i` (at
-//! `T`), the hash `z` as four at `x12 + 8i` (`T + 1`), and writes the key and
-//! the status as nine at `x10 + 8i` (`T + 2`). ECREC_W is ECREC with each of
-//! those 21 memory messages a word message on [`BusId::MemWordMsg`] (a read an
-//! access with old = new, a write a write), MEMW_W taking them, and with:
-//! - every byte it reads or writes as a word checked in the row (`r`, `s`,
-//!   `z`, the key's `x` and `y`: 80 `ARE_BYTES` pairs at `MU`), so each word is
-//!   the bytes' one decomposition and the words it writes are canonical;
-//! - the status a column, `STATUS = MU − OK + NQR + 2·INF` (0 a key, 1 a
-//!   bail, 2 no key), so the status word's low half is one column a constraint
-//!   fixes.
-//!
-//! Every other interaction and constraint is ECREC's, unchanged.
-//!
-//! ## Alignment
-//!
-//! The three pointers are 8-aligned: the executor refuses a call that is not
-//! (a completeness rule, the guest's wrapper takes the software path on
-//! one). Soundness does not rest on it: a word message's key is the pointer
-//! plus `8i`, and only PAGE_W mints tokens, at aligned keys, so a call at an
-//! unaligned pointer consumes tokens nothing produced and its block does not
-//! verify.
-//!
-//! Under the split and fused formats the rule is the executor's alone: their
-//! ECREC takes an unaligned call (and proves the right key for it), so a
-//! prover that skips the executor proves one there. The acceptance sets
-//! differ; no result is wrong.
+//! PAGE_W mints only aligned word keys, so unaligned pointers cannot balance. The executor also
+//! requires alignment. Split and fused ECREC can prove the correct key at an unaligned pointer
+//! using byte tokens.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};

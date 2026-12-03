@@ -1,20 +1,7 @@
-//! SHA256ROUND, following `spec/src/sha256round.toml`: Ch and Maj come from
-//! `BYTE_ALU` lookups over byte-split state words, not from per-bit gates.
-//!
-//! The state splits asymmetrically on purpose, as the spec has it: `b`, `c`,
-//! `f`, `g` are WordBL because they feed byte lookups, while `d` and `h` stay
-//! single field elements because they only ever appear in an addition. `ch`,
-//! `maj`, `temp1` and `temp2` are the spec's *virtual* variables — they are
-//! expressions over those columns, never stored.
-//!
-//! `a` and `e` are held as 32 bits instead, so Σ0 and Σ1 are expressions rather
-//! than ROTXOR requests: a rotation is an index permutation of the bits, and a
-//! three-way XOR of bits is degree 3 with no columns and no lookups. Their
-//! bytes are still available to `BYTE_ALU` as linear combinations of eight bits,
-//! so no byte column is needed for them either. With the schedule chip doing the
-//! same for σ0/σ1, the ROTXOR chip has no callers left and has been removed —
-//! which is how OpenVM, ZisK and RISC0 arithmetize SHA-256. See
-//! SHA256_OPT_ZKVM_SURVEY.md.
+//! SHA256ROUND evaluates Ch and Maj through ByteAlu lookups. `b`, `c`, `f` and `g` supply split
+//! bytes, while `d` and `h` are used as packed addends. The bit columns for `a` and `e` supply
+//! Σ0 and Σ1 by index permutation and degree-three XOR, and their byte sums supply the lookup
+//! inputs. Ch, Maj and the temporary sums are expressions.
 use super::{
     sha256_common::*,
     types::{BusId, GoldilocksExtension as E, GoldilocksField as F, alu_op},

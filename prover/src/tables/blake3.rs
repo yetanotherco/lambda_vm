@@ -1,112 +1,42 @@
-//! BLAKE3 6-round compression accelerator chip (syscall variant).
+//! Six-round BLAKE3 accelerator. Each compression unrolls all six rounds, with the message
+//! permutation wired from the original 16 words. The security assumption is for this internal
+//! six-round variant.
 //!
-//! One row per compression call, fully unrolled (Layout B of
-//! `thoughts/blake3/blake3-chip/DESIGN.md`): all 6 rounds × 8 G-functions are
-//! laid out in SSA form across the row, so the message schedule is a
-//! compile-time permutation of the 16 committed message words and there is no
-//! state/message handoff between rows.
+//! ## Syscall binding
 //!
-//! I/O follows the KECCAK core idiom (`keccak.rs`): an `Ecall` receiver binds
-//! (timestamp, syscall#), a `Memw` register read binds the x10 state pointer,
-//! and per-dword `Memw` ops read the 112 input bytes / write the 64 output
-//! bytes. The 176-byte state region layout is documented on
-//! [`executor::vm::instruction::execution::BLAKE3_SYSCALL_NUMBER`].
+//! The Ecall bus binds the mode and timestamp. Memw binds x10 and carries input and output dwords.
+//! See [`executor::vm::instruction::execution::BLAKE3_SYSCALL_NUMBER`] for the 176-byte
+//! single-compression layout.
 //!
-//! ## Two modes, one table
+//! Single compression uses `MU_S` for one row. Chained absorb uses `MU_A` for one row per block
+//! plus an END row that writes `cv_out`. The flags are exclusive, with `MU = MU_S + MU_A`, and
+//! FIRST and END require absorb mode. FIRST cannot also be END, matching the ABI's nonempty input
+//! rule.
 //!
-//! The table serves two syscalls, selected per row by a pair of mutually
-//! exclusive multiplicity columns with `MU = MU_S + MU_A`:
+//! [`BusId::Blake3Absorb`] carries the syscall timestamp, pointers, countdown and chaining value. A
+//! row cannot splice calls or substitute a message block. A Zero lookup sets END exactly when the
+//! countdown reaches zero. IsB20 bounds the first decrement to enforce the ABI's 1–1024 block
+//! limit. The first message pointer is 8-aligned and the address advances cannot wrap before the
+//! last block. Without these checks the circuit admits calls the executor rejects.
 //!
-//! * **`MU_S` — single compression** ([`BLAKE3_SYSCALL_NUMBER`]). One ecall,
-//!   one row, the 176-byte state region described above. Unchanged.
-//! * **`MU_A` — chained absorb**
-//!   ([`executor::vm::instruction::execution::BLAKE3_ABSORB_SYSCALL_NUMBER`]).
-//!   One ecall folds `num_blocks` consecutive 64-byte blocks into a chaining
-//!   value, and occupies `num_blocks + 1` rows: one compression per block, then
-//!   an END row that does no work and writes `cv_out`. The rows are linked by
-//!   the self-referencing [`BusId::Blake3Absorb`] bus, COMMIT's idiom
-//!   (`commit.rs`) with the countdown carried in a single field element.
+//! A single cycle can generate 1,025 rows, so cycle counts alone do not bound the trace. See
+//! `crypto::hash::blake3::chain::bulk_absorb_blocks` for the caller contract.
 //!
-//! Every row of one absorb group carries that ecall's timestamp, so the group
-//! is identified on the bus by `(timestamp, …)`. `END` is never free: it is the
-//! output of a `Zero[REMAINING]` lookup, so a prover cannot end a group early
-//! (the lookup rejects) or late (`REMAINING = 0 ⇒ END = 1 ⇒ no send`, and a
-//! send with no receiver unbalances the bus).
+//! ## Compression constraints
 //!
-//! The absorb mode's soundness ledger, beyond the compression core's:
+//! [`run_flow`] shares the dataflow between [`WireFlow`] (constraints and bus sends) and
+//! [`ValueFlow`] (witness and BITWISE counts). Keep both consumers on this flow to preserve lookup
+//! order.
 //!
-//! 11. `MU_S · MU_A = 0` and `MU − MU_S − MU_A = 0`, both `IS_BIT` — a row is in
-//!     exactly one mode, and neither mode's interactions fire in the other.
-//! 12. `(FIRST + END)·(1 − MU_A) = 0` locks both boundary flags to absorb rows,
-//!     so a `μ = 0` padding row cannot mint a group boundary; `FIRST · END = 0`
-//!     forbids the zero-block group the executor also rejects.
-//! 13. The chain bus tuple leads with `TIMESTAMP_0, TIMESTAMP_1` and carries the
-//!     control address and message base as well as the chaining value, so a row
-//!     cannot receive one group's state and send another's (DESIGN.md §1.1), nor
-//!     read a block of its own choosing.
-//! 14. The END row's mixing core is gated OFF (`MU − END`), so its `h` bytes are
-//!     range-checked by an explicit `AreBytes` instead — without it the `cv_out`
-//!     write could place non-canonical "bytes" in memory.
-//! 15. The block cap is enforced in-circuit (`IsB20[REM_DECR · 2^10]` on the
-//!     FIRST row), not inherited from the executor, so the chip accepts exactly
-//!     the `1..=1024` the VM semantics accept.
-//! 16. The ABI's address conditions are checked here too, not only by the
-//!     executor: x11 is 8-aligned (`FIRST·(M_BASE[0] − 8·Q) = 0`, with `Q` a
-//!     halfword) and the message region does not wrap the address space except
-//!     on its last block (`MU_C − NEXT_IS_END` gating the successor's carry).
-//!     Without them the chip accepted absorbs the executor rejects.
-//!
-//! ## ⚠ Row budget: one cycle, up to 1,025 rows
-//!
-//! This is the only accelerator whose row count is not a function of cycles: one
-//! absorb ecall is one CPU cycle and up to 1,025 rows plus ~8,196 MEMW ops,
-//! where keccak is one cycle to one row. A capped-absorb loop therefore inflates
-//! an epoch's BLAKE3 rows ~170× over what the cycle-keyed splitter expects.
-//!
-//! No per-epoch budget enforces this, which is safe only because of WHO calls
-//! the ecall. The trust boundary, and the condition under which a hard budget
-//! becomes required, are written at `crypto::hash::blake3::chain::bulk_absorb_blocks`
-//! — the gate every guest absorb goes through, and so the place the next person
-//! adding a call site will actually read.
-//!
-//! ## The single-dataflow rule
-//!
-//! The compression dataflow is written ONCE, in [`run_flow`], and interpreted
-//! twice: [`WireFlow`] (columns — drives the constraints and bus senders) and
-//! [`ValueFlow`] (u32 witness — drives trace filling and the BITWISE
-//! multiplicity collection in `trace_builder.rs`). The two cannot diverge on
-//! wiring, only on interpretation, which the e2e bus-balance gate checks.
-//!
-//! ## Soundness ledger (DESIGN.md §7, adapted to the syscall variant)
-//!
-//! 1. Every eval constraint is μ-gated; padding rows are all-zero (except the
-//!    keccak-style PTR pad) with μ=0.
-//! 2. 3-op adds use TWO summed committed carry bits + the explicit sum
-//!    identity (a ternary carry would be degree 4 after gating).
-//! 3. 2-op adds use the `emit_add_pair`-style expression carry (no committed
-//!    cell) with μ-gated booleanity; the output's bytes are range-checked by
-//!    the downstream XOR lookup that consumes them.
-//! 4. Every add/shift output feeds a downstream `ByteAlu` XOR — that lookup is
-//!    its only byte range check. The last-round outputs are consumed by the
-//!    feed-forward XORs, closing the chain.
-//! 5. The message words `m` are never XORed, so their 64 bytes get explicit
-//!    `AreBytes` sends. Same for the 64 `OLD_OUT` bytes (the previous memory
-//!    content of the out region, which appear only on the Memw bus) and the 8
-//!    address bytes (aliasing — see keccak.rs's addr comment).
-//! 6. rotr16/rotr8 are free byte relabels `[b2,b3,b0,b1]` / `[b1,b2,b3,b0]`.
-//! 7. rotr12/rotr7 are inline μ-gated shift identities with `AreBytes` on all
-//!    four shift halfwords (`SLL_lo/SLLC_lo/SLL_hi/SLLC_hi`); soundness needs
-//!    the tight bound on the `SLL` pair (2^16 invertible mod p — the audited
-//!    Euclidean-division argument).
-//! 8. The message schedule is `permute^r` wired from the ORIGINAL M columns.
-//! 9. All identities stay < 2^35 ≪ p (non-overflow side conditions), given
-//!    byte-range operands and boolean carries.
-//! 10. (Internal-bus binding — N/A here: the syscall variant has no `Blake3`
-//!     bus; a row's inputs and outputs are tied by being the same row.)
-//!
-//! ⚠ This chip implements the **6-round internal variant** — NOT standard
-//! 7-round BLAKE3. Its collision resistance is a named assumption
-//! (DESIGN.md "If this is picked up again").
+//! - Three-operand adds sum two committed carry bits. A ternary carry would raise the gated degree
+//!   to four. Two-operand adds use inline boolean carries. Bounded operands and carries keep the
+//!   integer identities below the field modulus.
+//! - Downstream ByteAlu XOR lookups bound add and shift outputs, including the feed-forward.
+//!   Message, OLD_OUT and address bytes need explicit AreBytes sends because no XOR consumes them.
+//!   The END row also needs AreBytes on `h` because its mixing core is off.
+//! - Rotations by 8 or 16 permute bytes. Rotations by 7 or 12 use shift identities and AreBytes to
+//!   bound the shifted halfwords and their remainders. Preserve those bounds so the field equality
+//!   gives integer division.
 
 use executor::vm::instruction::execution::{
     BLAKE3_ABSORB_SYSCALL_NUMBER, BLAKE3_IV, BLAKE3_MSG_PERMUTATION, BLAKE3_ROUNDS,
@@ -1191,13 +1121,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         };
     let eight_from = |base: usize| -> [usize; 8] { core::array::from_fn(|b| base + b) };
 
-    // 3. MEMW per state dword. Input dwords are pure reads (old = value = input
-    // bytes); output dwords write OUT over OLD_OUT.
-    //
-    // Dwords 0..4 are the chaining value. In absorb mode the SAME interaction
-    // reads `cv_in` into the same `h` columns from the same `PTR[0..4]`
-    // addresses — the control region's layout was chosen so it could. Only the
-    // group's FIRST row reads it; later rows take `h` off the chain bus.
+    // Read input dwords and write OUT over OLD_OUT through MEMW. Absorb FIRST uses the same address
+    // and `h` columns for `cv_in`. Later rows get `h` from the chain.
     for k in 0..STATE_DWORDS {
         // (old bytes, value bytes) column bases for this dword.
         let (old_base, val_base): ([usize; 8], [usize; 8]) = if k < IN_DWORDS {
@@ -1269,12 +1194,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         }
     }
 
-    // 6b. ★ `h` AreBytes on the END row ONLY — the one row whose mixing core is
-    // gated off, and therefore the one row where `h`'s bytes are not already
-    // range-checked as XOR operands (soundness ledger 14). Without it a prover
-    // could satisfy the chain receive with non-canonical bytes summing to the
-    // right word and have the `cv_out` write place a "byte" ≥ 256 in memory,
-    // which a later read would faithfully return.
+    // END bypasses the mixing core, so keep AreBytes on its `h` columns. The chain binds the packed
+    // words only. Without this check, non-byte decompositions could reach the `cv_out` writes.
     for p in 0..16 {
         interactions.push(BusInteraction::sender(
             BusId::AreBytes,
@@ -1369,15 +1290,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // 10b. Register reads x11/x12/x13 on the FIRST row (x10 is shared with the
-    // single mode above). Register accesses put [lo32, hi32] in the first two
-    // value slots and zero in the rest.
-    //
-    // The `hi32 = 0` constants are load-bearing, not padding:
-    //   * x12 pins `num_blocks` to the single field element `REMAINING`, so a
-    //     count above 2^32 cannot be smuggled in through the high half;
-    //   * x13 pins `first_flags < 2^32`, which is what makes it fit the chip's
-    //     one-word flags column — the same bound the executor rejects above.
+    // FIRST reads x11/x12/x13, with x10 bound by the shared read. Zero high limbs on x12 and x13
+    // keep the count and flags in the chip's one-word columns. Omitting them would admit larger
+    // inputs than the executor accepts.
     {
         let reg_read = |base_addr: u64, lo: BusValue, hi: BusValue| -> Vec<BusValue> {
             let mut values = Vec::with_capacity(24);
@@ -1456,32 +1371,14 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ));
     }
 
-    // 10e. ★ The chain. Both endpoints come from ONE builder, so the send and
-    // the receive cannot drift apart — the failure DESIGN.md §1.1 describes is
-    // exactly a drift between them. The tuple leads with the timestamp (which
-    // identifies the group) and carries the control address and message base as
-    // well as the chaining value: without `M_BASE` a prover could point any row
-    // at a block of its choosing and still balance MEMW, because reading some
-    // other address is a legitimate read.
+    // The chain's shared tuple builder binds both endpoints to the same timestamp, control pointer,
+    // message base and chaining value. Without the message base, the next row could read an
+    // unrelated block and still balance Memw.
     //
-    // `ADDR` rides for a different reason. The END row needs the control address
-    // to write `cv_out`, and it cannot get it from a second x10 read, because no
-    // address may be touched twice at one timestamp. That claim rests on MEMW's
-    // token argument, and the short form of it ("LT(T, T) → 1 is unsatisfiable")
-    // is under-argued — a second access at T could consume an OLDER token rather
-    // than the one the first access produced. The argument that does hold:
-    //
-    //   Per address, MEMW's genesis and finalization tokens have cardinality
-    //   one, so the accesses to that address form a PERFECT MATCHING between
-    //   produced and consumed tokens — a disjoint union of paths and cycles.
-    //   Every edge carries `old_ts < ts` strictly, so no cycle can close, and
-    //   the union is a single strictly increasing path. Timestamps along that
-    //   path are therefore pairwise distinct, for ANY pair of accesses and not
-    //   merely adjacent ones. Two accesses at one timestamp cannot both sit on
-    //   it, so the trace has no such pair.
-    //
-    // That is also what makes the ABI's control/message disjointness enforceable
-    // without a chip constraint — see the note on the region overlap check.
+    // Carry the control pointer to END. A second x10 read at the same timestamp cannot balance:
+    // each address has one initial and one final token, and strictly increasing Memw edges exclude
+    // cycles. All accesses at that address belong to one path with distinct timestamps. This also
+    // enforces control/message disjointness where their accesses would share a timestamp.
     let chain_values = |remaining_col: usize, m_base_col: usize, cv_base: usize| -> Vec<BusValue> {
         let mut values = Vec::with_capacity(15);
         values.push(direct(cols::TIMESTAMP_0));
@@ -1531,35 +1428,18 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         }])],
     ));
 
-    // 10g-bis. ★ `NEXT_IS_END = (REM_DECR == 0)` — "this is the group's LAST
-    // compressing row". It exists to let exactly that row's `M_BASE + 64` leave
-    // the address space (a message may legally end at the top of memory) while
-    // every earlier row's may not; see the constraint that gates on it.
-    //
-    // The same send also bounds `REM_DECR < 2^20` directly on compressing rows,
-    // which is what makes the block cap's `IsB20[REM_DECR · 2^10]` above safe
-    // from field wraparound at its own site rather than only via `REMAINING`.
+    // The Zero lookup marks the last compression via `NEXT_IS_END`, the only row allowed to wrap
+    // `M_BASE + 64`. It also bounds `REM_DECR < 2^20`, so the block cap's scaled IsB20 argument
+    // cannot wrap in the field.
     interactions.push(BusInteraction::sender(
         BusId::Zero,
         Multiplicity::Column(cols::MU_C),
         vec![direct(cols::REM_DECR), direct(cols::NEXT_IS_END)],
     ));
 
-    // 10g-ter. ★ x11 is 8-aligned: `M_BASE[0] = 8·Q` with `Q` a halfword.
-    //
-    // The bound on `Q` has to come from a lookup whose ARGUMENT is `Q` itself.
-    // Scaling it the way the block cap scales `REM_DECR` — `IsB20[Q · 2^7]` —
-    // does NOT work here and is worth writing down, because it looks identical:
-    // with `Q` otherwise unconstrained a prover sets `Q = M_BASE[0] · 8⁻¹ mod p`,
-    // and then `Q · 2^7 = M_BASE[0] · 16`, which is under 2^20 for ANY halfword
-    // `M_BASE[0]` — aligned or not. The scaled form is vacuous. The block cap
-    // survives the same attack only because `REMAINING`'s domain bound arrives
-    // first from a different lookup.
-    //
-    // `IsHalfword[Q]` closes it: `Q < 2^16` as an INTEGER, so `8Q < 2^19 < p` is
-    // computed without reduction, and `8Q = M_BASE[0] < 2^16` then forces
-    // `Q < 2^13` and `8 | M_BASE[0]`. Since `8 | 65536`, a multiple of 8 in the
-    // low halfword is exactly an 8-aligned address.
+    // FIRST enforces `M_BASE[0] = 8·Q`. Keep IsHalfword on `Q` itself to make the equality prove
+    // integer alignment. A check on `Q·2^7` would accept every halfword since that product just
+    // equals `16·M_BASE[0]` even for an unaligned pointer.
     interactions.push(BusInteraction::sender(
         BusId::IsHalfword,
         Multiplicity::Column(cols::FIRST),
@@ -1931,17 +1811,9 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for Blake3Constraints {
             idx += 1;
         }
 
-        // ★ The interior schedule, constrained rather than assumed: every
-        // absorbed block runs at `t = 0` with `block_len = 64`, and only the
-        // FIRST block carries flags. These four columns are the compression
-        // inputs an absorb row does NOT read from memory, so nothing else pins
-        // them — a prover free to choose them could absorb the caller's blocks
-        // under a framing that produces a different digest and still balance
-        // every bus.
-        //
-        // Their bytes are range-checked as XOR operands by the mixing core,
-        // which is live on exactly the rows these gate, so a zero word
-        // expression means four zero bytes.
+        // Fix the absorb framing to `t = 0`, length 64, and zero flags after FIRST. No memory read
+        // binds these inputs on interior rows, so a prover could change the digest and still
+        // balance the buses. The mixing core's XOR lookups bound their bytes.
         for (word, want) in [(24usize, 0u64), (25, 0), (26, 64)] {
             let c = b.main(0, cols::MU_C);
             let expr = word_expr(b, &WordRef::Cols(word_cols(cols::in_word(word, 0))));
@@ -1984,16 +1856,9 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for Blake3Constraints {
             idx += 1;
         }
 
-        // ★ The message region does not wrap the address space — except that its
-        // LAST block may end exactly at the top of it.
-        //
-        // `M_BASE_INCR = M_BASE + 64` is the next block's address, so forbidding
-        // its carry on every compressing row would reject a message ending at
-        // 2^64, which the ABI accepts. Forbidding it on NONE of them (the
-        // previous state of this chip) let a group of N blocks wrap and fold
-        // blocks read from the bottom of memory, which the executor rejects.
-        // Gating on `MU_C − NEXT_IS_END` is the exact distinction: every
-        // compressing row but the last.
+        // Gate the successor carry on `MU_C - NEXT_IS_END`. Before the last block it would wrap a
+        // real read to low memory. On the last block it may equal `2^64` because END never reads
+        // the successor pointer.
         {
             let c65536 = b.const_base(65536);
             let base_lo = b.main(0, cols::M_BASE) + b.main(0, cols::M_BASE + 1) * c65536.clone();
@@ -2079,24 +1944,9 @@ mod tests {
     }
 }
 
-/// ★ The executor's compression and `crypto`'s shared primitive are the same
-/// function.
-///
-/// #903 landed a second host transcription of the BLAKE3 compression:
-/// `executor::vm::instruction::execution::blake3_compress_6round`, with its own
-/// `blake3_g`, its own `BLAKE3_IV` and its own `BLAKE3_ROUNDS = 6`. `crypto`'s
-/// `blake3_compress_rounds` is the one P-a Stage 1 hoisted precisely so there
-/// would be a single definition — the same treatment the CUDA reference got.
-///
-/// Two independently written encodings of one function is what PA-PLAN §1.4
-/// forbids ("do not prove that two … coincide; make them one function"), and
-/// merging #903 reintroduced it. Until they are unified, this is the gate: the
-/// executor is what the guest's syscall actually runs, so a divergence here is
-/// a guest that hashes differently from the host prover — R5's invisible
-/// failure, which surfaces only as in-guest proof rejection.
-///
-/// Checked over the message schedule's structural edge cases plus a pseudo-random
-/// sweep, at every `(t, block_len, flags)` shape the chain framing produces.
+/// Compare the executor's six-round compression against the shared crypto primitive across the
+/// chain's counter, length and flag shapes. A mismatch changes the guest hash and can cause
+/// in-guest verification to fail.
 #[cfg(test)]
 mod executor_primitive_parity {
     use crypto::hash::blake3::{BLAKE3_SIX_ROUNDS, blake3_compress_rounds};
@@ -2153,23 +2003,9 @@ mod executor_primitive_parity {
     }
 }
 
-/// ★ The state the guest hands the accelerator is the layout the executor
-/// reads back.
-///
-/// `Blake3Chain`'s riscv64 arm marshals a compression into
-/// `crypto::hash::blake3::chain::pack_syscall_state`'s 22 dwords and reads the
-/// result out of `unpack_syscall_out`. That marshaling is the last unchecked
-/// link between the host prover's hash and the guest's: `executor_primitive_parity`
-/// above gates the *compression*, and `crypto` gates the chain framing, but a
-/// transposed dword or a swapped counter half would leave both of those green
-/// and still make the guest hash differently — R5's invisible failure, visible
-/// only as in-guest proof rejection.
-///
-/// It needs no guest to check. The executor's syscall handler is ordinary host
-/// code driven by a real `EcallEbreak`, so this lays the packed dwords into a VM
-/// `Memory` exactly as the guest's `&mut [u64; 22]` presents them, runs the
-/// instruction, and unpacks the result — closing the loop through the same two
-/// functions the guest calls.
+/// Run the guest's packed 22-dword state through the executor and unpack its output. A layout or
+/// counter-half mismatch can change the hash even if the compression functions agree on correctly
+/// decoded inputs.
 #[cfg(test)]
 mod executor_syscall_packing {
     use crypto::hash::blake3::chain::{SYSCALL_OUT_DWORD, pack_syscall_state, unpack_syscall_out};
@@ -2277,26 +2113,9 @@ mod executor_syscall_packing {
     }
 }
 
-/// ★ The absorb ecall folds blocks the way `Blake3Chain` folds them.
-///
-/// The absorb syscall exists so a long message costs one ecall instead of one
-/// per 64 bytes, and paying for that means the executor applies a flag and
-/// `block_len` schedule of its own: `t = 0` and `block_len = 64` on every block,
-/// the caller's `first_flags` on block 0 and nothing after it
-/// ([`executor::vm::instruction::execution::blake3_absorb_chain_6round`]).
-/// `executor` cannot call `crypto`, so that schedule is a SECOND statement of
-/// the framing `Blake3Chain` owns — precisely the thing PA-PLAN §1.4 forbids
-/// leaving unchecked, and precisely the thing that fails invisibly: a guest that
-/// absorbs under the wrong flags produces a perfectly valid proof of a digest
-/// nobody else computes.
-///
-/// This is the gate. It drives real `EcallEbreak` instructions through the
-/// executor exactly as the guest's `bulk_absorb` arm does, finishes the hash
-/// with `Blake3Chain` itself, and compares against `blake3_chain_rounds` — over
-/// every length from the empty message past two blocks, plus the boundaries
-/// that discriminate the schedule. Nothing here restates the framing: the run's
-/// first flag word comes from [`block_flags`], and resuming after the run goes
-/// through `Blake3Chain::resume_with_rounds`, the same call the guest makes.
+/// Drive the executor's absorb syscall and resume with `Blake3Chain`, checking the output against
+/// the shared chain primitive. Incorrect flags, block lengths or counters could prove a valid
+/// execution with a different digest.
 #[cfg(test)]
 mod executor_absorb_parity {
     use crypto::hash::blake3::chain::{
@@ -2401,9 +2220,8 @@ mod executor_absorb_parity {
         chain.finalize_digest()
     }
 
-    /// ★ Exhaustive over every length through two blocks and past, plus the
-    /// lengths PA-PLAN §1.7.4 singles out. Anything the executor gets wrong
-    /// about the interior schedule moves a digest here.
+    /// Check the complete bulk-absorb path at lengths that cross framing boundaries so the same
+    /// message produces the same digest in the executor and the software chain.
     #[test]
     fn the_absorb_ecall_is_the_chain() {
         let lengths = (0..=300usize).chain([511, 512, 513, 1023, 1024, 1025, 1088, 4096]);
@@ -2432,21 +2250,9 @@ mod executor_absorb_parity {
         assert_ne!(cv, BLAKE3_IV, "the absorb must fold the block in");
     }
 
-    /// ★ A message past the block cap takes SEVERAL absorb ecalls, and the
-    /// second one is where the flag schedule can go wrong.
-    ///
-    /// Every other case here fits in one ecall, so `first_flags` is always
-    /// `CHUNK_START` and the "0 on every later block" half of the schedule is
-    /// exercised only *within* a run. Past `ABSORB_MAX_BLOCKS` the guest calls
-    /// again with `started` already true, and the second run's first block must
-    /// carry NO flags — a run that re-sent `CHUNK_START`, or an executor that
-    /// applied it because it is block 0 of *its* run, would produce a valid
-    /// proof of the wrong digest and nothing else here would notice.
-    ///
-    /// `(ABSORB_MAX_BLOCKS + 2) * 64` forces exactly two ecalls. Not the
-    /// *smallest* message that does — that is `ABSORB_MAX_BLOCKS * 64 + 1`,
-    /// one byte past a full cap's worth — but it leaves the second run a clean
-    /// whole block, which is the shape worth pinning.
+    /// Force two absorb syscalls with a complete block in the second. Its first block must have
+    /// zero flags because the chain has already started. A fresh CHUNK_START on every syscall would
+    /// change the digest.
     #[test]
     fn a_message_past_the_block_cap_takes_several_ecalls() {
         use crypto::hash::blake3::chain::ABSORB_MAX_BLOCKS;
@@ -2465,19 +2271,8 @@ mod executor_absorb_parity {
         );
     }
 
-    /// ★ The two crates' copies of the absorb ABI's shape are the same numbers.
-    ///
-    /// `crypto` states the control-region layout and the block cap for the guest
-    /// (`ABSORB_*`), and `executor` states them again for the handler
-    /// (`BLAKE3_ABSORB_*`), because neither crate can see the other's. Nothing
-    /// above catches drift: the parity test drives well-formed absorbs, so a
-    /// guest whose cap exceeded the executor's would fault only on the long
-    /// messages no test reaches. `prover` sees both crates, so this is where
-    /// they can be pinned.
-    ///
-    /// The guest's own control array is already pinned to the syscall wrapper's
-    /// by the type system (`[u64; N]` on both sides) when the guest compiles;
-    /// this covers the half no type can see.
+    /// Keep the guest and executor absorb-layout constants and block caps equal. A mismatched cap
+    /// could pass short parity cases yet fault for longer inputs.
     #[test]
     fn the_two_crates_agree_on_the_absorb_abi() {
         use crypto::hash::blake3::chain::{ABSORB_CTRL_DWORDS, ABSORB_MAX_BLOCKS};

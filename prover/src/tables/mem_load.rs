@@ -1,33 +1,9 @@
-//! MEM_LOAD: a CPU load checked in one row with its memory tokens, under
-//! [`MemoryFormat::Fused`](super::fused_memory::MemoryFormat::Fused).
-//!
-//! The row receives the CPU's dispatch exactly as LOAD does
-//! ([`super::load::bus_interactions`]), so a dispatch is received by a LOAD row
-//! or a MEM_LOAD row, never both, and holds MEMW_A's memory check in the
-//! limbs' form ([`super::fused_memory::memory_check_interactions`]). A read
-//! leaves the bytes as they are, so the consumed and the produced tokens carry
-//! the same bytes, the result's: below the width `RES[k]` is the byte read,
-//! and a byte past the width has no token.
-//!
-//! ## Columns (21)
-//!
-//! `BASE_ADDRESS[3]` (`DWordWHH`: half, half, word, as MEMW_A), `TIMESTAMP_0`,
-//! `TIMESTAMP_1`, `READ2`, `READ4`, `READ8`, `SIGNED`, `RES[8]`, `SIGN_BIT`,
-//! `STEP_0`, `STEP_1` (`ts − old_ts − 1` in 16-bit limbs), `MU`.
-//!
-//! ## Interactions (23)
-//!
-//! - the memory check: the span's `IS_HALF`, the limbs' two, the 16 byte tokens
-//!   (old = new = `RES[k]`), on `MU` and the width flags;
-//! - LOAD's three `MSB8` sends for the sign bit;
-//! - LOAD's `MemoryOp` receive: `(timestamp, address, 0, 0, 2·SIGNED + 4·READ2
-//!   + 8·READ4 + 16·READ8, RES as two words)`, on `MU`.
-//!
-//! ## Constraints (14, degree 3)
-//!
-//! LOAD's ([`super::load::LoadConstraints`]): the flags and their sum bits,
-//! the sum ⇒ `MU`, the seven extension constraints, `MU` a bit. They are
-//! MEMW_A's eight too, a load row's `μ_read` being `MU` and its `μ_write` 0.
+//! MEM_LOAD receives the same MemoryOp tuple as LOAD under
+//! [`MemoryFormat::Fused`](super::fused_memory::MemoryFormat::Fused). The fused check
+//! ([`super::fused_memory::memory_check_interactions`]) consumes and produces the same bytes below
+//! the selected width, binding them to RES. The span and step lookups carry MEMW_A's address and
+//! timestamp guarantees. LOAD's constraints and MSB8 lookups supply the extension; bytes outside
+//! the read have no memory token.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};

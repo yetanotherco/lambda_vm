@@ -242,18 +242,10 @@ pub(crate) fn branch_trace_of_rows(
 /// - **Receives** BRANCH lookups from CPU table
 pub fn bus_interactions() -> Vec<BusInteraction> {
     vec![
-        // IS_BYTE[μ], IS_BYTE[next_pc_low[1]] = ARE_BYTES[μ, next_pc_low[1]] | 1.
-        // Every lookup here fires with μ, so μ itself must be bounded and
-        // non-negative. Otherwise a μ = −1 twin of an honest row cancels it on
-        // the BRANCH bus while *receiving* its range lookups and absorbs an
-        // out-of-range IS_HALFWORD sent by any row (same as LT). Both checks
-        // have the spec's default `cond` (1), so they batch into one
-        // interaction; padding rows send ARE_BYTES[0, 0]. `next_pc_low_1` is
-        // only constrained packed (`low0 + 2^8·low1 + 2^16·high0`), so its byte
-        // check must not be weighted by μ either: with weight μ a row with μ < 0
-        // and `low1 = p−1` cancels its own (or another table's) bound on
-        // `(p−1, 0)` (`branch_carrier_poc::lt_forgery_with_branch_cycle_is_rejected`).
-        // See `types::MU_MAX`.
+        // Check `mu` and `next_pc_low[1]` with AreBytes at multiplicity 1, including padding. A
+        // negative `mu` could cancel another row on BRANCH and absorb out-of-range lookups. The PC
+        // limb appears packed, so its own bound must also survive that cancellation. See
+        // `types::MU_MAX`.
         BusInteraction::sender(
             BusId::AreBytes,
             Multiplicity::One,

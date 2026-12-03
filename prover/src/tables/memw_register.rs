@@ -1,42 +1,8 @@
-//! MEMW_R (Memory Write/Read -- Register) table.
-//!
-//! Ultra-slim fast path for register accesses. Registers are always 2 words
-//! (DWordWL), always aligned, and `is_register=1`, so this table strips out
-//! all memory-specific columns (address decomposition, alignment mask, width
-//! flags, per-byte old_timestamps).
-//!
-//! ## Timestamp ordering: IS_HALF instead of LT
-//!
-//! The general MEMW table proves `old_timestamp < timestamp` by routing through
-//! the LT table, which requires extra LT trace rows and bus interactions.
-//! MEMW_R instead checks `IS_HALF[timestamp[0] - old_timestamp[0] - 1]`,
-//! which proves the delta is in `[1, 2^16]` in a single lookup. This is safe
-//! because registers are accessed very frequently — their timestamp deltas are
-//! almost always small — and the routing predicate (`is_register_op`) enforces
-//! the delta fits before admitting an op into this table.
-//!
-//! ## Column layout (10 columns)
-//!
-//! - `ADDRESS`:          Byte  (register index 0-255: x0-x31, plus x254/x255)
-//! - `TIMESTAMP_0`:      Word  (low 32 bits)
-//! - `TIMESTAMP_1`:      Word  (high 32 bits)
-//! - `VAL_0`:            Word  (low 32 bits of register value)
-//! - `VAL_1`:            Word  (high 32 bits of register value)
-//! - `OLD_0`:            Word  (low 32 bits of previous value)
-//! - `OLD_1`:            Word  (high 32 bits of previous value)
-//! - `OLD_TIMESTAMP_LO`: Word  (low 32 bits of old timestamp; upper limb = TIMESTAMP_1)
-//! - `MU_READ`:          Bit
-//! - `MU_WRITE`:         Bit
-//!
-//! ## Virtual
-//!
-//! - `old_timestamp = [OLD_TIMESTAMP_LO, TIMESTAMP_1]` (shares upper limb!)
-//! - `mu_sum = MU_READ + MU_WRITE`
-//!
-//! ## Bus Interactions (7)
-//! - 1 IS_HALFWORD[timestamp_0 - old_timestamp_lo - 1]
-//! - 4 Memory bus tokens (read-old + write-new, per word)
-//! - 2 MEMW output interactions (read + write, from CPU)
+//! MEMW_R handles aligned two-word register accesses. It shares the old and new timestamp high limb
+//! and uses one IsHalfword check on `timestamp_lo - old_timestamp_lo - 1`, proving a strictly
+//! positive step up to `2^16`. Dispatch requires one old timestamp for both words and a step that
+//! fits. The Memory bus binds both old words at that timestamp, so the compact row cannot represent
+//! a mixed-timestamp access.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;

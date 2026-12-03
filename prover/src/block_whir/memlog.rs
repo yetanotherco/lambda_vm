@@ -1,23 +1,11 @@
-//! `LAMBDA_VM_BLOCK_MEMLOG=1` ([`super::BlockOptions::memlog`]): where a
-//! streamed block's host memory is, by term, as the data moves.
+//! `LAMBDA_VM_BLOCK_MEMLOG=1` ([`super::BlockOptions::memlog`]) samples block host memory and logs
+//! major build, commit and proof boundaries. Lines include RSS, minor faults, jemalloc counters,
+//! pinned buffers, and named allocations. Unnamed bytes are allocated minus named. Jemalloc can
+//! count untouched pages as resident, so RSS minus allocator resident can be negative.
 //!
-//! A sampler prints a `BLOCK MEM` line every half second, and one at each
-//! mark (the executor's end, the windows walked, each phase of the finish, the
-//! rest laid out, each group committed and installed, phase A's end, each
-//! phase-B group's end, the proof). A line carries the process's resident set
-//! and minor faults, jemalloc's allocated / active / resident / mapped /
-//! retained bytes (in the lib's tests, which run jemalloc, as the shipped
-//! binary does), `rss − resident`, the pinned staging buffers, every term,
-//! their sum (`named`) and `unnamed` = allocated − named. `rss − resident` is
-//! often below zero: jemalloc counts a huge extent's pages as resident before
-//! they are touched, so neither it nor `active` is a lower bound on the
-//! resident set; the retention is `rss most − peak active`. Every 0.1 s the sampler reads the
-//! allocator; the line at the highest `active` it saw is printed again at the
-//! end with each arena's active and dirty bytes and the threads bound to it:
-//! under a never-purge posture the resident set only grows, so its peak names
-//! no instant, and `active`'s does.
-//!
-//! It reads sizes only: no trace, no transcript, no proof byte depends on it.
+//! The final peak sample is selected by allocator active bytes and includes per-arena usage and
+//! thread assignments. RSS can stay high with purging disabled, so its peak need not identify the
+//! peak of live allocations. Sampling reads sizes only.
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};

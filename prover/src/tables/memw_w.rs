@@ -1,34 +1,8 @@
-//! MEMW_W: a chip's access to one aligned 8-byte RAM word, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
-//!
-//! A row receives one chip message on [`BusId::MemWordMsg`]: a write (the new
-//! word) at `MU_WRITE` or an access (the old word and the new one) at
-//! `MU_ACCESS` ([`super::word_memory`]'s two shapes, each led by its kind
-//! constant). It consumes the word's token at the message's address and an
-//! earlier timestamp and produces the next one at the message's timestamp
-//! ([`super::word_memory::word_check_interactions`]): it passes the token
-//! through and mints none. The address is the message's two elements, taken
-//! as they come: the row splits no address and checks no span, so whether an
-//! access is aligned is decided by the keys PAGE_W mints alone.
-//!
-//! Register accesses never reach MEMW_W: they travel on [`BusId::Memw`] with
-//! `is_register = 1`, and nothing on [`BusId::MemWordMsg`] is a register.
-//!
-//! ## Columns (11)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OLD_LO`, `OLD_HI`, `NEW_LO`,
-//! `NEW_HI`, `STEP_0`, `STEP_1`, `MU_WRITE`, `MU_ACCESS`.
-//!
-//! ## Interactions (6)
-//!
-//! - `IS_HALF[STEP_0]`, `IS_HALF[STEP_1]`, the consumed token and the produced
-//!   one, all at `MU_WRITE + MU_ACCESS`;
-//! - the write message's receive at `MU_WRITE`, the access message's at
-//!   `MU_ACCESS`.
-//!
-//! ## Constraints (3, degree 2)
-//!
-//! `MU_WRITE` a bit, `MU_ACCESS` a bit, their sum a bit.
+//! MEMW_W receives one chip message on [`BusId::MemWordMsg`], either a new value for a write or
+//! both values for an access. Distinct message kinds and exclusive multiplicities keep the two
+//! tuple shapes separate. [`super::word_memory::word_check_interactions`] binds the old token and
+//! strictly advances its timestamp at the same key. Alignment comes from PAGE_W, which mints only
+//! aligned keys. Register accesses use [`BusId::Memw`].
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, Multiplicity};

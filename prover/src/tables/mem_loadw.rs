@@ -1,42 +1,8 @@
-//! MEM_LOADW: a CPU load of 1, 2 or 4 bytes inside one word (LB, LBU, LH,
-//! LHU, LW, LWU), checked in one row with the word's token, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
-//!
-//! The row holds the word's eight bytes, all checked, and passes its token
-//! through at `(ADDRESS_LO − o, ADDRESS_HI)`, `o` the one-hot offset; the
-//! tokens force `o` to the address's offset in its word (`super::word_cpu`).
-//! The result's bytes are the word's bytes from `o`, the width's worth (placed
-//! by the one-hot), then LOAD's extension: `255·SIGNED·SIGN_BIT` with
-//! `SIGN_BIT` the top bit of the highest byte read, by LOAD's `MSB8` sends.
-//!
-//! ## Columns (31)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OFF[8]`, `READ2`, `READ4`,
-//! `SIGNED`, `BYTES[8]` (the word), `RES[4]` (the result's low bytes),
-//! `SIGN_BIT`, `EXT` (`SIGNED·SIGN_BIT`), `STEP_0`, `STEP_1`, `MU`.
-//!
-//! ## Interactions (12)
-//!
-//! - the word check at `MU`: key `(ADDRESS_LO − Σ k·OFF_k, ADDRESS_HI)`, the
-//!   word `BYTES` as two halves consumed and produced;
-//! - `ARE_BYTES` on the four pairs of `BYTES`, at `MU`;
-//! - `MSB8[RES[0]] → SIGN_BIT` at `MU − READ2 − READ4`, `MSB8[RES[1]]` at
-//!   `READ2`, `MSB8[RES[3]]` at `READ4`;
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI, 0, 0,
-//!   2·SIGNED + 4·READ2 + 8·READ4, Σ RES_j·2^(8j), 0xFFFF_FFFF·EXT)`.
-//!
-//! ## Constraints (25, degree 3)
-//!
-//! - idx 0–8: the one-hot (each `OFF_k` a bit, their sum `MU`);
-//! - idx 9–11: `READ2`, `READ4`, `SIGNED` bits; 12: `READ2 + READ4` a bit;
-//!   13: it implies `MU`;
-//! - idx 14, 15: the window inside the word, `READ2·OFF_7 = 0`,
-//!   `READ4·(OFF_5 + OFF_6 + OFF_7) = 0`;
-//! - idx 16–19: the placement, `RES_j = Σ_k OFF_k·BYTES_(k+j)` for `j` below
-//!   the width (`j = 0` always, `j = 1` under `READ2 + READ4`, `j = 2, 3`
-//!   under `READ4`);
-//! - idx 20–22: the extension, `RES_j = 255·EXT` for `j` from the width;
-//! - idx 23: `EXT = SIGNED·SIGN_BIT`; 24: `MU` a bit.
+//! MEM_LOADW binds 1-, 2- or 4-byte loads through MemoryOp under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). PAGE_W's aligned token key
+//! fixes the one-hot offset from the dispatched address. AreBytes makes the word's eight-byte
+//! decomposition unique. The width constraints keep the selection in one word, and MSB8 binds the
+//! highest selected byte's sign before extension.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};

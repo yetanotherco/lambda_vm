@@ -1,23 +1,6 @@
-//! COPY table — one streaming copy primitive for `memcpy`/`memmove`, `memset`
-//! and the `write` syscall.
-//!
-//! Replaces the COMMIT table. A row copies `1` or `8`
-//! bytes from `src` to `dst` and chains through [`BusId::CopyNext`] until the row
-//! where `count == step`.
-//!
-//! ## The three functionalities
-//!
-//! One-hot over `is_set` and `is_write`; `is_cpy = mu - is_set - is_write` is linear
-//! and costs no column. Neither the memory domain nor the timestamp order is chosen
-//! by the caller: both are *derived* from the selector, and the selector is pinned to
-//! the ecall the row receives, because the ECALL number is itself a linear function
-//! of the two flags.
-//!
-//! | op | ecall | domains | timestamp order | arguments |
-//! |---|---|---|---|---|
-//! | memcpy / memmove | `-30` | RAM → RAM | read `T`, write `T+1` | `x10`, `x11`, `x12` |
-//! | memset | `-31` | RAM → RAM | **write `T`, read `T+1`** | `x10`, `x11`, `x12` |
-//! | write | `64` | RAM → COMMIT | read `T`, write `T+1` | `x10`, `x11`, `x12`, `x254` |
+//! COPY implements memcpy, memmove, memset and write. Each row moves one or eight bytes, with
+//! timestamp and operands chained on [`BusId::CopyNext`]. The ECALL bus binds the mutually
+//! exclusive mode flags to the syscall number.
 //!
 //! ## Timestamp order
 //!
@@ -26,104 +9,30 @@
 //! write_ts = T + 1 - is_set
 //! ```
 //!
-//! Both are linear in a bit column. With the normal order every read of a call
-//! happens at one timestamp and every write at a later one, so a whole chunk is a
-//! snapshot — that is what gives `memmove` its overlap semantics for free. With the
-//! order inverted, a row's read observes the *previous* row's write, so a self-copy
-//! propagates its first bytes across the range: `memset`. `old_ts < ts` holds strictly
-//! either way, so the memory argument is undisturbed.
+//! Copies read the entire source at `T` before writing at `T+1`, preserving memmove's snapshot
+//! semantics. Memset's stub seeds eight bytes and passes `dst = src + 8`. Writing at `T` lets the
+//! next read at `T+1` observe those writes and propagate the seed. The gap is enforced by `set_gap`
+//! so reads cannot self-match writes and leave the value free.
 //!
-//! `memset` reuses the copy path, but not without a constraint of its own. Its stub
-//! seeds the first eight bytes with an ordinary store and calls with
-//! `(dst = seed_end, src = seed_start, count = n - 8)`, so the chip sees an
-//! overlapping memmove -- and `copy:c:set_gap` is what pins that overlap to exactly
-//! `dst = src + 8`. Drop it and `dst == src` becomes provable, where a row's read and
-//! its write hit the same cell at adjacent timestamps and all eight lanes go free:
-//! an arbitrary memory write. See the comment on `set_gap` in `eval`.
+//! ## ABI and chain
 //!
-//! ## Return value
+//! The Memw register tuple reads `dst` from x10 for memory calls and x254 for write. Memory calls
+//! return `dst`. Write advances x254 by the count and reads stdout (x10 = 1) before returning the
+//! count there. x11 and x12 supply the source and count.
 //!
-//! All four operations share the `write(2)` ABI: `x10`, `x11`, `x12` hold the three
-//! operands and `x10` receives the return value. `copy:c:read_dst` therefore reads
-//! `dst` from `x10 + 244·is_write` — `x10` for the `mem*` calls, `x254` (the running
-//! commit index) for `write` — and writes `dst_res = dst + count·is_write` back. One
-//! interaction covers both the `void*` the `mem*` calls return and the commit-index
-//! update `write` needs. `copy:c:read_fd` additionally pins `x10 == 1` on the first
-//! row of a `write` (only `stdout` is supported) and returns `count` there.
+//! A wide row with fewer than eight bytes left would borrow, which the end constraints allow only
+//! on a zero-length first row. Other rows may be narrow. The chain ends on the last copying row or
+//! the zero-length first row. The executor limits copy length to 256 bytes, while the trace
+//! constrains only the chain's arithmetic.
 //!
-//! ## Width is chosen per row
+//! The final carry constraints reject source, destination and memset-gap wraparound that ordinary
+//! ADD and the Memory bus would permit.
 //!
-//! `single` is free upward: a one-byte row is legal at any count. Downward it is
-//! pinned exactly, and locally. A wide row with `count < 8` borrows out of
-//! `count - step`, and `copy:c:borrow_implies_count_is_zero` then demands
-//! `count == 0` — a contradiction. So a chain can never overshoot, and the prover is
-//! *forced* to take narrow rows for the last seven bytes. That is what replaced the
-//! `count < 8` ALU lookup, and it is stronger than the lookup was.
+//! ## Public output
 //!
-//! The `count <= 256` lookup went for an unrelated reason: the spec places no bound
-//! on `count` and leaves the chain length to the prover. The executor still refuses
-//! an ecall above 256 bytes, so it is now strictly stricter than this chip — an
-//! intentional acceptance-set gap, benign (the same bytes, in fewer ecalls), with
-//! the executor's limit the side to relax.
-//!
-//! ## Terminating the chain
-//!
-//! There is no separate terminal row. The chain stops on the row that moves the last
-//! bytes, and `end` is pinned to `count == step or (count == 0 and first)` by the
-//! `restrict_end` group, using the borrow out of `count - step` as the proxy for the
-//! second (zero-length) state. The old `ZERO` lookup over `count_decr` is gone.
-//!
-//! ## Columns (41)
-//!
-//! - `timestamp` DWordWL (2), `value` DWordBL (8)
-//! - `src` DWordWL (2), `src_incr` DWordHL (4)
-//! - `dst` DWordWL (2) — for `write` this is the COMMIT-domain address, i.e. the
-//!   running global byte index — `dst_incr` DWordHL (4)
-//! - `count` DWordWL (2), `count_decr` DWordHL (4)
-//! - `dst_res` DWordHL (4)
-//! - `first`, `end`, `single`, `is_set`, `is_write`, `first_write`, `mu`
-//! - `mu_com = (mu - count_borrows[1]) * is_write`,
-//!   `mu_com_wide = mu_com * (1 - single)` — multiplicities are strictly linear in
-//!   this framework, so an op-specific gate that is not already linear needs a column
-//!   and a degree-2 constraint. The RAM write needs none: it rides
-//!   `mu - count_borrows[1] - mu_com` directly, which is the same product expanded.
-//!
-//! Three divergences in the columns from the spec's 34, all representational and all
-//! recorded in `shape_tests`: the spec types `timestamp` as a `Word` where this code uses a
-//! `DWordWL`; it types the three increments and `dst_res` as `DWordWHH`
-//! (`Half, Half, Word`) where this code uses `DWordHL` (four `Half`s). Four `IS_HALF`
-//! lookups prove the same bound `IS_WHH` would, at one extra column each; moving these
-//! four to `IS_WHH` and the `IS_WH` table that KECCAK's `state_ptr` already uses would
-//! drop those columns. `mu_com`/`mu_com_wide` are the COMMIT-bus gate the spec does not
-//! need because it writes the committed bytes through `MEMW` in domain `2·is_write`.
-//!
-//! A fourth divergence is not representational: constraints 37, 38 and 39 pin the
-//! carry out of `src + step`, `dst + step` and the `memset` gap `src + 8` to zero.
-//! The spec has none of the three -- its `ADD` template range-checks both carries as
-//! bits and stops there, and the `ADDNW` template that used to say otherwise is gone
-//! from the spec entirely -- and without them the chip accepts operands that wrap the
-//! address space, which the executor refuses outright. Extra constraints only ever
-//! narrow the acceptance set, so this is soundness-safe; it narrows it to the
-//! executor's.
-//!
-//! One consequence of that last column divergence is worth stating here rather than
-//! leaving for a reader to find: the `Commit` bus carries the index as `dst[0]`
-//! alone, while the verifier enumerates `start_index + i` over a `u64`. The two
-//! agree only while the running commit index stays below `2^32`. Nothing in COPY
-//! forces `x254`'s high word to zero: `copy:c:dst_res_is_write` only makes the
-//! value written back `dst + count`, so the index never decreases and a carry into
-//! the high word stays there. The verifier pins the run's final register file
-//! (`register::halted_fini`: x254 is the output length, high word 0) and refuses an
-//! output of `2^32` bytes or more, so a run whose index carried into the high word
-//! does not verify.
-//!
-//! The executor is what keeps an honest run inside that bound:
-//! `commit_public_output` caps the total committed output at
-//! `MAX_PUBLIC_OUTPUT_TOTAL_SIZE`, one mebibyte, so the index of an honest run stays
-//! four orders of magnitude below `2^32`. A run that tried to pass the cap fails in
-//! the executor, long before any trace exists, and the prover's own range check is a
-//! backstop for a bug, unreachable. Raising the cap past `2^32` bytes would make such
-//! runs unprovable, not unsound; the domain-2 write is what would lift the bound.
+//! Each Commit pair uses the low word of the running output index. This is sufficient because
+//! `register::halted_fini` pins x254 to the public output length below `2^32` and the index only
+//! advances. Honest runs are bounded by `MAX_PUBLIC_OUTPUT_TOTAL_SIZE`.
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
@@ -291,13 +200,8 @@ pub(crate) fn rows_written_packed(form: TraceForm) -> bool {
     )
 }
 
-/// A COPY table of `num_rows` rows in `form`: `ops` (at most `num_rows`, a row
-/// each), then the padding rows. A row reads its own op alone and the padding
-/// rows are constants, so rows `[k·R, (k+1)·R)` of the whole padded table are
-/// this over the ops in that range with `num_rows = R`: the block's cut of the
-/// whole table, built on its own. A call's rows may straddle two tables: they
-/// chain only through the CopyNext bus, keyed by the call's timestamp and the
-/// running `(src, dst, count)`.
+/// Builds `num_rows` COPY rows from the ops, then pads. Each row depends only on its op, so table
+/// cuts use CopyNext to carry the timestamp and running `(src, dst, count)` across the boundary.
 pub fn generate_copy_rows_as(
     ops: &[CopyOperation],
     num_rows: usize,
@@ -357,11 +261,8 @@ pub fn generate_copy_rows_as(
     })
 }
 
-/// `-1 / 2^32`, `-1 / 2^16` and friends, for the two borrows of `count - step`.
-///
-/// `count_borrows` is virtual in the spec — an expression, not a column — and the
-/// read/write multiplicity `mu - count_borrows[1]` therefore has to be written out
-/// as a linear form over the columns it is built from.
+/// The `count - step` borrows are expressions. Expand `mu - count_borrows[1]` over the input
+/// columns because bus multiplicities must be linear.
 mod borrow_consts {
     use crate::constraints::templates::INV_SHIFT_32;
     const P: u128 = 0xFFFF_FFFF_0000_0001;
@@ -557,10 +458,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     let reg = |index: u8| BusValue::constant(2 * index as u64);
 
     let mut interactions = vec![
-        // 1. Receive the ECALL. The syscall number is a linear function of the two
-        //    selectors, so the decoded functionality is pinned to the ecall the guest
-        //    actually made: `64` for `write`, `-30` for memcpy/memmove, `-31` for
-        //    memset, and nothing else.
+        // The ECALL receive binds the mode selectors to the guest's syscall number: `64` for write,
+        // `-30` for copy, `-31` for memset.
         BusInteraction::receiver(
             BusId::Ecall,
             Multiplicity::Column(cols::FIRST),
@@ -723,11 +622,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             tuple.push(w8());
             tuple
         }),
-        // 25. Write the destination at `T + 1 - is_set`, RAM domain only. The spec
-        //     sends this one interaction with domain `2 · is_write`; this prover has
-        //     no domain-2 endpoint on the memory bus yet, so a `write` row takes the
-        //     COMMIT bus below instead and this send is gated off for it. The gate is
-        //     `mu - count_borrows[1] - mu_com`, which is the same product expanded.
+        // Write RAM at `T + 1 - is_set`. Subtract `mu_com` because write rows send only on the
+        // Commit bus.
         BusInteraction::sender(
             BusId::Memw,
             {
@@ -756,23 +652,11 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ),
     ]);
 
-    // 26-33. Write the destination in the COMMIT domain, one `(index, value)` pair per
-    // byte. A row still carries eight bytes, but it sends them as eight separate pairs
-    // at `dst`, `dst + 1`, ..., rather than as one eight-lane tuple.
+    // Send one `(index, byte)` per Commit byte. The verifier has only concatenated public output,
+    // so row-sized tuples would depend on ECALL boundaries it cannot reconstruct.
     //
-    // The arity is what matters here, not the row width. The verifier rebuilds this bus
-    // from `public_output` alone, and it does not know where one `write` ECALL ended and
-    // the next began — it sees only the concatenation. With one tuple per row the
-    // verifier would have to reproduce the prover's row schedule exactly, which it
-    // cannot: the schedule restarts at every ECALL, so a guest committing 4 bytes and
-    // then 4 more sends eight one-byte rows where the verifier, chunking the eight
-    // bytes it sees, would expect a single eight-byte row. An honest proof would be
-    // rejected. Addressing every byte by its own global index removes the grouping, and
-    // with it anything for the two sides to disagree about.
-    //
-    // Lane 0 is sent whenever the row copies (`mu_com`); lanes 1..7 only on an
-    // eight-byte row (`mu_com_wide`), so a one-byte row does not send seven spurious
-    // `(index, 0)` pairs.
+    // `mu_com` enables lane 0 and `mu_com_wide` enables lanes 1..7. Narrow rows would otherwise
+    // send seven extra pairs.
     let commit_pair = |lane: usize| {
         vec![
             BusValue::linear(vec![
@@ -853,11 +737,8 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
             &[],
         );
 
-        // copy:c:src_incr and copy:c:dst_incr, plain `ADD`. The carry out of the high
-        // limb is free here, exactly as the spec's `ADD` leaves it; the two
-        // constraints at the end of `eval` are what forbid it. Nothing else does:
-        // `count` decrements independently of the two positions, so a wrapping chain
-        // terminates perfectly well.
+        // ADD checks each carry as a bit. The final constraints must forbid the high carries
+        // because the independent count would let a wrapping chain terminate normally.
         emit_add_pair(
             b,
             10,
@@ -908,42 +789,12 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
             (one.clone() - is_write) * (dst_res_hi - b.main(0, cols::DST_1)),
         );
 
-        // copy:c:set_gap -- memset's operand contract: `dst = src + 8`.
-        //
-        // This is what pins `value` on an `is_set` row. The inverted order puts the
-        // write at `T` and the read at `T+1`, so a row's read observes writes this
-        // call already made -- that is the propagation. It pins the copied value only
-        // while the read resolves to a *different* address, already written, with the
-        // recursion bottoming out in memory the call never wrote. `dst == src` is the
-        // one degenerate case: read and write address the same cell at adjacent
-        // timestamps, the memory argument closes on `value == value`, and all eight
-        // lanes become free field elements -- unconstrained RAM, chosen by the prover.
-        // Nothing else touches them (the lane constraints below only *zero* lanes 1..7
-        // on narrow rows, and no `AreBytes` reaches them), so this is the only thing
-        // standing between the chip and an arbitrary memory write.
-        //
-        // `is_set` alone is the correct gate. `step` advances `src` and `dst` together,
-        // so `dst - src` is invariant along a chain and the relation holds on every row
-        // of it; padding rows leave `is_set = 0`.
-        //
-        // Pinning the exact gap rather than merely `src != dst` also settles the
-        // direction: `dst < src` is sound but propagates the wrong way, so the AIR
-        // would otherwise admit traces the executor's forward byte walk never produces.
-        //
-        // What these do NOT give on their own is the gap over the integers: getting
-        // from "gap of 8 in F" to "gap of 8 in Z" needs both limbs canonical, and COPY
-        // range-checks none of `SRC_0/SRC_1/DST_0/DST_1` -- the spec lists those as
-        // assumptions. Canonicality comes from the far end of the `Memory` bus instead:
-        // PAGE builds `address_lo` as `page_base_lo + OFFSET` from a preprocessed
-        // offset, and in continuations L2G must chain back to a GLOBAL_MEMORY genesis
-        // token of the same shape, so a non-canonical limb pair has no receiver. Worth
-        // knowing before adding another `Memw` producer or a non-PAGE `Memory`
-        // endpoint -- either would weaken this to the field statement.
-        //
-        // There is no executor backstop for the limb boundary any more: `set_gap` is
-        // one 64-bit `ADD`, carries and all, so a range crossing 2^32 is provable and
-        // the guard that used to refuse it is gone. The PAGE argument above carries
-        // this alone.
+        // On `is_set` rows, `dst = src + 8` pins the copied value: reads observe this call's
+        // earlier writes, back to the seed. At `dst == src`, Memory closes on `value == value`,
+        // freeing all eight lanes for arbitrary writes. The exact gap fixes the forward direction.
+        // ADD assumes canonical address limbs, supplied through Memory by PAGE's preprocessed
+        // offsets or the GLOBAL_MEMORY genesis chain. Preserve that source of canonicality when
+        // adding Memw producers or Memory endpoints, or the gap holds only in the field.
         emit_add_pair(
             b,
             20,
@@ -958,16 +809,9 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
             b.emit_base(21 + i, single.clone() * b.main(0, column));
         }
 
-        // `restrict_end`: `end <=> count == step or (count == 0 and first)`, i.e.
-        // copy:c:borrow_implies_first, borrow_implies_count_is_zero,
-        // end_implies_count_is_step_or_zc_upper / _lower and borrow_implies_end.
-        //
-        // The second state is the zero-length call, and `count_borrows[1]` -- the
-        // borrow out of `count - step` -- is its proxy: a borrow can only happen when
-        // `count < step <= 8`, and the two implications below pin that to `count == 0`
-        // on a `first` row. The reverse of `end <= count == step` needs no constraint:
-        // not setting `end` there produces a successor row with `count == 0` and
-        // `first == 0`, which `borrow_implies_first` rejects.
+        // `end` holds at `count == step` or on a zero-length first row. A borrow from `count -
+        // step` forces `count == 0`, `first`, and `end`. Failing to end at `count == step` would
+        // send a CopyNext successor with zero count and `first == 0`, which cannot borrow.
         let borrow_1 = {
             use borrow_consts::*;
             let decr = |k: usize| b.main(0, cols::COUNT_DECR_0 + k);
@@ -1004,28 +848,10 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
         let mu_com = b.main(0, cols::MU_COM);
         b.emit_base(36, b.main(0, cols::MU_COM_WIDE) - mu_com * (one - single));
 
-        // Nothing a row computes may wrap the address space. All three `ADD`s in this
-        // chip leave the carry out of the high limb free -- that is the spec's `ADD`
-        // template, and the `ADDNW` that used to carry this is gone from the spec
-        // entirely. Unconstrained, a chain walks off the top of the address space and
-        // resumes at 0: every row still reads and writes PAGE-backed cells at
-        // consistent timestamps, so the memory argument balances and no byte value is
-        // forged, but the verifier accepts a copy the executor refuses outright
-        // (`src.checked_add(n)` / `dst.checked_add(n)` for the positions,
-        // `src.checked_add(DMA_MEMSET_GAP) != Some(dst)` for the gap, all in
-        // `execution.rs`). An acceptance set wider than the VM's is the one thing a
-        // proof of execution may not have.
-        //
-        // The gate is `mu - count_borrows[1]`, not `mu`: the borrow is set exactly on
-        // the zero-length row, where no byte moves and `src_incr`/`dst_incr` go
-        // nowhere -- `copy:c:send_next_chunk` carries `mu - end` and that row is
-        // `end`. Gating on plain `mu` would reject a zero-length call whose pointer
-        // sits at the very top of memory, which the executor accepts. On every row
-        // that moves a byte the two gates agree, including the last one, which is
-        // what keeps the parity with `checked_add`: a copy may not finish on `2^64`
-        // either. Padding rows carry `mu = 0` and are unaffected.
-        //
-        // None of the three is in the spec; see the divergence note at the top.
+        // Reject high carries on both address advances, including the last. ADD only makes the
+        // carries bits and Memory can balance a wrapped copy the executor rejects. Gate on `mu -
+        // count_borrows[1]`: a zero-length row moves no bytes or chain token and may have pointers
+        // at the top of memory.
         let active = mu - borrow_1;
         let src_carry_hi = add_pair_carry_hi(
             b,
@@ -1041,11 +867,8 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
             &AddOperand::from_dword_hl(cols::DST_INCR_0),
         );
         b.emit_base(38, active * dst_carry_hi);
-        // The gap of `copy:c:set_gap` may not wrap either, and neither constraint
-        // above catches it: one-byte rows never push `src` or `dst` past `2^64`, so a
-        // `memset` with `src = 2^64 - 4`, `dst = 4` walks a legal chain over an
-        // illegal operand pair. `is_set` is the right gate -- it is what turns the
-        // `ADD` itself on.
+        // Reject carry out of the memset gap on `is_set` rows. The source and destination advances
+        // cannot catch a gap that wraps while each individual walk stays in bounds.
         let gap_carry_hi = add_pair_carry_hi(
             b,
             &AddOperand::dword(cols::SRC_0),
@@ -1065,25 +888,9 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CopyConstraints {
 
 #[cfg(test)]
 mod shape_tests {
-    /// Pins the committed width of the table.
-    ///
-    /// **The spec says 34 and this says 41, and the gap is three deliberate
-    /// representation choices:**
-    ///
-    /// - `timestamp` is a `Word` in the spec and a `DWordWL` here (+1). The high limb
-    ///   is provably zero (the CPU sends `constant(0)` in the `Ecall` tuple and
-    ///   `COPY_NEXT` propagates it), so it carries no information.
-    /// - `src_incr`, `dst_incr`, `count_decr` and `dst_res` are `DWordWHH`
-    ///   (`Half, Half, Word`) in the spec and `DWordHL` (four `Half`s) here (+4).
-    ///   The spec range-checks them with `IS_WHH`, which sends their top 48 bits to
-    ///   the `IS_WH` table. This chip keeps four `IS_HALF` lookups instead, which prove
-    ///   the same bound at one extra column each; moving them to `IS_WHH`, as KECCAK's
-    ///   `state_ptr` already is, would drop those four columns.
-    /// - `mu_com` and `mu_com_wide` (+2) gate the COMMIT bus. The spec has no such
-    ///   bus: it writes committed bytes through `MEMW` in domain `2 · is_write` and
-    ///   lets the verifier initialise and finalise that domain in the memory
-    ///   argument. Moving to that is a change to the memory subsystem, not to this
-    ///   chip.
+    /// COPY commits 41 columns. ECALL supplies a zero high timestamp limb, preserved by CopyNext.
+    /// Four IS_HALF lookups bound each DWordHL result. `mu_com` and `mu_com_wide` gate indexed
+    /// Commit sends.
     #[test]
     fn the_committed_shape_is_pinned() {
         assert_eq!(super::cols::NUM_COLUMNS, 41, "COPY columns (spec: 34 + 7)");

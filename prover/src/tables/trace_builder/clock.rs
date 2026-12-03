@@ -1,16 +1,7 @@
-//! The CPU's clock bound.
-//!
-//! A cycle's timestamp is `4·cycle + 4` over the whole run, and its accesses
-//! sit at `+0..=+3`; a CPU padding row continues the `+4` cadence, and the
-//! last padding row's PC write (`+1`) is the REGISTER table's final PC token.
-//! The CPU holds the timestamp in one column and sends it with a zero high word
-//! ("CPU timestamps fit in 32 bits", `cpu.rs`), while MEMW_R, MEMW, REGISTER
-//! and the other tables it talks to take a timestamp as two 32-bit words. Below
-//! 2^32 the two encodings are one message; at or past it they differ, the
-//! buses cannot balance, and the proof cannot verify. A run is refused once a
-//! timestamp would reach 2^32 — the walk's window that reaches cycle 2^30 − 1,
-//! or the final PC token, which the last chunk's padding rows can put past
-//! 2^32 a little below 2^30 cycles — rather than proved and then rejected.
+//! CPU uses one timestamp column with a zero high word on the buses, while memory and register
+//! tables split timestamps at 32 bits. The encodings match only below `2^32`. Refuse a run if a
+//! real access or the padding's final PC write reaches that bound, since the proof would
+//! otherwise fail to balance.
 
 use crate::Error;
 

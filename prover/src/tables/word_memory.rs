@@ -1,64 +1,28 @@
-//! Memory as 8-byte words: how a block checks RAM under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words), and the
-//! pieces the word tables share.
+//! Aligned 8-byte RAM under [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
 //!
-//! ## The token
+//! ## Tokens
 //!
-//! One token an aligned 8-byte RAM word on [`BusId::MemWord`]:
-//! `(address_lo, address_hi, timestamp, lo, hi)`. The address is two field
-//! elements, its low and high 32-bit words, and is never packed into one: in
-//! one element `lo + 2^32·hi` the top of the address space wraps onto low
-//! addresses (`2^64 − 2^32 ≡ −1`), so a stack word would answer for an
-//! unaligned low pointer. The timestamp is one element, as the register
-//! tokens' on [`BusId::Reg`]. `lo` and `hi` are the word's two 32-bit halves,
-//! little-endian; every table that produces a token keeps them canonical, each
-//! below `2^32`: PAGE_W's initial words are the verifier's or `IS_HALF`
-//! checked, a CPU store's new word is checked halves or the old word's checked
-//! bytes with the register's checked bytes placed, a load passes its word
-//! through, and a chip writes only checked words. A register's own words need
-//! not be canonical (the CPU holds a jump's return address by its carries
-//! alone), so no store writes them unchecked.
+//! [`BusId::MemWord`] carries `(address_lo, address_hi, timestamp, lo, hi)`. Keep the address
+//! split: packing 64 bits into one field element aliases high and low addresses. PAGE_W alone mints
+//! tokens, using an aligned base and preprocessed offset, so unaligned or noncanonical keys cannot
+//! balance.
 //!
-//! ## Who makes tokens
+//! An access consumes and produces one token at the same key and boolean multiplicity. The two
+//! IsHalfword-checked step limbs make the consumed timestamp strictly earlier than the produced
+//! timestamp, which comes from the clock. This rules out cycles, so each access needs a chain back
+//! to PAGE_W.
 //!
-//! - **PAGE_W** ([`super::page_w`]) is the only table that mints: a row
-//!   produces a word's first token, at timestamp 0, and consumes its last. Its
-//!   address is `page_base_lo + 8·OFFSET` with `OFFSET` preprocessed and the
-//!   base page-aligned, so every minted token sits at an integer address that is
-//!   a multiple of 8 and below `2^32`.
-//! - **Every other table passes a token through**: a row consumes the token at
-//!   a key and produces the next one at the same key, both at one multiplicity,
-//!   that multiplicity a bit ([`word_check_interactions`]).
-//! - **Steps are strict.** A row consumes the token made at
-//!   `timestamp − 1 − STEP_0 − 2^16·STEP_1`, its two limbs each `IS_HALF`, so
-//!   the old timestamp is strictly earlier, and the timestamps a row produces
-//!   are the clock's (the row's message or dispatch carries them).
+//! The word halves are canonical. PAGE_W supplies checked or verifier-derived init halves. Loads
+//! pass them through, stores write checked halves or checked bytes, and other chips write checked
+//! words. Preserve the store checks because register words can be noncanonical. A byte
+//! decomposition uses all eight checked bytes ([`byte_pair_checks`], [`word_of_bytes`]).
 //!
-//! So a balanced set of accesses at a key needs a chain back to a PAGE_W row
-//! at that key: an access at an address that is not a multiple of 8, or past
-//! `2^32`, consumes a token nothing produced, and the bus does not balance.
-//! Alignment is a property of the keys PAGE_W mints; no word table checks it
-//! with a lookup on an address half.
+//! ## MEMW_W messages
 //!
-//! ## The chips' messages
-//!
-//! A chip accesses a word through MEMW_W ([`super::memw_w`]) with a message on
-//! [`BusId::MemWordMsg`], led by a kind constant:
-//! - a write [`MESSAGE_WRITE`]: `(1, address_lo, address_hi, timestamp,
-//!   new_lo, new_hi)`; the word's old value is MEMW_W's own, bound by the token
-//!   it consumes;
-//! - an access [`MESSAGE_ACCESS`]: `(0, address_lo, address_hi, timestamp,
-//!   old_lo, old_hi, new_lo, new_hi)`; a read sends old = new.
-//!
-//! The kind is part of the message, not a column of the receiver: the
-//! fingerprint has no length term, so without it a write of `n` would equal an
-//! access of old `n` and new `(0, 0)`.
-//!
-//! ## Bytes
-//!
-//! A table that uses a word's single bytes holds all eight and checks every
-//! one ([`byte_pair_checks`]); the word is their little-endian sum
-//! ([`word_of_bytes`]). Eight bytes decompose a canonical word one way only.
+//! [`BusId::MemWordMsg`] writes ([`MESSAGE_WRITE`]) provide the new word, with MEMW_W binding the
+//! old word from its consumed token. Accesses ([`MESSAGE_ACCESS`]) provide both, equal for a read.
+//! Keep distinct kind constants: the fingerprint has no arity term, so a write would otherwise
+//! alias an access with a zero new word.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 
@@ -155,11 +119,9 @@ pub(crate) struct WordCheck {
     pub(crate) step: [usize; 2],
 }
 
-/// A pass-through word check, every interaction at `mu`: the two limbs'
-/// `IS_HALF`, then the consumed token at
-/// `(address, timestamp − 1 − STEP_0 − 2^16·STEP_1, old)` and the produced one
-/// at `(address, timestamp, new)`. The two tokens share the key expression and
-/// the multiplicity, so a row moves a token and never mints one.
+/// At `mu`, range-check the step limbs and consume the old token at `timestamp - 1 - STEP_0 -
+/// 2^16·STEP_1`. The new token uses `timestamp` and the same key and multiplicity, so this check
+/// cannot mint a word.
 pub(crate) fn word_check_interactions(c: &WordCheck, mu: Multiplicity) -> Vec<BusInteraction> {
     word_check_of(
         [column(c.address[0]), column(c.address[1])],

@@ -426,9 +426,8 @@ impl<'a> CpuOp<'a> {
         self.decode.fields.mem_flags & 1 == 1
     }
 
-    /// Multiplexed second ALU argument (CPU-A1, `cpu.toml`): `imm` under
-    /// MEMORY, `rv2` under BRANCH (JAL/JALR read no rs2), `rv2 + imm` otherwise
-    /// (≤ 1 nonzero by decode A2); 0 on a word delegate row.
+    /// `arg2` uses `imm` for MEMORY, `rv2` for BRANCH, `rv2 + imm` otherwise, and zero for a word
+    /// delegate. Decode ensures at most one input to the sum is nonzero.
     #[inline]
     pub fn arg2(&self) -> u64 {
         let f = &self.decode.fields;
@@ -789,13 +788,9 @@ impl CpuOperation {
             0
         };
 
-        // rvd: loaded value for LOAD; 0 for STORE (output unused); the return
-        // address `pc + instruction_length` on every BRANCH row (written to `rd`
-        // only by JAL/JALR — `cpu.toml` branch group); `res`
-        // otherwise. The spec computes this `pc + len` via the ADD chip gated on
-        // `BRANCH`; we pin it with `emit_branch_rvd_pair` (carry-omitting, like
-        // `next_pc`). For conditional branches `rvd` is computed but never
-        // written (`write_register = 0`).
+        // `rvd` is the loaded value for LOAD, zero for STORE, and the result for ordinary ALU rows.
+        // BRANCH rows prove `pc + len` with inline carries. Only JAL/JALR write it, as pinned by
+        // the decoded write flag.
         let store = f.memory && jalr; // under MEMORY, mem_flags bit 0 = memory_op (1 = store)
         let rvd = if f.memory {
             if store { 0 } else { log.dst_val }
@@ -805,9 +800,8 @@ impl CpuOperation {
             res
         };
 
-        // next_pc: branch target for taken branches/jumps; otherwise pc + len.
-        // ECALL keeps next_pc = pc + len (CO69) even though the executor sets 0
-        // to signal halt; the HALT table proves termination separately.
+        // Taken branches and jumps use the target. Other instructions use `pc + len`, including
+        // ECALL because the HALT table proves termination separately.
         let next_pc = if f.ecall {
             decode.pc.wrapping_add(instruction_length)
         } else if branch_cond {

@@ -1,25 +1,11 @@
-//! The hand-out's counting on a thread of its own
-//! ([`WindowedTraceBuilder::count_handout_on_thread`]).
-//!
-//! Under [`WindowedTraceBuilder::drop_streamed_ops`] each full chunk leaves the
-//! run's tails with what the table phase would have read from its ops counted:
-//! DECODE's lookups and the last ECALL from CPU, BITWISE's lookups from MEMW_R,
-//! MEMW_A, LT and SHIFT, and the phase-3 LT ops of MEMW and MEMW_A. That
-//! counting is the larger part of the accumulator's work, and the accumulator
-//! absorbs the windows strictly in order, so it paces the windows. Every count
-//! is either a sum (the BITWISE histogram, the DECODE rows) or a list appended
-//! chunk by chunk in order (the derived LT ops, the last ECALL): a thread fed
-//! the same chunks in the same order arrives at the same counts, and the
-//! builder adds them to its own once the windows are walked
-//! ([`HandoutCounter::finish`]). The accumulator then only takes the chunk out
-//! of its tail and sends the counter the chunk's parts (shared, not copied).
-//!
-//! The functions below are the counts themselves, called on the accumulator's
-//! thread (a test's override, or a build without `parallel`) and on the
-//! counter's alike.
+//! Count the streamed chunks before dropping their op lists. The counter receives chunks in
+//! accumulator order so DECODE and BITWISE totals, derived LT operations and the last ECALL agree
+//! with inline counting. [`HandoutCounter::finish`] merges the results after the walk. Use the same
+//! collectors on either thread.
 //!
 //! [`WindowedTraceBuilder::drop_streamed_ops`]: super::WindowedTraceBuilder::drop_streamed_ops
-//! [`WindowedTraceBuilder::count_handout_on_thread`]: super::WindowedTraceBuilder::count_handout_on_thread
+//! [`WindowedTraceBuilder::count_handout_on_thread`]:
+//! super::WindowedTraceBuilder::count_handout_on_thread
 
 use std::sync::Arc;
 use std::sync::mpsc::{Sender, channel};

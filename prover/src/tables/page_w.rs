@@ -1,37 +1,16 @@
-//! PAGE_W: a page's words' first and last tokens, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
+//! PAGE_W bookends each aligned word under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Each row produces its init at
+//! timestamp zero and consumes the final token. Untouched words cancel.
 //!
-//! One table a page of [`DEFAULT_PAGE_SIZE`] bytes, as PAGE's page grid, one
-//! row an aligned 8-byte word: [`ROWS`] rows. A row produces its word's first
-//! token, `(page_base_lo + 8·OFFSET, page_base_hi, 0, init)`, and consumes its
-//! last, `(same address, TIMESTAMP, fini)`; a word nothing touches has
-//! `TIMESTAMP = 0` and `fini = init`, and its two tokens cancel.
+//! PAGE_W alone mints word tokens. The aligned page base and preprocessed OFFSET give canonical
+//! aligned keys, with the low word below `2^32`. Any access at another key lacks a genesis token.
 //!
-//! PAGE_W is the only table that mints word tokens
-//! ([`super::word_memory`]). `OFFSET` is preprocessed on every page kind, the
-//! row index `0..ROWS`, and the base is page-aligned, so every address it names
-//! is an integer multiple of 8 below `2^32`: a token exists at no other
-//! address, which is what refuses an unaligned access anywhere else.
+//! ELF and zero pages use verifier-derived init halves. Private pages use four IsHalfword-checked
+//! init columns. The final word inherits canonicity from the producer of the last token, as
+//! described in [`super::word_memory`]. Preserve the init checks when changing page formats.
 //!
-//! The initial word is four 16-bit halves, `INIT_0..INIT_3`, low first. On an
-//! ELF or a zero page they are preprocessed (the verifier's own words, so
-//! canonical). On a private-input page they hold the input and are main
-//! columns, each sent to `IS_HALF`, so the word they make is canonical too.
-//! The final word is two 32-bit halves and is not range-checked: it is the
-//! word the last access produced, and every producer keeps its words canonical
-//! (`super::word_memory`).
-//!
-//! ## Columns (8)
-//!
-//! `OFFSET`, `INIT_0..INIT_3`, `FINI_LO`, `FINI_HI`, `TIMESTAMP`; the
-//! preprocessed prefix is the first [`NUM_PREPROCESSED_COLS`] on an ELF or a
-//! zero page, `OFFSET` alone ([`NUM_PREPROCESSED_COLS_PRIVATE`]) on a
-//! private-input page.
-//!
-//! ## Interactions (2, or 6 on a private-input page)
-//!
-//! - the first token produced and the last consumed, at 1 on every row;
-//! - on a private-input page, `IS_HALF` on each `INIT` half, at 1.
+//! ELF and zero pages preprocess [`NUM_PREPROCESSED_COLS`] columns. Private pages preprocess only
+//! OFFSET ([`NUM_PREPROCESSED_COLS_PRIVATE`]).
 
 use std::collections::HashMap;
 
@@ -256,23 +235,11 @@ pub fn check_page_table(table: &PageTable) -> Result<(), String> {
     Ok(())
 }
 
-/// ★ The page-run rule: the page tables of `configs` (a block's page list,
-/// which the verifier derives from the program and the statement: sorted, one
-/// page a base, every base page-aligned) when a run of pages takes at most
-/// `2^run_log2` pages a table. A verifier constant computes it from public
-/// inputs alone, never from a proof.
-///
-/// - `run_log2 = 0`: one [`PageTableKind::Page`] table a page, today's
-///   tables.
-/// - Otherwise each page is classed ([`page_kind`]); a page of data is a
-///   table of its own, and each maximal run of contiguous pages of one other
-///   class (zero, or private input) is cut from its first page into the
-///   largest **aligned** blocks that fit: a block of `2^c` pages, `c ≤
-///   run_log2`, starts at a page index divisible by `2^c`.
-///
-/// The tables are a partition of the list in its order. Refuses a
-/// `run_log2` past [`MAX_PAGE_RUN_LOG2`], and a list that is not sorted
-/// strictly by base or holds an unaligned base.
+/// Derive the page tables from the verifier's sorted, unique, page-aligned configs. With `run_log2
+/// = 0`, use one [`PageTableKind::Page`] per page. Otherwise keep each nonzero program page
+/// separate and partition contiguous zero or private runs into the largest aligned power-of-two
+/// blocks, up to `2^run_log2` pages. Both sides derive the same order from public inputs. Reject
+/// unsorted or unaligned configs and values above [`MAX_PAGE_RUN_LOG2`].
 pub fn page_tables(configs: &[PageConfig], run_log2: u8) -> Result<Vec<PageTable>, String> {
     if run_log2 > MAX_PAGE_RUN_LOG2 {
         return Err(format!(

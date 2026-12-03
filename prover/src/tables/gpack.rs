@@ -1,21 +1,8 @@
-//! G-pack: a generator writes its main trace straight into the packed form the
-//! block holds it in (`stark::narrow`), with no 64-bit copy.
-//!
-//! A generator's fill is generic over [`VmTable`], and [`generate_main!`] runs
-//! it on the writer its caller's [`TraceForm`] asks for:
-//! - [`TraceForm::Wide`]: the table at 8 bytes a cell, as every build outside
-//!   the block's narrow storage holds it;
-//! - [`TraceForm::Narrow`]: the packed trace, the `NarrowMain::pack` of the same
-//!   words byte for byte. When the table's kind has a [`WidthHint`] (the widths
-//!   its earlier traces needed in this process), the fill writes the packed
-//!   columns directly at those widths ([`NarrowWriter`]): a column that needed
-//!   fewer bytes is narrowed in place, and a word wider than its column has the
-//!   fill run again at the widths the trace needs. Without a hint (the kind's
-//!   first trace) the fill writes the 64-bit table and packs it, as before,
-//!   and the widths it needed become the hint.
-//!
-//! The packed bytes are a function of the words alone: a hint changes the
-//! time a trace takes, never a byte of it.
+//! [`generate_main!`] runs the same [`VmTable`] fill for wide and narrow traces. Narrow traces
+//! use [`WidthHint`] to write packed columns directly. Shrink unused width in place and retry
+//! the fill if a value needs more width. Without a hint, fill wide and pack to learn the widths.
+//! Hints affect cost only. The narrow output must equal `NarrowMain::pack` of the same field
+//! words.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

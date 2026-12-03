@@ -1,59 +1,17 @@
-//! Local-to-global memory boundary claims for cross-epoch continuations.
+//! Local-to-global memory boundaries for continuations.
 //!
-//! Each epoch, for every memory cell it touches,
-//! makes an `init` claim (the cell's value when first touched this epoch, which
-//! earlier epoch last wrote it, and that write's timestamp) and a `fini` claim
-//! (the cell's value at this epoch's end, this epoch's index, and the last
-//! access timestamp). A final LogUp matches each `fini` against the `init` of the
-//! next epoch that touches the same cell, proving global memory consistency.
+//! Each row bookends a touched byte on the epoch-local Memory bus and carries it between epochs on
+//! GlobalMemory. The final LogUp matches the prior writer's fini against the next reader's init.
+//! Matching alone permits backward or self edges, so IsB20 checks `fini_epoch - 1 - init_epoch`.
+//! Real labels are 1-based and genesis is 0, so the same check orders genesis and bounds the gap.
 //!
-//! ## Epoch labels
+//! MEMW supplies the address and final timestamp bounds through Memory. AreBytes checks the init
+//! and fini values. The cross-epoch init label has no MEMW partner, so IsHalfword bounds its two
+//! limbs. The epoch-local proof supplies these BITWISE checks and the global proof inherits them by
+//! binding the same trace commitment. Cross-epoch order uses epoch labels because timestamps
+//! restart each epoch.
 //!
-//! Epochs are labelled 1-based (epoch index `i` → label `i+1`) and the genesis
-//! sentinel is `0` ([`GENESIS_EPOCH`]). This makes "the originating epoch is
-//! strictly earlier" a plain `init_epoch < fini_epoch` — genesis (`0`) is below
-//! every real epoch, so it needs no special case.
-//!
-//! ## Ordering constraint
-//!
-//! The GlobalMemory LogUp only proves the init/fini tokens *match as a set*; it
-//! does not by itself force the chain to be consumed in increasing-epoch order.
-//! Without that, a prover could let an init consume a *later* epoch's fini (a
-//! backward/self edge), seeding a cell with an unjustified value. So each real
-//! row also proves `init_epoch < fini_epoch` via an `IsB20` lookup on
-//! `fini_epoch − 1 − init_epoch` (it must be a valid 20-bit value). This bounds
-//! the number of epochs to `< 2^20` (~1M) — unreachable in practice (optimal
-//! epochs are millions of cycles, so thousands of epochs) and fails closed.
-//!
-//! ## Range-checked columns
-//!
-//! A column needs an explicit range check only if nothing else already pins it.
-//! Most L2G columns travel on the epoch-local `Memory` bus and are matched there
-//! against MEMW, which already range/order-checks address, timestamp and value —
-//! exactly how PAGE relies on MEMW in the monolithic prover. So `address` and
-//! `fini_timestamp` are plain 32-bit columns with no extra check, and the value
-//! bytes get the same batched `AreBytes` check PAGE uses (the `init` value is a
-//! trusted source, so it must be checked). `fini_epoch` is the same constant for
-//! every row of an epoch's table, so it is supplied as a per-table constant (not
-//! a column) by [`bus_interactions`].
-//!
-//! The only column that lives ONLY on the cross-epoch `GlobalMemory` bus has no
-//! MEMW partner: `init_epoch`. It is stored as two 16-bit halfword columns, each
-//! checked via `IsHalfword`, and the 32-bit bus value is rebuilt from them by a
-//! linear combination (see [`word`]). The checks are emitted on the epoch-local
-//! table (which has the BITWISE provider); the global proof commits the identical
-//! trace (the commitment binding compares their roots), so it inherits the same
-//! guarantee. There is no `init_timestamp` column: timestamps are epoch-local, and
-//! the cross-epoch chain is ordered by epoch.
-//!
-//! ## Padding
-//!
-//! Real rows carry `MU = 1`; the power-of-two padding rows carry `MU = 0`. Every
-//! interaction uses `Multiplicity::Column(MU)`, so padding rows fire nothing —
-//! we never rely on token self-cancellation (this is the standard pattern used
-//! by every variable-length table). `MU` is a bit (`MU·(1−MU) = 0` on the
-//! epoch-local air), and dropping a real row (`MU = 0`) breaks its telescoping
-//! link → bus imbalance.
+//! `MU` is boolean. Padding uses zero multiplicity and omitting a real row breaks its Memory chain.
 
 use std::collections::HashMap;
 
@@ -73,32 +31,21 @@ type Provenance = PagedMem<(u64, u64, u64)>;
 /// (1-based) epoch label, so `init_epoch < fini_epoch` holds for genesis cells.
 pub const GENESIS_EPOCH: u64 = 0;
 
-/// Maximum number of epochs a continuation run may have.
-///
-/// The cross-epoch ordering check proves `init_epoch < fini_epoch` via an `IsB20`
-/// (20-bit) lookup on `fini_epoch - 1 - init_epoch`. A genesis-sourced cell
-/// finalized in epoch `index` (0-based) has gap `index`, so every epoch must
-/// satisfy `index < 2^20`. A run needing more epochs cannot be proved — the
-/// IsB20 bus would not balance — so the driver rejects it up front (see
-/// `prove_continuation`).
+/// The IsB20 ordering difference must fit in 20 bits. For genesis-sourced cells it equals the
+/// zero-based epoch index, so the driver rejects runs above this epoch cap.
 pub const MAX_EPOCHS: u64 = 1 << 20;
 
 /// A cell's state when an epoch first touches it.
-//
-// Deliberately NOT serde-derived: `value` is a private-input byte for a private
-// first-read, so these types must never be serialized into a proof bundle (the
-// bundle ships only the value-free `touched_page_bases`). Keeping the derives off
-// makes re-introducing that leak a compile error, not a silent regression.
+// Keep these types out of serialization. A first-read `value` can contain private input, while the
+// proof bundle carries only the touched page bases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InitClaim {
     /// Value the cell held when this epoch first touched it.
     pub value: u64,
     /// Epoch that last wrote the cell (or [`GENESIS_EPOCH`]).
     pub originating_epoch: u64,
-    /// Timestamp of that originating write. Provenance-tracked for symmetry with
-    /// [`FiniClaim`] and asserted by the telescoping tests, but intentionally NOT
-    /// constrained: the L2G init token is pinned to `ts=0` (timestamps are epoch-local;
-    /// cross-epoch links are ordered by epoch label, not timestamp).
+    /// Record the originating timestamp for provenance. The local init token uses timestamp zero
+    /// and GlobalMemory orders by epoch label.
     pub timestamp: u64,
 }
 
@@ -227,11 +174,6 @@ pub mod cols {
     pub const INIT_EPOCH_0: usize = 3;
     pub const INIT_EPOCH_1: usize = 4;
 
-    // Note: there is no init-timestamp column. Timestamps are epoch-local ordering
-    // scratch (the Memory-bus init token is seeded at ts=0); across epochs the chain
-    // is ordered by `init_epoch < fini_epoch`, so the GlobalMemory bus carries no
-    // timestamp at all (see `bus_interactions`).
-
     /// Fini value: a single byte.
     pub const FINI_VALUE: usize = 5;
 
@@ -322,20 +264,9 @@ fn mu() -> Multiplicity {
     Multiplicity::Column(cols::MU)
 }
 
-/// Cross-epoch memory bus interactions, two per row (one touched cell):
-/// - **receive** the `init` token `(address, value, originating_epoch)` left by the
-///   epoch that last wrote the cell;
-/// - **send** the `fini` token `(address, value, epoch_label)` for the next epoch
-///   that touches the cell.
-///
-/// `fini_epoch` is the per-table constant `epoch_label`; `init_epoch` comes from the
-/// range-checked halfword columns via [`word`]; `address` is direct 32-bit columns.
-/// No timestamp is carried: the chain is ordered by epoch, and timestamps are
-/// epoch-local (only the Memory bus, not this one, uses them).
-///
-/// These tokens are matched ACROSS epochs by the final aggregation LogUp (step 4),
-/// so within a single epoch's table the GlobalMemory bus is deliberately
-/// unbalanced (real rows have `init != fini`). Padding rows fire nothing (`MU = 0`).
+/// Receive the prior writer's init and send this epoch's fini on GlobalMemory. Final aggregation
+/// balances them across epochs, so a single epoch need not balance. Timestamps belong only to the
+/// local Memory bus. Padding sends nothing.
 pub fn bus_interactions(epoch_label: u64) -> Vec<BusInteraction> {
     vec![
         // init: receive the token left by the originating epoch. No timestamp: the
@@ -364,18 +295,9 @@ pub fn bus_interactions(epoch_label: u64) -> Vec<BusInteraction> {
     ]
 }
 
-/// Epoch-LOCAL memory bus interactions, mirroring PAGE-C3/C4 (`page.rs`).
-///
-/// Inside an epoch proof the L2G table bookends the epoch's `Memory` bus for the
-/// RAM bytes it touches: it receives each cell's initial token at timestamp 0
-/// (the epoch-start seed, matching the first MEMW read's `old_timestamp`) and
-/// sends its final token at the last access timestamp. This replaces PAGE's
-/// init/fini bookend for touched bytes. The `Memory` token layout is
-/// `[is_register, address_lo, address_hi, timestamp_lo, timestamp_hi, value]`;
-/// RAM only, so `is_register = 0`, and the byte value is the LO column.
-///
-/// Address, fini timestamp and the values appear here, so MEMW range-checks them
-/// for us — they need no L2G range check (see [`range_check_interactions`]).
+/// Bookend the epoch-local Memory chain for each touched RAM byte at timestamp zero and at its
+/// final access. MEMW binds the address and final timestamp. See [`range_check_interactions`] for
+/// the value bounds.
 pub fn memory_bus_interactions() -> Vec<BusInteraction> {
     vec![
         // init: receive the cell's initial token at the epoch-start seed (ts = 0).
@@ -407,19 +329,10 @@ pub fn memory_bus_interactions() -> Vec<BusInteraction> {
     ]
 }
 
-/// Range-check + ordering bus interactions for the columns nothing else
-/// constrains, all with multiplicity `MU` (so padding fires none):
-/// - one `AreBytes` for the two value bytes (the `init` value is a trusted source);
-/// - one `IsHalfword` per cross-epoch-only halfword column;
-/// - one `IsB20` proving `init_epoch < fini_epoch` (the ordering constraint), via
-///   `fini_epoch − 1 − init_epoch` being a valid 20-bit value. With genesis epoch
-///   `0` this also covers genesis cells (`0 < fini_epoch`) with no special case.
-///
-/// Address and fini timestamp are NOT here — MEMW checks them on the Memory bus.
-/// These are committed only on the epoch-local table (`l2g_memory_air`), whose
-/// proof carries the BITWISE provider; the global proof commits the identical
-/// trace, so its columns inherit the same guarantee via the commitment binding.
-/// Keep this in sync with [`collect_bitwise_from_l2g`].
+/// With multiplicity `MU`, use AreBytes for both values, IsHalfword for the init label limbs and
+/// IsB20 for `fini_epoch - 1 - init_epoch`. The latter rules out future and self references. MEMW
+/// supplies address and timestamp bounds, and commitment equality carries all local bounds into the
+/// global proof. Keep [`collect_bitwise_from_l2g`] in sync.
 pub fn range_check_interactions(epoch_label: u64) -> Vec<BusInteraction> {
     // `epoch_label` is a 1-based fini epoch, never `GENESIS_EPOCH` (0): genesis is
     // only ever an `init`/originating epoch, never a fini. The ordering term below
@@ -820,11 +733,8 @@ mod tests {
 
     #[test]
     fn test_ordering_rejects_future_reference() {
-        // The ordering sender computes the field value `fini_epoch - 1 - init_epoch`.
-        // For an honest row (init_epoch < fini_epoch) it's a small valid IsB20 value;
-        // for a forged FUTURE reference (init_epoch >= fini_epoch) it underflows in
-        // the field to a value far outside [0, 2^20), so no IsB20 row matches and the
-        // bus cannot balance.
+        // A future or self reference makes `fini_epoch - 1 - init_epoch` a field value outside the
+        // IsB20 range, leaving the ordering send unmatched.
         let order_value = |fini_label: u64, init_epoch: u64| -> FE {
             FE::from(fini_label - 1) - FE::from(init_epoch)
         };

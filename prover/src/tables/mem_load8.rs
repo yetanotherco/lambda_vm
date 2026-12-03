@@ -1,28 +1,6 @@
-//! MEM_LOAD8: a CPU load of one whole aligned word (LD), checked in one row
-//! with the word's token, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
-//!
-//! The row receives the CPU's dispatch with LOAD's tuple, its flags the
-//! constant 16 (LD's: eight bytes, zero-extended), and passes the word's token
-//! through at the dispatched address: the word read is the result. A token
-//! exists only at an aligned address, so a row at any other address names a
-//! word nothing minted (`super::word_cpu`).
-//!
-//! ## Columns (8)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `LO`, `HI` (the word),
-//! `STEP_0`, `STEP_1` (`ts − old_ts − 1` in 16-bit limbs), `MU`.
-//!
-//! ## Interactions (5)
-//!
-//! - the word check at `MU`: the limbs' two `IS_HALF`, the token consumed and
-//!   produced at `(ADDRESS_LO, ADDRESS_HI)`, the word `(LO, HI)` both times;
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI, 0, 0, 16,
-//!   LO, HI)`.
-//!
-//! ## Constraints (1, degree 2)
-//!
-//! `MU` a bit.
+//! MEM_LOAD8 receives an LD dispatch and passes its whole word through as the result. PAGE_W
+//! supplies only aligned canonical word tokens, so an unaligned address cannot balance and the
+//! result needs no separate byte decomposition.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

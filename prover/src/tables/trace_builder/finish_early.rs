@@ -1,18 +1,10 @@
-//! `LAMBDA_VM_FINISH_EARLY`: the finish's last jobs shortened, part by part.
-//! Every part builds the same tables, so the proof's bytes are the same with
-//! any part on or off. Unset (or empty), every part is on, the default;
-//! `none` turns every part off, and a list of parts turns on those alone.
+//! `LAMBDA_VM_FINISH_EARLY` selects finish scheduling options. Unset or empty enables both, `none`
+//! disables both, and a list selects named options. Both paths must build identical tables.
 //!
-//! - `bitwise-tail`: BITWISE's own job, the finish's last, adds the tables'
-//!   lookups to the rest's in parallel chunks, writes its table straight into
-//!   its packed form by row ranges at once, and digests its multiplicities
-//!   for the log on a thread beside the fill, instead of each in turn on one
-//!   thread with the table built at 8 bytes a cell first.
-//! - `ecdas-count`: the ECDAS rows' BITWISE lookups of the ECREC calls whose
-//!   witnesses the walk hands off are counted where each witness is computed,
-//!   and the finish adds those counts instead of counting the rows; when they
-//!   are not every row's (a call computed in the walk, one not counted) it
-//!   counts the rows, as without the part.
+//! - `bitwise-tail` merges BITWISE counts and fills packed rows in parallel, with logging digest
+//!   work beside the fill.
+//! - `ecdas-count` reuses lookup counts collected while computing ECREC witnesses. If any row is
+//!   missing from those counts, recompute from the full row set to balance BITWISE.
 
 use crate::Error;
 

@@ -1,71 +1,24 @@
-//! KECCAK_W: the KECCAK core chip's Keccak-256 of a buffer (`keccak256`) under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words), where RAM
-//! is checked by aligned 8-byte words ([`super::word_memory`]).
+//! KECCAK_W proves Keccak-256 with
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Each row absorbs one block
+//! and delegates its permutation on Keccak. [`BusId::KeccakSponge`] carries the state and running
+//! position. [`keccak::emit_sponge_rules`] supplies the shared mask, padding-length, initial-state
+//! and address-span rules.
 //!
-//! One row a permutation, as KECCAK's sponge mode ([`super::keccak`]): row `j`
-//! of a call absorbs block `j` (136 bytes from `src + 136·j`) into the state
-//! the previous row's permutation ended in, asks the round chip for the
-//! permutation on the `Keccak` bus, and the last row writes the digest (the
-//! output's first 32 bytes) to `out`. The rows are linked on
-//! [`BusId::KeccakSponge`]. The padding and the absorb XORs are KECCAK's
-//! interactions written over this table's columns. The sponge rules (the
-//! mask `s` in `FULL`, `PART`, the count, the zero first state, the ends'
-//! halves) are KECCAK's own code ([`keccak::emit_sponge_rules`]) with `MU`
-//! marking a sponge row, so one source serves both tables and KECCAK's
-//! forgeries pin the rules both use; "bytes past the input are 0" is this
-//! table's placement.
-//! KECCAK's permute mode is not here: under the word format the walk refuses a
-//! permute call.
+//! ## Word accesses
 //!
-//! ## The block's words
+//! PAGE_W mints aligned keys, so the one-hot offsets from the operand pointers to those keys are
+//! fixed. IS_HALF bounds the low key limbs and the register reads and chain supply the high words.
+//! For offset `o`, block byte `i` comes from byte `i+o` across `W_0..W_17`. The mask zeros unused
+//! message bytes. Read exactly the words that contain input. The chain carries an overlapping
+//! `W_17` as the next `W_0`, preserving the bytes and avoiding two accesses to a word at the same
+//! timestamp.
 //!
-//! A word token covers eight bytes and takes one access a timestamp, so a
-//! block is read as the aligned words it covers, `W_0 … W_17` at
-//! `SRC_KEY + 8w` (`SRC_KEY = SRC_LO − o`, `o = src mod 8` one-hot in `OFF`,
-//! fixed for the call), and block byte `i` is byte `i + o` of `W` (`MSG_i =
-//! s_i · Σ_k OFF_k · W[i + k]`). Block `j`'s `W_17` is block `j + 1`'s `W_0`
-//! (136 is a multiple of 8): the link carries its eight bytes, so a word is
-//! read once a call. A row reads `W_w` (`READ_w`) exactly when its window
-//! holds an input byte there: `W_0` when the block holds one (only on the
-//! first row, or when `o = 0`; otherwise it is the carried word), `W_w` for
-//! `1 ≤ w ≤ 16` when byte `8w − o` is input, `W_17` when `o > 0` and byte
-//! `136 − o` is input — the input's covering words, each once.
+//! ## Output
 //!
-//! ## The digest
-//!
-//! The 32 bytes `D` (the output's first four lanes) go to `out`, at offset `q`
-//! (one-hot `Q`) in its word: the words at `OUT_KEY + 8v` (`OUT_KEY = OUT_LO −
-//! q`), `v = 0 … 4`. Words 1–3 are whole (write messages); word 0 keeps its
-//! bytes below `q` and word 4 (written only when `q > 0`, `W4`) those from
-//! `q` on: read-modify-writes whose old bytes (`OLD0`, `OLD4`) are checked.
-//! Each new word is a pair of halves (`NEW`) fixed by a degree-2 identity to
-//! the old word with `D`'s bytes placed; `D`'s bytes are checked here too.
-//!
-//! ## What pins what
-//!
-//! - Only PAGE_W keys hold tokens, so the keys a row reads and writes are
-//!   aligned and `OFF`, `Q` are the true offsets; the keys' low words are
-//!   `IS_HALF` limbs, their high words the operand registers' (`SRC_HI`,
-//!   `OUT_HI` ride the link).
-//! - `OFF` rides the link (`Σ k·OFF_k`) with the carried word: a row cannot
-//!   change the offset mid-call, or take a `W_0` other than the previous
-//!   `W_17`.
-//! - `READ_w` is fixed by the mask and the offset: a word a row places input
-//!   bytes from is always read.
-//!
-//! ## Columns (1,031)
-//!
-//! KECCAK's sponge columns (timestamp, input and output states, `MU`, `FIRST`,
-//! `LAST`, `COUNT`, `SRC`, `OUT`, `SRC_END`, `OUT_END`, `PREV`, `MSG`,
-//! `FULL`, `PART`), then `OFF[8]`, `W[144]`, `READ[18]`, `SRC_KEY[2]`,
-//! `Q[8]`, `OUT_KEY[2]`, `OLD0[8]`, `OLD4[8]`, `NEW[10]`, `W4`.
-//!
-//! ## Interactions (271)
-//!
-//! The ECALL, x10–x12, the link both ways, the round chip both ways, 136
-//! absorb XORs, eight `IS_HALF`, 18 word reads and their 72 `ARE_BYTES`
-//! pairs, five digest messages and 24 `ARE_BYTES` pairs (the edges' old
-//! words, `D`).
+//! On LAST, write the first 32 output bytes at the output pointer. Whole words use write messages.
+//! The first and optional last partial words use read-modify-write and keep bytes outside the
+//! digest. AreBytes checks the old partial words and digest, and the placement equations bind
+//! canonical new words. Otherwise a packed write could hide noncanonical byte values.
 
 use executor::vm::instruction::execution::KECCAK256_SYSCALL_NUMBER;
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};

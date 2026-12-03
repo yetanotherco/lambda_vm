@@ -26,18 +26,10 @@ impl ConstraintSet<F, E> for L2gMemoryConstraints {
     }
 }
 
-/// Local-to-global AIR on the cross-epoch GlobalMemory bus (used in the global proof).
-///
-/// `epoch_label` is this epoch's 1-based label; it is the `fini_epoch` constant
-/// the fini token carries (not a trace column, since it's the same for every row).
-///
-/// Uses the `EmptyConstraints` set deliberately: the MU boolean (`MU·(1-MU)=0`), the
-/// column range checks, and the `init_epoch < fini_epoch` ordering are NOT
-/// re-asserted here. They are enforced once in the epoch proof's `l2g_memory_air`,
-/// and `verify_l2g_commitment_binding_view` ties this global L2G sub-table to the *same*
-/// committed trace (equal Merkle roots). So under collision resistance the trace the
-/// global bus runs over already satisfies all those constraints — do not add them
-/// here (it would be redundant, not a missing check).
+/// GlobalMemory AIR with the epoch's 1-based label as a constant. Under collision resistance,
+/// `verify_l2g_commitment_binding_view` binds this table to the epoch proof's `l2g_memory_air` by
+/// equal Merkle roots. That proof establishes boolean MU, range checks and epoch order. Keep the
+/// commitment binding so the global bus uses those checked columns.
 pub(crate) fn l2g_global_air(
     opts: &ProofOptions,
     epoch_label: u64,
@@ -53,12 +45,9 @@ pub(crate) fn l2g_global_air(
     )
 }
 
-/// Local-to-global AIR on the epoch-local Memory bus (used inside an epoch proof).
-///
-/// Carries the column range checks and the `init_epoch < fini_epoch` ordering
-/// check too: this proof has the BITWISE provider, and the global proof commits
-/// the identical trace (the commitment binding compares roots), so checking here
-/// covers both. `epoch_label` is the `fini_epoch` constant used by both.
+/// Epoch-local Memory AIR. BITWISE supplies the column ranges and the `init_epoch < fini_epoch`
+/// check. Commitment equality carries those guarantees to the GlobalMemory AIR using the same epoch
+/// label.
 pub(crate) fn l2g_memory_air(
     opts: &ProofOptions,
     epoch_label: u64,
@@ -77,27 +66,11 @@ pub(crate) fn l2g_memory_air(
     )
 }
 
-/// GLOBAL_MEMORY AIR for one touched page (the cross-epoch analog of PAGE).
-///
-/// It sends each cell's genesis init and receives its finalization on the
-/// GlobalMemory bus. For ELF/runtime pages the genesis `init` column is
-/// preprocessed, so the verifier recomputes its commitment from the ELF — exactly
-/// PAGE's binding mechanism: ELF-data pages via `page::compute_precomputed_commitment`,
-/// zero-init pages (stack/heap) via the static zero-page commitment. The prover
-/// cannot choose those genesis values.
-///
-/// Private-input pages preprocess OFFSET **only** (mirrors the monolithic PAGE in
-/// `VmAirs::new`): INIT is a committed main-trace column the verifier never recomputes
-/// from the ELF, so the raw private input is neither bundled nor reconstructed by the
-/// verifier. (Not a ZK/hiding claim — the committed column is still opened at STARK
-/// query positions.) OFFSET, by contrast, is preprocessed like everywhere else: it is
-/// program- and input-independent, and it is the row's address, so the GlobalMemory bus
-/// alone cannot police it. Leaving it free was a soundness hole — the genesis token
-/// could name any address in the page's high-limb space.
-/// `preprocessed`, when `Some`, is used directly instead of recomputing the
-/// genesis commitment from `config.init_values` — the recursion guest's
-/// supplied roots skip the in-VM FFT + Merkle build (see `verify_global`).
-/// `None` recomputes from `config` as before.
+/// GLOBAL_MEMORY sends each byte's genesis and receives its final token. ELF and runtime pages bind
+/// INIT to the ELF or the static zero commitment. Private INIT stays in the committed main trace
+/// and may appear in proof openings. All page kinds must preprocess OFFSET or the prover can mint
+/// genesis at arbitrary addresses. Supplied roots let the recursion guest skip the FFT and Merkle
+/// build.
 pub(crate) fn global_memory_air(
     opts: &ProofOptions,
     config: &PageConfig,
@@ -113,25 +86,17 @@ pub(crate) fn global_memory_air(
         EmptyConstraints,
     );
     if config.is_private_input {
-        // OFFSET only — see the matching branch in `VmAirs::new`. INIT stays a
-        // main-trace column (it is the private input); OFFSET must be committed or
-        // `address_lo = page_base_lo + OFFSET` is prover-chosen and the genesis
-        // token can name an arbitrary address. GLOBAL_MEMORY's OFFSET column is
-        // identical to PAGE's, so the same commitment serves both.
+        // Private input preprocesses only OFFSET, identical to PAGE. Without a fixed offset, the
+        // GlobalMemory token's address is prover-chosen.
         return air.with_lazy_preprocessed_columns(
             page::private_page_lazy_commitment(opts),
             page::NUM_PREPROCESSED_COLS_PRIVATE,
             Arc::new(|| vec![page::offset_column()]),
         );
     }
-    // The columns as well as the root: the univariate path compares the root
-    // the verifier recomputes, the multilinear one has no second root and
-    // compares these instead. They are PAGE's — GLOBAL_MEMORY's preprocessed
-    // prefix is the same OFFSET and INIT, which is why the same commitment
-    // serves both.
-    // Both leaf layouts (S2): a zero-init page's one-row root is the static
-    // twin, a data page's is computed on first use; a supplied root is a
-    // row-pair root and never stands in for the other layout.
+    // Univariate verification compares roots and multilinear verification compares columns. Both
+    // use PAGE's preprocessed columns. A supplied row-pair root is specific to that leaf layout;
+    // the one-row layout uses its own static zero root or recomputes the data-page root.
     let commitment = if config.init_values.is_some() {
         page::data_page_lazy_commitment(config, opts, preprocessed)
     } else {

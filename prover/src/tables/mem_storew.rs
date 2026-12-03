@@ -1,36 +1,8 @@
-//! MEM_STOREW: a CPU store of 1, 2 or 4 bytes inside one word (SB, SH, SW),
-//! checked in one row with the word's token, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
-//!
-//! The row holds the word's eight old bytes, all checked, and the register's
-//! low four bytes, checked; it consumes the old word's token at
-//! `(ADDRESS_LO − o, ADDRESS_HI)` and produces the new word's, the old one with
-//! bytes `o..o + w` replaced by the register's (`super::word_cpu`).
-//!
-//! ## Columns (31)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OFF[8]`, `WRITE2`, `WRITE4`,
-//! `OLD[8]` (the word before), `VALUE[4]` (the register's low bytes),
-//! `VALUE_HI` (its high word), `NEW_LO`, `NEW_HI` (the word after), `STEP_0`,
-//! `STEP_1`, `MU`.
-//!
-//! ## Interactions (11)
-//!
-//! - the word check at `MU`: key `(ADDRESS_LO − Σ k·OFF_k, ADDRESS_HI)`, the
-//!   old word `OLD` as two halves consumed, `(NEW_LO, NEW_HI)` produced;
-//! - `ARE_BYTES` on the four pairs of `OLD` and the two of `VALUE`, at `MU`;
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI,
-//!   Σ VALUE_j·2^(8j), VALUE_HI, 1 + 4·WRITE2 + 8·WRITE4, 0, 0)`.
-//!
-//! ## Constraints (18, degree 3)
-//!
-//! - idx 0–8: the one-hot;
-//! - idx 9, 10: `WRITE2`, `WRITE4` bits; 11: their sum a bit; 12: it implies
-//!   `MU`;
-//! - idx 13, 14: the window inside the word;
-//! - idx 15, 16: `NEW_LO`, `NEW_HI` the old halves with byte `o + j` replaced
-//!   by `VALUE_j` for `j` below the width;
-//! - idx 17: `MU` a bit.
+//! MEM_STOREW binds 1-, 2- or 4-byte stores within a word under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). The aligned token key fixes
+//! the one-hot offset, and the width constraints keep the replacement inside that word. AreBytes
+//! checks the old word and source register bytes. The placement equations preserve the other bytes
+//! and produce canonical halves from checked bytes.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

@@ -1,51 +1,17 @@
-//! The CPU's loads and stores under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words): six
-//! tables by the words an access touches, and the pieces they share.
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words) routes loads and stores by
+//! [`word_class`]: one aligned whole word, part of one word, or across two words. Width and
+//! offset constraints make the cases exclusive. Each row receives the same [`BusId::MemoryOp`]
+//! tuple as LOAD or STORE ([`dispatch`]).
 //!
-//! ## Which table takes an access
+//! The CPU's IsHalfword lookups make the dispatched low address canonical. The offset is one-hot
+//! ([`one_hot_constraints`]), and PAGE_W supplies only aligned keys. Thus `address_lo - offset`
+//! can balance only for the correct offset. A second word uses [`second_word_key`] and
+//! [`carry_constraints`] to cross a low-word boundary. The memory check consumes an earlier
+//! token and produces at the dispatched timestamp.
 //!
-//! A load or store of `w` bytes at address `A` (low 32-bit word `A_lo`) with
-//! offset `o = A mod 8` in its word ([`word_class`]):
-//! - `w = 8`, `o = 0`: one whole word, MEM_LOAD8 ([`super::mem_load8`]) or
-//!   MEM_STORE8 ([`super::mem_store8`]);
-//! - `o + w ≤ 8`, `w < 8`: inside one word, MEM_LOADW ([`super::mem_loadw`])
-//!   or MEM_STOREW ([`super::mem_storew`]);
-//! - `o + w > 8`: across two words, MEM_LOAD2W ([`super::mem_load2w`]) or
-//!   MEM_STORE2W ([`super::mem_store2w`]).
-//!
-//! Every access is one of these, and each table refuses the others' accesses,
-//! so the walk's routing is exact.
-//!
-//! ## What a row checks
-//!
-//! - **The dispatch.** A row receives the CPU's memory dispatch on
-//!   [`BusId::MemoryOp`] with LOAD's or STORE's tuple exactly ([`dispatch`]):
-//!   `(timestamp, 0, A_lo, A_hi, value_lo, value_hi, flags, result_lo,
-//!   result_hi)`, at its multiplicity `MU`, a bit. The CPU sends each access
-//!   once, so one row of one table takes it. The flags are the table's widths'
-//!   only, every flag a bit and their sum a bit.
-//! - **The words.** A row passes each word it touches through
-//!   ([`super::word_memory::word_check_of`]): it consumes the word's token at
-//!   an earlier timestamp and produces the next at the dispatch's. The key's
-//!   low element is `A_lo − o` (`+ 8` for the second word), `o` the row's
-//!   one-hot `OFF` ([`one_hot_constraints`]), and the high element is `A_hi`;
-//!   a second word past the last word of a low range is keyed with the carry
-//!   taken into the high word, `(A_lo − o + 8 − 2^32, A_hi + 1)`
-//!   ([`second_word_key`], [`carry_constraints`]).
-//!   Tokens exist only at keys PAGE_W mints, integer multiples of 8 below
-//!   `2^32` (`super::word_memory`); `A_lo` is an integer below `2^32` (the
-//!   CPU's `IS_HALF` on each half of its address); and `o` is in `0..8`. So
-//!   `A_lo − o` is a key only when `o = A mod 8`: the tokens force the offset,
-//!   and an 8-byte table's `A` aligned.
-//! - **The window.** A narrow table's window stays inside its word
-//!   (`o + w ≤ 8`), a two-word table's crosses (`o + w > 8`): each a
-//!   polynomial identity on the one-hot and the width flags.
-//! - **The bytes.** A table that uses single bytes holds every byte of each
-//!   word it touches and checks all eight with `ARE_BYTES` pairs, so a placed
-//!   byte is the memory's byte; a store checks the register bytes it places.
-//!   A load's result bytes are the word's bytes at `o..o + w` (placement
-//!   identities) and its extension past the width; a store's new word is the
-//!   old one with bytes `o..o + w` replaced by the register's low bytes.
+//! A bytewise access decomposes each touched word with AreBytes. Placement constraints select
+//! the load result or replace only the store's bytes. MSB8 supplies the sign for loads, and
+//! store source bytes need their own checks because MemoryOp binds packed words only.
 
 use stark::constraints::builder::ConstraintBuilder;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};

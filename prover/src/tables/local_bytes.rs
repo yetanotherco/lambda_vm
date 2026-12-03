@@ -1,24 +1,11 @@
-//! LOCAL_BYTES: the fixed byte table a group's local lookups are argued
-//! against, one in every group that holds a local sender, as the group's last
-//! table.
+//! Each group with local byte sends ends with one LOCAL_BYTES table. [`preprocessed_columns`] fixes
+//! all byte pairs and their AND and XOR results for the verifier. The three multiplicities receive
+//! LocalAreBytes and LocalByteAlu lookups. No row constraint is needed because every receiver tuple
+//! comes from fixed columns.
 //!
-//! `2^16` rows, row `r` the byte pair `(X, Y) = (r mod 256, r div 256)`. Its
-//! four leading columns are preprocessed — `X`, `Y`, `X ∧ Y`, `X ⊕ Y`, checked
-//! by the verifier against [`preprocessed_columns`] — and three are committed
-//! multiplicities: `MU_ARE_BYTES`, `MU_AND`, `MU_XOR`. It receives
-//!
-//! - `LocalAreBytes[X, Y]·MU_ARE_BYTES`,
-//! - `LocalByteAlu[AND, X, Y, X ∧ Y]·MU_AND`,
-//! - `LocalByteAlu[XOR, X, Y, X ⊕ Y]·MU_XOR`,
-//!
-//! the tuples KECCAK_RND sends under `KeccakRndForm::LeanLocal`. It has no
-//! constraint: the multiplicities may be anything, and a receiver whose values
-//! are all fixed columns balances only lookups of its own rows.
-//!
-//! Its multiplicities are counted on the host from each sender table's data
-//! ([`local_counts_of`]): from a KECCAK_RND table's records by replaying its
-//! rounds, or from any table's columns through its interactions
-//! ([`count_from_columns`], the reference).
+//! [`local_counts_of`] collects matching multiplicities from the sender records or from
+//! [`count_from_columns`]. Group placement matters because a matching tuple in another group cannot
+//! balance a local send.
 
 use math::field::element::FieldElement;
 use stark::lookup::{BusInteraction, BusValue, Multiplicity, Packing};

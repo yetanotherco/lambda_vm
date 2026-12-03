@@ -1,41 +1,11 @@
-//! MEM_STORE2W: a CPU store of 2, 4 or 8 bytes across two words (SH, SW,
-//! SD), checked in one row with both words' tokens, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
+//! MEM_STORE2W binds a 2-, 4- or 8-byte store crossing a word boundary under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It consumes both old word
+//! tokens at their own timestamps. PAGE_W alignment fixes the one-hot offset.
+//! [`super::word_cpu::carry_constraints`] allows carry only at low key `2^32 - 8`, where omitting
+//! it would leave the second token unmatched.
 //!
-//! The row holds both words' sixteen old bytes and the register's eight bytes,
-//! all checked; it consumes each old word's token and produces the new word's,
-//! the first at `(ADDRESS_LO − o, ADDRESS_HI)` and the second at
-//! `(ADDRESS_LO − o + 8 − 2^32·CARRY, ADDRESS_HI + CARRY)`, each with its own
-//! old timestamp. `CARRY` is 1 exactly when the first word is the last of its
-//! low range, `2^32 − 8` ([`super::word_cpu::second_word_key`]). The new words
-//! are the old ones with bytes `o..o + w` of the sixteen replaced by the
-//! register's (`super::word_cpu`).
-//!
-//! ## Columns (48)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OFF[8]`, `WRITE2`, `WRITE4`,
-//! `WRITE8`, `OLD[16]`, `VALUE[8]`, `NEW1_LO`, `NEW1_HI`, `NEW2_LO`,
-//! `NEW2_HI`, `STEP_0`, `STEP_1`, `STEP2_0`, `STEP2_1`, `MU`, `CARRY`.
-//!
-//! ## Interactions (21)
-//!
-//! - the first word's check (old `OLD[0..8]`, new `(NEW1_LO, NEW1_HI)`) and
-//!   the second's (`OLD[8..16]`, `(NEW2_LO, NEW2_HI)`), at `MU`;
-//! - `ARE_BYTES` on the eight pairs of `OLD` and the four of `VALUE`, at `MU`;
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI, VALUE as
-//!   two words, 1 + 4·WRITE2 + 8·WRITE4 + 16·WRITE8, 0, 0)`.
-//!
-//! ## Constraints (23, degree 3)
-//!
-//! - idx 0–8: the one-hot;
-//! - idx 9–11: `WRITE2`, `WRITE4`, `WRITE8` bits; 12: their sum `MU`;
-//! - idx 13–15: the access crosses;
-//! - idx 16–19: the four new halves, the old ones with byte `o + j` replaced
-//!   by `VALUE_j` for `j` below the width;
-//! - idx 20: `MU` a bit;
-//! - idx 21: `CARRY` a bit; 22: `CARRY·(ADDRESS_LO − Σ k·OFF_k − (2^32 − 8))
-//!   = 0`, a carry only from a low range's last word
-//!   ([`super::word_cpu::carry_constraints`]).
+//! AreBytes bounds both old words' bytes and the source register bytes. The placement constraints
+//! keep all bytes outside the store window and combine checked bytes into canonical new words.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

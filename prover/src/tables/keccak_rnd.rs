@@ -1,41 +1,10 @@
-//! KECCAK_RND: Round chip for Keccak-f[1600] permutation.
+//! KECCAK_RND proves one of the 24 Keccak-f[1600] rounds per row. ByteAlu supplies XOR and AND.
+//! The θ and ρ rotations use gated halfword identities.
 //!
-//! One row per round (24 rows per keccak call). Bitwise XOR/AND are delegated
-//! to BITWISE lookup tables (BYTE_ALU, ARE_BYTES); the halfword shifts (θ
-//! rotate-by-1 and ρ) are enforced directly by μ-gated linear identities over
-//! the committed shift cells instead of HWSL lookups (see
-//! `KeccakRndConstraints`). The IS_BIT constraint on the θ carry and the
-//! ARE_BYTES range checks on the ρ shift outputs are load-bearing for the
-//! identities in both forms ([`KeccakRndForm`]). Under `Lean`, the block
-//! format's presets, the θ shift outputs' range comes from the D lookups'
-//! operands (each `Cxz_left` byte, plus the carry for even bytes, is a
-//! `BYTE_ALU[XOR]` operand) and the θ identity's parity; under the `Full`
-//! variant it comes from their own ARE_BYTES checks.
-//!
-//! ## Column layout (1,480 columns)
-//!
-//! | Group          | Size | Description                                       |
-//! |----------------|------|---------------------------------------------------|
-//! | timestamp      |    2 | DWordWL                                           |
-//! | round          |    1 | Round index (0..23)                               |
-//! | start          |  200 | Input state bytes [5][5][8]                       |
-//! | Cxz            |  160 | Column parity chain [5][4][8]                     |
-//! | Cxz_left       |   40 | Left component of rotated C [5][8]                |
-//! | Cxz_right      |   20 | Carry bits of HWSL(C[x],1) [5][4]                 |
-//! | Dxz            |   40 | D values [5][8]                                   |
-//! | theta          |  200 | State after θ [5][5][8]                           |
-//! | rot_left       |  200 | Left half of ρ rotation [5][5][8]                 |
-//! | rot_right      |  200 | Right half of ρ rotation [5][5][8]                |
-//! | chi_ands       |  200 | AND results for χ [5][5][8]                       |
-//! | chi            |  200 | State after χ [5][5][8]                           |
-//! | rc             |    8 | Round constant bytes                              |
-//! | iota           |    8 | χ[0][0] ⊕ rc                                      |
-//! | mu             |    1 | Multiplicity (1 for real, 0 for padding)          |
-//!
-//! Note: spec [[variables.constant]] `rnc` and `rbc` are inlined as compile-time
-//! constants derived from `KECCAK_RHO[x][y]`, not materialized as columns.
-//! `Cxz_right` is typed `[Bit, 4]` per spec d75944ee — a halfword rotate-by-1
-//! carries out a single bit, range-checked via IS_BIT polynomial constraints.
+//! θ requires a boolean carry. Full form checks the shifted bytes with AreBytes. Lean form
+//! inherits this bound from the D XOR operands, including the carry added to even bytes. Parity
+//! in the θ identity then bounds the original shifted value. ρ needs explicit AreBytes for both
+//! shifted parts. Keep these checks so the field identities enforce integer rotation.
 
 use executor::vm::instruction::execution::{KECCAK_RC, KECCAK_RHO};
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
@@ -244,10 +213,8 @@ fn hwsl(halfword: u16, shift: u8) -> (u16, u16) {
     }
 }
 
-/// `ARE_BYTES` sends per KECCAK_RND row: 20 `Cxz_left` pairs and 200
-/// `(rot_left, rot_right)` pairs. The spec gives these byte checks no `cond`
-/// (default 1, spec #1017 256e3970b), so they fire on padding rows too, where
-/// every cell is 0: each padding row sends `ARE_BYTES[0, 0]` this many times.
+/// Unconditional AreBytes count: 20 `Cxz_left` pairs and 200 rotation pairs. Padding supplies the
+/// same number of zero pairs in full form.
 pub const ARE_BYTES_PER_ROW: usize = 20 + 200;
 
 /// Which byte checks the table sends: a format value the prover and the

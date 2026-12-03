@@ -1,19 +1,10 @@
-//! ECSM core chip — orchestrates one secp256k1 scalar multiplication `k·G`.
+//! ECSM binds ECALL -11 to the memory operands `xG` and `k`. Byte-limb convolutions prove that
+//! the witnessed `yG` satisfies the curve equation, and the range constraints enforce `0 < k <
+//! N` and `xR < p`. The Ecdas bus binds the double-and-add chain to the written `xR`. The Bit
+//! bus supplies its checked scalar bits.
 //!
-//! One row per `ECALL(-11)`. It reads `xG` and `k` from memory, witnesses `yG` and proves
-//! `yG² ≡ xG³ + b mod p` (via two byte-limb convolution relations with quotients `q0,q1`
-//! and 64-entry carry arrays `c0,c1`), enforces `0 < k < N` and `xR < p`, writes `xR` back,
-//! serves the scalar bits directly via the `Bit` bus, and delegates the double-and-add to ECDAS
-//! over the `Ecdas`/`Bit` buses.
-//!
-//! See `spec/src/ecsm.toml`. All multi-limb arithmetic uses 8-bit limbs; the witness is built
-//! by `ecsm::compute_witness`, which reproduces these exact recurrences.
-//!
-//! ## Padding
-//! Padding rows have `mu = 0`, all columns zero. The yG carry relation closes because both the
-//! `µ·p²` and `µ·b` terms vanish when `µ = 0`, leaving the trivial `0 = 0` recurrence. The x²
-//! relation has no standalone constant and also closes at all-zero. The range checks /
-//! virtual-carry checks remain µ-gated as before.
+//! Padding uses all zeros. Preserve the multiplicity factors on the curve constants so zero
+//! carries satisfy the unconditional recurrence.
 
 use executor::vm::instruction::execution::ECSM_SYSCALL_NUMBER;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
@@ -653,11 +644,10 @@ pub enum Relation {
     Yg,
 }
 
-/// The addition-overflow range checks (`xG < p`, `k < N`, `xR < p`), whose 8 word-carries
-/// `c` are virtual. Each `c_i = 2^-32·(addend0_i + addend1_i + c_{i-1} − sum_i)`. The addition
-/// must overflow `2^256` (carry-out `c_7 = 1`), which proves the strict inequality:
-/// `xG < p` is `p + xg_sub_p = xG + 2^256`; `k < N` is `N + k_sub_N = k + 2^256`;
-/// `xR < p` is `p + xR_sub_p = xR + 2^256`.
+/// Prove `xG < p`, `k < N` and `xR < p` by adding the positive modulus to a bounded witness and
+/// requiring the high carry. The byte lookups make both the value and the witness canonical
+/// 256-bit integers. Without the carry pin, the same addition could certify a value at or above
+/// the modulus.
 #[derive(Clone, Copy)]
 pub enum OverflowKind {
     XgLtP,

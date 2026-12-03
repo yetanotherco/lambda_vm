@@ -1,13 +1,7 @@
-//! The byte gate between the streamed finish and the packer: the bytes of the
-//! rest's tables generated and not yet placed, held under a budget.
-//!
-//! The finish takes a table's bytes before it generates the table
-//! ([`ByteGate::acquire`]); the packer gives them back as it places the table
-//! ([`ByteGate::release`]), in the order the tables come. The lowest table not
-//! yet released is always admitted, whatever its bytes: the packer is waiting
-//! for exactly that table, so a budget smaller than one table cannot deadlock.
-//! A stop ([`ByteGate::stop`]: a generator's error, or a packer that stopped)
-//! reaches every waiter.
+//! [`ByteGate::acquire`] reserves bytes before generating a table, and [`ByteGate::release`]
+//! returns them after placement. Always admit the earliest unreleased table because the packer
+//! cannot advance past it. Otherwise a table bigger than the budget could deadlock the stream.
+//! [`ByteGate::stop`] wakes all waiters on failure.
 
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex};

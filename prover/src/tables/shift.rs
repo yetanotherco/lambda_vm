@@ -711,14 +711,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // Range checks for the low-word high bits (so the in2 low-word decomposition
-    // is unique → SHIFT_AMOUNT is forced to `arg2 & 0xFF`). The spec's
-    // `IS_BYTE[shift[0]]` and `IS_BYTE[shift[1]]` (cond 1) are batched into one
-    // ARE_BYTES[shift[0], shift[1]] | 1, so padding rows send ARE_BYTES[0, 0] too.
-    // SHIFT_AMOUNT is also byte-checked implicitly via the BYTE_ALU[AND, shift, mask]
-    // lookups (defense-in-depth). SHIFT_HIGH (the high word) needs no check: IS_WORD
-    // is assumed (it equals the CPU's well-formed arg2 high word on the bus),
-    // matching the spec's `shift[3]`.
+    // AreBytes and IS_HALF make the low-word decomposition unique, so SHIFT_AMOUNT equals `arg2 &
+    // 0xff`. ByteAlu AND also bounds SHIFT_AMOUNT. The ALU tuple binds SHIFT_HIGH to the CPU word.
+    // Unconditional AreBytes also counts padding.
     interactions.push(BusInteraction::sender(
         BusId::AreBytes,
         Multiplicity::One,
@@ -742,11 +737,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         }],
     ));
 
-    // VM-3: range-check every input half `in[i]` as a 16-bit value, unconditionally
-    // on every active row. The SHIFT bus carries only the *packed* operand, so
-    // without these a non-canonical half-decomposition that wraps in the field
-    // (keeping the packed word constant) would be invisible to the caller while
-    // still changing the shifted output.
+    // IS_HALF bounds each unpacked input limb. ALU sees the packed operand, so without these checks
+    // a different decomposition of the same word could change the shift result.
     for input_col in cols::IN {
         interactions.push(BusInteraction::sender(
             BusId::IsHalfword,
@@ -947,13 +939,8 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for ShiftConstraints {
         let one = b.one();
         b.emit_base(20, mu.clone() * (one - mu));
 
-        // idx 21: UnsignedIsNotNegative — (1 - signed) * is_negative, the second
-        // half of the spec's SIGN template (the first is the MSB16 lookup, which
-        // pins `is_negative` to the real MSB only when `signed = 1`). Without it,
-        // `shifted_half` fills with `extension = 65535 * is_negative` without
-        // gating on `signed`, so an unsigned right shift (SRL) could set
-        // `is_negative = 1` and forge a sign-filled result (e.g.
-        // `srl 0, 16 = 0xFFFF_0000_0000_0000`).
+        // On unsigned rows pin `is_negative = 0`. MSB16 binds the sign only on signed rows, so
+        // without this constraint an unsigned shift could fill with ones.
         let signed = b.main(0, cols::SIGNED);
         let is_negative = b.main(0, cols::IS_NEGATIVE);
         let one = b.one();

@@ -1,13 +1,7 @@
-//! The table phase of a build (phases 3–5) as a plan and its tables.
-//!
-//! [`FinishPlan::new`] runs what needs the whole run before any table: LT's
-//! segments (phase 3), the BITWISE histogram (phase 4), HALT and the REGISTER
-//! final state, the public output and the PAGE layout; and counts every table
-//! it will build without generating one ([`RestHeader`], what a statement is
-//! read from). [`FinishPlan::emit_all`] then generates the tables (phase 5),
-//! as [`super::build_traces`] always did, and refuses tables the header did
-//! not count. The tables are the same as before the split, which the frozen
-//! oracle (`finish_oracle`, test-only) checks.
+//! [`FinishPlan::new`] gathers the whole-run LT, BITWISE, HALT, register, public output and page
+//! inputs, then counts the tables in [`RestHeader`] without generating them.
+//! [`FinishPlan::emit_all`] builds the tables and rejects a layout that disagrees with the header
+//! used for the statement.
 
 use super::super::{arith256, arith256_div, arith256_wide};
 use super::arith_calls::ArithmeticRows;
@@ -391,24 +385,11 @@ fn count_bitwise(
             })
             .collect()
     };
-    // The per-source bitwise collectors are all pure functions of their inputs, and the
-    // BITWISE multiplicities are order-independent (they ride a permutation-invariant bus),
-    // so every source can be collected in parallel and the per-worker histograms summed in
-    // any order.
-    //
-    // MUL/DVRM dedup their per-unique bit-gated lookups PER CHIP INSTANCE, so pass the same
-    // chunk size used to split them into instances so multiplicities match the per-instance
-    // sends. MEMW_R sends IS_HALFWORD[timestamp_0 - old_timestamp_lo - 1]. PAGE does a
-    // batched ARE_BYTES[init, fini] per row (skipped in continuation epochs, which the L2G
-    // table owns). COPY sends IsHalfword; KECCAK_RND sends XOR/AND/ARE_BYTES/HWSL;
-    // HINT sends ARE_BYTES for its 32 output cells.
-    // We never concatenate the lookups into one giant `Vec<BitwiseOperation>` (~140 M ops /
-    // ~560 MB at 10-tx whose only consumer is the multiplicity count). Each collector bumps
-    // the `BitwiseHistogram` it is handed: the heavy sources (MEMW_R one-per-row, PAGE
-    // one-per-byte, padding) count directly with no per-source Vec at all, and the small
-    // sources fold their transient `collect_*` Vec in and drop it. The histogram is a
-    // commutative monoid, so per-worker histograms tree-reduce to multiplicities that are
-    // independent of accumulation order.
+    // BITWISE counts combine by addition, so collect independent sources in parallel and sum the
+    // histograms. MUL and DVRM deduplicate inside each table. Keep the same chunk sizes or their
+    // per-instance sign and range sends will disagree with the counts. Continuation PAGE counts
+    // belong to L2G. Count dense sources directly into the histogram to avoid building a full
+    // lookup list.
     type Collector<'a> = Box<dyn Fn(&mut bitwise::BitwiseHistogram) + Sync + 'a>;
     let mul_chunk = max_rows.mul;
     let dvrm_chunk = max_rows.dvrm;
@@ -5022,25 +5003,13 @@ struct FamilyBuild {
     bytes: usize,
 }
 
-/// [`emit_streamed_units`]' loop without waves: each table starts building on
-/// the pool as soon as the gate admits its estimated bytes, while earlier ones
-/// still build, and is handed on in AIR order once it and every table before
-/// it are built. A wave lasts as long as its slowest table; here a slow table
-/// holds back only the hand-on of the tables after it, not their builds. The
-/// gate, the estimates, the tables and their order are the waves'. When
-/// nothing builds and every built table has been handed on, the packer holds
-/// every earlier table, so the next one may wait for its room (the lowest
-/// table not yet placed always goes). A job that panics ends the stream with
-/// an error. While anything builds, a table starts only if the estimated bytes
-/// building at once stay within the gate's build cap
-/// ([`gate::ByteGate::with_build`]; by default the budget, which the gate
-/// already implies), so a larger gate can hold more built tables for the
-/// packer without building more of them at once. With `last`, that table is
-/// handed on after every other ([`hand_on_order_first`]) and numbered at the gate in
-/// that order; it still starts first when the gate admits it, and otherwise
-/// starts once it is due, without holding back the tables after it. With
-/// `side` (run on a thread of its own while the tables build), `last` starts
-/// only once it is due: every other table is built by then.
+/// Build each table when its estimated bytes fit the gate, and hand completed tables on in AIR
+/// order. The lowest unplaced table must be admitted for progress. The build cap limits concurrent
+/// allocations while the larger budget can retain ready tables for packing. A panicking job ends
+/// the stream with an error.
+///
+/// `last` is handed on after the other tables, using [`hand_on_order_first`] for gate order. It can
+/// build early if admitted, or wait until due when built on the separate `side` thread.
 #[cfg(feature = "parallel")]
 #[allow(clippy::too_many_arguments)]
 fn emit_units_sliding<'a>(

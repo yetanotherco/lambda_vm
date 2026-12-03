@@ -1,93 +1,34 @@
-//! COPY_W: the COPY chip (memcpy and memmove, memset, the commit syscall)
-//! under [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words),
-//! where RAM is checked by aligned 8-byte words ([`super::word_memory`]).
+//! COPY_W implements COPY's memcpy, memmove, memset and write with aligned words under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). Copies read at `T` and write
+//! at `T+1` for snapshot semantics. Memset writes at `T` and reads at `T+1`, propagating the seed
+//! through the exact forward gap `dst = src + 8`.
 //!
-//! The three functionalities, their ECALL numbers, their operand registers
-//! and their timestamp order are COPY's ([`super::copy`]): a copy reads at
-//! `T` and writes at `T + 1`, a memset writes at `T` and reads at `T + 1`
-//! (`dst = src + 8`, so each row's read sees the previous row's write and the
-//! seed propagates), and a commit reads at `T` and sends its bytes on the
-//! `Commit` bus by index. What changes is the unit: a word token covers eight
-//! bytes and a word takes at most one access a timestamp, so a call can no
-//! longer touch a byte at a time.
+//! ## Windows and source words
 //!
-//! ## A row is one destination word
+//! One row updates the destination word's `START..=LAST` window, preserving bytes outside it.
+//! One-hot endpoints, full interior windows and the count decrement make the windows cover exactly
+//! the call. Window byte `j` takes byte `j + SHIFT` of the two source words A and B.
+//! [`BusId::CopyWordNext`] carries B as the next A and preserves the shift, so each source word is
+//! read once. The read flags are derived from the window and shift so no used word escapes the
+//! memory read.
 //!
-//! Row `k` of a call writes the aligned destination word at `DST_KEY + 8k`.
-//! Its *window*, the bytes `START..=LAST` of that word, is what the call
-//! writes there: from `dst`'s offset on the first row, to the word's end on
-//! every row but the last, and up to the last byte on the last row. Bytes
-//! outside the window keep their old value: the row reads the word and writes
-//! it back (one access message, old and new word).
+//! ## Keys and bytes
 //!
-//! The bytes come from the source words `A` (key `SRC_KEY`) and `B` (key
-//! `SRC_KEY + 8`): window byte `j` is byte `j + SHIFT` of `A ‖ B`, with
-//! `SHIFT = (src − dst) mod 8` fixed for the call. `B` is the next row's `A`:
-//! the chain ([`BusId::CopyWordNext`]) carries its eight bytes, so a source
-//! word is read once. A row reads `A` only on the first row and only when its
-//! window uses it (`READ_A`), and `B` on every row but the last, and on the
-//! last when its window reaches it (`READ_B`): exactly the words the call's
-//! range covers.
+//! PAGE_W supplies aligned keys. The first row binds x10 to `DST_KEY + START` and x11 to `SRC_KEY +
+//! START + SHIFT`, fixing the offset and shift. IS_HALF bounds the low key limbs. The carry bits
+//! may be set only at the last aligned key of a low word. Omitting the carry there would name low
+//! word `2^32`, which neither the limbs nor PAGE_W can supply. The chain carries both keys forward.
 //!
-//! A commit has no destination word: its "destination" is the running commit
-//! index (x254). Its rows read the source in place (`SHIFT = 0`, the window
-//! from `src`'s offset), and send byte `j` of `A` as the pair
-//! `(DST_KEY + j − 8, A_j)` on the `Commit` bus; `DST_KEY` is the index less
-//! the offset plus 8, so it never goes below zero.
+//! Read A, read B and the old destination word use checked bytes. A carried A inherits B's checks.
+//! The updated word combines these bytes, so no unchecked limb enters memory. Memset requires the
+//! next aligned key and zero shift, enforcing the gap even across a low-word carry.
 //!
-//! ## What pins what
+//! ## Public output
 //!
-//! - **Keys.** `DST_KEY`'s and `SRC_KEY`'s low words are `IS_HALF` limbs and
-//!   step by 8 along the chain; their high words ride the chain from the first
-//!   row, where the operand registers pin them. A word token exists only at an
-//!   aligned PAGE_W key, so the keys a row reads and writes are aligned, and
-//!   the one-hot `START` (the destination's offset) and `SHIFT` are the true
-//!   ones: x10 reads `DST_KEY + START`, x11 reads `SRC_KEY + START + SHIFT`.
-//! - **Carries.** A key 8 on from the last word of its low range (low word
-//!   `2^32 − 8`) is low word 0 of the next high word: `B`'s key and the next
-//!   row's source key carry by `SRC_CARRY`, the next row's destination key by
-//!   `DST_CARRY`, and x11's operand by `OP_CARRY` when the source's first word
-//!   (unread) is the last of the range below the operand. Each is a bit that
-//!   may be 1 only when its key's low word is `2^32 − 8`; a carry of 0 there
-//!   names low word `2^32`, which no limbs hold and no PAGE_W key has.
-//! - **The window.** `START` and `LAST` are one-hot, `LAST` never before
-//!   `START`; every row but the first starts at byte 0 and every row but the
-//!   last ends at byte 7; the count drops by the window's width and the last
-//!   row leaves zero. So the windows cover exactly the call's bytes.
-//! - **The shift and the carry** ride the chain: a row cannot change the shift
-//!   mid-call, or take an `A` other than the previous row's `B`.
-//! - **Bytes.** `A` is range-checked when it is read, `B` when it is read (so
-//!   every carried `A` was checked), the old destination word whenever it is
-//!   written. The new word is the old one with the window's bytes replaced, a
-//!   degree-3 identity per half: a sum of checked bytes.
-//! - **Reads.** `READ_A` and `READ_B` are fixed by the window and the shift:
-//!   a word whose bytes the window places is always read.
-//! - **memset** keeps `DST_KEY = SRC_KEY + 8` (with the source's carry) and
-//!   `SHIFT = 0`: `dst = src + 8` exactly, as the executor demands. A commit
-//!   keeps `SHIFT = 0`.
-//!
-//! ## Columns (80)
-//!
-//! `TIMESTAMP`; `COUNT_DECR` (two halves: the count left after the row);
-//! `SRC_KEY_LO` (two halves), `SRC_KEY_HI`; `DST_KEY_LO` (two halves),
-//! `DST_KEY_HI`; `FIRST`, `END`, `MU`, `ZERO` (a zero-length call's one row),
-//! `IS_SET`, `IS_WRITE`, `FIRST_WRITE`; `READ_A`, `READ_B`, `MU_W` (the
-//! destination access); `START[8]`, `LAST[8]`, `SHIFT[8]`; `A[8]`, `B[8]`,
-//! `OLD[8]`; `NEW_LO`, `NEW_HI`; `COMMIT[8]` (byte `j` committed);
-//! `SRC_CARRY`, `DST_CARRY`, `OP_CARRY`.
-//!
-//! ## Interactions (37)
-//!
-//! The ECALL; x11, x12, x10 (a copy or memset) or x254 and x10 (a commit);
-//! the chain forward and back; six `IS_HALF`; the three word messages; eight
-//! commit pairs; twelve `ARE_BYTES` pairs.
-//!
-//! ## Limits (completeness only)
-//!
-//! A call whose words would wrap past `2^64` or start below address 0, a
-//! commit whose index would pass `2^32`, or a call whose count is `2^32` or
-//! more, has no rows: the walk refuses it. The executor caps a copy or memset
-//! at 256 bytes and a run's commits at one mebibyte.
+//! A write uses the source window with zero shift and emits indexed Commit pairs `(DST_KEY + j - 8,
+//! A_j)`. The biased key is the running x254 index minus the source offset plus eight, keeping the
+//! key nonnegative. The walk rejects out-of-range keys or counts and a commit index crossing
+//! `2^32`.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
@@ -555,16 +496,10 @@ fn inside(key: u64, (start, len): (u64, u64)) -> (u64, u8) {
     (lo as u64, hi.saturating_sub(lo) as u8)
 }
 
-/// Runs a call's accesses on `memory` in their order, fills `rows`' words
-/// ([`call_rows`] of the same call) and returns each access as its MEMW_W
-/// row; `None` when `memory` lacks a word (nothing is changed then).
-///
-/// A copy or commit reads its source words at `T` (`A` on the first row when
-/// its window uses it, each `B` that it reads), then a copy writes each
-/// destination word at `T + 1`. A memset writes its destination words at `T`,
-/// each from the previous one (the first from the word before them), then
-/// reads at `T + 1`. A read leaves the word as it was; every access stamps
-/// the bytes of the call's range it touches.
+/// Fill a call's [`call_rows`] from memory and emit its MEMW_W accesses. If any required word is
+/// absent, return `None` before changing memory. Copies and commits read at `T`, then copies write
+/// at `T+1`. Memset writes at `T` from the seed or preceding destination, then reads at `T+1`. Each
+/// access stamps the bytes it touches.
 pub(crate) fn run_call(
     rows: &mut [CopyWordRow],
     src: u64,
@@ -751,10 +686,8 @@ pub(crate) fn generate_copy_w_trace_as(
     generate_copy_w_rows_as(rows, rows.len().next_power_of_two().max(4), form)
 }
 
-/// A COPY_W table of `num_rows` rows in `form`: `rows` (at most `num_rows`),
-/// then zero rows. A row reads its own record alone, so any cut of a call's
-/// rows into tables is the same rows: a call's rows chain only through the
-/// chain bus.
+/// Build the given rows and pad with zeros. CopyWordNext supplies inter-row state so table cuts can
+/// split a call.
 pub(crate) fn generate_copy_w_rows_as(
     rows: &[CopyWordRow],
     num_rows: usize,
@@ -1033,12 +966,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
             Multiplicity::Diff(cols::FIRST, cols::FIRST_WRITE),
             memw_register(reg(10), dst_operand.clone(), dst_operand),
         ),
-        // x254, a commit's index `DST_KEY + START − 8`, advanced by the count
-        // in its low word, its high word unchanged (no carry): the walk refuses
-        // a commit whose index would pass 2^32, and the verifier pins x254's
-        // final value to the output's length with a zero high word
-        // (`register::halted_fini`), so a run whose index would carry does not
-        // verify.
+        // Advance x254 from `DST_KEY + START - 8` by the count. The walk rejects an index crossing
+        // `2^32`. The verifier's `register::halted_fini` also pins its final high word to zero and
+        // its low word to the output length.
         BusInteraction::sender(
             BusId::Memw,
             first_write(),

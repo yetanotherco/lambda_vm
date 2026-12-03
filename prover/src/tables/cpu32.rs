@@ -167,8 +167,8 @@ impl Cpu32Operation {
         let arg1_hi = if rv1_sign { HI_FILL } else { 0 };
         let arg1 = (self.rv1 & 0xFFFF_FFFF) | (arg1_hi << 32);
 
-        // arg2 = ext(rv2 low word) + imm. By the decoding assumption exactly one
-        // of rv2 / imm is non-zero, so the per-word sums never overflow.
+        // Decode ensures at most one of extended `rv2` and `imm` is nonzero, so their wordwise sum
+        // yields `arg2` without carry.
         let arg2_lo = (self.rv2 & 0xFFFF_FFFF) + (self.imm & 0xFFFF_FFFF);
         let arg2_hi = if rv2_sign { HI_FILL } else { 0 } + (self.imm >> 32);
         let arg2 = (arg2_lo & 0xFFFF_FFFF) | (arg2_hi << 32);

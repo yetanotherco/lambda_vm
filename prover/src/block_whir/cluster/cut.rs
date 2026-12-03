@@ -1,21 +1,8 @@
-//! The range cut placed by a count pass (`windows auto` in the topology).
-//!
-//! Every machine runs the same state-only pass over the whole block: the
-//! translated executor with no trace, counting each window's cycles and the
-//! accelerator calls whose tables cost more than their cycles (keccak,
-//! signature recovery, scalar multiplication, the copy accelerator). The cut
-//! is a deterministic integer function of those counts ([`place`]), so every
-//! machine computes the same one; the coordinator refuses a range whose end
-//! is not its own cut (`range::assemble`). The verifier takes any cut: no
-//! file content and no check moves.
-//!
-//! The objective, in words: give each machine the windows that bring its
-//! leaf proof, as the join receives it, to the same moment. A machine's time
-//! is its windows' cost (the groups they make, opened and proved again in
-//! its leaf) plus its fixed terms: a worker's leaf still has to cross the
-//! link to the coordinator; the coordinator holds the block's global tables
-//! and prepares the join. Of all cuts, [`place`] takes the one with the
-//! smallest largest time, the first such cut on a tie.
+//! Automatic cuts use the same state-only count pass on every host. It counts cycles and expensive
+//! accelerator calls per window. [`place`] chooses the first cut minimizing the latest leaf's
+//! estimated arrival at the join, including transfer and coordinator work. `range::assemble`
+//! rejects a receipt whose range disagrees with the coordinator's cut. Proof verification accepts
+//! any valid partition.
 
 use super::*;
 use executor::vm::fast::{EcallCounts, FastExecutor};
@@ -92,24 +79,8 @@ pub(super) struct Weights {
 }
 
 impl Weights {
-    /// Fitted on two-machine cut sweeps of blocks 25475471 / 25481021
-    /// on the stack with the early leaf fill (cl22: cuts 48 / 96 down to
-    /// 40 / 72) and the leaf in pieces (cl23, at 46 / 90), against this
-    /// pass's counts of those blocks (`.cluster-head-check/cut1.txt`, fitted
-    /// by `fit-cut2.py 48 90 0.04 0.001` there).
-    ///
-    /// The balance the rule looks for: the moment each leaf's leg is ready in
-    /// the join. On cl22 the two arrive together near 48 / 88-90; with the
-    /// pieces the worker's leg is ready 0.36 s after its leaf ends against
-    /// the coordinator's 0.22 s (cl23), which keeps the balance at 48 / 90.
-    /// So: (a) at windows 48 / 90 the two sides' costs balance; (b) a window
-    /// near the cut moves each side's leaf end by 0.04 s (cl22's
-    /// leaf-prove-end against the cut); (c) a signature recovery is held at
-    /// 1 ms (it is not separable from the keccak calls on two blocks: both
-    /// sit early). The fixed terms are each side's time from its leaf's end
-    /// to its leg being ready in the join (cl23 with the pieces: worker 0.36 /
-    /// 0.70 s, coordinator 0.22 / 0.34 s on the two blocks): the worker's at
-    /// 0.45 s, the coordinator's what the balance then leaves.
+    /// Default cut weights estimate windows, accelerator calls, and the fixed cost from leaf
+    /// completion to join readiness. They model the coordinator and worker roles separately.
     pub const FITTED: Self = Self {
         window: 35_140,
         keccak: 0,
@@ -260,18 +231,9 @@ pub(super) struct Placed {
     pub times: Vec<u64>,
 }
 
-/// Both rules' cuts for a block of `n` windows, fewer than its `workers + 1`
-/// machines, and the ranges' bounds as they then run (`workers + 2`, the
-/// last `n`): the cuts `lowest, lowest + 1, …`, one a worker, strictly
-/// increasing, the first at `lowest`, the floor every placement's first cut
-/// keeps (a late range may run up to it before the cut is known). With `lowest` 1 (always at windows of at most 2^22 cycles: a block
-/// shorter than its at most eight machines has at most twice the floor) the
-/// first `n - 1` workers take a window each, their cuts below `n`, and every
-/// other cut is past the block's end. The last range owns the halting window
-/// (window `n - 1`), so it starts there, before its own cut, and every range
-/// from it on owns no window and takes no leaf, as under a fixed list longer
-/// than the block. Strictly increasing cuts are what the last range's owner
-/// labels count the earlier ranges from (`range::Job::owner_leaf`).
+/// When windows are fewer than machines, place strictly increasing cuts from `lowest`, including
+/// cuts past the block end. The terminal range owns the halting window. Keep the cuts distinct so
+/// its owner label can count earlier ranges that own windows.
 fn short_block(n: usize, workers: usize, lowest: usize) -> (Vec<usize>, Vec<usize>) {
     let cuts: Vec<usize> = (0..workers).map(|k| lowest + k).collect();
     let last = n.saturating_sub(1);
@@ -513,26 +475,13 @@ impl Terms {
     }
 }
 
-/// The two-stage model of a two-machine range proof (`windows staged`), in
-/// microseconds, every machine's clock the coordinator's. With cut `c` (the
-/// worker owns windows `0..c`, the coordinator `c..n`):
+/// Two-stage cut model in microseconds, measured on the coordinator's clock. For cut `c`, the
+/// worker owns `0..c` and the coordinator owns `c..n` after replaying the prefix without a trace.
 ///
-/// - before Bind: the worker's last streamed commit at
-///   `E_w = worker_before(0..c)`; the coordinator's at
-///   `E_c = coordinator_before(c..n) + prefix · c` (its prefix runs the
-///   worker's windows without a trace first);
-/// - Bind at `max(E_c + coordinator_tail, E_w + counts_flight + globals,
-///   E_w + worker_tail)`: the coordinator's finish and tail; the worker's
-///   counts in and the global groups committed; the worker's receipts in;
-/// - each leaf's leg ready in the join, from Bind: the worker's at
-///   `worker_after(0..c) + leaf_flight`, the coordinator's at
-///   `coordinator_after(c..n)`;
-/// - the cut minimises `Bind + max(the two legs)`: the join starts when the
-///   later leg is ready.
-///
-/// Every term is one a run's stage marks measure, so the weights are fitted
-/// per stage from a job's own marks (`scripts/cluster_cut_fit.py`) and a
-/// lever moves one term.
+/// The binding point waits for the coordinator's finish, the worker's receipts, and global
+/// commitments built from the worker's counts. From there each side proves its leaf, and the worker
+/// transfers its leaf to the join. Minimize the binding time plus the later of the two remaining
+/// paths. Fit the terms from stage timings with `scripts/cluster_cut_fit.py`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Staged {
     /// The weights' name, printed on the cut's line by every machine.
@@ -561,19 +510,8 @@ pub(crate) struct Staged {
 }
 
 impl Staged {
-    /// Fitted for this pair of machines (the coordinator box and the worker
-    /// box of the 12-01 two-machine runs) on the stack of record: the
-    /// coordinator on the translated executor, its prepared groups on its
-    /// card, the page builder of c99244233. Fitted by
-    /// `scripts/cluster_cut_fit.py --features window --drop-outliers 5` over
-    /// the 90 attempts of that stack in jobs cl33 and cl34, on three blocks
-    /// (25368371, 25475471, 25481021; cuts 3–8, 46–50 and 90–98). It
-    /// reproduces the optima of the blocks it was fitted on: it places 3, 47
-    /// and 98 against measured bests of 3, 48 and 94 (98 is 0.015 s off 94;
-    /// 47 was not run, 48 was). It is NOT a predictor for a block of another size: left one block out, the
-    /// fit on the other two placed that block's cut within 0.08 s of its best
-    /// for 1 block of 3. Another pair, a role swap or a new block size needs
-    /// its own fit (`cut-weights`).
+    /// Default weights apply to their fitted host roles and execution settings. Supply
+    /// `cut-weights` for another setup.
     pub(crate) fn fitted() -> Self {
         Self {
             id: "fit-25368371-25475471-25481021-aot1-card1".into(),
@@ -1107,15 +1045,8 @@ impl Lower {
     }
 }
 
-/// The block size at or below which the coordinator proves the block alone
-/// under [`ALONE`](super::tcp::ALONE) ([`AloneRule`]), in windows. Read off the
-/// measured PUBLISHED times of this pair of machines (12-01, the stack of
-/// record): one machine 2.264 s at 11 windows, 8.890 s at 116; two machines at
-/// their best cut 2.658 s at 11, 7.568 s at 116. Interpolated between the two
-/// sizes, two machines gain on one by 1.716 s over 105 windows and break even
-/// at about 35 windows; 29 keeps a 0.1 s margin for the alone side. Nothing
-/// between 11 and 116 windows was measured: the threshold is a guess there,
-/// and `LAMBDA_VM_CLUSTER_ALONE_BELOW` overrides it.
+/// Default maximum window count for coordinator-only proving ([`ALONE`](super::tcp::ALONE)). It
+/// estimates the crossover with split proving. `LAMBDA_VM_CLUSTER_ALONE_BELOW` overrides it.
 pub(crate) const ALONE_BELOW: usize = 29;
 
 /// What the coordinator does with a block under

@@ -1,57 +1,15 @@
-//! Returning the allocator's freed pages to the OS at a phase boundary
-//! (`LAMBDA_VM_ALLOC_PURGE`; by default only where memory is short).
+//! Return free allocator pages to the OS at named boundaries with `LAMBDA_VM_ALLOC_PURGE`.
+//! Jemalloc's disabled decay keeps freed pages resident, and another phase may not reuse the same
+//! arenas or size classes. [`purge_point`] uses the binary's installed [`AllocatorHooks`] to
+//! release them and [`stats`] uses the same hooks for memory reporting.
 //!
-//! The posture's jemalloc never purges (`dirty_decay_ms:-1`), and a phase
-//! rarely reuses the pages the one before it freed: they sit in other threads'
-//! arenas or in size classes the next phase does not ask for. So a block's RSS
-//! ratchets phase by phase. At the spill-on median (BIG 584) the live peaks are
-//! flat, ≈ 36 GiB in the base, the tree and the verifier (decay 0), while
-//! VmRSS climbs 52.75 → 56.56 → 60.28 GiB. One
-//! `arena.<MALLCTL_ARENAS_ALL>.purge` hands every arena's dirty pages back, so
-//! the next phase starts near its live set. Decay 0 does the same continuously
-//! at +54 s of base.
-//!
-//! [`purge_point`] is the call a pipeline makes at a named boundary. The lib
-//! does not own the allocator, the binary does: it purges through the
-//! [`AllocatorHooks`] the binary [`install`]s (the CLI installs jemalloc's), or,
-//! in the lib's own test builds, through the jemalloc their `lib.rs` installs.
-//! Anywhere else the call does nothing. The same hooks give the allocator's
-//! statistics ([`stats`]) to the readers that need them: the block's memory
-//! ledger and the tree's late leaf emission.
-//!
-//! By default (`auto`) a purge runs only once the block's memory is short: at
-//! phase A's end and the base's end, after the spill's queue budgets armed
-//! ([`note_memory_pressure`], `block.rs`). At the p90 block 25481021 those two
-//! purges took the base's phase-B peak 119.79 → 116.60 GiB and level 0's start
-//! ≈ 115 → 55.6 GiB, where without them level 0 was OOM-killed (BIG 120, 1215);
-//! a block that fits never arms, so it pays nothing.
-//!
-//! A block that proves with no disk ([`note_no_disk`]) notes memory pressure
-//! from a forecast of the disk path's growth, and then never grows that way:
-//! on a 118 GiB host the p90 block stayed under 68 GiB and still paid both
-//! purges, 4.1 s of their own time (2.4 s at phase A's end, 1.6 s at the
-//! base's). There `auto` purges at its two points only when the
-//! resident set has come within the block's headroom of its pressure line
-//! ([`has_room`], `LAMBDA_VM_ALLOC_PURGE_ROOM`): a 64 GiB host purges at both
-//! as before, a host with room at neither.
-//!
-//! Phase B's time does not follow the purge. It follows the leaf programs the
-//! tree proves beside the base. Under the tree budget's resident reading a
-//! block that skips the purges keeps fewer of them there, because that reading
-//! counts the pages the allocator still holds: at p90 on that host 13 of 26
-//! stay beside the base, phase B is 3.4 s shorter and the tree 2.7 s longer.
-//! With all 26 beside the base and no purge, phase B is as long as it is with
-//! the purges. The budget's default reading takes those pages off
-//! ([`crate::lfm::program_budget::READING_DEFAULT`]).
+//! Auto mode normally purges at phase A and base completion only after [`note_memory_pressure`].
+//! After [`note_no_disk`], check actual headroom with [`has_room`] because the spill forecast can
+//! overstate resident use.
 
-/// ★ The jemalloc options every binary that proves compiles in, as the
-/// `_rjem_malloc_conf` export's NUL-terminated value: never purge (both decay
-/// timers off) and, on Linux, transparent huge pages for jemalloc's extents
-/// and its metadata. One constant for every site that exports it: the CLI
-/// (`bin/cli/src/main.rs`, which explains the words and their measurements),
-/// the prover's own lib-test harness (`lib.rs`, beside `TEST_ALLOC`), and the
-/// export's self-test (`tests/jemalloc_conf.rs`); so a timing run of the lib's
-/// harness and of the CLI run one allocator posture.
+/// Shared NUL-terminated jemalloc options for the allocator configuration export. Disable decay and
+/// enable Linux transparent huge pages for extents and metadata. Use the same value in the CLI and
+/// prover test harness so both run with the same allocator settings.
 #[cfg(target_os = "linux")]
 pub const NEVER_PURGE_CONF: &[u8] =
     b"dirty_decay_ms:-1,muzzy_decay_ms:-1,thp:always,metadata_thp:always\0";

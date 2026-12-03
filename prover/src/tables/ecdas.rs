@@ -1,15 +1,10 @@
-//! ECDAS chip — one double/add step of the scalar-multiplication sequence.
+//! ECDAS proves one double or add in the scalar multiplication. ECSM seeds and drains the Ecdas
+//! chain, which carries the accumulator, base point, round and operation flag. The Bit lookup
+//! supplies the scalar bit for a following add. The three carry relations bind the slope and
+//! output coordinates to the selected operation.
 //!
-//! Each row receives an accumulator `(A, G, round, op)` on the self-referential `Ecdas`
-//! bus, computes `R = 2A` (op=0) or `R = A + G` (op=1) via three byte-limb convolution
-//! relations (`λ`, `xR`, `yR`, each with a 33-byte quotient + 64-entry carry array and the
-//! offset `r = 3p`), and sends the updated accumulator back with `round − (1 − next_op)`
-//! and `next_op`. When `next_op = 1` it consumes the scalar bit at `round` on the `Bit`
-//! bus (an add follows). ECSM seeds and drains the bus; interior rows telescope.
-//!
-//! See `spec/src/ecdas.toml`. Constraints are **unconditional**; padding rows set quotients
-//! to 0 and `op = 1`. The `R·P` term in the λ, xR, and yR relations is gated with `μ`, so it
-//! vanishes on padding rows (μ=0) and all relations hold with zero carries.
+//! The relations apply to padding too. Set `op = 1` and quotients to zero there, and preserve
+//! the `mu` factors on the constant terms so zero carries satisfy the rows.
 
 use std::borrow::Cow;
 
@@ -671,41 +666,19 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for EcdasConstraints {
     }
 }
 
-// =========================================================================
-// The limb form: the same three relations over 16-bit limb positions
-// =========================================================================
-//
-// [`EcdasForm::Halves`] proves the integer identities of the byte form with
-// the carry chain at radix 2^16. A 16-bit limb is the linear form
-// `L_k = b_{2k} + 256·b_{2k+1}` of two byte columns (no limb column is
-// committed); every byte column of the byte form stays, range-checked two to
-// a lookup. Per relation and limb position `k = 0..32`:
-//
-//   2^16·C_k − C_{k−1} − S'_k = 0,   C_{−1} = 0,   C_31 = 0 (no column),
-//
-// where `S'_k` is the byte form's `S` written over limbs, and the carry
-// `C_k = LO_k + 2^16·HI_k − 2^23` (k < 31) is held as a 16-bit `LO_k`
-// (`IS_HALF`) and an 8-bit `HI_k` (`ARE_BYTES`, two to a lookup).
-//
-// Why it is sound: every limb is below 2^16 (its bytes are checked), so every
-// `|S'_k| < 2^39`; every carry is in `[−2^23, 2^23)` by its checks; so each
-// constraint's terms are below 2^40 in size, far below the field's half, and
-// each congruence is an equality over the integers. The equalities telescope:
-// `Σ_k 2^{16k}·S'_k = 2^512·C_31 − C_{−1} = 0`, and that sum is the byte
-// form's `Σ_i 2^{8i}·S_i` (the same products, regrouped), so each relation
-// holds over the integers exactly as in the byte form. The honest carries fit
-// the offset with a bit to spare (`the_carry_bound_is_computed`, in the tests).
+// [`EcdasForm::Halves`] groups checked bytes into radix-`2^16` limbs. Each carry is split into
+// an IsHalfword low part and an AreBytes high part, giving a signed range of `[-2^23, 2^23)`.
+// With byte-bounded inputs, each relation has terms below `2^40`, so the field equality is an
+// integer equality. The weighted carry sum telescopes to zero because the initial and final
+// carries are zero. This proves the same integer convolution as the byte form. Keep the range
+// lookups and the endpoint conditions.
 
 /// Which relations an ECDAS table proves its steps with: each a format
 /// constant the prover and the verifier of one block share, never read from a
 /// proof.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EcdasForm {
-    /// The byte-position relations: 64 carries a relation, each checked as a
-    /// 16-bit value, and one byte check a lookup (521 columns, 200
-    /// constraints, 388 interactions). The form of every build outside the
-    /// block format (the per-table STARK, the whole-run build), and the block
-    /// format's before the limb form.
+    /// Byte form uses 64 halfword-bounded carries per relation and single-byte checks.
     #[default]
     Bytes,
     /// The same relations at 16-bit limb positions: 31 carries a relation,

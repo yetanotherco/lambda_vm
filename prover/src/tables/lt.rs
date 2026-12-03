@@ -328,13 +328,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
                 packing: Packing::Direct,
             }],
         ),
-        // IS_BYTE[μ] = ARE_BYTES[μ, 0] | 1. Every lookup here fires with μ, so μ
-        // itself must be bounded and non-negative. Otherwise a μ = −1 twin of an
-        // honest row cancels it on the ALU bus while *receiving* its range
-        // lookups, with `sub_0` free up to 2^32: it absorbs an out-of-range
-        // IS_HALFWORD sent by any row, another LT row included (forged
-        // `5 < 3 = 1`). Multiplicity 1 (the spec's default `cond`), so padding
-        // rows send ARE_BYTES[0, 0] too. See `types::MU_MAX`.
+        // Check `mu` with AreBytes at multiplicity 1, including padding. A negative multiplicity
+        // could cancel an honest ALU row and absorb out-of-range halfword sends, allowing an
+        // incorrect comparison. See `types::MU_MAX`.
         BusInteraction::sender(
             BusId::AreBytes,
             Multiplicity::One,

@@ -71,12 +71,9 @@ pub fn print_report(
     row_top("AIR construction", air_construction, total);
 
     if let Some(ref mp) = mp {
-        // Only two wall-clock phases are left. Round 1's main commits are the
-        // last phase-wide barrier (every main root must be absorbed before the
-        // shared LogUp challenges are sampled); everything after it — aux
-        // build, aux commit, rounds 2-4 — runs as one fused task per table, so
-        // those three have no wall-clock phase of their own to report. Their
-        // CPU time is listed under the fused phase instead.
+        // All main roots must enter the transcript before sampling the shared LogUp challenges.
+        // This is the last phase-wide barrier. Aux generation, its commitment and rounds 2–4 run
+        // per table, so their CPU time belongs to the fused phase.
         row_top("Pre-pass (domains/twiddles)", mp.prepass, total);
         row_top("Round 1 (main trace commits)", mp.main_commits, total);
         row_sub(

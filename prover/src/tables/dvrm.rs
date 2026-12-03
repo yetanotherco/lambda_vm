@@ -1,34 +1,11 @@
-//! DVRM table for 64-bit division/remainder.
+//! DVRM proves signed and unsigned 64-bit quotient and remainder. IS_HALF bounds limb
+//! decompositions and MSB16 supplies signs. Zero lookups identify a zero denominator and signed
+//! overflow. For ordinary division, unsigned LT bounds the remainder magnitude and the low and high
+//! MUL lookups bind `n - r = d * q` beyond a single machine word. The sign and exceptional-case
+//! constraints select the VM result.
 //!
-//! This table computes quotient and remainder for 64-bit division,
-//! supporting both signed and unsigned operations.
-//!
-//! ## Inputs
-//! - `n`: DWordHL (64-bit as 4 halfwords) - numerator
-//! - `d`: DWordHL (64-bit as 4 halfwords) - denominator
-//! - `signed`: Bit - whether to treat operands as signed
-//!
-//! ## Outputs
-//! - `q`: DWordHL (64-bit) - quotient
-//! - `r`: DWordHL (64-bit) - remainder
-//!
-//! ## Auxiliary
-//! - `div_by_zero`: Bit - denominator is zero
-//! - `overflow`: Bit - signed overflow (MIN / -1)
-//! - `abs_r`: DWordWL (2 words) - absolute value of remainder
-//! - `abs_d`: DWordWL (2 words) - absolute value of denominator
-//! - `n_sub_r`: DWordHL (4 halfwords) - numerator minus remainder
-//! - `sign_n_sub_r`: Bit - sign of (n - r)
-//! - `sign_n`, `sign_d`, `sign_q`, `sign_r`: Bit - sign bits
-//!
-//! ## Bus Interactions
-//! - Sender: IS_HALF (×20: n, d, r, n_sub_r, q)
-//! - Sender: ARE_BYTES (×1: `[μ_q, μ_r]`, the batched multiplicity bounds)
-//! - Sender: MSB16 (×3 for sign extraction: n, d, r)
-//! - Sender: ALU (×3, on the unified bus: ×1 LT-flavored for `|r| < |d|`,
-//!   ×2 MUL-flavored for `n - r = d * q` lo/hi)
-//! - Sender: ZERO (×5 for div_by_zero, overflow, NEG template)
-//! - Receiver: ALU (×2, on the unified bus, for quotient and remainder results)
+//! ALU receives quotient and remainder with separate multiplicities. AreBytes checks both
+//! independently so cancellation cannot disable their common range checks.
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
 use stark::trace::TraceTable;
@@ -275,16 +252,8 @@ impl DvrmOperation {
 // Trace generation
 // =========================================================================
 
-/// Deduplicates DVRM operations into trace rows: `(n, d, signed) -> (μ_q, μ_r)`,
-/// splitting an op over several rows when a count exceeds [`MU_MAX`]. Shared by
-/// trace generation and the BITWISE collector so the per-row lookups they count
-/// cannot drift apart.
-///
-/// `μ_q` and `μ_r` are each range-checked to a byte by `IS_BYTE[μ_q]` and
-/// `IS_BYTE[μ_r]`, batched into one `ARE_BYTES[μ_q, μ_r]` with multiplicity 1.
-/// The bound is what makes `μ_q + μ_r = 0` imply `μ_q = μ_r = 0`: without it a
-/// `μ_q = 1, μ_r = −1` row receives a quotient lookup while sending none of its
-/// checks (forged `n = q·d + r`).
+/// Deduplicate by `(n, d, signed)` and split counts at [`MU_MAX`]. Share the resulting rows with
+/// the BITWISE collector so range and sign lookup counts follow the same splits.
 pub fn dedup_dvrm_rows(
     operations: &[(DvrmOperation, bool)],
 ) -> Vec<(DvrmOperation, DvrmMultiplicities)> {
@@ -399,15 +368,9 @@ pub fn generate_dvrm_trace_as(
 pub fn bus_interactions() -> Vec<BusInteraction> {
     let mut interactions = Vec::new();
 
-    // -------------------------------------------------------------------------
-    // IS_BYTE[μ_q], IS_BYTE[μ_r] = ARE_BYTES[μ_q, μ_r] | 1.
-    // Every check below fires with μ_q + μ_r, so the multiplicities themselves
-    // must be bounded and non-negative. Otherwise μ_q = 1, μ_r = −1 receives a
-    // quotient lookup with all checks off (forged quotient),
-    // and an honest μ_r = 1 copy of the row cancels the stray −1.
-    // Both checks share the spec's default `cond` (1), so they batch into one
-    // interaction; padding rows send ARE_BYTES[0, 0]. See `MU_MAX`.
-    // -------------------------------------------------------------------------
+    // Check both multiplicities with AreBytes at weight 1. Their sum gates the remaining range
+    // checks, so opposite signed weights could otherwise admit an unchecked quotient. Padding sends
+    // AreBytes[0, 0]. See `MU_MAX`.
     interactions.push(BusInteraction::sender(
         BusId::AreBytes,
         Multiplicity::One,
@@ -423,15 +386,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // DVRM-A1.i: IS_HALF[n[i]] (×4) and DVRM-A2.i: IS_HALF[d[i]] (×4),
-    // multiplicity: μ_q + μ_r.
-    // The bus binds only the packed 32-bit words (DWordHL/DWordBL emit two
-    // words, not the four halves), so without these the input halves are free:
-    // a prover could supply non-canonical halves that re-pack to the same word
-    // yet sum to 0 in the field, forging div_by_zero (DVRM-C17 keys on the
-    // half-sum) for a nonzero denominator. Range-checking each half closes that.
-    // -------------------------------------------------------------------------
+    // IS_HALF bounds each input limb because ALU supplies only packed words. Without these checks
+    // an alternative decomposition could make the denominator's half-sum zero even for a nonzero
+    // word, defeating the Zero test.
     for col in [
         cols::N_0,
         cols::N_1,
@@ -556,13 +513,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // DVRM-C2: ALU[abs_r, abs_d, opsel(LT), 1-div_by_zero, 0]
-    // Verify |r| < |d| when d != 0 (the ALU output is 1 iff abs_r < abs_d).
-    // This lookup is dispatched on the unified ALU bus with signed=0/invert=0
-    // (there is no dedicated `Lt` bus).
-    // multiplicity: μ_q + μ_r
-    // -------------------------------------------------------------------------
+    // Unsigned ALU LT requires `|r| < |d|` outside division by zero. A product identity alone would
+    // allow a different quotient and a larger remainder.
     interactions.push(BusInteraction::sender(
         BusId::Alu,
         Multiplicity::Sum(cols::MU_Q, cols::MU_R),
@@ -592,13 +544,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // DVRM-C9: ALU[d, q, opsel(MUL)+32*signed+64*sign_q, n_sub_r]
-    // Verify n - r = d * q (lower 64 bits). The lookup is dispatched on the
-    // unified ALU bus with the lo selector (flags `+0`); there is no dedicated
-    // `Mul` bus.
-    // multiplicity: μ_q + μ_r
-    // -------------------------------------------------------------------------
+    // ALU MUL binds the low 64 bits of `d * q` to `n - r`. Keep the high-word lookup too, or a
+    // wrapped product could pass.
     let mul_flags = |hi: i64| {
         BusValue::linear(vec![
             LinearTerm::Constant(alu_op::MUL as i64 + hi),
@@ -636,12 +583,8 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ],
     ));
 
-    // -------------------------------------------------------------------------
-    // DVRM-C10: ALU[d, q, opsel(MUL)+32*signed+64*sign_q+128, sign_ext(n_sub_r)]
-    // Verify upper 64 bits of d * q = sign extension of n_sub_r.
-    // Dispatched on the unified ALU bus with the hi selector (flags `+128`).
-    // multiplicity: μ_q + μ_r
-    // -------------------------------------------------------------------------
+    // Bind the high 64 bits of `d * q` to the sign extension of `n - r`, completing the low
+    // lookup's product check.
     interactions.push(BusInteraction::sender(
         BusId::Alu,
         Multiplicity::Sum(cols::MU_Q, cols::MU_R),

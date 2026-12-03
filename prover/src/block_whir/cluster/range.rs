@@ -236,10 +236,9 @@ impl<'a> Job<'a> {
         }
     }
 
-    /// Labels by owner, the range levels' format: each group is committed
-    /// under its owner's leaf and its index among the owner's groups
-    /// (`multilinear_block::group_label`), so no group waits for another
-    /// range's count ([`Self::owner_leaf`]).
+    /// Use the owner leaf and owner-local group index for each commitment label
+    /// (`multilinear_block::group_label`). The verifier derives the same labels from the range map,
+    /// and a range can commit without waiting for earlier group counts.
     pub(super) fn with_owner_labels(mut self, cuts: &[usize], window: usize) -> Self {
         let late_start = matches!(self.late, Some((super::cut::LateSide::Start, _)));
         self.owner_labels = Some(OwnerLabels {
@@ -348,13 +347,9 @@ impl<'a> Job<'a> {
         self.owner_labels.is_some()
     }
 
-    /// This range's leaf in the range map, known from its own run before it
-    /// forms any group: the map numbers the owners with groups in range
-    /// order, and the ranges before this one that own a window are those
-    /// whose first window starts before this range's first owned window.
-    /// For a worker that is every earlier range (its index); the last range
-    /// owns the halting window, so when the block ends before its cut the
-    /// ranges past the end hold no group and no leaf.
+    /// The range map numbers only owners with groups, in range order. A worker uses its index. The
+    /// terminal range counts earlier ranges starting before its first owned window, skipping ranges
+    /// past halt. Counting empty ranges would change its commitment labels from the verifier's.
     pub fn owner_leaf(&self) -> Result<usize, Error> {
         let labels = self
             .owner_labels
@@ -913,14 +908,10 @@ const KECCAK_RC_SEEN: u8 = 4;
 const SHA256_K_SEEN: u8 = 8;
 const ALL_SEEN: u8 = BITWISE_SEEN | DECODE_SEEN | KECCAK_RC_SEEN;
 
-/// [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH): a worker's range
-/// counts gathered from its global tables as its finish lays them out
-/// ([`Self::note`]) and sent from its build as soon as BITWISE, DECODE and
-/// KECCAK_RC are in, and SHA256_K when the range's finish counted SHA-256
-/// calls ([`Self::expect_calls`]), or once the rest is laid out
-/// ([`Job::send_counts_at_finish`]), while its streamed commits still drain.
-/// What was sent is kept as a digest: the counts the range describes at its
-/// end must be the same ([`counts_unchanged`]), or the attempt fails.
+/// Send [`COUNTS_AT_FINISH`](super::tcp::COUNTS_AT_FINISH) once BITWISE, DECODE, KECCAK_RC and any
+/// expected SHA256_K counts are ready, while streamed commits drain. Keep their digest so
+/// [`counts_unchanged`] can reject a final description that disagrees with the counts used for the
+/// global tables.
 pub(in crate::block_whir) struct EarlyCounts {
     compact: bool,
     state: Mutex<EarlyState>,
@@ -1370,12 +1361,9 @@ pub(super) fn seed() -> Result<[u8; 16], Error> {
     }
 }
 
-/// The block's group order, each group a (range, index in the range) pair.
-/// Labelled by owner (`by_owner`, the range levels' format) each range's
-/// groups are one run, in range order, so the map numbers the owners with
-/// groups in range order and a group's place among its owner's is its index
-/// in its range (its label's). Labelled by index, every range's streamed
-/// groups come first, then every range's finish groups.
+/// Return (range, local group index) in block order. Owner labels keep each range's groups
+/// contiguous so the verifier's map reproduces the local indices. Index labels put all streamed
+/// groups before all finish groups.
 pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
     if by_owner {
         return metas
@@ -1395,13 +1383,9 @@ pub(super) fn order(metas: &[Metadata], by_owner: bool) -> Vec<(usize, usize)> {
     windows.chain(finish).collect()
 }
 
-/// The ranges' LOCAL_BYTES tables `locals` (range, table, shape), each
-/// range's in its own group order, put in the block's group order
-/// ([`order`]). Every group with a local sender ends with its own LOCAL_BYTES
-/// table, and the verifier takes the `j`-th such group's to be the `j`-th
-/// LOCAL_BYTES table (`check_local_groups`). Labelled by index, the block
-/// takes every range's streamed groups before any range's finish groups, so
-/// a range's finish tables follow the next range's streamed ones.
+/// Sort LOCAL_BYTES tables by their groups' final block order ([`order`]). `check_local_groups`
+/// pairs the j-th group with local sends to the j-th LOCAL_BYTES table. Range order would put
+/// finish tables before some streamed groups under index labels.
 fn local_bytes_in_block_order(
     metas: &[Metadata],
     order: &[(usize, usize)],
@@ -1444,13 +1428,9 @@ pub(super) fn descriptors(meta: &Metadata, k: usize) -> Vec<TableDescriptor> {
         .collect()
 }
 
-/// The block's call tables from its ranges' ([`Metadata::call_counts`]):
-/// each kind's tables summed over the ranges, in increasing order of id, as
-/// the block statement states them. Each range's list must be in that form
-/// (known kinds, increasing, none stated with no table) and name exactly the
-/// call tables the range lists, kind by kind. The sum is not checked here:
-/// the caller reads it as the verifier reads a statement's
-/// ([`crate::call_tables::call_tables_under`]).
+/// Aggregate call tables in increasing kind order. Each range lists only known nonempty kinds, with
+/// counts matching that range's tables. The caller applies the verifier's caps to the combined list
+/// through [`crate::call_tables::call_tables_under`].
 pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Error> {
     use crate::call_tables::CallTable;
     let mut sums = BTreeMap::<u64, u64>::new();
@@ -1503,22 +1483,10 @@ pub(super) fn block_call_tables(metas: &[Metadata]) -> Result<Vec<[u64; 2]>, Err
 /// ([`block_calls_under`]).
 pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable, usize)>);
 
-/// The block's call tables from its ranges' ([`block_call_tables`]) read as
-/// the verifier reads a statement's list
-/// ([`crate::call_tables::call_tables_under`]): the stated list and the
-/// kinds with their counts.
-///
-/// The caps are the verifier's, so this refusal costs completeness only: a
-/// list past them is refused by every verifier. It is the block's budget,
-/// summed over the ranges, where each range's own build holds only its own
-/// calls to the cap: two ranges each under it could otherwise state a block
-/// over it. The refusal is one process's own, by the same message (a field
-/// kind's: `FP254 count is 129 — a block takes at most 128`), before the
-/// block's AIRs are built. One process counts a field kind's tables from its
-/// rows; each range cuts its own rows into tables, so the ranges can state up
-/// to one table a range more of a kind than one process would (each range's
-/// last table part full): a block within that margin of the cap is refused
-/// here and proved by one process (the fallback).
+/// Apply the verifier's per-block table caps to the sum from [`block_call_tables`], before building
+/// AIRs. Each range may be below the cap while the combined block exceeds it. Independently padded
+/// range tables can exceed the single-process count, so such blocks can fall back to single-process
+/// proving.
 pub(super) fn block_calls_under(
     memory: crate::tables::fused_memory::MemoryFormat,
     metas: &[Metadata],
@@ -1989,8 +1957,8 @@ pub(in crate::block_whir) fn prove_local(
         Some(map) => {
             *map = crate::lfm::cluster_levels::LeafMap::from_owners(&plan.owners, cuts.len() + 1)
                 .map_err(|e| invalid(&e))?;
-            // Each label as every verifier derives it from the map; one leaf
-            // (no map): each group's label is its index.
+            // Rebuild commitment labels from the range map in verifier order. Without a map, the
+            // sole leaf uses block group indices.
             crate::lfm::whir_block::range_labels(map.0.as_ref(), plan.owners.len())
                 .map_err(|e| invalid(&e))?
         }
@@ -3168,14 +3136,8 @@ mod tests {
         }
     }
 
-    /// The counts' digest takes each list behind its own length: BITWISE
-    /// `[0, 5]` with no DECODE row, and BITWISE `[0, 0]` with the DECODE row 5
-    /// of count 0, wrote the same bytes while the BITWISE pairs had no count
-    /// before them (the pair `(1, 5)` read as the DECODE list's length 1 and
-    /// row 5, the DECODE length 0 as its count); the pairs' count tells them
-    /// apart, and equal counts keep one digest.
-    ///
-    /// Mutation: the pairs' count left out.
+    /// Length-prefix each count list before hashing. Otherwise bytes ending a BITWISE list could
+    /// be parsed as a DECODE length and row, letting different count sets share a digest.
     #[test]
     fn the_counts_digest_counts_the_bitwise_pairs() {
         let counts = |bitwise: Vec<u64>, decode: Vec<(usize, u64)>| Counts {

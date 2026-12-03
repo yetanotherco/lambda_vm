@@ -1,34 +1,10 @@
-//! The residual register table (MEMW_R's slot under the in-row register
-//! format): the register accesses a CPU row does not check itself, under
-//! [`RegisterFormat::InRow`](super::register::RegisterFormat::InRow).
+//! Under [`RegisterFormat::InRow`](super::register::RegisterFormat::InRow), CPU rows handle their
+//! own register tokens on [`BusId::Reg`]. This table receives Memw requests from CPU32, ECALL chips
+//! and HALT, and supplies register keep-alives when CPU's step range is too small.
 //!
-//! In that format each CPU row checks its own `rs1`, `rs2` and `rd` accesses on
-//! the [`BusId::Reg`] token bus (one token a register access:
-//! `(register, timestamp, value_lo, value_hi)`). This table takes the rest:
-//!
-//! - the register accesses of word (`*W`) instructions (CPU32 sends them), of
-//!   the ECALL chips and of HALT, each a MEMW message this table receives as MEMW_R
-//!   does today, its step proved by two 16-bit limbs, so any step in
-//!   `[1, 2^32]`;
-//! - keep-alives: a value-preserving consume and re-produce of a register's
-//!   token, inserted where a CPU row's step would pass the CPU's 16-bit range
-//!   check. A keep-alive has no requester. `MU_KEEP·(OLD − VAL) = 0` makes it
-//!   preserve the value, and the verifier caps the residual table's rows
-//!   ([`MAX_ROWS_TOTAL`]), so keep-alives cannot advance a register's clock
-//!   past the field.
-//!
-//! ## Columns (12)
-//!
-//! `REG` (register index), `TS_0`, `TS_1` (timestamp words), `VAL_0`, `VAL_1`,
-//! `OLD_0`, `OLD_1`, `D0`, `D1` (the step less one, in 16-bit limbs:
-//! `old_ts = ts − 1 − D0 − 2^16·D1`), `MU_READ`, `MU_WRITE`, `MU_KEEP`.
-//!
-//! ## Interactions (6), μ = `MU_READ + MU_WRITE + MU_KEEP`
-//!
-//! - REG send `(REG, old_ts, OLD)` and REG receive `(REG, ts, VAL)` on μ;
-//! - IS_HALF[`D0`] and IS_HALF[`D1`] on μ;
-//! - MEMW read receiver on `MU_READ`, MEMW write receiver on `MU_WRITE`, the
-//!   messages MEMW_R receives today, at address `2·REG`.
+//! Two IsHalfword limbs make each step positive and at most `2^32`. Keep-alives have no Memw
+//! requester, so `MU_KEEP` forces OLD = VAL to prevent invented writes. The verifier's
+//! [`MAX_ROWS_TOTAL`] bound keeps sequences of keep-alives from wrapping the clock in the field.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};

@@ -294,8 +294,7 @@ pub enum BusId {
     // =========================================================================
     /// Memory word read/write with timestamps (lookup bus from CPU)
     Memw = 14,
-    // ID 15 (Load) is reserved: the load lookup is now dispatched through
-    // [`MemoryOp`](BusId::MemoryOp).
+    // Bus ID 15 is reserved. Load dispatch uses [`MemoryOp`](BusId::MemoryOp).
     /// Internal memory consistency bus: memory[is_register, address, timestamp, value]
     /// Used for read/write pairing in MEMW table (M1-M8 in spec)
     Memory = 16,
@@ -637,22 +636,10 @@ pub const NEG_INV_2_128: u64 = 18446744065119617026;
 // Multiplicity bound of the deduplicated tables
 // =========================================================================
 
-/// Largest per-row multiplicity of a deduplicated table (LT, BYTEWISE, MUL, DVRM,
-/// BRANCH): each `μ` is range-checked to a byte by `IS_BYTE[μ]` (an `ARE_BYTES`
-/// send with multiplicity 1, the spec's default `cond`), so a row holds at most
-/// this many lookups. The bound is what keeps μ non-negative: without it a
-/// `μ = −1` twin of an honest row cancels it on the ALU bus while *receiving*
-/// its range lookups, which absorbs another row's out-of-range limb (a forged
-/// `5 < 3 = 1` verified).
-///
-/// The bound is sent with multiplicity 1, not μ. A `μ < 0` row then leaves `+1`
-/// on an out-of-range tuple, which nothing can cancel as long as no ARE_BYTES
-/// sender carries a negative weight (each one is `1` or a bit-constrained μ).
-/// Weighted by μ, the bound was itself that negative weight, and a real BRANCH
-/// row with a non-canonical `next_pc_low_1 = p−1` cancelled it
-/// (`branch_carrier_poc`).
-///
-/// It is `u8::MAX` so the BITWISE collectors can send each μ as a byte.
+/// Bound each deduplicated multiplicity to a byte with AreBytes at weight 1. A negative ALU
+/// weight could cancel an honest row and absorb out-of-range sends. Weighting this bound by the
+/// multiplicity itself would also give a negative row a way to cancel its own out-of-range
+/// bound. Preserve nonnegative weights on the AreBytes senders.
 pub const MU_MAX: u64 = u8::MAX as u64;
 
 /// Deduplicates operations into trace rows: `op -> μ`, splitting an op over
@@ -736,13 +723,8 @@ pub mod alu_op {
 // packed_decode layout
 // =========================================================================
 
-/// Bit layout of the shrunk `packed_decode` field (58 bits used), per
-/// `cpu.toml:184-205` and `decode_uncompressed.toml`.
-///
-/// This is the single source of truth shared by the DECODE-table producer and
-/// the CPU's `packed_decode` reconstruction, so the DECODE bus fingerprint
-/// matches on both sides.
-///
+/// CPU packing and DECODE preprocessing must share these bit positions so their bus fingerprints
+/// agree.
 pub mod packed_decode_shrunk {
     // Top-level flags + register indices.
     pub const READ_REG1: u32 = 0;
@@ -881,18 +863,10 @@ impl ShrunkDecode {
         }
     }
 
-    /// Build the reworked packed-decode flags for an instruction, per
-    /// `spec/decode.typ`. Does NOT include `pc`/`imm` (separate DECODE columns).
-    ///
-    /// `instruction_length` is the byte length: 2 (RV64C compressed) or 4. It is
-    /// stored as `half_instruction_length = instruction_length / 2`; the real
-    /// length is recovered as `2 * half_instruction_length`.
-    ///
-    /// Per `spec/decode.typ`: conditional branches set
-    /// `BRANCH=1 ∧ ALU=1` (the EQ/LT chip computes the comparison; `BRANCH`
-    /// selects `arg2 = rv2`). JAL/JALR set `BRANCH=1 ∧ JALR=1` with no ALU op —
-    /// the return address `pc + instruction_length` is written to `rvd` by the
-    /// CPU branch group, not the ALU.
+    /// Pack the instruction flags for DECODE. PC and immediate use separate columns. Store the
+    /// instruction length in halfwords. A conditional branch uses ALU for EQ/LT and selects
+    /// `rv2` as the comparison operand. JAL/JALR set the unconditional branch flag and the CPU's
+    /// branch constraints supply the return address.
     pub fn from_instruction(instruction: Instruction, instruction_length: u8) -> Self {
         debug_assert!(
             instruction_length.is_multiple_of(2),

@@ -24,12 +24,9 @@ pub(super) const MAX_WORKERS: usize = 8;
 pub(super) const INPUT_CHUNK: usize = 1 << 20;
 const HEADER: usize = 24;
 pub(super) const FRAME_OVERHEAD: usize = HEADER + 8 + 32;
-/// The frame layout and the protocol it carries. 7: range levels send each
-/// receipt before Assign, under its group's index in its range, and relay no
-/// index base. 8: a range's description carries its call-table counts and
-/// its counts carry its SHA-256 compressions. A frame of another version is
-/// refused by its number before anything else is read, the handshake's
-/// first included; the authenticators bind the version too.
+/// Frame version binds the layout, receipt ordering and count fields. Reject a mismatched
+/// version before reading payloads, including on the initial handshake. Authentication includes
+/// the version so peers cannot negotiate different interpretations.
 const VERSION: u16 = 8;
 pub(super) type Attempt = [u8; 16];
 pub(super) type Digest32 = [u8; 32];
@@ -59,10 +56,8 @@ pub(super) enum Kind {
     LeafArtifacts,
     CompactRangeCounts,
     LeafPiece,
-    /// In place of `Start`: the coordinator proves the block alone and the
-    /// worker's attempt ends (`tcp::ALONE`). A binary without this kind
-    /// refuses it by name ("unknown frame kind"), so a mixed pair fails
-    /// loudly and the wire version stays.
+    /// The coordinator sends this instead of Start to end the worker's attempt and prove alone.
+    /// An unsupported kind is rejected before payload decoding.
     StandDown,
 }
 

@@ -1,47 +1,12 @@
-//! MEM_LOAD2W: a CPU load of 2, 4 or 8 bytes across two words (LH, LHU, LW,
-//! LWU, LD), checked in one row with both words' tokens, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
+//! MEM_LOAD2W handles a 2-, 4- or 8-byte load crossing an aligned word boundary under
+//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words). It passes both tokens
+//! through, each with its own old timestamp. PAGE_W alignment fixes the one-hot offset and AreBytes
+//! fixes both word decompositions, so the placement constraints select the requested bytes. MSB8 on
+//! the highest selected byte supplies the sign for extension.
 //!
-//! The row holds both words' sixteen bytes, all checked, and passes each
-//! word's token through, the first at `(ADDRESS_LO − o, ADDRESS_HI)` and the
-//! second at `(ADDRESS_LO − o + 8 − 2^32·CARRY, ADDRESS_HI + CARRY)`, each
-//! with its own old timestamp; the access crosses (`o + w > 8`). `CARRY` is 1
-//! exactly when the first word is the last of its low range, `2^32 − 8`: the
-//! second word is then low word 0 of the next high word
-//! ([`super::word_cpu::second_word_key`]). The result's bytes are the sixteen
-//! from `o`, the width's worth, then LOAD's extension (`super::word_cpu`).
-//!
-//! ## Columns (47)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OFF[8]`, `READ2`, `READ4`,
-//! `READ8`, `SIGNED`, `BYTES[16]` (the first word's, then the second's),
-//! `RES[8]`, `SIGN_BIT`, `EXT`, `STEP_0`, `STEP_1` (the first word's step),
-//! `STEP2_0`, `STEP2_1` (the second's), `MU`, `CARRY`.
-//!
-//! ## Interactions (19)
-//!
-//! - the first word's check and the second's at `MU`, old = new = the word;
-//! - `ARE_BYTES` on the eight pairs of `BYTES`, at `MU`;
-//! - `MSB8[RES[1]] → SIGN_BIT` at `READ2`, `MSB8[RES[3]]` at `READ4` (an
-//!   8-byte load extends nothing);
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI, 0, 0,
-//!   2·SIGNED + 4·READ2 + 8·READ4 + 16·READ8, RES as two words)`.
-//!
-//! ## Constraints (35, degree 3)
-//!
-//! - idx 0–8: the one-hot;
-//! - idx 9–12: `READ2`, `READ4`, `READ8`, `SIGNED` bits; 13: exactly one width
-//!   on a row, `READ2 + READ4 + READ8 = MU` (one byte never crosses);
-//! - idx 14–16: the access crosses, `READ2·Σ_(k<7) OFF_k = 0`,
-//!   `READ4·Σ_(k<5) OFF_k = 0`, `READ8·OFF_0 = 0`;
-//! - idx 17–24: the placement, `RES_j = Σ_k OFF_k·BYTES_(k+j)` for `j` below
-//!   the width (`j < 2` always, `j < 4` under `READ4 + READ8`, `j < 8` under
-//!   `READ8`);
-//! - idx 25–30: the extension, `RES_j = 255·EXT` for `j` from the width;
-//! - idx 31: `EXT = SIGNED·SIGN_BIT`; 32: `MU` a bit;
-//! - idx 33: `CARRY` a bit; 34: `CARRY·(ADDRESS_LO − Σ k·OFF_k − (2^32 − 8))
-//!   = 0`, a carry only from a low range's last word
-//!   ([`super::word_cpu::carry_constraints`]).
+//! [`super::word_cpu::carry_constraints`] allows the high-word carry only from low key `2^32 - 8`.
+//! At that key, omitting the carry would request low key `2^32`, which PAGE_W cannot supply. The
+//! crossing check keeps a load inside one word from reading an extra word.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

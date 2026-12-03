@@ -1,38 +1,7 @@
-//! MEM_STORE8: a CPU store of one whole aligned word (SD), checked in one row
-//! with the word's token, under
-//! [`MemoryFormat::Words`](super::fused_memory::MemoryFormat::Words).
-//!
-//! The row receives the CPU's dispatch with STORE's tuple, its flags the
-//! constant 17 (a store of eight bytes), consumes the word's token with its
-//! old value and produces the next with the register's value: the new word is
-//! the dispatch's `rv2`, both halves. A token exists only at an aligned
-//! address (`super::word_cpu`).
-//!
-//! The new word is held as four 16-bit halves, each range-checked, so the
-//! word the row writes is canonical: each 32-bit half below `2^32`. The CPU
-//! does not keep every register word canonical (a jump's return address is
-//! held by its carries alone), so a store that wrote the dispatch's words as
-//! they come would let such a word into memory, and back into any register
-//! by a load. The split and fused formats check a stored value's bytes for
-//! the same reason.
-//!
-//! ## Columns (12)
-//!
-//! `ADDRESS_LO`, `ADDRESS_HI`, `TIMESTAMP`, `OLD_LO`, `OLD_HI`, `NEW[4]`
-//! (16-bit halves, low first), `STEP_0`, `STEP_1`, `MU`.
-//!
-//! ## Interactions (9)
-//!
-//! - the word check at `MU`: the limbs' two `IS_HALF`, the token consumed at
-//!   `(ADDRESS_LO, ADDRESS_HI)` with `(OLD_LO, OLD_HI)` and produced with
-//!   `(NEW_0 + 2^16·NEW_1, NEW_2 + 2^16·NEW_3)`;
-//! - `IS_HALF` on each `NEW` half, at `MU`;
-//! - the dispatch at `MU`: `(TIMESTAMP, 0, ADDRESS_LO, ADDRESS_HI, NEW_0 +
-//!   2^16·NEW_1, NEW_2 + 2^16·NEW_3, 17, 0, 0)`.
-//!
-//! ## Constraints (1, degree 2)
-//!
-//! `MU` a bit.
+//! MEM_STORE8 receives an SD dispatch and replaces the word at its PAGE_W-aligned key. The dispatch
+//! supplies packed register words, and registers such as a jump return value can be noncanonical.
+//! Keep the four IsHalfword lookups on the new value so a store cannot pass such a value through
+//! memory to a later load.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, Multiplicity};

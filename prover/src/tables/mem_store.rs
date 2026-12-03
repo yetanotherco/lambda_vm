@@ -1,34 +1,8 @@
-//! MEM_STORE: a CPU store checked in one row with its memory tokens, under
-//! [`MemoryFormat::Fused`](super::fused_memory::MemoryFormat::Fused).
-//!
-//! The row receives the CPU's dispatch exactly as STORE does
-//! ([`super::store::bus_interactions`]), so a dispatch is received by a STORE
-//! row or a MEM_STORE row, never both, and holds MEMW_A's memory check in the
-//! limbs' form ([`super::fused_memory::memory_check_interactions`]): each byte
-//! below the width consumes its old token (`OLD[k]`) and produces the stored
-//! byte's (`VALUE[k]`).
-//!
-//! ## Columns (27)
-//!
-//! `BASE_ADDRESS[3]` (`DWordWHH`), `TIMESTAMP_0`, `TIMESTAMP_1`, `WRITE2`,
-//! `WRITE4`, `WRITE8`, `VALUE[8]` (the register's eight bytes, as the dispatch
-//! carries them), `OLD[8]` (the memory's bytes before the store; past the width
-//! in no interaction), `STEP_0`, `STEP_1`, `MU`.
-//!
-//! ## Interactions (24)
-//!
-//! - the memory check: the span's `IS_HALF`, the limbs' two, the 16 byte
-//!   tokens, on `MU` and the width flags;
-//! - STORE's `MemoryOp` receive: `(timestamp, address, VALUE as two words, 1
-//!   + 4·WRITE2 + 8·WRITE4 + 16·WRITE8, 0, 0)`, on `MU`;
-//! - `ARE_BYTES[VALUE[2j], VALUE[2j + 1]]` for `j` in 0..4, on `MU`: the same
-//!   eight bytes STORE checks one at a time.
-//!
-//! ## Constraints (6, degree 2)
-//!
-//! STORE's ([`super::store::StoreConstraints`]): the flags and `MU` bits, the
-//! flags' sum a bit, the sum ⇒ `MU`. They are MEMW_A's eight too, a store
-//! row's `μ_write` being `MU` and its `μ_read` 0.
+//! MEM_STORE receives the same MemoryOp dispatch as STORE under
+//! [`MemoryFormat::Fused`](super::fused_memory::MemoryFormat::Fused). The fused memory check
+//! replaces each old byte below the chosen width with a supplied byte and enforces MEMW_A's span
+//! and step bounds. AreBytes bounds the register bytes before they enter memory because MemoryOp
+//! binds only their packed words.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity, Packing};
