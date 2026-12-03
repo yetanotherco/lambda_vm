@@ -1246,6 +1246,59 @@ fn the_pc_chain_cannot_run_past_the_exit_call() {
     );
 }
 
+/// ★ HALT's exit code: HALT reads x10 at `2^32 − 1` with old value 0, so a
+/// run that exits with any other code has no proof. The honest runs of
+/// `exit(1)` and `exit(5)`, every row the executor's, are left over on the
+/// MEMW bus, at x10's HALT read alone. The control is the patched program's
+/// honest exit 0 above (every bus balances).
+#[test]
+fn an_honest_nonzero_exit_is_refused_by_halts_read_of_x10() {
+    use crate::test_utils::asm_elf_bytes;
+    use crate::tests::halt_pc_forgery_poc::run_logs;
+    for guest in ["poc_halt_continue", "poc_pc_double_read"] {
+        let elf = asm_elf_bytes(guest);
+        let program = Elf::load(&elf).expect("the ELF loads");
+        let logs = run_logs(&elf);
+        assert_eq!(
+            logs.last().map(|log| log.src1_val),
+            Some(93),
+            "{guest}'s run ends on exit"
+        );
+        let mut traces = in_row_build(&program, &logs);
+        let exit = left(&program, &mut traces, &|_| None);
+        assert!(!exit.accepted(), "{guest}'s honest nonzero exit: {exit}");
+        assert_eq!(exit.bus_names(), vec!["Memw"], "{guest}: {exit}");
+        // A register access's tuple: the old value's 8 limbs, then
+        // `is_register` and the address (x10's is 20).
+        let memw = &exit.buses[&u64::from(BusId::Memw)];
+        assert!(
+            memw.iter().all(|(t, _)| t[8..10] == [1, 20]),
+            "{guest}: x10's tuples alone are left: {exit}"
+        );
+    }
+}
+
+/// ★ The CPU tables' timestamp bases: every full CPU table has the same
+/// preprocessed clock, so only its base (`tables::cpu::timestamp_bases`, by
+/// the table's place) tells two full tables apart. Two full tables of an
+/// honest build swapped leave buses no table can balance.
+#[test]
+fn two_full_cpu_tables_swapped_are_refused_by_their_timestamp_bases() {
+    let (program, mut traces) = honest("all_instructions_64");
+    let heights = crate::cpu_heights_from_traces(&traces);
+    let full = MaxRowsConfig::small().cpu;
+    assert!(
+        heights.len() >= 2 && heights[0] == full && heights[1] == full,
+        "two full CPU tables: {heights:?}"
+    );
+    traces.cpus.swap(0, 1);
+    let swapped = left(&program, &mut traces, &|_| None);
+    assert!(
+        !swapped.accepted(),
+        "two CPU tables balanced at each other's timestamp base: {swapped}"
+    );
+}
+
 /// ★ O6, the constants: HALT's PC emit is `(255, T + 1, 1, 0)` in its AIR
 /// (no column), REGISTER's x255 row is the PC's (`IS_PC`) and its final file
 /// holds `pc = 1` (the halted one the verifier rebuilds), and no CPU row of

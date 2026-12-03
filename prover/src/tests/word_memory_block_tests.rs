@@ -1616,6 +1616,65 @@ fn a_word_block_with_private_input_proves_and_its_private_rows_are_held() {
     }
 }
 
+/// ★ The split memory format's private pages: a split block given private
+/// input holds them in byte PAGE tables whose one preprocessed column is
+/// `OFFSET` (the row's address; `INIT` is the input, a main column). A
+/// private row's `OFFSET` one more on an untouched row (its initial and final
+/// tokens are one token, so every bus still balances) is refused, and the
+/// same proof verifies with the preprocessed check alone off.
+#[test]
+fn a_split_block_with_private_input_holds_its_private_offsets() {
+    use crate::tables::page::cols as byte_page;
+    use crate::tables::types::FE;
+    let split = format(MemoryFormat::Split);
+    let elf = asm_elf_bytes("fused_mem_cases");
+    let private: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+    let opts = ProofOptions::default_test_options();
+    let mut honest = word_build_with(&elf, &split, &private);
+    let page = honest
+        .page_configs
+        .iter()
+        .position(|c| c.is_private_input)
+        .expect("a private page");
+    let proof = prove_built(&elf, &mut honest, &split).expect("the built traces prove");
+    assert_eq!(proof.num_private_input_pages, 1);
+    assert!(matches!(
+        verify_block_whir(&proof, &elf, &opts, &split),
+        Ok(true)
+    ));
+
+    let mut forged = word_build_with(&elf, &split, &private);
+    let t = &mut forged.pages[page];
+    assert!(t.narrow_main().is_none(), "the edit is on a wide table");
+    let untouched = |r: usize| {
+        t.get_main(r, byte_page::TIMESTAMP_LO).canonical_u64() == 0
+            && t.get_main(r, byte_page::TIMESTAMP_HI).canonical_u64() == 0
+    };
+    let row = (1..t.num_rows() - 1)
+        .rev()
+        .find(|&r| untouched(r))
+        .expect("an untouched byte");
+    let offset = *t.get_main(row, byte_page::OFFSET);
+    t.main_table
+        .set(row, byte_page::OFFSET, offset + FE::from(1u64));
+    let proof = prove_forged(&elf, &mut forged, &split).expect("the forger proves");
+    let all = verdict(&proof, &elf, &split, VerifierChecks::ALL);
+    assert!(refused(&all), "a private OFFSET moved: {all:?}");
+    let control = verdict(
+        &proof,
+        &elf,
+        &split,
+        VerifierChecks {
+            preprocessed: false,
+            ..VerifierChecks::ALL
+        },
+    );
+    assert!(
+        matches!(control, Ok(Ok(()))),
+        "a private OFFSET moved, the preprocessed check off: {control:?}"
+    );
+}
+
 /// ★ The dense arm of the prepared tables under the word format, which no
 /// test program reaches on its own (a page is dense only past about 11,700
 /// nonzero bytes): with every page that has initial data settled by the
