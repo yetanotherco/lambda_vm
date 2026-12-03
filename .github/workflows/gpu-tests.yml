@@ -2,9 +2,9 @@ name: GPU Tests (merge queue)
 
 # Run the GPU test suite (which CPU CI can't, since GitHub runners have no GPU) on a rented
 # Vast.ai RTX 5090 when a PR is in the merge queue, and block the merge if it fails.
-# Groups (see scripts/gpu_test.sh): math-cuda kernel parity, the
-# prover/stark/crypto/ecsm suite, production and cross-posture coverage, proof
-# identities, and cluster range proofs. Orchestration runs on a GitHub-hosted
+# Groups (see scripts/gpu_test.sh): kernel parity, prover and STARK device paths,
+# production and cross-posture proofs, device identities and a cluster smoke test.
+# Orchestration runs on a GitHub-hosted
 # runner; all GPU work happens on the rented box (provisioned by the template onstart). The box
 # is ALWAYS destroyed at the end.
 #
@@ -321,9 +321,8 @@ jobs:
                 function failure(name) {
                   if (!seen[grp,name]++) { fails[grp]=fails[grp] "\n    - " name; n[grp]++ }
                 }
-                /^=== make / { grp=$3; docs=0; next }
-                /^[[:space:]]*Doc-tests / { docs=1; next }
-                /^test .* \.\.\. FAILED/ && (grp != "test-prover-cuda" || docs) { failure($2) }
+                /^=== make / { grp=$3; next }
+                /^test .* \.\.\. FAILED/ { failure($2) }
                 /^[[:space:]]*(FAIL|TIMEOUT|EXECFAIL)[[:space:]]+\[/ {
                   name=$0
                   sub(/^[^]]*\][[:space:]]*(\([^)]*\)[[:space:]]*)?/, "", name)

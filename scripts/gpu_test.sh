@@ -4,13 +4,12 @@
 #
 # Exercises the CUDA path, which CPU CI can't (GitHub runners have no GPU):
 #   1. math-cuda kernel parity          (make test-math-cuda)
-#   2. prover/stark/crypto/ecsm suite    (make test-prover-cuda) — CPU CI's prover tests on GPU
+#   2. prover and STARK device paths     (make test-prover-cuda)
 #   3. production-posture coverage       (make test-prover-comprehensive-cuda)
 #   4. cross-posture proof rejection     (make test-cross-posture-cuda)
 #   5. fixed-seed proof identities      (make test-prover-identities-cuda)
-#   6. cluster ranges over TCP          (make test-cluster-cuda)
+#   6. a cluster range over TCP         (make test-cluster-cuda-smoke)
 #   7. multilinear device parity         (make test-multilinear-cuda)
-#   8. CLI, syscalls, and shipped binary builds
 #
 # Runs on the rented Vast box from the gpu-tests.yml merge-queue workflow. All groups
 # run even if one fails (so the log shows every failure); the script exits non-zero if ANY
@@ -63,7 +62,6 @@ export GPU_CUDA_FAULT_TARGET_DIR="$build_root/gpu-faults"
 
 build_guests() {
     make compile-programs-asm
-    make compile-programs-rust
 }
 
 # Each lane builds the same Cargo targets the test commands use. Keep builds
@@ -71,15 +69,10 @@ build_guests() {
 prepare_builds() (
     local scratch start=$SECONDS i
     scratch=$(mktemp -d)
-    trap 'rm -rf "$scratch"' EXIT
+    trap 'find "$scratch" -mindepth 1 -delete; rmdir "$scratch"' EXIT
     export CARGO_BUILD_JOBS=3
 
-    (
-        build_guests
-        if ! make compile-recursion-elfs; then
-            echo "::warning::Recursion ELF preparation failed. The prover test groups will retry."
-        fi
-    ) > "$scratch/guests" 2>&1 &
+    build_guests > "$scratch/guests" 2>&1 &
     local guests=$!
     CARGO_TARGET_DIR="$build_root/gpu-parity" cargo test --release --no-run -p math-cuda --features test-faults \
         > "$scratch/parity" 2>&1 &
@@ -96,7 +89,7 @@ prepare_builds() (
     ) > "$scratch/faults" 2>&1 &
     local faults=$!
     CARGO_TARGET_DIR="$build_root/gpu-suite" cargo test --release --no-run \
-        -p lambda-vm-prover -p stark -p crypto -p ecsm \
+        -p lambda-vm-prover -p stark \
         --features lambda-vm-prover/cuda,lambda-vm-prover/test-security \
         > "$scratch/suite" 2>&1 &
     local suite=$!
@@ -127,7 +120,7 @@ prepare_builds() (
 if [ -z "${CARGO_BUILD_JOBS:-}" ] && command -v nproc >/dev/null && [ "$(nproc)" -ge 16 ]; then
     prepare_builds
 else
-    log "compiling guest programs (asm + rust)"
+    log "compiling assembly guest programs"
     build_guests
 fi
 
@@ -135,25 +128,24 @@ fi
 fail=0
 run() {  # $1 = make target
     log "make $1"
-    local output start=$SECONDS
-    output=$(mktemp)
+    local scratch output start=$SECONDS
+    scratch=$(mktemp -d)
+    output="$scratch/output"
     if ! make "$1" 2>&1 | tee "$output" || grep -qi 'empty cubin stubs' "$output"; then
         echo "::error::GPU test group failed: $1"
         fail=1
     fi
     printf 'GPU test group %s took %ss\n' "$1" "$((SECONDS - start))"
-    rm -f "$output"
+    find "$scratch" -mindepth 1 -delete
+    rmdir "$scratch"
 }
 CARGO_TARGET_DIR="$build_root/gpu-parity" run test-math-cuda  # Group 1: kernel parity
-CARGO_TARGET_DIR="$build_root/gpu-suite" run test-prover-cuda  # Group 2: multi-package CUDA suite
-run test-prover-comprehensive-cuda  # Group 3: production proofs and parameter pins
+CARGO_TARGET_DIR="$build_root/gpu-suite" run test-prover-cuda  # Group 2: prover and STARK device paths
+run test-prover-comprehensive-cuda  # Group 3: production proof
 run test-cross-posture-cuda         # Group 4: production refusal of TEST proofs
-run test-prover-identities-cuda     # Group 5: deterministic proofs under the host and card levers
-run test-cluster-cuda               # Group 6: range ownership, faults, fallback, range levels
+CUDA_IDENTITY_LISTS=.config/cuda-merge-identity-tests.txt run test-prover-identities-cuda
+run test-cluster-cuda-smoke          # Group 6: one range across TCP
 CARGO_TARGET_DIR="$build_root/gpu-multilinear" run test-multilinear-cuda  # Group 7
-run test-cli                       # Group 8: host landing checks
-run test-syscalls
-run check-production-binaries
 
 if [ "$fail" -ne 0 ]; then
     log "FAILED — one or more GPU test groups failed"

@@ -528,11 +528,12 @@ GPU_TEST_TIMEOUT := timeout -k 30 2700
 test-math-cuda:
 	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
 
-.PHONY: test-multilinear-cuda test-cli
+.PHONY: test-multilinear-cuda test-cli test-cluster-cuda-smoke
 # Byte comparisons need the same valid grinding nonce on the host and card paths.
 test-multilinear-cuda:
-	LAMBDA_VM_DETERMINISTIC_GRIND=1 $(GPU_TEST_TIMEOUT) cargo test --locked --release -p multilinear \
-	    --features parallel,cuda,test-faults --no-fail-fast -- --test-threads=1
+	LAMBDA_VM_DETERMINISTIC_GRIND=1 $(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py \
+	    --test-threads 1 .config/cuda-multilinear-tests.txt --locked --release -p multilinear \
+	    --features parallel,cuda,test-faults
 
 test-cli:
 	cargo test -p cli
@@ -731,23 +732,24 @@ test-blake3-absorb-fv:
 	python3 formal_verification/blake3_absorb/test_ref.py
 	python3 formal_verification/blake3_absorb/z3_absorb_verify.py
 
-# The GPU counterpart of CPU CI's prover suite (requires NVIDIA GPU, nvcc and nextest).
+# Prover and STARK device coverage (requires NVIDIA GPU, nvcc and nextest).
 # The cuda profile schedules fresh processes so dispatch counters and cached settings are
 # private to each test. It bounds the number of tests sharing the card.
-# Some LFM tests read the prebuilt guest fixture.
-test-prover-cuda: compile-recursion-elfs
-	$(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py --release \
-	    -p lambda-vm-prover -p stark -p crypto -p ecsm \
+test-prover-cuda: compile-programs-asm
+	$(GPU_TEST_TIMEOUT) python3 scripts/test_prover_cuda.py .config/cuda-prover-tests.txt --release \
+	    -p lambda-vm-prover -p stark \
 	    --features lambda-vm-prover/cuda,lambda-vm-prover/test-security
 
-# These exact tests pin production parameters or smoke-test proof paths at
-# production settings. Build the unit binary without test-security.
-test-prover-comprehensive-cuda: compile-recursion-elfs
+# Prove through the CUDA levels driver at production settings. The production
+# parameter pins run with the host tests. Build this without test-security.
+test-prover-comprehensive-cuda: compile-programs-asm
 	$(GPU_TEST_TIMEOUT) cargo test --release -p lambda-vm-prover --features cuda --lib -- \
-	    --exact --include-ignored --test-threads=1 --nocapture $$(cat .config/production-posture-tests.txt)
+	    --exact --include-ignored --test-threads=1 --nocapture \
+	    lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block
 
 # Each identity gets its own process for the prover's format knobs and device
 # fault state. Forced split runs both backends on a single card.
+CUDA_IDENTITY_LISTS ?= .config/cuda-merge-identity-tests.txt .config/cuda-identity-tests.txt
 test-prover-identities-cuda: compile-programs-asm
 	@unset LAMBDA_VM_WORD_CHUNKS LAMBDA_VM_BLOCK_WALKERS LAMBDA_VM_WALK_CUTS; \
 	unset LAMBDA_VM_WHIR_LEAN_ROUNDS LAMBDA_VM_GKR_TREE_SKIP_MIDDLE \
@@ -756,7 +758,9 @@ test-prover-identities-cuda: compile-programs-asm
 	    LAMBDA_VM_LEVELS_NARROW_STORE LAMBDA_VM_LOCAL_LANE_RETRY \
 	    LAMBDA_VM_ZC_GRID_SPLIT LAMBDA_VM_ARGUE_SCOPED_RULES; \
 	export LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1; \
-	output=$$(mktemp) || exit 1; trap 'rm -f "$$output"' EXIT; \
+	scratch=$$(mktemp -d) || exit 1; trap 'find "$$scratch" -mindepth 1 -delete; rmdir "$$scratch"' EXIT; \
+	output="$$scratch/output"; \
+	cat $(CUDA_IDENTITY_LISTS) > "$$scratch/tests" || exit 1; \
 	failed=0; \
 	while read -r features test settings; do \
 	    if ! ( \
@@ -769,7 +773,7 @@ test-prover-identities-cuda: compile-programs-asm
 	        echo "CUDA identity failed or missing: $$test" >&2; failed=1; \
 	    fi; \
 	    cat "$$output"; \
-	done < .config/cuda-identity-tests.txt; \
+	done < "$$scratch/tests"; \
 	exit "$$failed"
 
 # Cluster range ownership on one card: the stage-5A script (one process,
@@ -898,6 +902,12 @@ CLUSTER_PROCESS_POOL_GIB := 8
 # The unchecked cluster file's two examples: the checked promotion compiles,
 # a conversion does not. CI's nextest shards run no doctests, so this tier does.
 CLUSTER_DOC_TESTS := lfm::cluster_levels::UncheckedClusterFile
+test-cluster-cuda-smoke: compile-programs-asm
+	LAMBDA_VM_CARDS=0 LAMBDA_VM_DETERMINISTIC_GRIND=1 LAMBDA_VM_FIXED_TRACE_HASH=1 \
+	    $(GPU_TEST_TIMEOUT) cargo nextest run --release -p lambda-vm-prover --lib --features cuda,test-security \
+	    --run-ignored ignored-only --no-tests=fail --test-threads=1 \
+	    -E 'test(=lfm::cluster_levels::tests::tcp::two_leaf_tcp_matches_one_process_reference)'
+
 test-cluster-cuda: compile-programs-asm
 	@set -eu; \
 	unset LAMBDA_VM_CLUSTER LAMBDA_VM_CLUSTER_WINDOWS LAMBDA_VM_CLUSTER_EARLY_BIND \

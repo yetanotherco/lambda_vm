@@ -197,8 +197,8 @@ See [`spec/README.md`](./spec/README.md) for full setup instructions.
 | `make test-executor` | Compile all programs and run executor tests |
 | `make test-math-cuda` | math-cuda GPU kernel parity tests (requires NVIDIA GPU + nvcc; see GPU Tests) |
 | `make test-cuda-fallback` | GPU error-path / CPU-fallback tests (requires NVIDIA GPU + nvcc) |
-| `make test-prover-cuda` | Prover/stark/crypto/ecsm suite on the GPU path (requires NVIDIA GPU + nvcc) |
-| `make test-prover-comprehensive-cuda` | Comprehensive all-instructions prove on the GPU path (requires NVIDIA GPU + nvcc) |
+| `make test-prover-cuda` | Selected prover and STARK device tests (requires NVIDIA GPU + nvcc) |
+| `make test-prover-comprehensive-cuda` | Production-posture proof through the CUDA levels driver |
 | `make build` | Build all workspace crates |
 | `make check` | Check all crates (faster than build, no codegen) |
 | `make clippy` | Run clippy on all crates |
@@ -238,8 +238,12 @@ The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 
 - `make test-math-cuda` — GPU-vs-CPU kernel parity (NTT, LDE, barycentric, FRI, …)
 - `make test-cuda-fallback` — forces GPU dispatch errors and checks the CPU fallback still verifies
-- `make test-prover-cuda` — the prover/stark/crypto/ecsm suite with the GPU path enabled
-- `make test-prover-comprehensive-cuda` — the comprehensive all-instructions prove on the GPU path
+- `make test-prover-cuda` — device test selection in `.config/cuda-prover-tests.txt`
+- `make test-prover-comprehensive-cuda` — production-posture proof through the CUDA levels driver
+- `make test-cluster-cuda-smoke` — a TCP range proof compared with the local proof
+
+The dedicated box targets `make test-cluster-cuda` and `make test-prover-identities-cuda`
+run their full scenario lists.
 
 The kernels are AOT-compiled by `nvcc` into native cubin (SASS) for the host GPU's real arch
 (detected via `nvidia-smi`, or overridden with `CUDARC_NVCC_ARCH`), not PTX. This sidesteps the
