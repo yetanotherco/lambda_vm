@@ -52,7 +52,7 @@ const PIN_CALLS: &[&str] = &["BlockProver::", "BlockVerifier::"];
 /// ★★ Items `prover` may name from `stark::config` — the hash-AGNOSTIC ones.
 ///
 /// **Everything else that module exports is a spelling of the workspace
-/// DEFAULT or a concrete configuration of its own** (`P1StarkHashCapped`), so
+/// DEFAULT or a concrete configuration of its own**, so
 /// this is an ALLOWLIST over a namespace rather than a list of forbidden
 /// names, and that difference is the point.
 ///
@@ -223,14 +223,6 @@ const BLESSED: &[(&str, &str)] = &[
          byte `TranscriptReplay` arm is deliberately the byte transcript.",
     ),
     (
-        "tests/static_commitments_tests.rs",
-        "One mention, and it NAMES its hash: `KeccakStarkHash` is the third \
-         configuration the static-root test needs, neither the legacy pin nor \
-         Poseidon1, so its roots take the computed-once path. The roots stay \
-         inside the `#[test]` body and are compared with each other; nothing \
-         that follows the pin is handed them.",
-    ),
-    (
         "lfm/algebraic_commit.rs",
         "One mention, and it is a CROSS-HASH CONTROL that names its hash rather \
          than defaulting to it — the opposite of what this gate is for. \
@@ -256,8 +248,7 @@ const BLESSED: &[(&str, &str)] = &[
         "The lean BLAKE3 chip's standalone probe, and it NAMES its hashes: \
          each `Arm` spells its commitment configuration and its transcript \
          (`B3Arm`: `Blake3StarkHash` with the STARK pipeline's BLAKE3 \
-         transcript, `DefaultStarkTranscript`; `P1Arm`: `p1_commit`'s \
-         `P1StarkHash` and `P1Transcript`), and every prove and verify is \
+         transcript, `DefaultStarkTranscript`), and every prove and verify is \
          `GenericProver` / `GenericVerifier` at `A::S`, so no global is read \
          and no default reaches a consumer by omission. ✓ REACHABILITY: the \
          module is `#[cfg(test)]` (`lfm/mod.rs`) and no other file names it; \
@@ -265,29 +256,6 @@ const BLESSED: &[(&str, &str)] = &[
          each other and with the `blake3` crate, and nothing that follows the \
          pin is handed them. Blessing the file excuses every flagged symbol in \
          it, so it stays a test-only probe.",
-    ),
-    (
-        "lfm/p1_commit.rs",
-        "One mention: the re-export of `stark::config::P1StarkHashCapped`, the \
-         Poseidon1 STARK configuration generic over its 4-ary cap, which this \
-         module fixes at `P1_STARK_CAP` as `P1StarkHash`. It NAMES a hash that \
-         is not the workspace default, so no default is handed to any consumer \
-         and the question this list asks has no subject here. Reachability: \
-         the prover and the verifier name the configuration at one place, \
-         `hash_pin::P1Family::Stark`, and the block's own files (the five the \
-         block-path scan reads) name `BlockFamily`, never this module. The \
-         module's other production readers are `transcript_replay`'s \
-         Poseidon1 arms, which the block's nodes run, selected by the \
-         builder's wrap hash, which is the family's. The static tables' \
-         generator (`bin/compute_static_commitments`) names the configuration \
-         too, to recompute the blessed Poseidon1 roots; it proves and \
-         verifies nothing. The file is blessed rather than the name \
-         allowed, so a site spelling `stark::config::P1StarkHashCapped` at a \
-         cap of its own still flags. A site that reaches the same type through \
-         this module's re-export does not: this gate sees a configuration only \
-         by its `stark::config` spelling. Blessing a file excuses every flagged \
-         symbol in it, so this file stays a module of re-exports and constants: \
-         nothing that proves, verifies or commits belongs here.",
     ),
 ];
 

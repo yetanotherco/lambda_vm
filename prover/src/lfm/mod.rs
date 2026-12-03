@@ -173,8 +173,7 @@ mod blake3_socket_tests;
 mod chip_records_card_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod chip_records_tests;
-#[cfg(test)]
-mod commit_ood_leg_tests;
+
 #[cfg(test)]
 mod constraint_tests;
 #[cfg(all(test, feature = "parallel"))]
@@ -233,18 +232,14 @@ mod merge_tests;
 mod one_row_guest_tests;
 #[cfg(test)]
 mod one_row_tests;
-#[cfg(test)]
-mod p1_family_tests;
-#[cfg(test)]
-mod p1_node_tests;
+
 #[cfg(test)]
 mod p1w16_chip_tests;
 #[cfg(test)]
 mod p1w16_emit_tests;
 #[cfg(test)]
 mod p1w16_machine_tests;
-#[cfg(test)]
-mod p1w16_proof_tests;
+
 #[cfg(test)]
 mod p1w16_socket_tests;
 #[cfg(test)]
@@ -290,21 +285,15 @@ mod whir_bus_tests;
 #[cfg(test)]
 mod whir_chain_tests;
 #[cfg(test)]
-mod whir_commit_ood_leg_tests;
-#[cfg(test)]
 mod whir_fold_tests;
 #[cfg(test)]
 mod whir_gkr_tests;
-#[cfg(test)]
-mod whir_lean_tests;
+
 #[cfg(test)]
 mod whir_onechain_tests;
 #[cfg(test)]
 mod whir_open_tests;
-#[cfg(test)]
-pub(crate) mod whir_p1_census_tests;
-#[cfg(test)]
-mod whir_p1_leaf_tests;
+
 #[cfg(test)]
 mod whir_poly_tests;
 #[cfg(test)]
@@ -321,8 +310,6 @@ mod whir_transcript_kat_tests;
 mod whir_transcript_replay_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod wlfm_leg_tests;
-#[cfg(all(test, feature = "parallel"))]
-mod wlfm_pin_print;
 #[cfg(all(test, feature = "parallel"))]
 mod wlfm_place_tests;
 #[cfg(all(test, feature = "parallel"))]

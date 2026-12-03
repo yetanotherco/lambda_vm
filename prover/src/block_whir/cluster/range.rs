@@ -1906,22 +1906,12 @@ pub(in crate::block_whir) fn prove_local(
         .iter()
         .map(|job| airs(job, window, seed, opts, format, options))
         .collect();
-    let blake3 = format.zf.base == BaseFormat::B3_WHIR;
-    if blake3 {
-        checked_base_only(&format.zf.base)?;
-    }
+    checked_base_only(&format.zf.base)?;
     let build_one = |job: &Job<'_>, airs| {
-        let run = || {
-            job.clock.mark("reference-range-start");
-            build(
-                job, airs, program, elf, input, window, opts, format, options,
-            )
-        };
-        if blake3 {
-            crate::base_only::with_blake3_levels(run)
-        } else {
-            run()
-        }
+        job.clock.mark("reference-range-start");
+        build(
+            job, airs, program, elf, input, window, opts, format, options,
+        )
     };
     let mut built: Vec<_> = if workers.is_some() {
         std::thread::scope(|scope| {
@@ -2176,7 +2166,7 @@ mod tests {
     fn fixture_of(program: &str) -> Fixture {
         let elf = crate::test_utils::asm_elf_bytes(program);
         let program = Elf::load(&elf).unwrap();
-        let mut options = crate::tests::block_whir_p1_tests::options(3);
+        let mut options = crate::tests::block_whir_b3_tests::options(3);
         options.keccak_rnd_rows_log2 = 3;
         options.window_log2 = Some(WINDOW.ilog2() as usize);
         options.max_rows.cpu = 2 * WINDOW;
@@ -2185,7 +2175,7 @@ mod tests {
             elf,
             program,
             opts: ProofOptions::default_test_options(),
-            format: crate::tests::block_whir_p1_tests::many_groups(BaseFormat::B3_WHIR),
+            format: crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR),
             options,
         }
     }
@@ -2207,19 +2197,17 @@ mod tests {
         }
 
         fn build<'a>(&self, job: &Job<'_>, airs: &'a HostAirs) -> Built<'a> {
-            crate::base_only::with_blake3_levels(|| {
-                build(
-                    job,
-                    airs,
-                    &self.program,
-                    &self.elf,
-                    &[],
-                    1 << self.options.window_log2.unwrap(),
-                    &self.opts,
-                    &self.format,
-                    &self.options,
-                )
-            })
+            build(
+                job,
+                airs,
+                &self.program,
+                &self.elf,
+                &[],
+                1 << self.options.window_log2.unwrap(),
+                &self.opts,
+                &self.format,
+                &self.options,
+            )
             .expect("an honest range builds")
         }
 
@@ -2397,8 +2385,7 @@ mod tests {
     #[test]
     fn local_bytes_tables_of_two_ranges_meet_the_verifiers_group_rule() {
         let mut f = fixture_of("keccak256_calls_in_two_ranges");
-        f.format = crate::lfm::cluster_levels::range_block_format(crate::lfm::wlfm::WlfmFamily::B3)
-            .unwrap();
+        f.format = crate::lfm::cluster_levels::range_block_format().unwrap();
         assert!(
             f.format.local_lookups(),
             "the cluster format's local lookups"

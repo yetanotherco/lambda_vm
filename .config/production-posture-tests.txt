@@ -24,12 +24,8 @@ tests::prove_elfs_tests::test_prove_elfs_all_instructions_64_full
 lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block
 tests::recursion_smoke_test::test_recursion_execute_empty
 tests::recursion_smoke_test::test_recursion_execute
-lfm::whir_block::words_tests::the_split_leaves_with_a_private_page_are_pinned
-lfm::whir_block::words_tests::the_word_and_fused_leaves_are_pinned
-lfm::whir_block::words_tests::a_local_leaf_is_pinned_without_a_proof
 lfm::whir_block::words_tests::a_blake3_local_leaf_is_pinned_without_a_proof
 lfm::whir_block::words_tests::the_pinned_blake3_local_leaf_is_pinned_without_a_proof
-lfm::wlfm_pin_print::the_default_wlfm_program_id_is_unmoved
 zf_format::tests::the_grind_opt_out_is_the_production_config_before_p2
 zf_format::tests::the_query_count_charges_the_tallest_stacked_polynomial
 zf_format::tests::the_schedule_line_states_the_rounds

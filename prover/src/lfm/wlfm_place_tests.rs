@@ -10,8 +10,8 @@ use super::compiler::LfmProgram;
 use super::hash::HasherKind;
 use super::levels::parse_stacks;
 use super::wlfm::{
-    StackPlace, WlfmBuild, WlfmFamily, WlfmLevers, WlfmProof, WlfmRate, build_wlfm_placed,
-    prepare_wlfm, prove_wlfm, test_format, verify_wlfm,
+    StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmRate, build_wlfm_placed, prepare_wlfm,
+    prove_wlfm, test_format, verify_wlfm,
 };
 
 fn bytes(proof: &WlfmProof) -> Vec<u8> {
@@ -20,20 +20,9 @@ fn bytes(proof: &WlfmProof) -> Vec<u8> {
         .to_vec()
 }
 
-fn placed(
-    program: &LfmProgram,
-    hasher: HasherKind,
-    family: WlfmFamily,
-    place: StackPlace,
-) -> WlfmBuild {
-    build_wlfm_placed(
-        program,
-        hasher,
-        WlfmRate::Two,
-        WlfmLevers::with_family(family),
-        place,
-    )
-    .unwrap_or_else(|e| panic!("the {place:?} build: {e}"))
+fn placed(program: &LfmProgram, hasher: HasherKind, place: StackPlace) -> WlfmBuild {
+    build_wlfm_placed(program, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
+        .unwrap_or_else(|e| panic!("the {place:?} build: {e}"))
 }
 
 /// Every place's build of `program` proves and verifies, with the same
@@ -41,10 +30,9 @@ fn placed(
 fn every_place_proves_the_same_bytes(
     program: &LfmProgram,
     hasher: HasherKind,
-    family: WlfmFamily,
     arenas: &[Vec<super::word::LfmWord>],
 ) {
-    let held = placed(program, hasher, family, StackPlace::Card);
+    let held = placed(program, hasher, StackPlace::Card);
     assert!(
         !held.artifacts.stacks.is_empty(),
         "the program has prepared stacks"
@@ -52,7 +40,7 @@ fn every_place_proves_the_same_bytes(
     let want = prove_wlfm(program, &held, arenas).expect("the held build proves");
     verify_wlfm(&held.artifacts, &want, &want.public_words).expect("and verifies");
     for place in [StackPlace::CardRetired, StackPlace::Host] {
-        let build = placed(program, hasher, family, place);
+        let build = placed(program, hasher, place);
         assert_eq!(build.place(), place);
         assert_eq!(
             build.artifacts.program_id, held.artifacts.program_id,
@@ -74,27 +62,13 @@ fn every_place_proves_the_same_bytes(
     }
 }
 
-/// ★ The Poseidon1 fixture (every field chip, two hash rows): held, retired
-/// and host stacks prove one proof, byte for byte.
-#[test]
-fn every_stack_place_proves_the_same_bytes_under_poseidon1() {
-    let _unground = test_format::set(None);
-    let program = super::wlfm_tests::honest();
-    every_place_proves_the_same_bytes(
-        &program,
-        super::wlfm_tests::HASHER,
-        WlfmFamily::P1,
-        &super::wlfm_tests::arenas(),
-    );
-}
-
 /// ★ The lean BLAKE3 fixture under the BLAKE3 family (the levels' own): the
 /// same, with the lean tables' prepared stacks among them.
 #[test]
 fn every_stack_place_proves_the_same_bytes_under_blake3() {
     let _fast = test_format::set(Some(2));
     let program = super::b3l_wlfm_tests::honest();
-    every_place_proves_the_same_bytes(&program, super::wlfm_tests::HASHER, WlfmFamily::B3, &[]);
+    every_place_proves_the_same_bytes(&program, super::wlfm_tests::HASHER, &[]);
 }
 
 /// A prover whose prepared stack's columns moved after the commit is refused
@@ -107,7 +81,7 @@ fn a_prepared_column_moved_after_its_commit_is_refused_in_every_place() {
     let program = super::wlfm_tests::honest();
     let arenas = super::wlfm_tests::arenas();
     for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-        let build = placed(&program, super::wlfm_tests::HASHER, WlfmFamily::P1, place);
+        let build = placed(&program, super::wlfm_tests::HASHER, place);
         let honest = prove_wlfm(&program, &build, &arenas).expect("the control proves");
         verify_wlfm(&build.artifacts, &honest, &honest.public_words).expect("the control verifies");
         let (moved, done) = build.with_prepared_column_moved();
@@ -127,12 +101,7 @@ fn a_released_build_proves_no_more_and_keeps_its_artifacts() {
     let _unground = test_format::set(None);
     let program = super::wlfm_tests::honest();
     let arenas = super::wlfm_tests::arenas();
-    let mut build = placed(
-        &program,
-        super::wlfm_tests::HASHER,
-        WlfmFamily::P1,
-        StackPlace::CardRetired,
-    );
+    let mut build = placed(&program, super::wlfm_tests::HASHER, StackPlace::CardRetired);
     let proof = prove_wlfm(&program, &build, &arenas).expect("proves");
     build.release_prover_half();
     assert!(
@@ -151,7 +120,7 @@ fn a_prebuild_counts_its_prepared_cells() {
         &program,
         super::wlfm_tests::HASHER,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::P1),
+        WlfmLevers::DEFAULT,
     )
     .expect("prepares");
     let cells = pre.prepared_cells();
@@ -189,29 +158,22 @@ fn the_stacks_knob_reads_its_words_and_refuses_nonsense() {
 /// ones its build would pack after it, table for table: the same words.
 #[test]
 fn a_prebuilds_chip_prefixes_are_the_builds() {
-    for (program, family) in [
-        (super::wlfm_tests::honest(), WlfmFamily::P1),
-        (super::b3l_wlfm_tests::honest(), WlfmFamily::B3),
-    ] {
-        let levers = WlfmLevers::with_family(family);
+    {
+        let program = super::b3l_wlfm_tests::honest();
+        let levers = WlfmLevers::DEFAULT;
         let mut pre = prepare_wlfm(&program, super::wlfm_tests::HASHER, WlfmRate::Two, levers)
             .expect("prepares");
         pre.hold_chip_prefixes().expect("packs before the commit");
         let early = pre.commit(StackPlace::CardRetired).expect("commits");
-        let mut late = placed(
-            &program,
-            super::wlfm_tests::HASHER,
-            family,
-            StackPlace::Host,
-        );
+        let mut late = placed(&program, super::wlfm_tests::HASHER, StackPlace::Host);
         late.hold_chip_prefixes().expect("packs after the commit");
         assert!(
             early.chip_prefixes().iter().any(Option::is_some),
-            "{family:?}: the fixture has chip tables"
+            "BLAKE3: the fixture has chip tables"
         );
         assert!(
             early.chip_prefixes() == late.chip_prefixes(),
-            "{family:?}: the same prefixes"
+            "BLAKE3: the same prefixes"
         );
     }
 }
@@ -244,7 +206,7 @@ fn a_retired_build_opens_each_group_alone() {
         (StackPlace::Host, PhaseBOverlap::On),
         (StackPlace::CardRetired, PhaseBOverlap::Off),
     ] {
-        let build = placed(&program, super::wlfm_tests::HASHER, WlfmFamily::B3, place);
+        let build = placed(&program, super::wlfm_tests::HASHER, place);
         assert!(
             build.phase_b_overlap() == want,
             "{place:?}: phase B's overlap"
@@ -313,12 +275,9 @@ fn streamed_planned(
 /// cap (`levels_probe::PROBE_STACK_LOG`, which the caller sets: two groups,
 /// each with a prepared stack, and the count asserted), its build in `place`
 /// under `family`.
-fn probe_placed(
-    family: WlfmFamily,
-    place: StackPlace,
-) -> (LfmProgram, Vec<Vec<super::word::LfmWord>>, WlfmBuild) {
+fn probe_placed(place: StackPlace) -> (LfmProgram, Vec<Vec<super::word::LfmWord>>, WlfmBuild) {
     let (program, arenas) = super::levels_probe::level_program(4, 256);
-    let build = placed(&program, super::wlfm_tests::HASHER, family, place);
+    let build = placed(&program, super::wlfm_tests::HASHER, place);
     super::levels_probe::assert_probe_groups(&build.artifacts.sizes);
     (program, arenas, build)
 }
@@ -338,33 +297,30 @@ fn the_planned_overlap_proves_the_same_bytes_in_every_place() {
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    {
+        let (program, arenas, held) = probe_placed(StackPlace::Card);
         let (want, _) = streamed_planned(&program, &held, &arenas, false, Default::default())
             .expect("the held build proves");
         for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-            let (_, _, build) = probe_placed(family, place);
+            let (_, _, build) = probe_placed(place);
             for on in [false, true] {
                 let (got, groups) =
                     streamed_planned(&program, &build, &arenas, on, Default::default())
-                        .unwrap_or_else(|e| panic!("{family:?} {place:?} {on}: {e}"));
-                assert!(
-                    got == want,
-                    "{family:?} {place:?} planned {on}: the held bytes"
-                );
-                assert!(groups.len() >= 2, "{family:?}: several groups");
+                        .unwrap_or_else(|e| panic!("BLAKE3 {place:?} {on}: {e}"));
+                assert!(got == want, "BLAKE3 {place:?} planned {on}: the held bytes");
+                assert!(groups.len() >= 2, "BLAKE3: several groups");
                 let beside = groups.iter().filter(|s| s.overlapped).count();
                 assert!(
                     groups.iter().all(|s| !s.overlap_planned_out),
-                    "{family:?} {place:?} {on}: nothing planned out without a card"
+                    "BLAKE3 {place:?} {on}: nothing planned out without a card"
                 );
                 if place == StackPlace::CardRetired && !on {
-                    assert_eq!(beside, 0, "{family:?}: retired and off, every group alone");
+                    assert_eq!(beside, 0, "BLAKE3: retired and off, every group alone");
                 } else {
                     assert_eq!(
                         beside,
                         groups.len() - 1,
-                        "{family:?} {place:?} {on}: every group but the last beside"
+                        "BLAKE3 {place:?} {on}: every group but the last beside"
                     );
                 }
             }
@@ -386,7 +342,7 @@ fn a_refused_planned_overlap_falls_back_to_the_same_bytes() {
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
+    let (program, arenas, build) = probe_placed(StackPlace::CardRetired);
     let (want, groups) = streamed_planned(&program, &build, &arenas, true, Default::default())
         .expect("the retired build proves with the planned overlap");
     assert!(
@@ -478,7 +434,7 @@ fn streamed_once(
 /// families, the level-shaped probe (two groups) proves the held build's
 /// bytes with the knob on and off; nothing is planned out or refused, and a
 /// store is used only where there is a card, a retired build and the knob.
-fn assert_upload_once_moves_no_bytes(family: WlfmFamily) {
+fn assert_upload_once_moves_no_bytes() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
     // The probe at a stack of 2^21: two groups at one polynomial a group
@@ -486,45 +442,37 @@ fn assert_upload_once_moves_no_bytes(family: WlfmFamily) {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
-    let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    let (program, arenas, held) = probe_placed(StackPlace::Card);
     let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
         .expect("the held build proves");
     for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-        let (_, _, build) = probe_placed(family, place);
+        let (_, _, build) = probe_placed(place);
         for on in [false, true] {
             let (got, groups) = streamed_once(&program, &build, &arenas, on, Default::default())
-                .unwrap_or_else(|e| panic!("{family:?} {place:?} {on}: {e}"));
+                .unwrap_or_else(|e| panic!("BLAKE3 {place:?} {on}: {e}"));
             assert!(
                 got == want,
-                "{family:?} {place:?} upload once {on}: the held bytes"
+                "BLAKE3 {place:?} upload once {on}: the held bytes"
             );
             assert!(
                 groups
                     .iter()
                     .all(|s| !s.upload_once.planned_out && !s.upload_once.refused),
-                "{family:?} {place:?} {on}: nothing planned out or refused"
+                "BLAKE3 {place:?} {on}: nothing planned out or refused"
             );
             let used = groups.iter().filter(|s| s.upload_once.used).count();
             if card && on && place == StackPlace::CardRetired {
-                assert!(
-                    used > 0,
-                    "{family:?}: a retired stack's columns went up once"
-                );
+                assert!(used > 0, "BLAKE3: a retired stack's columns went up once");
             } else {
-                assert_eq!(used, 0, "{family:?} {place:?} {on}: no store");
+                assert_eq!(used, 0, "BLAKE3 {place:?} {on}: no store");
             }
         }
     }
 }
 
 #[test]
-fn upload_once_moves_no_bytes_under_poseidon1() {
-    assert_upload_once_moves_no_bytes(WlfmFamily::P1);
-}
-
-#[test]
 fn upload_once_moves_no_bytes_under_blake3() {
-    assert_upload_once_moves_no_bytes(WlfmFamily::B3);
+    assert_upload_once_moves_no_bytes();
 }
 
 /// ★ Box gate, its own process under `LAMBDA_VM_NO_GPU_COLUMNS=1` (read once
@@ -545,20 +493,20 @@ fn under_no_gpu_columns_the_upload_once_stamps_no_refusal() {
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    {
+        let (program, arenas, held) = probe_placed(StackPlace::Card);
         let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
             .expect("the held build proves");
         for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-            let (_, _, build) = probe_placed(family, place);
+            let (_, _, build) = probe_placed(place);
             let (got, groups) = streamed_once(&program, &build, &arenas, true, Default::default())
-                .unwrap_or_else(|e| panic!("{family:?} {place:?}: {e}"));
-            assert!(got == want, "{family:?} {place:?}: the held bytes");
+                .unwrap_or_else(|e| panic!("BLAKE3 {place:?}: {e}"));
+            assert!(got == want, "BLAKE3 {place:?}: the held bytes");
             assert!(
                 groups.iter().all(|s| !s.upload_once.used
                     && !s.upload_once.refused
                     && !s.upload_once.planned_out),
-                "{family:?} {place:?}: no store, none refused or planned out"
+                "BLAKE3 {place:?}: no store, none refused or planned out"
             );
         }
     }
@@ -576,7 +524,7 @@ fn a_refused_upload_once_copies_twice_with_the_same_bytes() {
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
+    let (program, arenas, build) = probe_placed(StackPlace::CardRetired);
     let (want, _) = streamed_once(&program, &build, &arenas, false, Default::default())
         .expect("the retired build proves");
     for place in 0..2 {
@@ -617,7 +565,7 @@ fn an_upload_once_the_card_cannot_hold_copies_twice_with_the_same_bytes() {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
-    let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
+    let (program, arenas, build) = probe_placed(StackPlace::CardRetired);
     let (want, _) = streamed_once(&program, &build, &arenas, false, Default::default())
         .expect("the retired build proves");
     let (got, groups) = streamed_once(
@@ -659,24 +607,24 @@ fn the_overlap_priced_resident_proves_the_same_bytes_in_every_place() {
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    {
+        let (program, arenas, held) = probe_placed(StackPlace::Card);
         let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
             .expect("the held build proves");
         for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-            let (_, _, build) = probe_placed(family, place);
+            let (_, _, build) = probe_placed(place);
             for on in [false, true] {
                 super::wlfm::set_overlap_resident_for_test(Some(on));
                 let (got, groups) =
                     streamed_once(&program, &build, &arenas, true, Default::default())
-                        .unwrap_or_else(|e| panic!("{family:?} {place:?} {on}: {e}"));
+                        .unwrap_or_else(|e| panic!("BLAKE3 {place:?} {on}: {e}"));
                 assert!(
                     got == want,
-                    "{family:?} {place:?} priced resident {on}: the held bytes"
+                    "BLAKE3 {place:?} priced resident {on}: the held bytes"
                 );
                 assert!(
                     groups.iter().all(|s| !s.upload_once.refused),
-                    "{family:?} {place:?} {on}: no store refused"
+                    "BLAKE3 {place:?} {on}: no store refused"
                 );
             }
         }
@@ -691,7 +639,7 @@ fn the_overlap_priced_resident_proves_the_same_bytes_in_every_place() {
 /// retired stacks (the planned overlap's place), the probe's one planned
 /// transition needs exactly the other group's columns more with the term on
 /// (8 bytes a cell): the term reaches the plan, once.
-fn assert_next_columns_pricing_moves_no_bytes(family: WlfmFamily) {
+fn assert_next_columns_pricing_moves_no_bytes() {
     let _restore = UploadOnceRestore;
     let _fast = test_format::set(Some(2));
     // The probe at a stack of 2^21: two groups at one polynomial a group
@@ -700,49 +648,44 @@ fn assert_next_columns_pricing_moves_no_bytes(family: WlfmFamily) {
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
     super::wlfm::set_overlap_resident_for_test(Some(true));
-    let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    let (program, arenas, held) = probe_placed(StackPlace::Card);
     let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
         .expect("the held build proves");
     for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-        let (_, _, build) = probe_placed(family, place);
+        let (_, _, build) = probe_placed(place);
         let mut stamps = Vec::new();
         for on in [false, true] {
             super::wlfm::set_overlap_next_columns_for_test(Some(on));
             let (got, groups) = streamed_once(&program, &build, &arenas, true, Default::default())
-                .unwrap_or_else(|e| panic!("{family:?} {place:?} {on}: {e}"));
+                .unwrap_or_else(|e| panic!("BLAKE3 {place:?} {on}: {e}"));
             assert!(
                 got == want,
-                "{family:?} {place:?} next columns priced {on}: the held bytes"
+                "BLAKE3 {place:?} next columns priced {on}: the held bytes"
             );
             assert!(
                 groups.iter().all(|s| !s.upload_once.refused),
-                "{family:?} {place:?} {on}: no store refused"
+                "BLAKE3 {place:?} {on}: no store refused"
             );
             stamps.push(groups);
         }
         if card && place == StackPlace::CardRetired {
             let (off, on) = (&stamps[0], &stamps[1]);
-            assert_eq!(off.len(), 2, "{family:?}: the probe's two groups");
+            assert_eq!(off.len(), 2, "BLAKE3: the probe's two groups");
             let planned: Vec<usize> = (0..2).filter(|&g| off[g].overlap_plan_need > 0).collect();
-            assert_eq!(planned.len(), 1, "{family:?}: one planned transition");
+            assert_eq!(planned.len(), 1, "BLAKE3: one planned transition");
             let (g, next) = (planned[0], 1 - planned[0]);
             assert_eq!(
                 on[g].overlap_plan_need - off[g].overlap_plan_need,
                 on[next].cells as u64 * 8,
-                "{family:?}: the next group's columns, once"
+                "BLAKE3: the next group's columns, once"
             );
         }
     }
 }
 
 #[test]
-fn next_columns_overlap_pricing_moves_no_bytes_under_poseidon1() {
-    assert_next_columns_pricing_moves_no_bytes(WlfmFamily::P1);
-}
-
-#[test]
 fn next_columns_overlap_pricing_moves_no_bytes_under_blake3() {
-    assert_next_columns_pricing_moves_no_bytes(WlfmFamily::B3);
+    assert_next_columns_pricing_moves_no_bytes();
 }
 
 /// The next-columns pricing knob's name; it is on by default, and only `0`
@@ -804,45 +747,45 @@ fn the_narrow_store_proves_the_same_bytes_in_every_place() {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    {
+        let (program, arenas, held) = probe_placed(StackPlace::Card);
         let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
             .expect("the held build proves");
         for place in [StackPlace::CardRetired, StackPlace::Card, StackPlace::Host] {
-            let (_, _, build) = probe_placed(family, place);
+            let (_, _, build) = probe_placed(place);
             for once in [false, true] {
                 super::wlfm::set_narrow_store_for_test(Some(true));
                 let (got, groups) =
                     streamed_once(&program, &build, &arenas, once, Default::default())
-                        .unwrap_or_else(|e| panic!("{family:?} {place:?} {once}: {e}"));
+                        .unwrap_or_else(|e| panic!("BLAKE3 {place:?} {once}: {e}"));
                 super::wlfm::set_narrow_store_for_test(None);
                 assert!(
                     got == want,
-                    "{family:?} {place:?} upload once {once}, narrow: the held bytes"
+                    "BLAKE3 {place:?} upload once {once}, narrow: the held bytes"
                 );
                 assert!(
                     groups
                         .iter()
                         .all(|s| !s.upload_once.planned_out && !s.upload_once.refused),
-                    "{family:?} {place:?} {once}: nothing planned out or refused"
+                    "BLAKE3 {place:?} {once}: nothing planned out or refused"
                 );
                 let used: Vec<_> = groups.iter().filter(|s| s.upload_once.used).collect();
                 if card && once && place == StackPlace::CardRetired {
-                    assert!(!used.is_empty(), "{family:?}: a store went up");
+                    assert!(!used.is_empty(), "BLAKE3: a store went up");
                     for s in &used {
                         let u = s.upload_once;
                         assert!(
                             u.narrow && u.packed_bytes > 0 && u.packed_bytes <= u.bytes,
-                            "{family:?}: the store went up narrow ({} of {} B)",
+                            "BLAKE3: the store went up narrow ({} of {} B)",
                             u.packed_bytes,
                             u.bytes
                         );
                     }
                 } else {
-                    assert!(used.is_empty(), "{family:?} {place:?} {once}: no store");
+                    assert!(used.is_empty(), "BLAKE3 {place:?} {once}: no store");
                     assert!(
                         groups.iter().all(|s| !s.upload_once.narrow),
-                        "{family:?} {place:?} {once}: nothing narrow"
+                        "BLAKE3 {place:?} {once}: nothing narrow"
                     );
                 }
             }
@@ -899,7 +842,7 @@ fn the_narrow_commit_knob_is_named_and_on_by_default() {
 /// narrow store sent the bytes packed before; without a card, or on the host,
 /// nothing was packed. The stamps outlive the release of the prover's half,
 /// which the levels' driver makes before its readout.
-fn assert_narrow_commit_moves_no_bytes(family: WlfmFamily, place: StackPlace) {
+fn assert_narrow_commit_moves_no_bytes(place: StackPlace) {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -916,7 +859,7 @@ fn assert_narrow_commit_moves_no_bytes(family: WlfmFamily, place: StackPlace) {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
-    let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    let (program, arenas, held) = probe_placed(StackPlace::Card);
     let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
         .expect("the held build proves");
     for (ahead, staged) in [(false, false), (true, false), (true, true)] {
@@ -929,7 +872,7 @@ fn assert_narrow_commit_moves_no_bytes(family: WlfmFamily, place: StackPlace) {
             &program,
             super::wlfm_tests::HASHER,
             WlfmRate::Two,
-            WlfmLevers::with_family(family),
+            WlfmLevers::DEFAULT,
         )
         .expect("prepares");
         if ahead {
@@ -939,7 +882,7 @@ fn assert_narrow_commit_moves_no_bytes(family: WlfmFamily, place: StackPlace) {
         super::wlfm::set_narrow_commit_for_test(None);
         super::wlfm::set_narrow_commit_staged_for_test(None);
         super::wlfm::set_narrow_store_for_test(None);
-        let tag = format!("{family:?} {place:?} ahead {ahead} staged {staged}");
+        let tag = format!("BLAKE3 {place:?} ahead {ahead} staged {staged}");
         assert_eq!(
             build.artifacts.program_id, held.artifacts.program_id,
             "{tag}: the wide build's identity"
@@ -988,33 +931,18 @@ mod narrow_commit_moves_no_bytes {
     use super::*;
 
     #[test]
-    fn poseidon1_retired() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::P1, StackPlace::CardRetired);
-    }
-
-    #[test]
-    fn poseidon1_card() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::P1, StackPlace::Card);
-    }
-
-    #[test]
-    fn poseidon1_host() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::P1, StackPlace::Host);
-    }
-
-    #[test]
     fn blake3_retired() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::B3, StackPlace::CardRetired);
+        assert_narrow_commit_moves_no_bytes(StackPlace::CardRetired);
     }
 
     #[test]
     fn blake3_card() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::B3, StackPlace::Card);
+        assert_narrow_commit_moves_no_bytes(StackPlace::Card);
     }
 
     #[test]
     fn blake3_host() {
-        assert_narrow_commit_moves_no_bytes(WlfmFamily::B3, StackPlace::Host);
+        assert_narrow_commit_moves_no_bytes(StackPlace::Host);
     }
 }
 
@@ -1074,7 +1002,7 @@ fn a_store_the_card_refuses_copies_twice_with_the_same_bytes() {
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let card = multilinear::gpu::reserve_budget() > 0;
-    let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
+    let (program, arenas, build) = probe_placed(StackPlace::CardRetired);
     let (want, _) = streamed_once(&program, &build, &arenas, false, Default::default())
         .expect("the retired build proves");
     for place in 0..2 {
@@ -1124,11 +1052,11 @@ fn a_store_refused_inside_an_overlapped_opening_proves_the_same_bytes() {
         // The probe at a stack of 2^21: two groups at one polynomial a group
         // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
         let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-        for family in [WlfmFamily::P1, WlfmFamily::B3] {
-            let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+        {
+            let (program, arenas, held) = probe_placed(StackPlace::Card);
             let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
                 .expect("the held build proves");
-            let (_, _, retired) = probe_placed(family, StackPlace::CardRetired);
+            let (_, _, retired) = probe_placed(StackPlace::CardRetired);
             let (got, groups) = streamed_once(
                 &program,
                 &retired,
@@ -1139,26 +1067,26 @@ fn a_store_refused_inside_an_overlapped_opening_proves_the_same_bytes() {
                     ..Default::default()
                 },
             )
-            .unwrap_or_else(|e| panic!("{family:?} polys {polys}: {e}"));
-            assert!(got == want, "{family:?} polys {polys}: the held bytes");
+            .unwrap_or_else(|e| panic!("BLAKE3 polys {polys}: {e}"));
+            assert!(got == want, "BLAKE3 polys {polys}: the held bytes");
             let first = &groups[0];
             let u = &first.upload_once;
             assert!(
                 !u.used && !u.planned_out,
-                "{family:?} polys {polys}: no store ({u:?})"
+                "BLAKE3 polys {polys}: no store ({u:?})"
             );
             assert_eq!(
                 u.refused, card,
-                "{family:?} polys {polys}: refused on a card only"
+                "BLAKE3 polys {polys}: refused on a card only"
             );
             // At one polynomial a group the probe has two groups, so group 0
             // opens beside group 1's argue; at two it is one group, which
             // opens alone (its multi-polynomial store refused all the same).
             if polys == 1 {
-                assert!(groups.len() >= 2, "{family:?}: a next group to open beside");
+                assert!(groups.len() >= 2, "BLAKE3: a next group to open beside");
                 assert!(
                     first.overlapped,
-                    "{family:?} polys {polys}: the refused group opened beside the next argue (planned \
+                    "BLAKE3 polys {polys}: the refused group opened beside the next argue (planned \
                      out {} at {} of {} B)",
                     first.overlap_planned_out, first.overlap_plan_need, first.overlap_plan_free
                 );
@@ -1187,46 +1115,43 @@ fn a_store_promise_refused_at_admission_opens_the_group_alone_with_the_same_byte
     let card = multilinear::gpu::reserve_budget() > 0;
     super::wlfm::set_overlap_resident_for_test(Some(true));
     super::wlfm::set_overlap_next_columns_for_test(Some(true));
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let (program, arenas, held) = probe_placed(family, StackPlace::Card);
+    {
+        let (program, arenas, held) = probe_placed(StackPlace::Card);
         let (want, _) = streamed_once(&program, &held, &arenas, false, Default::default())
             .expect("the held build proves");
-        let (_, _, retired) = probe_placed(family, StackPlace::CardRetired);
+        let (_, _, retired) = probe_placed(StackPlace::CardRetired);
         for refuse in [false, true] {
             let faults = OverlapFaults {
                 store_promise_refused_at: refuse.then_some(0),
                 ..Default::default()
             };
             let (got, groups) = streamed_once(&program, &retired, &arenas, true, faults)
-                .unwrap_or_else(|e| panic!("{family:?} {refuse}: {e}"));
-            assert!(got == want, "{family:?} refused {refuse}: the held bytes");
-            assert!(groups.len() >= 2, "{family:?}: a next group to open beside");
+                .unwrap_or_else(|e| panic!("BLAKE3 {refuse}: {e}"));
+            assert!(got == want, "BLAKE3 refused {refuse}: the held bytes");
+            assert!(groups.len() >= 2, "BLAKE3: a next group to open beside");
             let first = &groups[0];
             assert!(
                 groups.iter().all(|s| !s.upload_once.refused),
-                "{family:?} {refuse}: no store refused by the card"
+                "BLAKE3 {refuse}: no store refused by the card"
             );
             if !card {
                 assert!(
                     groups
                         .iter()
                         .all(|s| !s.store_promised && !s.store_promise_refused),
-                    "{family:?} {refuse}: no promise without a card"
+                    "BLAKE3 {refuse}: no promise without a card"
                 );
             } else if refuse {
                 assert!(
                     first.store_promise_refused && first.overlap_planned_out && !first.overlapped,
-                    "{family:?}: the refused promise opened the group alone"
+                    "BLAKE3: the refused promise opened the group alone"
                 );
-                assert!(
-                    !first.upload_once.promised,
-                    "{family:?}: no promise to spend"
-                );
+                assert!(!first.upload_once.promised, "BLAKE3: no promise to spend");
             } else {
                 for s in groups.iter().filter(|s| s.overlapped) {
                     assert!(
                         s.store_promised && s.upload_once.promised && s.upload_once.used,
-                        "{family:?}: an admitted group's store went up into its promise"
+                        "BLAKE3: an admitted group's store went up into its promise"
                     );
                 }
             }
@@ -1248,7 +1173,7 @@ fn an_opening_handed_the_store_stages_nothing_from_the_host() {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let _groups = test_format::set_group_polys(1);
     let card = multilinear::gpu::reserve_budget() > 0;
-    let (program, arenas, build) = probe_placed(WlfmFamily::B3, StackPlace::CardRetired);
+    let (program, arenas, build) = probe_placed(StackPlace::CardRetired);
     let mut staged = [0u64; 2];
     for (k, on) in [false, true].into_iter().enumerate() {
         let before = multilinear::gpu::openings_staged_from_host();

@@ -31,10 +31,10 @@ use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::levels::Level1Binding;
 use super::wlfm::{
-    DIGESTED_COLUMNS_TAG, DIGESTED_TABLE_HEAD, DigestedTable, StackPlace, WlfmBuild, WlfmFamily,
-    WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, check_claims_against_columns, check_digested,
-    digest_words, digested_columns_digest, digested_columns_head, digested_table_head,
-    evaluate_columns_at, prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
+    DIGESTED_COLUMNS_TAG, DIGESTED_TABLE_HEAD, DigestedTable, StackPlace, WlfmBuild, WlfmLevers,
+    WlfmPrep, WlfmProof, WlfmRate, check_claims_against_columns, check_digested, digest_words,
+    digested_columns_digest, digested_columns_head, digested_table_head, evaluate_columns_at,
+    prepare_wlfm, test_format, verify_wlfm, wlfm_reduced_claims,
 };
 use super::wlfm_leg::{
     DIGEST_PUBLIC_WORDS, WlfmChild, emit_wlfm_leg, faults, levels_leg_program,
@@ -50,7 +50,7 @@ const STATEMENT: [u8; 32] = [7u8; 32];
 fn digested_levers() -> WlfmLevers {
     WlfmLevers {
         prep: WlfmPrep::Digested,
-        ..WlfmLevers::with_family(WlfmFamily::B3)
+        ..WlfmLevers::DEFAULT
     }
 }
 
@@ -142,38 +142,6 @@ fn the_columns_digest_keeps_every_value_on_a_word_boundary() {
         "the height, four bytes"
     );
     assert_eq!(&table[12..], &0x0a0bu64.to_le_bytes());
-}
-
-/// ⛔ The emitter's alignment refusal: a BLAKE3 transcript stands on a 4-byte
-/// boundary after 0 and 4 constant bytes and off one after 3 (a felt
-/// sponge's always stands on one); a leg whose digest takes one constant
-/// byte more before its first table (a test's fault) is refused at emit time
-/// as reaching a point off a 4-byte boundary, and the leg as built emits.
-#[test]
-fn a_digest_reaching_a_point_off_a_word_boundary_is_refused_at_emit_time() {
-    use super::whir_transcript::WhirTranscript;
-    let mut b = wlfm_leg_builder(WlfmFamily::B3);
-    let mut t = WhirTranscript::for_builder(&mut b);
-    assert!(t.on_word_boundary(), "an empty segment");
-    t.absorb_const_bytes(&[1, 2, 3]);
-    assert!(!t.on_word_boundary(), "3 bytes in");
-    t.absorb_const_bytes(&[4]);
-    assert!(t.on_word_boundary(), "4 bytes in");
-    let mut p1 = wlfm_leg_builder(WlfmFamily::P1);
-    let mut felts = WhirTranscript::for_builder(&mut p1);
-    felts.absorb_const_bytes(&[1, 2, 3]);
-    assert!(felts.on_word_boundary(), "a felt sponge");
-
-    let _small = test_format::set(Some(12));
-    let build = digested(&honest(), WlfmRate::Two, STATEMENT);
-    let child = child_of(&build, 4);
-    let e = {
-        let _fault = faults::set_digest(faults::DigestFault::OddHead);
-        levels_leg_program(&child)
-    }
-    .expect_err("a digest off a word boundary");
-    assert!(e.contains("off a 4-byte boundary"), "{e}");
-    levels_leg_program(&child).expect("the leg as built");
 }
 
 /// ⛔ The test switches are thread-local: set on one thread (a level
@@ -307,8 +275,8 @@ fn a_digested_levels_leg_publishes_the_hosts_digest_of_its_columns() {
             values,
         })
         .collect();
-    let prover = digested_columns_digest(WlfmFamily::B3, &build.artifacts.program_id, &entries)
-        .expect("the digest");
+    let prover =
+        digested_columns_digest(&build.artifacts.program_id, &entries).expect("the digest");
     assert_eq!(
         digest_words(&prover).as_slice(),
         &words[top..],
@@ -645,63 +613,6 @@ fn a_leg_that_digests_other_cells_than_it_checks_would_let_a_forgery_through() {
     assert!(e.contains("the published columns digest differs"), "{e}");
 }
 
-/// ⛔ Who may verify a digested child: the levels' leg refuses one bound to
-/// no statement, one under Poseidon1 and an evaluated one; every public
-/// emitter (the bare leg, the leg program, the marked leg program) refuses a
-/// digested child: only the levels' leg program, whose digest words the
-/// levels' verifier compares, may verify one; the commit refuses an unbound
-/// digested prebuild, and a bound stacked one cannot exist.
-#[test]
-fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
-    let _small = test_format::set(Some(12));
-    let program = honest();
-    let build = digested(&program, WlfmRate::Two, STATEMENT);
-    let mut unbound = child_of(&build, 4);
-    unbound.artifacts.bound = None;
-    let e = levels_leg_program(&unbound).expect_err("an unbound digested child");
-    assert!(e.contains("bound to no statement"), "{e}");
-    let mut p1 = child_of(&build, 4);
-    p1.artifacts.family = WlfmFamily::P1;
-    let e = levels_leg_program(&p1).expect_err("a Poseidon1 digested child");
-    assert!(e.contains("BLAKE3 alone"), "{e}");
-    let mut evaluated = child_of(&build, 4);
-    evaluated.artifacts.prep = WlfmPrep::Evaluated;
-    evaluated.artifacts.bound = None;
-    let e = levels_leg_program(&evaluated).expect_err("an evaluated child");
-    assert!(e.contains("not evaluated"), "{e}");
-    let mut b = wlfm_leg_builder(WlfmFamily::B3);
-    let arena = b.declare_arena(0);
-    let child = child_of(&build, 4);
-    let e = emit_wlfm_leg(&mut b, &child, arena)
-        .err()
-        .expect("the bare emitter refuses a digested child");
-    assert!(e.contains("only the levels' verifier compares"), "{e}");
-    let e = wlfm_leg_program(&child).expect_err("the public leg program");
-    assert!(e.contains("only the levels' verifier compares"), "{e}");
-    let e = wlfm_leg_program_marked(&child).expect_err("the public marked leg program");
-    assert!(e.contains("only the levels' verifier compares"), "{e}");
-    levels_leg_program(&child).expect("the levels' leg program");
-    levels_leg_program_marked(&child).expect("the levels' marked leg program");
-
-    let pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, digested_levers()).expect("prepared");
-    let e = pre
-        .commit(StackPlace::Host)
-        .err()
-        .expect("an unbound digested prebuild");
-    assert!(e.contains("bound to no statement"), "{e}");
-    let mut stacked = prepare_wlfm(
-        &program,
-        HASHER,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-    )
-    .expect("prepared");
-    assert!(
-        stacked.bind(STATEMENT).is_err(),
-        "a stacked prebuild binds no statement"
-    );
-}
-
 /// ★ A last level bound to a statement ([`WlfmPrep::EvaluatedBound`], the last
 /// level of a digested chain): its identity holds no column digest, so a
 /// forged program of the same shape bound to the same statement has the same
@@ -714,7 +625,7 @@ fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
     let _small = test_format::set(Some(12));
     let bound_levers = WlfmLevers {
         prep: WlfmPrep::EvaluatedBound,
-        ..WlfmLevers::with_family(WlfmFamily::B3)
+        ..WlfmLevers::DEFAULT
     };
     let bound = |program: &LfmProgram, statement: [u8; 32]| -> WlfmBuild {
         let mut pre = prepare_wlfm(program, HASHER, WlfmRate::Two, bound_levers)
@@ -735,7 +646,7 @@ fn a_bound_last_level_is_bound_to_its_program_by_the_hosts_evaluation() {
         WlfmRate::Two,
         WlfmLevers {
             prep: WlfmPrep::Evaluated,
-            ..WlfmLevers::with_family(WlfmFamily::B3)
+            ..WlfmLevers::DEFAULT
         },
     )
     .expect("prepared")
@@ -992,11 +903,11 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ),
         (
             "verify_block_levels_pinned_digested",
-            "check_process_format(family, last_level)?;",
+            "check_process_format(last_level)?;",
         ),
         (
             "verify_block_levels_pinned_digested",
-            "check_binding(Level1Binding::Evaluated, family, stop)?;",
+            "check_binding(Level1Binding::Evaluated, stop)?;",
         ),
         (
             "verify_block_levels_pinned_digested",
@@ -1004,11 +915,11 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         ),
         (
             "verify_block_levels_pinned_digested",
-            "verify_levels_digested(&plan, family, stop, last_level, last, points)",
+            "verify_levels_digested(&plan, stop, last_level, last, points)",
         ),
         (
             "verify_levels_digested",
-            "level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;",
+            "level1_in_pieces(plan, stop, last_level, points, &mut lap)?;",
         ),
         (
             "level1_in_pieces",
@@ -1238,32 +1149,17 @@ fn a_bound_levels_shape_from_its_rows_is_its_builds() {
     use super::levels::{
         DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, build_level_shape, child_of, level_rounds,
     };
-    use super::wlfm::{ProgramRows, WlfmFamily};
+    use super::wlfm::ProgramRows;
     let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
     let at = |index| (LevelStop::DEFAULT, index);
     let program = plan.closed_block_program().expect("level 1");
     let rows = ProgramRows::of(&program);
     let rounds = level_rounds(&plan);
     let bound = Some(*plan.id());
-    let shaped = build_level_shape(
-        &rows,
-        WlfmFamily::B3,
-        rounds,
-        at(1),
-        DEFAULT_BLOCK_LAST,
-        bound,
-    )
-    .expect("level 1's shape");
-    let level1 = build_level_bound(
-        program,
-        WlfmFamily::B3,
-        rounds,
-        true,
-        at(1),
-        DEFAULT_BLOCK_LAST,
-        bound,
-    )
-    .expect("level 1");
+    let shaped = build_level_shape(&rows, rounds, at(1), DEFAULT_BLOCK_LAST, bound)
+        .expect("level 1's shape");
+    let level1 = build_level_bound(program, rounds, true, at(1), DEFAULT_BLOCK_LAST, bound)
+        .expect("level 1");
     let whole = level1.build.artifacts.without_columns();
     assert_eq!(format!("{whole:?}"), format!("{:?}", shaped.artifacts));
     assert_eq!(whole.program_id, shaped.artifacts.program_id);
@@ -1273,26 +1169,86 @@ fn a_bound_levels_shape_from_its_rows_is_its_builds() {
     let rows = ProgramRows::of(&program);
     let rounds = child.artifacts.rounds;
     let bound = child.artifacts.bound;
-    let shaped = build_level_shape(
-        &rows,
-        WlfmFamily::B3,
-        rounds,
-        at(2),
-        DEFAULT_BLOCK_LAST,
-        bound,
-    )
-    .expect("level 2's shape");
-    let level2 = build_level_bound(
-        program,
-        WlfmFamily::B3,
-        rounds,
-        true,
-        at(2),
-        DEFAULT_BLOCK_LAST,
-        bound,
-    )
-    .expect("level 2");
+    let shaped = build_level_shape(&rows, rounds, at(2), DEFAULT_BLOCK_LAST, bound)
+        .expect("level 2's shape");
+    let level2 = build_level_bound(program, rounds, true, at(2), DEFAULT_BLOCK_LAST, bound)
+        .expect("level 2");
     let whole = level2.build.artifacts.without_columns();
     assert_eq!(format!("{whole:?}"), format!("{:?}", shaped.artifacts));
     assert_eq!(whole.program_id, shaped.artifacts.program_id);
+}
+
+/// ⛔ The emitter's alignment refusal: a BLAKE3 transcript stands on a 4-byte
+/// boundary after 0 and 4 constant bytes and off one after 3 ; a leg whose digest takes one constant
+/// byte more before its first table (a test's fault) is refused at emit time
+/// as reaching a point off a 4-byte boundary, and the leg as built emits.
+#[test]
+fn a_digest_reaching_a_point_off_a_word_boundary_is_refused_at_emit_time() {
+    use super::whir_transcript::WhirTranscript;
+    let mut b = wlfm_leg_builder();
+    let mut t = WhirTranscript::for_builder(&mut b);
+    assert!(t.on_word_boundary(), "an empty segment");
+    t.absorb_const_bytes(&[1, 2, 3]);
+    assert!(!t.on_word_boundary(), "3 bytes in");
+    t.absorb_const_bytes(&[4]);
+    assert!(t.on_word_boundary(), "4 bytes in");
+
+    let _small = test_format::set(Some(12));
+    let build = digested(&honest(), WlfmRate::Two, STATEMENT);
+    let child = child_of(&build, 4);
+    let e = {
+        let _fault = faults::set_digest(faults::DigestFault::OddHead);
+        levels_leg_program(&child)
+    }
+    .expect_err("a digest off a word boundary");
+    assert!(e.contains("off a 4-byte boundary"), "{e}");
+    levels_leg_program(&child).expect("the leg as built");
+}
+
+/// ⛔ Who may verify a digested child: the levels' leg refuses one bound to
+/// no statement, one under Poseidon1 and an evaluated one; every public
+/// emitter (the bare leg, the leg program, the marked leg program) refuses a
+/// digested child: only the levels' leg program, whose digest words the
+/// levels' verifier compares, may verify one; the commit refuses an unbound
+/// digested prebuild, and a bound stacked one cannot exist.
+#[test]
+fn a_digested_child_is_verified_only_by_a_leg_that_publishes_its_digest() {
+    let _small = test_format::set(Some(12));
+    let program = honest();
+    let build = digested(&program, WlfmRate::Two, STATEMENT);
+    let mut unbound = child_of(&build, 4);
+    unbound.artifacts.bound = None;
+    let e = levels_leg_program(&unbound).expect_err("an unbound digested child");
+    assert!(e.contains("bound to no statement"), "{e}");
+    let mut evaluated = child_of(&build, 4);
+    evaluated.artifacts.prep = WlfmPrep::Evaluated;
+    evaluated.artifacts.bound = None;
+    let e = levels_leg_program(&evaluated).expect_err("an evaluated child");
+    assert!(e.contains("not evaluated"), "{e}");
+    let mut b = wlfm_leg_builder();
+    let arena = b.declare_arena(0);
+    let child = child_of(&build, 4);
+    let e = emit_wlfm_leg(&mut b, &child, arena)
+        .err()
+        .expect("the bare emitter refuses a digested child");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    let e = wlfm_leg_program(&child).expect_err("the public leg program");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    let e = wlfm_leg_program_marked(&child).expect_err("the public marked leg program");
+    assert!(e.contains("only the levels' verifier compares"), "{e}");
+    levels_leg_program(&child).expect("the levels' leg program");
+    levels_leg_program_marked(&child).expect("the levels' marked leg program");
+
+    let pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, digested_levers()).expect("prepared");
+    let e = pre
+        .commit(StackPlace::Host)
+        .err()
+        .expect("an unbound digested prebuild");
+    assert!(e.contains("bound to no statement"), "{e}");
+    let mut stacked =
+        prepare_wlfm(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT).expect("prepared");
+    assert!(
+        stacked.bind(STATEMENT).is_err(),
+        "a stacked prebuild binds no statement"
+    );
 }

@@ -79,9 +79,6 @@
 //!    algebraic root, compares it against a BLAKE3 constant, and fails with
 //!    `ProvingError::PrecomputedCommitmentMismatch`.
 //!    `cargo run --bin compute_static_commitments --release`, then paste.
-//!    `bitwise` and `keccak_rc` also ship POSEIDON1 twins for the block's proof
-//!    family (`static_commitment_p1`, `-- --hash p1`): regenerate them with the
-//!    rest whenever the tables or the commit pipeline change.
 //! 2. **`LFM_REGISTRY` — SECOND, only once the statics are in the tree.**
 //!    `registry.rs` fills slots 13 and 14 of every entry from `keccak_rc` and
 //!    `bitwise`'s `preprocessed_commitment` — the blessed constants above, not a
@@ -186,19 +183,7 @@ pub const BLOCK_COMMITMENT_HASH: stark::config::CommitmentHash =
 // ★★★ THE BLOCK'S PROOF FAMILY (D-P3B §2.1)
 // ============================================================================
 
-/// ★★★ Everything a block's recursion proves and verifies with, named ONCE: the
-/// LFM proofs' commitment configuration and their transcript, the tag every
-/// LFM statement names them by, the wrap hash a node's in-guest legs replay
-/// them with, and the socket the tree programs' hash rows run on. The block's
-/// WHIR base is pinned beside the family ([`BlockWhirHash`], [`BLOCK_BASE`]),
-/// not in it: the family serves the LFM prover's two users (the block path and
-/// the legacy users off it), the base only the block path.
-///
-/// A compile-time choice, not a run-time one: there is ONE family per build
-/// ([`BlockFamily`]), so no proof of the block path is ever made or checked
-/// under a mix, and the move to BLAKE3 is a `Blake3Family` and a flip of that
-/// alias, which the compiler follows to every site (D-P3B §2.9). Nothing here
-/// reads the environment, a format field or a proof.
+/// Configuration used by LFM's univariate STARK prover and verifier.
 pub trait ProofFamily: Send + Sync + 'static {
     /// The LFM proofs' STARK commitment configuration.
     type Stark: stark::config::StarkHash;
@@ -241,84 +226,20 @@ impl ProofFamily for LegacyFamily {
     }
 }
 
-/// ZisK's Poseidon1 end to end: 4-ary trees capped at
-/// [`crate::lfm::p1_commit::P1_STARK_CAP`], ZisK's sponge, width-8 grinding,
-/// and the width-16 socket in the guest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct P1Family;
-
-impl ProofFamily for P1Family {
-    type Stark = crate::lfm::p1_commit::P1StarkHash;
-    type Transcript = crate::lfm::p1_commit::P1Transcript;
-    const STATEMENT_TAG: &'static [u8] = P1_LFM_STATEMENT_TAG;
-    const WRAP: crate::lfm::edsl::WrapHash = crate::lfm::edsl::WrapHash::Poseidon1;
-    const SOCKET: crate::lfm::hash::HasherKind = crate::lfm::hash::HasherKind::Poseidon1W16;
-    fn transcript(seed: &[u8]) -> Self::Transcript {
-        crate::lfm::p1_commit::P1Transcript::with_seed(seed)
-    }
-}
-
-/// [`P1Family`]'s statement tag (D-P3B §9, shared with #1013): today's
-/// `LAMBDAVM_LFM_STATEMENT_V1`, the family and its cap height, `C` +
-/// [`crate::lfm::p1_commit::P1_STARK_CAP`] — absorbed in place of today's tag.
-pub const P1_LFM_STATEMENT_TAG: &[u8] = b"LAMBDAVM_LFM_STATEMENT_V1/P1W16/C2";
-
-// The tag's cap digit is the configuration's.
-const _: () = assert!(
-    P1_LFM_STATEMENT_TAG[P1_LFM_STATEMENT_TAG.len() - 1]
-        == b'0' + crate::lfm::p1_commit::P1_STARK_CAP
-);
-
-/// ★★★ THE SWITCH: the proof family of the no-epoch WHIR block's recursion.
-/// Fixed at compile time: nothing selects it at run time, and nothing but the
-/// LFM prover's off-path users (continuation, the epoch tree, the registry,
-/// the probes: [`LegacyFamily`]) names another family until the cleanup
-/// commit collapses the two.
-pub type BlockFamily = P1Family;
-
-/// ★★★ The no-epoch block's WHIR base configuration: ZisK's Poseidon1 WHIR,
-/// the hash [`BlockFamily`]'s recursion is made in — one hash end to end, so
-/// no base of one hash ever sits under another's recursion. The block path
-/// binds it (`with_block_hash!`) after `block_whir::checked_base` has
-/// admitted the format's base, which must be [`BLOCK_BASE`].
-pub type BlockWhirHash = multilinear::whir_hash::P1Whir;
-
-/// The base format of every no-epoch block: [`BlockWhirHash`]'s hash at its
-/// 4-ary cap (a WHIR geometry, the base's own, separate from the LFM trees'
-/// `P1_STARK_CAP`). `ZfFormat`'s default names it, and the block path admits
-/// no other.
+/// The BLAKE3 block's base hash and commitment format.
+pub type BlockWhirHash = multilinear::whir_hash::Blake3Whir;
 pub const BLOCK_BASE: stark::proof::options::BaseFormat =
-    stark::proof::options::BaseFormat::P1_WHIR;
+    stark::proof::options::BaseFormat::B3_WHIR;
 
-// The base and the recursion are one hash, and the base's configuration is the
-// base format's hash: the device key `BlockWhirHash` dispatches on names the
-// same hash as `BLOCK_BASE`.
-const _: () = {
-    assert!(
-        BLOCK_BASE.hash as u8
-            == <<BlockFamily as ProofFamily>::Stark as stark::config::StarkHash>::COMMITMENT_HASH
-                as u8
-    );
-    let device = match <BlockWhirHash as multilinear::whir_hash::WhirHash>::DEVICE {
-        multilinear::whir_hash::DeviceHashKey::Keccak256 => {
-            stark::config::CommitmentHash::Keccak256
-        }
-        multilinear::whir_hash::DeviceHashKey::Rpx256 => stark::config::CommitmentHash::Rpx256,
-        multilinear::whir_hash::DeviceHashKey::Poseidon1 => {
-            stark::config::CommitmentHash::Poseidon1
-        }
-        multilinear::whir_hash::DeviceHashKey::Blake3 => stark::config::CommitmentHash::Blake3,
-    };
-    assert!(device as u8 == BLOCK_BASE.hash as u8);
-};
+/// The default W-LFM AIR set and program identity include this socket's
+/// geometry and tag, even for a BLAKE3 program with no permutation rows.
+pub const LEVELS_HASH_SOCKET: crate::lfm::hash::HasherKind =
+    crate::lfm::hash::HasherKind::Poseidon1W16;
 
 /// The root of a static preprocessed table (`table`: `bitwise`, `keccak_rc`)
-/// at a key with no blessed constant — the legacy pin's roots and the
-/// Poseidon1 twins the block's family asks for are constants (the module
-/// header's regenerations; the callers return those first): computed by
-/// `compute` once per process for each (hash, blowup, coset, leaf layout) and
-/// reused. The cap of an arity-4 configuration does not enter: it moves path
-/// nodes, never a root.
+/// at a key with no stored constant. Callers return the pinned RPX roots
+/// first. Other roots are computed once per process for each hash, blowup,
+/// coset and leaf layout. The cap changes which path nodes are returned.
 pub fn static_root_under<S: stark::config::StarkHash>(
     table: &'static str,
     options: &stark::proof::options::ProofOptions,
@@ -379,49 +300,6 @@ mod tests {
         assert!(
             !named.is_empty(),
             "a commitment configuration must name its Fiat-Shamir hash"
-        );
-    }
-
-    /// The families are coherent: each one's transcript object hashes with
-    /// its configuration's Fiat–Shamir hash, the legacy family is the pin, and
-    /// only a non-legacy family tags its statements.
-    #[test]
-    fn each_family_names_one_hash() {
-        use crypto::fiat_shamir::is_transcript::IsTranscript;
-        use crypto::fiat_shamir::transcript_hash::TranscriptHash;
-
-        assert_eq!(
-            <<LegacyFamily as ProofFamily>::Stark as StarkHash>::COMMITMENT_HASH,
-            BLOCK_COMMITMENT_HASH
-        );
-        assert_eq!(LegacyFamily::STATEMENT_TAG, b"LAMBDAVM_LFM_STATEMENT_V1");
-        assert_eq!(
-            <<P1Family as ProofFamily>::Stark as StarkHash>::COMMITMENT_HASH,
-            stark::config::CommitmentHash::Poseidon1
-        );
-        assert_eq!(
-            <<<P1Family as ProofFamily>::Stark as StarkHash>::Transcript as TranscriptHash>::NAME,
-            "poseidon1-w16"
-        );
-        assert_eq!(
-            P1Family::STATEMENT_TAG,
-            b"LAMBDAVM_LFM_STATEMENT_V1/P1W16/C2"
-        );
-        assert_eq!(P1Family::WRAP, crate::lfm::edsl::WrapHash::Poseidon1);
-        // The block's base is the family's hash: P1's WHIR at the base's cap.
-        assert_eq!(
-            <BlockWhirHash as multilinear::whir_hash::WhirHash>::NAME,
-            <multilinear::whir_hash::P1Whir as multilinear::whir_hash::WhirHash>::NAME
-        );
-        assert_eq!(BLOCK_BASE, stark::proof::options::BaseFormat::P1_WHIR);
-        assert_eq!(P1Family::SOCKET, crate::lfm::hash::HasherKind::Poseidon1W16);
-        // The P1 transcript object is ZisK's sponge seeded like the legacy
-        // one (the seed is its first `append_bytes`).
-        let mut t = crate::lfm::p1_commit::P1Transcript::new();
-        <_ as IsTranscript<E>>::append_bytes(&mut t, b"seed");
-        assert_eq!(
-            <_ as IsTranscript<E>>::state(&P1Family::transcript(b"seed")),
-            <_ as IsTranscript<E>>::state(&t)
         );
     }
 

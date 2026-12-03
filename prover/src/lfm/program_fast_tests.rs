@@ -76,13 +76,13 @@ type SourceFn = Box<dyn Fn() -> super::builder::LfmProgramSource>;
 /// theirs, and muxes; ≈ 0.7 M instructions).
 fn sources() -> Vec<(&'static str, SourceFn)> {
     use super::programs as p;
-    use super::wlfm::{WlfmFamily, WlfmLevers, WlfmRate, build_wlfm_under};
+    use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under};
     use super::wlfm_leg::{WlfmChild, emit_wlfm_leg, wlfm_leg_builder};
     let build = build_wlfm_under(
         &super::b3l_wlfm_tests::honest(),
         super::wlfm_tests::HASHER,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
+        WlfmLevers::DEFAULT,
         true,
     )
     .expect("builds");
@@ -109,7 +109,7 @@ fn sources() -> Vec<(&'static str, SourceFn)> {
         (
             "blake3 w-leg",
             Box::new(move || {
-                let mut b = wlfm_leg_builder(WlfmFamily::B3);
+                let mut b = wlfm_leg_builder();
                 let arena = b.declare_arena(0);
                 let leg = emit_wlfm_leg(&mut b, &child, arena).expect("emits");
                 for word in &leg.publics {
@@ -188,15 +188,14 @@ fn the_beside_nice_knob_is_named_and_off_by_default() {
 #[test]
 fn the_beside_pool_prepares_the_same_level() {
     use super::levels::{prepare_level, prepare_level_beside, set_beside_nice_for_test};
-    use super::wlfm::{StackPlace, WlfmFamily};
+    use super::wlfm::StackPlace;
     let program = super::b3l_wlfm_tests::honest();
     // Today's chains and the round form's.
     for rounds in [None, Some(3)] {
-        let plain = prepare_level(&program, WlfmFamily::B3, rounds).expect("prepares");
+        let plain = prepare_level(&program, rounds).expect("prepares");
         let beside = {
             let _nice = set_beside_nice_for_test(true);
-            prepare_level_beside(&program, WlfmFamily::B3, rounds)
-                .expect("prepares on the beside pool")
+            prepare_level_beside(&program, rounds).expect("prepares on the beside pool")
         };
         assert_eq!(plain.prepared_cells(), beside.prepared_cells());
         let plain = plain.commit(StackPlace::Host).expect("commits");

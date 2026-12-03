@@ -1,3 +1,4 @@
+#!/usr/bin/env bash
 # Compare verifier times by alternating A/B/B/A measurements.
 # WORKLOAD=synthetic measures generic FRI proofs of an ethrex 20-tx fixture.
 # WORKLOAD=real measures BLAKE3 levels proofs of the pinned real block fixture.

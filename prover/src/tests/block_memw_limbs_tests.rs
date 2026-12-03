@@ -9,7 +9,7 @@ use crate::block_whir::{
 };
 use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use multilinear::whir_chain::ArgueFormat;
 use stark::proof::options::{BaseFormat, ProofOptions};
 
@@ -17,7 +17,7 @@ fn format(memw_aligned: MemwAlignedOrder) -> BlockFormat {
     BlockFormat {
         argue: ArgueFormat::BATCHED,
         memw_aligned,
-        ..many_groups(BaseFormat::P1_WHIR)
+        ..many_groups(BaseFormat::B3_WHIR)
     }
 }
 

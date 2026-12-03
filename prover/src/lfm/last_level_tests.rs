@@ -16,10 +16,9 @@ use super::last_level::{
 use super::levels::{LevelStop, MAX_LEVELS, is_last_level, level_levers, levers_for};
 use super::wire::WireFormat;
 use super::wlfm::{
-    StackPlace, WlfmBuild, WlfmFamily, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate,
-    execute_and_fill_unmerged, first_fold_schedule, prepare_wlfm_rounds, prove_wlfm,
-    prove_wlfm_traces, verify_wlfm, verify_wlfm_with, wlfm_config_levers, wlfm_config_rounds,
-    wlfm_config_under,
+    StackPlace, WlfmBuild, WlfmLevers, WlfmPrep, WlfmProof, WlfmRate, execute_and_fill_unmerged,
+    first_fold_schedule, prepare_wlfm_rounds, prove_wlfm, prove_wlfm_traces, verify_wlfm,
+    verify_wlfm_with, wlfm_config_levers, wlfm_config_rounds, wlfm_config_under,
 };
 use crate::tables::types::FE;
 
@@ -104,27 +103,27 @@ fn the_last_level_knobs_read_their_words_and_refuse_the_rest() {
     assert!(wire_word(Some("zip")).is_err());
     let on = last_level_knobs(Some("1"), Some("4"), Some("9")).expect("on");
     let off = last_level_knobs(Some("0"), Some("off"), Some("off")).expect("off");
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        assert_eq!(on.resolve(family), ALL_ON, "{family:?}");
-        assert_eq!(off.resolve(family), LastLevel::OFF, "{family:?}");
+    {
+        assert_eq!(on.resolve(), ALL_ON, "BLAKE3");
+        assert_eq!(off.resolve(), LastLevel::OFF, "BLAKE3");
     }
 }
 
 /// ★ THE PINNED FORMAT a family: with every knob unset the BLAKE3 levels'
 /// last level takes every lever and the Poseidon1 levels' none; each knob
 /// turns its own lever off under BLAKE3 (and only its own), and asks for it
-/// under Poseidon1 (refused there by [`check_last_level_family`]).
+/// under Poseidon1 (refused there by [`check_last_level_format`]).
 ///
-/// [`check_last_level_family`]: super::levels::check_last_level_family
+/// [`check_last_level_format`]: super::levels::check_last_level_format
 #[test]
-fn the_pinned_last_level_is_every_lever_under_blake3_and_none_under_poseidon1() {
-    assert_eq!(LastLevel::pinned(WlfmFamily::B3), ALL_ON);
-    assert_eq!(LastLevel::pinned(WlfmFamily::P1), LastLevel::OFF);
+fn the_pinned_last_level_enables_every_lever() {
+    assert_eq!(LastLevel::pinned(), ALL_ON);
+
     let unset = LastLevelKnobs::default();
-    assert_eq!(unset.resolve(WlfmFamily::B3), ALL_ON);
-    assert_eq!(unset.resolve(WlfmFamily::P1), LastLevel::OFF);
+    assert_eq!(unset.resolve(), ALL_ON);
+
     let knobs = |e, f, l| last_level_knobs(e, f, l).expect("words");
-    let b3 = |e, f, l| knobs(e, f, l).resolve(WlfmFamily::B3);
+    let b3 = |e, f, l| knobs(e, f, l).resolve();
     assert_eq!(
         b3(Some("0"), None, None),
         LastLevel {
@@ -146,15 +145,6 @@ fn the_pinned_last_level_is_every_lever_under_blake3_and_none_under_poseidon1() 
             ..ALL_ON
         }
     );
-    let p1 = knobs(Some("1"), None, None).resolve(WlfmFamily::P1);
-    assert_eq!(
-        p1,
-        LastLevel {
-            evaluated: true,
-            ..LastLevel::OFF
-        }
-    );
-    assert!(super::levels::check_last_level_family(p1, WlfmFamily::P1).is_err());
 }
 
 /// ★ EVERY LEVER OFF is every level's levers, so turning the knobs off
@@ -163,51 +153,19 @@ fn the_pinned_last_level_is_every_lever_under_blake3_and_none_under_poseidon1() 
 /// last level's format.
 #[test]
 fn the_off_last_level_is_every_levels_levers() {
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        assert_eq!(LastLevel::OFF.levers(family), level_levers(family));
-        assert_eq!(
-            levers_for(family, LastLevel::OFF, true),
-            level_levers(family)
-        );
+    {
+        assert_eq!(LastLevel::OFF.levers(), level_levers());
+        assert_eq!(levers_for(LastLevel::OFF, true), level_levers());
         for (_, last) in settings() {
-            assert_eq!(levers_for(family, last, false), level_levers(family));
+            assert_eq!(levers_for(last, false), level_levers());
         }
-        assert_eq!(
-            levers_for(family, LastLevel::pinned(family), false),
-            level_levers(family)
-        );
-        let on = ALL_ON.levers(family);
+        assert_eq!(levers_for(LastLevel::pinned(), false), level_levers());
+        let on = ALL_ON.levers();
         assert_eq!(on.prep, WlfmPrep::Evaluated);
         assert_eq!(on.first_fold, Some(4));
         assert_eq!(on.final_poly, FinalPoly::Vars(9));
-        assert_eq!((on.fold, on.grind, on.family), (None, None, family));
+        assert_eq!((on.fold, on.grind), (None, None));
     }
-    assert_eq!(level_levers(WlfmFamily::P1), WlfmLevers::DEFAULT);
-}
-
-/// The last level's own format is the BLAKE3 levels' alone: refused under
-/// Poseidon1, by the check and by the preparation it guards; today's passes
-/// under both.
-#[test]
-fn the_last_levels_format_is_refused_under_poseidon1() {
-    use super::levels::check_last_level_family;
-    for (name, last) in settings() {
-        assert!(
-            check_last_level_family(last, WlfmFamily::P1).is_err(),
-            "{name} under Poseidon1"
-        );
-        check_last_level_family(last, WlfmFamily::B3).unwrap_or_else(|e| panic!("{name}: {e}"));
-    }
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        check_last_level_family(LastLevel::OFF, family).expect("every lever off");
-    }
-    let refused =
-        super::levels::prepare_as_level(LevelStop::Levels(1), 1, ALL_ON, WlfmFamily::P1, |_| {
-            panic!("nothing is prepared under a refused format")
-        })
-        .err()
-        .expect("refused before any preparation");
-    assert!(refused.contains("BLAKE3 levels' alone"), "{refused}");
 }
 
 /// Only a format proved end to end is taken: every lever off, every lever
@@ -216,7 +174,7 @@ fn the_last_levels_format_is_refused_under_poseidon1() {
 /// pinned verifier's body.
 #[test]
 fn a_two_lever_last_level_is_refused_until_it_is_tested() {
-    use super::levels::check_last_level_family;
+    use super::levels::check_last_level_format;
     for (name, last) in settings() {
         assert!(last.is_tested(), "{name}");
     }
@@ -237,14 +195,13 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
     ];
     for mix in mixes {
         assert!(!mix.is_tested(), "{mix}");
-        let e = check_last_level_family(mix, WlfmFamily::B3).expect_err("a mix");
+        let e = check_last_level_format(mix).expect_err("a mix");
         assert!(e.contains("not been proved end to end"), "{e}");
-        let refused =
-            super::levels::prepare_as_level(LevelStop::Levels(2), 2, mix, WlfmFamily::B3, |_| {
-                panic!("nothing is prepared under a refused format")
-            })
-            .err()
-            .expect("refused before any preparation");
+        let refused = super::levels::prepare_as_level(LevelStop::Levels(2), 2, mix, |_| {
+            panic!("nothing is prepared under a refused format")
+        })
+        .err()
+        .expect("refused before any preparation");
         assert!(refused.contains("not been proved end to end"), "{refused}");
     }
     let src = include_str!("levels.rs");
@@ -253,7 +210,7 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
         .expect("the pinned body");
     let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
     assert!(
-        body.contains("check_last_level_family(last_level, family)?;"),
+        body.contains("check_last_level_format(last_level)?;"),
         "the pinned verifier refuses an untested named format"
     );
 }
@@ -334,7 +291,7 @@ fn the_last_levels_levers_give_a_sized_round_form_config() {
     assert!(first_fold_schedule(0).is_err());
     assert!(first_fold_schedule(7).is_err());
 
-    let levers = ALL_ON.levers(WlfmFamily::B3);
+    let levers = ALL_ON.levers();
     let on = wlfm_config_levers(WlfmRate::Two, &levers, Some(SHRINK), &shapes)
         .expect("the last level's config");
     check_round_form(&on).expect("the host's count check");
@@ -375,13 +332,8 @@ fn the_last_levels_levers_give_a_sized_round_form_config() {
 
     // Each lever alone under the round form: taken and checked.
     for (name, last) in settings() {
-        let c = wlfm_config_levers(
-            WlfmRate::Two,
-            &last.levers(WlfmFamily::B3),
-            Some(SHRINK),
-            &shapes,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let c = wlfm_config_levers(WlfmRate::Two, &last.levers(), Some(SHRINK), &shapes)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
         check_round_form(&c).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     }
     // A stamped later fold stays refused under the round form, and a first
@@ -424,16 +376,11 @@ fn a_levels_tree_drop_follows_its_own_first_fold() {
         return;
     }
     let shapes = PRODUCTION_SHAPES;
-    let every = level_levers(WlfmFamily::B3);
+    let every = level_levers();
     let off =
         wlfm_config_levers(WlfmRate::Two, &every, Some(SHRINK), &shapes).expect("every level's");
-    let on = wlfm_config_levers(
-        WlfmRate::Two,
-        &ALL_ON.levers(WlfmFamily::B3),
-        Some(SHRINK),
-        &shapes,
-    )
-    .expect("the last level's");
+    let on = wlfm_config_levers(WlfmRate::Two, &ALL_ON.levers(), Some(SHRINK), &shapes)
+        .expect("the last level's");
     assert_eq!((off.format.stack.get(), on.format.stack.get()), (27, 27));
     assert_eq!(crate::block_whir::tree_drop_for_chain(&off).device, 8);
     assert_eq!(crate::block_whir::tree_drop_for_chain(&on).device, 10);
@@ -446,15 +393,9 @@ fn a_levels_tree_drop_follows_its_own_first_fold() {
 /// `program` built under the BLAKE3 family with `last`'s levers, its chains
 /// under the round form, its stacks (if any) on the host.
 fn build_last(program: &super::compiler::LfmProgram, last: LastLevel) -> WlfmBuild {
-    prepare_wlfm_rounds(
-        program,
-        HASHER,
-        WlfmRate::Two,
-        last.levers(WlfmFamily::B3),
-        Some(SHRINK),
-    )
-    .and_then(|pre| pre.commit(StackPlace::Host))
-    .unwrap_or_else(|e| panic!("the build under {last:?}: {e}"))
+    prepare_wlfm_rounds(program, HASHER, WlfmRate::Two, last.levers(), Some(SHRINK))
+        .and_then(|pre| pre.commit(StackPlace::Host))
+        .unwrap_or_else(|e| panic!("the build under {last:?}: {e}"))
 }
 
 fn prove_last(program: &super::compiler::LfmProgram, build: &WlfmBuild) -> WlfmProof {
@@ -581,7 +522,7 @@ fn a_last_level_file_is_read_for_one_version_and_one_format() {
     let off_build = build_last(&program, LastLevel::OFF);
     let on = prove_last(&program, &on_build);
     let off = prove_last(&program, &off_build);
-    let pinned = LastLevel::pinned(WlfmFamily::B3);
+    let pinned = LastLevel::pinned();
     for wire in [WireFormat::Dedup, WireFormat::Compact, WireFormat::Rkyv] {
         let on_file = last_level_file(&on, pinned, wire).expect("the pinned file");
         let off_file = last_level_file(&off, LastLevel::OFF, wire).expect("the off file");

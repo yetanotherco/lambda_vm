@@ -13,7 +13,7 @@
 #![cfg(feature = "cuda")]
 
 use crate::block_whir::{BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir};
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use math_cuda::device::{
     TwoCardOpenings, TwoCardSplit, card_count, set_two_card_openings_for_test,
     set_two_card_split_for_test, split_placement,
@@ -56,16 +56,14 @@ fn proved() -> BlockWhirProof {
     let elf = elf();
     let format = many_groups(BaseFormat::B3_WHIR);
     let opts = ProofOptions::default_test_options();
-    let (proof, _) = crate::base_only::with_blake3_levels(|| {
-        prove_block_whir_with(
-            &elf,
-            &[],
-            &opts,
-            &format,
-            &streamed_overlapped(),
-            &Deviations::default(),
-        )
-    })
+    let (proof, _) = prove_block_whir_with(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &streamed_overlapped(),
+        &Deviations::default(),
+    )
     .expect("the block proves");
     assert!(verifies(&proof), "the proof verifies");
     proof
@@ -75,8 +73,7 @@ fn verifies(proof: &BlockWhirProof) -> bool {
     let elf = elf();
     let format = many_groups(BaseFormat::B3_WHIR);
     let opts = ProofOptions::default_test_options();
-    crate::base_only::with_permit(|| verify_block_whir(proof, &elf, &opts, &format))
-        .unwrap_or(false)
+    verify_block_whir(proof, &elf, &opts, &format).unwrap_or(false)
 }
 
 /// Host fallbacks, openings staged from host columns, host widens, host fills

@@ -462,91 +462,32 @@ pub(crate) fn check_group_count(groups: usize, max_groups: usize) -> Result<(), 
     Ok(())
 }
 
-/// The tallest 4-ary cap a Poseidon1 base may name: the trees clamp a taller
-/// one (`multilinear::whir_commit::tree_cap_height`), so [`checked_base`]
-/// refuses it rather than let the tag name a height no tree has.
-pub const MAX_P1_CAP_HEIGHT: usize = crypto::merkle_tree::cap::MAX_CAP_HEIGHT / 2;
-
-/// The block's base, or a typed refusal: exactly [`crate::hash_pin::BLOCK_BASE`],
-/// the block proof family's, whose configuration [`crate::with_block_hash!`]
-/// binds. The block proves and verifies one family end to end (D-P3B §2.1),
-/// so any other base — RPX's included — is refused, never dispatched: no base
-/// of one hash under another's recursion.
+/// Refuse a base other than the BLAKE3 block format.
 pub fn checked_base(base: &BaseFormat) -> Result<(), Error> {
-    let family = crate::hash_pin::BLOCK_BASE;
-    if *base != family {
-        return Err(Error::Prover(format!(
-            "a block's base is its proof family's ({:?}, 4-ary cap {}), not {:?} (cap {})",
-            family.hash, family.arity4_cap, base.hash, base.arity4_cap
-        )));
+    if *base != BaseFormat::B3_WHIR {
+        return Err(Error::Prover(if base.hash == CommitmentHash::Poseidon1 {
+            "the Poseidon1 block base was removed".into()
+        } else {
+            format!("the block base must use BLAKE3, got {:?}", base.hash)
+        }));
     }
     Ok(())
 }
 
-/// The base of a block proved with NO recursion over it
-/// ([`crate::base_only`]), or a typed refusal: [`checked_base`]'s base, or —
-/// once the process declared base-only — [`BaseFormat::B3_WHIR`], the
-/// opt-in 7-round BLAKE3 base. Read by the base's own prove and verify
-/// sites alone ([`crate::with_base_hash!`]); the recursion admits through
-/// [`checked_base`], which refuses BLAKE3 whatever this process declared.
 pub fn checked_base_only(base: &BaseFormat) -> Result<(), Error> {
-    if *base == BaseFormat::B3_WHIR {
-        if crate::base_only::admitted() {
-            return Ok(());
-        }
-        return Err(Error::Prover(
-            "a BLAKE3 base is proved only with no recursion over it: this process did not              declare base-only (prove-block-base)"
-                .to_string(),
-        ));
-    }
     checked_base(base)
 }
 
-// The block's base is Poseidon1 at a cap its trees run at.
-const _: () = {
-    assert!(matches!(
-        crate::hash_pin::BLOCK_BASE.hash,
-        CommitmentHash::Poseidon1
-    ));
-    if let CapPolicy::Fixed(c) = crate::hash_pin::BLOCK_BASE.arity4_cap {
-        assert!(c as usize <= MAX_P1_CAP_HEIGHT);
-    }
-};
-
-/// The block statement's leading tag under `base`'s geometry:
-/// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/P1W16/C<h>`, the effective cap:
-/// `C0` uncapped (`Off` and `Fixed(0)`), `C<h>` at a fixed height and `Cauto`
-/// under `Auto`, so no two geometries share a tag (REV-P1-JUDGE F2). The hash
-/// part is the block family's (`hash_pin::BLOCK_BASE`, Poseidon1 at width
-/// 16): every site that absorbs a statement admits the base through
-/// [`checked_base`] first, which refuses any other. Domain separation only.
-pub fn block_statement_tag(base: &BaseFormat) -> Vec<u8> {
-    #[cfg(test)]
-    if P1_TAG_OMITTED.with(std::cell::Cell::get) {
-        return block_tag_prefix().to_vec();
-    }
-    // The 7-round BLAKE3 base's binary trees: their cap is the base's own,
-    // [`b3_base_cap`], a verifier-side constant, and the tag names it so no
-    // two BLAKE3 geometries share a tag either; then its final polynomial's
-    // width ([`b3_base_final`], `F0` without one).
-    if *base == BaseFormat::B3_WHIR {
-        let mut tag = block_tag_prefix().to_vec();
-        tag.extend_from_slice(B3_BASE_TAG_SUFFIX);
-        tag.extend_from_slice(format!("/C{}", b3_base_cap()).as_bytes());
-        let final_vars = match b3_base_final() {
-            FinalPoly::Off => 0,
-            FinalPoly::Vars(v) => v,
-        };
-        tag.extend_from_slice(format!("/F{final_vars}").as_bytes());
-        return tag;
-    }
-    let height = match base.arity4_cap {
-        CapPolicy::Off | CapPolicy::Fixed(0) => "0".to_string(),
-        CapPolicy::Fixed(c) => c.to_string(),
-        CapPolicy::Auto => "auto".to_string(),
-    };
+/// Bind the BLAKE3 base's commitment cap and final polynomial width.
+pub fn block_statement_tag(_: &BaseFormat) -> Vec<u8> {
     let mut tag = block_tag_prefix().to_vec();
-    tag.extend_from_slice(format!("/P1W16/C{height}").as_bytes());
+    tag.extend_from_slice(B3_BASE_TAG_SUFFIX);
+    tag.extend_from_slice(format!("/C{}", b3_base_cap()).as_bytes());
+    let final_vars = match b3_base_final() {
+        FinalPoly::Off => 0,
+        FinalPoly::Vars(v) => v,
+    };
+    tag.extend_from_slice(format!("/F{final_vars}").as_bytes());
     tag
 }
 
@@ -1032,14 +973,8 @@ pub const LOCAL_LOOKUPS_TAG: &[u8] = b"/LL1";
 /// (and the recursion's plan) take their tag here.
 pub fn block_format_tag(format: &BlockFormat) -> Vec<u8> {
     let mut tag = block_statement_tag(&format.zf.base);
-    if format.zf.base == BaseFormat::B3_WHIR {
-        #[cfg(test)]
-        if P1_TAG_OMITTED.with(std::cell::Cell::get) {
-            return tag;
-        }
-        tag.extend_from_slice(format!("/G{}", format.group_polys).as_bytes());
-        tag.extend_from_slice(format.b3_rounds.tag_word().as_bytes());
-    }
+    tag.extend_from_slice(format!("/G{}", format.group_polys).as_bytes());
+    tag.extend_from_slice(format.b3_rounds.tag_word().as_bytes());
     #[cfg(test)]
     if LADDER_TAG_OMITTED.with(std::cell::Cell::get) {
         return tag;
@@ -1059,14 +994,6 @@ thread_local! {
     pub(crate) static LADDER_TAG_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Test only: on this thread, a statement takes the untagged
-    /// `LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3` (the tag's mutation).
-    /// Thread-local, so a test that sets it moves no other test's statement.
-    pub(crate) static P1_TAG_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 impl BlockFormat {
     /// The process's WHIR format (as [`crate::multilinear_prove::chain_config`]
     /// reads it), [`BLOCK_GROUP_POLYS`], [`BLOCK_MAX_GROUPS`], each group's
@@ -1079,71 +1006,26 @@ impl BlockFormat {
     /// [`LeafQuery::Lean`](crate::lfm::whir_chain::LeafQuery::Lean); `v1`, the
     /// check before it).
     pub fn production() -> Self {
-        let zf = *ZfFormat::global();
         Self {
-            zf,
-            // The BLAKE3 base's own group size ([`b3_base_group_polys`]).
-            group_polys: if zf.base == BaseFormat::B3_WHIR {
-                b3_base_group_polys()
-            } else {
-                BLOCK_GROUP_POLYS
-            },
-            // The BLAKE3 base's round form ([`b3_base_rounds`]); the knob on
-            // any other base is a configuration error.
-            b3_rounds: match (zf.base == BaseFormat::B3_WHIR, b3_base_rounds_override()) {
-                (true, rounds) => rounds.unwrap_or(B3Rounds::WHIR3),
-                (false, None | Some(B3Rounds::Fri)) => B3Rounds::Fri,
-                (false, Some(rounds)) => {
-                    eprintln!(
-                        "{B3_BASE_ROUNDS_ENV} asks for {rounds:?}: the round form is the BLAKE3 \
-                         base's alone"
-                    );
-                    std::process::abort()
-                }
-            },
-            max_groups: BLOCK_MAX_GROUPS,
-            prepared: true,
-
+            zf: *ZfFormat::global(),
             leaf_query: crate::lfm::whir_block::process_leaf_query(),
-            // The BLAKE3 base's GKR ladder ([`b3_base_gkr`]; unset, two layers
-            // a step, [`B3_BASE_GKR_DEFAULT`]); any other base argues one
-            // layer a step, and the knob asking it for two is a configuration
-            // error.
-            argue: ArgueFormat::BATCHED.with_ladder(
-                match (zf.base == BaseFormat::B3_WHIR, b3_base_gkr()) {
-                    (true, ladder) => ladder.unwrap_or(B3_BASE_GKR_DEFAULT),
-                    (false, None | Some(GkrLadder::Single)) => GkrLadder::Single,
-                    (false, Some(ladder)) => {
-                        eprintln!(
-                            "{B3_BASE_GKR_ENV} asks for {ladder:?}: the two-layer GKR ladder is \
-                             the BLAKE3 base's alone"
-                        );
-                        std::process::abort()
-                    }
-                },
-            ),
-            group: GroupFold::Indexed,
-            // KECCAK_RND's byte lookups on the BLAKE3 base: per group unless
-            // its knob ([`b3_base_local`]) says `off`
-            // ([`B3_BASE_KECCAK_RND`] unset); on any other base in the
-            // global bus, and the knob asking there for local lookups is a
-            // configuration error.
-            keccak_rnd: match (zf.base == BaseFormat::B3_WHIR, b3_base_local()) {
-                (true, None) => B3_BASE_KECCAK_RND,
-                (true, Some(true)) => crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-                (_, Some(false)) | (false, None) => crate::tables::keccak_rnd::KeccakRndForm::Lean,
-                (false, Some(true)) => {
-                    eprintln!(
-                        "{B3_BASE_LOCAL_ENV} asks for local lookups: they are the BLAKE3 base's alone"
-                    );
-                    std::process::abort()
-                }
-            },
-            memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Limbs,
-            registers: crate::tables::register::RegisterFormat::InRow,
             memory: crate::tables::fused_memory::MemoryFormat::Fused,
-            ecdas: crate::tables::ecdas::EcdasForm::Halves,
-            page_run_log2: BLOCK_PAGE_RUN_LOG2,
+            ..Self::pinned()
+        }
+    }
+
+    /// The tunable BLAKE3 format used by the base command and timing harnesses.
+    pub(crate) fn base_production() -> Self {
+        Self {
+            group_polys: b3_base_group_polys(),
+            b3_rounds: b3_base_rounds(),
+            argue: ArgueFormat::BATCHED.with_ladder(b3_base_gkr().unwrap_or(B3_BASE_GKR_DEFAULT)),
+            keccak_rnd: match b3_base_local() {
+                None => B3_BASE_KECCAK_RND,
+                Some(true) => crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
+                Some(false) => crate::tables::keccak_rnd::KeccakRndForm::Lean,
+            },
+            ..Self::production()
         }
     }
 
@@ -1289,14 +1171,8 @@ impl BlockFormat {
     /// argue, group fold and round-0 leaf order (the block's alone:
     /// `ZfFormat::chain_format` leaves every other chain natural). Every side
     /// of a block builds its config here.
-    pub fn chain_config(&self, shapes: &[(usize, usize)]) -> ChainConfig {
+    pub(crate) fn group_chain_config(&self, shapes: &[(usize, usize)]) -> ChainConfig {
         let mut config = chain_config_under(&self.zf, shapes);
-        // The BLAKE3 base's binary trees take its own cap ([`b3_base_cap`]),
-        // and its chains its final polynomial ([`b3_base_final`]).
-        if self.zf.base == BaseFormat::B3_WHIR {
-            config.format.cap = CapPolicy::Fixed(b3_base_cap());
-            config.format.final_poly = b3_base_final();
-        }
         config.format.argue = self.argue;
         config.format.group = self.group;
         config.format.leaves = self.zf.whir_leaves;
@@ -1306,6 +1182,15 @@ impl BlockFormat {
             GroupFold::Indexed => self.zf.whir_trees,
             GroupFold::PerPoly => multilinear::whir_chain::Round0Trees::Each,
         };
+        config
+    }
+
+    pub fn chain_config(&self, shapes: &[(usize, usize)]) -> ChainConfig {
+        let mut config = self.group_chain_config(shapes);
+        if self.zf.base == BaseFormat::B3_WHIR {
+            config.format.cap = CapPolicy::Fixed(b3_base_cap());
+            config.format.final_poly = b3_base_final();
+        }
         // ★ The BLAKE3 base's round form ([`B3Rounds`]): every round's count,
         // round 0's among them, derived for the 128-bit target over ONE union
         // bound that reads no shape — the rounds of a chain over
@@ -9962,7 +9847,7 @@ pub(crate) fn prove_range_reference(
     clock.mark("input-checked");
     let roots = std::sync::OnceLock::new();
     let mut owners = Default::default();
-    let proof = crate::base_only::with_blake3_levels(|| {
+    let proof = {
         cluster::range::prove_local(
             cuts,
             None,
@@ -9981,7 +9866,7 @@ pub(crate) fn prove_range_reference(
             Some(&mut owners),
             clock,
         )
-    })?;
+    }?;
     let mut proof = proof;
     let local = format
         .local_lookups()
@@ -13259,12 +13144,9 @@ fn block_phase_b_statement(
     Ok(None)
 }
 
-/// The `append_bytes` calls [`absorb_block`] makes, in its order: what an
-/// in-guest verifier of a Poseidon1 base absorbs call by call, because that
-/// sponge binds each call's length (`P1Transcript::append_bytes`). Recorded
-/// from [`absorb_block`] itself, so the two cannot drift; their concatenation
-/// is [`block_statement_bytes`]. Refuses a statement whose absorb is not only
-/// byte strings, which the replay could not follow.
+/// Record the `append_bytes` calls [`absorb_block`] makes so the verifier and
+/// workers can replay them. Their concatenation is [`block_statement_bytes`].
+/// The replay requires a statement consisting only of byte strings.
 pub(crate) fn block_statement_calls(
     statement: BlockStatement<'_>,
     tag: &[u8],

@@ -1,24 +1,17 @@
-//! The block's base proof under standard 7-round BLAKE3
-//! ([`BaseFormat::B3_WHIR`], `Blake3Whir`) — an experiment arm admitted only
-//! to a base proved with no recursion over it ([`crate::base_only`]).
+//! The block's base proof under standard 7-round BLAKE3.
 //!
-//! Pinned here: the default is Poseidon1 and dispatches exactly as before; a
-//! BLAKE3 base is refused without the base-only permit and by the recursion
-//! even with it; with it, a BLAKE3 base proves and verifies on the host, a
-//! Poseidon1 verifier refuses it (and the other way round), and its tampers —
-//! an opened leaf value, a root, an absorbed out-of-domain answer, a grind
-//! nonce — are refused.
+//! Covers standalone base verification, tamper rejection, and the parameter
+//! choices shared with the levels pipeline.
 
 use crate::block_whir::{
-    B3_BASE_TAG_SUFFIX, BlockFormat, BlockRefusal, BlockWhirProof, Deviations, block_statement_tag,
-    checked_base, checked_base_only, prove_block_whir_with, verify_block_whir,
-    verify_block_whir_traced,
+    self, BlockFormat, BlockOptions, BlockRefusal, BlockWhirProof, Deviations, block_statement_tag,
+    prove_block_whir_with, verify_block_whir, verify_block_whir_traced,
 };
-use crate::statement::MULTILINEAR_BLOCK_TAG;
+use crate::tables::MaxRowsConfig;
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
 use crate::zf_format::ZfFormat;
 use math::field::element::FieldElement;
+use multilinear::whir_chain::{ArgueFormat, StackVars};
 use multilinear::whir_chain::{LeafOrder, RoundOpenings};
 use stark::multilinear_table::batched::VerifierChecks;
 use stark::proof::options::{BaseFormat, ProofOptions};
@@ -60,192 +53,102 @@ fn refusal(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> Option<S
     }
 }
 
-/// The configuration `base` dispatches the base's sites to, by type name.
-fn dispatched(base: BaseFormat) -> Result<&'static str, crate::Error> {
-    Ok(crate::with_base_hash!(base, |H| {
-        std::any::type_name::<H>()
-    }))
-}
-
-/// ★ The default is today's: the format's base is Poseidon1, its statement tag
-/// is unmoved, its banner names no base, and the base's dispatch binds
-/// `P1Whir` with or without the base-only permit.
-#[test]
-fn the_default_base_is_poseidon1_and_dispatches_as_before() {
-    assert_eq!(ZfFormat::DEFAULT.base, BaseFormat::P1_WHIR);
-    assert_eq!(crate::hash_pin::BLOCK_BASE, BaseFormat::P1_WHIR);
-    assert_eq!(ZfFormat::DEFAULT.whir_leaves, LeafOrder::Coset);
-    assert!(!ZfFormat::DEFAULT.banner().contains("base="));
-    assert_eq!(
-        block_statement_tag(&BaseFormat::P1_WHIR),
-        b"LAMBDAVM_MULTILINEAR_BLOCK_STATEMENT_V3/P1W16/C2".to_vec()
-    );
-    let p1 = std::any::type_name::<multilinear::whir_hash::P1Whir>();
-    assert_eq!(dispatched(BaseFormat::P1_WHIR).expect("P1"), p1);
-    crate::base_only::with_permit(|| {
-        assert_eq!(dispatched(BaseFormat::P1_WHIR).expect("P1"), p1);
-    });
-    assert!(dispatched(BaseFormat::RPX).is_err(), "RPX is still refused");
-    assert!(crate::base_only::refuse_recursion().is_ok());
-}
-
-/// ★ A BLAKE3 base is admitted to the base's sites only under the base-only
-/// permit, and never to the recursion's (`checked_base`, `with_block_hash!`),
-/// permit or not. Its tag is its own.
-#[test]
-fn a_blake3_base_needs_the_base_only_permit_and_never_reaches_the_recursion() {
-    let b3 = BaseFormat::B3_WHIR;
-    assert!(checked_base_only(&b3).is_err(), "no permit");
-    assert!(dispatched(b3).is_err(), "no permit");
-    assert!(checked_base(&b3).is_err());
-    crate::base_only::with_permit(|| {
-        assert!(checked_base_only(&b3).is_ok());
-        assert_eq!(
-            dispatched(b3).expect("B3 under the permit"),
-            std::any::type_name::<multilinear::whir_hash::Blake3Whir>()
-        );
-        assert!(checked_base(&b3).is_err(), "the recursion's check");
-        let recursion = || -> Result<&'static str, crate::Error> {
-            Ok(crate::with_block_hash!(b3, |H| {
-                std::any::type_name::<H>()
-            }))
-        };
-        assert!(recursion().is_err(), "the recursion's dispatch");
-        // Another hash at a 4-ary cap is not the BLAKE3 base.
-        let capped = BaseFormat {
-            arity4_cap: stark::proof::options::CapPolicy::Fixed(2),
-            ..b3
-        };
-        assert!(checked_base_only(&capped).is_err());
-    });
-    let mut want = MULTILINEAR_BLOCK_TAG.to_vec();
-    want.extend_from_slice(B3_BASE_TAG_SUFFIX);
-    want.extend_from_slice(b"/C8");
-    // The final polynomial's width, the base's own unless the measurement
-    // knob turned it off (no test sets it).
-    assert_eq!(
-        crate::block_whir::b3_base_final(),
-        multilinear::whir_chain::FinalPoly::Vars(crate::block_whir::B3_BASE_FINAL_VARS)
-    );
-    want.extend_from_slice(b"/F9");
-    assert_eq!(block_statement_tag(&b3), want);
-    // A BLAKE3 format's tag names its group size; Poseidon1's is its base's.
-    let at = |base: BaseFormat, group_polys: usize| {
-        crate::block_whir::block_format_tag(&BlockFormat {
-            zf: ZfFormat::DEFAULT.with_base(base),
-            group_polys,
-            ..BlockFormat::pinned()
-        })
-    };
-    let mut four = want.clone();
-    four.extend_from_slice(b"/G4");
-    assert_eq!(at(b3, 4), four);
-    let mut three = want.clone();
-    three.extend_from_slice(b"/G3");
-    assert_eq!(at(b3, 3), three);
-    assert_eq!(
-        at(BaseFormat::P1_WHIR, 3),
-        block_statement_tag(&BaseFormat::P1_WHIR),
-        "Poseidon1's tag does not move"
-    );
-    assert_ne!(
-        block_statement_tag(&b3),
-        block_statement_tag(&BaseFormat::P1_WHIR)
-    );
-}
-
-/// The recursion's entry points refuse a base-only process and a non-family
-/// base before anything is proved. The plan calls the refusal and the
-/// family's check (a process latch cannot be set in the
-/// test process, so the calls are read from the source).
+/// The levels and range drivers refuse a base-only process before recursion.
+/// The process latch cannot be set in the shared test process.
 #[test]
 fn the_recursion_entry_points_refuse_a_base_only_process() {
-    let plan = include_str!("../lfm/whir_block.rs");
-    let derive = &plan[plan.find("fn derive_full(").expect("the plan")..];
-    let derive = &derive[..derive.find("let wrap_hash").expect("its check")];
-    assert!(derive.contains("crate::base_only::refuse_recursion()?;"));
-    assert!(derive.contains("crate::block_whir::checked_base(base)"));
+    let levels = include_str!("../lfm/levels.rs");
+    let cluster = include_str!("../lfm/cluster_levels.rs");
+    for (source, entry, plan) in [
+        (
+            levels,
+            "fn level_plan_with(",
+            "WhirBlockPlan::derive_blake3",
+        ),
+        (
+            levels,
+            "fn prove_block_levels_with(",
+            "check_binding(binding, stop)",
+        ),
+        (
+            cluster,
+            "fn cluster_plan_from(",
+            "WhirBlockPlan::derive_blake3",
+        ),
+        (
+            cluster,
+            "fn prove_cluster_block_levels_unchecked",
+            "cluster_tcp::prove_range_levels",
+        ),
+        (
+            cluster,
+            "fn prove_range_levels_reference_unchecked",
+            "range_block_format()",
+        ),
+    ] {
+        let body = source.split_once(entry).expect("the entry point").1;
+        let checks = body.split_once(plan).expect("the proof or verifier path").0;
+        assert!(
+            checks.contains("crate::base_only::refuse_recursion()?;"),
+            "{entry}"
+        );
+    }
 }
 
-/// ★★ Under the permit a BLAKE3 base proves and verifies on the host, with
-/// groups retired and revived between the phases (drop 3), in the coset leaf
-/// order; a Poseidon1 verifier refuses it and a BLAKE3 verifier refuses a
-/// Poseidon1 proof; and each tamper is refused: an opened round-0 leaf value
-/// (its Merkle path no longer opens it), a committed root, an absorbed
-/// commit-time out-of-domain answer, a round's absorbed out-of-domain value,
-/// and a query grind's nonce.
+/// A BLAKE3 base with groups retired and revived between phases verifies in
+/// coset order. Tampering with a leaf value, root, out-of-domain answer or
+/// query grind nonce is refused.
 #[test]
 fn a_blake3_base_proves_verifies_and_refuses_its_tampers() {
     let elf = asm_elf_bytes("all_instructions_64");
-    let (b3, p1) = (
-        many_groups(BaseFormat::B3_WHIR),
-        many_groups(BaseFormat::P1_WHIR),
-    );
+    let b3 = many_groups(BaseFormat::B3_WHIR);
     assert_eq!(b3.zf.whir_leaves, LeafOrder::Coset);
-    let p1_proof = prove(&elf, &p1, 3);
-    crate::base_only::with_permit(|| {
-        let honest = prove(&elf, &b3, 3);
-        assert!(honest.proof.columns.len() > 1, "several groups");
-        assert_eq!(
-            refusal(&honest, &elf, &b3),
-            None,
-            "the BLAKE3 base verifies"
-        );
-        assert!(
-            !verify(&honest, &elf, &p1),
-            "a BLAKE3 proof under Poseidon1"
-        );
-        assert!(
-            !verify(&p1_proof, &elf, &b3),
-            "a Poseidon1 proof under BLAKE3"
-        );
-        assert_ne!(honest.proof.roots, p1_proof.proof.roots);
 
-        let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
-            let mut proof = honest.clone();
-            edit(&mut proof);
-            let why = refusal(&proof, &elf, &b3);
-            println!("B3 TAMPER {name}: {why:?}");
-            assert!(why.is_some(), "{name}: accepted");
-        };
-        // An opened leaf value of round 0, chain 0 of group 0.
-        tampered(
-            "round-0 leaf value",
-            &|p| match &mut p.proof.columns[0].polys[0].rounds[0].openings {
-                RoundOpenings::Base(round) => {
-                    round.current[0].values[0] += FieldElement::<F>::one();
-                }
-                other => panic!("a per-polynomial round 0 opens base blocks: {other:?}"),
-            },
-        );
-        // A committed root: absorbed before every challenge, and every path of
-        // its tree is checked against it.
-        tampered("root byte", &|p| p.proof.roots[0][0] ^= 1);
-        // The commit-time out-of-domain answers, absorbed after the roots.
-        tampered("commit-time OOD answer", &|p| {
-            p.commit_ood[0] += FieldElement::<E>::one();
-        });
-        // Round 0's out-of-domain value of its successor, absorbed in the
-        // chain's transcript.
-        tampered("round OOD value", &|p| {
-            let round = &mut p.proof.columns[0].polys[0].rounds[0];
-            let value = round.ood_value.as_mut().expect("round 0 has a successor");
-            *value += FieldElement::<E>::one();
-        });
-        // A query grind's nonce. The block's verifier reports a chain's
-        // refusal as its column's opening; that the grind itself is what
-        // refuses is pinned where the cause is visible
-        // (`multilinear::whir_coset_tests::a_blake3_grind_nonce_moved_is_refused_by_the_grind`).
-        tampered("query nonce", &|p| {
-            p.proof.columns[0].polys[0].rounds[0].nonces.query ^= 1;
-        });
-    });
-    // Without the permit the BLAKE3 base is not even read.
-    let made = crate::base_only::with_permit(|| prove(&elf, &b3, 0));
-    assert!(
-        verify_block_whir(&made, &elf, &ProofOptions::default_test_options(), &b3).is_err(),
-        "refused, not verified"
+    let honest = prove(&elf, &b3, 3);
+    assert!(honest.proof.columns.len() > 1, "several groups");
+    assert_eq!(
+        refusal(&honest, &elf, &b3),
+        None,
+        "the BLAKE3 base verifies"
     );
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = honest.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &b3);
+        println!("B3 TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    // An opened leaf value of round 0, chain 0 of group 0.
+    tampered(
+        "round-0 leaf value",
+        &|p| match &mut p.proof.columns[0].polys[0].rounds[0].openings {
+            RoundOpenings::Base(round) => {
+                round.current[0].values[0] += FieldElement::<F>::one();
+            }
+            other => panic!("a per-polynomial round 0 opens base blocks: {other:?}"),
+        },
+    );
+    // A committed root: absorbed before every challenge, and every path of
+    // its tree is checked against it.
+    tampered("root byte", &|p| p.proof.roots[0][0] ^= 1);
+    // The commit-time out-of-domain answers, absorbed after the roots.
+    tampered("commit-time OOD answer", &|p| {
+        p.commit_ood[0] += FieldElement::<E>::one();
+    });
+    // Round 0's out-of-domain value of its successor, absorbed in the
+    // chain's transcript.
+    tampered("round OOD value", &|p| {
+        let round = &mut p.proof.columns[0].polys[0].rounds[0];
+        let value = round.ood_value.as_mut().expect("round 0 has a successor");
+        *value += FieldElement::<E>::one();
+    });
+    // A query grind's nonce. The block's verifier reports a chain's
+    // refusal as its column's opening; that the grind itself is what
+    // refuses is pinned where the cause is visible
+    // (`multilinear::whir_coset_tests::a_blake3_grind_nonce_moved_is_refused_by_the_grind`).
+    tampered("query nonce", &|p| {
+        p.proof.columns[0].polys[0].rounds[0].nonces.query ^= 1;
+    });
 }
 
 /// The BLAKE3 base in the natural leaf order proves and verifies too, and is
@@ -257,11 +160,10 @@ fn a_blake3_base_in_the_natural_order_is_its_own_format() {
     let coset = many_groups(BaseFormat::B3_WHIR);
     let mut natural = coset;
     natural.zf.whir_leaves = LeafOrder::Natural;
-    crate::base_only::with_permit(|| {
-        let proof = prove(&elf, &natural, 0);
-        assert!(verify(&proof, &elf, &natural));
-        assert!(!verify(&proof, &elf, &coset));
-    });
+
+    let proof = prove(&elf, &natural, 0);
+    assert!(verify(&proof, &elf, &natural));
+    assert!(!verify(&proof, &elf, &coset));
 }
 
 /// ★★ The BLAKE3 base with grouped chains takes one round-0 tree a run by
@@ -282,25 +184,26 @@ fn a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers() {
     assert_eq!(one.zf.check_trees(), Ok(()));
     let mut each = one;
     each.zf.whir_trees = Round0Trees::Each;
-    crate::base_only::with_permit(|| {
-        let honest = prove(&elf, &one, 3);
-        let per_tree = prove(&elf, &each, 3);
-        assert_eq!(
-            refusal(&honest, &elf, &one),
-            None,
-            "one tree a run verifies"
-        );
-        assert_eq!(refusal(&per_tree, &elf, &each), None, "each verifies");
-        assert!(!verify(&honest, &elf, &each), "a joint proof under each");
-        assert!(!verify(&per_tree, &elf, &one), "a per-tree proof under one");
-        assert!(
-            honest.proof.roots.len() < per_tree.proof.roots.len(),
-            "{} roots against {}",
-            honest.proof.roots.len(),
-            per_tree.proof.roots.len()
-        );
-        // The first joint round 0: (group, chain) and its leaf width.
-        let (g, c, width) = honest
+
+    let honest = prove(&elf, &one, 3);
+    let per_tree = prove(&elf, &each, 3);
+    assert_eq!(
+        refusal(&honest, &elf, &one),
+        None,
+        "one tree a run verifies"
+    );
+    assert_eq!(refusal(&per_tree, &elf, &each), None, "each verifies");
+    assert!(!verify(&honest, &elf, &each), "a joint proof under each");
+    assert!(!verify(&per_tree, &elf, &one), "a per-tree proof under one");
+    assert!(
+        honest.proof.roots.len() < per_tree.proof.roots.len(),
+        "{} roots against {}",
+        honest.proof.roots.len(),
+        per_tree.proof.roots.len()
+    );
+    // The first joint round 0: (group, chain) and its leaf width.
+    let (g, c, width) =
+        honest
             .proof
             .columns
             .iter()
@@ -314,45 +217,44 @@ fn a_blake3_base_commits_one_tree_a_run_and_refuses_its_tampers() {
                 })
             })
             .expect("a grouped run opens a joint leaf");
-        let block = match one.zf.whir_folds {
-            multilinear::whir_chain::WhirFolds::First(k0) => 1usize << k0.get(),
-            other => panic!("the default folds its first round wider: {other:?}"),
-        };
-        assert!(
-            width >= 2 * block && width.is_multiple_of(block),
-            "width {width}"
-        );
-        fn joint_at(
-            p: &mut BlockWhirProof,
-            g: usize,
-            c: usize,
-        ) -> &mut multilinear::whir_round::RoundProof<F, E> {
-            match &mut p.proof.columns[g].polys[c].rounds[0].openings {
-                RoundOpenings::BaseJoint(p) => p,
-                other => panic!("group {g} chain {c} is joint: {other:?}"),
-            }
+    let block = match one.zf.whir_folds {
+        multilinear::whir_chain::WhirFolds::First(k0) => 1usize << k0.get(),
+        other => panic!("the default folds its first round wider: {other:?}"),
+    };
+    assert!(
+        width >= 2 * block && width.is_multiple_of(block),
+        "width {width}"
+    );
+    fn joint_at(
+        p: &mut BlockWhirProof,
+        g: usize,
+        c: usize,
+    ) -> &mut multilinear::whir_round::RoundProof<F, E> {
+        match &mut p.proof.columns[g].polys[c].rounds[0].openings {
+            RoundOpenings::BaseJoint(p) => p,
+            other => panic!("group {g} chain {c} is joint: {other:?}"),
         }
-        let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
-            let mut proof = honest.clone();
-            edit(&mut proof);
-            let why = refusal(&proof, &elf, &one);
-            println!("B3 JOINT TAMPER {name}: {why:?}");
-            assert!(why.is_some(), "{name}: accepted");
-        };
-        for at in [0, block - 1, block, width - 1] {
-            tampered(&format!("value {at}"), &|p| {
-                joint_at(p, g, c).current[0].values[at] += FieldElement::<F>::one();
-            });
+    }
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = honest.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &one);
+        println!("B3 JOINT TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    for at in [0, block - 1, block, width - 1] {
+        tampered(&format!("value {at}"), &|p| {
+            joint_at(p, g, c).current[0].values[at] += FieldElement::<F>::one();
+        });
+    }
+    tampered("blocks 0 and 1 swapped", &|p| {
+        let values = &mut joint_at(p, g, c).current[0].values;
+        for t in 0..block {
+            values.swap(t, block + t);
         }
-        tampered("blocks 0 and 1 swapped", &|p| {
-            let values = &mut joint_at(p, g, c).current[0].values;
-            for t in 0..block {
-                values.swap(t, block + t);
-            }
-        });
-        tampered("a value short", &|p| {
-            joint_at(p, g, c).current[0].values.pop();
-        });
+    });
+    tampered("a value short", &|p| {
+        joint_at(p, g, c).current[0].values.pop();
     });
 }
 
@@ -433,13 +335,8 @@ fn the_blake3_base_rounds_knob_reads_its_words_and_refuses_the_rest() {
     }
     assert_eq!(b3_base_rounds(), B3Rounds::WHIR3, "no test sets the knob");
     assert_eq!(BlockFormat::pinned().b3_rounds, B3Rounds::Fri);
-    let production = BlockFormat::production();
-    let expected = if production.zf.base == stark::proof::options::BaseFormat::B3_WHIR {
-        B3Rounds::WHIR3
-    } else {
-        B3Rounds::Fri
-    };
-    assert_eq!(production.b3_rounds, expected);
+    assert_eq!(BlockFormat::production().b3_rounds, B3Rounds::Fri);
+    assert_eq!(BlockFormat::base_production().b3_rounds, B3Rounds::WHIR3);
     assert_eq!(B3Rounds::Fri.tag_word(), "");
     assert_eq!(B3Rounds::WHIR3.tag_word(), "/W3/Cq");
     assert_eq!(
@@ -486,15 +383,9 @@ fn the_blake3_base_gkr_knob_reads_its_words_and_refuses_the_rest() {
         "the BLAKE3 base's default"
     );
     assert_eq!(BlockFormat::pinned().argue.ladder(), GkrLadder::Single);
-    assert_ne!(
-        BlockFormat::production().zf.base,
-        stark::proof::options::BaseFormat::B3_WHIR,
-        "premise: the test process's base is not BLAKE3"
-    );
     assert_eq!(
-        BlockFormat::production().argue,
-        multilinear::whir_chain::ArgueFormat::BATCHED,
-        "another base's production argue is one layer a step"
+        BlockFormat::base_production().argue.ladder(),
+        GkrLadder::Double
     );
     assert_eq!(gkr_ladder_tag_word(GkrLadder::Single), "");
     assert_eq!(gkr_ladder_tag_word(GkrLadder::Double), "/L2");
@@ -507,7 +398,7 @@ fn the_blake3_base_gkr_knob_reads_its_words_and_refuses_the_rest() {
 #[test]
 fn the_two_layer_ladder_is_named_in_the_tag_and_carried_by_the_format() {
     use crate::block_whir::{B3Rounds, block_format_tag};
-    use multilinear::whir_chain::{ArgueFormat, GkrLadder, GkrPack};
+    use multilinear::whir_chain::{ArgueFormat, GkrLadder};
     let b3 = BlockFormat {
         zf: ZfFormat::DEFAULT.with_base(BaseFormat::B3_WHIR),
         group_polys: 4,
@@ -532,34 +423,6 @@ fn the_two_layer_ladder_is_named_in_the_tag_and_carried_by_the_format() {
     want_w.extend_from_slice(b"/W3/Cq/L2");
     assert_eq!(block_format_tag(&w), want_w);
     // Under another base too, should a format there name it.
-    let p1 = BlockFormat::pinned();
-    let p1_double = BlockFormat {
-        argue: ArgueFormat::BATCHED.with_ladder(GkrLadder::Double),
-        ..p1
-    };
-    let mut p1_want = block_format_tag(&p1);
-    assert_eq!(p1_want, block_statement_tag(&p1.zf.base));
-    p1_want.extend_from_slice(b"/L2");
-    assert_eq!(block_format_tag(&p1_double), p1_want);
-    // The chains' config and a named packing carry the ladder.
-    let shapes = production_shapes();
-    assert_eq!(
-        double.chain_config(&shapes).format.argue.ladder(),
-        GkrLadder::Double
-    );
-    assert_eq!(
-        b3.chain_config(&shapes).format.argue.ladder(),
-        GkrLadder::Single
-    );
-    for pack in [GkrPack::Off, GkrPack::PRODUCTION] {
-        assert_eq!(double.with_pack(pack).argue.ladder(), GkrLadder::Double);
-        assert_eq!(b3.with_pack(pack).argue.ladder(), GkrLadder::Single);
-    }
-    // A per-table argue has no ladder to step.
-    assert_eq!(
-        ArgueFormat::PerTable.with_ladder(GkrLadder::Double),
-        ArgueFormat::PerTable
-    );
 }
 
 /// ★ A BLAKE3 base whose groups argue on the two-layer GKR ladder proves and
@@ -582,113 +445,111 @@ fn a_blake3_base_on_the_two_layer_ladder_proves_and_each_ladder_refuses_the_othe
         argue: ArgueFormat::BATCHED.with_ladder(GkrLadder::Double),
         ..single
     };
-    crate::base_only::with_permit(|| {
-        let two = prove(&elf, &double, 3);
-        let one = prove(&elf, &single, 3);
-        assert_eq!(refusal(&two, &elf, &double), None, "two layers a step");
-        assert_eq!(refusal(&one, &elf, &single), None, "one layer a step");
-        assert!(
-            !verify(&two, &elf, &single),
-            "a two-layer proof, one-layer verifier"
-        );
-        assert!(
-            !verify(&one, &elf, &double),
-            "a one-layer proof, two-layer verifier"
-        );
 
-        // Both parities: a ladder ending on a degree-5 step (its tallest tree
-        // even) and one ending on a degree-3 step with rounds (odd).
-        let (mut even, mut odd, mut ladders) = (0, 0, 0);
-        for argue in &two.argues {
-            for ladder in &argue.gkr {
-                ladders += 1;
-                let Some(last) = ladder.layers.last() else {
-                    continue;
-                };
-                match last.sumcheck.rounds.first().map(|r| r.evaluations.len()) {
-                    Some(5) => even += 1,
-                    Some(3) => odd += 1,
-                    _ => {}
-                }
+    let two = prove(&elf, &double, 3);
+    let one = prove(&elf, &single, 3);
+    assert_eq!(refusal(&two, &elf, &double), None, "two layers a step");
+    assert_eq!(refusal(&one, &elf, &single), None, "one layer a step");
+    assert!(
+        !verify(&two, &elf, &single),
+        "a two-layer proof, one-layer verifier"
+    );
+    assert!(
+        !verify(&one, &elf, &double),
+        "a one-layer proof, two-layer verifier"
+    );
+
+    // Both parities: a ladder ending on a degree-5 step (its tallest tree
+    // even) and one ending on a degree-3 step with rounds (odd).
+    let (mut even, mut odd, mut ladders) = (0, 0, 0);
+    for argue in &two.argues {
+        for ladder in &argue.gkr {
+            ladders += 1;
+            let Some(last) = ladder.layers.last() else {
+                continue;
+            };
+            match last.sumcheck.rounds.first().map(|r| r.evaluations.len()) {
+                Some(5) => even += 1,
+                Some(3) => odd += 1,
+                _ => {}
             }
         }
-        println!("B3 TWO-LAYER LADDERS: {ladders} · tallest even {even} · tallest odd {odd}");
-        assert!(even > 0 && odd > 0, "ladders of both parities");
-        assert!(
-            two.argues.iter().zip(&one.argues).all(|(a, b)| a
-                .gkr
-                .iter()
-                .zip(&b.gkr)
-                .all(|(x, y)| 2 * x.layers.len() >= y.layers.len()
-                    && x.layers.len() < y.layers.len().max(2))),
-            "about half the steps"
-        );
-
-        // The tag is bound.
-        LADDER_TAG_OMITTED.with(|omitted| omitted.set(true));
-        let refused = !verify(&two, &elf, &double);
-        let untagged = prove(&elf, &double, 3);
-        let both_untagged = verify(&untagged, &elf, &double);
-        LADDER_TAG_OMITTED.with(|omitted| omitted.set(false));
-        assert!(
-            refused,
-            "a two-layer proof verified under the tag without /L2"
-        );
-        assert!(both_untagged, "the mutation is the tag alone");
-        assert!(
-            !verify(&untagged, &elf, &double),
-            "a proof without /L2 under the tag"
-        );
-
-        // Its ladder's tampers.
-        let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
-            let mut proof = two.clone();
-            edit(&mut proof);
-            let why = refusal(&proof, &elf, &double);
-            println!("B3 TWO-LAYER TAMPER {name}: {why:?}");
-            assert!(why.is_some(), "{name}: accepted");
-        };
-        let (g, b) = two
-            .argues
+    }
+    println!("B3 TWO-LAYER LADDERS: {ladders} · tallest even {even} · tallest odd {odd}");
+    assert!(even > 0 && odd > 0, "ladders of both parities");
+    assert!(
+        two.argues.iter().zip(&one.argues).all(|(a, b)| a
+            .gkr
             .iter()
-            .enumerate()
-            .find_map(|(g, a)| {
-                a.gkr
-                    .iter()
-                    .position(|l| {
-                        l.layers.len() > 1
-                            && l.layers[1]
-                                .sumcheck
-                                .rounds
-                                .first()
-                                .is_some_and(|r| r.evaluations.len() == 5)
-                    })
-                    .map(|b| (g, b))
-            })
-            .expect("a ladder whose second step is of degree 5");
-        tampered("a half's value at step 1", &|p| {
-            p.argues[g].gkr[b].layers[1].halves[1].q_lo += FieldElement::<E>::one();
-        });
-        // Two adjacent halves that differ (an all-padding tree's halves are
-        // equal, and swapping those would change nothing).
-        let at = two.argues[g].gkr[b].layers[0]
-            .halves
-            .windows(2)
-            .position(|w| {
-                [&w[0].p_lo, &w[0].p_hi, &w[0].q_lo, &w[0].q_hi]
-                    != [&w[1].p_lo, &w[1].p_hi, &w[1].q_lo, &w[1].q_hi]
-            })
-            .expect("two halves that differ at step 0");
-        tampered("two differing halves swapped at step 0", &|p| {
-            p.argues[g].gkr[b].layers[0].halves.swap(at, at + 1);
-        });
-        tampered("a degree-5 round value", &|p| {
-            p.argues[g].gkr[b].layers[1].sumcheck.rounds[0].evaluations[4] +=
-                FieldElement::<E>::one();
-        });
-        tampered("a half missing", &|p| {
-            p.argues[g].gkr[b].layers[0].halves.pop();
-        });
+            .zip(&b.gkr)
+            .all(|(x, y)| 2 * x.layers.len() >= y.layers.len()
+                && x.layers.len() < y.layers.len().max(2))),
+        "about half the steps"
+    );
+
+    // The tag is bound.
+    LADDER_TAG_OMITTED.with(|omitted| omitted.set(true));
+    let refused = !verify(&two, &elf, &double);
+    let untagged = prove(&elf, &double, 3);
+    let both_untagged = verify(&untagged, &elf, &double);
+    LADDER_TAG_OMITTED.with(|omitted| omitted.set(false));
+    assert!(
+        refused,
+        "a two-layer proof verified under the tag without /L2"
+    );
+    assert!(both_untagged, "the mutation is the tag alone");
+    assert!(
+        !verify(&untagged, &elf, &double),
+        "a proof without /L2 under the tag"
+    );
+
+    // Its ladder's tampers.
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = two.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &double);
+        println!("B3 TWO-LAYER TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    let (g, b) = two
+        .argues
+        .iter()
+        .enumerate()
+        .find_map(|(g, a)| {
+            a.gkr
+                .iter()
+                .position(|l| {
+                    l.layers.len() > 1
+                        && l.layers[1]
+                            .sumcheck
+                            .rounds
+                            .first()
+                            .is_some_and(|r| r.evaluations.len() == 5)
+                })
+                .map(|b| (g, b))
+        })
+        .expect("a ladder whose second step is of degree 5");
+    tampered("a half's value at step 1", &|p| {
+        p.argues[g].gkr[b].layers[1].halves[1].q_lo += FieldElement::<E>::one();
+    });
+    // Two adjacent halves that differ (an all-padding tree's halves are
+    // equal, and swapping those would change nothing).
+    let at = two.argues[g].gkr[b].layers[0]
+        .halves
+        .windows(2)
+        .position(|w| {
+            [&w[0].p_lo, &w[0].p_hi, &w[0].q_lo, &w[0].q_hi]
+                != [&w[1].p_lo, &w[1].p_hi, &w[1].q_lo, &w[1].q_hi]
+        })
+        .expect("two halves that differ at step 0");
+    tampered("two differing halves swapped at step 0", &|p| {
+        p.argues[g].gkr[b].layers[0].halves.swap(at, at + 1);
+    });
+    tampered("a degree-5 round value", &|p| {
+        p.argues[g].gkr[b].layers[1].sumcheck.rounds[0].evaluations[4] += FieldElement::<E>::one();
+    });
+    tampered("a half missing", &|p| {
+        p.argues[g].gkr[b].layers[0].halves.pop();
     });
 }
 
@@ -796,20 +657,6 @@ fn the_blake3_round_form_is_named_in_the_tag_and_bound_by_the_fold_word() {
     let (r4, _) = cw4.final_round(27).expect("a final polynomial");
     assert_eq!(&cw4.round_queries(27)[..=r4], &[229, 114, 76, 57, 46]);
     assert_eq!(&cw4.tree_caps(27)[..=r4], &[8, 7, 7, 6, 6]);
-
-    // A Poseidon1 format with the field set: neither its tag nor its config
-    // moves.
-    let p1 = BlockFormat::pinned();
-    let p1w = BlockFormat {
-        b3_rounds: B3Rounds::WHIR3,
-        ..p1
-    };
-    assert_eq!(block_format_tag(&p1w), block_format_tag(&p1));
-    assert_eq!(
-        p1w.chain_config(&shapes).fold_word(),
-        p1.chain_config(&shapes).fold_word()
-    );
-    assert_eq!(p1w.chain_config(&shapes).format.rounds, RoundForm::Fri);
 }
 
 /// ★★ Under the permit a BLAKE3 base under the round form (first fold 4,
@@ -831,99 +678,98 @@ fn a_blake3_base_under_the_round_form_proves_and_each_form_refuses_the_other() {
         b3_rounds: B3Rounds::WHIR3,
         ..fri
     };
-    crate::base_only::with_permit(|| {
-        let honest = prove(&elf, &w, 3);
-        let today = prove(&elf, &fri, 3);
-        assert_eq!(refusal(&honest, &elf, &w), None, "the round form verifies");
-        assert_eq!(refusal(&today, &elf, &fri), None, "today's verifies");
-        assert!(
-            !verify(&honest, &elf, &fri),
-            "a round-form proof under today's"
-        );
-        assert!(
-            !verify(&today, &elf, &w),
-            "today's proof under the round form"
-        );
-        let successor_blocks = |p: &BlockWhirProof| -> (usize, usize) {
-            let mut rounds = 0;
-            let mut blocks = 0;
-            for column in &p.proof.columns {
-                for chain in &column.polys {
-                    for round in &chain.rounds {
-                        if round.next_root.is_some() {
-                            rounds += 1;
-                            blocks += match &round.openings {
-                                RoundOpenings::Base(r) => r.next.len(),
-                                RoundOpenings::Extension(r) => r.next.len(),
-                                RoundOpenings::BaseGrouped(r) => r.next.len(),
-                                RoundOpenings::BaseJoint(r) => r.next.len(),
-                            };
-                        }
+
+    let honest = prove(&elf, &w, 3);
+    let today = prove(&elf, &fri, 3);
+    assert_eq!(refusal(&honest, &elf, &w), None, "the round form verifies");
+    assert_eq!(refusal(&today, &elf, &fri), None, "today's verifies");
+    assert!(
+        !verify(&honest, &elf, &fri),
+        "a round-form proof under today's"
+    );
+    assert!(
+        !verify(&today, &elf, &w),
+        "today's proof under the round form"
+    );
+    let successor_blocks = |p: &BlockWhirProof| -> (usize, usize) {
+        let mut rounds = 0;
+        let mut blocks = 0;
+        for column in &p.proof.columns {
+            for chain in &column.polys {
+                for round in &chain.rounds {
+                    if round.next_root.is_some() {
+                        rounds += 1;
+                        blocks += match &round.openings {
+                            RoundOpenings::Base(r) => r.next.len(),
+                            RoundOpenings::Extension(r) => r.next.len(),
+                            RoundOpenings::BaseGrouped(r) => r.next.len(),
+                            RoundOpenings::BaseJoint(r) => r.next.len(),
+                        };
                     }
                 }
             }
-            (rounds, blocks)
-        };
-        let (w_rounds, w_blocks) = successor_blocks(&honest);
-        let (f_rounds, f_blocks) = successor_blocks(&today);
-        println!(
-            "B3 ROUND FORM: successor rounds {w_rounds} (blocks {w_blocks}) against today's \
+        }
+        (rounds, blocks)
+    };
+    let (w_rounds, w_blocks) = successor_blocks(&honest);
+    let (f_rounds, f_blocks) = successor_blocks(&today);
+    println!(
+        "B3 ROUND FORM: successor rounds {w_rounds} (blocks {w_blocks}) against today's \
              {f_rounds} (blocks {f_blocks})"
-        );
-        assert!(w_rounds > 0 && w_blocks == 0, "no successor opened");
-        assert!(f_blocks > 0, "today's form opens its successors");
+    );
+    assert!(w_rounds > 0 && w_blocks == 0, "no successor opened");
+    assert!(f_blocks > 0, "today's form opens its successors");
 
-        let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
-            let mut proof = honest.clone();
-            edit(&mut proof);
-            let why = refusal(&proof, &elf, &w);
-            println!("B3 ROUND FORM TAMPER {name}: {why:?}");
-            assert!(why.is_some(), "{name}: accepted");
-        };
-        // The first chain with a round after round 0 that opens its tree.
-        let (g, c, r) = honest
-            .proof
-            .columns
-            .iter()
-            .enumerate()
-            .find_map(|(g, column)| {
-                column.polys.iter().enumerate().find_map(|(c, chain)| {
-                    chain
-                        .rounds
-                        .iter()
-                        .enumerate()
-                        .skip(1)
-                        .find(|(_, round)| match &round.openings {
-                            RoundOpenings::Extension(p) => !p.current.is_empty(),
-                            _ => false,
-                        })
-                        .map(|(r, _)| (g, c, r))
-                })
+    let tampered = |name: &str, edit: &dyn Fn(&mut BlockWhirProof)| {
+        let mut proof = honest.clone();
+        edit(&mut proof);
+        let why = refusal(&proof, &elf, &w);
+        println!("B3 ROUND FORM TAMPER {name}: {why:?}");
+        assert!(why.is_some(), "{name}: accepted");
+    };
+    // The first chain with a round after round 0 that opens its tree.
+    let (g, c, r) = honest
+        .proof
+        .columns
+        .iter()
+        .enumerate()
+        .find_map(|(g, column)| {
+            column.polys.iter().enumerate().find_map(|(c, chain)| {
+                chain
+                    .rounds
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, round)| match &round.openings {
+                        RoundOpenings::Extension(p) => !p.current.is_empty(),
+                        _ => false,
+                    })
+                    .map(|(r, _)| (g, c, r))
             })
-            .expect("a later round opens its tree");
-        tampered(
-            "a later round's opened value",
-            &|p| match &mut p.proof.columns[g].polys[c].rounds[r].openings {
-                RoundOpenings::Extension(p) => p.current[0].values[0] += FieldElement::<E>::one(),
-                other => panic!("an extension round: {other:?}"),
-            },
-        );
-        tampered("round 0's out-of-domain answer", &|p| {
-            let round = &mut p.proof.columns[g].polys[c].rounds[0];
-            let value = round.ood_value.as_mut().expect("round 0 has a successor");
-            *value += FieldElement::<E>::one();
-        });
-        tampered(
-            "a successor block slipped in",
-            &|p| match &mut p.proof.columns[g].polys[c].rounds[r].openings {
-                RoundOpenings::Extension(p) => {
-                    let extra = p.current[0].clone();
-                    p.next.push(extra);
-                }
-                other => panic!("an extension round: {other:?}"),
-            },
-        );
+        })
+        .expect("a later round opens its tree");
+    tampered(
+        "a later round's opened value",
+        &|p| match &mut p.proof.columns[g].polys[c].rounds[r].openings {
+            RoundOpenings::Extension(p) => p.current[0].values[0] += FieldElement::<E>::one(),
+            other => panic!("an extension round: {other:?}"),
+        },
+    );
+    tampered("round 0's out-of-domain answer", &|p| {
+        let round = &mut p.proof.columns[g].polys[c].rounds[0];
+        let value = round.ood_value.as_mut().expect("round 0 has a successor");
+        *value += FieldElement::<E>::one();
     });
+    tampered(
+        "a successor block slipped in",
+        &|p| match &mut p.proof.columns[g].polys[c].rounds[r].openings {
+            RoundOpenings::Extension(p) => {
+                let extra = p.current[0].clone();
+                p.next.push(extra);
+            }
+            other => panic!("an extension round: {other:?}"),
+        },
+    );
 }
 
 /// ★ The cap rule is a verifier constant: a BLAKE3 base under the round form
@@ -959,30 +805,29 @@ fn a_blake3_round_form_proof_under_another_cap_rule_is_refused_and_the_drop_move
             .expect("serialize")
             .to_vec()
     };
-    crate::base_only::with_permit(|| {
-        let q = prove(&elf, &by_q, 3);
-        let p = prove(&elf, &policy, 3);
-        assert_eq!(refusal(&q, &elf, &by_q), None, "caps by Q verifies");
-        assert_eq!(refusal(&p, &elf, &policy), None, "the base's caps verify");
-        assert!(
-            !verify(&q, &elf, &policy),
-            "a caps-by-Q proof under the base's caps"
-        );
-        assert!(
-            !verify(&p, &elf, &by_q),
-            "a base's-caps proof under caps by Q"
-        );
 
-        let reference = bytes(&q);
-        for drop in [5usize, 8, 10] {
-            let other = prove(&elf, &by_q, drop);
-            assert_eq!(refusal(&other, &elf, &by_q), None, "drop {drop} verifies");
-            if crypto::grinding::deterministic() {
-                assert_eq!(bytes(&other), reference, "drop {drop} against drop 3");
-                println!("B3 ROUND FORM DROP {drop}: the same bytes as drop 3");
-            }
+    let q = prove(&elf, &by_q, 3);
+    let p = prove(&elf, &policy, 3);
+    assert_eq!(refusal(&q, &elf, &by_q), None, "caps by Q verifies");
+    assert_eq!(refusal(&p, &elf, &policy), None, "the base's caps verify");
+    assert!(
+        !verify(&q, &elf, &policy),
+        "a caps-by-Q proof under the base's caps"
+    );
+    assert!(
+        !verify(&p, &elf, &by_q),
+        "a base's-caps proof under caps by Q"
+    );
+
+    let reference = bytes(&q);
+    for drop in [5usize, 8, 10] {
+        let other = prove(&elf, &by_q, drop);
+        assert_eq!(refusal(&other, &elf, &by_q), None, "drop {drop} verifies");
+        if crypto::grinding::deterministic() {
+            assert_eq!(bytes(&other), reference, "drop {drop} against drop 3");
+            println!("B3 ROUND FORM DROP {drop}: the same bytes as drop 3");
         }
-    });
+    }
 }
 
 /// ★★ THE PRODUCTION PATH: the streamed prove (windows, the production
@@ -1014,19 +859,18 @@ fn a_streamed_blake3_base_under_the_round_form_proves_and_verifies() {
         format.zf.whir_folds = folds;
         format.b3_rounds = rounds;
         let label = format!("{rounds:?} {folds:?}");
-        crate::base_only::with_permit(|| {
-            let proof = prove_block_whir_with(
-                &elf,
-                &[],
-                &ProofOptions::default_test_options(),
-                &format,
-                &streamed,
-                &crate::block_whir::Deviations::default(),
-            )
-            .unwrap_or_else(|e| panic!("{label}: the streamed prove: {e}"))
-            .0;
-            assert_eq!(refusal(&proof, &elf, &format), None, "{label}");
-        });
+
+        let proof = prove_block_whir_with(
+            &elf,
+            &[],
+            &ProofOptions::default_test_options(),
+            &format,
+            &streamed,
+            &crate::block_whir::Deviations::default(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: the streamed prove: {e}"))
+        .0;
+        assert_eq!(refusal(&proof, &elf, &format), None, "{label}");
     }
 }
 
@@ -1083,5 +927,59 @@ fn the_card_drop_keeps_round_zero_cosets_within_the_cards_plan() {
             );
             assert_eq!(drop.host, BLOCK_TREE_DROP_LEVELS);
         }
+    }
+}
+
+/// A stack of 2^10 and two polynomials a group, so a small program spans
+/// several groups, under `base`.
+pub(crate) fn many_groups(base: BaseFormat) -> BlockFormat {
+    let mut zf = ZfFormat::DEFAULT.with_base(base);
+    zf.whir_stack = StackVars::new(10).expect("a valid stack");
+    BlockFormat {
+        zf,
+        group_polys: 2,
+        b3_rounds: crate::block_whir::B3Rounds::Fri,
+        max_groups: block_whir::BLOCK_MAX_GROUPS,
+        prepared: true,
+        argue: ArgueFormat::PerTable,
+        group: multilinear::whir_chain::GroupFold::PerPoly,
+
+        leaf_query: crate::lfm::whir_chain::LeafQuery::V1,
+        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Full,
+        memw_aligned: crate::tables::memw_aligned::MemwAlignedOrder::Lt,
+        registers: crate::tables::register::RegisterFormat::Tokens32,
+        memory: crate::tables::fused_memory::MemoryFormat::Split,
+        ecdas: crate::tables::ecdas::EcdasForm::Bytes,
+        page_run_log2: 0,
+    }
+}
+
+/// `block_whir_tests`' small-program options, `drop_levels` dropped from each
+/// retired tree.
+pub(crate) fn options(drop_levels: usize) -> BlockOptions {
+    BlockOptions {
+        max_rows: MaxRowsConfig::small(),
+        keccak_rnd_rows_log2: 16,
+        ecdas_rows_log2: block_whir::BLOCK_ECDAS_ROWS_LOG2,
+        keccak_rows_log2: block_whir::BLOCK_KECCAK_ROWS_LOG2,
+        ecsm_rows_log2: block_whir::BLOCK_ECSM_ROWS_LOG2,
+        copy_rows_log2: block_whir::BLOCK_COPY_ROWS_LOG2,
+        drop_levels: multilinear::whir_commit::TreeDrop::uniform(drop_levels),
+        window_log2: None,
+        drop_streamed_ops: false,
+        layout_workers: 0,
+        layout_ahead: Some(2),
+        narrow: stark::multilinear_block::Narrowing::Card { min_cells: 0 },
+        upload_ahead: true,
+        memlog: false,
+        finish_keccak_rnd_chunks: true,
+        finish_cuts: true,
+        finish_stream: true,
+        rest_layout_bytes: Some(1 << 20),
+        rest_build_bytes: None,
+        pack_finished: true,
+        gpack: true,
+        regen: None,
+        phase_b_overlap: stark::multilinear_block::PhaseBOverlap::Off,
     }
 }

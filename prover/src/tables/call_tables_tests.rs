@@ -752,7 +752,6 @@ fn the_plan_derivations_refuse_a_kind_that_has_not_landed_by_name() {
         &elf,
         &default,
         stated.view(),
-        crate::lfm::wlfm::WlfmFamily::B3,
         crate::lfm::merkle_cap::CapMux::Packed,
     );
     assert!(

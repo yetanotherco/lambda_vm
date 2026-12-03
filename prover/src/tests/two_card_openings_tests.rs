@@ -8,7 +8,7 @@
 //! backend of card 0) and, on a two-card box, on card 1.
 
 use crate::block_whir::{BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir};
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
 /// Restores the process's two-card setting when dropped.
@@ -44,20 +44,17 @@ fn proved() -> Vec<u8> {
     let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
     let format = many_groups(BaseFormat::B3_WHIR);
     let opts = ProofOptions::default_test_options();
-    let (proof, _) = crate::base_only::with_blake3_levels(|| {
-        prove_block_whir_with(
-            &elf,
-            &[],
-            &opts,
-            &format,
-            &streamed_overlapped(),
-            &Deviations::default(),
-        )
-    })
+    let (proof, _) = prove_block_whir_with(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &streamed_overlapped(),
+        &Deviations::default(),
+    )
     .expect("the block proves");
     assert!(
-        crate::base_only::with_permit(|| verify_block_whir(&proof, &elf, &opts, &format))
-            .expect("verify runs"),
+        verify_block_whir(&proof, &elf, &opts, &format).expect("verify runs"),
         "the proof verifies"
     );
     bytes(&proof)

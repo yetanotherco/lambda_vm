@@ -1,5 +1,5 @@
 //! Laptop gates for the W-leg's BLAKE3 arm ([`super::wlfm_leg`] under
-//! [`WlfmFamily::B3`]): the in-guest verifier of one W-LFM proof made under
+//! `Blake3Whir`): the in-guest verifier of one W-LFM proof made under
 //! 7-round BLAKE3 (`Blake3Whir` commitments, the `Blake3Std` transcript)
 //! executes an honest child's arena and republishes its words, hashing with
 //! the lean tables' rows alone, and has no execution for a child whose proof
@@ -14,17 +14,13 @@ use crate::tables::types::{FE, FEE};
 use super::compiler::LfmProgram;
 use super::executor::execute;
 use super::instr::Instr;
-use super::wlfm::{
-    WlfmBuild, WlfmFamily, WlfmLevers, WlfmProof, WlfmRate, test_format, verify_wlfm,
-};
-use super::wlfm_leg::{
-    WlfmChild, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder, wlfm_leg_program,
-};
+use super::wlfm::{WlfmBuild, WlfmLevers, WlfmProof, WlfmRate, test_format, verify_wlfm};
+use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_program};
 use super::wlfm_tests::{HASHER, honest, prove, under};
 use super::word::LfmWord;
 
 fn b3_build(program: &LfmProgram, rate: WlfmRate) -> WlfmBuild {
-    under(program, rate, WlfmLevers::with_family(WlfmFamily::B3))
+    under(program, rate, WlfmLevers::DEFAULT)
 }
 
 fn child_of(build: &WlfmBuild, words: usize) -> WlfmChild {
@@ -46,7 +42,6 @@ fn runs(program: &LfmProgram, arena: Vec<LfmWord>) -> Result<Vec<(u32, LfmWord)>
 fn b3_child(rate: WlfmRate) -> (WlfmChild, WlfmProof, LfmProgram, Vec<LfmWord>) {
     let program = honest();
     let build = b3_build(&program, rate);
-    assert_eq!(build.artifacts.family, WlfmFamily::B3);
     let proof = prove(&program, &build);
     verify_wlfm(&build.artifacts, &proof, &proof.public_words)
         .unwrap_or_else(|e| panic!("the host verifies the BLAKE3 child at {rate:?}: {e}"));
@@ -140,56 +135,4 @@ fn the_blake3_leg_refuses_a_tampered_opening() {
     root.proof.roots[0][31] ^= 0x80;
     let arena = wlfm_leg_arena(&child, &root).expect("the shapes hold");
     assert!(runs(&leg, arena).is_err(), "a root's last byte");
-}
-
-/// ⛔ A BLAKE3 child is walked under BLAKE3 only, and only on the lean rows:
-/// a Poseidon1 builder refuses it, a BLAKE3 builder without the lean rows
-/// refuses it, and a Poseidon1 child refuses a BLAKE3 builder. A Poseidon1
-/// child's proof has no execution in the BLAKE3 child's leg.
-#[test]
-fn a_blake3_child_is_walked_under_blake3_alone() {
-    use super::builder::LfmBuilder;
-    use super::edsl::WrapHash;
-    let _small = test_format::set(Some(12));
-    let program = honest();
-    let b3 = b3_build(&program, WlfmRate::Two);
-    let p1 = under(&program, WlfmRate::Two, WlfmLevers::DEFAULT);
-    let b3_proof = prove(&program, &b3);
-    let p1_proof = prove(&program, &p1);
-    let b3_child = child_of(&b3, b3_proof.public_words.len());
-    let p1_child = child_of(&p1, p1_proof.public_words.len());
-    assert_ne!(b3.artifacts.program_id, p1.artifacts.program_id);
-
-    let mut b = wlfm_leg_builder(WlfmFamily::P1);
-    let arena = b.declare_arena(0);
-    assert!(
-        emit_wlfm_leg(&mut b, &b3_child, arena).is_err(),
-        "a Poseidon1 builder"
-    );
-    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
-    let arena = b.declare_arena(0);
-    let Err(err) = emit_wlfm_leg(&mut b, &b3_child, arena) else {
-        panic!("a BLAKE3 builder without the lean rows walked a BLAKE3 child");
-    };
-    assert!(err.contains("lean"), "{err}");
-    let mut b = wlfm_leg_builder(WlfmFamily::B3);
-    let arena = b.declare_arena(0);
-    assert!(
-        emit_wlfm_leg(&mut b, &p1_child, arena).is_err(),
-        "a BLAKE3 builder over P1"
-    );
-
-    let leg = wlfm_leg_program(&b3_child).expect("the BLAKE3 leg");
-    runs(
-        &leg,
-        wlfm_leg_arena(&b3_child, &b3_proof).expect("its arena"),
-    )
-    .expect("its own child");
-    match wlfm_leg_arena(&b3_child, &p1_proof) {
-        Err(_) => {}
-        Ok(arena) => assert!(
-            runs(&leg, arena).is_err(),
-            "a Poseidon1 child's proof in the BLAKE3 leg"
-        ),
-    }
 }

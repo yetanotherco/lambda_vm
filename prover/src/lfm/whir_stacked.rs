@@ -467,19 +467,11 @@ pub fn emit_stacked_verify_chains(
             .map(|cells| RootLanes::unpack(b, WrapDigest::from_cells(cells)))
             .collect();
         let mut claimed = emit_claimed(b, layout, run.clone(), values, &weights);
-        #[cfg(test)]
-        let claim_fault = ood_faults::get() == ood_faults::Fault::ClaimWithoutAnswers;
-        #[cfg(not(test))]
-        let claim_fault = false;
-        if let Some((wires, scales)) = ood.as_ref().filter(|_| !claim_fault) {
+        if let Some((wires, scales)) = ood.as_ref() {
             for i in run.clone() {
                 claimed = b.emul_add(scales[i], wires.answers[i], claimed);
             }
         }
-        #[cfg(test)]
-        let weight_fault = ood_faults::get() == ood_faults::Fault::WeightWithoutAnswers;
-        #[cfg(not(test))]
-        let weight_fault = false;
         let ood = &ood;
         if run.len() == 1 {
             let i = run.start;
@@ -494,7 +486,7 @@ pub fn emit_stacked_verify_chains(
                 domain,
                 |b, at| {
                     let weight = emit_weight_at(b, layout, i, &claims, at);
-                    match ood.as_ref().filter(|_| !weight_fault) {
+                    match ood.as_ref() {
                         Some((wires, scales)) => {
                             let eq = emit_eq_eval(b, wires.point, at);
                             b.emul_add(scales[i], eq, weight)
@@ -534,7 +526,7 @@ pub fn emit_stacked_verify_chains(
                 }
                 let mut total = total.expect("a run of two or more");
                 // The answers' share: `eq(point, data)·Σ_p eq(ρ, p)·γ'^(i_p+1)`.
-                if let Some((wires, scales)) = ood.as_ref().filter(|_| !weight_fault) {
+                if let Some((wires, scales)) = ood.as_ref() {
                     let eq = emit_eq_eval(b, wires.point, &data);
                     let mut scale: Option<Ext> = None;
                     for (index, poly) in eqs.iter().zip(run) {
@@ -759,41 +751,5 @@ pub fn stacked_verify_cost_ood(
         chain_perms,
         schedule,
         chains: runs.len(),
-    }
-}
-
-/// Test only: the leg's mutations of the commit-time answers' batching, one at
-/// a time; with any of them an honest opening must have no execution.
-/// Thread-local, so a test that sets one moves no other test's program.
-#[cfg(test)]
-pub(crate) mod ood_faults {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub(crate) enum Fault {
-        #[default]
-        None,
-        /// The chains' claims leave the answers out.
-        ClaimWithoutAnswers,
-        /// The chains' weights leave the answers' `eq` out.
-        WeightWithoutAnswers,
-    }
-
-    std::thread_local! {
-        static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::None) };
-    }
-
-    pub(crate) fn get() -> Fault {
-        FAULT.with(std::cell::Cell::get)
-    }
-
-    /// Runs `f` under `fault`, restoring the previous one after.
-    pub(crate) fn with<R>(fault: Fault, f: impl FnOnce() -> R) -> R {
-        struct Restore(Fault);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                FAULT.with(|c| c.set(self.0));
-            }
-        }
-        let _restore = Restore(FAULT.with(|c| c.replace(fault)));
-        f()
     }
 }

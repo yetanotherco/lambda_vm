@@ -5815,16 +5815,10 @@ fn block_whir_on_a_real_block() {
         Err(_) => BlockFormat::production().argue,
         Ok(other) => panic!("BLOCK_WHIR_ARGUE={other}: per-table or batched"),
     };
-    // The block's base is its proof family's (D-P3B P3). `BLOCK_WHIR_BASE`
-    // was this harness's word for it: `p1`/`p1w` are still accepted and change
-    // nothing (an A/B against an older binary keeps equal environment bytes);
-    // any other value — `rpx` — is refused rather than ignored.
-    if let Ok(word) = std::env::var("BLOCK_WHIR_BASE") {
-        assert!(
-            matches!(word.trim(), "p1" | "p1w"),
-            "BLOCK_WHIR_BASE={word}: the block's base is its proof family's (p1)"
-        );
-    }
+    assert!(
+        std::env::var_os("BLOCK_WHIR_BASE").is_none(),
+        "BLOCK_WHIR_BASE was removed; the block base uses BLAKE3"
+    );
     let production = BlockFormat::production();
     let base = production.zf.base;
     let format = BlockFormat {

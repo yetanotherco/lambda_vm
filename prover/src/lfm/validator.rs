@@ -964,23 +964,23 @@ fn validate_with(program: &LfmProgram, dense: bool) -> Result<(), LfmViolation> 
 #[cfg(test)]
 mod dense_count_tests {
     use super::*;
-    use crate::hash_pin::{BlockFamily, ProofFamily};
+    use crate::hash_pin::{LegacyFamily, ProofFamily};
 
     /// A block node over two trivial children: every instruction kind a node
-    /// emits (width-16 hashes, unpacks, selects, bit-decs), at a laptop's size.
+    /// emits (hashes, unpacks, selects, bit-decs), at a laptop's size.
     fn small_node() -> LfmProgram {
         let opts = crate::lfm::proof::aggregation_wrap_options();
         let child = crate::lfm::programs::trivial_program();
         let artifacts =
-            crate::lfm::registry::census_artifacts(&child, <BlockFamily as ProofFamily>::SOCKET);
+            crate::lfm::registry::census_artifacts(&child, crate::hash_pin::LEVELS_HASH_SOCKET);
         let layout = crate::lfm::block_node::BlockLayout::child(1, 2);
         let derived = crate::lfm::per_table_aggregator::DerivedChild::from_artifacts_under::<
-            BlockFamily,
+            LegacyFamily,
         >(&artifacts, &opts, layout.total())
         .expect("the child derives");
         let shapes = [derived.shape(), derived.shape()];
         let mut b = crate::lfm::builder::LfmBuilder::new()
-            .with_wrap_hash(<BlockFamily as ProofFamily>::WRAP);
+            .with_wrap_hash(<LegacyFamily as ProofFamily>::WRAP);
         let arenas = shapes
             .each_ref()
             .map(|shape| crate::lfm::per_table_aggregator::declare_leg_arenas(&mut b, shape));
@@ -1027,14 +1027,15 @@ mod dense_count_tests {
         }
         tampered.push(raised);
         let mut lowered = small_node();
-        for i in lowered.instrs.iter_mut().rev() {
-            if let Instr::Hash16(h) = i
-                && h.mults[0] > 0
-            {
-                h.mults[0] -= 1;
-                break;
-            }
-        }
+        let count = lowered
+            .instrs
+            .iter_mut()
+            .rev()
+            .find_map(|instr| match instr {
+                Instr::Hash { mults, .. } => mults.iter_mut().find(|mult| **mult > 0),
+                _ => None,
+            });
+        *count.expect("the RPX leg reads a hash output") -= 1;
         tampered.push(lowered);
         let mut moved = small_node();
         let last = moved.instrs.len() - 1;

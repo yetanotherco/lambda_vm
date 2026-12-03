@@ -378,9 +378,7 @@ jobs:
             rm -f /tmp/real_proof.bin
 
             T=$(grep -o 'Proving time: [0-9.]*' /tmp/real_output_$i.txt | awk '{print $3}')
-            # Peak heap is optional here, unlike the monolithic step: the continuation
-            # prove path only learned to report it alongside this benchmark, so a
-            # baseline built from an older main prints no such line. Missing heap
+            # The block CLI may omit a peak heap reading. Missing heap
             # degrades one table cell; a missing time makes the run meaningless.
             H=$(grep -o 'Peak heap: [0-9]*' /tmp/real_output_$i.txt | awk '{print $3}')
 
@@ -390,7 +388,7 @@ jobs:
               exit 1
             fi
             if [ -z "$H" ]; then
-              echo "::warning::No 'Peak heap' line on the real-block run (CLI predates continuation heap reporting)"
+              echo "::warning::No 'Peak heap' line on the real-block run"
             fi
 
             TIMES="$TIMES $T"
@@ -420,6 +418,7 @@ jobs:
           fi
 
           {
+            echo "real_pipeline=levels"
             echo "real_time_s=$TIME_MEDIAN"
             echo "real_peak_mb=$HEAP_MEDIAN"
             echo "real_runs=$RUNS"
@@ -465,8 +464,10 @@ jobs:
                 for key in growth_heaps growth_slope_mb growth_r2 \
                            real_time_s real_peak_mb real_time_spread real_input \
                            real_input_sha; do
-                  # A baseline predating the real block simply has no real_* keys; empty
-                  # values hide the table rather than producing a bogus comparison.
+                  # Real-block entries from earlier artifacts measured continuation proofs.
+                  if [[ "$key" == real_* && "$(get real_pipeline)" != levels ]]; then
+                    continue
+                  fi
                   echo "$key=$(get "$key")" >> "$GITHUB_OUTPUT"
                 done
                 exit 0
@@ -588,8 +589,7 @@ jobs:
                 -o /tmp/real_proof.bin --time | tee /tmp/baseline_real_$i.txt
               rm -f /tmp/real_proof.bin
               T=$(grep -o 'Proving time: [0-9.]*' /tmp/baseline_real_$i.txt | awk '{print $3}')
-              # Optional, as on the PR side: a main that predates continuation heap
-              # reporting prints no such line, and that must not fail the comparison.
+              # The block CLI may omit a peak heap reading.
               H=$(grep -o 'Peak heap: [0-9]*' /tmp/baseline_real_$i.txt | awk '{print $3}')
               if [ -z "$T" ]; then
                 echo "::error::Failed to parse baseline real-block proving time from run $i"
@@ -823,7 +823,7 @@ jobs:
               body += `## Benchmark — real block${realInput ? ` (\`${realInput}\`)` : ''}${parseInt(realRuns) > 1 ? ` (median of ${realRuns})` : ''}\n\n`;
               // Run count lives in the heading ("median of N"); the subheading carries
               // only the prove configuration.
-              body += `</sub>\n\n`;
+              body += `<sub>BLAKE3 levels</sub>\n\n`;
 
               if (realMismatch) {
                 body += `> ⚠️ Baseline measured a different block (\`${realMismatch}\`) — showing the PR side only.\n\n`;
@@ -859,7 +859,7 @@ jobs:
                 } else if (rp < -10) {
                   body += `> 🎉 **Improvement on the real block** — prove time down ${Math.abs(rp).toFixed(1)}%.\n`;
                 } else if (Math.abs(rp) >= 3) {
-                  // /bench-abba proves this same block at this same epoch, so the
+                  // /bench-abba proves this same block with levels, so the
                   // escalation resolves the reading rather than changing the question.
                   body += `> ❓ **${fmt(realTimePct)}% — beyond what ${realRuns} runs resolve.** Use \`/bench-abba\` for a paired test of the same block (default 12 pairs, ~72 min, resolves ~1%).\n`;
                 } else {

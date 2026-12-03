@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use super::compiler::{compile, compile_parallel_sliced};
-use super::wlfm::{WlfmFamily, WlfmLevers, WlfmRate, build_wlfm_under};
+use super::wlfm::{WlfmLevers, WlfmRate, build_wlfm_under};
 use super::wlfm_leg::{WlfmChild, emit_wlfm_leg, wlfm_leg_builder};
 
 #[test]
@@ -17,7 +17,7 @@ fn level_emission_split() {
         &program,
         super::wlfm_tests::HASHER,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
+        WlfmLevers::DEFAULT,
         true,
     )
     .expect("builds");
@@ -28,7 +28,7 @@ fn level_emission_split() {
     };
     for run in 0..3 {
         let t = Instant::now();
-        let mut b = wlfm_leg_builder(WlfmFamily::B3);
+        let mut b = wlfm_leg_builder();
         let arena = b.declare_arena(0);
         let leg = emit_wlfm_leg(&mut b, &child, arena).expect("emits");
         for word in &leg.publics {
@@ -40,7 +40,7 @@ fn level_emission_split() {
         let source = b.finish();
         let finish = t.elapsed().as_secs_f64();
         // The same source again, for the parallel compile.
-        let mut b2 = wlfm_leg_builder(WlfmFamily::B3);
+        let mut b2 = wlfm_leg_builder();
         let arena2 = b2.declare_arena(0);
         let leg2 = emit_wlfm_leg(&mut b2, &child, arena2).expect("emits");
         for word in &leg2.publics {
@@ -85,7 +85,7 @@ fn streamed_setup_split() {
         &program,
         super::wlfm_tests::HASHER,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
+        WlfmLevers::DEFAULT,
         true,
     )
     .expect("builds");
@@ -94,7 +94,7 @@ fn streamed_setup_split() {
         num_public_words: 8,
         cap_mux: None,
     };
-    let mut b = wlfm_leg_builder(WlfmFamily::B3);
+    let mut b = wlfm_leg_builder();
     let arena = b.declare_arena(0);
     let leg = emit_wlfm_leg(&mut b, &child, arena).expect("emits");
     for word in &leg.publics {
@@ -117,8 +117,7 @@ fn streamed_setup_split() {
         })
         .filter(|p| p.len > 0)
         .collect();
-    let hasher =
-        compiled.hasher(<crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::SOCKET);
+    let hasher = compiled.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let n = compiled.instrs.len();
     let ns = |s: f64| 1e9 * s / n as f64;
     for (bucketed, fast) in [

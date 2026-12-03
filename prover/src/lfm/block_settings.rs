@@ -111,7 +111,7 @@ pub fn blowup_setting(value: Option<&str>) -> Result<WhirBlowup, String> {
 }
 
 /// The CLI's `--leaves` reading: unset or `coset` is the production round-0
-/// leaf order ([`LeafOrder::Coset`], Poseidon1 trees only), `natural` the
+/// leaf order ([`LeafOrder::Coset`]), `natural` the
 /// codeword's own order ([`LeafOrder::Natural`]); anything else an error. A
 /// format choice: the block's verifier must be given the same one, and the
 /// proof file does not carry it.
@@ -309,16 +309,24 @@ impl BlockSettings {
     /// harness always read. A value a knob cannot take is an error (the
     /// `BLOCK_WHIR_*` readers of [`crate::block_whir`] keep their own refusals).
     pub fn from_env() -> Result<Self, String> {
-        Self::from_env_with_defaults(false)
+        Self::from_env_with_defaults(BlockFormat::production(), false)
+    }
+
+    /// Read the standalone BLAKE3 base's format settings.
+    pub fn from_env_for_base() -> Result<Self, String> {
+        Self::from_env_with_defaults(BlockFormat::base_production(), false)
     }
 
     /// The levels harness reads the same knobs. Its BLAKE3 path defaults to
     /// word memory.
-    pub fn from_env_for_levels(family: super::wlfm::WlfmFamily) -> Result<Self, String> {
-        Self::from_env_with_defaults(family == super::wlfm::WlfmFamily::B3)
+    pub fn from_env_for_levels() -> Result<Self, String> {
+        Self::from_env_with_defaults(BlockFormat::base_production(), true)
     }
 
-    fn from_env_with_defaults(blake3_levels: bool) -> Result<Self, String> {
+    fn from_env_with_defaults(
+        mut production: BlockFormat,
+        blake3_levels: bool,
+    ) -> Result<Self, String> {
         let leaf_query = leaf_query_from_env()?;
         let argue_word = std::env::var("BLOCK_WHIR_ARGUE").ok();
         let cap = if argue_word.as_deref().map(str::trim) == Some("batched") {
@@ -326,16 +334,14 @@ impl BlockSettings {
         } else {
             None
         };
-        let argue = argue_setting(argue_word.as_deref(), cap, BlockFormat::production().argue)?;
+        let argue = argue_setting(argue_word.as_deref(), cap, production.argue)?;
         // Unset, the argue keeps its own packing (the production one when
         // batched); set, the knob's packing replaces it.
         let argue = match std::env::var("BLOCK_WHIR_ARGUE_PACK") {
             Ok(word) => with_pack(argue, pack_setting(Some(&word))?)?,
             Err(_) => argue,
         };
-        let production = BlockFormat::production_with(group_setting(
-            std::env::var("LAMBDA_VM_WHIR_GROUP").ok().as_deref(),
-        )?);
+        production.group = group_setting(std::env::var("LAMBDA_VM_WHIR_GROUP").ok().as_deref())?;
         // KECCAK_RND's form: the knob's, else the production format's — the
         // pinned preset's (lean), and on the BLAKE3 base its byte lookups
         // argued per group (`LAMBDA_VM_B3_BASE_LOCAL`, on unless `off`),

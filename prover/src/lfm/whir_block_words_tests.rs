@@ -444,18 +444,16 @@ type Mix<'a> = &'a [(&'a str, &'a [(usize, usize)])];
 
 const RUNTIME_PAGE_BASE: u64 = 0x4000_0000;
 
-/// The block format these plans take: the production one over the Poseidon1
-/// base (the tree's), `memory`'s loads and stores, and its pages
-/// one table a page (the page-run tests name their runs).
-fn p1_format(memory: MemoryFormat) -> BlockFormat {
-    let production = BlockFormat::production();
+/// Use one table per page with the requested memory format.
+fn word_test_format(memory: MemoryFormat) -> BlockFormat {
     BlockFormat {
-        zf: production
-            .zf
-            .with_base(stark::proof::options::BaseFormat::P1_WHIR),
         memory,
         page_run_log2: 0,
-        ..production
+        group_polys: crate::block_whir::BLOCK_GROUP_POLYS,
+        b3_rounds: crate::block_whir::B3Rounds::Fri,
+        argue: multilinear::whir_chain::ArgueFormat::BATCHED,
+        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::Lean,
+        ..BlockFormat::production()
     }
 }
 
@@ -746,7 +744,7 @@ fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
 /// planned as a split one.
 #[test]
 fn a_word_plan_derives_and_every_leaf_emits() {
-    let words = p1_format(MemoryFormat::Words);
+    let words = word_test_format(MemoryFormat::Words);
     let plan = small_words_plan(&words).expect("the word plan derives");
     let names: Vec<String> = plan
         .frame
@@ -788,9 +786,10 @@ fn a_word_plan_derives_and_every_leaf_emits() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     for other in [MemoryFormat::Split, MemoryFormat::Fused] {
-        let refused = WhirBlockPlan::derive(elf, &opts, &p1_format(other), owned.view(), None)
-            .err()
-            .expect("refused");
+        let refused =
+            WhirBlockPlan::derive(elf, &opts, &word_test_format(other), owned.view(), None)
+                .err()
+                .expect("refused");
         assert!(
             refused.contains("states no word table"),
             "{other:?}: {refused}"
@@ -812,7 +811,7 @@ fn emit_leaves(plan: &WhirBlockPlan) -> Result<(), String> {
 /// assertion is a second line, not the refusal.
 #[test]
 fn every_route_mutant_refuses_the_word_leaves() {
-    let words = p1_format(MemoryFormat::Words);
+    let words = word_test_format(MemoryFormat::Words);
     let plan = small_words_plan(&words).expect("the honest plan");
     emit_leaves(&plan).expect("the honest leaves");
     let leaves = |faults: &[Fault]| under(faults, || emit_leaves(&plan));
@@ -885,10 +884,10 @@ fn every_route_mutant_refuses_the_word_leaves() {
 fn the_three_memory_formats_give_three_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = p1_format(MemoryFormat::Words);
+    let words = word_test_format(MemoryFormat::Words);
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
-    let tag = crate::block_whir::block_statement_tag(&words.zf.base);
+    let tag = crate::block_whir::block_format_tag(&words);
     let digest = crate::statement::elf_digest(elf);
     let bytes = |memory: MemoryFormat| {
         crate::block_whir::block_statement_bytes(
@@ -1106,7 +1105,7 @@ use super::{LeafChecks, block_leaf_arena, id_words, leaf_program_with, out_halve
 /// The word format the box-tier tests prove and plan under: the Poseidon1
 /// base (the tree's), the default leaf scale.
 fn words_format() -> BlockFormat {
-    p1_format(MemoryFormat::Words)
+    word_test_format(MemoryFormat::Words)
 }
 
 fn test_opts() -> ProofOptions {
@@ -1164,7 +1163,7 @@ fn run_leaf(
     execute(
         &program,
         &arenas,
-        &program.hasher(<crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::SOCKET),
+        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
     )
     .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
     .map_err(|e| format!("{e:?}"))
@@ -1623,10 +1622,10 @@ fn a_moved_word_count_is_another_block() {
 fn the_word_plans_statement_calls_are_the_word_statements() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let opts = super::super::proof::block_base_options();
-    let words = p1_format(MemoryFormat::Words);
+    let words = word_test_format(MemoryFormat::Words);
     let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
     let plan = small_words_plan(&words).expect("the word plan derives");
-    let tag = crate::block_whir::block_statement_tag(&words.zf.base);
+    let tag = crate::block_whir::block_format_tag(&words);
     let digest = crate::statement::elf_digest(elf);
     let bytes = |memory: MemoryFormat| {
         crate::block_whir::block_statement_bytes(
@@ -1643,128 +1642,6 @@ fn the_word_plans_statement_calls_are_the_word_statements() {
     assert_eq!(crate::statement::elf_digest(&calls), *plan.id());
 }
 
-#[cfg(not(feature = "test-security"))]
-fn fused_statement() -> OwnedBlockStatement {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = BlockFormat::pinned()
-        .with_memory(MemoryFormat::Fused)
-        .with_page_run(0);
-    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
-    let mut owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
-    let n = owned.table_num_vars.len() as u32;
-    owned.table_num_vars.extend([9u8, 8]);
-    owned.fused_memory = [1, 1];
-    owned.groups.push(vec![n, n + 1]);
-    owned
-}
-
-/// The leaf digests of `owned` under `format` (each leaf, in order) and the
-/// plan's identity's first eight bytes, with the prepared opening forced onto
-/// every ELF page with data when `dense`.
-#[cfg(not(feature = "test-security"))]
-fn leaf_digests(
-    format: &BlockFormat,
-    owned: &OwnedBlockStatement,
-    dense: bool,
-) -> (Vec<String>, [u8; 8]) {
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(dense));
-    let derived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let plan = WhirBlockPlan::derive(elf, &opts, format, owned.view(), None)
-            .expect("the plan derives");
-        let digests = (0..plan.partition().num_leaves())
-            .map(|k| {
-                super::super::whir_chain_tests::program_digest(
-                    &plan.leaf_program(k).expect("the leaf emits"),
-                )
-            })
-            .collect();
-        let id: [u8; 8] = plan.id()[..8].try_into().expect("eight bytes");
-        (digests, id)
-    }));
-    crate::block_whir::DENSE_PAGES_FORCED.with(|c| c.set(false));
-    derived.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-}
-
-/// ★ The split leaf programs with private-input pages, pinned: the small
-/// split block with one private-input page, its ELF pages on the sparse leg
-/// and on the prepared opening, at both leaf scales. The digests were the
-/// ones the same statements gave at the word-tokens head that work started
-/// from (built there and here, equal), so the split format's leaves were
-/// unchanged on every page kind; re-pinned when the block statement's tag
-/// moved to V3 (every leaf absorbs the statement, the split one's bytes moved
-/// by the tag alone). Not blind: with a private page on an ELF page's route
-/// (its count check out), the leaf moves.
-#[cfg(not(feature = "test-security"))]
-#[test]
-fn the_split_leaves_with_a_private_page_are_pinned() {
-    const ID: [u8; 8] = [0x26, 0x03, 0xb7, 0xe4, 0x40, 0x59, 0x40, 0x74];
-    const SPARSE: &str = "9561821520a8acbdf1d096131ce3f82095f47bd2f70423c0dd788b2ef4e3f6d8";
-    const PREPARED: &str = "64d77cf8b440b39179d0c2d951bc64cef07ad3aedf95df65368425898bb96877";
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let opts = super::super::proof::block_base_options();
-    let format = p1_format(MemoryFormat::Split);
-    let owned = mix_statement(elf, &opts, &format, SMALL_SPLIT, 2, 1);
-    let measured: Vec<_> = [(false, SPARSE), (true, PREPARED)]
-        .into_iter()
-        .map(|(dense, want)| {
-            let (digests, id) = leaf_digests(&format, &owned, dense);
-            println!("SPLIT LEAF PINS dense {dense}: id {id:02x?} · digests {digests:?}");
-            (dense, want, digests, id)
-        })
-        .collect();
-    for (dense, want, digests, id) in measured {
-        assert_eq!(id, ID, "the plan's identity");
-        assert_eq!(digests, vec![want.to_string()], "dense {dense}");
-    }
-    let moved = route_faults::with(Fault::PrivateRouteSwapped, || {
-        route_faults::with(Fault::NoCountCheck, || {
-            route_faults::with(Fault::NoHeightCheck, || {
-                leaf_digests(&format, &owned, false)
-            })
-        })
-    });
-    assert_ne!(
-        moved.0,
-        vec![SPARSE.to_string()],
-        "the pin sees a page's route"
-    );
-}
-
-/// ★ The word-format and fused leaf programs of the small plans, pinned: the
-/// small word block (every word family, a private-input page) and the small
-/// fused block, each plan's identity and every leaf's digest. A change to a
-/// word leaf (a route, a leg, a word table) moves them. Not blind: with the
-/// page leg taken out, the word leaf moves.
-#[cfg(not(feature = "test-security"))]
-#[test]
-fn the_word_and_fused_leaves_are_pinned() {
-    const WORD_ID: [u8; 8] = [0x03, 0x6f, 0xd6, 0xd9, 0x95, 0x0a, 0x7b, 0x5b];
-    const WORD_LEAVES: &[&str] =
-        &["e905d75a76a70a741f4ed2c87e6123ce19c08adf88df96c56f3e197bc6edc1c7"];
-    const FUSED_ID: [u8; 8] = [0x15, 0x66, 0x2f, 0x69, 0xd4, 0x43, 0xda, 0x67];
-    const FUSED_LEAVES: &[&str] =
-        &["a740b28fc0d3ac3ed86a64ab250230664b1bafa3c7428abedd0d3dad888c0ba5"];
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let words = p1_format(MemoryFormat::Words);
-    let opts = super::super::proof::block_base_options_under(&words.zf);
-    let owned = mix_statement(elf, &opts, &words, SMALL_WORDS, 2, 1);
-    let (digests, id) = leaf_digests(&words, &owned, false);
-    let fused_format = BlockFormat::pinned().with_memory(MemoryFormat::Fused);
-    let (fused_digests, fused_id) = leaf_digests(&fused_format, &fused_statement(), false);
-    println!("WORD LEAF PINS: id {id:02x?} · digests {digests:?}");
-    println!("FUSED LEAF PINS: id {fused_id:02x?} · digests {fused_digests:?}");
-    assert_eq!(id, WORD_ID, "the word plan's identity");
-    assert_eq!(digests, WORD_LEAVES, "the word leaves");
-    assert_eq!(fused_id, FUSED_ID, "the fused plan's identity");
-    assert_eq!(fused_digests, FUSED_LEAVES, "the fused leaves");
-    let moved = route_faults::with(Fault::NoPageLeg, || {
-        route_faults::with(Fault::NoCountCheck, || leaf_digests(&words, &owned, false))
-    });
-    assert_ne!(moved.0, digests, "the pin sees the page leg");
-}
-
 /// ★ Each fixed or prepared table stated off its columns' height, one at a
 /// time, is refused by the plan's route check naming that table: DECODE (on
 /// the prepared opening) by its opened columns' height, KECCAK_RC and
@@ -1778,7 +1655,7 @@ fn the_word_and_fused_leaves_are_pinned() {
 #[test]
 fn each_fixed_or_prepared_table_off_its_height_is_refused_by_name() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = p1_format(MemoryFormat::Words);
+    let format = word_test_format(MemoryFormat::Words);
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let honest = mix_statement(elf, &opts, &format, SMALL_WORDS, 2, 1);
     let plan =
@@ -2292,94 +2169,6 @@ fn every_route_of_a_plan_with_page_blocks_is_held_and_its_leaves_emit() {
     emit_leaves(&plan).expect("every leaf emits");
 }
 
-/// ★ The leaf of a production plan under local lookups, pinned: it
-/// derives and emits from a hand-built statement — KECCAK and
-/// KECCAK_RND beside the small split mix, one LOCAL_BYTES closing the
-/// KECCAK_RND group — with no proof, and every one of the leaf's local checks moves the local
-/// leaf's digest while the non-local leaves' digests stay.
-#[cfg(not(feature = "test-security"))]
-#[test]
-fn a_local_leaf_is_pinned_without_a_proof() {
-    use super::local_faults::{self, Fault as LocalFault};
-    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let format = BlockFormat {
-        keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split)
-    };
-    assert!(format.local_lookups(), "the format argues local lookups");
-    let opts = super::super::proof::block_base_options_under(&format.zf);
-    let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
-    let rnd: &[(usize, usize)] = &[(1 << 8, 1)];
-    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_SPLIT.to_vec();
-    mix.push(("KECCAK", keccak));
-    mix.push(("KECCAK_RND", rnd));
-    let owned = mix_statement(elf, &opts, &format, &mix, 2, 0);
-    let groups = owned.groups.len();
-    let plan = WhirBlockPlan::derive(elf, &opts, &format, owned.view(), Some(groups))
-        .expect("the local plan derives from a hand-built statement");
-    let digests = |fault: LocalFault| -> Vec<String> {
-        local_faults::with(fault, || {
-            (0..plan.partition().num_leaves())
-                .map(|k| {
-                    super::super::whir_chain_tests::program_digest(
-                        &plan.leaf_program(k).expect("the leaf emits"),
-                    )
-                })
-                .collect()
-        })
-    };
-    let honest = digests(LocalFault::None);
-    println!(
-        "LOCAL LEAF PIN: {} groups, {} leaves, id {:02x?}, digests {honest:?}",
-        groups,
-        honest.len(),
-        &plan.id()[..8]
-    );
-    // A deleted or moved local check in the production emission moves it.
-    // Re-bless with two builds when the leaf changes on purpose.
-    const PIN: &str = "e310ba244df1d36bf643f03d557c3db65a1ecf09a33607bcfc3aeac6b3efa2dc";
-    assert_eq!(
-        honest,
-        vec![PIN.to_string()],
-        "the local leaf's pinned digest"
-    );
-    let refs = plan.frame.airs.air_refs();
-    let local_leaves: Vec<usize> = (0..plan.partition().num_leaves())
-        .filter(|&k| {
-            plan.partition().leaf(k).iter().any(|&g| {
-                plan.groups[g]
-                    .iter()
-                    .any(|&t| refs[t].name().starts_with("LOCAL_BYTES["))
-            })
-        })
-        .collect();
-    assert_eq!(local_leaves.len(), 1, "one leaf holds the local group");
-    for fault in [
-        LocalFault::NoLocalBalance,
-        LocalFault::NoLocalBytesRoute,
-        LocalFault::NoLocalRoots,
-        LocalFault::NoLocalAnswers,
-        LocalFault::NoLocalDigests,
-        LocalFault::LocalDrawsFirst,
-        LocalFault::NoLocalState,
-        LocalFault::LocalStateLast,
-        LocalFault::TodaysWeights,
-        LocalFault::LocalBytesXorAsOr,
-    ] {
-        let moved = digests(fault);
-        for k in 0..honest.len() {
-            if local_leaves.contains(&k) {
-                assert_ne!(
-                    moved[k], honest[k],
-                    "{fault:?}: the local leaf's digest moves"
-                );
-            } else {
-                assert_eq!(moved[k], honest[k], "{fault:?}: a non-local leaf stays");
-            }
-        }
-    }
-}
-
 /// ★ The derive-time static receiver check is the plan's own — with the frame's AIR set holding a
 /// LOCAL_BYTES whose `LocalAreBytes` receiver reads a committed column (its
 /// own `MU_AND`), the plan refuses to derive, naming the check; with the
@@ -2395,7 +2184,7 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split)
+        ..word_test_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -2437,21 +2226,16 @@ fn the_plan_refuses_a_dynamic_local_receiver_in_its_air_set() {
     assert_eq!(control, Ok(()), "with the check off the plan derives");
 }
 
-/// ★ The BLAKE3 twin of
-/// [`a_local_leaf_is_pinned_without_a_proof`] — the same
-/// hand-built local statement under the 7-round BLAKE3 base, one leaf
-/// (`derive_blake3`), so the byte sponge's arm of the local transcript is
-/// pinned too; every local fault moves the leaf.
+/// Pin the BLAKE3 program for a hand-built local statement. Every local
+/// fault changes the leaf.
 #[cfg(not(feature = "test-security"))]
 #[test]
 fn a_blake3_local_leaf_is_pinned_without_a_proof() {
     use super::local_faults::{self, Fault as LocalFault};
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
-    let p1 = p1_format(MemoryFormat::Split);
     let format = BlockFormat {
-        zf: p1.zf.with_base(stark::proof::options::BaseFormat::B3_WHIR),
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1
+        ..word_test_format(MemoryFormat::Split)
     };
     assert!(format.local_lookups(), "the format argues local lookups");
     let opts = super::super::proof::block_base_options_under(&format.zf);
@@ -2514,7 +2298,6 @@ fn the_pinned_blake3_local_leaf_is_pinned_without_a_proof() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = super::super::levels::pin_family(
         BlockFormat::pinned_with(GroupFold::Indexed),
-        super::super::wlfm::WlfmFamily::B3,
         crate::block_whir::B3Rounds::Fri,
     )
     .expect("the BLAKE3 pin");
@@ -2586,7 +2369,6 @@ pub(crate) fn default_level_1_fixture_plan() -> WhirBlockPlan {
         elf,
         &format,
         owned.view(),
-        super::super::wlfm::WlfmFamily::B3,
         super::super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan derives from the hand-built statement")
@@ -2604,7 +2386,6 @@ pub(crate) fn small_words_default_plan() -> WhirBlockPlan {
         elf,
         &format,
         owned.view(),
-        super::super::wlfm::WlfmFamily::B3,
         super::super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan derives from the small word statement")
@@ -2627,7 +2408,6 @@ pub(crate) fn several_groups_default_plan() -> WhirBlockPlan {
         elf,
         &format,
         owned.view(),
-        super::super::wlfm::WlfmFamily::B3,
         super::super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan derives from the several-group statement")
@@ -2747,7 +2527,6 @@ fn the_default_blocks_level_1_program_with_the_word_chips_is_pinned() {
         elf,
         &format,
         owned.view(),
-        super::super::wlfm::WlfmFamily::B3,
         super::super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan derives from the hand-built statement");
@@ -2867,7 +2646,6 @@ fn the_default_blocks_level_1_program_with_the_sha256_tables_is_pinned() {
             elf,
             &format,
             owned.view(),
-            super::super::wlfm::WlfmFamily::B3,
             super::super::merkle_cap::CapMux::Packed,
         )
         .expect("the default verifier's plan derives from the hand-built statement");
@@ -2953,7 +2731,6 @@ fn the_default_blocks_level_1_program_with_the_arithmetic_tables_is_pinned() {
             elf,
             &format,
             owned.view(),
-            super::super::wlfm::WlfmFamily::B3,
             super::super::merkle_cap::CapMux::Packed,
         )
         .expect("the default verifier's plan derives from the hand-built statement");
@@ -3037,7 +2814,6 @@ fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
             elf,
             &format,
             owned.view(),
-            super::super::wlfm::WlfmFamily::B3,
             super::super::merkle_cap::CapMux::Packed,
         )
         .expect("the default verifier's plan derives from the hand-built statement");
@@ -3109,7 +2885,7 @@ fn every_local_sender_of_a_local_air_set_is_keccak_rnd() {
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split)
+        ..word_test_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -3179,7 +2955,7 @@ fn class_split_findings(fault: super::local_faults::Fault) -> (Vec<String>, Vec<
     let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
     let format = BlockFormat {
         keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm::LeanLocal,
-        ..p1_format(MemoryFormat::Split)
+        ..word_test_format(MemoryFormat::Split)
     };
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let keccak: &[(usize, usize)] = &[(1 << 8, 1)];
@@ -3352,7 +3128,7 @@ fn probe_the_local_derivation_and_walk_against_todays() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(40);
     let b3 = |form| {
-        let p1 = p1_format(MemoryFormat::Split);
+        let p1 = word_test_format(MemoryFormat::Split);
         BlockFormat {
             zf: p1.zf.with_base(stark::proof::options::BaseFormat::B3_WHIR),
             keccak_rnd: form,

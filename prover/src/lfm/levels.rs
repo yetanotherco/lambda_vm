@@ -36,30 +36,22 @@
 //!
 //! # The format is a constant
 //!
-//! Every level proves at [`LEVEL_RATE`] under today's levers and the family the
-//! caller names, a verifier constant: [`WlfmFamily::P1`] over the block
-//! family's Poseidon1 base, or [`WlfmFamily::B3`] over the 7-round BLAKE3 base
-//! (`BaseFormat::B3_WHIR`), whose levels hash with the lean tables' rows. The
-//! plan's hash, the base's and the levels' are one ([`level_plan`],
-//! [`check_base`]) — one hash end to end.
+//! Every level proves at [`LEVEL_RATE`] with BLAKE3. The in-guest verifier
+//! replays BLAKE3 using the lean tables and the original W-LFM file geometry.
 
 use super::LfmWord;
 use super::compiler::LfmProgram;
-use super::edsl::WrapHash;
 use super::last_level::LastLevel;
 use super::merkle_cap::CapMux;
 use super::verify_stamps::{self, Lap};
 use super::whir_block::{WhirBlockPlan, block_leaf_arena, top_claims};
 use super::wlfm::{
-    StackPlace, WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmLevers, WlfmPrebuild, WlfmPrep,
-    WlfmProof, WlfmProving, WlfmRate, prepare_wlfm_rounds, prove_wlfm_traces_as, verify_wlfm,
+    StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
+    WlfmProving, WlfmRate, prepare_wlfm_rounds, prove_wlfm_traces_as, verify_wlfm,
 };
-use super::wlfm_leg::{
-    WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena, wlfm_wrap_hash,
-};
+use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
 use crate::block_whir::BlockWhirProof;
 use crate::block_whir::cluster::stages::Clock;
-use crate::hash_pin::{BlockFamily, ProofFamily};
 use crate::zf_format::ZfFormat;
 use multilinear::whir_chain::GroupFold;
 use stark::proof::options::BaseFormat;
@@ -155,16 +147,9 @@ pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
 /// default stop alone (its last level is the one publishing the digest, and
 /// the digest is BLAKE3's); the prepared binding everywhere. A refusal costs
 /// completeness only.
-pub fn check_binding(
-    binding: Level1Binding,
-    family: WlfmFamily,
-    stop: LevelStop,
-) -> Result<(), String> {
+pub fn check_binding(binding: Level1Binding, stop: LevelStop) -> Result<(), String> {
     match binding {
         Level1Binding::Prepared => Ok(()),
-        Level1Binding::Evaluated if family != WlfmFamily::B3 => Err(format!(
-            "level 1 bound by evaluation is the BLAKE3 levels' alone, not {family:?}'s"
-        )),
         Level1Binding::Evaluated if stop != LevelStop::DEFAULT => Err(format!(
             "level 1 bound by evaluation runs the default two levels, not {stop:?}"
         )),
@@ -202,17 +187,17 @@ pub struct Level {
 }
 
 /// The levers every level proves under.
-pub fn level_levers(family: WlfmFamily) -> WlfmLevers {
-    WlfmLevers::with_family(family)
+pub fn level_levers() -> WlfmLevers {
+    WlfmLevers::DEFAULT
 }
 
 /// The levers level `index` (from 1) proves under: every level's, or the
 /// last level's own ([`LastLevel::levers`]) when it is the last.
-pub fn levers_for(family: WlfmFamily, last: LastLevel, is_last: bool) -> WlfmLevers {
+pub fn levers_for(last: LastLevel, is_last: bool) -> WlfmLevers {
     if is_last {
-        last.levers(family)
+        last.levers()
     } else {
-        level_levers(family)
+        level_levers()
     }
 }
 
@@ -226,25 +211,15 @@ pub fn is_last_level(stop: LevelStop, index: usize, groups: usize) -> bool {
     }
 }
 
-/// Only a format proved end to end is taken ([`LastLevel::is_tested`]:
-/// every lever off, every lever on, or one lever alone).
-///
-/// The last level's own format is the BLAKE3 levels' alone: every lever of
-/// it is tested there (the lean tables, the binary trees); under
-/// [`WlfmFamily::P1`] (4-ary trees) any lever on ([`LastLevel::OFF`] is
-/// the only format there) is refused rather than proved untested.
-pub fn check_last_level_family(last: LastLevel, family: WlfmFamily) -> Result<(), String> {
+/// Checks the last-level settings against the supported formats.
+pub fn check_last_level_format(last: LastLevel) -> Result<(), String> {
     if !last.is_tested() {
         return Err(format!(
             "the last level's format ({last}) has not been proved end to end: every lever off, \
              every lever on or one lever alone"
         ));
     }
-    if family == WlfmFamily::P1 && !last.is_off() {
-        return Err(format!(
-            "the last level's own format ({last}) is the BLAKE3 levels' alone, not {family:?}'s"
-        ));
-    }
+
     Ok(())
 }
 
@@ -265,7 +240,6 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
 /// in place of its columns ([`WlfmPrep::EvaluatedBound`]); otherwise
 /// [`levers_for`]'s. Unbound, [`levers_for`]'s.
 pub(crate) fn levers_bound(
-    family: WlfmFamily,
     last: LastLevel,
     bound: bool,
     index: usize,
@@ -274,10 +248,10 @@ pub(crate) fn levers_bound(
     if bound && index == 1 && !is_last {
         return WlfmLevers {
             prep: WlfmPrep::Digested,
-            ..level_levers(family)
+            ..level_levers()
         };
     }
-    let levers = levers_for(family, last, is_last);
+    let levers = levers_for(last, is_last);
     match levers.prep {
         // The last level of a digested chain: the host evaluates its
         // columns, and its identity is bound to the same statement.
@@ -296,10 +270,9 @@ pub(crate) fn prepare_as_level(
     stop: LevelStop,
     index: usize,
     last: LastLevel,
-    family: WlfmFamily,
     prepare: impl Fn(WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_as_level_bound(stop, index, last, family, None, prepare)
+    prepare_as_level_bound(stop, index, last, None, prepare)
 }
 
 /// Level `index`'s prebuild by `prepare` under the levers it proves at: as
@@ -322,12 +295,11 @@ pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
     last: LastLevel,
-    family: WlfmFamily,
     bound: Option<[u8; 32]>,
     prepare: impl Fn(WlfmLevers) -> Result<WlfmPrebuild, String>,
 ) -> Result<WlfmPrebuild, String> {
-    check_last_level_family(last, family)?;
-    let levers_at = |is_last: bool| levers_bound(family, last, bound.is_some(), index, is_last);
+    check_last_level_format(last)?;
+    let levers_at = |is_last: bool| levers_bound(last, bound.is_some(), index, is_last);
     let pre = prepare(levers_at(known_last(stop, index)))?;
     let a = pre.artifacts();
     let want = levers_at(is_last_level(stop, index, a.sizes.len()));
@@ -342,43 +314,19 @@ pub(crate) fn prepare_as_level_bound(
     Ok(pre)
 }
 
-/// The levels' family against the hash the plan's programs replay: one hash
-/// end to end, so a plan hashing otherwise than `family` is refused.
-pub(crate) fn check_hash(wrap: WrapHash, family: WlfmFamily) -> Result<(), String> {
-    if wlfm_wrap_hash(family) != wrap {
-        return Err(format!(
-            "the levels prove under {family:?} and the plan's programs hash under {wrap:?}: one \
-             hash end to end"
-        ));
-    }
-    Ok(())
-}
-
-fn check_family(plan: &WhirBlockPlan, family: WlfmFamily) -> Result<(), String> {
-    check_hash(plan.wrap_hash(), family)
-}
-
-/// The base a family's levels verify: the block family's Poseidon1 base
-/// under [`WlfmFamily::P1`], the 7-round BLAKE3 base under
-/// [`WlfmFamily::B3`]. Any other pairing is refused before anything is
-/// proved or derived.
-pub fn check_base(base: &BaseFormat, family: WlfmFamily) -> Result<(), String> {
-    let ok = match family {
-        WlfmFamily::P1 => crate::block_whir::checked_base(base).is_ok(),
-        WlfmFamily::B3 => *base == BaseFormat::B3_WHIR,
-    };
+/// Require the BLAKE3 block base.
+pub fn check_base(base: &BaseFormat) -> Result<(), String> {
+    let ok = *base == BaseFormat::B3_WHIR;
     if !ok {
         return Err(format!(
-            "{family:?} levels verify their own hash's base, not {:?} (4-ary cap {:?})",
+            "BLAKE3 levels verify their own hash's base, not {:?} (4-ary cap {:?})",
             base.hash, base.arity4_cap
         ));
     }
     Ok(())
 }
 
-/// ★ Level 1's plan: one leaf over every group, under `family`'s derivation
-/// (the block family's for [`WlfmFamily::P1`],
-/// [`WhirBlockPlan::derive_blake3`] for [`WlfmFamily::B3`]). The prover hands
+/// Level 1's plan has one leaf over every group. The prover hands
 /// its prepared roots in; a verifier passes `None` and commits them on the
 /// host. A prover's plan skips the chip rows' measuring under
 /// [`PLAN_LEAN_ENV`] ([`level_plan_measured`]).
@@ -387,7 +335,6 @@ pub fn level_plan(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
 ) -> Result<WhirBlockPlan, String> {
     let measure = !(plan_lean() && prepared_roots.is_some());
@@ -396,7 +343,6 @@ pub fn level_plan(
         proof_options,
         format,
         statement,
-        family,
         prepared_roots,
         measure,
     )
@@ -411,7 +357,6 @@ pub(crate) fn level_plan_measured(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
@@ -420,7 +365,6 @@ pub(crate) fn level_plan_measured(
         proof_options,
         format,
         statement,
-        family,
         prepared_roots,
         super::whir_block::share_inverse(),
         None,
@@ -439,39 +383,24 @@ fn level_plan_with(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     prepared_roots: Option<&[(usize, Vec<multilinear::whir_commit::Commitment>)]>,
     share_inverse: bool,
     cap_mux: Option<CapMux>,
     measure: bool,
 ) -> Result<WhirBlockPlan, String> {
     crate::base_only::refuse_recursion()?;
-    check_base(&format.zf.base, family)?;
-    let plan = match family {
-        WlfmFamily::P1 => WhirBlockPlan::derive_full(
-            elf,
-            proof_options,
-            format,
-            statement,
-            1,
-            prepared_roots,
-            measure,
-            share_inverse,
-            cap_mux,
-        )?,
-        WlfmFamily::B3 => WhirBlockPlan::derive_blake3_with_share(
-            elf,
-            proof_options,
-            format,
-            statement,
-            1,
-            prepared_roots,
-            measure,
-            share_inverse,
-            cap_mux,
-        )?,
-    };
-    check_family(&plan, family)?;
+    check_base(&format.zf.base)?;
+    let plan = WhirBlockPlan::derive_blake3_with_share(
+        elf,
+        proof_options,
+        format,
+        statement,
+        1,
+        prepared_roots,
+        measure,
+        share_inverse,
+        cap_mux,
+    )?;
     Ok(plan)
 }
 
@@ -1204,10 +1133,9 @@ fn beside_pool() -> Option<&'static rayon::ThreadPool> {
 #[cfg(test)]
 pub(crate) fn prepare_level_beside(
     program: &LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_beside_as(program, level_levers(family), rounds)
+    prepare_level_beside_as(program, level_levers(), rounds)
 }
 
 /// A level's host part as the driver runs it beside the base, under
@@ -1641,10 +1569,9 @@ pub(crate) fn joined_validation(
 #[cfg(test)]
 pub(crate) fn prepare_level(
     program: &LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_as(program, level_levers(family), rounds)
+    prepare_level_as(program, level_levers(), rounds)
 }
 
 /// A level's host part ([`prepare_wlfm`]) under `levers` (every level's, or
@@ -1663,11 +1590,10 @@ pub(crate) fn prepare_level_as(
 #[cfg(test)]
 pub(crate) fn prepare_level_packs(
     program: &LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
     beside: bool,
 ) -> Result<WlfmPrebuild, String> {
-    prepare_level_packs_as(program, level_levers(family), rounds, beside, false)
+    prepare_level_packs_as(program, level_levers(), rounds, beside, false)
 }
 
 /// [`prepare_level_as`] with its two packs made at once under `beside`
@@ -1682,7 +1608,7 @@ fn prepare_level_packs_as(
     beside: bool,
     on_dedicated_pool: bool,
 ) -> Result<WlfmPrebuild, String> {
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let mut pre = prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)?;
     // Under `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL`, once the base has
     // returned, the narrow packs leave their two threads for the caller's
@@ -1902,7 +1828,6 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
 /// child's round form (every level's is the base's, [`level_rounds`]).
 fn prepare_next(
     child: WlfmChild,
-    family: WlfmFamily,
     stop: LevelStop,
     index: usize,
     last: LastLevel,
@@ -1912,7 +1837,7 @@ fn prepare_next(
     let rounds = child.artifacts.rounds;
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
-    let pre = prepare_as_level_bound(stop, index, last, family, bound, |levers| {
+    let pre = prepare_as_level_bound(stop, index, last, bound, |levers| {
         prepare_level_as(&program, levers, rounds)
     })?;
     Ok((program, pre, marks))
@@ -2751,33 +2676,31 @@ pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
 /// columns either way.
 pub(crate) fn build_level(
     program: LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
 ) -> Result<Level, String> {
-    build_level_bound(program, family, rounds, on_host, at, last, None)
+    build_level_bound(program, rounds, on_host, at, last, None)
 }
 
 /// [`build_level`], level 1 digested and bound to `bound` when it names a
 /// statement ([`prepare_as_level_bound`]).
 pub(crate) fn build_level_bound(
     program: LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
     on_host: bool,
     at: (LevelStop, usize),
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<Level, String> {
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (place, columns) = if on_host {
         (StackPlace::Host, super::wlfm::ColumnBuild::VERIFIER)
     } else {
         (StackPlace::Card, super::wlfm::ColumnBuild::process())
     };
-    let build = prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
+    let build = prepare_as_level_bound(at.0, at.1, last, bound, |levers| {
         super::wlfm::prepare_wlfm_built(&program, hasher, level_rate(), levers, rounds, columns)
     })?
     .commit(place)?;
@@ -2790,14 +2713,13 @@ pub(crate) fn build_level_bound(
 /// that is not bound.
 pub(crate) fn build_level_shape(
     rows: &super::wlfm::ProgramRows,
-    family: WlfmFamily,
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<WlfmBuild, String> {
-    let hasher = rows.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
+    let hasher = rows.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+    prepare_as_level_bound(at.0, at.1, last, bound, |levers| {
         super::wlfm::prepare_wlfm_shape(rows, hasher, level_rate(), levers, rounds)
     })?
     .commit(StackPlace::Host)
@@ -2807,14 +2729,13 @@ pub(crate) fn build_level_shape(
 /// statement ([`prepare_as_level_bound`]): the range cluster's leaves.
 pub(super) fn prepare_level_program(
     program: &LfmProgram,
-    family: WlfmFamily,
     rounds: Option<u8>,
     at: (LevelStop, usize),
     last: LastLevel,
     bound: Option<[u8; 32]>,
 ) -> Result<WlfmPrebuild, String> {
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-    prepare_as_level_bound(at.0, at.1, last, family, bound, |levers| {
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+    prepare_as_level_bound(at.0, at.1, last, bound, |levers| {
         prepare_wlfm_rounds(program, hasher, level_rate(), levers, rounds)
     })
 }
@@ -2851,7 +2772,7 @@ fn stream_next_level(
     if marks.len() > MAX_STREAM_PIECES {
         return Ok((program, pre, None));
     }
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let streamed = stream_level_over_pieces_parts(&program, &marks, hasher, pieces, t0, opts)?;
     Ok((program, pre, Some(streamed)))
 }
@@ -2864,7 +2785,6 @@ fn stream_next_level(
 #[allow(clippy::too_many_arguments)]
 fn stream_next_level_beside(
     child: WlfmChild,
-    family: WlfmFamily,
     stop: LevelStop,
     index: usize,
     last: LastLevel,
@@ -2879,7 +2799,7 @@ fn stream_next_level_beside(
     // A digested child's statement binds the next level's identity too.
     let bound = child.artifacts.bound;
     let prepare = || {
-        prepare_as_level_bound(stop, index, last, family, bound, |levers| {
+        prepare_as_level_bound(stop, index, last, bound, |levers| {
             prepare_level_as(&program, levers, rounds)
         })
     };
@@ -2910,7 +2830,7 @@ pub(super) fn prepare_and_stream(
     opts: StreamOpts,
     early: Option<mpsc::SyncSender<WlfmPrebuild>>,
 ) -> Result<PreparedBeside, String> {
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     std::thread::scope(|inner| {
         let prepare = inner.spawn(move || -> Result<(Option<WlfmPrebuild>, f64), String> {
             let pre = prepare()?;
@@ -3101,12 +3021,8 @@ fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
 /// `on_host = false` commits the prepared stacks on the card. `plan` must be
 /// one leaf over every group.
 #[cfg(test)]
-pub(crate) fn derive_levels(
-    plan: &WhirBlockPlan,
-    family: WlfmFamily,
-    on_host: bool,
-) -> Result<Vec<Level>, String> {
-    derive_levels_to(plan, family, LevelStop::DEFAULT, on_host)
+pub(crate) fn derive_levels(plan: &WhirBlockPlan, on_host: bool) -> Result<Vec<Level>, String> {
+    derive_levels_to(plan, LevelStop::DEFAULT, on_host)
 }
 
 /// [`derive_levels`] under the chain stop `stop`, the last level under the
@@ -3115,12 +3031,11 @@ pub(crate) fn derive_levels(
 #[cfg(test)]
 pub(crate) fn derive_levels_to(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     on_host: bool,
 ) -> Result<Vec<Level>, String> {
-    let last = super::last_level::last_level(family)?;
-    derive_levels_last(plan, family, stop, last, on_host)
+    let last = super::last_level::last_level()?;
+    derive_levels_last(plan, stop, last, on_host)
 }
 
 /// ★ Every level of `plan`'s chain, its programs emitted and built, the last
@@ -3130,12 +3045,10 @@ pub(crate) fn derive_levels_to(
 /// group.
 pub fn derive_levels_last(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     last: LastLevel,
     on_host: bool,
 ) -> Result<Vec<Level>, String> {
-    check_family(plan, family)?;
     let more = |levels: &[Level]| -> Result<bool, String> {
         let groups = levels.last().expect("a level").build.artifacts.sizes.len();
         match stop {
@@ -3155,7 +3068,7 @@ pub fn derive_levels_last(
     let mut lap = Lap::start();
     let program = plan.closed_block_program()?;
     stamp_program(1, &mut lap);
-    let level = build_level(program, family, rounds, on_host, (stop, 1), last)?;
+    let level = build_level(program, rounds, on_host, (stop, 1), last)?;
     stamp_build(1, &level.build, &mut lap);
     let mut levels = vec![level];
     while more(&levels)? {
@@ -3164,7 +3077,7 @@ pub fn derive_levels_last(
         let index = levels.len() + 1;
         let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
         stamp_program(index, &mut lap);
-        let level = build_level(program, family, rounds, on_host, (stop, index), last)?;
+        let level = build_level(program, rounds, on_host, (stop, index), last)?;
         stamp_build(index, &level.build, &mut lap);
         levels.push(level);
     }
@@ -3182,20 +3095,17 @@ pub fn derive_levels_last(
 #[cfg(test)]
 pub(crate) fn derive_levels_bound(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     last: LastLevel,
     on_host: bool,
     binding: Level1Binding,
 ) -> Result<Vec<Level>, String> {
     if binding == Level1Binding::Prepared {
-        return derive_levels_last(plan, family, stop, last, on_host);
+        return derive_levels_last(plan, stop, last, on_host);
     }
-    check_family(plan, family)?;
-    check_binding(binding, family, stop)?;
+    check_binding(binding, stop)?;
     let level1 = build_level_bound(
         plan.closed_block_program()?,
-        family,
         level_rounds(plan),
         on_host,
         (stop, 1),
@@ -3205,7 +3115,6 @@ pub(crate) fn derive_levels_bound(
     let child = child_of(plan, &level1);
     let level2 = build_level_bound(
         levels_leg_program(&child)?,
-        family,
         child.artifacts.rounds,
         on_host,
         (stop, 2),
@@ -3302,27 +3211,22 @@ pub fn prove_levels<L: crate::block_whir::LocalPart>(
 /// [`BlockFormat::pinned_with`](crate::block_whir::BlockFormat::pinned_with)
 /// `Indexed`'s blowup, leaf order, round-0 trees, leaf scale, leaf query, GKR
 /// packing, memory format and page runs; the BLAKE3 base's FRI round form;
-/// the packed cap check — the default chain stop and the family's pinned
-/// last level ([`LastLevel::pinned`]: every lever on under BLAKE3, every
-/// lever off under Poseidon1).
+/// the packed cap check, default chain stop and [`LastLevel::pinned`].
 pub fn verify_block_levels(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     last: &WlfmProof,
 ) -> Result<(), String> {
     let format = pin_family(
         crate::block_whir::BlockFormat::pinned_with(GroupFold::Indexed),
-        family,
         crate::block_whir::B3Rounds::Fri,
     )?;
     verify_block_levels_pinned(
         elf,
         &format,
         statement,
-        family,
         LevelStop::DEFAULT,
-        LastLevel::pinned(family),
+        LastLevel::pinned(),
         CapMux::Packed,
         last,
     )
@@ -3337,16 +3241,14 @@ pub fn verify_block_levels(
 pub fn verify_block_levels_file(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     file: &[u8],
 ) -> Result<(), String> {
-    let last = super::last_level::read_last_level_file(file, LastLevel::pinned(family))?;
-    verify_block_levels(elf, statement, family, &last)
+    let last = super::last_level::read_last_level_file(file, LastLevel::pinned())?;
+    verify_block_levels(elf, statement, &last)
 }
 
-const DEFAULT_BLOCK_FAMILY: WlfmFamily = WlfmFamily::B3;
 /// The last-level format of the CLI's BLAKE3 block proof.
-pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned(DEFAULT_BLOCK_FAMILY);
+pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
 /// The format the CLI's BLAKE3 prover and verifier both name.
 pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, String> {
@@ -3358,7 +3260,7 @@ pub(crate) fn blake3_block_format() -> Result<crate::block_whir::BlockFormat, St
         memory: MemoryFormat::Words,
         ..BlockFormat::pinned_with(GroupFold::Indexed)
     };
-    pin_family(format, DEFAULT_BLOCK_FAMILY, B3Rounds::WHIR3)
+    pin_family(format, B3Rounds::WHIR3)
 }
 
 /// The format words the default block reads nowhere, so refuses in its
@@ -3449,7 +3351,6 @@ pub fn verify_blake3_block_levels_file_as(
                 elf,
                 &blake3_block_format()?,
                 statement,
-                DEFAULT_BLOCK_FAMILY,
                 LevelStop::DEFAULT,
                 DEFAULT_BLOCK_LAST,
                 CapMux::Packed,
@@ -3464,7 +3365,6 @@ pub fn verify_blake3_block_levels_file_as(
                 elf,
                 &blake3_block_format()?,
                 statement,
-                DEFAULT_BLOCK_FAMILY,
                 LevelStop::DEFAULT,
                 DEFAULT_BLOCK_LAST,
                 CapMux::Packed,
@@ -3521,7 +3421,6 @@ pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<
 pub fn verify_block_levels_at(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     last: &WlfmProof,
@@ -3546,15 +3445,11 @@ pub fn verify_block_levels_at(
         memory,
         page_run_log2,
     )?;
-    let format = pin_family(presets.format, family, rounds)?;
-    verify_block_levels_pinned(
-        elf, &format, statement, family, stop, last_level, cap_mux, last,
-    )
+    let format = pin_family(presets.format, rounds)?;
+    verify_block_levels_pinned(elf, &format, statement, stop, last_level, cap_mux, last)
 }
 
-/// A pinned block format moved onto `family`'s base: unchanged for
-/// [`WlfmFamily::P1`] (whose chains take no round form), and for
-/// [`WlfmFamily::B3`] the 7-round BLAKE3 base with its own constants — its
+/// Apply the pinned BLAKE3 base parameters, including the
 /// group size ([`crate::block_whir::B3_BASE_GROUP_POLYS`]), its GKR ladder
 /// ([`crate::block_whir::B3_BASE_GKR_DEFAULT`]), KECCAK_RND's form (its byte
 /// lookups argued per group, [`crate::block_whir::B3_BASE_KECCAK_RND`]) and
@@ -3562,35 +3457,24 @@ pub fn verify_block_levels_at(
 /// re-checked against the new base.
 pub fn pin_family(
     mut format: crate::block_whir::BlockFormat,
-    family: WlfmFamily,
     rounds: crate::block_whir::B3Rounds,
 ) -> Result<crate::block_whir::BlockFormat, String> {
-    match family {
-        WlfmFamily::P1 => {
-            if rounds != crate::block_whir::B3Rounds::Fri {
-                return Err(format!(
-                    "the round form {rounds:?} is the BLAKE3 base's alone"
-                ));
-            }
-        }
-        WlfmFamily::B3 => {
-            if let crate::block_whir::B3Rounds::Whir { shrink, .. } = rounds
-                && !(1..=3).contains(&shrink)
-            {
-                return Err(format!("the round form's shrink is 1 to 3, not {shrink}"));
-            }
-            format.zf.base = BaseFormat::B3_WHIR;
-            format.group_polys = crate::block_whir::B3_BASE_GROUP_POLYS;
-            format.b3_rounds = rounds;
-            format.argue = format
-                .argue
-                .with_ladder(crate::block_whir::B3_BASE_GKR_DEFAULT);
-            format.keccak_rnd = crate::block_whir::B3_BASE_KECCAK_RND;
-        }
+    if let crate::block_whir::B3Rounds::Whir { shrink, .. } = rounds
+        && !(1..=3).contains(&shrink)
+    {
+        return Err(format!("the round form's shrink is 1 to 3, not {shrink}"));
     }
+    format.zf.base = BaseFormat::B3_WHIR;
+    format.group_polys = crate::block_whir::B3_BASE_GROUP_POLYS;
+    format.b3_rounds = rounds;
+    format.argue = format
+        .argue
+        .with_ladder(crate::block_whir::B3_BASE_GKR_DEFAULT);
+    format.keccak_rnd = crate::block_whir::B3_BASE_KECCAK_RND;
+
     format.zf.check_leaves()?;
     format.zf.check_trees()?;
-    check_base(&format.zf.base, family)?;
+    check_base(&format.zf.base)?;
     Ok(format)
 }
 
@@ -3604,7 +3488,6 @@ pub(crate) fn verifier_level_plan(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
     #[cfg(test)]
@@ -3612,7 +3495,7 @@ pub(crate) fn verifier_level_plan(
         panic!("a test's derivation panic");
     }
     let options = super::proof::block_base_options_under(&format.zf);
-    verifier_level_plan_with(elf, &options, format, statement, family, cap_mux)
+    verifier_level_plan_with(elf, &options, format, statement, cap_mux)
 }
 
 /// Tests only: a BLAKE3 verifier's level plan under the fixture's proof
@@ -3629,7 +3512,6 @@ pub(crate) fn verifier_level_plan_for_test(
         proof_options,
         format,
         statement,
-        WlfmFamily::B3,
         super::merkle_cap::cap_mux(),
     )
 }
@@ -3644,7 +3526,6 @@ fn verifier_level_plan_with(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     cap_mux: CapMux,
 ) -> Result<WhirBlockPlan, String> {
     level_plan_with(
@@ -3652,7 +3533,6 @@ fn verifier_level_plan_with(
         proof_options,
         format,
         statement,
-        family,
         None,
         true,
         Some(cap_mux),
@@ -3667,23 +3547,22 @@ pub(crate) fn verify_block_levels_pinned(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     cap_mux: CapMux,
     last: &WlfmProof,
 ) -> Result<(), String> {
     let mut lap = Lap::start();
-    check_process_format(family, last_level)?;
-    check_last_level_family(last_level, family)?;
+    check_process_format(last_level)?;
+    check_last_level_format(last_level)?;
     lap.stamp("format check");
     // The derivation runs on the claimed statement before any proof byte is
     // checked: a statement that makes an emitter panic is refused, not a
     // crash of the verifier.
     refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
+        let plan = verifier_level_plan(elf, format, statement, cap_mux)?;
         stamp_plan(lap.take());
-        let verdict = verify_levels_to(&plan, family, stop, last_level, last);
+        let verdict = verify_levels_to(&plan, stop, last_level, last);
         lap.take();
         drop(plan);
         lap.stamp("free plan");
@@ -3735,7 +3614,6 @@ fn verify_block_levels_pinned_digested(
     elf: &[u8],
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     cap_mux: CapMux,
@@ -3743,16 +3621,16 @@ fn verify_block_levels_pinned_digested(
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<(), String> {
     let mut lap = Lap::start();
-    check_process_format(family, last_level)?;
-    check_last_level_family(last_level, family)?;
-    check_binding(Level1Binding::Evaluated, family, stop)?;
+    check_process_format(last_level)?;
+    check_last_level_format(last_level)?;
+    check_binding(Level1Binding::Evaluated, stop)?;
     lap.stamp("format check");
     // As the prepared binding's body: a statement that makes the derivation
     // panic is refused, not a crash of the verifier.
     refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, format, statement, family, cap_mux)?;
+        let plan = verifier_level_plan(elf, format, statement, cap_mux)?;
         stamp_plan(lap.take());
-        let verdict = verify_levels_digested(&plan, family, stop, last_level, last, points);
+        let verdict = verify_levels_digested(&plan, stop, last_level, last, points);
         lap.take();
         drop(plan);
         lap.stamp("free plan");
@@ -3792,9 +3670,8 @@ fn stamp_plan(secs: f64) {
 /// under the BLAKE3 base its cap height and final polynomial
 /// (`LAMBDA_VM_B3_BASE_CAP`, `LAMBDA_VM_B3_BASE_FINAL`, which the base's
 /// chains and its statement tag read) and its local lookups
-/// (`LAMBDA_VM_B3_BASE_LOCAL` off, which the prover's format reads; a word
-/// asking for them is refused under Poseidon1, whose format aborts on it),
-/// and under either base the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
+/// (`LAMBDA_VM_B3_BASE_LOCAL` off, which the prover's format reads),
+/// and the `LFM_HASH` split (`LAMBDA_VM_LFM_HASH_SPLIT`,
 /// which every level program's compiler reads). Under BLAKE3 a lean program
 /// has no hash row for the split to cut, but that is pinned at one format
 /// only, so the split is refused there too rather than argued inert.
@@ -3807,26 +3684,21 @@ fn stamp_plan(secs: f64) {
 /// refused ([`check_last_level_knobs`]).
 ///
 /// Each knob's word is parsed first, from the environment, by the knob's own
-/// refusing parser: a malformed word, under either family, is an `Err` here,
-/// never the abort or panic of the process-wide reader. Only then are the
-/// process-wide cells read — the values the derivation will use — and only
-/// the family's own: a Poseidon1 verification reads no BLAKE3 cell.
-pub(crate) fn check_process_format(
-    family: WlfmFamily,
-    last_level: LastLevel,
-) -> Result<(), String> {
-    check_last_level_knobs(super::last_level::last_level(family)?, last_level)?;
-    let cap = knob_word(
+/// parser so a malformed word returns an error. The process-wide settings
+/// are read after the words have been checked.
+pub(crate) fn check_process_format(last_level: LastLevel) -> Result<(), String> {
+    check_last_level_knobs(super::last_level::last_level()?, last_level)?;
+    knob_word(
         crate::block_whir::B3_BASE_CAP_ENV,
         crate::block_whir::b3_base_cap_setting,
     )?;
-    let final_poly = knob_word(
+    knob_word(
         crate::block_whir::B3_BASE_FINAL_ENV,
         crate::block_whir::b3_base_final_setting,
     )?;
     // Parsed for its refusal alone: the comparison below reads the cell.
     knob_word(super::chunking::HASH_SPLIT_ENV, hash_split_word)?;
-    let local = knob_word(
+    knob_word(
         crate::block_whir::B3_BASE_LOCAL_ENV,
         crate::block_whir::b3_base_local_setting,
     )?;
@@ -3834,21 +3706,13 @@ pub(crate) fn check_process_format(
     // the cells below never abort; the hash split is then compared on the
     // cell the compiler reads (`chunking::hash_split_enabled`) under either
     // family, not on the word.
-    let (cap, final_poly, hash_split, local) = match family {
-        WlfmFamily::B3 => (
-            crate::block_whir::b3_base_cap(),
-            crate::block_whir::b3_base_final(),
-            super::chunking::hash_split_enabled(),
-            crate::block_whir::b3_base_local(),
-        ),
-        WlfmFamily::P1 => (
-            cap,
-            final_poly,
-            super::chunking::hash_split_enabled(),
-            local,
-        ),
-    };
-    check_format_knobs(family, cap, final_poly, hash_split, local)
+    let (cap, final_poly, hash_split, local) = (
+        crate::block_whir::b3_base_cap(),
+        crate::block_whir::b3_base_final(),
+        super::chunking::hash_split_enabled(),
+        crate::block_whir::b3_base_local(),
+    );
+    check_format_knobs(cap, final_poly, hash_split, local)
 }
 
 /// A knob's word in this process, through its own refusing parser: unset is
@@ -3879,8 +3743,8 @@ fn hash_split_word(raw: Option<&str>) -> Result<bool, String> {
 /// [`verify_block_levels`] names), for the tests that run it in a process of
 /// their own.
 #[cfg(test)]
-pub(crate) fn check_process_format_for_tests(family: WlfmFamily) -> Result<(), String> {
-    check_process_format(family, LastLevel::pinned(family))
+pub(crate) fn check_process_format_for_tests() -> Result<(), String> {
+    check_process_format(LastLevel::pinned())
 }
 
 /// One binary, one format, for the last level: the process's last-level
@@ -3900,63 +3764,44 @@ pub(crate) fn check_last_level_knobs(process: LastLevel, named: LastLevel) -> Re
 /// [`check_process_format`] on given values; `local` is the local-lookups
 /// knob's word (`None` unset).
 pub(crate) fn check_format_knobs(
-    family: WlfmFamily,
     cap: u8,
     final_poly: multilinear::whir_chain::FinalPoly,
     hash_split: bool,
     local: Option<bool>,
 ) -> Result<(), String> {
-    match family {
-        WlfmFamily::B3 => {
-            if local.unwrap_or(crate::block_whir::B3_BASE_LOCAL_DEFAULT)
-                != crate::block_whir::B3_BASE_LOCAL_DEFAULT
-            {
-                return Err(format!(
-                    "{} turns local lookups off: the levels verifier checks the pinned \
+    if local.unwrap_or(crate::block_whir::B3_BASE_LOCAL_DEFAULT)
+        != crate::block_whir::B3_BASE_LOCAL_DEFAULT
+    {
+        return Err(format!(
+            "{} turns local lookups off: the levels verifier checks the pinned \
                      KECCAK_RND form, its byte lookups argued per group",
-                    crate::block_whir::B3_BASE_LOCAL_ENV
-                ));
-            }
-            let pinned_cap = crate::block_whir::b3_base_cap_setting(None)?;
-            if cap != pinned_cap {
-                return Err(format!(
-                    "{} asks for a cap of height {cap}: the levels verifier checks the pinned \
-                     {pinned_cap}",
-                    crate::block_whir::B3_BASE_CAP_ENV
-                ));
-            }
-            let pinned_final = crate::block_whir::b3_base_final_setting(None)?;
-            if final_poly != pinned_final {
-                return Err(format!(
-                    "{} asks for {final_poly:?}: the levels verifier checks the pinned \
-                     {pinned_final:?}",
-                    crate::block_whir::B3_BASE_FINAL_ENV
-                ));
-            }
-            if hash_split != super::chunking::HASH_SPLIT_DEFAULT {
-                return Err(format!(
-                    "{} asks for another LFM_HASH split: the levels verifier checks the \
-                     pinned one",
-                    super::chunking::HASH_SPLIT_ENV
-                ));
-            }
-        }
-        WlfmFamily::P1 => {
-            if local == Some(true) {
-                return Err(format!(
-                    "{} asks for local lookups: they are the BLAKE3 base's alone",
-                    crate::block_whir::B3_BASE_LOCAL_ENV
-                ));
-            }
-            if hash_split != super::chunking::HASH_SPLIT_DEFAULT {
-                return Err(format!(
-                    "{} asks for another LFM_HASH split: the levels verifier checks the \
-                     pinned one",
-                    super::chunking::HASH_SPLIT_ENV
-                ));
-            }
-        }
+            crate::block_whir::B3_BASE_LOCAL_ENV
+        ));
     }
+    let pinned_cap = crate::block_whir::b3_base_cap_setting(None)?;
+    if cap != pinned_cap {
+        return Err(format!(
+            "{} asks for a cap of height {cap}: the levels verifier checks the pinned \
+                     {pinned_cap}",
+            crate::block_whir::B3_BASE_CAP_ENV
+        ));
+    }
+    let pinned_final = crate::block_whir::b3_base_final_setting(None)?;
+    if final_poly != pinned_final {
+        return Err(format!(
+            "{} asks for {final_poly:?}: the levels verifier checks the pinned \
+                     {pinned_final:?}",
+            crate::block_whir::B3_BASE_FINAL_ENV
+        ));
+    }
+    if hash_split != super::chunking::HASH_SPLIT_DEFAULT {
+        return Err(format!(
+            "{} asks for another LFM_HASH split: the levels verifier checks the \
+                     pinned one",
+            super::chunking::HASH_SPLIT_ENV
+        ));
+    }
+
     Ok(())
 }
 
@@ -3970,7 +3815,6 @@ pub(crate) fn verify_block_levels_under(
     proof_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     statement: crate::block_whir::BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last: &WlfmProof,
 ) -> Result<(), String> {
@@ -3979,16 +3823,9 @@ pub(crate) fn verify_block_levels_under(
         proof_options,
         format,
         statement,
-        family,
         super::merkle_cap::cap_mux(),
     )?;
-    verify_levels_to(
-        &plan,
-        family,
-        stop,
-        super::last_level::last_level(family)?,
-        last,
-    )
+    verify_levels_to(&plan, stop, super::last_level::last_level()?, last)
 }
 
 /// The block's verifier over its last level, against a plan the caller
@@ -3997,16 +3834,11 @@ pub(crate) fn verify_block_levels_under(
 /// the block. It trusts `plan`, its prepared roots included, so it is not a
 /// public entry: [`verify_block_levels`] derives the plan itself.
 #[cfg(test)]
-pub(crate) fn verify_levels(
-    plan: &WhirBlockPlan,
-    family: WlfmFamily,
-    last: &WlfmProof,
-) -> Result<(), String> {
+pub(crate) fn verify_levels(plan: &WhirBlockPlan, last: &WlfmProof) -> Result<(), String> {
     verify_levels_to(
         plan,
-        family,
         LevelStop::DEFAULT,
-        super::last_level::last_level(family)?,
+        super::last_level::last_level()?,
         last,
     )
 }
@@ -4015,12 +3847,11 @@ pub(crate) fn verify_levels(
 /// `last_level` (the verifier's constants).
 pub(crate) fn verify_levels_to(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     last: &WlfmProof,
 ) -> Result<(), String> {
-    let levels = derive_levels_last(plan, family, stop, last_level, true)?;
+    let levels = derive_levels_last(plan, stop, last_level, true)?;
     let top = levels.last().expect("a level");
     verify_derived_level(plan, last_level, last, &top.build.artifacts)?;
     let mut lap = Lap::start();
@@ -4067,14 +3898,12 @@ pub(super) fn verify_derived_level(
 /// names both causes.
 pub(crate) fn verify_levels_digested(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     last: &WlfmProof,
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<(), String> {
-    check_family(plan, family)?;
-    check_binding(Level1Binding::Evaluated, family, stop)?;
+    check_binding(Level1Binding::Evaluated, stop)?;
     let top = plan.top_layout().total();
     let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     if last.public_words.len() != top + digest_words {
@@ -4084,8 +3913,7 @@ pub(crate) fn verify_levels_digested(
         ));
     }
     let mut lap = Lap::start();
-    let (level1, tables, values) =
-        level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;
+    let (level1, tables, values) = level1_in_pieces(plan, stop, last_level, points, &mut lap)?;
     let published: Vec<LfmWord> = last.public_words[top..].iter().map(|(_, w)| *w).collect();
     // A test's switch, read on this (the caller's) thread
     // ([`test_hooks::skip_digested_check`]), so a test shows a forged level 1
@@ -4109,7 +3937,6 @@ pub(crate) fn verify_levels_digested(
     // its columns itself.
     let level2 = build_level_bound(
         program,
-        family,
         child.artifacts.rounds,
         true,
         (stop, 2),
@@ -4177,7 +4004,6 @@ const PIECES_WAITING: usize = 2;
 /// is an error.
 pub(crate) fn level1_in_pieces(
     plan: &WhirBlockPlan,
-    family: WlfmFamily,
     stop: LevelStop,
     last_level: LastLevel,
     points: &[Vec<crate::tables::types::FEE>],
@@ -4220,7 +4046,6 @@ pub(crate) fn level1_in_pieces(
     };
     let build = build_level_shape(
         &rows,
-        family,
         level_rounds(plan),
         (stop, 1),
         last_level,
@@ -4703,7 +4528,7 @@ pub fn prove_blake3_block_levels_as(
 
     check_default_block_words()?;
     let format = blake3_block_format()?;
-    check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;
+    check_process_format(DEFAULT_BLOCK_LAST)?;
     let cap_mux = knob_word(
         super::merkle_cap::CAP_MUX_ENV,
         super::merkle_cap::cap_mux_setting,
@@ -4721,7 +4546,6 @@ pub fn prove_blake3_block_levels_as(
         &super::proof::block_base_options_under(&format.zf),
         &format,
         &BlockOptions::production(),
-        DEFAULT_BLOCK_FAMILY,
         LevelStop::DEFAULT,
         true,
         true,
@@ -4790,10 +4614,7 @@ fn hand_on_lean<H: super::hash::LfmHasher + Sync>(
 /// and after level 1's stacks are committed and after each level's prove, so
 /// a level's group commits find the card's memory, not the pool's leftovers.
 ///
-/// Under [`WlfmFamily::B3`] the base is the 7-round BLAKE3 base
-/// (`format.zf.base` must be `BaseFormat::B3_WHIR`, [`check_base`]), admitted
-/// for this prove alone because its levels are BLAKE3 too
-/// ([`crate::base_only::with_blake3_levels`]).
+/// The base uses seven-round BLAKE3 ([`check_base`]).
 ///
 /// [`StreamedExecution::new_pieced`]: super::executor::StreamedExecution::new_pieced
 #[allow(clippy::too_many_arguments)]
@@ -4803,7 +4624,6 @@ pub fn prove_block_levels(
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     options: &crate::block_whir::BlockOptions,
-    family: WlfmFamily,
     stop: LevelStop,
     beside: bool,
     build_beside: bool,
@@ -4814,7 +4634,6 @@ pub fn prove_block_levels(
         base_options,
         format,
         options,
-        family,
         stop,
         beside,
         build_beside,
@@ -4840,7 +4659,6 @@ pub fn prove_block_levels_bound(
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     options: &crate::block_whir::BlockOptions,
-    family: WlfmFamily,
     stop: LevelStop,
     beside: bool,
     build_beside: bool,
@@ -4852,7 +4670,6 @@ pub fn prove_block_levels_bound(
         base_options,
         format,
         options,
-        family,
         stop,
         beside,
         build_beside,
@@ -4869,7 +4686,6 @@ pub(super) fn prove_block_levels_with(
     base_options: &crate::ProofOptions,
     format: &crate::block_whir::BlockFormat,
     options: &crate::block_whir::BlockOptions,
-    family: WlfmFamily,
     stop: LevelStop,
     beside: bool,
     build_beside: bool,
@@ -4884,8 +4700,8 @@ pub(super) fn prove_block_levels_with(
         return Err("range topologies require prove_cluster_block_levels".into());
     }
     crate::base_only::refuse_recursion()?;
-    check_base(&format.zf.base, family)?;
-    check_binding(binding, family, stop)?;
+    check_base(&format.zf.base)?;
+    check_binding(binding, stop)?;
     // A test's hooks, read on the caller's thread and carried by value onto
     // the driver's threads ([`test_hooks`]).
     #[cfg(test)]
@@ -4894,8 +4710,8 @@ pub(super) fn prove_block_levels_with(
     // family's pinned format: what the public verifier names unless a knob
     // turns a lever off), and refused now, before the base proves, when the
     // family cannot take it.
-    let last = super::last_level::last_level(family)?;
-    check_last_level_family(last, family)?;
+    let last = super::last_level::last_level()?;
+    check_last_level_format(last)?;
     // Level 1's groups arrive as a streamed base's phase B opens them; the
     // whole-run base prover opens them without telling anyone.
     if options.window_log2.is_none() {
@@ -5085,13 +4901,8 @@ pub(super) fn prove_block_levels_with(
                 let rounds = level_rounds(plan);
                 // The whole-pool watch's note of the prebuild kept.
                 let note = std::cell::Cell::new(None);
-                let pre = prepare_as_level_bound(
-                    stop,
-                    1,
-                    last,
-                    family,
-                    bound_of(binding, plan),
-                    |levers| {
+                let pre =
+                    prepare_as_level_bound(stop, 1, last, bound_of(binding, plan), |levers| {
                         let (pre, n) = prepare_level_watching(
                             program,
                             levers,
@@ -5101,8 +4912,7 @@ pub(super) fn prove_block_levels_with(
                         )?;
                         note.set(n);
                         Ok(pre)
-                    },
-                )?;
+                    })?;
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 Ok((pre, now()))
             })
@@ -5120,7 +4930,6 @@ pub(super) fn prove_block_levels_with(
                         opts_ref,
                         format_ref,
                         statement.view(),
-                        family,
                         Some(roots),
                         !plan_lean_on,
                     )?;
@@ -5220,7 +5029,7 @@ pub(super) fn prove_block_levels_with(
             let checker = beside_check.then(|| spawn_validation(scope, program));
             let pieces = level1_pieces(&marks);
             let npieces = pieces.len();
-            let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+            let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
             let arena_pieces: Vec<ArenaPiece> = pieces
                 .iter()
                 .enumerate()
@@ -5492,10 +5301,7 @@ pub(super) fn prove_block_levels_with(
         };
         // A BLAKE3 base is admitted for its own levels' prove alone: the
         // recursion over it is BLAKE3 too.
-        let proved = match family {
-            WlfmFamily::P1 => prove_base(),
-            WlfmFamily::B3 => crate::base_only::with_blake3_levels(prove_base),
-        };
+        let proved = prove_base();
         let _ = base_end_ref.set(now());
         let base_spilled = multilinear::pinned::stats().map_or(0, |p| p.spilled_bytes);
         if let Some(flag) = base_returned_ref {
@@ -5655,14 +5461,9 @@ pub(super) fn prove_block_levels_with(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
-            let pre = prepare_as_level_bound(
-                stop,
-                1,
-                last,
-                family,
-                bound_of(binding, &plan),
-                |levers| prepare_level_as(&program, levers, rounds),
-            )?;
+            let pre = prepare_as_level_bound(stop, 1, last, bound_of(binding, &plan), |levers| {
+                prepare_level_as(&program, levers, rounds)
+            })?;
             let (prepare, cells) = ((pre.secs(), pre.prepare_split()), pre.prepared_cells());
             let (settled, settle_secs, trimmed) =
                 settle_base_end(settle_late() || super::wlfm_knobs::levels_untrimmed());
@@ -5720,7 +5521,7 @@ pub(super) fn prove_block_levels_with(
                 scope.spawn(move || {
                     #[cfg(test)]
                     let _hooks = carried.install();
-                    prepare_next(child, family, stop, count + 1, last, greedy_lean_tail)
+                    prepare_next(child, stop, count + 1, last, greedy_lean_tail)
                 })
             })
         };
@@ -5767,7 +5568,6 @@ pub(super) fn prove_block_levels_with(
                 let _hooks = carried.install();
                 stream_next_level_beside(
                     child,
-                    family,
                     stop,
                     2,
                     last,
@@ -6034,7 +5834,7 @@ pub(super) fn prove_block_levels_with(
                 None => {
                     let child = child_of(&plan, &levels[k - 1]);
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
-                    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+                    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
                     let filled =
                         super::wlfm::execute_and_fill_unmerged(&program, &[arena], hasher)?;
                     (filled, now(), 0.0)
@@ -6217,7 +6017,7 @@ fn level1_points_checked(
             },
         )
         .collect();
-    let digest = super::wlfm::digested_columns_digest(level1.family, &level1.program_id, &entries)?;
+    let digest = super::wlfm::digested_columns_digest(&level1.program_id, &entries)?;
     let published: Vec<LfmWord> = last
         .public_words
         .get(top..)

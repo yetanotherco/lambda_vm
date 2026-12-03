@@ -394,17 +394,11 @@ fn a_cap_table_outside_a_lean_program_is_refused_at_emission() {
 /// executes over the child's proof.
 #[test]
 fn the_blake3_w_leg_walks_a_child_with_cap_reads() {
-    use super::wlfm::{WlfmFamily, WlfmLevers, build_wlfm_under};
+    use super::wlfm::{WlfmLevers, build_wlfm_under};
     let _fast = test_format::set(Some(2));
     let program = program();
-    let child_build = build_wlfm_under(
-        &program,
-        HASHER,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-        true,
-    )
-    .expect("the child builds");
+    let child_build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+        .expect("the child builds");
     let proof = prove_wlfm(&program, &child_build, &[]).expect("the child proves");
     verify_wlfm(&child_build.artifacts, &proof, &proof.public_words).expect("and verifies");
     let child = super::wlfm_leg::WlfmChild {

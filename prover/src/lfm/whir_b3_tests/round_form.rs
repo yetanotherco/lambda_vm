@@ -909,7 +909,7 @@ fn the_round_form_census_of_a_blake3_base_group() {
         ChipRows, LeafQuery, chain_cap_perms, chain_grind_perms, chain_opening_perms,
     };
     use crate::block_whir::{B3_BASE_GROUP_POLYS, B3Rounds, BlockFormat};
-    use crate::hash_pin::{BlockFamily, ProofFamily};
+
     use crate::zf_format::ZfFormat;
     use stark::proof::options::BaseFormat;
     let zf = ZfFormat::DEFAULT.with_base(BaseFormat::B3_WHIR);
@@ -1034,7 +1034,7 @@ fn the_round_form_census_of_a_blake3_base_group() {
         );
         let chips = super::super::airs::lfm_chip_census_with_hasher(
             &leg,
-            leg.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         );
         let muxes = super::lean_mux_cells(&leg);
         let field: u64 = chips

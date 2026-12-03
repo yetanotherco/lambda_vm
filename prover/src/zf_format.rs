@@ -10,7 +10,7 @@
 //! LAMBDA_VM_ZF_WHIR_GRIND  query | all                    WHIR proof of work: before the queries only, or all three (P2)
 //! LAMBDA_VM_ZF_WHIR_GRIND_BITS  20 | 18               WHIR proof-of-work bits; Q buys back what the grind gives up
 //! LAMBDA_VM_ZF_WHIR_BLOWUP  4 | 2                     WHIR base code blowup (rate 1/4 or 1/2); Q follows from the rate
-//! LAMBDA_VM_ZF_WHIR_LEAVES  natural | coset           WHIR round-0 leaf order (coset: Poseidon1 trees only)
+//! LAMBDA_VM_ZF_WHIR_LEAVES  natural | coset           WHIR round-0 leaf order (coset: BLAKE3 trees only)
 //! LAMBDA_VM_ZF_WHIR_TREES   each | one                WHIR round-0 trees of a block group's run: one a polynomial, or one (the default)
 //! LAMBDA_VM_ZF_LFM_MERGE   0 | 1                  LFM chips of equal padded height proved as one AIR
 //! ```
@@ -89,14 +89,14 @@ pub const ENV_WHIR_BLOWUP: &str = "LAMBDA_VM_ZF_WHIR_BLOWUP";
 /// Where the block's WHIR round-0 trees put their leaves: `coset` (the
 /// default: block `j` at `bitrev(j)`, so a prover evaluates its openings from
 /// the polynomial instead of re-encoding it) or `natural`. A proof format: the
-/// roots, the paths and the in-guest walks follow it. Poseidon1 trees only.
+/// roots, the paths and the in-guest walks follow it.
 pub const ENV_WHIR_LEAVES: &str = "LAMBDA_VM_ZF_WHIR_LEAVES";
 /// How many round-0 trees each block group's chain commits: `one` (the
 /// default: a run of polynomials as ONE tree whose leaf holds every
 /// polynomial's coset block, end to end) or `each` (one a stacked polynomial,
 /// the rollback; unset beside `whir_leaves=natural` it is `each`).
 /// A proof format: the roots, the paths and the in-guest walks follow it.
-/// Poseidon1 or 7-round BLAKE3 trees and grouped chains only.
+/// Seven-round BLAKE3 trees and grouped chains only.
 pub const ENV_WHIR_TREES: &str = "LAMBDA_VM_ZF_WHIR_TREES";
 /// Whether the recursion's LFM proofs put their equal-height chips into one
 /// AIR (`1`, the default) or keep one AIR a chip (`0`, the rollback). A proof
@@ -255,11 +255,7 @@ pub struct ZfFormat {
     /// Whether the LFM proofs merge their equal-height chips into one AIR
     /// ([`ENV_LFM_MERGE`]). On at the default, off in the legacy format.
     pub lfm_merge: bool,
-    /// The WHIR block's base hash and its arity-4 cap ([`BaseFormat`]): the
-    /// block proof family's ([`crate::hash_pin::BlockFamily`]) at the
-    /// default, and the only base the block path admits
-    /// (`block_whir::checked_base`). No knob sets it. The LFM proofs never
-    /// read it: their configuration is the family's too.
+    /// Commitment format for the WHIR block base ([`crate::hash_pin::BLOCK_BASE`]).
     pub base: BaseFormat,
 }
 
@@ -539,7 +535,7 @@ impl ZfFormat {
     }
 
     /// Refuses one round-0 tree a run where it has no joint tree to build: its
-    /// joint leaf is Poseidon1's and the 7-round BLAKE3 base's
+    /// joint leaf uses seven-round BLAKE3
     /// (`multilinear::whir_hash::WhirHash::JOINT_LEAF`), and its runs are the
     /// coset-ordered block groups', so under any other base or the natural
     /// order it is refused by name before anything is built.
@@ -547,13 +543,9 @@ impl ZfFormat {
         use stark::config::CommitmentHash;
         match (self.whir_trees, self.base.hash, self.whir_leaves) {
             (Round0Trees::Each, _, _)
-            | (
-                Round0Trees::One,
-                CommitmentHash::Poseidon1 | CommitmentHash::Blake3,
-                LeafOrder::Coset,
-            ) => Ok(()),
+            | (Round0Trees::One, CommitmentHash::Blake3, LeafOrder::Coset) => Ok(()),
             (Round0Trees::One, hash, leaves) => Err(format!(
-                "{ENV_WHIR_TREES}=one: one round-0 tree a run is defined for Poseidon1 and \
+                "{ENV_WHIR_TREES}=one: one round-0 tree a run is defined for \
                  7-round BLAKE3 trees in the coset order only, and the base hash is {hash:?}, \
                  the order {leaves:?}"
             )),
@@ -575,18 +567,14 @@ impl ZfFormat {
     }
 
     /// Refuses a round-0 leaf order the base's trees do not take: the coset
-    /// order is Poseidon1's (the block's base and recursion hash) and the
-    /// 7-round BLAKE3 base's (`Blake3Whir`, opt-in), so under any other
-    /// base it is refused by name before anything is built.
+    /// order requires the seven-round BLAKE3 base (`Blake3Whir`).
     pub fn check_leaves(&self) -> Result<(), String> {
         match (self.whir_leaves, self.base.hash) {
-            (LeafOrder::Natural, _)
-            | (
-                LeafOrder::Coset,
-                stark::config::CommitmentHash::Poseidon1 | stark::config::CommitmentHash::Blake3,
-            ) => Ok(()),
+            (LeafOrder::Natural, _) | (LeafOrder::Coset, stark::config::CommitmentHash::Blake3) => {
+                Ok(())
+            }
             (LeafOrder::Coset, hash) => Err(format!(
-                "{ENV_WHIR_LEAVES}=coset: the coset leaf order is defined for Poseidon1 and \
+                "{ENV_WHIR_LEAVES}=coset: the coset leaf order is defined for \
                  7-round BLAKE3 trees only, and the base hash is {hash:?}"
             )),
         }
@@ -807,9 +795,8 @@ impl ZfFormat {
             // block builds its config: every other path opens per polynomial.
             group: multilinear::whir_chain::GroupFold::PerPoly,
             // The block's too (`BlockFormat::chain_config` stamps
-            // `whir_leaves`): the coset order is Poseidon1's alone, and the
-            // other chains this config serves (the W-LFM proofs over RPX, the
-            // epochs) keep the natural order.
+            // `whir_leaves`): the block uses the coset order, and the
+            // other chains this config serves keep the natural order.
             leaves: LeafOrder::Natural,
             // The block's too (`BlockFormat::chain_config` stamps
             // `whir_trees`): only its groups' chains are grouped.
@@ -998,9 +985,9 @@ mod tests {
     /// chain config, its fold word and the banner (which prints the knob only
     /// off the default); every other chain this format serves stays one tree
     /// a polynomial (`chain_format`); and `one` is refused by name under the
-    /// natural order or a base whose trees are not Poseidon1.
+    /// natural order.
     #[test]
-    fn the_trees_knob_selects_one_tree_a_run_on_coset_poseidon1_alone() {
+    fn the_trees_knob_selects_one_tree_a_run_on_coset_blake3() {
         assert_eq!(parse(&[]).unwrap().whir_trees, Round0Trees::One);
         let one = parse(&[(ENV_WHIR_TREES, " One ")]).unwrap();
         assert_eq!(one, ZfFormat::DEFAULT);
@@ -1074,9 +1061,9 @@ mod tests {
     /// moves the block's chain config, its fold word and the banner (which
     /// prints the knob only off the default); every other chain this format
     /// serves stays natural (`chain_format`); and the coset order is refused
-    /// by name under a base whose trees are not Poseidon1.
+    /// by name outside the BLAKE3 block base.
     #[test]
-    fn the_leaf_order_knob_selects_the_coset_order_on_poseidon1_alone() {
+    fn the_leaf_order_knob_selects_the_coset_order_on_blake3() {
         assert_eq!(parse(&[]).unwrap().whir_leaves, LeafOrder::Coset);
         let coset = parse(&[(ENV_WHIR_LEAVES, " Coset ")]).unwrap();
         assert_eq!(coset, ZfFormat::DEFAULT);
@@ -1114,7 +1101,7 @@ mod tests {
         assert_eq!(coset.check_leaves(), Ok(()));
         let err = coset.with_base(BaseFormat::RPX).check_leaves().unwrap_err();
         assert!(
-            err.contains("Poseidon1") && err.contains(ENV_WHIR_LEAVES),
+            err.contains("BLAKE3") && err.contains(ENV_WHIR_LEAVES),
             "{err}"
         );
         assert_eq!(natural.with_base(BaseFormat::RPX).check_leaves(), Ok(()));
@@ -1154,9 +1141,6 @@ mod tests {
         assert!(f.unimplemented_levers().is_empty());
         assert!(f.proof_format().is_legacy());
         assert_eq!(f.proof_format(), ProofFormat::LEGACY);
-        // The chain format carries the block family's base cap, which only a
-        // 4-ary chain reads (inert under RPX and keccak:
-        // `whir_p1_tests::an_arity4_cap_moves_no_rpx_byte`).
         assert_eq!(f.chain_format(), legacy_chain_format());
     }
 

@@ -69,14 +69,6 @@ use super::whir_table::{TableProofWires, TableShape, table_verify_cost};
 use super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::word::{LfmWord, base_word};
 
-/// The leaf-load cap, in socket (`Hash16`) rows: one
-/// 2^18 table, all of it — seven full groups a leaf, 13 leaves at the median
-/// (I-WHIR-P1 §S6b). The recursion's time is the card's: the leaves prove one
-/// at a time, each ≈ 0.28 s plus ≈ 0.0122 s a million padded cells outside the
-/// socket (RYZEN 062), so fewer, fuller leaves win over four groups a leaf
-/// (S6), which padded `Select`, base ALU and words to 2^20 for half of them.
-pub const LEAF_P1_CAP: usize = 1 << 18;
-
 /// [`leaf_query_from_env`]'s knob: unset or `lean` is [`LeafQuery::Lean`] (the
 /// default), `v1` is [`LeafQuery::V1`].
 pub const LEAF_QUERY_ENV: &str = "LAMBDA_VM_WHIR_LEAF_QUERY";
@@ -227,24 +219,6 @@ pub fn partition_groups(costs: &[usize], num_leaves: usize) -> BlockPartition {
         .expect("the rule places every group exactly once by construction")
 }
 
-/// Partition groups over the requested leaves, refusing any group whose cost
-/// exceeds the per-group permutation cap.
-/// Refuses a group over the cap, which no leaf can hold: a group is atomic for
-/// a leaf (its stacked opening covers all its tables), and without the bound a
-/// statement could grow one leaf, and its LFM chips, without limit.
-pub fn leaf_partition(
-    costs: &[usize],
-    num_leaves: usize,
-    cap: usize,
-) -> Result<BlockPartition, String> {
-    if let Some((g, &cost)) = costs.iter().enumerate().find(|&(_, &c)| c > cap) {
-        return Err(format!(
-            "group {g} costs {cost} permutations — a leaf takes at most {cap}"
-        ));
-    }
-    Ok(partition_groups(costs, num_leaves))
-}
-
 const PROBE_WORKERS: usize = 16;
 
 /// ★ Each group's rows in every chip, and the per-leaf front's, measured by
@@ -376,12 +350,8 @@ impl PlannedPrepared {
 /// The inputs and derived shapes for a closed first level or range leaves.
 pub struct WhirBlockPlan {
     frame: BlockFrame,
-    /// The statement's `append_bytes` calls: the base's sponge (ZisK's)
-    /// binds each call's length, so the leaves replay them call by call.
+    /// The statement's `append_bytes` calls replayed by the leaves.
     statement_calls: Vec<Vec<u8>>,
-    /// The wrap hash used to replay the base's transcript. [`super::edsl::WrapHash::Blake3`] for a plan
-    /// over the 7-round BLAKE3 base ([`Self::derive_blake3`]).
-    wrap_hash: super::edsl::WrapHash,
     /// Whether the programs' BLAKE3 compressions are the lean tables' rows
     /// ([`LfmBuilder::with_b3_lean`]): on for a BLAKE3 plan, whose programs
     /// only the block prover proves; meaningless under any other hash.
@@ -539,7 +509,7 @@ impl WhirBlockPlan {
         statement: BlockStatement<'_>,
         num_leaves: Option<usize>,
     ) -> Result<Self, String> {
-        Self::derive_full(
+        Self::derive_blake3_with_share(
             elf_bytes,
             proof_options,
             format,
@@ -549,38 +519,6 @@ impl WhirBlockPlan {
             true,
             share_inverse(),
             None,
-        )
-    }
-
-    /// Derive a plan over the pinned Poseidon1 base.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn derive_full(
-        elf_bytes: &[u8],
-        proof_options: &crate::ProofOptions,
-        format: &BlockFormat,
-        statement: BlockStatement<'_>,
-        num_leaves: usize,
-        prepared_roots: Option<&[(usize, Vec<Commitment>)]>,
-        measure: bool,
-        share_inverse: bool,
-        cap_mux: Option<super::merkle_cap::CapMux>,
-    ) -> Result<Self, String> {
-        let base = &format.zf.base;
-        crate::block_whir::checked_base(base).map_err(|e| format!("{e:?}"))?;
-        crate::base_only::refuse_recursion()?;
-        let wrap_hash = <crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::WRAP;
-        Self::derive_under(
-            elf_bytes,
-            proof_options,
-            format,
-            statement,
-            num_leaves,
-            prepared_roots.into(),
-            LEAF_P1_CAP,
-            measure,
-            share_inverse,
-            wrap_hash,
-            cap_mux,
         )
     }
 
@@ -594,10 +532,8 @@ impl WhirBlockPlan {
     ///
     /// Programs only: what proves or verifies them, and whether a process may,
     /// is the caller's (a base-only process still refuses recursion at its
-    /// own entry points). `num_leaves` is required: the leaf heights the
-    /// partition otherwise bounds are Poseidon1's. For the same reason no
-    /// group is refused for its cost: a BLAKE3 leaf's compressions are the lean
-    /// tables' rows, which the block prover cuts into chunks of its own.
+    /// own entry points). A BLAKE3 leaf's compressions are the lean tables'
+    /// rows, which the block prover cuts into chunks of its own.
     pub fn derive_blake3(
         elf_bytes: &[u8],
         proof_options: &crate::ProofOptions,
@@ -622,7 +558,7 @@ impl WhirBlockPlan {
     /// [`Self::derive_blake3`] with the leaves' share form named
     /// (`share_inverse`, [`emit_share`]) rather than the process's knob: the
     /// pinned levels verifier's derivation. `measure` as
-    /// [`Self::derive_full`]'s.
+    /// the emitted program's measurement switch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derive_blake3_with_share(
         elf_bytes: &[u8],
@@ -675,10 +611,8 @@ impl WhirBlockPlan {
             statement,
             num_leaves,
             prepared_roots,
-            usize::MAX,
             measure,
             share_inverse,
-            super::edsl::WrapHash::Blake3,
             cap_mux,
         )
     }
@@ -697,13 +631,11 @@ impl WhirBlockPlan {
         statement: BlockStatement<'_>,
         num_leaves: usize,
         prepared_roots: PreparedRootsFrom<'_>,
-        leaf_cap: usize,
         measure: bool,
         share_inverse: bool,
-        wrap_hash: super::edsl::WrapHash,
         cap_mux: Option<super::merkle_cap::CapMux>,
     ) -> Result<Self, String> {
-        let base = &format.zf.base;
+        let wrap_hash = super::edsl::WrapHash::Blake3;
         // The derivation's seconds by part, for the levels' stamps
         // ([`take_plan_split`]).
         let mut split = [0.0f64; 6];
@@ -719,7 +651,7 @@ impl WhirBlockPlan {
         // (every receiver of a local bus reads fixed columns only), then every
         // table's digest from the deriver's own AIRs.
         let mut local = if format.local_lookups() {
-            Some(plan_local(&frame, statement.groups, base)?)
+            Some(plan_local(&frame, statement.groups)?)
         } else {
             None
         };
@@ -791,7 +723,7 @@ impl WhirBlockPlan {
                 .map_err(|e| format!("prepared group {group}: {e:?}"))?;
             let roots = match prepared_roots {
                 Some(roots) => roots[index].1.clone(),
-                None => commit_prepared(stack, config, base)
+                None => commit_prepared(stack, config)
                     .map_err(|e| format!("prepared group {group}: {e:?}"))?,
             };
             let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len();
@@ -889,7 +821,6 @@ impl WhirBlockPlan {
                         let start = groups[..g].iter().map(Vec::len).sum::<usize>();
                         let layout = &frame.stack_layouts[g];
                         let own = local_transcript_perms(
-                            wrap_hash,
                             multilinear::stacked_eval::round0_trees(layout.num_polys(), config)
                                 .len(),
                             layout.num_polys(),
@@ -926,7 +857,6 @@ impl WhirBlockPlan {
             let opening = stacked_verify_cost_ood(layout, &group_of, &chain, entry, true).perms()
                 + local_perms.unwrap_or_else(|| {
                     commit_ood_point_perms(
-                        wrap_hash,
                         multilinear::stacked_eval::round0_trees(layout.num_polys(), config).len(),
                     )
                 });
@@ -962,8 +892,7 @@ impl WhirBlockPlan {
         let mut plan = Self {
             frame,
             statement_calls,
-            wrap_hash,
-            b3_lean: wrap_hash == super::edsl::WrapHash::Blake3,
+            b3_lean: true,
             greedy_lean_tail: false,
             // Named here, before the measuring probes below emit any program,
             // so a verifier that names it reads no knob on its derivation.
@@ -1024,7 +953,7 @@ impl WhirBlockPlan {
         }
         lap(5);
         LAST_PLAN_SPLIT.with(|c| c.set(Some(split)));
-        plan.partition = leaf_partition(&plan.costs, num_leaves, leaf_cap)?;
+        plan.partition = partition_groups(&plan.costs, num_leaves);
         Ok(plan)
     }
 
@@ -1051,16 +980,16 @@ impl WhirBlockPlan {
         (&self.loads, self.front)
     }
 
-    /// The tree's wrap hash: the block family's.
-    pub fn wrap_hash(&self) -> super::edsl::WrapHash {
-        self.wrap_hash
+    /// The hash used to replay the base's transcript.
+    pub const fn wrap_hash(&self) -> super::edsl::WrapHash {
+        super::edsl::WrapHash::Blake3
     }
 
     /// A leaf's builder: the tree's wrap hash (and under BLAKE3 the plan's
     /// compression rows).
     fn leaf_builder(&self) -> LfmBuilder {
         let b = LfmBuilder::new()
-            .with_wrap_hash(self.wrap_hash)
+            .with_wrap_hash(self.wrap_hash())
             .with_b3_lean(self.b3_lean);
         match self.cap_mux {
             Some(mode) => b.with_cap_mux(mode),
@@ -1105,7 +1034,7 @@ impl WhirBlockPlan {
     pub fn chain_shape(&self, n_stack: usize) -> ChainShape {
         ChainShape {
             query: self.leaf_query,
-            ..ChainShape::for_hash(&self.frame.config, n_stack, self.wrap_hash)
+            ..ChainShape::for_hash(&self.frame.config, n_stack, self.wrap_hash())
         }
     }
 
@@ -1115,10 +1044,9 @@ impl WhirBlockPlan {
         (layout.num_polys(), layout.n_stack())
     }
 
-    /// Words one commitment occupies in a leaf's arena and publishes: one
-    /// under Poseidon1, two under BLAKE3 (`edsl::digest_words`).
+    /// Words a BLAKE3 commitment occupies in a leaf's arena and publishes.
     pub fn digest_words(&self) -> usize {
-        super::proof_arena::words_per_root_for(self.wrap_hash)
+        super::proof_arena::words_per_root_for(self.wrap_hash())
     }
 
     pub fn carrier(&self) -> usize {
@@ -1922,7 +1850,7 @@ pub(crate) fn verifier_plan(
     statement: BlockStatement<'_>,
     presets: &VerifierPresets,
 ) -> Result<WhirBlockPlan, String> {
-    WhirBlockPlan::derive_full(
+    WhirBlockPlan::derive_blake3_with_share(
         elf_bytes,
         &presets.base_options,
         &presets.format,
@@ -2177,29 +2105,14 @@ fn class_key(
 /// under the base's transcript hash. The static receiver check is the
 /// group's ([`Shapes::check_local_receivers`], over every group once the
 /// plan's routes exist).
-fn plan_local(
-    frame: &BlockFrame,
-    groups: &[Vec<u32>],
-    base: &stark::proof::options::BaseFormat,
-) -> Result<PlanLocal, String> {
+fn plan_local(frame: &BlockFrame, groups: &[Vec<u32>]) -> Result<PlanLocal, String> {
     let refs = frame.airs.air_refs();
     let buses = crate::tables::local_bytes::LOCAL_BUSES.to_vec();
     let air_of = |i: usize| refs.get(i).copied();
-    let digests =
-        if *base == stark::proof::options::BaseFormat::B3_WHIR {
-            crate::block_whir::local_digests::<
-                <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Sponge,
-            >(groups, &frame.shapes, air_of)
-        } else {
-            (|| {
-                crate::with_block_hash!(*base, |H| {
-                    crate::block_whir::local_digests::<
-                        <H as multilinear::whir_hash::WhirHash>::Sponge,
-                    >(groups, &frame.shapes, air_of)
-                })
-            })()
-        }
-        .map_err(|e| format!("local digests: {e:?}"))?;
+    let digests = crate::block_whir::local_digests::<
+        <crate::hash_pin::BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
+    >(groups, &frame.shapes, air_of)
+    .map_err(|e| format!("local digests: {e:?}"))?;
     if digests.len() != frame.order.len() {
         return Err(format!(
             "{} digests for {} tables",
@@ -2219,17 +2132,17 @@ fn plan_local(
 /// continued by `answers` answers, the label and `digests` digests (one
 /// `append_bytes` each), `(z_g, α_g)`, the local ladders over `plan`, and the
 /// state the fork absorbs.
-pub(crate) fn local_transcript_perms(
-    hash: super::edsl::WrapHash,
+fn local_transcript_perms(
     roots: usize,
     answers: usize,
     digests: usize,
     plan: &stark::multilinear_table::ArguePlan,
     ladder: multilinear::whir_chain::GkrLadder,
 ) -> usize {
-    let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(hash));
-    let length = usize::from(hash == super::edsl::WrapHash::Poseidon1);
-    schedule.absorb(length + COMMIT_OOD_PREFIX_BYTES / 8);
+    let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(
+        super::edsl::WrapHash::Blake3,
+    ));
+    schedule.absorb(COMMIT_OOD_PREFIX_BYTES / 8);
     for _ in 0..roots {
         schedule.absorb_root();
     }
@@ -2653,7 +2566,7 @@ fn emit_front(
         .flat_map(|p| {
             p.roots
                 .iter()
-                .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash))
+                .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash()))
         })
         .collect();
     emit_absorb_roots(b, &mut transcript, &carried, &derived);
@@ -2993,12 +2906,12 @@ fn emit_local_argue(
 }
 
 /// PERMUTATIONS [`emit_commit_ood_point`] costs a group of `polys` roots: its
-/// own sponge over the prefix — under Poseidon1 one `append_bytes`, its length
-/// and nine felts — the roots, and one draw.
-pub(crate) fn commit_ood_point_perms(hash: super::edsl::WrapHash, polys: usize) -> usize {
-    let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(hash));
-    let prefix_felts = COMMIT_OOD_PREFIX_BYTES / 8;
-    schedule.absorb(usize::from(hash == super::edsl::WrapHash::Poseidon1) + prefix_felts);
+/// own sponge over the prefix, the roots, and one draw.
+fn commit_ood_point_perms(polys: usize) -> usize {
+    let mut schedule = super::whir_transcript::SpongeSchedule::new(SpongeEntry::fresh_for(
+        super::edsl::WrapHash::Blake3,
+    ));
+    schedule.absorb(COMMIT_OOD_PREFIX_BYTES / 8);
     for _ in 0..polys {
         schedule.absorb_root();
     }
@@ -3521,7 +3434,7 @@ fn emit_leaf_group(
         let roots: Vec<Cell> = p
             .roots
             .iter()
-            .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash))
+            .flat_map(|root| super::proof_arena::commitment_words_for(root, plan.wrap_hash()))
             .map(|word| b.digest_const(word).as_cell())
             .collect();
         let openings: Vec<_> = held
@@ -3648,7 +3561,7 @@ pub fn block_leaf_arena<L: crate::block_whir::LocalPart>(
         &proof.proof.roots,
         &proof.commit_ood,
         groups,
-        plan.wrap_hash,
+        plan.wrap_hash(),
     ))
 }
 
@@ -3727,16 +3640,6 @@ pub fn block_leaf_groups<L: crate::block_whir::LocalPart>(
     Ok(groups)
 }
 
-/// A leaf's arena from the block's roots, their commit-time answers and its
-/// groups' words ([`group_arena_words`]), in the leaf's group order.
-pub fn leaf_arena(
-    roots: &[Commitment],
-    answers: &[FEE],
-    groups: Vec<Vec<LfmWord>>,
-) -> Vec<Vec<LfmWord>> {
-    leaf_arena_under(roots, answers, groups, super::edsl::WrapHash::Poseidon1)
-}
-
 /// Test only: the arena of [`WhirBlockPlan::first_groups_program_marked`]'s
 /// program over `k` groups: the front (every root and its commit-time
 /// answers, as leaf 0's), then the first `k` groups' words.
@@ -3753,7 +3656,7 @@ pub(crate) fn first_groups_arena<L: crate::block_whir::LocalPart>(
         &proof.proof.roots,
         &proof.commit_ood,
         groups,
-        plan.wrap_hash,
+        plan.wrap_hash(),
     ))
 }
 
@@ -3797,7 +3700,7 @@ pub(crate) fn first_groups_bus_sum<L>(
     Ok(super::word::ext_word(&sum))
 }
 
-/// [`leaf_arena`] for a plan under `hash`: each root its digest width in words
+/// The block leaf arena under `hash`: each root its digest width in words
 /// (`proof_arena::commitment_words_for`).
 pub fn leaf_arena_under(
     roots: &[Commitment],
@@ -3998,23 +3901,12 @@ impl<'a> From<Option<&'a [(usize, Vec<Commitment>)]>> for PreparedRootsFrom<'a> 
 fn commit_prepared(
     stack: crate::block_whir::GroupStack,
     config: &multilinear::whir_chain::ChainConfig,
-    base: &stark::proof::options::BaseFormat,
 ) -> Result<Vec<Commitment>, crate::Error> {
-    // On the host: the verifier's plan derives these roots itself, and no card
-    // kernel may decide what it accepts. The prover hands its own roots in.
-    if *base == stark::proof::options::BaseFormat::B3_WHIR {
-        // A BLAKE3 plan's ([`WhirBlockPlan::derive_blake3`]): the base's own
-        // commitment, `Blake3Whir`.
-        return Ok(
-            crate::block_whir::commit_group_on_host::<multilinear::whir_hash::Blake3Whir>(
-                stack, config,
-            )?
+    // The verifier derives these roots on the host. The prover supplies its own.
+    Ok(
+        crate::block_whir::commit_group_on_host::<crate::hash_pin::BlockWhirHash>(stack, config)?
             .roots,
-        );
-    }
-    crate::with_block_hash!(*base, |H| {
-        Ok(crate::block_whir::commit_group_on_host::<H>(stack, config)?.roots)
-    })
+    )
 }
 
 #[cfg(test)]

@@ -1288,7 +1288,7 @@ mod chain {
         use super::super::whir_chain::{ChipRows, LeafQuery, chain_perms};
         use super::super::whir_transcript::SpongeEntry;
         use crate::block_whir::BlockFormat;
-        use crate::hash_pin::{BlockFamily, ProofFamily};
+
         use crate::zf_format::ZfFormat;
         use stark::proof::options::BaseFormat;
         super::LEAN.with(|c| c.set(true));
@@ -1322,7 +1322,7 @@ mod chain {
             );
             let chips = super::super::airs::lfm_chip_census_with_hasher(
                 &leg,
-                leg.hasher(<BlockFamily as ProofFamily>::SOCKET),
+                leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
             );
             // The lean program's one-output selects are LEAN_MUX rows, outside
             // the chip census: counted with the field side and the selects.

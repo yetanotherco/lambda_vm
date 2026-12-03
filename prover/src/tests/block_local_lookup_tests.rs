@@ -17,7 +17,7 @@ use crate::block_whir::{
 use crate::tables::keccak_rnd::KeccakRndForm;
 use crate::tables::local_bytes;
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use multilinear::whir_chain::ArgueFormat;
 use stark::proof::options::{BaseFormat, ProofOptions};
 
@@ -25,7 +25,7 @@ fn format(keccak_rnd: KeccakRndForm) -> BlockFormat {
     BlockFormat {
         argue: ArgueFormat::BATCHED,
         keccak_rnd,
-        ..many_groups(BaseFormat::P1_WHIR)
+        ..many_groups(BaseFormat::B3_WHIR)
     }
 }
 
@@ -106,8 +106,8 @@ fn verify<L: block_whir::LocalPart>(
 /// `LAMBDA_VM_B3_BASE_LOCAL`: unset is the base's default (on for the
 /// BLAKE3 base, `B3_BASE_LOCAL_DEFAULT`), `0` or `off` is off, `keccak` argues
 /// KECCAK_RND's byte lookups per group; anything else is refused. The
-/// BLAKE3 base's default form is the local one, and the pinned (Poseidon1)
-/// preset's stays lean.
+/// standalone base command uses local lookups. The verifier
+/// preset keeps the plain lean form.
 #[test]
 fn the_local_knob_reads_off_or_keccak() {
     use crate::block_whir::{B3_BASE_KECCAK_RND, B3_BASE_LOCAL_DEFAULT};
@@ -124,15 +124,13 @@ fn the_local_knob_reads_off_or_keccak() {
     assert!(!BlockFormat::pinned().local_lookups());
     assert!(local().local_lookups());
     assert!(!lean().local_lookups());
-    // The test process sets no knob and keeps the Poseidon1 base: its
-    // production format argues none (the BLAKE3 base's default is pinned by
-    // `levels_tests::a_levels_verifier_pins_its_familys_base`).
     assert_eq!(
         crate::block_whir::b3_base_local(),
         None,
         "no test sets the knob"
     );
     assert!(!BlockFormat::production().local_lookups());
+    assert!(BlockFormat::base_production().local_lookups());
 }
 
 /// `LAMBDA_VM_LOCAL_LANE`: unset, empty or `1` is on (phase A's lane runs

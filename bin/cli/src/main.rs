@@ -431,12 +431,8 @@ enum Commands {
     /// Prove a block's WHIR BASE proof alone — no recursion over it — and
     /// verify it on the host
     ///
-    /// The production base prover and posture: the base
-    /// under `--base p1` (the block family's Poseidon1, today's) or `--base b3`
-    /// (standard 7-round BLAKE3, binary trees under the format's binary cap,
-    /// its chains under the WHIR round form unless
-    /// `LAMBDA_VM_B3_BASE_ROUNDS=fri`, so its bytes differ from a base proved
-    /// before the round form became the default).
+    /// The production base uses 7-round BLAKE3. Its chains use the WHIR
+    /// round form unless `LAMBDA_VM_B3_BASE_ROUNDS=fri`.
     /// The process declares itself base-only before anything is proved, so no
     /// recursion runs in it under either base. Prints the phase stamps, the
     /// base's seconds, its serialized bytes, the host verifier's seconds and
@@ -463,9 +459,8 @@ enum Commands {
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: Option<PathBuf>,
 
-        /// The base's hash: `p1` (the block family's Poseidon1, production) or
-        /// `b3` (standard 7-round BLAKE3, base-only).
-        #[arg(long, value_parser = ["p1", "b3"], default_value = "p1")]
+        /// The base hash (b3).
+        #[arg(long, value_parser = block_base_family, default_value = "b3")]
         base: String,
 
         /// Open the stacked polynomials together per run (`indexed`) or one at a time.
@@ -504,6 +499,14 @@ fn block_pipeline(value: &str) -> Result<String, String> {
         "levels" => Ok(value.to_owned()),
         "tree" => Err("--pipeline tree was removed".into()),
         _ => Err("the supported pipeline is levels".into()),
+    }
+}
+
+fn block_base_family(value: &str) -> Result<String, String> {
+    match value {
+        "b3" => Ok(value.to_owned()),
+        "p1" | "poseidon" | "poseidon1" => Err("the Poseidon1 block base was removed".into()),
+        _ => Err("the supported block base is b3".into()),
     }
 }
 
@@ -612,16 +615,15 @@ fn main() -> ExitCode {
             elf,
             input,
             output,
-            base,
             group,
             blowup,
             leaves,
             trees,
+            ..
         } => cmd_prove_block_base(
             elf,
             input,
             output,
-            &base,
             &group,
             &blowup,
             &leaves,
@@ -850,7 +852,7 @@ type FormatChoices = (
     prover::zf_format::Round0Trees,
 );
 
-/// `prove-block-base`: the block's base proof alone, under `base`, then its
+/// `prove-block-base`: the block's BLAKE3 base proof, then its
 /// host verification. The process declares base-only first
 /// (`prover::base_only`), so its recursion entry points refuse to run.
 #[allow(clippy::too_many_arguments)]
@@ -858,7 +860,6 @@ fn cmd_prove_block_base(
     elf_path: PathBuf,
     input_path: Option<PathBuf>,
     output_path: Option<PathBuf>,
-    base: &str,
     group: &str,
     blowup: &str,
     leaves: &str,
@@ -867,20 +868,12 @@ fn cmd_prove_block_base(
     use prover::lfm::block_settings::{BlockSettings, base_line, group_setting};
     use stark::proof::options::BaseFormat;
     prover::base_only::declare();
-    let base = match base {
-        "p1" => BaseFormat::P1_WHIR,
-        "b3" => BaseFormat::B3_WHIR,
-        other => {
-            eprintln!("--base {other}: p1 or b3");
-            return ExitCode::FAILURE;
-        }
-    };
+    let base = BaseFormat::B3_WHIR;
     if std::env::var_os("LAMBDA_VM_WHIR_GROUP").is_some() {
         eprintln!("LAMBDA_VM_WHIR_GROUP is the harness's knob: give the CLI --group instead");
         return ExitCode::FAILURE;
     }
-    let (blowup, order, round0) = match install_block_format_with_base(blowup, leaves, trees, base)
-    {
+    let (blowup, order, round0) = match install_block_format(blowup, leaves, trees) {
         Ok(choices) => choices,
         Err(e) => {
             eprintln!("{e}");
@@ -901,7 +894,7 @@ fn cmd_prove_block_base(
             return ExitCode::FAILURE;
         }
     };
-    let mut cfg = match BlockSettings::from_env() {
+    let mut cfg = match BlockSettings::from_env_for_base() {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("{e}");
@@ -1118,32 +1111,11 @@ fn vm_hwm() -> Option<String> {
         .map(|l| l["VmHWM:".len()..].trim().to_string())
 }
 
-/// `prove-block-base`'s `--trees`: [`round0_choice`] under a base whose
-/// trees have a joint leaf (Poseidon1 and 7-round BLAKE3), so unset is the
-/// format's default there; unset reads `each` under any other base. A named
-/// `one` there passes through, for the install to refuse by name.
-fn base_round0_choice(
-    trees: Option<&str>,
-    leaves: prover::zf_format::LeafOrder,
-    hash: stark::config::CommitmentHash,
-) -> Result<prover::zf_format::Round0Trees, String> {
-    use stark::config::CommitmentHash;
-    match (trees, hash) {
-        (None, CommitmentHash::Poseidon1 | CommitmentHash::Blake3) | (Some(_), _) => {
-            round0_choice(trees, leaves)
-        }
-        (None, _) => Ok(prover::zf_format::Round0Trees::Each),
-    }
-}
-
-/// Install the WHIR base format after declaring base-only. `--trees`
-/// is [`base_round0_choice`]'s; a named `one` under a base with no joint leaf
-/// is refused by the install.
-fn install_block_format_with_base(
+/// Install the standalone block base format.
+fn install_block_format(
     blowup: &str,
     leaves: &str,
     trees: Option<&str>,
-    base: stark::proof::options::BaseFormat,
 ) -> Result<FormatChoices, String> {
     use prover::zf_format::{ENV_WHIR_BLOWUP, ENV_WHIR_LEAVES, ENV_WHIR_TREES, ZfFormat};
     for (knob, flag) in [
@@ -1159,12 +1131,12 @@ fn install_block_format_with_base(
     }
     let blowup = prover::lfm::block_settings::blowup_setting(Some(blowup))?;
     let leaves = prover::lfm::block_settings::leaves_setting(Some(leaves))?;
-    let trees = base_round0_choice(trees, leaves, base.hash)?;
+    let trees = round0_choice(trees, leaves)?;
     let format = ZfFormat {
         whir_blowup: blowup.factor(),
         whir_leaves: leaves,
         whir_trees: trees,
-        base,
+        base: stark::proof::options::BaseFormat::B3_WHIR,
         ..ZfFormat::from_env()?
     };
     format.check_leaves()?;
@@ -1821,21 +1793,22 @@ mod tests {
         }
     }
 
-    /// `prove-block-base` takes `--base p1|b3` (p1 by default) and no other
-    /// word; `prove-block` and `verify-block` take no `--base` at all.
+    /// `prove-block-base` takes `--base b3` and refuses the old base; `prove-block` and `verify-block` take no `--base` at all.
     #[test]
     fn the_base_only_command_takes_its_base_and_the_block_commands_none() {
         let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
         let base = ["cli", "prove-block-base", "guest.elf"];
         assert!(ok(&base));
-        for word in ["p1", "b3"] {
-            assert!(ok(&[&base[..], &["--base", word]].concat()), "{word}");
-        }
+        assert!(ok(&[&base[..], &["--base", "b3"]].concat()));
+        let old = Cli::try_parse_from([&base[..], &["--base", "p1"]].concat())
+            .err()
+            .expect("the removed base is refused");
+        assert!(old.to_string().contains("was removed"));
         for word in ["rpx", "blake3", "keccak", ""] {
             assert!(!ok(&[&base[..], &["--base", word]].concat()), "{word:?}");
         }
         match Cli::try_parse_from(base).map(|c| c.command) {
-            Ok(Commands::ProveBlockBase { base, .. }) => assert_eq!(base, "p1"),
+            Ok(Commands::ProveBlockBase { base, .. }) => assert_eq!(base, "b3"),
             _ => panic!("prove-block-base parses"),
         }
         let prove = ["cli", "prove-block", "guest.elf", "-o", "block.proof"];
@@ -1845,56 +1818,28 @@ mod tests {
         }
     }
 
-    /// `prove-block-base --trees`: unset is the format's default under the
-    /// Poseidon1 base and under BLAKE3 (both have a joint leaf), `each` under
-    /// the natural order and under a base with no joint leaf; a named word is
-    /// taken as given; anything else does not parse.
     #[test]
-    fn the_base_only_command_reads_its_round0_trees_by_base() {
+    fn the_base_only_command_reads_its_round0_trees() {
         use prover::zf_format::{LeafOrder, Round0Trees, ZfFormat};
-        use stark::config::CommitmentHash;
         let base = ["cli", "prove-block-base", "guest.elf"];
         for word in ["each", "one"] {
             assert!(Cli::try_parse_from([&base[..], &["--trees", word]].concat()).is_ok());
         }
         assert!(Cli::try_parse_from([&base[..], &["--trees", "two"]].concat()).is_err());
-        let choice = base_round0_choice;
         assert_eq!(
-            choice(None, LeafOrder::Coset, CommitmentHash::Poseidon1),
+            round0_choice(None, LeafOrder::Coset),
             Ok(ZfFormat::DEFAULT.whir_trees)
         );
         assert_eq!(
-            choice(None, LeafOrder::Coset, CommitmentHash::Blake3),
-            Ok(ZfFormat::DEFAULT.whir_trees)
-        );
-        assert_eq!(ZfFormat::DEFAULT.whir_trees, Round0Trees::One);
-        assert_eq!(
-            choice(None, LeafOrder::Natural, CommitmentHash::Blake3),
+            round0_choice(None, LeafOrder::Natural),
             Ok(Round0Trees::Each)
         );
         assert_eq!(
-            choice(None, LeafOrder::Coset, CommitmentHash::Rpx256),
-            Ok(Round0Trees::Each)
-        );
-        assert_eq!(
-            choice(None, LeafOrder::Natural, CommitmentHash::Poseidon1),
-            Ok(Round0Trees::Each)
-        );
-        assert_eq!(
-            choice(Some("one"), LeafOrder::Coset, CommitmentHash::Blake3),
+            round0_choice(Some("one"), LeafOrder::Coset),
             Ok(Round0Trees::One)
         );
         assert_eq!(
-            choice(Some("each"), LeafOrder::Coset, CommitmentHash::Blake3),
-            Ok(Round0Trees::Each)
-        );
-        assert_eq!(
-            choice(Some("one"), LeafOrder::Coset, CommitmentHash::Rpx256),
-            Ok(Round0Trees::One),
-            "passed through for the install to refuse"
-        );
-        assert_eq!(
-            choice(Some("each"), LeafOrder::Coset, CommitmentHash::Poseidon1),
+            round0_choice(Some("each"), LeafOrder::Coset),
             Ok(Round0Trees::Each)
         );
     }

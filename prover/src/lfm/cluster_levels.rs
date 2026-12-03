@@ -24,8 +24,8 @@ use super::{
     proof::LfmFilled,
     whir_block::{BlockPartition, WhirBlockPlan, block_leaf_arena, finish_program, top_claims},
     wlfm::{
-        StackPlace, WlfmArtifacts, WlfmBuild, WlfmFamily, WlfmPrebuild, WlfmPrep, WlfmProof,
-        WlfmProving, verify_wlfm,
+        StackPlace, WlfmArtifacts, WlfmBuild, WlfmPrebuild, WlfmPrep, WlfmProof, WlfmProving,
+        verify_wlfm,
     },
     wlfm_leg::{
         WlfmChild, cluster_join_leg, emit_wlfm_leg, wlfm_leg_arena, wlfm_leg_builder,
@@ -39,7 +39,6 @@ use crate::{
         cluster::stages::Clock,
         cluster_tcp::{self, Topology},
     },
-    hash_pin::{BlockFamily, ProofFamily},
 };
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
@@ -152,13 +151,6 @@ impl LeafMap {
     }
 }
 
-pub(crate) fn check_cluster_family(family: WlfmFamily) -> Result<(), String> {
-    if family != WlfmFamily::B3 {
-        return Err("range-owned levels support only BLAKE3".into());
-    }
-    Ok(())
-}
-
 fn check_leaf_stop(stop: LevelStop, level_one_groups: usize) -> Result<(), String> {
     if is_last_level(stop, 1, level_one_groups) {
         return Err("a chain with several leaves cannot stop at level 1".into());
@@ -225,20 +217,15 @@ pub(crate) fn cluster_bounds(plan: &WhirBlockPlan) -> Result<ClusterBounds, Stri
 }
 
 /// The range coordinator, workers and verifier share the default BLAKE3 block format.
-pub fn range_block_format(family: WlfmFamily) -> Result<BlockFormat, String> {
-    check_cluster_family(family)?;
+pub fn range_block_format() -> Result<BlockFormat, String> {
     levels::check_default_block_words()?;
-    check_process_format(family, LastLevel::pinned(family))?;
+    check_process_format(LastLevel::pinned())?;
     levels::blake3_block_format()
 }
 
 /// The replica prover and worker use the replica verifier's compatibility format.
-pub fn replica_block_format(family: WlfmFamily) -> Result<BlockFormat, String> {
-    levels::pin_family(
-        BlockFormat::pinned_with(GroupFold::Indexed),
-        family,
-        B3Rounds::Fri,
-    )
+pub fn replica_block_format() -> Result<BlockFormat, String> {
+    levels::pin_family(BlockFormat::pinned_with(GroupFold::Indexed), B3Rounds::Fri)
 }
 
 pub(crate) fn cluster_plan(
@@ -320,7 +307,7 @@ fn join_builder(
         return Err("the join's leaf word count disagrees with the child layout".into());
     }
     let digested = joins_digested_leaves(children)?;
-    let mut b = wlfm_leg_builder(WlfmFamily::B3).with_cap_mux(CapMux::Packed);
+    let mut b = wlfm_leg_builder().with_cap_mux(CapMux::Packed);
     let mut legs = Vec::with_capacity(children.len());
     let mut digests = Vec::new();
     for child in children {
@@ -407,7 +394,6 @@ fn join_level(
     let bound = join_bound(children, bound)?;
     levels::build_level_bound(
         join_program(children, layout)?,
-        WlfmFamily::B3,
         rounds,
         on_host,
         (stop, 2),
@@ -436,11 +422,10 @@ fn build_leaf_program(
 ) -> Result<Level, String> {
     levels::build_level_bound(
         program,
-        WlfmFamily::B3,
         rounds,
         on_host,
         (LevelStop::DEFAULT, 1),
-        LastLevel::pinned(WlfmFamily::B3),
+        LastLevel::pinned(),
         bound,
     )
 }
@@ -558,14 +543,8 @@ impl LeafPrebuild {
         bound: Option<Commitment>,
         clock: Clock,
     ) -> Result<Self, String> {
-        let mut pre = levels::prepare_level_program(
-            &program,
-            WlfmFamily::B3,
-            rounds,
-            (LevelStop::DEFAULT, 1),
-            last,
-            bound,
-        )?;
+        let mut pre =
+            levels::prepare_level_program(&program, rounds, (LevelStop::DEFAULT, 1), last, bound)?;
         hold_prefixes_in_prebuild(&mut pre, prefixes_prebuilt())?;
         clock.mark("leaf-prebuild-done");
         Ok(Self { program, pre })
@@ -717,7 +696,6 @@ fn prepare_admitted<T, B: Send>(
             let validator = validate_beside.then(|| levels::spawn_validation(scope, program));
             let pre = levels::prepare_level_program(
                 program,
-                WlfmFamily::B3,
                 rounds,
                 (LevelStop::DEFAULT, index),
                 last,
@@ -758,7 +736,7 @@ pub(crate) fn prepare_range_leaf(
         (
             level_rounds(plan),
             1,
-            LastLevel::pinned(WlfmFamily::B3),
+            LastLevel::pinned(),
             range_leaf_bound(plan, leaf)?,
         ),
         validate_beside,
@@ -808,7 +786,7 @@ pub(crate) fn prebuild_range_leaf(
         (
             level_rounds(plan),
             1,
-            LastLevel::pinned(WlfmFamily::B3),
+            LastLevel::pinned(),
             range_leaf_bound(plan, leaf)?,
         ),
         validate_beside,
@@ -862,12 +840,7 @@ impl CompiledLeaf {
     ) -> Result<LeafPrebuilt, String> {
         let (pre, ()) = prepare_admitted(
             &self.program,
-            (
-                self.rounds,
-                1,
-                LastLevel::pinned(WlfmFamily::B3),
-                self.bound,
-            ),
+            (self.rounds, 1, LastLevel::pinned(), self.bound),
             validate_beside,
             clock,
             Ok,
@@ -965,7 +938,7 @@ fn fill_range_leaf(
     let (filled, times) = levels::stream_level_over_arenas(
         program,
         levels::arena_pieces_from_marks(marks)?,
-        program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+        program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         &mut pieces,
         Instant::now(),
         stream_opts(),
@@ -1006,7 +979,7 @@ pub(crate) fn prebuild_leaf(
     LeafPrebuild::new(
         program,
         level_rounds(plan),
-        LastLevel::pinned(WlfmFamily::B3),
+        LastLevel::pinned(),
         bound,
         clock,
     )
@@ -1093,7 +1066,7 @@ pub(crate) fn prebuild_weakened_leaf(
     LeafPrebuild::new(
         program,
         level_rounds(plan),
-        LastLevel::pinned(WlfmFamily::B3),
+        LastLevel::pinned(),
         Some(cluster_bounds(plan)?.leaves[leaf]),
         clock,
     )
@@ -1141,7 +1114,6 @@ pub(crate) fn prove_closed_leaf(
     prove_join_program(
         || Ok(wlfm_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail)),
         &[arena],
-        WlfmFamily::B3,
         level_rounds(plan),
         last,
         clock,
@@ -1237,7 +1209,6 @@ pub(crate) fn build_join(
     let bound = join_bound(children, bound)?;
     build_join_program(
         || join_program(children, layout),
-        WlfmFamily::B3,
         rounds,
         last,
         bound,
@@ -1361,7 +1332,7 @@ fn leaf_points(
                     },
                 )
                 .collect();
-            let digest = super::wlfm::digested_columns_digest(a.family, &a.program_id, &entries)?;
+            let digest = super::wlfm::digested_columns_digest(&a.program_id, &entries)?;
             let at = top + DIGEST_PUBLIC_WORDS * k;
             let published: Vec<super::LfmWord> = words[at..at + DIGEST_PUBLIC_WORDS]
                 .iter()
@@ -1819,7 +1790,7 @@ pub(crate) fn build_early_join(
             let (filled, times) = levels::stream_level_over_arenas(
                 &program,
                 arenas,
-                program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+                program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
                 pieces,
                 Instant::now(),
                 stream_opts(),
@@ -1852,18 +1823,16 @@ pub(crate) fn build_early_join(
 fn prove_join_program(
     program: impl FnOnce() -> Result<LfmProgram, String>,
     arenas: &[Vec<super::LfmWord>],
-    family: WlfmFamily,
     rounds: Option<u8>,
     last: LastLevel,
     clock: Clock,
 ) -> Result<WlfmProof, String> {
-    let level = build_join_program(program, family, rounds, last, None, clock)?;
+    let level = build_join_program(program, rounds, last, None, clock)?;
     prove_level_staged(&level, arenas, clock, "join")
 }
 
 fn build_join_program(
     program: impl FnOnce() -> Result<LfmProgram, String>,
-    family: WlfmFamily,
     rounds: Option<u8>,
     last: LastLevel,
     bound: Option<Commitment>,
@@ -1873,15 +1842,8 @@ fn build_join_program(
     let program = program()?;
     clock.mark("join-compile-end");
     clock.mark("join-build-start");
-    let level = levels::build_level_bound(
-        program,
-        family,
-        rounds,
-        false,
-        (LevelStop::DEFAULT, 2),
-        last,
-        bound,
-    )?;
+    let level =
+        levels::build_level_bound(program, rounds, false, (LevelStop::DEFAULT, 2), last, bound)?;
     clock.mark("join-build-end");
     Ok(level)
 }
@@ -1890,15 +1852,13 @@ fn build_join_program(
 pub fn verify_cluster_block_levels_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
-    family: WlfmFamily,
     file: &[u8],
 ) -> Result<(), String> {
     verify_cluster_block_levels_file_at(
         elf,
         statement,
-        family,
         LevelStop::DEFAULT,
-        LastLevel::pinned(family),
+        LastLevel::pinned(),
         file,
     )
 }
@@ -1911,12 +1871,11 @@ pub fn verify_cluster_block_levels_file(
 pub fn verify_cluster_block_levels_file_at(
     elf: &[u8],
     statement: BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last: LastLevel,
     file: &[u8],
 ) -> Result<(), String> {
-    check_cluster_file(elf, statement, family, stop, last, file, FileCheck::Public).map(|_| ())
+    check_cluster_file(elf, statement, stop, last, file, FileCheck::Public).map(|_| ())
 }
 
 enum FileCheck<'a> {
@@ -1942,7 +1901,6 @@ enum FileCheck<'a> {
 fn check_cluster_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
-    family: WlfmFamily,
     stop: LevelStop,
     last: LastLevel,
     file: &[u8],
@@ -1961,21 +1919,21 @@ fn check_cluster_file(
             (expected, on_host)
         }
     };
-    let format = range_block_format(family)?;
+    let format = range_block_format()?;
     if stop != LevelStop::DEFAULT {
         return Err(format!(
             "a range file takes only the default chain stop ({:?}); refused {stop:?}",
             LevelStop::DEFAULT
         ));
     }
-    if last != LastLevel::pinned(family) {
+    if last != LastLevel::pinned() {
         return Err("a range file requires the pinned last-level format".into());
     }
     let proof = decode_body(wire, body)?;
     let start = Instant::now();
     let Some(map) = map else {
-        let plan = levels::verifier_level_plan(elf, &format, statement, family, CapMux::Packed)?;
-        let levels = levels::derive_levels_last(&plan, family, stop, last, on_host)?;
+        let plan = levels::verifier_level_plan(elf, &format, statement, CapMux::Packed)?;
+        let levels = levels::derive_levels_last(&plan, stop, last, on_host)?;
         let top = levels.last().expect("a level");
         let derivation = start.elapsed();
         levels::verify_derived_level(&plan, last, &proof, &top.build.artifacts)?;
@@ -2162,7 +2120,7 @@ pub struct UncheckedClusterFile<'elf> {
 }
 
 enum ShipmentCheck {
-    Replica(WlfmFamily),
+    Replica,
     Range(Option<LeafMap>),
 }
 
@@ -2178,16 +2136,10 @@ impl<'elf> UncheckedClusterFile<'elf> {
         clock.mark("file-encode-start");
         let wire = last_wire()?;
         let file = match &check {
-            ShipmentCheck::Replica(family) => {
-                last_level_file(proof, LastLevel::pinned(*family), wire)?
+            ShipmentCheck::Replica => last_level_file(proof, LastLevel::pinned(), wire)?,
+            ShipmentCheck::Range(map) => {
+                encode_file(proof, LastLevel::pinned(), wire, map.as_ref(), points)?
             }
-            ShipmentCheck::Range(map) => encode_file(
-                proof,
-                LastLevel::pinned(WlfmFamily::B3),
-                wire,
-                map.as_ref(),
-                points,
-            )?,
         };
         clock.mark("inner-encode-done");
         Ok(Self {
@@ -2231,8 +2183,8 @@ pub fn check_shipment(
         join_level: _,
     } = shipment;
     match check {
-        ShipmentCheck::Replica(family) => {
-            levels::verify_block_levels_file(elf, statement.view(), family, &file)?;
+        ShipmentCheck::Replica => {
+            levels::verify_block_levels_file(elf, statement.view(), &file)?;
         }
         ShipmentCheck::Range(map) => {
             check_shipment_file(elf, statement.view(), map.as_ref(), &file)?;
@@ -2283,7 +2235,6 @@ fn check_shipment_file(
     map: Option<&LeafMap>,
     file: &[u8],
 ) -> Result<(), String> {
-    let family = WlfmFamily::B3;
     let check = |on_host: bool| -> Result<(), String> {
         #[cfg(test)]
         if !on_host && CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get) {
@@ -2293,9 +2244,8 @@ fn check_shipment_file(
         let derivation = check_cluster_file(
             elf,
             statement,
-            family,
             LevelStop::DEFAULT,
-            LastLevel::pinned(family),
+            LastLevel::pinned(),
             file,
             FileCheck::Shipment { map, on_host },
         )?;
@@ -2348,11 +2298,10 @@ pub fn prove_cluster_block_levels(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     topology: &Topology,
 ) -> Result<VerifiedClusterFile, String> {
     check_before_return(prove_cluster_block_levels_unchecked(
-        elf, input, options, family, topology,
+        elf, input, options, topology,
     )?)
 }
 
@@ -2361,10 +2310,9 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     topology: &Topology,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let format = range_block_format(family)?;
+    let format = range_block_format()?;
     // The shared test binary also exercises the Poseidon process defaults.
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
@@ -2374,7 +2322,7 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
     // range, from the decision on, on the attempt's clock.
     let alone = |clock: Clock| {
         clock.mark("alone-prove-start");
-        prove_one_range(elf, input, &opts, &format, options, family, clock)
+        prove_one_range(elf, input, &opts, &format, options, clock)
     };
     let ((statement, map, proof, points, join_level), clock) = match cluster_tcp::prove_range_levels(
         topology, elf, input, &opts, &format, options, alone,
@@ -2389,7 +2337,7 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
             );
             #[cfg(test)]
             FALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error.clone()));
-            return prove_range_levels_reference_unchecked(elf, input, options, family, &cuts);
+            return prove_range_levels_reference_unchecked(elf, input, options, &cuts);
         }
         Err(error) => return Err(error),
     };
@@ -2411,10 +2359,9 @@ pub fn prove_replica_levels_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     topology: Option<&Topology>,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
-    let format = replica_block_format(family)?;
+    let format = replica_block_format()?;
     let opts = super::proof::block_base_options_under(&format.zf);
     let prove = || {
         levels::prove_block_levels(
@@ -2423,7 +2370,6 @@ pub fn prove_replica_levels_unchecked<'elf>(
             &opts,
             &format,
             options,
-            family,
             LevelStop::DEFAULT,
             true,
             true,
@@ -2441,7 +2387,7 @@ pub fn prove_replica_levels_unchecked<'elf>(
         elf,
         run.base_proof.statement().to_owned(),
         last,
-        ShipmentCheck::Replica(family),
+        ShipmentCheck::Replica,
         &[],
         Clock::default(),
     )
@@ -2454,11 +2400,10 @@ pub fn prove_range_levels_reference(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     cuts: &[usize],
 ) -> Result<VerifiedClusterFile, String> {
     check_before_return(prove_range_levels_reference_unchecked(
-        elf, input, options, family, cuts,
+        elf, input, options, cuts,
     )?)
 }
 
@@ -2470,7 +2415,6 @@ fn prove_one_range<'elf>(
     opts: &ProofOptions,
     format: &BlockFormat,
     options: &BlockOptions,
-    family: WlfmFamily,
     clock: Clock,
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     let run = levels::prove_block_levels_with(
@@ -2479,7 +2423,6 @@ fn prove_one_range<'elf>(
         opts,
         format,
         options,
-        family,
         LevelStop::DEFAULT,
         true,
         true,
@@ -2502,25 +2445,16 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     cuts: &[usize],
 ) -> Result<UncheckedClusterFile<'elf>, String> {
     crate::base_only::refuse_recursion()?;
-    let format = range_block_format(family)?;
+    let format = range_block_format()?;
     // The shared test binary also exercises the Poseidon process defaults.
     #[cfg(not(test))]
     crate::zf_format::ZfFormat::install(format.zf)?;
     let opts = super::proof::block_base_options_under(&format.zf);
     if cuts.is_empty() {
-        return prove_one_range(
-            elf,
-            input,
-            &opts,
-            &format,
-            options,
-            family,
-            Clock::default(),
-        );
+        return prove_one_range(elf, input, &opts, &format, options, Clock::default());
     }
     let clock = Clock::reference();
     let (base, prepared, (map, owners)) =
@@ -2557,7 +2491,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
             &plan.child_layout(),
             level_rounds(&plan),
             leaves,
-            LastLevel::pinned(family),
+            LastLevel::pinned(),
             Some(bounds.join),
             clock,
             &mut None,
@@ -2566,7 +2500,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
         let arena = block_leaf_arena(&plan, &base, 0)?;
         clock.mark("leaf-arena-done");
         (
-            prove_single_staged(&plan, &arena, LastLevel::pinned(family), clock)?,
+            prove_single_staged(&plan, &arena, LastLevel::pinned(), clock)?,
             Vec::new(),
         )
     };
@@ -2582,8 +2516,8 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
 
 #[cfg(all(test, feature = "cuda"))]
 fn assert_card_artifacts_match_host(elf: &[u8], statement: BlockStatement<'_>, map: &LeafMap) {
-    let format = range_block_format(WlfmFamily::B3).unwrap();
-    let last = LastLevel::pinned(WlfmFamily::B3);
+    let format = range_block_format().unwrap();
+    let last = LastLevel::pinned();
     let opts = crate::lfm::proof::block_base_options_under(&format.zf);
     let derive = |on_host| {
         let (plan, leaves, join) = derive_join(

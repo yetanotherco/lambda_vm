@@ -151,7 +151,6 @@ fn the_leg_refuses_a_child_only_the_host_can_check() {
             fold: None,
             grind: None,
             first_fold: None,
-            family: crate::lfm::wlfm::WlfmFamily::P1,
         },
         super::wlfm_tests::folds_levers(WlfmPrep::Stacked),
     ] {
@@ -169,10 +168,10 @@ fn the_leg_refuses_a_child_only_the_host_can_check() {
 #[test]
 fn the_leg_proved_at_blowup_64_with_evaluated_instructions_verifies() {
     use super::wlfm::{build_wlfm_under, prove_wlfm, verify_wlfm};
-    use crate::hash_pin::{BlockFamily, ProofFamily};
+
     let _small = test_format::set(Some(4));
     let (_, proof, leg, arena) = honest_child(WlfmRate::Sixteen);
-    let hasher = leg.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let c2 = build_wlfm_under(
         &leg,
         hasher,

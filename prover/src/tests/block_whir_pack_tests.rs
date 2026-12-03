@@ -14,7 +14,7 @@ use crate::block_whir::{
 };
 use crate::lfm::block_settings::pack_setting;
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use math::field::element::FieldElement;
 use multilinear::whir_chain::{ArgueFormat, GkrPack};
 use stark::proof::options::{BaseFormat, ProofOptions};
@@ -30,7 +30,7 @@ const PACKED: ArgueFormat = ArgueFormat::Batched {
 fn format(argue: ArgueFormat) -> BlockFormat {
     BlockFormat {
         argue,
-        ..many_groups(BaseFormat::P1_WHIR)
+        ..many_groups(BaseFormat::B3_WHIR)
     }
 }
 

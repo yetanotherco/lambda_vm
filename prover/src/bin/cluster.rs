@@ -56,17 +56,16 @@ use lambda_vm_prover::{
             range_block_format, replica_block_format, verify_cluster_block_levels_file,
         },
         proof::block_base_options_under,
-        wlfm::WlfmFamily,
     },
     zf_format::ZfFormat,
 };
 
 type RunError = Box<dyn std::error::Error>;
 
-const USAGE: &str = "usage: cluster [--family poseidon|blake3] worker TOPOLOGY ID [--attempts N] | \
-                     cluster [--family poseidon|blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] | \
-                     cluster --family blake3 reference WINDOWS|- ELF INPUT|- OUTPUT | \
-                     cluster verify ELF STATEMENT|- FILE";
+const USAGE: &str = "usage: cluster [--family blake3] worker TOPOLOGY ID [--attempts N] | \
+                     cluster [--family blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] | \
+                     cluster [--family blake3] reference WINDOWS|- ELF INPUT|- OUTPUT | \
+                     cluster [--family blake3] verify ELF STATEMENT|- FILE";
 
 // The CLI's allocator posture (`bin/cli/src/main.rs`): jemalloc, never
 // purging, and on Linux transparent huge pages
@@ -240,25 +239,23 @@ fn repetitions(args: &[OsString], flag: &str) -> Result<NonZeroUsize, RunError> 
 /// it: the production block options read the process format
 /// (`BlockOptions::production`'s tree drop), so a range command installs it
 /// first, as the default block prover does.
-fn install_range_format(family: WlfmFamily) -> Result<BlockFormat, RunError> {
-    let format = range_block_format(family)?;
+fn install_range_format() -> Result<BlockFormat, RunError> {
+    let format = range_block_format()?;
     ZfFormat::install(format.zf)?;
     Ok(format)
 }
 
 fn run(args: &[OsString]) -> Result<(), RunError> {
-    let (named, command) = match args {
-        [flag, family, command @ ..] if flag == "--family" => {
-            let family = match family.to_str() {
-                Some("poseidon" | "p1") => WlfmFamily::P1,
-                Some("blake3" | "b3") => WlfmFamily::B3,
-                _ => return Err("--family must be poseidon or blake3".into()),
-            };
-            (Some(family), command)
-        }
-        _ => (None, args),
+    let command = match args {
+        [flag, family, command @ ..] if flag == "--family" => match family.to_str() {
+            Some("blake3" | "b3") => command,
+            Some("poseidon" | "p1") => {
+                return Err("the Poseidon1 cluster family was removed".into());
+            }
+            _ => return Err("--family supports blake3".into()),
+        },
+        _ => args,
     };
-    let family = named.unwrap_or(WlfmFamily::P1);
     match command {
         [mode, topology, id, rest @ ..] if mode == "worker" => {
             let attempts = repetitions(rest, "--attempts")?;
@@ -277,9 +274,9 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
                     .into());
             }
             let format = if topology.range_cuts().is_some() {
-                install_range_format(family)?
+                install_range_format()?
             } else {
-                replica_block_format(family)?
+                replica_block_format()?
             };
             let opts = block_base_options_under(&format.zf);
             serve_attempts(&topology, id, &opts, &format, attempts)?;
@@ -288,7 +285,7 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             let runs = repetitions(rest, "--runs")?;
             let topology = Topology::read(Path::new(topology))?;
             if topology.range_cuts().is_some() {
-                install_range_format(family)?;
+                install_range_format()?;
             }
             let options = BlockOptions::production();
             let elf = fs::read(elf)?;
@@ -297,15 +294,7 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             } else {
                 fs::read(input)?
             };
-            prove_runs(
-                &topology,
-                &elf,
-                &input,
-                &options,
-                family,
-                runs,
-                Path::new(output),
-            )?;
+            prove_runs(&topology, &elf, &input, &options, runs, Path::new(output))?;
         }
         [mode, cuts, elf, input, output] if mode == "reference" => {
             let cuts = cuts.to_str().ok_or("window boundaries must be text")?;
@@ -316,20 +305,15 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
                     .map(str::parse)
                     .collect::<Result<Vec<usize>, _>>()?
             };
-            install_range_format(family)?;
+            install_range_format()?;
             let elf = fs::read(elf)?;
             let input = if input == OsStr::new("-") {
                 Vec::new()
             } else {
                 fs::read(input)?
             };
-            let verified = prove_range_levels_reference(
-                &elf,
-                &input,
-                &BlockOptions::production(),
-                family,
-                &cuts,
-            )?;
+            let verified =
+                prove_range_levels_reference(&elf, &input, &BlockOptions::production(), &cuts)?;
             let clock = verified.stage_clock();
             let file = rkyv::to_bytes::<rkyv::rancor::Error>(&verified.into_parts())?;
             clock.mark("outer-encode-done");
@@ -337,11 +321,8 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             clock.mark("PUBLISHED");
         }
         [mode, elf, statement, file] if mode == "verify" => {
-            if named == Some(WlfmFamily::P1) {
-                return Err("cluster verify reads range files, which are BLAKE3 only".into());
-            }
             // As every range command: the range format is the process's.
-            install_range_format(WlfmFamily::B3)?;
+            install_range_format()?;
             let statement = verify_published(&fs::read(elf)?, statement, Path::new(file))?;
             println!(
                 "CLUSTER VERIFY ACCEPTED public_output={}",
@@ -388,7 +369,7 @@ fn verify_published(
         }
         expected
     };
-    verify_cluster_block_levels_file(elf, statement.view(), WlfmFamily::B3, &proof)?;
+    verify_cluster_block_levels_file(elf, statement.view(), &proof)?;
     Ok(statement)
 }
 
@@ -404,7 +385,6 @@ fn prove_runs(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
-    family: WlfmFamily,
     runs: NonZeroUsize,
     output: &Path,
 ) -> Result<(), RunError> {
@@ -415,9 +395,9 @@ fn prove_runs(
         let fallbacks = local_fallbacks();
         let alone = alone_runs();
         let mut shipment = if cuts.is_some() {
-            prove_cluster_block_levels_unchecked(elf, input, options, family, topology)?
+            prove_cluster_block_levels_unchecked(elf, input, options, topology)?
         } else {
-            prove_replica_levels_unchecked(elf, input, options, family, Some(topology))?
+            prove_replica_levels_unchecked(elf, input, options, Some(topology))?
         };
         let clock = shipment.stage_clock();
         let file = rkyv::to_bytes::<rkyv::rancor::Error>(shipment.contents())?;
@@ -450,10 +430,10 @@ fn prove_runs(
                 eprintln!("CLUSTER FILE CHECK {number} REFUSED {check_wall:.6} {reason}");
                 replace_refused(number, output, &marker, &reason, || {
                     let local = match cuts {
-                        Some(cuts) => prove_range_levels_reference_unchecked(
-                            elf, input, options, family, cuts,
-                        ),
-                        None => prove_replica_levels_unchecked(elf, input, options, family, None),
+                        Some(cuts) => {
+                            prove_range_levels_reference_unchecked(elf, input, options, cuts)
+                        }
+                        None => prove_replica_levels_unchecked(elf, input, options, None),
                     }?;
                     let checked = check_replacement(number, output, local)?;
                     rkyv::to_bytes::<rkyv::rancor::Error>(&checked.into_parts())
@@ -849,14 +829,14 @@ mod tests {
             let args: Vec<_> = args.iter().map(OsString::from).collect();
             assert_eq!(run(&args).unwrap_err().to_string(), USAGE);
         }
-        // `verify` reads BLAKE3 range files; the Poseidon family is refused
-        // before any file is read.
+        // The Poseidon family is refused by name before any file is read.
         let args: Vec<_> = ["--family", "poseidon", "verify", "elf", "-", "file"]
             .iter()
             .map(OsString::from)
             .collect();
-        assert!(
-            run(&args).unwrap_err().to_string().contains("BLAKE3 only"),
+        assert_eq!(
+            run(&args).unwrap_err().to_string(),
+            "the Poseidon1 cluster family was removed",
             "the Poseidon family"
         );
     }
@@ -959,7 +939,7 @@ mod tests {
             }
             // As the runner: the range format installed before the production
             // options read the process format (the replica format's is the same).
-            install_range_format(WlfmFamily::B3).unwrap();
+            install_range_format().unwrap();
             let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
             let mut options = BlockOptions::production();
             if lambda_vm_prover::security_posture::TEST_POSTURE {
@@ -969,7 +949,6 @@ mod tests {
                 options.window_log2 = Some(2);
                 options.max_rows.cpu = 8;
             }
-            let family = WlfmFamily::B3;
             // The clock test compares its two checked runs. The CUDA tier
             // also compares with an independently generated reference in the
             // topology's proof format.
@@ -979,12 +958,11 @@ mod tests {
             let expected = (!lambda_vm_prover::security_posture::TEST_POSTURE).then(|| {
                 let reference = if cuts.is_empty() {
                     check_shipment(
-                        prove_replica_levels_unchecked(&elf, &[], &options, family, None).unwrap(),
+                        prove_replica_levels_unchecked(&elf, &[], &options, None).unwrap(),
                     )
                     .unwrap()
                 } else {
-                    prove_range_levels_reference(&elf, &[], &options, family, reference_cuts)
-                        .unwrap()
+                    prove_range_levels_reference(&elf, &[], &options, reference_cuts).unwrap()
                 };
                 rkyv::to_bytes::<rkyv::rancor::Error>(&reference.into_parts()).unwrap()
             });
@@ -1053,7 +1031,7 @@ mod tests {
                     probe.refuse_replacement = Some(number);
                 }
             });
-            let result = prove_runs(&topology, &elf, &[], &options, family, runs, &output);
+            let result = prove_runs(&topology, &elf, &[], &options, runs, &output);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();
@@ -1134,10 +1112,9 @@ mod tests {
                 >(&aligned)
                 .unwrap();
                 if cuts.is_empty() {
-                    verify_block_levels_file(&elf, statement.view(), family, &file).unwrap();
+                    verify_block_levels_file(&elf, statement.view(), &file).unwrap();
                 } else {
-                    verify_cluster_block_levels_file(&elf, statement.view(), family, &file)
-                        .unwrap();
+                    verify_cluster_block_levels_file(&elf, statement.view(), &file).unwrap();
                 }
             }
             fs::remove_dir_all(dir).unwrap();
@@ -1191,7 +1168,7 @@ mod tests {
         #[test]
         #[ignore = "one range proof and one replica proof of the test program"]
         fn verify_accepts_a_published_range_file_and_refuses_each_flipped_part() {
-            install_range_format(WlfmFamily::B3).unwrap();
+            install_range_format().unwrap();
             let dir = scratch("verify");
             let elf = lambda_vm_prover::test_utils::asm_elf_bytes("test_commit_split");
             let elf_path = dir.join("elf");
@@ -1203,7 +1180,7 @@ mod tests {
             let replica_options = options.clone();
             options.window_log2 = Some(2);
             options.max_rows.cpu = 8;
-            let range = prove_range_levels_reference(&elf, &[], &options, WlfmFamily::B3, &[2])
+            let range = prove_range_levels_reference(&elf, &[], &options, &[2])
                 .unwrap()
                 .into_parts();
             let published = rkyv::to_bytes::<rkyv::rancor::Error>(&range)
@@ -1246,8 +1223,7 @@ mod tests {
                 println!("VERIFY REFUSED flipped {part}: {error}");
             }
             let replica =
-                prove_replica_levels_unchecked(&elf, &[], &replica_options, WlfmFamily::B3, None)
-                    .unwrap();
+                prove_replica_levels_unchecked(&elf, &[], &replica_options, None).unwrap();
             let default = rkyv::to_bytes::<rkyv::rancor::Error>(replica.contents()).unwrap();
             let error = verify(Path::new("-"), &default).expect_err("a default file");
             assert!(

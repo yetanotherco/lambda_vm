@@ -14,9 +14,9 @@
 //! `levels_tests`.
 
 use super::wlfm::{
-    StackPlace, WlfmBuild, WlfmFamily, WlfmLevers, WlfmProof, WlfmProving, WlfmRate,
-    build_wlfm_placed, execute_and_fill_unmerged, prove_wlfm_traces_as,
-    set_levels_split_on_host_for_test, take_wlfm_stamps, test_format, verify_wlfm,
+    StackPlace, WlfmBuild, WlfmLevers, WlfmProof, WlfmProving, WlfmRate, build_wlfm_placed,
+    execute_and_fill_unmerged, prove_wlfm_traces_as, set_levels_split_on_host_for_test,
+    take_wlfm_stamps, test_format, verify_wlfm,
 };
 use crate::lfm::HasherKind;
 
@@ -46,7 +46,7 @@ fn proved(split_on_host: bool) -> (WlfmBuild, WlfmProof, Vec<(u8, usize)>) {
         &level,
         hasher,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
+        WlfmLevers::DEFAULT,
         StackPlace::CardRetired,
     )
     .expect("the W-LFM build");
@@ -236,14 +236,8 @@ fn prove_split_on_host(
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    let built = build_wlfm_placed(
-        &level,
-        hasher,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-        place,
-    )
-    .expect("the W-LFM build");
+    let built = build_wlfm_placed(&level, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
+        .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _restore = Restore;
@@ -315,7 +309,7 @@ fn a_level_with_its_stacks_held_stays_on_card_0_under_the_split() {
         &level,
         hasher,
         WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
+        WlfmLevers::DEFAULT,
         StackPlace::Card,
     )
     .expect("the W-LFM build");
@@ -367,13 +361,8 @@ fn held_by_card(
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    let pre = super::wlfm::prepare_wlfm(
-        &level,
-        hasher,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-    )
-    .expect("the W-LFM host part");
+    let pre = super::wlfm::prepare_wlfm(&level, hasher, WlfmRate::Two, WlfmLevers::DEFAULT)
+        .expect("the W-LFM host part");
     let cards = assign.map(|f| f(&pre.group_prices()));
     let built = pre
         .commit_on(StackPlace::Card, cards.clone())
@@ -545,7 +534,7 @@ fn assert_cuda_stack_fault_fallback(
             WlfmRate::Two,
             WlfmLevers {
                 first_fold: Some(4),
-                ..WlfmLevers::with_family(WlfmFamily::B3)
+                ..WlfmLevers::DEFAULT
             },
         )
         .expect("the level prepares")
@@ -649,14 +638,8 @@ fn proved_on_lanes(
     // The probe at a stack of 2^21: two groups at one polynomial a group
     // under the format's cut (`levels_probe::PROBE_STACK_LOG`).
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
-    let built = build_wlfm_placed(
-        &level,
-        hasher,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-        place,
-    )
-    .expect("the W-LFM build");
+    let built = build_wlfm_placed(&level, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
+        .expect("the W-LFM build");
     super::levels_probe::assert_probe_groups(&built.artifacts.sizes);
     let filled = execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
     let _off = LanesOff;
@@ -802,14 +785,8 @@ fn indexed_level_prepared_stacks_follow_their_groups() {
     assert!(matches!(topology.len(), 2 | 4));
     let declines = multilinear::gpu::cross_card_declines();
     let prove = |place| {
-        let build = build_wlfm_placed(
-            &program,
-            hasher,
-            WlfmRate::Two,
-            WlfmLevers::with_family(WlfmFamily::B3),
-            place,
-        )
-        .expect("level stacks build");
+        let build = build_wlfm_placed(&program, hasher, WlfmRate::Two, WlfmLevers::DEFAULT, place)
+            .expect("level stacks build");
         assert!(
             build.artifacts.sizes.len() >= topology.len(),
             "the fixture needs a group for each backend"
@@ -875,7 +852,7 @@ fn prepared_retirement_error_quarantines_its_backend_and_allows_a_fresh_prove() 
             &program,
             hasher,
             WlfmRate::Two,
-            WlfmLevers::with_family(WlfmFamily::B3),
+            WlfmLevers::DEFAULT,
             StackPlace::CardRetired,
         )
     };

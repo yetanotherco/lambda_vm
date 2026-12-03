@@ -1,4 +1,3 @@
-use crypto::fiat_shamir::p1_transcript::P1TranscriptHash;
 use crypto::fiat_shamir::transcript_hash::{
     Blake3TranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
@@ -459,70 +458,6 @@ const _: fn() = || {
     );
 };
 
-/// ZisK's Poseidon1 (Goldilocks, width 16, rate 12) as a STARK commitment
-/// configuration: the tagged leaf hash and 4-ary trees padded with zero
-/// digests (`crypto::merkle_tree::backends::p1`), ZisK's transcript sponge and
-/// its width-8 grinding (`crypto::fiat_shamir::p1_transcript`), every tree
-/// capped at 4-ary height `CAP` (`0`: uncapped).
-///
-/// The cap is part of the configuration's type, so a prover and a verifier
-/// that name the same configuration agree on it by construction, and no
-/// format field, environment variable or proof byte can move it. Callers name
-/// one instance (the prover crate's `lfm::p1_commit::P1StarkHash`); the others
-/// exist for the cap census and the tests that bind each height.
-///
-/// The transcript object is still the caller's: prove and verify with
-/// `crypto::fiat_shamir::p1_transcript::P1Transcript`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct P1StarkHashCapped<const CAP: u8>;
-
-impl<const CAP: u8> StarkHash for P1StarkHashCapped<CAP> {
-    type Batched<F>
-        = P1BatchBackend<F>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    type Pair<F>
-        = P1PairBackend<F>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    type Transcript = P1TranscriptHash;
-
-    const COMMITMENT_HASH: CommitmentHash = CommitmentHash::Poseidon1;
-
-    const ARITY: usize = 4;
-
-    const ARITY4_CAP: CapPolicy = CapPolicy::Fixed(CAP);
-}
-
-/// The Poseidon1 configuration's arity is its backends', at both fields the
-/// prover commits over, and its members name its own hash as their device key.
-const _: () = {
-    type P1 = P1StarkHashCapped<0>;
-    assert!(<P1BatchBackend<GoldilocksField> as IsMerkleTreeBackend>::ARITY == P1::ARITY);
-    assert!(<P1PairBackend<GoldilocksField> as IsMerkleTreeBackend>::ARITY == P1::ARITY);
-    assert!(
-        <P1BatchBackend<math::field::extensions_goldilocks::Degree3GoldilocksExtensionField> as IsMerkleTreeBackend>::ARITY
-            == P1::ARITY
-    );
-    assert!(
-        <P1PairBackend<math::field::extensions_goldilocks::Degree3GoldilocksExtensionField> as IsMerkleTreeBackend>::ARITY
-            == P1::ARITY
-    );
-    assert!(
-        <<P1 as StarkHash>::Batched<GoldilocksField> as DeviceTreeBackend>::COMMITMENT_HASH as u8
-            == CommitmentHash::Poseidon1 as u8
-    );
-    assert!(
-        <<P1 as StarkHash>::Pair<GoldilocksField> as DeviceTreeBackend>::COMMITMENT_HASH as u8
-            == CommitmentHash::Poseidon1 as u8
-    );
-    assert!(matches!(P1::COMMITMENT_HASH, CommitmentHash::Poseidon1));
-};
-
 /// The device marker's tie-in: each configuration's members carry the
 /// constant that names the configuration's own hash, which is what makes the
 /// [`DeviceTreeBackend`] impls above true statements rather than decoration —
@@ -606,12 +541,6 @@ const _: fn() = || {
         core::marker::PhantomData::<(
             KeccakTranscriptHash,
             <KeccakStarkHash as StarkHash>::Transcript,
-        )>,
-    );
-    assert_same::<P1TranscriptHash>(
-        core::marker::PhantomData::<(
-            P1TranscriptHash,
-            <P1StarkHashCapped<0> as StarkHash>::Transcript,
         )>,
     );
 };

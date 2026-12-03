@@ -154,17 +154,11 @@ fn a_tampered_mux_output_is_refused() {
 /// slots' muxes) is one, and the leg still executes over the child's proof.
 #[test]
 fn the_blake3_w_leg_takes_its_muxes_as_mux_rows() {
-    use super::wlfm::{WlfmFamily, WlfmLevers, build_wlfm_under};
+    use super::wlfm::{WlfmLevers, build_wlfm_under};
     let _fast = test_format::set(Some(2));
     let program = lean();
-    let child_build = build_wlfm_under(
-        &program,
-        HASHER,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-        true,
-    )
-    .expect("the child builds");
+    let child_build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+        .expect("the child builds");
     let proof = prove_wlfm(&program, &child_build, &[]).expect("the child proves");
     let child = super::wlfm_leg::WlfmChild {
         artifacts: child_build.artifacts.clone(),
@@ -204,18 +198,12 @@ fn the_blake3_w_leg_takes_its_muxes_as_mux_rows() {
 /// the leg's closure assert left out, the digest moves.
 #[test]
 fn the_blake3_w_leg_program_is_pinned() {
-    use super::wlfm::{WlfmFamily, WlfmLevers, build_wlfm_under};
+    use super::wlfm::{WlfmLevers, build_wlfm_under};
     const DIGEST: &str = "f99ac481d3a7ecb9a5d68e3be60532cf2d56230bc5677476a18079a3bcac9bc7";
     let _fast = test_format::set(Some(2));
     let program = lean();
-    let child_build = build_wlfm_under(
-        &program,
-        HASHER,
-        WlfmRate::Two,
-        WlfmLevers::with_family(WlfmFamily::B3),
-        true,
-    )
-    .expect("the child builds");
+    let child_build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)
+        .expect("the child builds");
     let proof = prove_wlfm(&program, &child_build, &[]).expect("the child proves");
     let child = super::wlfm_leg::WlfmChild {
         artifacts: child_build.artifacts.clone(),

@@ -28,11 +28,11 @@ use crate::block_whir::{
     self, AnyBlockWhirProof, BlockFormat, BlockWhirProof, Deviations, LocalArgues, LocalBytesFault,
     LocalPart,
 };
-use crate::hash_pin::{BlockFamily, ProofFamily};
+
 use crate::tables::keccak_rnd::KeccakRndForm;
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use multilinear::whir_chain::ArgueFormat;
 use stark::multilinear_table::batched::{LocalBinding, ProverFaults};
 use stark::proof::options::{BaseFormat, ProofOptions};
@@ -72,12 +72,8 @@ fn elf() -> Vec<u8> {
 }
 
 /// Under `format`'s base, with the base-only permit a BLAKE3 base needs.
-fn permitted<R>(format: &BlockFormat, f: impl FnOnce() -> R) -> R {
-    if format.zf.base == BaseFormat::B3_WHIR {
-        crate::base_only::with_permit(f)
-    } else {
-        f()
-    }
+fn permitted<R>(_format: &BlockFormat, f: impl FnOnce() -> R) -> R {
+    f()
 }
 
 /// The block proved under local lookups with `deviations`.
@@ -100,24 +96,19 @@ fn prove_local(
 
 /// The honest block under `format`, proved once a format.
 fn honest(format: &BlockFormat) -> BlockWhirProof<LocalArgues> {
-    static B3: std::sync::OnceLock<BlockWhirProof<LocalArgues>> = std::sync::OnceLock::new();
-    static P1: std::sync::OnceLock<BlockWhirProof<LocalArgues>> = std::sync::OnceLock::new();
-    let cell = if format.zf.base == BaseFormat::B3_WHIR {
-        &B3
-    } else {
-        &P1
-    };
-    cell.get_or_init(|| {
-        let t = std::time::Instant::now();
-        let proof = prove_local(format, &Deviations::default()).expect("the local base proves");
-        eprintln!(
-            "LOCAL REC BASE {:?}: proved in {:.1}s",
-            format.zf.base.hash,
-            t.elapsed().as_secs_f64()
-        );
-        proof
-    })
-    .clone()
+    static PROOF: std::sync::OnceLock<BlockWhirProof<LocalArgues>> = std::sync::OnceLock::new();
+    PROOF
+        .get_or_init(|| {
+            let t = std::time::Instant::now();
+            let proof = prove_local(format, &Deviations::default()).expect("the local base proves");
+            eprintln!(
+                "LOCAL REC BASE {:?}: proved in {:.1}s",
+                format.zf.base.hash,
+                t.elapsed().as_secs_f64()
+            );
+            proof
+        })
+        .clone()
 }
 
 /// The host verifier's reading of `proof` under `format`: `Ok` it accepts,
@@ -140,24 +131,12 @@ fn host<L: LocalPart>(proof: &BlockWhirProof<L>, format: &BlockFormat) -> Result
     }
 }
 
-/// The recursion's plan over `statement` under `format`: one leaf (the
-/// closed program's) under BLAKE3, one group a leaf under Poseidon1 (the
-/// rule's heights hold a small format's KECCAK_W group in no leaf).
+/// Derive the single-leaf plan for the BLAKE3 block.
 fn plan_under(
     format: &BlockFormat,
     statement: block_whir::BlockStatement<'_>,
 ) -> Result<WhirBlockPlan, String> {
-    if format.zf.base == BaseFormat::B3_WHIR {
-        WhirBlockPlan::derive_blake3(&elf(), &opts(), format, statement, 1, None)
-    } else {
-        WhirBlockPlan::derive(
-            &elf(),
-            &opts(),
-            format,
-            statement,
-            Some(statement.groups.len()),
-        )
-    }
+    WhirBlockPlan::derive_blake3(&elf(), &opts(), format, statement, 1, None)
 }
 
 /// The groups that argue local lookups: those carrying a local argue.
@@ -196,7 +175,7 @@ fn execute_leaf<L: LocalPart>(
     execute(
         program,
         &arenas,
-        &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
     )
     .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
     .map_err(|e| format!("{e:?}"))
@@ -211,8 +190,7 @@ fn run_leaf<L: LocalPart>(
     execute_leaf(&leaf_under(plan, k, Fault::None), plan, proof, k)
 }
 
-/// ★ THE LEAF GATE under local lookups, under the BLAKE3 base (one leaf) and
-/// the Poseidon1 base (one group a leaf): the host verifier accepts the
+/// Under local lookups with the BLAKE3 base, the host verifier accepts the
 /// base; every leaf executes over it, and their shares cancel (the block's
 /// bus closes across them, which only leaves that verified every group
 /// against the host's challenges give); the one-leaf plan's closed program
@@ -221,10 +199,8 @@ fn run_leaf<L: LocalPart>(
 #[test]
 #[ignore = "proves a small block under local lookups; box tier"]
 fn the_leaves_of_a_local_base_execute_and_close_the_bus() {
-    for format in [
-        b3_local(),
-        format(BaseFormat::P1_WHIR, KeccakRndForm::LeanLocal),
-    ] {
+    {
+        let format = b3_local();
         let label = format!("{:?}", format.zf.base.hash);
         let proof = honest(&format);
         assert_eq!(host(&proof, &format), Ok(()));
@@ -302,7 +278,7 @@ fn each_groups_local_challenges_are_the_host_verifiers() {
         execute(
             &program,
             &arena,
-            &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         )
         .expect("the local challenges execute")
         .public_words
@@ -732,7 +708,7 @@ fn the_local_bytes_closed_form_is_its_columns_extension() {
         execute(
             &program,
             &[],
-            &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         )
         .expect("the closed form executes")
         .public_words
@@ -900,7 +876,7 @@ fn the_local_transcript_reads_the_fronts_cells_not_hints() {
         execute(
             &mutant,
             arenas,
-            &mutant.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            &mutant.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         )
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))

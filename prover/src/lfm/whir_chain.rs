@@ -2387,11 +2387,6 @@ pub(crate) mod tail_faults {
         with(&SLOT_OFF, f)
     }
 
-    /// Runs `f` with the tail leaves' cap compare off, restoring it after.
-    pub(crate) fn with_leaves_unchecked<R>(f: impl FnOnce() -> R) -> R {
-        with(&LEAVES_UNCHECKED, f)
-    }
-
     fn with<R>(
         fault: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
         f: impl FnOnce() -> R,
@@ -3116,7 +3111,7 @@ fn push_tail_blocks(
     r: usize,
 ) -> Result<(), String> {
     use crypto::merkle_tree::traits::IsMerkleTreeBackend;
-    type P1Leaf = <crate::hash_pin::BlockWhirHash as multilinear::whir_hash::WhirHash>::Backend<
+    type P1Leaf = <multilinear::whir_hash::P1Whir as multilinear::whir_hash::WhirHash>::Backend<
         GoldilocksExtension,
     >;
     type B3Leaf = <multilinear::whir_hash::Blake3Whir as multilinear::whir_hash::WhirHash>::Backend<

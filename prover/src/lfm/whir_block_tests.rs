@@ -3,7 +3,7 @@
 use crate::block_whir::{
     self, BlockFormat, BlockOptions, BlockWhirProof, prove_block_whir, verify_block_whir,
 };
-use crate::hash_pin::{BlockFamily, ProofFamily};
+
 use crate::tables::MaxRowsConfig;
 use crate::tables::types::{FE, FEE};
 use crate::test_utils::E as FEE_FIELD;
@@ -17,7 +17,7 @@ use super::compiler::compile;
 use super::executor::execute;
 use super::whir_block::{
     BlockPartition, LeafChecks, WhirBlockPlan, block_leaf_arena, emit_share, group_arena_words,
-    id_words, leaf_arena, leaf_program_with, out_halves, partition_groups,
+    id_words, leaf_arena_under, leaf_program_with, out_halves, partition_groups,
 };
 use super::word::{LfmWord, base_word, word_as_ext};
 
@@ -162,7 +162,7 @@ fn run_leaf(
     execute(
         &program,
         &arenas,
-        &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
     )
     .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
     .map_err(|e| format!("{e:?}"))
@@ -283,7 +283,7 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
             })
             .collect();
         for k in 0..plan.partition().num_leaves() {
-            let streamed = leaf_arena(
+            let streamed = leaf_arena_under(
                 &seen[0].roots,
                 &seen[0].commit_ood,
                 plan.partition()
@@ -291,6 +291,7 @@ fn the_groups_phase_b_hands_over_build_every_leafs_arena() {
                     .iter()
                     .map(|&g| words[g].clone())
                     .collect(),
+                plan.wrap_hash(),
             );
             assert_eq!(
                 streamed,
@@ -605,7 +606,7 @@ fn a_block_leaf_refuses_wrong_prepared_openings() {
             run_leaf(&plan, &wrong, 0, LeafChecks::ALL).is_err(),
             "{name}: verifier's roots"
         );
-        let trusting = WhirBlockPlan::derive_full(
+        let trusting = WhirBlockPlan::derive_blake3_with_share(
             &elf,
             &opts,
             &format,
@@ -876,7 +877,7 @@ fn a_block_leaf_at_20_bits_refuses_a_block_ground_at_18() {
         "the statement at 20 bits is another statement"
     );
     let program = leaf_program_with(&strict, 0, LeafChecks::ALL).expect("the leaf at 20 emits");
-    let socket = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let socket = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     assert_eq!(
         socket,
         super::hash::HasherKind::Poseidon1W16,
@@ -944,7 +945,7 @@ fn a_block_leaf_at_one_blowup_refuses_a_block_at_the_other() {
         );
         let program =
             leaf_program_with(&wrong, 0, LeafChecks::ALL).expect("the leaf at the other blowup");
-        let socket = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+        let socket = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
         let refusal = match block_leaf_arena(&wrong, &proof, 0) {
             Err(e) => format!("the arena: {e}"),
             Ok(arenas) if program.arena_schema.lens != vec![arenas[0].len() as u32] => format!(
@@ -1020,28 +1021,7 @@ fn grind_bits_group_cost_census() {
     }
 }
 
-// ======================== the Poseidon1 base (S5) =========================
-
-/// ★ The Poseidon1 leaves' front draws the host verifier's challenges:
-/// `P1Transcript` over the statement (call by call), every root, every
-/// commit-time answer, `z, α, β`, a group fork's first draw, and that group's
-/// commit-time point (`multilinear_block::commit_ood_point`). The host side is
-/// spelled out here, so a misplaced answer on either side is a mismatch: each
-/// of the front's mutations — the answers after the draws, the first group's
-/// answers left out — moves the draws off the host's.
-#[test]
-#[ignore = "executes a block leaf's front over a small block proof; box tier"]
-fn the_p1_block_front_draws_the_hosts_challenges() {
-    let format = small_format();
-    let (elf, proof) = small_block("test_commit_4", &format);
-    // The front is the same under either query check; each plan's own.
-    for format in [format, lean_format(format)] {
-        front_draws_the_hosts_challenges(&elf, &proof, &format);
-    }
-}
-
-/// [`the_p1_block_front_draws_the_hosts_challenges`] under `format`: the
-/// host's absorb takes the words the format's statement absorbs after the
+/// Check the leaf front against the BLAKE3 host transcript. The host takes the words the format's statement absorbs after the
 /// table counts (none under the split format).
 pub(crate) fn front_draws_the_hosts_challenges(
     elf: &[u8],
@@ -1050,26 +1030,25 @@ pub(crate) fn front_draws_the_hosts_challenges(
 ) {
     use super::whir_block::ood_faults::{self, Fault};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
-    use crypto::fiat_shamir::p1_transcript::P1Transcript;
+    use multilinear::whir_hash::{Blake3Whir, WhirHash};
+    type Sponge = <Blake3Whir as WhirHash>::Sponge;
     let (elf, format) = (elf.to_vec(), *format);
     let plan = plan_of(&elf, proof, &format, Some(1));
-    assert_eq!(plan.wrap_hash(), super::edsl::WrapHash::Poseidon1);
+    assert_eq!(plan.wrap_hash(), super::edsl::WrapHash::Blake3);
     let g = plan.num_groups() - 1;
-    let mut arena: Vec<LfmWord> = proof
-        .proof
-        .roots
-        .iter()
-        .map(super::algebraic_commit::commitment_to_digest)
-        .collect();
-    assert_eq!(proof.commit_ood.len(), proof.proof.roots.len());
-    arena.extend(proof.commit_ood.iter().map(super::word::ext_word));
+    let arena = leaf_arena_under(
+        &proof.proof.roots,
+        &proof.commit_ood,
+        Vec::new(),
+        plan.wrap_hash(),
+    )
+    .remove(0);
     let draws = |fault: Fault| -> Vec<FEE> {
         let program = ood_faults::with(fault, || super::whir_block::front_program(&plan, g));
-        assert!(program.hash16(), "the front's hash rows are the socket's");
         execute(
             &program,
             std::slice::from_ref(&arena),
-            &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         )
         .expect("the front executes")
         .public_words
@@ -1085,7 +1064,7 @@ pub(crate) fn front_draws_the_hosts_challenges(
         .iter()
         .flat_map(|p| p.roots.iter().copied())
         .collect();
-    let mut t = P1Transcript::new();
+    let mut t = Blake3Whir::sponge();
     block_whir::absorb_block(
         &mut t,
         &block_whir::block_statement_tag(&format.zf.base),
@@ -1115,15 +1094,13 @@ pub(crate) fn front_draws_the_hosts_challenges(
     fork.append_bytes(&(g as u64).to_le_bytes());
     host.push(fork.sample_field_element());
     let layout = &frame.stack_layouts[g];
-    let root_at: usize = frame.stack_layouts[..g]
-        .iter()
-        .map(multilinear::stacking::StackedLayout::num_polys)
-        .sum();
+    let root_at = plan.root_start(g);
+    let trees = multilinear::stacked_eval::round0_trees(layout.num_polys(), &frame.config).len();
     host.push(
-        stark::multilinear_block::commit_ood_point::<FEE_FIELD, P1Transcript>(
+        stark::multilinear_block::commit_ood_point::<FEE_FIELD, Sponge>(
             g,
             layout,
-            &proof.proof.roots[root_at..root_at + layout.num_polys()],
+            &proof.proof.roots[root_at..root_at + trees],
             &frame.config,
         )
         .expect("the group's point"),
@@ -1181,79 +1158,6 @@ fn every_leaf_refuses_an_altered_answer_under_either_query_check() {
             n - 1
         );
     }
-}
-
-/// ★ A Poseidon1 leaf refuses a tampered witness: a group root, a table's
-/// argument, a Merkle sibling and a grind nonce of a group opening, and a
-/// prepared opening (the prepared check is the one refusing it).
-#[test]
-#[ignore = "executes block leaves over small block proofs; box tier"]
-fn a_p1_block_leaf_refuses_a_tampered_witness() {
-    use multilinear::whir_chain::RoundOpenings;
-    let format = small_format();
-    let (elf, proof) = small_block("test_commit_4", &format);
-    let plan = plan_of(&elf, &proof, &format, Some(1));
-    run_leaf(&plan, &proof, 0, LeafChecks::ALL).expect("the honest leaf executes");
-
-    let mut root = proof.clone();
-    root.proof.roots[0][0] ^= 1;
-    assert!(
-        run_leaf(&plan, &root, 0, LeafChecks::ALL).is_err(),
-        "a group root"
-    );
-
-    let mut table = proof.clone();
-    table.proof.tables[0].bus_output.0 += FEE::one();
-    assert!(
-        run_leaf(&plan, &table, 0, LeafChecks::ALL).is_err(),
-        "a table argument"
-    );
-
-    let mut sibling = proof.clone();
-    match &mut sibling.proof.columns[0].polys[0].rounds[0].openings {
-        RoundOpenings::Base(p) | RoundOpenings::BaseJoint(p) => {
-            p.current[1].proof.merkle_path[0][0] ^= 1
-        }
-        RoundOpenings::Extension(p) => p.current[1].proof.merkle_path[0][0] ^= 1,
-        RoundOpenings::BaseGrouped(_) => unreachable!("a per-polynomial chain"),
-    }
-    assert!(
-        run_leaf(&plan, &sibling, 0, LeafChecks::ALL).is_err(),
-        "a Merkle sibling"
-    );
-
-    let mut nonce = proof.clone();
-    nonce.proof.columns[0].polys[0].rounds[0].nonces.query ^= 1;
-    assert!(
-        run_leaf(&plan, &nonce, 0, LeafChecks::ALL).is_err(),
-        "a grind nonce"
-    );
-
-    // A commit-time answer, first and last: every leaf absorbs every answer
-    // in its front, and a group's chains carry its own.
-    for at in [0, proof.commit_ood.len() - 1] {
-        let mut answer = proof.clone();
-        answer.commit_ood[at] += FEE::one();
-        assert!(
-            run_leaf(&plan, &answer, 0, LeafChecks::ALL).is_err(),
-            "commit-time answer {at}"
-        );
-    }
-
-    let mut prepared = proof.clone();
-    prepared.prepared[0].polys[0].final_value += FEE::one();
-    assert!(
-        run_leaf(&plan, &prepared, 0, LeafChecks::ALL).is_err(),
-        "a prepared opening"
-    );
-    let without = LeafChecks {
-        prepared: false,
-        ..LeafChecks::ALL
-    };
-    assert!(
-        run_leaf(&plan, &prepared, 0, without).is_ok(),
-        "with the prepared openings left out the tamper executes"
-    );
 }
 
 /// ★ Mutation: a group's walk that reads
@@ -1346,7 +1250,7 @@ fn an_indexed_blocks_leaves_at_one_blowup_refuse_a_block_at_the_other() {
         assert_ne!(wrong.id(), plan.id(), "another statement at blowup {other}");
         let program =
             leaf_program_with(&wrong, 0, LeafChecks::ALL).expect("the leaf at the other blowup");
-        let socket = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+        let socket = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
         let refusal = match block_leaf_arena(&wrong, &proof, 0) {
             Err(e) => format!("the arena: {e}"),
             Ok(arenas) if program.arena_schema.lens != vec![arenas[0].len() as u32] => format!(
@@ -1419,7 +1323,7 @@ fn a_leaf_of_one_group_opening_refuses_the_others_base() {
             execute(
                 &program,
                 &arenas,
-                &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+                &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
             )
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))

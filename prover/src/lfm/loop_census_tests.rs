@@ -280,13 +280,12 @@ pub(crate) fn census_levels(
     plan: &super::whir_block::WhirBlockPlan,
 ) -> Result<Vec<(&'static str, LoopCensus)>, String> {
     use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, build_level_bound, child_of, level_rounds};
-    use super::wlfm::WlfmFamily;
+
     let (program, marks, ends) = marked(|| plan.closed_block_program())?;
     let one = loop_census(&program, &marks, &ends);
     drop(marks);
     let level1 = build_level_bound(
         program,
-        WlfmFamily::B3,
         level_rounds(plan),
         true,
         (LevelStop::DEFAULT, 1),

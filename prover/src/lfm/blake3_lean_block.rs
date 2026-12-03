@@ -5,7 +5,7 @@
 //! Test-only, a child of the lean probe so it reads the probe's traces, AIRs
 //! and timers as they are. The question it answers: what does a group of lean
 //! BLAKE3 rows cost the block prover (commit, batched argue, opening) under
-//! either commitment hash, against the per-table STARK the probe measured.
+//! BLAKE3, against the per-table STARK the probe measured.
 //!
 //! # What is proved
 //!
@@ -15,10 +15,8 @@
 //! [`multilinear_block::block_groups`] at the base's
 //! [`crate::block_whir::BLOCK_GROUP_POLYS`], under the base's pinned format
 //! ([`BlockFormat::pinned`]: blowup 2, the batched argue, one chain a run of a
-//! group's polynomials). The commitment hash is a run's [`Commits`]: the base's
-//! Poseidon1 with its one round-0 tree a run, Poseidon1 with a tree a
-//! polynomial, or standard 7-round BLAKE3 ([`multilinear::whir_hash::Blake3Whir`])
-//! with a tree a polynomial (the one-tree commit is Poseidon1's alone). Phase A
+//! group's polynomials). Commitments use seven-round BLAKE3
+//! ([`multilinear::whir_hash::Blake3Whir`]) with a tree per polynomial. Phase A
 //! is [`BlockCommitted::commit`] with the production block options' tree drop,
 //! narrowing and upload-ahead; phase B is
 //! [`multilinear_block::block_prove_in_order`] in group order, under the
@@ -51,7 +49,6 @@ use crate::multilinear_prove::{layout_of, stacks};
 
 use super::*;
 
-type P1H = crate::hash_pin::BlockWhirHash;
 type B3H = multilinear::whir_hash::Blake3Whir;
 
 const STATEMENT_TAG: &[u8] = b"LFM_B3R_BLOCK_PROBE_V2";
@@ -59,45 +56,6 @@ const STATEMENT_TAG: &[u8] = b"LFM_B3R_BLOCK_PROBE_V2";
 /// The head's chunk cap: 2^19 rows of 217 columns, ≈ 114 M cells, so three
 /// chunks fill a group.
 const HEAD_CHUNK_LOG: u32 = 19;
-
-/// A run's commitments: a verifier-side constant both sides name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Commits {
-    /// The base's: Poseidon1, one round-0 tree a run of a group's polynomials.
-    P1,
-    /// Poseidon1 with a round-0 tree a polynomial: the BLAKE3 arm's tree shape
-    /// under the base's hash.
-    P1Each,
-    /// Standard 7-round BLAKE3, a round-0 tree a polynomial.
-    B3,
-}
-
-impl Commits {
-    fn parse(name: &str) -> Self {
-        match name {
-            "p1" => Commits::P1,
-            "p1each" => Commits::P1Each,
-            "b3" => Commits::B3,
-            other => panic!("LVP_COMMITS: unknown arm {other} (p1, p1each, b3)"),
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Commits::P1 => "p1",
-            Commits::P1Each => "p1each",
-            Commits::B3 => "b3",
-        }
-    }
-
-    fn config(self, shapes: &[(usize, usize)]) -> ChainConfig {
-        let mut config = BlockFormat::pinned().chain_config(shapes);
-        if self != Commits::P1 {
-            config.format.round0 = Round0Trees::Each;
-        }
-        config
-    }
-}
 
 // =========================================================================
 // The tables, wide or narrow
@@ -485,7 +443,6 @@ impl BlockAirs {
 
 /// What both sides derive from the tables' shapes: never read from a proof.
 struct Frame {
-    commits: Commits,
     /// `(main width, height in variables)` a table, in table order.
     shapes: Vec<(usize, usize)>,
     /// Tables a group.
@@ -495,7 +452,7 @@ struct Frame {
     prep: Vec<Vec<Mle<F>>>,
 }
 
-fn frame(airs: &BlockAirs, c: &Chunked, commits: Commits) -> Result<Frame, String> {
+fn frame(airs: &BlockAirs, c: &Chunked) -> Result<Frame, String> {
     let refs = airs.refs();
     if refs.len() != c.tables.len() {
         return Err(format!("{} AIRs for {} tables", refs.len(), c.tables.len()));
@@ -524,11 +481,11 @@ fn frame(airs: &BlockAirs, c: &Chunked, commits: Commits) -> Result<Frame, Strin
                 .collect::<Result<Vec<_>, _>>()?,
         );
     }
-    let config = commits.config(&shapes);
+    let mut config = BlockFormat::pinned().chain_config(&shapes);
+    config.format.round0 = Round0Trees::Each;
     let sizes = multilinear_block::block_groups(&shapes, config.format.stack, BLOCK_GROUP_POLYS)
         .map_err(|e| format!("{e:?}"))?;
     Ok(Frame {
-        commits,
         shapes,
         sizes,
         config,
@@ -538,7 +495,7 @@ fn frame(airs: &BlockAirs, c: &Chunked, commits: Commits) -> Result<Frame, Strin
 
 fn absorb_statement<T: IsTranscript<E>>(transcript: &mut T, frame: &Frame) {
     transcript.append_bytes(STATEMENT_TAG);
-    transcript.append_bytes(frame.commits.name().as_bytes());
+    transcript.append_bytes(b"b3");
     transcript.append_bytes(&(frame.shapes.len() as u64).to_le_bytes());
     for &(width, num_vars) in &frame.shapes {
         transcript.append_bytes(&(width as u64).to_le_bytes());
@@ -692,10 +649,7 @@ fn prove_block(
     frame: &Frame,
     overlap: PhaseBOverlap,
 ) -> Result<(BlockProved<F, E>, BlockSecs), String> {
-    match frame.commits {
-        Commits::P1 | Commits::P1Each => prove_block_under::<P1H>(tables, frame, overlap),
-        Commits::B3 => prove_block_under::<B3H>(tables, frame, overlap),
-    }
+    prove_block_under::<B3H>(tables, frame, overlap)
 }
 
 /// The host's verdict on a block proof under `Hs`, against the frame alone.
@@ -749,19 +703,13 @@ where
 }
 
 fn verify_block(airs: &BlockAirs, frame: &Frame, proved: &BlockProved<F, E>) -> Result<(), String> {
-    match frame.commits {
-        Commits::P1 | Commits::P1Each => verify_block_under::<P1H>(airs, frame, proved),
-        Commits::B3 => verify_block_under::<B3H>(airs, frame, proved),
-    }
+    verify_block_under::<B3H>(airs, frame, proved)
 }
 
-/// Build, optionally corrupt, prove under `prover` and verify under the
-/// frame's commits (`verifier` when given). `Err` = the prover refused.
-fn block_round_trip_with(
+/// Build, optionally corrupt, prove and verify the BLAKE3 block.
+fn block_round_trip(
     ops: &[LeanOp],
     spec: Spec,
-    prover: Commits,
-    verifier: Option<Commits>,
     mutate: impl FnOnce(&mut Traces),
     corrupt: impl FnOnce(&mut Frame, &mut BlockProved<F, E>),
 ) -> Result<bool, String> {
@@ -769,14 +717,10 @@ fn block_round_trip_with(
     mutate(&mut t);
     let c = Chunked::from_traces(&t, Hold::Wide);
     let airs = BlockAirs::of(&c, spec.drops);
-    let mut f = frame(&airs, &c, prover)?;
+    let mut f = frame(&airs, &c)?;
     let tables = committed_tables(&airs, c, &f)?;
     let (mut proved, _) = prove_block(tables, &f, PhaseBOverlap::Off)?;
     corrupt(&mut f, &mut proved);
-    if let Some(v) = verifier {
-        f.commits = v;
-        f.config = v.config(&f.shapes);
-    }
     match verify_block(&airs, &f, &proved) {
         Ok(()) => Ok(true),
         Err(e) => {
@@ -784,15 +728,6 @@ fn block_round_trip_with(
             Ok(false)
         }
     }
-}
-
-fn block_round_trip(
-    ops: &[LeanOp],
-    spec: Spec,
-    mutate: impl FnOnce(&mut Traces),
-    corrupt: impl FnOnce(&mut Frame, &mut BlockProved<F, E>),
-) -> Result<bool, String> {
-    block_round_trip_with(ops, spec, Commits::P1, None, mutate, corrupt)
 }
 
 // =========================================================================
@@ -804,7 +739,7 @@ fn the_lean_tables_prove_and_verify_through_the_block_prover() {
     let ops = probe_ops(64);
     let c = Chunked::from_traces(&build_traces(&ops, &Spec::default()), Hold::Wide);
     let airs = BlockAirs::of(&c, Drops::default());
-    let f = frame(&airs, &c, Commits::P1).expect("a frame");
+    let f = frame(&airs, &c).expect("a frame");
     assert_eq!(
         f.config.log_blowup, 1,
         "the pinned block format is blowup 2"
@@ -818,47 +753,6 @@ fn the_lean_tables_prove_and_verify_through_the_block_prover() {
         block_round_trip(&ops, Spec::default(), |_| {}, |_, _| {}),
         Ok(true)
     );
-}
-
-/// The two other commitment arms prove and verify too.
-#[test]
-fn the_lean_tables_prove_and_verify_under_blake3_and_tree_a_poly_commits() {
-    for commits in [Commits::B3, Commits::P1Each] {
-        assert_eq!(
-            block_round_trip_with(
-                &probe_ops(16),
-                Spec::default(),
-                commits,
-                None,
-                |_| {},
-                |_, _| {}
-            ),
-            Ok(true),
-            "{commits:?}"
-        );
-    }
-}
-
-/// A proof under one commitment arm is not accepted under the other (the
-/// statement names the arm, and the transcripts differ from the first root).
-#[test]
-fn a_proof_under_one_hash_rejects_under_the_other() {
-    for (prover, verifier) in [
-        (Commits::B3, Commits::P1Each),
-        (Commits::P1Each, Commits::B3),
-    ] {
-        assert_not_accepted(
-            &format!("block: proved {prover:?}, verified {verifier:?}"),
-            block_round_trip_with(
-                &probe_ops(12),
-                Spec::default(),
-                prover,
-                Some(verifier),
-                |_| {},
-                |_, _| {},
-            ),
-        );
-    }
 }
 
 /// The chunked build is the probe's build, table for table, with the head cut
@@ -922,7 +816,7 @@ fn the_chunked_head_proves_and_verifies() {
     let c = build_chunked(&probe_ops(40), 6, 3, Hold::Wide);
     assert!(c.heads() > 1);
     let airs = BlockAirs::of(&c, Drops::default());
-    let f = frame(&airs, &c, Commits::B3).expect("a frame");
+    let f = frame(&airs, &c).expect("a frame");
     let tables = committed_tables(&airs, c, &f).expect("tables");
     let (proved, _) = prove_block(tables, &f, PhaseBOverlap::Off).expect("prove");
     assert_eq!(verify_block(&airs, &f, &proved), Ok(()));
@@ -950,25 +844,20 @@ fn proved_bytes(
     ops: &[LeanOp],
     chunk_log: u32,
     head_chunk_log: u32,
-    commits: Commits,
     hold: Hold,
     overlap: PhaseBOverlap,
 ) -> Vec<u8> {
     let c = build_chunked(ops, chunk_log, head_chunk_log, hold);
     let airs = BlockAirs::of(&c, Drops::default());
-    let f = frame(&airs, &c, commits).expect("a frame");
+    let f = frame(&airs, &c).expect("a frame");
     let tables = committed_tables(&airs, c, &f).expect("tables");
     let (proved, _) = prove_block(tables, &f, overlap).expect("prove");
-    assert_eq!(
-        verify_block(&airs, &f, &proved),
-        Ok(()),
-        "{commits:?} {hold:?}"
-    );
+    assert_eq!(verify_block(&airs, &f, &proved), Ok(()), "{hold:?}");
     proof_bytes(&proved)
 }
 
-/// ★ The ID row: narrow and wide holdings prove the same bytes, under both
-/// hashes, beside a control (wide twice) that shows the prove is repeatable.
+/// Narrow and wide holdings prove the same bytes
+/// with BLAKE3, beside a control (wide twice) that shows the prove is repeatable.
 /// The grind may take any valid nonce, so the bytes repeat only under
 /// `LAMBDA_VM_DETERMINISTIC_GRIND` (smallest nonce first), read once a process.
 #[test]
@@ -979,15 +868,14 @@ fn narrow_and_wide_prove_the_same_bytes() {
         "export LAMBDA_VM_DETERMINISTIC_GRIND=1"
     );
     let ops = probe_ops(40);
-    for commits in [Commits::B3, Commits::P1] {
-        let wide = proved_bytes(&ops, 6, 3, commits, Hold::Wide, PhaseBOverlap::Off);
-        let again = proved_bytes(&ops, 6, 3, commits, Hold::Wide, PhaseBOverlap::Off);
-        let narrow = proved_bytes(&ops, 6, 3, commits, Hold::Narrow, PhaseBOverlap::Off);
-        assert_eq!(wide, again, "{commits:?}: the control, wide twice");
-        assert_eq!(wide, narrow, "{commits:?}: narrow against wide");
+    {
+        let wide = proved_bytes(&ops, 6, 3, Hold::Wide, PhaseBOverlap::Off);
+        let again = proved_bytes(&ops, 6, 3, Hold::Wide, PhaseBOverlap::Off);
+        let narrow = proved_bytes(&ops, 6, 3, Hold::Narrow, PhaseBOverlap::Off);
+        assert_eq!(wide, again, "the control, wide twice");
+        assert_eq!(wide, narrow, "narrow against wide");
         println!(
-            "LVP ID (laptop): commits {} · {} bytes · {}",
-            commits.name(),
+            "LVP ID (laptop): commits b3 · {} bytes · {}",
             wide.len(),
             &blake3::hash(&wide).to_hex()[..16]
         );
@@ -1000,7 +888,7 @@ fn narrow_and_wide_prove_the_same_bytes() {
 fn a_narrow_table_against_a_wrong_preprocessed_column_rejects() {
     let c = build_chunked(&probe_ops(12), 6, 3, Hold::Narrow);
     let airs = BlockAirs::of(&c, Drops::default());
-    let mut f = frame(&airs, &c, Commits::B3).expect("a frame");
+    let mut f = frame(&airs, &c).expect("a frame");
     let tables = committed_tables(&airs, c, &f).expect("tables");
     let (proved, _) = prove_block(tables, &f, PhaseBOverlap::Off).expect("prove");
     let xor = f.prep.len() - 2;
@@ -1191,34 +1079,25 @@ fn group_kinds(kinds: &[Kind], sizes: &[usize]) -> Vec<String> {
 
 /// One timed block prove: the tables built and moved in first (untimed), then
 /// phase A and phase B under the pool's high-water, then the host verify.
-fn block_run(
-    ops: &[LeanOp],
-    commits: Commits,
-    hold: Hold,
-    overlap: &str,
-    label: &str,
-    log_n: u32,
-) -> f64 {
+fn block_run(ops: &[LeanOp], hold: Hold, overlap: &str, label: &str, log_n: u32) -> f64 {
     let b = std::time::Instant::now();
     let c = build_chunked(ops, lean::MAX_CHUNK_LOG, HEAD_CHUNK_LOG, hold);
     let kinds = c.kinds.clone();
     let held = c.held_line();
     let airs = BlockAirs::of(&c, Drops::default());
-    let f = frame(&airs, &c, commits).expect("the frame");
+    let f = frame(&airs, &c).expect("the frame");
     let tables = committed_tables(&airs, c, &f).expect("the block's tables");
     let build_s = b.elapsed().as_secs_f64();
     let main: u64 = f.shapes.iter().map(|&(w, v)| (w as u64) << v).sum();
     let group_kinds = group_kinds(&kinds, &f.sizes);
     // The STARK arm's clock: from before the pool's trim to after it.
     eprintln!(
-        "LVP RUN BEGIN: arm block · commits {} · hold {} · overlap {overlap} · run {label} · log_n \
+        "LVP RUN BEGIN: arm block · commits b3 · hold {} · overlap {overlap} · run {label} · log_n \
          {log_n} · tables built in {build_s:.2} s (untimed)",
-        commits.name(),
         hold.name()
     );
     eprintln!(
-        "LVP HELD: commits {} · hold {} · run {label} · log_n {log_n} · B a cell: {held}",
-        commits.name(),
+        "LVP HELD: commits b3 · hold {} · run {label} · log_n {log_n} · B a cell: {held}",
         hold.name()
     );
     let start = std::time::Instant::now();
@@ -1230,8 +1109,7 @@ fn block_run(
     let vsecs = v.elapsed().as_secs_f64();
     let stamps = &proved.3;
     let run_label = format!(
-        "run {label} · commits {} · hold {} · overlap {overlap}",
-        commits.name(),
+        "run {label} · commits b3 · hold {} · overlap {overlap}",
         hold.name()
     );
     for (g, s) in stamps.iter().enumerate() {
@@ -1261,11 +1139,10 @@ fn block_run(
         )
     });
     eprintln!(
-        "LVP RESULT: arm block · commits {} · hold {} · overlap {overlap} · run {label} · log_n \
+        "LVP RESULT: arm block · commits b3 · hold {} · overlap {overlap} · run {label} · log_n \
          {log_n} · compressions {} · groups {} · main cells {main} · prove {secs:.3} s (commit {:.3} \
          · phase B {:.3}) · group terms {terms:.3} s · rest {:.3} s · µs a compression {:.3} · pool \
          peak {peak_s} · verify {vsecs:.2} s · {}",
-        commits.name(),
         hold.name(),
         1u64 << log_n,
         f.sizes.len(),
@@ -1321,14 +1198,9 @@ fn digests_are_blake3(ops: &[LeanOp], digests: &[[u32; 8]]) -> (usize, usize) {
 /// prove of the same tables in the same binary as the control at 2^17 and
 /// below.
 ///
-/// Knobs (env): `LVP_LOGN` (default `17,19`), `LVP_RUNS` (default 3, after one
-/// untimed warm-up of every arm), `LVP_COMMITS` (the block arms, each
-/// `commits[:hold]`, default `p1`; commits `p1`, `p1each`, `b3`; hold `wide`,
-/// the default, or `narrow`), `LVP_OVERLAPS` (the block arms'
-/// phase-B overlaps, default `pinned,on`), `LVP_STARK` (the STARK control's
-/// arms at 2^17 and below, default `p1,b3`; empty for none). Timed run `r`
-/// takes the arms in their listed order when `r` is odd and reversed when it is
-/// even. Every block run builds its tables afresh (untimed), so the host holds
+/// `LVP_LOGN` selects sizes, `LVP_RUNS` selects repetitions, `LVP_HOLDS`
+/// selects `wide` or `narrow`, and `LVP_OVERLAPS` selects phase-B overlaps.
+/// Set `LVP_STARK` to an empty string to omit the STARK control. Every block run builds its tables afresh (untimed), so the host holds
 /// one block's columns at a time. Lines: `LVP CONFIG`, `LVP SHAPE`,
 /// `LVP DIGESTS`, `LVP RUN BEGIN`, `LVP GROUP` (one a group a block run),
 /// `LVP RESULT` (one a block run), `B3R S4 RESULT` (one a STARK run),
@@ -1346,28 +1218,25 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
         .ok()
         .map(|s| s.parse().expect("LVP_RUNS: an integer"))
         .unwrap_or(3);
-    let commits: Vec<(Commits, Hold)> = env_list("LVP_COMMITS", "p1")
+    let holds: Vec<Hold> = env_list("LVP_HOLDS", "wide")
         .iter()
-        .map(|s| match s.split_once(':') {
-            Some((c, h)) => (Commits::parse(c), Hold::parse(h)),
-            None => (Commits::parse(s), Hold::Wide),
-        })
+        .map(|s| Hold::parse(s))
         .collect();
     let overlaps = env_list("LVP_OVERLAPS", "pinned,on");
     for o in &overlaps {
         overlap_of(o);
     }
-    let stark_arms = env_list("LVP_STARK", "p1,b3");
-    let arms: Vec<(Commits, Hold, String)> = commits
+    let stark_arms = env_list("LVP_STARK", "b3");
+    let arms: Vec<(Hold, String)> = holds
         .iter()
-        .flat_map(|&(c, h)| overlaps.iter().map(move |o| (c, h, o.clone())))
+        .flat_map(|&h| overlaps.iter().map(move |o| (h, o.clone())))
         .collect();
     let block_config = BlockFormat::pinned().chain_config(&[(1, 20)]);
     eprintln!(
         "LVP CONFIG: block blowup 2^{} · queries {} · stack 2^{} · argue {:?} · group {:?} · \
-         round0 {:?} (p1; p1each and b3 Each) · leaves {:?} · group polys {BLOCK_GROUP_POLYS} · \
+         round0 {:?} · leaves {:?} · group polys {BLOCK_GROUP_POLYS} · \
          head chunk 2^{HEAD_CHUNK_LOG} · split lines {} · STARK blowup {} queries {} · cuda {} · \
-         rayon threads {} · runs {runs} · commits {} · overlaps {} · stark arms {}",
+         rayon threads {} · runs {runs} · holds {} · overlaps {} · stark arms {}",
         block_config.log_blowup,
         block_config.num_queries,
         block_config.format.stack.get(),
@@ -1380,11 +1249,7 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
         opts.fri_number_of_queries,
         cfg!(feature = "cuda"),
         threads(),
-        commits
-            .iter()
-            .map(|(c, h)| format!("{}:{}", c.name(), h.name()))
-            .collect::<Vec<_>>()
-            .join(","),
+        holds.iter().map(|h| h.name()).collect::<Vec<_>>().join(","),
         overlaps.join(","),
         stark_arms.join(","),
     );
@@ -1401,7 +1266,7 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
                  {parents} parents and {leaves} leaf chains = blake3::hash"
             );
             let airs = BlockAirs::of(&c, Drops::default());
-            let f = frame(&airs, &c, Commits::P1).expect("the frame");
+            let f = frame(&airs, &c).expect("the frame");
             let main: u64 = f.shapes.iter().map(|&(w, v)| (w as u64) << v).sum();
             let kinds = group_kinds(&c.kinds, &f.sizes);
             eprintln!(
@@ -1417,17 +1282,14 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
         }
         let stark = log_n <= 17 && !stark_arms.is_empty();
         let traces = stark.then(|| build_traces(&ops, &Spec::default()));
-        let stark_roots = traces.as_ref().map(|t| {
-            (
-                roots_under::<<P1Arm as Arm>::S>(t, &opts),
-                roots_under::<<B3Arm as Arm>::S>(t, &opts),
-            )
-        });
+        let stark_roots = traces
+            .as_ref()
+            .map(|t| roots_under::<<B3Arm as Arm>::S>(t, &opts));
         let stark_run = |arm: &str, label: &str| {
-            let (p1, b3) = stark_roots.as_ref().expect("STARK roots");
+            let b3 = stark_roots.as_ref().expect("STARK roots");
             let t = traces.as_ref().expect("STARK traces");
             match arm {
-                "p1" => s4_run::<P1Arm>(p1, t, &opts, label, log_n),
+                "p1" => panic!("the LVP_STARK p1 arm was removed"),
                 "b3" => s4_run::<B3Arm>(b3, t, &opts, label, log_n),
                 other => panic!("LVP_STARK: unknown arm {other}"),
             }
@@ -1438,8 +1300,8 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
                 stark_run(arm, "warm");
             }
         }
-        for (c, h, o) in &arms {
-            block_run(&ops, *c, *h, o, "warm", log_n);
+        for (h, o) in &arms {
+            block_run(&ops, *h, o, "warm", log_n);
         }
         for run in 1..=runs {
             let label = format!("{run}");
@@ -1448,12 +1310,12 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
                     stark_run(arm, &label);
                 }
             }
-            let mut order: Vec<&(Commits, Hold, String)> = arms.iter().collect();
+            let mut order: Vec<&(Hold, String)> = arms.iter().collect();
             if run % 2 == 0 {
                 order.reverse();
             }
-            for (c, h, o) in order {
-                block_run(&ops, *c, *h, o, &label, log_n);
+            for (h, o) in order {
+                block_run(&ops, *h, o, &label, log_n);
             }
         }
     }
@@ -1462,8 +1324,8 @@ fn lvp_the_lean_tables_through_the_block_prover_on_the_card() {
 
 /// ★ The ID row on the card (box, `--features cuda`): the lean tables of
 /// 2^`LVP_ID_LOGN` compressions (default 19) proved wide, wide again (the
-/// control) and narrow under each of `LVP_ID_COMMITS` (default `b3,p1`), the
-/// phase-B overlap `pinned`, every proof verified. One `LVP ID` line a hash
+/// control) and narrow with BLAKE3, the
+/// phase-B overlap `pinned`, every proof verified. One `LVP ID` line
 /// with the three proofs' digests; the test fails unless all three are the
 /// same bytes. The card's grind may take any valid nonce, so this runs only
 /// under `LAMBDA_VM_DETERMINISTIC_GRIND` (smallest nonce first).
@@ -1481,14 +1343,12 @@ fn lvp_narrow_and_wide_prove_the_same_bytes_on_the_card() {
     let ops = mixed_ops(1 << log_n, 0x5EED_0000 + u64::from(log_n));
     let deterministic = std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some();
     let mut all_same = true;
-    for name in env_list("LVP_ID_COMMITS", "b3,p1") {
-        let commits = Commits::parse(&name);
+    {
         let digest = |hold: Hold| {
             let bytes = proved_bytes(
                 &ops,
                 lean::MAX_CHUNK_LOG,
                 HEAD_CHUNK_LOG,
-                commits,
                 hold,
                 PhaseBOverlap::Pinned,
             );
@@ -1501,9 +1361,8 @@ fn lvp_narrow_and_wide_prove_the_same_bytes_on_the_card() {
         let same = wide == narrow;
         all_same &= control && same;
         eprintln!(
-            "LVP ID: commits {} · log_n {log_n} · deterministic grind {deterministic} · wide {} ({} \
+            "LVP ID: commits b3 · log_n {log_n} · deterministic grind {deterministic} · wide {} ({} \
              bytes) · wide again {} · narrow {} ({} bytes) · control {} · narrow {}",
-            commits.name(),
             wide.1,
             wide.0,
             again.1,

@@ -16,10 +16,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
         );
         return;
     }
-    let family = WlfmFamily::B3;
     let elf = crate::test_utils::asm_elf_bytes("test_commit_split");
     pin_process::check_pinned_elf(&elf);
-    let format = range_block_format(family).unwrap();
+    let format = range_block_format().unwrap();
     let opts = super::super::proof::block_base_options_under(&format.zf);
     let mut options = super::super::whir_block_tests::small_block_options();
     options.window_log2 = Some(2);
@@ -75,7 +74,7 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
         &children,
         &plan.child_layout(),
         LevelStop::DEFAULT,
-        LastLevel::pinned(family),
+        LastLevel::pinned(),
         level_rounds(&plan),
         true,
         Some(cluster_bounds(&plan).unwrap().join),
@@ -119,10 +118,9 @@ fn read_shipped_cluster_file() -> (Vec<u8>, OwnedBlockStatement, Vec<u8>) {
 #[ignore = "GPU tier: reads a cluster runner's output named in the environment"]
 fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     let (elf, statement, file) = read_shipped_cluster_file();
-    let family = WlfmFamily::B3;
-    let last = LastLevel::pinned(family);
+    let last = LastLevel::pinned();
     let start = std::time::Instant::now();
-    verify_cluster_block_levels_file(&elf, statement.view(), family, &file).unwrap();
+    verify_cluster_block_levels_file(&elf, statement.view(), &file).unwrap();
     eprintln!(
         "CLUSTER SHIPPED FILE VERIFY {:.3}s ({} bytes)",
         start.elapsed().as_secs_f64(),
@@ -160,8 +158,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
     )
     .unwrap();
     let start = std::time::Instant::now();
-    let error =
-        verify_cluster_block_levels_file(&elf, statement.view(), family, &altered).unwrap_err();
+    let error = verify_cluster_block_levels_file(&elf, statement.view(), &altered).unwrap_err();
     eprintln!(
         "CLUSTER MOVED MAP REFUSED {:.3}s: {leaves} leaves, group {group} moved: {error}",
         start.elapsed().as_secs_f64()
@@ -176,7 +173,7 @@ fn a_shipped_cluster_file_verifies_and_refuses_a_moved_map() {
 #[ignore = "GPU tier: requires a production cluster reference 58 archive and its ELF"]
 fn median_reference_card_artifacts_match_host() {
     let (elf, statement, file) = read_shipped_cluster_file();
-    let last = LastLevel::pinned(WlfmFamily::B3);
+    let last = LastLevel::pinned();
     let (map, _, _, _) = cluster_file_parts(&file, last, statement.groups.len()).unwrap();
     let map = map.expect("two-leaf range reference");
     assert_eq!(map.partition.num_leaves(), 2);
@@ -194,8 +191,7 @@ fn median_reference_card_artifacts_match_host() {
 #[test]
 #[ignore = "capability: the range format's leaf and join cells and proof sizes"]
 fn capability_range_format_cells_and_sizes() {
-    let family = WlfmFamily::B3;
-    let last = LastLevel::pinned(family);
+    let last = LastLevel::pinned();
     let (elf, input, cuts, options) = match std::env::var_os("LV_CLFMT_ELF") {
         Some(path) => {
             let var = |name| std::env::var_os(name).unwrap_or_else(|| panic!("{name} is unset"));
@@ -232,8 +228,8 @@ fn capability_range_format_cells_and_sizes() {
     };
     for (arm, format, greedy) in [
         // Leaves bound as this tree binds them under both formats.
-        ("old-format", replica_block_format(family).unwrap(), true),
-        ("range", range_block_format(family).unwrap(), false),
+        ("old-format", replica_block_format().unwrap(), true),
+        ("range", range_block_format().unwrap(), false),
     ] {
         let opts = super::super::proof::block_base_options_under(&format.zf);
         let start = Instant::now();
@@ -286,7 +282,6 @@ fn capability_range_format_cells_and_sizes() {
             .with_greedy_lean_tail(greedy);
         let level = levels::build_level_bound(
             program,
-            family,
             level_rounds(&plan),
             false,
             (LevelStop::DEFAULT, 2),
@@ -305,7 +300,7 @@ fn capability_range_format_cells_and_sizes() {
         if arm == "range" {
             let file = encode_file(&join, last, last_wire().unwrap(), Some(&map), &points).unwrap();
             let start = Instant::now();
-            let verdict = verify_cluster_block_levels_file(&elf, base.statement(), family, &file);
+            let verdict = verify_cluster_block_levels_file(&elf, base.statement(), &file);
             eprintln!(
                 "CLFMT {arm} file bytes={} check {:.3}s: {}",
                 file.len(),

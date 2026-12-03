@@ -295,15 +295,15 @@ fn the_lean_prefixes_are_the_programs() {
 // The BLAKE3 family
 // =============================================================================
 
-fn build_under(program: &LfmProgram, family: super::wlfm::WlfmFamily) -> WlfmBuild {
+fn build_under(program: &LfmProgram) -> WlfmBuild {
     super::wlfm::build_wlfm_under(
         program,
         HASHER,
         WlfmRate::Two,
-        super::wlfm::WlfmLevers::with_family(family),
+        super::wlfm::WlfmLevers::DEFAULT,
         false,
     )
-    .unwrap_or_else(|e| panic!("the {family:?} W-LFM build: {e}"))
+    .unwrap_or_else(|e| panic!("the BLAKE3 W-LFM build: {e}"))
 }
 
 /// ★ A program of lean compressions proves and verifies under the BLAKE3
@@ -311,83 +311,19 @@ fn build_under(program: &LfmProgram, family: super::wlfm::WlfmFamily) -> WlfmBui
 /// another identity than the same program under Poseidon1.
 #[test]
 fn lean_compressions_round_trip_under_blake3() {
-    use super::wlfm::WlfmFamily;
     let _fast = test_format::set(Some(2));
     let program = honest();
-    let b3 = build_under(&program, WlfmFamily::B3);
-    assert_eq!(b3.artifacts.family, WlfmFamily::B3);
+    let b3 = build_under(&program);
     let proof = prove(&program, &b3);
     verify_wlfm(&b3.artifacts, &proof, &proof.public_words)
         .unwrap_or_else(|e| panic!("the BLAKE3 W-LFM proof must verify: {e}"));
-    let p1 = build_under(&program, WlfmFamily::P1);
-    assert_ne!(b3.artifacts.program_id, p1.artifacts.program_id);
-}
-
-/// A proof made under one family is refused against the other's artifacts,
-/// both ways: the family is the verifier's constant.
-#[test]
-fn a_proof_under_one_family_is_refused_under_the_other() {
-    use super::wlfm::WlfmFamily;
-    let _fast = test_format::set(Some(2));
-    let program = honest();
-    let b3 = build_under(&program, WlfmFamily::B3);
-    let p1 = build_under(&program, WlfmFamily::P1);
-    let b3_proof = prove(&program, &b3);
-    let p1_proof = prove(&program, &p1);
-    assert!(verify_wlfm(&p1.artifacts, &b3_proof, &b3_proof.public_words).is_err());
-    assert!(verify_wlfm(&b3.artifacts, &p1_proof, &p1_proof.public_words).is_err());
-    // Under B3's artifacts with only the family relabelled P1 (identity
-    // unchanged), the B3 proof is still refused: the transcript and the
-    // commitments are the family's, not the label's.
-    let mut relabelled = b3.artifacts.clone();
-    relabelled.family = WlfmFamily::P1;
-    assert!(verify_wlfm(&relabelled, &b3_proof, &b3_proof.public_words).is_err());
-}
-
-/// The default family is today's: a build under `WlfmLevers::DEFAULT` and one
-/// under `with_family(P1)` are the same artifacts, with today's statement tag.
-#[test]
-fn the_default_family_is_todays_poseidon1() {
-    use super::wlfm::{WLFM_STATEMENT_TAG, WlfmFamily, WlfmLevers};
-    let program = super::wlfm_tests::honest();
-    let a = super::wlfm_tests::build(&program, WlfmRate::Two).artifacts;
-    let b = build_under(&program, WlfmFamily::P1).artifacts;
-    assert_eq!(WlfmLevers::DEFAULT.family, WlfmFamily::P1);
-    assert_eq!(a.family, WlfmFamily::P1);
-    assert_eq!(a.program_id, b.program_id);
-    assert_eq!(WlfmFamily::P1.statement_tag(), WLFM_STATEMENT_TAG);
-    assert_eq!(
-        WlfmFamily::P1.hash_name(),
-        <super::wlfm::WlfmHash as multilinear::whir_hash::WhirHash>::NAME
-    );
-}
-
-/// The in-guest W-leg walks a BLAKE3 child under BLAKE3 only: a Poseidon1
-/// builder refuses it at emit time, never walking it under the wrong hash, and
-/// the leg's own builder (BLAKE3, lean rows) emits it.
-#[test]
-fn the_w_leg_walks_a_blake3_child_under_blake3_only() {
-    let program = honest();
-    let b3 = build_under(&program, super::wlfm::WlfmFamily::B3);
-    let child = super::wlfm_leg::WlfmChild {
-        artifacts: b3.artifacts,
-        num_public_words: 8,
-        cap_mux: None,
-    };
-    let mut b = super::wlfm_leg::wlfm_leg_builder(super::wlfm::WlfmFamily::P1);
-    let arena = b.declare_arena(0);
-    let Err(err) = super::wlfm_leg::emit_wlfm_leg(&mut b, &child, arena) else {
-        panic!("a Poseidon1 builder walked a BLAKE3 child");
-    };
-    assert!(err.contains("B3"), "{err}");
-    super::wlfm_leg::wlfm_leg_program(&child).expect("the BLAKE3 leg emits");
 }
 
 /// The W-leg walks a Poseidon1 child that carries lean tables: the leg is
 /// generic over the child's tables, the lean ones included. Executed, not
 /// proved: the leg's program accepts the honest child's proof.
 #[test]
-fn the_w_leg_executes_over_a_poseidon1_child_with_lean_tables() {
+fn the_w_leg_executes_over_a_blake3_child_with_lean_tables() {
     let _fast = test_format::set(Some(2));
     let program = honest();
     let build = build(&program);
@@ -653,19 +589,14 @@ fn several_lean_chunks_and_padded_tails_fill_alike_in_every_holding() {
 #[test]
 fn only_blake3_programs_take_the_lean_tables() {
     use super::edsl::WrapHash;
-    use super::wlfm::WlfmFamily;
+
     use super::wlfm_leg::wlfm_leg_builder;
-    use crate::hash_pin::{BlockFamily, ProofFamily};
-    assert_eq!(<BlockFamily as ProofFamily>::WRAP, WrapHash::Poseidon1);
+
     for wrap in [WrapHash::Poseidon1, WrapHash::Keccak, WrapHash::Algebraic] {
         let b = LfmBuilder::new().with_wrap_hash(wrap).with_b3_lean(true);
         assert!(!b.b3_lean(), "{wrap:?}: no lean rows");
     }
-    assert!(
-        !wlfm_leg_builder(WlfmFamily::P1).b3_lean(),
-        "a Poseidon1 leg"
-    );
-    assert!(wlfm_leg_builder(WlfmFamily::B3).b3_lean(), "a BLAKE3 leg");
+    assert!(wlfm_leg_builder().b3_lean(), "a BLAKE3 leg");
 }
 
 /// ★ The one-output selects and the cap tables and reads are cut under the
@@ -714,7 +645,7 @@ fn every_lean_family_is_cut_by_the_one_function() {
             LeanFamily::Rounds | LeanFamily::Heads => CHUNK_LOG,
             _ => MUX_CHUNK_LOG,
         };
-        assert_eq!(family.chunk_log(), cap, "{family:?}: its cap");
+        assert_eq!(family.chunk_log(), cap, "BLAKE3: its cap");
         for rows in [
             0usize,
             1,
@@ -734,7 +665,7 @@ fn every_lean_family_is_cut_by_the_one_function() {
             assert_eq!(
                 B3lShape::cut(family, rows),
                 chunk_rows_tail(rows, cap, MIN_CHUNK_LOG, TAIL_LOG),
-                "{family:?}, {rows} rows"
+                "BLAKE3, {rows} rows"
             );
         }
     }
@@ -1022,7 +953,6 @@ fn pieces_are_the_arena(
 /// the pieces end.
 #[test]
 fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
-    use super::wlfm::WlfmFamily;
     use super::wlfm_leg::WlfmChild;
     let _fast = test_format::set(Some(2));
     // One stacked polynomial a group: every fixture spans several groups.
@@ -1037,13 +967,13 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
     };
     let mut most = 0;
     let lean = honest();
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let build = build_under(&lean, family);
+    {
+        let build = build_under(&lean);
         let proof = prove(&lean, &build);
         most = most.max(pieces_are_the_arena(
             &child_of(&build, &proof),
             &proof,
-            &format!("lean {family:?}"),
+            "lean BLAKE3",
         ));
     }
     let field = super::wlfm_tests::honest();
@@ -1058,12 +988,12 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
     // paths, and extension multiply-adds, under both families.
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
+    {
         let build = super::wlfm::build_wlfm_under(
             &level,
             hasher,
             WlfmRate::Two,
-            super::wlfm::WlfmLevers::with_family(family),
+            super::wlfm::WlfmLevers::DEFAULT,
             false,
         )
         .expect("builds");
@@ -1079,7 +1009,7 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
         most = most.max(pieces_are_the_arena(
             &child_of(&build, &proof),
             &proof,
-            &format!("level probe {family:?}"),
+            "level probe BLAKE3",
         ));
     }
     assert!(most >= 2, "some fixture has several groups (most {most})");
@@ -1093,7 +1023,7 @@ fn the_legs_arena_in_pieces_is_its_arena_under_both_families() {
 /// reads: the proof is the unobserved prove's, byte for byte.
 #[test]
 fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
-    use super::wlfm::{WlfmFamily, WlfmProving};
+    use super::wlfm::WlfmProving;
     use super::wlfm_leg::{WlfmChild, wlfm_leg_arena, wlfm_leg_front, wlfm_leg_group};
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
@@ -1102,12 +1032,12 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
+    {
         let build = super::wlfm::build_wlfm_under(
             &level,
             hasher,
             WlfmRate::Two,
-            super::wlfm::WlfmLevers::with_family(family),
+            super::wlfm::WlfmLevers::DEFAULT,
             false,
         )
         .expect("builds");
@@ -1123,7 +1053,7 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
                 cap_mux: None,
             };
             let groups = child.artifacts.sizes.len();
-            assert!(groups >= 2, "{family:?}: several groups");
+            assert!(groups >= 2, "BLAKE3: several groups");
             let front: std::sync::Mutex<Option<Vec<super::word::LfmWord>>> =
                 std::sync::Mutex::new(None);
             let pieces: std::sync::Mutex<Vec<Option<Vec<super::word::LfmWord>>>> =
@@ -1155,7 +1085,7 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
             let bytes = |p: &WlfmProof| rkyv::to_bytes::<rkyv::rancor::Error>(p).expect("bytes");
             assert!(
                 bytes(&observed)[..] == bytes(&plain)[..],
-                "{family:?} {proving:?}: the observer moves no byte"
+                "BLAKE3 {proving:?}: the observer moves no byte"
             );
             let mut joined = front.into_inner().unwrap().expect("a front");
             for (g, piece) in pieces.into_inner().unwrap().into_iter().enumerate() {
@@ -1163,7 +1093,7 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
             }
             assert!(
                 joined == wlfm_leg_arena(&child, &observed).expect("the arena"),
-                "{family:?} {proving:?}: the observed pieces are the next level's arena"
+                "BLAKE3 {proving:?}: the observed pieces are the next level's arena"
             );
         }
     }
@@ -1176,13 +1106,13 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
 /// driver runs it under `LAMBDA_VM_LEVELS_STREAM_NEXT`), and over the arena
 /// written from the finished proof: one proof, byte for byte. A piece of the
 /// wrong length, or pieces that stop short, refuse.
-fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
+fn assert_the_streamed_next_level() {
     use super::levels::stream_level_over_pieces;
     use super::wlfm::WlfmProving;
     use super::wlfm_leg::{
         WlfmChild, wlfm_leg_arena, wlfm_leg_front, wlfm_leg_group, wlfm_leg_program_marked,
     };
-    use crate::hash_pin::{BlockFamily, ProofFamily};
+
     let _fast = test_format::set(Some(2));
     let _groups = test_format::set_group_polys(1);
     // The probe at a stack of 2^21: two groups at one polynomial a group
@@ -1190,7 +1120,7 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     let _stack = test_format::set_stack_log(super::levels_probe::PROBE_STACK_LOG);
     let hasher = HasherKind::Poseidon1W16;
     let (level, arenas) = super::levels_probe::level_program(4, 256);
-    let levers = super::wlfm::WlfmLevers::with_family(family);
+    let levers = super::wlfm::WlfmLevers::DEFAULT;
     let build = super::wlfm::build_wlfm_under(&level, hasher, WlfmRate::Two, levers, false)
         .expect("builds");
     let filled = super::wlfm::execute_and_fill_unmerged(&level, &arenas, hasher).expect("executes");
@@ -1201,8 +1131,8 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
         cap_mux: None,
     };
     let (leg, marks) = wlfm_leg_program_marked(&child).expect("the marked leg");
-    assert!(marks.len() >= 3, "{family:?}: a front and several groups");
-    let leg_hasher = leg.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    assert!(marks.len() >= 3, "BLAKE3: a front and several groups");
+    let leg_hasher = leg.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let (tx, rx) = std::sync::mpsc::channel();
     let t0 = std::time::Instant::now();
     let (proof, streamed) = std::thread::scope(|scope| {
@@ -1241,13 +1171,13 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
         (proof, next.join().expect("the stream ran"))
     });
     let (streamed, times) = streamed.expect("the next level streams");
-    assert_eq!(times.pieces, marks.len(), "{family:?}: every piece landed");
+    assert_eq!(times.pieces, marks.len(), "BLAKE3: every piece landed");
     let arena = wlfm_leg_arena(&child, &proof).expect("the arena");
     let plain = execute_and_fill_unmerged(&leg, std::slice::from_ref(&arena), leg_hasher)
         .expect("the leg executes");
     assert!(
         streamed.public_words() == plain.public_words(),
-        "{family:?}: the streamed level publishes the same words"
+        "BLAKE3: the streamed level publishes the same words"
     );
     let leg_build = super::wlfm::build_wlfm_under(&leg, leg_hasher, WlfmRate::Two, levers, false)
         .expect("the leg builds");
@@ -1258,7 +1188,7 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     };
     assert!(
         bytes(&prove(streamed))[..] == bytes(&prove(plain))[..],
-        "{family:?}: the streamed level is the same proof, byte for byte"
+        "BLAKE3: the streamed level is the same proof, byte for byte"
     );
     // The refusals: a piece cut short, and pieces that stop before the last.
     let piece = |i: usize| {
@@ -1273,24 +1203,19 @@ fn assert_the_streamed_next_level(family: super::wlfm::WlfmFamily) {
     let err = stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0)
         .err()
         .expect("a short piece refuses");
-    assert!(err.contains("words"), "{family:?}: {err}");
+    assert!(err.contains("words"), "BLAKE3: {err}");
     let (tx, rx) = std::sync::mpsc::channel();
     tx.send((0, piece(0))).expect("sends");
     drop(tx);
     let err = stream_level_over_pieces(&leg, &marks, leg_hasher, rx, t0)
         .err()
         .expect("stopped pieces refuse");
-    assert!(err.contains("stopped"), "{family:?}: {err}");
-}
-
-#[test]
-fn the_streamed_next_level_matches_under_poseidon1() {
-    assert_the_streamed_next_level(super::wlfm::WlfmFamily::P1);
+    assert!(err.contains("stopped"), "BLAKE3: {err}");
 }
 
 #[test]
 fn the_streamed_next_level_matches_under_blake3() {
-    assert_the_streamed_next_level(super::wlfm::WlfmFamily::B3);
+    assert_the_streamed_next_level();
 }
 
 /// The head's block-byte pair lookups are what tie a felt block's hashed bytes
@@ -1759,14 +1684,14 @@ fn a_padded_lean_rows_cells_are_bound_as_a_padding_rows_are() {
 #[test]
 fn a_padded_lean_rows_cells_are_bound_under_the_digested_binding() {
     use super::b3l_tables::{B3lHold, test_hold};
-    use super::wlfm::{StackPlace, WlfmFamily, WlfmLevers, WlfmPrep, check_digested, prepare_wlfm};
+    use super::wlfm::{StackPlace, WlfmLevers, WlfmPrep, check_digested, prepare_wlfm};
     use super::wlfm_leg::{WlfmChild, levels_leg_program, wlfm_leg_arena};
     let _fast = test_format::set(Some(2));
     let _wide = test_hold::set(B3lHold::Wide);
     let program = padded_tails();
     let levers = WlfmLevers {
         prep: WlfmPrep::Digested,
-        ..WlfmLevers::with_family(WlfmFamily::B3)
+        ..WlfmLevers::DEFAULT
     };
     let mut pre = prepare_wlfm(&program, HASHER, WlfmRate::Two, levers)
         .unwrap_or_else(|e| panic!("the digested prebuild: {e}"));

@@ -638,13 +638,6 @@ pub(crate) struct HarvestedChild {
     pub(crate) commit_ood: Vec<Vec<FEE>>,
     pub(crate) tables: Vec<HostTable>,
     pub(crate) legs: Vec<TableLegs>,
-    /// The child's OWN shared LogUp pair, recovered host-side by
-    /// `verify_against_chunked`'s own Phase A replay — the oracle the node's leg
-    /// must reproduce in-machine. Consumed by
-    /// `the_leaf_node_verifies_and_binds_two_wraps` through
-    /// `NodePublishSet::Diagnostic`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) z_alpha: (FEE, FEE),
 }
 
 /// [`harvest_child_under`] at the legacy pin, after verifying the proof against
@@ -782,7 +775,6 @@ pub(crate) fn harvest_child_under<Fam: crate::hash_pin::ProofFamily>(
         commit_ood: proved.proof.commit_ood.clone(),
         tables,
         legs,
-        z_alpha: (lookup[0], lookup[1]),
     })
 }
 

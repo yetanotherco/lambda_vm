@@ -30,7 +30,7 @@ use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::hash::HasherKind;
 use super::wlfm::{
-    WlfmFamily, WlfmLevers, WlfmProving, WlfmRate, build_wlfm_under, execute_and_fill_unmerged,
+    WlfmLevers, WlfmProving, WlfmRate, build_wlfm_under, execute_and_fill_unmerged,
     prove_wlfm_traces_as, verify_wlfm,
 };
 use super::word::LfmWord;
@@ -171,15 +171,9 @@ fn the_level_probe_proves_at_a_small_size() {
     let _fast = super::wlfm::test_format::set(Some(2));
     let (program, arenas) = level_program(2, 1);
     assert_eq!(program.groups.b3l.real_rows, 2 * PER_QUERY);
-    for family in [WlfmFamily::P1, WlfmFamily::B3] {
-        let build = build_wlfm_under(
-            &program,
-            HASHER,
-            WlfmRate::Two,
-            WlfmLevers::with_family(family),
-            false,
-        )
-        .expect("builds");
+    {
+        let build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, false)
+            .expect("builds");
         let filled = execute_and_fill_unmerged(&program, &arenas, HASHER).expect("executes");
         let proof =
             prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed).expect("proves");
@@ -204,12 +198,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
         let (program, arenas) = level_program(queries, xalu);
         let emit = t.elapsed().as_secs_f64();
         let n = program.groups.b3l.real_rows;
-        for family in env_list("RTP_FAMILY", "b3") {
-            let family = match family.as_str() {
-                "b3" => WlfmFamily::B3,
-                "p1" => WlfmFamily::P1,
-                other => panic!("RTP_FAMILY {other}: b3 or p1"),
-            };
+        {
             if !prove_it {
                 for run in 0..=runs {
                     let t = Instant::now();
@@ -246,7 +235,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                 &program,
                 HASHER,
                 WlfmRate::Two,
-                WlfmLevers::with_family(family),
+                WlfmLevers::DEFAULT,
                 prep_host,
             )
             .expect("builds");
@@ -263,7 +252,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                 .map(|(air, &(w, v))| format!("{} {w}x2^{v}", air.name()))
                 .collect();
             println!(
-                "RTP TABLES logn {logn} · family {family:?} · prepared on the {} · {} · groups {:?}",
+                "RTP TABLES logn {logn} · family BLAKE3 · prepared on the {} · {} · groups {:?}",
                 if prep_host { "host" } else { "card" },
                 tables.join(" · "),
                 a.sizes
@@ -290,7 +279,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                 let st = super::wlfm::take_wlfm_stamps().unwrap_or_default();
                 let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
                 println!(
-                    "RTP SPLIT logn {logn} · family {family:?} · run {run} · fill chips \
+                    "RTP SPLIT logn {logn} · family BLAKE3 · run {run} · fill chips \
                      {chips:.3}s · fill lean {lean:.3}s · prove prep {:.3}s · phase A {:.3}s · \
                      phase B {:.3}s · card budget {:.2} GiB · promised at the start {:.2} GiB · \
                      prep parts: merge {:.3}s airs {:.3}s pairs {:.3}s check {:.3}s layouts \
@@ -310,7 +299,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                 if run == runs {
                     for (g, s) in st.groups.iter().enumerate() {
                         println!(
-                            "RTP GROUP logn {logn} · family {family:?} · group {g} · tables {} · \
+                            "RTP GROUP logn {logn} · family BLAKE3 · group {g} · tables {} · \
                              polys {} · cells {} · up A {:.3}s (paid {:.3}) · commit {:.3}s · \
                              pack {:.3}s · ood {:.3}s · up B {:.3}s · argue {:.3}s · encode \
                              {:.3}s · open {:.3}s (paid {:.3}) · turn {:.3}-{:.3}s · overlapped \
@@ -344,7 +333,7 @@ fn rtp_a_level_sized_lean_program_on_the_card() {
                 verify_wlfm(a, &proof, &proof.public_words).expect("verifies");
                 let verify = t.elapsed().as_secs_f64();
                 println!(
-                    "RTP RESULT logn {logn} · family {family:?} · run {run}{} · compressions {n} · \
+                    "RTP RESULT logn {logn} · family BLAKE3 · run {run}{} · compressions {n} · \
                      instructions {} · groups {} · committed cells {cells} · emit {emit:.3}s · \
                      build {built:.3}s · execute {execute:.3}s · fill {fill:.3}s · prove \
                      {prove:.3}s · verify {verify:.3}s · prove us a compression {:.3} · fill us a \

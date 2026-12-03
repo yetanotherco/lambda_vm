@@ -17,10 +17,10 @@
 use crate::block_whir::{
     BlockFormat, BlockWhirProof, Deviations, prove_block_whir_with, verify_block_whir,
 };
-use crate::hash_pin::{BlockFamily, ProofFamily};
+
 use crate::tables::types::{FE, FEE};
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use multilinear::whir_chain::{GroupFold, Round0Trees, RoundOpenings};
 use stark::proof::options::{BaseFormat, ProofOptions};
 
@@ -36,7 +36,7 @@ use super::word::{LfmWord, base_word, word_as_ext};
 fn b3_block(name: &str, format: &BlockFormat, drop_levels: usize) -> (Vec<u8>, BlockWhirProof) {
     let elf = asm_elf_bytes(name);
     let opts = ProofOptions::default_test_options();
-    let proof = crate::base_only::with_permit(|| {
+    let proof = {
         let proof = prove_block_whir_with(
             &elf,
             &[],
@@ -52,7 +52,7 @@ fn b3_block(name: &str, format: &BlockFormat, drop_levels: usize) -> (Vec<u8>, B
             "the host verifier accepts the BLAKE3 base"
         );
         proof
-    });
+    };
     (elf, proof)
 }
 
@@ -62,10 +62,7 @@ fn b3_block(name: &str, format: &BlockFormat, drop_levels: usize) -> (Vec<u8>, B
 /// tamper.
 fn host_accepts(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
     let opts = ProofOptions::default_test_options();
-    crate::base_only::with_permit(|| {
-        verify_block_whir(proof, elf, &opts, format)
-            .expect("the BLAKE3 base is read under the permit")
-    })
+    verify_block_whir(proof, elf, &opts, format).expect("the BLAKE3 base is read under the permit")
 }
 
 fn b3_plan(
@@ -101,7 +98,7 @@ fn run_leaf<L: crate::block_whir::LocalPart>(
     execute(
         &program,
         &arenas,
-        &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+        &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
     )
     .map(|e| e.public_words.iter().map(|(_, w)| *w).collect())
     .map_err(|e| format!("{e:?}"))
@@ -310,17 +307,7 @@ fn a_tampered_blake3_base_has_no_leaf_execution() {
 #[test]
 #[ignore = "proves small blocks; box tier"]
 fn a_blake3_plan_is_its_base_alone() {
-    let p1 = many_groups(BaseFormat::P1_WHIR);
     let elf = asm_elf_bytes("test_commit_4");
-    let opts = ProofOptions::default_test_options();
-    let p1_proof =
-        prove_block_whir_with(&elf, &[], &opts, &p1, &options(0), &Deviations::default())
-            .expect("the Poseidon1 base proves")
-            .0;
-    assert!(
-        WhirBlockPlan::derive_blake3(&elf, &opts, &p1, p1_proof.statement(), 1, None).is_err(),
-        "a BLAKE3 plan over a Poseidon1 format"
-    );
     let b3 = many_groups(BaseFormat::B3_WHIR);
     let (_, b3_proof) = b3_block("test_commit_4", &b3, 0);
     let plan = b3_plan(&elf, &b3_proof, &b3, 1);
@@ -359,7 +346,7 @@ fn blake3_level0_census_on_a_real_block() {
     zf.check_leaves().expect("leaves");
     zf.check_trees().expect("trees");
     ZfFormat::install(zf).expect("install the format");
-    let mut cfg = BlockSettings::from_env().expect("the block settings");
+    let mut cfg = BlockSettings::from_env_for_base().expect("the block settings");
     cfg.format.group = GroupFold::Indexed;
     assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
     let opts = super::proof::block_base_options();
@@ -367,7 +354,7 @@ fn blake3_level0_census_on_a_real_block() {
     // Under local lookups (the BLAKE3 base's default; `LAMBDA_VM_B3_BASE_LOCAL=off`
     // turns them off) the base is a proof of its own kind: either kind is held
     // as one type.
-    let proof: crate::block_whir::AnyBlockWhirProof = crate::base_only::with_permit(|| {
+    let proof: crate::block_whir::AnyBlockWhirProof = {
         if cfg.format.local_lookups() {
             let mut proof = crate::block_whir::prove_block_whir_local_observed_groups(
                 &elf,
@@ -396,7 +383,7 @@ fn blake3_level0_census_on_a_real_block() {
             .0
             .with_local(None)
         }
-    });
+    };
     println!(
         "B3 CENSUS FORMAT: local lookups {} · local groups {}",
         cfg.format.local_lookups(),
@@ -409,9 +396,7 @@ fn blake3_level0_census_on_a_real_block() {
     let (host, one_copy, per_point) = multilinear::whir_chain::final_message_reads();
     println!("B3 CENSUS FINAL READS: one-copy {one_copy} · host {host} · per-point {per_point}");
     let t = std::time::Instant::now();
-    let verified = crate::base_only::with_permit(|| {
-        verify_block_whir(&proof, &elf, &opts, &cfg.format).expect("verify runs")
-    });
+    let verified = verify_block_whir(&proof, &elf, &opts, &cfg.format).expect("verify runs");
     println!(
         "B3 CENSUS BASE: groups {} · prove {prove_secs:.2} s · host verify {:.2} s · verified {verified} · proof bytes {}",
         proof.proof.columns.len(),
@@ -461,7 +446,7 @@ fn blake3_level0_census_on_a_real_block() {
         assert_eq!((blake3, other), (0, 0), "group {g}: lean rows only");
         let chips = super::airs::lfm_chip_census_with_hasher(
             &program,
-            program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         );
         // The leaf's one-output selects are LEAN_MUX rows (a lean table, outside
         // the chip census): their cells belong to the field side too.
@@ -542,9 +527,7 @@ fn blake3_level0_census_on_a_real_block() {
                 RoundOpenings::Extension(p) => p.next[0].values[0] += FEE::one(),
                 other => panic!("group 0's final round {r} sends extension values: {other:?}"),
             }
-            let host = crate::base_only::with_permit(|| {
-                verify_block_whir(&forged, &elf, &opts, &cfg.format).unwrap_or(false)
-            });
+            let host = verify_block_whir(&forged, &elf, &opts, &cfg.format).unwrap_or(false);
             let refused = !host && run_leaf(&plan, &forged, holder).is_err();
             println!(
                 "B3 CENSUS TAMPER final polynomial value (group 0, round {r}): host refuses {} · \
@@ -598,7 +581,7 @@ fn leaf_refuses<L: crate::block_whir::LocalPart>(
         Ok(arenas) => execute(
             &program,
             &arenas,
-            &program.hasher(<BlockFamily as ProofFamily>::SOCKET),
+            &program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET),
         )
         .is_err(),
     }

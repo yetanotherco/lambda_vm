@@ -159,11 +159,11 @@ file and the ELF are read.
 
 ```sh
 cli prove-block-base <PROGRAM.elf> [--input <BLOCK.bin>] [--output <FILE>]
-    [--base p1|b3] [--group indexed|per-poly] [--blowup 2|4]
+    [--base b3] [--group indexed|per-poly] [--blowup 2|4]
     [--leaves coset|natural] [--trees each|one]
 ```
 
-Proves the WHIR base and verifies it on the host. The default base is Poseidon1.
+Proves the WHIR base and verifies it on the host. The base uses BLAKE3.
 Use the format flags above and `BLOCK_WHIR_MEMORY=split|fused|words` to select the
 base format. An optional output contains the base proof archive.
 

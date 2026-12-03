@@ -1553,12 +1553,12 @@ fn block_format(ecdas: EcdasForm) -> crate::block_whir::BlockFormat {
     crate::block_whir::BlockFormat {
         argue: multilinear::whir_chain::ArgueFormat::BATCHED,
         ecdas,
-        ..crate::tests::block_whir_p1_tests::many_groups(stark::proof::options::BaseFormat::P1_WHIR)
+        ..crate::tests::block_whir_b3_tests::many_groups(stark::proof::options::BaseFormat::B3_WHIR)
     }
 }
 
 fn prove(elf: &[u8], format: &crate::block_whir::BlockFormat) -> crate::block_whir::BlockWhirProof {
-    let mut o = crate::tests::block_whir_p1_tests::options(0);
+    let mut o = crate::tests::block_whir_b3_tests::options(0);
     o.window_log2 = Some(3);
     crate::block_whir::prove_block_whir_with(
         elf,
@@ -1631,7 +1631,7 @@ fn the_whole_run_build_refuses_the_limb_form() {
         &[],
         &stark::proof::options::ProofOptions::default_test_options(),
         &block_format(EcdasForm::Halves),
-        &crate::tests::block_whir_p1_tests::options(0),
+        &crate::tests::block_whir_b3_tests::options(0),
         &crate::block_whir::Deviations::default(),
     );
     let Err(err) = refused else {

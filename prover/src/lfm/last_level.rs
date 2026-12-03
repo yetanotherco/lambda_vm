@@ -20,23 +20,12 @@
 //! compact wire encoding with every repeated Merkle sibling sent once
 //! ([`super::wire::WireFormat::Dedup`]).
 //!
-//! # A verifier constant, pinned a family
+//! # Pinned verifier format
 //!
-//! The format is the verifier's constant ([`LastLevel::pinned`]): under the
-//! BLAKE3 family every lever is on ([`LastLevel::ON`]); under Poseidon1 every
-//! lever is off ([`LastLevel::OFF`], the levers every level proves under:
-//! [`super::levels::level_levers`]), and a lever asked for there is refused.
-//! Each knob can turn its own lever off (or, under BLAKE3, back on) in a
-//! process, for measurement and as a fallback; an unset knob is the family's
-//! pinned value. The levels' prover reads the process's value
-//! ([`last_level`]) once and gives it to the last level only. The public
-//! verifier never reads it: it names the family's pinned format, derives the
-//! last level's artifacts under that, and refuses a process whose knobs
-//! resolve to another before deriving anything
-//! (`levels::check_process_format`). Nothing is read from a proof: the levers
-//! are folded into the last level's config and identity, which its statement
-//! absorbs, so a proof made under one format is refused under any other.
-//! Only the formats proved end to end are taken ([`LastLevel::is_tested`]).
+//! [`LastLevel::ON`] is the pinned BLAKE3 last-level format. The process
+//! knobs can select the supported alternate settings for measurements.
+//! The default verifier derives the pinned format and refuses any conflicting
+//! process settings before reading the proof.
 //!
 //! # The file
 //!
@@ -57,7 +46,7 @@
 use multilinear::whir_chain::FinalPoly;
 
 use super::wire::WireFormat;
-use super::wlfm::{WlfmFamily, WlfmLevers, WlfmPrep};
+use super::wlfm::{WlfmLevers, WlfmPrep};
 use crate::tables::types::{FE, FEE};
 
 /// `LAMBDA_VM_LAST_LEVEL_EVALUATED=0|1`: `1` (the BLAKE3 levels' pinned
@@ -108,9 +97,7 @@ pub struct LastLevel {
 }
 
 impl LastLevel {
-    /// Every lever off: the levers every level proves under. The Poseidon1
-    /// levels' pinned format, and the BLAKE3 levels' before the last level
-    /// had a format of its own.
+    /// Every lever off, the same settings as the intermediate levels.
     pub const OFF: Self = Self {
         evaluated: false,
         first_fold: None,
@@ -125,15 +112,9 @@ impl LastLevel {
         final_poly: FinalPoly::Vars(LAST_FINAL_MEASURED),
     };
 
-    /// The format `family`'s public verifier names, and its prover makes
-    /// with every knob unset: [`Self::ON`] under BLAKE3, [`Self::OFF`] under
-    /// Poseidon1 (where a lever is refused,
-    /// `levels::check_last_level_family`).
-    pub const fn pinned(family: WlfmFamily) -> Self {
-        match family {
-            WlfmFamily::B3 => Self::ON,
-            WlfmFamily::P1 => Self::OFF,
-        }
+    /// The default format of the BLAKE3 last-level prover and verifier.
+    pub const fn pinned() -> Self {
+        Self::ON
     }
 
     /// Whether every lever is off.
@@ -158,8 +139,8 @@ impl LastLevel {
 
     /// The levers the last level proves under: every level's
     /// ([`super::levels::level_levers`]) with this format's own on top.
-    pub fn levers(&self, family: WlfmFamily) -> WlfmLevers {
-        let every = super::levels::level_levers(family);
+    pub fn levers(&self) -> WlfmLevers {
+        let every = super::levels::level_levers();
         WlfmLevers {
             prep: if self.evaluated {
                 WlfmPrep::Evaluated
@@ -241,8 +222,8 @@ pub struct LastLevelKnobs {
 impl LastLevelKnobs {
     /// The format under `family`: each knob's value where it is set, the
     /// family's pinned value ([`LastLevel::pinned`]) where it is not.
-    pub fn resolve(self, family: WlfmFamily) -> LastLevel {
-        let pinned = LastLevel::pinned(family);
+    pub fn resolve(self) -> LastLevel {
+        let pinned = LastLevel::pinned();
         LastLevel {
             evaluated: self.evaluated.unwrap_or(pinned.evaluated),
             first_fold: self.first_fold.unwrap_or(pinned.first_fold),
@@ -348,7 +329,7 @@ pub fn last_level_knobs_from_env() -> Result<LastLevelKnobs, String> {
 /// The last level's format in this process under `family`: a test's
 /// override on this thread, else the environment's knobs (read once) over
 /// the family's pinned format ([`LastLevelKnobs::resolve`]).
-pub fn last_level(family: WlfmFamily) -> Result<LastLevel, String> {
+pub fn last_level() -> Result<LastLevel, String> {
     #[cfg(test)]
     if let Some(last) = test_last::get() {
         return Ok(last);
@@ -357,7 +338,7 @@ pub fn last_level(family: WlfmFamily) -> Result<LastLevel, String> {
     KNOBS
         .get_or_init(last_level_knobs_from_env)
         .clone()
-        .map(|knobs| knobs.resolve(family))
+        .map(|knobs| knobs.resolve())
 }
 
 /// The last level's file encoding in this process ([`LAST_WIRE_ENV`]).

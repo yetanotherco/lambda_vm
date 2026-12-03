@@ -13,7 +13,7 @@ use crate::lfm::{
     levels::level_rounds,
     merkle_cap::CapMux,
     whir_block::{WhirBlockPlan, group_arena_words, leaf_arena_under},
-    wlfm::{LeafArtifacts, WlfmFamily, WlfmProof},
+    wlfm::{LeafArtifacts, WlfmProof},
     wlfm_leg::WlfmChild,
 };
 use crypto::hash::blake3::chain::Blake3Std;
@@ -2776,7 +2776,7 @@ fn on_lane<T: Send>(
     settings: Option<Arc<[Option<String>]>>,
     build: impl FnOnce() -> Result<T, Error> + Send,
 ) -> Result<T, Error> {
-    let build = || with_settings(settings, || crate::base_only::with_blake3_levels(build));
+    let build = || with_settings(settings, build);
     // Reserve a single host lane for the early chain, including its Rayon work.
     // The base openings continue to use the prover's pool. The lane is one
     // pool for the whole process: a pool built per call with
@@ -3044,7 +3044,7 @@ fn open_levels(
     let mut legacy_artifacts: Vec<Option<LeafArtifacts>> =
         coordinator.peers.iter().map(|_| None).collect();
     let mut received_artifacts = vec![None; coordinator.peers.len()];
-    let last = LastLevel::pinned(WlfmFamily::B3);
+    let last = LastLevel::pinned();
     enum Local {
         Closed(WlfmProof),
         Leaf(Box<(WlfmChild, WlfmProof)>),
@@ -4780,49 +4780,34 @@ fn serve_attempt(
                 trace_seed
             };
             if let Some(cuts) = &start.cuts {
-                let run = || {
-                    serve_range(
-                        &worker, cuts, assign, topology, &program, &elf, &inputs, window,
-                        trace_seed, opts, format, options, early,
-                    )
-                };
-                return if format.zf.base == stark::proof::options::BaseFormat::B3_WHIR {
-                    crate::base_only::with_blake3_levels(run)
-                } else {
-                    run()
-                };
+                return serve_range(
+                    &worker, cuts, assign, topology, &program, &elf, &inputs, window, trace_seed,
+                    opts, format, options, early,
+                );
             }
             let mut airs = HostAirs::new(opts, format, options);
             airs.stream.trace_seed = Some(trace_seed);
-            let run = || {
-                prove_streamed_on_host(
-                    &program,
-                    &elf,
-                    &inputs,
-                    window,
-                    opts,
-                    format,
-                    options,
-                    &Deviations::default(),
-                    Pass::Worker {
-                        id,
-                        plan: plan.as_ref().expect("replica assignment"),
-                        tcp: Some(&worker),
-                    },
-                    &airs,
-                    &|_, _| {},
-                    None,
-                    &|_| {},
-                    &mut BlockStamps::default(),
-                )
-                .map(|_| ())
-            };
-            match format.zf.base {
-                stark::proof::options::BaseFormat::B3_WHIR => {
-                    crate::base_only::with_blake3_levels(run)
-                }
-                _ => run(),
-            }
+            prove_streamed_on_host(
+                &program,
+                &elf,
+                &inputs,
+                window,
+                opts,
+                format,
+                options,
+                &Deviations::default(),
+                Pass::Worker {
+                    id,
+                    plan: plan.as_ref().expect("replica assignment"),
+                    tcp: Some(&worker),
+                },
+                &airs,
+                &|_, _| {},
+                None,
+                &|_| {},
+                &mut BlockStamps::default(),
+            )
+            .map(|_| ())
         };
         let result = with_settings(Some(settings), run);
         if let Err(error) = &result {
@@ -5056,23 +5041,21 @@ pub(crate) fn prove_range_levels<A>(
             } else {
                 Vec::new()
             };
-            let result = crate::base_only::with_blake3_levels(|| {
-                prove_ranges_as(
-                    &coordinator,
-                    cuts,
-                    program,
-                    elf,
-                    input,
-                    window,
-                    opts,
-                    format,
-                    options,
-                    &|_, _| {},
-                    &|_| {},
-                    &mut BlockStamps::default(),
-                    early,
-                )
-            });
+            let result = prove_ranges_as(
+                &coordinator,
+                cuts,
+                program,
+                elf,
+                input,
+                window,
+                opts,
+                format,
+                options,
+                &|_, _| {},
+                &|_| {},
+                &mut BlockStamps::default(),
+                early,
+            );
             for thread in shipping {
                 thread
                     .join()
@@ -5411,17 +5394,15 @@ fn prove_ranges_with<H: multilinear::whir_hash::WhirHash>(
     };
     let derive = |laid: &Laid| {
         let heights: Vec<_> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        crate::base_only::with_blake3_levels(|| {
-            PreparedFrame::<H>::derive(
-                laid,
-                laid.statement(&heights),
-                elf,
-                opts,
-                format,
-                clock,
-                receipt_prep.on_card,
-            )
-        })
+        PreparedFrame::<H>::derive(
+            laid,
+            laid.statement(&heights),
+            elf,
+            opts,
+            format,
+            clock,
+            receipt_prep.on_card,
+        )
     };
     let own_at_assign = prepared_beside && setting(OWN_LEAF_AT_ASSIGN).as_deref() == Some("1");
     let commit_chain = |chain, globals| {
@@ -6744,7 +6725,7 @@ mod repeat_tests {
     #[ignore = "GPU tier: replay an earlier input on a repeated worker"]
     fn repeated_worker_discards_an_earlier_attempt_frame() {
         let topology = topology("windows 2");
-        let format = cluster_levels::range_block_format(WlfmFamily::B3).unwrap();
+        let format = cluster_levels::range_block_format().unwrap();
         let opts = crate::lfm::proof::block_base_options_under(&format.zf);
         let mut options = BlockOptions::production();
         options.window_log2 = Some(2);
@@ -6753,23 +6734,21 @@ mod repeat_tests {
         let program = Elf::load(&elf).unwrap();
         let inputs = [1];
         let prove = |coordinator: &Coordinator<'_>| {
-            let proof = crate::base_only::with_blake3_levels(|| {
-                prove_ranges_as(
-                    coordinator,
-                    &[2],
-                    &program,
-                    &elf,
-                    &inputs,
-                    4,
-                    &opts,
-                    &format,
-                    &options,
-                    &|_, _| {},
-                    &|_| {},
-                    &mut BlockStamps::default(),
-                    None,
-                )
-            })
+            let proof = prove_ranges_as(
+                coordinator,
+                &[2],
+                &program,
+                &elf,
+                &inputs,
+                4,
+                &opts,
+                &format,
+                &options,
+                &|_, _| {},
+                &|_| {},
+                &mut BlockStamps::default(),
+                None,
+            )
             .unwrap();
             assert!(matches!(proof, Proved::Levels(_)));
         };
@@ -7066,8 +7045,8 @@ mod tests {
         drop(sockets);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
         let opts = ProofOptions::default_test_options();
-        let format = crate::tests::block_whir_p1_tests::many_groups(BaseFormat::B3_WHIR);
-        let mut options = crate::tests::block_whir_p1_tests::options(3);
+        let format = crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR);
+        let mut options = crate::tests::block_whir_b3_tests::options(3);
         options.window_log2 = Some(4);
         options.max_rows.cpu = 16;
         std::thread::scope(|scope| {
@@ -7075,28 +7054,14 @@ mod tests {
                 let (topology, opts, format) = (&topology, &opts, &format);
                 scope.spawn(move || serve(topology, id, opts, format))
             });
-            let (proof, _) = crate::base_only::with_blake3_levels(|| {
-                coordinate(&topology, || {
-                    prove_block_whir_with(
-                        &elf,
-                        &[],
-                        &opts,
-                        &format,
-                        &options,
-                        &Deviations::default(),
-                    )
-                })
+            let (proof, _) = coordinate(&topology, || {
+                prove_block_whir_with(&elf, &[], &opts, &format, &options, &Deviations::default())
             })
             .expect("host cluster proves");
             for worker in workers {
                 worker.join().unwrap().expect("worker completed");
             }
-            assert!(
-                crate::base_only::with_blake3_levels(|| {
-                    verify_block_whir(&proof, &elf, &opts, &format)
-                })
-                .unwrap()
-            );
+            assert!(verify_block_whir(&proof, &elf, &opts, &format).unwrap());
         });
     }
 
@@ -7149,8 +7114,8 @@ mod tests {
         drop(sockets);
         let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
         let opts = ProofOptions::default_test_options();
-        let format = crate::tests::block_whir_p1_tests::many_groups(BaseFormat::B3_WHIR);
-        let mut options = crate::tests::block_whir_p1_tests::options(3);
+        let format = crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR);
+        let mut options = crate::tests::block_whir_b3_tests::options(3);
         options.window_log2 = Some(4);
         options.max_rows.cpu = 16;
         // Longer than startup: the coordinator's work between two runs.
@@ -7159,17 +7124,15 @@ mod tests {
             let worker =
                 scope.spawn(|| serve_attempts(&topology, 0, &opts, &format, 2.try_into().unwrap()));
             let prove = || {
-                crate::base_only::with_blake3_levels(|| {
-                    coordinate(&topology, || {
-                        prove_block_whir_with(
-                            &elf,
-                            &[],
-                            &opts,
-                            &format,
-                            &options,
-                            &Deviations::default(),
-                        )
-                    })
+                coordinate(&topology, || {
+                    prove_block_whir_with(
+                        &elf,
+                        &[],
+                        &opts,
+                        &format,
+                        &options,
+                        &Deviations::default(),
+                    )
                 })
             };
             let (first, _) = prove().expect("the first attempt proves");
@@ -7179,12 +7142,7 @@ mod tests {
             let (second, _) = second.expect("the second attempt, after the wait, proves");
             served.expect("the worker served both attempts");
             for proof in [first, second] {
-                assert!(
-                    crate::base_only::with_blake3_levels(|| {
-                        verify_block_whir(&proof, &elf, &opts, &format)
-                    })
-                    .unwrap()
-                );
+                assert!(verify_block_whir(&proof, &elf, &opts, &format).unwrap());
             }
         });
     }

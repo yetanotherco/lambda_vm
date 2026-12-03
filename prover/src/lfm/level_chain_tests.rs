@@ -506,34 +506,32 @@ fn the_tiled_columns_are_the_columns() {
 /// several chunks, under both families.
 #[test]
 fn a_tiled_prepare_is_the_prepare() {
-    use super::wlfm::{StackPlace, WlfmFamily, WlfmLevers, WlfmRate, prepare_wlfm_tiled};
+    use super::wlfm::{StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled};
     let _chunks = test_format::set_chunk_log(2);
-    for (program, family) in [
-        (super::wlfm_tests::honest(), WlfmFamily::P1),
-        (super::b3l_wlfm_tests::honest(), WlfmFamily::B3),
-    ] {
-        let levers = WlfmLevers::with_family(family);
+    {
+        let program = super::b3l_wlfm_tests::honest();
+        let levers = WlfmLevers::DEFAULT;
         let [today, tiled] = [false, true].map(|tiled| {
             prepare_wlfm_tiled(&program, HASHER, WlfmRate::Two, levers, None, tiled)
-                .unwrap_or_else(|e| panic!("{family:?} tiled {tiled}: prepares: {e}"))
+                .unwrap_or_else(|e| panic!("BLAKE3 tiled {tiled}: prepares: {e}"))
         });
         let (a, b) = (
             today.stack_columns_for_test().expect("stacks"),
             tiled.stack_columns_for_test().expect("stacks"),
         );
-        assert!(!a.is_empty(), "{family:?}: prepared stacks");
-        assert!(a == b, "{family:?}: the same stacks, column for column");
+        assert!(!a.is_empty(), "BLAKE3: prepared stacks");
+        assert!(a == b, "BLAKE3: the same stacks, column for column");
         assert_eq!(today.prepared_cells(), tiled.prepared_cells());
         let [today, tiled] =
             [today, tiled].map(|pre| pre.commit(StackPlace::Host).expect("commits"));
         assert!(
             today.artifacts.lfm_chunks.iter().any(|c| c.len() > 1),
-            "{family:?}: a chip cut into chunks"
+            "BLAKE3: a chip cut into chunks"
         );
         assert_eq!(today.artifacts.lfm_chunks, tiled.artifacts.lfm_chunks);
         assert_eq!(
             today.artifacts.program_id, tiled.artifacts.program_id,
-            "{family:?}: the same committed identity"
+            "BLAKE3: the same committed identity"
         );
     }
 }
@@ -550,25 +548,23 @@ fn a_tiled_prepare_is_the_prepare() {
 #[test]
 fn every_column_build_is_the_verifiers() {
     use super::last_level::LastLevel;
-    use super::wlfm::{
-        ColumnBuild, StackPlace, WlfmFamily, WlfmLevers, WlfmRate, prepare_wlfm_built,
-    };
+    use super::wlfm::{ColumnBuild, StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_built};
     let _chunks = test_format::set_chunk_log(2);
     let cases = [
         (
             "P1 stacked",
             super::wlfm_tests::honest(),
-            WlfmLevers::with_family(WlfmFamily::P1),
+            WlfmLevers::DEFAULT,
         ),
         (
             "B3 stacked",
             super::b3l_wlfm_tests::honest(),
-            WlfmLevers::with_family(WlfmFamily::B3),
+            WlfmLevers::DEFAULT,
         ),
         (
             "B3 evaluated last level",
             super::b3l_wlfm_tests::honest(),
-            LastLevel::ON.levers(WlfmFamily::B3),
+            LastLevel::ON.levers(),
         ),
     ];
     for (name, program, levers) in cases {
@@ -661,16 +657,13 @@ fn the_tiled_columns_on_the_pool_are_the_tiled_columns() {
 #[test]
 fn a_prepare_watching_the_base_is_the_prepare() {
     use super::wlfm::{
-        StackPlace, WlfmFamily, WlfmLevers, WlfmRate, prepare_wlfm_tiled, take_whole_pool_note,
-        watch_base,
+        StackPlace, WlfmLevers, WlfmRate, prepare_wlfm_tiled, take_whole_pool_note, watch_base,
     };
     use std::sync::{Arc, atomic::AtomicBool};
     let _chunks = test_format::set_chunk_log(2);
-    for (program, family) in [
-        (super::wlfm_tests::honest(), WlfmFamily::P1),
-        (super::b3l_wlfm_tests::honest(), WlfmFamily::B3),
-    ] {
-        let levers = WlfmLevers::with_family(family);
+    {
+        let program = super::b3l_wlfm_tests::honest();
+        let levers = WlfmLevers::DEFAULT;
         for tiled in [false, true] {
             let prepare = || {
                 prepare_wlfm_tiled(&program, HASHER, WlfmRate::Two, levers, None, tiled)
@@ -686,10 +679,10 @@ fn a_prepare_watching_the_base_is_the_prepare() {
                 let note = take_whole_pool_note().expect("the watch's note");
                 assert!(note.tables > 0);
                 if returned {
-                    assert_eq!(note.tables_before, 0, "{family:?} tiled {tiled}: {note:?}");
+                    assert_eq!(note.tables_before, 0, "BLAKE3 tiled {tiled}: {note:?}");
                     assert!(note.seen_at.is_some());
                 } else {
-                    assert_eq!(note.tables_before, note.tables, "{family:?}: {note:?}");
+                    assert_eq!(note.tables_before, note.tables, "BLAKE3: {note:?}");
                     assert!(note.seen_at.is_none());
                 }
                 let (a, b) = (
@@ -698,14 +691,14 @@ fn a_prepare_watching_the_base_is_the_prepare() {
                 );
                 assert!(
                     a == b,
-                    "{family:?} tiled {tiled} returned {returned}: the same stacks"
+                    "BLAKE3 tiled {tiled} returned {returned}: the same stacks"
                 );
                 assert_eq!(today.prepared_cells(), watched.prepared_cells());
                 let watched = watched.commit(StackPlace::Host).expect("commits");
                 let ours = prepare().commit(StackPlace::Host).expect("commits");
                 assert_eq!(
                     ours.artifacts.program_id, watched.artifacts.program_id,
-                    "{family:?} tiled {tiled} returned {returned}: the same committed identity"
+                    "BLAKE3 tiled {tiled} returned {returned}: the same committed identity"
                 );
             }
         }
@@ -726,7 +719,7 @@ fn a_prepare_watching_the_base_is_the_prepare() {
 #[test]
 fn the_packs_at_once_are_the_packs_in_turn() {
     use super::levels::{PACKS_BESIDE_ENV, packs_beside, prepare_level_packs};
-    use super::wlfm::{WlfmFamily, set_narrow_commit_for_test};
+    use super::wlfm::set_narrow_commit_for_test;
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -740,31 +733,29 @@ fn the_packs_at_once_are_the_packs_in_turn() {
     let _restore = Restore;
     let _records = test_format::set_chip_records(true);
     set_narrow_commit_for_test(Some(true));
-    for (program, family) in [
-        (super::wlfm_tests::honest(), WlfmFamily::P1),
-        (super::b3l_wlfm_tests::honest(), WlfmFamily::B3),
-    ] {
+    {
+        let program = super::b3l_wlfm_tests::honest();
         let [in_turn, at_once] = [false, true].map(|beside| {
-            prepare_level_packs(&program, family, None, beside)
-                .unwrap_or_else(|e| panic!("{family:?} beside {beside}: prepares: {e}"))
+            prepare_level_packs(&program, None, beside)
+                .unwrap_or_else(|e| panic!("BLAKE3 beside {beside}: prepares: {e}"))
         });
         assert!(
             in_turn.chip_prefixes_for_test().iter().any(Option::is_some),
-            "{family:?}: chip prefixes made"
+            "BLAKE3: chip prefixes made"
         );
         assert!(
             in_turn.chip_prefixes_for_test() == at_once.chip_prefixes_for_test(),
-            "{family:?}: the same prefixes"
+            "BLAKE3: the same prefixes"
         );
         let packs = in_turn.narrow_packs_for_test();
         assert!(
             !packs.is_empty() && packs.iter().all(Option::is_some),
-            "{family:?}: every stack packed"
+            "BLAKE3: every stack packed"
         );
         assert_eq!(
             packs,
             at_once.narrow_packs_for_test(),
-            "{family:?}: the same packs"
+            "BLAKE3: the same packs"
         );
     }
 }
@@ -812,8 +803,7 @@ fn prebuild_identity(
 /// prepared on this thread (under its test format: ungrinded, so the bytes
 /// are the execution's alone).
 fn execution_bytes(program: &LfmProgram, filled: LfmFilled) -> Vec<u8> {
-    let pre =
-        super::levels::prepare_level(program, super::wlfm::WlfmFamily::B3, None).expect("prepares");
+    let pre = super::levels::prepare_level(program, None).expect("prepares");
     let build = pre.commit(super::wlfm::StackPlace::Host).expect("commits");
     let proof = prove_wlfm_traces_as(&build, filled, true, WlfmProving::Streamed).expect("proves");
     rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
@@ -830,15 +820,13 @@ fn execution_bytes(program: &LfmProgram, filled: LfmFilled) -> Vec<u8> {
 #[test]
 fn level_2_beside_its_prepare_is_level_2_after_it() {
     use super::levels::{StreamOpts, prepare_and_stream, prepare_level, stream_level_over_pieces};
-    use super::wlfm::WlfmFamily;
+
     let _fast = test_format::set(Some(2));
     let program = program(true);
-    let family = WlfmFamily::B3;
-    let hasher =
-        program.hasher(<crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let t0 = std::time::Instant::now();
     let reference = std::thread::scope(|s| {
-        s.spawn(|| prepare_level(&program, family, None))
+        s.spawn(|| prepare_level(&program, None))
             .join()
             .expect("joins")
     })
@@ -851,7 +839,7 @@ fn level_2_beside_its_prepare_is_level_2_after_it() {
         let (pre, streamed) = prepare_and_stream(
             &program,
             &MARKS,
-            || prepare_level(&program, family, None),
+            || prepare_level(&program, None),
             pieces_in(&order),
             t0,
             StreamOpts::default(),
@@ -873,7 +861,7 @@ fn level_2_beside_its_prepare_is_level_2_after_it() {
     let (pre, streamed) = prepare_and_stream(
         &program,
         &MARKS,
-        || prepare_level(&program, family, None),
+        || prepare_level(&program, None),
         pieces_in(&[1, 2, 0]),
         t0,
         StreamOpts::default(),
@@ -900,14 +888,14 @@ fn level_2_beside_its_prepare_is_level_2_after_it() {
 #[test]
 fn a_failing_prepare_fails_level_2_beside_without_hanging() {
     use super::levels::{StreamOpts, prepare_and_stream, prepare_level};
-    use super::wlfm::WlfmFamily;
+
     let program = program(true);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     // A round form no chain takes: the preparation refuses it.
     let err = prepare_and_stream(
         &program,
         &MARKS,
-        || prepare_level(&program, WlfmFamily::B3, Some(0)),
+        || prepare_level(&program, Some(0)),
         pieces_in(&[]),
         std::time::Instant::now(),
         StreamOpts::default(),

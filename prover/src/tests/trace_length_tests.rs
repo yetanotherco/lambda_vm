@@ -73,7 +73,7 @@ fn assert_block_trace_lengths_are_checked(one_row: OneRowMode) {
 /// verifies, and each sub-proof's length patched out of range is refused.
 #[test]
 fn an_out_of_range_trace_length_in_an_lfm_proof_is_refused() {
-    use crate::hash_pin::{BlockFamily, LegacyFamily, ProofFamily};
+    use crate::hash_pin::{LegacyFamily, ProofFamily};
     use crate::lfm::proof::{LfmProof, lfm_prove_under, verify_against_artifacts_under};
     use crate::lfm::registry::{LfmProgramKind, build_artifacts, build_artifacts_under};
     use crate::tables::types::FE;
@@ -108,7 +108,6 @@ fn an_out_of_range_trace_length_in_an_lfm_proof_is_refused() {
         }
     }
     under::<LegacyFamily>("legacy");
-    under::<BlockFamily>("block");
 }
 
 /// ★ The commit bus's phase A replay (`replay_transcript_phase_a_view`), called

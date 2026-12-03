@@ -25,7 +25,7 @@ use super::pieces::{
 };
 use super::validator::{LfmViolation, validate};
 use super::whir_block::{ClosedPart, WhirBlockPlan};
-use super::wlfm::{ProgramRows, WlfmFamily, table_rows, wlfm_chunk_log};
+use super::wlfm::{ProgramRows, table_rows, wlfm_chunk_log};
 
 /// The closed program emitted part by part: the whole program's source
 /// (finished: its select pass made), each part's instructions as emitted
@@ -198,7 +198,6 @@ fn fixture() -> Fixture {
     });
     let level = build_level_bound(
         copy,
-        WlfmFamily::B3,
         level_rounds(&plan),
         true,
         (LevelStop::DEFAULT, 1),
@@ -862,7 +861,6 @@ fn whole_level1(seed: u64) -> WholeLevel1 {
     let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
     let level = build_level_bound(
         plan.closed_block_program().expect("level 1"),
-        WlfmFamily::B3,
         level_rounds(&plan),
         true,
         (LevelStop::DEFAULT, 1),
@@ -902,7 +900,6 @@ fn the_verifiers_level_1_in_pieces_is_the_whole_derivation() {
         let mut lap = super::verify_stamps::Lap::start();
         let (build, tables, values) = super::levels::level1_in_pieces(
             &w.plan,
-            WlfmFamily::B3,
             LevelStop::DEFAULT,
             DEFAULT_BLOCK_LAST,
             &w.points,
@@ -982,9 +979,8 @@ fn the_default_verifier_refuses_each_pieces_mutant_by_its_rule() {
             },
         )
         .collect();
-    let digest =
-        super::wlfm::digested_columns_digest(WlfmFamily::B3, &w.artifacts.program_id, &entries)
-            .expect("the digest");
+    let digest = super::wlfm::digested_columns_digest(&w.artifacts.program_id, &entries)
+        .expect("the digest");
     let top = w.plan.top_layout().total();
     let mut words: Vec<(u32, super::LfmWord)> = (0..top)
         .map(|i| (i as u32, super::word::base_word(FE::zero())))

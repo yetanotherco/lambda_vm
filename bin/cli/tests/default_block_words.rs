@@ -107,3 +107,13 @@ fn the_generic_commands_refuse_retired_proof_flags() {
         }
     }
 }
+
+#[test]
+fn the_base_command_refuses_poseidon1() {
+    let (ok, stderr) = run(&["prove-block-base", "missing", "--base", "p1"], &[]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("the Poseidon1 block base was removed"),
+        "{stderr}"
+    );
+}

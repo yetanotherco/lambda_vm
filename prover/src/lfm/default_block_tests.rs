@@ -24,7 +24,6 @@ use super::levels::{
     DEFAULT_BLOCK_BINDING, DEFAULT_BLOCK_LAST, Level1Binding, LevelStop, blake3_block_format,
 };
 use super::levels_file::BlockLevelsFile;
-use super::wlfm::WlfmFamily;
 use crate::block_whir::BlockFormat;
 use stark::proof::options::BaseFormat;
 
@@ -302,8 +301,8 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // The levels' own chain, by name: every level's levers and the last
     // level's, as levers.
     let levers = [
-        format!("{:?}", super::levels::level_levers(WlfmFamily::B3)),
-        format!("{:?}", DEFAULT_BLOCK_LAST.levers(WlfmFamily::B3)),
+        format!("{:?}", super::levels::level_levers()),
+        format!("{:?}", DEFAULT_BLOCK_LAST.levers()),
     ];
     println!("DEFAULT LEVERS PIN: {levers:?}");
     // At production, the three chains of the default block at a 2^27 stack
@@ -318,14 +317,8 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         };
         let chains = [
             ("base", f.chain_config(&shapes)),
-            (
-                "level 1",
-                level(&super::levels::level_levers(WlfmFamily::B3)),
-            ),
-            (
-                "last level",
-                level(&DEFAULT_BLOCK_LAST.levers(WlfmFamily::B3)),
-            ),
+            ("level 1", level(&super::levels::level_levers())),
+            ("last level", level(&DEFAULT_BLOCK_LAST.levers())),
         ];
         let got: Vec<String> = chains
             .iter()
@@ -354,7 +347,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         format!(
             "{:?}",
             super::levels::levers_bound(
-                WlfmFamily::B3,
                 DEFAULT_BLOCK_LAST,
                 DEFAULT_BLOCK_BINDING == Level1Binding::Evaluated,
                 index,
@@ -371,19 +363,20 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, grind: None, family: B3 }";
+const LEVEL_LEVERS: &str =
+    "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, grind: None }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, grind: None, family: B3 }";
+     first_fold: None, grind: None }";
 
 /// The last level's levers under the default block's binding.
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), grind: None, family: B3 }";
+     fold: None, first_fold: Some(4), grind: None }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), grind: None, family: B3 }";
+     first_fold: Some(4), grind: None }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -423,7 +416,6 @@ fn the_default_entries_and_the_cli_name_one_format() {
                 "read_last_level_file(file, DEFAULT_BLOCK_LAST)?",
                 "read_last_level_file_with_points(file, DEFAULT_BLOCK_LAST)?",
                 "&blake3_block_format()?",
-                "DEFAULT_BLOCK_FAMILY",
                 "LevelStop::DEFAULT",
                 "DEFAULT_BLOCK_LAST",
                 "CapMux::Packed",
@@ -438,7 +430,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
             &[
                 "check_default_block_words()?;",
                 "let format = blake3_block_format()?;",
-                "check_process_format(DEFAULT_BLOCK_FAMILY, DEFAULT_BLOCK_LAST)?;",
+                "check_process_format(DEFAULT_BLOCK_LAST)?;",
                 "LevelStop::DEFAULT",
                 "binding,",
             ][..],
@@ -643,7 +635,7 @@ pub(super) fn rta_blake3_config() -> super::block_settings::BlockSettings {
     zf.check_leaves().expect("leaves");
     zf.check_trees().expect("trees");
     ZfFormat::install(zf).expect("install the format");
-    let mut cfg = super::block_settings::BlockSettings::from_env_for_levels(WlfmFamily::B3)
+    let mut cfg = super::block_settings::BlockSettings::from_env_for_levels()
         .unwrap_or_else(|e| panic!("{e}"));
     cfg.format.group = multilinear::whir_chain::GroupFold::Indexed;
     assert_eq!(cfg.format.zf.base, BaseFormat::B3_WHIR);
@@ -690,10 +682,7 @@ fn the_timing_harness_format_in_its_own_process() {
         format!("{:?}", super::proof::block_base_options_under(&cli.zf)),
         "the harness's base options and the CLI's"
     );
-    assert_eq!(
-        super::last_level::last_level(WlfmFamily::B3),
-        Ok(DEFAULT_BLOCK_LAST)
-    );
+    assert_eq!(super::last_level::last_level(), Ok(DEFAULT_BLOCK_LAST));
     assert_eq!(super::last_level::last_wire(), Ok(LAST_WIRE_DEFAULT));
     assert_eq!(
         super::merkle_cap::cap_mux(),
@@ -2607,7 +2596,6 @@ fn a_default_block_mutant_in_its_own_process() {
                 &super::proof::block_base_options_under(&c.format.zf),
                 &c.format,
                 &crate::block_whir::BlockOptions::production(),
-                WlfmFamily::B3,
                 c.stop,
                 true,
                 true,
@@ -2680,7 +2668,6 @@ fn the_default_block_file_rejects_test_posture() {
             &super::proof::block_base_options_under(&format.zf),
             &format,
             &crate::block_whir::BlockOptions::production(),
-            WlfmFamily::B3,
             LevelStop::DEFAULT,
             true,
             true,
@@ -2748,8 +2735,7 @@ fn the_verifiers_level_columns_read_no_word() {
         &levels[at..at + levels[at..].find("\n}\n").expect("its end")]
     };
     assert!(
-        body("build_level")
-            .contains("build_level_bound(program, family, rounds, on_host, at, last, None)"),
+        body("build_level").contains("build_level_bound(program, rounds, on_host, at, last, None)"),
         "build_level is the bound build with no statement"
     );
     let build_level = body("build_level_bound");
@@ -2797,7 +2783,7 @@ fn the_verifiers_level_columns_read_no_word() {
 #[ignore = "run in a process of its own by the_verifiers_level_columns_read_no_word"]
 fn the_verifiers_level_columns_in_a_process_of_its_own() {
     use super::wlfm::ColumnBuild;
-    use crate::hash_pin::{BlockFamily, ProofFamily};
+
     assert_eq!(
         std::env::var("DEFAULT_BLOCK_CHILD").as_deref(),
         Ok("columns"),
@@ -2821,7 +2807,7 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         other => panic!("no scenario {other}"),
     };
     assert!(took, "{scenario}: the prover's column build {process:?}");
-    let refused = super::levels::check_process_format_for_tests(WlfmFamily::B3);
+    let refused = super::levels::check_process_format_for_tests();
     if scenario == "hash-split" {
         let refused = refused.expect_err("the hash split under BLAKE3");
         assert!(refused.contains("LAMBDA_VM_LFM_HASH_SPLIT"), "{refused}");
@@ -2834,7 +2820,6 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
     for index in [1usize, 2] {
         let level = super::levels::build_level(
             super::b3l_wlfm_tests::honest(),
-            WlfmFamily::B3,
             None,
             true,
             (LevelStop::DEFAULT, index),
@@ -2863,7 +2848,6 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         {
             let digested = super::levels::build_level_bound(
                 super::b3l_wlfm_tests::honest(),
-                WlfmFamily::B3,
                 None,
                 true,
                 (LevelStop::DEFAULT, index),
@@ -2889,8 +2873,8 @@ fn the_verifiers_level_columns_in_a_process_of_its_own() {
         }
         // The prover's build under this process's words: the same identity.
         let program = super::b3l_wlfm_tests::honest();
-        let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
-        let levers = super::levels::levers_for(WlfmFamily::B3, DEFAULT_BLOCK_LAST, index == 2);
+        let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
+        let levers = super::levels::levers_for(DEFAULT_BLOCK_LAST, index == 2);
         let prover = super::wlfm::prepare_wlfm_rounds(
             &program,
             hasher,
@@ -2936,7 +2920,6 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
                 &opts,
                 &format,
                 file.statement.view(),
-                WlfmFamily::B3,
                 None,
                 measure,
             )
@@ -2977,7 +2960,6 @@ fn the_loop_census_of_a_real_blocks_levels() {
         &elf,
         &blake3_block_format().expect("the default format"),
         file.statement.view(),
-        WlfmFamily::B3,
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan");
@@ -3029,7 +3011,6 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         &elf,
         &blake3_block_format().expect("the default format"),
         file.statement.view(),
-        WlfmFamily::B3,
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan");
@@ -3056,7 +3037,6 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
         pieces.push(
             super::levels::level1_in_pieces(
                 &plan,
-                WlfmFamily::B3,
                 LevelStop::DEFAULT,
                 DEFAULT_BLOCK_LAST,
                 points,
@@ -3073,7 +3053,6 @@ fn level_1_in_pieces_is_the_whole_derivation_on_a_real_block() {
     let t_whole = std::time::Instant::now();
     let whole = super::levels::build_level_bound(
         plan.closed_block_program().expect("level 1"),
-        WlfmFamily::B3,
         super::levels::level_rounds(&plan),
         true,
         (LevelStop::DEFAULT, 1),
@@ -3151,7 +3130,6 @@ fn level_1_in_pieces_costs_on_a_real_block() {
         &elf,
         &blake3_block_format().expect("the default format"),
         file.statement.view(),
-        WlfmFamily::B3,
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan");
@@ -3212,7 +3190,6 @@ fn pieces_costs(
         let mut lap = super::verify_stamps::Lap::start();
         super::levels::level1_in_pieces(
             plan,
-            WlfmFamily::B3,
             LevelStop::DEFAULT,
             DEFAULT_BLOCK_LAST,
             points,
@@ -3249,7 +3226,6 @@ fn pieces_costs(
         let counts_of: Vec<usize> = {
             let build = super::levels::build_level_shape(
                 &rows,
-                WlfmFamily::B3,
                 super::levels::level_rounds(plan),
                 (LevelStop::DEFAULT, 1),
                 DEFAULT_BLOCK_LAST,
@@ -3313,7 +3289,6 @@ fn level_1_in_pieces_costs_on_the_fixture() {
     let plan = super::whir_block::words_tests::default_level_1_fixture_plan();
     let level = super::levels::build_level_bound(
         plan.closed_block_program().expect("level 1"),
-        WlfmFamily::B3,
         super::levels::level_rounds(&plan),
         true,
         (LevelStop::DEFAULT, 1),
@@ -3348,10 +3323,9 @@ fn level_1_runs<L: crate::block_whir::LocalPart>(
     plan: &super::whir_block::WhirBlockPlan,
     proof: &crate::block_whir::BlockWhirProof<L>,
 ) -> Result<(), String> {
-    use crate::hash_pin::{BlockFamily, ProofFamily};
     let program = plan.closed_block_program()?;
     let arenas = super::whir_block::block_leaf_arena(plan, proof, 0)?;
-    let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     super::executor::execute(&program, &arenas, &hasher)
         .map(|_| ())
         .map_err(|e| format!("{e:?}"))
@@ -3367,7 +3341,6 @@ fn default_plan(
         elf,
         &blake3_block_format().expect("the default format"),
         statement,
-        WlfmFamily::B3,
         super::merkle_cap::CapMux::Packed,
     )
     .expect("the default verifier's plan")
@@ -3383,9 +3356,7 @@ fn base_verdict<L: crate::block_whir::LocalPart>(
 ) -> String {
     let format = blake3_block_format().expect("the default format");
     let opts = super::proof::block_base_options_under(&format.zf);
-    match crate::base_only::with_permit(|| {
-        crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, false, checks)
-    }) {
+    match crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, false, checks) {
         Ok(Ok(())) => "ACCEPTED".to_string(),
         Ok(Err(refusal)) => format!("REFUSED: {refusal:?}"),
         Err(e) => format!("REFUSED: {e:?}"),
@@ -3506,15 +3477,13 @@ fn the_word_chips_in_their_own_process() {
             let opts = super::proof::block_base_options_under(&format.zf);
             let elf = crate::test_utils::asm_elf_bytes("test_ecrec");
             FORGE_ECREC_SWAPPED_CHAINS.store(true, Ordering::SeqCst);
-            let forged = crate::base_only::with_blake3_levels(|| {
-                crate::block_whir::prove_block_whir_local(
-                    &elf,
-                    &[],
-                    &opts,
-                    &format,
-                    &crate::block_whir::BlockOptions::production(),
-                )
-            })
+            let forged = crate::block_whir::prove_block_whir_local(
+                &elf,
+                &[],
+                &opts,
+                &format,
+                &crate::block_whir::BlockOptions::production(),
+            )
             .expect("the forged base proves")
             .0;
             let entry = super::levels::prove_blake3_block_levels(&elf, &[]).err();

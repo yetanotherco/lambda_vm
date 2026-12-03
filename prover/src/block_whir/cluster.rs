@@ -653,7 +653,7 @@ mod tests {
         let elf = crate::test_utils::asm_elf_bytes("test_commit_4");
         let program = Elf::load(&elf).unwrap();
         let opts = ProofOptions::default_test_options();
-        let format = crate::tests::block_whir_p1_tests::many_groups(BaseFormat::B3_WHIR);
+        let format = crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR);
         let mut options = BlockOptions::production();
         options.max_rows = crate::tables::MaxRowsConfig::small();
         options.max_rows.cpu = 8;
@@ -678,27 +678,25 @@ mod tests {
             walkers: Some(2),
             ..Default::default()
         };
-        let result = crate::base_only::with_blake3_levels(|| {
-            prove_streamed_on_host(
-                &program,
-                &elf,
-                &[],
-                4,
-                &opts,
-                &format,
-                &options,
-                &deviations,
-                Pass::Coordinator {
-                    workers,
-                    airs: &replicas,
-                },
-                &airs,
-                &observe_statement,
-                Some(&observe_statement),
-                &|_| observed.store(true, Ordering::Relaxed),
-                &mut BlockStamps::default(),
-            )
-        });
+        let result = prove_streamed_on_host(
+            &program,
+            &elf,
+            &[],
+            4,
+            &opts,
+            &format,
+            &options,
+            &deviations,
+            Pass::Coordinator {
+                workers,
+                airs: &replicas,
+            },
+            &airs,
+            &observe_statement,
+            Some(&observe_statement),
+            &|_| observed.store(true, Ordering::Relaxed),
+            &mut BlockStamps::default(),
+        );
         let error = result.err().expect("a divergent replica must fail");
         assert!(
             error

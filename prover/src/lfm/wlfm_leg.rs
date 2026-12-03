@@ -57,13 +57,13 @@
 //!
 //! # Under the BLAKE3 family
 //!
-//! A child under [`WlfmFamily::B3`] (`Blake3Whir`) is walked by a
+//! A BLAKE3 child (`Blake3Whir`) is walked by a
 //! [`WrapHash::Blake3`] builder with the lean tables' compressions
 //! ([`LfmBuilder::with_b3_lean`]), which is the only BLAKE3 the W-LFM prover
 //! proves: the statement under the family's tag, each public word as its four
 //! felts' 32 big-endian bytes, the roots two words of `u32` lanes each (the
 //! carried ones hinted, the derived and the prepared ones constants), and the
-//! chains at the family's arity and digest width ([`wlfm_chain_shape_for`]).
+//! chains at the family's arity and digest width ([`wlfm_chain_shape`]).
 //! The family is the child's artifacts', a verifier constant; a builder of
 //! another hash is refused rather than walked.
 
@@ -89,11 +89,10 @@ use super::whir_epoch::{
 use super::whir_stacked::{OodWires, StackedChainWires};
 use super::whir_transcript::WhirTranscript;
 use super::wlfm::{
-    WlfmArtifacts, WlfmFamily, WlfmPrep, WlfmProof, check_bound, check_coverage,
-    digested_columns_head, digested_table_head, statement_head_for,
+    WlfmArtifacts, WlfmPrep, WlfmProof, check_bound, check_coverage, digested_columns_head,
+    digested_table_head, statement_head_for,
 };
 use super::word::{LfmWord, ext_word};
-use crate::hash_pin::{BlockFamily, ProofFamily};
 
 /// A W-LFM child as its parent's emitter reads it: its program's artifacts —
 /// every shape, root and the id are program constants of the parent — and how
@@ -107,53 +106,30 @@ pub struct WlfmChild {
     pub cap_mux: Option<super::merkle_cap::CapMux>,
 }
 
-/// The chain shape a W-leg walks for a stack of `n_stack` variables: the
-/// child's config at the block family's tree arity, under the lean query check
-/// (the block leaf's default).
+/// A BLAKE3 child's binary tree and two-word digests, checked query by query
+/// under the lean query check.
 pub fn wlfm_chain_shape(config: &ChainConfig, n_stack: usize) -> ChainShape {
     ChainShape {
         query: LeafQuery::Lean,
-        ..ChainShape::new_at(config, n_stack, BlockFamily::WRAP.arity())
+        ..ChainShape::for_hash(config, n_stack, WrapHash::Blake3)
     }
 }
 
-/// [`wlfm_chain_shape`] for a child of `family`: its hash's tree arity and
-/// digest width (two words a node under BLAKE3), under the lean query check
-/// (which checks query by query at arity 2).
-pub fn wlfm_chain_shape_for(
-    family: WlfmFamily,
-    config: &ChainConfig,
-    n_stack: usize,
-) -> ChainShape {
-    match family {
-        WlfmFamily::P1 => wlfm_chain_shape(config, n_stack),
-        WlfmFamily::B3 => ChainShape {
-            query: LeafQuery::Lean,
-            ..ChainShape::for_hash(config, n_stack, WrapHash::Blake3)
-        },
-    }
+/// The wrap hash used to verify a BLAKE3 child.
+pub const fn wlfm_wrap_hash() -> WrapHash {
+    WrapHash::Blake3
 }
 
-/// The wrap hash a W-leg over a child of `family` is built under: the block
-/// family's (Poseidon1), or BLAKE3.
-pub const fn wlfm_wrap_hash(family: WlfmFamily) -> WrapHash {
-    match family {
-        WlfmFamily::P1 => BlockFamily::WRAP,
-        WlfmFamily::B3 => WrapHash::Blake3,
-    }
-}
-
-/// A W-leg's builder for a child of `family`: its wrap hash, and under BLAKE3
-/// the lean tables' compressions (the W-LFM prover proves no other BLAKE3).
-pub fn wlfm_leg_builder(family: WlfmFamily) -> LfmBuilder {
+/// A W-leg's builder with BLAKE3 and the lean tables' compressions.
+pub fn wlfm_leg_builder() -> LfmBuilder {
     LfmBuilder::new()
-        .with_wrap_hash(wlfm_wrap_hash(family))
-        .with_b3_lean(family == WlfmFamily::B3)
+        .with_wrap_hash(wlfm_wrap_hash())
+        .with_b3_lean(true)
 }
 
 /// [`wlfm_leg_builder`] for `child`, with the cap check its deriver named.
 fn child_leg_builder(child: &WlfmChild) -> LfmBuilder {
-    let b = wlfm_leg_builder(child.artifacts.family);
+    let b = wlfm_leg_builder();
     match child.cap_mux {
         Some(mode) => b.with_cap_mux(mode),
         None => b,
@@ -184,12 +160,6 @@ fn child_frame(
     match a.prep {
         WlfmPrep::Stacked => {}
         WlfmPrep::Digested => {
-            if a.family != WlfmFamily::B3 {
-                return Err(format!(
-                    "a W-leg digests a child's columns under BLAKE3 alone, not {:?}",
-                    a.family
-                ));
-            }
             check_bound(a)?;
         }
         WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound => {
@@ -296,14 +266,13 @@ fn emit_wlfm_leg_digesting(
     let a = &child.artifacts;
     // ⛔ The in-guest walk replays the child's family's hash and no other: a
     // builder under another hash is refused, never walked under the wrong one.
-    if b.wrap_hash() != wlfm_wrap_hash(a.family) {
+    if b.wrap_hash() != wlfm_wrap_hash() {
         return Err(format!(
-            "a W-leg replays its child's transcript ({:?}); the builder hashes under {:?}",
-            a.family,
+            "a W-leg replays a BLAKE3 transcript; the builder hashes under {:?}",
             b.wrap_hash()
         ));
     }
-    if a.family == WlfmFamily::B3 && !b.b3_lean() {
+    if !b.b3_lean() {
         return Err(
             "a BLAKE3 W-leg emits the lean tables' compressions, the only BLAKE3 W-LFM proves"
                 .into(),
@@ -355,7 +324,7 @@ fn emit_wlfm_leg_digesting(
     // ---- 2. the statement (the id a constant, the words their lanes), the
     // roots block, the answers, then (z, α, β).
     let mut transcript = WhirTranscript::for_builder(b);
-    for call in statement_head_for(a.family, &a.program_id, child.num_public_words) {
+    for call in statement_head_for(&a.program_id, child.num_public_words) {
         transcript.absorb_const_bytes(&call);
     }
     // Each word one 32-byte call of its four lanes' canonical big-endian bytes
@@ -364,7 +333,7 @@ fn emit_wlfm_leg_digesting(
         let lanes: [_; 4] = [word.lanes[0], word.lanes[1], word.lanes[2], word.lanes[3]];
         transcript.absorb_be_felts(b, &lanes);
     }
-    let wrap = wlfm_wrap_hash(a.family);
+    let wrap = wlfm_wrap_hash();
     let derived: Vec<LfmWord> = a
         .derived_roots()
         .iter()
@@ -523,7 +492,7 @@ fn emit_wlfm_leg_digesting(
         };
         #[cfg(not(test))]
         let group_answers: &[Ext] = &answers[answer_at..answer_at + polys];
-        let chain = wlfm_chain_shape_for(a.family, &a.config, layout.n_stack());
+        let chain = wlfm_chain_shape(&a.config, layout.n_stack());
         let held = hint_group_chains_shaped(b, arena, &mut at, polys, &chain);
         let openings: Vec<_> = held
             .storage
@@ -637,7 +606,7 @@ fn emit_wlfm_leg_digesting(
         // each table's prefix at that table's point. Prepared roots carry no
         // answers: the verifier derives them, so each is a codeword.
         for stack in a.stacks.iter().filter(|s| s.group == g) {
-            let shape = wlfm_chain_shape_for(a.family, &a.config, stack.layout.n_stack());
+            let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
             let held =
                 hint_group_chains_shaped(b, arena, &mut at, stack.layout.num_polys(), &shape);
             let roots: Vec<Cell> = stack
@@ -769,7 +738,7 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
         return Err("the proof's groups or prepared openings are not the child's".into());
     }
     let mut words: Vec<LfmWord> = proof.public_words.iter().map(|(_, w)| *w).collect();
-    let wrap = wlfm_wrap_hash(a.family);
+    let wrap = wlfm_wrap_hash();
     words.extend(
         proof
             .proof
@@ -792,7 +761,7 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
             ));
         }
         let layout = &layouts[g];
-        let chain = wlfm_chain_shape_for(a.family, &a.config, layout.n_stack());
+        let chain = wlfm_chain_shape(&a.config, layout.n_stack());
         push_chains(
             &mut words,
             &proof.proof.columns[g],
@@ -800,7 +769,7 @@ pub fn wlfm_leg_arena(child: &WlfmChild, proof: &WlfmProof) -> Result<Vec<LfmWor
             &chain,
         )?;
         for (k, stack) in a.stacks.iter().enumerate().filter(|(_, s)| s.group == g) {
-            let shape = wlfm_chain_shape_for(a.family, &a.config, stack.layout.n_stack());
+            let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
             push_chains(
                 &mut words,
                 &proof.prepared[k],
@@ -843,7 +812,7 @@ pub fn wlfm_leg_front(
         ));
     }
     let mut words: Vec<LfmWord> = public_words.iter().map(|(_, w)| *w).collect();
-    let wrap = wlfm_wrap_hash(a.family);
+    let wrap = wlfm_wrap_hash();
     words.extend(
         roots
             .iter()
@@ -890,12 +859,12 @@ pub fn wlfm_leg_group(
         ));
     }
     let layout = &layouts[g];
-    let chain = wlfm_chain_shape_for(a.family, &a.config, layout.n_stack());
+    let chain = wlfm_chain_shape(&a.config, layout.n_stack());
     push_chains(&mut words, opening, layout.num_polys(), &chain)?;
     let mut planned = a.stacks.iter().filter(|s| s.group == g);
     match (planned.next(), prepared) {
         (Some(stack), Some(opening)) => {
-            let shape = wlfm_chain_shape_for(a.family, &a.config, stack.layout.n_stack());
+            let shape = wlfm_chain_shape(&a.config, stack.layout.n_stack());
             push_chains(&mut words, opening, stack.layout.num_polys(), &shape)?;
         }
         (Some(_), None) => return Err(format!("group {g}'s prepared opening is missing")),

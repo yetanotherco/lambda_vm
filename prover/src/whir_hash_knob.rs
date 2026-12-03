@@ -145,26 +145,10 @@ macro_rules! with_block_hash {
     }};
 }
 
-/// ★ [`with_block_hash!`] for the block's BASE proof alone — its prove and
-/// verify sites in `block_whir` — with one more arm: the 7-round BLAKE3 base
-/// (`stark::proof::options::BaseFormat::B3_WHIR`, `Blake3Whir`), admitted by
-/// [`crate::block_whir::checked_base_only`] only in a process that declared
-/// base-only ([`crate::base_only`]). Every other base takes
-/// [`with_block_hash!`]'s path, byte for byte: the family's base binds the
-/// family's configuration and any other is refused. The recursion never
-/// dispatches here, so no BLAKE3 base reaches it.
+/// Bind the block's BLAKE3 hash for base proving or verification.
 #[macro_export]
 macro_rules! with_base_hash {
-    ($base:expr, |$h:ident| $body:block) => {{
-        if $base.hash == stark::config::CommitmentHash::Blake3 {
-            $crate::block_whir::checked_base_only(&$base)?;
-            #[allow(non_camel_case_types)]
-            type $h = multilinear::whir_hash::Blake3Whir;
-            $body
-        } else {
-            $crate::with_block_hash!($base, |$h| $body)
-        }
-    }};
+    ($base:expr, |$h:ident| $body:block) => {{ $crate::with_block_hash!($base, |$h| $body) }};
 }
 
 #[cfg(test)]

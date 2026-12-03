@@ -1,10 +1,10 @@
-//! ★ The block tree's LFM programs proved by the block's own WHIR prover.
+//! BLAKE3 WHIR proofs of LFM recursion programs.
 //!
 //! An LFM program's chips go through [`stark::multilinear_block`] as a small
 //! block: its tables in `LfmAirs::air_refs` order, cut into groups by
 //! [`stark::multilinear_block::block_groups`] at [`WLFM_GROUP_POLYS`] stacked
 //! polynomials a group, each group's preprocessed prefixes in a prepared stack,
-//! the batched argue, one chain per run, Poseidon1 at the block's cap. So a
+//! the batched argue, and one chain per run. A
 //! proof here answers WHIR's commitment-time out-of-domain point on every
 //! carried polynomial before `(z, α, β)` exactly as the block does
 //! (`BlockCommitted::commit`, `absorb_roots_answers_and_challenge`): the block
@@ -91,65 +91,17 @@ use std::borrow::Cow;
 type F = GoldilocksField;
 type E = GoldilocksExtension;
 
-/// The hash every W-LFM proof commits, transcripts and grinds with: the block
-/// family's ([`crate::hash_pin::BlockWhirHash`], Poseidon1 at width 16), so a
-/// parent verifies a child with the socket its own hash rows run on.
-pub type WlfmHash = crate::hash_pin::BlockWhirHash;
-
-/// The transcript of a W-LFM proof: [`WlfmHash`]'s sponge.
+/// The BLAKE3 hash used for W-LFM commitments, transcripts and grinding.
+pub type WlfmB3Hash = multilinear::whir_hash::Blake3Whir;
+pub type WlfmHash = WlfmB3Hash;
 pub type WlfmTranscript = <WlfmHash as WhirHash>::Sponge;
 
-/// The hash a [`WlfmFamily::B3`] proof commits, transcripts and grinds with:
-/// standard 7-round BLAKE3 ([`multilinear::whir_hash::Blake3Whir`]), the
-/// BLAKE3 base's, so a BLAKE3 base's recursion is one hash end to end.
-pub type WlfmB3Hash = multilinear::whir_hash::Blake3Whir;
-
-/// The hash family of a W-LFM proof: a verifier constant, named by both sides
-/// and folded into the identity and the statement's tag, never read from a
-/// proof.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WlfmFamily {
-    /// [`WlfmHash`]: Poseidon1 at width 16, the block family's. Today's.
-    #[default]
-    P1,
-    /// [`WlfmB3Hash`]: standard 7-round BLAKE3.
-    B3,
-}
-
-impl WlfmFamily {
-    /// The statement's domain tag under this family.
-    pub const fn statement_tag(self) -> &'static [u8] {
-        match self {
-            WlfmFamily::P1 => WLFM_STATEMENT_TAG,
-            WlfmFamily::B3 => WLFM_B3_STATEMENT_TAG,
-        }
-    }
-
-    /// The commitment hash's name, as the identity folds it.
-    pub fn hash_name(self) -> &'static str {
-        match self {
-            WlfmFamily::P1 => <WlfmHash as WhirHash>::NAME,
-            WlfmFamily::B3 => <WlfmB3Hash as WhirHash>::NAME,
-        }
-    }
-}
-
-/// `$body` with `$h` the commitment hash of `$family`.
 macro_rules! with_wlfm_hash {
-    ($family:expr, |$h:ident| $body:expr) => {
-        match $family {
-            WlfmFamily::P1 => {
-                #[allow(non_camel_case_types)]
-                type $h = WlfmHash;
-                $body
-            }
-            WlfmFamily::B3 => {
-                #[allow(non_camel_case_types)]
-                type $h = WlfmB3Hash;
-                $body
-            }
-        }
-    };
+    (|$h:ident| $body:expr) => {{
+        #[allow(non_camel_case_types)]
+        type $h = WlfmB3Hash;
+        $body
+    }};
 }
 
 /// Stacked polynomials a W-LFM group may take: four, so a doubled leaf (four
@@ -172,10 +124,7 @@ fn wlfm_group_polys() -> usize {
 /// (140 would give 112.93). At blowup 2 the count is the base's own derivation.
 pub const WLFM_B4_QUERIES: usize = 141;
 
-/// The statement's domain tag.
-pub const WLFM_STATEMENT_TAG: &[u8] = b"LAMBDAVM_LFM_WHIR_BLOCK_STATEMENT_V1/P1W16";
-
-/// The statement's domain tag under [`WlfmFamily::B3`].
+/// The W-LFM statement's domain tag, bound into BLAKE3 proofs.
 pub const WLFM_B3_STATEMENT_TAG: &[u8] = b"LAMBDAVM_LFM_WHIR_BLOCK_STATEMENT_V1/B3W";
 
 /// The identity's domain tag.
@@ -284,8 +233,6 @@ pub struct WlfmLevers {
     /// ([`crate::zf_format::PRODUCTION_WHIR_GRIND_BITS`]). The query count
     /// follows from it by the production rule, so more bits run fewer queries.
     pub grind: Option<u8>,
-    /// The hash family.
-    pub family: WlfmFamily,
 }
 
 impl WlfmLevers {
@@ -296,7 +243,6 @@ impl WlfmLevers {
         fold: None,
         first_fold: None,
         grind: None,
-        family: WlfmFamily::P1,
     };
 
     /// Today's format with the instruction columns bound per `prep`.
@@ -307,15 +253,6 @@ impl WlfmLevers {
             fold: None,
             first_fold: None,
             grind: None,
-            family: WlfmFamily::P1,
-        }
-    }
-
-    /// Today's format under `family`.
-    pub const fn with_family(family: WlfmFamily) -> Self {
-        Self {
-            family,
-            ..Self::DEFAULT
         }
     }
 }
@@ -623,7 +560,14 @@ fn wlfm_config_first(
         zf,
         ..crate::block_whir::BlockFormat::pinned()
     };
-    let mut config = format.chain_config(shapes);
+    let mut config = format.group_chain_config(shapes);
+    // W-LFM has its own binary cap policy. Its program ID also commits the
+    // original arity-4 cap field, even though its commitments are binary.
+    config.format.arity4_cap = multilinear::whir_chain::CapPolicy::Fixed(2);
+    #[cfg(test)]
+    {
+        config = test_format::apply_driver_options(config);
+    }
     if rate == WlfmRate::Four {
         config.num_queries = crate::security_posture::wlfm_b4_queries(config.num_queries);
     }
@@ -827,8 +771,7 @@ pub struct WlfmArtifacts {
     pub first_fold: Option<u8>,
     /// The query grind's bits when not the format's (folded into `config`).
     pub grind: Option<u8>,
-    /// The hash family the proof commits, transcripts and grinds with.
-    pub family: WlfmFamily,
+
     /// The chains' round form: `Some(shrink)` under the WHIR round form
     /// ([`wlfm_config_rounds`], folded into `config`), `None` today's. Held
     /// here so the verifier re-derives the config from it.
@@ -972,7 +915,7 @@ impl LeafArtifacts {
             bitwise,
         };
         check_chip_set(chip_set)?;
-        let hasher = <crate::hash_pin::BlockFamily as crate::hash_pin::ProofFamily>::SOCKET;
+        let hasher = crate::hash_pin::LEVELS_HASH_SOCKET;
         let lfm = whir_lfm_airs(
             hasher,
             chip_set,
@@ -1020,7 +963,7 @@ impl LeafArtifacts {
         let counts: Vec<_> = refs.iter().map(|a| a.num_precomputed_columns()).collect();
         let shapes = table_shapes(&refs, &table_num_vars);
         let rate = super::levels::LEVEL_RATE;
-        let mut levers = super::levels::level_levers(WlfmFamily::B3);
+        let mut levers = super::levels::level_levers();
         if bound.is_some() {
             // A leaf bound by evaluation: its columns digested by the join,
             // no prepared stack ([`super::levels::levers_bound`]'s level 1).
@@ -1073,7 +1016,7 @@ impl LeafArtifacts {
             fold: levers.fold,
             first_fold: levers.first_fold,
             grind: levers.grind,
-            family: levers.family,
+
             rounds,
             lfm_chunks: self.lfm_chunks,
             b3l: self.b3l,
@@ -1095,7 +1038,6 @@ impl WlfmArtifacts {
             fold: self.fold,
             first_fold: self.first_fold,
             grind: self.grind,
-            family: self.family,
         }
     }
 
@@ -1157,7 +1099,7 @@ impl WlfmArtifacts {
             fold,
             first_fold,
             grind,
-            family,
+
             rounds,
             lfm_chunks,
             b3l,
@@ -1180,7 +1122,7 @@ impl WlfmArtifacts {
             fold: *fold,
             first_fold: *first_fold,
             grind: *grind,
-            family: *family,
+
             rounds: *rounds,
             lfm_chunks: lfm_chunks.clone(),
             b3l: b3l.clone(),
@@ -1476,11 +1418,7 @@ pub struct WlfmBuild {
     narrow_commit: Vec<NarrowCommitStamp>,
 }
 
-/// The prover's prepared stacks, under the build's family.
-enum WlfmStacks {
-    P1(Vec<WlfmPrepared<WlfmHash>>),
-    B3(Vec<WlfmPrepared<WlfmB3Hash>>),
-}
+type WlfmStacks = Vec<WlfmPrepared<WlfmB3Hash>>;
 
 /// Where a prover's build commits its prepared stacks. The roots are the same
 /// in every place, so the proofs are too.
@@ -1601,23 +1539,6 @@ impl<H: WhirHash> WlfmPrepared<H> {
         match &self.hold {
             PreparedHold::Held(c) => PreparedCommitment::Held(c),
             PreparedHold::Retired(r) => PreparedCommitment::Retired(r),
-        }
-    }
-}
-
-impl WlfmStacks {
-    fn empty(family: WlfmFamily) -> Self {
-        match family {
-            WlfmFamily::P1 => WlfmStacks::P1(Vec::new()),
-            WlfmFamily::B3 => WlfmStacks::B3(Vec::new()),
-        }
-    }
-
-    #[cfg(test)]
-    fn clear(&mut self) {
-        match self {
-            WlfmStacks::P1(s) => s.clear(),
-            WlfmStacks::B3(s) => s.clear(),
         }
     }
 }
@@ -1909,28 +1830,19 @@ impl WlfmBuild {
             *column = Mle::new(evals).expect("the same length");
             true
         }
-        let done = match &mut self.stacks {
-            WlfmStacks::P1(s) => moved(s),
-            WlfmStacks::B3(s) => moved(s),
-        };
+        let done = moved(&mut self.stacks);
         (self, done)
     }
 
     /// Phase B's overlap a streamed prove of this build takes.
     pub(crate) fn phase_b_overlap(&self) -> multilinear_block::PhaseBOverlap {
-        match &self.stacks {
-            WlfmStacks::P1(s) => phase_b_overlap(s),
-            WlfmStacks::B3(s) => phase_b_overlap(s),
-        }
+        phase_b_overlap(&self.stacks)
     }
 
     /// Whether a streamed prove of this build puts the next group's columns
     /// on the card beside a group's commit (phase A) and its argue (phase B).
     pub(crate) fn uploads_beside(&self) -> bool {
-        match &self.stacks {
-            WlfmStacks::P1(s) => uploads_beside(s),
-            WlfmStacks::B3(s) => uploads_beside(s),
-        }
+        uploads_beside(&self.stacks)
     }
 
     /// The build with table `t`'s held prefix replaced: a test's forgery.
@@ -1961,15 +1873,12 @@ impl WlfmBuild {
             if super::chip_records::ChipKind::of_air(air.name()).is_none() {
                 continue;
             }
-            let packed = match &self.stacks {
-                WlfmStacks::P1(stacks) => table_prefix(&self.artifacts, stacks, table),
-                WlfmStacks::B3(stacks) => table_prefix(&self.artifacts, stacks, table),
-            }
-            .ok_or_else(|| format!("{}: no prefix columns for table {table}", air.name()))
-            .and_then(|columns| {
-                super::chip_records::pack_prefix(&columns)
-                    .ok_or_else(|| format!("{}: a prefix not one height", air.name()))
-            })?;
+            let packed = table_prefix(&self.artifacts, &self.stacks, table)
+                .ok_or_else(|| format!("{}: no prefix columns for table {table}", air.name()))
+                .and_then(|columns| {
+                    super::chip_records::pack_prefix(&columns)
+                        .ok_or_else(|| format!("{}: a prefix not one height", air.name()))
+                })?;
             prefixes[table] = Some(std::sync::Arc::new(packed));
         }
         drop(refs);
@@ -1994,7 +1903,7 @@ impl WlfmBuild {
     /// Release the prepared commitments and the columns or packed stores
     /// they hold. This part of teardown may release both host and card memory.
     pub(super) fn release_prepared_stacks(&mut self) {
-        self.stacks = WlfmStacks::empty(self.artifacts.family);
+        self.stacks = Vec::new();
     }
 
     /// The prover's half let go: the prepared stacks (their columns and
@@ -2500,28 +2409,13 @@ impl WlfmPrebuild {
             chip_prefixes,
             chip_prefix_secs,
         } = self;
-        let family = artifacts.family;
+
         let committed = match stacks {
-            None => WlfmStacks::empty(family),
+            None => Vec::new(),
             Some(stacks) => {
-                let committed = match family {
-                    WlfmFamily::P1 => WlfmStacks::P1(commit_under::<WlfmHash>(
-                        stacks,
-                        &artifacts,
-                        place,
-                        cards.as_deref(),
-                    )?),
-                    WlfmFamily::B3 => WlfmStacks::B3(commit_under::<WlfmB3Hash>(
-                        stacks,
-                        &artifacts,
-                        place,
-                        cards.as_deref(),
-                    )?),
-                };
-                let views: Vec<WlfmStack> = match &committed {
-                    WlfmStacks::P1(c) => c.iter().map(stack_of).collect(),
-                    WlfmStacks::B3(c) => c.iter().map(stack_of).collect(),
-                };
+                let committed =
+                    commit_under::<WlfmB3Hash>(stacks, &artifacts, place, cards.as_deref())?;
+                let views: Vec<WlfmStack> = committed.iter().map(stack_of).collect();
                 let plan: Vec<(usize, &[(usize, usize)])> = views
                     .iter()
                     .map(|s| (s.group, s.tables.as_slice()))
@@ -2538,10 +2432,7 @@ impl WlfmPrebuild {
         } else {
             artifacts.program_id = wlfm_program_id(&artifacts);
         }
-        let narrow_commit = match &committed {
-            WlfmStacks::P1(s) => s.iter().filter_map(|p| p.narrow).collect(),
-            WlfmStacks::B3(s) => s.iter().filter_map(|p| p.narrow).collect(),
-        };
+        let narrow_commit = committed.iter().filter_map(|p| p.narrow).collect();
         Ok(WlfmBuild {
             artifacts,
             prove_layouts,
@@ -2981,7 +2872,6 @@ pub(crate) fn prepare_wlfm_shape(
         fold,
         first_fold,
         grind,
-        family,
     } = levers;
     if !prep.is_bound() {
         return Err(format!(
@@ -3014,7 +2904,7 @@ pub(crate) fn prepare_wlfm_shape(
         fold,
         first_fold,
         grind,
-        family,
+
         rounds,
         lfm_chunks,
         b3l,
@@ -3064,7 +2954,6 @@ pub(crate) fn prepare_wlfm_built(
         fold,
         first_fold,
         grind,
-        family,
     } = levers;
     // The shape from the program's rows alone ([`wlfm_shape`]): the tables,
     // their heights and counts, the config and the groups.
@@ -3268,7 +3157,7 @@ pub(crate) fn prepare_wlfm_built(
             fold,
             first_fold,
             grind,
-            family,
+
             rounds,
             lfm_chunks,
             b3l,
@@ -3316,7 +3205,7 @@ pub(crate) fn prepare_wlfm_built(
         fold,
         first_fold,
         grind,
-        family,
+
         rounds,
         lfm_chunks,
         b3l,
@@ -3455,15 +3344,9 @@ pub fn digested_table_head(table: usize, num_vars: u8, count: usize) -> [u8; DIG
 /// the leg digests), so a wrong column is accepted only through a collision,
 /// and the digest is twice the 128-bit target.
 pub fn digested_columns_digest(
-    family: WlfmFamily,
     program_id: &Commitment,
     tables: &[DigestedTable<'_>],
 ) -> Result<Commitment, String> {
-    if family != WlfmFamily::B3 {
-        return Err(format!(
-            "a digested level's columns digest is the BLAKE3 levels' alone, not {family:?}'s"
-        ));
-    }
     let mut t = <WlfmB3Hash as WhirHash>::sponge();
     t.append_bytes(&digested_columns_head(program_id, tables.len()));
     for table in tables {
@@ -3606,7 +3489,7 @@ pub(crate) fn compare_digested(
             values,
         })
         .collect();
-    let digest = digested_columns_digest(a.family, &a.program_id, &entries)?;
+    let digest = digested_columns_digest(&a.program_id, &entries)?;
     if digest_words(&digest).as_slice() != published {
         return Err(
             "the published columns digest differs from the host's: level 1's instruction \
@@ -3727,7 +3610,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     h.update(WLFM_PROGRAM_TAG);
     h.update(LFM_MACHINE_VERSION.to_le_bytes());
     h.update([a.hasher.as_tag(), a.chip_set.as_tag()]);
-    h.update(a.family.hash_name().as_bytes());
+    h.update(<WlfmB3Hash as WhirHash>::NAME.as_bytes());
     h.update((a.rate.factor() as u64).to_le_bytes());
     h.update((a.hash_chunks as u64).to_le_bytes());
     h.update((a.table_num_vars.len() as u64).to_le_bytes());
@@ -3881,19 +3764,15 @@ pub fn word_bytes(word: &LfmWord) -> [u8; 32] {
 /// and the machine version with the word count. The in-guest leg absorbs these
 /// as program constants, call for call.
 pub fn statement_head(program_id: &Commitment, num_words: usize) -> [Vec<u8>; 3] {
-    statement_head_for(WlfmFamily::P1, program_id, num_words)
+    statement_head_for(program_id, num_words)
 }
 
 /// [`statement_head`] under `family`: its tag first.
-pub fn statement_head_for(
-    family: WlfmFamily,
-    program_id: &Commitment,
-    num_words: usize,
-) -> [Vec<u8>; 3] {
+pub fn statement_head_for(program_id: &Commitment, num_words: usize) -> [Vec<u8>; 3] {
     let mut counts = Vec::with_capacity(16);
     counts.extend_from_slice(&u64::from(LFM_MACHINE_VERSION).to_le_bytes());
     counts.extend_from_slice(&(num_words as u64).to_le_bytes());
-    [family.statement_tag().to_vec(), program_id.to_vec(), counts]
+    [WLFM_B3_STATEMENT_TAG.to_vec(), program_id.to_vec(), counts]
 }
 
 /// ★ Binds a W-LFM statement before any root: [`statement_head`]'s calls, then
@@ -3905,17 +3784,16 @@ pub fn absorb_wlfm_statement(
     program_id: &Commitment,
     public_words: &[(u32, LfmWord)],
 ) {
-    absorb_wlfm_statement_for(WlfmFamily::P1, transcript, program_id, public_words)
+    absorb_wlfm_statement_for(transcript, program_id, public_words)
 }
 
 /// [`absorb_wlfm_statement`] under `family`'s tag.
 pub fn absorb_wlfm_statement_for(
-    family: WlfmFamily,
     transcript: &mut impl IsTranscript<E>,
     program_id: &Commitment,
     public_words: &[(u32, LfmWord)],
 ) {
-    for call in statement_head_for(family, program_id, public_words.len()) {
+    for call in statement_head_for(program_id, public_words.len()) {
         transcript.append_bytes(&call);
     }
     for (_, word) in public_words {
@@ -3967,14 +3845,8 @@ pub(crate) fn prove_wlfm_traces_observed(
     if build.released {
         return Err("a build whose prover half was let go proves no more".into());
     }
-    match &build.stacks {
-        WlfmStacks::P1(stacks) => {
-            prove_traces_under::<WlfmHash>(build, stacks, filled, check_prefix, proving, on_group)
-        }
-        WlfmStacks::B3(stacks) => {
-            prove_traces_under::<WlfmB3Hash>(build, stacks, filled, check_prefix, proving, on_group)
-        }
-    }
+    let stacks = &build.stacks;
+    prove_traces_under::<WlfmB3Hash>(build, stacks, filled, check_prefix, proving, on_group)
 }
 
 /// Phase B's overlap for a prove over `stacks`: each group's openings beside
@@ -4068,12 +3940,8 @@ fn prove_traces_under<H: WhirHash>(
     on_group: WlfmObserver<'_>,
 ) -> Result<WlfmProof, String> {
     let artifacts = &build.artifacts;
-    if artifacts.family.hash_name() != H::NAME {
-        return Err(format!(
-            "a {:?} build's stacks under {}",
-            artifacts.family,
-            H::NAME
-        ));
+    if <WlfmB3Hash as WhirHash>::NAME != H::NAME {
+        return Err(format!("a BLAKE3 build's stacks under {}", H::NAME));
     }
     let mut filled = filled;
     let t_prep = std::time::Instant::now();
@@ -4317,12 +4185,7 @@ fn prove_traces_under<H: WhirHash>(
     let t_a = std::time::Instant::now();
     let config = &artifacts.config;
     let mut transcript = H::sponge();
-    absorb_wlfm_statement_for(
-        artifacts.family,
-        &mut transcript,
-        &artifacts.program_id,
-        &public_words,
-    );
+    absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, &public_words);
     let indexed = multilinear::gpu::indexed_cards()?;
     let _leases = indexed
         .as_deref()
@@ -4776,7 +4639,7 @@ pub(crate) fn verify_wlfm_with(
         })
         .collect();
     let derived = artifacts.derived_roots();
-    with_wlfm_hash!(artifacts.family, |H| verify_block_under::<H>(
+    with_wlfm_hash!(|H| verify_block_under::<H>(
         artifacts,
         proof,
         claimed,
@@ -4830,7 +4693,7 @@ pub fn wlfm_reduced_claims(
         table_layouts.iter().map(TableLayout::statement).collect();
     let mut seen: Vec<Option<multilinear::claim_reduce::ReducedClaim<E>>> =
         vec![None; statements.len()];
-    with_wlfm_hash!(artifacts.family, |H| verify_block_under::<H>(
+    with_wlfm_hash!(|H| verify_block_under::<H>(
         artifacts,
         proof,
         claimed,
@@ -4912,12 +4775,7 @@ fn verify_block_under<H: WhirHash>(
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), String> {
     let mut transcript = H::sponge();
-    absorb_wlfm_statement_for(
-        artifacts.family,
-        &mut transcript,
-        &artifacts.program_id,
-        claimed,
-    );
+    absorb_wlfm_statement_for(&mut transcript, &artifacts.program_id, claimed);
     // What the tables owe: the `LfmPublic` balance of the claimed words, at the
     // challenges `block_verify_with` is about to draw — the roots block replayed
     // on a fork by the same function, answers and all.

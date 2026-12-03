@@ -18,7 +18,7 @@ use crate::tables::bitwise::BitwiseOperationType;
 use crate::tables::keccak_rnd::{self, KeccakRndForm, cols};
 use crate::tables::types::BusId;
 use crate::test_utils::asm_elf_bytes;
-use crate::tests::block_whir_p1_tests::{many_groups, options};
+use crate::tests::block_whir_b3_tests::{many_groups, options};
 use math::field::element::FieldElement;
 use multilinear::whir_chain::ArgueFormat;
 use stark::lookup::{BusInteraction, BusValue, LinearTerm};
@@ -227,7 +227,10 @@ fn without_the_factor_two_a_low_byte_of_minus_one_would_pass() {
 #[test]
 fn the_verifiers_keccak_rnd_form_is_a_named_constant() {
     assert_eq!(BlockFormat::pinned().keccak_rnd, KeccakRndForm::Lean);
-    assert_eq!(BlockFormat::production().keccak_rnd, KeccakRndForm::Lean);
+    assert_eq!(
+        BlockFormat::base_production().keccak_rnd,
+        KeccakRndForm::LeanLocal
+    );
     assert_eq!(
         BlockFormat::pinned()
             .with_keccak_rnd(KeccakRndForm::Full)
@@ -240,7 +243,7 @@ fn format(keccak_rnd: KeccakRndForm) -> BlockFormat {
     BlockFormat {
         argue: ArgueFormat::BATCHED,
         keccak_rnd,
-        ..many_groups(BaseFormat::P1_WHIR)
+        ..many_groups(BaseFormat::B3_WHIR)
     }
 }
 
