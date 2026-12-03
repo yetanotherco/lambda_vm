@@ -340,6 +340,9 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             serve_attempts(&topology, id, &opts, &format, attempts)?;
         }
         [mode, topology, elf, input, output, rest @ ..] if mode == "prove" => {
+            // The flags' shape is checked before any file is read; whether
+            // `--compression` is allowed depends on the topology's kind.
+            prove_settings(rest, true, true)?;
             let topology = Topology::read(Path::new(topology))?;
             let range = topology.range_cuts().is_some();
             let settings = prove_settings(rest, range, true)?;

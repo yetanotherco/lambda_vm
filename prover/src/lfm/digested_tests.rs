@@ -743,15 +743,19 @@ fn a_points_file_carries_the_points_and_each_reader_refuses_the_other() {
 
 /// ⛔ The levels' leg program, the one entry that emits a digested child's
 /// leg (whose digest words bind nothing until a verifier compares them), is
-/// reached from the levels' driver and verifier alone, and the one function
-/// that handed its level out (`derive_levels_bound`) exists in tests only.
+/// reached from the levels' and the range chain's drivers and verifiers
+/// alone, and the one function that handed its level out
+/// (`derive_levels_bound`) exists in tests only.
 /// Read from the source tree, comments left out:
 /// - the two entries are `pub(crate)`, and `derive_levels_bound` is
 ///   `pub(crate)` under `cfg(test)`;
 /// - outside the test files, the bare names (a call, an import, an alias, a
 ///   value: any mention) appear in `wlfm_leg.rs` (the definitions and the
-///   public entries' refusal text) and `levels.rs` (the import and four
-///   calls), and `derive_levels_bound` in `levels.rs` alone (its definition);
+///   public entries' refusal text), `levels.rs` (the import and four calls)
+///   and `cluster_levels.rs` (the import, the range chain's prover past the
+///   join and its tight verifier, which derives each such level's digest at
+///   the file's points), and `derive_levels_bound` in `levels.rs` alone (its
+///   definition);
 /// - every test file that names them is a module declared under a test `cfg`.
 #[test]
 fn only_the_levels_call_the_digesting_leg_program() {
@@ -818,6 +822,7 @@ fn only_the_levels_call_the_digesting_leg_program() {
     assert_eq!(
         named,
         [
+            ("lfm/cluster_levels.rs".to_string(), 3, 0),
             ("lfm/levels.rs".to_string(), 6, 1),
             ("lfm/wlfm_leg.rs".to_string(), 3, 0)
         ],

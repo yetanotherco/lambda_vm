@@ -1085,7 +1085,11 @@ fn each_of_three_leaves_proved_for_another_program_of_its_shape_is_refused_by_it
 /// `derive_join`, which runs it for every leaf before the join is derived,
 /// and the join's proof is verified there alone, after `derive_join`; a
 /// [`VerifiedClusterFile`] is built by `check_shipment` alone, and the
-/// unchecked entries return an [`UncheckedClusterFile`].
+/// unchecked entries return an [`UncheckedClusterFile`]. A tight (0x83) file
+/// is accepted through `check_range_compression` alone, which derives every
+/// leaf on the host and its columns digest at the file's points before the
+/// join is derived, and verifies the final proof against those derived
+/// digests (its public words are built from them, never read from the file).
 #[test]
 fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     let src = include_str!("cluster_levels.rs");
@@ -1109,6 +1113,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         [
             "range_block_format",
             "replica_block_format",
+            "verify_range_compression",
             "verify_cluster_block_levels_file",
             "verify_cluster_block_levels_file_with_chain_config",
             "verify_cluster_vm_file",
@@ -1116,9 +1121,11 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "check_shipment",
             "prove_cluster_block_levels",
             "prove_cluster_block_levels_unchecked",
+            "prove_cluster_block_compression_unchecked",
             "prove_replica_levels_unchecked",
             "prove_range_levels_reference",
             "prove_range_levels_reference_unchecked",
+            "prove_range_compression_reference_unchecked",
         ]
     );
     assert_eq!(
@@ -1129,9 +1136,11 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             "num_leaves",
             "stage_clock",
             "into_parts",
+            "into_archive_bytes",
             "stage_clock",
             "release_join_level",
             "contents",
+            "to_archive_bytes",
         ]
     );
     for (function, call) in [
@@ -1155,6 +1164,16 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         ("check_before_return", "check_shipment("),
         ("check_cluster_file", "check_digested("),
         ("derive_join", "leaf(&plan, i, "),
+        ("verify_range_compression", "check_range_compression("),
+        ("check_shipment", "check_range_compression("),
+        (
+            "check_range_compression",
+            "derive_digest_words(artifacts, &expanded)",
+        ),
+        (
+            "check_range_compression",
+            "tight_public_words(&plan, &digests)",
+        ),
     ] {
         assert!(
             body(function).contains(call),
@@ -1166,13 +1185,22 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
     assert!(at(check, "derive_join(") < at(check, "verify_wlfm(&join"));
     let derive = body("derive_join");
     assert!(at(derive, "leaf(&plan, i, ") < at(derive, "join_level("));
-    assert_eq!(src.matches("verify_wlfm(").count(), 1, "one join verified");
+    let tight = body("check_range_compression");
+    assert!(at(tight, "build_leaf(&plan, leaf, true)") < at(tight, "join_level("));
+    assert!(at(tight, "tight_public_words(&plan, &digests)") < at(tight, "verify_wlfm(&artifacts"));
+    assert_eq!(
+        src.matches("verify_wlfm(").count(),
+        2,
+        "the join verified once by each reader"
+    );
     assert_eq!(src.matches("Ok(VerifiedClusterFile {").count(), 1);
     assert!(body("check_shipment").contains("Ok(VerifiedClusterFile {"));
     for function in [
         "prove_cluster_block_levels_unchecked",
+        "prove_cluster_block_compression_unchecked",
         "prove_replica_levels_unchecked",
         "prove_range_levels_reference_unchecked",
+        "prove_range_compression_reference_unchecked",
     ] {
         assert!(
             body(function).contains("Result<UncheckedClusterFile<'elf>, String>"),

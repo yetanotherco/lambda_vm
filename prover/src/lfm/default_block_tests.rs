@@ -1359,10 +1359,12 @@ fn the_default_block_entry_in_its_own_process() {
         } else if *expected == TRUNCATED {
             // Where half the body ends falls on the proof's bytes, which move
             // with the guest's build: inside a field (the bytes end) or right
-            // after a length that claims more elements than bytes are left.
+            // after a length that claims more elements than bytes are left
+            // (refused as a length past the limit the bytes left allow).
             got.starts_with("REFUSED")
                 && (got.contains("the encoding ends at byte")
-                    || (got.contains(" elements in ") && got.contains(" bytes")))
+                    || (got.contains(" elements in ") && got.contains(" bytes"))
+                    || (got.contains("a length of ") && got.contains(", past the limit ")))
         } else if *expected == LAST_LEVEL {
             // A raw byte of the body: what it is (a value, a sibling, a
             // length, a reference into the dedup table) falls on the proof's
@@ -1409,9 +1411,10 @@ const DECODER: &str = "the decoder";
 const LAST_LEVEL: &str = "the last level's decoder or its check";
 
 /// A tamper row's owner when the last level's body is cut short: the
-/// decoder's refusal of a body that ends early, by either of its two texts
-/// (the bytes end inside a field, or a length claims more elements than
-/// bytes are left), whichever the cut meets first.
+/// decoder's refusal of a body that ends early, by any of its texts (the
+/// bytes end inside a field, or a length claims more elements than bytes
+/// are left: past the limit the bytes left allow), whichever the cut meets
+/// first.
 #[cfg(feature = "test-security")]
 const TRUNCATED: &str = "the decoder, at a body cut short";
 
