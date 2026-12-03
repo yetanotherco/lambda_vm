@@ -1,92 +1,17 @@
-//! Rescue-Prime eXtended (RPX256 / XHash12) over Goldilocks at width 12.
+//! RPX256 over Goldilocks uses RPO's width 12, rate 8, capacity 4, MDS and
+//! round constants. Rounds 0, 2 and 4 use the RPO forward-backward round.
+//! Rounds 1, 3 and 5 add ARK1 and apply `x^7` to four cubic-extension triples.
+//! The extension rounds mix only within triples, so cross-triple diffusion
+//! comes from the full rounds' MDS. Round 6 applies MDS and ARK1.
 //!
-//! The algebraic hash the WHIR recursion arm commits, transcripts and grinds
-//! with. Ported from `prover::lfm::{rpo, rpx, algebraic_commit}` on the
-//! per-table branch, where it is the production-candidate tenant of the
-//! `LFM_HASH` socket; the permutation, the leaf construction, the parent and
-//! every constant are byte-for-byte the same, because the CUDA kernel and its
-//! known-answer tables are pinned to exactly those.
+//! RPO known answers check the shared arithmetic and constants. The extension
+//! operations are compared with independent algorithms, and the schedule
+//! matches miden's RPX permutation. These checks provide an indirect anchor
+//! for RPX since miden supplies no end-to-end RPX vectors.
 //!
-//! # Why an algebraic hash at all
-//!
-//! Only for a proof that is going to be VERIFIED INSIDE a proof. In software a
-//! keccak-f is far cheaper than this. In a field-native verifier the ratio
-//! inverts by two orders of magnitude: a keccak-f[1600] costs ~73,700 trace
-//! cells against RPX's 325, which is the difference between a WHIR wrap that is
-//! twice today's and one that is a third of it. Nothing about this hash is an
-//! improvement on keccak for a host prover, and the seam that selects it says
-//! so.
-//!
-//! # What it is, and what it shares with RPO
-//!
-//! RPX is a **round-function swap on RPO's geometry**, not a redesign
-//! ([eprint 2023/1045](https://eprint.iacr.org/2023/1045)): the same state
-//! width 12, the same rate 8 / capacity 4, the same four-felt digest, the same
-//! MDS and literally the same `ARK1`/`ARK2` tables. What changes is the
-//! seven-round schedule:
-//!
-//! | round | kind | content |
-//! |---|---|---|
-//! | 0, 2, 4 | **FB** | MDS → +ARK1 → `x^7` → MDS → +ARK2 → `x^{1/7}` — RPO's round exactly |
-//! | 1, 3, 5 | **E** | +ARK1 → `x^7` in the degree-3 EXTENSION, on four lane-triples. **No MDS.** |
-//! | 6 | **M** | MDS → +ARK1. A linear finish, no S-box. |
-//!
-//! The E round has no linear layer: its only mixing is the extension
-//! multiplication inside each triple, and diffusion across triples is the FB
-//! rounds' job. That is the design, not an omission (✓ miden's
-//! `Rpx256::apply_ext_round_ref`).
-//!
-//! # ⚠ PROVENANCE — WEAKER THAN RPO'S, AND THAT MUST BE SAID
-//!
-//! **miden publishes no RPX known-answer table** — ✓ VERIFIED, its `rpx/tests.rs`
-//! carries only structural tests (consistency, determinism, padding, no-panic),
-//! no oracle. So RPX cannot be anchored end to end the way RPO is, and this
-//! module does not pretend otherwise. What it anchors instead:
-//!
-//! 1. **The shared half is externally anchored through RPO.** Seven `fb_round`s
-//!    compose to RPO256, and [`tests`] replays that composition over
-//!    miden-crypto's nineteen `hash_elements` vectors — numbers nothing in this
-//!    repository produced. They pin `ARK1`/`ARK2`, the MDS row and its
-//!    orientation, both S-box chains and the lane convention at once.
-//! 2. **The new half is pinned to INDEPENDENT algorithms.** The cubic
-//!    extension's product against naive polynomial multiplication reduced mod
-//!    `φ³ − φ − 1`; `power7` against generic square-and-multiply in that
-//!    extension; the inverse S-box chain against `pow(INV_ALPHA)`. Different
-//!    algorithms for the same functions, not a second transcription.
-//! 3. **The schedule** is the one miden's `Rpx256::apply_permutation` runs.
-//!
-//! ⚖ Net: strong on arithmetic, weaker on end-to-end identity than RPO. A
-//! deployment decision should treat "no published KAT" as a real cost. RPX is
-//! also a 2023 design and carries a young-design discount BLAKE3 and keccak do
-//! not.
-//!
-//! # ⚠ NOT XHash8
-//!
-//! XHash8 is the faster sibling and is deliberately not built here. Its extra
-//! speed comes from a PARTIAL S-box layer (8 lanes of 12), and a partial layer
-//! is one of the structural footholds the 2026 Poseidon collapse used —
-//! eprint 2026/1692's S-box-skipping gadget restricts into the affine
-//! complement of the un-S-boxed lanes, independent of round constants and MDS
-//! choice. XHash8's S-boxes are not Poseidon's and eprint 2024/605 analyses
-//! XHASH8/12 directly, so this is a flag rather than a verdict — but it is not
-//! a thing to adopt quietly for the speed.
-//!
-//! # Lane convention, domains, and the rules that must not drift
-//!
-//! Lanes follow **miden's**: rate `0..8`, capacity `8..12`, digest `0..4`.
-//! Capacity lane 0 carries the sponge's padding flag `len mod 8`; capacity lane
-//! 1 carries a DOMAIN tag, which is miden's `merge_in_domain` mechanism. The
-//! security argument is the RPX spec's Appendix C: setting a capacity element
-//! to a domain tag degrades only pre-image resistance, by at most the log2 of
-//! the domain space, and pre-image is not the sponge's binding term until it
-//! falls under 2^128.
-//!
-//! ⚠ **The domain VALUES are pinned by the device kernel and its KAT tables**
-//! (`rpx.cu`'s `DOMAIN_COMPRESS = 0`, `DOMAIN_LEAF = 0x4C4D464C`). The `LFM`
-//! spelling of [`DOMAIN_LEAF`] is a historical name — it is `"LFML"` read as a
-//! little-endian `u32` — and renaming the constant is free while **changing its
-//! value forks the hash** from the kernel, from the KAT header and from every
-//! root the per-table branch produced.
+//! The digest is lanes `0..4`. Capacity lane 0 carries `len mod 8` and lane 1
+//! carries the domain. Keep the values in sync with `rpx.cu` and its known
+//! answers. Changing them changes the hash and invalidates commitment parity.
 
 pub mod constants;
 #[cfg(test)]

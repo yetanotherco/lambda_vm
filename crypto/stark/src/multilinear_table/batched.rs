@@ -1,40 +1,26 @@
-//! ★ THE BATCHED ARGUE (`ArgueFormat::Batched`, D-BATCH §2): one argument for
-//! every table of a proof, where [`multi_prove`](super::multi_prove) runs one
-//! per table.
+//! One argument for the proof's tables under `ArgueFormat::Batched`.
 //!
-//! The roots and `(z, α, β)` are today's. Then, in the transcript's order:
+//! After committing roots and drawing `z, α, β`, absorb each bin's bus outputs
+//! and prove its LogUp trees in lockstep ([`multilinear::gkr_lockstep`]).
+//! Check their balance across all tables. Each input-layer claim has
+//! a row-point suffix `ρ_t` of length `n_t`.
 //!
-//! - **G**, per bin of [`argue_plan`]: the bin's bus outputs absorbed, then one
-//!   LogUp-GKR ladder over its trees in lockstep
-//!   ([`multilinear::gkr_lockstep`]). Each tree leaves with its input claim
-//!   `(p̃_T, q̃_T)` at a point whose last `n_T` coordinates are the row point
-//!   `ρ_T`, as today. The bus balance is checked once, over every table.
-//! - **C**: a zerocheck point `ξ` of `n_max` coordinates, the claims `p̃_T, q̃_T`
-//!   absorbed per table, one `λ`, and ONE front-loaded sumcheck
-//!   ([`multilinear::front_loaded`]) of `Σ_t λ^{3t}·f_t`, with today's per-table
-//!   rule `f_t = eq(ξ_{<n_t}, ·)·C_t + λ·eq(ρ_t, ·)·N_t + λ²·eq(ρ_t, ·)·D_t` —
-//!   today's batch with `γ = λ`. Then every table's committed factor values at
-//!   its prefix `r_{<n_t}`, absorbed per table.
-//! - **Rd**: today's claim reduction, at `r_{<n_t}`, for a table with a shifted
-//!   read only. A table whose committed factors are all unshifted reads its
-//!   columns directly: its factor values ARE its column claims.
-//! - **O**: the openings, the same code as the per-table format's.
+//! Draw a shared zerocheck point `ξ`, absorb the input-layer claims in table
+//! order and draw `λ`. [`multilinear::front_loaded`] sums `Σ_t λ^{3t}·f_t`.
+//! The rules in `f_t` are the constraints weighted by `eq(ξ_{<n_t}, ·)`
+//! and the two bus sides weighted by `eq(ρ_t, ·)` and powers `λ, λ²`.
+//! The resulting point's prefix of length `n_t` binds that table's factors.
+//! Reduce shifted reads to column claims before opening the commitments.
+//! Unshifted factor claims already name the columns directly.
 //!
-//! The plan — the bins and their order — is a function of the statement's
-//! shapes and the format's bin cap, and nothing else, so the prover, the host
-//! verifier and the in-guest emitter derive it from one function.
+//! The public shapes and format determine the bins and their order.
+//! Prover, verifier and in-guest emitter must derive the same plan or
+//! their transcript replay diverges.
 //!
-//! Under a [`GkrPack::Chunks`] format a
-//! table whose padding costs more than the trees it would add is argued as
-//! `c` trees of `2^b` slots — its interactions' chunks, in order, all in one
-//! bin. They end the ladder at one point `P`, and after the bin's ladder one
-//! challenge `s'` combines their claims into today's one-tree claim at
-//! `s' ‖ P` ([`combine_chunk_claims`]), so C, Rd and O are unchanged. The
-//! cuts are [`chunking`]'s, a function of the shapes and the format's price;
-//! the in-guest emitter reads no packed format.
-//!
-//! This is the HOST reference: every tree and every round is built and run
-//! here. A device prover must produce these bytes.
+//! [`GkrPack::Chunks`] may split one table into several trees in one bin
+//! ([`chunking`]). They share the ladder point `P`. A fresh challenge `s'`
+//! combines their claims at `s' ‖ P` ([`combine_chunk_claims`]) for the same
+//! downstream checks. The in-guest emitter supports the unpacked format.
 
 use super::*;
 
@@ -1292,21 +1278,16 @@ where
     )
 }
 
-/// [`prove_argue`] over the global class `global` of the group's tables, and
-/// — under local lookups — with each table's local claim pair
-/// ([`LocalClaims`], from [`prove_local`]) as two more rules of its C phase.
+/// [`prove_argue`] with global LogUp trees and optional [`LocalClaims`] from
+/// [`prove_local`]. Global GKR only visits members with global interactions.
 ///
-/// Phase G runs over `global` alone: a table with no interaction in it has no
-/// tree. Phase C runs over every table: ξ, then every global claim (member
-/// order), then every local claim (table order), then λ, and one
-/// front-loaded sumcheck of `Σ_t λ^{s·t}·f_t` with `s = 5` when `local` is
-/// given (`f_t`'s rules `[C, N, D, N^L, D^L]` at `λ^0..λ^4`, a pair the
-/// table lacks omitted) and today's `s = 3` otherwise. With `global` every
-/// table and every interaction and no `local`, this is today's argue, byte
-/// for byte.
+/// Draw `ξ`, absorb global claims in member order, then local claims in table
+/// order, then draw `λ`. The front-loaded sumcheck weights each table by
+/// `λ^{s·t}`. The stride is 3 for `[C, N, D]` and 5 with local rules
+/// `[C, N, D, N^L, D^L]`. A missing pair contributes zero, preserving the
+/// positions fixed by the format.
 ///
-/// G's faults (`balance_with`, `pad_mass`, `swap_chunks`) name plan entries
-/// of `global` (tables, when it is every table); the C faults name tables.
+/// GKR fault indices name global plan entries. Sumcheck fault indices name tables.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
 pub fn prove_argue_classed<F, E, T>(

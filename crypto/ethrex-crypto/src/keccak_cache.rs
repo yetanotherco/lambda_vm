@@ -1,19 +1,9 @@
-//! A bounded cache of Keccak-256 digests for the short inputs the guest hashes again
-//! and again.
+//! Bounded Keccak-256 cache for repeated addresses, storage slots, mapping
+//! slots and the empty input. A cache hit avoids a VM call and its proof rows.
 //!
-//! The ethrex guest hashes the same 20-byte addresses (account trie keys), 32-byte
-//! storage slots (storage trie keys) and 64-byte mapping slots (the `KECCAK256`
-//! opcode) many times in a block, and the empty input too. Each repeat costs a
-//! `keccak256` call (a KECCAK row and 24 KECCAK_RND rows in the proof per
-//! permutation). At the median block the cache saves 6,852 of the guest's 96,384
-//! permutations.
-//!
-//! One direct-mapped table per length. A lookup compares the whole input with the
-//! stored one, so a hit returns the digest of exactly that input; a different input
-//! in the same slot is a miss and replaces it. The tables have a fixed number of
-//! entries and are allocated once, zeroed (an entry is used only once its `full` word
-//! is set), so the memory is bounded whatever the block does. A collision of the
-//! slot function only costs a miss.
+//! Each length has a fixed-size direct-mapped table. Compare the entire input
+//! after checking `full`, so a slot collision is only a miss. Zero initialization
+//! keeps unused slots from reading as hits.
 
 #[cfg(target_arch = "riscv64")]
 use std::cell::UnsafeCell;

@@ -119,15 +119,9 @@ fn ntt_inplace(input: &[u64], forward: bool) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Largest grid.y a tile launch uses before it moves the excess into grid.z.
-///
-/// CUDA caps grid.y (and grid.z) at 65,535 on every compute capability, and a
-/// tile grid is a power of two, so 2^15 is the largest y that fits. A tile's
-/// y count is `n >> (level + k)`: the NTT's first 5-level tile needs
-/// `n >> 13`, which reaches 65,536 at a 2^29 codeword — the WHIR base commit at
-/// stack 27, blowup 4 — and the launch failed there, every such commit falling
-/// back to the host (`thoughts/zf/gap/fix/STRUCT.md` §9.2). Every launch at or
-/// below the cap is the one it always was.
+/// Largest power-of-two tile grid in CUDA's 65,535 limit per y or z axis.
+/// Split excess tiles into z so the launch succeeds for large codewords.
+/// The first five-level tile at length `2^29` already needs `2^16` blocks.
 const GRID_Y_CAP: u64 = 1 << 15;
 
 thread_local! {

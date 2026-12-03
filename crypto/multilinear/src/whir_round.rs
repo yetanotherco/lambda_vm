@@ -155,13 +155,9 @@ pub struct RoundProof<C: IsField, N: IsField> {
     pub next: Vec<CosetOpening<N>>,
 }
 
-/// The openings round 0 of a grouped chain sends (D-ONECHAIN §2.4): the run's
-/// `P'` round-0 trees opened at ONE position set.
-///
-/// Query-major: `current[i]` holds query `i`'s block of every tree, in tree
-/// order, so the shape a verifier checks — `P'` blocks a query, none for an
-/// absent slot — is the shape of each entry. Tree `p`'s cap rides
-/// `current[0][p]`, its first opening in proof order.
+/// Grouped round 0 uses one transcript query set for all round-0 trees.
+/// `current[i]` holds one block per tree in tree order at query `i`.
+/// Each tree's cap rides its first opening, `current[0][p]`.
 #[derive(
     Clone,
     Debug,
@@ -565,19 +561,14 @@ where
         .collect()
 }
 
-/// Checks round 0 of a grouped chain against its `P'` round-0 trees.
+/// Verify grouped round 0 at one transcript-derived query set. Authenticate
+/// each block against its own tree, then fold `Σ_p eq(ρ,p)·block_p` and match
+/// the successor's value or final constant. Return the successor's authenticated
+/// check. [`GroupedEnd::Claims`] records the positions and folded values for
+/// later checking without reading successor blocks.
 ///
-/// Re-derives ONE position set from the transcript; at each position every
-/// tree's block must open against that tree's own root, and the blocks'
-/// combination `Σ_p eq(ρ, p)·block_p`, folded by the data challenges, must be
-/// the successor's value there (or the final constant). Returns the
-/// successor tree's authenticated check, `None` on a final round. Under
-/// [`GroupedEnd::Claims`] no successor block is read: each query's
-/// `(position, fold value)` is pushed to `folds` and `None` is returned.
-///
-/// ⚠ ORDER. The whole shape is checked before any opening is indexed or any
-/// cap is read ([`check_grouped_shape`]), so a short or padded proof is
-/// refused by name and never panics or zips.
+/// `check_grouped_shape` must run before indexing openings or reading caps.
+/// A malformed count could otherwise panic or skip a check through a short zip.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_grouped<'a, F, E, T, H>(
     proof: &'a GroupedRoundProof<F, E>,

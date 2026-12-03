@@ -83,19 +83,10 @@ pub(crate) fn compute_alpha_powers<E: IsField>(
     powers
 }
 
-// =============================================================================
-// LogUp Challenge Indices
-// =============================================================================
-// The LogUp protocol requires two random challenges sampled via Fiat-Shamir:
-//
-// - `z`: The evaluation point for the fingerprint. Each row's values are compressed
-//   into a single field element as: fingerprint = 1 / (z - linear_combination)
-//
-// - `alpha`: The base for the linear combination of column values within a row.
-//   For values [v0, v1, ..., vn], the linear combination is: v0 + v1*α + v2*α² + ...
-//
-// These challenges MUST be shared across all AIRs in a multi-table proof for the
-// LogUp bus to balance correctly (sum of all fingerprints equals zero).
+// LogUp uses the shared Fiat–Shamir challenges `z` and `alpha`.
+// Compress each tuple with powers of `alpha` and take the reciprocal of
+// `z - compression`. All AIRs on the bus need the same challenges so
+// each matched send and receive cancels.
 
 /// Index of the `alpha` (α) challenge in the LogUp challenges vector.
 /// Used as the base for linear combination of row values.
@@ -1310,12 +1301,10 @@ where
 
     fn composition_poly_degree_bound(&self, trace_length: usize) -> usize {
         let max_degree = self.max_constraint_degree();
-        // The composition polynomial is the constraint QUOTIENT H = Σ βᵢ·Cᵢ/Zᵢ. Its degree is
-        // deg(Cᵢ) − deg(Zᵢ) = (max_degree−1)·N − max_degree + eᵢ, so with the end-exemptions
-        // eᵢ < max_degree (the max-degree LogUp constraints have eᵢ = 0) it fits in
-        // (max_degree−1) parts — the max_degree-th part is identically zero. The tight bound is
-        // therefore (max_degree−1)·N; the previous max_degree·N committed and opened a wasted
-        // all-zero part (e.g. 3 parts for a degree-3 AIR where 2 suffice).
+        // The quotient `H = Σ βᵢ·Cᵢ/Zᵢ` fits in `(max_degree−1)·N` coefficients.
+        // For degree `max_degree` and `eᵢ` end exemptions its degree is
+        // `(max_degree−1)·N − max_degree + eᵢ`. This uses `eᵢ < max_degree`.
+        // Max-degree LogUp constraints have no exemptions.
         trace_length * (max_degree - 1).max(1)
     }
 
@@ -1427,14 +1416,8 @@ where
         // Split interactions: committed pairs get term columns, last 1-2 are absorbed (virtual)
         let (num_committed_pairs, absorbed_count) = split_interactions(num_interactions);
 
-        // Compute committed term columns (batched pairs only).
-        // With `parallel`: when `trace_len > LOGUP_CHUNK_SIZE` the chunk-internal
-        // parallelism inside each pair already saturates Rayon, so iterate pairs
-        // sequentially to keep cache locality. When `trace_len <= LOGUP_CHUNK_SIZE`
-        // each pair yields a single chunk, so parallelize across pairs to recover
-        // the throughput the per-pair dispatch used to provide for small-trace
-        // tables with many interactions.
-        // Without `parallel`: sequential over pairs, sequential over rows.
+        // For long traces, parallelize the row chunks and keep pairs sequential
+        // for cache locality. Short traces have one chunk, so parallelize across pairs.
         let interactions = &self.auxiliary_trace_build_data.interactions;
 
         // GPU-resident aux build (Goldilocks + ext3, not debug-checks):
@@ -1861,15 +1844,9 @@ impl BusInteraction {
     }
 }
 
-/// Public inputs for a table's LogUp accumulated column.
-///
-/// Each table has exactly one BusPublicInputs, representing the total
-/// contribution of all its LogUp terms (L = Σ all terms across all rows).
-/// The sign (sender vs receiver) is already baked into the values,
-/// so the bus balance check is: Σ table_contribution across all tables = expected_bus_balance.
-///
-/// For the circular constraint, `table_contribution / N` is the per-row offset
-/// that makes the accumulated column wrap to zero at row N-1.
+/// A table's LogUp contribution `L` is its signed sum over all terms and rows.
+/// The global bus check compares the sum of these contributions with the
+/// expected balance. Subtract `L/N` each row so the accumulated column wraps.
 #[derive(
     Debug,
     Clone,
@@ -2088,14 +2065,9 @@ where
     result
 }
 
-/// Builds the circular accumulated column from pre-computed term columns.
-///
-/// For the circular constraint: acc[(i+1) mod N] - acc[i] - terms[i] + L/N = 0
-/// (forward accumulation: the increment at transition i→i+1 uses the CURRENT
-/// row's terms). We build: acc[0] = 0, acc[i] = acc[i-1] + terms[i-1] - L/N.
-/// Result: the running sum returns to acc[0] since Σterms - N*(L/N) = 0.
-///
-/// Returns L (table_contribution = sum of all terms across all rows).
+/// Set `acc[0] = 0` and advance by the current row's terms minus `L/N`.
+/// The offset makes the circular constraint close because the terms sum to `L`.
+/// Return `L` for the cross-table balance check.
 fn build_accumulated_column_from_terms<F, E>(
     acc_column_idx: usize,
     term_columns: &[Vec<FieldElement<E>>],

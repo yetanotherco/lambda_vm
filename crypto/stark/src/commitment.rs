@@ -40,14 +40,8 @@ use crate::config::{
     BatchedMerkleTree, BatchedMerkleTreeBackend, Commitment, KeccakStarkHash, StarkHash,
 };
 
-/// The keccak batched leaf backend, named rather than aliased.
-///
-/// The `keccak_leaves_*` helpers below exist to BE the keccak reference the
-/// CUDA parity tests compare their kernels against. They used to reach it
-/// through [`BatchedMerkleTreeBackend`], which was the same type while keccak
-/// was the default — and stopped being at the P-a flip, at which point three
-/// functions with `keccak` in their names would have computed BLAKE3 and the
-/// GPU parity tests would have reported a hash change as a kernel bug.
+/// Explicit Keccak leaf backend for CUDA parity tests. Using the default hash
+/// alias could make a default change look like a device kernel mismatch.
 type KeccakBatched<E> = <KeccakStarkHash as StarkHash>::Batched<E>;
 
 /// Number of consecutive (bit-reversed) rows packed into one Merkle leaf for the
@@ -140,12 +134,7 @@ where
     leaves_bit_reversed_grouped::<E, KeccakBatched<E>>(columns, rows_per_leaf)
 }
 
-/// Per-row Keccak-256 leaf hashes (one leaf per bit-reversed row). Thin wrapper
-/// over [`keccak_leaves_bit_reversed_grouped`] with `rows_per_leaf = 1`.
-///
-/// The prover no longer commits per-row (trace and composition both use the
-/// row-pair layout, `ROWS_PER_LEAF`); this stays a named public function only so
-/// the GPU parity tests in dependent crates can compare the per-row code path.
+/// Keccak leaf per bit-reversed row, used to check the device's per-row layout.
 pub fn keccak_leaves_bit_reversed<E>(columns: &[Vec<FieldElement<E>>]) -> Vec<Commitment>
 where
     E: IsField + 'static,

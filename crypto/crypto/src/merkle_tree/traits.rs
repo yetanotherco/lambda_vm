@@ -30,10 +30,8 @@ pub trait IsMerkleTreeBackend {
     /// It will be used in the construction of the Merkle tree.
     fn hash_new_parent(child_1: &Self::Node, child_2: &Self::Node) -> Self::Node;
 
-    /// Children per inner node: 2, or 4 for a backend that overrides
-    /// [`Self::hash_four`] and [`Self::padding_node`]. A tree's layout, its
-    /// paths and its caps all follow this constant (`MerkleTree`'s arity-4
-    /// docs), so it is a FORMAT constant of the backend.
+    /// Children per internal node. Arity four requires [`Self::hash_four`] and
+    /// [`Self::padding_node`]. The backend arity fixes tree, path and cap layout.
     const ARITY: usize = 2;
 
     /// An arity-4 parent over its four children in order. Called only when

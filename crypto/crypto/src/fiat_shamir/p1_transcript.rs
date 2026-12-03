@@ -1,26 +1,17 @@
-//! ZisK's Poseidon1 Fiat–Shamir configuration: the transcript sponge, the
-//! grinding digest and the [`TranscriptHash`] that names them.
+//! ZisK's Poseidon1 Fiat–Shamir sponge and grinding configuration.
 //!
-//! The sponge is [`crate::hash::poseidon1_stark::Transcript`] (checked against
-//! ZisK's own code); this module fixes the encoding at the transcript's seams:
+//! [`crate::hash::poseidon1_stark::Transcript`] absorbs field coefficients directly.
+//! Byte input absorbs its length, then big-endian groups of eight bytes, with
+//! zero padding in the last group. An extension challenge squeezes three felts,
+//! and an index challenge masks one canonical felt by `n − 1`.
+//! The grinding seed is the first four lanes after flushing, in big-endian order.
 //!
-//! | seam | encoding |
-//! |---|---|
-//! | `append_bytes(b)` | `len(b)`, then `b` as 8-byte big-endian felts, the last zero-padded |
-//! | `append_field_element(x)` | `x`'s three coefficients |
-//! | `state()` | lanes 0..4 of the sponge after a flush, big-endian — the grinding seed |
-//! | `sample_field_element()` | three squeezed felts |
-//! | `sample_u64(n)` | one squeezed felt, canonical, masked to `n − 1` (one felt per draw) |
-//! | grinding | one width-8 permutation of the input's 8-byte felts, zero-padded; digest = lanes 0..4 |
+//! Grinding uses [`crate::grinding`]'s two-level construction. Each nonce costs
+//! one width-eight permutation of `[inner0..3, nonce, 0, 0, 0]`.
 //!
-//! Grinding keeps the two-level construction of [`crate::grinding`]: the
-//! per-nonce hash is `[inner0..3, nonce, 0, 0, 0]` through the width-8
-//! permutation, ZisK's cost (one width-8 permutation per nonce) over our seed
-//! layout (ZisK's is `[c0, c1, c2, nonce, 0, 0, 0, 0]`).
-//!
-//! ⚠ The sponge has no framing between absorbs (`[a]` then `[b]` is `[a, b]`):
-//! two transcripts agree only if they make the same calls. Every caller absorbs
-//! a schedule fixed by its statement, so prover and verifier stay in step.
+//! The sponge does not frame individual absorbs. The statement must fix both
+//! parties' absorb schedule, since a change in field boundaries can otherwise
+//! encode a different sequence as the same felt stream.
 
 use core::num::NonZeroUsize;
 
@@ -311,10 +302,9 @@ mod tests {
         }
     }
 
-    /// The width-8 grind credits its bits (REV-P1-B): `is_valid_nonce` under
-    /// the P1 digest is exactly "lane 0 of W8(inner ‖ nonce ‖ 0³), canonical,
-    /// below 2^(64 − g)", the inner digest binds the seed and the factor, and
-    /// the pass rate over nonces is 2^−g.
+    /// The inner digest binds the seed and grinding factor. A nonce passes when
+    /// the canonical first lane of `W8(inner ‖ nonce ‖ 0³)` is below `2^(64 − g)`,
+    /// which gives the intended pass rate of about `2^-g`.
     #[test]
     fn the_width8_grind_credits_its_bits() {
         use crate::grinding::is_valid_nonce;

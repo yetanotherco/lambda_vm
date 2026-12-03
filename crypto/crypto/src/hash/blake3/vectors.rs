@@ -215,19 +215,9 @@ pub const CANONICAL_VECTORS: [Vector; 10] = [
     },
 ];
 
-/// The same ten inputs as [`CANONICAL_VECTORS`], at **7 rounds** — that is,
-/// under standard BLAKE3's compression function.
-///
-/// Provenance, and it is a rung stronger than the 6-round table's: these were
-/// emitted by the gate-oracle's independently-written Python reference
-/// (`thoughts/shared/lfm-real-hash/gate-oracle/blake3_oracle.py`) at
-/// `rounds = 7` and cross-checked word-for-word against the second in-repo
-/// reference (`tooling/blake3-second-source/blake3-oracle/blake3_ref.py`) — two
-/// implementations, agreeing on all ten. Both references' 7-round paths are
-/// themselves pinned by the OFFICIAL BLAKE3 test vectors, so unlike
-/// [`CANONICAL_VECTORS`] this table has an external anchor rather than one a
-/// step removed. The same generation run re-derived the 6-round table and
-/// reproduced it 10/10, which is what ties the two together.
+/// Standard seven-round compression outputs for the inputs in [`CANONICAL_VECTORS`].
+/// Two independent Python implementations agree on all ten outputs. Their
+/// seven-round paths are anchored by the official BLAKE3 vectors.
 ///
 /// Only the outputs are stored: the inputs are [`CANONICAL_VECTORS`]'s, and
 /// duplicating them would be a second place for them to drift.

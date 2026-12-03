@@ -1,38 +1,12 @@
-//! The RPX256 Merkle backend — the algebraic sibling of
-//! [`FieldElementVectorBackend`](super::field_element_vector::FieldElementVectorBackend).
+//! RPX Merkle backend for field elements. Leaves use
+//! [`sponge_leaf`](crate::hash::rpx::sponge_leaf) in element order, with
+//! `len mod 8` and the LEAF tag in the capacity. Parents use
+//! [`compress`](crate::hash::rpx::compress) on `[left ‖ right ‖ 0⁴]` at
+//! domain zero. A node is four canonical felts as 32 big-endian bytes.
 //!
-//! A sibling type rather than a reparameterisation of the byte backend, for the
-//! reason the per-table branch gives: `FieldElementVectorBackend` is built
-//! around a `digest::Digest` fed a byte stream, while this hashes FELTS with a
-//! rate-8 overwrite duplex. Routing felts through bytes and back would work and
-//! would be slower and less obvious; keeping them apart is what leaves the
-//! keccak path untouched by this work.
-//!
-//! # What a leaf and a parent are
-//!
-//! **A leaf** is [`sponge_leaf`](crate::hash::rpx::sponge_leaf) over the felt
-//! sequence the leaf's elements decompose to, in order — eight fresh felts per
-//! permutation, capacity lane 0 the padding flag `len mod 8`, lane 1 the LEAF
-//! domain.
-//!
-//! **A parent** is [`compress`](crate::hash::rpx::compress) — ONE permutation of
-//! `[left ‖ right ‖ 0⁴]` at the zero domain, which makes it literally
-//! `Rpx256::merge` and externally checkable against miden.
-//!
-//! **A node** is four canonical felts as 32 big-endian bytes, so
-//! `IsMerkleTreeBackend::Node` is the same `[u8; 32]` every other backend in
-//! this crate uses and no proof type changes width.
-//!
-//! # ⚠ The one contract a caller has to know
-//!
-//! `hash_data` on `&[a, b]` must equal what a FRI-style pair backend would
-//! compute for the pair `[a, b]`, because the univariate prover commits layers
-//! one way and verifies them the other. That invariant is why there is a single
-//! implementation here rather than a "batched" and a "pair" one that could be
-//! edited apart: both shapes go through [`hash_data_from_slices`], so there are
-//! not two encodings to be shown equal. `tests::a_pair_leaf_is_the_two_element_vector`
-//! pins it anyway, because "holds by construction" is a claim about today's
-//! code.
+//! The prover commits FRI layers through the batched leaf backend and verifies
+//! them through the pair backend. Both call [`hash_data_from_slices`] so
+//! the same two elements always produce the same leaf.
 
 use core::marker::PhantomData;
 

@@ -1,52 +1,20 @@
-//! Poseidon1 over Goldilocks at width 16 — the MEASUREMENT instance for the
-//! D-HASH track (rate 12, capacity 4, 4-ary Merkle nodes).
+//! Poseidon1 over Goldilocks at width 16, rate 12 and capacity 4. ZisK's
+//! [`super::poseidon1_stark`] uses this permutation.
 //!
-//! ⚠ **Not a shipped hash.** Nothing in the prover commits with it. It exists
-//! so the base-hash candidate can be measured (chip census, device kernels)
-//! against RPX; choosing to ship it is a separate decision.
+//! The S-box is `x^7`, the smallest exponent coprime to `p − 1`. The Poseidon
+//! bounds require at least six full and twenty partial rounds. The paper's
+//! margin yields eight and twenty-two. The round constants use the Grain
+//! LFSR from Appendix E and match the independent Plonky3 generator.
 //!
-//! ZisK runs this same instance (pil2-proofman's `Poseidon1_16`): its own
-//! implementation reproduces the known answers here, and [`super::poseidon1_stark`]
-//! builds ZisK's leaf, tree, transcript and grinding on it.
+//! The circulant small MDS row comes from Plonky3. Its square submatrices
+//! and invariant-subspace conditions are checked independently. Choosing
+//! MDS after the constants changes the security assumptions (eprint 2026/1760).
+//! [`permute_cauchy`] uses the paper's Grain-derived Cauchy matrix for comparison.
 //!
-//! # The instance, and where each number comes from
-//!
-//! Plonky3 publishes Goldilocks Poseidon1 constants and known answers only at
-//! widths 8 and 12; at width 16 it has an MDS matrix but no round constants.
-//! So the width-16 instance is DERIVED here by the Poseidon paper's procedure
-//! (eprint 2019/458), and every step is checked by a second implementation:
-//!
-//! - **S-box** `x^7`: the smallest exponent coprime to `p − 1` for Goldilocks.
-//! - **Rounds** `R_F = 8`, `R_P = 22`: the paper's inequalities at `t = 16`,
-//!   `α = 7`, `M = 128` (statistical, interpolation, three Gröbner bounds, plus
-//!   eprint 2023/537's binomial bound) give the minimum `R_F = 6`, `R_P = 20`;
-//!   the paper's margin (`R_F + 2`, `⌈1.075·R_P⌉`) gives 8 and 22. The binding
-//!   terms are the statistical bound (`R_F ≥ 6`) and interpolation
-//!   (`R_F + R_P ≥ 1 + ⌈64·log_7 2⌉ + ⌈log_7 16⌉ = 26`). Same counts as Plonky3's
-//!   widths 8 and 12. `scripts/poseidon1/p1_params.py rounds --width 16` prints
-//!   every inequality.
-//! - **Round constants**: the paper's Grain LFSR (Appendix E) with
-//!   `field_type=1, sbox=0, n=64, t=16, R_F=8, R_P=22`. Our generator
-//!   reproduces all 240/360 of Plonky3's width-8/12 constants and their known
-//!   answers first; Plonky3's own generator (its width whitelist lifted)
-//!   produces the same 480 width-16 constants.
-//! - **MDS**: Plonky3's circulant `MATRIX_CIRC_MDS_16_SML_ROW` (small entries,
-//!   so the product is shifts and adds). Checked MDS over Goldilocks
-//!   exhaustively (all 3.0e8 square submatrices up to the circulant shift,
-//!   `scripts/poseidon1/mds_check.rs`), and passes Algorithms 1–3 of eprint
-//!   2020/500 (no invariant subspace trails) in Plonky3's implementation.
-//!   ⚠ It is NOT the paper's Grain-derived Cauchy matrix; see the lane note
-//!   for why that choice is open (eprint 2026/1760 attacks an MDS chosen after
-//!   the constants). The Cauchy alternative is here too ([`permute_cauchy`],
-//!   same rounds and constants), so both options can be measured.
-//!
-//! # Lane conventions (the measurement's, not a frozen format)
-//!
-//! Rate `0..12`, capacity `12..16`, digest `0..4` — RPX's rule at width 16.
-//! A leaf is the overwrite duplex with the padding flag `len mod 12` in
-//! capacity lane 0 and the domain [`DOMAIN_LEAF`] in lane 1. A 4-ary node
-//! permutes the four child digests (all 16 lanes) and truncates to lanes
-//! `0..4`: there is no capacity and hence no domain lane (D-HASH §5).
+//! Rate lanes are `0..12` and the digest is `0..4`. An overwrite-duplex leaf
+//! sets capacity to the padding flag `len mod 12`, [`DOMAIN_LEAF`] and two
+//! zeros. An arity-four parent fills all sixteen lanes with its children,
+//! so it has no capacity lane for a domain tag.
 
 pub mod constants;
 #[cfg(test)]
@@ -198,23 +166,15 @@ pub fn permute_textbook(state: [Fp; STATE_FELTS]) -> [Fp; STATE_FELTS] {
     permute_with(&ROUND_CONSTANTS, mds, state)
 }
 
-/// The partial rounds' sparse form (the Poseidon paper's Appendix B), derived
-/// once from [`ROUND_CONSTANTS`] and the MDS — nothing is a new constant.
+/// Derive sparse partial rounds from [`ROUND_CONSTANTS`] and the MDS.
+/// Only lane 0 passes through the S-box, so the other constants can move
+/// through it and the MDS into the next round. Apply the last carry in the
+/// following full round.
 ///
-/// Two rewrites, each an identity on the permutation:
-///
-/// 1. **Constants.** A partial round adds `c` to every lane, S-boxes lane 0,
-///    then multiplies by `M`. The lanes 1.. of `c` pass the S-box untouched, so
-///    `M·(S(s + c₀e₀) + c_tail) = M·S(s + c₀e₀) + M·c_tail`: the round keeps
-///    only its lane-0 constant and hands `M·c_tail` to the next round's. The
-///    last partial round hands its carry to the first full round after.
-/// 2. **The linear layers.** Write `N = M·diag(1, A_prev)` as
-///    `diag(1, A)·B` with `A = N̂` (the lower-right 15 × 15 block) and `B`
-///    sparse: `[[n₀₀, n_w], [A⁻¹·n_v, I]]`. A lane-0-only round commutes with
-///    `diag(1, A)`, so that factor moves into the next round's `N`; each round
-///    applies only its sparse `B` (≈ 2t multiplications instead of t²), and the
-///    last round's `diag(1, A)` is applied once. `A` is invertible: it is a
-///    product of square submatrices of an MDS matrix.
+/// Factor each adjusted linear layer as `diag(1, A)·B`, where `A` is the
+/// lower-right block and `B` is sparse. This uses invertibility of the MDS
+/// submatrices. The lane-0 S-box commutes with `diag(1, A)`, allowing that
+/// factor to move to the next layer. Apply the final factor once.
 #[cfg(feature = "std")]
 pub(crate) mod fast {
     use super::{

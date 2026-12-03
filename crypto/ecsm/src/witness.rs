@@ -1,20 +1,11 @@
-//! ECSM / ECDAS witness generation.
+//! Generate the byte-limb witnesses the ECSM and ECDAS chips check: point
+//! reconstruction, scalar bounds, and each step's slope, quotients and carries.
 //!
-//! For one `ECALL`, the prover must fill the byte-limb witnesses that the ECSM and ECDAS
-//! chips constrain: the `yG` reconstruction, the scalar range data, and — per double/add
-//! step — the slope `λ`, three quotients, and three carry arrays. This module computes all
-//! of them by literally reproducing the spec's limb-convolution recurrences, so the values
-//! it emits satisfy the AIR constraints by construction.
-//!
-//! ## Limb-convolution carries
-//!
-//! Each "`x ≡ y mod p`" relation is expressed in the spec as a 512-bit integer identity
-//! `LHS − RHS = 0`, written limb-by-limb (8-bit limbs) with a chain of carries:
-//! `2^8·c_i = c_{i-1} + S_i`, `c_{-1} = 0`, closing with `c_63 = 0` (see `ecsm.typ`
-//! "Discussing the carries"). `S_i` is the coefficient of `2^{8i}` in `LHS − RHS`
-//! (a sum of byte products — the convolution — plus single-limb terms). Carries can be
-//! negative; the chip range-checks `c_i + offset` as a halfword. We reproduce the exact
-//! integer recurrence here; the prover converts the resulting integers to field elements.
+//! Each modular relation becomes a 512-bit integer identity. Its byte-limb
+//! coefficient `S_i` sums byte products and single-limb terms. The carry chain
+//! satisfies `256·c_i = c_{i-1} + S_i` with `c_{-1} = c_63 = 0`.
+//! The chip range-checks `c_i + offset` as a halfword, bounding signed carries
+//! so a modular equality cannot masquerade as the integer identity.
 
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
@@ -103,11 +94,8 @@ pub(crate) fn conv(a: &[i128; 64], b: &[i128; 64], i: usize) -> i128 {
     s
 }
 
-/// Computes the 64 carries from per-limb terms via `2^8·c_i = c_{i-1} + terms_i`,
-/// `c_{-1} = 0`, asserting exact divisibility at every limb and the closing `c_63 = 0`.
-///
-/// These asserts catch any transcription error in the `terms` builders: for valid inputs
-/// the relation `LHS − RHS = 0` holds exactly, so every partial sum is divisible by 256.
+/// Build the 64 carries from `256·c_i = c_{i-1} + terms_i`. Check exact
+/// division and a zero closing carry so a bad term cannot pass unnoticed.
 pub(crate) fn limb_carries(relation: &str, terms: &[i128; 64]) -> [i64; 64] {
     let mut c = [0i64; 64];
     let mut carry: i128 = 0;

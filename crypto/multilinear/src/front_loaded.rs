@@ -1,5 +1,4 @@
-//! One sumcheck over several polynomials of DIFFERENT sizes, front-loaded
-//! (SWIRL Protocol 2.7.3; D-BATCH §2.2, phase C).
+//! One front-loaded sumcheck over polynomials of different arities (SWIRL Protocol 2.7.3).
 //!
 //! Polynomial `t` has `n_t` variables and weight `w_t`. It is padded virtually
 //! to `n_max` by the product of the variables it lacks:
@@ -133,10 +132,9 @@ pub enum TableRules<'a, E: IsField> {
     Scoped(ScopedBatch<'a, E>),
 }
 
-/// One table's rule in the batched constraint sumcheck (D-BATCH phase C): its
-/// factors and weights on the host, or its fused rounds on a device down to
-/// today's crossover and the host's over what the card folded from there.
-/// Either way the same messages, so a device proof is the host reference's.
+/// One table's rule in the batched constraint sumcheck. Device rounds fold
+/// the resident factors down to the crossover, then the host continues
+/// on those factors. Both paths send the same round polynomials.
 pub enum TableRounds<'a, E: IsField> {
     Host(crate::batch::Batched<'a, E>),
     #[cfg(feature = "cuda")]

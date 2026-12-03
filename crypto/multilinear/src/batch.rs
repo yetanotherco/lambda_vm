@@ -342,28 +342,14 @@ where
 /// and folded away as they went.
 type ResidentProof<F> = (SumcheckProof<F>, Vec<FieldElement<F>>, Vec<FieldElement<F>>);
 
-/// The same, over factors a device already holds — the batch's first ones, in
-/// the order the rules read them.
+/// Prove with the device-resident factors first, followed by `extra` weights.
+/// The device returns all factor values bound at the sampled point in slot order.
+/// On fallback, `absent` builds the factors on the host, which returns an empty
+/// binding list because it drops the folded factors.
 ///
-/// Returns the proof, the point the rounds drew, and **what every slot was
-/// bound to there**, in slot order. That last one is free on the device path —
-/// the rounds fold the factors where they lie, so the values are already up
-/// there — and empty when the host ran the rounds, which drops each factor as
-/// it folds.
-///
-/// `extra` is what the device does not have (the weight tables), and `absent`
-/// makes what it does. That second one is a builder and not a value because on
-/// the device path it is never called: building a table's factors here is most
-/// of what the argument used to spend on the host, and the whole point of them
-/// being up there is not to.
-///
-/// It *is* called when the device turns the rounds down. Nothing has been said
-/// about the factors to the transcript by then — only the claims and the
-/// batching challenge, which are the same either way — so the host path
-/// continues from where the device left off and produces the same proof.
-///
-/// A weight given as a point ([`Weight::Eq`]) stays one until then: the device
-/// builds it with the rounds, or the host does when they are turned down.
+/// A decline occurs before factor-dependent messages. Both paths use the
+/// claims and batching challenge already in the transcript, and expand
+/// [`Weight::Eq`] where the rounds run.
 pub fn prove_resident<F, T, B>(
     extra: Vec<Weight<F>>,
     device: Option<std::sync::Arc<crate::gpu::DeviceFactors>>,
@@ -381,10 +367,9 @@ where
     prove_resident_with::<F, F, T, B>(extra, device, absent, rules, claims, None, transcript)
 }
 
-/// [`prove_resident`], with the zerocheck's rounds the stage-1 way when
-/// `fused` describes the batch and `gpu_fused::argue_fused` is on
-/// ([`crate::gpu_fused`]): the same messages, the same proof. A decline runs
-/// today's device rounds, then the host's, as before.
+/// [`prove_resident`] with fused zerocheck polynomials when enabled and supported
+/// ([`crate::gpu_fused`]). A decline falls back to regular device rounds,
+/// then host rounds. All paths send the same messages.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_resident_with<Base, F, T, B>(
     extra: Vec<Weight<F>>,

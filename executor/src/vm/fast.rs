@@ -1,22 +1,11 @@
-//! The fast engine: the same machine as [`Executor`](super::execution::Executor),
-//! interpreted tightly.
+//! Fast interpreter for the same machine as [`Executor`](super::execution::Executor).
+//! [`Instruction::parse`] decodes executable segments into 8-byte [`Op`]s indexed
+//! by `(pc - base) / 4`. Each cycle produces the reference [`Log`].
 //!
-//! - Every instruction of the program's executable segments is decoded once
-//!   (by [`Instruction::parse`], the only decoder) into an 8-byte [`Op`], found
-//!   by `(pc - base) / 4`; one flat `match` on its [`Kind`] runs it.
-//! - The registers are a `[u64; 32]` with `x0` put back to zero after every
-//!   instruction; the memory is a [`FlatMemory`].
-//! - The records are the executor's: one [`Log`] per cycle, written into the
-//!   window buffer [`FastExecutor::resume_owned`] hands out.
-//!
-//! One semantics, two dispatchers: every arm computes with the functions the
-//! reference executor calls ([`ArithOp::apply`], [`ArithOp::apply_word`],
-//! [`Comparison::apply`], the load and store widths, the jump targets), each
-//! with a constant operation, and every instruction it does not run itself
-//! (ecalls, CSR, FENCE, a `pc` outside the decoded segments, misaligned `pc`)
-//! goes through the reference's own cycle ([`step`]) on the same memory. A
-//! load or store that fails is run again through that cycle too, so the error
-//! is the reference's own (a failing access changes nothing before it fails).
+//! Arithmetic, comparisons and memory widths use the reference operations.
+//! ECALLs, CSR, FENCE and fetches outside the decoded table go through [`step`].
+//! Failed memory accesses also go through it for the same error. This relies on
+//! an access failing before it changes state.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod translated;
 
@@ -585,11 +574,8 @@ impl FastExecutor {
         }
     }
 
-    /// [`FastExecutor::resume_word_history`] under the lean stream: the
-    /// window's cycle count and its [`WindowHistory`] (with
-    /// [`WindowHistory::lean`] set), no logs. A cycle whose instruction the
-    /// engine would fetch from memory (outside the program's decoded
-    /// segments, which the prover's DECODE table also is) is refused.
+    /// Run a lean history window without cycle logs. Refuse fetches outside the
+    /// decoded segments because the prover's DECODE table covers only those segments.
     pub fn resume_word_lean(
         &mut self,
         limit: usize,
@@ -1243,13 +1229,9 @@ fn fast_cycle<M: GuestMemory>(
     })
 }
 
-/// A walker's re-run of a lean window ([`FastExecutor::resume_word_lean`]):
-/// the engine's own cycle ([`fast_cycle`], the reference's for anything
-/// else) on registers alone, each load answered from the window's access
-/// record and each ECALL's log made from the registers ([`ecall_log`]). The
-/// logs it writes are the ones the engine wrote, byte for byte: the same
-/// function of the same registers and the same loaded words. The op table is
-/// its own, decoded from the program as the engine decodes its.
+/// Replay a lean window with the same decoding and cycle functions as the engine.
+/// Loads use the recorded words and ECALL logs use the replayed registers.
+/// Those inputs determine the same logs as the original execution.
 pub struct Replay {
     ops: Box<[Op]>,
     ops_base: u64,
@@ -1493,11 +1475,8 @@ impl Replay {
     }
 }
 
-/// A replayed cycle's memory: the words of its access record (the word
-/// holding its first byte and, when it crosses, the next), read only. A write
-/// is dropped (a later load reads its own record); a read of any other byte
-/// is marked a fault and reads 0. The default holds no byte (a cycle with
-/// no access record).
+/// Read only the aligned words held by this cycle's record. Mark other reads
+/// as faults. Writes can be dropped because later loads have their own records.
 #[derive(Default)]
 struct ReplayMemory {
     base: u64,

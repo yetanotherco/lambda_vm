@@ -52,13 +52,8 @@ pub struct GenericVerifier<
     phantom: PhantomData<(Field, FieldExtension, PI, H)>,
 }
 
-/// The production verifier: [`GenericVerifier`] at the default commitment
-/// configuration.
-///
-/// Naming [`DefaultStarkHash`] rather than a fixed hash is what lets the RV64
-/// recursion guest verify a BLAKE3-committed proof: `verify_and_attest_blob` and
-/// `verify_continuation_and_attest` take only a `&ProofOptions`, so this alias is
-/// the only thing that selects the configuration they reach.
+/// Production verifier using [`DefaultStarkHash`]. The recursion guest's blob and
+/// continuation entry points supply only proof options, so this alias selects their hash.
 pub type Verifier<Field, FieldExtension, PI> =
     GenericVerifier<Field, FieldExtension, PI, DefaultStarkHash>;
 
@@ -146,16 +141,9 @@ where
 #[cfg(not(target_endian = "little"))]
 compile_error!("the zero-copy STARK verifier requires a little-endian target");
 
-/// The functionality of a STARK verifier providing methods to run the STARK Verify protocol
-/// https://lambdaclass.github.io/lambdaworks/starks/protocol.html
-///
-/// Every method below takes proof data through a [`StarkProofView`] (and its
-/// nested `*View` types), a borrowed view implemented once for a real owned
-/// [`StarkProof`] and once for an rkyv-archived proof read in place. This is
-/// the single verification implementation: [`Self::multi_verify`] (owned) and
-/// [`Self::multi_verify_archived`] (archived, used by the recursion guest)
-/// are thin entry points that build the matching view and share every
-/// downstream check — no serialization, no duplicated logic.
+/// STARK verification shared by owned and archived [`StarkProofView`]s.
+/// [`Self::multi_verify`] and [`Self::multi_verify_archived`] differ only in how
+/// they borrow the proof, so the recursion guest runs the same checks.
 pub trait IsStarkVerifier<
     Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync + 'static,
     FieldExtension: Send + Sync + IsField + 'static,
@@ -194,11 +182,8 @@ pub trait IsStarkVerifier<
         crate::leaf_layout::table_leaf_layout(air, trace_length)
     }
 
-    /// The pruned-OOD layout for this AIR — the single place in the verifier that
-    /// reads the shape metadata (`trace_columns`, `step_size`, the
-    /// transition-offset count, and the next-row column set). Everything that used
-    /// to recompute these values now derives them from the returned
-    /// [`crate::ood::OodLayout`]. Pure AIR metadata, never a proof dimension.
+    /// The AIR supplies the pruned [`crate::ood::OodLayout`] used by transcript
+    /// replay and verification. Proof dimensions are checked against it.
     fn ood_layout(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
     ) -> crate::ood::OodLayout {
@@ -210,20 +195,13 @@ pub trait IsStarkVerifier<
         )
     }
 
-    /// Checks whether the purported evaluations of the composition polynomial parts and the trace
-    /// polynomials at the out-of-domain challenge are consistent.
-    /// See https://lambdaclass.github.io/lambdaworks/starks/protocol.html#step-2-verify-claimed-composition-polynomial
-    /// Soundness (I3): both OOD blocks' shapes are a public function of the AIR,
-    /// never of the (prover-controlled) proof. The current-row block opens every
-    /// column over `step_size` rows; the next-row block opens only the
-    /// transition-window columns over the remaining rows, and is empty when the
-    /// AIR reads none.
+    /// Check consistency of the claimed trace and composition evaluations at the
+    /// out-of-domain challenge. The AIR fixes both OOD shapes: every column in the
+    /// `step_size` current rows and only transition-window columns in later rows.
     ///
-    /// Must run before Round 3, which absorbs the next-row block through
-    /// `get_row` — an unchecked `data[start..start + width]` slice. A hostile
-    /// archive whose advertised dims disagree with its data length would panic
-    /// there rather than be rejected as a false proof; `dimensions_consistent()`
-    /// closes that gap, which rkyv's bytecheck leaves open.
+    /// Check dimensions and backing length before Round 3 absorbs the next-row
+    /// block. Archive validation alone does not ensure they agree, and `get_row`
+    /// could panic on a malformed proof.
     fn ood_blocks_well_formed(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -249,24 +227,12 @@ pub trait IsStarkVerifier<
             && next.height() == expected_next_height
     }
 
-    /// Soundness (I3, opening side): every query opening's column counts are a
-    /// public function of the AIR, never of the (prover-controlled) proof.
-    ///
-    /// An opening splits the trace row into `precomputed ‖ main` (base) and `aux`
-    /// (extension), which the DEEP reconstruction consumes as one concatenated
-    /// row — so only their *sum* was pinned, against the AIR-pinned OOD width.
-    /// The leaf hash pins neither split either: `hash_data_from_slices` streams
-    /// `evaluations ‖ evaluations_sym` with no length prefix or separator.
-    ///
-    /// That is exploitable because the three trees are absorbed at different
-    /// times: the precomputed root not at all for a non-preprocessed AIR, and the
-    /// aux root only after the LogUp challenges. An unpinned split therefore lets
-    /// a prover pick columns *after* challenges they must precede. Both variants
-    /// accepted a false statement before this check; see `tests::opening_width_tests`
-    /// and `tests::aux_opening_width_tests`.
-    ///
-    /// Runs once per table, before any opening is read. Both slots are checked:
-    /// they are separate prover-supplied vectors.
+    /// Pin each query opening's precomputed, main and auxiliary widths to the AIR,
+    /// for both the regular and symmetric row. DEEP sees their concatenation and
+    /// the leaf hash does not bind the split. The precomputed root can be absent
+    /// and the auxiliary root follows the LogUp challenges. Without separate
+    /// width checks a prover could move columns across those commitment boundaries
+    /// and choose values after the challenges they must precede.
     fn trace_opening_widths_well_formed(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -340,11 +306,8 @@ pub trait IsStarkVerifier<
         public_inputs: &PI,
         domain: &VerifierDomain<Field>,
         challenges: &Challenges<FieldExtension>,
-        // The full current+next-row OOD grid, shape-checked and reconstructed once
-        // by the caller (after `ood_blocks_well_formed`) and shared with
-        // `step_3_verify_fri`. Its pruned next-row entries are zero — those are
-        // never read by any constraint. `step_size` accompanies it for the frame
-        // split below.
+        // The caller shape-checks and reconstructs this OOD grid for both verify steps.
+        // Pruned next-row entries are zero because the AIR never reads them.
         ood_full: &Table<FieldExtension>,
         step_size: usize,
     ) -> bool {
@@ -497,18 +460,9 @@ pub trait IsStarkVerifier<
         composition_poly_claimed_ood_evaluation == composition_poly_ood_evaluation
     }
 
-    /// The FRI fold layout for this proof, derived from options + domain.
-    ///
-    /// Delegates to the shared [`crate::fri::terminal::FriFoldLayout`] so the
-    /// verifier's Fiat-Shamir replay and structural checks use exactly the same
-    /// arithmetic as the CPU and GPU provers; drift between them would break all
-    /// proofs. `VerifierDomain.lde_length` is the codeword size and
-    /// `lde_length / trace_length` the blowup factor.
-    ///
-    /// The proof FORMAT (fold schedule, encoding) comes from `air.options()` —
-    /// a verifier-side constant, never read from the proof. `None` when the
-    /// format cannot be laid out for this table (a one-row mode, or a schedule
-    /// override that does not fit): the proof is then rejected.
+    /// Derive the fold layout from the AIR's options and the domain. The CPU prover,
+    /// GPU prover and verifier share [`crate::fri::terminal::FriFoldLayout`] so they
+    /// absorb the same roots and challenges. Reject layouts that cannot fit the table.
     // `FriFoldLayout` is a crate-internal helper type returned from a default method
     // of this public trait; the exposure is intentional (internal helper).
     #[allow(private_interfaces)]
@@ -587,16 +541,10 @@ pub trait IsStarkVerifier<
         if proof.fri_final_poly_coeffs().len() != (1usize << layout.effective_k) {
             return false;
         }
-        // Structural check: every per-query FRI decommitment must carry exactly
-        // `num_committed` layers. The fold loop in `verify_query_and_sym_openings`
-        // zips these untrusted, variable-length vecs against the committed layer
-        // roots, and they are NOT bound into the Fiat-Shamir transcript. Without
-        // this check a prover could send them empty (making the fold run zero
-        // iterations and accept the query vacuously) or padded (making the loop
-        // skip the terminal low-degree check), bypassing FRI entirely. This length
-        // check is the only thing that pins them, so it must run before the loop.
-        // Opened values per query: one sibling per layer under the legacy
-        // encoding, every layer's full group otherwise (a format constant).
+        // Require exactly `num_committed` openings before zipping them with the roots.
+        // The transcript does not bind these lengths. An empty list skips the fold
+        // and padding can skip the terminal check. The format fixes each opening's
+        // width: one sibling for the legacy encoding or a full group otherwise.
         let values_per_query = layout.opened_values_per_query();
         if (0..proof.query_list_len()).any(|i| {
             let decommitment = proof.query(i);
@@ -706,15 +654,9 @@ pub trait IsStarkVerifier<
         domain.lde_coset_element(reverse_index(raw, domain.lde_length as u64))
     }
 
-    /// Verify a row-paired `PolynomialOpenings` against `root`. The row pair
-    /// (`2·iota`, `2·iota+1`) is committed as the single leaf at position `iota`,
-    /// so one Merkle path authenticates both `evaluations` (the row) and
-    /// `evaluations_sym` (its symmetric). Same layout used for trace and composition.
-    ///
-    /// `check` is the tree's [`TreeCheck`], built once per tree: it fixes the
-    /// exact path length (`log2(lde) − 1 − c`, a verifier constant) and, for a
-    /// capped tree, the authenticated cap the path folds onto. `query` is the
-    /// opening's position in proof order (query 0 is a capped tree's owner).
+    /// Authenticate both rows at leaf `iota`, which commits to rows `2·iota` and
+    /// `2·iota+1`. The tree's [`TreeCheck`] supplies the exact path length and, for
+    /// a capped tree, the authenticated cap owned by the first query.
     fn verify_opening_pair<E>(
         opening: PolynomialOpeningsView<'_, E>,
         check: &TreeCheck<'_>,
@@ -757,17 +699,9 @@ pub trait IsStarkVerifier<
             iota,
         );
 
-        // Precomputed trace (preprocessed tables only). The check exists iff the
-        // proof carries a precomputed root (`table_tree_checks`). Mismatched presence:
-        // `(Some(root), None)` and any `(None, Some(opening))` carrying at least
-        // one column are rejected upstream by `trace_opening_widths_well_formed`
-        // (which pins the precomputed opening width to the AIR — zero for a
-        // non-preprocessed AIR) and, for the missing-root case, by the round-1
-        // preprocessed-commitment check. What is left for this arm is the
-        // degenerate `(None, Some(opening))` with a zero-width opening, which
-        // upstream cannot distinguish from an absent one. Keep it: this is the
-        // only site that rejects that shape, and the check keeps the function
-        // self-contained.
+        // The AIR width and Round 1 root checks reject mismatched precomputed data
+        // except an explicit zero-width opening with no root. Keep this presence
+        // check: it is the only check that rejects that case.
         ok &= match (
             checks.precomputed.as_ref(),
             deep_poly_openings.precomputed_trace_polys(),
@@ -779,13 +713,9 @@ pub trait IsStarkVerifier<
             _ => false,
         };
 
-        // Auxiliary trace. This authenticates the opening against the aux root;
-        // it does NOT constrain how many columns that opening has. Nothing here
-        // did, and that was a live break: the aux root is absorbed only after the
-        // shared LogUp challenges, so a prover that moved main columns into the
-        // aux tree got to choose them after seeing `z`/`alpha`
-        // (`tests::aux_opening_width_tests`). The width is pinned upstream by
-        // `trace_opening_widths_well_formed`; do not re-derive it from the proof.
+        // This path binds values to the aux root, which follows the LogUp challenges.
+        // `trace_opening_widths_well_formed` pins the aux width to the AIR. Keep that
+        // check so a prover cannot move main columns into this later commitment.
         ok &= match (checks.aux.as_ref(), deep_poly_openings.aux_trace_polys()) {
             (Some(check), Some(opening)) => {
                 Self::verify_opening_pair::<FieldExtension>(opening, check, query, iota)
@@ -850,29 +780,16 @@ pub trait IsStarkVerifier<
         })
     }
 
-    /// The per-tree Merkle checks of one table's proof, built ONCE per tree
-    /// before any query is verified.
+    /// Build a Merkle check per tree from the AIR's options and LDE size.
+    /// [`StarkCaps`] fixes the depths and cap heights. Trace, precomputed, aux
+    /// and composition depth is `log2(lde) − 1`. FRI depth follows the fold layout.
+    /// Require exactly `depth − c` siblings even at cap height zero, or an internal
+    /// node could authenticate as a leaf.
     ///
-    /// Every depth and cap height is a verifier constant ([`StarkCaps`], from
-    /// the AIR's options and the LDE size): the trace, precomputed, aux and
-    /// composition trees are `log2(lde) − 1` deep, committed FRI layer `i` is
-    /// the fold layout's `layer_depth(i)` deep (`log2(lde) − i − 2` under the
-    /// all-ones schedule, the group tree's depth under any other). Every authentication path must be exactly
-    /// `depth − c` long, at `c = 0` too: a path of any other length would be
-    /// folded and compared with the root, letting an internal node pass as a leaf.
-    ///
-    /// A capped tree (`c > 0`) reads its owner opening — query 0's path — here,
-    /// splits off the cap and checks it hashes to the root. That read is safe
-    /// by construction: the caller runs this only after the
-    /// `query_list_len` / `trace_opening_widths_well_formed` count guards, and
-    /// every access below is a length-checked `get`, so a proof with no
-    /// openings, too few FRI layers, or a missing aux/precomputed opening
-    /// rejects (`None`) and never panics. At `c = 0` (the default format) no
-    /// opening is read at all.
-    ///
-    /// The FRI layer count is `fri_termination_params(..).num_committed`; a
-    /// proof with a different number of layer roots is rejected here as in
-    /// `step_3_verify_fri`.
+    /// The first opening owns each nonzero cap. The caller checks opening counts
+    /// and widths first. Use checked access here so missing openings or layers
+    /// reject cleanly. At cap height zero no opening is read. The fold layout
+    /// also fixes the exact number of FRI roots.
     fn table_tree_checks<'a>(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'a, Field, FieldExtension, PI>,
@@ -986,18 +903,11 @@ pub trait IsStarkVerifier<
         )
     }
 
-    /// Verify a single FRI query under the group encoding (S3 and S2; any
-    /// format but the legacy one), then [`crate::fri::group::verify_query_groups`]
-    /// for the committed layers and the terminal check.
-    ///
-    /// * Row pairs (`p0_eval_sym = Some`): fold 0 from the DEEP pair as today;
-    ///   the zero-fold case is the legacy one (no layer, no challenge, both
-    ///   points checked against the terminal codeword).
-    /// * One row (`p0_eval_sym = None`, S2): layer 0 IS the committed DEEP
-    ///   codeword, so the query's value there is `DEEP(x_r)` itself and the
-    ///   layer-0 slot check is the input-slot check `group₀[slot] == DEEP(x_r)`.
-    ///   With nothing to fold the terminal codeword is the DEEP
-    ///   codeword and `terminal[r] == DEEP(x_r)` is the whole check.
+    /// Verify a FRI query under the group encoding. For row pairs, fold the two
+    /// DEEP evaluations into the first committed layer. With zero folds, check
+    /// both against the terminal codeword. For a single row, the input slot
+    /// holds `DEEP(x_r)` itself, including at `terminal[r]` when there are no folds.
+    /// [`crate::fri::group::verify_query_groups`] checks the committed groups and terminal.
     // Crate-internal layout type on a default method, as `fri_termination_params`.
     #[allow(clippy::too_many_arguments, private_interfaces)]
     fn verify_query_groups(
@@ -1055,14 +965,9 @@ pub trait IsStarkVerifier<
         )
     }
 
-    /// Verify a single FRI query
-    /// `zetas`: the vector of all challenges sent by the verifier to the prover at the commit
-    /// phase to fold polynomials.
-    /// `iota`: the index challenge of this FRI query. This index uniquely determines two elements 𝜐 and -𝜐
-    /// of the evaluation domain of FRI layer 0.
-    /// `evaluation_point_inv`: precomputed value of 𝜐⁻¹.
-    /// `deep_composition_evaluation`: precomputed value of p₀(𝜐), where p₀ is the deep composition polynomial.
-    /// `deep_composition_evaluation_sym`: precomputed value of p₀(-𝜐), where p₀ is the deep composition polynomial.
+    /// Verify the binary FRI query at `iota`, which identifies `υ` and `−υ`.
+    /// The caller supplies the inverse of `υ`, the two DEEP evaluations and the
+    /// fold challenges `zetas` from the commitment transcript.
     #[allow(clippy::too_many_arguments)]
     fn verify_query_and_sym_openings(
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -1112,11 +1017,8 @@ pub trait IsStarkVerifier<
             (p0_eval + p0_eval_sym) + evaluation_point_inv * &zetas[0] * (p0_eval - p0_eval_sym);
         let mut index = iota;
 
-        // Fold through every committed layer: use the proof to verify the openings
-        // of pᵢ(−𝜐^(2ⁱ)) (given by the prover) and pᵢ(𝜐^(2ⁱ)) (computed on the
-        // previous iteration), then obtain pᵢ₊₁(𝜐^(2ⁱ⁺¹)). When there are no
-        // committed layers (`total_folds == 1`, a single final fold) this fold is
-        // empty and `v`/`index` already hold the terminal-layer value/position.
+        // Authenticate the running value and its sibling, then fold to the next layer.
+        // With no committed layers, `v` and `index` already address the terminal codeword.
         let openings_ok = fri_checks
             .iter()
             .zip(fri_decommitment.layers_evaluations_sym())
@@ -1150,31 +1052,16 @@ pub trait IsStarkVerifier<
                 },
             );
 
-        // After folding through all committed layers, `v` is the query's value at
-        // the terminal layer and `index` its FRI-order position there. Check it
-        // against the reconstructed terminal codeword. This single check covers
-        // both the single-fold (`total_folds == 1`, empty fold above) and
-        // multi-fold regimes; `.get()` fails closed on an out-of-range index.
+        // Check the folded value against the terminal codeword even if the committed
+        // layer loop was empty. Checked access rejects an out-of-range position.
         let terminal_ok = terminal_codeword.get(index).is_some_and(|t| &v == t);
         openings_ok & terminal_ok
     }
 
-    /// Sums that depend only on `challenges` and proof-level OOD/gamma data —
-    /// identical for every FRI query — computed once instead of once per
-    /// query.
-    ///
-    /// g·z pruning: the trace OOD values come from the reconstructed full grid
-    /// `ood_full` (current-row block plus the scattered next-row window, zeros
-    /// elsewhere), not from `proof.trace_ood_evaluations()` which now carries
-    /// only the current-row block. Pruned positions are zero in both the grid
-    /// and `trace_term_coeffs`, so next rows sum only the window columns.
-    /// The per-proof invariant terms, from a `StarkProofView`.
-    ///
-    /// A thin delegate to [`Self::query_invariant_deep_terms_from_parts`], kept
-    /// at this name and signature because it is public API with callers outside
-    /// this crate (`prover/src/lfm/`'s constraint and join oracles). The batched
-    /// epoch verifier calls the slice-taking form instead — one OOD walk, two
-    /// entry points, rather than a second copy of it.
+    /// Compute the DEEP terms shared by all queries from the proof view.
+    /// The OOD grid includes the scattered next-row window. Pruned positions
+    /// have zero coefficients and contribute nothing.
+    /// [`Self::query_invariant_deep_terms_from_parts`] also serves slice-based callers.
     fn compute_query_invariant_deep_terms(
         challenges: &Challenges<FieldExtension>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -1288,13 +1175,8 @@ pub trait IsStarkVerifier<
     ) -> Option<DeepPolynomialEvaluations<FieldExtension>> {
         let num_queries = challenges.iotas.len();
 
-        // `deep_poly_openings` comes straight from the untrusted proof and its
-        // length is not otherwise pinned (the `query_list.len()` guard checks a
-        // different field). The loop below indexes `deep_poly_openings[i]` for
-        // every `i` in `0..num_queries`, so a truncated Vec would panic the
-        // verifier with an out-of-bounds index on a malicious proof. Reject
-        // instead. (Extra entries are harmless — they are never indexed —
-        // matching the `<` convention of the `query_list` guard.)
+        // The query-list guard covers a different field. Check the DEEP opening count
+        // before indexing it by query so a truncated proof cannot panic.
         if proof.deep_poly_openings_len() < num_queries {
             return None;
         }
@@ -1496,15 +1378,9 @@ pub trait IsStarkVerifier<
         Some(trace_term + h_terms)
     }
 
-    /// Reconstructs the deep composition polynomial evaluation at a query's
-    /// point and its symmetric counterpart together. Rewriting the per-element
-    /// trace term `coeff*(base-ood)*denom` as `denom*(coeff*base - coeff*ood)`
-    /// isolates `coeff*ood` (identical for both points, hoisted into
-    /// `query_invariant_terms`) from `coeff*base` (per-point), so both points
-    /// share the OOD walk and a single batch-inverse for their denominators.
-    /// g·z pruning restricts next rows (`row_idx >= step_size`) to the
-    /// transition-window columns `next_row_cols` — all other next-row
-    /// coefficients are zero, so those terms vanish from both sums.
+    /// Compute both symmetric DEEP evaluations with one batch inverse.
+    /// The OOD terms in `query_invariant_terms` are common to both points.
+    /// Only `next_row_cols` contribute because the other coefficients are zero.
     #[allow(clippy::too_many_arguments)]
     fn reconstruct_deep_composition_poly_evaluation_pair<'b>(
         evaluation_point: &FieldElement<Field>,
@@ -1549,20 +1425,10 @@ pub trait IsStarkVerifier<
             }
         };
 
-        // Runtime guards: a malformed proof may supply opening evaluations
-        // whose column count does not match the OOD table width, or whose
-        // regular/symmetric base-column split disagree. Without these checks
-        // the indexing below would panic in release builds.
-        //
-        // These are panic guards on the *sum* only, and are redundant for proofs
-        // that reached here through `verify_rounds_2_to_4`:
-        // `trace_opening_widths_well_formed` already pinned each of the three
-        // widths (precomputed, main, aux) to the AIR, for both the regular and
-        // the symmetric slot. That is the authoritative check — soundness must
-        // not be argued from the sum alone, since the precomputed↔main and
-        // main↔aux splits move columns between trees that are transcript-bound at
-        // different times. This function has no AIR, so it keeps the weaker
-        // guards to stay panic-free on its own.
+        // Check total width and the symmetric split before indexing so direct callers
+        // reject malformed rows. `trace_opening_widths_well_formed` separately checks
+        // each width against the AIR, which is required because the three roots bind
+        // their columns at different transcript stages.
         if num_base != num_base_sym {
             return None;
         }
@@ -1609,11 +1475,8 @@ pub trait IsStarkVerifier<
                     }
                 }
             } else {
-                // g·z pruning: the next-row block opens only transition-window
-                // columns; every other column's coefficient is zero
-                // (`build_pruned_trace_term_coeffs`), so summing the window
-                // alone is exact — and skipping the rest is where the
-                // verifier/recursion cycle saving lands.
+                // `build_pruned_trace_term_coeffs` zeros the coefficients outside the AIR's
+                // next-row window. Only that window contributes to the sum.
                 for &col_idx in next_row_cols {
                     let coeff = &trace_term_coeffs[col_idx][row_idx];
                     if col_idx < num_base {
@@ -1786,10 +1649,9 @@ pub trait IsStarkVerifier<
         )
     }
 
-    /// The commitment-time answers' step of Phase A, after every root: the
-    /// counts checked against the AIRs, `z0` drawn, every answer absorbed.
-    /// Returns `z0`, or `None` (reject) on a count or a coset offset that
-    /// disagrees. One function for the verifier and every replay of its Phase A.
+    /// After all roots, check the commitment-time answer counts and coset offsets
+    /// against the AIRs, draw `z0`, and absorb the answers. Verification and Phase A
+    /// replay share this schedule.
     fn absorb_commit_ood<'p>(
         airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
         proofs: &impl ProofViewSource<'p, Field, FieldExtension, PI>,
@@ -1826,10 +1688,9 @@ pub trait IsStarkVerifier<
         Some(z0)
     }
 
-    /// Phase A of a bound proof replayed for its shared LogUp challenges:
-    /// every table's preprocessed root (the AIR's, at its leaf layout) and main
-    /// root, then [`Self::absorb_commit_ood`], then the challenges. `None` =
-    /// reject (a layout with no preprocessed root, a count that disagrees).
+    /// Replay the Phase A roots and [`Self::absorb_commit_ood`] before drawing shared LogUp
+    /// challenges. Preprocessed roots come from the AIR. Reject a missing required
+    /// root or an invalid commitment-time answer shape.
     fn replay_phase_a_bound<'p>(
         airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
         proofs: impl ProofViewSource<'p, Field, FieldExtension, PI>,
@@ -1891,11 +1752,8 @@ pub trait IsStarkVerifier<
         // Check if any AIR has an auxiliary trace
         let needs_lookup_challenges = airs.iter().any(|air| air.has_aux_trace());
 
-        // =====================================================================
-        // Round 1, Phase A: Replay main trace commitments
-        // =====================================================================
-        // For preprocessed tables, use the hardcoded commitment (verifier cannot
-        // trust the prover). For normal tables, use the commitment from the proof.
+        // Replay main commitments. For preprocessed tables the AIR supplies the
+        // fixed root, so the proof cannot choose a different preprocessed trace.
 
         for (idx, (air, proof)) in airs.iter().zip(proofs.view_iter()).enumerate() {
             // Soundness: the number of composition-poly parts is fixed by the AIR's
@@ -1922,14 +1780,9 @@ pub trait IsStarkVerifier<
             {
                 return false;
             }
-            // The archive is read in place without validation, so both OOD blocks
-            // must be shape-checked here — before Round 3 absorbs the next-row
-            // block and before any row access indexes into either. The width check
-            // is load-bearing: it stops the AIR-derived column index
-            // `main_trace_width + c.col` in `step_2_verify_claimed_composition_polynomial`
-            // from indexing past a too-narrow OOD row, and it rejects a width-0
-            // table, whose `width * height == 0 == data.len()` would otherwise
-            // satisfy `dimensions_consistent()` for any advertised height.
+            // Check both archived OOD blocks before Round 3 absorbs or indexes them.
+            // A consistent backing length can still describe a zero-width or too-narrow
+            // row. The AIR's dimensions rule those out before column access can panic.
             if !Self::ood_blocks_well_formed(*air, proof) {
                 return false;
             }
@@ -1985,10 +1838,7 @@ pub trait IsStarkVerifier<
         };
         let deep_term = crate::commit_ood::deep_term_on();
 
-        // =====================================================================
-        // Round 1, Phase B: Sample shared LogUp challenges
-        // =====================================================================
-        // Must match exactly what the prover sampled.
+        // Draw shared LogUp challenges after every table's main commitment.
 
         let lookup_challenges: Vec<FieldElement<FieldExtension>> = if needs_lookup_challenges {
             (0..LOGUP_NUM_CHALLENGES)
@@ -2021,12 +1871,8 @@ pub trait IsStarkVerifier<
             }
         }
 
-        // =====================================================================
-        // Phase C + Rounds 2-4: Forked per table
-        // =====================================================================
-        // Each table gets an independent transcript fork (cloned from the shared
-        // state after Phase B, domain-separated by table index). This matches
-        // the prover's forking and makes per-table verification independent.
+        // Fork from the shared LogUp transcript by table index, matching the prover
+        // and binding each table's challenges to its position.
 
         for (idx, (air, proof)) in airs.iter().zip(proofs.view_iter()).enumerate() {
             // Must match prover: fork with domain separator for multi-table,
@@ -2416,10 +2262,8 @@ pub trait IsStarkVerifier<
             return false;
         };
 
-        // The pruned-OOD layout, read from the AIR once and shared by the round-4
-        // challenge replay, the block-shape guard, the single grid reconstruction,
-        // and both verify steps below — one reconstruction instead of the previous
-        // two, and no chance of the sites drifting apart.
+        // Use one AIR-derived OOD layout for transcript replay, shape checks and both
+        // verification steps so they agree on the reconstructed frame.
         let layout = Self::ood_layout(air);
 
         #[cfg(feature = "instruments")]
@@ -2486,14 +2330,9 @@ pub trait IsStarkVerifier<
         #[cfg(feature = "instruments")]
         let timer2 = Instant::now();
 
-        // Reject either OOD block whose shape disagrees with the AIR before
-        // reconstructing or using it, so a malicious prover cannot reshape them
-        // to dodge a check or desync the frame reconstruction. This guard used to
-        // run at the top of `step_2`; `step_3` silently relied on it. Now it runs
-        // once here, before both steps, and the full grid is reconstructed once
-        // and shared with them (one reconstruction instead of two). The Phase A
-        // loop in `multi_verify_views` runs the same guard even earlier, before
-        // Round 3 absorbs the next-row block.
+        // Reject proof dimensions that disagree with the AIR before reconstructing
+        // the OOD grid used by both verify steps. `multi_verify_views` also checks
+        // the shape before Round 3 absorbs the next-row block.
         if !Self::ood_blocks_well_formed(air, proof) {
             #[cfg(not(feature = "test_fiat_shamir"))]
             error!("Composition Polynomial verification failed");

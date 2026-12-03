@@ -1,14 +1,6 @@
-//! The epoch's trace columns, on the card once.
-//!
-//! Four things read the same columns — the commitment, the sumcheck's factors,
-//! the evaluation at the reduction point, and the opening's message — and each
-//! used to upload its own copy. That is the same forty gigabytes crossing the
-//! bus four times, and at the speed pageable host memory gives it is a fifth of
-//! the prove. They are put here once and read where they lie.
-//!
-//! A table's columns are a contiguous run of equal height, which is the layout
-//! the factor gather and the batched evaluation already want; the commitment and
-//! the opening scatter theirs, which on the card is a copy at device bandwidth.
+//! Share one device upload across commitments, sumcheck factors, reduction
+//! evaluations and openings. Each table's equal-height columns are contiguous.
+//! Commitments and openings scatter from that store at device bandwidth.
 
 use std::sync::Arc;
 

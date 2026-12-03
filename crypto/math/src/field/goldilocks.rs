@@ -367,17 +367,8 @@ pub fn inv_addition_chain(base: u64) -> u64 {
     // x^(2^31 - 1) = (x^(2^30-1))^2 * x
     let x31m1 = exp_acc(x30m1, x, 1);
 
-    // Now we need x^(2^64 - 2^32 - 1)
-    // = x^(2^64 - 1) / x^(2^32)
-    // = x^((2^63-1)*2 + 1) / x^(2^32)
-    //
-    // Alternative decomposition:
-    // p - 2 = 0xFFFFFFFE_FFFFFFFF
-    // = (2^32 - 2) * 2^32 + (2^32 - 1)
-    // = (2^31 - 1) * 2^33 + (2^32 - 1)
-    //
-    // x^(p-2) = x^((2^31-1) * 2^33) * x^(2^32-1)
-    //         = (x^(2^31-1))^(2^33) * x^(2^32-1)
+    // Since `p - 2 = (2^31 - 1)·2^33 + (2^32 - 1)`, square the first
+    // addition-chain term 33 times and multiply by the second.
 
     // x^(2^32 - 1) = (x^(2^31-1))^2 * x
     let x32m1 = exp_acc(x31m1, x, 1);

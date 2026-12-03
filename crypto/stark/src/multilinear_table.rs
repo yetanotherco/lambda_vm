@@ -275,11 +275,8 @@ impl<F: IsField> LaneColumns<F> {
     }
 }
 
-/// One table's structure and its trace, with **no commitment of its own**.
-///
-/// A table used to carry its own, so a proof of N tables paid N openings — and
-/// the opening is almost all of a proof. Here the tables hand their columns to
-/// [`CommittedTables`], which commits every one of them together.
+/// One table's structure and trace. [`CommittedTables`] commits the columns
+/// together so tables share an opening.
 pub struct CommittedTable<'a, F, E>
 where
     F: IsFFTField + IsPrimeField + IsSubFieldOf<E> + Send + Sync + 'static,
@@ -884,10 +881,8 @@ where
         // The device ledger's peak over the whole commit, under
         // `LAMBDA_VM_BASE_SPLIT=1` — `RESERVED HW`'s `commit`.
         let __rw_commit = multilinear::whir_split::open_reserved();
-        // The epoch's columns, on the card once. Four things read them — the
-        // commitment, the sumcheck's factors, the evaluation at the reduction
-        // point and the opening's message — and each used to upload its own
-        // copy.
+        // Share one device upload across commitment, factor reads, reduction
+        // evaluations and openings.
         let all: Vec<&Mle<F>> = tables.iter().flat_map(|t| t.columns()).collect();
         let store = multilinear::gpu::upload_columns(&all).map(Arc::new);
         // Where each table's columns start in it.
@@ -1543,13 +1538,8 @@ where
         point,
     ))
 }
-/// ⛔ TEST-ONLY: a table's argue inputs, recorded by [`prove`] while a test has
-/// armed the table's width — so the stage-1 reference
-/// (`multilinear::fused`, `thoughts/zf/gap2/fix2/D-ARGUE.md` §4.1(b)) can be run
-/// on a real trace that satisfies its AIR, which random columns never do.
-///
-/// Off unless armed, and then one atomic load a table. It records; it never
-/// changes what `prove` does.
+/// Test hook that records [`prove`]'s inputs for armed table widths. This lets
+/// the fused sumcheck reference run on a trace that satisfies its AIR.
 #[doc(hidden)]
 pub mod argue_capture {
     use super::*;

@@ -1,20 +1,8 @@
-//! Device-to-host read-backs that can stay off the driver's pageable path.
-//!
-//! A copy from the card into pageable host memory returns only once it has
-//! completed, and the driver stages it through a buffer of its own. Two
-//! threads reading back that way at once wait on each other inside the
-//! driver: under phase B's overlap, the argument's round trips sat behind the
-//! openings' read-backs (in a trace of a median block, 91 % of the argument
-//! thread's lock waits overlapped another thread's pageable read-back).
-//!
-//! While [`pinned`] is on, a thread in the background class
-//! ([`crate::stream_class`]) reads back through a pinned buffer: an
-//! asynchronous copy, then a blocking-sync event the thread sleeps on, then a
-//! host copy into the caller's memory. The bytes are the same either way.
-//! Every other thread, and every thread while it is off (the default), reads
-//! back the stream's own way. The buffers come from a pool: a thread takes
-//! one at its first pinned read-back and gives it back when it ends, so the
-//! short-lived threads phase B spawns do not pin memory of their own each.
+//! With [`pinned`] enabled, background threads ([`crate::stream_class`]) read
+//! device bytes asynchronously into pooled pinned memory. Each thread waits
+//! on a completion event before copying to the caller, avoiding contention
+//! in the driver's synchronous pageable path. A thread releases its staging
+//! buffer when it exits.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -1,11 +1,9 @@
-//! The sumcheck protocol, reducing `Σ_x f(x) = S` to one evaluation of `f`.
+//! Sumcheck reduces `Σ_x f(x) = S` to a single evaluation of `f`.
 //!
-//! Round polynomials travel as evaluations at `1, .., d`. `g(0)` is **not**
-//! sent: `g(0) + g(1)` is the claim carried into the round, which fixes it. So
-//! the prover skips a whole pass over the cube and the proof loses one field
-//! element per round — and the rejection that used to happen per round now
-//! happens **only** against the final claim, which [`verify`] returns and the
-//! caller must discharge.
+//! The proof sends each round polynomial at `1..=d`. The running claim
+//! determines `g(0)` via `g(0) + g(1)`. The caller must authenticate the
+//! final evaluation returned by [`verify`], or the rounds only check consistency
+//! with a claim the prover chose.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::field::{element::FieldElement, traits::IsField};
@@ -94,19 +92,11 @@ pub(crate) fn interpolate<F: IsField>(
         })
 }
 
-/// Sums `f(r_0..r_{j-1}, t, rest)` over the remaining cube.
-/// Sums `f(r_0..r_{j-1}, t, rest)` over the remaining cube.
+/// Sum the round polynomial over the remaining Boolean variables. Earlier
+/// variables are already folded. Debug self-checks include node 0.
 ///
-/// `t` runs over `1..=degree`, or `0..=degree` when `with_zero` — which only
-/// the prover's debug self-check asks for.
-///
-/// `poly` has already been folded on the earlier variables, so its first
-/// variable is the one this round binds.
-///
-/// One pass over the cube serves **every** `t`: each factor's `lo` and `hi` are
-/// read once per index and the extensions come off `hi - lo`, rather than
-/// re-reading the tables once per `t`. On a real trace the factors are hundreds
-/// of megabytes, so the reads are the cost, not the arithmetic.
+/// Read each factor's two halves once and interpolate `lo + t·(hi − lo)`
+/// at every node, avoiding a separate walk over the tables for each node.
 pub(crate) fn round_evaluations<F, P>(
     poly: &P,
     degree: usize,

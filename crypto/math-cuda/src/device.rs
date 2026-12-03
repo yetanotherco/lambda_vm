@@ -393,10 +393,10 @@ pub struct Backend {
 
     // sumcheck.cubin
     pub sumcheck_round_ext3: CudaFunction,
-    /// D-ARGUE S1-1: the round with integer interpolation nodes.
+    /// Sumcheck round with base-field interpolation nodes.
     pub sumcheck_round_ext3_int: CudaFunction,
     pub sum_partials_ext3: CudaFunction,
-    // D-ARGUE stage 1's fused zerocheck (`crate::argue_fused`).
+    // Fused zerocheck kernels used by `crate::argue_fused`.
     pub zc_grid01: CudaFunction,
     pub zc_bus_u: CudaFunction,
     pub zc_bus_u_store: CudaFunction,
@@ -404,7 +404,7 @@ pub struct Backend {
     pub zc_bus_column: CudaFunction,
     pub zc_halve: CudaFunction,
     pub zc_round_gruen: CudaFunction,
-    // D-ARGUE S1-3's GKR layer rounds (`crate::gkr::GruenLayer`).
+    // GKR layer rounds used by `crate::gkr::GruenLayer`.
     pub gkr_eq_levels_ext3: CudaFunction,
     pub gkr_round_gruen: CudaFunction,
     pub gkr_gruen_finish: CudaFunction,
@@ -2414,10 +2414,9 @@ pub fn on_openings_card<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 // ── The two-card split: phase B's groups over two cards ─────────────────────
 
-/// `LAMBDA_VM_TWO_CARD_SPLIT`: phase B's groups split over two cards, each
-/// card driving its own groups (argue and openings) on its own backend.
-/// Unset (or empty), `auto`, the default: on when the process sees two cards
-/// or more, one card as before otherwise; `0` off; `1` forced.
+/// `LAMBDA_VM_TWO_CARD_SPLIT` lets each device argue and open its own Phase B
+/// groups. Unset, empty or `auto` enables it with two cards available.
+/// `0` disables it and `1` forces it.
 pub const TWO_CARD_SPLIT_ENV: &str = "LAMBDA_VM_TWO_CARD_SPLIT";
 
 /// The two-card split's setting ([`TWO_CARD_SPLIT_ENV`]).
@@ -2498,12 +2497,10 @@ pub fn split_placement_for(setting: TwoCardSplit, cards: usize) -> RolePlacement
     placement_for(DeviceRole::Openings, as_openings, cards)
 }
 
-/// `LAMBDA_VM_TWO_CARD_LEVELS`: the recursion levels' phase B split over two
-/// cards, as [`TWO_CARD_SPLIT_ENV`] splits the base's: each card drives its
-/// own groups on its own backend. The same words (unset, empty or `auto`, the
-/// default: on with two cards or more; `0` off; `1` forced); the two knobs
-/// share one second backend and its pools, each says only whether its own
-/// proves split.
+/// `LAMBDA_VM_TWO_CARD_LEVELS` wires recursion levels to the same second
+/// backend and pools as [`TWO_CARD_SPLIT_ENV`]. Each setting governs its own
+/// phase B split. Unset, empty or `auto` enables it with two cards available.
+/// `0` disables it and `1` forces it.
 pub const TWO_CARD_LEVELS_ENV: &str = "LAMBDA_VM_TWO_CARD_LEVELS";
 
 /// Test only: the levels' setting in place of the environment's (0 none,
@@ -2725,12 +2722,9 @@ pub fn mark_second_failed(why: &str) {
     }
 }
 
-/// Whether phase B may split its groups over two cards: a second driver
-/// placed (by the base's split or the levels', [`split_placement`]), the
-/// second backend started on its own (not fallen back to card 0's) and the
-/// second driver's pool built. Makes both on its first call; the caller asks
-/// its own knob ([`two_card_split`], [`two_card_levels`]) and then this before
-/// it splits, so a split never runs half on card 0.
+/// Initialize the second backend and driver pool on demand. After checking
+/// [`two_card_split`] or [`two_card_levels`], the caller checks this readiness
+/// so a fallback backend on card 0 cannot run half of a two-card split.
 pub fn two_card_split_ready() -> bool {
     if split_placement().slot == 0 {
         return false;

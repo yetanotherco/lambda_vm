@@ -1,65 +1,18 @@
-//! The BLAKE3 compression function with the round count as a parameter, and the
-//! byte hash the RV64 prover's commitments are built from.
+//! Shared BLAKE3 compression for the Merkle backends, prover chip and CUDA parity tests.
 //!
-//! # Why this lives in `crypto`
+//! [`BLAKE3_ROUNDS`] is seven by default and six with `blake3-6round`. The prover
+//! forwards the feature so the chip and host commitments use the same round count.
+//! CUDA compiles the count into its kernel and exports it for callers to check.
+//! A mismatch would make the chip or device commit to a different digest.
 //!
-//! It has three callers that cannot share a copy any other way. The Merkle
-//! backends in [`crate::merkle_tree::backends`] are in this crate; the
-//! `LFM_BLAKE3` chip and the `LFM_HASH` socket are in `prover`, which depends on
-//! this crate; and the CUDA kernels are checked against it from `math-cuda`,
-//! which `prover` depends on. `crypto` is the only place all three can reach, so
-//! the compression function is defined here once and re-exported upward —
-//! `prover::lfm::blake3` is a re-export of this module, not a second
-//! implementation. A chip and a commitment backend that hash identically because
-//! they call one function is a different claim from two that agree today.
+//! The oracle in `tooling/blake3-second-source/blake3-oracle/blake3_ref.py` checks its
+//! seven-round message schedule, counter split and feed-forward against official
+//! BLAKE3 vectors. At six rounds it supplies [`CANONICAL_VECTORS`]. This is an
+//! indirect check of the six-round port. [`Blake3Chain`] also checks the seven-round
+//! framing against standard BLAKE3 for inputs of up to 1024 bytes.
 //!
-//! # The round count
-//!
-//! [`BLAKE3_ROUNDS`] is 7 — standard BLAKE3 — unless the crate's
-//! `blake3-6round` feature is on, and then it is 6. The polarity is deliberate
-//! and must not be inverted: every existing measurement and sign-off reads
-//! "7-round instantiated baseline, 6 behind the feature".
-//!
-//! The knob is crate-global rather than a generic parameter so that one build
-//! cannot produce two hashes. Crates above re-export it rather than defining
-//! their own, and `prover`'s `blake3-6round` feature forwards to this one, so
-//! the chip's round count and the commitment's round count are the same symbol.
-//! `math-cuda` necessarily has its own (it compiles a cubin), which is why it
-//! exports the compiled-in count for a caller to assert instead of discover.
-//!
-//! # Provenance of the primitive, and why no external KAT exists at 6 rounds
-//!
-//! Vendored from PR #903 (`yetanotherco/lambda_vm`, head
-//! `89aeeb8c2b0389e9d21a861c9e3a10a7b1b5704e`). Standing-decisions rule 9
-//! requires pinning a new primitive against an external known-answer vector that
-//! nothing in this repository produced. That is *impossible in the usual form*
-//! for the 6-round variant: it is not standard BLAKE3, so no published vector
-//! and no crate exposes it. The provenance chain #903 supplies instead:
-//!
-//! 1. A z3-proved model of the compression dataflow
-//!    (`thoughts/blake3/blake3-chip/z3_blake_verify.py`).
-//! 2. A Python oracle (`tooling/blake3-second-source/blake3-oracle/blake3_ref.py`) whose
-//!    **7-round** instantiation is pinned against the official `blake3` crate's
-//!    published test vectors — so the oracle's G-function, message schedule,
-//!    counter split and feed-forward are all externally validated; only the
-//!    round count is varied.
-//! 3. That oracle at `rounds = 6` emitted the 10 canonical vectors in
-//!    [`CANONICAL_VECTORS`], which pin this port.
-//!
-//! So the external anchor is one step removed: the *conventions* are pinned by
-//! the official crate through the oracle, and the round count is the single
-//! degree of freedom the canonical vectors add. That is weaker than a direct
-//! KAT and is recorded as such — but [`CANONICAL_VECTORS`] still discriminates
-//! every convention a wrong port could get wrong, which the falsification tests
-//! in `prover::lfm::blake3` demonstrate one convention at a time.
-//!
-//! [`chain`] extends the anchor considerably: at 7 rounds [`Blake3Chain`] is the
-//! `blake3` crate's full hash for every message up to 1024 bytes, so the framing
-//! — not just the round function — is externally checked.
-//!
-//! ⚠ Security assumption **A6R**: collision resistance of the 6-round variant
-//! is a named, unratified assumption (#903's `IMPLEMENTATION.md`). Nothing here
-//! ratifies it.
+//! The six-round variant assumes collision resistance of six-round compression.
+//! The vectors check the implementation.
 
 pub mod chain;
 mod vectors;

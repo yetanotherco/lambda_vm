@@ -1,29 +1,13 @@
-//! The argument for one table: statements over a **committed** trace, all in a
-//! single sumcheck, settled against one opening per column.
+//! One sumcheck over the trace constraints, weighted by `eq(r, ·)`, and the
+//! LogUp-GKR input-layer claims.
 //!
-//! A statement is `Σ_x rule(x) = claimed`. A constraint is one — with `eq(r, ·)`
-//! as its weight, the sum being zero is the zerocheck. A bus's LogUp-GKR
-//! input-layer claim is another. [`prove_statements`] takes them together, so
-//! the factors are folded once rather than once per argument.
+//! The verifier computes public factors such as selectors and weights.
+//! Shifted reads are derived factors. [`claim_reduce`] binds their evaluations
+//! back to the committed columns so a prover cannot choose independent shifts.
 //!
-//! Only the trace's *columns* are committed, and only what cannot be recomputed
-//! travels in the proof:
-//!
-//! - a read of the next step is a **view** of a column — materialized for the
-//!   sumcheck to fold, never committed, and its claimed value bound back to the
-//!   column through [`claim_reduce`];
-//! - a **public** factor, like a selector or a weight table, is committed by
-//!   nobody and claimed by nobody: the verifier evaluates it in closed form.
-//!
-//! And the columns that are committed are **stacked**: every one of them sits
-//! in a subcube of a shared polynomial, so the whole trace is a handful of
-//! commitments and a handful of openings — not one per column — however many
-//! statements, shifted reads and public tables are in play.
-//!
-//! The columns live in the **base field**, like the trace they are, so the
-//! stacked polynomial and its codeword do too. The sumcheck's factors have to
-//! share a field, so the views are lifted for it; the codeword is not, and that
-//! is the allocation that matters.
+//! Base-field columns occupy subcubes of shared committed polynomials.
+//! The sumcheck lifts its factors to the extension while the committed
+//! codewords stay in the base field.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::{
@@ -226,15 +210,9 @@ impl<F: IsField + 'static, E: IsField + 'static> TraceData<F, E> {
         self.resident = Some((store, first));
     }
 
-    /// A view of this table for phase A's lane: its shape, factor kinds and
-    /// public tables, pointed at the same device copy of its columns (when
-    /// one is set), with no device factors of its own — and, with
-    /// `host_columns`, a copy of its columns on the host (a test without a
-    /// card); without, no host columns at all, so a host reader of the view
-    /// gets none and is refused. A lane job reads the view while the table
-    /// goes on to its packing, spilling and argument: a probe's throwaway
-    /// work, or a local argue's bins, whose bytes are the table's own (the
-    /// same columns).
+    /// Share the table's shape, public factors and resident columns with the
+    /// background argument. A host reader needs the optional host columns.
+    /// The view has no private device-factor copy.
     #[doc(hidden)]
     pub fn probe_view(&self, host_columns: bool) -> Self {
         Self {
@@ -606,35 +584,16 @@ impl<F: IsField + 'static, E: IsField + 'static> TraceData<F, E> {
         self.num_vars
     }
 
-    /// The factors the sumcheck runs over: each committed column shifted by
-    /// its offset, and the public tables as they are.
-    ///
-    /// Materialized on each call rather than stored. The sumcheck has to own
-    /// and fold them anyway, so a second copy kept for the whole proof would be
-    /// one more resident copy of the trace and nothing else.
-    /// The factors on a device, if they are there.
-    ///
-    /// Whoever needs them first calls [`reside`](Self::reside); the handle is
-    /// shared from then on. Folding them — which the sumcheck does — spends
-    /// them, and nothing reads them after that.
+    /// Materialize shifted columns and public tables for the sumcheck to fold.
+    /// Device factors live in the handle installed by [`reside`](Self::reside).
+    /// Folding consumes their original values, so readers must finish first.
     pub fn device_factors(&self) -> Option<std::sync::Arc<crate::gpu::DeviceFactors>> {
         self.device.lock().ok()?.clone()
     }
 
-    /// Puts the factors on a device and keeps the handle, or leaves it empty
-    /// when the device declines.
-    ///
-    /// They are built there, out of the columns: a factor is a column read at
-    /// a frame-step offset and lifted into the extension, and both of those are
-    /// cheaper on the side that is going to fold them. This path never goes
-    /// through [`factors`](Self::factors), so on a device the host copy is
-    /// never made.
-    /// Lets go of the factors on the device.
-    ///
-    /// The sumcheck folds them where they lie, which spends them, and nothing
-    /// reads them afterwards — but the table outlives its own argument, so
-    /// without this every table's factors stay on the device until the whole
-    /// proof is done. On a real trace that is gigabytes held for nothing.
+    /// Build shifted and lifted factors from resident columns on device.
+    /// A decline leaves the handle empty for the host path. Release it after
+    /// folding so the table does not retain spent factors for the rest of the proof.
     pub fn release_device(&self) {
         if let Ok(mut slot) = self.device.lock() {
             *slot = None;
@@ -960,14 +919,10 @@ pub struct ConstraintCore<E: IsField> {
     pub reduce: ReduceProof<E>,
 }
 
-/// Proves every statement in one sumcheck and settles it against the
-/// commitments.
-///
-/// The factor list is the trace's factors followed by `weights`, and that is
-/// what `rules` index. `claims[i]` is what `Σ_x rules[i](x)` must come to.
-///
-/// The caller must have absorbed the commitment roots and drawn whatever
-/// challenges its statements need, identically on both sides.
+/// Batch statements and bind them to the commitments. Rules index trace
+/// factors followed by `weights`. Each rule sums to its matching claim.
+/// The caller must absorb the roots and draw statement challenges in the
+/// same order on both sides.
 pub fn prove_statements<F, E, T, H>(
     trace: &CommittedTrace<F, E, H>,
     weights: Vec<Mle<E>>,
@@ -1111,17 +1066,10 @@ where
     ))
 }
 
-/// Verifies the statements against the commitments.
-///
-/// `rules` and `claims` must be the ones the prover used; they are the
-/// statement, not part of the proof. `public_values` is handed the sumcheck
-/// point and returns the public factors' values there: the trace's first, in
-/// `kinds` order, then one per weight table.
-///
-/// Returns each **column's** value at the reduced point. A caller that knows
-/// what some column has to be — a preprocessed table, say — checks it there:
-/// the commitment says the prover is consistent with what it committed, not
-/// that what it committed is right.
+/// Verify against the caller's rules and claims. At the sumcheck point,
+/// `public_values` supplies the public trace factors in `kinds` order followed
+/// by weights. The returned column evaluations agree with the commitments.
+/// The caller must separately check known values such as preprocessed columns.
 #[must_use = "the column values are the only place a known column can be checked"]
 pub fn verify_statements<F, E, T, P, H>(
     proof: &ConstraintProof<F, E>,
@@ -1166,12 +1114,9 @@ where
     Ok(reduced)
 }
 
-/// The verifying half of [`prove_core`]: everything up to the columns' claims,
-/// leaving the opening to the caller.
-///
-/// `num_columns` is the table's own column count, which is what
-/// [`claim_reduce`] reduces to — not the width of whatever stack those columns
-/// end up sharing.
+/// Verify the argument up to the committed column claims. The caller must
+/// authenticate them with an opening. [`claim_reduce`] uses the table's own
+/// `num_columns`, even when several tables share a committed stack.
 #[allow(clippy::too_many_arguments)]
 #[must_use = "the column values are the only place a known column can be checked"]
 pub fn verify_core<E, T, P>(

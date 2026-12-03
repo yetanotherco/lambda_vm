@@ -141,13 +141,8 @@ fn compile_kernel(src: &str, out_name: &str, have_nvcc: bool, defines: &[&str]) 
     if env::var("LAMBDA_VM_NVCC_LINEINFO").is_ok_and(|v| v != "0" && !v.is_empty()) {
         cmd.arg("-lineinfo");
     }
-    // Opt-in per-thread register cap for the round-3 occupancy discriminator.
-    // Capping registers lets more blocks reside per SM, tracing the RPX
-    // permutation's throughput-vs-occupancy curve across separate builds (the
-    // production grind kernel cannot carry a per-kernel `__launch_bounds__`, and
-    // it is what this sweep must move). Empty/unset/"0" ⇒ no cap ⇒ production
-    // cubins stay byte-stable, exactly like `-lineinfo` above. Diagnostic only;
-    // never set in a production or bench build.
+    // Diagnostic per-thread register cap for measuring how occupancy affects RPX
+    // throughput. Leave it unset in production so the kernel uses its normal register budget.
     if let Ok(r) = env::var("LAMBDA_VM_RPX_MAXRREGCOUNT")
         && !r.is_empty()
         && r != "0"
@@ -283,11 +278,8 @@ fn main() {
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
-    // The WHIR path's own kernels. They carry no compile-time knob, so they
-    // take the empty define list rather than gaining a second signature.
-    // D-HASH stage 1's Poseidon1 width-16 MEASUREMENT kernels (`src/p1w16.rs`),
-    // pinned on the host by `tests/host_kat/p1w16_host_kat.cpp`. Loaded only by
-    // that module, never by the backend.
+    // WHIR kernels and separate Poseidon1 measurement kernels. The latter are
+    // loaded by `src/p1w16.rs` and checked by `tests/host_kat/p1w16_host_kat.cpp`.
     println!("cargo:rerun-if-changed=kernels/p1w16_constants.cuh");
     println!("cargo:rerun-if-changed=kernels/p1w8_constants.cuh");
     compile_kernel("p1w16.cu", "p1w16.cubin", have_nvcc, &[]);

@@ -159,9 +159,8 @@ pub enum CommitmentHash {
     /// different round schedule. Its backend lives in
     /// `prover::lfm::algebraic_commit`, beside the machine's own chip.
     Rpx256,
-    /// ZisK's Poseidon1 instance (Goldilocks, width 16, rate 12; `crypto::hash::
-    /// poseidon1_stark`): ZisK's leaf hash and ARITY-4 trees. ⚠ An exploration
-    /// configuration (branch `p1/*`), not a candidate for landing.
+    /// Opt-in ZisK Poseidon1 commitments over Goldilocks with width 16, rate 12
+    /// and arity-four trees.
     Poseidon1,
 }
 

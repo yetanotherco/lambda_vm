@@ -592,16 +592,9 @@ pub struct IrShape<F: IsField, E: IsField> {
     num_vars: usize,
 }
 
-/// One step of the compiled constraint program.
-///
-/// The IR is a DAG over every node the AIR emits, and evaluating it used to
-/// mean walking that whole list per hypercube index: a `BTreeMap` probe for
-/// each variable read, a pushed zero for each node the selected roots do not
-/// reach, and a buffer the width of the entire program — tens of thousands of
-/// extension elements on the precompile tables. This is the reachable subgraph
-/// renumbered so operands are dense indices, resolved once.
-///
-/// `Embed` leaves no step: it aliases its operand's.
+/// One step of the reachable constraint DAG. Operands are resolved to dense
+/// indices once, so evaluation needs scratch only for nodes the selected roots
+/// read. `Embed` aliases its operand.
 #[derive(Clone, Debug)]
 enum Step<E: IsField> {
     /// Known before the trace: a constant or a uniform.
@@ -946,17 +939,10 @@ where
         builder.finish(root)
     }
 
-    /// [`program`](Self::program) with each root folded into the running sum
-    /// as soon as its step is computed, rather than all of them at the end.
-    ///
-    /// The same polynomial, `weight · Σ β^i · sel_i · root_i`, summed in step
-    /// order rather than root order. What changes is how long a root stays
-    /// live. The sum at the end keeps every root's value until the last step,
-    /// so the program's live set — the slot file a device round keeps per
-    /// thread — is at least its number of roots, and on the widest precompile
-    /// that file is tens of kilobytes a thread: it caps a round's threads and
-    /// does not stay in cache (`thoughts/zf/gap2/fix2/I-GFS.md` §15). Folded in
-    /// early, a root dies at its term.
+    /// [`program`](Self::program) with each weighted, selected root added to the
+    /// running sum when computed. Field addition permits step order here.
+    /// Each root's slot can then be reused immediately. Summing at the end
+    /// keeps all roots live, limiting device thread count and cache locality.
     pub fn program_lean(
         &self,
         beta_powers: &[FieldElement<E>],

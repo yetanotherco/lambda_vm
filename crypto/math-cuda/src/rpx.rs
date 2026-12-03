@@ -1,37 +1,10 @@
-//! GPU RPX256 (XHash12) for Merkle commits — the leaf kernels, the parent/level
-//! compressors, and the permutation probe that is the host's only handle on the
-//! bare device permutation.
+//! GPU RPX256 Merkle hashing for [`crate::DeviceHash::Rpx256`].
 //!
-//! Twin of [`crate::blake3`], launcher for launcher, so the two read against
-//! each other; production dispatch reaches this module through
-//! [`crate::DeviceHash::Rpx256`] from the fused LDE+commit pipelines
-//! ([`crate::lde`]), the comp-poly tree builders (`stark::gpu_lde`) and the FRI
-//! layer commits ([`crate::fri`]).
-//!
-//! # What a parent is
-//!
-//! `hash_new_parent(left, right)` is ONE permutation of `[left ‖ right ‖ 0⁴]`
-//! with the digest read from lanes 0..4 — `algebraic_commit::parent`, which is
-//! `Rpx256::merge` in miden's terms. The children are decoded from their node
-//! bytes as `commitment_to_digest` does (four big-endian u64s) and the parent
-//! is encoded back as `digest_to_commitment` does, so device nodes are the
-//! host's bytes.
-//!
-//! # What a leaf is
-//!
-//! The rate-8 OVERWRITE duplex `algebraic_commit::sponge_leaf` over the felt
-//! sequence the host leaf hashes — the same read pattern as the BLAKE3 kernel
-//! each leaf kernel twins (`leaves_bit_reversed_grouped`), which is exactly the
-//! sequence `felts_from_bytes` rebuilds from the leaf bytes, so the
-//! `hash_bytes == hash_data` contract holds on device by construction.
-//!
-//! # Coverage
-//!
-//! All seven leaf kernels, both tree compressors and the wrapper twins are
-//! here; the `launch_*` functions are what the dispatch sites call. The
-//! permutation itself is pinned without a GPU by
-//! `tests/host_kat/rpx_host_kat.cpp` (`make test-rpx-host-kat`); the device
-//! build is pinned against the host by `prover/tests/rpx_device_parity.rs`.
+//! Parents decode each child as four big-endian felts and permute
+//! `[left ‖ right ‖ 0⁴]`. Encode lanes `0..4` like the host backend.
+//! Leaves absorb canonical felts in host order through the rate-eight
+//! overwrite sponge. Both conventions must agree with the host for
+//! proof openings to authenticate against device roots.
 
 use cudarc::driver::{CudaSlice, CudaStream, CudaViewMut, LaunchConfig, PushKernelArg};
 use std::sync::Arc;
@@ -43,13 +16,8 @@ use crate::lde::pack_ext3_to_pinned_slabs;
 /// Felts in one permutation state.
 pub const STATE_FELTS: usize = 12;
 
-/// Threads per block for the RPX kernels.
-///
-/// [`crate::merkle`]'s 128 rather than BLAKE3's 256: a thread carries a
-/// twelve-lane u64 state plus the inverse S-box's live temporaries, a register
-/// footprint closer to keccak's 25 u64 lanes than to BLAKE3's 32 u32 words, and
-/// 128 is the Blackwell register-file limit that keccak already runs at. To be
-/// re-measured with `-Xptxas -v` (phase-2 gate); this is the safe default.
+/// Threads per RPX block. The twelve-lane state and inverse S-box temporaries
+/// make register pressure closer to Keccak's, so use its 128-thread block size.
 const RPX_BLOCK_DIM: u32 = 128;
 
 pub(crate) fn rpx_launch_cfg(num_threads: u64) -> LaunchConfig {
@@ -958,15 +926,8 @@ pub fn permute_probe(states: &[[u64; STATE_FELTS]]) -> Result<Vec<[u64; STATE_FE
         .collect())
 }
 
-/// One point of the round-3 occupancy discriminator: the pure permutation's
-/// throughput and the register cap the current build actually achieved.
-///
-/// NOT a production path. It exists to answer whether the RPX permutation is
-/// latency-bound (raising occupancy — fewer registers per thread, more blocks
-/// per SM — speeds it) or compute/issue-bound (it does not), which decides round
-/// 3's landing lever. The register cap is a whole-cubin `-maxrregcount` set at
-/// build time (`LAMBDA_VM_RPX_MAXRREGCOUNT`); one build gives one point, so the
-/// caller runs this once per cap and reads the curve across builds.
+/// Measure RPX permutation throughput at the cubin's register cap
+/// (`LAMBDA_VM_RPX_MAXRREGCOUNT`). Run one build per cap to compare occupancy.
 #[derive(Clone, Copy, Debug)]
 pub struct ProbeSweepPoint {
     /// States permuted per launch.

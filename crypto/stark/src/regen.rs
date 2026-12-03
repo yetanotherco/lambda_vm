@@ -1,48 +1,17 @@
-//! A block's packed tables dropped after their group's commit and built again
-//! for their group in phase B (D-REGEN §2, D-WHIR-NODISK §2.1).
+//! Drop packed tables after commitment and regenerate them for Phase B.
 //!
-//! A block can rebuild some of its committed tables from the run itself (the
-//! streamed chunks: a replay of the windows they span). Such a table need not
-//! stay on the host between its group's commit and its group's turn in phase
-//! B: its packed columns
-//! ([`multilinear::narrow::NarrowColumns`]) are dropped and a caller's
-//! regenerator deposits them again in phase B.
+//! [`RegenWindow`] admits deposits within a byte budget starting at the lowest
+//! pending rank, counting reserved slots before they arrive. It always admits
+//! the frontier so later ranks cannot block the group that must open next.
+//! [`RegenWindow::set_ahead`] adjusts admission for future deposits.
 //!
-//! - A [`RegenWindow`] holds the dropped tables' [`RegenSlot`]s and paces the
-//!   regenerator by rank: a deposit of rank `r` goes once the slots from the
-//!   frontier (the lowest rank not yet taken or failed) up to `r` hold at most
-//!   `ahead` bytes, deposited or not; the frontier itself always goes. So the
-//!   regenerator runs at most a window ahead of the groups that take them, in
-//!   rank order, and its generators may finish out of order inside it: the
-//!   window is reserved from the frontier, so later ranks can never fill it
-//!   while the rank a taker waits on cannot deposit (R-REGEN R1). A pacer may
-//!   resize the window as it runs ([`RegenWindow::set_ahead`]): a larger one
-//!   admits the depositors it held, a smaller one holds the next deposits and
-//!   never one already in.
-//! - A deposit is checked against the shape and the digest taken when the
-//!   table was dropped ([`digest_of`], [`crate::narrow::NarrowMain`]'s digest of
-//!   the same parts); another table fails its slot, and the prove refuses that table
-//!   before any of its device work. The digest is not cryptographic: the
-//!   threat is a bug, not an adversary, and the kept-top check and the verifier
-//!   stay behind it.
-//! - Nothing waits forever. The window is created with its first
-//!   [`RegenProducer`]; once every producer is dropped (the regenerator ended,
-//!   panicked, or never started), every slot not deposited fails. Closing the
-//!   window ([`RegenWindow::close`], the prove's end) wakes every waiter and
-//!   every depositor. A take never blocks: its taker waited for the slot first.
+//! Check regenerated shape and digest against the retained slot before device
+//! work. Record-backed slots compare the replayed records' digest and the
+//! generated columns' shape. These digests detect regeneration bugs. The
+//! kept Merkle nodes and the verifier still authenticate openings.
 //!
-//! - A table held as the records its rows come from
-//!   ([`multilinear::records`]) has no packed columns on the host to digest.
-//!   Its slot ([`RegenWindow::slot_for_records`]) keeps the records' digest
-//!   and shape instead, and its deposit
-//!   ([`RegenSlot::deposit_checked`]) is the packed columns the regenerator
-//!   made from records it rebuilt, checked by those records' digest and the
-//!   columns' shape. What is checked is the input the columns follow from.
-//!
-//! #1013's `stark::regen` (814a4b656), over the block's committed form instead
-//! of a trace's `NarrowMain`: the window, its pacing and its failure semantics
-//! are the same. Nothing is dropped unless a caller opens a window and drops
-//! tables into it.
+//! Dropping the last [`RegenProducer`] fails empty slots. Closing the window
+//! wakes readers and depositors. A take is nonblocking after the slot resolves.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

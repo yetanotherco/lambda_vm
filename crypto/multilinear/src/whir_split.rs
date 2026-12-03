@@ -1,64 +1,9 @@
-//! The WHIR base's stage breakdown, behind `LAMBDA_VM_BASE_SPLIT=1`.
+//! WHIR timing breakdown enabled by `LAMBDA_VM_BASE_SPLIT=1`. Stage timings
+//! partition each thread's epoch wall. Producer and prover run concurrently,
+//! so their times must not be added to estimate total wall time.
 //!
-//! # Why this exists, and why the knob is not a new name
-//!
-//! The WHIR base proves the block's epochs and prints **one number** for all of
-//! them — `base (WHIR): 15 epochs in 84.5s`, 57% of the block's wall with
-//! nothing under it. There is not one timer, span or print between
-//! `multilinear_continuation::prove_continuation` and the bottom of the chain,
-//! so every optimisation round so far has moved that number without anyone
-//! being able to say which part of it moved.
-//!
-//! The STARK base has had a breakdown for months, under `LAMBDA_VM_BASE_SPLIT`.
-//! The LFM tree launcher exports that knob on the **WHIR** arm too — "byte
-//! identical to the D-S exports" — and it reached nothing at all, because the
-//! WHIR base does not go through `continuation::prove_continuation`. An inert
-//! knob printed as if it mattered is worse than a missing one: the export is
-//! the evidence a reader uses to believe the breakdown was taken.
-//!
-//! ⇒ this module reuses **the same knob name and the same line format**, so one
-//! name means one thing on both pipelines.
-//!
-//! # Why it lives in `multilinear` and not beside the STARK instrument
-//!
-//! Not taste — reachability. The stages span four places: the producer
-//! (`prover::continuation`), the epoch prover and the global stage
-//! (`prover::multilinear_continuation`), the argument and the openings
-//! (`stark::multilinear_table`), and the harness that reads them back. `prover`
-//! depends on `stark`, `stark` depends on `multilinear`, and `multilinear`
-//! depends on neither. This crate is the only one all four can reach, so the
-//! helpers the STARK instrument keeps private to `prover::continuation` are not
-//! an option for the two lower layers, whatever their visibility.
-//!
-//! # Phase walls and per-epoch records
-//!
-//! Two kinds of number, and mixing them is the way to misread the table:
-//!
-//! - **Stage walls** are measured on the thread that runs the stage, at stage
-//!   boundaries. Within one thread they do not overlap and they **partition**
-//!   that thread's epoch wall.
-//! - **The producer and the prover run concurrently**, so their two sums do
-//!   NOT add up to the base wall and must never be added. What the pair says is
-//!   which of the two set the wall — see `handoff` in
-//!   `prover::continuation::for_each_epoch`.
-//!
-//! # Cost when disabled
-//!
-//! [`enabled`] is a `OnceLock<bool>` load and a predictable branch; [`mark`]
-//! returns `None` and **no clock is read**, so a disabled run pays no
-//! `Instant::now` at all. Every call site is at stage granularity — about a
-//! dozen per epoch against a ~5.6 s epoch — so even enabled it is far below the
-//! noise of what it measures.
-//!
-//! # ⚠ One prove at a time
-//!
-//! The inner slots are process-global, because they are written inside
-//! `multi_prove` and read one layer up. Two `multi_prove` calls in flight would
-//! mix their numbers. In the base that cannot happen — there is a single prover
-//! thread — but the **same process** later proves the LFM tree with several
-//! workers at once, so rather than assume the base is the only writer,
-//! [`begin_prove`] counts concurrent proves and a record that saw one carries
-//! `OVERLAPPED`. A mixed reading says so instead of looking clean.
+//! [`mark`] reads no clock when [`enabled`] is false. Counters are process-wide.
+//! [`begin_prove`] marks overlapping proofs so mixed measurements are visible.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -346,9 +291,8 @@ pub static CHAIN_COUNT: Counter = Counter::new();
 /// plus [`GROUPED_TREES`], a grouped round 0's trees past its first.
 pub static REBUILD_CALLS: Counter = Counter::new();
 
-/// Round-0 trees a grouped chain (`GroupFold::Indexed`) opens past the first:
-/// `P' − 1` a chain over `P'` polynomials, each one `open_many` call more than
-/// a per-polynomial chain's round 0 makes. Arm F adds them to `2R − 1`.
+/// Extra `open_many` calls for grouped round-0 trees, one per tree after
+/// the first in each chain.
 pub static GROUPED_TREES: Counter = Counter::new();
 
 /// Columns the argument's claim reduces valued on the CARD, in one batched
@@ -1167,15 +1111,9 @@ impl ProverSplit {
     pub fn queries_other(&self) -> f64 {
         self.chain[5] - self.queries.iter().sum::<f64>()
     }
-    /// ★ The `open_many` calls the group openings SHOULD have made, from the
-    /// chains and rounds they ran: `2R − 1` per chain, summed over the chains,
-    /// which is `2·ΣR − chains` — and one more per grouped round-0 tree past
-    /// its chain's first (`P' − 1` a grouped chain).
-    ///
-    /// ⛔ CHAINS, not groups: `stacked_eval::prove` runs one chain per
-    /// commitment, so a group can open several. Both numbers are counted by the
-    /// run, so this is a claim about the call structure that the run can refute
-    /// — not a constant retyped from a reading of the source.
+    /// Expected `open_many` calls computed from the chain and round counts:
+    /// `2·ΣR − chains`, plus one call per grouped round-0 tree after its chain's
+    /// first. Use chain counts because one group can open several commitments.
     pub fn derived_rebuild_calls(&self) -> i128 {
         2 * self.round_count as i128 - self.chain_count as i128 + self.grouped_trees as i128
     }

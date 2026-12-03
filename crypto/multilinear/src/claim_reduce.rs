@@ -1,23 +1,11 @@
-//! Binding a shifted read to the column it shifts.
+//! Bind shifted factor evaluations to their committed columns. Zerocheck
+//! alone could accept an unrelated factor in place of a cyclic shift.
+//! The shift kernel expresses `f_shift_k(α) = Σ_y shift_k(α,y)·f(y)`.
 //!
-//! A constraint that reads the next step becomes a sumcheck factor that is the
-//! cyclic shift of a committed column. The zerocheck does not care where a
-//! factor came from, so a prover free to pick both the column and its "shift"
-//! could satisfy a constraint with unrelated tables. The shift kernel closes
-//! that: `f_shift_k(alpha) = Σ_y shift_k(alpha, y)·f(y)`, which is a claim about
-//! the column itself.
-//!
-//! Every factor's claim is batched into one degree-2 sumcheck, so the whole
-//! trace costs a single pass and leaves **one evaluation claim per committed
-//! column, all at the same point** — one commitment opening each.
-//!
-//! The guarantee is conditional, and the caller supplies the other half: *if*
-//! the column values at the reduced point are the committed columns' true
-//! values, then the factor values were the true shifted values at `alpha`.
-//! Pinning those is the commitment scheme's job.
-//!
-//! The columns are base-field, like the trace; the challenges and the claims
-//! are not, so the batching reads them through mixed products.
+//! One degree-2 sumcheck batches the factor claims into one evaluation per
+//! column at a shared point. The caller must authenticate those evaluations
+//! against the commitments, or the reduced claims do not bind the shifts.
+//! The columns are base-field values and the challenges are extension-field values.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::field::{

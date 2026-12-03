@@ -9,36 +9,16 @@ pub trait IsTranscript<F: IsField> {
     fn append_field_element(&mut self, element: &FieldElement<F>);
     /// Appends a bytes to the transcript.
     fn append_bytes(&mut self, new_bytes: &[u8]);
-    /// Tells the transcript that a STATEMENT has just ended, so the alignment
-    /// counter can report what happens after one.
+    /// Start measuring absorb alignment after the statement. This is a no-op
+    /// without `hash-metrics`.
     ///
-    /// ★ A METRICS CONCERN IN A PRODUCTION TRAIT, and it is here rather than
-    /// beside the counter because only the transcript knows the window. What
-    /// the padding promises is not "no absorb is ever misaligned" — a statement
-    /// is variable-length by nature, so its own fields straddle boundaries
-    /// constantly — but "whatever follows a statement starts aligned", and a
-    /// transcript cannot tell where a statement ends unless it is told.
-    ///
-    /// ⚠ IT MUST NOT TOUCH THE WINDOW. Resetting the offset to zero here would
-    /// make the next absorb aligned BY CONSTRUCTION, including when the padding
-    /// is wrong — a check that cannot fail, wearing the name of the one the pad
-    /// owes. It only starts the counting;
-    /// `a_statement_that_ends_off_a_boundary_is_still_counted` is what holds
-    /// that line.
-    ///
-    /// The default is a no-op, and without `hash-metrics` the override is one
-    /// too, so a normal build compiles every call to nothing.
+    /// Do not reset the window offset here. The metric checks that the statement
+    /// padding aligned the next absorb, and a reset would hide bad padding.
     fn mark_statement_end(&mut self) {}
 
-    /// Returns a digest of everything absorbed so far (the sponge state).
-    ///
-    /// This binds the absorbed input stream, but it does NOT capture any
-    /// buffered squeeze output an implementation may hold (see
-    /// `DefaultTranscript`'s duplex output buffer): two transcripts with equal
-    /// `state()` produce identical future samples only if they also share the
-    /// same absorb/sample history. Prover and verifier stay synchronized
-    /// because they perform the same sequence of calls, not because `state()`
-    /// alone determines outputs.
+    /// Digest of the sponge state. It does not include unused squeeze bytes.
+    /// Prover and verifier must replay the same absorb and sample schedule,
+    /// since equal states can have different buffered challenges.
     fn state(&self) -> [u8; 32];
     /// Returns a random field element.
     fn sample_field_element(&mut self) -> FieldElement<F>;
@@ -47,21 +27,12 @@ pub trait IsTranscript<F: IsField> {
 }
 
 pub trait IsStarkTranscript<F: IsField, S: IsField + IsSubFieldOf<F>>: IsTranscript<F> {
-    /// Returns a field element not contained in the trace domain or LDE coset.
-    /// Uses mathematical membership check: z is in a subgroup of order n iff z^n = 1.
-    /// For a coset g*H where H has order n: z is in g*H iff z^n = g^n.
+    /// Sample outside the trace subgroup and the LDE coset. Membership tests
+    /// compare `z^n` with 1 for the subgroup or with the coset offset to power `n`.
     ///
-    /// This is O(log n) instead of O(n) linear search.
-    ///
-    /// # Precondition
-    ///
-    /// `trace_length > 0` and `lde_length` is an exact multiple of
-    /// `trace_length`. The LDE-coset check is computed as
-    /// `(z^trace_length)^(lde_length / trace_length)`, which equals
-    /// `z^lde_length` only under this invariant. A violation silently
-    /// evaluates the wrong power and can fail to reject points inside the
-    /// LDE coset (soundness regression). Debug builds assert this; release
-    /// builds trust the caller.
+    /// The caller must supply a positive trace length dividing the LDE length.
+    /// The reuse of `z^trace_length` to compute `z^lde_length` assumes that
+    /// divisibility. With the wrong exponent the check can accept an in-domain point.
     fn sample_z_ood_with_domain_params(
         &mut self,
         trace_length: usize,

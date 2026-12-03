@@ -201,8 +201,7 @@ pub trait WhirHash: Copy + Clone + Default + Send + Sync + 'static {
     }
 }
 
-/// The keccak-256 configuration — the default everywhere on this path, and
-/// byte-for-byte what PR #988 produces.
+/// Keccak-256 WHIR hash configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeccakWhir;
 
@@ -260,13 +259,9 @@ impl WhirHash for RpxWhir {
     }
 }
 
-/// ★ ZisK's Poseidon1 configuration (D-WHIR-P1 §2.1): the tagged
-/// `linear_hash` leaf over a fold block's felts, 4-ary trees with zero
-/// padding, ZisK's field sponge ([`P1Transcript`]) and the width-8 grind.
-///
-/// Its trees have four children per node (`Backend::ARITY = 4`): a path
-/// carries three siblings per 4-ary level, and its caps count 4-ary levels
-/// (`ChainFormat::arity4_cap`). Opt-in; RPX stays the default.
+/// ZisK's Poseidon1 configuration: tagged `linear_hash` leaves, arity-four
+/// trees with zero padding, [`P1Transcript`] and width-eight grinding.
+/// Paths carry three siblings per level and cap heights count arity-four levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct P1Whir;
 

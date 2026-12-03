@@ -70,27 +70,13 @@ impl<E: IsField> Program<E> {
         scratch[self.root as usize].clone()
     }
 
-    /// The same program, emitted on demand: each step where the step that
-    /// uses it first needs it, the operand that holds more values evaluated
-    /// first, and every read — a factor's value or a constant — emitted again
-    /// at each use instead of once and held.
+    /// Emit the same program with reads repeated at each use and sums accumulated
+    /// as terms become available. This reduces the live slots each device thread needs.
     ///
-    /// A value lives from its step to its last use. [`simplify`](Self::simplify)
-    /// makes every read of a column or a constant one step, and a batch is
-    /// written piece by piece: every root, then their weighted sum; every
-    /// interaction's side, then theirs. So a batch holds each shared read from
-    /// its first use to its last, and each root or side until the sum at the
-    /// end. On the widest precompile's batch that is 2,763 values a thread
-    /// (`thoughts/zf/gap2/fix2/I-GFS.md` §15.5). On demand, a sum's terms are
-    /// added in as they are made, which is the running sum a lean builder
-    /// would write, and a read lives for one step.
-    ///
-    /// The order is the Sethi–Ullman one: of two operands, the one needing more
-    /// values goes first, so the other is held while less is live. A step is
-    /// the same operation on the same operands as before, so every value is
-    /// the same, to the limb. A reload costs a load, plus the extension to the
-    /// interpolation node for a factor. Nothing is simplified again, which
-    /// would merge the reads back.
+    /// Sethi–Ullman order evaluates the operand with the larger live set first,
+    /// so the other operand is held for fewer steps. Each operation keeps its operands
+    /// and result. Keep the repeated reads: [`simplify`](Self::simplify) would merge them
+    /// and extend their live ranges again.
     pub fn on_demand(&self) -> Self {
         let n = self.steps.len();
         let reads = |op: &Op<E>| matches!(op, Op::Var(_) | Op::Fixed(_));

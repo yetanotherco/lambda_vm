@@ -1,22 +1,10 @@
-//! The `ConstraintBuilder` single-body constraint front-end.
+//! One [`ConstraintBuilder`] body serves three consumers. [`ProverEvalFolder`]
+//! evaluates trace rows over the base field. [`VerifierEvalFolder`] evaluates
+//! at the extension-field OOD point. [`CaptureBuilder`] records the same
+//! algebra in a [`ConstraintProgram`] and measures degrees at setup.
 //!
-//! One constraint body, written once against [`ConstraintBuilder`], is
-//! interpreted three ways depending on the implementation it runs over:
-//! - [`ProverEvalFolder`]: `Expr = FieldElement<F>` — compiled per-row prover
-//!   evaluation (the CPU hot path).
-//! - [`VerifierEvalFolder`]: `Expr = FieldElement<E>` — the same body at the
-//!   OOD point (and, monomorphized into the guest binary, the recursion path;
-//!   no capture, no hashing, no interpretation in-circuit).
-//! - [`CaptureBuilder`]: `Expr` = an owned expression tree — one setup-time run
-//!   that flattens into the flat [`ConstraintProgram`] IR for the CPU
-//!   interpreter and the GPU, measuring constraint degrees along the way.
-//!
-//! A table's constraints are packaged as a [`ConstraintSet`]: idx-ordered
-//! [`ConstraintMeta`] (plain data: kind, declared degree, zerofier shape) plus
-//! THE single `eval` body that emits every constraint.
-//!
-//! Fixed packing-shift constants (`2^8`/`2^16`/`2^24`) have no dedicated leaf:
-//! bodies lower them through `const_base`, like any other structural constant.
+//! A [`ConstraintSet`] pairs that body with index-ordered [`ConstraintMeta`].
+//! The kind and row domain determine how each root enters the quotient.
 
 use std::marker::PhantomData;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -266,13 +254,9 @@ pub trait ConstraintSet<F: IsField, E: IsField>: Send + Sync {
     /// The single constraint body: emits every constraint exactly once.
     fn eval<B: ConstraintBuilder<F, E>>(&self, b: &mut B);
 
-    /// The maximum multivariate degree over this set's base constraints — the
-    /// only degree info the proof consumes (via `composition_poly_degree_bound`,
-    /// which takes the per-table max). Declared once here instead of per
-    /// constraint; default 2 covers most tables, override to 3 for the few that
-    /// have a degree-3 constraint. Hand-declared, never auto-measured (that
-    /// would change the composition bound); the capture path asserts every
-    /// constraint's measured degree is `<=` this.
+    /// Declared degree bound for base constraints. The composition bound uses
+    /// the table maximum. Capture checks each measured degree against the
+    /// declaration so an underestimated degree cannot silently size the quotient.
     fn max_degree(&self) -> usize {
         2
     }

@@ -1,36 +1,14 @@
-//! The access history a run's walk needs, written by the fast engine as it
-//! runs (`LAMBDA_VM_EXEC_HISTORY`, the prover's record mode).
+//! Access records for the prover's trace walk. Each window records its starting
+//! register cells. Each cycle records old register timestamps and memory locations
+//! ([`HistExtra`]), and each ECALL records the affected memory and register cells.
 //!
-//! The prover's walk keeps, for every memory byte and register, the value and
-//! the timestamp of its last access, and reads them at each access (the old
-//! value and old timestamp of the MEMW rows). Today a lean pass and the
-//! walkers rebuild that state window by window. In history mode the engine
-//! keeps the timestamps itself — a `u32` per byte ([`TsShadow`]) and the 35
-//! register cells ([`RegisterCells`]) — stamped by the walk's own rules (the
-//! prover's `lean_pass.rs` states them; [`step_registers`] and
-//! [`ecall_accesses`] restate them here), and writes, beside each cycle's
-//! [`Log`], what the walk will read in that cycle:
+//! Byte history records old values and timestamps for loads and stores
+//! ([`MemAccess`]). Mixed timestamps go in [`WindowHistory::mixed`].
+//! [`WordHistory`] instead timestamps aligned eight-byte words. A crossing access
+//! records both words ([`WordAccess`]), and an ECALL records every word it covers.
 //!
-//! - every cycle: its register accesses' old timestamps and where its memory
-//!   accesses are ([`HistExtra`], 16 bytes beside the 40-byte log);
-//! - a load or store: the eight bytes at its address and their timestamp
-//!   ([`MemAccess`], 24 bytes); eight timestamps that differ go to the
-//!   window's [`WindowHistory::mixed`] list (32 bytes);
-//! - an ECALL: every byte the walk touches, with its value and timestamp before
-//!   the call, as side ranges, and its chip's register cells;
-//! - each window: the register cells at its start.
-//!
-//! Timestamps are the walk's: cycle `c` is at `4·c + 4`, its accesses at that
-//! and up to two later. They are held as `u32`, so a run in history mode stops
-//! (cleanly, [`HISTORY_MAX_CYCLES`]) where the no-epoch clock already does.
-//!
-//! The word history ([`WordHistory`]) keeps one timestamp an aligned 8-byte
-//! word ([`WordShadow`]) instead of one a byte, for a run whose memory is
-//! checked by word: a load or store's record is the word holding its first
-//! byte and, when it crosses, the next word ([`WordAccess`]); an ECALL's
-//! memory is the words it covers. A word's timestamp is its last access's,
-//! which is the largest of its bytes' in the byte history. Both histories run
-//! one loop ([`Keeper`]).
+//! The walk uses timestamp `4·c + 4` for cycle `c` and up to two later slots for
+//! accesses within the cycle. [`HISTORY_MAX_CYCLES`] keeps these timestamps in `u32`.
 use std::collections::BTreeMap;
 
 use crate::fp381::Field;

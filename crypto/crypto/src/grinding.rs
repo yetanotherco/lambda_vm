@@ -300,35 +300,17 @@ pub enum DeviceGrindKey {
     Keccak256,
     /// `math_cuda::grinding::generate_nonce_rpx_gpu`, big-endian felts.
     Rpx256,
-    /// `math_cuda::grinding::generate_nonce_p1_gpu`, big-endian felts (ZisK's
-    /// width-8 Poseidon1, `p1/*` exploration branch).
+    /// Device Poseidon1 grinding uses ZisK's width-eight permutation and big-endian felts.
     Poseidon1,
     /// `math_cuda::grinding::generate_nonce_blake3_gpu`, little-endian lanes
     /// (standard 7-round BLAKE3, [`crate::hash::blake3::Blake3Std`]).
     Blake3Std,
 }
 
-/// ★ A grinding digest, and the device arm it takes — stated BY THE DIGEST.
-///
-/// ⚠ **This replaced a central list, and the reason is the merge that created
-/// this file.** The dispatch used to be `has_device_kernel::<D>()`, a `TypeId`
-/// comparison against the two digests `crypto` happens to define. That is
-/// correct exactly while every grinding hash lives here. It stopped being true
-/// the moment the per-table branch merged in: its block path grinds with
-/// `prover::lfm::algebraic_commit::AlgebraicDigest<RpxCommit>`, which `crypto`
-/// cannot name at all — `prover` depends on this crate, not the reverse — so
-/// the list returned false, the RPX grind fell to the host rayon search, and
-/// nothing failed. It compiles, the proofs stay valid, and the only signal is a
-/// counter that does not increment.
-///
-/// As an associated constant the arm travels with the configuration instead:
-/// there is no list to be missing from, and
+/// A grinding digest declares its device kernel. The bound on
 /// [`TranscriptHash::Digest`](crate::fiat_shamir::transcript_hash::TranscriptHash::Digest)
-/// requires this bound, so a configuration that does not declare an arm does
-/// not compile rather than silently taking the slow one.
-///
-/// `None` is a statement too — BLAKE3 has no grind kernel, and the CPU search
-/// is where it belongs.
+/// makes downstream configurations declare an arm instead of silently falling
+/// back because their type is unknown to this crate. `None` requests host search.
 pub trait GrindDigest: Digest + OutputSizeUser<OutputSize = U32> + 'static {
     /// The device arm, or `None` for "the host search is the only one".
     const DEVICE_GRIND: Option<DeviceGrindKey>;

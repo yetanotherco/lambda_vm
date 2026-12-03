@@ -1,13 +1,8 @@
-//! Translates a table's bus interactions into the affine form
-//! [`multilinear::logup`] works over.
-//!
-//! A multiplicity and a fingerprint are both **linear** in the main
-//! columns, so each interaction is two affine expressions over the sumcheck's
-//! factors and neither needs a column of its own. The coefficients are found by
-//! **probing the real evaluators** — the value on an all-zero row is the
-//! constant, the value on a basis row is that column's coefficient — rather
-//! than re-deriving the packing formulas, which is what keeps this from
-//! drifting away from what the prover computes.
+//! Lower bus multiplicities and fingerprints to affine expressions in the
+//! trace factors for [`multilinear::logup`]. This assumes both expressions
+//! are affine. Probe the same evaluators as the prover at zero and basis rows
+//! to recover their constants and coefficients. A nonlinear term would be
+//! lost by this recovery.
 
 use math::field::{element::FieldElement, traits::IsField};
 use multilinear::{
@@ -127,22 +122,9 @@ where
         .collect()
 }
 
-/// The same recovery for a VECTOR of linear functions probed together.
-///
-/// One pass per candidate recovers every component's coefficient at once. That
-/// is what [`interaction_shapes`] needs: a fingerprint's bus elements all come
-/// out of ONE `combine_from` walk, so probing them one at a time would repeat
-/// that walk once per element and turn a pass per candidate into `elements`
-/// passes per candidate.
-///
-/// `slot_of` is asked about a column that is nonzero in ANY component, once —
-/// [`probe`]'s laziness widened to the vector.
-///
-/// ⚠ This duplicates [`probe`]'s dozen lines rather than replacing it.
-/// Expressing `probe` as a one-component call here would allocate a `Vec` per
-/// eval, and eval is the thing [`interactions`] is written to run as few times
-/// as possible. The two are held together by a test instead:
-/// `the_vector_probe_is_the_scalar_one_component_by_component`.
+/// Probe all affine components together so a basis row needs one
+/// `combine_from` walk. Request a factor only when some component uses it.
+/// Keep [`probe`] scalar so [`interactions`] avoids allocating a vector per probe.
 fn probe_many<E, S>(
     candidates: &[usize],
     slot_of: &mut S,
@@ -162,11 +144,8 @@ where
                 FieldElement::<E>::zero()
             }
         });
-        // A contract on `eval`, not a runtime condition: the one producer is a
-        // fingerprint's bus elements, whose count is a property of the
-        // interaction and not of the columns it is asked about. Stated as an
-        // assert rather than an error so a future producer that breaks it says
-        // so here instead of silently dropping a component.
+        // The bus interaction fixes the component count independently of its row.
+        // Check it each time so a new evaluator cannot silently drop components.
         assert_eq!(
             at_basis.len(),
             constants.len(),

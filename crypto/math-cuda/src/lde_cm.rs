@@ -1,51 +1,22 @@
-//! Column-major coset LDE engine — the device LDE of the commits.
+//! Column-major coset LDE using cache-sized groups of columns. The kernels in
+//! `kernels/ntt_cm.cu` fuse levels in registers and shared memory. The output
+//! layout lets downstream kernels read columns directly without a transpose.
 //!
-//! The legacy LDEs in [`crate::lde`] run one butterfly level per launch over
-//! the whole matrix: an LDE of `2^22 × 245` at blowup 2 makes ~33 whole-matrix
-//! DRAM passes. This engine instead transforms the columns a CHUNK at a time,
-//! the chunk sized so its working set stays in L2 between launches, and runs
-//! 4..8 levels per launch out of registers and shared memory
-//! (`kernels/ntt_cm.cu`). DRAM then sees the trace about once and the LDE about
-//! once, and the LDE comes out column-major — the layout every downstream kernel
-//! reads — so the row-major commits also lose their in-place transpose. On the
-//! W3/K0 shapes it runs within 1.2–1.4× of ZisK's production LDE and cuts the
-//! whole row-major commit to 0.58–0.67× (`thoughts/zf/gap/fix/NTT.md`).
+//! The inverse DIF NTT writes bit-reversed coefficients to scratch. Its last
+//! pass multiplies slot `p` by `weights[rev(p)]`. The caller's coset weights
+//! include `1/n`. Omitting it would scale every evaluation by `n`.
+//! The forward DIT NTT reads scratch at the blowup's spacing, with zeros
+//! between coefficients, and writes evaluations in natural order.
+//! The kernels may produce different raw field representations of equal values.
+//! Hashes and serialization canonicalize them before committing.
 //!
-//! Per chunk of `C` columns the driver runs:
+//! WHIR uses [`spread_ntt_column`] for a forward transform without a coset shift.
+//! Its windowed twiddles avoid caching a root table proportional to the codeword.
+//! Encoding uses up to ten levels per pass ([`plan_wide`]). Trace LDE uses [`plan`].
+//! [`with_ntt_wide`] lets parity tests compare the schedules.
 //!
-//! 1. the iNTT of each column, DIF (natural in, bit-reversed out) with the
-//!    inverse roots and no `1/n`: the first pass reads the caller's source and
-//!    writes the chunk's scratch `W` (`C × n`), so the source is never written;
-//!    the last pass multiplies position `p` by `weights[rev(p)]` — the caller's
-//!    coset weights, which carry the `1/n`;
-//! 2. the forward NTT at `N = n·blowup`, DIT (bit-reversed in, natural out): the
-//!    first pass reads `W` with the coset spread fused in (position `B·q` is
-//!    `W[q]`, every other position zero — never stored), the rest run in place
-//!    in the destination column.
-//!
-//! The field values are those of the legacy pipeline — the LDE of a column is
-//! one polynomial evaluated on one coset, and both pipelines use the caller's
-//! weights and the same roots of unity — so roots and every downstream value
-//! are unchanged; only the non-canonical representation of a value may differ,
-//! which nothing downstream observes (the hashes and the serialisation
-//! canonicalise).
-//!
-//! The WHIR commit's encoding (`whir::commit_from`) is one column of the same
-//! forward transform with no coset: the coefficients, spread at the blowup's
-//! spacing, go through the forward passes ([`spread_ntt_column`]) with the
-//! spread fused into the first. It reads an 8 KiB windowed root table, where
-//! the legacy encoding reads `Backend::fwd_twiddles_for`: `2^(log_n − 1)`
-//! values per codeword size, built on the host and cached on the card for the
-//! life of the process, outside the VRAM ledger (512 MiB for a `2^27`
-//! codeword, 2 GiB for `2^29`). The encoding takes passes of up to 10 levels
-//! ([`plan_wide`]): three passes at the production `2^28` instead of four
-//! ([`with_ntt_wide`] holds [`plan`]'s for a parity test). Every pass is bound by memory
-//! bandwidth, so the passes are the cost; the trace LDEs keep [`plan`].
-//!
-//! It is the default wherever it applies ([`engine_enabled`]). The legacy path
-//! stays for what the engine does not take — a caller that wants the row-major
-//! LDE back on the host, and shapes outside [`supports`] (for the encoding,
-//! [`spread_supports`]) — and, whole, under a test's [`with_engine`].
+//! See [`supports`] and [`spread_supports`] for supported shapes and [`engine_enabled`]
+//! for dispatch. Callers that need a row-major host result use [`crate::lde`].
 
 use std::cell::Cell;
 use std::sync::Arc;

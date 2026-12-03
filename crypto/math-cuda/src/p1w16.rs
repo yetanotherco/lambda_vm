@@ -1,10 +1,5 @@
-//! ⛔ D-HASH stage 1 (diagnostic; on NO proving path): the Poseidon1
-//! width-16 measurement kernels (`kernels/p1w16.cu`), their parity entry
-//! points, and the microbenchmark against the RPX kernels.
-//!
-//! The module is loaded on first use from its own cubin, never by
-//! [`crate::device::Backend::init`], so a proving process never loads it.
-//! Digests are four canonical `u64`s per node (a measurement format).
+//! Poseidon1 width-16 parity probes and microbenchmarks. This module loads
+//! `kernels/p1w16.cu` on demand. Its measurement digests are four canonical felts.
 
 use std::time::Instant;
 
@@ -45,9 +40,8 @@ pub struct Kernels {
     pub grind_search: CudaFunction,
 }
 
-/// ZisK's instance (stage P1 of the Poseidon1 base STARK): its leaf hash over
-/// the coset and LDE-row geometries (Fourier-domain permutation), and the
-/// width-8 permutation and grind at [`W8_VARIANTS`].
+/// ZisK's Fourier-domain Poseidon1 leaf hash for cosets and LDE rows,
+/// with the grinding permutation in [`W8_VARIANTS`].
 pub struct Zisk {
     pub leaves_base_coset: CudaFunction,
     pub leaves_ext3_coset: CudaFunction,
@@ -232,10 +226,8 @@ fn median_ns(reps: u32, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
     Ok(t[t.len() / 2])
 }
 
-/// ★ The stage-1 microbenchmark: one `2^log_len`-element base codeword hashed
-/// as 64-element WHIR fold cosets, then its tree, then a grind scan, under RPX
-/// (the production kernels and walk) and under both Poseidon1 variants. Every
-/// line is `BENCH <what> <hash> <ns> ns/perm (<perms> perms, <ms> ms)`.
+/// Benchmark WHIR coset leaves, tree and grinding on the same base codeword
+/// under RPX and both Poseidon1 variants.
 pub fn microbench(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<String>> {
     let be = backend()?;
     let m = module()?;

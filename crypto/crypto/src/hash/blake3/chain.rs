@@ -1,46 +1,16 @@
-//! [`Blake3Chain`] — the byte hash the RV64 prover's commitments are built from.
+//! [`Blake3Chain`] hashes RV64 commitments as one BLAKE3 chunk of any length.
+//! Split the message into 64-byte blocks and zero-pad the last. Start at [`BLAKE3_IV`]
+//! with counter 0 throughout. Set `CHUNK_START` on the first block and
+//! `CHUNK_END | ROOT` on the last, with its actual byte count as `block_len`.
+//! The digest is the first eight output words in little-endian order.
 //!
-//! **Specified in `thoughts/shared/block-compression/PA-PLAN.md` §1.7, which is
-//! the normative text; this is the implementation of it.** The construction is
-//! DRAFT: it is the working default by standing decision, and formally awaits
-//! ratification. §1.7.3 lists the forks that are still open.
+//! At seven rounds, messages of at most 1024 bytes agree with `blake3::hash`
+//! because a single chunk's output is the root. Longer messages stay in the
+//! same chain, so the framing diverges from standard BLAKE3.
 //!
-//! # The construction, in one sentence
-//!
-//! **Standard BLAKE3 restricted to a single chunk that never ends.** The message
-//! is split into 64-byte blocks, the last zero-padded; the chaining value starts
-//! at [`BLAKE3_IV`] and each block compresses it forward with `t = 0`; the first
-//! block carries `CHUNK_START`, the last carries `CHUNK_END | ROOT` and the true
-//! byte count as its `block_len`. The digest is the low 8 output words,
-//! little-endian.
-//!
-//! # Why this shape
-//!
-//! It is chosen so that two other things are true by construction rather than by
-//! agreement, which is the whole reason to prefer it to a bare chain with one
-//! flag constant:
-//!
-//! - **For any message of at most 1024 bytes, at 7 rounds, this IS
-//!   `blake3::hash`.** Standard BLAKE3's first chunk is exactly this chain, and a
-//!   message of at most one chunk has that chunk's output as its root — so `ROOT`
-//!   lands on the same compression. The official crate is therefore a direct
-//!   known-answer test for the *framing*, not merely for the round function, over
-//!   the entire range that matters: leaves, FRI pairs and parents are all far
-//!   inside it. `seven_round_chain_is_the_blake3_crate` is that test.
-//! - **A 64-byte message is exactly a Merkle parent.** One block, first and last,
-//!   so `flags = 0x0B`, `block_len = 64`, `h = IV`, `t = 0` — which is what
-//!   `hash_new_parent` compresses and what the device kernel
-//!   (`math-cuda/kernels/blake3.cu`) implements. So the `StarkHash` invariant
-//!   that `Batched::hash_data(&vec![a, b]) == Pair::hash_data(&[a, b])` holds
-//!   because both are the same 64 bytes through this one function.
-//!
-//! Above 1024 bytes it deliberately leaves the standard: BLAKE3 would start a
-//! second chunk (`t = 1`, chaining value reset to `IV`) and build a tree over
-//! chunk chaining values. Keeping one unbounded chunk costs nothing at 6 rounds,
-//! where no external verifier exists in any case, and saves both a chunk-tree
-//! state machine in every CUDA kernel and the same state machine again in the
-//! wrap's eDSL emitter. `past_one_chunk_leaves_the_blake3_crate` pins that the
-//! divergence is real, so the claim is falsifiable rather than decorative.
+//! A 64-byte Merkle parent has `flags = 0x0B`, `block_len = 64`, `h = IV` and `t = 0`.
+//! `hash_new_parent` and `math-cuda/kernels/blake3.cu` use that same compression,
+//! so batched and pair leaves hash the same two digests identically.
 
 use digest::{FixedOutput, FixedOutputReset, HashMarker, Output, OutputSizeUser, Reset, Update};
 

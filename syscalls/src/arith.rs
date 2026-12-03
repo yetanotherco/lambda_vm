@@ -1,21 +1,11 @@
-//! The 256-bit modular arithmetic call (`ECALL −13`): one multiply, add or
-//! subtract of 256-bit values modulo a 256-bit modulus, proven by the ARITH256
-//! table.
+//! The ARITH256 table proves modular multiply, add and subtract (`ECALL −13`).
+//! Each operand is four little-endian limbs, 8-byte aligned by type. The first
+//! operand is overwritten. Operands may alias.
 //!
-//! Each value is a `[u64; 4]`, its 64-bit limbs least significant first (a
-//! `U256`'s own layout), so every operand is 8-aligned by its type. The result
-//! is written over the first operand. The operands may alias one another.
-//!
-//! What a call needs, or the VM stops (the executor refuses it; the caller
-//! checks first):
-//! - each operand's 32 bytes below one `2^32` boundary of its low address word
-//!   ([`fits`]);
-//! - the modulus nonzero;
-//! - a multiply: `x < m` or `y < m` (then the quotient fits the table);
-//! - a subtract: `y ≤ x + m` (`y < m` or `y ≤ x` suffices).
-//!
-//! An add has no other condition: [`reduce`] (`x + 0`) brings any `x` below
-//! `m`.
+//! The executor refuses operands crossing a `2^32` address-word boundary
+//! ([`fits`]) or a zero modulus. Multiplication needs `x < m` or `y < m`
+//! so its quotient fits the table. Subtraction needs `y ≤ x + m`.
+//! Addition accepts both operands unreduced, so [`reduce`] can add zero.
 
 /// The call's number in `a7` (`−13`). Must match the executor's
 /// `executor::arith::ARITH256_SYSCALL_NUMBER`.

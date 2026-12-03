@@ -1,35 +1,15 @@
-//! Group-leaf FRI layers (S3): a committed layer of fold exponent `d` groups
-//! `2^d` consecutive bit-reversed evaluations per leaf.
+//! Group FRI leaves hold `2^d` consecutive bit-reversed evaluations.
+//! The low `d` index bits become the high exponent bits after bit reversal,
+//! so each group covers one fiber of `x ↦ x^{2^d}`. Its folded point is at
+//! index `p >> d`.
 //!
-//! # Why a group is a coset, and how it folds
+//! [`group_fold`] applies `d` binary folds with challenges
+//! `ζ, ζ², …, ζ^{2^{d−1}}`, matching the prover's fold on that fiber.
 //!
-//! A layer of length `n = 2^b` on the coset `o_b·⟨ω_n⟩` stores, at position
-//! `p`, the value at `o_b·ω_n^{br_b(p)}`. Bit reversal over `b` bits moves the
-//! low `d` bits of `p = g·2^d + t` to the top, so the group of leaf `g` holds
-//! the full fiber `x_g·⟨ω_{2^d}⟩` of `x ↦ x^{2^d}`, `x_g = o_b·ω_n^{br_{b−d}(g)}`,
-//! in bit-reversed order (`point(g·2^d + t) = x_g·ω_{2^d}^{br_d(t)}`), and
-//! `x_g^{2^d}` is the point at position `g` of the layer folded `d` times.
-//!
-//! The prover folds a committed layer with ONE challenge `ζ` as `d` successive
-//! binary folds with `ζ, ζ², …, ζ^{2^{d−1}}` (the unchanged binary fold, so the
-//! arity-`2^d` fold `2^d·Σ ζ^i f_i` of Haböck 2022/1216 eq. (3)). The verifier
-//! runs the same `d` levels on the group alone ([`group_fold`]): at level `ℓ`
-//! the pair `(2j, 2j+1)` sits at `(X, −X)`,
-//! `X = x_g^{2^ℓ}·ω_{2^{d−ℓ}}^{br_{d−ℓ−1}(j)}`, and
-//! `u'_j = (u_{2j} + u_{2j+1}) + ζ^{2^ℓ}·X⁻¹·(u_{2j} − u_{2j+1})`, exactly the
-//! prover's `fold_evaluations_in_place` restricted to one fiber.
-//!
-//! # What a query checks per layer (the load-bearing checks)
-//!
-//! 1. the group is the leaf: hashed in full (`H::Batched` over the `2^d`
-//!    values) and authenticated against the layer root at `leaf = p >> d`,
-//!    with the exact path length;
-//! 2. the slot check `group[p & (2^d − 1)] == v` — the round-consistency check
-//!    tying this layer to the value the previous fold produced;
-//! 3. the group fold with `ζ_j` gives the value at `p >> d` of the next layer.
-//!
-//! Dropping 1 or 2 is a soundness break; `fri_group_tests` has a named test
-//! that turns red for each (M1, M2).
+//! Authenticate the whole group at `p >> d` under the layer root with the
+//! exact path length. Then require `group[p & (2^d − 1)]` to equal the value
+//! from the preceding fold. Both checks are needed: the path binds the group
+//! to the committed layer, and the slot equality joins consecutive layers.
 
 use crypto::merkle_tree::traits::IsStreamingLeafBackend;
 use math::fft::bit_reversing::reverse_index;

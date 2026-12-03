@@ -1,88 +1,22 @@
-//! Build-time serialization of an AIR's transition constraints — "constraints
-//! as data".
+//! Serializable transition constraints captured at build time.
 //!
-//! [`DeviceProgram`](super::device::DeviceProgram) already flattens a captured
-//! [`ConstraintProgram`] into POD arrays, but a program alone does not describe
-//! an AIR's transition constraints: evaluating the roots is only part of the
-//! job. A consumer also needs each constraint's ZEROFIER shape (which capture
-//! discards) and the AIR's shape scalars. This module bundles all of it into one
-//! serializable [`ConstraintArtifact`].
+//! [`ConstraintArtifact`] stores the node-ID program, per-root kind and end
+//! exemptions, the AIR shape and the composition degree multiplier. The
+//! program alone lacks the row domain. End exemptions select the zerofier,
+//! so dropping them would divide a constraint by the wrong polynomial.
+//! Production VM constraints use a uniform zerofier. Example AIRs exercise
+//! end exemptions, and the GPU path requires uniformity.
 //!
-//! # Why the bundle is four things, not one
+//! The degree bound must be linear in trace length for its multiplier to
+//! size the composition polynomial. Capture probes this. The artifact
+//! can be reused across proof options: AIR construction supplies them,
+//! static commitments supply the blowup-dependent roots, and the public
+//! inputs determine boundary constraints. Derive auxiliary widths and root
+//! counts from the trace layout and program so they cannot disagree.
 //!
-//! Derived from what [`crate::verifier`] actually calls on an AIR, not from the
-//! trait surface:
-//!
-//! 1. **The program** — `nodes` / `base_consts` / `ext_consts` / `roots` /
-//!    `num_base`, as a flat POD projection of the captured [`ConstraintProgram`]
-//!    ([`ArtifactNode`], node-id operands). Replaces `AIR::compute_transition`.
-//!    Note this is NOT [`DeviceProgram`]'s form — see [`ArtifactNode`] for why
-//!    the artifact keeps the liftable node-id form and re-lowers on demand.
-//! 2. **Per-constraint metadata** — `{kind, end_exemptions}` per constraint.
-//!    Capture DISCARDS this: [`ConstraintProgram`] records each constraint's
-//!    root but not the row domain it applies to, and `end_exemptions` is what
-//!    picks the constraint's zerofier
-//!    (`AIR::transition_zerofier_evaluations_grouped` keys its dedup groups on
-//!    exactly this field). A program without it evaluates the right algebra
-//!    against the wrong divisor.
-//!
-//!    **Production zerofiers are UNIFORM.** Measured, not assumed: every
-//!    production constraint across all 28 tables emits through `RowDomain::ALL`
-//!    — `RowDomain::except_last` appears only in `crate::examples` and in tests.
-//!    So `end_exemptions` is 0 everywhere and every table has exactly ONE
-//!    zerofier group. Two things follow. The GPU constraint path already
-//!    *requires* a uniform zerofier, so that precondition holds in fact rather
-//!    than by luck. And a consumer evaluating these constraints needs one
-//!    zerofier per AIR, not one per distinct exemption value — worth knowing
-//!    before speccing the general case defensively.
-//!
-//!    The field is still carried, and is still load-bearing for anything that
-//!    is not a production VM table (the example AIRs use exemptions). It is
-//!    covered by `ExemptConstraints` in `artifact_tests`, deliberately, so that
-//!    "always zero in production" cannot decay into "never tested".
-//! 3. **The AIR shape** — widths, step size, transition offsets, the next-row
-//!    column set (which decides the pruned `g·z` OOD opening), max bus elements.
-//! 4. **The composition degree multiplier** — see
-//!    [`AirShape::composition_degree_multiplier`]. This one is easy to miss: it
-//!    lives in neither [`AirContext`](crate::context::AirContext) nor
-//!    [`ConstraintMeta`], only inside the `ConstraintSet` impl and the LogUp
-//!    layout, yet the verifier needs it to size the composition polynomial.
-//!
-//! # What is deliberately NOT in the bundle
-//!
-//! - **`ProofOptions`.** `AirContext` bundles the proof options in with the
-//!   shape scalars, but a captured program does not depend on them (pinned by
-//!   the blowup-invariance test in the prover's artifact suite). Storing them
-//!   would multiply the artifact count by the number of blowup factors for no
-//!   information gain, and would wrongly imply the constraints are
-//!   options-dependent. Options are supplied at AIR construction.
-//! - **Trace length / epoch size.** No AIR constructor takes one, so the axis is
-//!   structurally absent; the only route by which it could reach the artifact is
-//!   `composition_poly_degree_bound(n)`, which the artifact stores divided
-//!   through by `n`. That division is sound only if the bound is exactly linear,
-//!   which `artifacts_are_invariant_across_trace_length` sweeps per table rather
-//!   than assuming.
-//! - **The preprocessed COMMITMENT.** `AIR::precomputed_commitment` is a
-//!   blowup-dependent Merkle root, delivered by the existing static-commitment
-//!   mechanism. Only the `is_preprocessed` / `num_precomputed_columns` shape
-//!   flags are artifact material; putting the root here would reintroduce the
-//!   options dependence the previous point removes.
-//! - **Boundary constraints.** `AIR::boundary_constraints` is a function of the
-//!   public inputs, not a static property of the AIR, so it is not data in the
-//!   sense this artifact means. Serializing it is a separate problem.
-//! - **Derived scalars.** `has_aux_trace` and `num_auxiliary_rap_columns` are
-//!   pure functions of `trace_layout`; `num_transition_constraints` is
-//!   `roots.len()`. Storing a second copy only creates a way for the two to
-//!   disagree.
-//!
-//! # Guest safety
-//!
-//! [`ConstraintArtifact::capture`] CAPTURES — it calls
-//! `AIR::constraint_program`, which hash-conses. It is a build-time entry point
-//! and must never run in a guest. Everything else here (deserialize,
-//! [`ConstraintArtifact::program`], [`ConstraintArtifact::validate_against`]) is
-//! pure data handling and is guest-safe: that asymmetry is the whole point of
-//! the artifact.
+//! Use [`ConstraintArtifact::capture`] only at build time because it hash-conses.
+//! Deserialization, [`ConstraintArtifact::program`] and
+//! [`ConstraintArtifact::validate_against`] handle data in the guest.
 
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as GoldilocksExtension;
@@ -249,28 +183,13 @@ pub struct AirShape {
 // The artifact
 // =============================================================================
 
-/// A build-time-serializable bundle of one AIR's transition constraints.
+/// Build-time bundle of one AIR's transition constraints. Read its program
+/// with [`ConstraintArtifact::program`] in the guest.
 ///
-/// Produced by [`ConstraintArtifact::capture`] (build time, captures) and
-/// consumed by [`ConstraintArtifact::program`] (guest-safe, pure data).
-///
-/// # A trap for anyone optimizing a consumer of this program
-///
-/// The node list is HASH-CONSED: structurally identical subexpressions share one
-/// node, which is why the program is compact. That same sharing makes the
-/// obvious peepholes UNSOUND if applied naively.
-///
-/// Concretely, fusing `Add(Mul(a,b), c)` into a fused multiply-add is only valid
-/// when the `Mul` has exactly ONE consumer. A shared `Mul` feeds several
-/// parents, and fusing it into each would recompute it per parent — turning a
-/// saving into a loss. A node named by [`Self::roots`] counts as a consumer too:
-/// fusing it away deletes the value the quotient recombination reads.
-///
-/// The rule generalizes to any rewrite that moves work into a consumer: compute
-/// the fanout over `nodes` (plus `roots`) first and require it to be 1. The
-/// property that makes this IR small is the property that makes rewriting it
-/// hazardous, and the two are easy to reason about separately and get wrong
-/// together.
+/// The program shares structurally identical nodes. Count operands and
+/// [`Self::roots`] as consumers before fusing a node into a parent. A shared
+/// node would be recomputed per parent, and removing a root would drop a
+/// value the quotient needs.
 #[derive(Clone, Debug, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ConstraintArtifact {
     /// Topologically ordered flat instruction list (id `i` references only

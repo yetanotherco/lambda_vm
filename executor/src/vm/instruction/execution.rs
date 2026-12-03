@@ -210,13 +210,8 @@ pub fn keccak256_digest(input: &[u8]) -> [u8; 32] {
     digest
 }
 
-/// Syscall number for the BLAKE3 6-round compression accelerator
-/// (u64::MAX - 2 = 0xFFFF_FFFF_FFFF_FFFD).
-///
-/// This is the **6-round internal variant** of the BLAKE3 compression function
-/// (`thoughts/blake3/blake3-chip/DESIGN.md`), intended for in-house Merkle /
-/// Fiat–Shamir use — it is NOT standard 7-round BLAKE3 and its security rests
-/// on the named 6-round assumption recorded in the design.
+/// BLAKE3 six-round compression syscall (`u64::MAX - 2`). Merkle and Fiat–Shamir
+/// uses of this variant assume collision resistance of six-round compression.
 ///
 /// ABI: `x10` = 8-byte-aligned pointer to a 176-byte state region laid out as
 /// consecutive little-endian dwords at `addr + 8k`:
@@ -288,40 +283,14 @@ pub const BLAKE3_BLOCK_BYTES: u64 = 64;
 pub const BLAKE3_ABSORB_CTRL_DWORDS: u64 = 8;
 /// Dword offset of `cv_out` inside the absorb control region.
 pub const BLAKE3_ABSORB_CV_OUT_DWORD: u64 = 4;
-/// Largest `num_blocks` one absorb ecall accepts — 1 024 blocks, 64 KiB of
-/// message.
-///
-/// A guest with more to hash calls again; the chain is stateless across calls
-/// because the chaining value travels through the control region.
-///
-/// Three things the cap has to do, in increasing order of how easy they are to
-/// get wrong:
-///
-/// 1. **Soundness.** The chip counts a group's rows down from `num_blocks` in a
-///    single field element, so the count must stay far below the modulus for
-///    "the group has exactly `num_blocks` rows" to follow from "the counter
-///    reaches 1".
-/// 2. **Address arithmetic.** `num_blocks * 64` must not wrap.
-/// 3. ★ **Trace height.** Every other accelerator is one CPU cycle to one chip
-///    row, so an epoch's table heights are implicitly bounded by its cycle
-///    budget — epochs split on cycles. This ecall is the first to break that
-///    ratio: it is ONE cycle and up to `BLAKE3_ABSORB_MAX_BLOCKS` BLAKE3 rows,
-///    and the BLAKE3 table has no entry in `prover::tables::max_rows` at all.
-///    At 3 219 columns a row is ~26 KiB of trace, so an unbounded absorb near
-///    an epoch boundary could demand a table height nothing sized for.
-///
-/// 1 024 is chosen for (3), and it is free: the guest cost of an absorb is flat
-/// in message length past ~4 blocks (measured 552 cycles at both 256 B and
-/// 1 KiB, 558 at 4 KiB), and real absorbs — verifier leaves, transcript
-/// segments — are KiB-class. So capping at 64 KiB costs nothing measurable and
-/// bounds one ecall's trace to ~26 MiB instead of ~1.7 GiB.
+/// Bound one chained absorb to 1024 blocks. The BLAKE3 chip's field countdown
+/// relies on a bounded count to fix the row count. The cap also bounds
+/// `num_blocks * 64` and the trace growth from a single CPU cycle, since epochs
+/// split on cycles and the BLAKE3 table has no separate sizing limit.
 pub const BLAKE3_ABSORB_MAX_BLOCKS: u64 = 1 << 10;
 
-/// Syscall number for the ECSM (elliptic-curve scalar multiply) accelerator.
-///
-/// The spec uses ECALL number `-11`; interpreted as an unsigned 64-bit value that is
-/// `u64::MAX - 10 = 0xFFFF_FFFF_FFFF_FFF5`, which the ECSM core table puts on the `Ecall`
-/// bus as `[lo32, hi32] = [2^32 - 11, 2^32 - 1]`.
+/// ECSM syscall `-11`. The ECSM table sends its unsigned limbs on the Ecall bus
+/// as `[2^32 - 11, 2^32 - 1]`.
 pub const ECSM_SYSCALL_NUMBER: u64 = u64::MAX - 10;
 
 /// Syscall number for the ECDSA public-key recovery accelerator (secp256k1).
@@ -344,44 +313,17 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
-/// Syscall number for the copy accelerator, serving `memcpy` and `memmove`.
-///
-/// The spec uses ECALL number `-30`, i.e. `u64::MAX - 29 = 0xFFFF_FFFF_FFFF_FFE2`,
-/// which the COPY table puts on the `Ecall` bus as
-/// `[lo32, hi32] = [2^32 - 30, 2^32 - 1]`.
-///
-/// It starts a new group deliberately. `-1` through `-10` are reserved for hash
-/// accelerators (`-1` SHA256, `-2` KECCAK today), and the earlier `-3`/`-4` pair sat
-/// inside that range. Must match `syscalls/src/syscalls.rs`.
+/// COPY syscall `-30` for `memcpy` and `memmove`. The Ecall bus uses
+/// `[2^32 - 30, 2^32 - 1]`. Match the number in `syscalls/src/syscalls.rs`.
 pub const DMA_MEMCPY_SYSCALL_NUMBER: u64 = u64::MAX - 29;
-/// Maximum bytes accepted by one DMA ecall. The guest `memcpy` stub chunks larger
-/// copies to stay under it, and it sizes the fixed scratch buffer the snapshot below
-/// copies through. The AIR does *not* enforce it — the spec places no bound on
-/// `count` — so the executor is strictly stricter than the chip here, and this limit
-/// is the side to relax if the two are ever made to agree.
+/// Executor cap for one DMA call. The guest chunks larger copies and this cap
+/// sizes the snapshot scratch buffer. The COPY AIR admits larger counts.
 pub const DMA_MEMCPY_MAX_BYTES: u64 = 256;
 
-/// Width of one COPY row: eight bytes while at least eight remain, then one per
-/// remaining byte.
-///
-/// The AIR does not require this schedule. `single` is a free bit, so a one-byte row
-/// is legal at any count and a prover may walk one-byte rows to reach eight-byte
-/// alignment and keep the body on the cheaper `MEMW_A` table. This function simply
-/// declines to.
-///
-/// It used to do exactly that, splitting whenever `src` and `dst` shared a residue
-/// mod 8. Measured on a real mainnet block, that cost more than it saved: prove time
-/// 109.169s without the split against 111.780s with it, with row counts lower and
-/// committed elements unchanged on three of four fixtures and lower on the fourth.
-/// The reason is that the chip has only two widths. Aligning an end costs up to seven
-/// one-byte rows at the head and shifts the tail into up to seven more, so buying two
-/// or three `MEMW_A` rows costs a dozen rows on the wider `MEMW` table. A schedule
-/// gated on a minimum body length could still win; the AIR already permits it, so it
-/// can be added later without touching the constraint system or the proof format.
-///
-/// `src`, `dst`, `offset` and `is_write` stay in the signature for that reason: every
-/// consumer — the executor's row count, the trace builder, the sizing pass and the CLI
-/// report — already routes through here, so a future schedule needs no new plumbing.
+/// Width of a COPY row: eight bytes when possible, one byte for the tail.
+/// The AIR permits single-byte rows at any count. Splitting to reach alignment
+/// can cost more wide MEMW rows at the edges than it saves with MEMW_A in the body.
+/// The executor, trace builder, sizing pass and CLI share this schedule.
 pub fn copy_row_width(src: u64, dst: u64, offset: u64, remaining: u64, is_write: bool) -> u8 {
     if remaining < 8 {
         return 1;
@@ -390,17 +332,9 @@ pub fn copy_row_width(src: u64, dst: u64, offset: u64, remaining: u64, is_write:
     8
 }
 
-/// Total COPY rows one ecall produces.
-///
-/// There is no separate terminal row: the chain ends on the row that moves the last
-/// bytes, which is the row where `count == step`. A zero-length call still needs one
-/// row, the degenerate `(count, first) = (0, 1)` state the AIR admits.
-///
-/// The width follows from `count` alone today, so this is `count / 8 + count % 8`,
-/// floored at one. It is still written as a loop over `copy_row_width` because that
-/// function is what the trace builder and the sizing pass call, and a future schedule
-/// that reads the addresses would otherwise silently diverge from the rows actually
-/// built. Every consumer that needs a row count goes through here for the same reason.
+/// Count rows using the trace builder's [`copy_row_width`] schedule so sizing
+/// matches the rows emitted. The last transfer is terminal. The AIR still
+/// requires a first row for a zero-byte call.
 pub fn copy_trace_rows(src: u64, dst: u64, count: u64, is_write: bool) -> u64 {
     let mut rows = 0;
     let mut offset = 0u64;
@@ -413,45 +347,20 @@ pub fn copy_trace_rows(src: u64, dst: u64, count: u64, is_write: bool) -> u64 {
     }
     rows.max(1)
 }
-/// Syscall number for `memset`, the same accelerator run with the read/write
-/// timestamp order inverted.
-///
-/// The spec uses ECALL number `-31`, i.e. `u64::MAX - 30 = 0xFFFF_FFFF_FFFF_FFE1`,
-/// which the COPY table puts on the `Ecall` bus as
-/// `[lo32, hi32] = [2^32 - 31, 2^32 - 1]`. Must match `syscalls/src/syscalls.rs`.
-///
-/// COPY decodes the functionality by receiving the syscall number as a line in
-/// `is_set` and `is_write`, so the three accepted numbers are exactly `64`, `-30`
-/// and `-31` and nothing else is reachable. The bitness of the two flags is what
-/// carries the decoding argument.
+/// COPY syscall `-31` for `memset`, with write before read. Match
+/// `syscalls/src/syscalls.rs`. COPY's Ecall decode uses the bitness of
+/// `is_set` and `is_write` to restrict syscall numbers to `64`, `-30` and `-31`.
 pub const DMA_MEMSET_SYSCALL_NUMBER: u64 = u64::MAX - 30;
 
-/// The one operand shape a DMA memset ecall may have: the destination trails the
-/// source by exactly one wide row.
-///
-/// This is not a convention, it is what makes the call sound. The accelerator runs
-/// an `is_set` call with the write at `T` and the read at `T+1`, so a row's read
-/// observes writes the same call already made — which is what propagates the seed.
-/// That pins the copied value only while the read resolves to a *different*,
-/// already-written address. With `dst == src` the read and the write address the
-/// same cell at adjacent timestamps, the memory argument is satisfied by
-/// `value == value`, and the eight value lanes become free field elements: a prover
-/// could put anything it liked into RAM. The AIR therefore pins `dst = src + 8` on
-/// every `is_set` row — as one `ADD`, so the relation holds across the 2^32 limb
-/// boundary too — and this constant is what both sides import so the two bounds
-/// cannot drift.
+/// A DMA memset row writes at `T` and reads at `T+1`. The COPY AIR's ADD lookup
+/// pins `dst = src + 8` across the address limbs, so the read sees the same call's
+/// earlier writes and propagates the seed. With `dst == src`, the memory argument
+/// would equate a write to its own read and leave all eight value lanes free.
 pub const DMA_MEMSET_GAP: u64 = 8;
 
-/// Syscall number for the non-constraining `Hint` ecall.
-///
-/// The host computes a modular inverse or square root and writes it back to the
-/// guest, which MUST verify it (e.g. `x·inv == 1`) and recompute in software on a
-/// verification failure. The ecall adds no in-circuit correctness constraint of its
-/// own — it lets the guest replace an expensive computation with a cheap check,
-/// without letting the (prover-chosen) hinted value change the guest's result.
-/// ECALL number `-32`, i.e. `u64::MAX - 31`. The spec's ECALL list does not define
-/// `hint`, so it takes the first number below the copy group (`-30` memcpy/memmove,
-/// `-31` memset) rather than sitting between them.
+/// Hint syscall `-32` computes an inverse or square root. Its circuit does not
+/// constrain the result. The guest must verify it and recompute on failure so
+/// a prover-chosen hint cannot affect the answer.
 pub const HINT_SYSCALL_NUMBER: u64 = u64::MAX - 31;
 
 /// Hint operation selector passed in `a0`.
@@ -1147,21 +1056,13 @@ impl Instruction {
                         }
 
                         let ctrl_bytes = BLAKE3_ABSORB_CTRL_DWORDS * 8;
-                        // Unreachable today — the cap above bounds this by
-                        // 2^16 · 64 = 4 MiB — and kept anyway, so that raising
-                        // BLAKE3_ABSORB_MAX_BLOCKS cannot silently turn a
-                        // multiply into a wrap. The tests reach the address
-                        // overflow below, not this arm.
+                        // Keep the checked multiply so raising the block cap cannot wrap the byte
+                        // length.
                         let msg_bytes = num_blocks
                             .checked_mul(BLAKE3_BLOCK_BYTES)
                             .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(msg_addr))?;
-                        // The LAST addressable byte of each region, kept rather
-                        // than discarded: the overlap test below is written on
-                        // these, so it cannot overflow on a guest-chosen address.
-                        // (`end = addr + bytes` would: a region ending exactly at
-                        // 2^64 wraps to 0, which panics in a debug build and in
-                        // release silently reports "no overlap" for regions that
-                        // do overlap.)
+                        // Use inclusive end addresses for overlap. An exclusive end of `2^64`
+                        // would overflow and could hide a real overlap.
                         let ctrl_last = ctrl_addr
                             .checked_add(ctrl_bytes - 1)
                             .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(ctrl_addr))?;
@@ -1169,11 +1070,8 @@ impl Instruction {
                             .checked_add(msg_bytes - 1)
                             .ok_or(ExecutionError::Blake3AbsorbAddressOverflow(msg_addr))?;
 
-                        // Every access of one absorb carries the same timestamp,
-                        // so an address touched by both regions would be accessed
-                        // twice at that timestamp and the MEMW consistency
-                        // argument could not order the pair. Reject rather than
-                        // emit a trace the prover cannot close.
+                        // One absorb uses one timestamp. Overlap would touch the same addresses
+                        // twice at that timestamp, which MEMW cannot order.
                         if ctrl_addr <= msg_last && msg_addr <= ctrl_last {
                             return Err(ExecutionError::Blake3AbsorbRegionOverlap);
                         }
@@ -1211,13 +1109,8 @@ impl Instruction {
                             )?;
                         }
 
-                        // Logged for the CPU row the way the other accelerators
-                        // log theirs. Both are inert today: `EcallEbreak`'s
-                        // decode writes no register, and `CpuOperation::from_log`
-                        // reads `dst_val` only under the Commit classification.
-                        // They are here for the absorb classification the chip
-                        // will add, which — like ECSM and HINT — will recover
-                        // x10..x13 from the register state rather than the log.
+                        // `EcallEbreak` decode writes no register. Only Commit consumes `dst_val`
+                        // in `CpuOperation::from_log`.
                     }
                     SyscallNumbers::Ecsm => {
                         // ECSM(-11): k×G on secp256k1.
@@ -1233,13 +1126,9 @@ impl Instruction {
                         {
                             return Err(ExecutionError::EcsmAddressOverflow);
                         }
-                        // xG and k must occupy disjoint 32-byte regions. The trace builder
-                        // reads each operand as unaligned doubleword MEMW accesses (xG at T,
-                        // k at T+1); if the regions overlap, the same address is touched at
-                        // both timestamps and the MEMW consistency argument can't prove the
-                        // access chain. The loaded values would still be well-defined — this
-                        // guard is about trace provability, not correctness of the multiply.
-                        // xR may alias either: its accesses are at a later timestamp.
+                        // Require disjoint `xG` and `k` for the trace builder's unaligned MEMW
+                        // reads at `T` and `T+1`. Overlap would break the MEMW access chain.
+                        // `xR` may alias either operand because it is written later.
                         if addr_xg.abs_diff(addr_k) < 32 {
                             return Err(ExecutionError::EcsmOperandOverlap);
                         }
@@ -1885,17 +1774,8 @@ pub fn keccak_f1600(state: &mut [u64; 25]) {
     }
 }
 
-// =============================================================================
-// BLAKE3 6-round compression (internal variant)
-// =============================================================================
-//
-// A Rust port of the validated oracle `tooling/blake3-second-source/blake3-oracle/blake3_ref.py`
-// with `rounds = 6` fixed. This is the **6-round internal variant** — NOT
-// standard BLAKE3 (7 rounds); its security rests on the named 6-round
-// assumption recorded in `thoughts/blake3/blake3-chip/DESIGN.md`. Differentially
-// tested against the oracle's canonical 6-round vectors (pinned in
-// `tooling/blake3-second-source/blake3-oracle/canonical_6round_vectors.json`, themselves
-// validated against the official `blake3` crate).
+// Six-round BLAKE3 compression, checked against
+// `tooling/blake3-second-source/blake3-oracle/canonical_6round_vectors.json`.
 
 /// The BLAKE3 IV (identical to SHA-256's initial state). `IV[0..4]` seeds
 /// `v[8..12]` of the compression working state.

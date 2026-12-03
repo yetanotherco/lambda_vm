@@ -75,11 +75,8 @@ pub const HINT_FIELD_INV: usize = 0;
 pub const HINT_SCALAR_INV: usize = 1;
 pub const HINT_FIELD_SQRT: usize = 2;
 
-/// No-op. The `Print` ecall (a7=1) has no receiver on the Ecall bus, so emitting
-/// it makes the LogUp bus unbalance and the proof fail to verify. Printing isn't
-/// needed in provable programs, so `print_string` does nothing on every target.
-/// Keep it as a no-op rather than deleting call sites: that way no guest path can
-/// ever reintroduce an unmatched Print ecall. (See `SyscallNumbers::Print`.)
+/// Keep this a no-op. The Ecall bus has no Print receiver, so emitting the call
+/// would leave LogUp unbalanced and fail verification.
 pub fn print_string(_s: &str) {}
 
 /// # Safety
@@ -159,11 +156,8 @@ pub fn get_private_input_slice() -> &'static [u8] {
     // for the `'static` lifetime of the guest's single-threaded execution
     // region, which stays mapped and unmodified for the whole execution.
     let len_ptr = PRIVATE_INPUT_START as *const u32;
-    // Clamp the prover-written length prefix to `MAX_PRIVATE_INPUT_SIZE`. An
-    // honest prefix (written by the host, which caps stored input at this size)
-    // is always within bound, so clamping never changes behavior for real
-    // inputs — it only bounds the slice length when a malformed or forged prefix
-    // claims more, keeping the read deterministic.
+    // Bound the slice by the host's input limit. The prover-written length
+    // prefix may claim more bytes than the reserved region can hold.
     let len = (unsafe { core::ptr::read_volatile(len_ptr) } as usize).min(MAX_PRIVATE_INPUT_SIZE);
     let data_ptr = (PRIVATE_INPUT_START + 4) as *const u8;
     unsafe { core::slice::from_raw_parts(data_ptr, len) }
@@ -250,8 +244,7 @@ pub fn keccak256(_input: &[u8], _out: &mut [u8; 32]) {
 }
 
 #[cfg(target_arch = "riscv64")]
-/// BLAKE3 **6-round** compression via the accelerator (internal variant — NOT
-/// standard 7-round BLAKE3; see `thoughts/blake3/blake3-chip/DESIGN.md`).
+/// BLAKE3 compression using the internal six-round variant.
 ///
 /// `state` is the 176-byte region as 22 dwords: `h[8 words] | m[16 words] |
 /// t | (block_len, flags) | out[16 words]`, all words little-endian, two per
@@ -278,19 +271,14 @@ pub fn blake3_compress_6round(_state: &mut [u64; 22]) {
 pub const BLAKE3_ABSORB_CTRL_DWORDS: usize = 8;
 
 #[cfg(target_arch = "riscv64")]
-/// Fold whole 64-byte blocks into a BLAKE3 **6-round** chaining value with a
-/// single ecall (internal variant — see [`blake3_compress_6round`]).
+/// Fold whole 64-byte blocks into a six-round BLAKE3 chaining value
+/// ([`blake3_compress_6round`]). The aligned `ctrl` carries the input CV in
+/// dwords `0..4` and receives the output CV in `4..8`. Only the first block
+/// uses `first_flags`.
 ///
-/// `ctrl` is the 64-byte control region as 8 dwords: dwords `0..4` carry the
-/// incoming chaining value `cv_in` and the accelerator writes the outgoing one
-/// into dwords `4..8`. `blocks` is the message, read in place — no copy, which
-/// is the point of this call. `first_flags` is the flag word of the run's first
-/// block; every later block carries none.
-///
-/// The caller must satisfy what the executor checks, or the ecall faults:
-/// `blocks.len()` is a nonzero multiple of 64 and at most `2^16` blocks,
-/// `blocks` is 8-byte aligned, and `blocks` does not overlap `ctrl`. Using
-/// `[u64; 8]` for `ctrl` guarantees its own alignment.
+/// The executor requires a nonempty whole-block message, 8-byte alignment
+/// and disjoint control and message regions. Keep the block count within the
+/// executor's `BLAKE3_ABSORB_MAX_BLOCKS` or the call traps.
 pub fn blake3_absorb(ctrl: &mut [u64; BLAKE3_ABSORB_CTRL_DWORDS], blocks: &[u8], first_flags: u32) {
     unsafe {
         asm!(
@@ -336,12 +324,10 @@ pub fn ecsm_mul(_xr: &mut [u8; 32], _xg: &[u8; 32], _k: &[u8; 32]) {
     unimplemented!("syscalls are only implemented for riscv64 targets");
 }
 
-/// Whether [`ecrecover`] accepts these operands: the executor's own conditions
-/// (its ECREC arm), so a caller that checks this first never stops the VM. Each
-/// operand's bytes stay below one `2^32` boundary of its low address word (the
-/// 72-byte output, the 64-byte signature, the 32-byte hash), the signature and
-/// the hash do not overlap, and all three are 8-aligned. The parity is the
-/// caller's `recid & 1`, always in range.
+/// Check the ECREC executor's address bounds before calling [`ecrecover`].
+/// Each operand (72-byte output, 64-byte signature and 32-byte hash) must be
+/// 8-aligned and stay within one `2^32` address word. Signature and hash must
+/// be disjoint. The caller supplies parity as `recid & 1`.
 #[inline(always)]
 pub fn ecrecover_fits(out: &[u8; 72], sig: &[u8; 64], msg: &[u8; 32]) -> bool {
     ecrecover_addresses_ok(
@@ -364,29 +350,18 @@ pub fn ecrecover_addresses_ok(out: u64, sig: u64, msg: u64) -> bool {
 }
 
 #[cfg(target_arch = "riscv64")]
-/// Recover the secp256k1 public key of an ECDSA signature via the ECREC accelerator.
-/// `sig` is `r ‖ s` and `msg` the message hash, each value 32-byte big-endian (as
-/// Ethereum carries them); `parity` is the parity of `R`'s y (the recovery id's low
-/// bit, 0 or 1). Writes `out = Q.x ‖ Q.y ‖ status`: the key's coordinates, 32-byte
-/// big-endian each, and a little-endian status doubleword: 0 when the call computed
-/// the key; 2 when it proved that no key exists (the key bytes are then zero); 1 when
-/// it bailed (the key bytes are then zero and the caller must recover the key another
-/// way). `sig` and `msg` must not overlap; `out` may alias either.
+/// Recover a secp256k1 key with ECREC. `sig` is `r ‖ s`, `msg` is the hash,
+/// and `parity` is the low recovery bit. Signature, hash and output coordinates
+/// are 32-byte big-endian values. `out` may alias either of the disjoint inputs.
 ///
-/// Status 2 is proven from one of two facts only: `r` is no curve point's x, or the
-/// recovery's two points `u1·G` and `u2·R` are opposite (the key would be the point at
-/// infinity). The call does not check that `r` and `s` are in `[1, N)`: a prover may
-/// answer 2 for an `r` or `s` out of range (for instance `r = 0`). A caller that
-/// tells an out-of-range scalar apart from a failed recovery (an invalid signature
-/// from no key) must range-check `r` and `s` before the call, as `ethrex-crypto`
-/// does; for `r`, `s` in `[1, N)`, status 2 means exactly that no key exists.
+/// The little-endian status after `Q.x ‖ Q.y` is 0 for a proven key, 2 for no
+/// key and 1 for a bail. Range-check `r` and `s` in `[1, N)` when the caller
+/// must distinguish out-of-range signatures from failed recovery. For
+/// in-range scalars, ECREC proves status 2 when `r` has no curve point or
+/// the two recovery terms cancel at infinity. The key bytes are zero on 1 or 2.
 ///
-/// Status 1 means "not computed, recompute in software". It NEVER means "invalid
-/// signature": nothing proves a bail, so a prover may answer 1 for any call, a
-/// valid signature included. A caller that treated 1 as a rejection would let the
-/// prover refuse valid signatures at will; on 1, recover the key in software (which
-/// also decides whether the signature is invalid). Pre-fill the status with a
-/// nonzero value so a call that wrote nothing also reads as "recompute".
+/// A bail is unconstrained, so recompute in software even for a valid signature.
+/// Prefill a nonzero status so missing output also leads to recomputation.
 pub fn ecrecover(out: &mut [u8; 72], sig: &[u8; 64], msg: &[u8; 32], parity: u64) {
     unsafe {
         asm!(
@@ -406,14 +381,10 @@ pub fn ecrecover(_out: &mut [u8; 72], _sig: &[u8; 64], _msg: &[u8; 32], _parity:
     unimplemented!("syscalls are only implemented for riscv64 targets");
 }
 
-/// Ask the host for a non-constraining hint (modular inverse/sqrt).
-/// `hint_id` selects the operation ([`HINT_FIELD_INV`]/[`HINT_SCALAR_INV`]/
-/// [`HINT_FIELD_SQRT`]); `input`/`out` are 32-byte **big-endian** field/scalar
-/// elements — k256's own serialization, so consumers pass `to_bytes()` straight
-/// through. Note this differs from [`ecsm_mul`], which is little-endian.
-/// The result is UNTRUSTED — the caller MUST verify it in-guest (e.g. `x·inv == 1`)
-/// AND recompute in software on failure, since this ecall adds no correctness
-/// constraint and the prover chooses the returned bytes.
+/// Request an inverse or square root selected by [`HINT_FIELD_INV`],
+/// [`HINT_SCALAR_INV`] or [`HINT_FIELD_SQRT`]. The 32-byte operands are
+/// big-endian. The ecall supplies no correctness constraint, so verify the
+/// result in the guest and recompute in software if the check fails.
 #[cfg(target_arch = "riscv64")]
 pub fn hint(hint_id: usize, out: &mut [u8; 32], input: &[u8; 32]) {
     unsafe {

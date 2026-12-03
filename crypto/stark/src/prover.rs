@@ -1405,26 +1405,12 @@ fn host_cores() -> usize {
         .unwrap_or(4)
 }
 
-/// Number of tables `multi_prove` proves concurrently, out of `num_airs` of
-/// them.
+/// Concurrent table drivers. With `parallel`, use every table on CUDA and
+/// `num_cores / 3` on CPU. `TABLE_PARALLELISM` overrides either, clamped to
+/// `1..=num_airs`. Without `parallel`, run one driver.
 ///
-/// Defaults: **every table** under `cuda`, `num_cores / 3` on CPU builds
-/// (benchmarked optimal on both M3 Pro and EPYC 9454P — every table there is
-/// pure host work, so `k` genuinely competes for cores). Both arms are
-/// overridden by the `TABLE_PARALLELISM` env var, and the result is clamped to
-/// `1..=num_airs`. Without the `parallel` feature this is 1 and the env var is
-/// ignored.
-///
-/// # Why the `cuda` arm has no core term
-///
-/// Measured over 881 runs on two RTX 5090 boxes (sweep record linked from
-/// PR #911): the work `k` divides is device- and workload-bound — invariant to
-/// host core count over an 8× range — so `available_parallelism()` is the
-/// wrong quantity to scale `k` by. `k` is not a thread count; it counts
-/// concurrent drivers whose per-table work all runs on the one global rayon
-/// pool. Worst case against the best measured `k`: `num_airs` +1.6 % (inside
-/// noise), the old `cores*2/3` +13.0 %. Bounding concurrency is memory
-/// admission's job (`VramGate`), not this count's.
+/// CUDA drivers share the Rayon pool and device throughput determines useful
+/// concurrency. `VramGate` controls memory admission separately.
 pub fn table_parallelism(num_airs: usize) -> usize {
     #[cfg(feature = "parallel")]
     {

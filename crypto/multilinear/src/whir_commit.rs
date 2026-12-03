@@ -75,19 +75,11 @@ impl DeviceStackFault {
     }
 }
 
-/// Where a chain's round-0 trees put their leaves.
-///
-/// [`Natural`](Self::Natural) is today's: block `j` (the coset that folds onto
-/// `j`) sits at tree position `j`. [`Coset`](Self::Coset) puts it at position
-/// `bitrev_d(j)`, `d` the tree's depth. Then the leaves under any aligned
-/// subtree of `2^m` positions are the blocks `j ≡ c (mod 2^(d−m))`, whose
-/// values are the codeword on ONE coset of the domain: a prover can evaluate
-/// them from the polynomial instead of re-encoding the whole codeword.
-///
-/// Only a round-0 tree takes this order; a successor's tree is always natural.
-/// A FORMAT VALUE and a verifier-side constant ([`crate::whir_chain::ChainFormat`]),
-/// never read from a proof: the roots, the paths and the in-guest walk all
-/// follow it.
+/// Round-0 leaf order, fixed by the verifier's [`crate::whir_chain::ChainFormat`].
+/// [`Natural`](Self::Natural) stores block `j` at `j`. [`Coset`](Self::Coset)
+/// stores it at `bitrev_d(j)` so each aligned subtree covers a single coset
+/// that can be evaluated without encoding the whole codeword.
+/// Successor trees always use natural order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LeafOrder {
     /// Block `j` at position `j`. Today's format.
@@ -306,14 +298,10 @@ impl std::fmt::Display for TreeDrop {
 /// A round-0 opening's paths and the queried blocks' values, in query order.
 type PathsAndValues<F> = (Vec<Proof<Commitment>>, Vec<Vec<FieldElement<F>>>);
 
-/// What a retired commitment keeps of its tree: the heap prefix down to the
-/// level whose nodes each cover `2^dropped` leaves (`4^dropped` at arity 4,
-/// whose prefix is the arity-4 layout's top levels).
-///
-/// ★ A PROVER-SIDE MEMORY CHOICE, NOT A FORMAT ONE. The paths it answers are
-/// the paths of the whole tree, byte for byte: the levels it dropped are
-/// rebuilt from the codeword's queried cosets, and the rebuilt node is checked
-/// against the kept one before any path leaves.
+/// Keep the top of a retired tree down to nodes covering `2^dropped` leaves
+/// (`4^dropped` for arity four). Rebuild the lower levels from the queried
+/// cosets and check the rebuilt root against the retained node before
+/// returning a path. The resulting path matches the full tree.
 #[derive(Clone, Debug)]
 pub struct TreeTop {
     /// `2^(depth − dropped + 1) − 1` nodes, root first (the host layout), or
@@ -798,11 +786,9 @@ where
         })
     }
 
-    /// A JOINT round-0 tree over `codewords` (`whir_chain::Round0Trees::One`),
-    /// the leaves hashed here: leaf `j` is every codeword's block `j`, in slot
-    /// order, end to end, under `H`'s joint leaf ([`WhirHash::joint_leaf`]),
-    /// placed in `leaves`' order. One codeword is today's tree
-    /// ([`Self::from_codeword_on_host_in`]).
+    /// Build a joint round-0 tree. Leaf `j` hashes each codeword's block `j` in
+    /// slot order using [`WhirHash::joint_leaf`] and the requested leaf order.
+    /// Use [`Self::from_codeword_on_host_in`] for one codeword.
     pub fn from_codewords_on_host_joint(
         codewords: Vec<Vec<FieldElement<F>>>,
         log_folding: usize,
@@ -1366,21 +1352,13 @@ where
         Ok(paths)
     }
 
-    /// The queried paths and values of a round-0 tree held as its `stacks`
-    /// (one, or a joint tree's run in slot order), every codeword re-encoded
-    /// on the host from its stack read back ([`crate::gpu::HostReencoder`])
-    /// and the queried blocks re-hashed there ([`Self::rehashed_paths`]), each
-    /// block's root checked against its kept node. The fallback a prove takes
-    /// when the card has room for neither the coset openings nor a re-encode:
-    /// slower (a host transform of every codeword) and the same paths and
-    /// values, since the transform and the leaves are the committed ones.
+    /// When device openings and re-encoding both decline, read each stack back
+    /// ([`crate::gpu::HostReencoder`]) and rebuild its queried blocks on the host.
+    /// [`Self::rehashed_paths`] checks each rebuilt subtree against its retained node.
     ///
-    /// ⚠ It takes host memory a card-full prove may not have: one codeword and
-    /// the twiddles at a time (≈ 4 GiB at a `2^27` stack, blowup 2), since each
-    /// stack's opened blocks are kept and its codeword dropped before the next
-    /// is encoded. A host out of memory kills the process; it is not refused.
-    /// Counted and printed with the card rung that declined, `declined`
-    /// ([`crate::gpu::note_open_host_reencode`]).
+    /// This needs one host codeword and its twiddles at a time. Allocation failure
+    /// can terminate the process. [`crate::gpu::note_open_host_reencode`] records
+    /// which device path declined.
     fn host_reencoded_top_paths(
         &self,
         stacks: &[&crate::gpu::CosetSource],

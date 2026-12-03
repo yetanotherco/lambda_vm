@@ -1,29 +1,11 @@
-//! ZisK's Poseidon1 on the STARK's device commit paths: the
-//! [`crate::DeviceHash::Poseidon1`] arm of every leaf, tree, path and grind
-//! dispatch (`p1/*` exploration branch; nothing reaches it unless a
-//! configuration names `CommitmentHash::Poseidon1`).
+//! Poseidon1 device commitments for [`crate::DeviceHash::Poseidon1`].
+//! The `p1s_*` kernels in `kernels/p1w16.cu` load on first use.
 //!
-//! The kernels are the production section of `kernels/p1w16.cu` (`p1s_*`),
-//! loaded on first use from that cubin, never by
-//! [`crate::device::Backend::init`], so a process that commits under another
-//! hash never loads them.
-//!
-//! # Nodes and trees
-//!
-//! A node is the host's commitment bytes (four canonical felts, each eight
-//! big-endian bytes), as under [`crate::rpx`]. A tree is 4-ary in the host's
-//! arity-4 layout (`crypto::merkle_tree::utils::level_offsets4`): levels
-//! top-down, root at node 0, leaves last, each level `⌈below / 4⌉` nodes, a
-//! short group padded with the zero digest when its parent is hashed. So a
-//! device node buffer is what `MerkleTree::<P1BatchBackend>::from_precomputed_nodes`
-//! takes, and a path is three siblings per level ([`gather_paths_dev`]).
-//!
-//! # Leaves
-//!
-//! The STARK's leaf hash (`poseidon1_stark::linear_hash`: ZisK's chain with the
-//! width tag `[len, LEAF_DOMAIN, 0, 0]` as the first capacity) over the felt
-//! sequence the host leaf hashes, in the read patterns of [`crate::rpx`]'s
-//! kernels.
+//! Match the host's `linear_hash` leaf order and initial capacity
+//! `[len, LEAF_DOMAIN, 0, 0]`. A node is four canonical big-endian felts.
+//! The arity-four tree stores levels top-down with the root at 0. Pad short
+//! groups with zero digests when hashing parents. [`gather_paths_dev`] emits
+//! three siblings per level in the host layout.
 
 use std::sync::Arc;
 

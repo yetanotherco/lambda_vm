@@ -1,19 +1,12 @@
-//! SHA-256 through the compression call (ECALL −1).
+//! SHA-256 through the compression call (ECALL −1). It overwrites the 32-byte
+//! big-endian state using one 64-byte block. The executor requires both
+//! pointers to be 8-aligned and each window to fit below one `2^32` boundary
+//! ([`compress_addresses_ok`]). A rejected call stops the VM.
 //!
-//! The call compresses one 64-byte block into a 32-byte state in place:
-//! `a0` points at the state (eight big-endian words), `a1` at the block
-//! (sixteen big-endian words). The VM serves it only when both pointers are
-//! 8-aligned and each operand stays below one `2^32` boundary of its low
-//! address word ([`compress_addresses_ok`]); it refuses any other call and
-//! stops. So every call here is made on operands that fit: the state is a
-//! buffer of this module's own, the block is the caller's bytes in place when
-//! they fit and a copy in a buffer of this module's own otherwise. Each
-//! buffer holds two disjoint aligned windows and uses one that no `2^32`
-//! boundary cuts (a boundary falls inside at most one of two disjoint
-//! windows), so no call this module makes is ever refused.
-//!
-//! [`sha256`] adds the IV, the padding and the length; off the guest
-//! (host tests) the compression is computed in software.
+//! The wrapper uses caller blocks when they fit and copies them otherwise.
+//! Each scratch buffer offers two disjoint aligned windows, so a boundary
+//! can cut at most one of them. [`sha256`] supplies the IV, padding and length.
+//! Host compression runs in software.
 
 /// The call's number, `-1`. Must match the executor's `SHA256_SYSCALL_NUMBER`
 /// (`u64::MAX`).

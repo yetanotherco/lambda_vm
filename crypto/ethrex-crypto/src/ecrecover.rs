@@ -73,28 +73,17 @@ enum EcrecCall {
     Bailed,
 }
 
-/// The ECREC precompile's answer: the key (status 0), no key (status 2), or a
-/// bail (any other status).
+/// Interpret ECREC status. The chip proves status 0 by constraining
+/// `Q = u1·G + u2·R` for the signature, hash and requested parity. It proves
+/// status 2 when `r` has no curve point or the two terms cancel at infinity.
+/// A bail is unconstrained, so the caller must recover in software. A valid
+/// signature can receive a bail. Initialize a nonzero status so missing output
+/// also takes the software path.
 ///
-/// A bail means "recompute in software", never "invalid signature": nothing proves
-/// a bail, so a prover may bail on a valid signature, and only the software path
-/// (which the caller runs on a bail) may decide on it.
-///
-/// A status-0 answer is proven by the ECREC chip: `Q = u1·G + u2·R` with `u1`, `u2`
-/// the scalars of `(r, s, z)` mod N and `R` the curve point with x = r and the
-/// requested parity. A status-2 answer is proven too: `r` is no curve point's x,
-/// or `u1·G = −u2·R`. A bail proves nothing and changes nothing: the caller recovers
-/// the key in software exactly as it does without the precompile, so a prover that
-/// bails on a valid signature only costs the guest cycles. The call reads the
-/// signature and hash in place (big-endian, the precompile's encoding) and writes the
-/// key big-endian, the order the address hash takes.
-///
-/// Operands the VM would refuse (the signature and hash overlapping, one of the three
-/// not 8-aligned, or crossing a `2^32` address-word boundary) are copied to an
-/// 8-aligned place on the stack first, so the call reaches the precompile whatever
-/// the caller's buffers; a copy that still does not fit takes the software path, so
-/// the call can never stop the VM. The status starts nonzero, so a call that wrote
-/// nothing reads as a bail rather than as the key `(0, 0)`.
+/// Pass the signature and hash as big-endian bytes. The key has the byte
+/// order used by the address hash. Copy to aligned stack buffers when
+/// operands cross a `2^32` boundary, lack 8-byte alignment or alias the other
+/// input. Fall back if the copies still fail the address check.
 #[cfg(target_arch = "riscv64")]
 fn ecrec_call(sig: &[u8; 64], recid: u8, msg: &[u8; 32]) -> EcrecCall {
     use lambda_vm_syscalls::syscalls;

@@ -464,29 +464,13 @@ fn launch_row_to_col_major(
     Ok(dst)
 }
 
-// ── In-place row-major → column-major transpose of the LDE ──────────────────
-//
-// The fused commit computes the LDE row-major (one H2D, row-major NTT and leaf
-// kernels) but every downstream kernel reads it column-major. Transposing into
-// a fresh buffer held TWO LDE-sized allocations live at once — the peak of the
-// whole per-table commit, and the term that pushed 2^21-row tables past 32 GiB.
-// Here the transpose happens inside the one allocation, in two passes over the
-// same `matrix_transpose_strided` kernel plus device-to-device copies, so the
-// bytes that land are exactly the ones the out-of-place kernel used to write:
-//
-//  1. Block pass. The `rows × cols` matrix is `blocks` row blocks of
-//     `rows_per_block` rows. Each block is transposed on its own into `cols`
-//     runs of `rows_per_block` consecutive rows of one column. Blocks ping-pong
-//     through one spare block of scratch: block 0 lands in the scratch, block
-//     `b` lands where block `b - 1` was, and the scratch finally lands in the
-//     last slot — so slot `s` holds block `(s + 1) mod blocks`.
-//  2. Run pass. Column-major wants the runs ordered `(column, block)`; the
-//     block pass left them ordered `(slot, column)`. That is a permutation of
-//     whole runs, followed cycle by cycle in place with the scratch runs as the
-//     parking space, and issued as batched device copies.
-//
-// Scratch is one block plus one run — capped at
-// `INPLACE_TRANSPOSE_SCRATCH_BYTES` — instead of a second LDE.
+// Transpose the row-major LDE in place so downstream kernels can read
+// columns without a second LDE-sized allocation. First transpose each row
+// block through one spare block of scratch. This leaves slot `s` holding
+// block `(s + 1) mod blocks`, with each column in a contiguous run.
+// Then permute runs from `(slot, column)` to `(column, block)` by cycles
+// using one scratch run and batched device copies. The total scratch is
+// bounded by `INPLACE_TRANSPOSE_SCRATCH_BYTES`.
 
 /// Cap on the in-place transpose's device scratch: one transposed row block
 /// (`cols` runs) plus one parking run for the cycle walk.
@@ -1638,22 +1622,8 @@ fn coset_lde_row_major_inner(
     ))
 }
 
-/// The row-major coset LDE **alone** — no leaf hashing, no Merkle tree.
-///
-/// ★ This is exactly what a Round-1 RESIDENCY RELEASE would re-run. At the
-/// Round-1 barrier a table's tree is already built and its root already
-/// absorbed, so dropping the LDE buffer and rebuilding it later costs this and
-/// nothing else. The entry exists so that cost can be PRICED before anyone
-/// builds the release: lane P5's arithmetic puts the break-even at 24 ms per
-/// rebuild for an all-tables policy and 423 ms for the heaviest table only, and
-/// those are decided by a measurement, not by a model.
-///
-/// ⛔ IT SYNCHRONISES, and that is the whole point. The launches below are
-/// asynchronous, so a caller that timed this without the sync would time a
-/// queue submission — microseconds — and report that the rebuild is free. A
-/// probe that cannot fail is worse than no probe.
-///
-/// Nothing on the proving path calls this today.
+/// Measure rebuilding the row-major coset LDE after commitment. This
+/// synchronizes after launch so the timing includes execution, not just submission.
 pub fn coset_lde_row_major_no_tree(
     row_major: &[u64],
     n: usize,
@@ -1971,11 +1941,8 @@ pub fn coset_lde_row_major_split_trees_rpl(
         Ok(nodes_dev)
     };
 
-    // Precomputed subset tree: full nodes to host (feeds the process-wide
-    // host tree cache keyed by root; built once per prove on cache miss).
-    // Multiplicity subset tree: resident (per-epoch; the ~2x-leaves node
-    // download and host rebuild it used to pay are dropped — R4 openings
-    // gather paths on device). Built behind the precomputed tree's download.
+    // Cache precomputed tree nodes on the host by root. Keep each epoch's
+    // multiplicity tree resident so Round 4 can gather paths on device.
     let build_mult = || build_subset_tree_dev(split_col as u64, cols_u64);
     let (precomputed_host, mult_nodes_dev) = if build_precomputed {
         let nodes_dev = build_subset_tree_dev(0, split_col as u64)?;
@@ -3175,26 +3142,12 @@ pub fn evaluate_poly_coset_batch_ext3_into_with_merkle_tree(
     )
     .map(|_| ())
 }
-/// Batched coset LDE for Goldilocks **cubic extension** columns.
+/// Batched coset LDE for cubic Goldilocks columns. A base-field twiddle
+/// multiplies each extension coefficient independently, so transform the
+/// three coefficient slabs with the same twiddles and coset weights.
 ///
-/// A degree-3 extension element is `(a, b, c)` in memory (three contiguous
-/// u64s). The NTT butterfly multiplies `v = (a, b, c)` by a base-field
-/// twiddle `t`: `t * v = (t*a, t*b, t*c)`. Addition is componentwise. So an
-/// NTT over M ext3 columns is algebraically equivalent to **3M parallel
-/// base-field NTTs** sharing the same twiddles and coset weights. We
-/// exploit this to reuse the base-field kernels with no modification:
-///
-/// 1. Host pack de-interleaves each ext3 column into 3 consecutive
-///    base-field slabs inside the pinned staging buffer (slab 0 has all the
-///    a-components, slab 1 all the b's, slab 2 all the c's — 3M base slabs
-///    in total).
-/// 2. Existing `bit_reverse_permute_batched` / `ntt_dit_*_batched` /
-///    `pointwise_mul_batched` run over those 3M base slabs on device.
-/// 3. D2H, then re-interleave 3 slabs per output ext3 column.
-///
-/// Input/output layout: each slice is 3*n or 3*n*blowup u64s, packed as
-/// `[a0, b0, c0, a1, b1, c1, ...]` — the natural `[FieldElement<Ext3>]`
-/// memory representation.
+/// Pack interleaved `[a0, b0, c0, …]` input into slabs for the base-field
+/// kernels, then interleave the downloaded evaluations for the caller.
 pub fn coset_lde_batch_ext3_into(
     columns: &[&[u64]],
     n: usize,
@@ -3572,12 +3525,8 @@ fn run_batched_ntt_body(
     Ok(())
 }
 
-/// LDE microbenchmark: the row-major commit's stages under the legacy
-/// engine and under the column-major one, on one `n × m` matrix already
-/// resident on the device, with a host synchronize after each stage — the
-/// same stages and shapes as the W3/K0 same-input comparison with ZisK
-/// (`thoughts/zf/gap/W3-KERNELS.md`). Measurement only; nothing on a proving
-/// path calls it.
+/// LDE benchmark timing each stage of the row-major and column-major engines on the
+/// same device-resident matrix. A host synchronization separates the stages.
 #[doc(hidden)]
 pub mod lde_bench {
     use super::*;

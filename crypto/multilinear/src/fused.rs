@@ -1,40 +1,22 @@
-//! Stage 1 of the argue, on the host: a table's zerocheck batch — its
-//! constraint rule beside the bus's two — with the round polynomials computed
-//! the stage-1 way, and every message the one today's rounds send
-//! (`thoughts/zf/gap2/fix2/D-ARGUE.md` §2).
+//! Host reference for the fused constraint and bus sumcheck.
 //!
-//! The batch is `eq(r,x)·C(x) + eq(ρ,x)·(γ·N(x) + γ²·D(x))`: `C` the table's
-//! roots batched by `β`, `N` and `D` the bus's two sides at the GKR claim's row
-//! point `ρ`. Three things change how its rounds are computed, none what they
-//! are:
+//! The batch is `eq(r,x)·C(x) + eq(ρ,x)·(γ·N(x) + γ²·D(x))`. Here `C` batches
+//! the table roots by `β`, and `N` and `D` are the bus sides at the GKR row
+//! point `ρ`. Both bus sides are affine in the factors with constant
+//! coefficients, so [`BusColumn`] combines them into one multilinear table.
 //!
-//! - **the bus as one column** (S1-2). Both bus rules are affine in the factors
-//!   with constant coefficients, so `γ·N + γ²·D` is one table
-//!   `L = a₀ + Σ a_k·f_k`, built once ([`BusColumn`]), and the rounds read one
-//!   value where they read every interaction's side;
-//! - **the weights pulled out** (S1-4, Gruen). Round `j`'s polynomial is
-//!   `E^r_j·eq₁(r_j,X)·A_j(X) + E^ρ_j·eq₁(ρ_j,X)·B_j(X)`, `A_j` the constraint's
-//!   sum under `eq(r_{>j}, ·)` and `B_j` the bus column's under `eq(ρ_{>j}, ·)`.
-//!   `A_j` is walked at `X ∈ {0, 2..d}` and `A_j(1)` is taken from the claim the
-//!   round carries in; `B_j` is linear;
-//! - **rounds 0 and 1 in the base field** (S1-5). Before the first challenge every
-//!   factor is a base column, so one pass over the 4-row groups `(a, b, x'')`
-//!   evaluates `C` on the grid `{0..d}²` — each factor's grid by additions from
-//!   its group's four rows — and both messages come out of it. On a trace that
-//!   satisfies its AIR the four boolean corners are zero, and are not computed.
+//! Each round pulls the current variable's equality factors out of the two
+//! sums. The constraint sum evaluates at `{0, 2..d}` and recovers the value
+//! at 1 from the running claim. The bus sum is linear.
 //!
-//! A round polynomial is a function of the batch, the challenges drawn before it
-//! and the round, so an exact algorithm for it sends what today sends (§2.7).
-//! Where this one would not — a trace that breaks its AIR, under the corner skip
-//! — both proofs are rejected; [`Options::check_corners`] computes the corners
-//! anyway and refuses the first that is not zero.
+//! Before the first challenge, factors are base-field columns. One pass over
+//! four-row groups evaluates the constraint on `{0..d}²` for the first two
+//! messages. The AIR supplies zero at the four Boolean corners. A trace that
+//! violates that assumption fails verification. [`Options::check_corners`]
+//! can check the corners explicitly.
 //!
-//! Host only. It is the reference the device kernels are checked against, and
-//! what each variant does is counted by phase as it runs ([`Counters`]): priced
-//! from each walk's step mix, which is what a kernel walking the same program
-//! executes, whatever shortcut the host takes to the same values. [`model`]
-//! states the same counts in closed form for any height, and a test holds the
-//! two together.
+//! The device kernels use the same round polynomials and challenges.
+//! [`Counters`] measures each walk's operations, and [`model`] predicts them.
 
 use std::collections::BTreeMap;
 
@@ -90,12 +72,8 @@ impl Mix {
     }
 }
 
-/// Work, by kind.
-///
-/// A read interpolated to a node `t ≥ 1` — `lo + t·(hi − lo)` — is counted
-/// apart from the multiply it is made of, so one count can be priced as
-/// today's kernel does it (an extension multiply by `t`) or as S1-1 does (a
-/// base one): [`Ops::units`].
+/// Operation counts. Count an interpolated read `lo + t·(hi − lo)` separately
+/// so [`Ops::units`] can price base-field and extension-field nodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ops {
     pub base_mul: u64,
@@ -124,12 +102,8 @@ impl Ops {
         self.bytes += other.bytes;
     }
 
-    /// In D-ARGUE §2.8's units, where one Goldilocks product or one reduction
-    /// is a unit: a base multiply 2, an extension multiply 12 (nine products,
-    /// three reductions), a base-by-extension one 6, a base add ½, an
-    /// extension add 1½. A read at a node is two extension adds and a multiply
-    /// by the node: an extension one today (15), a base one under S1-1
-    /// (`int_nodes`, 9). An interpreter adds 4 a step.
+    /// Cost in units of one Goldilocks product or reduction. An interpolated
+    /// read costs two extension adds and one multiply, priced by node field.
     pub fn units(&self, int_nodes: bool, interpreted: bool) -> f64 {
         let read = if int_nodes { 9.0 } else { 15.0 };
         let step = if interpreted { 4.0 } else { 0.0 };
@@ -546,22 +520,18 @@ where
     }
 }
 
-/// How a zerocheck batch's rounds are computed. Each variant adds a technique
-/// to the one before it; every one sends the same messages.
+/// Methods for computing the same zerocheck round polynomials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
-    /// Today's rounds: the whole batch program walked at every node `1..=D`
-    /// of every index, the weights two factors among the rest, every factor
-    /// folded every round.
+    /// Walk the full weighted batch at each node and fold every factor each round.
     Today,
-    /// S1-2: the bus's two rules replaced by the column `L`; otherwise today's
-    /// rounds, the factors nothing reads left out of them.
+    /// Replace both bus sides with column `L` and fold only factors the rule reads.
     Bus,
-    /// S1-2 and S1-4: no weight in the walk; `C` at `{0, 2..d}`, `A_j(1)` from
-    /// the claim, `B_j` from `L`'s two halves.
+    /// Pull out equality weights. Recover `A_j(1)` from the running claim and
+    /// compute the linear `B_j` from the two halves of `L`.
     Gruen,
-    /// S1-2, S1-4 and S1-5: rounds 0 and 1 from one base-field pass over the
-    /// 4-row groups; S1-4 from round 2.
+    /// Compute the first two rounds over four-row base-field groups, then use
+    /// [`Self::Gruen`] for later rounds.
     Grid,
 }
 
@@ -569,15 +539,12 @@ pub enum Variant {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub variant: Variant,
-    /// [`Variant::Today`] and [`Variant::Bus`]: walk the batch program on
-    /// demand ([`Program::on_demand`]), as the head does for a big batch. The
-    /// values are the same; the reads, and so the counts, are not.
+    /// Use [`Program::on_demand`] to trade reloading factors for fewer live slots.
     pub on_demand: bool,
     /// [`Variant::Grid`]: the grid's four boolean corners are taken as zero —
     /// what they are on a trace that satisfies its AIR.
     pub skip_corners: bool,
-    /// [`Variant::Grid`]: compute the corners anyway and refuse the first that
-    /// is not zero ([`Error::ConstraintViolated`]) — XCHECK's self-check.
+    /// Check all Boolean corners and reject a violation ([`Error::ConstraintViolated`]).
     pub check_corners: bool,
     /// ⛔ A FAULT, for a negative control: `L`'s term at this index off by one.
     pub bus_fault: Option<usize>,
@@ -613,17 +580,10 @@ pub struct Statement<'a, F: IsField, E: IsField> {
 /// order.
 pub type Proved<E> = (SumcheckProof<E>, Vec<FieldElement<E>>, Vec<FieldElement<E>>);
 
-/// The batch's sumcheck the way `options` says, from the claims on.
-///
-/// Absorbs `claims` — the zerocheck's, then the bus's `p̃` and `q̃` — draws the
-/// batching challenge and runs every round, as [`crate::batch::prove`] does
-/// over today's `Batched`; the proof, the point and the transcript after it
-/// are that one's. `factors` are the table's, in the base field and slot
-/// order: the committed views and the public selectors.
-///
-/// The claims must be the batch's true sums. Today's rounds never read them;
-/// S1-4 takes `A_j(1)` from the claim each round carries in, which is the true
-/// one exactly when the first is.
+/// Absorb the constraint and two bus claims, draw the batching challenge
+/// and run the sumcheck over committed views and public selectors.
+/// Gruen rounds recover `A_j(1)` from the running claim, so they require
+/// the initial claims to be the true sums to match [`crate::batch::prove`].
 pub fn prove<F, E, T>(
     statement: &Statement<'_, F, E>,
     factors: &[Mle<F>],

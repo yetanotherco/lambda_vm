@@ -294,20 +294,11 @@ impl Elf {
             if !program_header.p_vaddr.is_multiple_of(WORD_SIZE) {
                 return Err(ElfError::UnalignedVAddr);
             }
-            // Reject any loadable segment that reaches at or above `PRIVATE_INPUT_START_INDEX`
-            // — the base of the reserved high-memory private-input area. Genesis for pages in
-            // that area is prover-committed and NOT recomputed from the ELF (so private input
-            // stays private); ELF data placed there would have an unbound, prover-forgeable
-            // genesis. The verifier can classify any page from the base up to the maximum
-            // private-input page count as private — a span that slightly exceeds
-            // `MAX_PRIVATE_INPUT_SIZE` because the length prefix pushes an honest max-size
-            // input onto one more page (the page-count bound is that tight span, with no
-            // extra slack), so we reserve the whole high area rather than exactly
-            // `[base, base+MAX)`. Nothing legitimate loads
-            // here: ELF code/data live at low addresses, and the stack (`STACK_TOP`) and
-            // private input are runtime regions written outside `load_program`, so this does
-            // not affect them. Turns "the private-input area holds only private input" from a
-            // convention into an enforced invariant.
+            // Reject ELF segments that reach the reserved private-input region. The verifier
+            // recomputes ELF-backed genesis, but the prover commits private pages to hide
+            // their contents. Placing ELF bytes there would leave their genesis unbound.
+            // Reserve the whole high region, including the extra page a length prefix can
+            // require at the maximum input size.
             if program_header.p_memsz > 0 {
                 use crate::vm::memory::PRIVATE_INPUT_START_INDEX;
                 // `checked_add` (not saturating): an overflowing `p_vaddr + p_memsz` is a
@@ -329,11 +320,9 @@ impl Elf {
                     let len = remaining.min(WORD_SIZE);
                     let mut word = 0u32;
                     for j in 0..len {
-                        // `checked_add` (not plain `+`): `p_offset` is an unbounded file
-                        // offset, so `p_offset + i + j` could overflow — which would panic in
-                        // debug and silently wrap in release. In practice the monotonic
-                        // bounds check (`input.get` below) fires first, but don't rely on
-                        // evaluation order: reject an overflow explicitly.
+                        // The untrusted file offset can overflow when incremented. Reject it
+                        // explicitly before the bounds check so a wrapped offset cannot read other
+                        // bytes.
                         let offset = program_header
                             .p_offset
                             .checked_add(i)
@@ -611,11 +600,9 @@ impl SymbolTable {
         }
     }
 
-    /// Like [`Self::lookup`], but also returns the exclusive upper bound of the
-    /// addresses that resolve to the returned function — its size-end, capped
-    /// at the next symbol's start so overlapping/nested symbols are respected.
-    /// Every address in `[func.address, end)` resolves to `func` via `lookup`,
-    /// so callers can cache the range and skip re-running `lookup` inside it.
+    /// [`Self::lookup`] with the exclusive end of the range that resolves to the
+    /// same symbol. Cap the size-end at the next symbol's start so a caller can
+    /// cache the lookup without overlooking overlapping symbols.
     pub fn lookup_range(&self, address: u64) -> Option<(&FunctionSymbol, u64)> {
         let idx = match self.functions.binary_search_by_key(&address, |f| f.address) {
             Ok(i) => i,

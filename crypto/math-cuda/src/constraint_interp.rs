@@ -559,14 +559,10 @@ pub fn decompose_d2_into_slabs_strided(
     Ok((out, stream, n))
 }
 
-/// Degree-1 (num_parts==1) composition part: `H` is already the single part on
-/// the LDE coset, so there is neither a decompose nor a re-extension — only a
-/// de-interleave of the resident interleaved ext3 evals `h` (`num_rows` rows,
-/// `h[row*3 + k]`) into the 3-slab layout the commit / DEEP / FRI consumers read
-/// (`out[(0*3 + k) * lde_size + row]`, i.e. one column of 3 slabs). Returns a
-/// device-resident [`GpuLdeExt3`] with `m = 1` and `lde_size == h.num_rows`,
-/// kept live on `h`'s stream with a recorded event so cross-stream consumers
-/// wait device-side (no host block).
+/// For one composition part, `H` already contains that part's LDE evaluations.
+/// De-interleave the ext3 rows into the three slabs read by commit, DEEP and
+/// FRI. A readiness event lets cross-stream users wait on the producer stream
+/// before reading the [`GpuLdeExt3`] buffer.
 pub fn comp_h_to_slabs(h: &GpuCompH) -> Result<GpuLdeExt3> {
     let lde_size = h.num_rows;
     assert!(
