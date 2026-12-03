@@ -2008,7 +2008,7 @@ pub fn stream_next() -> bool {
 /// Level 2's program and prebuild, and its execution filled beside level 1's
 /// prove when it streamed ([`stream_next`]). No prebuild when it was handed
 /// on to be committed early ([`commit_next_early`]).
-type StreamedNext = (
+pub(super) type StreamedNext = (
     LfmProgram,
     Option<WlfmPrebuild>,
     Option<(super::proof::LfmFilled, NextStream)>,
@@ -2853,13 +2853,13 @@ fn stream_next_level(
 
 /// Pieces emitted by a child proof and consumed by the parent's executor.
 #[derive(Default)]
-struct LevelPieces {
+pub(super) struct LevelPieces {
     front_sent: AtomicBool,
     failure: Mutex<Option<String>>,
 }
 
 impl LevelPieces {
-    fn send(
+    pub(super) fn send(
         &self,
         child: &WlfmChild,
         public: &[(u32, LfmWord)],
@@ -2899,7 +2899,7 @@ impl LevelPieces {
         }
     }
 
-    fn finish(self, parent_index: usize) -> Result<(), String> {
+    pub(super) fn finish(self, parent_index: usize) -> Result<(), String> {
         match self.failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
             Some(error) => Err(format!("level {parent_index}'s streamed arena: {error}")),
             None => Ok(()),
@@ -2913,7 +2913,7 @@ impl LevelPieces {
 /// The same program, prebuild and execution. Level `index` is prepared under
 /// the levers it proves at ([`prepare_as_level_bound`]), as [`prepare_next`] does.
 #[allow(clippy::too_many_arguments)]
-fn stream_next_level_beside(
+pub(super) fn stream_next_level_beside(
     child: WlfmChild,
     stop: LevelStop,
     index: usize,
@@ -3819,7 +3819,7 @@ pub(crate) fn verify_block_levels_pinned(
 /// `derive`'s verdict, or a refusal naming its panic: what the public
 /// verifier answers for a statement on which a part of its derivation (a
 /// frame check, an emitter, a column build) panics.
-fn refuse_a_panic(derive: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+pub(super) fn refuse_a_panic(derive: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(derive)) {
         Ok(verdict) => verdict,
         Err(panic) => {

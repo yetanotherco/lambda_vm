@@ -60,10 +60,13 @@ use lambda_vm_prover::{
     lfm::{
         cluster_levels::{
             UncheckedClusterFile, VerifiedClusterFile, check_shipment,
-            prove_cluster_block_levels_unchecked, prove_range_levels_reference,
-            prove_range_levels_reference_unchecked, prove_replica_levels_unchecked,
-            range_block_format, replica_block_format, verify_cluster_vm_file,
+            prove_cluster_block_compression_unchecked, prove_cluster_block_levels_unchecked,
+            prove_range_compression_reference_unchecked, prove_range_levels_reference_unchecked,
+            prove_replica_levels_unchecked, range_block_format, replica_block_format,
+            verify_cluster_vm_file,
         },
+        last_level::{ProofCompression, compression_setting},
+        levels_file::BlockLevelsFile,
         proof::block_base_options_under,
     },
     zf_format::ZfFormat,
@@ -71,9 +74,12 @@ use lambda_vm_prover::{
 
 type RunError = Box<dyn std::error::Error>;
 
+#[cfg(all(test, feature = "test-security"))]
+use lambda_vm_prover::lfm::cluster_levels::prove_range_levels_reference;
+
 const USAGE: &str = "usage: cluster [--family blake3] worker TOPOLOGY ID [--attempts N] | \
-                     cluster [--family blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] | \
-                     cluster [--family blake3] reference WINDOWS|- ELF INPUT|- OUTPUT | \
+                     cluster [--family blake3] prove TOPOLOGY ELF INPUT|- OUTPUT [--runs N] [--compression 1|2|3|4] | \
+                     cluster [--family blake3] reference WINDOWS|- ELF INPUT|- OUTPUT [--compression 1|2|3|4] | \
                      cluster [--family blake3] verify ELF STATEMENT|- FILE";
 
 // The CLI's allocator posture (`bin/cli/src/main.rs`): jemalloc, never
@@ -244,6 +250,49 @@ fn repetitions(args: &[OsString], flag: &str) -> Result<NonZeroUsize, RunError> 
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProveSettings {
+    runs: NonZeroUsize,
+    compression: Option<ProofCompression>,
+}
+
+fn prove_settings(
+    args: &[OsString],
+    range: bool,
+    repeats: bool,
+) -> Result<ProveSettings, RunError> {
+    let mut runs = None;
+    let mut compression = None;
+    let mut options = args.chunks_exact(2);
+    for pair in &mut options {
+        match pair[0].to_str() {
+            Some("--runs") if repeats && runs.is_none() => {
+                runs = Some(repetitions(pair, "--runs")?);
+            }
+            Some("--compression") if range && compression.is_none() => {
+                compression = Some(
+                    pair[1]
+                        .to_str()
+                        .ok_or("compression level must be text")?
+                        .parse()?,
+                );
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    if !options.remainder().is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(ProveSettings {
+        runs: runs.unwrap_or(NonZeroUsize::MIN),
+        compression: if range {
+            Some(compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT))
+        } else {
+            None
+        },
+    })
+}
+
 /// The range format, installed as the process format before anything reads
 /// it: the production block options read the process format
 /// (`BlockOptions::production`'s tree drop), so a range command installs it
@@ -291,9 +340,10 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             serve_attempts(&topology, id, &opts, &format, attempts)?;
         }
         [mode, topology, elf, input, output, rest @ ..] if mode == "prove" => {
-            let runs = repetitions(rest, "--runs")?;
             let topology = Topology::read(Path::new(topology))?;
-            if topology.range_cuts().is_some() {
+            let range = topology.range_cuts().is_some();
+            let settings = prove_settings(rest, range, true)?;
+            if range {
                 install_range_format()?;
             }
             let options = BlockOptions::production();
@@ -303,9 +353,19 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             } else {
                 fs::read(input)?
             };
-            prove_runs(&topology, &elf, &input, &options, runs, Path::new(output))?;
+            prove_runs(
+                &topology,
+                &elf,
+                &input,
+                &options,
+                settings,
+                Path::new(output),
+            )?;
         }
-        [mode, cuts, elf, input, output] if mode == "reference" => {
+        [mode, cuts, elf, input, output, rest @ ..] if mode == "reference" => {
+            let compression = prove_settings(rest, true, false)?
+                .compression
+                .ok_or("range compression level missing")?;
             let cuts = cuts.to_str().ok_or("window boundaries must be text")?;
             let cuts = if cuts == "-" {
                 Vec::new()
@@ -321,10 +381,16 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             } else {
                 fs::read(input)?
             };
-            let verified =
-                prove_range_levels_reference(&elf, &input, &BlockOptions::production(), &cuts)?;
+            let shipment = prove_range_compression_reference_unchecked(
+                &elf,
+                &input,
+                &BlockOptions::production(),
+                &cuts,
+                compression,
+            )?;
+            let verified = check_shipment(shipment)?;
             let clock = verified.stage_clock();
-            let file = rkyv::to_bytes::<rkyv::rancor::Error>(&verified.into_parts())?;
+            let file = verified.into_archive_bytes()?;
             clock.mark("outer-encode-done");
             publish(Path::new(output), &file)?;
             clock.mark("PUBLISHED");
@@ -390,21 +456,29 @@ fn chain_config_report(public_output: &[u8]) -> String {
 /// archived `OwnedBlockStatement`), or `-` for the statement published with
 /// FILE, whose public output the caller then compares with what it expects
 /// (printed on acceptance). A FILE published for another statement is
-/// refused; then the public range verifier, `verify_cluster_vm_file`, alone
-/// decides: it reads a range file of one leaf or of several, and refuses any
-/// other file by its version (a default one-machine file among them) before
-/// deriving anything. It checks the proof only, for any guest: an ethrex
-/// block's consumer compares the chain configuration the accept line reports
-/// ([`chain_config_report`]) with the one it trusts. Returns the statement the
-/// file was accepted for.
+/// refused; then the public range verifier alone decides: a 0x83 file by
+/// `verify_range_compression` under the profile its header names, any other
+/// by `verify_cluster_vm_file`, which reads a range file of one leaf or of
+/// several, and refuses any other file by its version (a default one-machine
+/// file among them) before deriving anything. Both check the proof only, for
+/// any guest: an ethrex block's consumer compares the chain configuration the
+/// accept line reports ([`chain_config_report`]) with the one it trusts.
+/// Returns the statement the file was accepted for.
 fn verify_published(
     elf: &[u8],
     statement: &OsStr,
     file: &Path,
 ) -> Result<OwnedBlockStatement, RunError> {
     type Published = (OwnedBlockStatement, Vec<u8>);
-    let file = aligned(&fs::read(file)?);
-    let (published, proof) = rkyv::from_bytes::<Published, rkyv::rancor::Error>(&file)?;
+    let file = fs::read(file)?;
+    let (published, proof, compression) = if BlockLevelsFile::is_range_published(&file) {
+        let (compression, file) = BlockLevelsFile::from_range_published(&file, None)?;
+        (file.statement, file.last_level, Some(compression))
+    } else {
+        let (statement, proof) =
+            rkyv::from_bytes::<Published, rkyv::rancor::Error>(&aligned(&file))?;
+        (statement, proof, None)
+    };
     let statement = if statement == OsStr::new("-") {
         published
     } else {
@@ -418,7 +492,16 @@ fn verify_published(
         }
         expected
     };
-    verify_cluster_vm_file(elf, statement.view(), &proof)?;
+    if let Some(compression) = compression {
+        lambda_vm_prover::lfm::cluster_levels::verify_range_compression(
+            elf,
+            statement.view(),
+            &proof,
+            compression,
+        )?;
+    } else {
+        verify_cluster_vm_file(elf, statement.view(), &proof)?;
+    }
     Ok(statement)
 }
 
@@ -434,22 +517,30 @@ fn prove_runs(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
-    runs: NonZeroUsize,
+    settings: ProveSettings,
     output: &Path,
 ) -> Result<(), RunError> {
     let marker = refused_marker(output);
     let cuts = topology.range_cuts();
-    for number in 1..=runs.get() {
+    for number in 1..=settings.runs.get() {
         let start = Instant::now();
         let fallbacks = local_fallbacks();
         let alone = alone_runs();
-        let mut shipment = if cuts.is_some() {
+        let mut shipment = if let Some(compression) = settings.compression {
+            prove_cluster_block_compression_unchecked(
+                elf,
+                input,
+                options,
+                topology,
+                compression,
+            )?
+        } else if cuts.is_some() {
             prove_cluster_block_levels_unchecked(elf, input, options, topology)?
         } else {
             prove_replica_levels_unchecked(elf, input, options, Some(topology))?
         };
         let clock = shipment.stage_clock();
-        let file = rkyv::to_bytes::<rkyv::rancor::Error>(shipment.contents())?;
+        let file = shipment.to_archive_bytes()?;
         clock.mark("outer-encode-done");
         publish(output, &file)?;
         eprintln!(
@@ -478,15 +569,25 @@ fn prove_runs(
                 let reason = one_line(&reason);
                 eprintln!("CLUSTER FILE CHECK {number} REFUSED {check_wall:.6} {reason}");
                 replace_refused(number, output, &marker, &reason, || {
-                    let local = match cuts {
-                        Some(cuts) => {
-                            prove_range_levels_reference_unchecked(elf, input, options, cuts)
+                    let local = match (cuts, settings.compression) {
+                        (Some(cuts), Some(compression)) => {
+                            prove_range_compression_reference_unchecked(
+                                elf,
+                                input,
+                                options,
+                                cuts,
+                                compression,
+                            )
                         }
-                        None => prove_replica_levels_unchecked(elf, input, options, None),
+                        (Some(cuts), None) => prove_range_levels_reference_unchecked(
+                            elf, input, options, cuts,
+                        ),
+                        (None, _) => {
+                            prove_replica_levels_unchecked(elf, input, options, None)
+                        }
                     }?;
                     let checked = check_replacement(number, output, local)?;
-                    rkyv::to_bytes::<rkyv::rancor::Error>(&checked.into_parts())
-                        .map_err(|e| e.to_string())
+                    checked.into_archive_bytes()
                 })?;
                 eprintln!(
                     "CLUSTER PROVE RUN {number} REPUBLISHED LOCAL WALL {:.6}",
@@ -1156,7 +1257,11 @@ mod tests {
                     probe.refuse_replacement = Some(number);
                 }
             });
-            let result = prove_runs(&topology, &elf, &[], &options, runs, &output);
+            let settings = ProveSettings {
+                runs,
+                compression: None,
+            };
+            let result = prove_runs(&topology, &elf, &[], &options, settings, &output);
             let probe = PROBE.with_borrow_mut(std::mem::take);
             if result.is_err() {
                 let _ = child.kill();
