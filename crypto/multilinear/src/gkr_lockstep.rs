@@ -1777,13 +1777,16 @@ pub fn force_argue_host_parallel(on: Option<bool>) {
     );
 }
 
-static HOST_PARALLEL_PASSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static HOST_PARALLEL_PASSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-/// How many ladder rounds have run their host steps side by side in this
-/// process (for a test that they did).
+/// How many ladder rounds have run their host steps side by side on this
+/// thread (for a test that they did). Per thread, so ladders that other tests
+/// run at the same time in the same process are not counted.
 #[doc(hidden)]
 pub fn host_parallel_passes() -> u64 {
-    HOST_PARALLEL_PASSES.load(std::sync::atomic::Ordering::Relaxed)
+    HOST_PARALLEL_PASSES.with(std::cell::Cell::get)
 }
 
 /// The host steps among `stepping`, with their places.
@@ -1812,7 +1815,7 @@ where
 {
     let n = stepping.len();
     let (at, mut hosts) = host_steps(stepping);
-    HOST_PARALLEL_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HOST_PARALLEL_PASSES.with(|passes| passes.set(passes.get() + 1));
     let owns: Vec<Vec<FieldElement<F>>> = side_by_side(&mut hosts, |host| host.round())?;
     let mut ahead: Vec<Option<Vec<FieldElement<F>>>> = (0..n).map(|_| None).collect();
     for (k, own) in at.into_iter().zip(owns) {
