@@ -1,7 +1,7 @@
 //! A batched argue's GKR tree for interactions that read a public selector,
 //! built on the card from a small store of the columns it reads and its
-//! selectors (`multilinear::logup::resident_tree_with_public`,
-//! `LAMBDA_VM_ARGUE_PUBLIC_COLUMNS`), is the tree the host builds from the
+//! selectors (`multilinear::logup::resident_tree_with_public`), is the tree
+//! the host builds from the
 //! table's lifted factors: the same output and the same layers. The selectors
 //! are the trace's public tables, which are `Selector::table` — the same
 //! selector the verifier evaluates in closed form. Box tier: they need the

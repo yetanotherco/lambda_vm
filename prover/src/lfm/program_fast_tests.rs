@@ -206,32 +206,6 @@ fn the_beside_pool_prepares_the_same_level() {
     }
 }
 
-/// The setup-fast knob's name; it is on by default, and only `0` turns it
-/// off.
-#[test]
-fn the_setup_fast_knob_is_named_and_on_by_default() {
-    use super::levels::{SETUP_FAST_ENV, setup_fast};
-    use super::wlfm_knobs::knob_word_off;
-    assert_eq!(SETUP_FAST_ENV, "LAMBDA_VM_LEVELS_SETUP_FAST");
-    if std::env::var_os(SETUP_FAST_ENV).is_none() {
-        assert!(setup_fast());
-    }
-    assert!(knob_word_off(Some("0")));
-    assert!(!knob_word_off(Some("1")));
-    assert!(!knob_word_off(None));
-}
-
-/// The bucket-waves knob's name; it is on by default, and only `0` turns it
-/// off.
-#[test]
-fn the_bucket_waves_knob_is_named_and_on_by_default() {
-    use super::levels::{BUCKET_WAVES_ENV, bucket_waves};
-    assert_eq!(BUCKET_WAVES_ENV, "LAMBDA_VM_LEVELS_BUCKET_WAVES");
-    if std::env::var_os(BUCKET_WAVES_ENV).is_none() {
-        assert!(bucket_waves());
-    }
-}
-
 /// A build's columns gathered on the pool (`LAMBDA_VM_LEVELS_PREPARE_PAR`) are
 /// the serial gather's, at widths from one column to many and heights below,
 /// at and above a task's block of rows; and the knob is named and opt-in.

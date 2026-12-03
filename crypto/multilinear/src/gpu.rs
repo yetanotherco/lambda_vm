@@ -11552,7 +11552,7 @@ mod tests {
         ));
     }
 
-    /// The two argue knobs are on by default: only `0` turns either off.
+    /// The argue knobs are on by default: only `0` turns one off.
     #[test]
     fn the_argue_knobs_are_on_unless_zero() {
         use crate::logup::knob_on_unless_zero as on;
@@ -11563,10 +11563,6 @@ mod tests {
         assert!(!on(Some("0")));
         assert!(!on(Some(" 0 ")));
         assert_eq!(BIN_HAND_BACK_ENV, "LAMBDA_VM_ARGUE_BIN_HAND_BACK");
-        assert_eq!(
-            crate::logup::PUBLIC_COLUMNS_ENV,
-            "LAMBDA_VM_ARGUE_PUBLIC_COLUMNS"
-        );
     }
 
     /// The preference is this thread's, scoped to the call, and restored even

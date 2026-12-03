@@ -775,34 +775,6 @@ pub const BESIDE_NICE_ENV: &str = "LAMBDA_VM_LEVELS_BESIDE_NICE";
 /// The nice value [`BESIDE_NICE_ENV`]'s threads run at on Linux.
 pub const BESIDE_NICE: i32 = 10;
 
-/// `LAMBDA_VM_LEVELS_BUCKET_WAVES`: level 1's streamed execution buckets its
-/// instructions by the groups each waits for, and each landed piece's wave
-/// walks only the buckets that landing completes
-/// ([`super::executor::StreamedExecution::new_pieced_bucketed`]). Today each
-/// wave filters the whole program: on a real median, 48 M instructions, ≈ 0.1 s
-/// a wave before its own work, 27 waves after the base's end; bucketed, the
-/// median's recursion took 1.56 s less and the large's 5.8 s less. The same
-/// instructions run in the same order each wave: the same execution and the
-/// same proofs. On by default; `0` (and only `0`) turns it off.
-pub const BUCKET_WAVES_ENV: &str = "LAMBDA_VM_LEVELS_BUCKET_WAVES";
-
-/// Whether level 1's execution buckets its waves ([`BUCKET_WAVES_ENV`]).
-pub fn bucket_waves() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(BUCKET_WAVES_ENV).ok().as_deref())
-    })
-}
-
-/// `LAMBDA_VM_LEVELS_SETUP_FAST`: level 1's streamed execution makes its
-/// setup the fast way ([`super::executor::StreamedExecution::new_pieced_setup`]):
-/// the level schedule on a thread of its own beside the need pass, and the
-/// wave buckets found from each instruction's neighbour when they share
-/// their groups. On a real median the setup took ≈ 2.5 s after the program,
-/// and level 1's waves wait for it. The same schedule, needs and buckets:
-/// the same execution and proofs. On by default; only `0` turns it off.
-pub const SETUP_FAST_ENV: &str = "LAMBDA_VM_LEVELS_SETUP_FAST";
-
 /// `LAMBDA_VM_LEVELS_FILL_BESIDE`: level 1's fill (its traces filled from
 /// its execution) runs on level 1's own thread as soon as the execution ends,
 /// beside the stacks' commit on the card at the base's end, where it otherwise
@@ -1022,7 +994,7 @@ pub fn early_mismatches() -> usize {
 /// where each wave otherwise walks the whole program's level schedule with its
 /// hashes on the shared pool. The same instructions a wave, in an order that
 /// respects every dependency, so the same executions and proofs. Acts only on
-/// bucketed waves ([`bucket_waves`], on by default). `0` off; unset (or any
+/// level 1's bucketed waves. `0` off; unset (or any
 /// other word), on exactly where the process proves over two cards
 /// ([`super::wlfm_knobs::two_cards`]), the default. The word is read once a
 /// process, on the driver's thread.
@@ -1096,14 +1068,6 @@ enum Level1Ready {
         Option<super::b3l_tables::LeanPrefilled>,
     ),
     Filled(super::proof::LfmFilled, f64),
-}
-
-/// Whether level 1's execution makes its setup the fast way ([`SETUP_FAST_ENV`]).
-pub fn setup_fast() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(SETUP_FAST_ENV).ok().as_deref())
-    })
 }
 
 /// How level 1's streamed execution met the base's groups, on the driver's
@@ -3068,8 +3032,9 @@ pub(super) fn stream_level_over_arenas(
             arena_pieces,
             &hasher,
             false,
-            bucket_waves(),
-            setup_fast(),
+            // Bucketed waves and the fast setup: the same execution and proofs.
+            true,
+            true,
             opts.in_order,
         )
         .map_err(|e| format!("the streamed execution: {e:?}"))?;
@@ -5554,8 +5519,8 @@ pub(super) fn prove_block_levels_format(
                     arena_pieces,
                     &hasher,
                     lean_beside,
-                    bucket_waves(),
-                    setup_fast(),
+                    true,
+                    true,
                     waves_in_order_on,
                 )
             })
