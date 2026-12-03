@@ -315,7 +315,7 @@ fn a_blake3_plan_is_its_base_alone() {
 }
 
 /// ★★ The census on a real block: the BLAKE3 base proved at the production
-/// posture (`prove-block-base --base b3`'s format: blowup 2, coset leaves, one
+/// posture (`prove-base --base b3`'s format: blowup 2, coset leaves, one
 /// tree a run, indexed groups), verified on the host, then the in-guest
 /// verifier's leaves at ONE GROUP A LEAF executed over it under the lean
 /// lowering — every one must execute, and their shares cancel — with each
@@ -335,7 +335,7 @@ fn blake3_level0_census_on_a_real_block() {
         .expect("read the ELF");
     let input = std::fs::read(std::env::var("BLOCK_WHIR_INPUT").expect("BLOCK_WHIR_INPUT"))
         .expect("read the input");
-    // `prove-block-base --base b3`'s format, installed before anything reads it.
+    // `prove-base --base b3`'s format, installed before anything reads it.
     let zf = ZfFormat {
         whir_blowup: 2,
         whir_leaves: LeafOrder::Coset,

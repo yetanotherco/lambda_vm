@@ -299,27 +299,27 @@ enum Commands {
         cycles: bool,
     },
 
-    /// Prove a block with a BLAKE3 WHIR base and two BLAKE3 recursion levels
+    /// Prove a RISC-V program with a BLAKE3 WHIR base and two recursion levels
     ///
-    /// The file contains the block statement, the last recursion proof and
-    /// the points at which the verifier evaluates the first level's
-    /// instruction columns.
+    /// The file contains the execution statement, the last recursion proof
+    /// and the evaluation points for the first level's instruction columns.
     /// The prover checks RAM by aligned 8-byte words. This supports halt, the
     /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
     /// SHA-256 compression, MULMOD and MODEXP, and BLS12-381 and BN254 base
     /// and extension field calls. An unsupported syscall stops the proof with
-    /// an error naming it. The proof format is fixed. Run `verify-block` to
-    /// verify the written file. Proving on a GPU needs a `--features cuda` build.
-    ProveBlock {
+    /// an error naming it. Run `verify` on the written proof. Proving on a GPU
+    /// needs a `--features cuda` build.
+    #[command(alias = "prove-block")]
+    Prove {
         /// Path to the guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// The block's private input (the guest reads it with `get_private_input()`)
-        #[arg(long, value_hint = ValueHint::FilePath)]
+        /// Private input read by the guest with `get_private_input()`
+        #[arg(long, alias = "private-input", value_hint = ValueHint::FilePath)]
         input: Option<PathBuf>,
 
-        /// Output path for the block proof
+        /// Output path for the proof
         #[arg(short, long, value_hint = ValueHint::FilePath)]
         output: PathBuf,
 
@@ -347,18 +347,21 @@ enum Commands {
         digest: bool,
     },
 
-    /// Verify a block proof produced by `prove-block`
+    /// Verify an ethrex block proof produced by `prove`
     ///
-    /// The verifier derives both recursion programs from the trusted ELF and
+    /// The public output must be the ethrex guest's, under the chain
+    /// configuration hash of its network or `--chain-config-hash`. The
+    /// verifier derives both recursion programs from the trusted ELF and
     /// the claimed statement, checks the first level's instruction columns at
     /// the file's points against the digest the last proof publishes, and
-    /// verifies the last proof. Its time grows with the stated block.
-    VerifyBlock {
-        /// Path to the block proof
+    /// verifies the last proof. Its time grows with the stated execution.
+    #[command(alias = "verify-block")]
+    Verify {
+        /// Path to the proof
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         proof: PathBuf,
 
-        /// Path to the guest ELF the block ran (trusted)
+        /// Path to the trusted guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
@@ -382,13 +385,12 @@ enum Commands {
         time: bool,
     },
 
-    /// Prove a block's WHIR BASE proof alone — no recursion over it — and
-    /// verify it on the host
+    /// Prove a program's WHIR base and verify it on the host
     ///
     /// The production base uses 7-round BLAKE3. Its chains use the WHIR
     /// round form unless `LAMBDA_VM_B3_BASE_ROUNDS=fri`.
     /// The process declares itself base-only before anything is proved, so no
-    /// recursion runs in it under either base. Prints the phase stamps, the
+    /// recursion runs. Prints the phase stamps, the
     /// base's seconds, its serialized bytes, the host verifier's seconds and
     /// verdict. Needs a `--features cuda` build to run on the card. The base
     /// checks an aligned CPU load or store in one row with its memory tokens
@@ -397,12 +399,13 @@ enum Commands {
     /// `BLOCK_WHIR_MEMORY=words` RAM checked by aligned 8-byte words (its
     /// word families streamed as the walk fills them unless
     /// `LAMBDA_VM_WORD_STREAM=0`, which builds them at the finish).
-    ProveBlockBase {
+    #[command(alias = "prove-block-base")]
+    ProveBase {
         /// Path to the guest ELF
         #[arg(value_parser, value_hint = ValueHint::FilePath)]
         elf: PathBuf,
 
-        /// The block's private input (the guest reads it with `get_private_input()`)
+        /// The program's private input (the guest reads it with `get_private_input()`)
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Option<PathBuf>,
 
@@ -464,32 +467,60 @@ fn block_base_family(value: &str) -> Result<String, String> {
     }
 }
 
-fn main() -> ExitCode {
-    match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-    {
-        Some("prove") => {
-            eprintln!("the FRI prover was removed. Use `prove-block`.");
-            return ExitCode::FAILURE;
-        }
-        Some("verify") => {
-            eprintln!("the FRI verifier was removed. Use `verify-block` for BLAKE3 proofs.");
-            return ExitCode::FAILURE;
-        }
-        _ => {}
+/// Refuse retired options by name even when the invocation is otherwise
+/// incomplete. After `--`, command-line arguments are paths.
+fn removed_proof_flag<'a>(
+    command: Option<&str>,
+    args: &'a [std::ffi::OsString],
+) -> Option<&'a str> {
+    if !matches!(command, Some("prove" | "verify")) {
+        return None;
     }
+
+    args.iter()
+        .skip(2)
+        .take_while(|arg| *arg != "--")
+        .filter_map(|arg| arg.to_str())
+        .map(|arg| arg.split('=').next().unwrap_or(arg))
+        .find(|flag| {
+            matches!(
+                *flag,
+                "--blowup"
+                    | "--cells"
+                    | "--cycles"
+                    | "--elements"
+                    | "--whir"
+                    | "--continuations"
+                    | "--epoch-size-log2"
+            )
+        })
+}
+
+fn main() -> ExitCode {
     env_logger::init();
     prover::alloc_purge::install(allocator::HOOKS);
-    let cli = Cli::parse();
+    let args: Vec<_> = std::env::args_os().collect();
+    let invoked = args.get(1).and_then(|arg| arg.to_str());
+    let alias = match invoked {
+        Some("prove-block") => Some(("prove-block", "prove")),
+        Some("verify-block") => Some(("verify-block", "verify")),
+        Some("prove-block-base") => Some(("prove-block-base", "prove-base")),
+        _ => None,
+    };
+    if let Some((old, new)) = alias {
+        eprintln!("warning: `{old}` is deprecated; use `{new}`");
+    }
+    let command = alias.map(|(_, new)| new).or(invoked);
+    if let Some(flag) = removed_proof_flag(command, &args) {
+        eprintln!("{flag} was removed");
+        return ExitCode::FAILURE;
+    }
+    let cli = Cli::parse_from(args);
     // Still single-threaded here: clap and env_logger spawn nothing. The
     // posture bounds the block prover's memory and selects its grind search.
     if matches!(
         cli.command,
-        Commands::ProveBlock { .. }
-            | Commands::VerifyBlock { .. }
-            | Commands::ProveBlockBase { .. }
+        Commands::Prove { .. } | Commands::Verify { .. } | Commands::ProveBase { .. }
     ) {
         // SAFETY: no thread but this one exists yet.
         for line in unsafe { apply_posture() } {
@@ -529,7 +560,7 @@ fn main() -> ExitCode {
             cycle_budget,
             cycles,
         ),
-        Commands::ProveBlock {
+        Commands::Prove {
             elf,
             input,
             output,
@@ -545,7 +576,7 @@ fn main() -> ExitCode {
             digest,
             compression,
         )),
-        Commands::VerifyBlock {
+        Commands::Verify {
             proof,
             elf,
             chain_config_hash,
@@ -559,7 +590,7 @@ fn main() -> ExitCode {
             chain_config_hash,
             compression,
         )),
-        Commands::ProveBlockBase {
+        Commands::ProveBase {
             elf,
             input,
             output,
@@ -625,7 +656,7 @@ fn posture_plan(env: impl Fn(&str) -> Option<String>, target: impl Fn() -> u64) 
 
 /// The block's production posture ([`prover::lfm::block_settings::POSTURE`]),
 /// set for every knob the environment leaves unset ([`posture_plan`]), for
-/// `verify-block` too. The base hash is not posture: it is the build's
+/// `verify` too. The base hash is not posture: it is the build's
 /// (`hash_pin::BLOCK_BASE`).
 /// Returns the lines that say what it set and what it left.
 ///
@@ -808,7 +839,7 @@ fn cmd_verify_block_levels(
     Ok(())
 }
 
-/// `verify-block --time`'s step lines: the file and ELF read (before the
+/// `verify --time`'s step lines: the file and ELF read (before the
 /// verification time starts), then each step the verifier stamped, in order,
 /// with the process's resident set and peak after it, then their sum.
 fn print_verify_steps(read: f64, stamps: &[prover::lfm::verify_stamps::VerifyStamp]) {
@@ -853,7 +884,7 @@ type FormatChoices = (
     prover::zf_format::Round0Trees,
 );
 
-/// `prove-block-base`: the block's BLAKE3 base proof, then its
+/// `prove-base`: the program's BLAKE3 base proof, then its
 /// host verification. The process declares base-only first
 /// (`prover::base_only`), so its recursion entry points refuse to run.
 #[allow(clippy::too_many_arguments)]
@@ -957,7 +988,7 @@ fn cmd_prove_block_base(
     );
     #[cfg(feature = "cuda")]
     stark::grinding::reset_gpu_grind_calls();
-    // The allocator watermark `prove-block` runs its base under
+    // The allocator watermark `prove` runs its base under
     // (`LAMBDA_VM_ALLOC_WATERMARK`), so the base's memory behaves as there.
     let watermark = prover::alloc_purge::start_watermark(prover::block_whir::memory_target_bytes());
     let t = Instant::now();
@@ -987,7 +1018,7 @@ fn cmd_prove_block_base(
         .map(|(proof, stamps)| (BaseProof::Today(proof), stamps))
     };
     let base_secs = t.elapsed().as_secs_f64();
-    // The base's allocator peak (`ALLOC PEAK base`, as `prove-block` prints it).
+    // The base's allocator peak (`ALLOC PEAK base`, as `prove` prints it).
     if let Some(peak) = prover::alloc_purge::peak_window() {
         eprintln!("ALLOC PEAK base: {peak}");
     }
@@ -1073,7 +1104,7 @@ fn cmd_prove_block_base(
     }
 }
 
-/// A base proof as `prove-block-base` proved it: today's, or one that argues
+/// A base proof as `prove-base` proved it: today's, or one that argues
 /// local lookups per group.
 enum BaseProof {
     Today(prover::block_whir::BlockWhirProof),
@@ -1505,21 +1536,15 @@ mod tests {
         Cli::command().debug_assert();
     }
 
-    /// `prove-block` takes the ELF, an optional input and a required output;
-    /// `verify-block` the proof and the ELF.
+    /// `prove` takes the ELF, an optional input and a required output;
+    /// `verify` the proof and the ELF.
     #[test]
     fn the_block_commands_take_their_arguments() {
         let ok = |args: &[&str]| Cli::command().try_get_matches_from(args).is_ok();
+        assert!(ok(&["cli", "prove", "guest.elf", "-o", "block.proof"]));
         assert!(ok(&[
             "cli",
-            "prove-block",
-            "guest.elf",
-            "-o",
-            "block.proof"
-        ]));
-        assert!(ok(&[
-            "cli",
-            "prove-block",
+            "prove",
             "guest.elf",
             "--input",
             "block.bin",
@@ -1528,24 +1553,15 @@ mod tests {
             "--time",
             "--digest"
         ]));
+        assert!(!ok(&["cli", "prove", "guest.elf"]), "an output is required");
+        assert!(ok(&["cli", "verify", "block.proof", "guest.elf", "--time"]));
         assert!(
-            !ok(&["cli", "prove-block", "guest.elf"]),
-            "an output is required"
-        );
-        assert!(ok(&[
-            "cli",
-            "verify-block",
-            "block.proof",
-            "guest.elf",
-            "--time"
-        ]));
-        assert!(
-            !ok(&["cli", "verify-block", "block.proof"]),
+            !ok(&["cli", "verify", "block.proof"]),
             "the ELF is required"
         );
         for args in [
-            &["cli", "prove-block", "guest.elf", "-o", "block.proof"][..],
-            &["cli", "verify-block", "block.proof", "guest.elf"][..],
+            &["cli", "prove", "guest.elf", "-o", "block.proof"][..],
+            &["cli", "verify", "block.proof", "guest.elf"][..],
         ] {
             assert!(ok(&[args, &["--pipeline", "levels"]].concat()));
             let error = Cli::try_parse_from([args, &["--pipeline", "tree"]].concat())
@@ -1579,7 +1595,7 @@ mod tests {
 
     #[test]
     fn the_base_only_command_keeps_its_format_flags() {
-        let command = &["cli", "prove-block-base", "guest.elf"][..];
+        let command = &["cli", "prove-base", "guest.elf"][..];
         for (flag, words, rejected) in [
             ("--group", ["indexed", "per-poly"], "index"),
             ("--blowup", ["2", "4"], "8"),
@@ -1593,11 +1609,11 @@ mod tests {
         }
     }
 
-    /// `prove-block-base` takes `--base b3` and refuses the old base; `prove-block` and `verify-block` take no `--base` at all.
+    /// `prove-base` takes `--base b3` and refuses the old base; `prove` and `verify` take no `--base` at all.
     #[test]
     fn the_base_only_command_takes_its_base_and_the_block_commands_none() {
         let ok = |args: &[&str]| Cli::try_parse_from(args).is_ok();
-        let base = ["cli", "prove-block-base", "guest.elf"];
+        let base = ["cli", "prove-base", "guest.elf"];
         assert!(ok(&base));
         assert!(ok(&[&base[..], &["--base", "b3"]].concat()));
         let old = Cli::try_parse_from([&base[..], &["--base", "p1"]].concat())
@@ -1608,11 +1624,11 @@ mod tests {
             assert!(!ok(&[&base[..], &["--base", word]].concat()), "{word:?}");
         }
         match Cli::try_parse_from(base).map(|c| c.command) {
-            Ok(Commands::ProveBlockBase { base, .. }) => assert_eq!(base, "b3"),
-            _ => panic!("prove-block-base parses"),
+            Ok(Commands::ProveBase { base, .. }) => assert_eq!(base, "b3"),
+            _ => panic!("prove-base parses"),
         }
-        let prove = ["cli", "prove-block", "guest.elf", "-o", "block.proof"];
-        let verify = ["cli", "verify-block", "block.proof", "guest.elf"];
+        let prove = ["cli", "prove", "guest.elf", "-o", "block.proof"];
+        let verify = ["cli", "verify", "block.proof", "guest.elf"];
         for cmd in [&prove[..], &verify[..]] {
             assert!(!ok(&[cmd, &["--base", "b3"]].concat()));
         }
@@ -1621,7 +1637,7 @@ mod tests {
     #[test]
     fn the_base_only_command_reads_its_round0_trees() {
         use prover::zf_format::{LeafOrder, Round0Trees, ZfFormat};
-        let base = ["cli", "prove-block-base", "guest.elf"];
+        let base = ["cli", "prove-base", "guest.elf"];
         for word in ["each", "one"] {
             assert!(Cli::try_parse_from([&base[..], &["--trees", word]].concat()).is_ok());
         }

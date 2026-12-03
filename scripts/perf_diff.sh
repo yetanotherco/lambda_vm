@@ -53,14 +53,24 @@ PROOF="/tmp/perf_diff_proof.bin"
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Select the command on each tested revision, including pre-rename revisions.
+proof_command() {
+  local bin="$1" command="$2"
+  if "$bin" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+    printf '%s\n' "$command"
+  else
+    printf '%s-block\n' "$command"
+  fi
+}
+
 # The real block's name lives in the Makefile and nowhere else, so repointing the
 # benchmark to a different block never needs an edit here.
 if [ "$WORKLOAD" = "real" ]; then
   INPUT_REL="$(make -s print-real-block-fixture)"
-  PROVE=(prove-block "$ELF_REL" --input "$INPUT_REL")
+  PROVE_ARGS=("$ELF_REL" --input "$INPUT_REL")
 else
   INPUT_REL="executor/tests/ethrex_bench_20.bin"
-  PROVE=(prove-block "$ELF_REL" --input "$INPUT_REL")
+  PROVE_ARGS=("$ELF_REL" --input "$INPUT_REL")
 fi
 
 command -v perf >/dev/null 2>&1 || { echo "ERROR: perf not installed (linux-tools)." >&2; exit 1; }
@@ -122,14 +132,14 @@ fi
 # --- Record: warmup, then B A B A (interleaved so drift hits both sides) ---
 record() { # $1=binary $2=out.data
   perf record -F 599 -o "$WORK/$2" -- \
-    "$WORK/$1" "${PROVE[@]}" -o "$PROOF" --time \
+    "$WORK/$1" "$(proof_command "$WORK/$1" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time \
     >"$WORK/$2.log" 2>&1
   rm -f "$PROOF"
   grep -o 'Proving time: [0-9.]*' "$WORK/$2.log" || true
 }
 echo "==> Warmup (B, not recorded)"
 # shellcheck disable=SC2086
-"$WORK/cli_B" "${PROVE[@]}" -o "$PROOF" --time >/dev/null 2>&1
+"$WORK/cli_B" "$(proof_command "$WORK/cli_B" prove)" "${PROVE_ARGS[@]}" -o "$PROOF" --time >/dev/null 2>&1
 rm -f "$PROOF"
 echo "==> Recording B (main), run 1";  record cli_B B1.data
 echo "==> Recording A (PR),   run 1";  record cli_A A1.data

@@ -466,7 +466,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         "BlockLevelsFile::of_compression(&run, level)?",
         "file.to_published_bytes(level)?",
     ] {
-        assert!(prove.contains(call), "prove-block must contain `{call}`");
+        assert!(prove.contains(call), "prove must contain `{call}`");
     }
     let verify = body(cli, "cmd_verify_block_levels");
     for call in [
@@ -475,7 +475,7 @@ fn the_default_entries_and_the_cli_name_one_format() {
         "file.verify_range_compression_ethrex(&elf, level, chain_config_hash)",
         "file.verify_compression_ethrex(&elf, level, chain_config_hash)",
     ] {
-        assert!(verify.contains(call), "verify-block must contain `{call}`");
+        assert!(verify.contains(call), "verify must contain `{call}`");
     }
 }
 
@@ -647,7 +647,7 @@ pub(super) fn rta_blake3_config() -> super::block_settings::BlockSettings {
 /// word set, the harness's BLAKE3 format ([`rta_blake3_config`]) is
 /// [`blake3_block_format`] field for field, under the same base options,
 /// last level, cap check and share form the default prover requires. So a
-/// harness timing and a `prove-block` run prove the same bytes' format, and
+/// harness timing and a `prove` run prove the same bytes' format, and
 /// the two cannot drift apart silently.
 #[test]
 fn the_timing_harness_proves_the_default_format() {
@@ -823,7 +823,7 @@ const ACCEPT_GUEST: &str = "test_commit_4";
 /// the verifier's input by name. At the test posture, in a process of its
 /// own (the default prover installs the process format): a small block
 /// proved by [`super::levels::prove_blake3_block_levels`], written as
-/// `prove-block` writes it and read as `verify-block` reads it
+/// `prove` writes it and read as `verify` reads it
 /// ([`BlockLevelsFile`]), is accepted by
 /// [`super::levels::verify_blake3_block_levels_file`]; then, sharing that one
 /// proof:
@@ -3040,7 +3040,7 @@ fn the_default_verifiers_plan_with_and_without_measuring_on_a_real_block() {
 
 /// Instrument (box): the loop census of a real block's two levels
 /// ([`super::loop_census_tests`]), from a default levels file
-/// (`LOOP_CENSUS_FILE`, as `prove-block` writes it) and its ELF
+/// (`LOOP_CENSUS_FILE`, as `prove` writes it) and its ELF
 /// (`BLOCK_WHIR_ELF`): the verifier's plan from the file's statement, then
 /// each level emitted as the verifier emits it. Prints `LOOP CENSUS` lines.
 /// Build it at the file's posture (a production file: no `test-security`).
@@ -3074,7 +3074,7 @@ fn the_loop_census_of_a_real_blocks_levels() {
 }
 
 /// Instrument (box): level 1 of a real block's levels file
-/// (`VERIFY_PIECES_FILE`, as `prove-block` writes it, and `BLOCK_WHIR_ELF`)
+/// (`VERIFY_PIECES_FILE`, as `prove` writes it, and `BLOCK_WHIR_ELF`)
 /// derived both ways from the file's statement: the whole program built with
 /// its columns, and in pieces as the verifier derives it
 /// ([`super::levels::level1_in_pieces`]). The shape field by field, the

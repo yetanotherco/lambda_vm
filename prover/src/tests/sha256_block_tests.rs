@@ -3,7 +3,7 @@
 //! naming the four SHA-256 call tables; a tampered public output, a statement
 //! with the constant table left out or stated twice, and the same proof read
 //! under the split memory format are refused; the guest's crypto provider's
-//! SHA-256 (`sha256_cases`) proves; and the default entry (`prove-block`'s
+//! SHA-256 (`sha256_cases`) proves; and the default entry (`prove`'s
 //! levels) proves and verifies a block that calls it. A run that makes both
 //! SHA-256 and 256-bit arithmetic calls proves with both finishes and through
 //! the default entry, stating the seven kinds in increasing order of id.
@@ -213,9 +213,9 @@ fn the_providers_sha256_proves_as_a_word_block() {
 }
 
 /// ★ The default block entry over a run that calls SHA-256 (`test_sha256`):
-/// `prove_blake3_block_levels` (what `prove-block` runs: the base under the
+/// `prove_blake3_block_levels` (what `prove` runs: the base under the
 /// word memory format and its two levels) proves it, and
-/// `verify_blake3_block_levels_file` (what `verify-block` runs) accepts the
+/// `verify_blake3_block_levels_file` (what `verify` runs) accepts the
 /// last level's file; the same file is refused for a statement with another
 /// public output. In a process of its own, as the default prover installs
 /// the process format.

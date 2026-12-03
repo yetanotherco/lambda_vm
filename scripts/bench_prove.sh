@@ -92,7 +92,10 @@ parse_peak_rss_kb() {
 }
 
 bench_one() {
-    local cli=$1 label=$2 prove_command=prove-block
+    local cli=$1 label=$2 prove_command=prove
+    if ! "$cli" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+        prove_command=prove-block
+    fi
     echo -e "\n${BOLD}=== Benchmarking: $label ===${NC}"
 
     for i in $(seq 1 "$RUNS"); do
@@ -254,7 +257,7 @@ if $INSTRUMENTS; then
 
     INSTRUMENTS_OUTPUT="$TMP_DIR/instruments.txt"
     echo -e "${GREEN}Running instrumented prove...${NC}"
-    "$ROOT_DIR/target/release/cli" prove-block "$ELF" -o "$TMP_DIR/proof_instruments.bin" 2>&1 | tee "$INSTRUMENTS_OUTPUT"
+    "$ROOT_DIR/target/release/cli" prove "$ELF" -o "$TMP_DIR/proof_instruments.bin" 2>&1 | tee "$INSTRUMENTS_OUTPUT"
     rm -f "$TMP_DIR/proof_instruments.bin"
 
     echo ""

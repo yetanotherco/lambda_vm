@@ -368,7 +368,7 @@ fn rf_level_1_over_a_real_block() {
         .expect("read the ELF");
     let input = std::fs::read(std::env::var("BLOCK_WHIR_INPUT").expect("BLOCK_WHIR_INPUT"))
         .expect("read the input");
-    // `prove-block-base --base b3`'s format, installed before anything reads
+    // `prove-base --base b3`'s format, installed before anything reads
     // it (the levels harness's own).
     let zf = ZfFormat {
         whir_blowup: 2,

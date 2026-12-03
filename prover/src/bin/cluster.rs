@@ -439,7 +439,7 @@ fn accepted_line(public_output: &[u8]) -> String {
 
 /// What a verified public output says about the chain configuration it was
 /// executed under, for `cluster verify`, which checks the proof only and
-/// applies no configuration policy (`verify-block` and the
+/// applies no configuration policy (`verify` and the
 /// `_with_chain_config` library entries do). Meaningful for the ethrex guest
 /// only: the consumer supplies the ELF, and another guest's 192-byte output
 /// also decodes. A network is named only when both its chain ID and its hash

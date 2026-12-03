@@ -1,5 +1,5 @@
 //! Prints the chain configuration hash the ethrex guest commits for a chain:
-//! the value to pass as `verify-block --chain-config-hash` (or to the library
+//! the value to pass as `verify --chain-config-hash` (or to the library
 //! entries' `chain_config_hash`) for a chain outside the verifier's table of
 //! public networks.
 //!

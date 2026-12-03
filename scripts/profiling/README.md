@@ -154,7 +154,7 @@ and never for timing (ncu replays kernels — durations are meaningless there):
 LAMBDA_VM_NVCC_LINEINFO=1 cargo build --release -p cli --features nvtx,jemalloc-stats
 
 ncu --set full -k 'regex:ntt_dit|keccak' --launch-skip 20 --launch-count 10 \
-  -o reports/ncu_ntt ./target/release/cli prove-block <elf> ...
+  -o reports/ncu_ntt ./target/release/cli prove <elf> ...
 ```
 
 ## CPU flamegraphs
@@ -171,7 +171,7 @@ kernel launches — serialization, transposes, Fiat-Shamir, staging copies) and
 futexes; invisible in the on-CPU graph). Read them against `phase_busy.md`:
 low GPU busy% + little on-CPU time in a phase = blocked time, and the off-CPU
 graph names the stack. For an interactive view, `samply record
-./target/release/cli prove-block <elf> ...` opens the Firefox profiler UI.
+./target/release/cli prove <elf> ...` opens the Firefox profiler UI.
 
 ## Troubleshooting
 

@@ -2429,7 +2429,7 @@ pub(crate) fn default_level_1_fixture_statement() -> (&'static [u8], OwnedBlockS
     (elf, mix_statement(elf, &opts, &format, &mix, 2, 1))
 }
 
-/// `verify-block --time`'s census of level 1: the emitter marks its front and
+/// `verify --time`'s census of level 1: the emitter marks its front and
 /// each group, in order, inside the program, and the census reports every
 /// part.
 #[test]

@@ -89,6 +89,16 @@ PROOF="/tmp/abba_proof.bin"
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Select the command on each tested revision, including pre-rename revisions.
+proof_command() {
+  local bin="$1" command="$2"
+  if "$bin" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+    printf '%s\n' "$command"
+  else
+    printf '%s-block\n' "$command"
+  fi
+}
+
 # Fail fast on the toolchain the final stats step needs, before the ~30-min build.
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required (final stats step)." >&2; exit 1; }
 
@@ -189,7 +199,7 @@ fi
 # --- 3. Interleaved A/B/B/A measurement (fresh CSV -- pre-committed batch) ---
 run_prove() {  # $1=binary -> echoes proving time (s)
   local out t
-  out="$("$1" prove-block "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
+  out="$("$1" "$(proof_command "$1" prove)" "$ELF" --input "$INPUT" -o "$PROOF" --time 2>&1)"
   rm -f "$PROOF"
   t="$(printf '%s\n' "$out" | grep -o 'Proving time: [0-9.]*' | awk '{print $3}')"
   if [ -z "$t" ]; then

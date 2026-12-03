@@ -109,7 +109,7 @@ pub const ENV_WHIR_TREES: &str = "LAMBDA_VM_ZF_WHIR_TREES";
 pub const ENV_LFM_MERGE: &str = "LAMBDA_VM_ZF_LFM_MERGE";
 
 /// Every knob above, in banner order: what a verifier that pins its format
-/// refuses to find in its environment (`verify-block`).
+/// refuses to find in its environment (`verify`).
 pub const ENV_KNOBS: [&str; 12] = [
     ENV_CAP,
     ENV_WHIR_CAP,
@@ -649,8 +649,7 @@ impl ZfFormat {
 
     /// Makes `format` this process's format ([`Self::global`]) before
     /// anything has read it, for a caller that is given a format field on its
-    /// command line rather than in the environment (`prove-block` /
-    /// `verify-block --blowup`). The banner then prints `format`, once, as
+    /// command line, such as `prove-base --blowup`. The banner prints `format` once, as
     /// `global` would have printed the environment's: every reader of the
     /// process format and the log agree with what the caller proves or
     /// verifies under. Refused if the process format was already read under
@@ -658,7 +657,7 @@ impl ZfFormat {
     pub fn install(format: Self) -> Result<&'static Self, String> {
         format.check_implemented()?;
         // A caller may have moved the leaf order or the base after the knobs
-        // were read (`prove-block --leaves`): one tree a run is checked again
+        // were read. One tree a run is checked again
         // on the format being installed, before anything is installed.
         format.check_trees()?;
         format.check_lfm_merge()?;
@@ -1034,9 +1033,8 @@ mod tests {
     }
 
     /// `install` refuses one tree a run under the natural order — the format a
-    /// caller assembles by overriding the leaf order after the knobs were read
-    /// (`prove-block --leaves natural` beside `LAMBDA_VM_ZF_WHIR_TREES=one`) —
-    /// before it installs anything, so the process format is left unread.
+    /// caller assembles by choosing the natural leaf order with
+    /// `LAMBDA_VM_ZF_WHIR_TREES=one`. The process format remains unread.
     #[test]
     fn install_refuses_one_tree_a_run_under_the_natural_order() {
         let joint_natural = ZfFormat {

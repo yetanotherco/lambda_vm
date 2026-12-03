@@ -120,7 +120,7 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 Generate a STARK proof of the execution:
 
 ```sh
-cargo run -p cli --release -- prove-block executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
+cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
 ```
 
 #### Verify
@@ -128,18 +128,18 @@ cargo run -p cli --release -- prove-block executor/program_artifacts/asm/add.elf
 Verify a proof against the ELF it was generated from. The command exits `0` on success and `1` on failure:
 
 ```sh
-cargo run -p cli --release -- verify-block /tmp/proof.bin executor/program_artifacts/asm/add.elf
+cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
 ```
 
-For block proofs, `cli prove-block --compression 1|2|3|4` selects a
+For block proofs, `cli prove --compression 1|2|3|4` selects a
 compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
 passing the flag. The verifier reads the level from the file, and
-`cli verify-block --compression` can require a specific level.
+`cli verify --compression` can require a specific level.
 
 The BLAKE3 range coordinator and the single-process range reference take
 `--compression 1|2|3|4` after their positional arguments. Both also read
 `LAMBDA_VM_COMPRESSION`. Their version-`0x83` archives verify with
-`cli verify-block`. Workers keep the same leaf proof settings for every level.
+`cli verify`. Workers keep the same leaf proof settings for every level.
 
 For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 

@@ -3608,7 +3608,7 @@ pub fn verify_blake3_block_compression(
     })
 }
 
-/// The default block's last-level file for `run`, as `prove-block` writes it:
+/// The default block's last-level file for `run`, as `prove` writes it:
 /// in the default block's binding's version ([`DEFAULT_BLOCK_BINDING`],
 /// [`block_last_level_file`]).
 pub fn blake3_block_last_level_file(run: &LevelsRun) -> Result<Vec<u8>, String> {
@@ -4457,11 +4457,11 @@ fn level1_with_points<'a>(
         .with(std::cell::Cell::get)
         .unwrap_or(workers);
     // The report below is made only while a recorder is armed
-    // (`verify-block --time`): unarmed, nothing is timed.
+    // (`verify --time`): unarmed, nothing is timed.
     let armed = verify_stamps::armed();
     let mut front = None;
     let mut sent = 0usize;
-    // A report only (`verify-block --time`): each piece's worker seconds,
+    // A report only (`verify --time`): each piece's worker seconds,
     // waiting for it and checking it, and the emitter's seconds emitting and
     // blocked on a full queue.
     let worked = std::sync::Mutex::new(Vec::<(usize, f64, f64)>::new());

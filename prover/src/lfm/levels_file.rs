@@ -624,7 +624,7 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify-block`'s entries (version 4,
+    /// without the hash is refused. `verify`'s entries (version 4,
     /// version 5 and the 0x83 range file), the two-machine library entry for
     /// a range file and the one for a replica file.
     #[test]

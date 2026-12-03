@@ -180,7 +180,7 @@ against its own pinned block rather than this one — see [Validation](#validati
 ## What benchmarks with it
 
 The real-block workflows and scripts prove mainnet block 25368371 with
-`prove-block` and verify it with `verify-block`. They get the fixture path from
+`prove` and verify it with `verify`. They get the fixture path from
 `make -s print-real-block-fixture` and fetch and verify its digest with
 `make ethrex-real-block-fixture`.
 

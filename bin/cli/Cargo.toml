@@ -15,10 +15,10 @@ tempfile = "3"
 tikv-jemallocator = "0.6"
 # The allocator's statistics and `arena.<all>.purge`, installed into the
 # prover as its `alloc_purge` hooks, and the never-purge posture this binary
-# compiles in, read back (`prove-block`'s BLOCK POSTURE SET line and its test).
+# compiles in, read back (`prove`'s BLOCK POSTURE SET line and its test).
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 tikv-jemalloc-sys = { version = "0.6", default-features = false }
-# `prove-block --digest`: the proof bytes' blake3, the digest the box gates
+# `prove --digest`: the proof bytes' blake3, the digest the box gates
 # compare (the prover's tests print the same).
 blake3 = { version = "1.8.5", default-features = false, features = ["std", "pure"] }
 env_logger = "0.11"

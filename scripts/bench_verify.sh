@@ -23,6 +23,16 @@ PROOF_A="$WORK/proof_a.bin"   # PR's proof (cached likewise)
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
 
+# Select the command on each tested revision, including pre-rename revisions.
+proof_command() {
+  local bin="$1" command="$2"
+  if "$bin" --help | grep -E '^[[:space:]]+prove-base[[:space:]]' >/dev/null; then
+    printf '%s\n' "$command"
+  else
+    printf '%s-block\n' "$command"
+  fi
+}
+
 # Fail fast on the toolchain the final stats step needs, before the build.
 command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 is required (final stats step)." >&2; exit 1; }
 
@@ -41,8 +51,6 @@ if [ $((N_PAIRS % 2)) -ne 0 ]; then
 fi
 INPUT_REL="$(make -s print-real-block-fixture)"
 BLOCK_LABEL="ethrex real block $(basename "$INPUT_REL") · BLAKE3 levels"
-PROVE_COMMAND=prove-block
-VERIFY_COMMAND=verify-block
 INPUT_FLAG=--input
 echo "   fixture=$INPUT_REL"
 echo "   pairs=$N_PAIRS  (=$((N_PAIRS * 2)) verify runs)"
@@ -104,7 +112,7 @@ PROVE_PER_SIDE="${PROVE_PER_SIDE:-auto}"
 
 prove_once() {  # $1=binary $2=proof-path $3...=extra prove args
   local bin="$1" out="$2"; shift 2
-  if ! "$bin" "$PROVE_COMMAND" "$ELF" "$INPUT_FLAG" "$INPUT" -o "$out" --time "$@" \
+  if ! "$bin" "$(proof_command "$bin" prove)" "$ELF" "$INPUT_FLAG" "$INPUT" -o "$out" --time "$@" \
        >"$WORK/prove_$(basename "$out").log" 2>&1; then
     echo "ERROR: prove failed for $bin. Tail of log:" >&2
     tail -20 "$WORK/prove_$(basename "$out").log" >&2
@@ -114,7 +122,7 @@ prove_once() {  # $1=binary $2=proof-path $3...=extra prove args
 verify_time() {  # $1=binary $2=proof-path $3...=extra verify args -> time, empty on failure
   local bin="$1" proof="$2"; shift 2
   local out
-  out="$("$bin" "$VERIFY_COMMAND" "$proof" "$ELF" --time "$@" 2>&1)" || true
+  out="$("$bin" "$(proof_command "$bin" verify)" "$proof" "$ELF" --time "$@" 2>&1)" || true
   printf '%s\n' "$out" | grep -o 'Verification time: [0-9.]*' | awk '{print $3}' || true
 }
 run_verify() {  # $1=binary $2=proof-path $3...=extra verify args -> time (s), 1 on failure
@@ -123,7 +131,7 @@ run_verify() {  # $1=binary $2=proof-path $3...=extra verify args -> time (s), 1
   t="$(verify_time "$bin" "$proof" "$@")"
   if [ -z "$t" ]; then
     echo "ERROR: could not parse 'Verification time' from '$bin verify $proof $*':" >&2
-    "$bin" "$VERIFY_COMMAND" "$proof" "$ELF" --time "$@" >&2 2>&1 || true
+    "$bin" "$(proof_command "$bin" verify)" "$proof" "$ELF" --time "$@" >&2 2>&1 || true
     echo "HINT: if REF_A changes the proof format, run with PROVE_PER_SIDE=1." >&2
     return 1
   fi
@@ -140,7 +148,7 @@ PROOF_KEY_INPUT="$(cat "$ELF" "$INPUT" | sha256_of | cut -c1-16)"
 prove_cached() {  # $1=binary $2=proof-path $3=sha $4...=extra prove args
   local bin="$1" out="$2" sha="$3"; shift 3
   # Include the command and arguments in the proof cache key.
-  local marker="$sha $BENCH_FEATURES $PROOF_KEY_INPUT $PROVE_COMMAND $*"
+  local marker="$sha $BENCH_FEATURES $PROOF_KEY_INPUT $(proof_command "$bin" prove) $*"
   if [ "${REBUILD:-0}" != "1" ] && [ -f "$out" ] && [ "$(cat "$out.sha" 2>/dev/null)" = "$marker" ]; then
     echo "==> Reusing cached proof for ${sha:0:10} ($(basename "$out"))"
     return 0
@@ -169,7 +177,7 @@ decide_mode() {  # $1=baseline proof $2=PR proof $3...=extra verify args
     1) per_side=1; PER_SIDE_NOTE="forced via PROVE_PER_SIDE=1" ;;
     0) per_side=0 ;;
     *)  local probe
-        probe="$("$WORK/cli_A" "$VERIFY_COMMAND" "$pb" "$ELF" --time "$@" 2>&1 || true)"
+        probe="$("$WORK/cli_A" "$(proof_command "$WORK/cli_A" verify)" "$pb" "$ELF" --time "$@" 2>&1 || true)"
         if printf '%s\n' "$probe" | grep -q 'Verification time'; then
           per_side=0                                   # PR verifies main's proof -> shared
         elif printf '%s\n' "$probe" | grep -q 'Failed to deserialize'; then

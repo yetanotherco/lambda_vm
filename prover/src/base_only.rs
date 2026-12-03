@@ -20,7 +20,7 @@ pub fn declared() -> bool {
 pub fn refuse_recursion() -> Result<(), String> {
     if declared() {
         return Err(
-            "this process declared it proves block bases only (prove-block-base): no recursion \
+            "this process declared it proves block bases only (prove-base): no recursion \
              runs in it, over any base"
                 .to_string(),
         );

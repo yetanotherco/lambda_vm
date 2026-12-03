@@ -103,13 +103,13 @@ def production_runs(binary, elf, number_of_runs, block, input_path, out, env):
         label = "warm" if attempt == 0 else str(attempt)
         before = pressure()
         prove, rss = logged_run(
-            [binary, "prove-block", elf, "--input", input_path, "-o", proof, "--time"],
+            [binary, "prove", elf, "--input", input_path, "-o", proof, "--time"],
             out / f"{block}-{label}.prove.log", env,
         )
         after = pressure()
         delta = {key: after[key] - before[key] for key in before}
         verify, _ = logged_run(
-            [binary, "verify-block", proof, elf, "--time"],
+            [binary, "verify", proof, elf, "--time"],
             out / f"{block}-{label}.verify.log", env,
         )
         if "Verification succeeded!" not in verify or "BLOCK SECURITY: production" not in prove:

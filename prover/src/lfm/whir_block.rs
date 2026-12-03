@@ -1239,7 +1239,7 @@ impl WhirBlockPlan {
     ) -> Result<super::pieces::ClosedCounts, String> {
         use super::pieces::{ClosedCounts, GroupCount, PartCount, PartStats};
         // Each group's report is timed only while the caller's recorder is
-        // armed (`verify-block --time`) or a test asks.
+        // armed (`verify --time`) or a test asks.
         let report = cfg!(test) || super::verify_stamps::armed();
         if self.partition.num_leaves() != 1 {
             return Err(format!(

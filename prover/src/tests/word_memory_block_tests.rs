@@ -1241,9 +1241,9 @@ fn a_word_block_recovers_a_key_with_no_chain_row() {
 /// signed by `d = −2z/r` (equal chain points: the doubling finishing row,
 /// [`doubling_key_transfer_case`]) and opposite chain points (`INF`: "no
 /// key", [`opposite_points_case`]). `prove_blake3_block_levels`, what
-/// `prove-block` runs (the BLAKE3 base under the word memory format and its
+/// `prove` runs (the BLAKE3 base under the word memory format and its
 /// two levels), proves the block; `verify_blake3_block_levels_file`, what
-/// `verify-block` runs, accepts its last-level file; the public output is
+/// `verify` runs, accepts its last-level file; the public output is
 /// `RecoveryFailed`, the valid key's address hash, the transfer's sender's,
 /// then `RecoveryFailed`; the run is short (a software recovery alone is
 /// about 1.6 M cycles); the statement holds word tables and ECREC_W, no HINT

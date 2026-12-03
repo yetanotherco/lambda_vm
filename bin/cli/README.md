@@ -45,7 +45,7 @@ cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--
 
 ### Estimate proving cost
 
-Use a release build of the CLI. Estimation runs the guest and counts rows for the default single-card `prove-block` pipeline. It works with the CPU-only CLI and creates no proof.
+Use a release build of the CLI. Estimation runs the guest and counts rows for the default single-card `prove` pipeline. It works with the CPU-only CLI and creates no proof.
 
 ```sh
 cli estimate before.elf --input block.bin
@@ -82,9 +82,9 @@ the actual ECRECOVER helper rows for each execution. The score can move in
 steps at padding or grouping boundaries, and GPU overlap can differ between
 runs.
 
-### Prove a block
+### Prove
 
-Prove a whole block with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
+Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
 The first level verifies the base and the second verifies the first level.
 The output file contains the block statement, the second level's proof, and the
 points at which the verifier evaluates the first level's instruction columns (a
@@ -95,10 +95,10 @@ The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR roun
 checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
 proof format. Each compression level has fixed recursion parameters at the 128-bit production target.
 
-`prove-block` does not verify the file it writes; run `verify-block` on it.
+Run `verify` on the proof file.
 
 ```sh
-cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--compression 1|2|3|4] [--time] [--digest]
+cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof [--compression 1|2|3|4] [--time] [--digest]
 ```
 
 | Flag | Description |
@@ -128,7 +128,7 @@ The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `ke
 ECREC, SHA-256 compression, MULMOD, MODEXP, and the BLS12-381 and BN254 base and
 extension field calls. The prover names any unsupported syscall. Guests that call HINT,
 ECSM, BLAKE3 compression or the Keccak permutation can use
-`BLOCK_WHIR_MEMORY=split cli prove-block-base` to prove and verify the base.
+`BLOCK_WHIR_MEMORY=split cli prove-base` to prove and verify the base.
 
 The block commands apply the production settings in `prover/src/lfm/block_settings.rs`
 to any unset posture knobs. These include table parallelism, WHIR retention, the Merkle
@@ -137,23 +137,23 @@ on stderr show the resulting settings. The binary uses jemalloc's never-purge po
 
 #### Running on a smaller machine
 
-`prove-block` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
+`prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
 machine's `MemTotal`, less 10 GiB. When the trace it holds would pass that target, it drops tables after committing
 them and rebuilds them for the openings (live regeneration), so the same proof comes out with less memory held. To
 run on a machine with less memory than it reports, or to leave room for other processes, set the target yourself:
 
 ```sh
-LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof
+LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof
 ```
 
 The value is in GiB (fractions allowed); the proof's bytes do not depend on it, only the peak memory and the time.
 The `BLOCK DROPS` and `BLOCK REGEN` lines on stderr say whether regeneration armed and how much it dropped. The old
 name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 
-### Verify a block
+### Verify
 
 ```sh
-cli verify-block <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
+cli verify <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
 ```
 
 The ELF is the trusted ethrex guest built from this tree
@@ -192,10 +192,10 @@ The derivation runs before the proof is checked and its work grows with the bloc
 large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
 file and the ELF are read.
 
-### Prove a block base
+### Prove a WHIR base
 
 ```sh
-cli prove-block-base <PROGRAM.elf> [--input <BLOCK.bin>] [--output <FILE>]
+cli prove-base <PROGRAM.elf> [--input <INPUT.bin>] [--output <FILE>]
     [--base b3] [--group indexed|per-poly] [--blowup 2|4]
     [--leaves coset|natural] [--trees each|one]
 ```
@@ -221,15 +221,25 @@ make compile-programs-asm
 # Execute a simple program
 cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
-# Prove and verify execution of a program
-cargo run -p cli --release -- prove-block executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
-cargo run -p cli --release -- verify-block /tmp/proof.bin executor/program_artifacts/asm/add.elf
+# Prove an ethrex block with its input and report the proving time
+make compile-programs-rust
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex.elf \
+    --input executor/tests/ethrex_empty_block.bin -o /tmp/block.proof --time
 
-# Prove with private input and report the proving time
-cargo run -p cli --release -- prove-block program.elf -o /tmp/proof.bin --input input.bin --time
+# Verify it. The fixture's block is on a test chain, not a public network, so
+# pass the configuration hash computed from its genesis file (see Verify).
+cargo run -p cli --release -- verify /tmp/block.proof executor/program_artifacts/rust/ethrex.elf \
+    --chain-config-hash <HEX>
 ```
 
-The legacy FRI prover and verifier were removed. Reprove an execution to obtain a BLAKE3 levels proof.
+The former `prove-block`, `verify-block`, and `prove-block-base` spellings
+are deprecated aliases. The old standalone FRI prover and verifier were
+removed. Reprove FRI executions to obtain a BLAKE3 levels proof.
+
+The `prove` and `verify` commands refuse the retired `--blowup`, `--cells`,
+`--cycles`, `--elements`, `--whir`, `--continuations`, and `--epoch-size-log2`
+flags. Use `prove-base --blowup` to select a base-only blowup, `execute
+--cycles` for cycle counts, and `count-elements` for trace sizes.
 
 ## Guest Program Flamegraphs
 

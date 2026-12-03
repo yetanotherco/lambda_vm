@@ -303,7 +303,7 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
             "the word memory format proves no syscall but the halt, the COPY chip's, \
              keccak256, ECREC, SHA-256, arithmetic and the field calls yet: \
              syscall {:#x} at timestamp {}; HINT, ECSM, BLAKE3 and Keccak permutation \
-             calls can use `BLOCK_WHIR_MEMORY=split cli prove-block-base`",
+             calls can use `BLOCK_WHIR_MEMORY=split cli prove-base`",
             op.rv1, op.timestamp
         )));
     }

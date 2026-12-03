@@ -1,5 +1,8 @@
 # Overview of VM flow
 
+Use `cli prove <program.elf> --input <input.bin> -o <proof>` to prove the
+execution. Run `cli verify <proof> <program.elf>` against the trusted ELF.
+
 The Lambda VM proves correct execution of a RISC-V (RV64IM) program against an input stream. The pipeline has five artifacts and four transformations.
 
 ## Artifacts

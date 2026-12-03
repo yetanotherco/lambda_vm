@@ -53,7 +53,7 @@ OUT="${OUT:-reports/flame_${NAME}_${SHA}_${STAMP}}"
 mkdir -p "$OUT"
 
 FEATURES="${PROFILE_FEATURES:-nvtx,jemalloc-stats}"
-PROVE_ARGS=(prove-block "$ELF" -o "$OUT/proof.bin" --time)
+PROVE_ARGS=(prove "$ELF" -o "$OUT/proof.bin" --time)
 [[ -n "$INPUT" ]] && PROVE_ARGS+=(--input "$INPUT")
 # shellcheck disable=SC2206  # intentional word-split of extra args
 PROVE_ARGS+=(${EXTRA_PROVE_ARGS:-})

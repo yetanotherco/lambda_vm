@@ -211,7 +211,7 @@ pub fn registers_setting(knob: Option<&str>) -> Result<RegisterFormat, String> {
 }
 
 /// `BLOCK_WHIR_MEMORY`'s reading. Unset, a base-only process (`base_only`:
-/// `prove-block-base`) takes the production format's
+/// `prove-base`) takes the production format's
 /// ([`BlockFormat::production`]: an aligned CPU load or store checked in one
 /// row with its memory tokens, [`MemoryFormat::Fused`]), and any other process
 /// the pinned preset's ([`BlockFormat::pinned`], the loads and stores split).

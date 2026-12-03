@@ -1,5 +1,5 @@
-//! The default block pipeline pins its format, so both `prove-block` and
-//! `verify-block` refuse every format word in their environment
+//! The default block pipeline pins its format, so both `prove` and
+//! `verify` refuse every format word in their environment
 //! (`prover::lfm::levels::default_block_refused_words`) by name, before they
 //! read a file. Both commands run the block's production posture.
 
@@ -32,8 +32,8 @@ fn the_default_block_commands_refuse_every_format_word_by_name() {
     let proof = dir.path().join("block.proof");
     let proof = proof.to_str().expect("a UTF-8 path");
     let commands: [(&str, Vec<&str>); 2] = [
-        ("prove-block", vec!["prove-block", missing, "-o", proof]),
-        ("verify-block", vec!["verify-block", missing, missing]),
+        ("prove", vec!["prove", missing, "-o", proof]),
+        ("verify", vec!["verify", missing, missing]),
     ];
     let words = default_block_refused_words();
     assert!(words.len() >= 26, "{words:?}");
@@ -70,8 +70,8 @@ fn the_default_block_commands_run_the_posture() {
     let proof = dir.path().join("block.proof");
     let proof = proof.to_str().expect("a UTF-8 path");
     for args in [
-        vec!["prove-block", missing, "-o", proof],
-        vec!["verify-block", missing, missing],
+        vec!["prove", missing, "-o", proof],
+        vec!["verify", missing, missing],
     ] {
         let (ok, stderr) = run(&args, &[]);
         assert!(!ok, "{}: a missing file fails the command", args[0]);
@@ -88,23 +88,69 @@ fn the_default_block_commands_run_the_posture() {
 }
 
 #[test]
-fn the_fri_commands_refuse_without_reading_a_file() {
-    for (command, message) in [
-        ("prove", "the FRI prover was removed"),
-        ("verify", "the FRI verifier was removed"),
-    ] {
-        for args in [&[][..], &["--help"][..], &["--blowup", "2", "missing"][..]] {
-            let (ok, stderr) = run(&[&[command], args].concat(), &[]);
-            assert!(!ok, "{command} {args:?}");
-            assert!(stderr.contains(message), "{stderr}");
-            assert!(!stderr.contains("Failed to read"), "{stderr}");
+fn the_proof_commands_refuse_retired_flags_before_reading_a_file() {
+    for command in ["prove", "verify"] {
+        for flag in [
+            "--blowup",
+            "--cells",
+            "--cycles",
+            "--elements",
+            "--whir",
+            "--continuations",
+            "--epoch-size-log2",
+        ] {
+            let (ok, stderr) = run(&[command, flag], &[]);
+            assert!(!ok, "{command} {flag}");
+            assert!(stderr.contains(&format!("{flag} was removed")), "{stderr}");
+            let with_value = format!("{flag}=2");
+            let (ok, stderr) = run(&[command, &with_value], &[]);
+            assert!(!ok, "{command} {with_value}");
+            assert!(stderr.contains(&format!("{flag} was removed")), "{stderr}");
         }
     }
 }
 
 #[test]
+fn deprecated_commands_dispatch_and_print_one_warning() {
+    for (old, new, args) in [
+        ("prove-block", "prove", &["missing", "-o", "proof"][..]),
+        ("verify-block", "verify", &["proof", "missing"][..]),
+        ("prove-block-base", "prove-base", &["missing"][..]),
+    ] {
+        let (ok, legacy) = run(&[&[old], args].concat(), &[]);
+        assert!(!ok, "{old}: missing file");
+        let (ok, canonical) = run(&[&[new], args].concat(), &[]);
+        assert!(!ok, "{new}: missing file");
+        assert!(canonical.contains("Failed to read"), "{canonical}");
+        let (line, rest) = legacy.split_once('\n').expect("warning line");
+        assert_eq!(line, format!("warning: `{old}` is deprecated; use `{new}`"));
+        assert_eq!(rest, canonical);
+    }
+}
+
+#[test]
+fn help_lists_only_the_current_command_spellings() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cli"))
+        .arg("--help")
+        .output()
+        .expect("the CLI runs");
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
+    for name in ["prove", "verify", "prove-base"] {
+        assert!(
+            help.lines()
+                .any(|line| line.split_whitespace().next() == Some(name)),
+            "{help}"
+        );
+    }
+    for name in ["prove-block", "verify-block", "prove-block-base"] {
+        assert!(!help.contains(name), "{help}");
+    }
+}
+
+#[test]
 fn the_base_command_refuses_poseidon1() {
-    let (ok, stderr) = run(&["prove-block-base", "missing", "--base", "p1"], &[]);
+    let (ok, stderr) = run(&["prove-base", "missing", "--base", "p1"], &[]);
     assert!(!ok);
     assert!(
         stderr.contains("the Poseidon1 block base was removed"),
@@ -118,17 +164,17 @@ fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() 
     let missing = dir.path().join("missing");
     let missing = missing.to_str().unwrap();
     let extra = [(COMPRESSION_ENV, "unlisted")];
-    let (ok, stderr) = run(&["prove-block", missing, "-o", missing], &extra);
+    let (ok, stderr) = run(&["prove", missing, "-o", missing], &extra);
     assert!(!ok && stderr.contains("LAMBDA_VM_COMPRESSION: unknown proof compression level"));
     let (ok, stderr) = run(
-        &["prove-block", missing, "-o", missing, "--compression", "3"],
+        &["prove", missing, "-o", missing, "--compression", "3"],
         &extra,
     );
     assert!(
         !ok && stderr.contains("Failed to read ELF file"),
         "{stderr}"
     );
-    let (ok, stderr) = run(&["verify-block", missing, missing], &extra);
+    let (ok, stderr) = run(&["verify", missing, missing], &extra);
     assert!(
         !ok && stderr.contains("Failed to read block proof"),
         "{stderr}"
@@ -136,13 +182,13 @@ fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() 
 }
 
 #[test]
-fn verify_block_refuses_last_level_measurement_words() {
+fn verify_refuses_last_level_measurement_words() {
     for (name, value) in [
         ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "8"),
         ("LAMBDA_VM_LAST_LEVEL_SHRINK", "3"),
         ("LAMBDA_VM_LAST_LEVEL_BLOWUP", ""),
     ] {
-        let (ok, stderr) = run(&["verify-block", "missing", "missing"], &[(name, value)]);
+        let (ok, stderr) = run(&["verify", "missing", "missing"], &[(name, value)]);
         assert!(!ok && stderr.contains(name), "{stderr}");
     }
 }

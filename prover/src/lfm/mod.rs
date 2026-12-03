@@ -62,7 +62,7 @@ pub mod lde;
 /// The block's recursion as levels: each one W-LFM proof of one program.
 #[cfg(feature = "parallel")]
 pub mod levels;
-/// The default block proof's file (`prove-block`, `verify-block`).
+/// The default block proof's file (`prove`, `verify`).
 #[cfg(feature = "parallel")]
 pub mod levels_file;
 pub mod logup;
@@ -100,7 +100,7 @@ pub mod transcript_replay;
 #[cfg(test)]
 pub(crate) mod tree_run;
 pub mod validator;
-/// The levels verifier's seconds by step (`verify-block --time`).
+/// The levels verifier's seconds by step (`verify --time`).
 #[cfg(feature = "parallel")]
 pub mod verify_stamps;
 pub mod whir_air;

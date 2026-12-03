@@ -1,4 +1,4 @@
-//! The levels verifier's seconds by step, for `verify-block --time`.
+//! The levels verifier's seconds by step, for `verify --time`.
 //!
 //! A recorder is armed on the calling thread for one call ([`record`]); while
 //! it is armed, each step of the verifier's derivation stamps its seconds
