@@ -367,6 +367,46 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
+    /// Generates (`prove`) or checks (`verify`) the shipped version-5 fixture
+    /// (`lfm/testdata/basic-program-levels-v5.wproof`) at test security, from
+    /// the ELF kept beside it, which the proof binds. Run with
+    /// `LAMBDA_VM_TEST_WRAP_FIXTURE=<path> LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION=prove`,
+    /// `DEFAULT_BLOCK_CHILD=1` (block proving runs in a test subprocess
+    /// only), and `LAMBDA_VM_FIXED_TRACE_HASH=1 LAMBDA_VM_DETERMINISTIC_GRIND=1`
+    /// for the shipped bytes, under `--features cuda,test-security --
+    /// --ignored --exact`.
+    #[cfg(all(feature = "parallel", feature = "cuda", feature = "test-security"))]
+    #[test]
+    #[ignore = "generates or verifies the levels fixture in a fresh test-security process"]
+    fn generate_default_levels_v5_test_fixture() {
+        use crate::lfm::{
+            last_level::ProofCompression, levels::prove_blake3_block_compression,
+            levels_file::BlockLevelsFile,
+        };
+
+        assert!(std::hint::black_box(TEST_POSTURE));
+        let elf = include_bytes!("lfm/testdata/basic-program.elf");
+        let level = ProofCompression::One;
+        let path = std::env::var_os("LAMBDA_VM_TEST_WRAP_FIXTURE").expect("fixture path");
+        match std::env::var("LAMBDA_VM_TEST_WRAP_FIXTURE_ACTION").as_deref() {
+            Ok("prove") => {
+                let run = prove_blake3_block_compression(elf, &[], level, true)
+                    .expect("prove the fixture at test security");
+                let file = BlockLevelsFile::of_compression(&run, level).expect("encode proof");
+                std::fs::write(path, file.to_published_bytes(level).unwrap())
+                    .expect("write fixture");
+            }
+            Ok("verify") => {
+                let bytes = std::fs::read(path).expect("read fixture");
+                let (_, file) = BlockLevelsFile::from_published(&bytes, Some(level))
+                    .expect("decode test-security fixture");
+                file.verify_compression(elf, level)
+                    .expect("verify test-security fixture");
+            }
+            _ => panic!("expected a fixture action of prove or verify"),
+        }
+    }
+
     #[cfg(feature = "parallel")]
     #[test]
     fn the_default_levels_v5_fixture_is_pinned_to_test_security() {
