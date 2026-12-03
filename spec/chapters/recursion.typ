@@ -23,6 +23,10 @@
 #let verifierSpace = $cal(V)$
 #let (prove, verify) = ($italic(p)$, $italic(v)$)
 #let recurse = $nu$
+#let bin = $sans("bin")$
+#let fld = $sans("fld")$
+#let vbin = $verify_bin$
+#let vfld = $verify_fld$
 
 // Mathematical symbols
 #let (zero, one) = ($0$, $1$)
@@ -79,7 +83,8 @@ $
 and, depending on the choice of checksum, be confident that the sub-proofs all attest to the same instance.
 Hence, $(prove, verify)$, as defined, is itself a valid proof system proving membership of the intersection language $language$.
 
-For pratical instantiations, where we let the $inputMap_i$ maps be a succinct commitment to the witness that is use by $(prove'_i, verify'_i)$,
+#rj[Can we integrate the checksum into the $inputMap$ functions?]
+For practical instantiations, where we let the $inputMap_i$ maps be a succinct commitment to the witness that is used by $(prove'_i, verify'_i)$,
 the purpose of $proof_(inputMap_i)$ is subsumed directly by $proof_i$, and needs not be separately proven or verified.
 By choosing $inputMap = (inputMap_i)_i$, and hence $instance = (instance_0, instance_1, ...)$, we can simplify further, and not require a separate $proof_d$ either.
 Such a simplified proof system would look as follows.
@@ -93,7 +98,10 @@ $
 Consider a succinct proof system $(prove, verify)$ for the language $language = {(comm(program), input) | program in programSpace_inputSpace, input in inputSpace, program(input) = 1}$,
 where $comm(program) in commitmentSpace$ is a short digest or identifier for $program$.
 Then we can define the function $recurse(comm(program), input)$ to decide whether there exists a proof $pi = prove(comm(program), input, witness)$ such that $verify(comm(program), input, pi) = 1$.
-As such $(comm(recurse), comm(program), input) in language$, and it can be proven by $prove$ with $proof$ as part of the witness $witness_1$.#footnote[
+As such $(comm(recurse), comm(program), input) in language$,#footnote[
+  Technically, it is $(comm(recurse), (comm(program), input))$, but we flatten this notation in an attempt to preserve readability.
+]
+and it can be proven by $prove$ with $proof$ as part of the witness $witness_1$.#footnote[
   This requires that $inputSpace$ is closed under prepending $comm(program)$, so e.g. $inputSpace = union.big_i commitmentSpace^i times inputSpace'$.
 ]
 Since we consider the proof system to be succinct, we expect that $|proof| < |witness|$, and so $|prove(comm(recurse), comm(program), input, witness_1)| < |proof|$,
@@ -108,17 +116,65 @@ The recursion approached described above suffers from a drawback however: the in
 However, the instance has a very regular structure, so instead, one may define $
   verify'(n, comm(recurse'), comm(program), input, proof) = cases(
     verify(comm(program), input, proof) "if" n = 0,
-    verify'(recurse(n - 1, comm(recurse'), comm(program), input), proof) "otherwise"
+    verify(comm(recurse'), (n - 1, comm(recurse'), comm(program), input), proof) "otherwise"
   ),
 $ and $recurse'$ analogously.
 
 = Split recursion
-#rj[Combining the two sections]
-#rj[Introduce verifier/proof transformation with record if needed to make better splits possible]
-#rj[Should consider the instances to be the VK, or at least just the succinct commitments to the program/input]
-#rj[Concrete instantiations of the checksum]
-...
 
+We can combine the two above ideas, proving split programs and recursion, into a split recursion approach.
+Practically, we want to introduce a split of $verify$ into $vbin$ and $vfld$, responsible respectively
+for checking the binary-oriented parts of the proof (such as hash functions), and dealing with native field arithmetic.
+As a first instinct, we would write $vbin(comm(program), input, proof) and vfld(comm(program), input, proof)$.
+However, this formulation does not allow for coordination between the two split verifiers.
+By allowing some form of "communication" between the split verifiers, we can enable them to use results of (intermediate) computations
+of one another, such as having $vbin$ compute a Fiat-Shamir random challenge, which $vfld$ can then use as a random extension field element.
+To do this, we introduce the "communication record" $record$, which simultaneously contains the parts of the proof string that are relevant to both sides of the split,
+and any value that one part of the split assumes to be correct, as ensured by the other part.
+
+To enable efficient proving of the above split, we choose a probabilistic checksum that with negligible soundness error,
+based on randomness provided by the verifier or a non-interactive transform.
+In particular, $cksum(x) = chevron.l x, z chevron.r$ for a random zero-evader $z$,
+which should not be known to the prover before being bound to both $input$ in some way.
+If the proof systems for the split verifier work over different fields, field emulation would need to happen on one side, with the other using native arithmetic,
+or both sides could work in a common target field that is simpler to emulate in both.#footnote[
+  In a practical implementation with flock and the lambda proof system side by side, an inner product in the goldilocks extension field should
+  be possible in a repetitive binary circuit that fits well in flock's model.
+]
+Choices for the structure of $z$ include $z = (1, alpha, alpha^2, ..., alpha^(lr(|x|) - 1))$ and $z = (alpha_1, alpha_2, alpha_3, ..., alpha_(|x|))$.
+The former has a soundness loss linear in the size of $x$, while the latter will require more computational
+work to derive independent challenges inside of the verifier.
+As a tradeoff, one could consider the mixture of both, through 
+$z = (alpha_1, alpha_1^2, ..., alpha_1^ell, alpha_2, alpha_2^2, ..., alpha_(lr(|x|)/ell)^ell)$, with a soundness loss $ell$ but only
+$lr(|x|)/ell$ independent challenges to derive.
+To avoid having to prove the derivation of the random challenges, they can be made into a public input.#footnote[
+  This requires a succinct description of $z$ (e.g. the single value $alpha$), as otherwise the shrinking
+  effect of providing $proof$ as private witness is lost.
+]
+Where needed, multiple independent inner products can be used to amplify soundness.
+
+
+#rj[Explicit form of the split]
+If we then set the input to be $input = proof || record$, and 
+#rj[note about shrinking input a bit by restricting what's used in $proof$?]
+
+In an implementation of this approach, the verifier programs --- or short commitments to them ---
+would be publicly known and part of the description of the proof system,
+whereas a short commitment to the original RISC-V program would be part of a verifying key,
+so that a verifier would not need to recompute it for every individual proof of the same program.
+
+
+
+== Split base proofs
+
+As an additional application of proving split programs, it is possible to split the proof of the base VM.
+In such a case, the communication record could e.g. consist of hash permutation input-output pairs, which the
+base VM binds to the program execution, while a second, dedicated proof system takes care of proving the correct
+evaluation of the permutation.
+In case of different proof systems being more optimal for different hash permutations or other acceleration purposes,
+this approach can be replicated multiple times with multiple communication records.
+Combining this with the above checksum and having a verifier that checks all involved proof systems and the checksum consistency
+then allows to still apply the full split recursion, and obtain accelerated hash verification throughout the entire stack.
 
 
 #line(length: 100%)
@@ -465,8 +521,6 @@ $r_i := d_(verify^*)([comm(instance), comm(product(verify^*_0, verify^*_1))], [p
 where $delta_(i,j)$ denotes the Kronecker delta function.
 
 = The theory applied
-#let vbin = $verify_sans("bin")$
-#let vfld = $verify_sans("fld")$
 
 We now discuss how the split-recursion system is integrated in practice.
 
