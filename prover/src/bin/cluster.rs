@@ -13,9 +13,11 @@
 //! and `verify_block_levels_file` check the proof alone.
 //! `cluster verify ELF STATEMENT FILE` checks a published range file and the
 //! statement the consumer expects on the command line with
-//! `verify_cluster_vm_file`: the proof only, for any guest; a consumer of an
-//! ethrex block runs `executor::ethrex_output::EthrexOutput::check_chain_config`
-//! on the printed output itself.
+//! `verify_cluster_vm_file`: the proof only, for any guest. It applies no
+//! chain configuration policy; its accept line names the chain configuration
+//! the verified output states ([`chain_config_report`]), which an ethrex
+//! block's consumer compares with the configuration it trusts (or runs
+//! `executor::ethrex_output::EthrexOutput::check_chain_config` on the output).
 //!
 //! When the check refuses run k's file, the runner adds the line
 //! `run k: <reason>` to `OUTPUT.refused`, proves the block locally, checks
@@ -331,18 +333,55 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
             // As every range command: the range format is the process's.
             install_range_format()?;
             let statement = verify_published(&fs::read(elf)?, statement, Path::new(file))?;
-            println!(
-                "CLUSTER VERIFY ACCEPTED public_output={}",
-                statement
-                    .public_output
-                    .iter()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            );
+            println!("{}", accepted_line(&statement.public_output));
         }
         _ => return Err(USAGE.into()),
     }
     Ok(())
+}
+
+/// `cluster verify`'s line for an accepted file: the chain configuration the
+/// verified public output states ([`chain_config_report`]), then the output.
+/// Built only from the statement [`verify_published`] accepted, after it
+/// accepted; a refusal prints nothing about the configuration.
+fn accepted_line(public_output: &[u8]) -> String {
+    format!(
+        "CLUSTER VERIFY ACCEPTED chain_config={} public_output={}",
+        chain_config_report(public_output),
+        public_output
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
+}
+
+/// What a verified public output says about the chain configuration it was
+/// executed under, for `cluster verify`, which checks the proof only and
+/// applies no configuration policy (`verify-block` and the
+/// `_with_chain_config` library entries do). Meaningful for the ethrex guest
+/// only: the consumer supplies the ELF, and another guest's 192-byte output
+/// also decodes. A network is named only when both its chain ID and its hash
+/// match the public table; a known chain ID under another hash says so, and
+/// never names that network alone.
+fn chain_config_report(public_output: &[u8]) -> String {
+    use executor::ethrex_output::{EthrexOutput, KNOWN_CHAINS};
+    let Ok(output) = EthrexOutput::decode(public_output) else {
+        return "none (not an ethrex output: no chain configuration to report)".to_string();
+    };
+    let (id, hash) = (output.chain_id, output.chain_config_hash);
+    match KNOWN_CHAINS.iter().find(|&&(known, _, _)| known == id) {
+        Some(&(_, name, canonical)) if canonical == hash => {
+            format!("{hash} ({name}, chain ID {id}; no policy checked)")
+        }
+        Some(&(_, name, _)) => format!(
+            "{hash} (chain ID {id} is {name}'s, but this is NOT {name}'s configuration; no \
+             policy checked)"
+        ),
+        None => format!(
+            "{hash} (chain ID {id}: NOT A KNOWN PUBLIC CHAIN; compare it with the chain's trusted \
+             hash)"
+        ),
+    }
 }
 
 /// `cluster verify ELF STATEMENT FILE`: FILE as `cluster prove` and `cluster
@@ -355,9 +394,9 @@ fn run(args: &[OsString]) -> Result<(), RunError> {
 /// decides: it reads a range file of one leaf or of several, and refuses any
 /// other file by its version (a default one-machine file among them) before
 /// deriving anything. It checks the proof only, for any guest: an ethrex
-/// block's consumer also checks the output's chain configuration hash
-/// (`EthrexOutput::check_chain_config`). Returns the statement the file was
-/// accepted for.
+/// block's consumer compares the chain configuration the accept line reports
+/// ([`chain_config_report`]) with the one it trusts. Returns the statement the
+/// file was accepted for.
 fn verify_published(
     elf: &[u8],
     statement: &OsStr,
@@ -629,6 +668,78 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 192-byte ethrex output of chain `id` under configuration `hash`.
+    fn ethrex_output(id: u64, hash: executor::ethrex_output::ChainConfigHash) -> Vec<u8> {
+        let mut bytes = vec![0x11; 96];
+        bytes.extend_from_slice(&[0; 24]);
+        bytes.extend_from_slice(&id.to_be_bytes());
+        bytes.extend_from_slice(&[0; 32]);
+        bytes.extend_from_slice(&hash.0);
+        bytes
+    }
+
+    /// ★ The accept line names a network only when the chain ID and the hash
+    /// both match its table entry: mainnet under its hash is named; mainnet's
+    /// chain ID under a hash one bit away is said not to be mainnet's
+    /// configuration and never reads as a bare "mainnet"; an unknown chain is
+    /// flagged; ethrex's 160-byte output and a test program's output report
+    /// none.
+    #[test]
+    fn the_accept_line_names_a_chain_only_when_its_id_and_hash_both_match() {
+        use executor::ethrex_output::{ChainConfigHash, KNOWN_CHAINS};
+        let (_, _, mainnet) = KNOWN_CHAINS[0];
+        let line = accepted_line(&ethrex_output(1, mainnet));
+        assert!(
+            line.starts_with(&format!(
+                "CLUSTER VERIFY ACCEPTED chain_config={mainnet} (mainnet, chain ID 1; no policy \
+                 checked) public_output=1111"
+            )),
+            "{line}"
+        );
+        let mut moved = mainnet;
+        moved.0[31] ^= 1;
+        let line = accepted_line(&ethrex_output(1, moved));
+        assert!(
+            line.contains(&format!(
+                "chain_config={moved} (chain ID 1 is mainnet's, but this is NOT mainnet's \
+                 configuration"
+            )),
+            "{line}"
+        );
+        assert!(!line.contains("(mainnet"), "{line}");
+        for &(id, name, hash) in &KNOWN_CHAINS[1..] {
+            let line = accepted_line(&ethrex_output(id, hash));
+            assert!(line.contains(&format!("({name}, chain ID {id};")), "{line}");
+            // Another network's hash under mainnet's chain ID names neither.
+            let line = accepted_line(&ethrex_output(1, hash));
+            assert!(line.contains("NOT mainnet's configuration"), "{line}");
+            assert!(!line.contains(&format!("({name}")), "{line}");
+        }
+        let unknown = ChainConfigHash([0x5a; 32]);
+        let line = accepted_line(&ethrex_output(424_242, unknown));
+        assert!(
+            line.contains(&format!(
+                "chain_config={unknown} (chain ID 424242: NOT A KNOWN PUBLIC CHAIN"
+            )),
+            "{line}"
+        );
+        // A known network's hash under an unknown chain ID names no network.
+        let line = accepted_line(&ethrex_output(424_242, mainnet));
+        assert!(line.contains("NOT A KNOWN PUBLIC CHAIN"), "{line}");
+        assert!(!line.contains("(mainnet"), "{line}");
+        let short = &ethrex_output(1, mainnet)[..160];
+        for output in [short, &[0xaa, 0xbb, 0xcc, 0xdd][..]] {
+            let line = accepted_line(output);
+            assert!(
+                line.starts_with(
+                    "CLUSTER VERIFY ACCEPTED chain_config=none (not an ethrex output: no chain \
+                     configuration to report) public_output="
+                ),
+                "{line}"
+            );
+        }
+    }
 
     /// A fresh directory for one test, named by the test and the pid.
     fn scratch(test: &str) -> PathBuf {
@@ -1221,6 +1332,14 @@ mod tests {
             };
             verify(&statement_path, &published).expect("the published file");
             verify(Path::new("-"), &published).expect("under its published statement");
+            // A test program's output states no chain configuration: the
+            // accept line says so and the file is still accepted.
+            assert!(
+                accepted_line(&statement.public_output)
+                    .contains("chain_config=none (not an ethrex output"),
+                "{}",
+                accepted_line(&statement.public_output)
+            );
             let (map, point, proof) = range_file_parts(&file);
             let half = proof + (file.len() - proof) / 2;
             for (part, at, why) in [
