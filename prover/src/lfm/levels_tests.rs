@@ -5381,3 +5381,102 @@ fn the_public_entries_name_the_last_levels_format() {
         .expect_err("a process whose knobs are not the named format");
     assert!(e.contains("the process asks for the last level"), "{e}");
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "card: exercise a three-level digested chain and level 3 streaming"]
+fn the_wrap_checks_each_digest_and_streams_level_three() {
+    use super::last_level::ProofSize;
+    use super::levels::{
+        Level1Binding, blake3_block_format, prove_block_levels_format, verifier_level_plan,
+        verify_levels_with_digests,
+    };
+    use super::merkle_cap::CapMux;
+
+    let format = blake3_block_format().expect("default base config");
+    let family = WlfmFamily::B3;
+    let mode = ProofSize::Compact;
+    let last = mode.last();
+    let fixture = std::env::var_os("LAMBDA_VM_TEST_WRAP_INPUT");
+    let (elf, input, stop) = if let Some(input) = fixture.as_ref() {
+        let elf = std::env::var_os("LAMBDA_VM_TEST_WRAP_ELF").expect("fixture ELF");
+        (
+            std::fs::read(elf).expect("read ELF"),
+            std::fs::read(input).expect("read block fixture"),
+            mode.stop(),
+        )
+    } else {
+        (
+            crate::test_utils::asm_elf_bytes("test_commit_4"),
+            Vec::new(),
+            LevelStop::Levels(3),
+        )
+    };
+    let opts = super::proof::block_base_options_under(&format.zf);
+    let options = crate::block_whir::BlockOptions::production();
+    let mut previous = None;
+    let stream_settings: &[bool] = if fixture.is_some() {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &stream in stream_settings {
+        let run = prove_block_levels_format(
+            &elf,
+            &input,
+            &opts,
+            &format,
+            &options,
+            family,
+            stop,
+            true,
+            true,
+            Level1Binding::Evaluated,
+            false,
+            last,
+            stream,
+        )
+        .expect("prove digested chain");
+        assert_eq!(run.levels.len(), 3, "this fixture takes three levels");
+        assert_eq!(run.digested_points.len(), 2);
+        assert_eq!(run.times.wrap_stream.is_some(), stream);
+        let plan = verifier_level_plan(
+            &elf,
+            &format,
+            run.base_proof.statement(),
+            family,
+            CapMux::Packed,
+        )
+        .expect("derive the verifier's own plan");
+        let proof = run.proofs.last().expect("last proof");
+        assert_eq!(proof.public_words.len(), plan.top_layout().total() + 4);
+        let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();
+        verify_levels_with_digests(&plan, family, stop, last, proof, &points)
+            .expect("independent verifier accepts both digests");
+        if fixture.is_none() {
+            let mut changed = run.digested_points[1].clone();
+            changed[0][0] += crate::tables::types::FEE::one();
+            let error = verify_levels_with_digests(
+                &plan,
+                family,
+                stop,
+                last,
+                proof,
+                &[points[0], &changed],
+            )
+            .expect_err("changed second point");
+            assert!(error.contains("level 2 digested check"), "{error}");
+            let bytes = super::wire::encode_dedup(proof);
+            if let Some(prior) = previous.as_ref() {
+                assert_eq!(&bytes, prior, "streaming preserves deterministic bytes");
+            }
+            previous = Some(bytes);
+        }
+        println!(
+            "WRAP CHECK verified {} levels with {} digests, stream {stream}, times {:?}",
+            run.levels.len(),
+            points.len(),
+            run.times.levels
+        );
+    }
+}

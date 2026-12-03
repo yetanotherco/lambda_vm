@@ -111,7 +111,7 @@ pub const WLFM_GROUP_POLYS: usize = 4;
 
 /// [`WLFM_GROUP_POLYS`], or a test's own on this thread
 /// (`test_format::set_group_polys`), so a small fixture spans several groups.
-fn wlfm_group_polys() -> usize {
+pub(super) fn wlfm_group_polys() -> usize {
     #[cfg(test)]
     if let Some(n) = test_format::group_polys() {
         return n;
@@ -679,7 +679,9 @@ pub fn wlfm_config_levers(
     let Some(shrink) = shrink.or(rounds) else {
         return Ok(config);
     };
-    if rate != WlfmRate::Two && !(host_only && matches!(rate, WlfmRate::Four | WlfmRate::Eight)) {
+    if rate != WlfmRate::Two
+        && !(host_only && matches!(rate, WlfmRate::Four | WlfmRate::Eight | WlfmRate::Sixteen))
+    {
         return Err(format!(
             "the round form is taken at blowup 2, not {}",
             rate.factor()
