@@ -100,6 +100,42 @@ pub const LAST_FIRST_FOLD_MEASURED: u8 = 4;
 /// base's own (`block_whir::B3_BASE_FINAL_VARS`).
 pub const LAST_FINAL_MEASURED: u8 = 9;
 
+/// A reviewed block proof profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofSize {
+    /// The two-level chain.
+    Fast,
+    /// The shape-selected final wrap at blowup 4.
+    Balanced,
+    /// The shape-selected final wrap at blowup 8.
+    Compact,
+    /// The shape-selected final wrap at blowup 16.
+    Smallest,
+}
+
+impl ProofSize {
+    /// The recursion stopping rule for this profile.
+    pub const fn stop(self) -> super::levels::LevelStop {
+        match self {
+            Self::Fast => super::levels::LevelStop::DEFAULT,
+            _ => super::levels::LevelStop::Wrap { polys: 2 },
+        }
+    }
+
+    /// The final proof's fixed WHIR settings.
+    pub const fn last(self) -> LastLevel {
+        LastLevel {
+            rate: match self {
+                Self::Fast | Self::Balanced => WlfmRate::Four,
+                Self::Compact => WlfmRate::Eight,
+                Self::Smallest => WlfmRate::Sixteen,
+            },
+            shrink: Some(2),
+            ..LastLevel::ON
+        }
+    }
+}
+
 /// The last level's format beyond every level's: a verifier constant, named
 /// by both sides. [`LastLevel::pinned`] is a family's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -165,7 +201,8 @@ impl LastLevel {
         .filter(|&&b| b)
         .count();
         let measured = self.rate != Self::ON.rate || self.shrink != Self::ON.shrink;
-        (if measured { on == 3 } else { on != 2 }) && self.code().is_some()
+        *self == ProofSize::Smallest.last()
+            || (if measured { on == 3 } else { on != 2 }) && self.code().is_some()
     }
 
     /// The levers the last level proves under: every level's

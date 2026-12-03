@@ -63,7 +63,11 @@ use crate::hash_pin::{BlockFamily, ProofFamily};
 use crate::zf_format::ZfFormat;
 use multilinear::whir_chain::GroupFold;
 use stark::proof::options::BaseFormat;
-use std::sync::mpsc;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 
 /// The rate every level proves at: the base's, blowup 2.
 pub const LEVEL_RATE: WlfmRate = WlfmRate::Two;
@@ -117,6 +121,9 @@ pub enum LevelStop {
     Levels(usize),
     /// At the first level whose proof has at most this many groups.
     Groups(usize),
+    /// At the first level above L1 whose final layout is one group of at
+    /// most this many polynomials.
+    Wrap { polys: usize },
 }
 
 impl LevelStop {
@@ -165,9 +172,16 @@ pub fn check_binding(
         Level1Binding::Evaluated if family != WlfmFamily::B3 => Err(format!(
             "level 1 bound by evaluation is the BLAKE3 levels' alone, not {family:?}'s"
         )),
-        Level1Binding::Evaluated if stop != LevelStop::DEFAULT => Err(format!(
-            "level 1 bound by evaluation runs the default two levels, not {stop:?}"
-        )),
+        Level1Binding::Evaluated
+            if !matches!(
+                stop,
+                LevelStop::Levels(2..=MAX_LEVELS) | LevelStop::Wrap { polys: 1.. }
+            ) =>
+        {
+            Err(format!(
+                "level 1 bound by evaluation needs 2..={MAX_LEVELS} levels or a wrap: {stop:?}"
+            ))
+        }
         Level1Binding::Evaluated => Ok(()),
     }
 }
@@ -223,6 +237,7 @@ pub fn is_last_level(stop: LevelStop, index: usize, groups: usize) -> bool {
     match stop {
         LevelStop::Levels(n) => index >= n.clamp(1, MAX_LEVELS),
         LevelStop::Groups(g) => groups <= g || index >= MAX_LEVELS,
+        LevelStop::Wrap { .. } => false,
     }
 }
 
@@ -255,6 +270,7 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
     match stop {
         LevelStop::Levels(_) => is_last_level(stop, index, usize::MAX),
         LevelStop::Groups(_) => index >= MAX_LEVELS,
+        LevelStop::Wrap { .. } => false,
     }
 }
 
@@ -268,10 +284,10 @@ pub(crate) fn levers_bound(
     family: WlfmFamily,
     last: LastLevel,
     bound: bool,
-    index: usize,
+    _index: usize,
     is_last: bool,
 ) -> WlfmLevers {
-    if bound && index == 1 && !is_last {
+    if bound && !is_last {
         return WlfmLevers {
             prep: WlfmPrep::Digested,
             ..level_levers(family)
@@ -341,7 +357,24 @@ pub(crate) fn prepare_as_level_bound(
     let (rate, levers) = format_at(known_last(stop, index));
     let pre = prepare(rate, levers)?;
     let a = pre.artifacts();
-    let (want_rate, want_levers) = format_at(is_last_level(stop, index, a.sizes.len()));
+    let is_last = match stop {
+        LevelStop::Wrap { polys } => {
+            if bound.is_none() || !last.evaluated {
+                return Err(
+                    "a wrap needs evaluated binding and a host-evaluated last level".into(),
+                );
+            }
+            let fits = index >= 2 && fits_wrap(a, last.rate, polys)?;
+            if !fits && index >= MAX_LEVELS {
+                return Err(format!(
+                    "no wrap of at most {polys} polynomials in {MAX_LEVELS} levels"
+                ));
+            }
+            fits
+        }
+        _ => is_last_level(stop, index, a.sizes.len()),
+    };
+    let (want_rate, want_levers) = format_at(is_last);
     let mut pre = if (a.rate, a.levers()) == (want_rate, want_levers) {
         pre
     } else {
@@ -351,6 +384,22 @@ pub(crate) fn prepare_as_level_bound(
         pre.bind(bound.ok_or("a bound level is bound to a statement")?)?;
     }
     Ok(pre)
+}
+
+/// Size the candidate with the final rate's stack cap. In particular,
+/// blowup 16 uses 26-variable stacks while the ordinary level uses 27.
+fn fits_wrap(a: &WlfmArtifacts, rate: WlfmRate, max_polys: usize) -> Result<bool, String> {
+    use stark::multilinear_table::global_layout;
+    let shapes = a.shapes(&a.airs());
+    let stack = super::wlfm::wlfm_config(rate, &shapes).format.stack;
+    let max_polys = max_polys.min(super::wlfm::wlfm_group_polys());
+    let groups = stark::multilinear_block::block_groups(&shapes, stack, max_polys)
+        .map_err(|e| format!("wrap groups: {e:?}"))?;
+    Ok(groups.as_slice() == [shapes.len()]
+        && global_layout(&shapes, stack)
+            .map_err(|e| format!("wrap layout: {e:?}"))?
+            .num_polys()
+            <= max_polys)
 }
 
 /// The levels' family against the hash the plan's programs replay: one hash
@@ -1917,6 +1966,7 @@ fn level_more(stop: LevelStop, count: usize, last: &WlfmBuild) -> bool {
     match stop {
         LevelStop::Levels(n) => count < n.clamp(1, MAX_LEVELS),
         LevelStop::Groups(g) => count < MAX_LEVELS && last.artifacts.sizes.len() > g,
+        LevelStop::Wrap { .. } => last.artifacts.prep == WlfmPrep::Digested,
     }
 }
 
@@ -2874,6 +2924,62 @@ fn stream_next_level(
     Ok((program, pre, Some(streamed)))
 }
 
+/// Pieces emitted by a child proof and consumed by the parent's executor.
+#[derive(Default)]
+struct LevelPieces {
+    front_sent: AtomicBool,
+    failure: Mutex<Option<String>>,
+}
+
+impl LevelPieces {
+    fn send(
+        &self,
+        child: &WlfmChild,
+        public: &[(u32, LfmWord)],
+        tx: &mpsc::Sender<(usize, Vec<LfmWord>)>,
+        opened: stark::multilinear_block::GroupOpened<
+            '_,
+            crate::tables::types::GoldilocksField,
+            crate::tables::types::GoldilocksExtension,
+        >,
+    ) {
+        let send = || -> Result<(), String> {
+            if !self.front_sent.swap(true, Ordering::Relaxed) {
+                let front = super::wlfm_leg::wlfm_leg_front(
+                    child,
+                    public,
+                    opened.roots,
+                    opened.commit_ood,
+                )?;
+                let _ = tx.send((0, front));
+            }
+            let argue = opened.argue.ok_or("a streamed level argues batched")?;
+            let words = super::wlfm_leg::wlfm_leg_group(
+                child,
+                opened.group,
+                argue,
+                opened.opening,
+                opened.prepared,
+            )?;
+            let _ = tx.send((opened.group + 1, words));
+            Ok(())
+        };
+        if let Err(error) = send() {
+            self.failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert(error);
+        }
+    }
+
+    fn finish(self, parent_index: usize) -> Result<(), String> {
+        match self.failure.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            Some(error) => Err(format!("level {parent_index}'s streamed arena: {error}")),
+            None => Ok(()),
+        }
+    }
+}
+
 /// [`stream_next_level`] with level 2's preparation beside its execution
 /// ([`next_beside`]): the program is made here, then the prebuild on a thread
 /// of its own while this one streams the execution ([`prepare_and_stream`]).
@@ -3092,15 +3198,20 @@ pub(super) fn stream_level_over_arenas(
 }
 
 pub fn child_of(plan: &WhirBlockPlan, level: &Level) -> WlfmChild {
-    child_of_build(plan, &level.build)
+    child_of_build(plan, &level.build, 1)
 }
 
-fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild) -> WlfmChild {
+fn child_of_build(plan: &WhirBlockPlan, build: &WlfmBuild, index: usize) -> WlfmChild {
+    let carried = if build.artifacts.prep == WlfmPrep::Digested {
+        (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS
+    } else {
+        0
+    };
     WlfmChild {
         // The shape, never the columns: a digested level's would be a copy of
         // every instruction value, and its parent reads none.
         artifacts: build.artifacts.without_columns(),
-        num_public_words: plan.top_layout().total(),
+        num_public_words: plan.top_layout().total() + carried,
         cap_mux: plan.cap_mux(),
     }
 }
@@ -3156,6 +3267,7 @@ pub fn derive_levels_last(
                 "{MAX_LEVELS} levels and the last still has {groups} groups"
             )),
             LevelStop::Groups(_) => Ok(true),
+            LevelStop::Wrap { .. } => Err("a wrap needs evaluated binding".into()),
         }
     };
     if let LevelStop::Levels(0) = stop {
@@ -3212,17 +3324,20 @@ pub(crate) fn derive_levels_bound(
         last,
         bound_of(binding, plan),
     )?;
-    let child = child_of(plan, &level1);
-    let level2 = build_level_bound(
-        levels_leg_program(&child)?,
-        family,
-        child.artifacts.rounds,
-        on_host,
-        (stop, 2),
-        last,
-        child.artifacts.bound,
-    )?;
-    Ok(vec![level1, level2])
+    let mut levels = vec![level1];
+    while level_more(stop, levels.len(), &levels.last().expect("a level").build) {
+        let child = child_of_build(plan, &levels.last().expect("a level").build, levels.len());
+        levels.push(build_level_bound(
+            levels_leg_program(&child)?,
+            family,
+            child.artifacts.rounds,
+            on_host,
+            (stop, levels.len() + 1),
+            last,
+            child.artifacts.bound,
+        )?);
+    }
+    Ok(levels)
 }
 
 /// Level `index`'s program, just finished, stamped by part: its emission (the
@@ -3285,7 +3400,7 @@ pub fn prove_levels<L: crate::block_whir::LocalPart>(
         let arenas = if k == 0 {
             block_leaf_arena(plan, base, 0)?
         } else {
-            let child = child_of(plan, &levels[k - 1]);
+            let child = child_of_build(plan, &levels[k - 1].build, k);
             vec![wlfm_leg_arena(&child, &proofs[k - 1])?]
         };
         let arena = t.elapsed().as_secs_f64();
@@ -4110,70 +4225,111 @@ pub(crate) fn verify_levels_digested(
     last: &WlfmProof,
     points: &[Vec<crate::tables::types::FEE>],
 ) -> Result<(), String> {
+    verify_levels_with_digests(plan, family, stop, last_level, last, &[points])
+}
+
+type TablePoints = Vec<Vec<crate::tables::types::FEE>>;
+
+/// Derive and pay every ordinary level's column digest before verifying the
+/// final proof. The stopping rule is applied to derived layouts.
+pub(crate) fn verify_levels_with_digests(
+    plan: &WhirBlockPlan,
+    family: WlfmFamily,
+    stop: LevelStop,
+    last_level: LastLevel,
+    last: &WlfmProof,
+    points: &[&[Vec<crate::tables::types::FEE>]],
+) -> Result<(), String> {
     check_family(plan, family)?;
     check_binding(Level1Binding::Evaluated, family, stop)?;
     let top = plan.top_layout().total();
     let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
-    if last.public_words.len() != top + digest_words {
+    if !(1..MAX_LEVELS).contains(&points.len())
+        || last.public_words.len() != top + digest_words * points.len()
+    {
         return Err(format!(
-            "the last level publishes {} words; with level 1 bound by evaluation it publishes the block's {top} and the columns digest's {digest_words}",
-            last.public_words.len()
+            "the last level publishes {} words; with level 1 bound by evaluation it publishes the block's {top} and the columns digests' {}",
+            last.public_words.len(),
+            digest_words * points.len()
         ));
     }
+    let published = |index: usize| {
+        let from = top + digest_words * (index - 1);
+        last.public_words[from..from + digest_words]
+            .iter()
+            .map(|(_, w)| *w)
+            .collect::<Vec<_>>()
+    };
     let mut lap = Lap::start();
     let (level1, tables, values) =
-        level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;
-    let published: Vec<LfmWord> = last.public_words[top..].iter().map(|(_, w)| *w).collect();
-    // A test's switch, read on this (the caller's) thread
-    // ([`test_hooks::skip_digested_check`]), so a test shows a forged level 1
-    // is accepted without the check: the check is what refuses it.
+        level1_in_pieces(plan, family, stop, last_level, points[0], &mut lap)?;
     #[cfg(test)]
     let skip = test_hooks::get().skip_digested_check;
     #[cfg(not(test))]
     let skip = false;
     if !skip {
-        super::wlfm::compare_digested(&level1.artifacts, &tables, points, &values, &published)?;
+        super::wlfm::compare_digested(
+            &level1.artifacts,
+            &tables,
+            points[0],
+            &values,
+            &published(1),
+        )?;
     }
     lap.stamp("level 1 digested check");
-    let child = child_of_build(plan, &level1);
+    let mut child = child_of_build(plan, &level1, 1);
     drop(level1);
     lap.stamp("free level 1");
     let _ = verify_stamps::take_part_ends();
-    let program = levels_leg_program(&child)?;
-    stamp_program(2, &mut lap);
-    verify_stamps::census_program(2, &program);
-    // Level 2's identity is bound to the same statement: the host evaluates
-    // its columns itself.
-    let level2 = build_level_bound(
-        program,
-        family,
-        child.artifacts.rounds,
-        true,
-        (stop, 2),
-        last_level,
-        child.artifacts.bound,
-    )?;
-    stamp_build(2, &level2.build, &mut lap);
-    let Level {
-        program: level2_program,
-        build: level2,
-    } = level2;
-    drop(level2_program);
-    lap.stamp("free level 2's program");
-    verify_wlfm(&level2.artifacts, last, &last.public_words).map_err(|e| {
-        format!(
-            "the last level does not verify (this verifier checks the last level's format: \
-             {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
-        )
-    })?;
-    lap.stamp("last proof");
-    if !top_claims(plan, &last.public_words[..top]) {
-        return Err("the last level does not claim this block".to_string());
+    for index in 2..=MAX_LEVELS {
+        let program = levels_leg_program(&child)?.with_greedy_lean_tail(plan.greedy_lean_tail);
+        stamp_program(index, &mut lap);
+        verify_stamps::census_program(index, &program);
+        let level = build_level_bound(
+            program,
+            family,
+            child.artifacts.rounds,
+            true,
+            (stop, index),
+            last_level,
+            child.artifacts.bound,
+        )?;
+        stamp_build(index, &level.build, &mut lap);
+        let Level { program, build } = level;
+        drop(program);
+        lap.stamp(&format!("free level {index}'s program"));
+        if !level_more(stop, index, &build) {
+            if points.len() != index - 1 {
+                return Err(format!(
+                    "the chain has {} digested levels, file carries {}",
+                    index - 1,
+                    points.len()
+                ));
+            }
+            verify_wlfm(&build.artifacts, last, &last.public_words).map_err(|e| {
+                format!(
+                    "the last level does not verify (this verifier checks the last level's format: \
+                     {last_level}, level 1 bound by evaluation; a proof made in another is refused): {e}"
+                )
+            })?;
+            lap.stamp("last proof");
+            if !top_claims(plan, &last.public_words[..top]) {
+                return Err("the last level does not claim this block".into());
+            }
+            lap.stamp("claims");
+            drop(build);
+            lap.stamp("free levels");
+            return Ok(());
+        }
+        let at = points
+            .get(index - 1)
+            .ok_or_else(|| format!("the file carries no points for digested level {index}"))?;
+        super::wlfm::check_digested(&build.artifacts, at, &published(index))
+            .map_err(|e| format!("level {index} digested check: {e}"))?;
+        lap.stamp(&format!("level {index} digested check"));
+        child = child_of_build(plan, &build, index);
     }
-    lap.stamp("claims");
-    drop(level2);
-    lap.stamp("free levels");
-    Ok(())
+    Err("the evaluation-bound chain did not reach its last level".into())
 }
 
 /// Level 1 derived in pieces ([`level1_in_pieces`]): its shape-only build,
@@ -4635,6 +4791,8 @@ pub struct LevelsTimes {
     /// Under [`STREAM_NEXT_ENV`], level 2's execution streamed over level 1's
     /// prove; `None` when it ran after it.
     pub next_stream: Option<NextStream>,
+    /// Level 3's execution streamed behind level 2, when selected.
+    pub wrap_stream: Option<NextStream>,
     /// When level 2's stacks' commit started, early or not
     /// ([`COMMIT_NEXT_EARLY_ENV`]); `None` without a level 2.
     pub next_commit: Option<NextCommit>,
@@ -4699,7 +4857,10 @@ pub struct LevelsRun {
     /// point, one a table with instruction columns in table order, the points
     /// the last level's file carries ([`block_last_level_file`]). `None`
     /// under the prepared binding.
-    pub level1_points: Option<Vec<Vec<crate::tables::types::FEE>>>,
+    pub level1_points: Option<TablePoints>,
+    /// Reduced points of the digested levels in order, one per table with
+    /// instruction columns.
+    pub digested_points: Vec<TablePoints>,
 }
 
 /// Tests only: the environment word a test process carries when a parent
@@ -4913,6 +5074,41 @@ pub(super) fn prove_block_levels_with(
     binding: Level1Binding,
     greedy_lean_tail: bool,
 ) -> Result<LevelsRun, String> {
+    let last = super::last_level::last_level(family)?;
+    prove_block_levels_format(
+        elf,
+        input,
+        base_options,
+        format,
+        options,
+        family,
+        stop,
+        beside,
+        build_beside,
+        binding,
+        greedy_lean_tail,
+        last,
+        true,
+    )
+}
+
+/// The levels driver under an explicitly selected final format.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prove_block_levels_format(
+    elf: &[u8],
+    input: &[u8],
+    base_options: &crate::ProofOptions,
+    format: &crate::block_whir::BlockFormat,
+    options: &crate::block_whir::BlockOptions,
+    family: WlfmFamily,
+    stop: LevelStop,
+    beside: bool,
+    build_beside: bool,
+    binding: Level1Binding,
+    greedy_lean_tail: bool,
+    last: LastLevel,
+    stream_wrap: bool,
+) -> Result<LevelsRun, String> {
     use super::executor::{ArenaPiece, StreamedExecution};
     use super::word::LfmWord;
 
@@ -4927,11 +5123,6 @@ pub(super) fn prove_block_levels_with(
     // the driver's threads ([`test_hooks`]).
     #[cfg(test)]
     let carried = test_hooks::Carried::capture();
-    // The last level's own format, read once (the process's knobs over the
-    // family's pinned format: what the public verifier names unless a knob
-    // turns a lever off), and refused now, before the base proves, when the
-    // family cannot take it.
-    let last = super::last_level::last_level(family)?;
     check_last_level_family(last, family)?;
     // Level 1's groups arrive as a streamed base's phase B opens them; the
     // whole-run base prover opens them without telling anyone.
@@ -5750,11 +5941,12 @@ pub(super) fn prove_block_levels_with(
     // Under the evaluation binding: each level-1 table's reduced claim, read
     // from level 1's proof beside level 2's prove.
     let mut level1_claims: Option<Level1Claims> = None;
+    let mut deeper_claims = Vec::new();
     // Read on the driver's thread (a test's override is that thread's).
     let stream_next_on = stream_next();
     std::thread::scope(|scope| -> Result<(), String> {
         let spawn_next = |build: &WlfmBuild, count: usize| {
-            let child = child_of_build(&plan, build);
+            let child = child_of_build(&plan, build, count);
             level_more(stop, count, build).then(|| {
                 scope.spawn(move || {
                     #[cfg(test)]
@@ -5798,7 +5990,7 @@ pub(super) fn prove_block_levels_with(
         // preparation run here and its stream waits for both.
         let beside = next_beside_on && stream_next_on && level_more(stop, 1, &levels[0].build);
         let mut next = if beside {
-            let child = child_of_build(&plan, &levels[0].build);
+            let child = child_of_build(&plan, &levels[0].build, 1);
             let early_tx = early_channel();
             let rx = piece_rx.take().ok_or("level 2's pieces")?;
             streamed = Some(scope.spawn(move || {
@@ -5881,44 +6073,10 @@ pub(super) fn prove_block_levels_with(
         let streaming = streamed.is_some();
         let child = child_of(&plan, &levels[0]);
         let public = filled.public_words().to_vec();
-        let front_sent = std::sync::atomic::AtomicBool::new(false);
-        let observe_failed: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let pieces = LevelPieces::default();
         let observe = |opened: stark::multilinear_block::GroupOpened<'_, _, _>| {
-            if !streaming {
-                return;
-            }
-            let pieces = (|| -> Result<Vec<(usize, Vec<LfmWord>)>, String> {
-                let mut out = Vec::with_capacity(2);
-                if !front_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    let front = super::wlfm_leg::wlfm_leg_front(
-                        &child,
-                        &public,
-                        opened.roots,
-                        opened.commit_ood,
-                    )?;
-                    out.push((0, front));
-                }
-                let argue = opened.argue.ok_or("level 1 argues batched")?;
-                let words = super::wlfm_leg::wlfm_leg_group(
-                    &child,
-                    opened.group,
-                    argue,
-                    opened.opening,
-                    opened.prepared,
-                )?;
-                out.push((opened.group + 1, words));
-                Ok(out)
-            })();
-            match pieces {
-                Ok(pieces) => {
-                    for piece in pieces {
-                        let _ = piece_tx.send(piece);
-                    }
-                }
-                Err(e) => {
-                    let mut failed = observe_failed.lock().unwrap_or_else(|e| e.into_inner());
-                    failed.get_or_insert(e);
-                }
+            if streaming {
+                pieces.send(&child, &public, &piece_tx, opened);
             }
         };
         let values = filled
@@ -5978,12 +6136,7 @@ pub(super) fn prove_block_levels_with(
             end: level1_proved,
         });
         stamp_uploads(1, uploads, values);
-        if let Some(e) = observe_failed
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return Err(format!("level 2's arena from level 1's groups: {e}"));
-        }
+        pieces.finish(2)?;
         // Level 1's card is let go here, then level 2's stacks committed at
         // once ([`commit_next_early`]), beside the end of its execution and
         // its fill; or both after its execution, as without the knob.
@@ -6034,6 +6187,7 @@ pub(super) fn prove_block_levels_with(
             times.resident.push(("level 1 proved", r));
         }
         let mut k = 1usize;
+        let mut prior_claims = None;
         loop {
             let (program, pre, done) = match (streamed_next.take(), next.take()) {
                 (Some((program, pre, done)), _) => (program, pre, done),
@@ -6067,11 +6221,15 @@ pub(super) fn prove_block_levels_with(
             };
             let (filled, executed, fill) = match done {
                 Some((filled, stream)) => {
-                    times.next_stream = Some(stream);
+                    if k == 1 {
+                        times.next_stream = Some(stream);
+                    } else {
+                        times.wrap_stream = Some(stream);
+                    }
                     (filled, stream.executed, stream.fill)
                 }
                 None => {
-                    let child = child_of(&plan, &levels[k - 1]);
+                    let child = child_of_build(&plan, &levels[k - 1].build, k);
                     let arena = wlfm_leg_arena(&child, &proofs[k - 1])?;
                     let hasher = program.hasher(<BlockFamily as ProofFamily>::SOCKET);
                     let filled =
@@ -6110,22 +6268,59 @@ pub(super) fn prove_block_levels_with(
                 cells,
                 committed,
             });
-            next = spawn_next(&build, k + 1);
+            let (stream, sender) = if k == 1 && stream_wrap && level_more(stop, k + 1, &build) {
+                let child = child_of_build(&plan, &build, k + 1);
+                let (tx, rx) = mpsc::channel();
+                let task = scope.spawn(move || {
+                    #[cfg(test)]
+                    let _hooks = carried.install();
+                    stream_next_level_beside(
+                        child,
+                        family,
+                        stop,
+                        3,
+                        last,
+                        rx,
+                        t0,
+                        stream_opts,
+                        None,
+                        greedy_lean_tail,
+                    )
+                });
+                (Some(task), Some(tx))
+            } else {
+                next = spawn_next(&build, k + 1);
+                (None, None)
+            };
             let values = filled
                 .chips()
                 .map(|chips| chips.upload_values())
                 .unwrap_or_default();
             let uploads = multilinear::pinned::upload_sources();
             let t = std::time::Instant::now();
-            proofs.push(
+            let proof = if let Some(tx) = sender {
+                let child = child_of_build(&plan, &build, k + 1);
+                let public = filled.public_words().to_vec();
+                let pieces = LevelPieces::default();
+                let proof = super::wlfm::prove_wlfm_traces_observed(
+                    &build,
+                    filled,
+                    prefix_check(),
+                    WlfmProving::Streamed,
+                    &|opened| pieces.send(&child, &public, &tx, opened),
+                );
+                drop(tx);
+                pieces.finish(k + 2)?;
+                proof
+            } else {
                 super::wlfm::prove_wlfm_traces_as(
                     &build,
                     filled,
                     prefix_check(),
                     WlfmProving::Streamed,
                 )
-                .map_err(|e| format!("level {}: {e}", k + 1))?,
-            );
+            };
+            proofs.push(proof.map_err(|e| format!("level {}: {e}", k + 1))?);
             times.levels.push(LevelClock {
                 execute_from,
                 executed,
@@ -6143,12 +6338,35 @@ pub(super) fn prove_block_levels_with(
             times
                 .stamps
                 .push(super::wlfm::take_wlfm_stamps().unwrap_or_default());
+            if let Some(handle) = prior_claims.take() {
+                join_level_claims(handle, &mut deeper_claims)?;
+            }
+            let mut build = build;
+            if build.artifacts.prep == WlfmPrep::Digested {
+                let shape = build.artifacts.without_columns();
+                let columns = std::mem::take(&mut build.artifacts.evaluated);
+                let proof = proofs[k].clone();
+                prior_claims = Some(scope.spawn(move || {
+                    let claims = super::wlfm::wlfm_reduced_claims(&shape, &proof)?;
+                    super::wlfm::check_claims_against_columns(&shape, &columns, &claims)?;
+                    Ok(claims)
+                }));
+            }
             levels.push(Level { program, build });
             levels[k].build.release_prover_half();
             if let Some(card) = card_settle_levels(&format!("level {} proved", k + 1)) {
                 times.card.push((format!("level {} proved", k + 1), card));
             }
+            if let Some(task) = stream {
+                streamed_next = Some(
+                    task.join()
+                        .map_err(|_| "level 3's streamed execution panicked")??,
+                );
+            }
             k += 1;
+        }
+        if let Some(handle) = prior_claims {
+            join_level_claims(handle, &mut deeper_claims)?;
         }
         if let Some(handle) = claims {
             level1_claims = Some(
@@ -6192,7 +6410,7 @@ pub(super) fn prove_block_levels_with(
                 replay_from: from,
                 replay_to: replayed,
                 columns_to: checked,
-                level2_end: times.levels.last().map_or(0.0, |l| l.end),
+                level2_end: times.levels.get(1).map_or(0.0, |l| l.end),
                 check: t.elapsed().as_secs_f64(),
             };
             eprintln!("{}", stamp.line());
@@ -6200,6 +6418,20 @@ pub(super) fn prove_block_levels_with(
             Some(points)
         }
     };
+    let mut digested_points: Vec<_> = level1_points.iter().cloned().collect();
+    for (offset, claims) in deeper_claims.into_iter().enumerate() {
+        let index = offset + 2;
+        let from = plan.top_layout().total() + (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS;
+        digested_points.push(
+            level1_points_checked(
+                &levels[index - 1].build.artifacts,
+                claims,
+                proofs.last().ok_or("no last level")?,
+                from,
+            )
+            .map_err(|e| format!("level {index}: {e}"))?,
+        );
+    }
     if let Some(r) = resident_now() {
         times.resident.push(("levels proved", r));
     }
@@ -6222,7 +6454,16 @@ pub(super) fn prove_block_levels_with(
         proofs,
         times,
         level1_points,
+        digested_points,
     })
+}
+
+fn join_level_claims(
+    handle: std::thread::ScopedJoinHandle<'_, Result<Vec<super::wlfm::ReducedPrefix>, String>>,
+    claims: &mut Vec<Vec<super::wlfm::ReducedPrefix>>,
+) -> Result<(), String> {
+    claims.push(handle.join().map_err(|_| "digested replay panicked")??);
+    Ok(())
 }
 
 /// Level 1's points for the file, from its tables' reduced claims
@@ -6259,7 +6500,7 @@ fn level1_points_checked(
     let digest = super::wlfm::digested_columns_digest(level1.family, &level1.program_id, &entries)?;
     let published: Vec<LfmWord> = last
         .public_words
-        .get(top..)
+        .get(top..top + super::wlfm_leg::DIGEST_PUBLIC_WORDS)
         .ok_or("the last level publishes no columns digest")?
         .iter()
         .map(|(_, w)| *w)

@@ -1007,8 +1007,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "verify_levels_digested(&plan, family, stop, last_level, last, points)",
         ),
         (
-            "verify_levels_digested",
-            "level1_in_pieces(plan, family, stop, last_level, points, &mut lap)?;",
+            "verify_levels_with_digests",
+            "level1_in_pieces(plan, family, stop, last_level, points[0], &mut lap)?;",
         ),
         (
             "level1_in_pieces",
@@ -1019,32 +1019,32 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "super::wlfm::check_digested_points(&build.artifacts, points)?;",
         ),
         (
-            "verify_levels_digested",
-            "super::wlfm::compare_digested(&level1.artifacts, &tables, points, &values, &published)?;",
+            "verify_levels_with_digests",
+            "&level1.artifacts, &tables, points[0], &values, &published(1)",
         ),
         (
-            "verify_levels_digested",
-            "verify_wlfm(&level2.artifacts, last, &last.public_words)",
+            "verify_levels_with_digests",
+            "verify_wlfm(&build.artifacts, last, &last.public_words)",
         ),
         (
-            "verify_levels_digested",
+            "verify_levels_with_digests",
             "top_claims(plan, &last.public_words[..top])",
         ),
         (
-            "verify_levels_digested",
+            "verify_levels_with_digests",
             "#[cfg(not(test))] let skip = false;",
         ),
         (
-            "prove_block_levels_bound",
+            "prove_block_levels_format",
             "let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);",
         ),
         (
-            "prove_block_levels_bound",
+            "prove_block_levels_format",
             "super::wlfm::check_claims_against_columns(&shape, &columns, &claims)",
         ),
-        ("prove_block_levels_bound", "level1_points_checked("),
+        ("prove_block_levels_format", "level1_points_checked("),
         (
-            "prove_block_levels_bound",
+            "prove_block_levels_format",
             "#[cfg(not(test))] let digest_checked = true;",
         ),
     ] {
@@ -1070,7 +1070,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "wlfm_leg.rs holds `{line}` once"
         );
     }
-    let digested = body("verify_levels_digested");
+    let digested = body("verify_levels_with_digests");
     let check = digested.find("compare_digested(").expect("the check");
     let level2 = digested.find("levels_leg_program(").expect("level 2");
     assert!(
@@ -1091,12 +1091,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "the verifier's level 1 calls {whole}"
         );
     }
-    for whole in ["closed_block_program(", "check_digested("] {
-        assert!(
-            !digested.contains(whole),
-            "the verifier's level 1 calls {whole}"
-        );
-    }
+    assert!(!digested.contains("closed_block_program("));
     // The whole build the digested body makes is level 2's, after its leg.
     assert_eq!(digested.matches("build_level_bound(").count(), 1);
     assert!(
@@ -1131,7 +1126,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "let carried = test_hooks::Carried::capture();",
             1,
         ),
-        ("levels.rs", src, "let _hooks = carried.install();", 2),
+        ("levels.rs", src, "let _hooks = carried.install();", 3),
         (
             "levels.rs",
             src,
