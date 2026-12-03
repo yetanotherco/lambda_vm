@@ -367,4 +367,34 @@ mod tests {
             assert!(whir_grind_bits(g) <= g);
         }
     }
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn the_default_levels_v5_fixture_is_pinned_to_test_security() {
+        use crate::lfm::{last_level::ProofCompression, levels_file::BlockLevelsFile};
+        use sha2::{Digest, Sha256};
+
+        let elf = include_bytes!("lfm/testdata/basic-program.elf");
+        let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(bytes)),
+            "120cbb232fac0c6d5ce8de34c09a2d617794ec33c58b842a635afa1d9d40d87e"
+        );
+        let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
+            .expect("read the default test-security fixture");
+        assert_eq!(file.to_published_bytes(level).unwrap(), bytes);
+        let result = file.verify_compression(elf, level);
+        if TEST_POSTURE {
+            result.expect("verify the test-security levels proof");
+            let mut trailing = file;
+            trailing.last_level.push(0);
+            assert!(
+                trailing
+                    .verify_compression(elf, level)
+                    .unwrap_err()
+                    .contains("trailing bytes")
+            );
+        } else {
+            result.expect_err("production refuses the test-security levels proof");
+        }
+    }
 }

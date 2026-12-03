@@ -117,7 +117,7 @@ impl ProofCompression {
     /// All file formats, in their wire order.
     pub const ALL: [Self; 4] = [Self::One, Self::Two, Self::Three, Self::Four];
     /// The default when neither the flag nor the environment selects a level.
-    pub const DEFAULT: Option<Self> = None;
+    pub const DEFAULT: Self = Self::One;
 
     /// Stable file tag.
     pub const fn code(self) -> u8 {

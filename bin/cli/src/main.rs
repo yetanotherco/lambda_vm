@@ -417,6 +417,7 @@ enum Commands {
         pipeline: String,
 
         /// Proof compression profile. The flag overrides LAMBDA_VM_COMPRESSION.
+        /// The default is 1. Added times are relative to level 1.
         #[arg(long, value_parser = compression_parser())]
         compression: Option<ProofCompression>,
 
@@ -807,39 +808,22 @@ fn cmd_prove_block_levels(
     digest: bool,
     compression: Option<ProofCompression>,
 ) -> Result<(), String> {
-    use prover::lfm::levels::{
-        check_default_block_words, prove_blake3_block_compression, prove_blake3_block_levels,
-    };
+    use prover::lfm::levels::{check_default_block_words, prove_blake3_block_compression};
     use prover::lfm::levels_file::BlockLevelsFile;
 
     check_default_block_words()?;
-    let compression = compression_setting(compression)?.or(ProofCompression::DEFAULT);
+    let level = compression_setting(compression)?.unwrap_or(ProofCompression::DEFAULT);
+    let stream_wrap = match std::env::var("LAMBDA_VM_WRAP_STREAM").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("1") => true,
+        Ok("0") => false,
+        _ => return Err("LAMBDA_VM_WRAP_STREAM must be 0 or 1".into()),
+    };
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let input = read_private_input(input)?;
-    let run = match compression {
-        Some(level) => {
-            let stream_wrap = match std::env::var("LAMBDA_VM_WRAP_STREAM").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("1") => true,
-                Ok("0") => false,
-                _ => return Err("LAMBDA_VM_WRAP_STREAM must be 0 or 1".into()),
-            };
-            prove_blake3_block_compression(&elf, &input, level, stream_wrap)
-        }
-        None => prove_blake3_block_levels(&elf, &input),
-    }
-    .map_err(|e| format!("Block proof failed: {e}"))?;
-    let (file, bytes) = match compression {
-        Some(level) => {
-            let file = BlockLevelsFile::of_compression(&run, level)?;
-            let bytes = file.to_published_bytes(level)?;
-            (file, bytes)
-        }
-        None => {
-            let file = BlockLevelsFile::of_run(&run)?;
-            let bytes = file.to_bytes()?;
-            (file, bytes)
-        }
-    };
+    let run = prove_blake3_block_compression(&elf, &input, level, stream_wrap)
+        .map_err(|e| format!("Block proof failed: {e}"))?;
+    let file = BlockLevelsFile::of_compression(&run, level)?;
+    let bytes = file.to_published_bytes(level)?;
     std::fs::write(output, &bytes).map_err(|e| format!("Failed to write {output:?}: {e}"))?;
     eprintln!("Block proof written to {output:?} ({} bytes)", bytes.len());
     println!("Output: {}", hex(&file.statement.public_output));
@@ -908,25 +892,12 @@ fn cmd_verify_block_levels(
     let elf = std::fs::read(elf).map_err(|e| format!("Failed to read ELF file: {e}"))?;
     let read = read.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (level, file) = if ProofCompression::DEFAULT.is_none()
-        && expected.is_none()
-        && !bytes.starts_with(b"LVBLOCK3")
-    {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        aligned.extend_from_slice(&bytes);
-        (None, BlockLevelsFile::from_bytes(&aligned)?)
-    } else {
-        let (level, file) = BlockLevelsFile::from_published(&bytes, expected)?;
-        (Some(level), file)
-    };
+    let (level, file) = BlockLevelsFile::from_published(&bytes, expected)?;
     // The public output's chain configuration is checked before the proof.
     let verify = || -> Result<EthrexOutput, String> {
         let output = EthrexOutput::decode(&file.statement.public_output)?;
         output.check_chain_config(chain_config_hash)?;
-        match level {
-            Some(level) => file.verify_compression(&elf, level)?,
-            None => file.verify(&elf)?,
-        }
+        file.verify_compression(&elf, level)?;
         Ok(output)
     };
     let verdict = if time {

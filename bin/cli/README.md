@@ -143,12 +143,13 @@ cli prove-block <PROGRAM.elf> --input <BLOCK.bin> -o block.proof [--compression 
 | `--compression <1\|2\|3\|4>` | Select a fixed compression level. The flag overrides `LAMBDA_VM_COMPRESSION`. |
 | `--pipeline levels` | Explicit spelling for the default. |
 
-Compression level 1 uses two recursion levels and the file grows with the block.
+Compression level 1 is the default. It uses two recursion levels and the file grows with the block.
 Levels 2–4 stop when the final recursion program fits one group of at most two
 stacked polynomials. Usually this takes three recursion levels. Larger inputs
 can add an ordinary level. The wrap uses blowup 4, 8 or 16 (levels 2, 3 and 4
-respectively) and produces near-constant file sizes. Run `cli prove-block --help`
-for representative file sizes and times.
+respectively) and produces near-constant file sizes. The help reports sizes
+for mainnet blocks 25475471 (median) and 25481021 (large), in decimal KB.
+Added time is relative to compression level 1.
 
 The levels files use a flat statement and a tight version-5 proof encoding.
 The verifier reads the compression level from the file header. The
