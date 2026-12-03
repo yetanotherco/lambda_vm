@@ -281,6 +281,45 @@ pub(crate) fn generate_memw_trace_segments_as(
 // Bus interactions (26 total)
 // =========================================================================
 
+/// Column layouts for the two tables receiving a split-address MEMW tuple.
+pub(super) struct MemwBusColumns {
+    pub(super) is_register: usize,
+    pub(super) value: [usize; 8],
+    pub(super) timestamp: [usize; 2],
+    pub(super) write_flags: [usize; 3],
+    pub(super) old: [usize; 8],
+    pub(super) read_mult: usize,
+    pub(super) write_mult: usize,
+}
+
+fn direct(start_column: usize) -> BusValue {
+    BusValue::Packed {
+        start_column,
+        packing: Packing::Direct,
+    }
+}
+
+impl MemwBusColumns {
+    pub(super) fn receivers(self, address: [BusValue; 2]) -> [BusInteraction; 2] {
+        let write: Vec<_> = std::iter::once(direct(self.is_register))
+            .chain(address)
+            .chain(self.value.into_iter().map(direct))
+            .chain(self.timestamp.into_iter().map(direct))
+            .chain(self.write_flags.into_iter().map(direct))
+            .collect();
+        let read = self
+            .old
+            .into_iter()
+            .map(direct)
+            .chain(write.iter().cloned())
+            .collect();
+        [
+            BusInteraction::receiver(BusId::Memw, Multiplicity::Column(self.read_mult), read),
+            BusInteraction::receiver(BusId::Memw, Multiplicity::Column(self.write_mult), write),
+        ]
+    }
+}
+
 /// Creates all bus interactions for the MEMW table.
 ///
 /// 26 interactions:
@@ -603,196 +642,18 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
         ));
     }
 
-    // -------------------------------------------------------------------------
-    // CO16: Read receiver (from CPU)
-    // -------------------------------------------------------------------------
-    interactions.push(BusInteraction::receiver(
-        BusId::Memw,
-        Multiplicity::Column(cols::MU_READ),
-        vec![
-            // old[8]
-            BusValue::Packed {
-                start_column: cols::OLD[0],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[1],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[2],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[3],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[4],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[5],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[6],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::OLD[7],
-                packing: Packing::Direct,
-            },
-            // is_register
-            BusValue::Packed {
-                start_column: cols::IS_REGISTER,
-                packing: Packing::Direct,
-            },
-            // base_address
-            BusValue::Packed {
-                start_column: cols::BASE_ADDRESS_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::BASE_ADDRESS_1,
-                packing: Packing::Direct,
-            },
-            // value[8]
-            BusValue::Packed {
-                start_column: cols::VALUE[0],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[1],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[2],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[3],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[4],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[5],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[6],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[7],
-                packing: Packing::Direct,
-            },
-            // timestamp
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_1,
-                packing: Packing::Direct,
-            },
-            // write flags
-            BusValue::Packed {
-                start_column: cols::WRITE2,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::WRITE4,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::WRITE8,
-                packing: Packing::Direct,
-            },
-        ],
-    ));
-
-    // -------------------------------------------------------------------------
-    // CO17: Write receiver (from CPU)
-    // -------------------------------------------------------------------------
-    interactions.push(BusInteraction::receiver(
-        BusId::Memw,
-        Multiplicity::Column(cols::MU_WRITE),
-        vec![
-            // is_register
-            BusValue::Packed {
-                start_column: cols::IS_REGISTER,
-                packing: Packing::Direct,
-            },
-            // base_address
-            BusValue::Packed {
-                start_column: cols::BASE_ADDRESS_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::BASE_ADDRESS_1,
-                packing: Packing::Direct,
-            },
-            // value[8]
-            BusValue::Packed {
-                start_column: cols::VALUE[0],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[1],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[2],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[3],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[4],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[5],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[6],
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::VALUE[7],
-                packing: Packing::Direct,
-            },
-            // timestamp
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_0,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::TIMESTAMP_1,
-                packing: Packing::Direct,
-            },
-            // write flags
-            BusValue::Packed {
-                start_column: cols::WRITE2,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::WRITE4,
-                packing: Packing::Direct,
-            },
-            BusValue::Packed {
-                start_column: cols::WRITE8,
-                packing: Packing::Direct,
-            },
-        ],
-    ));
+    interactions.extend(
+        MemwBusColumns {
+            is_register: cols::IS_REGISTER,
+            value: cols::VALUE,
+            timestamp: [cols::TIMESTAMP_0, cols::TIMESTAMP_1],
+            write_flags: [cols::WRITE2, cols::WRITE4, cols::WRITE8],
+            old: cols::OLD,
+            read_mult: cols::MU_READ,
+            write_mult: cols::MU_WRITE,
+        }
+        .receivers([direct(cols::BASE_ADDRESS_0), direct(cols::BASE_ADDRESS_1)]),
+    );
 
     // -------------------------------------------------------------------------
     // ALU interactions for timestamp ordering (MEMW-C4 through C7).
