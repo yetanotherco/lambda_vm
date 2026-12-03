@@ -1137,8 +1137,8 @@ fn no_emitter_reads_the_instructions_it_emitted() {
         ("builder.rs", "count_from_here", ".seal()", 1),
         ("builder.rs", "finish_counting", ".seal()", 1),
         ("builder.rs", "push_instr", ".seal()", 1),
-        ("levels.rs", "level1_in_pieces", ".next_addr()", 1),
-        ("levels.rs", "level1_in_pieces", ".seal()", 1),
+        ("levels.rs", "level1_with_points", ".next_addr()", 1),
+        ("levels.rs", "level1_with_points", ".seal()", 1),
         ("whir_block.rs", "chip_loads_by_emission", ".instrs()", 1),
         (
             "whir_block.rs",

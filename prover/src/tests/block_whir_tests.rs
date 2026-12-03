@@ -4691,9 +4691,8 @@ fn an_ecrec_count_past_the_block_bound_is_refused_at_the_frame() {
 /// 1. every constraint reads its own row only (each is evaluated here on a
 ///    one-row frame, where a read of another row panics), and an all-zero
 ///    row satisfies every one;
-/// 2. every bus message is weighted by one column, held to 0 or 1 on every
-///    row (so zero on a zero row): no constant, negated, summed or linear
-///    weight;
+/// 2. each bus message's weight is a checked flag or one of the curve and
+///    chain selectors. Every weight is zero on an all-zero row;
 /// 3. so a table split into two, each padded with zero rows, puts the same
 ///    multiset of terms on the buses as the one table.
 ///
@@ -4709,7 +4708,7 @@ mod ecrec_table_bound_premises {
     use math::field::element::FieldElement;
     use stark::constraints::builder::{ConstraintSet, ProverEvalFolder};
     use stark::frame::Frame;
-    use stark::lookup::{BusInteraction, Multiplicity};
+    use stark::lookup::{BusInteraction, LinearTerm, Multiplicity};
     use stark::table::TableView;
     use stark::traits::TransitionEvaluationContext;
 
@@ -4812,10 +4811,8 @@ mod ecrec_table_bound_premises {
         for row in rows {
             let get = |c: usize| row[c];
             for bi in interactions {
-                let Multiplicity::Column(mc) = bi.multiplicity else {
-                    panic!("not a column weight: {:?}", bi.multiplicity);
-                };
-                let m = row[mc].canonical();
+                let m = bi.multiplicity.evaluate_with(get).canonical();
+                assert!(m <= 1, "a row contributes at most once to a bus");
                 if m == 0 {
                     continue;
                 }
@@ -4854,20 +4851,28 @@ mod ecrec_table_bound_premises {
         );
     }
 
-    /// ★ Every ECREC and ECREC_W bus message is weighted by one column, `MU`,
-    /// `OK` or a scalar bit, and each such column is held to a bit: 2 in it
-    /// alone, on an otherwise zero row, breaks a constraint of each table.
+    /// ★ Every ECREC and ECREC_W weight uses only the known selectors.
+    /// Each flag except `Z0`, which is checked by a lookup, is held to a bit.
     ///
     /// Mutation: one message's weight made a constant (`Multiplicity::One`)
     /// fails it.
     #[test]
-    fn every_ecrec_bus_weight_is_one_column_held_to_a_bit() {
+    fn every_ecrec_bus_weight_uses_the_expected_checked_flags() {
         let allowed: BTreeSet<usize> = [cols::MU, cols::OK]
             .into_iter()
             .chain(cols::U1..cols::U1 + 256)
             .chain(cols::U2..cols::U2 + 256)
             .collect();
         let mut used = BTreeSet::new();
+        let finishing_weight = Multiplicity::Linear(
+            [(1, cols::OK), (-1, cols::Z0), (-1, cols::INF)]
+                .into_iter()
+                .map(|(coefficient, column)| LinearTerm::Column {
+                    coefficient,
+                    column,
+                })
+                .collect(),
+        );
         for (name, list) in [
             ("ECREC", ecrec::bus_interactions()),
             ("ECREC_W", ecrec_w::bus_interactions()),
@@ -4877,11 +4882,25 @@ mod ecrec_table_bound_premises {
                     Multiplicity::Column(c) if allowed.contains(&c) => {
                         used.insert(c);
                     }
+                    Multiplicity::Sum(cols::OK, cols::NQR) => {
+                        used.extend([cols::OK, cols::NQR]);
+                    }
+                    Multiplicity::Diff(cols::OK, cols::Z0) => {
+                        used.insert(cols::OK);
+                    }
+                    ref weight if *weight == finishing_weight => {
+                        used.extend([cols::OK, cols::INF]);
+                    }
                     ref other => panic!("{name}: weight {other:?} on bus {}", bi.bus_id),
                 }
+                assert_eq!(
+                    bi.multiplicity.evaluate_with(|_| FE::zero()),
+                    FE::zero(),
+                    "{name}: a padding row has no bus weight"
+                );
             }
             println!(
-                "ECREC WEIGHTS: {name} {} messages, every weight a listed column",
+                "ECREC WEIGHTS: {name} {} messages, every weight a checked selector",
                 list.len()
             );
         }
@@ -4930,13 +4949,17 @@ mod ecrec_table_bound_premises {
             (true, ecrec_w::bus_interactions()),
         ] {
             let name = if words { "ECREC_W" } else { "ECREC" };
-            // ECREC_W's rows: ECREC's, then BAIL = MU − OK.
+            // ECREC_W's rows: ECREC's, then the status.
             let widen = |rows: &[Vec<FE>]| -> Vec<Vec<FE>> {
                 rows.iter()
                     .map(|row| {
                         let mut wide = row.clone();
                         if words {
-                            wide.push(row[cols::MU] - row[cols::OK]);
+                            wide.push(
+                                row[cols::MU] - row[cols::OK]
+                                    + row[cols::NQR]
+                                    + row[cols::INF] * FE::from(2u64),
+                            );
                         }
                         wide
                     })

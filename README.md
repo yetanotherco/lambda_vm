@@ -131,6 +131,11 @@ Verify a proof against the ELF it was generated from. The command exits `0` on s
 cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
 ```
 
+For block proofs, `cli prove-block --compression 1|2|3|4` selects a
+compression level. Set `LAMBDA_VM_COMPRESSION` to choose a level without
+passing the flag. The verifier reads the level from the file, and
+`cli verify-block --compression` can require a specific level.
+
 For the full CLI reference — including private inputs, blowup factor tuning, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program

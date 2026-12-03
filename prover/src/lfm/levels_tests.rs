@@ -5934,9 +5934,9 @@ fn the_public_entries_name_the_last_levels_format() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "card: exercise a three-level digested chain and level 3 streaming"]
+#[ignore = "card: exercise digested chains and level 3 streaming"]
 fn the_wrap_checks_each_digest_and_streams_level_three() {
-    use super::last_level::ProofSize;
+    use super::last_level::ProofCompression;
     use super::levels::{
         Level1Binding, blake3_block_format, prove_block_levels_format, verifier_level_plan,
         verify_levels_with_digests,
@@ -5945,7 +5945,7 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
 
     let format = blake3_block_format().expect("default base config");
     let family = WlfmFamily::B3;
-    let mode = ProofSize::Compact;
+    let mode = ProofCompression::Three;
     let last = mode.last();
     let fixture = std::env::var_os("LAMBDA_VM_TEST_WRAP_INPUT");
     let (elf, input, stop) = if let Some(input) = fixture.as_ref() {
@@ -5965,12 +5965,16 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
     let opts = super::proof::block_base_options_under(&format.zf);
     let options = crate::block_whir::BlockOptions::production();
     let mut previous = None;
-    let stream_settings: &[bool] = if fixture.is_some() {
-        &[true]
+    let cases = if fixture.is_some() {
+        vec![(stop, true, 3)]
     } else {
-        &[false, true]
+        vec![
+            (stop, false, 3),
+            (stop, true, 3),
+            (LevelStop::Levels(4), true, 4),
+        ]
     };
-    for &stream in stream_settings {
+    for (stop, stream, count) in cases {
         let run = prove_block_levels_format(
             &elf,
             &input,
@@ -5987,8 +5991,8 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
             stream,
         )
         .expect("prove digested chain");
-        assert_eq!(run.levels.len(), 3, "this fixture takes three levels");
-        assert_eq!(run.digested_points.len(), 2);
+        assert_eq!(run.levels.len(), count);
+        assert_eq!(run.digested_points.len(), count - 1);
         assert_eq!(run.times.wrap_stream.is_some(), stream);
         let plan = verifier_level_plan(
             &elf,
@@ -5999,11 +6003,37 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
         )
         .expect("derive the verifier's own plan");
         let proof = run.proofs.last().expect("last proof");
-        assert_eq!(proof.public_words.len(), plan.top_layout().total() + 4);
+        assert_eq!(
+            proof.public_words.len(),
+            plan.top_layout().total() + (count - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS
+        );
         let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();
         verify_levels_with_digests(&plan, family, stop, last, proof, &points)
-            .expect("independent verifier accepts both digests");
-        if fixture.is_none() {
+            .expect("independent verifier accepts the carried digests");
+        if fixture.is_none() && count == 3 {
+            let top = plan.top_layout().total();
+            let mut swapped = proof.clone();
+            let (first, second) =
+                swapped.public_words[top..].split_at_mut(super::wlfm_leg::DIGEST_PUBLIC_WORDS);
+            for ((_, first), (_, second)) in first.iter_mut().zip(second) {
+                std::mem::swap(first, second);
+            }
+            assert!(
+                verify_levels_with_digests(&plan, family, stop, last, &swapped, &points).is_err(),
+                "the verifier accepted the two digests in reverse order"
+            );
+            assert!(
+                verify_levels_with_digests(
+                    &plan,
+                    family,
+                    stop,
+                    last,
+                    proof,
+                    &[points[1], points[0]],
+                )
+                .is_err(),
+                "the verifier accepted the two point sets in reverse order"
+            );
             let mut changed = run.digested_points[1].clone();
             changed[0][0] += crate::tables::types::FEE::one();
             let error = verify_levels_with_digests(
@@ -6016,6 +6046,19 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
             )
             .expect_err("changed second point");
             assert!(error.contains("level 2 digested check"), "{error}");
+            let artifacts = &run.levels[1].build.artifacts;
+            let mut grouped = super::wlfm::compress_group_points(artifacts, points[1])
+                .expect("group the second-level points");
+            assert_eq!(
+                super::wlfm::expand_group_points(artifacts, &grouped)
+                    .unwrap()
+                    .as_slice(),
+                points[1]
+            );
+            let coordinate = grouped[0].pop().expect("first point coordinate");
+            assert!(super::wlfm::expand_group_points(artifacts, &grouped).is_err());
+            grouped[0].extend([coordinate; 2]);
+            assert!(super::wlfm::expand_group_points(artifacts, &grouped).is_err());
             let bytes = super::wire::encode_dedup(proof);
             if let Some(prior) = previous.as_ref() {
                 assert_eq!(&bytes, prior, "streaming preserves deterministic bytes");
@@ -6027,6 +6070,13 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
             run.levels.len(),
             points.len(),
             run.times.levels
+        );
+        println!(
+            "WRAP CHECK level IDs: {:02x?}",
+            run.levels
+                .iter()
+                .map(|level| level.build.artifacts.program_id)
+                .collect::<Vec<_>>()
         );
     }
 }

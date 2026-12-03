@@ -51,22 +51,29 @@ pub enum WireFormat {
 pub struct Out {
     bytes: Vec<u8>,
     seen: Option<std::collections::BTreeMap<Commitment, u64>>,
+    tight: bool,
+    path_len: Option<usize>,
 }
 
 impl Out {
-    fn new(dedup: bool) -> Self {
+    pub(crate) fn new(dedup: bool) -> Self {
         Self {
             bytes: Vec::new(),
             seen: dedup.then(std::collections::BTreeMap::new),
+            tight: false,
+            path_len: None,
         }
     }
 
-    fn push(&mut self, byte: u8) {
+    pub(crate) fn push(&mut self, byte: u8) {
         self.bytes.push(byte);
     }
 
-    fn extend_from_slice(&mut self, bytes: &[u8]) {
+    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.bytes.extend_from_slice(bytes);
+    }
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -75,6 +82,9 @@ impl Out {
 pub struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
+    tight: bool,
+    sparse_budget: usize,
+    path_len: Option<usize>,
     /// Under [`WireFormat::Dedup`]: every distinct sibling read so far, by
     /// index, and the same set for the "already held" check.
     table: Option<(Vec<Commitment>, std::collections::BTreeSet<Commitment>)>,
@@ -110,6 +120,9 @@ impl<'a> Reader<'a> {
         Self {
             bytes,
             at: 0,
+            tight: false,
+            path_len: None,
+            sparse_budget: 1 << 20,
             table: None,
         }
     }
@@ -118,15 +131,18 @@ impl<'a> Reader<'a> {
         Self {
             bytes,
             at: 0,
+            tight: false,
+            path_len: None,
+            sparse_budget: 1 << 20,
             table: Some((Vec::new(), std::collections::BTreeSet::new())),
         }
     }
 
-    fn left(&self) -> usize {
+    pub(crate) fn left(&self) -> usize {
         self.bytes.len() - self.at
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         if n > self.left() {
             return Err(format!(
                 "the encoding ends at byte {} and {n} more were wanted",
@@ -136,6 +152,18 @@ impl<'a> Reader<'a> {
         let out = &self.bytes[self.at..self.at + n];
         self.at += n;
         Ok(out)
+    }
+
+    pub(crate) fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.at..]
+    }
+
+    pub(crate) fn length(&mut self, max: usize) -> Result<usize, String> {
+        let n = usize::try_from(get_varint(self)?).map_err(|_| "a length out of range")?;
+        if n > max {
+            return Err(format!("a length of {n}, past the limit {max}"));
+        }
+        Ok(n)
     }
 
     /// Refused unless every byte was read.
@@ -338,12 +366,10 @@ wire_struct!(StackedProof < F, E > { polys });
 wire_struct!(LayerProof<E> { sumcheck, p_lo, p_hi, q_lo, q_hi });
 wire_struct!(GkrProof<E> { layers });
 wire_struct!(TreeHalves<E> { p_lo, p_hi, q_lo, q_hi });
-wire_struct!(LockstepLayer<E> { sumcheck, halves });
 wire_struct!(LockstepProof<E> { layers });
 wire_struct!(ReduceProof<E> { sumcheck, column_values });
 wire_struct!(ConstraintCore<E> { sumcheck, factor_values, reduce });
 wire_struct!(TableProof<E> { gkr, bus_output, constraint });
-wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 wire_struct!(MultiProof<F, E> { roots, tables, columns, preprocessed });
 wire_struct!(WlfmProof {
     proof,
@@ -352,6 +378,102 @@ wire_struct!(WlfmProof {
     commit_ood,
     public_words
 });
+
+struct Bitmap<'a>(&'a [u8]);
+
+impl<'a> Bitmap<'a> {
+    fn read(r: &mut Reader<'a>, len: usize) -> Result<Self, String> {
+        let bits = r.take(len.div_ceil(8))?;
+        if !len.is_multiple_of(8) && bits.last().is_some_and(|b| b >> (len % 8) != 0) {
+            return Err("a bitmap sets bits past its vector".into());
+        }
+        Ok(Self(bits))
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 8] & (1 << (i % 8)) != 0
+    }
+
+    fn write(flags: impl Iterator<Item = bool>, len: usize, out: &mut Out) {
+        let mut bits = vec![0; len.div_ceil(8)];
+        for (i, flag) in flags.enumerate() {
+            if flag {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&bits);
+    }
+}
+
+fn write_sparse(values: &[FEE], out: &mut Out) {
+    Bitmap::write(values.iter().map(|v| *v != FEE::zero()), values.len(), out);
+    for v in values.iter().filter(|v| **v != FEE::zero()) {
+        v.put(out);
+    }
+}
+
+fn spend_sparse(r: &mut Reader<'_>, len: usize) -> Result<(), String> {
+    r.sparse_budget = r
+        .sparse_budget
+        .checked_sub(len)
+        .ok_or("the sparse vectors exceed the tight proof's expansion limit")?;
+    Ok(())
+}
+
+fn read_sparse(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
+    let mask = Bitmap::read(r, len)?;
+    (0..len)
+        .map(|i| {
+            if !mask.get(i) {
+                return Ok(FEE::zero());
+            }
+            let value = FEE::get(r)?;
+            if value == FEE::zero() {
+                return Err("a set presence bit encodes zero".into());
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
+fn factor_mode(values: &[FEE]) -> u8 {
+    let zeroes = values.iter().filter(|v| **v == FEE::zero()).count();
+    if zeroes == values.len() {
+        0
+    } else if 24 * zeroes > values.len().div_ceil(8) {
+        1
+    } else {
+        2
+    }
+}
+
+fn put_factors(values: &[FEE], out: &mut Out) {
+    let mode = factor_mode(values);
+    out.push(mode);
+    match mode {
+        0 => {}
+        1 => write_sparse(values, out),
+        _ => values.iter().for_each(|v| v.put(out)),
+    }
+}
+
+fn take_factors(r: &mut Reader<'_>, len: usize) -> Result<Vec<FEE>, String> {
+    spend_sparse(r, len)?;
+    let mode = r.take(1)?[0];
+    let values = match mode {
+        0 => vec![FEE::zero(); len],
+        1 => read_sparse(r, len)?,
+        2 => (0..len).map(|_| FEE::get(r)).collect::<Result<_, _>>()?,
+        _ => return Err(format!("unknown factor-vector mode {mode}")),
+    };
+    if mode != factor_mode(&values) {
+        return Err("noncanonical factor-vector mode".into());
+    }
+    Ok(values)
+}
+
+wire_struct!(LockstepLayer<E> { sumcheck, halves });
+wire_struct!(BatchedArgue<E> { bus_outputs, gkr, constraint, factor_values, reduces });
 
 /// A Merkle path. Under [`WireFormat::Dedup`] each sibling is a varint: 0 and
 /// its 32 bytes for a digest not sent before, `i ≥ 1` for the `i`-th distinct
@@ -364,7 +486,33 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
             self.merkle_path.put(out);
             return;
         }
-        put_varint(self.merkle_path.len() as u64, out);
+        if out.path_len.is_none() {
+            put_varint(self.merkle_path.len() as u64, out);
+        }
+        if out.tight {
+            let seen = out.seen.as_mut().expect("dedup");
+            let indices: Vec<_> = self
+                .merkle_path
+                .iter()
+                .map(|d| {
+                    if let Some(&i) = seen.get(d) {
+                        Some(i)
+                    } else {
+                        seen.insert(*d, seen.len() as u64);
+                        None
+                    }
+                })
+                .collect();
+            Bitmap::write(indices.iter().map(Option::is_some), indices.len(), out);
+            for (d, index) in self.merkle_path.iter().zip(indices) {
+                if let Some(i) = index {
+                    i.put(out);
+                } else {
+                    d.put(out);
+                }
+            }
+            return;
+        }
         for d in &self.merkle_path {
             let seen = out.seen.as_mut().expect("dedup");
             match seen.get(d) {
@@ -389,17 +537,36 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
             }
             return Ok(Self { merkle_path });
         }
-        let n = usize::try_from(get_varint(r)?).map_err(|_| "a length out of range")?;
-        if n > MAX_PATH_SIBLINGS {
+        let n = match r.path_len {
+            Some(len) => len,
+            None => r.length(usize::MAX)?,
+        };
+        if n > MAX_PATH_SIBLINGS && !r.tight {
             return Err(format!("a path of {n} siblings, past {MAX_PATH_SIBLINGS}"));
         }
         if n > r.left() {
             return Err(format!("{n} siblings in {} bytes", r.left()));
         }
+        let tight = r.tight.then(|| Bitmap::read(r, n)).transpose()?;
         let mut merkle_path = Vec::with_capacity(n);
-        for _ in 0..n {
-            let t = get_varint(r)?;
-            let d = if t == 0 {
+        for i in 0..n {
+            let prior = match &tight {
+                Some(bits) => bits.get(i).then(|| get_varint(r)).transpose()?,
+                None => get_varint(r)?.checked_sub(1),
+            };
+            let d = if let Some(index) = prior {
+                let (table, _) = r.table.as_ref().expect("dedup");
+                *usize::try_from(index)
+                    .ok()
+                    .and_then(|i| table.get(i))
+                    .ok_or_else(|| {
+                        format!(
+                            "a reference to sibling {} of {}",
+                            index.saturating_add(1),
+                            table.len()
+                        )
+                    })?
+            } else {
                 let d = Commitment::get(r)?;
                 let (table, held) = r.table.as_mut().expect("dedup");
                 if !held.insert(d) {
@@ -407,12 +574,6 @@ impl Wire for crypto::merkle_tree::proof::Proof<Commitment> {
                 }
                 table.push(d);
                 d
-            } else {
-                let (table, _) = r.table.as_ref().expect("dedup");
-                *usize::try_from(t - 1)
-                    .ok()
-                    .and_then(|i| table.get(i))
-                    .ok_or_else(|| format!("a reference to sibling {t} of {}", table.len()))?
             };
             merkle_path.push(d);
         }
@@ -496,6 +657,649 @@ pub fn encode_as(proof: &WlfmProof, wire: WireFormat) -> Option<Vec<u8>> {
     }
 }
 
+/// Only sizes derived by the block and WHIR verifiers. Neither the writer nor
+/// the reader takes a shape from the proof.
+pub(crate) struct TightShape {
+    roots: usize,
+    answers: usize,
+    groups: Vec<Vec<(usize, usize)>>,
+    argues: Vec<TightArgue>,
+    config: multilinear::whir_chain::ChainConfig,
+}
+
+impl TightShape {
+    pub(crate) fn of(artifacts: &super::wlfm::WlfmArtifacts) -> Result<Self, String> {
+        use multilinear::stacked_eval::{index_chains, round0_trees};
+        use multilinear::whir_chain::{ArgueFormat, RoundForm};
+        let config = artifacts.config;
+        let ArgueFormat::Batched {
+            bin_log_cells,
+            pack,
+            ladder,
+        } = config.format.argue
+        else {
+            return Err("tight proof encoding needs batched argues".into());
+        };
+        if artifacts.family != super::wlfm::WlfmFamily::B3
+            || !artifacts.prep.is_evaluated()
+            || !artifacts.stacks.is_empty()
+            || !matches!(config.format.rounds, RoundForm::Whir(_))
+        {
+            return Err("tight proof encoding needs the evaluated BLAKE3 round form".into());
+        }
+        let airs = artifacts.airs();
+        let refs = airs.air_refs();
+        let shapes = artifacts.shapes(&airs);
+        let layouts = stark::multilinear_table::global_layouts(
+            &shapes,
+            &artifacts.sizes,
+            config.format.stack,
+        )
+        .map_err(|e| format!("tight stack layout: {e:?}"))?;
+        let mut roots = 0;
+        let mut answers = 0;
+        let mut groups = Vec::with_capacity(layouts.len());
+        for layout in layouts {
+            let polys = layout.num_polys();
+            roots += round0_trees(polys, &config).len();
+            answers += polys;
+            groups.push(
+                index_chains(polys, config.format.group)
+                    .into_iter()
+                    .map(|run| (layout.n_stack(), run.len()))
+                    .collect(),
+            );
+        }
+        let argues = artifacts
+            .groups()
+            .into_iter()
+            .map(|group| {
+                use stark::multilinear_table::batched::{ArgueShape, argue_plan_packed};
+                let mut shapes_of_argue = Vec::new();
+                let mut factors = Vec::new();
+                for t in group {
+                    let (columns, vars) = shapes[t];
+                    let layout = crate::multilinear_prove::layout_of(refs[t], columns, vars)
+                        .map_err(|e| format!("tight table layout: {e:?}"))?;
+                    let shape = ArgueShape::of(&layout.statement());
+                    factors.push((
+                        layout
+                            .kinds()
+                            .iter()
+                            .filter_map(|kind| kind.source())
+                            .count(),
+                        shape.shifted,
+                    ));
+                    shapes_of_argue.push(shape);
+                }
+                let plan = argue_plan_packed(&shapes_of_argue, bin_log_cells, pack);
+                let bins = plan
+                    .bins
+                    .iter()
+                    .map(|bin| {
+                        let heights = bin
+                            .iter()
+                            .flat_map(|&t| {
+                                std::iter::repeat_n(plan.tree_vars(t), plan.chunks[t].count)
+                            })
+                            .collect::<Vec<_>>();
+                        multilinear::gkr_lockstep::ladder_steps(&heights, ladder)
+                    })
+                    .collect();
+                Ok(TightArgue {
+                    trees: plan.trees(),
+                    bins,
+                    rounds: plan.num_vars,
+                    degree: plan.degree,
+                    factors,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            roots,
+            answers,
+            groups,
+            argues,
+            config,
+        })
+    }
+}
+
+struct TightArgue {
+    trees: usize,
+    bins: Vec<Vec<multilinear::gkr_lockstep::LadderStep>>,
+    rounds: usize,
+    degree: usize,
+    factors: Vec<(usize, bool)>,
+}
+
+fn put_sumcheck(
+    proof: &SumcheckProof<E>,
+    rounds: usize,
+    degree: usize,
+    out: &mut Out,
+) -> Result<(), String> {
+    expect_size("sumcheck rounds", proof.rounds.len(), rounds)?;
+    for round in &proof.rounds {
+        put_exact(&round.evaluations, degree, out)?;
+    }
+    Ok(())
+}
+
+fn take_sumcheck(
+    rounds: usize,
+    degree: usize,
+    r: &mut Reader<'_>,
+) -> Result<SumcheckProof<E>, String> {
+    Ok(SumcheckProof {
+        rounds: (0..rounds)
+            .map(|_| {
+                Ok(SumcheckRound {
+                    evaluations: take_exact(r, degree)?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    })
+}
+
+impl TightArgue {
+    fn put(&self, argue: &BatchedArgue<E>, out: &mut Out) -> Result<(), String> {
+        expect_size("bus outputs", argue.bus_outputs.len(), self.trees)?;
+        let values: Vec<_> = argue
+            .bus_outputs
+            .iter()
+            .flat_map(|&(p, q)| [p, q])
+            .collect();
+        write_sparse(&values, out);
+        expect_size("GKR bins", argue.gkr.len(), self.bins.len())?;
+        for (proof, bin) in argue.gkr.iter().zip(&self.bins) {
+            expect_size("GKR layers", proof.layers.len(), bin.len())?;
+            for (layer, step) in proof.layers.iter().zip(bin) {
+                put_sumcheck(&layer.sumcheck, step.parent, step.degree, out)?;
+                expect_size("GKR halves", layer.halves.len(), step.halves())?;
+                let values: Vec<_> = layer
+                    .halves
+                    .iter()
+                    .flat_map(|h| [h.p_lo, h.p_hi, h.q_lo, h.q_hi])
+                    .collect();
+                write_sparse(&values, out);
+            }
+        }
+        put_sumcheck(&argue.constraint, self.rounds, self.degree, out)?;
+        expect_size(
+            "factor vectors",
+            argue.factor_values.len(),
+            self.factors.len(),
+        )?;
+        expect_size("reductions", argue.reduces.len(), self.factors.len())?;
+        for (values, &(width, _)) in argue.factor_values.iter().zip(&self.factors) {
+            expect_size("factor vector", values.len(), width)?;
+            put_factors(values, out);
+        }
+        for (reduce, &(_, shifted)) in argue.reduces.iter().zip(&self.factors) {
+            match (shifted, reduce) {
+                (true, Some(reduce)) => reduce.put(out),
+                (false, None) => {}
+                _ => return Err("claim reduction disagrees with the table shape".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn take(&self, r: &mut Reader<'_>) -> Result<BatchedArgue<E>, String> {
+        spend_sparse(r, self.trees * 2)?;
+        let bus_outputs = read_sparse(r, self.trees * 2)?
+            .chunks_exact(2)
+            .map(|p| (p[0], p[1]))
+            .collect();
+        let gkr = self
+            .bins
+            .iter()
+            .map(|bin| {
+                let layers = bin
+                    .iter()
+                    .map(|step| {
+                        let sumcheck = take_sumcheck(step.parent, step.degree, r)?;
+                        let n = step.halves() * 4;
+                        spend_sparse(r, n)?;
+                        let halves = read_sparse(r, n)?
+                            .chunks_exact(4)
+                            .map(|h| TreeHalves {
+                                p_lo: h[0],
+                                p_hi: h[1],
+                                q_lo: h[2],
+                                q_hi: h[3],
+                            })
+                            .collect();
+                        Ok(LockstepLayer { sumcheck, halves })
+                    })
+                    .collect::<Result<_, String>>()?;
+                Ok(LockstepProof { layers })
+            })
+            .collect::<Result<_, String>>()?;
+        let constraint = take_sumcheck(self.rounds, self.degree, r)?;
+        let factor_values = self
+            .factors
+            .iter()
+            .map(|&(width, _)| take_factors(r, width))
+            .collect::<Result<_, _>>()?;
+        let reduces = self
+            .factors
+            .iter()
+            .map(|&(_, shifted)| shifted.then(|| Wire::get(r)).transpose())
+            .collect::<Result<_, _>>()?;
+        Ok(BatchedArgue {
+            bus_outputs,
+            gkr,
+            constraint,
+            factor_values,
+            reduces,
+        })
+    }
+}
+
+struct TightRound {
+    messages: usize,
+    queries: usize,
+    block: usize,
+    siblings: usize,
+    cap: usize,
+    successor: bool,
+    final_poly: usize,
+    folding_nonce: bool,
+    ood_nonce: bool,
+    query_nonce: bool,
+}
+
+fn tight_rounds(
+    config: &multilinear::whir_chain::ChainConfig,
+    num_vars: usize,
+    width: usize,
+) -> Result<Vec<TightRound>, String> {
+    use crypto::merkle_tree::cap::{cap_len, tree_levels};
+    use multilinear::whir_chain::index_vars;
+    let arity = multilinear::whir_hash::arity::<F, super::wlfm::WlfmB3Hash>();
+    let schedule = config.schedule(num_vars);
+    let messages = config.index_schedule(num_vars, index_vars(width));
+    let queries = config.round_queries(num_vars);
+    let domains = config.round_domain_logs(num_vars);
+    let caps = config.tree_caps_at(num_vars, arity);
+    let final_round = config.final_round(num_vars);
+    schedule
+        .iter()
+        .enumerate()
+        .map(|(r, &fold)| {
+            let tail = final_round.is_some_and(|(at, _)| r > at);
+            let successor = r + 1 < schedule.len() && final_round.is_none_or(|(at, _)| r < at);
+            let depth = domains[r] - fold;
+            let cap = if caps[r] == 0 {
+                0
+            } else {
+                cap_len(depth, caps[r], arity).ok_or("a tight proof cap does not fit its tree")?
+            };
+            Ok(TightRound {
+                messages: messages[r],
+                queries: if tail { 0 } else { queries[r] },
+                block: 1 << fold,
+                siblings: (arity - 1) * (tree_levels(depth, arity) - caps[r]),
+                cap,
+                successor,
+                final_poly: final_round
+                    .filter(|&(at, _)| r == at)
+                    .map_or(0, |(_, rem)| 1 << rem),
+                folding_nonce: config.grind.folding != 0,
+                ood_nonce: successor && config.grind.ood != 0,
+                query_nonce: !tail && config.grind.query != 0,
+            })
+        })
+        .collect()
+}
+
+fn expect_size(name: &str, got: usize, expected: usize) -> Result<(), String> {
+    if got != expected {
+        return Err(format!(
+            "{name} has length {got}, expected {expected} from the tight proof layout"
+        ));
+    }
+    Ok(())
+}
+
+fn put_exact<T: Wire>(items: &[T], n: usize, out: &mut Out) -> Result<(), String> {
+    expect_size("proof vector", items.len(), n)?;
+    for item in items {
+        item.put(out);
+    }
+    Ok(())
+}
+
+fn take_exact<T: Wire>(r: &mut Reader<'_>, n: usize) -> Result<Vec<T>, String> {
+    if n > r.left() {
+        return Err(format!("{n} tight proof elements in {} bytes", r.left()));
+    }
+    (0..n).map(|_| T::get(r)).collect()
+}
+
+/// The path owner is the first opening of each tree in each WHIR round.
+/// Path dimensions are independent of the sampled query indices.
+fn put_open<T: math::field::traits::IsField>(
+    opening: &CosetOpening<T>,
+    values: usize,
+    siblings: usize,
+    out: &mut Out,
+) -> Result<(), String>
+where
+    FieldElement<T>: Wire,
+{
+    put_exact(&opening.values, values, out)?;
+    expect_size("Merkle path", opening.proof.merkle_path.len(), siblings)?;
+    if siblings > 0 {
+        out.path_len = Some(siblings);
+        opening.proof.put(out);
+        out.path_len = None;
+    }
+    Ok(())
+}
+
+fn take_open<T: math::field::traits::IsField>(
+    r: &mut Reader<'_>,
+    values: usize,
+    siblings: usize,
+) -> Result<CosetOpening<T>, String>
+where
+    FieldElement<T>: Wire,
+{
+    let values = take_exact(r, values)?;
+    let proof = if siblings == 0 {
+        crypto::merkle_tree::proof::Proof {
+            merkle_path: Vec::new(),
+        }
+    } else {
+        r.path_len = Some(siblings);
+        let proof = Wire::get(r)?;
+        r.path_len = None;
+        proof
+    };
+    Ok(CosetOpening { values, proof })
+}
+
+impl TightRound {
+    fn path(&self, query: usize) -> usize {
+        self.siblings + if query == 0 { self.cap } else { 0 }
+    }
+
+    fn put_blocks<T: math::field::traits::IsField>(
+        &self,
+        blocks: &[CosetOpening<T>],
+        width: usize,
+        out: &mut Out,
+    ) -> Result<(), String>
+    where
+        FieldElement<T>: Wire,
+    {
+        expect_size("query openings", blocks.len(), self.queries)?;
+        for (query, block) in blocks.iter().enumerate() {
+            put_open(block, self.block * width, self.path(query), out)?;
+        }
+        Ok(())
+    }
+
+    fn take_blocks<T: math::field::traits::IsField>(
+        &self,
+        r: &mut Reader<'_>,
+        width: usize,
+    ) -> Result<Vec<CosetOpening<T>>, String>
+    where
+        FieldElement<T>: Wire,
+    {
+        (0..self.queries)
+            .map(|q| take_open(r, self.block * width, self.path(q)))
+            .collect()
+    }
+
+    fn put(
+        &self,
+        round: &ChainRound<F, E>,
+        first: bool,
+        width: usize,
+        joint: bool,
+        out: &mut Out,
+    ) -> Result<(), String> {
+        expect_size("WHIR sumcheck", round.sumcheck.len(), self.messages)?;
+        for message in &round.sumcheck {
+            put_exact(&message.evaluations, 2, out)?;
+        }
+        match (self.successor, &round.next_root, &round.ood_value) {
+            (true, Some(root), Some(value)) => {
+                root.put(out);
+                value.put(out);
+            }
+            (false, None, None) => {}
+            _ => return Err("WHIR successor disagrees with the schedule".into()),
+        }
+        for (nonce, sent) in [
+            (round.nonces.folding, self.folding_nonce),
+            (round.nonces.ood, self.ood_nonce),
+            (round.nonces.query, self.query_nonce),
+        ] {
+            if sent {
+                nonce.put(out);
+            } else if nonce != 0 {
+                return Err("an unspent WHIR nonce is nonzero".into());
+            }
+        }
+        match (&round.openings, first, width, joint) {
+            (RoundOpenings::Base(p), true, 1, _) => {
+                self.put_blocks(&p.current, 1, out)?;
+                expect_size("successor openings", p.next.len(), 0)?;
+            }
+            (RoundOpenings::BaseJoint(p), true, 2.., true) => {
+                self.put_blocks(&p.current, width, out)?;
+                expect_size("successor openings", p.next.len(), 0)?;
+            }
+            (RoundOpenings::BaseGrouped(p), true, 2.., false) => {
+                expect_size("grouped openings", p.current.len(), self.queries)?;
+                for (query, blocks) in p.current.iter().enumerate() {
+                    expect_size("trees in grouped opening", blocks.len(), width)?;
+                    for block in blocks {
+                        put_open(block, self.block, self.path(query), out)?;
+                    }
+                }
+                expect_size("successor openings", p.next.len(), 0)?;
+            }
+            (RoundOpenings::Extension(p), false, _, _) => {
+                self.put_blocks(&p.current, 1, out)?;
+                if self.final_poly != 0 {
+                    expect_size("final polynomial", p.next.len(), 1)?;
+                    put_open(&p.next[0], self.final_poly, 0, out)?;
+                } else {
+                    expect_size("successor openings", p.next.len(), 0)?;
+                }
+            }
+            _ => return Err("WHIR opening variant disagrees with the schedule".into()),
+        }
+        Ok(())
+    }
+
+    fn take(
+        &self,
+        r: &mut Reader<'_>,
+        first: bool,
+        width: usize,
+        joint: bool,
+    ) -> Result<ChainRound<F, E>, String> {
+        let sumcheck = (0..self.messages)
+            .map(|_| {
+                Ok(SumcheckRound {
+                    evaluations: take_exact(r, 2)?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        let next_root = self.successor.then(|| Commitment::get(r)).transpose()?;
+        let ood_value = self.successor.then(|| FEE::get(r)).transpose()?;
+        let mut nonce =
+            |sent: bool| -> Result<u64, String> { if sent { u64::get(r) } else { Ok(0) } };
+        let nonces = RoundNonces {
+            folding: nonce(self.folding_nonce)?,
+            ood: nonce(self.ood_nonce)?,
+            query: nonce(self.query_nonce)?,
+        };
+        let openings = match (first, width, joint) {
+            (true, 1, _) => RoundOpenings::Base(RoundProof {
+                current: self.take_blocks(r, 1)?,
+                next: Vec::new(),
+            }),
+            (true, _, true) => RoundOpenings::BaseJoint(RoundProof {
+                current: self.take_blocks(r, width)?,
+                next: Vec::new(),
+            }),
+            (true, _, false) => RoundOpenings::BaseGrouped(GroupedRoundProof {
+                current: (0..self.queries)
+                    .map(|q| {
+                        (0..width)
+                            .map(|_| take_open(r, self.block, self.path(q)))
+                            .collect()
+                    })
+                    .collect::<Result<_, String>>()?,
+                next: Vec::new(),
+            }),
+            (false, _, _) => RoundOpenings::Extension(RoundProof {
+                current: self.take_blocks(r, 1)?,
+                next: (self.final_poly != 0)
+                    .then(|| take_open(r, self.final_poly, 0))
+                    .transpose()?
+                    .into_iter()
+                    .collect(),
+            }),
+        };
+        Ok(ChainRound {
+            sumcheck,
+            next_root,
+            ood_value,
+            nonces,
+            openings,
+        })
+    }
+}
+
+pub(crate) fn encode_tight(
+    proof: &WlfmProof,
+    shape: &TightShape,
+    words: &[super::word::LfmWord],
+    state: std::ops::Range<usize>,
+) -> Result<Vec<u8>, String> {
+    use math::field::traits::IsPrimeField;
+    use multilinear::whir_chain::Round0Trees;
+    if !proof.proof.tables.is_empty()
+        || proof.proof.preprocessed.is_some()
+        || !proof.prepared.is_empty()
+    {
+        return Err("tight proof carries data outside the evaluated batched format".into());
+    }
+    expect_size("tight public words", proof.public_words.len(), words.len())?;
+    let mut out = Out::new(true);
+    out.tight = true;
+    for (i, (&(at, word), &derived)) in proof.public_words.iter().zip(words).enumerate() {
+        if at as usize != i || (!state.contains(&i) && word != derived) {
+            return Err("tight proof does not publish the derived words in order".into());
+        }
+        if state.contains(&i) {
+            for lane in word {
+                let compact = u32::try_from(F::canonical(lane.value()))
+                    .map_err(|_| "a BLAKE3 state lane is wider than u32")?;
+                out.extend_from_slice(&compact.to_le_bytes());
+            }
+        }
+    }
+    put_exact(&proof.proof.roots, shape.roots, &mut out)?;
+    expect_size(
+        "opening groups",
+        proof.proof.columns.len(),
+        shape.groups.len(),
+    )?;
+    for (stack, group) in proof.proof.columns.iter().zip(&shape.groups) {
+        expect_size("WHIR chains", stack.polys.len(), group.len())?;
+        for (chain, &(vars, width)) in stack.polys.iter().zip(group) {
+            let rounds = tight_rounds(&shape.config, vars, width)?;
+            expect_size("WHIR rounds", chain.rounds.len(), rounds.len())?;
+            let joint = shape.config.format.round0 == Round0Trees::One;
+            for (r, (shape, round)) in rounds.iter().zip(&chain.rounds).enumerate() {
+                shape.put(round, r == 0, width, joint, &mut out)?;
+            }
+            chain.final_value.put(&mut out);
+        }
+    }
+    expect_size("batched argues", proof.argues.len(), shape.argues.len())?;
+    for (argue, shape) in proof.argues.iter().zip(&shape.argues) {
+        shape.put(argue, &mut out)?;
+    }
+    put_exact(&proof.commit_ood, shape.answers, &mut out)?;
+    Ok(out.into_bytes())
+}
+
+pub(crate) fn decode_tight(
+    bytes: &[u8],
+    shape: &TightShape,
+    mut words: Vec<super::word::LfmWord>,
+    state: std::ops::Range<usize>,
+) -> Result<WlfmProof, String> {
+    use multilinear::whir_chain::Round0Trees;
+    check_wire_len(bytes)?;
+    let mut r = Reader::dedup(bytes);
+    r.tight = true;
+    for i in state {
+        for lane in &mut words[i] {
+            let word = u32::from_le_bytes(r.take(4)?.try_into().expect("four bytes"));
+            *lane = FE::from(word as u64);
+        }
+    }
+    let public_words = words
+        .into_iter()
+        .enumerate()
+        .map(|(i, w)| (i as u32, w))
+        .collect();
+    let roots = take_exact(&mut r, shape.roots)?;
+    let joint = shape.config.format.round0 == Round0Trees::One;
+    let columns = shape
+        .groups
+        .iter()
+        .map(|group| {
+            let polys = group
+                .iter()
+                .map(|&(vars, width)| {
+                    let rounds = tight_rounds(&shape.config, vars, width)?
+                        .iter()
+                        .enumerate()
+                        .map(|(at, shape)| shape.take(&mut r, at == 0, width, joint))
+                        .collect::<Result<_, _>>()?;
+                    Ok(ChainProof {
+                        rounds,
+                        final_value: FEE::get(&mut r)?,
+                    })
+                })
+                .collect::<Result<_, String>>()?;
+            Ok(StackedProof { polys })
+        })
+        .collect::<Result<_, String>>()?;
+    let argues = shape
+        .argues
+        .iter()
+        .map(|shape| shape.take(&mut r))
+        .collect::<Result<_, _>>()?;
+    let commit_ood = take_exact(&mut r, shape.answers)?;
+    r.finish()?;
+    Ok(WlfmProof {
+        proof: MultiProof {
+            roots,
+            tables: Vec::new(),
+            columns,
+            preprocessed: None,
+        },
+        argues,
+        prepared: Vec::new(),
+        commit_ood,
+        public_words,
+    })
+}
 /// A W-LFM proof's bytes by component: each part's compact encoding
 /// ([`encode`]'s, no framing), the parts summing to the compact total, beside
 /// the whole proof's rkyv archive and dedup encoding. A measurement, off the
@@ -793,6 +1597,32 @@ mod tests {
         // A reference past the table.
         let mut r = Reader::dedup(&[1, 1, 1]);
         assert!(Vec::<crypto::merkle_tree::proof::Proof<Commitment>>::get(&mut r).is_err());
+    }
+
+    #[test]
+    fn tight_presence_bits_and_factor_modes_are_canonical() {
+        let mut out = Out::new(false);
+        put_factors(&[FEE::zero(); 329], &mut out);
+        assert_eq!(out.bytes, [0]);
+        let mixed = [FEE::zero(), FEE::from(1u64), FEE::zero()];
+        let mut out = Out::new(false);
+        put_factors(&mixed, &mut out);
+        assert_eq!(out.bytes[..2], [1, 2]);
+        assert_eq!(
+            take_factors(&mut Reader::new(&out.bytes), 3).unwrap(),
+            mixed
+        );
+        out.bytes[1] |= 0x80;
+        assert!(
+            take_factors(&mut Reader::new(&out.bytes), 3)
+                .unwrap_err()
+                .contains("bits past")
+        );
+        assert!(
+            take_factors(&mut Reader::new(&[1, 0]), 3)
+                .unwrap_err()
+                .contains("noncanonical")
+        );
     }
 
     /// A Merkle path longer than [`MAX_PATH_SIBLINGS`] is refused by both

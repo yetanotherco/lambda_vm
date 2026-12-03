@@ -375,19 +375,19 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
 }
 
 /// [`super::levels::level_levers`] under BLAKE3, as `Debug` prints it.
-const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, grind: None, family: B3 }";
+const LEVEL_LEVERS: &str = "WlfmLevers { prep: Stacked, final_poly: Off, fold: None, first_fold: None, shrink: None, argue_bin: None, grind: None, family: B3 }";
 
 /// Level 1's levers under the default block's binding, as `Debug` prints them.
 const LEVEL_1_BOUND_LEVERS: &str = "WlfmLevers { prep: Digested, final_poly: Off, fold: None, \
-     first_fold: None, shrink: None, grind: None, family: B3 }";
+     first_fold: None, shrink: None, argue_bin: None, grind: None, family: B3 }";
 
 /// The last level's levers under the default block's binding.
 const LAST_LEVEL_BOUND_LEVERS: &str = "WlfmLevers { prep: EvaluatedBound, final_poly: Vars(9), \
-     fold: None, first_fold: Some(4), shrink: None, grind: None, family: B3 }";
+     fold: None, first_fold: Some(4), shrink: None, argue_bin: None, grind: None, family: B3 }";
 
 /// [`DEFAULT_BLOCK_LAST`]'s levers under BLAKE3, as `Debug` prints them.
 const LAST_LEVEL_LEVERS: &str = "WlfmLevers { prep: Evaluated, final_poly: Vars(9), fold: None, \
-     first_fold: Some(4), shrink: None, grind: None, family: B3 }";
+     first_fold: Some(4), shrink: None, argue_bin: None, grind: None, family: B3 }";
 
 /// At production, the base's, level 1's and the last level's chain configs at
 /// a 2^27 stack: fold word, per-round query counts, grind and cap.
@@ -474,17 +474,17 @@ fn the_default_entries_and_the_cli_name_one_format() {
     let prove = body(cli, "cmd_prove_block_levels");
     for call in [
         "check_default_block_words()?;",
-        "prove_blake3_block_levels(&elf, &input)",
-        "BlockLevelsFile::of_run(&run)?",
-        "file.to_bytes()?",
+        "prove_blake3_block_compression(&elf, &input, level, stream_wrap)",
+        "BlockLevelsFile::of_compression(&run, level)?",
+        "file.to_published_bytes(level)?",
     ] {
         assert!(prove.contains(call), "prove-block must contain `{call}`");
     }
     let verify = body(cli, "cmd_verify_block_levels");
     for call in [
         "check_default_block_words()?;",
-        "BlockLevelsFile::from_bytes(&bytes)?",
-        "file.verify(&elf)",
+        "BlockLevelsFile::from_published(&bytes, expected)?",
+        "file.verify_compression(&elf, level)",
     ] {
         assert!(verify.contains(call), "verify-block must contain `{call}`");
     }

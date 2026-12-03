@@ -4,14 +4,14 @@
 //! read a file. The tree pipeline's own refusals are `block_banner.rs`'s.
 //! Both commands run the block's production posture, as the tree's do.
 
-use prover::lfm::levels::default_block_refused_words;
+use prover::lfm::{last_level::COMPRESSION_ENV, levels::default_block_refused_words};
 use std::process::Command;
 
 /// The CLI on the default pipeline, every refused word removed from its
 /// environment and then `extra` set.
 fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
-    cmd.args(args);
+    cmd.args(args).env_remove(COMPRESSION_ENV);
     for word in default_block_refused_words() {
         cmd.env_remove(word);
     }
@@ -87,4 +87,27 @@ fn the_default_block_commands_run_the_posture() {
             args[0]
         );
     }
+}
+
+#[test]
+fn the_compression_flag_overrides_the_prover_word_and_the_verifier_ignores_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let missing = missing.to_str().unwrap();
+    let extra = [(COMPRESSION_ENV, "unlisted")];
+    let (ok, stderr) = run(&["prove-block", missing, "-o", missing], &extra);
+    assert!(!ok && stderr.contains("LAMBDA_VM_COMPRESSION: unknown proof compression level"));
+    let (ok, stderr) = run(
+        &["prove-block", missing, "-o", missing, "--compression", "3"],
+        &extra,
+    );
+    assert!(
+        !ok && stderr.contains("Failed to read ELF file"),
+        "{stderr}"
+    );
+    let (ok, stderr) = run(&["verify-block", missing, missing], &extra);
+    assert!(
+        !ok && stderr.contains("Failed to read block proof"),
+        "{stderr}"
+    );
 }

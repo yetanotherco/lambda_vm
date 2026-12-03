@@ -191,6 +191,8 @@ pub enum WlfmRate {
     /// Blowup 4 at [`WLFM_B4_QUERIES`]: fewer queries for every parent, a
     /// twice-larger codeword for the prover.
     Four,
+    /// Blowup 4 at the round-form calculator count for a digested middle level.
+    FourRound,
     /// Blowup 8 at the calculator's query count, for host verification.
     Eight,
     /// Blowup 16 at the production query rule (128 conjectured bits, the
@@ -208,7 +210,7 @@ impl WlfmRate {
     pub const fn factor(self) -> usize {
         match self {
             WlfmRate::Two => 2,
-            WlfmRate::Four => 4,
+            WlfmRate::Four | WlfmRate::FourRound => 4,
             WlfmRate::Eight => 8,
             WlfmRate::Sixteen => 16,
             WlfmRate::SixtyFour => 64,
@@ -285,6 +287,8 @@ pub struct WlfmLevers {
     pub first_fold: Option<u8>,
     /// The round form's domain shrink, for a host-verified proof only.
     pub shrink: Option<u8>,
+    /// The host-verified proof's batched GKR bin width.
+    pub argue_bin: Option<u8>,
     /// The query grind's bits; `None` is the format's
     /// ([`crate::zf_format::PRODUCTION_WHIR_GRIND_BITS`]). The query count
     /// follows from it by the production rule, so more bits run fewer queries.
@@ -301,6 +305,7 @@ impl WlfmLevers {
         fold: None,
         first_fold: None,
         shrink: None,
+        argue_bin: None,
         grind: None,
         family: WlfmFamily::P1,
     };
@@ -620,7 +625,7 @@ fn wlfm_config_first(
             zf.whir_stack = multilinear::whir_chain::StackVars::new(WLFM_B64_STACK)
                 .expect("the blowup-64 stack is in range");
         }
-        WlfmRate::Two | WlfmRate::Four | WlfmRate::Eight => {}
+        WlfmRate::Two | WlfmRate::Four | WlfmRate::FourRound | WlfmRate::Eight => {}
     }
     #[cfg(all(test, feature = "cuda", feature = "test-security"))]
     if test_format::small_card_stack() {
@@ -702,11 +707,17 @@ pub fn wlfm_config_levers(
         fold,
         first_fold,
         shrink,
+        argue_bin,
         grind,
         ..
     } = *levers;
     let host_only = matches!(prep, WlfmPrep::Evaluated | WlfmPrep::EvaluatedBound);
-    if !host_only && (shrink.is_some() || rate == WlfmRate::Eight) {
+    let middle = rate == WlfmRate::FourRound && prep == WlfmPrep::Digested && rounds.is_some();
+    if rate == WlfmRate::FourRound && !middle {
+        return Err("round-form blowup 4 at the middle level requires digested binding".into());
+    }
+    if !host_only && (shrink.is_some() && !middle || rate == WlfmRate::Eight || argue_bin.is_some())
+    {
         return Err("an explicit shrink or blowup 8 requires a host-verified level".into());
     }
     if shrink.is_some() && rounds.is_none() {
@@ -726,11 +737,21 @@ pub fn wlfm_config_levers(
             "a first fold {first_fold:?} and a later fold {fold:?} together: one schedule lever at a time"
         ));
     }
-    let config = wlfm_config_first(rate, final_poly, first, fold, grind, shapes, pinned_count);
+    let mut config = wlfm_config_first(rate, final_poly, first, fold, grind, shapes, pinned_count);
+    if let Some(bin) = argue_bin {
+        let ArgueFormat::Batched { bin_log_cells, .. } = &mut config.format.argue else {
+            return Err("a GKR bin override requires batched argue".into());
+        };
+        if bin != 30 {
+            return Err(format!("unsupported final GKR bin {bin}"));
+        }
+        *bin_log_cells = bin;
+    }
     let Some(shrink) = shrink.or(rounds) else {
         return Ok(config);
     };
     if rate != WlfmRate::Two
+        && !middle
         && !(host_only && matches!(rate, WlfmRate::Four | WlfmRate::Eight | WlfmRate::Sixteen))
     {
         return Err(format!(
@@ -849,6 +870,8 @@ pub struct WlfmArtifacts {
     pub first_fold: Option<u8>,
     /// The host-verified level's explicit shrink lever.
     pub shrink: Option<u8>,
+    /// The host-verified proof's batched GKR bin width.
+    pub argue_bin: Option<u8>,
     /// The query grind's bits when not the format's (folded into `config`).
     pub grind: Option<u8>,
     /// The hash family the proof commits, transcripts and grinds with.
@@ -1097,6 +1120,7 @@ impl LeafArtifacts {
             fold: levers.fold,
             first_fold: levers.first_fold,
             shrink: levers.shrink,
+            argue_bin: levers.argue_bin,
             grind: levers.grind,
             family: levers.family,
             rounds,
@@ -1120,6 +1144,7 @@ impl WlfmArtifacts {
             fold: self.fold,
             first_fold: self.first_fold,
             shrink: self.shrink,
+            argue_bin: self.argue_bin,
             grind: self.grind,
             family: self.family,
         }
@@ -1183,6 +1208,7 @@ impl WlfmArtifacts {
             fold,
             first_fold,
             shrink,
+            argue_bin,
             grind,
             family,
             rounds,
@@ -1207,6 +1233,7 @@ impl WlfmArtifacts {
             fold: *fold,
             first_fold: *first_fold,
             shrink: *shrink,
+            argue_bin: *argue_bin,
             grind: *grind,
             family: *family,
             rounds: *rounds,
@@ -3009,6 +3036,7 @@ pub(crate) fn prepare_wlfm_shape(
         fold,
         first_fold,
         shrink,
+        argue_bin,
         grind,
         family,
     } = levers;
@@ -3043,6 +3071,7 @@ pub(crate) fn prepare_wlfm_shape(
         fold,
         first_fold,
         shrink,
+        argue_bin,
         grind,
         family,
         rounds,
@@ -3094,6 +3123,7 @@ pub(crate) fn prepare_wlfm_built(
         fold,
         first_fold,
         shrink,
+        argue_bin,
         grind,
         family,
     } = levers;
@@ -3299,6 +3329,7 @@ pub(crate) fn prepare_wlfm_built(
             fold,
             first_fold,
             shrink,
+            argue_bin,
             grind,
             family,
             rounds,
@@ -3348,6 +3379,7 @@ pub(crate) fn prepare_wlfm_built(
         fold,
         first_fold,
         shrink,
+        argue_bin,
         grind,
         family,
         rounds,
@@ -3545,6 +3577,13 @@ pub fn check_digested(
     points: &[Vec<FieldElement<E>>],
     published: &[LfmWord],
 ) -> Result<(), String> {
+    compare_digest_words(&derive_digest_words(a, points)?, published)
+}
+
+pub(crate) fn derive_digest_words(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+) -> Result<Vec<LfmWord>, String> {
     check_digested_binding(a)?;
     check_evaluated(&a.counts, &a.table_num_vars, &a.evaluated)?;
     let tables = check_digested_point_shapes(a, points)?;
@@ -3553,7 +3592,86 @@ pub fn check_digested(
         .zip(&tables)
         .map(|(point, &(table, _, _))| evaluate_columns_at(&a.evaluated[table], point))
         .collect::<Result<_, _>>()?;
-    compare_digested(a, &tables, points, &values, published)
+    digest_of_values(a, &tables, points, &values)
+}
+
+/// Heights of the digested tables in each group. A shifted factor would
+/// require its own reduced point and cannot use the group-point encoding.
+fn group_point_shape(a: &WlfmArtifacts) -> Result<Vec<Vec<usize>>, String> {
+    check_digested_binding(a)?;
+    let airs = a.airs();
+    let shapes = a.shapes(&airs);
+    let refs = airs.air_refs();
+    let mut groups = Vec::with_capacity(a.sizes.len());
+    for group in a.groups() {
+        let mut widths = Vec::new();
+        for table in group {
+            if a.counts[table] == 0 {
+                continue;
+            }
+            let (columns, height) = shapes[table];
+            let layout = layout_of(refs[table], columns, height)
+                .map_err(|error| format!("table {table}'s layout: {error:?}"))?;
+            if layout
+                .kinds()
+                .iter()
+                .filter_map(|kind| kind.source())
+                .any(|s| s.offset != 0)
+            {
+                return Err(format!("digested table {table} has a shifted factor"));
+            }
+            widths.push(height);
+        }
+        groups.push(widths);
+    }
+    Ok(groups)
+}
+
+pub(crate) fn compress_group_points(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+) -> Result<Vec<Vec<FieldElement<E>>>, String> {
+    check_digested_points(a, points)?;
+    let mut from = 0;
+    group_point_shape(a)?
+        .into_iter()
+        .map(|widths| {
+            let group = &points[from..from + widths.len()];
+            from += widths.len();
+            let longest = group.iter().max_by_key(|point| point.len());
+            let point = longest.map_or(&[][..], Vec::as_slice);
+            if group.iter().any(|prefix| !point.starts_with(prefix)) {
+                return Err("the digested tables' points do not share their group prefix".into());
+            }
+            Ok(point.to_vec())
+        })
+        .collect()
+}
+
+pub(crate) fn expand_group_points(
+    a: &WlfmArtifacts,
+    points: &[Vec<FieldElement<E>>],
+) -> Result<Vec<Vec<FieldElement<E>>>, String> {
+    let groups = group_point_shape(a)?;
+    if points.len() != groups.len() {
+        return Err(format!(
+            "the digest file carries {} group points, expected {}",
+            points.len(),
+            groups.len()
+        ));
+    }
+    let mut tables = Vec::new();
+    for (group, (point, widths)) in points.iter().zip(groups).enumerate() {
+        let expected = widths.iter().copied().max().unwrap_or_default();
+        if point.len() != expected {
+            return Err(format!(
+                "group point {group} has {} coordinates, expected {expected}",
+                point.len()
+            ));
+        }
+        tables.extend(widths.into_iter().map(|height| point[..height].to_vec()));
+    }
+    Ok(tables)
 }
 
 /// [`check_digested`]'s refusals that read no column: the binding, then the
@@ -3616,6 +3734,15 @@ pub(crate) fn compare_digested(
     values: &[Vec<FieldElement<E>>],
     published: &[LfmWord],
 ) -> Result<(), String> {
+    compare_digest_words(&digest_of_values(a, tables, points, values)?, published)
+}
+
+pub(crate) fn digest_of_values(
+    a: &WlfmArtifacts,
+    tables: &[(usize, u8, usize)],
+    points: &[Vec<FieldElement<E>>],
+    values: &[Vec<FieldElement<E>>],
+) -> Result<Vec<LfmWord>, String> {
     if values.len() != tables.len()
         || values
             .iter()
@@ -3640,7 +3767,11 @@ pub(crate) fn compare_digested(
         })
         .collect();
     let digest = digested_columns_digest(a.family, &a.program_id, &entries)?;
-    if digest_words(&digest).as_slice() != published {
+    Ok(digest_words(&digest))
+}
+
+fn compare_digest_words(derived: &[LfmWord], published: &[LfmWord]) -> Result<(), String> {
+    if derived != published {
         return Err(
             "the published columns digest differs from the host's: level 1's instruction \
              columns at the file's points, as this verifier derives them from the file's \

@@ -1,13 +1,123 @@
-//! The default block proof's file, as `prove-block` writes it and
-//! `verify-block` reads it: the claimed statement and the last level's file
-//! ([`super::levels::blake3_block_last_level_file`]: the version the default
-//! block's binding names, with level 1's points under the evaluation
-//! binding) in one rkyv archive under [`BlockLevelsFile::MAGIC`]. The file
-//! carries no format: the verifier checks it against its own
-//! ([`super::levels::verify_blake3_block_levels_file`]).
+//! The block statement and the last-level proof. Published version-5 files
+//! use a flat statement encoding and extend the tight inner proof to EOF.
 
-use super::levels::{LevelsRun, blake3_block_last_level_file, verify_blake3_block_levels_file};
+use super::last_level::{LAST_FILE_VERSION_COMPRESSION, ProofCompression, compression_file};
+use super::levels::{
+    LevelsRun, blake3_block_last_level_file, verify_blake3_block_compression,
+    verify_blake3_block_levels_file,
+};
+use super::wire::{Out, Reader, Wire};
 use crate::block_whir::OwnedBlockStatement;
+
+const FILE_MAGIC: &[u8; 8] = b"LVBLOCK3";
+
+/// Maximum published proof size, including the statement.
+pub const MAX_PUBLISHED_BYTES: usize = super::wire::MAX_WIRE_BYTES;
+
+fn put_statement(s: &OwnedBlockStatement, out: &mut Out) -> Result<(), String> {
+    let put_bytes = |bytes: &[u8], out: &mut Out| {
+        (bytes.len() as u64).put(out);
+        out.extend_from_slice(bytes);
+    };
+    put_bytes(&s.table_num_vars, out);
+    (s.runtime_page_ranges.len() as u64).put(out);
+    for range in &s.runtime_page_ranges {
+        if !range.base.is_multiple_of(4096) {
+            return Err("a runtime page range is not page aligned".into());
+        }
+        (range.base / 4096).put(out);
+        range.count.put(out);
+    }
+    crate::statement::table_count_values(&s.table_counts).put(out);
+    put_bytes(&s.public_output, out);
+    (s.num_private_input_pages as u64).put(out);
+    s.groups.put(out);
+    s.fused_memory.put(out);
+    s.word_memory.put(out);
+    s.call_tables.put(out);
+    Ok(())
+}
+
+fn take_statement(r: &mut Reader<'_>) -> Result<OwnedBlockStatement, String> {
+    let n = r.length(r.left())?;
+    let table_num_vars = r.take(n)?.to_vec();
+    let n = r.length(r.left() / 2)?;
+    let runtime_page_ranges = (0..n)
+        .map(|_| {
+            let page = u64::get(r)?;
+            let base = page
+                .checked_mul(4096)
+                .ok_or("a runtime page address is out of range")?;
+            Ok(crate::RuntimePageRange {
+                base,
+                count: u64::get(r)?,
+            })
+        })
+        .collect::<Result<_, String>>()?;
+    let [
+        cpu,
+        lt,
+        memw,
+        memw_aligned,
+        load,
+        mul,
+        dvrm,
+        shift,
+        branch,
+        memw_register,
+        eq,
+        bytewise,
+        store,
+        cpu32,
+        keccak,
+        keccak_rnd,
+        ecsm,
+        ecdas,
+        hint,
+        copy,
+        blake3,
+        is_wh,
+        ecrec,
+    ] = <[u64; 23]>::get(r)?.map(|v| v as usize);
+    let table_counts = crate::TableCounts {
+        cpu,
+        lt,
+        memw,
+        memw_aligned,
+        load,
+        mul,
+        dvrm,
+        shift,
+        branch,
+        memw_register,
+        eq,
+        bytewise,
+        store,
+        cpu32,
+        keccak,
+        keccak_rnd,
+        ecsm,
+        ecdas,
+        hint,
+        copy,
+        blake3,
+        is_wh,
+        ecrec,
+    };
+    let n = r.length(r.left())?;
+    let public_output = r.take(n)?.to_vec();
+    Ok(OwnedBlockStatement {
+        table_num_vars,
+        runtime_page_ranges,
+        table_counts,
+        public_output,
+        num_private_input_pages: r.length(usize::MAX)?,
+        groups: Wire::get(r)?,
+        fused_memory: Wire::get(r)?,
+        word_memory: Wire::get(r)?,
+        call_tables: Wire::get(r)?,
+    })
+}
 
 /// The default block proof's file.
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -45,6 +155,108 @@ impl BlockLevelsFile {
             statement: run.base_proof.statement().to_owned(),
             last_level: blake3_block_last_level_file(run)?,
         })
+    }
+
+    /// The statement and version-5 last-level file for a compression profile.
+    pub fn of_compression(run: &LevelsRun, compression: ProofCompression) -> Result<Self, String> {
+        Ok(Self {
+            magic: Self::MAGIC,
+            statement: run.base_proof.statement().to_owned(),
+            last_level: compression_file(run, compression)?,
+        })
+    }
+
+    /// Publish a flat statement and the version-5 proof, with no padding.
+    pub fn to_published_bytes(&self, compression: ProofCompression) -> Result<Vec<u8>, String> {
+        Self::write_published(
+            &self.statement,
+            &self.last_level,
+            compression,
+            LAST_FILE_VERSION_COMPRESSION,
+        )
+    }
+
+    pub(crate) fn write_published(
+        statement: &OwnedBlockStatement,
+        last_level: &[u8],
+        compression: ProofCompression,
+        version: u8,
+    ) -> Result<Vec<u8>, String> {
+        let mut out = Out::new(false);
+        out.extend_from_slice(FILE_MAGIC);
+        out.extend_from_slice(&[version, compression.code()]);
+        put_statement(statement, &mut out)?;
+        out.extend_from_slice(last_level);
+        let bytes = out.into_bytes();
+        super::wire::check_wire_len(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Read a published file using the compression profile named by its header.
+    pub fn from_published(
+        bytes: &[u8],
+        expected: Option<ProofCompression>,
+    ) -> Result<(ProofCompression, Self), String> {
+        Self::read_published(bytes, expected, LAST_FILE_VERSION_COMPRESSION)
+    }
+
+    pub(crate) fn read_published(
+        bytes: &[u8],
+        expected: Option<ProofCompression>,
+        version: u8,
+    ) -> Result<(ProofCompression, Self), String> {
+        super::wire::check_wire_len(bytes)?;
+        let mut reader = Reader::new(bytes);
+        if reader.take(FILE_MAGIC.len())? != FILE_MAGIC {
+            return Err(
+                "missing LVBLOCK3 header; legacy LVLF versions 4 and 0x82 are refused".into(),
+            );
+        }
+        let header = reader.take(2)?;
+        if header[0] != version {
+            return Err(format!(
+                "block proof version {:#x}, expected {version:#x}",
+                header[0]
+            ));
+        }
+        let compression = ProofCompression::from_compression_code(header[1])?;
+        if let Some(expected) = expected
+            && expected != compression
+        {
+            return Err(format!(
+                "block proof compression level {compression}, expected {expected}"
+            ));
+        }
+        let statement = take_statement(&mut reader)?;
+        let last_level = reader.rest().to_vec();
+        Ok((
+            compression,
+            Self {
+                magic: Self::MAGIC,
+                statement,
+                last_level,
+            },
+        ))
+    }
+
+    /// Tight final body and point-sidecar lengths, for proof-size diagnostics.
+    pub fn tight_body_sizes(&self) -> Result<(usize, usize), String> {
+        use super::last_level::{LAST_FILE_HEADER, take_group_point_sets};
+        let all = self
+            .last_level
+            .get(LAST_FILE_HEADER..)
+            .ok_or("truncated last-level header")?;
+        let (_, body) = take_group_point_sets(all, 1, super::levels::MAX_LEVELS - 1)?;
+        Ok((body.len(), all.len() - body.len()))
+    }
+
+    /// Verify an ordinary version-5 proof under the compression profile.
+    pub fn verify_compression(
+        &self,
+        elf: &[u8],
+        compression: ProofCompression,
+    ) -> Result<(), String> {
+        verify_blake3_block_compression(elf, self.statement.view(), &self.last_level, compression)
     }
 
     /// The file's bytes.
@@ -159,6 +371,41 @@ mod tests {
             word_memory: [1, 1, 1, 1, 1, 1, 2],
             call_tables: vec![[1, 1], [4, 1]],
         }
+    }
+
+    #[test]
+    fn tight_statement_rejects_legacy_unknown_profiles_and_overlong_lengths() {
+        use super::{FILE_MAGIC, ProofCompression};
+        let file = BlockLevelsFile {
+            magic: BlockLevelsFile::MAGIC,
+            statement: statement(),
+            last_level: vec![9; 13],
+        };
+        let mut bytes = file
+            .to_published_bytes(ProofCompression::Two)
+            .expect("write flat file");
+        let (level, read) = BlockLevelsFile::from_published(&bytes, None).expect("read flat file");
+        assert_eq!(level, ProofCompression::Two);
+        assert_eq!(read.to_bytes().unwrap(), file.to_bytes().unwrap());
+        assert!(
+            BlockLevelsFile::from_published(&bytes, Some(ProofCompression::One))
+                .unwrap_err()
+                .contains("compression level 2, expected 1")
+        );
+        bytes[FILE_MAGIC.len() + 1] = 9;
+        assert!(
+            BlockLevelsFile::from_published(&bytes, None)
+                .unwrap_err()
+                .contains("unknown proof compression level 9")
+        );
+        bytes[FILE_MAGIC.len() + 1] = 2;
+        bytes[FILE_MAGIC.len() + 2] |= 0x80;
+        bytes.insert(FILE_MAGIC.len() + 3, 0);
+        assert!(
+            BlockLevelsFile::from_published(&bytes, None)
+                .unwrap_err()
+                .contains("overlong varint")
+        );
     }
 
     /// ★ The file reads back its statement, call tables included; a file of
