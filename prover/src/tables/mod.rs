@@ -33,6 +33,8 @@ pub mod arith256_div;
 pub mod arith256_wide;
 pub mod bitwise;
 pub mod blake3;
+pub mod bn254;
+pub mod bn254_steps;
 pub mod branch;
 pub mod bytewise;
 #[cfg(test)]

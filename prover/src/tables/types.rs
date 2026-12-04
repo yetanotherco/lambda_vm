@@ -470,6 +470,19 @@ pub enum BusId {
     ShaM = 49,
     /// The round constants: `(round, K[round])`, received by SHA256_K.
     ShaK = 50,
+
+    // =========================================================================
+    // bn254 G1 multiplication (`tables::bn254`, `tables::bn254_steps`).
+    // IDs 51 and 52 are BLAKE2b's reservation.
+    // =========================================================================
+    /// The step chain: `(curve, T, accumulator, base, round, op)`, the
+    /// coordinates as their 64 halfwords, from the call row (seed) through
+    /// its ECDAS_BN254 rows and back to the call row (drain).
+    BnChain = 53,
+    /// The scalar's bits: `(curve, T, i)`, received by the call row at bit
+    /// `i`'s multiplicity, sent once for its top bit and by each double that
+    /// an add follows. Its own domain, apart from secp256k1's [`BusId::Bit`].
+    BnBit = 54,
 }
 
 impl BusId {
@@ -517,6 +530,8 @@ impl BusId {
             BusId::ShaRound => "ShaRound",
             BusId::ShaM => "ShaM",
             BusId::ShaK => "ShaK",
+            BusId::BnChain => "BnChain",
+            BusId::BnBit => "BnBit",
         }
     }
 }
@@ -567,6 +582,8 @@ impl TryFrom<u64> for BusId {
             48 => Ok(BusId::ShaRound),
             49 => Ok(BusId::ShaM),
             50 => Ok(BusId::ShaK),
+            53 => Ok(BusId::BnChain),
+            54 => Ok(BusId::BnBit),
             other => Err(other),
         }
     }

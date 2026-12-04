@@ -1332,6 +1332,34 @@ pub fn create_fp381_air(
     )
 }
 
+/// The bn254 multiplication call's table, BN254 (`tables::bn254`).
+pub fn create_bn254_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::bn254::Bn254Constraints> {
+    build_air(
+        crate::tables::bn254::cols::NUM_COLUMNS,
+        crate::tables::bn254::bus_interactions(),
+        proof_options,
+        1,
+        crate::tables::bn254::Bn254Constraints,
+        crate::tables::bn254::NAME,
+    )
+}
+
+/// Its step table, ECDAS_BN254 (`tables::bn254_steps`).
+pub fn create_bn254_steps_air(
+    proof_options: &ProofOptions,
+) -> ConcreteVmAir<crate::tables::bn254_steps::Bn254StepConstraints> {
+    build_air(
+        crate::tables::bn254_steps::cols::NUM_COLUMNS,
+        crate::tables::bn254_steps::bus_interactions(),
+        proof_options,
+        1,
+        crate::tables::bn254_steps::Bn254StepConstraints,
+        crate::tables::bn254_steps::NAME,
+    )
+}
+
 pub fn create_ecrec_w_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::ecrec_w::EcrecWordConstraints> {

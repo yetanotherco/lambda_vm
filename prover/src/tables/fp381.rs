@@ -669,7 +669,7 @@ pub(crate) fn col_plus(col: usize, k: i64) -> BusValue {
 
 /// A register's value `[lo, hi]` read at `ts`: the MEMW register tuple
 /// `[value[8], 1, 2·reg, 0, value[8], ts_lo, ts_hi, 1, 0, 0]` (ECREC's).
-fn register_read(reg: u64, lo: BusValue, hi: BusValue, ts: BusValue) -> BusInteraction {
+pub(crate) fn register_read(reg: u64, lo: BusValue, hi: BusValue, ts: BusValue) -> BusInteraction {
     let mut value: Vec<BusValue> = vec![lo, hi];
     value.extend(std::iter::repeat_n(BusValue::constant(0), 6));
     let mut v = Vec::with_capacity(24);
