@@ -6,6 +6,7 @@ public import LambdaVM.Tables.Shift
 public import LambdaVM.Tables.Bytewise
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.Dvrm
+public import LambdaVM.Tables.Branch
 
 @[expose] public section
 
@@ -34,6 +35,7 @@ open Bitwise
 def modelChannels : List (RawChannel (F p)) :=
   [ Alu.channelC            -- "ALU"
   , AreBytes.toRaw          -- "ARE_BYTES"
+  , Branch.channelC         -- "BRANCH"
   , ByteAlu.counted muMax   -- "BYTE_ALU"
   , Hwsl.toRaw              -- "HWSL"
   , IsB20.counted muMax     -- "IS_B20"
@@ -41,7 +43,7 @@ def modelChannels : List (RawChannel (F p)) :=
   , Msb16.counted muMax     -- "MSB16"
   , Zero.counted muMax ]    -- "ZERO"
 
-/-- What an ensemble over all six chips would have to discharge as `unique_channel_names`.
+/-- What an ensemble over all seven chips would have to discharge as `unique_channel_names`.
 Decided on the names, which are strings; no channel is ever compared to another. -/
 theorem modelChannels_unique_names : (modelChannels.map (·.name)).Nodup := by
   decide
@@ -71,7 +73,7 @@ macro "canonical_channels" : tactic =>
       | exact canonical_nil
       | refine canonical_cons rfl ?_)
 
-/-! ## The six chips -/
+/-! ## The seven chips -/
 
 theorem lt_canonical       : Canonical LT.circuit.channels       := by canonical_channels
 theorem eq_canonical       : Canonical EQ.circuit.channels       := by canonical_channels
@@ -79,8 +81,9 @@ theorem shift_canonical    : Canonical SHIFT.circuit.channels    := by canonical
 theorem bytewise_canonical : Canonical BYTEWISE.circuit.channels := by canonical_channels
 theorem mul_canonical      : Canonical MUL.circuit.channels      := by canonical_channels
 theorem dvrm_canonical     : Canonical DVRM.circuit.channels     := by canonical_channels
+theorem branch_canonical   : Canonical BRANCH.circuit.channels   := by canonical_channels
 
-/-! ## What the six checks buy -/
+/-! ## What the seven checks buy -/
 
 /-- On a canonical list the name determines the channel. This is the fact every ensemble
 needs and never gets to use: `unique_channel_names` can only be met by a list that holds one
@@ -95,7 +98,7 @@ theorem subset_modelChannels {l : List (RawChannel (F p))} (h : Canonical l) :
     l ⊆ modelChannels :=
   fun c hc => List.mem_of_find?_eq_some (h c hc)
 
-/-- The headline: the six chips agree on every bus, so an ensemble holding all six has a
+/-- The headline: the seven chips agree on every bus, so an ensemble holding all seven has a
 channel list with unique names that covers each of them. -/
 theorem model_channels_agree :
     LT.circuit.channels       ⊆ modelChannels ∧
@@ -103,9 +106,11 @@ theorem model_channels_agree :
     SHIFT.circuit.channels    ⊆ modelChannels ∧
     BYTEWISE.circuit.channels ⊆ modelChannels ∧
     MUL.circuit.channels      ⊆ modelChannels ∧
-    DVRM.circuit.channels     ⊆ modelChannels :=
+    DVRM.circuit.channels     ⊆ modelChannels ∧
+    BRANCH.circuit.channels   ⊆ modelChannels :=
   ⟨subset_modelChannels lt_canonical, subset_modelChannels eq_canonical,
    subset_modelChannels shift_canonical, subset_modelChannels bytewise_canonical,
-   subset_modelChannels mul_canonical, subset_modelChannels dvrm_canonical⟩
+   subset_modelChannels mul_canonical, subset_modelChannels dvrm_canonical,
+   subset_modelChannels branch_canonical⟩
 
 end LambdaVM.Buses

@@ -70,4 +70,5 @@ public meta def main : IO Unit := do
   exportCircuit "bytewise" BYTEWISE.main
   exportCircuit "mul" MUL.main
   exportCircuit "dvrm" DVRM.main
+  exportCircuit "branch" BRANCH.main
   exportBitwise
