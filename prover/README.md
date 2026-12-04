@@ -33,6 +33,7 @@ One entry per proof kind; everything else is crate-private.
 |---|---|
 | `lfm::levels::prove_blake3_block_compression(elf, input, level, stream_wrap)` | Prove a block: the BLAKE3 WHIR base proof and its recursion levels, in the CLI's format. |
 | `lfm::levels_file::BlockLevelsFile` | The proof file: `of_compression`, `to_published_bytes`, `from_published`, `from_range_published`. |
+| `BlockLevelsFile::verify_compression(elf, level)` | Verify the proof against a trusted ELF, for any guest. It checks no chain configuration. |
 | `BlockLevelsFile::verify_compression_ethrex` / `verify_range_compression_ethrex` / `verify_ethrex` | Check that the output is an ethrex block's under the expected chain configuration, then verify the proof against a trusted ELF. |
 | `lfm::levels::verify_block_levels_file`, `lfm::cluster_levels::verify_cluster_block_levels_file` (and their `_with_chain_config` forms) | The replica and range file verifiers. |
 | `cluster_runner::{prove, verify}` | Prove and verify across machines. |

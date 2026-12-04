@@ -324,12 +324,13 @@ impl BlockLevelsFile {
         Ok((body.len(), all.len() - body.len()))
     }
 
-    /// Verify an ordinary version-5 proof under the compression profile.
+    /// Verify an ordinary version-5 proof under the compression profile, for
+    /// any guest.
     ///
-    /// Proof only: no chain configuration policy is applied. For the ethrex
-    /// guest, [`Self::verify_compression_ethrex`] checks the chain
-    /// configuration before the proof.
-    pub(crate) fn verify_compression(
+    /// Checks the proof only, never a chain configuration: a caller verifying
+    /// a chain's block uses [`Self::verify_compression_ethrex`] or the
+    /// `_with_chain_config` file verifiers.
+    pub fn verify_compression(
         &self,
         elf: &[u8],
         compression: ProofCompression,
@@ -635,6 +636,34 @@ mod tests {
     /// without the hash is refused. `verify`'s entries (version 4,
     /// version 5 and the 0x83 range file), the two-machine library entry for
     /// a range file and the one for a replica file.
+    /// The file's public verifiers: `verify_compression` for any guest (the
+    /// proof only) and the three ethrex forms that check the chain
+    /// configuration first. The other verifiers stay crate-private.
+    #[test]
+    fn the_public_verifiers_are_pinned() {
+        let src = include_str!("levels_file.rs");
+        let named = |prefix: &str| -> Vec<&str> {
+            src.lines()
+                .filter_map(|line| line.strip_prefix(prefix))
+                .map(|rest| rest.split(['(', '<']).next().unwrap())
+                .filter(|name| name.starts_with("verify"))
+                .collect()
+        };
+        assert_eq!(
+            named("    pub fn "),
+            [
+                "verify_compression",
+                "verify_ethrex",
+                "verify_compression_ethrex",
+                "verify_range_compression_ethrex",
+            ]
+        );
+        assert_eq!(
+            named("    pub(crate) fn "),
+            ["verify_range_compression", "verify"]
+        );
+    }
+
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {
         use crate::lfm::cluster_levels::verify_cluster_block_levels_file_with_chain_config;
