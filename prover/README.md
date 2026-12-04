@@ -8,24 +8,35 @@ Published as `lambda-vm-prover`. Consumed by [`bin/cli`](../bin/cli) and by the 
 
 ```rust
 use lambda_vm_prover as prover;
-use prover::lfm::levels::prove_blake3_block_levels;
+use prover::lfm::last_level::ProofCompression;
+use prover::lfm::levels::prove_blake3_block_compression;
 use prover::lfm::levels_file::BlockLevelsFile;
 
-let elf = std::fs::read("program.elf").unwrap();
-let input = std::fs::read("input.bin").unwrap(); // or an empty slice
-let run = prove_blake3_block_levels(&elf, &input).unwrap();
-let bytes = BlockLevelsFile::of_run(&run).unwrap().to_bytes().unwrap();
+let elf = std::fs::read("ethrex.elf").unwrap();
+let input = std::fs::read("block.bin").unwrap();
+let level = ProofCompression::DEFAULT;
+let run = prove_blake3_block_compression(&elf, &input, level, false).unwrap();
+let bytes = BlockLevelsFile::of_compression(&run, level)
+    .unwrap()
+    .to_published_bytes(level)
+    .unwrap();
 
-BlockLevelsFile::from_bytes(&bytes).unwrap().verify(&elf).unwrap();
+let (level, file) = BlockLevelsFile::from_published(&bytes, Some(level)).unwrap();
+let output = file.verify_compression_ethrex(&elf, level, None).unwrap();
 ```
 
 ## Public API
 
+One entry per proof kind; everything else is crate-private.
+
 | Item | Description |
 |---|---|
-| `lfm::levels::prove_blake3_block_levels(elf, input)` | Prove a run: the BLAKE3 WHIR base proof and its recursion levels, in the CLI's format. |
-| `lfm::levels_file::BlockLevelsFile` | The proof file: `of_run`, `to_bytes`, `from_bytes`, and `verify(elf)` against a trusted ELF. |
-| `BlockLevelsFile::verify_ethrex(elf, chain_config_hash)` | `verify`, after checking that the output is an ethrex block's and that its chain configuration is the expected one. |
+| `lfm::levels::prove_blake3_block_compression(elf, input, level, stream_wrap)` | Prove a block: the BLAKE3 WHIR base proof and its recursion levels, in the CLI's format. |
+| `lfm::levels_file::BlockLevelsFile` | The proof file: `of_compression`, `to_published_bytes`, `from_published`, `from_range_published`. |
+| `BlockLevelsFile::verify_compression_ethrex` / `verify_range_compression_ethrex` / `verify_ethrex` | Check that the output is an ethrex block's under the expected chain configuration, then verify the proof against a trusted ELF. |
+| `lfm::levels::verify_block_levels_file`, `lfm::cluster_levels::verify_cluster_block_levels_file` (and their `_with_chain_config` forms) | The replica and range file verifiers. |
+| `cluster_runner::{prove, verify}` | Prove and verify across machines. |
+| `block_whir::{prove_block_whir_observed_groups, prove_block_whir_local_observed_groups, verify_block_whir}` | The base proof alone. |
 | `count_elements(elf, private)` | Build traces and return `(main, aux)` field-element counts without running the proof step. |
 
 ## Features

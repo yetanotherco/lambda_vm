@@ -1164,7 +1164,8 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
         let start = src
             .find(&format!("\nfn {name}("))
             .or_else(|| src.find(&format!("\npub fn {name}(")))
-            .or_else(|| src.find(&format!("\npub fn {name}<")))
+            .or_else(|| src.find(&format!("\npub(crate) fn {name}(")))
+            .or_else(|| src.find(&format!("\npub(crate) fn {name}<")))
             .unwrap_or_else(|| panic!("fn {name}"));
         let end = start + src[start..].find("\n}\n").unwrap();
         &src[start..end]
@@ -1175,26 +1176,33 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
             .map(|rest| rest.split(['(', '<']).next().unwrap())
             .collect()
     };
+    // The public surface: the two formats and the published file's verifiers.
     assert_eq!(
         named("pub fn "),
         [
             "range_block_format",
             "replica_block_format",
-            "verify_range_compression",
             "verify_cluster_block_levels_file",
             "verify_cluster_block_levels_file_with_chain_config",
-            "verify_cluster_vm_file",
-            "verify_cluster_block_levels_file_at",
-            "check_shipment",
-            "prove_cluster_block_levels",
-            "prove_cluster_block_levels_unchecked",
-            "prove_cluster_block_compression_unchecked",
-            "prove_replica_levels_unchecked",
-            "prove_range_levels_reference",
-            "prove_range_levels_reference_unchecked",
-            "prove_range_compression_reference_unchecked",
         ]
     );
+    // Every other prove and verify entry is crate-private.
+    let private = named("pub(crate) fn ");
+    for entry in [
+        "verify_range_compression",
+        "verify_cluster_vm_file",
+        "verify_cluster_block_levels_file_at",
+        "check_shipment",
+        "prove_cluster_block_levels",
+        "prove_cluster_block_levels_unchecked",
+        "prove_cluster_block_compression_unchecked",
+        "prove_replica_levels_unchecked",
+        "prove_range_levels_reference",
+        "prove_range_levels_reference_unchecked",
+        "prove_range_compression_reference_unchecked",
+    ] {
+        assert!(private.contains(&entry), "{entry} is crate-private");
+    }
     assert_eq!(
         named("    pub fn "),
         [

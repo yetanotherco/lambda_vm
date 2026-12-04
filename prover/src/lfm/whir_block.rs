@@ -40,6 +40,7 @@
 
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
+#[cfg(test)]
 use multilinear::whir_chain::GroupFold;
 use multilinear::whir_commit::Commitment;
 use stark::multilinear_logup::InteractionShape;
@@ -1835,6 +1836,7 @@ pub(crate) fn tight_public_words(
 /// [`BlockFormat::with_page_run`]), the coset order refused under a base whose
 /// trees do not take it and one tree a run refused under the natural order
 /// ([`crate::zf_format::ZfFormat::check_trees`]), whatever the two were set to.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verifier_presets_at(
     group: GroupFold,
@@ -1862,6 +1864,7 @@ pub(crate) fn verifier_presets_at(
 /// What the public block verifiers check a top against, every field a constant
 /// of the code ([`verifier_presets`]): the block format, the base's and the
 /// tree's proof options under its WHIR format, and the leaves' share form.
+#[cfg(test)]
 pub(crate) struct VerifierPresets {
     pub(crate) format: BlockFormat,
     #[cfg(test)]
@@ -1875,6 +1878,7 @@ pub(crate) struct VerifierPresets {
 /// The presets for a verifier that checks under `format`: the options under
 /// `format.zf` (never the process's format) and the share form `p · (1/q)`
 /// (never `LFM_WHIR_SHARE_INVERSE`).
+#[cfg(test)]
 pub(crate) fn verifier_presets(format: BlockFormat) -> VerifierPresets {
     VerifierPresets {
         #[cfg(test)]

@@ -4452,7 +4452,8 @@ fn prover_prepared<H: multilinear::whir_hash::WhirHash>(
 }
 
 /// Proves a block in one proof.
-pub fn prove_block_whir(
+#[cfg(test)]
+pub(crate) fn prove_block_whir(
     elf_bytes: &[u8],
     private_inputs: &[u8],
     proof_options: &ProofOptions,
@@ -4705,6 +4706,7 @@ pub(crate) enum StackTamper {
     ColumnsOf { table: usize, from: usize },
 }
 
+#[cfg(test)]
 pub(crate) fn prove_block_whir_with(
     elf_bytes: &[u8],
     private_inputs: &[u8],
@@ -4743,7 +4745,8 @@ fn todays(
 /// [`prove_block_whir`] under a format that argues local lookups per group
 /// ([`BlockFormat::local_lookups`]): the proof carries every group's local
 /// argue. Refuses any other format.
-pub fn prove_block_whir_local(
+#[cfg(all(test, feature = "test-security"))]
+pub(crate) fn prove_block_whir_local(
     elf_bytes: &[u8],
     private_inputs: &[u8],
     proof_options: &ProofOptions,
@@ -4761,6 +4764,7 @@ pub fn prove_block_whir_local(
 }
 
 /// [`prove_block_whir_local`] with a test's deviations.
+#[cfg(test)]
 pub(crate) fn prove_block_whir_local_with(
     elf_bytes: &[u8],
     private_inputs: &[u8],
@@ -4818,7 +4822,7 @@ pub fn prove_block_whir_local_observed_groups(
 /// `on_statement` as always, equals it in every field and its roots are
 /// equal. The proof is the same.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_block_whir_local_observed_early(
+pub(crate) fn prove_block_whir_local_observed_early(
     elf_bytes: &[u8],
     private_inputs: &[u8],
     proof_options: &ProofOptions,
@@ -4859,29 +4863,10 @@ pub type PreparedRoots = (usize, Vec<multilinear::whir_commit::Commitment>);
 /// recursion's leaves over finished groups can start before phase B ends.
 pub type GroupObserver<'a> = &'a (dyn Fn(multilinear_block::GroupOpened<'_, F, E>) + Sync);
 
-/// [`prove_block_whir`], calling `on_statement` as soon as the statement is
-/// final, so a caller can derive the recursion's programs while phase B runs.
-pub fn prove_block_whir_observed(
-    elf_bytes: &[u8],
-    private_inputs: &[u8],
-    proof_options: &ProofOptions,
-    format: &BlockFormat,
-    options: &BlockOptions,
-    on_statement: StatementObserver<'_>,
-) -> Result<(BlockWhirProof, BlockStamps), Error> {
-    prove_block_whir_observed_groups(
-        elf_bytes,
-        private_inputs,
-        proof_options,
-        format,
-        options,
-        on_statement,
-        &|_| {},
-    )
-}
-
-/// [`prove_block_whir_observed`], also calling `on_group` as each group's
-/// opening ends ([`GroupObserver`]). The observers read; the proof is the same.
+/// Proves a block in one proof, calling `on_statement` as soon as the
+/// statement is final, so a caller can derive the recursion's programs while
+/// phase B runs, and `on_group` as each group's opening ends
+/// ([`GroupObserver`]). The observers read; the proof is the same.
 pub fn prove_block_whir_observed_groups(
     elf_bytes: &[u8],
     private_inputs: &[u8],
@@ -4907,7 +4892,7 @@ pub fn prove_block_whir_observed_groups(
 /// statement handed to it as [`prove_block_whir_local_observed_early`] hands
 /// it. The proof is the same.
 #[allow(clippy::too_many_arguments)]
-pub fn prove_block_whir_observed_early(
+pub(crate) fn prove_block_whir_observed_early(
     elf_bytes: &[u8],
     private_inputs: &[u8],
     proof_options: &ProofOptions,
@@ -4976,7 +4961,8 @@ pub(crate) fn trace_block_host_only(
     }
 }
 
-/// [`prove_block_whir_observed`] with a test's deviations.
+/// [`prove_block_whir_observed_groups`] with a test's deviations and no group
+/// observer.
 #[cfg(test)]
 pub(crate) fn prove_block_whir_observed_with(
     elf_bytes: &[u8],

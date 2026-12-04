@@ -89,7 +89,7 @@ pub struct BlockStatement<'a> {
 }
 
 /// A [`BlockStatement`] owned: what a statement observer keeps
-/// ([`prove_block_whir_observed`]).
+/// ([`super::prove_block_whir_observed_groups`]).
 #[derive(Clone, Debug, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct OwnedBlockStatement {
     pub table_num_vars: Vec<u8>,

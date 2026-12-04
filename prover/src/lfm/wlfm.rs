@@ -3918,12 +3918,14 @@ pub fn absorb_wlfm_statement_for(
 
 /// ★ Proves a filled program against its build. The traces must have been
 /// filled for the build's hasher.
+#[cfg(test)]
 pub(crate) fn prove_wlfm_filled(build: &WlfmBuild, filled: LfmFilled) -> Result<WlfmProof, String> {
     prove_wlfm_traces(build, filled, true)
 }
 
 /// [`prove_wlfm_filled`] with the prover's prefix check `check_prefix`ed or not:
 /// only a test turns it off, to show the VERIFIER refuses a forged program.
+#[cfg(test)]
 pub(crate) fn prove_wlfm_traces(
     build: &WlfmBuild,
     filled: LfmFilled,
@@ -4581,7 +4583,8 @@ pub(crate) fn execute_and_fill_unmerged(
 }
 
 /// ★ Executes `program` over `arenas`, fills its traces and proves them.
-pub fn prove_wlfm(
+#[cfg(test)]
+pub(crate) fn prove_wlfm(
     program: &LfmProgram,
     build: &WlfmBuild,
     arenas: &[Vec<LfmWord>],
@@ -4591,7 +4594,8 @@ pub fn prove_wlfm(
 }
 
 /// [`prove_wlfm`] held and streamed as `proving` says.
-pub fn prove_wlfm_as(
+#[cfg(test)]
+pub(crate) fn prove_wlfm_as(
     program: &LfmProgram,
     build: &WlfmBuild,
     arenas: &[Vec<LfmWord>],
@@ -4694,7 +4698,7 @@ fn verifier_frame_as(
 /// `(z, α)`; the `LfmPublic` balance the tables must reach, from the claimed
 /// words; then `block_verify_with` with every statement at its AIR's
 /// preprocessed count and the prepared checks built from the artifacts.
-pub fn verify_wlfm(
+pub(crate) fn verify_wlfm(
     artifacts: &WlfmArtifacts,
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],

@@ -261,7 +261,7 @@ impl BlockLevelsFile {
     /// Proof only: no chain configuration policy is applied. For the ethrex
     /// guest, [`Self::verify_range_compression_ethrex`] checks the chain
     /// configuration before the proof.
-    pub fn verify_range_compression(
+    pub(crate) fn verify_range_compression(
         &self,
         elf: &[u8],
         compression: ProofCompression,
@@ -329,7 +329,7 @@ impl BlockLevelsFile {
     /// Proof only: no chain configuration policy is applied. For the ethrex
     /// guest, [`Self::verify_compression_ethrex`] checks the chain
     /// configuration before the proof.
-    pub fn verify_compression(
+    pub(crate) fn verify_compression(
         &self,
         elf: &[u8],
         compression: ProofCompression,
@@ -382,7 +382,7 @@ impl BlockLevelsFile {
     /// Proof only: it does not check the chain configuration the block was
     /// executed under. A consumer of an ethrex block calls
     /// [`Self::verify_ethrex`].
-    pub fn verify(&self, elf: &[u8]) -> Result<(), String> {
+    pub(crate) fn verify(&self, elf: &[u8]) -> Result<(), String> {
         verify_blake3_block_levels_file(elf, self.statement.view(), &self.last_level)
     }
 

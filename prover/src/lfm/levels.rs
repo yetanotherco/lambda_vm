@@ -44,13 +44,12 @@ use super::compiler::LfmProgram;
 use super::last_level::{LastLevel, ProofCompression};
 use super::merkle_cap::CapMux;
 use super::verify_stamps::{self, Lap};
-use super::whir_block::{WhirBlockPlan, block_leaf_arena, top_claims};
+use super::whir_block::{WhirBlockPlan, top_claims};
 use super::wlfm::{
     StackPlace, WlfmArtifacts, WlfmBuild, WlfmLevers, WlfmPrebuild, WlfmPrep, WlfmProof,
-    WlfmProving, WlfmRate, prepare_wlfm_rounds, prove_wlfm_traces_as, verify_wlfm,
+    WlfmProving, WlfmRate, prepare_wlfm_rounds, verify_wlfm,
 };
 use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
-use crate::block_whir::BlockWhirProof;
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
 use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
@@ -60,6 +59,11 @@ use std::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
+};
+#[cfg(test)]
+use {
+    super::whir_block::block_leaf_arena, super::wlfm::prove_wlfm_traces_as,
+    crate::block_whir::BlockWhirProof,
 };
 
 /// The rate every level proves at: the base's, blowup 2.
@@ -2876,7 +2880,8 @@ pub struct LevelSecs {
 /// ★ Proves every level over `base`: level 1 over the base proof's witness,
 /// each next level over the previous level's proof. Returns every level's
 /// proof, the last first-class (the one a verifier checks).
-pub fn prove_levels<L: crate::block_whir::LocalPart>(
+#[cfg(test)]
+pub(crate) fn prove_levels<L: crate::block_whir::LocalPart>(
     plan: &WhirBlockPlan,
     levels: &[Level],
     base: &BlockWhirProof<L>,
@@ -2921,7 +2926,7 @@ pub fn prove_levels<L: crate::block_whir::LocalPart>(
 /// executed under. A consumer of an ethrex block calls
 /// [`verify_block_levels_file_with_chain_config`] (a replica file) or
 /// [`super::levels_file::BlockLevelsFile::verify_ethrex`] (the CLI's file).
-pub fn verify_block_levels(
+pub(crate) fn verify_block_levels(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
     last: &WlfmProof,
@@ -2984,6 +2989,7 @@ pub const DEFAULT_BLOCK_LAST: LastLevel = LastLevel::pinned();
 
 /// The default block's last-level format, with only the measurement
 /// knobs allowed to vary. The legacy knobs are still checked separately.
+#[cfg(test)]
 fn block_last_level_format() -> Result<LastLevel, String> {
     let selected = super::last_level::last_level()?;
     let last = LastLevel {
@@ -3071,7 +3077,7 @@ pub fn check_default_block_words() -> Result<(), String> {
 /// Proof only: it does not check the chain configuration an ethrex block was
 /// executed under. A consumer of an ethrex block calls
 /// [`super::levels_file::BlockLevelsFile::verify_ethrex`].
-pub fn verify_blake3_block_levels_file(
+pub(crate) fn verify_blake3_block_levels_file(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
     file: &[u8],
@@ -3087,7 +3093,7 @@ pub fn verify_blake3_block_levels_file(
 ///
 /// Proof only, like [`verify_blake3_block_levels_file`]: it does not check
 /// the chain configuration.
-pub fn verify_blake3_block_levels_file_as(
+pub(crate) fn verify_blake3_block_levels_file_as(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
     file: &[u8],
@@ -3148,7 +3154,7 @@ pub fn check_published_last_level_words() -> Result<(), String> {
 /// Proof only: no chain configuration policy is applied. For the ethrex
 /// guest, [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`]
 /// checks the chain configuration before the proof.
-pub fn verify_blake3_block_compression(
+pub(crate) fn verify_blake3_block_compression(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
     file: &[u8],
@@ -3243,8 +3249,9 @@ pub fn block_last_level_file(run: &LevelsRun, binding: Level1Binding) -> Result<
 /// executed under. A consumer of an ethrex block runs
 /// [`EthrexOutput::check_chain_config`] on the statement's decoded output
 /// first, as [`verify_block_levels_file_with_chain_config`] does.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn verify_block_levels_at(
+pub(crate) fn verify_block_levels_at(
     elf: &[u8],
     statement: crate::block_whir::BlockStatement<'_>,
     stop: LevelStop,
@@ -4486,14 +4493,16 @@ pub(crate) const DEFAULT_BLOCK_CHILD_ENV: &str = "DEFAULT_BLOCK_CHILD";
 
 /// Prove a block in the CLI's BLAKE3 format, with level 1's execution and
 /// preparation beside phase B and both levels on the default chain.
-pub fn prove_blake3_block_levels(elf: &[u8], input: &[u8]) -> Result<LevelsRun, String> {
+#[cfg(test)]
+pub(crate) fn prove_blake3_block_levels(elf: &[u8], input: &[u8]) -> Result<LevelsRun, String> {
     prove_blake3_block_levels_as(elf, input, DEFAULT_BLOCK_BINDING)
 }
 
 /// [`prove_blake3_block_levels`] with level 1 bound per `binding`
 /// ([`prove_block_levels_bound`]): the default block's format, levers and
 /// refusals, and the binding the caller names.
-pub fn prove_blake3_block_levels_as(
+#[cfg(test)]
+pub(crate) fn prove_blake3_block_levels_as(
     elf: &[u8],
     input: &[u8],
     binding: Level1Binding,
@@ -4648,7 +4657,7 @@ fn hand_on_lean<H: super::hash::LfmHasher + Sync>(
 ///
 /// [`StreamedExecution::new_pieced`]: super::executor::StreamedExecution::new_pieced
 #[allow(clippy::too_many_arguments)]
-pub fn prove_block_levels(
+pub(crate) fn prove_block_levels(
     elf: &[u8],
     input: &[u8],
     base_options: &crate::ProofOptions,
@@ -4683,7 +4692,7 @@ pub fn prove_block_levels(
 /// checked against the one level 2 published before the run is returned
 /// ([`level1_points_checked`]).
 #[allow(clippy::too_many_arguments)]
-pub fn prove_block_levels_bound(
+pub(crate) fn prove_block_levels_bound(
     elf: &[u8],
     input: &[u8],
     base_options: &crate::ProofOptions,

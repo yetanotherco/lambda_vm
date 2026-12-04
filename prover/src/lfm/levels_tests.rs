@@ -4622,8 +4622,8 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
     for public in ["verify_block_levels", "verify_block_levels_at"] {
         let b = body(public);
         assert!(
-            src.contains(&format!("\npub fn {public}(")),
-            "{public} is public"
+            src.contains(&format!("\npub(crate) fn {public}(")),
+            "{public} is crate-private"
         );
         assert!(
             b.contains("verify_block_levels_pinned("),

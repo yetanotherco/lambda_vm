@@ -1366,7 +1366,7 @@ fn prove_range_wrap(
 /// Proof only: no chain configuration policy is applied. For the ethrex
 /// guest, [`super::levels_file::BlockLevelsFile::verify_range_compression_ethrex`]
 /// checks the chain configuration before the proof.
-pub fn verify_range_compression(
+pub(crate) fn verify_range_compression(
     elf: &[u8],
     statement: BlockStatement<'_>,
     file: &[u8],
@@ -2310,7 +2310,7 @@ pub fn verify_cluster_block_levels_file_with_chain_config(
 /// Verify a range file for any guest at the pinned BLAKE3 format: the
 /// proof alone, with no reading of the public output. A consumer of an
 /// ethrex block calls [`verify_cluster_block_levels_file`] instead.
-pub fn verify_cluster_vm_file(
+pub(crate) fn verify_cluster_vm_file(
     elf: &[u8],
     statement: BlockStatement<'_>,
     file: &[u8],
@@ -2333,7 +2333,7 @@ pub fn verify_cluster_vm_file(
 /// Proof only: it does not check the chain configuration an ethrex block was
 /// executed under. A consumer of an ethrex block calls
 /// [`verify_cluster_block_levels_file`].
-pub fn verify_cluster_block_levels_file_at(
+pub(crate) fn verify_cluster_block_levels_file_at(
     elf: &[u8],
     statement: BlockStatement<'_>,
     stop: LevelStop,
@@ -2699,7 +2699,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
 /// Range checks derive on the host, as the public verifier does; with
 /// [`CHECK_ON_CARD`] a derivation on the card runs first, which can refuse a
 /// file but never accept one by itself.
-pub fn check_shipment(
+pub(crate) fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
 ) -> Result<VerifiedClusterFile, String> {
     shipment.release_join_level();
@@ -2854,6 +2854,7 @@ fn verify_shipment(
     )?)
 }
 
+#[cfg(all(test, feature = "test-security"))]
 fn check_before_return(shipment: UncheckedClusterFile<'_>) -> Result<VerifiedClusterFile, String> {
     let clock = shipment.stage_clock();
     clock.mark("file-check-start");
@@ -2865,7 +2866,8 @@ fn check_before_return(shipment: UncheckedClusterFile<'_>) -> Result<VerifiedClu
 
 /// Prove one level-1 program per active range machine and verify the exact
 /// file returned by this entry point.
-pub fn prove_cluster_block_levels(
+#[cfg(all(test, feature = "test-security"))]
+pub(crate) fn prove_cluster_block_levels(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
@@ -2877,7 +2879,7 @@ pub fn prove_cluster_block_levels(
 }
 
 /// Assemble a range-owned shipment for publication followed by a check.
-pub fn prove_cluster_block_levels_unchecked<'elf>(
+pub(crate) fn prove_cluster_block_levels_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
@@ -2887,7 +2889,7 @@ pub fn prove_cluster_block_levels_unchecked<'elf>(
 }
 
 /// Assemble a range shipment under the selected published compression profile.
-pub fn prove_cluster_block_compression_unchecked<'elf>(
+pub(crate) fn prove_cluster_block_compression_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
@@ -3007,7 +3009,7 @@ fn compressed_join_shipment<'elf>(
 
 /// Assemble a one-leaf shipment with TCP replica proving or, with no topology,
 /// a fresh local run using the same fallback placement.
-pub fn prove_replica_levels_unchecked<'elf>(
+pub(crate) fn prove_replica_levels_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
@@ -3048,7 +3050,8 @@ pub fn prove_replica_levels_unchecked<'elf>(
 /// One-process reference for a range list. Its map is formed by numbering
 /// the same range owners in first-group order. Use the same fixed trace seed
 /// and deterministic grinding on both runs to compare file bytes.
-pub fn prove_range_levels_reference(
+#[cfg(all(test, feature = "test-security"))]
+pub(crate) fn prove_range_levels_reference(
     elf: &[u8],
     input: &[u8],
     options: &BlockOptions,
@@ -3121,7 +3124,7 @@ fn prove_one_range<'elf>(
 
 /// [`prove_range_levels_reference`] without its check, for a caller that
 /// checks the shipment itself with [`check_shipment`].
-pub fn prove_range_levels_reference_unchecked<'elf>(
+pub(crate) fn prove_range_levels_reference_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
@@ -3131,7 +3134,7 @@ pub fn prove_range_levels_reference_unchecked<'elf>(
 }
 
 /// Build the selected tight format with all range workers in one process.
-pub fn prove_range_compression_reference_unchecked<'elf>(
+pub(crate) fn prove_range_compression_reference_unchecked<'elf>(
     elf: &'elf [u8],
     input: &[u8],
     options: &BlockOptions,
