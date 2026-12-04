@@ -52,21 +52,18 @@ cli estimate before.elf --input block.bin
 cli estimate before.elf --input block.bin --compare after.elf --input2 block.bin
 ```
 
-The score is estimated proving seconds on the reference RTX 5090 and Ryzen 9
-9950X. Lower is better. In comparison mode, a total of `0.90x` means the
-second run is estimated to cost 10% less. The per-part ratios show where the
-work changed. The estimate adds five contributions along the proving
-critical path. Execution uses guest cycles and grouped host syscall work.
-Build uses rows written and field operand words. Phase A uses padded main
-cells. Phase B uses padded lookup slots. The fit assigns a zero coefficient
-to its separate opened-column term. The levels use a fixed term and the base
-opening width as a proxy for the first level's size. The streaming timers
-overlap. Build represents the interval from execution end to build end, and
-phase A represents the interval from build end to Bind.
+The estimator reports dimensionless cost points, scaled so mainnet block
+25475471 scores 1,000 points with the benchmark guest and input. Use point
+differences and ratios to compare two executions or two versions of a guest.
+Lower scores indicate cheaper executions to prove. In comparison mode, a
+total B/A ratio of `0.900x` means the model scores the second run 10% cheaper.
+The phase and syscall comparisons show where the cost changed. Wall-clock
+predictions on any machine are outside the scope of the score.
 
-Across 15 recorded production blocks, including three precompile-heavy
-blocks, the leave-one-out mean absolute error was 2.43%, the maximum was
-7.15%, and the Spearman rank correlation was 0.993.
+The score adds five phase contributions. Execute uses guest cycles and
+grouped host syscall work. Build uses rows written and field operand words.
+Phase A uses padded main cells. Phase B uses padded lookup slots. Levels use
+a fixed term and the base opening width as a proxy for the first level's size.
 
 Precompile contributions are shown by guest syscall. Higher-level
 operations such as BN254 pairing and KZG evaluation use these field and
@@ -88,7 +85,7 @@ and grouping. They price an extra operation's trace rows in plain RISC-V
 CPU rows. The precompile contributions and total additionally account for
 the operation's host work. The estimator counts the actual ECRECOVER helper
 rows for each execution. The score can move in steps at padding or grouping
-boundaries, and GPU overlap can differ between runs.
+boundaries.
 
 ### Prove
 

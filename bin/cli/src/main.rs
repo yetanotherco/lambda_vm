@@ -245,7 +245,10 @@ mod estimate;
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Estimate proving cost from a guest run
+    /// Compare guest executions using proving cost points
+    ///
+    /// Lower scores indicate cheaper executions to prove. Use point
+    /// differences and ratios to compare inputs or versions of a guest.
     Estimate {
         /// ELF to run
         #[arg(value_hint = ValueHint::FilePath)]
@@ -253,7 +256,7 @@ enum Commands {
         /// Private input for ELF
         #[arg(long, value_hint = ValueHint::FilePath)]
         input: Option<PathBuf>,
-        /// Second ELF to run for comparison
+        /// Compare against this ELF and report point differences and B/A ratios
         #[arg(long, value_hint = ValueHint::FilePath)]
         compare: Option<PathBuf>,
         /// Private input for the second ELF
