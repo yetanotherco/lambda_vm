@@ -47,6 +47,9 @@ blake3 = { version = "1.8.5", default-features = false, features = [
 
 [features]
 default = ["asm", "std"]
+# Performance diagnostics: reads LAMBDA_VM_NO_GPU_GRIND. Never in a shipped
+# binary (`make check-production-binaries`).
+diagnostics = []
 asm = ["sha3/asm"]
 std = ["math/std", "sha3/std", "serde?/std"]
 serde = ["dep:serde"]

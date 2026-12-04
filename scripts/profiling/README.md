@@ -103,17 +103,48 @@ Environment variables the tooling understands:
 Useful prover knobs for A/B experiments: `LAMBDA_VM_GPU_LDE_THRESHOLD`,
 `LAMBDA_VM_GPU_BARY_THRESHOLD`, `LAMBDA_VM_VRAM_BUDGET_MB`, `TABLE_PARALLELISM`.
 
-The forced host paths and cross-checks (`LAMBDA_VM_NO_GPU_*`,
-`LAMBDA_VM_DISABLE_GPU_COMPOSITION`, `LAMBDA_VM_DISABLE_DEVICE_ONLY`,
-`LAMBDA_VM_TOP_PATHS_HOST`, `LAMBDA_VM_*_XCHECK`) are read only by a build with
-the `test-faults` feature; a release build ignores them.
+Residency knob: `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>`, the minimum LDE
+size for the device-only envelope (default 2^19), independent of
+`LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without
+giving up GPU commits.
 
-Residency and diagnostic knobs:
+### Diagnostics build
+
+The words below force a host path, cross-check the card against the host, or
+perturb a run to measure something. A release build never reads them. Build with
+the `diagnostics` feature to use them, for example
+`cargo build --release -p cli --features cuda,diagnostics` (`test-faults`
+implies it). `make check-production-binaries` refuses a shipped binary with it.
+Each word is on when set to anything but empty or `0`, unless it takes a value.
 
 | var | effect |
 |---|---|
-| `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>` | minimum LDE size for the device-only envelope (default 2^19), independent of `LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without giving up GPU commits |
-| `LAMBDA_VM_GPU_XCHECK=1` (`test-faults` build) | after each table, re-run the verifier's composition consistency check in-process; on a mismatch, recompute each device stage on host, report which one diverged, and abort. For localizing silent device-side corruption |
+| `LAMBDA_VM_NO_GPU_SUMCHECK` | sumcheck rounds on the host |
+| `LAMBDA_VM_NO_GPU_WHIR_FOLD` | WHIR folds on the host |
+| `LAMBDA_VM_NO_GPU_MLE_EVAL` | multilinear evaluations on the host |
+| `LAMBDA_VM_NO_GPU_GKR` | GKR trees on the host |
+| `LAMBDA_VM_NO_GPU_COLUMNS` | no column store on the card |
+| `LAMBDA_VM_NO_GPU_FACTORS` | a table's factors built on the host instead of on the card from its base columns |
+| `LAMBDA_VM_NO_GPU_WHIR_COMMIT` | WHIR commit trees on the host |
+| `LAMBDA_VM_NO_GPU_OPEN` | openings of host-built factors on the host |
+| `LAMBDA_VM_NO_GPU_LOGUP` | the LogUp auxiliary build on the CPU |
+| `LAMBDA_VM_NO_GPU_GRIND` | the proof-of-work nonce search on the CPU (times the grind on its own) |
+| `LAMBDA_VM_DISABLE_GPU_COMPOSITION` | the composition accumulated on the CPU |
+| `LAMBDA_VM_DISABLE_DEVICE_ONLY` | the round-1 LDE brought back to the host |
+| `LAMBDA_VM_TOP_PATHS_HOST` | kept-top paths of codewords on the card re-hashed on the host (the fallback; the block prints a WARN line with its seconds) |
+| `LAMBDA_VM_GPU_XCHECK` | after each table, re-run the composition consistency check; on a mismatch recompute each device stage on the host, name the one that diverged, and abort |
+| `LAMBDA_VM_ARGUE_XCHECK` | every value the card computes for the argue recomputed on the host and compared |
+| `LAMBDA_VM_ARGUE_FUSED_XCHECK` | the fused argue rounds checked against the unfused ones |
+| `LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK` | each Gruen GKR round checked against the plain program |
+| `LAMBDA_VM_EXEC_PAD_PROBE=<executor bytes>,<walker bytes>[,w\|r]` | the executor and each walker write (or read, `r`) that many dead bytes a cycle, to price a byte a cycle on each thread; the tables are the same |
+| `W3_PROBE_FIRST_GROUPS=g,g,…` | phase B takes these groups first; every order proves the same bytes |
+
+### Reports (`LAMBDA_VM_TRACE`)
+
+Any build prints these when `LAMBDA_VM_TRACE=<comma list>` names them; none
+moves a proof byte: `argue-rounds`, `card`, `head`, `memlog`, `open` (synchronizes
+the card), `placement`, `prefix-check`, `schedstat`, `split`, `uploads`, `walk`.
+The list with one line each is in `crypto/math/src/trace.rs`.
 
 ## Proof profiles
 

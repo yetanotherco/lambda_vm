@@ -363,8 +363,8 @@ where
     if trace_len < GPU_LOGUP_MIN_ROWS || main_cols.is_empty() || interactions.is_empty() {
         return None;
     }
-    // Test and diagnosis builds only: force the CPU aux build.
-    if multilinear::fault_word("LAMBDA_VM_NO_GPU_LOGUP") {
+    // A `diagnostics` build only: force the CPU aux build.
+    if multilinear::diagnostic_word("LAMBDA_VM_NO_GPU_LOGUP") {
         return None;
     }
 
@@ -435,7 +435,7 @@ where
     if trace_len < GPU_LOGUP_MIN_ROWS || num_cols == 0 || interactions.is_empty() {
         return None;
     }
-    if multilinear::fault_word("LAMBDA_VM_NO_GPU_LOGUP") {
+    if multilinear::diagnostic_word("LAMBDA_VM_NO_GPU_LOGUP") {
         return None;
     }
     let desc = build_fingerprint_descriptor(interactions);

@@ -430,7 +430,7 @@ pub fn force_argue_fused(on: Option<bool>) {
 /// (`LAMBDA_VM_ARGUE_FUSED_XCHECK=1`; default off). Read once.
 pub fn argue_fused_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let default = || *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_ARGUE_FUSED_XCHECK"));
+    let default = || *ON.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_ARGUE_FUSED_XCHECK"));
     test_setting!(forced(&FUSED_XCHECK_FORCED, default), default())
 }
 

@@ -8,7 +8,7 @@
 //!
 //! The kill switches (`LAMBDA_VM_NO_GPU_SUMCHECK`, `_WHIR_FOLD`, `_MLE_EVAL`,
 //! `_GKR`, `_COLUMNS`, `_FACTORS`, `_WHIR_COMMIT`, `_OPEN`) exist only in a
-//! `test-faults` build ([`crate::fault_word`]). Each is read once per process.
+//! `diagnostics` build ([`crate::diagnostic_word`]). Each is read once per process.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -2563,7 +2563,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
         return None;
     }
     let lowered = lower(program)?;
@@ -2591,7 +2591,7 @@ where
     // device round that differs otherwise surfaces as a proof that does not
     // verify, minutes and 55 tables later.
     static XCHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let xcheck = *XCHECK.get_or_init(|| crate::fault_word("LAMBDA_VM_GPU_XCHECK"));
+    let xcheck = *XCHECK.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_GPU_XCHECK"));
     let reference = |session: &math_cuda::sumcheck::SumcheckSession| {
         // A session over factors that were already there has no layout to read
         // back, so there is nothing to rebuild the host round from.
@@ -2891,7 +2891,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
         return None;
     }
     // A big batch's program on demand holds few enough values that its slot
@@ -3141,7 +3141,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_SUMCHECK")) {
         return None;
     }
     let lowered = lower(program)?;
@@ -3297,7 +3297,7 @@ where
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
-        || *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_WHIR_FOLD"))
+        || *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_WHIR_FOLD"))
     {
         return None;
     }
@@ -3486,7 +3486,7 @@ pub fn argue_xcheck() -> bool {
         2 => false,
         _ => {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_ARGUE_XCHECK"))
+            *ON.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_ARGUE_XCHECK"))
         }
     }
 }
@@ -3890,7 +3890,7 @@ pub fn force_column_value_fault(on: bool) {
 pub(crate) fn evaluates_on_device(len: usize) -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     len >= EVALUATE_THRESHOLD
-        && !*DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_MLE_EVAL"))
+        && !*DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_MLE_EVAL"))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -3955,7 +3955,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
         return None;
     }
 
@@ -4028,7 +4028,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
         return None;
     }
     // The point's `eq` table in two halves, a few KiB each: each column is then
@@ -4102,7 +4102,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_MLE_EVAL")) {
         return None;
     }
 
@@ -4289,7 +4289,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_GKR")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_GKR")) {
         return None;
     }
     // SAFETY: `E == Ext3`, three transparent `u64` limbs per element.
@@ -5842,7 +5842,7 @@ where
 /// (read once a process).
 pub fn columns_disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_COLUMNS"))
+    *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_COLUMNS"))
 }
 
 #[cfg(feature = "cuda")]
@@ -6368,7 +6368,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_COLUMNS")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_COLUMNS")) {
         return None;
     }
     // SAFETY: `F == GoldilocksField`, a transparent wrapper over `u64`.
@@ -6716,7 +6716,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_FACTORS")) {
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_FACTORS")) {
         return None;
     }
     // Three u64 per committed factor — where its column starts in the
@@ -7805,7 +7805,7 @@ pub fn force_shared_open_declined(on: bool) {
 fn whir_commit_declined() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
-        || *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_WHIR_COMMIT"))
+        || *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_WHIR_COMMIT"))
 }
 
 #[cfg(feature = "cuda")]
@@ -7857,7 +7857,7 @@ where
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
-        || *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_OPEN"))
+        || *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_OPEN"))
         || test_setting!(DEVICE_OPEN_DECLINED.load(Ordering::Relaxed), false)
     {
         return None;
@@ -8748,7 +8748,7 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *DISABLED.get_or_init(|| crate::fault_word("LAMBDA_VM_NO_GPU_OPEN"))
+    if *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_OPEN"))
         || test_setting!(SHARED_OPEN_DECLINED.load(Ordering::Relaxed), false)
     {
         return None;

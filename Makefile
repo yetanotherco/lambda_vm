@@ -1124,8 +1124,8 @@ flamegraph-prover:
 check-production-binaries:
 	@set -eu; \
 	features=$$(cargo tree --locked -p cli -p lambda-vm-prover --edges normal,build --format '{p} {f}'); \
-	if printf '%s\n' "$$features" | grep -Eq '(^|[ ,])test-(cuda-)?faults(,|$$)'; then \
-	    echo "a shipped binary enables test fault hooks" >&2; exit 1; \
+	if printf '%s\n' "$$features" | grep -Eq '(^|[ ,])(test-(cuda-)?faults|diagnostics)(,|$$)'; then \
+	    echo "a shipped binary enables test fault hooks or diagnostics" >&2; exit 1; \
 	fi
 	cargo build --locked --release -p cli --bin cli
 

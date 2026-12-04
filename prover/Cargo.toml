@@ -18,6 +18,7 @@ parallel = [
     "dep:tikv-jemalloc-sys",
 ]
 cuda = ["stark/cuda", "multilinear/cuda"]
+diagnostics = ["stark/diagnostics", "multilinear/diagnostics"]
 test-faults = ["stark/test-faults", "multilinear/test-faults"]
 test-cuda-faults = ["cuda", "test-faults", "multilinear/test-cuda-faults", "stark/test-cuda-faults"]
 debug-checks = ["stark/debug-checks"]

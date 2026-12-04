@@ -21,19 +21,28 @@ macro_rules! test_setting {
     }};
 }
 
-/// A forced host path or a cross-check (`LAMBDA_VM_NO_GPU_*`, `*_XCHECK`,
-/// `LAMBDA_VM_TOP_PATHS_HOST`, `LAMBDA_VM_DISABLE_*`): set to anything but empty
-/// or `0`. Read from the environment only in a `test-faults` build; a release
-/// build never reads one and always takes the card paths without cross-checks.
-#[cfg(any(test, feature = "test-faults"))]
-pub fn fault_word(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+/// A performance diagnostic: a forced host path or a cross-check
+/// (`LAMBDA_VM_NO_GPU_*`, `*_XCHECK`, `LAMBDA_VM_TOP_PATHS_HOST`,
+/// `LAMBDA_VM_DISABLE_*`), set to anything but empty or `0`. Read from the
+/// environment only in a build with the `diagnostics` feature (which
+/// `test-faults` turns on); a release build never reads one and always takes
+/// the card paths without cross-checks. The words are listed in
+/// `scripts/profiling/README.md`.
+pub fn diagnostic_word(name: &str) -> bool {
+    diagnostic_value(name).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
-/// Release build: no test or diagnosis word is read.
-#[cfg(not(any(test, feature = "test-faults")))]
-pub fn fault_word(_name: &str) -> bool {
-    false
+/// A diagnostic probe's value ([`diagnostic_word`]'s build rule): the
+/// environment's word in a `diagnostics` build, `None` otherwise.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn diagnostic_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Release build: no diagnostic word is read.
+#[cfg(not(any(test, feature = "diagnostics")))]
+pub fn diagnostic_value(_name: &str) -> Option<String> {
+    None
 }
 
 pub mod batch;

@@ -58,6 +58,7 @@ profile-markers = []                                                 # Emits inl
 debug-checks = []                                                    # Enables validate_trace + bus balance report in prover
 parallel = ["dep:rayon", "crypto/parallel"]
 cuda = ["dep:math-cuda", "crypto/cuda"]
+diagnostics = ["multilinear/diagnostics"]
 test-faults = ["multilinear/test-faults", "math-cuda?/test-faults"]
 test-cuda-faults = ["cuda", "test-faults"]
 # NVTX ranges for Nsight Systems: every instruments span (prover phases,

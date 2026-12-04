@@ -369,6 +369,17 @@ where
         (1..=64).contains(&grinding_factor),
         "grinding_factor must be in 1..=64, got {grinding_factor}"
     );
+    // `LAMBDA_VM_NO_GPU_GRIND` (a `diagnostics` build only) forces the CPU
+    // search: the way to time the grind on its own. Read once.
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        static GPU_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GPU_DISABLED.get_or_init(|| {
+            std::env::var_os("LAMBDA_VM_NO_GPU_GRIND").is_some_and(|v| !v.is_empty() && v != "0")
+        }) {
+            return generate_nonce::<D>(seed, grinding_factor);
+        }
+    }
     // The device search returns the smallest nonce in the range IT scanned,
     // which is not the same promise as the smallest that exists. Under the
     // deterministic knob the host search is the only one that makes the

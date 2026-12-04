@@ -50,7 +50,7 @@ use crate::tables::gpack::{self, TraceForm};
 use crate::tables::local_bytes::{self, LocalCounts};
 use crate::tables::trace_builder::{
     ChunkJob, CutPadding, FinishEarly, HostHoist, RowFamilies, StreamTable, Traces, WalkCuts,
-    WindowStamps, WindowedTraceBuilder, head_log, parallel,
+    WindowStamps, WindowedTraceBuilder, exec_pad_probe, head_log, pad_write, parallel,
 };
 use crate::test_utils::{E, F};
 use crate::zf_format::ZfFormat;
@@ -846,7 +846,7 @@ impl BlockOptions {
             && !multilinear::gpu::two_card_split_on()
             && !multilinear::gpu::two_card_levels_on()
             && !multilinear::gpu::two_card_openings()
-            && !multilinear::fault_word("LAMBDA_VM_NO_GPU_WHIR_COMMIT")
+            && !multilinear::diagnostic_word("LAMBDA_VM_NO_GPU_WHIR_COMMIT")
             && multilinear::gpu::card_memory(0).is_some()
     }
 
@@ -1867,7 +1867,6 @@ const RETIRED_WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_SHAPE_PROFILE", "the shape profile is gone"),
     ("LAMBDA_VM_BASE_PREP_ON_PROVER", "the epoch pipeline always prepares ahead of the prover thread"),
     ("LAMBDA_VM_TREE_PROGRAM_BUDGET_READING", "the program budget always reads live"),
-    ("LAMBDA_VM_EXEC_PAD_PROBE", "the pad probe is gone"),
     ("LAMBDA_VM_ARGUE_HOST_ROUND_TIMES", "use LAMBDA_VM_TRACE=argue-rounds"),
     ("LAMBDA_VM_BLOCK_HEAD_LOG", "use LAMBDA_VM_TRACE=head"),
     ("LAMBDA_VM_BLOCK_MEMLOG", "use LAMBDA_VM_TRACE=memlog"),
@@ -1879,7 +1878,6 @@ const RETIRED_WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_WHIR_OPEN_TRACE", "use LAMBDA_VM_TRACE=open"),
     ("LFM_CARD_TRACE", "use LAMBDA_VM_TRACE=card"),
     ("LFM_PROVE_SPLIT", "use LAMBDA_VM_TRACE=split"),
-    ("W3_PROBE_FIRST_GROUPS", "the phase B order probe is gone"),
 ];
 
 /// Values of live switches that are no longer settings, each with what the
@@ -2259,6 +2257,9 @@ pub struct ExecutorStamps {
     /// The executor thread's page faults and CPU seconds over its windows
     /// (`getrusage(RUSAGE_THREAD)`; Linux only).
     pub usage: Option<ThreadUsage>,
+    /// The pad probe's dead bytes a cycle and the seconds writing them
+    /// (`LAMBDA_VM_EXEC_PAD_PROBE`'s executor part; `None` when 0).
+    pub pad: Option<(usize, f64)>,
     /// The lean stream ([`EXEC_STREAM_ENV`]): the executor wrote no logs, its
     /// walkers re-ran its windows.
     pub lean: bool,
@@ -2380,6 +2381,12 @@ impl ExecutorStamps {
                     )
                 })
                 .unwrap_or_default()
+                + &self
+                    .pad
+                    .map(|(bytes, secs)| {
+                        format!(" · pad probe {bytes} bytes a cycle in {secs:.2}s")
+                    })
+                    .unwrap_or_default()
                 + "\n"),
         )
     }
@@ -5705,6 +5712,11 @@ fn prove_traces_with_cluster(
             Some(f) => f,
             None => &identity,
         };
+        if probe_first_groups()?.is_some() {
+            return Err(Error::Prover(
+                "W3_PROBE_FIRST_GROUPS orders a streamed prove's phase B only".into(),
+            ));
+        }
         stamps.phase_b_overlap = options.phase_b_overlap != multilinear_block::PhaseBOverlap::Off;
         stamps.phase_b_pinned = options.phase_b_overlap == multilinear_block::PhaseBOverlap::Pinned;
         let phase_b_sched = phase_b_sched_from_env();
@@ -9651,6 +9663,21 @@ fn prove_streamed_on_host<'a>(
                     pool_exec_logs() && kind == EngineKind::Fast && multilinear::pinned::ready()
                 };
                 own.lean = lean_stream;
+                // The pad probe's executor part: dead bytes a cycle into a
+                // buffer reused window after window (0: none).
+                let pad = exec_pad_probe().map_err(Error::Prover)?;
+                let pad_bytes = pad.executor;
+                if pad.executor > 0 || pad.walker > 0 {
+                    eprintln!(
+                        "★ BLOCK PAD PROBE: executor {} · each walker {} dead bytes a cycle, the walkers' {} \
+                         (LAMBDA_VM_EXEC_PAD_PROBE)",
+                        pad.executor,
+                        pad.walker,
+                        if pad.walker_reads { "read" } else { "written" }
+                    );
+                }
+                let mut pad_buf: Vec<u8> = Vec::new();
+                let mut pad_secs = 0.0;
                 let usage_before = ThreadUsage::now();
                 if let Some(range) = range {
                     range.clock.mark("execute-start");
@@ -9724,6 +9751,11 @@ fn prove_streamed_on_host<'a>(
                         Some(h) if h.lean => h.cycles,
                         _ => logs.len(),
                     };
+                    if pad_bytes > 0 {
+                        let t = Instant::now();
+                        pad_write(&mut pad_buf, 0, window_cycles, pad_bytes, cycles);
+                        pad_secs += t.elapsed().as_secs_f64();
+                    }
                     let first_cycle = cycles;
                     cycles += window_cycles as u64;
                     // Both modeled paths grow with the workload. If the
@@ -9834,6 +9866,7 @@ fn prove_streamed_on_host<'a>(
                 own.usage = usage_before
                     .zip(ThreadUsage::now())
                     .map(|(before, after)| after.since(before));
+                own.pad = (pad_bytes > 0).then_some((pad_bytes, pad_secs));
                 drop(executor);
                 if let Some(check) = shadow {
                     let counts = check.finish().map_err(Error::Execution)?;
@@ -11592,7 +11625,7 @@ fn prove_streamed_on_host<'a>(
         };
         // The group of the most tables first, under the knob, where phase B
         // rebuilds nothing (each rebuilt class goes in group order) and no
-        // test's order is set.
+        // test's order is set; a measurement's list below still wins.
         let many_first = phase_b_many_first(deviations.phase_b_many_first)?;
         let order = match group_of_most_tables(&laid.groups) {
             Some(g)
@@ -11621,6 +11654,19 @@ fn prove_streamed_on_host<'a>(
                 );
                 order
             }
+        };
+        // `W3_PROBE_FIRST_GROUPS`, a measurement's: these groups first.
+        let probe_first = probe_first_groups()?;
+        let order = match probe_first {
+            None => order,
+            Some(_) if classes.iter().any(Option::is_some) => {
+                return Err(Error::Prover(
+                    "W3_PROBE_FIRST_GROUPS: a group is rebuilt in phase B, whose classes go in \
+                     group order"
+                        .into(),
+                ));
+            }
+            Some(first) => put_first(&first, order).map_err(Error::Prover)?,
         };
         // Each class's regenerator deposits in its rank order, its groups'
         // order: an order that takes a class's groups otherwise could wait on a
@@ -12154,6 +12200,27 @@ fn group_of_most_tables(groups: &[Vec<u32>]) -> Option<usize> {
         .map(|(g, _)| g)
 }
 
+/// `W3_PROBE_FIRST_GROUPS=g,g,…`, a measurement probe read only in a
+/// `diagnostics` build ([`multilinear::diagnostic_value`]):
+/// phase B takes these groups first, in this order, then the others in its own.
+/// Every order proves the same bytes ([`multilinear_block::block_prove_in_order`]).
+/// A word that is not a list of group indices is an error.
+fn probe_first_groups() -> Result<Option<Vec<usize>>, Error> {
+    let Some(value) = multilinear::diagnostic_value("W3_PROBE_FIRST_GROUPS") else {
+        return Ok(None);
+    };
+    value
+        .split(',')
+        .map(|g| g.trim().parse::<usize>())
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+        .map_err(|_| {
+            Error::Prover(format!(
+                "W3_PROBE_FIRST_GROUPS={value}: group indices, comma-separated"
+            ))
+        })
+}
+
 /// `first`, then the rest of `order` in its order. Refuses a group `order`
 /// does not hold or one named twice, so the result is a permutation of `order`.
 fn put_first(first: &[usize], order: Vec<usize>) -> Result<Vec<usize>, String> {
@@ -12161,9 +12228,12 @@ fn put_first(first: &[usize], order: Vec<usize>) -> Result<Vec<usize>, String> {
     for &g in first {
         match taken.get_mut(g) {
             None => {
-                return Err(format!("no group {g} of {}", order.len()));
+                return Err(format!(
+                    "W3_PROBE_FIRST_GROUPS: no group {g} of {}",
+                    order.len()
+                ));
             }
-            Some(t) if *t => return Err(format!("group {g} named twice")),
+            Some(t) if *t => return Err(format!("W3_PROBE_FIRST_GROUPS: group {g} named twice")),
             Some(t) => *t = true,
         }
     }

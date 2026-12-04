@@ -221,19 +221,20 @@ fn the_report_says_what_the_executor_did_apart_from_waiting() {
              (134 windows, logs moved) · send-blocked 3.50s · own 2.55s"
         )
     );
-    // The thread's faults and seconds.
+    // The thread's faults and seconds, then the pad probe, after it.
     stamps.executor.usage = Some(ThreadUsage {
         minor_faults: 3400,
         major_faults: 0,
         system: 0.21,
         user: 3.1,
     });
+    stamps.executor.pad = Some((16, 0.42));
     assert_eq!(
         line(&stamps).as_deref(),
         Some(
             "BLOCK EXECUTOR: started at 0.02s · setup 0.01s · execute 2.50s · hand-off 0.04s \
              (134 windows, logs moved) · send-blocked 3.50s · own 2.55s · faults minor 3400 major 0 \
-             · system 0.21s · user 3.10s"
+             · system 0.21s · user 3.10s · pad probe 16 bytes a cycle in 0.42s"
         )
     );
     stamps.executor = ExecutorStamps::default();

@@ -31,5 +31,9 @@ math-cuda = { path = "../math-cuda", optional = true }
 parallel = ["dep:rayon", "math/parallel", "crypto/parallel"]
 # The device path: the grind through `crypto`, the kernels through `math-cuda`.
 cuda = ["crypto/cuda", "dep:math-cuda"]
-test-faults = ["math-cuda?/test-faults"]
+# Performance diagnostics: the forced host paths and cross-checks
+# (`diagnostic_word`, listed in scripts/profiling/README.md). Never in a
+# shipped binary (`make check-production-binaries`).
+diagnostics = ["crypto/diagnostics"]
+test-faults = ["math-cuda?/test-faults", "diagnostics"]
 test-cuda-faults = ["cuda", "test-faults"]

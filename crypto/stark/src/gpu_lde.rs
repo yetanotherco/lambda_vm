@@ -491,7 +491,7 @@ pub(crate) fn gpu_force_downgrade() -> bool {
 /// and stage) on any mismatch. Localizes silent device-side corruption.
 pub(crate) fn gpu_xcheck() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| multilinear::fault_word("LAMBDA_VM_GPU_XCHECK"))
+    *CACHED.get_or_init(|| multilinear::diagnostic_word("LAMBDA_VM_GPU_XCHECK"))
 }
 
 /// Serialize the SUBMISSION of the device R2 window (constraint eval +
@@ -660,19 +660,19 @@ pub fn gpu_device_only_calls() -> u64 {
     GPU_DEVICE_ONLY_CALLS.load(Ordering::Relaxed)
 }
 
-/// `LAMBDA_VM_DISABLE_GPU_COMPOSITION` (a `test-faults` build only): the GPU
+/// `LAMBDA_VM_DISABLE_GPU_COMPOSITION` (a `diagnostics` build only): the GPU
 /// composition path is declined and the CPU accumulates. Read once.
 pub(crate) fn gpu_composition_disabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| multilinear::fault_word("LAMBDA_VM_DISABLE_GPU_COMPOSITION"))
+    *ON.get_or_init(|| multilinear::diagnostic_word("LAMBDA_VM_DISABLE_GPU_COMPOSITION"))
 }
 
-/// `LAMBDA_VM_DISABLE_DEVICE_ONLY` (a `test-faults` build only): the Stage-3
+/// `LAMBDA_VM_DISABLE_DEVICE_ONLY` (a `diagnostics` build only): the Stage-3
 /// device-only path is declined and the round-1 LDE comes back to the host.
 /// Read once.
 pub(crate) fn device_only_disabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| multilinear::fault_word("LAMBDA_VM_DISABLE_DEVICE_ONLY"))
+    *ON.get_or_init(|| multilinear::diagnostic_word("LAMBDA_VM_DISABLE_DEVICE_ONLY"))
 }
 
 /// Stage-3 device-only gate: `true` when a table's round-1 LDE can be left

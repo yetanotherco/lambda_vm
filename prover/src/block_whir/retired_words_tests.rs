@@ -11,7 +11,7 @@ fn a_retired_switch_refuses_the_prove_naming_itself() {
         refuse_retired_words(|n| (n == "LAMBDA_VM_BLOCK_WALKERS").then(|| "4".to_string())).is_ok()
     );
     // Every retired word is read nowhere else: the table is the whole list.
-    assert_eq!(RETIRED_WORDS.len(), 98);
+    assert_eq!(RETIRED_WORDS.len(), 96);
     for &(word, _) in RETIRED_WORDS {
         for value in ["0", "1", "", " 0 "] {
             let Err(Error::Prover(why)) =

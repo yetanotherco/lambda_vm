@@ -64,7 +64,7 @@ pub fn argue_gkr_gruen() -> bool {
 /// and a difference fails the prove. The bound factors are compared too.
 pub fn argue_gkr_gruen_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let default = || *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK"));
+    let default = || *ON.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK"));
     test_setting!(forced(&XCHECK_FORCED, default), default())
 }
 

@@ -174,7 +174,7 @@ const DECLINED_COSETS: &str = "the card declined the re-encoded codeword's queri
 /// measurement and its gate). Read once.
 fn top_paths_on_host() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_TOP_PATHS_HOST"))
+    *ON.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_TOP_PATHS_HOST"))
 }
 
 /// The card's share of a kept-top paths call of `elapsed` nanoseconds that
