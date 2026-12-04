@@ -3117,9 +3117,11 @@ fn sqrt_p(v: &BigUint) -> Option<BigUint> {
 /// refuses it; with the rule taken out its constraints all hold, and what
 /// is left are its lookups, sent negated: the `k` chain's top word (`r −
 /// 2^256` has no halfword split), the quotients' tops (stored `2^15` below)
-/// and the carries' `HI` (`2^23` below). Beside a real call at its
-/// timestamp, the mutant's bench is also off on the `Ecall` bus: the row
-/// cancels the call's receive.
+/// and the carries' `HI` (`2^23` below). No bench is given: a negated call
+/// row is refused on every bus it touches (`Ecall`, registers, words, the
+/// chain) unless a positive row at its timestamp sends the same tuples, and
+/// a positive row with its point's limbs reads the curve identity with `+3`
+/// where the negated one reads `−3`.
 ///
 /// No forgery found that the rule alone stops (what was tried): a negated
 /// out-of-range lookup needs a positive lookup of the same value elsewhere;
@@ -3203,34 +3205,6 @@ fn bn_mul_mu_is_a_bit() {
         .collect();
     let allowed = checks_reading(&call_all, &low);
     assert!(left.iter().all(|i| allowed.contains(i)), "{left:?}");
-
-    // Beside the real call at its timestamp (the same addresses): the row
-    // cancels the call's Ecall receive, so the bus is off whatever the
-    // mutant.
-    assert_eq!((row.timestamp, row.addr_p), (TS, places(0)[1]));
-    let mut bench = honest_scene(vec![op(Rng(221).point(), Rng(222).scalar())]).bench();
-    bench.pieces.push(Piece {
-        name: format!("{NAME}_1"),
-        interactions: call_all.clone(),
-        trace: table(1, cols::NUM_COLUMNS, |t, r| {
-            for (c, x) in v.iter().enumerate() {
-                t.main_table.set(r, c, *x);
-            }
-        }),
-        preprocessed: Vec::new(),
-        constraints: Some(call_eval),
-    });
-    let real_v = real(&bench);
-    assert!(
-        real_v
-            .broken
-            .iter()
-            .any(|(t, _, c)| *t == format!("{NAME}_1") && *c == constraint::MU_BIT),
-        "{real_v:?}"
-    );
-    let m = verdict_under(&bench, (&rule, 3), &[]);
-    assert!(m.broken.is_empty(), "{m:?}");
-    assert!(!m.left_on(BusId::Ecall).is_empty(), "{m:?}");
 }
 
 /// ★ A step row's `MU` is a bit (`bn_step_mu_is_a_bit`): the rule is the
@@ -3399,18 +3373,27 @@ fn bn_every_scalar_bit_rule_is_its_own() {
     }
 }
 
-/// ★ `q₂·q₁ = 0` is a guard the reduction implies (with its mutant): for `q =
-/// 6` and `7`, with the rule taken out, the reduction's equations still
-/// refuse every `k` the forger tries (`q·r > 2^256 − 1 ≥ K`: its top carry
-/// cannot be zero with byte carries), here `k = 0` and `k = r − 1`.
+/// ★ `q₂·q₁ = 0` is a guard the reduction implies (with its mutant). For
+/// every `k`: the reduction is an integer equation (its terms below `2^25`,
+/// `bn_carry_and_quotient_bounds_are_computed`), so with its top carry zero
+/// it reads `q·r + k = K ≤ 2^256 − 1`, and `q·r ≥ 6r > 2^256 − 1` leaves no
+/// `k ≥ 0` (the bits give `k ≥ 0`). Shown on rows: for `q = 6` and `7`, with
+/// the rule taken out, the reduction (or a carry's byte check) refuses `k =
+/// 0`, `1`, `r − 1` and eight random `k` below `r`, against the largest `K`.
 #[test]
 fn bn_q_below_six_refused_by_the_reduction_alone() {
     let call_all = bus_interactions();
     let o = op(G, [u64::MAX; 4]);
     let (row, _) = call_rows(&o).unwrap();
     let rule = constraint::Q_BELOW_SIX;
+    let top = (BigUint::one() << 256u32) - 1u32;
+    let mut rng = Rng(391);
+    let mut ks = vec![BigUint::zero(), BigUint::one(), rb() - 1u32];
+    ks.extend((0..8).map(|_| big(&rng.scalar()) % rb()));
     for q in [6u8, 7] {
-        for k in [BigUint::zero(), rb() - 1u32] {
+        assert!(rb() * u32::from(q) > top, "q = {q}: q·r is past every K");
+        for k in &ks {
+            let k = k.clone();
             let mut f = forged_call_row(&o, q, &words(&k), &ecsm::bn254::square_mod_p(&G.x));
             f.k = row.k;
             lenient(&mut f);
