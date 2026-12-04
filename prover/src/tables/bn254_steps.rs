@@ -395,6 +395,12 @@ type Ext = GoldilocksExtension;
 
 /// The step table's constraints (53, [`constraint`]), degree 3 (`op·m·g`).
 ///
+/// `MU`'s bit rule is the only bound on `MU` (a step row has no one-hot
+/// flags): a row at `MU = −1` reverses a step on the chain and sends every
+/// lookup negated, which could answer an out-of-range cell of another row.
+/// No forgery the rule alone stops was found; `bn_step_mu_is_a_bit` says
+/// what was tried.
+///
 /// Guards implied by others, kept because they cost nothing:
 /// - [`constraint::OP_BIT`]: a received `op` matches a sent one, which is
 ///   the seed's 0 or a step's `NEXT` (a bit);
@@ -409,7 +415,7 @@ impl ConstraintSet<Gl, Ext> for Bn254StepConstraints {
     }
 
     fn eval<B: ConstraintBuilder<Gl, Ext>>(&self, b: &mut B) {
-        step_body(b, &|_| false);
+        step_body(b, &|_| false, true);
     }
 }
 
@@ -425,11 +431,31 @@ impl ConstraintSet<Gl, Ext> for Bn254StepMutant {
     }
 
     fn eval<B: ConstraintBuilder<Gl, Ext>>(&self, b: &mut B) {
-        step_body(b, &|i| self.0.contains(&i));
+        step_body(b, &|i| self.0.contains(&i), true);
     }
 }
 
-fn step_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> bool) {
+/// A test's mutant whose `x` identity reads every row as a double
+/// (`m² − 2a − x`): the op mix taken out of it.
+#[cfg(test)]
+pub(crate) struct Bn254StepOpMixMutant;
+
+#[cfg(test)]
+impl ConstraintSet<Gl, Ext> for Bn254StepOpMixMutant {
+    fn max_degree(&self) -> usize {
+        3
+    }
+
+    fn eval<B: ConstraintBuilder<Gl, Ext>>(&self, b: &mut B) {
+        step_body(b, &|_| false, false);
+    }
+}
+
+fn step_body<B: ConstraintBuilder<Gl, Ext>>(
+    b: &mut B,
+    skip: &dyn Fn(usize) -> bool,
+    op_in_x: bool,
+) {
     use constraint as c;
     let emit = |b: &mut B, i: usize, e: B::Expr| {
         let e = if skip(i) { b.zero() } else { e };
@@ -507,9 +533,12 @@ fn step_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> b
     let x: Vec<Option<B::Expr>> = (0..POSITIONS)
         .map(|k| {
             let linear = (k < LIMBS).then(|| {
-                op.clone() * (ax[k].clone() - gx[k].clone())
-                    - b.const_base(2) * ax[k].clone()
-                    - rx[k].clone()
+                let mix = if op_in_x {
+                    op.clone() * (ax[k].clone() - gx[k].clone())
+                } else {
+                    b.zero()
+                };
+                mix - b.const_base(2) * ax[k].clone() - rx[k].clone()
             });
             sum(square_expr(b, &m, k), linear)
         })

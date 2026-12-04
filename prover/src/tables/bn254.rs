@@ -990,11 +990,22 @@ type Ext = GoldilocksExtension;
 /// The call table's constraints (348, [`constraint`]): every one degree 2
 /// or less.
 ///
-/// Guards implied by others, kept because they cost nothing:
+/// Guards implied by others, kept:
 /// - [`constraint::Q_BELOW_SIX`]: `q ≥ 6` makes `q·r + k ≥ 6r > 2^256`,
 ///   which the reduction (its top carry zero, `K` in 16 halfwords) refuses;
 /// - `h`'s byte check: an `h` of 254 or above leaves its own ticket with no
-///   receive (the bits stop at 253).
+///   receive (the bits stop at 253);
+/// - each `kᵢ`'s bit rule: the steps of a call form one path with one
+///   double a round, so at most one ticket for bit `i`, and its receive at
+///   `kᵢ` balances only at 0 or 1;
+/// - `R`'s halfword checks: the drain's tuple is matched only by a step's
+///   send of its checked `R`, or, for `k = 1`, by the call's own seed of its
+///   checked `P`.
+///
+/// `MU`'s bit rule is not implied: a row at `MU = −1` sends every lookup
+/// negated, which could answer an out-of-range cell of another row. No
+/// forgery the rule alone stops was found; `bn_mul_mu_is_a_bit` says what
+/// was tried.
 #[derive(Clone, Copy)]
 pub struct Bn254Constraints;
 
@@ -1004,16 +1015,50 @@ impl ConstraintSet<Gl, Ext> for Bn254Constraints {
     }
 
     fn eval<B: ConstraintBuilder<Gl, Ext>>(&self, b: &mut B) {
-        call_body(b, &|_| false, ecsm::bn254::CURVE_B);
+        call_body(b, &|_| false, &CallConstants::REAL);
     }
 }
 
+/// The constants the call row's constraints read: the curve's `b`, the
+/// modulus the scalar is reduced by, the modulus each less-than check stays
+/// below, and whether the last borrow of a less-than check is `MU` (a test's
+/// mutant changes one).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CallConstants {
+    pub(crate) curve_b: u64,
+    pub(crate) reduction: [u64; LIMBS],
+    pub(crate) bounds: [[u64; LIMBS]; 5],
+    pub(crate) last_borrow_is_mu: bool,
+}
+
+impl CallConstants {
+    pub(crate) const REAL: CallConstants = CallConstants {
+        curve_b: ecsm::bn254::CURVE_B,
+        reduction: R_LIMBS,
+        bounds: [P_LIMBS, P_LIMBS, P_LIMBS, P_LIMBS, R_LIMBS],
+        last_borrow_is_mu: true,
+    };
+}
+
+const _: () = {
+    let mut c = 0;
+    while c < 5 {
+        let m = limbs_of(LESS_THAN[c].1);
+        let mut i = 0;
+        while i < LIMBS {
+            assert!(m[i] == CallConstants::REAL.bounds[c][i]);
+            i += 1;
+        }
+        c += 1;
+    }
+};
+
 /// A test's mutant of the call table's constraints: those at the listed
-/// indices emitted as zero, and the curve constant `b` as given.
+/// indices emitted as zero, and the constants as given.
 #[cfg(test)]
 pub(crate) struct Bn254Mutant {
     pub(crate) skip: Vec<usize>,
-    pub(crate) curve_b: u64,
+    pub(crate) constants: CallConstants,
 }
 
 #[cfg(test)]
@@ -1023,11 +1068,15 @@ impl ConstraintSet<Gl, Ext> for Bn254Mutant {
     }
 
     fn eval<B: ConstraintBuilder<Gl, Ext>>(&self, b: &mut B) {
-        call_body(b, &|i| self.skip.contains(&i), self.curve_b);
+        call_body(b, &|i| self.skip.contains(&i), &self.constants);
     }
 }
 
-fn call_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> bool, curve_b: u64) {
+fn call_body<B: ConstraintBuilder<Gl, Ext>>(
+    b: &mut B,
+    skip: &dyn Fn(usize) -> bool,
+    constants: &CallConstants,
+) {
     use constraint as c;
     let emit = |b: &mut B, i: usize, e: B::Expr| {
         let e = if skip(i) { b.zero() } else { e };
@@ -1072,7 +1121,8 @@ fn call_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> b
     };
     let shift16 = b.const_base(1 << 16);
     for i in 0..LIMBS {
-        let mut e = q.clone() * b.const_base(R_LIMBS[i]) + k_limb(b, i) - main(b, cols::K + i);
+        let mut e =
+            q.clone() * b.const_base(constants.reduction[i]) + k_limb(b, i) - main(b, cols::K + i);
         if i > 0 {
             e = e + main(b, cols::KC + i - 1);
         }
@@ -1084,8 +1134,8 @@ fn call_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> b
 
     // Each value below its modulus: m·MU + SUB = v + 2^256·MU, by 32-bit words
     // with bit carries, the last one MU.
-    for (chain, &(value, modulus)) in LESS_THAN.iter().enumerate() {
-        let m = limbs_of(modulus);
+    for (chain, &(value, _)) in LESS_THAN.iter().enumerate() {
+        let m = constants.bounds[chain];
         let sub = cols::SUB + LIMBS * chain;
         let word = |b: &B, w: usize| -> B::Expr {
             match value {
@@ -1108,7 +1158,7 @@ fn call_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> b
                 + prev.clone()
                 - word(b, w))
                 * b.const_base(INV_SHIFT_32);
-            let e = if w + 1 < LIMBS / 2 {
+            let e = if w + 1 < LIMBS / 2 || !constants.last_borrow_is_mu {
                 carry.clone() * (b.one() - carry.clone())
             } else {
                 carry.clone() - mu.clone()
@@ -1148,7 +1198,7 @@ fn call_body<B: ConstraintBuilder<Gl, Ext>>(b: &mut B, skip: &dyn Fn(usize) -> b
                 (None, Some(x)) => Some(b.zero() - x),
             };
             if k == 0 {
-                let constant = b.const_base(curve_b) * mu.clone();
+                let constant = b.const_base(constants.curve_b) * mu.clone();
                 Some(t.map_or_else(|| b.zero() - constant.clone(), |t| t - constant.clone()))
             } else {
                 t
