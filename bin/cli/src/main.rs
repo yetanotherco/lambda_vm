@@ -310,8 +310,9 @@ enum Commands {
     /// and the evaluation points for the first level's instruction columns.
     /// The prover checks RAM by aligned 8-byte words. This supports halt, the
     /// copy accelerator (memcpy, memmove, memset and commit), keccak256, ECREC,
-    /// SHA-256 compression, MULMOD and MODEXP, and BLS12-381 and BN254 base
-    /// and extension field calls. An unsupported syscall stops the proof with
+    /// SHA-256 compression, MULMOD and MODEXP, BLS12-381 and BN254 base and
+    /// extension field calls, and the bn254 G1 scalar multiplication. An
+    /// unsupported syscall stops the proof with
     /// an error naming it. Run `verify` on the written proof. Proving on a GPU
     /// needs a `--features cuda` build.
     ///

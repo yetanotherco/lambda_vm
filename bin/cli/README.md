@@ -130,8 +130,9 @@ environment only selects a level when proving.
 stdout carries the public output and the requested numbers; the run's progress lines go to stderr.
 
 The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
-ECREC, SHA-256 compression, MULMOD, MODEXP, and the BLS12-381 and BN254 base and
-extension field calls. The prover names any unsupported syscall. Guests that call HINT,
+ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
+extension field calls, and the bn254 G1 scalar multiplication. The prover names any
+unsupported syscall. Guests that call HINT,
 ECSM, BLAKE3 compression or the Keccak permutation can use
 `BLOCK_WHIR_MEMORY=split cli prove-base` to prove and verify the base.
 

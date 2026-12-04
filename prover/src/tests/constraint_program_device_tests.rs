@@ -192,3 +192,18 @@ fn the_field_call_programs_lower_and_match_folders() {
         check_air_device(&air, crate::tables::fp381::name(field));
     }
 }
+
+/// The bn254 multiplication's two call tables (its call row's degree-2 and
+/// its step row's degree-3 constraints): their programs lower and match
+/// their folders.
+#[test]
+fn the_bn254_call_programs_lower_and_match_folders() {
+    use crate::call_tables::{CallTable, call_table_air};
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    for kind in [CallTable::Bn254Steps, CallTable::Bn254] {
+        let air = call_table_air(kind, 0, &opts).expect("bn254 AIR");
+        check_air_device(&*air, air.name());
+    }
+}

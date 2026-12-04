@@ -126,8 +126,9 @@ fn assert_lean_stream(name: &str, input: &[u8], regen: Option<RegenMode>) {
         eprintln!("the lean stream needs record mode: skipped (walkers or history off)");
         return;
     }
-    // Keep the ECREC forgery switch off for the ECREC case.
-    let _ecrec = (name == "test_ecrec_stream").then(crate::tables::trace_builder::ecrec_forge_free);
+    // Keep the ECREC forgery switch off for the ECREC cases.
+    let _ecrec = (name == "test_ecrec_stream" || name == "test_bn254_ecrec")
+        .then(crate::tables::trace_builder::ecrec_forge_free);
     let elf = asm_elf_bytes(name);
     let mut options = stream_options();
     options.drop_streamed_ops = regen.is_some();
@@ -183,6 +184,9 @@ mod the_lean_stream_proves_the_same_block {
     guest!(test_keccak256_stream, []);
     guest!(test_ecrec_stream, []);
     guest!(page_runs, two_pages_of_input());
+    // The bn254 multiplication's operands replayed from their access records.
+    guest!(test_bn254_mul, [], without_regeneration);
+    guest!(test_bn254_ecrec, []);
 }
 
 /// Compare the three combinations of lean execution and the stacked host
