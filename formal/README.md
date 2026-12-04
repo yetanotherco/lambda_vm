@@ -263,13 +263,15 @@ Counted pulls in the LT model need two things Clean main lacks:
 
 The model takes both from the `yetanotherco/clean` fork, pinned in
 `lakefile.toml` by sha at
-[`73309694`](https://github.com/yetanotherco/clean/commit/73309694ae33279094597f7f3f819fb8a3439620)
-— by sha, not by branch name, so the pin survives the branch being renamed or
-deleted once the upstream PRs land. That is Clean main `f3abad7c` plus three
-commits, and four review fixes answering the audit of them: `Balance.logUpUpTo N` with
-`RawChannel.ConsistentUpTo N`, the typed `Channel.counted N`, and
-`Ensemble.tableSoundness_of_stagedRequirements` / `_stagedRequirementsOn` (soundness by finishing
-order of channels, and of message classes within a channel). On top of it:
+[`8552c7a1`](https://github.com/yetanotherco/clean/commit/8552c7a10dac340de34bfff9e19a6967ed3b1bba)
+— by sha, not by branch name, so the pin survives the branch moving, being
+renamed or deleted once the upstream PRs land. That sha is the merge putting the
+counted-pulls work onto the fork's `pr-base-upstream-main`, where the fork's PRs
+land; its two parents are the upstream mirror `a985c76c` and `e30c5c44`, the work
+itself: `Balance.logUpUpTo N` with `RawChannel.ConsistentUpTo N`, the typed
+`Channel.counted N`, and `Ensemble.tableSoundness_of_stagedRequirements` /
+`_stagedRequirementsOn` (soundness by finishing order of channels, and of
+message classes within a channel). On top of it:
 
 - `Tables/Lt.lean` pulls `IS_HALF` and `MSB16` with multiplicity `μ`, bounded by
   its own pull of `ARE_BYTES[μ, 0]`, exactly as `lt.rs`.
@@ -557,7 +559,8 @@ Clean itself is compiled from source; only the modules we import are built.
 - Clean's circuit inference does not unfold user-defined `Circuit` helpers. A
   helper used inside a `main` needs an `ExplicitCircuit` instance, bridged to
   its body with `ExplicitCircuit.of_eq rfl (by infer_explicit_circuit)`.
-- A conditional interaction (`pullIf cond`) is only lawful when the same circuit
-  constrains `cond` to be boolean: Clean requires every pull to carry
+- A conditional interaction (Clean's `Channel.pullIf cond`) is only lawful when
+  the same circuit constrains `cond` to be boolean: Clean requires every pull to
+  carry
   multiplicity `0` or `1`, and a pull outside `{0, 1}` is a requirement the
   circuit cannot discharge at lawfulness.
