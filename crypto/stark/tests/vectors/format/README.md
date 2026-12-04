@@ -12,7 +12,6 @@ test that regenerates it in memory and requires it byte-equal to this copy:
 | files | test (fails if stale) | regenerate |
 |---|---|---|
 | `a_*`, `b_*`, `c_*_keccak`, `c_*_blake3`, `d_*_keccak_*`, `d_*_blake3_*`, `e_*_keccak*`, `e_*_blake3*` | `cargo test -p stark --lib format_vectors_tests::vectors_are_current` | `cargo test -p stark --lib format_vectors_tests::write_vectors -- --ignored` |
-| `c_*_rpx`, `d_*_rpx_*`, `e_*_rpx*` | `cargo test -p lambda-vm-prover --lib tests::rpx_format_vectors_tests::rpx_vectors_are_current` | `cargo test -p lambda-vm-prover --lib tests::rpx_format_vectors_tests::write_vectors -- --ignored` |
 
 Regenerate only for a deliberate format change (the schedule DP, its weights,
 the fold, the leaf encoding): a stale file means the format moved.
@@ -72,12 +71,12 @@ z = (z ^ z>>27)·0x94d049bb133111eb; out = z ^ z>>31`). For `d = 1..6`:
 after `d` folds (length `2^{7−d}`, bit-reversed on the coset `3^{2^d}·⟨ω⟩`).
 The generator asserts the verifier's group fold of every group reproduces it.
 
-**(c) `c_leaf_digests_{keccak,blake3,rpx}.json`** — for `d = 1..6`: the leaf
+**(c) `c_leaf_digests_{keccak,blake3}.json`** — for `d = 1..6`: the leaf
 digest of the KAT codeword's first group (values `0 .. 2^d`), and the root of
 the whole KAT codeword committed as a group-leaf layer tree (`2^{7−d}` leaves).
 Digests are the 32-byte node encoding, hex.
 
-**(d) `d_proof_{keccak,blake3,rpx}_{pair,dp,dp_3_1_3,cap_pair,cap_dp}.{json,rkyv}`** — one small
+**(d) `d_proof_{keccak,blake3}_{pair,dp,dp_3_1_3,cap_pair,cap_dp}.{json,rkyv}`** — one small
 proof per format: `LogReadOnlyRAP<Goldilocks, Goldilocks³>` (one aux column),
 `2^10` rows of reads `(i % 5 + 1, 10·(i % 5 + 1))`, blowup 4 (so `B = 12`),
 `fri_final_poly_log_degree = 2` (`T = 4`), 3 queries (20 for the `cap_*`
@@ -104,7 +103,7 @@ roots and `zetas` equal `dp`'s.
 
 **(e) S2 — one-row openings with a committed FRI input.**
 
-`e_leaf_digests_{keccak,blake3,rpx}.json` — one-row trace-tree leaves: a KAT
+`e_leaf_digests_{keccak,blake3}.json` — one-row trace-tree leaves: a KAT
 base matrix (16 rows × 5 columns, SplitMix64 from `KAT_SEED + 100`, one output
 per value, reduced mod p) and an ext3 matrix (16 rows × 2 columns, from
 `KAT_SEED + 200`, three outputs per value), each read as bit-reversed LDE
@@ -114,7 +113,7 @@ rows `2i`, `2i + 1`). Every leaf digest and both roots per layout. A leaf
 hashes the row's values column by column (`leaves_bit_reversed_grouped`, the
 same stream the verifier's `hash_data_from_slices(evaluations, [])` hashes).
 
-`e_proof_{keccak,blake3,rpx}_{one_row_pair,one_row_3_2_1_2}.{json,rkyv}` — the
+`e_proof_{keccak,blake3}_{one_row_pair,one_row_3_2_1_2}.{json,rkyv}` — the
 (d) proof shape (same AIR, trace, blowup 4, `B = 12`, `T = 4`, `Q = 3`,
 grinding 0) proved with `ProofFormat.one_row = On`:
 - every trace, aux and composition tree commits ONE row per leaf and is

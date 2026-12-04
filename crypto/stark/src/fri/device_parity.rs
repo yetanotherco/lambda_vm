@@ -4,8 +4,7 @@
 //! Compiled for `cuda` builds with tests or `test-utils`; every entry needs a
 //! GPU and a lowered `LAMBDA_VM_GPU_LDE_THRESHOLD` (the device commit admits
 //! only LDEs at or above it), so the callers are `#[ignore]`d box tests. The
-//! stark crate instantiates them under Keccak and Blake3, the prover crate
-//! under the production RPX pin (`tests::rpx_device_parity_tests`).
+//! stark crate instantiates them under Keccak and Blake3.
 //!
 //! What one [`fri_parity`] call pins, device against the host CPU loop
 //! (`commit_phase_cpu_with_layout` / the host query walks) over one random

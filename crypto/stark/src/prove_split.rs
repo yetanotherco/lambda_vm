@@ -154,8 +154,7 @@ static GRIND_GPU_SEEN: AtomicU64 = AtomicU64::new(0);
 /// moves: RPX device grinds count in `gpu_grind_calls_rpx`. So under RPX every
 /// line read `0/airs on device` while every table ground on the card — the
 /// WHIR block's root printed `0/11` beside the harness's own count of 11 RPX
-/// device grinds (job 160). `prover/tests/rpx_grind_device.rs` reads this
-/// around one RPX device grind.
+/// device grinds (job 160).
 pub fn device_grinds_now() -> u64 {
     #[cfg(feature = "cuda")]
     return crate::gpu_lde::gpu_grind_calls() + crate::gpu_lde::gpu_grind_calls_rpx();

@@ -1,6 +1,5 @@
 //! One-row trees and openings on the device, and the committed input tree
-//! from the DEEP codeword, against the host CPU paths, under Keccak and Blake3
-//! (the RPX twins live in the prover crate's `tests::rpx_device_parity_tests`).
+//! from the DEEP codeword, against the host CPU paths, under Keccak and Blake3.
 //!
 //! Every test here needs a GPU and fails loudly when the device path does not
 //! run (a declined commit is an `Err`, a vector proof must move the one-row

@@ -1,6 +1,5 @@
 //! The device FRI commit and
-//! query phases against the host CPU loop, under Keccak and Blake3 (the RPX
-//! twins live in the prover crate's `tests::rpx_device_parity_tests`).
+//! query phases against the host CPU loop, under Keccak and Blake3.
 //!
 //! Every `#[ignore]`d test here needs a GPU and a lowered
 //! `LAMBDA_VM_GPU_LDE_THRESHOLD`; each one fails loudly when the device path

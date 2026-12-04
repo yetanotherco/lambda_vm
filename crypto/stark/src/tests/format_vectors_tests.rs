@@ -1,7 +1,6 @@
 //! The exported FRI and one-row vectors ((a)–(e) in the README) under Keccak and Blake3 are
 //! current: regenerated in memory and byte-equal to the checked-in files in
-//! `crypto/stark/tests/vectors/format/` (the RPX files: the prover crate's
-//! `tests::rpx_format_vectors_tests`). Regenerate after a deliberate format change:
+//! `crypto/stark/tests/vectors/format/`. Regenerate after a deliberate format change:
 //! `cargo test -p stark --lib format_vectors_tests::write_vectors -- --ignored`.
 
 use crate::config::{Blake3StarkHash, KeccakStarkHash};

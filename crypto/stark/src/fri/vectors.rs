@@ -4,9 +4,9 @@
 //!
 //! Compiled only for tests and the `test-utils` feature. Everything here is
 //! deterministic: the KAT inputs come from [`splitmix64`], proofs are made at
-//! `grinding_factor = 0`. `tests::format_vectors_tests` (Keccak, Blake3) and the
-//! prover crate's `tests::rpx_format_vectors_tests` (RPX) regenerate every file in memory
-//! and require it byte-equal to the checked-in one.
+//! `grinding_factor = 0`. `tests::format_vectors_tests` (Keccak, Blake3)
+//! regenerates every file in memory and requires it byte-equal to the
+//! checked-in one.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;

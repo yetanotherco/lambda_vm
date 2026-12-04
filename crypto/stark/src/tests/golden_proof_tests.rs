@@ -12,8 +12,7 @@
 //! ζ and ι are not in a proof; a ζ drift moves every later layer root and the
 //! terminal coefficients, an ι drift moves the decommitment and opening digests.
 //!
-//! Coverage: both byte hashes this crate owns (Keccak, Blake3; RPX is pinned
-//! the same way in the prover crate, `tests::rpx_golden_proof_tests`), blowup 2 and
+//! Coverage: both byte hashes this crate owns (Keccak, Blake3), blowup 2 and
 //! 4, a base-field AIR (`SimpleAddition`, E = F) and an extension-field AIR with
 //! an aux trace (`LogReadOnlyRAP`, E = F³), `total_folds` ∈ {0, 1, 2, ≥ 3}, and
 //! one multi-table bus proof (CPU/ADD/MUL, `multi_prove`).

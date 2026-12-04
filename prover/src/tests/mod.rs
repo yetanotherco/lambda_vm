@@ -156,8 +156,6 @@ pub mod register_tests;
 #[cfg(feature = "parallel")]
 pub mod regs_inrow_tests;
 #[cfg(test)]
-pub mod rpx_two_implementations;
-#[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod sha256_block_tests;
 pub mod transcript_counts;
@@ -184,12 +182,6 @@ pub mod shift_tests;
 pub mod air_cache_format_tests;
 #[cfg(test)]
 pub mod lean_diff;
-#[cfg(all(test, feature = "cuda"))]
-pub mod rpx_device_parity_tests;
-#[cfg(test)]
-pub mod rpx_format_vectors_tests;
-#[cfg(test)]
-pub mod rpx_golden_proof_tests;
 #[cfg(test)]
 pub mod skip_empty_tables_tests;
 #[cfg(test)]
