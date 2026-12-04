@@ -3653,15 +3653,15 @@ where
         });
     }
     if let Some(message) = factors.host_message() {
-        FINAL_READS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_final_read(0);
         return Ok(message.clone());
     }
     // On a card: one copy of the whole cube, not one folded copy a value.
     if let Some(message) = factors.device_message()? {
-        FINAL_READS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_final_read(1);
         return Ok(message);
     }
-    FINAL_READS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    note_final_read(2);
     let values = (0..1usize << rem)
         .map(|i| factors.evaluate_message(&hypercube_point::<E>(i, rem)))
         .collect::<Result<Vec<_>, _>>()?;
@@ -3677,10 +3677,32 @@ static FINAL_READS: [std::sync::atomic::AtomicUsize; 3] = [
     std::sync::atomic::AtomicUsize::new(0),
 ];
 
+thread_local! {
+    /// [`FINAL_READS`] counted on the thread whose chain read its message.
+    static FINAL_READS_HERE: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn note_final_read(how: usize) {
+    FINAL_READS[how].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    FINAL_READS_HERE.with(|reads| {
+        let mut r = reads.get();
+        r[how] += 1;
+        reads.set(r);
+    });
+}
+
 /// [`FINAL_READS`] so far: `(host, one copy, per point)`.
 pub fn final_message_reads() -> (usize, usize, usize) {
     let read = |i: usize| FINAL_READS[i].load(std::sync::atomic::Ordering::Relaxed);
     (read(0), read(1), read(2))
+}
+
+/// [`final_message_reads`] on this thread only, so chains that other tests
+/// prove at the same time in the same process are not counted.
+#[doc(hidden)]
+pub fn final_message_reads_here() -> (usize, usize, usize) {
+    let [host, one_copy, per_point] = FINAL_READS_HERE.with(std::cell::Cell::get);
+    (host, one_copy, per_point)
 }
 
 /// Hypercube point `i` of `n` variables in [`Mle`] index order: the first
@@ -6822,9 +6844,9 @@ mod tests {
         let n = 16;
         let cfg = finals(4, 6);
         assert!(cfg.final_round(n).is_some());
-        let before = final_message_reads();
+        let before = final_message_reads_here();
         let _ = final_case(&cfg, n);
-        let after = final_message_reads();
+        let after = final_message_reads_here();
         assert!(
             after.0 > before.0,
             "a host read counted: {before:?} -> {after:?}"
