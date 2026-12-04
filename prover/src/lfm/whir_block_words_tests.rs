@@ -2870,6 +2870,126 @@ fn the_default_blocks_level_1_program_with_the_field_tables_is_pinned() {
     assert_ne!(without, honest, "the pin sees the field tables");
 }
 
+/// The default block's level-1 program over a statement holding `calls` (one
+/// table each, four rows), the small word tables beside them: the statement's
+/// call tables, the plan's table names, the closed program's digest, the
+/// plan's id ([`the_default_blocks_level_1_program_with_the_field_tables_is_pinned`]'s
+/// derivation).
+fn level_1_digest_with_calls(
+    calls: &[(crate::call_tables::CallTable, usize)],
+) -> (Vec<[u64; 2]>, Vec<String>, String, usize) {
+    let elf: &[u8] = include_bytes!("testdata/poc_rodata_commit.elf");
+    let format = super::super::levels::blake3_block_format().expect("the default format");
+    let opts = super::super::proof::block_base_options_under(&format.zf);
+    let four: &[(usize, usize)] = &[(1 << 2, 1)];
+    let mut mix: Vec<(&str, &[(usize, usize)])> = SMALL_WORDS.to_vec();
+    for (kind, _) in calls {
+        mix.push((kind.name(), four));
+    }
+    let owned = mix_statement_split(elf, &opts, &format, &mix, 2, 1, None, calls);
+    let plan = super::super::levels::verifier_level_plan(
+        elf,
+        &format,
+        owned.view(),
+        super::super::merkle_cap::CapMux::Packed,
+    )
+    .expect("the default verifier's plan derives from the hand-built statement");
+    let names: Vec<String> = plan
+        .frame
+        .airs
+        .air_refs()
+        .iter()
+        .map(|a| a.name().to_string())
+        .collect();
+    let digest = super::super::whir_chain_tests::program_digest(
+        &plan
+            .closed_block_program()
+            .expect("the level-1 program emits"),
+    );
+    (owned.call_tables.clone(), names, digest, owned.groups.len())
+}
+
+/// ★ The default block's level-1 program over a statement that holds one
+/// table of each bn254 kind (ECDAS_BN254 and BN254, ids 7 and 8): the
+/// statement, the default verifier's plan, its closed level-1 program by
+/// digest, one digest per posture. A change to either table's constraints or
+/// bus interactions, or to how the program checks them, moves it; the same
+/// statement without them digests otherwise.
+#[test]
+fn the_default_blocks_level_1_program_with_the_bn254_tables_is_pinned() {
+    use crate::call_tables::CallTable;
+    let calls = [(CallTable::Bn254Steps, 1), (CallTable::Bn254, 1)];
+    let (stated, names, honest, groups) = level_1_digest_with_calls(&calls);
+    assert_eq!(
+        stated,
+        vec![[7, 1], [8, 1]],
+        "the statement states both kinds"
+    );
+    for want in ["ECDAS_BN254[0]", "BN254[0]"] {
+        assert!(
+            names.iter().any(|n| n == want),
+            "the plan's tables hold {want}: {names:?}"
+        );
+    }
+    println!(
+        "BN254 LEVEL 1 PIN ({}): {} tables, {groups} groups, digest {honest}",
+        crate::security_posture::name(),
+        names.len(),
+    );
+    // Re-bless with two builds (production and `test-security`) when the
+    // program changes on purpose.
+    const PIN_PRODUCTION: &str = "5b5948b7f8ecd3d2dc265cac1f66b5f3eeeb93d787974fae6cee7723d3df24a7";
+    const PIN_TEST: &str = "48615242a1dbb3dc760ea8bbb886671c27cbbdf93321ceb7f2928dadfc745e06";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(
+        honest, pin,
+        "the bn254 statement's level-1 program's digest"
+    );
+    let (_, _, without, _) = level_1_digest_with_calls(&[]);
+    assert_ne!(without, honest, "the pin sees the bn254 tables");
+}
+
+/// ★ The same over a statement that holds the bn254 call table alone (a block
+/// whose calls all have `k = 1`, which makes no step): one digest per posture,
+/// apart from both kinds' and from none.
+#[test]
+fn the_default_blocks_level_1_program_with_the_bn254_call_table_alone_is_pinned() {
+    use crate::call_tables::CallTable;
+    let calls = [(CallTable::Bn254, 1)];
+    let (stated, names, honest, groups) = level_1_digest_with_calls(&calls);
+    assert_eq!(stated, vec![[8, 1]], "the statement states the calls alone");
+    assert!(names.iter().any(|n| n == "BN254[0]"), "{names:?}");
+    assert!(
+        !names.iter().any(|n| n.starts_with("ECDAS_BN254[")),
+        "no step table: {names:?}"
+    );
+    println!(
+        "BN254 CALLS LEVEL 1 PIN ({}): {} tables, {groups} groups, digest {honest}",
+        crate::security_posture::name(),
+        names.len(),
+    );
+    const PIN_PRODUCTION: &str = "b06df505f2d6480817a4c120b8bd4615cd4c861772708a3c88ce9dbaf093445e";
+    const PIN_TEST: &str = "150c27192966bd177f4e47295e9c112726843347c3f6b9987010e3b886165933";
+    let pin = if crate::security_posture::TEST_POSTURE {
+        PIN_TEST
+    } else {
+        PIN_PRODUCTION
+    };
+    assert_eq!(honest, pin, "the bn254 calls' level-1 program's digest");
+    let (_, _, without, _) = level_1_digest_with_calls(&[]);
+    assert_ne!(without, honest, "the pin sees the call table");
+    let (_, _, both, _) =
+        level_1_digest_with_calls(&[(CallTable::Bn254Steps, 1), (CallTable::Bn254, 1)]);
+    assert_ne!(
+        both, honest,
+        "the pin tells the calls alone from both kinds"
+    );
+}
+
 /// ★ THE STAGE-2 GATE: local lookups' precondition on senders over the WHOLE
 /// local-format AIR set the frame builds, not one chip's list. The static
 /// check holds receivers only, and a local sender of multiplicity −1 is a
