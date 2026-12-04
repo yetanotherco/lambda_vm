@@ -4545,3 +4545,30 @@ fn bn_raw_bad_op_is_refused() {
         assert!(v.refused_only_on(BusId::Memw), "x13 = {bad:#x}: {v:?}");
     }
 }
+
+/// ★ One call row an ECALL (`bn_two_call_rows_for_one_ecall_refused`): a
+/// second row at the same timestamp, a copy of the call's own, is refused
+/// on the bus: the CPU sends the call once and two rows receive it.
+#[test]
+fn bn_two_call_rows_for_one_ecall_refused() {
+    let call = honest_call(op(Rng(371).point(), Rng(372).scalar()));
+    let second = call_row_values(&call.row);
+    let mut bench = Scene::of(vec![call]).bench();
+    assert!(real(&bench).accepted());
+    bench.pieces.push(Piece {
+        name: format!("{NAME}_1"),
+        interactions: bus_interactions(),
+        trace: table(1, cols::NUM_COLUMNS, |t, r| {
+            for (c, x) in second.iter().enumerate() {
+                t.main_table.set(r, c, *x);
+            }
+        }),
+        preprocessed: Vec::new(),
+        constraints: Some(call_eval),
+    });
+    let v = real(&bench);
+    assert!(
+        v.broken.is_empty() && v.unanswered.is_empty() && !v.left_on(BusId::Ecall).is_empty(),
+        "{v:?}"
+    );
+}
