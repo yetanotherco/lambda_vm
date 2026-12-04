@@ -11,49 +11,6 @@ use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::zf_format::WhirBlowup;
 
-/// The production posture the block's measurements run under: the knobs the
-/// suite env sets that change behaviour or performance, at its values (ULTRA's
-/// and BIG's W3 env). The CLI sets each one the environment leaves unset, and
-/// the harness never does: its arms rely on unset meaning the library default.
-/// The base hash is not posture: it is the build's (`hash_pin::BLOCK_BASE`, the
-/// only base `block_whir::checked_base` admits). The measurement-only `LAMBDA_VM_BASE_SPLIT` is not posture, and
-/// the allocator's never-purge posture is compiled into the binary. Neither is
-/// `LAMBDA_VM_MAX_ROWS_LOG2`: the block cuts every chunked table at 2^21 rows
-/// ([`BlockOptions::production`]), a height its verifier bounds, and the word
-/// is read only by the epoch pipeline and the monolithic prove.
-/// `LFM_PRECOMPUTED_TREE_CACHE_CAP`'s posture follows the host target
-/// ([`posture_tree_cache_cap`]): the table's 64 from a 64 GiB target up, 16
-/// below it.
-pub const POSTURE: &[(&str, &str)] = &[
-    ("TABLE_PARALLELISM", "4"),
-    ("LFM_WHIR_RETENTION", "1"),
-    ("LFM_PRECOMPUTED_TREE_CACHE_CAP", "64"),
-    ("LFM_EXEC_PARALLEL", "1"),
-    ("LAMBDA_VM_GRIND_SCAN_FACTOR", "8"),
-    ("LAMBDA_VM_GRIND_GRID", "1024"),
-];
-
-/// The precomputed-tree cache's knob, whose posture follows the host target.
-pub const POSTURE_TREE_CACHE_KNOB: &str = "LFM_PRECOMPUTED_TREE_CACHE_CAP";
-
-/// The host target (GiB, [`block_whir::memory_target_bytes`]) from which the
-/// posture keeps [`POSTURE`]'s 64 precomputed-tree cache entries.
-pub const POSTURE_TREE_CACHE_FULL_TARGET_GIB: u64 = 64;
-
-/// `LFM_PRECOMPUTED_TREE_CACHE_CAP`'s posture for a host `target` in bytes:
-/// 64 entries (≈ 100 MiB each, ≈ 6.2 GiB once full) from a
-/// [`POSTURE_TREE_CACHE_FULL_TARGET_GIB`] target up, 16 below it, where the
-/// ≈ 4.7 GiB they free count for more than the hits they lose. A miss only
-/// rebuilds the tree: the cache's key is the root, so nothing a proof commits
-/// to moves (#1013's rule, 49c4bb512).
-pub fn posture_tree_cache_cap(target: u64) -> &'static str {
-    if target >= POSTURE_TREE_CACHE_FULL_TARGET_GIB << 30 {
-        "64"
-    } else {
-        "16"
-    }
-}
-
 /// The `BLOCK BASE:` line: the base hash and 4-ary cap the format names, the
 /// block path's only source for its hash.
 pub fn base_line(base: &stark::proof::options::BaseFormat) -> String {

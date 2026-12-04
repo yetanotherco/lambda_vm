@@ -330,9 +330,23 @@ fn precomputed_tree_cache() -> &'static Mutex<PrecomputedTreeMap> {
     CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Entries to keep. **Unset = unbounded = the behaviour before the cap
-/// existed**, so a control arm is the same binary with the knob absent.
+/// Entries to keep. **Unset = the installed default**
+/// ([`set_precomputed_tree_cache_cap_default`], the block prover's posture),
+/// else unbounded, the behaviour before the cap existed.
 pub const PRECOMPUTED_TREE_CACHE_CAP_ENV: &str = "LFM_PRECOMPUTED_TREE_CACHE_CAP";
+
+/// The cap a caller installs for an unset [`PRECOMPUTED_TREE_CACHE_CAP_ENV`]
+/// (0 = none: unbounded).
+static PRECOMPUTED_TREE_CACHE_CAP_DEFAULT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Install `n` entries as the cache's cap when
+/// [`PRECOMPUTED_TREE_CACHE_CAP_ENV`] is unset (the block prover's posture,
+/// `prover::setup`). The cap is read once, at the cache's first use, so this
+/// must run before the first proof.
+pub fn set_precomputed_tree_cache_cap_default(n: usize) {
+    PRECOMPUTED_TREE_CACHE_CAP_DEFAULT.store(n, Ordering::Relaxed);
+}
 
 /// The cap, read once. `None` = unbounded. A value of `0` is treated as unset
 /// rather than as "cache nothing": a zero-size cache would evict on every insert
@@ -345,6 +359,9 @@ fn precomputed_tree_cache_cap() -> Option<usize> {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
+            .or_else(|| {
+                Some(PRECOMPUTED_TREE_CACHE_CAP_DEFAULT.load(Ordering::Relaxed)).filter(|&n| n > 0)
+            })
     })
 }
 
@@ -1390,12 +1407,27 @@ where
     (d, t, true)
 }
 
-/// Explicit `TABLE_PARALLELISM` override of the scheduler's `k` below.
+/// The scheduler's `k` a caller installs in place of the built-in default
+/// below (0 = none): the block prover's posture
+/// ([`set_table_parallelism_default`]).
+static TABLE_PARALLELISM_DEFAULT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Install `k` as the scheduler's default when `TABLE_PARALLELISM` is unset
+/// (the block prover's posture, `prover::setup`). 0 restores the built-in
+/// default.
+pub fn set_table_parallelism_default(k: usize) {
+    TABLE_PARALLELISM_DEFAULT.store(k, Ordering::Relaxed);
+}
+
+/// Explicit `TABLE_PARALLELISM` override of the scheduler's `k` below, else
+/// the installed default ([`set_table_parallelism_default`]).
 #[cfg(feature = "parallel")]
 fn parallelism_override() -> Option<usize> {
     std::env::var("TABLE_PARALLELISM")
         .ok()
         .and_then(|s| s.parse().ok())
+        .or_else(|| Some(TABLE_PARALLELISM_DEFAULT.load(Ordering::Relaxed)).filter(|&k| k > 0))
 }
 
 #[cfg(all(feature = "parallel", not(feature = "cuda")))]

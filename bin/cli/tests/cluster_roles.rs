@@ -6,7 +6,7 @@
 //! Mutation: drop `Commands::Worker` from the commands `main` applies the
 //! posture for and the worker's line is missing.
 
-use prover::lfm::block_settings::{POSTURE, POSTURE_TREE_CACHE_KNOB};
+use prover::setup::{POSTURE, POSTURE_TREE_CACHE_KNOB};
 use std::process::Command;
 
 fn run(args: &[&str]) -> (bool, String) {

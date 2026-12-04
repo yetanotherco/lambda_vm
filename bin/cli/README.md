@@ -135,8 +135,9 @@ extension field calls. The prover names any unsupported syscall. Guests that cal
 ECSM, BLAKE3 compression or the Keccak permutation can use
 `BLOCK_WHIR_MEMORY=split cli prove-base` to prove and verify the base.
 
-The block commands apply the production settings in `prover/src/lfm/block_settings.rs`
-to any unset posture knobs. These include table parallelism, WHIR retention, the Merkle
+The block commands and the cluster runner install the production settings in
+`prover/src/setup.rs` as the library's defaults for any unset posture knobs; nothing is
+written to the environment. These include table parallelism, WHIR retention, the Merkle
 tree cache cap, execution scheduling, and the grind search. The `BLOCK POSTURE` lines
 on stderr show the resulting settings. The binary uses jemalloc's never-purge posture.
 

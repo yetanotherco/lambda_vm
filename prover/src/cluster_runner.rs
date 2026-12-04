@@ -100,6 +100,7 @@ fn install_range_format() -> Result<BlockFormat, RunError> {
 /// worker's cards in `LAMBDA_VM_CARDS` first (CUDA and Rayon read their
 /// environment at initialization).
 pub fn worker(topology: &Path, id: usize, attempts: NonZeroUsize) -> Result<(), RunError> {
+    crate::setup::install();
     let topology = Topology::read(topology)?;
     let cards = topology.worker_cards(id)?;
     if cfg!(feature = "cuda") && std::env::var("LAMBDA_VM_CARDS").as_deref() != Ok(&cards) {
@@ -133,6 +134,7 @@ pub fn prove(
     runs: NonZeroUsize,
     compression: Option<ProofCompression>,
 ) -> Result<(), RunError> {
+    crate::setup::install();
     let topology = Topology::read(topology)?;
     let range = topology.range_cuts().is_some();
     if !range && compression.is_some() {
@@ -161,6 +163,7 @@ pub fn prove(
 /// `cli verify FILE ELF --statement STATEMENT`: [`verify_published`]'s check
 /// under the range format (as every range command), and its accept line.
 pub fn verify(elf: &Path, statement: &OsStr, file: &Path) -> Result<String, RunError> {
+    crate::setup::install();
     install_range_format()?;
     verify_line(&fs::read(elf)?, statement, file)
 }

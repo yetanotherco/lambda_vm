@@ -46,6 +46,7 @@ mod paged_mem;
 pub use stark::profile_markers;
 pub mod recursion;
 pub mod security_posture;
+pub mod setup;
 mod statement;
 pub mod tables;
 pub mod test_utils;
