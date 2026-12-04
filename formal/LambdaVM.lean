@@ -20,6 +20,8 @@ public import LambdaVM.Tables.MulCore
 public import LambdaVM.Tables.Mul
 public import LambdaVM.Tables.DvrmCore
 public import LambdaVM.Tables.Dvrm
+public import LambdaVM.Buses.Branch
+public import LambdaVM.Tables.Branch
 public import LambdaVM.Ensembles.EqLookup
 public import LambdaVM.Ensembles.LtStaged
 public import LambdaVM.Buses.Canonical

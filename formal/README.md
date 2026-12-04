@@ -134,6 +134,22 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
   reach that many components; the flattened order is unchanged, so it is still
   the column order of `dvrm.rs`.
 
+- `LambdaVM/Buses/Branch.lean` and `Tables/Branch.lean` — the BRANCH chip, the
+  jump-target table. `BRANCH[next_pc; pc, offset, register, JALR]` is the second
+  bus here that is not a static table: one `Guarantees` clause, premised on the
+  three operands being words — which is the caller's job — and concluding that
+  `JALR` is a bit, which the chip checks itself. `Branch.lean` mirrors the five
+  constraints and six interactions of `branch.rs` over 14 columns. The chip adds
+  one base to the offset, written **twice**, once per base, each guarded by the
+  selector, with virtual carries; the repacked sum `next_pc_unmasked` is virtual
+  too. The low bit is cleared by a `BYTE_ALU[AND, unmasked_low_byte, 254]`
+  lookup, so `next_pc_low[0]` has no constraint of its own: both its value and
+  its byte-ness come from that guarantee. No `BranchCore.lean`: the arithmetic
+  is two carries and a bit-clear, smaller than LT's. The asymmetry that holds
+  the chip up is that `ARE_BYTES[μ, next_pc_low[1]]` fires with multiplicity `1`
+  on every row while `BYTE_ALU` and the three `IS_HALF` fire with `μ`, so the
+  other five columns are bounded only once `μ ≠ 0`.
+
 ## Lessons for big chips (from SHIFT, MUL and DVRM)
 
 - Precompute the `ElaboratedCircuit` instance (`instance elaborated := by
@@ -231,6 +247,16 @@ enforces, on every PR:
   it, with division by zero and the signed overflow `−2^63 / −1` named among
   the cases rather than left to the random ones, and one repeated operation
   asked for both results so the row carries `μ_q > 1` and `μ_r > 1`.
+
+- BRANCH: 5 constraints and 6 interactions, over 14 columns. The column count
+  (`cols::NUM_COLUMNS = 14`), the five constraints in the order `branch.rs`
+  emits them (the two guarded `ADD` carry pairs, `pc` path then `register`
+  path, then `IS_BIT<JALR>`) and the interaction split (`ARE_BYTES` once at
+  multiplicity `1`, `BYTE_ALU` once, `IS_HALF` three times, `BRANCH` pushed)
+  all agree with `branch.rs`. `lean_diff_branch` checks it, with a sum that
+  wraps past `2^64` and an odd unmasked target named among the cases rather
+  than left to the random ones, so `carry_1 = 1` and the `254` mask are both
+  exercised.
 
 Every modelled chip now has a test here. The three that landed without one,
 BYTEWISE, MUL and DVRM, were at parity by inspection until the tests were
@@ -384,7 +410,7 @@ writes the ensemble that crosses them. This model hit it on ALU, on ZERO, on MSB
 IS_HALF and on BYTE_ALU, each one a separate surprise.
 
 `Buses/Canonical.lean` says it up front. `modelChannels` lists the one spelling each bus
-uses; `lt_canonical` through `dvrm_canonical` check the six chips against it. A chip that
+uses; `lt_canonical` through `branch_canonical` check the seven chips against it. A chip that
 moves a pull between `pullIf` and `pullUpTo` on its own now fails `lake build` at that chip,
 not at the next ensemble. Adding a bus means adding a line, so a new bus arrives with its
 spelling decided rather than defaulted.
@@ -394,7 +420,7 @@ closes by evaluating a `String` and no two channels are ever compared. Comparing
 mean unfolding the `Guarantees` closures of a chip with 35 interactions.
 
 It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
-ensemble over all six chips, and `modelChannels_unique_names` is its `unique_channel_names`.
+ensemble over all seven chips, and `modelChannels_unique_names` is its `unique_channel_names`.
 
 `ARE_BYTES` and `HWSL` are the two buses on `toRaw`: the first is pulled with multiplicity
 `1` everywhere, in the model and in the prover, and the second has a single puller.
@@ -508,6 +534,14 @@ Scope limits, not bugs. Each is also noted where it applies.
   lets `dvrm_rows_correct`, `lt_rows_correct` and `mul_rows_correct` speak about
   active rows; what the CPU itself pulls, and with which multiplicity, is not
   checked.
+- **BRANCH is in no ensemble.** Nothing modelled pulls the `BRANCH` bus: its
+  only puller is `CPU`, with multiplicity `branch_cond` (`cpu.rs`), and the
+  CPU reaches ten buses of which six — `Memory`, `MemoryOp`, `Memw`, `Ecall`,
+  `Decode`, `Cpu32` — have no model at all. So `BRANCH.circuit` is a row
+  theorem and a differential check, and no more: no `LogUpBalanced` argument
+  ties its rows to anything, the way `LtStaged` and `DvrmStaged` do for theirs.
+  Adding it to `DvrmStaged` would not help, since a bus that is only pushed
+  cannot balance.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
   loop over all 2^20 rows compares `generate_bitwise_row` with a Rust
   transcription of `Bitwise.row`, not with Lean.
@@ -518,7 +552,7 @@ Scope limits, not bugs. Each is also noted where it applies.
 ## Known differences from the Rust prover
 
 - Every chip whose `μ` the spec types as `Byte` needs the counted treatment LT
-  got above. BYTEWISE, MUL and DVRM have it; BRANCH is not modelled yet.
+  got above. BYTEWISE, MUL, DVRM and BRANCH all have it.
 - `isByte` sends `ARE_BYTES[X, 0]`, as every single-byte check in the prover
   does; `spec/src/is_byte.toml` writes `[0, X]`.
 - `bytewise.toml` is one of the files where the `spec/` copy in this repository
@@ -526,11 +560,20 @@ Scope limits, not bugs. Each is also noted where it applies.
   typed `BaseField` with no range check, while the branch types it `Byte` and
   adds `IS_BYTE[μ]`. The model follows the branch, because an unbounded `μ` on
   the pull side admits no sound bound for counted pulls at all.
+- `branch.toml` lags in the same way, and here the older shape is not merely
+  stale but unsound as a model of the chip: it types `μ` as a `Bit` and guards
+  the check on `next_pc_low[1]` by `μ`, and with that shape a BRANCH row can
+  carry a negative `ARE_BYTES` weight and cancel another table's `μ` bound —
+  the forgery `prover/src/tests/branch_carrier_poc.rs` rejects. `spec/main`
+  types `μ` as a `Byte`, adds an unconditional `IS_BYTE[μ]` and drops the
+  guard, which is what lets the two checks share the one `ARE_BYTES` message
+  `branch.rs` sends. The model follows the branch.
 - `dvrm.toml` lags in the same way, in two readings the model takes from
   `dvrm.rs` and the newer spec instead: the multiplicities are bytes,
   range-checked through `ARE_BYTES`, and `div_by_zero` pads to `0`, not `1`.
 - The `spec/` copy in this repository lags the `spec/main` branch; the spec the
-  models follow is that branch at `2eaf1f080` (EQ's `μ` is `Bit` with
+  models follow is that branch, at `eb00ee1f1` for BRANCH and `2eaf1f080` for
+  the chips that landed before it (EQ's `μ` is `Bit` with
   `IS_BIT[μ]` there). Constraints are cited from `spec/src/*.toml`, which the
   `.typ` pages render.
 

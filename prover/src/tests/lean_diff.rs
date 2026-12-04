@@ -3,7 +3,8 @@
 //! `formal/export/<table>.json` holds the operations of each Lean row circuit:
 //! the constraint polynomials (`assert`) and the bus interactions (`interact`),
 //! with variables numbered in Rust column order. For each of LT, EQ, SHIFT,
-//! BYTEWISE, MUL and DVRM this test evaluates them on random rows next to what the verifier enforces,
+//! BYTEWISE, MUL, DVRM and BRANCH this test evaluates them on random rows next
+//! to what the verifier enforces,
 //! the captured Rust `ConstraintSet` program and, per interaction of
 //! `bus_interactions()`, the multiplicity and LogUp fingerprint expressions of
 //! `emit_multiplicity` and `emit_fingerprint` at fixed challenges, and matches
@@ -149,6 +150,7 @@ fn bus_id_of(channel: &str) -> u64 {
         "HWSL" => BusId::Hwsl,
         "BYTE_ALU" => BusId::ByteAlu,
         "ALU" => BusId::Alu,
+        "BRANCH" => BusId::Branch,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -507,6 +509,87 @@ fn lean_diff_lt() {
         .filter(|r| r[cols::MU].canonical_u64() > 1)
         .count();
     assert!(dedup_rows >= 2, "[LT] the trace has deduplicated rows");
+}
+
+#[test]
+fn lean_diff_branch() {
+    use crate::tables::branch::{
+        BranchConstraints, BranchOperation, bus_interactions, cols, generate_branch_trace,
+    };
+    let mut rng = SplitMix64(0x5B);
+    let mut ops = Vec::new();
+    for &pc in &EDGE {
+        for &offset in &EDGE {
+            for jalr in [false, true] {
+                // `register` takes the edge value too: with `jalr`, the base is
+                // `register`, so passing a random one there would leave the whole
+                // grid testing edges of the `pc` branch only.
+                ops.push(BranchOperation::new(pc, offset, pc, jalr));
+            }
+        }
+    }
+    // The edges the repack and the mask actually turn on: a sum that wraps past 2^64, so
+    // `carry_1 = 1`, once per base so that neither branch's high carry goes untested, and
+    // an odd unmasked target, so `MASK_254` clears a bit that was set.
+    ops.push(BranchOperation::new(u64::MAX, 2, 0, false));
+    ops.push(BranchOperation::new(0, 2, u64::MAX, true));
+    ops.push(BranchOperation::new(0, 3, 0, false));
+    ops.push(BranchOperation::new(7, 0, 0, false));
+    for _ in 0..255 {
+        ops.push(BranchOperation::new(
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64(),
+            rng.next_u64() & 1 == 1,
+        ));
+    }
+    // Repeated operations: deduplicated rows with μ = 3, and one op split into μ = MU_MAX and
+    // μ = 2 rows. The distinct count is not a power of two, so the trace has padding rows.
+    for _ in 0..3 {
+        ops.push(BranchOperation::new(5, 7, 0, false));
+    }
+    for _ in 0..crate::tables::types::MU_MAX + 2 {
+        ops.push(BranchOperation::new(1, 2, 3, true));
+    }
+    let trace = generate_branch_trace(&ops);
+    let lean = load_lean("branch");
+    let interactions = bus_interactions();
+    let honest = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_has_padding("BRANCH", &honest, &[cols::MU]);
+    let report = compare(
+        "BRANCH",
+        &lean,
+        &BranchConstraints,
+        &interactions,
+        cols::NUM_COLUMNS,
+        &honest,
+    );
+    // The Lean model follows `spec/main`: `μ` is a byte, both `IS_BYTE` checks are
+    // unconditional, and they travel as the one `ARE_BYTES[μ, next_pc_low[1]]` message the
+    // Rust chip sends. So the two agree exactly, on both sides.
+    assert!(
+        report.lean_asserts_unmatched.is_empty(),
+        "[BRANCH] Lean-only constraints"
+    );
+    assert!(
+        report.rust_constraints_unmatched.is_empty(),
+        "[BRANCH] Rust-only constraints"
+    );
+    assert!(
+        report.lean_interacts_unmatched.is_empty(),
+        "[BRANCH] Lean-only interactions"
+    );
+    assert!(
+        report.rust_interacts_unmatched.is_empty(),
+        "[BRANCH] Rust-only interactions"
+    );
+    // Same guard as LT: without rows that answer several identical queries the test passes
+    // even if `generate_branch_trace` stops deduplicating, and the μ comment above goes stale.
+    let dedup_rows = honest
+        .iter()
+        .filter(|r| r[cols::MU].canonical_u64() > 1)
+        .count();
+    assert!(dedup_rows >= 2, "[BRANCH] the trace has deduplicated rows");
 }
 
 #[test]
