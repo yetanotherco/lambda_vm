@@ -71,9 +71,12 @@ def shiftResult (word signed direction x s : ℕ) : ℕ :=
 /-- `opsel` of MIN: a toy operation for the counted-pulls PoC, not an RV64IM op. It has the shape
 of DIVREM: its chip pulls LT on this bus and pushes its own result on the same bus.
 
-The value is deliberately outside the prover's `alu_op` enum (`prover/src/tables/types.rs`, which
-ends at `MUL = 7`, `DIVREM = 8`), so the toy cannot collide with a real opsel once MUL and DIVREM
-are modelled on this bus. -/
+The value sits just past the prover's `alu_op` enum (`prover/src/tables/types.rs`, which ends at
+`MUL = 7`, `DIVREM = 8`), so it collides with no opsel the prover defines today, MUL and DIVREM
+included -- those two being the ones still to be modelled on this bus. It is the first free value
+rather than a reserved one: an `alu_op` added upstream would take 9, and then this clause and that
+chip's would both key on `flags.val = 9`. `alu_op` is the low 5 bits of the flag byte, so 31 is
+where a value out of that enum's way would have to go. -/
 def opselMIN : ℕ := 9
 
 /-- What a puller learns. One clause per `opsel`, selected by the flag byte read as a natural.
