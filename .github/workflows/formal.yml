@@ -85,10 +85,12 @@ jobs:
           printf 'name = "probe"\ndefaultTargets = ["Probe"]\n\n[[lean_lib]]\nname = "Probe"\n' > "$probe/lakefile.toml"
           printf 'theorem sorryProbe : True := by sorry\n' > "$probe/Probe.lean"
           log="$probe/build.log"
-          # No `|| true`: a build that emits only this warning exits 0, so the only thing it
-          # could hide is a genuine failure, and then the error below would blame the pattern
-          # for something unrelated to it.
-          (cd "$probe" && lake build) > "$log" 2>&1
+          # Not `|| true`: a failing build stays fatal, and the handler is what makes the
+          # redirect safe. Without it `set -e` aborts the step before the `cat` below, so a
+          # probe that stops building -- a lakefile key Lake drops, a root module it stops
+          # finding -- reports an exit code and not one line of why. That is the same silence
+          # this step exists to break.
+          (cd "$probe" && lake build) > "$log" 2>&1 || { cat "$log"; exit 1; }
           cat "$log"
           if ! grep -qE "$SORRY_RE" "$log"; then
             echo "::error::the sorry pattern matches nothing a build of a deliberate sorry emits, so the gate in the next step would let a sorry through"

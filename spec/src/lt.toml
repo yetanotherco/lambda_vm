@@ -102,6 +102,11 @@ name = "range"
 desc = "Range-check the inputs"
 
 [[constraints.range]]
+kind = "template"
+tag = "IS_BYTE"
+input = ["μ"]
+
+[[constraints.range]]
 kind = "interaction"
 tag = "IS_HALF"
 input = [["idx", "lhs", 1]]
@@ -126,12 +131,6 @@ kind = "template"
 tag = "IS_BIT"
 input = ["invert"]
 ref = "lt:c:range_invert"
-
-[[constraints.range]]
-kind = "template"
-tag = "IS_BYTE"
-input = ["μ"]
-ref = "lt:c:range_mu"
 
 [[constraint_groups]]
 name = "defs"
