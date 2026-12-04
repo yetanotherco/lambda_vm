@@ -907,6 +907,12 @@ fn add_range(a: (i128, i128), b: (i128, i128)) -> (i128, i128) {
 ///   integer equation, and the 16 telescope to `N = Q·p` over the integers;
 /// - the quotient of any identity on 256-bit operands fits its signed 17
 ///   digits, and the reduction `K = q·r + k` is an integer equation too.
+///
+/// "Every limb a halfword" covers a step's `A` and `G`, which its row does
+/// not check: they are halfwords because the chain carries only values a
+/// sender checked (the call row's `P`, a step's `R`), and that holds because
+/// every sender is a row at `MU = 1` (the step row's `MU` bit rule,
+/// `bn_step_mu_is_a_bit`).
 #[test]
 fn bn_carry_and_quotient_bounds_are_computed() {
     let conv = |coef: i128, k: usize| scaled(coef, products_at(k) * TOP * TOP);
@@ -3230,16 +3236,16 @@ fn bn_mul_mu_is_a_bit() {
 /// positive copy of the same step (the two cancel on the chain), the mutant
 /// without the rule is refused by those negated lookups alone.
 ///
-/// No balanced set of rows with a wrong result found (what was tried): a
-/// negated step reverses a step on the chain (it takes the step's result
-/// and gives back its accumulator), and only a double that asks for no add,
-/// or an add, can be reversed (`NEXT·(1 − MU)` forces `NEXT = 0`), so with
-/// every ticket a positive double's, each state of the path is still fixed
-/// modulo `p`; and the negated lookups can answer only positive cells of the
-/// same values, which here are carries just below `−2^23` and quotient tops
-/// just below `−2^15`: with those the identities stay integer equations
-/// (the bound test's margin), so they buy no wrong relation. The rule is
-/// kept: it is what makes the argument short.
+/// What the rule keeps: the chain's range induction (every value on bus 53
+/// a sender's checked limbs). Under the mutant a negated row sends its own
+/// accumulator unchecked: a pair at `MU = −1` and `1` with the same tuples
+/// carries an accumulator whose first limb is `2^16` or more (the same
+/// integer, one limb out of range) from the one to the other, and nothing
+/// reads that limb's range; the pair is still refused only by the negated
+/// row's own lookups. A forgery would need a pair whose negated cells answer
+/// a forged step's out-of-range carry, a lattice search over the free `A`
+/// and `G`, not constructed (the honest negation shown here is not that
+/// attack); the rule is kept.
 #[test]
 fn bn_step_mu_is_a_bit() {
     let step_all = steps::bus_interactions();
@@ -3282,6 +3288,39 @@ fn bn_step_mu_is_a_bit() {
     assert!(
         m.left.is_empty() && m.broken.is_empty() && !m.unanswered.is_empty(),
         "{m:?}"
+    );
+
+    // Under the mutant an accumulator limb out of range rides the chain: the
+    // same double with A's first limb at 2^16 or more (the integer kept), at
+    // MU = 1 and at MU = −1 (one sends that A, the other receives it), beside
+    // the honest call. Nothing reads that limb's range; the mutant's only
+    // refusals are the negated row's own lookups, none of them that limb.
+    let mut twin = chain[at].clone();
+    split_out(&mut twin.ax, 0);
+    recarry_step(&mut twin);
+    let wide = twin.ax[0];
+    assert!(wide >= 1 << 16);
+    let mut neg = twin.clone();
+    neg.mu = -1;
+    let mut scene = honest_scene(vec![o]);
+    scene.extra_steps = vec![twin, neg];
+    let bench = scene.bench();
+    assert!(
+        refused_by_constraints(&real(&bench), steps::NAME, &rule)
+            || !real(&bench).broken.is_empty(),
+        "{:?}",
+        real(&bench)
+    );
+    let m = verdict_under(&bench, (&[], 3), &rule);
+    assert!(
+        m.left.is_empty() && m.broken.is_empty() && !m.unanswered.is_empty(),
+        "{m:?}"
+    );
+    assert!(
+        m.unanswered
+            .iter()
+            .all(|(_, tuple)| tuple.first() != Some(&(wide as u64))),
+        "the wide limb is no lookup's: {m:?}"
     );
 }
 

@@ -15,7 +15,10 @@
 //!
 //! The row range-checks `R`, `m`, the quotients and the carries. It checks
 //! neither `A` nor `G`: every value the chain carries was range-checked by its
-//! sender (the call row for `P`, a step row for its `R`). Neither does it
+//! sender (the call row for `P`, a step row for its `R`). That holds because
+//! every sender is a row at `MU = 1` (`MU`'s bit rule): a row at `MU = −1`
+//! would act as a reversed step and send its own `A` and `G` unchecked.
+//! Neither does it
 //! check `R < p`: the three identities hold modulo `p` whatever representative
 //! a coordinate has, and the call row checks the result it drains below `p`.
 //! On a path from the call row's seed every step is regular (`ecsm::bn254`),
@@ -474,10 +477,14 @@ type Ext = GoldilocksExtension;
 /// The step table's constraints (53, [`constraint`]), degree 3 (`op·m·g`).
 ///
 /// `MU`'s bit rule is the only bound on `MU` (a step row has no one-hot
-/// flags): a row at `MU = −1` reverses a step on the chain and sends every
-/// lookup negated, which could answer an out-of-range cell of another row.
-/// No forgery the rule alone stops was found; `bn_step_mu_is_a_bit` says
-/// what was tried.
+/// flags), and it keeps the chain's range induction: a row at `MU = −1` acts
+/// as a reversed step and sends its own `A` and `G` into the chain unchecked
+/// (a row that receives them reads limbs no check has seen, so its identities
+/// are field equations, not integer ones), and it sends every lookup negated,
+/// which could answer another row's out-of-range cell. The attack it stops is
+/// a cancelling pair (one row at `MU = 1`, one at `−1`, the same tuples, free
+/// `A` and `G`) whose negated cell answers a forged step's out-of-range carry;
+/// finding one is a lattice search, not done (`bn_step_mu_is_a_bit`).
 ///
 /// Guards implied by others, kept because they cost nothing:
 /// - [`constraint::OP_BIT`]: a received `op` matches a sent one, which is
