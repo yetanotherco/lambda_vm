@@ -290,10 +290,9 @@ pub enum KindRelation {
     /// `table` holds exactly one table when `of` holds any, none otherwise:
     /// a constant table the calls of `of` look up.
     OneWhenAny { table: CallTable, of: CallTable },
-    /// `needs` holds a table whenever `table` holds one: a call table and the
-    /// step table its calls chain into. Only for a pair where every honest
-    /// call of `table` makes a row of `needs` (a block whose calls all make
-    /// none would otherwise be refused).
+    /// `needs` holds a table whenever `table` holds one: a step table and
+    /// the call table its rows chain from (every step row is a call's, while
+    /// a call may make no step, so the rule goes this way only).
     Needs { table: CallTable, needs: CallTable },
 }
 
@@ -343,7 +342,7 @@ pub(crate) fn check_kind_relations(
             KindRelation::Needs { table, needs } => {
                 if count(table) > 0 && count(needs) == 0 {
                     return Err(Error::InvalidTableCounts(format!(
-                        "{} is stated without {}: its calls chain into it",
+                        "{} is stated without {}: its rows chain from its calls",
                         table.name(),
                         needs.name()
                     )));

@@ -139,6 +139,9 @@ pub mod multilinear_table_tests;
 pub mod ood_window_ir_tests;
 
 #[cfg(test)]
+#[cfg(feature = "parallel")]
+pub mod bn254_block_tests;
+#[cfg(test)]
 pub mod page_layout_tests;
 #[cfg(test)]
 pub mod page_offset_forgery_poc;

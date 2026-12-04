@@ -96,8 +96,9 @@ const SHA256_KINDS: [CallTable; 4] = [
 /// ★ The kinds are the format's constants: ids 1 to 17 in `ALL`'s order (no
 /// id skipped, the newest last), each read back by its id and named once; no
 /// other id is a kind and the list's word reads as its name. Only the
-/// SHA-256, arithmetic and field kinds have caps, AIRs and interactions;
-/// each field kind at most 128 tables of `2^18` rows.
+/// SHA-256, arithmetic, bn254 and field kinds have caps, AIRs and
+/// interactions; each field kind at most 128 tables of `2^18` rows, the bn254
+/// steps 256 of `2^18` and its calls 64 of `2^16`.
 #[test]
 fn the_kinds_are_the_formats_constants() {
     let names = [
@@ -132,6 +133,8 @@ fn the_kinds_are_the_formats_constants() {
             CallTable::Arith256 => 161,
             CallTable::Arith256Wide => 164,
             CallTable::Arith256Div => 159,
+            CallTable::Bn254Steps => 170,
+            CallTable::Bn254 => 545,
             CallTable::Fp381 => 215,
             CallTable::Fp2Bls381 => 424,
             CallTable::Fp254 => 145,
@@ -170,6 +173,19 @@ fn the_kinds_are_the_formats_constants() {
             kind.name()
         );
     }
+    assert_eq!(
+        [CallTable::Bn254Steps, CallTable::Bn254].map(|kind| kind.caps()),
+        [
+            Some(crate::call_tables::CallCaps {
+                max_tables: 256,
+                max_vars: 18,
+            }),
+            Some(crate::call_tables::CallCaps {
+                max_tables: 64,
+                max_vars: 16,
+            })
+        ]
+    );
     for id in [0u64, 18, 255, u64::MAX] {
         assert_eq!(CallTable::from_id(id), None, "{id}");
     }
@@ -178,10 +194,16 @@ fn the_kinds_are_the_formats_constants() {
     assert_ne!(CALL_TABLES_WORD, block_whir::FUSED_MEMORY_WORD);
     assert_eq!(
         KIND_RELATIONS,
-        &[KindRelation::OneWhenAny {
-            table: CallTable::Sha256K,
-            of: CallTable::Sha256
-        }]
+        &[
+            KindRelation::OneWhenAny {
+                table: CallTable::Sha256K,
+                of: CallTable::Sha256
+            },
+            KindRelation::Needs {
+                table: CallTable::Bn254Steps,
+                needs: CallTable::Bn254
+            }
+        ]
     );
 }
 
@@ -371,8 +393,11 @@ fn a_list_under_another_format_is_refused_by_name() {
 
 /// ★ The rules between kinds, each refused by name: SHA256_K is one table
 /// when SHA256 holds any and none otherwise (the mutant takes both kinds, so
-/// the rule is what refuses); a `Needs` rule refuses its table without the
-/// one it needs (through the hook itself: no kind has such a rule yet).
+/// the rule is what refuses); the bn254 steps are refused without the bn254
+/// calls (`bn_steps_stated_without_calls_refused`), and the calls are taken
+/// without steps (`bn_calls_stated_without_steps_accepted`: a block whose
+/// calls all have `k = 1`); the relation reversed is a mutant that refuses
+/// that block.
 #[test]
 fn the_rules_between_kinds_are_refused_by_name() {
     let words = MemoryFormat::Words;
@@ -386,17 +411,24 @@ fn the_rules_between_kinds_are_refused_by_name() {
         "SHA256_K holds 0 tables when SHA256 holds none, not 1"
     );
     unchecked(|| call_tables_under(words, &[[sha, 1], [k, 1]])).expect("both");
-    let needs = [KindRelation::Needs {
+    let (steps, calls) = (CallTable::Bn254Steps.id(), CallTable::Bn254.id());
+    assert_eq!(
+        refusal(call_tables_under(words, &[[steps, 2]])),
+        "ECDAS_BN254 is stated without BN254: its rows chain from its calls"
+    );
+    assert_eq!(
+        call_tables_under(words, &[[calls, 1]]).expect("calls without steps"),
+        vec![(CallTable::Bn254, 1)]
+    );
+    assert_eq!(
+        call_tables_under(words, &[[steps, 2], [calls, 1]]).expect("both"),
+        vec![(CallTable::Bn254Steps, 2), (CallTable::Bn254, 1)]
+    );
+    let reversed = [KindRelation::Needs {
         table: CallTable::Bn254,
         needs: CallTable::Bn254Steps,
     }];
-    assert_eq!(
-        refusal(check_kind_relations(&[(CallTable::Bn254, 1)], &needs)),
-        "BN254 is stated without ECDAS_BN254: its calls chain into it"
-    );
-    check_kind_relations(&[(CallTable::Bn254Steps, 2), (CallTable::Bn254, 1)], &needs)
-        .expect("with its steps");
-    check_kind_relations(&[(CallTable::Bn254Steps, 1)], &needs).expect("steps alone");
+    assert!(check_kind_relations(&[(CallTable::Bn254, 1)], &reversed).is_err());
 }
 
 /// ★ The word memory format's statement words close with the call tables:
@@ -430,10 +462,10 @@ fn the_word_statement_words_close_with_the_call_tables() {
 }
 
 /// ★ The encoding round-trips, exhaustively over the kinds: every subset of
-/// the thirteen kinds at one table each (the mutant takes every kind) is
-/// either read back from its encoding as itself, or refused by the rule
-/// between SHA256 and SHA256_K exactly when it breaks it. So no two lists the
-/// reader takes share an encoding.
+/// the kinds at one table each (the mutant takes every kind) is either read
+/// back from its encoding as itself, or refused by a rule between kinds
+/// exactly when it breaks it (SHA256 and SHA256_K; the bn254 steps without
+/// the bn254 calls). So no two lists the reader takes share an encoding.
 #[test]
 fn the_encoding_round_trips_over_every_set_of_kinds() {
     let n = CallTable::ALL.len();
@@ -456,18 +488,28 @@ fn the_encoding_round_trips_over_every_set_of_kinds() {
                     taken += 1;
                 }
                 Err(crate::Error::InvalidTableCounts(why)) => {
-                    assert_ne!(
-                        has(CallTable::Sha256),
-                        has(CallTable::Sha256K),
-                        "{mask:#x}: {why}"
-                    );
-                    assert!(why.starts_with("SHA256_K holds "), "{mask:#x}: {why}");
+                    if has(CallTable::Sha256) != has(CallTable::Sha256K) {
+                        assert!(why.starts_with("SHA256_K holds "), "{mask:#x}: {why}");
+                    } else {
+                        assert!(
+                            has(CallTable::Bn254Steps) && !has(CallTable::Bn254),
+                            "{mask:#x}: {why}"
+                        );
+                        assert!(
+                            why.starts_with("ECDAS_BN254 is stated "),
+                            "{mask:#x}: {why}"
+                        );
+                    }
                 }
                 Err(other) => panic!("{other:?}"),
             }
         }
     });
-    assert_eq!(taken, 1 << (n - 1), "half the sets break the SHA256_K rule");
+    assert_eq!(
+        taken,
+        3 << (n - 3),
+        "half the sets break the SHA256_K rule, a quarter the bn254 one"
+    );
 }
 
 /// A small deterministic generator for the reader fuzz.

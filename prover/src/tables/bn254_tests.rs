@@ -4572,3 +4572,31 @@ fn bn_two_call_rows_for_one_ecall_refused() {
         "{v:?}"
     );
 }
+
+// =========================================================================
+// The word format's census
+// =========================================================================
+
+/// Honest call rows (`k = 1` among them) for the word format's census.
+pub(in crate::tables) fn census_rows() -> Vec<Vec<FE>> {
+    honest_ops(6)
+        .iter()
+        .map(|o| call_row_values(&CallRow::honest(o).expect("an honest call")))
+        .collect()
+}
+
+/// Honest step rows (doubles, asking for an add or not, and adds).
+pub(in crate::tables) fn step_census_rows() -> Vec<Vec<FE>> {
+    let (_, steps) = call_rows(&op(G, [0b1011_0101, 0, 0, 0])).expect("an honest call");
+    steps.iter().map(step_row_values).collect()
+}
+
+/// The call table's constraints on one row.
+pub(in crate::tables) fn call_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&Bn254Constraints, row)
+}
+
+/// The step table's constraints on one row.
+pub(in crate::tables) fn step_constraints(row: &[FE]) -> Vec<FE> {
+    constraint_values(&Bn254StepConstraints, row)
+}

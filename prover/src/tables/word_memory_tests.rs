@@ -1945,6 +1945,14 @@ fn evaluator(name: &str) -> Option<(Eval, usize)> {
             super::arith256_div::tests::div_constraints as Eval,
             super::arith256_div::cols::NUM_COLUMNS,
         )),
+        "BN254" => Some((
+            super::bn254::tests::call_constraints as Eval,
+            super::bn254::cols::NUM_COLUMNS,
+        )),
+        "ECDAS_BN254" => Some((
+            super::bn254::tests::step_constraints as Eval,
+            super::bn254_steps::cols::NUM_COLUMNS,
+        )),
         _ => Field::ALL
             .into_iter()
             .find(|&field| fp381::name(field) == family)
@@ -2952,6 +2960,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
     static ARITH256: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static ARITH256_WIDE: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static ARITH256_DIV: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BN254: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
+    static BN254_STEPS: OnceLock<Vec<Vec<FE>>> = OnceLock::new();
     static FIELDS: [OnceLock<Vec<Vec<FE>>>; Field::ALL.len()] =
         [const { OnceLock::new() }; Field::ALL.len()];
     match name.split('[').next().unwrap_or(name) {
@@ -2961,6 +2971,8 @@ fn chip_rows(name: &str) -> &'static [Vec<FE>] {
         "ARITH256" => ARITH256.get_or_init(super::arith256::tests::census_rows),
         "ARITH256_WIDE" => ARITH256_WIDE.get_or_init(super::arith256_wide::tests::census_rows),
         "ARITH256_DIV" => ARITH256_DIV.get_or_init(super::arith256_div::tests::census_rows),
+        "BN254" => BN254.get_or_init(super::bn254::tests::census_rows),
+        "ECDAS_BN254" => BN254_STEPS.get_or_init(super::bn254::tests::step_census_rows),
         family => Field::ALL
             .into_iter()
             .find(|&field| super::fp381::name(field) == family)
@@ -3976,6 +3988,8 @@ fn every_landed_call_kind_is_in_the_census() {
             (CallTable::Sha256K, 1),
             (CallTable::Arith256, 1),
             (CallTable::Arith256Wide, 1),
+            (CallTable::Bn254Steps, 1),
+            (CallTable::Bn254, 1),
             (CallTable::Arith256Div, 1),
             (CallTable::Fp381, 1),
             (CallTable::Fp2Bls381, 1),
