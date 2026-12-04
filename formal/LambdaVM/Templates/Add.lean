@@ -55,6 +55,23 @@ instance (lhs rhs sum : DWordWL (Expression (F p))) : ExplicitCircuit (add lhs r
 instance (lhs rhs diff : DWordWL (Expression (F p))) : ExplicitCircuit (sub lhs rhs diff) :=
   inferInstanceAs (ExplicitCircuit (add rhs diff lhs))
 
+/-- `ADD<cond; lhs, rhs> = sum`: both carries are bits whenever `cond ≠ 0`.
+
+BRANCH is the first chip here to need the guarded form. It computes one `next_pc_unmasked`
+from two possible bases and lets `JALR` select, so it writes this addition twice, with
+`cond = 1 − JALR` and `cond = JALR`; exactly one is active on a row. -/
+@[circuit_norm]
+def addIf (cond : Expression (F p)) (lhs rhs sum : DWordWL (Expression (F p))) :
+    Circuit (F p) Unit := do
+  isBitIf cond (Add.carry0 lhs rhs sum)
+  isBitIf cond (Add.carry1 lhs rhs sum)
+
+instance (cond : Expression (F p)) (lhs rhs sum : DWordWL (Expression (F p))) :
+    ExplicitCircuit (addIf cond lhs rhs sum) :=
+  .of_eq (circuit' := do
+      isBitIf cond (Add.carry0 lhs rhs sum)
+      isBitIf cond (Add.carry1 lhs rhs sum)) rfl (by infer_explicit_circuit)
+
 namespace Add
 
 /-! ## The carries, read on naturals -/
