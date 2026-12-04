@@ -651,17 +651,17 @@ fn the_blake3_driver_with_level_2_streamed_proves_the_same_level_bytes() {
 /// disabled to isolate the step under test.
 #[derive(Clone, Copy, Debug, Default)]
 struct ChainSteps {
-    /// `LAMBDA_VM_LEVELS_FILL_PARTS`.
+    /// `levels::fill_parts`.
     fill_parts: bool,
-    /// `LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY`.
+    /// `levels::commit_next_early`.
     commit_early: bool,
     /// `LAMBDA_VM_LEVELS_COLUMNS_TILED`.
     tiled: bool,
     /// `LAMBDA_VM_LEVELS_PACKS_BESIDE`.
     packs: bool,
-    /// `LAMBDA_VM_LEVELS_NEXT_BESIDE`.
+    /// `levels::next_beside`.
     next_beside: bool,
-    /// `LAMBDA_VM_LEVELS_WAVES_IN_ORDER`.
+    /// `levels::waves_in_order`.
     waves_in_order: bool,
     /// The pipelined block options, where the base states its statement
     /// early and level 1 makes its program from it.
@@ -783,7 +783,7 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
 }
 
 /// ★ Each level's fill with its three parts at once
-/// (`LAMBDA_VM_LEVELS_FILL_PARTS`) is the same fill: a small BLAKE3 block
+/// (`levels::fill_parts`) is the same fill: a small BLAKE3 block
 /// driven with the knob on proves each level's bytes as [`prove_levels`] does
 /// over the same base. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed
 /// identity check.
@@ -798,7 +798,7 @@ fn the_blake3_driver_with_its_fill_parts_at_once_proves_the_same_level_bytes() {
 }
 
 /// ★ Level 2's stacks committed as level 1's prove returns
-/// (`LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY`) are the same commit: a small BLAKE3
+/// (`levels::commit_next_early`) are the same commit: a small BLAKE3
 /// block driven with the knob on proves each level's bytes as [`prove_levels`]
 /// does, and the driver started level 2's commit before it joined level 2's
 /// streamed execution; with the knob off, after. Needs
@@ -1288,7 +1288,7 @@ fn a_lean_level_plan_emits_the_measured_plans_program() {
 }
 
 /// ★ Level 1's and level 2's waves run in program order on their own thread
-/// (`LAMBDA_VM_LEVELS_WAVES_IN_ORDER`) are the same executions: a small
+/// (`levels::waves_in_order`) are the same executions: a small
 /// BLAKE3 block driven with the knob on proves each level's bytes as
 /// [`prove_levels`] does over the same base. Needs
 /// `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed identity check.
@@ -1994,7 +1994,7 @@ fn the_blake3_driver_with_its_level_commits_on_card_1_proves_the_same_level_byte
 }
 
 /// ★ Level 2 executed beside its own preparation
-/// (`LAMBDA_VM_LEVELS_NEXT_BESIDE`), alone and with its stacks committed
+/// (`levels::next_beside`), alone and with its stacks committed
 /// early, is the same level: a small BLAKE3 block driven with the knob on
 /// proves each level's bytes as [`prove_levels`] does over the same base, and
 /// the driver stamps the prebuild made beside the stream. Needs
@@ -2020,7 +2020,7 @@ fn the_blake3_driver_with_level_2_beside_its_prepare_proves_the_same_level_bytes
 
 /// The BLAKE3 driver with every level's prepared stacks retired and each group
 /// opened beside the next group's argue where the plan fits
-/// (`LAMBDA_VM_LEVELS_OVERLAP_PLANNED`) proves the same level bytes as
+/// (`wlfm::overlap_planned`) proves the same level bytes as
 /// [`prove_levels`] does over the same base with held stacks; it reports how
 /// many groups opened beside and how many the plan kept alone. Needs
 /// `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed identity check.
@@ -2087,7 +2087,7 @@ fn the_blake3_driver_with_the_planned_overlap_proves_the_same_level_bytes() {
 }
 
 /// The BLAKE3 driver with every level's prepared stacks retired and each
-/// retired stack's columns put on the card once (`LAMBDA_VM_LEVELS_UPLOAD_ONCE`)
+/// retired stack's columns put on the card once (`wlfm::upload_once`)
 /// with `LAMBDA_VM_LEVELS_NARROW_STORE` forced off proves the same level bytes
 /// as [`prove_levels`] does over the same base with held stacks. On a card
 /// some group used its wide store and none was refused.
@@ -2827,8 +2827,8 @@ fn the_rta_posture_word_must_be_the_builds() {
 
 /// Level 1's and level 2's host chains, on the driver's clock: what each
 /// waited for before its prove could start, so a lever on the chain reads as
-/// a moved stamp (the levels' chain steps, `LAMBDA_VM_LEVELS_FILL_PARTS`,
-/// `LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY`).
+/// a moved stamp (the levels' chain steps, `levels::fill_parts`,
+/// `levels::commit_next_early`).
 fn print_level_chains(t: &super::levels::LevelsTimes, l1_prove_from: f64) {
     let p = t.plan_split;
     println!(

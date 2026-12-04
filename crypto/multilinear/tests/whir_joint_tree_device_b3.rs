@@ -266,10 +266,9 @@ fn a_blake3_joint_run_on_the_card_proves_the_hosts_bytes() {
         let (roots, whole) = stack
             .try_prove(&cfg, None)
             .unwrap_or_else(|e| panic!("{}, whole: {e:?}", stack.name));
-        // A group's encodes one at a time (the default): each waited for.
-        assert_eq!(
+        // A group's encodes one at a time: each waited for.
+        assert!(
             gpu::serial_encode_waits() > waits,
-            gpu::serial_encodes(),
             "{}: the encodes waited for one at a time",
             stack.name
         );

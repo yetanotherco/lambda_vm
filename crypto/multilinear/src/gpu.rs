@@ -396,33 +396,15 @@ fn note_tree_commit_error(log_len: u32, log_folding: usize, err: &dyn core::fmt:
     });
 }
 
-/// The knob for [`serial_encodes`]: `0` lets a group's encodes run side by
-/// side on their own streams (as before); unset, `1` or anything else, one at
-/// a time.
-pub const SERIAL_ENCODES_ENV: &str = "LAMBDA_VM_COMMIT_ENCODES_SERIAL";
-
-/// ★ Whether a grouped round-0 commit waits for each codeword's encode before
-/// it starts the next (the default). Each encode holds a coefficient buffer of
-/// the stack's size (and its transform's scratch) that the card's memory pool
-/// frees only when its stream reaches the free; four encodes queued on four
-/// streams hold four of them at once, beside the four codewords. The group's
-/// room promises all four (`room_turns_for`), so this is the card the commit
-/// really uses, not what the ledger counts: one at a time holds one, and the
-/// other three buffers' worth of the promise is card left free beside the
-/// commit. The codewords, the tree and the proof's bytes are the same; the
-/// encodes are bandwidth-bound, so running them one after another costs
-/// little. Read once.
-pub fn serial_encodes() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| serial_encodes_setting(std::env::var(SERIAL_ENCODES_ENV).ok().as_deref()))
-}
-
-/// [`serial_encodes`]' reading of its knob: only `0` turns it off.
-pub fn serial_encodes_setting(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
-}
-
-/// Grouped commits' encodes waited for one at a time ([`serial_encodes`]).
+/// Grouped commits' encodes waited for one at a time. A grouped round-0 commit
+/// waits for each codeword's encode before it starts the next: each encode
+/// holds a coefficient buffer of the stack's size (and its transform's
+/// scratch) that the card's memory pool frees only when its stream reaches the
+/// free, so four encodes queued on four streams would hold four of them at
+/// once, beside the four codewords. The group's room promises all four
+/// (`room_turns_for`); one at a time holds one, and the rest of the promise is
+/// card left free beside the commit. The encodes are bandwidth-bound, so
+/// running them one after another costs little.
 static SERIAL_ENCODE_WAITS: AtomicU64 = AtomicU64::new(0);
 
 /// How many encodes a grouped commit waited for before the next.
@@ -432,21 +414,6 @@ pub fn serial_encode_waits() -> u64 {
 
 pub(crate) fn note_serial_encode_wait() {
     SERIAL_ENCODE_WAITS.fetch_add(1, Ordering::Relaxed);
-}
-
-#[cfg(test)]
-mod serial_encodes_tests {
-    /// Only `0` lets a group's encodes run side by side.
-    #[test]
-    fn the_serial_encodes_knob_is_on_unless_its_word_is_zero() {
-        use super::serial_encodes_setting as s;
-        assert!(s(None));
-        assert!(s(Some("")));
-        assert!(s(Some("1")));
-        assert!(s(Some("yes")));
-        assert!(!s(Some("0")));
-        assert!(!s(Some(" 0 ")));
-    }
 }
 
 /// Called where a commit gives up on the device. Counts in non-cuda builds
@@ -2171,31 +2138,13 @@ pub fn force_hand_back_for_tests(on: bool) {
     HAND_BACK_FORCED.store(on, Ordering::Relaxed);
 }
 
-/// `LAMBDA_VM_ARGUE_BIN_HAND_BACK`: a batched argue's bin whose trees the
-/// card cannot all carry at once has its trees hand their input layers back
-/// ([`prefer_hand_back`]), so each promises `3·cells` where carrying it
-/// promises `4·cells` and the bin's every tree fits where today the last
-/// ones go to the host. The same trees, so the same proof. On by default;
-/// only `0` turns it off. Read once a process.
-pub const BIN_HAND_BACK_ENV: &str = "LAMBDA_VM_ARGUE_BIN_HAND_BACK";
-
-/// Whether [`BIN_HAND_BACK_ENV`] is on (or a test has made every bin hand
-/// back, `force_bin_hand_back_for_tests`).
-pub fn bin_hand_back() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    bin_hand_back_forced()
-        || *ON.get_or_init(|| {
-            crate::logup::knob_on_unless_zero(std::env::var(BIN_HAND_BACK_ENV).ok().as_deref())
-        })
-}
-
 /// A test's switch: every bin hands back, whether or not it fits.
 #[cfg(any(test, feature = "test-faults"))]
 static BIN_HAND_BACK_FORCED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// Tests only: every batched argue bin hands its trees' input layers back as
-/// one the card cannot carry would ([`BIN_HAND_BACK_ENV`]), so a test can
+/// one the card cannot carry would ([`bin_cannot_carry`]), so a test can
 /// reach that path on tables that fit. Process-wide: a test that sets it
 /// holds its suite's switch lock.
 #[doc(hidden)]
@@ -2244,7 +2193,9 @@ pub fn with_gkr_tree_layout<R>(ladder: crate::gkr_lockstep::GkrLadder, f: impl F
 
 /// Whether a bin whose trees carry `carries` bytes each cannot carry them all
 /// at once on a ledger that has promised `held` of `budget`: then its trees
-/// hand their input layers back ([`BIN_HAND_BACK_ENV`]).
+/// hand their input layers back ([`prefer_hand_back`]), so each promises
+/// `3·cells` where carrying it promises `4·cells` and the bin's every tree
+/// fits. The same trees, so the same proof.
 pub fn bin_cannot_carry(held: u64, budget: u64, carries: &[u64]) -> bool {
     let need = carries.iter().fold(0u64, |a, &b| a.saturating_add(b));
     held.saturating_add(need) > budget
@@ -7287,11 +7238,7 @@ fn carried_or_handed_back(
         math_cuda::device::reserve(eager).filter(|_| !forced)
     };
     let hand_back = forced || preferred;
-    if !hand_back
-        && carried.is_none()
-        && BATCHED_TREE_REFUSAL.with(|slot| slot.get().is_some())
-        && bin_hand_back()
-    {
+    if !hand_back && carried.is_none() && BATCHED_TREE_REFUSAL.with(|slot| slot.get().is_some()) {
         // The batched caller can retry with a trim and the smaller layout.
         note_gkr_tree_refusal(eager, full);
         return None;
@@ -10706,9 +10653,6 @@ pub fn joint_streamed_builds_here() -> u64 {
     0
 }
 
-/// The knob for [`streamed_joint_leaves`]: `0` turns it off.
-pub const STREAMED_LEAVES_ENV: &str = "LAMBDA_VM_COMMIT_STREAMED_LEAVES";
-
 /// Test override of [`streamed_joint_leaves`]: 0 none, 1 on, 2 off.
 #[cfg(any(test, feature = "test-faults"))]
 static STREAMED_LEAVES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -10720,16 +10664,10 @@ static STREAMED_LEAVES_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::
 /// the commitment keeps no codeword ([`crate::whir_commit::Codeword::Streamed`]),
 /// so only a group committed to be retired before it is opened streams
 /// (`crate::stacked_eval::StackedCommitment::commit_to_retire`, the block
-/// prover's phase A). On by default (`LAMBDA_VM_COMMIT_STREAMED_LEAVES=0`
-/// commits a run's codewords all at once); read once.
+/// prover's phase A). Always, unless a test forces the all-at-once commit
+/// (`force_streamed_joint_leaves`).
 pub fn streamed_joint_leaves() -> bool {
-    match test_setting!(STREAMED_LEAVES_FORCED.load(Ordering::Relaxed), 0) {
-        1 => return true,
-        2 => return false,
-        _ => {}
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| streamed_leaves_setting(std::env::var(STREAMED_LEAVES_ENV).ok().as_deref()))
+    test_setting!(STREAMED_LEAVES_FORCED.load(Ordering::Relaxed) != 2, true)
 }
 
 /// Joint runs committed: all of them, and those committed to be retired
@@ -10810,26 +10748,6 @@ pub fn joint_runs_here() -> (u64, u64, u64) {
         JOINT_RUNS_TO_RETIRE.here(),
         joint_streamed_builds_here(),
     )
-}
-
-/// [`streamed_joint_leaves`]' reading of its knob: only `0` turns it off.
-pub fn streamed_leaves_setting(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
-}
-
-#[cfg(test)]
-mod streamed_leaves_knob_tests {
-    /// Streamed by default: only `0` commits a run's codewords all at once.
-    #[test]
-    fn the_streamed_leaves_knob_is_on_unless_its_word_is_zero() {
-        use super::streamed_leaves_setting as s;
-        assert!(s(None));
-        assert!(s(Some("")));
-        assert!(s(Some("1")));
-        assert!(s(Some("yes")));
-        assert!(!s(Some("0")));
-        assert!(!s(Some(" 0 ")));
-    }
 }
 
 #[cfg(test)]
@@ -11555,7 +11473,6 @@ mod tests {
         assert!(on(Some("yes")));
         assert!(!on(Some("0")));
         assert!(!on(Some(" 0 ")));
-        assert_eq!(BIN_HAND_BACK_ENV, "LAMBDA_VM_ARGUE_BIN_HAND_BACK");
     }
 
     /// The preference is this thread's, scoped to the call, and restored even

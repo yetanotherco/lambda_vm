@@ -919,9 +919,7 @@ fn range_leaf_program(
 }
 
 /// How the cluster's leaf and join stream their pieces: as the one-machine
-/// driver does, by its two words ([`levels::fill_parts`],
-/// [`levels::waves_in_order`]; each read once a process from its own
-/// environment, both on unless `0`). The same bytes either way.
+/// driver does ([`levels::fill_parts`], [`levels::waves_in_order`]).
 fn stream_opts() -> levels::StreamOpts {
     levels::StreamOpts {
         fill_parts: levels::fill_parts(),

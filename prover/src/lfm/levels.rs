@@ -740,49 +740,29 @@ pub const BESIDE_NICE_ENV: &str = "LAMBDA_VM_LEVELS_BESIDE_NICE";
 /// The nice value [`BESIDE_NICE_ENV`]'s threads run at on Linux.
 pub const BESIDE_NICE: i32 = 10;
 
-/// `LAMBDA_VM_LEVELS_FILL_PARTS=1`: each level's fill runs its three parts at
-/// once (the chips' traces, the lean BLAKE3 tables, the one-output selects'
-/// and cap tables), each on a thread of its own, where they otherwise run one
-/// after another ([`super::proof::lfm_fill_executed_parts`]). The same tables
-/// from the same records, so the same proofs. `0` off; unset (or any other
-/// word), on exactly where the process proves over two cards
-/// ([`super::wlfm_knobs::two_cards`]), the default. The word is read once a
-/// process, on the driver's thread.
-pub const FILL_PARTS_ENV: &str = "LAMBDA_VM_LEVELS_FILL_PARTS";
-
 std::thread_local! {
     /// A test's [`fill_parts`] on this thread.
     static FILL_PARTS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests only: [`fill_parts`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
+/// default). The driver reads it on its own thread.
 #[doc(hidden)]
 pub fn set_fill_parts_for_test(on: Option<bool>) {
     FILL_PARTS_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`FILL_PARTS_ENV`] is on (or this thread's test override).
+/// Whether each level's fill runs its three parts at once (the chips' traces,
+/// the lean BLAKE3 tables, the one-output selects' and cap tables), each on a
+/// thread of its own, where they otherwise run one after another
+/// ([`super::proof::lfm_fill_executed_parts`]). The same tables from the same
+/// records, so the same proofs. Always, outside a test that forces it off on
+/// the driver's thread.
 pub fn fill_parts() -> bool {
-    if let Some(on) = FILL_PARTS_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static WORD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    WORD.get_or_init(|| {
-        super::wlfm_knobs::knob_word_two_card(std::env::var(FILL_PARTS_ENV).ok().as_deref())
-    })
-    .unwrap_or(true)
+    FILL_PARTS_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
-
-/// `LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY=1`: when level 2 executes beside level
-/// 1's prove (level 2 streamed over level 1's prove), its prepared stacks are committed on the card
-/// the moment level 1's prove returns, beside the end of level 2's execution
-/// and its fill on the host, where they are otherwise committed after that
-/// fill. The same commit of the same columns, earlier: the same proofs. `0`
-/// off; unset (or any other word), on exactly where the process proves over
-/// two cards ([`super::wlfm_knobs::two_cards`]), the default. The word is read
-/// once a process, on the driver's thread.
-pub const COMMIT_NEXT_EARLY_ENV: &str = "LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY";
 
 std::thread_local! {
     /// A test's [`commit_next_early`] on this thread.
@@ -790,22 +770,22 @@ std::thread_local! {
 }
 
 /// Tests only: [`commit_next_early`] forced on this thread (`None` restores
-/// the knob). The driver reads it on its own thread.
+/// the default). The driver reads it on its own thread.
 #[doc(hidden)]
 pub fn set_commit_next_early_for_test(on: Option<bool>) {
     COMMIT_NEXT_EARLY_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`COMMIT_NEXT_EARLY_ENV`] is on (or this thread's test override).
+/// Whether, when level 2 executes beside level 1's prove, its prepared stacks
+/// are committed on the card the moment level 1's prove returns, beside the
+/// end of level 2's execution and its fill on the host, where they are
+/// otherwise committed after that fill. The same commit of the same columns,
+/// earlier: the same proofs. Always, outside a test that forces it off on the
+/// driver's thread.
 pub fn commit_next_early() -> bool {
-    if let Some(on) = COMMIT_NEXT_EARLY_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static WORD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    WORD.get_or_init(|| {
-        super::wlfm_knobs::knob_word_two_card(std::env::var(COMMIT_NEXT_EARLY_ENV).ok().as_deref())
-    })
-    .unwrap_or(true)
+    COMMIT_NEXT_EARLY_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// A statement and its prepared roots, as the base hands them to level 1.
@@ -855,40 +835,30 @@ pub fn early_mismatches() -> usize {
     EARLY_MISMATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LAMBDA_VM_LEVELS_WAVES_IN_ORDER=1`: level 1's and level 2's streamed
-/// executions run each wave's instructions in program order on the wave's own
-/// thread, hashing inline ([`super::executor::StreamedExecution::new_pieced_in_order`]),
-/// where each wave otherwise walks the whole program's level schedule with its
-/// hashes on the shared pool. The same instructions a wave, in an order that
-/// respects every dependency, so the same executions and proofs. Acts only on
-/// level 1's bucketed waves. `0` off; unset (or any
-/// other word), on exactly where the process proves over two cards
-/// ([`super::wlfm_knobs::two_cards`]), the default. The word is read once a
-/// process, on the driver's thread.
-pub const WAVES_IN_ORDER_ENV: &str = "LAMBDA_VM_LEVELS_WAVES_IN_ORDER";
-
 std::thread_local! {
     /// A test's [`waves_in_order`] on this thread.
     static WAVES_IN_ORDER_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests only: [`waves_in_order`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
+/// default). The driver reads it on its own thread.
 #[doc(hidden)]
 pub fn set_waves_in_order_for_test(on: Option<bool>) {
     WAVES_IN_ORDER_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`WAVES_IN_ORDER_ENV`] is on (or this thread's test override).
+/// Whether level 1's and level 2's streamed executions run each wave's
+/// instructions in program order on the wave's own thread, hashing inline
+/// ([`super::executor::StreamedExecution::new_pieced_in_order`]), where each
+/// wave otherwise walks the whole program's level schedule with its hashes on
+/// the shared pool. The same instructions a wave, in an order that respects
+/// every dependency, so the same executions and proofs. Acts only on level 1's
+/// bucketed waves. Always, outside a test that forces it off on the driver's
+/// thread.
 pub fn waves_in_order() -> bool {
-    if let Some(on) = WAVES_IN_ORDER_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static WORD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    WORD.get_or_init(|| {
-        super::wlfm_knobs::knob_word_two_card(std::env::var(WAVES_IN_ORDER_ENV).ok().as_deref())
-    })
-    .unwrap_or(true)
+    WAVES_IN_ORDER_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// How level 2's streamed execution runs, as the driver read its knobs: its
@@ -1572,39 +1542,28 @@ fn next_program(
     Ok((program.with_greedy_lean_tail(greedy_lean_tail), marks))
 }
 
-/// `LAMBDA_VM_LEVELS_NEXT_BESIDE=1`: when level 2 executes beside level 1's
-/// prove (level 2 streamed over level 1's prove), its execution is set up and streamed as soon as
-/// its program exists, its host preparation (columns, stacks, packs) on a
-/// thread of its own beside it ([`stream_next_level_beside`]), where today the
-/// execution waits for that preparation. The same program, prebuild and
-/// execution: the same proofs. `0` off; unset (or any other word), on exactly
-/// where the process proves over two cards
-/// ([`super::wlfm_knobs::two_cards`]), the default. The word is read once a
-/// process, on the driver's thread.
-pub const NEXT_BESIDE_ENV: &str = "LAMBDA_VM_LEVELS_NEXT_BESIDE";
-
 std::thread_local! {
     /// A test's [`next_beside`] on this thread.
     static NEXT_BESIDE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests only: [`next_beside`] forced on this thread (`None` restores the
-/// knob). The driver reads it on its own thread.
+/// default). The driver reads it on its own thread.
 #[doc(hidden)]
 pub fn set_next_beside_for_test(on: Option<bool>) {
     NEXT_BESIDE_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`NEXT_BESIDE_ENV`] is on (or this thread's test override).
+/// Whether, when level 2 executes beside level 1's prove, its execution is
+/// set up and streamed as soon as its program exists, its host preparation
+/// (columns, stacks, packs) on a thread of its own beside it
+/// ([`stream_next_level_beside`]), where the execution otherwise waits for
+/// that preparation. The same program, prebuild and execution: the same
+/// proofs. Always, outside a test that forces it off on the driver's thread.
 pub fn next_beside() -> bool {
-    if let Some(on) = NEXT_BESIDE_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static WORD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    WORD.get_or_init(|| {
-        super::wlfm_knobs::knob_word_two_card(std::env::var(NEXT_BESIDE_ENV).ok().as_deref())
-    })
-    .unwrap_or(true)
+    NEXT_BESIDE_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// [`prepare_next`]'s level: its program, its prebuild and its arena's marks.
@@ -4417,7 +4376,7 @@ pub struct LevelsTimes {
     /// Level 3's execution streamed behind level 2, when selected.
     pub wrap_stream: Option<NextStream>,
     /// When level 2's stacks' commit started, early or not
-    /// ([`COMMIT_NEXT_EARLY_ENV`]); `None` without a level 2.
+    /// ([`commit_next_early`]); `None` without a level 2.
     pub next_commit: Option<NextCommit>,
     /// level 1's fill on its own thread beside the
     /// stacks' commit: its seconds and when it ended (the driver's clock).

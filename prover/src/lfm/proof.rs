@@ -183,7 +183,7 @@ pub(crate) fn lfm_fill_executed_prefilled(
 }
 
 /// [`lfm_fill_executed_prefilled`] with, when `at_once` (the levels'
-/// `LAMBDA_VM_LEVELS_FILL_PARTS`), its three parts run at the same time on
+/// `levels::fill_parts`), its three parts run at the same time on
 /// threads of their own: the fixed chip set's traces on this thread, the lean
 /// BLAKE3 tables on one, the one-output selects' and the cap tables on
 /// another. Each part reads records of its own (the chips' traces read none

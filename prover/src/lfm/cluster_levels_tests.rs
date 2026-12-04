@@ -1301,7 +1301,7 @@ fn every_public_acceptance_of_a_range_file_compares_each_leafs_digest() {
 /// name written in the cluster's sources (prover, runner, the in-process
 /// transport), every setting the coordinator forwards to its workers
 /// ([`BUILD_SETTINGS`](crate::block_whir::cluster_tcp::BUILD_SETTINGS)), both
-/// determinism words and the levels' two stream words.
+/// determinism words.
 fn verifying_process_words() -> Vec<String> {
     const SOURCES: [&str; 9] = [
         include_str!("cluster_levels.rs"),
@@ -1333,8 +1333,6 @@ fn verifying_process_words() -> Vec<String> {
         [
             "LAMBDA_VM_DETERMINISTIC_GRIND",
             "LAMBDA_VM_FIXED_TRACE_HASH",
-            "LAMBDA_VM_LEVELS_FILL_PARTS",
-            "LAMBDA_VM_LEVELS_WAVES_IN_ORDER",
         ]
         .map(String::from),
     );

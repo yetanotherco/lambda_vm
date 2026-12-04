@@ -9334,24 +9334,6 @@ fn prove_streamed_on_host<'a>(
             );
         }
         eprintln!(
-            "★ BLOCK COMMIT ENCODES: {} ({})",
-            if multilinear::gpu::serial_encodes() {
-                "a group's round-0 encodes one at a time (the default)"
-            } else {
-                "a group's round-0 encodes side by side"
-            },
-            multilinear::gpu::SERIAL_ENCODES_ENV
-        );
-        eprintln!(
-            "★ BLOCK COMMIT LEAVES: {} ({}; what phase A streamed: BLOCK COMMIT LEAVES STREAMED)",
-            if multilinear::gpu::streamed_joint_leaves() {
-                "a joint run's codewords streamed into its leaves one at a time (the default)"
-            } else {
-                "a joint run's codewords all encoded, then its leaves"
-            },
-            multilinear::gpu::STREAMED_LEAVES_ENV
-        );
-        eprintln!(
             "★ BLOCK PAGES FIRST: {} ({PAGES_FIRST_ENV})",
             if pages_first {
                 "the page tables handed on right after KECCAK_RND's (the default)"

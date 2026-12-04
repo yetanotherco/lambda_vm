@@ -586,7 +586,7 @@ fn the_card_proves_the_host_references_packed_bytes() {
 }
 
 /// ★ A bin that hands its trees' input layers back
-/// (`LAMBDA_VM_ARGUE_BIN_HAND_BACK`, forced here on every bin) proves the
+/// (forced here on every bin) proves the
 /// bytes of the bin that carries them, with the transcript in the same state
 /// after: the fixture of the test above, every fan cut at τ = 12, in one bin
 /// and in bins of 2^14 cells. On a device the trees that handed back are

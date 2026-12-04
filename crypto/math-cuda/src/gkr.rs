@@ -1652,7 +1652,6 @@ pub struct TopLevels {
 /// Whether the input layer's writer also makes the two tree levels above it,
 /// read once.
 pub mod fused_input {
-    use std::sync::OnceLock;
     #[cfg(any(test, feature = "test-faults"))]
     use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -1664,21 +1663,13 @@ pub mod fused_input {
     /// Whether the input layer from the columns is written by
     /// `gkr_input_fold2_from_columns`, which also writes the two levels above
     /// it, so the tree never reads the input layer back. The same cells and
-    /// levels. On by default; `LAMBDA_VM_GKR_FUSED_INPUT=0` writes the layer
-    /// and folds it as before.
+    /// levels. Always, unless a test forces the layer written and folded
+    /// apart (`force(Some(false))`).
     pub fn enabled() -> bool {
-        match test_setting!(FORCED.load(Ordering::Relaxed), 0) {
-            1 => return true,
-            2 => return false,
-            _ => {}
-        }
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LAMBDA_VM_GKR_FUSED_INPUT").map_or(true, |v| v != "0" && v != "false")
-        })
+        test_setting!(FORCED.load(Ordering::Relaxed) != 2, true)
     }
 
-    /// Forces [`enabled`]; `None` back to the environment's word.
+    /// Forces [`enabled`]; `None` back to the default.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-faults"))]
     pub fn force(on: Option<bool>) {

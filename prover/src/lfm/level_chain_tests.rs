@@ -1,9 +1,9 @@
-//! Laptop gates for the levels' host chain steps: the knobs' words, and each
+//! Laptop gates for the levels' host chain steps: their defaults, and each
 //! reworked piece against the path it replaces. Step 1
-//! (`LAMBDA_VM_LEVELS_FILL_PARTS`): a fill's three parts at once give the
+//! ([`super::levels::fill_parts`]): a fill's three parts at once give the
 //! fill in series (the same tables, the same level proof bytes, every one
 //! verifying), honour the thread's lean holding, and fail as the series fill
-//! fails. Step 2 (`LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY`) moves only when the
+//! fails. Step 2 ([`super::levels::commit_next_early`]) moves only when the
 //! driver commits; its identity is a box-tier driver test
 //! (`levels_tests::the_blake3_driver_committing_level_2_early_proves_the_same_level_bytes`).
 //! Step 3 (`LAMBDA_VM_LEVELS_COLUMNS_TILED`): the tiled columns are today's
@@ -178,12 +178,11 @@ fn lean_shape(filled: &mut LfmFilled) -> Vec<(usize, usize, bool)> {
 // The knobs
 // =============================================================================
 
-/// The driver-read knobs are named and on by default. `1` turns one on and
-/// `0` off, and a test's override is this thread's alone.
+/// The chain steps are on by default, a test's override is this thread's
+/// alone, and the knob words keep their readings.
 #[test]
-fn the_chain_knobs_are_named_and_on_by_default() {
+fn the_chain_steps_are_on_by_default() {
     use super::levels::{
-        COMMIT_NEXT_EARLY_ENV, FILL_PARTS_ENV, NEXT_BESIDE_ENV, WAVES_IN_ORDER_ENV,
         commit_next_early, fill_parts, next_beside, set_commit_next_early_for_test,
         set_fill_parts_for_test, set_next_beside_for_test, set_waves_in_order_for_test,
         waves_in_order,
@@ -193,23 +192,7 @@ fn the_chain_knobs_are_named_and_on_by_default() {
     if !cfg!(feature = "cuda") {
         assert!(!two_cards(), "two cards without a device build");
     }
-    assert_eq!(FILL_PARTS_ENV, "LAMBDA_VM_LEVELS_FILL_PARTS");
-    assert_eq!(COMMIT_NEXT_EARLY_ENV, "LAMBDA_VM_LEVELS_COMMIT_NEXT_EARLY");
     assert_eq!(COLUMNS_TILED_ENV, "LAMBDA_VM_LEVELS_COLUMNS_TILED");
-    assert_eq!(NEXT_BESIDE_ENV, "LAMBDA_VM_LEVELS_NEXT_BESIDE");
-    if std::env::var_os(NEXT_BESIDE_ENV).is_none() {
-        assert!(next_beside(), "next beside is on by default");
-    }
-    assert_eq!(WAVES_IN_ORDER_ENV, "LAMBDA_VM_LEVELS_WAVES_IN_ORDER");
-    if std::env::var_os(WAVES_IN_ORDER_ENV).is_none() {
-        assert!(waves_in_order(), "waves in order is on by default");
-    }
-    if std::env::var_os(FILL_PARTS_ENV).is_none() {
-        assert!(fill_parts(), "fill parts is on by default");
-    }
-    if std::env::var_os(COMMIT_NEXT_EARLY_ENV).is_none() {
-        assert!(commit_next_early(), "commit next early is on by default");
-    }
     for (word, on) in [
         (None, None),
         (Some(""), None),
@@ -263,21 +246,21 @@ fn the_chain_knobs_are_named_and_on_by_default() {
     set_commit_next_early_for_test(None);
     set_next_beside_for_test(None);
     set_waves_in_order_for_test(None);
-    if [
-        FILL_PARTS_ENV,
-        COMMIT_NEXT_EARLY_ENV,
-        NEXT_BESIDE_ENV,
-        WAVES_IN_ORDER_ENV,
-    ]
-    .iter()
-    .all(|k| std::env::var_os(k).is_none())
-    {
-        assert_eq!(
-            other,
-            (true, true, true, true),
-            "another thread reads the knobs"
-        );
-    }
+    assert_eq!(
+        other,
+        (true, true, true, true),
+        "another thread: the defaults"
+    );
+    assert_eq!(
+        (
+            fill_parts(),
+            commit_next_early(),
+            next_beside(),
+            waves_in_order(),
+        ),
+        (true, true, true, true),
+        "restored"
+    );
 }
 
 // =============================================================================
@@ -761,7 +744,7 @@ fn the_packs_at_once_are_the_packs_in_turn() {
 }
 
 // =============================================================================
-// Level 2 beside its preparation (LAMBDA_VM_LEVELS_NEXT_BESIDE)
+// Level 2 beside its preparation (levels::next_beside)
 // =============================================================================
 
 /// The arena's marks the beside tests cut [`arena`] at: a front and two
@@ -908,7 +891,7 @@ fn a_failing_prepare_fails_level_2_beside_without_hanging() {
 }
 
 // =============================================================================
-// Waves in program order (LAMBDA_VM_LEVELS_WAVES_IN_ORDER)
+// Waves in program order (levels::waves_in_order)
 // =============================================================================
 
 /// The lean compressions a tapped streamed execution of [`program`] reports,

@@ -2145,18 +2145,16 @@ where
     for f in polys {
         let encoded = encode_one(f, None);
         match encoded {
-            // One encode at a time ([`crate::gpu::serial_encodes`]): its
-            // coefficient buffer and scratch go back to the pool before the
-            // next encode takes its own. A stream that fails to finish is a
-            // card that declined.
-            Some(codeword) if crate::gpu::serial_encodes() => {
+            // One encode at a time: its coefficient buffer and scratch go
+            // back to the pool before the next encode takes its own. A stream
+            // that fails to finish is a card that declined.
+            Some(codeword) => {
                 if !codeword.synchronize() {
                     break;
                 }
                 crate::gpu::note_serial_encode_wait();
                 on_card.push(codeword);
             }
-            Some(codeword) => on_card.push(codeword),
             None => break,
         }
     }

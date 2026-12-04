@@ -1962,9 +1962,9 @@ where
         })
         .collect();
     // A bin the card cannot carry whole hands its trees' input layers
-    // back (`LAMBDA_VM_ARGUE_BIN_HAND_BACK`): each promises less, so the
-    // bin's last trees are built on the card too. The same trees.
-    let hand_back = at != Where::Host && multilinear::gpu::bin_hand_back() && {
+    // back: each promises less, so the bin's last trees are built on the
+    // card too. The same trees.
+    let hand_back = at != Where::Host && {
         let carries: Vec<u64> = members
             .iter()
             .map(|&(t, i)| {
@@ -2054,12 +2054,7 @@ where
             let slots = interactions.len();
             let (mut on_card, mut refused) =
                 multilinear::gpu::batched_tree_attempt(hand_back, || try_card(hand_back));
-            let retry_hand_back = hand_back || multilinear::gpu::bin_hand_back();
-            if on_card.is_none()
-                && !hand_back
-                && retry_hand_back
-                && multilinear::gpu::reserve_budget() != 0
-            {
+            if on_card.is_none() && !hand_back && multilinear::gpu::reserve_budget() != 0 {
                 // The ledger can grow after the bin's initial estimate.
                 // Recheck this tree with the trim and lighter layout.
                 let (tree, refusal) =
@@ -2077,9 +2072,7 @@ where
             }
             if on_card.is_none() && multilinear::gpu::wait_for_batched_tree_opening(rows, slots) {
                 let (tree, refusal) =
-                    multilinear::gpu::batched_tree_attempt(retry_hand_back, || {
-                        try_card(retry_hand_back)
-                    });
+                    multilinear::gpu::batched_tree_attempt(true, || try_card(true));
                 on_card = tree;
                 refused = refusal.or(refused);
             }
@@ -2795,7 +2788,7 @@ struct ArgueSplit {
     ledger_ladder: u64,
     ledger_zc: u64,
     /// Bins whose trees handed their input layers back because the card
-    /// could not carry them all (`LAMBDA_VM_ARGUE_BIN_HAND_BACK`), and the
+    /// could not carry them all, and the
     /// trees that did.
     bins_handed_back: usize,
     trees_handed_back: u64,

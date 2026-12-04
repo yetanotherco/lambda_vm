@@ -259,7 +259,7 @@ fn probe_placed(place: StackPlace) -> (LfmProgram, Vec<Vec<super::word::LfmWord>
 }
 
 /// ★ Phase B's planned overlap under retired stacks
-/// (`LAMBDA_VM_LEVELS_OVERLAP_PLANNED`) moves no byte in any place: under both
+/// (`wlfm::overlap_planned`) moves no byte in any place: under both
 /// families, the level-shaped probe (two groups) streamed with its retired
 /// build's groups opened beside the next group's argue proves the held build's
 /// bytes, and its stamps say every group but the last opened beside (no card:
@@ -363,19 +363,6 @@ fn a_refused_planned_overlap_falls_back_to_the_same_bytes() {
     );
 }
 
-/// The planned-overlap knob's name; it is on by default, and only `0` turns
-/// it off.
-#[test]
-fn the_overlap_planned_knob_is_named_and_on_by_default() {
-    use super::wlfm::{OVERLAP_PLANNED_ENV, overlap_planned};
-    use super::wlfm_knobs::knob_word_off;
-    assert_eq!(OVERLAP_PLANNED_ENV, "LAMBDA_VM_LEVELS_OVERLAP_PLANNED");
-    if std::env::var_os(OVERLAP_PLANNED_ENV).is_none() {
-        assert!(overlap_planned());
-    }
-    assert!(knob_word_off(Some("0")) && !knob_word_off(Some("1")) && !knob_word_off(None));
-}
-
 /// Restores this thread's upload-once knob, its planned-overlap knob and its
 /// phase-B faults.
 struct UploadOnceRestore;
@@ -406,7 +393,7 @@ fn streamed_once(
 }
 
 /// ★ Putting a retired prepared stack's columns on the card once
-/// (`LAMBDA_VM_LEVELS_UPLOAD_ONCE`) moves no byte in any place: under both
+/// (`wlfm::upload_once`) moves no byte in any place: under both
 /// families, the level-shaped probe (two groups) proves the held build's
 /// bytes with the knob on and off; nothing is planned out or refused, and a
 /// store is used only where there is a card, a retired build and the knob.
@@ -571,7 +558,7 @@ fn an_upload_once_the_card_cannot_hold_copies_twice_with_the_same_bytes() {
 }
 
 /// Pricing the planned overlap over the upload once's store
-/// (`LAMBDA_VM_LEVELS_OVERLAP_RESIDENT`) moves no byte: in every place and
+/// (`wlfm::overlap_resident`) moves no byte: in every place and
 /// under both families, with the upload once on, the level-shaped probe
 /// proves the held build's bytes with the pricing on and off, and nothing is
 /// refused.
@@ -608,7 +595,7 @@ fn the_overlap_priced_resident_proves_the_same_bytes_in_every_place() {
 }
 
 /// Pricing the next group's columns in the planned overlap
-/// (`LAMBDA_VM_LEVELS_OVERLAP_NEXT_COLUMNS`) moves no byte: in every place and
+/// (`wlfm::overlap_next_columns`) moves no byte: in every place and
 /// under both families, with the upload once and the resident pricing on
 /// (where the term binds), the level-shaped probe proves the held build's
 /// bytes with the term on and off, and nothing is refused. On a card, over
@@ -662,30 +649,6 @@ fn assert_next_columns_pricing_moves_no_bytes() {
 #[test]
 fn next_columns_overlap_pricing_moves_no_bytes_under_blake3() {
     assert_next_columns_pricing_moves_no_bytes();
-}
-
-/// The next-columns pricing knob's name; it is on by default, and only `0`
-/// turns it off.
-#[test]
-fn the_overlap_next_columns_knob_is_named_and_on_by_default() {
-    use super::wlfm::{OVERLAP_NEXT_COLUMNS_ENV, overlap_next_columns, overlap_next_columns_word};
-    assert_eq!(
-        OVERLAP_NEXT_COLUMNS_ENV,
-        "LAMBDA_VM_LEVELS_OVERLAP_NEXT_COLUMNS"
-    );
-    if std::env::var_os(OVERLAP_NEXT_COLUMNS_ENV).is_none() {
-        assert!(overlap_next_columns());
-    }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("1"), true),
-        (Some("no"), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-    ] {
-        assert_eq!(overlap_next_columns_word(word), on, "{word:?}");
-    }
 }
 
 /// The narrow-store knob's name and default, with `0` as the only opt-out.
@@ -922,47 +885,36 @@ mod narrow_commit_moves_no_bytes {
     }
 }
 
-/// The resident-pricing knob's name; it is on by default (with F1's next
-/// columns and the store's promise taken at admission), and only `0` turns
-/// it off.
+/// The levels' phase-B plan steps are on by default; a test's override is
+/// this thread's and `None` restores the default.
 #[test]
-fn the_overlap_resident_knob_is_named_and_on_by_default() {
-    use super::wlfm::{OVERLAP_RESIDENT_ENV, overlap_resident, overlap_resident_word};
-    assert_eq!(OVERLAP_RESIDENT_ENV, "LAMBDA_VM_LEVELS_OVERLAP_RESIDENT");
-    if std::env::var_os(OVERLAP_RESIDENT_ENV).is_none() {
-        assert!(overlap_resident());
+fn the_phase_b_plan_steps_are_on_by_default() {
+    use super::wlfm::{
+        overlap_next_columns, overlap_planned, overlap_resident, set_overlap_next_columns_for_test,
+        set_overlap_planned_for_test, set_overlap_resident_for_test, set_upload_once_for_test,
+        upload_once,
+    };
+    let all = || {
+        (
+            overlap_planned(),
+            upload_once(),
+            overlap_resident(),
+            overlap_next_columns(),
+        )
+    };
+    assert_eq!(all(), (true, true, true, true), "the defaults");
+    for on in [false, true] {
+        set_overlap_planned_for_test(Some(on));
+        set_upload_once_for_test(Some(on));
+        set_overlap_resident_for_test(Some(on));
+        set_overlap_next_columns_for_test(Some(on));
+        assert_eq!(all(), (on, on, on, on), "the overrides");
     }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("1"), true),
-        (Some("no"), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-    ] {
-        assert_eq!(overlap_resident_word(word), on, "{word:?}");
-    }
-}
-
-/// The upload-once knob's name; it is on by default, and only `0` turns it
-/// off.
-#[test]
-fn the_upload_once_knob_is_named_and_on_by_default() {
-    use super::wlfm::{UPLOAD_ONCE_ENV, upload_once, upload_once_word};
-    assert_eq!(UPLOAD_ONCE_ENV, "LAMBDA_VM_LEVELS_UPLOAD_ONCE");
-    if std::env::var_os(UPLOAD_ONCE_ENV).is_none() {
-        assert!(upload_once());
-    }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("1"), true),
-        (Some("no"), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-    ] {
-        assert_eq!(upload_once_word(word), on, "{word:?}");
-    }
+    set_overlap_planned_for_test(None);
+    set_upload_once_for_test(None);
+    set_overlap_resident_for_test(None);
+    set_overlap_next_columns_for_test(None);
+    assert_eq!(all(), (true, true, true, true), "restored");
 }
 
 /// A store the card refuses once its plan said yes leaves its group copying

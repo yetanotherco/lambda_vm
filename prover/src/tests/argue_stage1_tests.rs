@@ -978,8 +978,8 @@ fn the_two_level_tree_folds_build_todays_levels() {
 }
 
 /// ★ The input layer written with the two tree levels above it
-/// (`gkr::fused_input`, on by default; `LAMBDA_VM_GKR_FUSED_INPUT=0` writes the
-/// layer and folds it as before) makes the same layer and the same tree: over
+/// (`gkr::fused_input`, always on outside a test that forces it off) makes the
+/// same layer and the same tree: over
 /// random columns and random input plans of 4, 5 and 7 interactions at 8 and 64
 /// rows, kept whole (the padding's `0/1` written, `from_device`) and truncated
 /// (only the real cells, `from_truncated_input`), the input cells and every

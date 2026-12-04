@@ -5034,15 +5034,6 @@ fn prep_group_origins(program: &LfmProgram) -> Vec<(Option<usize>, usize)> {
     out
 }
 
-/// `LAMBDA_VM_LEVELS_OVERLAP_PLANNED`: a W-LFM prove whose prepared stacks are
-/// retired (phase B's overlap otherwise off, [`phase_b_overlap`]) opens each
-/// group beside the next group's argue where the plan says the card holds both
-/// ([`multilinear_block::BlockCommitted::with_phase_b_overlap_planned`]), and
-/// alone where it does not. The overlap moves no byte. Only the W-LFM prover
-/// (the levels') reads it; the base's block prover never sets it. On by
-/// default; only `0` turns it off. Read once a process.
-pub const OVERLAP_PLANNED_ENV: &str = "LAMBDA_VM_LEVELS_OVERLAP_PLANNED";
-
 thread_local! {
     /// A test's [`overlap_planned`] on this thread.
     static OVERLAP_PLANNED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -5052,23 +5043,22 @@ thread_local! {
 }
 
 /// Tests only: [`overlap_planned`] forced on this thread (`None` restores the
-/// knob).
+/// default).
 #[doc(hidden)]
 pub fn set_overlap_planned_for_test(on: Option<bool>) {
     OVERLAP_PLANNED_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`OVERLAP_PLANNED_ENV`] is on (or this thread's test override).
+/// Whether a W-LFM prove whose prepared stacks are retired (phase B's overlap
+/// otherwise off, [`phase_b_overlap`]) opens each group beside the next
+/// group's argue where the plan says the card holds both
+/// ([`multilinear_block::BlockCommitted::with_phase_b_overlap_planned`]), and
+/// alone where it does not. The overlap moves no byte. Always, outside a test
+/// that forces it off on its thread.
 pub fn overlap_planned() -> bool {
-    if let Some(on) = OVERLAP_PLANNED_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(
-            super::wlfm_knobs::env_word(OVERLAP_PLANNED_ENV).as_deref(),
-        )
-    })
+    OVERLAP_PLANNED_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// Tests only: this thread's streamed W-LFM proves take `faults` in phase B
@@ -5103,64 +5093,32 @@ fn levels_split_on_host_for_test() -> bool {
     LEVELS_SPLIT_ON_HOST_FOR_TEST.with(std::cell::Cell::get)
 }
 
-/// `LAMBDA_VM_LEVELS_UPLOAD_ONCE` (on unless `0`): a W-LFM prove whose prepared stacks are
-/// retired puts each one's columns on the card once, at its revive, and both
-/// the revive and the prepared opening read them there
-/// ([`multilinear_block::BlockCommitted::with_prepared_upload_once`]), where
-/// today the revive copies them in for its encode and the opening copies them
-/// in again for its message. Planned per group against the card's ledger, two
-/// copies where the plan or the card says no. The same proof. Only the W-LFM
-/// prover (the levels') reads it; the base's block prover never sets it. On by
-/// default; only `0` turns it off. Read once a process.
-/// [`UPLOAD_ONCE_ENV`]'s word: on unless it is `0`.
-pub fn upload_once_word(word: Option<&str>) -> bool {
-    !super::wlfm_knobs::knob_word_off(word)
-}
-
-/// [`OVERLAP_RESIDENT_ENV`]'s word: on unless it is `0`.
-pub fn overlap_resident_word(word: Option<&str>) -> bool {
-    !super::wlfm_knobs::knob_word_off(word)
-}
-
-pub const UPLOAD_ONCE_ENV: &str = "LAMBDA_VM_LEVELS_UPLOAD_ONCE";
-
 thread_local! {
     /// A test's [`upload_once`] on this thread.
     static UPLOAD_ONCE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests only: [`upload_once`] forced on this thread (`None` restores the
-/// knob).
+/// default).
 #[doc(hidden)]
 pub fn set_upload_once_for_test(on: Option<bool>) {
     UPLOAD_ONCE_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`UPLOAD_ONCE_ENV`] is on, as it is unless `0` (or this thread's
-/// test override).
+/// Whether a W-LFM prove whose prepared stacks are retired puts each one's
+/// columns on the card once, at its revive, and both the revive and the
+/// prepared opening read them there
+/// ([`multilinear_block::BlockCommitted::with_prepared_upload_once`]), where
+/// the revive otherwise copies them in for its encode and the opening copies
+/// them in again for its message. Planned per group against the card's
+/// ledger, two copies where the plan or the card says no. The same proof.
+/// Only the W-LFM prover (the levels') reads it; the base's block prover never
+/// sets it. Always, outside a test that forces it off on its thread.
 pub fn upload_once() -> bool {
-    if let Some(on) = UPLOAD_ONCE_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| upload_once_word(super::wlfm_knobs::env_word(UPLOAD_ONCE_ENV).as_deref()))
+    UPLOAD_ONCE_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
-
-/// `LAMBDA_VM_LEVELS_OVERLAP_RESIDENT` (on unless `0`): under
-/// [`UPLOAD_ONCE_ENV`], phase B's planned overlap prices a retired prepared
-/// stack's revive as the upload once makes it (its store and a revive over
-/// resident columns, no codeword on coset leaves) rather than as a revive that
-/// copies and encodes whole codewords
-/// ([`multilinear_block::BlockCommitted::with_overlap_priced_resident`]), and
-/// when it admits a group's openings beside the next argue on that price it
-/// takes the store's promise then, so the store goes up into it and the
-/// ledger cannot refuse it later (a refused promise opens the group alone).
-/// Only the plan and the store's promise move. Nothing without the upload
-/// once. The same proof. Only the W-LFM prover reads it. On by default,
-/// together with [`OVERLAP_NEXT_COLUMNS_ENV`]: that term alone makes the
-/// plan honest at the cost of an overlap this price wins back. Only `0` turns
-/// it off. Read once a process.
-pub const OVERLAP_RESIDENT_ENV: &str = "LAMBDA_VM_LEVELS_OVERLAP_RESIDENT";
 
 thread_local! {
     /// A test's [`overlap_resident`] on this thread.
@@ -5168,24 +5126,30 @@ thread_local! {
 }
 
 /// Tests only: [`overlap_resident`] forced on this thread (`None` restores
-/// the knob).
+/// the default).
 #[doc(hidden)]
 pub fn set_overlap_resident_for_test(on: Option<bool>) {
     OVERLAP_RESIDENT_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`OVERLAP_RESIDENT_ENV`] is on (or this thread's test override).
+/// Whether, under [`upload_once`], phase B's planned overlap prices a retired
+/// prepared stack's revive as the upload once makes it (its store and a revive
+/// over resident columns, no codeword on coset leaves) rather than as a revive
+/// that copies and encodes whole codewords
+/// ([`multilinear_block::BlockCommitted::with_overlap_priced_resident`]), and
+/// when it admits a group's openings beside the next argue on that price it
+/// takes the store's promise then, so the store goes up into it and the
+/// ledger cannot refuse it later (a refused promise opens the group alone).
+/// Only the plan and the store's promise move. Nothing without the upload
+/// once. The same proof. Always (together with [`overlap_next_columns`]),
+/// outside a test that forces it off on its thread.
 pub fn overlap_resident() -> bool {
-    if let Some(on) = OVERLAP_RESIDENT_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        overlap_resident_word(super::wlfm_knobs::env_word(OVERLAP_RESIDENT_ENV).as_deref())
-    })
+    OVERLAP_RESIDENT_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
-/// `LAMBDA_VM_LEVELS_NARROW_STORE` (on unless `0`): under [`UPLOAD_ONCE_ENV`],
+/// `LAMBDA_VM_LEVELS_NARROW_STORE` (on unless `0`): under [`upload_once`],
 /// each retired prepared stack's store crosses the bus at the bytes its words
 /// need, packed on the host a run of one height at a time and widened into the
 /// same words at the same places on the card
@@ -5305,45 +5269,30 @@ pub fn narrow_commit() -> bool {
     })
 }
 
-/// `LAMBDA_VM_LEVELS_OVERLAP_NEXT_COLUMNS` (on unless `0`): phase B's planned
-/// overlap adds the next group's columns to a transition's need when they are
-/// not on the card yet
-/// ([`multilinear_block::BlockCommitted::with_overlap_next_columns_priced`]).
-/// Over retired stacks they go up at that group's own turn, after the plan and
-/// before the openings start beside its argue, so neither the ledger nor the
-/// commit's growth the plan reads holds them. Only the plan moves: a group
-/// whose openings no longer fit beside them opens alone. The same proof. Only
-/// the W-LFM prover reads it. On by default; only `0` turns it off (today's
-/// plan, which covers them with its slack). Read once a process.
-pub const OVERLAP_NEXT_COLUMNS_ENV: &str = "LAMBDA_VM_LEVELS_OVERLAP_NEXT_COLUMNS";
-
-/// [`OVERLAP_NEXT_COLUMNS_ENV`]'s word: on unless it is `0`.
-pub fn overlap_next_columns_word(word: Option<&str>) -> bool {
-    !super::wlfm_knobs::knob_word_off(word)
-}
-
 thread_local! {
     /// A test's [`overlap_next_columns`] on this thread.
     static OVERLAP_NEXT_COLUMNS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tests only: [`overlap_next_columns`] forced on this thread (`None`
-/// restores the knob).
+/// restores the default).
 #[doc(hidden)]
 pub fn set_overlap_next_columns_for_test(on: Option<bool>) {
     OVERLAP_NEXT_COLUMNS_FOR_TEST.with(|c| c.set(on));
 }
 
-/// Whether [`OVERLAP_NEXT_COLUMNS_ENV`] is on, as it is unless `0` (or this
-/// thread's test override).
+/// Whether phase B's planned overlap adds the next group's columns to a
+/// transition's need when they are not on the card yet
+/// ([`multilinear_block::BlockCommitted::with_overlap_next_columns_priced`]).
+/// Over retired stacks they go up at that group's own turn, after the plan and
+/// before the openings start beside its argue, so neither the ledger nor the
+/// commit's growth the plan reads holds them. Only the plan moves: a group
+/// whose openings no longer fit beside them opens alone. The same proof.
+/// Always, outside a test that forces it off on its thread.
 pub fn overlap_next_columns() -> bool {
-    if let Some(on) = OVERLAP_NEXT_COLUMNS_FOR_TEST.with(std::cell::Cell::get) {
-        return on;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        overlap_next_columns_word(super::wlfm_knobs::env_word(OVERLAP_NEXT_COLUMNS_ENV).as_deref())
-    })
+    OVERLAP_NEXT_COLUMNS_FOR_TEST
+        .with(std::cell::Cell::get)
+        .unwrap_or(true)
 }
 
 /// `LAMBDA_VM_LEVELS_PREPARE_PAR=1`: a W-LFM build's host part turns its
