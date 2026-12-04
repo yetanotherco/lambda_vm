@@ -5593,7 +5593,8 @@ fn the_tightened_census_refuses_what_its_earlier_rules_took() {
 /// kind, under both register formats: the CPU's syscall send has as
 /// receivers HALT, COPY_W (memcpy, memset, commit), KECCAK_W (keccak256),
 /// ECREC_W and the call tables that take a call (SHA256, the three
-/// arithmetic tables and the four field tables, each its own number), and no other;
+/// arithmetic tables, BN254 and the four field tables, each its own number),
+/// and no other (BN254's step table takes none);
 /// no table sends a RAM byte message (every `Memw` send is a register's), and
 /// every `Memw` receive is a register's. So a word set cannot keep a
 /// byte-message chip beside or in place of a word chip.
@@ -5677,6 +5678,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
                 "ARITH256",
                 "ARITH256_DIV",
                 "ARITH256_WIDE",
+                "BN254",
                 "COPY_W",
                 "ECREC_W",
                 "FP254",
@@ -5710,6 +5712,7 @@ fn the_word_frame_with_chips_has_their_receivers_and_no_ram_byte_sender() {
             ("FP2_381", FP2_381_SYSCALL_NUMBER),
             ("FP254", FP254_SYSCALL_NUMBER),
             ("FP2_254", FP2_254_SYSCALL_NUMBER),
+            ("BN254", executor::bn254::BN254_SYSCALL_NUMBER),
         ] {
             assert_eq!(*takes(family), BTreeSet::from([number]), "{family}");
         }
