@@ -323,8 +323,12 @@ fn verdict_under(bench: &Bench, call: (&[usize], u64), step: &[usize]) -> Verdic
     verdict_with(bench, call.0, with_b(call.1), step)
 }
 
-/// The real constants with the curve's `b` as given.
+/// The real constants with the curve's `b` as given (the table's own
+/// constants, as they stand, for bn254's `b`).
 fn with_b(curve_b: u64) -> CallConstants {
+    if curve_b == ecsm::bn254::CURVE_B {
+        return CallConstants::REAL;
+    }
     CallConstants {
         curve_b,
         ..CallConstants::REAL
