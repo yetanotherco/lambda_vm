@@ -1116,6 +1116,13 @@ lint:
 	# The test security posture (`security_posture`): its test-only half is
 	# `cfg(all(test, feature = "test-security"))`, which no pass above compiles.
 	cargo clippy -p lambda-vm-prover --all-targets --features test-security -- -D warnings -A clippy::op_ref
+	# The shipped binary's shape: no `--all-targets`, so no dev-dependency turns
+	# `test-faults` on. Every pass above lints the crates with it on (their
+	# tests' dev-dependencies ask for it), so the release form of each
+	# `test_setting!` and of the diagnostic words is linted only here. Then the
+	# same binary with `diagnostics`, the performance build.
+	cargo clippy -p cli --features cuda -- -D warnings -A clippy::op_ref
+	cargo clippy -p cli --features cuda,diagnostics -- -D warnings -A clippy::op_ref
 
 flamegraph-prover:
 	cd crypto/stark && samply record cargo bench --bench profile_prover --features parallel

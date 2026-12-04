@@ -467,7 +467,7 @@ pub fn zc_device_tail() -> Option<(usize, usize)> {
         1 => None,
         2 => Some((
             0,
-            test_setting!(TAIL_FORCED_CUBE.load(Ordering::Relaxed), 0) as usize,
+            test_setting!(TAIL_FORCED_CUBE.load(Ordering::Relaxed) as usize, 0),
         )),
         _ => Some((DEVICE_TAIL_MIN_STEPS, DEVICE_TAIL_CUBE)),
     }

@@ -7856,9 +7856,11 @@ where
         return None;
     }
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if test_setting!(HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed), false)
-        || *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_OPEN"))
-        || test_setting!(DEVICE_OPEN_DECLINED.load(Ordering::Relaxed), false)
+    if test_setting!(
+        HOST_WHIR_COMMIT_FORCED.load(Ordering::Relaxed)
+            || DEVICE_OPEN_DECLINED.load(Ordering::Relaxed),
+        false
+    ) || *DISABLED.get_or_init(|| crate::diagnostic_word("LAMBDA_VM_NO_GPU_OPEN"))
     {
         return None;
     }
