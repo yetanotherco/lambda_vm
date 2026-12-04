@@ -151,6 +151,7 @@ fn bus_id_of(channel: &str) -> u64 {
         "BYTE_ALU" => BusId::ByteAlu,
         "ALU" => BusId::Alu,
         "BRANCH" => BusId::Branch,
+        "KECCAK_RC" => BusId::KeccakRc,
         other => panic!("unknown channel {other}"),
     };
     bus as u64
@@ -1036,4 +1037,119 @@ fn lean_diff_dvrm() {
         report.lean_interacts_unmatched.is_empty() && report.rust_interacts_unmatched.is_empty(),
         "[DVRM] interactions differ"
     );
+}
+
+/// KECCAK_RC is a preprocessed table, not a row circuit, so there is nothing to match as
+/// constraint polynomials: the whole content is which messages the channel serves. The Lean
+/// export carries all 24 of them -- the table is small enough to go whole, unlike BITWISE,
+/// which is sampled -- and the message is exactly the nine precomputed columns, so comparing
+/// against `generate_row` compares the tables themselves.
+#[test]
+fn lean_diff_keccak_rc() {
+    use crate::tables::keccak_rc::{
+        NUM_PRECOMPUTED_COLS, NUM_REAL_ROWS, NUM_ROWS, cols, generate_keccak_rc_trace,
+        generate_row, update_multiplicities,
+    };
+    let json = load_export("keccak_rc");
+    let as_u64s = |v: &Value| -> Vec<u64> {
+        v.as_array()
+            .expect("array")
+            .iter()
+            .map(|x| x.as_u64().expect("number"))
+            .collect()
+    };
+
+    // The Lean table holds the real rows only; the padding to `NUM_ROWS` is the prover's.
+    assert_eq!(
+        json["numRows"].as_u64().expect("numRows") as usize,
+        NUM_REAL_ROWS,
+        "[KECCAK_RC] table size"
+    );
+
+    let channels = json["channels"].as_array().expect("channels");
+    assert_eq!(channels.len(), 1, "[KECCAK_RC] one channel");
+    let channel = &channels[0];
+    assert_eq!(
+        channel["channel"].as_str().expect("name"),
+        "KECCAK_RC",
+        "[KECCAK_RC] channel name"
+    );
+    assert_eq!(
+        channel["size"].as_u64().expect("size") as usize,
+        NUM_REAL_ROWS,
+        "[KECCAK_RC] one message per round"
+    );
+
+    // Every row, not a sample.
+    let messages = channel["messages"].as_array().expect("messages");
+    assert_eq!(
+        messages.len(),
+        NUM_REAL_ROWS,
+        "[KECCAK_RC] one entry per row"
+    );
+    for (round, entry) in messages.iter().enumerate() {
+        let per_row = entry.as_array().expect("per-row array");
+        assert_eq!(per_row.len(), 1, "[KECCAK_RC] one message per row");
+        let lean = as_u64s(&per_row[0]);
+        assert_eq!(
+            lean.len(),
+            NUM_PRECOMPUTED_COLS,
+            "[KECCAK_RC] round {round}: message is the precomputed columns"
+        );
+        assert_eq!(
+            lean,
+            generate_row(round).to_vec(),
+            "[KECCAK_RC] round {round}"
+        );
+    }
+
+    // What the Lean table leaves out: the eight rows the prover pads with. They are *not*
+    // all zero -- `generate_row` writes the row index into ROUND and zeroes the constant --
+    // so row 24 holds the message `KECCAK_RC[24] = 0`, which the Lean table does not have:
+    // its `Guarantees` asks for `round < 24`. What makes that sound is the multiplicity.
+    // A row answers `MU` times, the padding rows carry `MU = 0`, and so they answer nothing.
+    // That invariant is what this checks, and `update_multiplicities` must not disturb it:
+    // it writes only the real rows, so the padding stays silent however many keccak ops run.
+    let mut trace = generate_keccak_rc_trace();
+    update_multiplicities(&mut trace, 7);
+    let rows = rows_of(&trace, cols::NUM_COLUMNS);
+    assert_eq!(rows.len(), NUM_ROWS, "[KECCAK_RC] trace height");
+    for (i, row) in rows.iter().enumerate().skip(NUM_REAL_ROWS) {
+        assert_eq!(
+            row[cols::MU],
+            FE::zero(),
+            "[KECCAK_RC] padding row {i} answers, so it would serve a message off the table"
+        );
+        assert_eq!(
+            row[cols::ROUND],
+            FE::from(i as u64),
+            "[KECCAK_RC] padding row {i}: ROUND is the row index"
+        );
+        for b in 0..8 {
+            assert_eq!(
+                row[cols::RC + b],
+                FE::zero(),
+                "[KECCAK_RC] padding row {i}, constant byte {b}"
+            );
+        }
+    }
+    // The real rows do answer, so the check above is not vacuous.
+    for (round, row) in rows.iter().enumerate().take(NUM_REAL_ROWS) {
+        assert_eq!(
+            row[cols::MU],
+            FE::from(7u64),
+            "[KECCAK_RC] real row {round} carries the lookup count"
+        );
+    }
+    // And the real rows carry the constants, so the padding check above is not vacuous.
+    for (round, row) in rows.iter().enumerate().take(NUM_REAL_ROWS) {
+        let expected = generate_row(round);
+        for (col, &value) in expected.iter().enumerate() {
+            assert_eq!(
+                row[col],
+                FE::from(value),
+                "[KECCAK_RC] trace row {round}, column {col}"
+            );
+        }
+    }
 }
