@@ -2242,6 +2242,7 @@ fn collect_ops_from_cpu(
         word_rows: _,
         word_access_counts: _,
         field_call_counts: _,
+        bn254_counts: _,
     } = out;
     Ok((
         memw,
@@ -2400,6 +2401,8 @@ pub(crate) struct WalkOutputs {
     word_access_counts: [usize; 6],
     /// Field calls counted without allocating their field and RAM witnesses.
     field_call_counts: [usize; executor::fp381::Field::ALL.len()],
+    /// The shape walk's bn254 multiplications and their steps, counted.
+    bn254_counts: [usize; 2],
 }
 
 impl WalkOutputs {
@@ -2434,6 +2437,7 @@ impl WalkOutputs {
             word_rows: WordRows::default(),
             word_access_counts: [0; 6],
             field_call_counts: [0; executor::fp381::Field::ALL.len()],
+            bn254_counts: [0; 2],
         }
     }
 
@@ -2719,6 +2723,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         word_rows,
         word_access_counts,
         field_call_counts,
+        bn254_counts,
     } = out;
     let in_row = memw.in_row();
     let fused = memw.fused();
@@ -3295,6 +3300,39 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                     )?;
                     if REST {
                         word_rows.field_calls[field.index()].push(call);
+                    }
+                }
+            }
+        }
+
+        // The bn254 multiplications: each call's register reads, its word
+        // accesses as MEMW_W rows, and its row (the finish makes its steps).
+        // Only the word memory format proves them.
+        if op.ecall_bn254() {
+            if !words {
+                return Err(Error::Prover(format!(
+                    "the {} call at timestamp {} proves under the word memory format only",
+                    super::bn254::NAME,
+                    op.timestamp
+                )));
+            }
+            if let Some((registers, ram, call)) =
+                collect_bn254_ops::<SHAPES_ONLY>(op, memory_state, register_state)?
+            {
+                memw.extend_ops(registers);
+                if SHAPES_ONLY {
+                    let (_, k) = ::ecsm::bn254::reduce_scalar(&call.call.k);
+                    bn254_counts[0] += 1;
+                    bn254_counts[1] += ::ecsm::bn254::step_count(&k);
+                } else {
+                    word_walk::chip_words(
+                        super::bn254::NAME,
+                        &ram,
+                        word_rows,
+                        lookups.then_some(&mut *bitwise_ops),
+                    )?;
+                    if REST {
+                        word_rows.bn254.push(call);
                     }
                 }
             }
@@ -3957,6 +3995,123 @@ fn collect_field_call_ops<const SHAPES_ONLY: bool>(
     Ok(Some((registers, ram, row)))
 }
 
+/// One bn254 multiplication (`executor::bn254`): its register reads (`x11`
+/// at `T`, `x12` and `x13` at `T + 1`, `x10` at `T + 2`), its word accesses
+/// as aligned doubleword MEMW operations (`P`'s eight words read at `T`,
+/// `K`'s four at `T + 1`, the result's eight written at `T + 2`, the state
+/// stamped in that order, so any aliasing reads the stamps the table's
+/// messages name), and the call's row with its result (the fast product,
+/// `ecsm::bn254::mul`; the finish makes the steps). The shape walk stamps
+/// the same bytes but skips RAM records. `None` when the state lacks an
+/// operand (marked missing). A call the executor refuses is an error: no run
+/// holds one.
+#[allow(clippy::type_complexity)]
+fn collect_bn254_ops<const SHAPES_ONLY: bool>(
+    op: CpuOp<'_>,
+    memory_state: &mut MemoryState,
+    register_state: &mut RegisterState,
+) -> Result<
+    Option<(
+        Vec<MemwOperation>,
+        Vec<MemwOperation>,
+        super::bn254::Bn254Operation,
+    )>,
+    Error,
+> {
+    use executor::bn254::{Bn254Call, OP_MUL, operands_ok, point_of_words, words_of_point};
+    let t = op.timestamp;
+    let name = super::bn254::NAME;
+    let refused = |why: String| Error::Prover(format!("the {name} call at timestamp {t}: {why}"));
+    let addr_r = register_state.read(10).0;
+    let addr_p = register_state.read(11).0;
+    let addr_k = register_state.read(12).0;
+    let operation = register_state.read(13).0;
+    operands_ok([addr_r, addr_p, addr_k]).map_err(|e| refused(e.to_string()))?;
+    if operation != OP_MUL {
+        return Err(refused(format!("operation {operation}")));
+    }
+    let word_of = |bytes: &[u32; 8]| {
+        bytes
+            .iter()
+            .enumerate()
+            .fold(0u64, |w, (i, &b)| w | (u64::from(b) & 0xFF) << (8 * i))
+    };
+    let mut load = |base: u64, words: &mut [u64]| {
+        for (i, w) in words.iter_mut().enumerate() {
+            let (bytes, _) = memory_state.read_bytes(base + 8 * i as u64, 8);
+            *w = word_of(&bytes);
+        }
+    };
+    let (mut p, mut k) = ([0u64; 8], [0u64; 4]);
+    load(addr_p, &mut p);
+    load(addr_k, &mut k);
+    // The result's words too, before any register or memory stamp: a state
+    // that lacks one is left as it was.
+    if !SHAPES_ONLY {
+        for i in 0..8 {
+            memory_state.read_bytes(addr_r + 8 * i as u64, 8);
+        }
+    }
+    if memory_state.is_missing() {
+        return Ok(None);
+    }
+    let point = point_of_words(&p);
+    let r = ::ecsm::bn254::mul(&point, &k).map_err(|e| refused(e.to_string()))?;
+    let r_words = words_of_point(&r);
+
+    let mut registers = Vec::with_capacity(4);
+    let mut reg_read = |reg: u8, at: u64, out: &mut Vec<MemwOperation>| {
+        let (val, old_ts) = register_state.read(reg);
+        let value = pack_register_value(val);
+        out.push(
+            MemwOperation::new(true, 2 * reg as u64, value, at, 2, true)
+                .with_old(value, [old_ts, old_ts, 0, 0, 0, 0, 0, 0]),
+        );
+        register_state.write(reg, val, at);
+    };
+    let mut ram = Vec::with_capacity(if SHAPES_ONLY { 0 } else { 20 });
+    let bytes_of = |word: u64| -> [u32; 8] { word.to_le_bytes().map(u32::from) };
+    reg_read(11, t, &mut registers);
+    reg_read(12, t + 1, &mut registers);
+    reg_read(13, t + 1, &mut registers);
+    reg_read(10, t + 2, &mut registers);
+    for (base, at, value) in [(addr_p, t, &p[..]), (addr_k, t + 1, &k[..])] {
+        for (i, &word) in value.iter().enumerate() {
+            let addr = base + 8 * i as u64;
+            if !SHAPES_ONLY {
+                let (_, old_ts) = memory_state.read_bytes(addr, 8);
+                ram.push(
+                    MemwOperation::new(false, addr, bytes_of(word), at, 8, true)
+                        .with_old(bytes_of(word), old_ts),
+                );
+            }
+            memory_state.write_bytes(addr, word, 8, at);
+        }
+    }
+    for (i, &word) in r_words.iter().enumerate() {
+        let addr = addr_r + 8 * i as u64;
+        if !SHAPES_ONLY {
+            let (old, old_ts) = memory_state.read_bytes(addr, 8);
+            ram.push(
+                MemwOperation::new(false, addr, bytes_of(word), t + 2, 8, false)
+                    .with_old(old, old_ts),
+            );
+        }
+        memory_state.write_bytes(addr, word, 8, t + 2);
+    }
+    if memory_state.is_missing() {
+        return Ok(None);
+    }
+    let row = super::bn254::Bn254Operation {
+        timestamp: t,
+        addr_r,
+        addr_p,
+        addr_k,
+        call: Bn254Call { p: point, k, r },
+    };
+    Ok(Some((registers, ram, row)))
+}
+
 /// Call tables as [`Traces::call_tables`] holds them: a kind with its tables.
 pub(crate) type CallTableTraces = Vec<(
     crate::call_tables::CallTable,
@@ -3988,6 +4143,56 @@ pub(crate) fn field_call_tables(
             .collect::<Result<Vec<_>, _>>()?;
         out.push((CallTable::of_field(field), tables));
     }
+    Ok(out)
+}
+
+/// The bn254 multiplications' tables as a block states them: their steps in
+/// call order, in tables of `cut` rows ([`StreamSkip::bn254_steps_cut`];
+/// none when every call has `k = 1`), then the calls in tables of
+/// [`crate::call_tables::BN254_CALL_ROWS`] rows; none for no call.
+pub(crate) fn bn254_call_tables(
+    ops: &[super::bn254::Bn254Operation],
+    cut: usize,
+    pack: bool,
+    form: TraceForm,
+) -> Result<CallTableTraces, Error> {
+    use crate::call_tables::{BN254_CALL_ROWS, CallTable};
+    if ops.is_empty() {
+        return Ok(Vec::new());
+    }
+    let starts = super::bn254_steps::step_starts(ops);
+    let total = *starts.last().expect("a start a call and one more");
+    let mut out = Vec::new();
+    if total > 0 {
+        let cuts: Vec<(usize, usize)> = (0..total)
+            .step_by(cut)
+            .map(|start| (start, (start + cut).min(total)))
+            .collect();
+        let make = |&(start, end): &(usize, usize)| {
+            let rows = (end - start).next_power_of_two().max(4);
+            super::bn254_steps::try_generate_steps_trace_as(ops, &starts, (start, end), rows, form)
+                .map(|table| packed_if(pack, table))
+                .map_err(Error::Prover)
+        };
+        #[cfg(feature = "parallel")]
+        let tables = {
+            use rayon::prelude::*;
+            cuts.par_iter().map(make).collect::<Result<Vec<_>, _>>()?
+        };
+        #[cfg(not(feature = "parallel"))]
+        let tables = cuts.iter().map(make).collect::<Result<Vec<_>, _>>()?;
+        out.push((CallTable::Bn254Steps, tables));
+    }
+    let calls = ops
+        .chunks(BN254_CALL_ROWS)
+        .map(|chunk| {
+            let rows = chunk.len().next_power_of_two().max(4);
+            super::bn254::try_generate_bn254_trace_as(chunk, rows, form)
+                .map(|table| packed_if(pack, table))
+                .map_err(Error::Prover)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    out.push((CallTable::Bn254, calls));
     Ok(out)
 }
 
@@ -8471,6 +8676,10 @@ pub struct StreamSkip {
     pub ecsm_rows: usize,
     pub ecdas_rows: usize,
     pub copy_rows: usize,
+    /// Rows per bn254 step table when a test cuts them smaller than the
+    /// producer's [`crate::call_tables::BN254_STEPS_CUT`]
+    /// ([`Self::bn254_steps_cut`]); zero: that cut.
+    pub bn254_steps_rows: usize,
     /// MEMW (general) and MEMW_A ops whose phase-3 LT ops a windowed build has
     /// already put into the windows' LT lists (block path only, which may chunk
     /// LT differently from the whole-run build): the table phase derives LT
@@ -8644,6 +8853,19 @@ pub struct StreamSkip {
     /// The finish's last jobs shortened (`LAMBDA_VM_FINISH_EARLY`,
     /// [`FinishEarly`]). The tables are the same.
     pub finish_early: FinishEarly,
+}
+
+impl StreamSkip {
+    /// The rows a bn254 step table holds before the next is cut: the
+    /// producer's [`crate::call_tables::BN254_STEPS_CUT`], or a test's
+    /// [`Self::bn254_steps_rows`].
+    pub(crate) fn bn254_steps_cut(&self) -> usize {
+        if self.bn254_steps_rows == 0 {
+            crate::call_tables::BN254_STEPS_CUT
+        } else {
+            self.bn254_steps_rows
+        }
+    }
 }
 
 /// How the tables a block cuts at a fixed number of rows (KECCAK_RND, KECCAK,

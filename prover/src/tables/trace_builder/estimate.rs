@@ -137,6 +137,8 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     let mut word_rows = [0; word_walk::WORD_ROW_LISTS];
     let mut arithmetic = [0; 3];
     let mut fields = [0; Field::ALL.len()];
+    // The bn254 multiplications and their steps.
+    let mut bn254 = [0usize; 2];
     let (mut register_rows, mut cpu32_rows, mut shift_rows) = (0, 0, 0);
     let (mut keccak, mut ecrec, mut ecdas, mut sha256) = (0, 0, 0, 0);
 
@@ -223,6 +225,11 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
                 // Each field call reads X and Y and writes one result.
                 word_rows[6] += count * 3 * field.words() * field.components();
             }
+            // Each bn254 call reads P's eight words and K's four and writes
+            // the result's eight.
+            word_rows[6] += 20 * walk.bn254_counts[0];
+            bn254[0] += walk.bn254_counts[0];
+            bn254[1] += walk.bn254_counts[1];
             if cycles.is_multiple_of(1 << BLOCK_WINDOW_LOG2) && !halted {
                 let counts = [
                     (StreamTable::Cpu, cycles / max.cpu),
@@ -376,6 +383,18 @@ pub fn estimate_layout(program: &Elf, input: Vec<u8>) -> Result<EstimateLayout, 
     for (field, n) in Field::ALL.into_iter().zip(fields) {
         call_table(CallTable::of_field(field), n, 1, FIELD_CALL_MAX_ROWS);
     }
+    call_table(
+        CallTable::Bn254Steps,
+        bn254[1],
+        1,
+        crate::call_tables::BN254_STEPS_CUT,
+    );
+    call_table(
+        CallTable::Bn254,
+        bn254[0],
+        1,
+        crate::call_tables::BN254_CALL_ROWS,
+    );
     call_counts.sort_unstable_by_key(|&(kind, _)| kind);
 
     let proof_options = crate::lfm::proof::block_base_options_under(&format.zf);

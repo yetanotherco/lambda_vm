@@ -79,7 +79,7 @@ pub enum CallTable {
     Arith256Wide = 6,
     /// The double/add step table over bn254's base field.
     Bn254Steps = 7,
-    /// bn254 G1 add and scalar multiplication: one row a call (ECALL -17).
+    /// bn254 G1 scalar multiplication: one row a call (ECALL -17).
     Bn254 = 8,
     /// The double/add step table over P-256's base field.
     P256Steps = 9,
@@ -205,9 +205,20 @@ impl CallTable {
             CallTable::Arith256 | CallTable::Arith256Wide | CallTable::Arith256Div => {
                 Some(ARITHMETIC_CAPS)
             }
-            CallTable::Bn254Steps
-            | CallTable::Bn254
-            | CallTable::P256Steps
+            // bn254 G1 multiplication: a block of 200 M gas makes at most
+            // 33,334 calls (6,000 gas each) and 505 steps a call, 16.8 M
+            // steps; the producer cuts the steps at 2^17 rows
+            // ([`BN254_STEPS_CUT`]), and each range of a cluster pads its own
+            // last tables, so the caps leave room for both.
+            CallTable::Bn254Steps => Some(CallCaps {
+                max_tables: BN254_STEPS_MAX_TABLES,
+                max_vars: BN254_STEPS_MAX_VARS,
+            }),
+            CallTable::Bn254 => Some(CallCaps {
+                max_tables: BN254_CALL_MAX_TABLES,
+                max_vars: BN254_CALL_MAX_VARS,
+            }),
+            CallTable::P256Steps
             | CallTable::P256Verify
             | CallTable::Blake2b
             | CallTable::Blake2bRound => None,
@@ -260,6 +271,18 @@ pub(crate) const FIELD_CALL_MAX_ROWS: usize = 1 << FIELD_CALL_MAX_VARS;
 /// Each field kind can serve 33,554,432 rows per block.
 pub const FIELD_CALL_MAX_TABLES: usize = 128;
 
+/// A bn254 call table holds at most `2^16` rows (one a call).
+pub const BN254_CALL_MAX_VARS: usize = 16;
+pub(crate) const BN254_CALL_ROWS: usize = 1 << BN254_CALL_MAX_VARS;
+/// bn254 call tables a block may state: 4.2 M calls.
+pub const BN254_CALL_MAX_TABLES: usize = 64;
+/// A bn254 step table holds at most `2^18` rows.
+pub const BN254_STEPS_MAX_VARS: usize = 18;
+/// Where the producer cuts the bn254 steps: tables of `2^17` rows.
+pub(crate) const BN254_STEPS_CUT: usize = 1 << 17;
+/// bn254 step tables a block may state: 33.5 M steps at the producer's cut.
+pub const BN254_STEPS_MAX_TABLES: usize = 256;
+
 /// A rule between two kinds' table counts, checked by the verifier on every
 /// list it takes ([`call_tables_under`]), after each kind's own rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,11 +299,19 @@ pub enum KindRelation {
 
 /// The rules between kinds' counts, the verifier's constants: SHA256_K, the
 /// round constants SHA256's rounds look up, is one table when SHA256 holds
-/// any and none otherwise. Each kind's wiring adds its own.
-pub const KIND_RELATIONS: &[KindRelation] = &[KindRelation::OneWhenAny {
-    table: CallTable::Sha256K,
-    of: CallTable::Sha256,
-}];
+/// any and none otherwise; the bn254 steps are stated only with the bn254
+/// calls they chain from (not the other way: a block whose calls all have
+/// `k = 1` makes no step). Each kind's wiring adds its own.
+pub const KIND_RELATIONS: &[KindRelation] = &[
+    KindRelation::OneWhenAny {
+        table: CallTable::Sha256K,
+        of: CallTable::Sha256,
+    },
+    KindRelation::Needs {
+        table: CallTable::Bn254Steps,
+        needs: CallTable::Bn254,
+    },
+];
 
 /// Refuses, by name, a list (as [`call_tables_under`] read it) that breaks one
 /// of `relations`.
@@ -336,9 +367,9 @@ pub fn bus_interactions_of(kind: CallTable) -> usize {
         CallTable::Arith256 => arith256::bus_interactions().len(),
         CallTable::Arith256Wide => arith256_wide::bus_interactions().len(),
         CallTable::Arith256Div => arith256_div::bus_interactions().len(),
-        CallTable::Bn254Steps
-        | CallTable::Bn254
-        | CallTable::P256Steps
+        CallTable::Bn254Steps => crate::tables::bn254_steps::NUM_INTERACTIONS,
+        CallTable::Bn254 => crate::tables::bn254::NUM_INTERACTIONS,
+        CallTable::P256Steps
         | CallTable::P256Verify
         | CallTable::Blake2b
         | CallTable::Blake2bRound => 0,
@@ -600,6 +631,16 @@ pub(crate) fn call_table_air(
         }
         CallTable::Arith256Div => {
             return Ok(Box::new(create_arith256_div_air(opts).with_name(&indexed)));
+        }
+        CallTable::Bn254Steps => {
+            return Ok(Box::new(
+                crate::test_utils::create_bn254_steps_air(opts).with_name(&indexed),
+            ));
+        }
+        CallTable::Bn254 => {
+            return Ok(Box::new(
+                crate::test_utils::create_bn254_air(opts).with_name(&indexed),
+            ));
         }
         _ => {}
     }

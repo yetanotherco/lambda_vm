@@ -64,6 +64,9 @@ pub(crate) struct WordRows {
     /// reads the rows, so [`Self::lens`] omits them.
     pub(crate) field_calls:
         [Vec<super::super::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
+    /// The bn254 multiplications, in call order (the BN254 table's rows; the
+    /// finish makes their steps). Only the finish reads them.
+    pub(crate) bn254: Vec<super::super::bn254::Bn254Operation>,
 }
 
 /// [`WordRows`]' lists: the seven word families, then COPY_W.
@@ -132,6 +135,7 @@ impl WordRows {
             + vec_heap_bytes(&self.sha256)
             + self.arithmetic.heap_bytes()
             + self.field_calls.iter().map(vec_heap_bytes).sum::<usize>()
+            + vec_heap_bytes(&self.bn254)
     }
 
     /// `other`'s rows after this one's, family by family.
@@ -149,6 +153,7 @@ impl WordRows {
         for (calls, mut incoming) in self.field_calls.iter_mut().zip(other.field_calls) {
             calls.append(&mut incoming);
         }
+        self.bn254.append(&mut other.bn254);
     }
 
     /// `parts`' rows one after another, family by family.
@@ -179,6 +184,7 @@ impl WordRows {
             sha256: Vec::new(),
             arithmetic: Default::default(),
             field_calls: Default::default(),
+            bn254: Vec::new(),
         }
     }
 
@@ -284,7 +290,8 @@ fn touched_words(
 
 /// Refuses an ECALL under the word memory format that is neither the halt,
 /// nor a COPY chip's call (memcpy and memmove, memset, the commit syscall),
-/// nor keccak256, ECREC, SHA-256, arithmetic or a field call:
+/// nor keccak256, ECREC, SHA-256, arithmetic, a field call or a bn254
+/// multiplication:
 /// the other chips' memory messages have no receiver under it yet, and the
 /// verifier refuses their tables (`block_whir::chip_tables_under`).
 pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
@@ -298,10 +305,12 @@ pub(super) fn refuse_syscall(op: CpuOp<'_>) -> Result<(), Error> {
         && !op.ecall_sha256()
         && op.arithmetic_call().is_none()
         && op.ecall_field().is_none()
+        && !op.ecall_bn254()
     {
         return Err(Error::Prover(format!(
             "the word memory format proves no syscall but the halt, the COPY chip's, \
-             keccak256, ECREC, SHA-256, arithmetic and the field calls yet: \
+             keccak256, ECREC, SHA-256, arithmetic, the field calls and the bn254 \
+             multiplication yet: \
              syscall {:#x} at timestamp {}; HINT, ECSM, BLAKE3 and Keccak permutation \
              calls can use `BLOCK_WHIR_MEMORY=split cli prove-base`",
             op.rv1, op.timestamp

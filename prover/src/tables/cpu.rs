@@ -575,6 +575,13 @@ impl<'a> CpuOp<'a> {
         }
     }
 
+    /// Whether this ECALL is a bn254 G1 multiplication (`executor::bn254`).
+    /// The trace builder reads x10..x13 from the register state.
+    #[inline]
+    pub fn ecall_bn254(&self) -> bool {
+        self.ecall_of(executor::bn254::BN254_SYSCALL_NUMBER)
+    }
+
     /// Whether this ECALL is a non-constraining Hint syscall. The hint operand
     /// addresses (x10/x11/x12) are recovered from the register state in the
     /// trace builder, exactly like ECSM.

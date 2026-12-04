@@ -14,6 +14,9 @@ const CYCLE_POINTS: f64 = 1.383_089_098_787_4e-6;
 const BASE_FIELD_POINTS: f64 = 1.396_668_946_094_9e-4;
 const EXTENSION_FIELD_POINTS: f64 = 8.026_091_207_593e-5;
 const ECREC_POINTS: f64 = 8.050_984_591_489_9e-2;
+// Not fitted: one bn254 multiplication's 64 µs on one thread, at the fit's
+// 117.5 points a second.
+const BN254_MUL_POINTS: f64 = 7.5e-3;
 const BUILD_FIXED_POINTS: f64 = 114.692_116_859_06;
 const BUILD_ROW_POINTS: f64 = 1.328_937_112_405e-7;
 const BUILD_FIELD_WORD_POINTS: f64 = 2.149_107_645_934_7e-6;
@@ -61,6 +64,7 @@ fn precompile(name: &str) -> Option<&'static str> {
         "FP2_381" => Some("FP2_381"),
         "FP254" => Some("FP254"),
         "FP2_254" => Some("FP2_254"),
+        "BN254" | "ECDAS_BN254" => Some("BN254_MUL"),
         _ => None,
     }
 }
@@ -132,6 +136,7 @@ fn score(layout: &EstimateLayout) -> Cost {
             SyscallNumbers::Fp2Bls381 => ("FP2_381", EXTENSION_FIELD_POINTS),
             SyscallNumbers::Fp254 => ("FP254", BASE_FIELD_POINTS),
             SyscallNumbers::Fp2Bn254 => ("FP2_254", EXTENSION_FIELD_POINTS),
+            SyscallNumbers::Bn254 => ("BN254_MUL", BN254_MUL_POINTS),
             _ => continue,
         };
         let execute = calls as f64 * per_call;

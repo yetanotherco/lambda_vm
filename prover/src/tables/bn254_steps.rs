@@ -305,6 +305,77 @@ pub fn try_generate_steps_trace(
     Ok(generate_step_rows(&rows, n, TraceForm::Wide))
 }
 
+/// Each call's number of steps (`ecsm::bn254::step_count` of its reduced
+/// scalar), and their running total before each call: `starts[i]` is the
+/// first step row of call `i`, `starts[ops.len()]` all of them.
+pub(crate) fn step_starts(ops: &[Bn254Operation]) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(ops.len() + 1);
+    let mut total = 0;
+    starts.push(0);
+    for op in ops {
+        let (_, k) = ecsm::bn254::reduce_scalar(&op.call.k);
+        total += ecsm::bn254::step_count(&k);
+        starts.push(total);
+    }
+    starts
+}
+
+/// The step rows `start..end` of `ops`' steps in call order (`starts` from
+/// [`step_starts`]): each call that holds one of them made whole by
+/// [`call_rows`], so a call cut by `start` or `end` is made once a side.
+/// Refuses, by name, a call [`call_rows`] refuses or whose steps are not
+/// `starts`' count.
+pub(crate) fn step_rows_in(
+    ops: &[Bn254Operation],
+    starts: &[usize],
+    start: usize,
+    end: usize,
+) -> Result<Vec<StepRow>, String> {
+    let mut out = Vec::with_capacity(end - start);
+    let first = starts.partition_point(|&s| s <= start).saturating_sub(1);
+    for (i, op) in ops.iter().enumerate().skip(first) {
+        let (from, to) = (starts[i], starts[i + 1]);
+        if from >= end {
+            break;
+        }
+        if to <= start {
+            continue;
+        }
+        let (_, steps) = call_rows(op)
+            .map_err(|why| format!("{NAME}: call {i} (timestamp {}): {why}", op.timestamp))?;
+        if steps.len() != to - from {
+            return Err(format!(
+                "{NAME}: call {i} (timestamp {}) makes {} steps, not {}",
+                op.timestamp,
+                steps.len(),
+                to - from
+            ));
+        }
+        let (lo, hi) = (start.max(from) - from, end.min(to) - from);
+        out.extend_from_slice(&steps[lo..hi]);
+    }
+    Ok(out)
+}
+
+/// The step table of rows `start..end` of `ops`' steps ([`step_rows_in`]),
+/// `num_rows` rows in `form`.
+pub(crate) fn try_generate_steps_trace_as(
+    ops: &[Bn254Operation],
+    starts: &[usize],
+    (start, end): (usize, usize),
+    num_rows: usize,
+    form: TraceForm,
+) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
+    if num_rows < end - start {
+        return Err(format!(
+            "{NAME}: {} steps do not fit {num_rows} rows",
+            end - start
+        ));
+    }
+    let rows = step_rows_in(ops, starts, start, end)?;
+    Ok(generate_step_rows(&rows, num_rows, form))
+}
+
 /// The BITWISE lookups a step row sends, in [`bus_interactions`]' order.
 pub(crate) fn row_bitwise_ops(row: &StepRow) -> Vec<BitwiseOperation> {
     let (halves, bytes) = row.checked();

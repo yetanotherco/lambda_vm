@@ -4526,6 +4526,13 @@ pub(crate) struct Deviations {
     /// table, tables)`, instead of the statement's: a test reaches the
     /// over-cap refusal with a few calls.
     pub field_call_cap: Option<(usize, usize)>,
+    /// A smaller bn254 cap for the streamed walk's budget, `(call rows a
+    /// table, call tables, step tables)`, instead of the statement's.
+    pub bn254_cap: Option<(usize, usize, usize)>,
+    /// The bn254 steps cut at this many rows a table instead of the
+    /// producer's (`call_tables::BN254_STEPS_CUT`): a small block's chains
+    /// cross step tables.
+    pub bn254_steps_cut: Option<usize>,
 }
 
 /// What a host-only build ([`Deviations::host_only`]) drained: its groups,
@@ -9754,6 +9761,12 @@ fn prove_streamed_on_host<'a>(
                 }
                 if let Some((rows, tables)) = deviations.field_call_cap {
                     builder = builder.field_call_cap(rows, tables);
+                }
+                if let Some((call_rows, call_tables, step_tables)) = deviations.bn254_cap {
+                    builder = builder.bn254_cap(call_rows, call_tables, step_tables);
+                }
+                if let Some(rows) = deviations.bn254_steps_cut {
+                    builder = builder.bn254_steps_cut(rows)?;
                 }
                 if options.drop_streamed_ops {
                     builder = builder.drop_streamed_ops()?;

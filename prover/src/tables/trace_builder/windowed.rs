@@ -1271,6 +1271,33 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
+    /// A smaller bn254 cap for the streamed run's budget
+    /// ([`FieldCallBudget`]): `call_tables` call tables of `call_rows` rows
+    /// and `step_tables` step tables at the build's cut (a test's, through
+    /// `Deviations::bn254_cap`).
+    pub(crate) fn bn254_cap(
+        mut self,
+        call_rows: usize,
+        call_tables: usize,
+        step_tables: usize,
+    ) -> Self {
+        self.field_budget.bn254_cap = Some((call_rows, call_tables, step_tables));
+        self
+    }
+
+    /// The bn254 steps cut at `rows` rows a table (a power of two) instead of
+    /// [`crate::call_tables::BN254_STEPS_CUT`] ([`StreamSkip::bn254_steps_rows`]):
+    /// a test's small block crosses step tables.
+    pub(crate) fn bn254_steps_cut(mut self, rows: usize) -> Result<Self, Error> {
+        if !rows.is_power_of_two() || rows < 4 {
+            return Err(Error::Prover(format!(
+                "bn254 steps cut at {rows} rows: a power of two of at least 4 is needed"
+            )));
+        }
+        self.emitted.bn254_steps_rows = rows;
+        Ok(self)
+    }
+
     /// A test's fault ([`StreamSkip::card_fill_fault`]): with
     /// [`Self::card_fill_keccak_rnd`], each KECCAK_RND table's records start
     /// `rows` rows late, the same wrong table however they are filled.
@@ -1859,7 +1886,8 @@ impl<'a> WindowedTraceBuilder<'a> {
         };
         // The last window's field calls against their cap, as every absorbed
         // window's were ([`FieldCallBudget`]).
-        self.field_budget.take(&mut last.walk.word_rows.field_calls);
+        self.field_budget
+            .take(&mut last.walk.word_rows, self.emitted.bn254_steps_cut());
         if let Some(why) = self.field_budget.refusal.take() {
             return Err(Error::InvalidTableCounts(why));
         }
@@ -3247,19 +3275,83 @@ struct WalkedRows {
 /// Under the cap the records stay until the finish: a kind at its cap holds
 /// about 33.5 M of them (at least 432 bytes each, so at least 13.5 GiB);
 /// releasing completed tables' records earlier is not built.
+///
+/// The bn254 multiplications the same way: their calls against the call
+/// table's cap ([`crate::call_tables::BN254_CALL_MAX_TABLES`] tables of
+/// [`crate::call_tables::BN254_CALL_ROWS`] rows), their steps against the step
+/// table's ([`crate::call_tables::BN254_STEPS_MAX_TABLES`] tables at the
+/// build's cut, [`StreamSkip::bn254_steps_cut`]), each step counted from the
+/// call's scalar before any ladder runs.
 #[derive(Debug, Default)]
 struct FieldCallBudget {
     rows: [usize; executor::fp381::Field::ALL.len()],
     /// A test's smaller cap: rows a table, tables.
     cap: Option<(usize, usize)>,
+    /// The bn254 calls and steps so far.
+    bn254: [usize; 2],
+    /// A test's smaller bn254 cap: call rows a table, call tables, step
+    /// tables.
+    bn254_cap: Option<(usize, usize, usize)>,
     refusal: Option<String>,
 }
 
 impl FieldCallBudget {
-    /// Takes a window's field calls into the count; a kind they would take
-    /// over its cap is refused (the first such kind named), and the window's
-    /// calls of it dropped: the refused run holds no more of them.
-    fn take(&mut self, calls: &mut [Vec<crate::tables::fp381::Fp381Operation>]) {
+    /// Takes a window's field calls and bn254 calls into the count; a kind
+    /// they would take over its cap is refused (the first such kind named),
+    /// and the window's calls of it dropped: the refused run holds no more of
+    /// them. `steps_cut`: the rows of a bn254 step table.
+    fn take(&mut self, rows: &mut super::WordRows, steps_cut: usize) {
+        self.take_fields(&mut rows.field_calls);
+        self.take_bn254(&mut rows.bn254, steps_cut);
+    }
+
+    fn take_bn254(
+        &mut self,
+        calls: &mut Vec<crate::tables::bn254::Bn254Operation>,
+        steps_cut: usize,
+    ) {
+        use crate::call_tables::{
+            BN254_CALL_MAX_TABLES, BN254_CALL_ROWS, BN254_STEPS_MAX_TABLES, CallTable,
+        };
+        if calls.is_empty() {
+            return;
+        }
+        let (per_table, call_tables, step_tables) = self.bn254_cap.unwrap_or((
+            BN254_CALL_ROWS,
+            BN254_CALL_MAX_TABLES,
+            BN254_STEPS_MAX_TABLES,
+        ));
+        let steps: usize = calls
+            .iter()
+            .map(|op| ::ecsm::bn254::step_count(&::ecsm::bn254::reduce_scalar(&op.call.k).1))
+            .sum();
+        let [had_calls, had_steps] = self.bn254;
+        let (n_calls, n_steps) = (had_calls + calls.len(), had_steps + steps);
+        let over = [
+            (
+                CallTable::Bn254Steps,
+                n_steps.div_ceil(steps_cut),
+                step_tables,
+            ),
+            (CallTable::Bn254, n_calls.div_ceil(per_table), call_tables),
+        ]
+        .into_iter()
+        .find(|&(_, count, cap)| count > cap);
+        match over {
+            Some((kind, count, cap)) => {
+                if self.refusal.is_none() {
+                    self.refusal = Some(format!(
+                        "{} count is {count} — a block takes at most {cap}",
+                        kind.name()
+                    ));
+                }
+                *calls = Vec::new();
+            }
+            None => self.bn254 = [n_calls, n_steps],
+        }
+    }
+
+    fn take_fields(&mut self, calls: &mut [Vec<crate::tables::fp381::Fp381Operation>]) {
         use crate::call_tables::{CallTable, FIELD_CALL_MAX_ROWS, FIELD_CALL_MAX_TABLES};
         let (per_table, tables) = self
             .cap
@@ -3379,7 +3471,7 @@ impl Accumulator<'_> {
     pub fn absorb(&mut self, mut window: WalkedWindow) -> Result<Vec<ChunkJob>, Error> {
         self.refusal()?;
         self.field_budget
-            .take(&mut window.walk.word_rows.field_calls);
+            .take(&mut window.walk.word_rows, self.emitted.bn254_steps_cut());
         self.refusal()?;
         let t = std::time::Instant::now();
         keccak_rnd_arrivals::note(window.walk.keccak_ops.len());
@@ -4227,6 +4319,7 @@ struct WordTails {
     sha256: Vec<crate::tables::sha256::Operation>,
     arithmetic: super::arith_calls::ArithmeticRows,
     field_calls: [Vec<crate::tables::fp381::Fp381Operation>; executor::fp381::Field::ALL.len()],
+    bn254: Vec<crate::tables::bn254::Bn254Operation>,
 }
 
 impl WordTails {
@@ -4244,6 +4337,7 @@ impl WordTails {
             mut sha256,
             arithmetic,
             field_calls,
+            mut bn254,
         } = rows;
         self.load8.push(load8);
         self.store8.push(store8);
@@ -4258,6 +4352,7 @@ impl WordTails {
         for (calls, mut incoming) in self.field_calls.iter_mut().zip(field_calls) {
             calls.append(&mut incoming);
         }
+        self.bn254.append(&mut bn254);
     }
 
     /// The rows not handed out, one list a family: the finish's.
@@ -4309,6 +4404,7 @@ impl WordTails {
             sha256: self.sha256,
             arithmetic: self.arithmetic,
             field_calls: self.field_calls,
+            bn254: self.bn254,
         }
     }
 
@@ -4328,6 +4424,7 @@ impl WordTails {
                 .iter()
                 .map(super::vec_heap_bytes)
                 .sum::<usize>()
+            + super::vec_heap_bytes(&self.bn254)
     }
 
     /// The bytes its largest single allocation takes: a window's list of one
@@ -4343,6 +4440,7 @@ impl WordTails {
             self.memw.largest_bytes(),
             super::vec_heap_bytes(&self.copy),
             super::vec_heap_bytes(&self.sha256),
+            super::vec_heap_bytes(&self.bn254),
         ]
         .into_iter()
         .chain(self.field_calls.iter().map(super::vec_heap_bytes))
@@ -4775,6 +4873,7 @@ impl Kept {
             word_rows,
             word_access_counts: _,
             field_call_counts: _,
+            bn254_counts: _,
         } = walk;
         if !self.listless {
             self.cpu.push(cpu_ops);
@@ -5812,6 +5911,7 @@ fn concatenate(
         word_rows: super::WordRows::concat(word_rows),
         word_access_counts: [0; 6],
         field_call_counts: [0; executor::fp381::Field::ALL.len()],
+        bn254_counts: [0; 2],
         load_ops: load,
         lt_ops: lt,
         shift_ops: shift,

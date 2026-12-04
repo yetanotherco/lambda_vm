@@ -6,9 +6,12 @@
 use super::super::{arith256, arith256_div, arith256_wide};
 use super::arith_calls::ArithmeticRows;
 use super::*;
-use crate::call_tables::{ARITHMETIC_ROWS_PER_TABLE, CallTable, FIELD_CALL_MAX_ROWS};
+use crate::call_tables::{
+    ARITHMETIC_ROWS_PER_TABLE, BN254_CALL_ROWS, CallTable, FIELD_CALL_MAX_ROWS,
+};
 use crate::tables::fp381::{self, Fp381Operation};
 use crate::tables::trace_hash::with_seed;
+use crate::tables::{bn254, bn254_steps};
 use executor::fp381::Field;
 
 /// What a statement reads off a build before any of its tables exists.
@@ -255,6 +258,8 @@ struct P4Lists<'s> {
     arithmetic: &'s ArithmeticRows,
     /// The field calls ([`super::WordRows::field_calls`]).
     field_calls: [&'s [Fp381Operation]; Field::ALL.len()],
+    /// The bn254 multiplications ([`super::WordRows::bn254`]).
+    bn254: &'s [bn254::Bn254Operation],
     is_wh_rows: &'s [(is_wh::IsWhKey, u64)],
     max_rows: &'s crate::tables::MaxRowsConfig,
     num_padding_rows: usize,
@@ -349,6 +354,7 @@ fn count_bitwise(
         sha256_ops,
         arithmetic,
         field_calls,
+        bn254,
         is_wh_rows,
         max_rows,
         num_padding_rows,
@@ -619,6 +625,21 @@ fn count_bitwise(
                 }
             }));
         }
+    }
+    // The bn254 multiplications' rows' lookups: a call's row and its steps'
+    // (each call's ladder made again here), a collector a block of calls.
+    starts.push((bn254::NAME, collectors.len()));
+    for slice in bn254.chunks(16) {
+        collectors.push(Box::new(move |h| {
+            for op in slice {
+                let (row, steps) =
+                    bn254_steps::call_rows(op).expect("a bn254 call its walk took has its rows");
+                h.add_ops(&bn254::row_bitwise_ops(&row));
+                for step in &steps {
+                    h.add_ops(&bn254_steps::row_bitwise_ops(step));
+                }
+            }
+        }));
     }
     // The per-row lookups (`types::MU_MAX`): the μ bound every row of a
     // deduplicating table sends, padding rows included, and the byte checks
@@ -901,6 +922,7 @@ struct P4Shared {
     sha256_ops: std::sync::Arc<Vec<super::super::sha256::Operation>>,
     arithmetic: std::sync::Arc<ArithmeticRows>,
     field_calls: [std::sync::Arc<Vec<Fp381Operation>>; Field::ALL.len()],
+    bn254: std::sync::Arc<Vec<bn254::Bn254Operation>>,
     is_wh_rows: std::sync::Arc<Vec<(is_wh::IsWhKey, u64)>>,
 }
 
@@ -936,6 +958,7 @@ impl P4Shared {
             sha256_ops: &self.sha256_ops,
             arithmetic: &self.arithmetic,
             field_calls: self.field_calls.each_ref().map(|ops| ops.as_slice()),
+            bn254: &self.bn254,
             is_wh_rows: &self.is_wh_rows,
             max_rows,
             num_padding_rows,
@@ -1351,6 +1374,7 @@ impl<'a> FinishPlan<'a> {
                 sha256_ops: &word_rows.sha256,
                 arithmetic: &word_rows.arithmetic,
                 field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
+                bn254: &word_rows.bn254,
                 is_wh_rows: &is_wh_rows,
                 max_rows,
                 num_padding_rows,
@@ -1564,6 +1588,23 @@ impl<'a> FinishPlan<'a> {
                     .div_ceil(FIELD_CALL_MAX_ROWS),
             )
         }));
+        // And the bn254 multiplications': their steps (counted from each
+        // call's scalar) cut at the build's step cut, their calls at theirs.
+        let bn254_steps = bn254_steps::step_starts(&word_rows.bn254)
+            .last()
+            .copied()
+            .unwrap_or(0);
+        tables.extend([
+            (
+                CallTable::Bn254Steps,
+                bn254_steps.div_ceil(skip.bn254_steps_cut()),
+            ),
+            (
+                CallTable::Bn254,
+                word_rows.bn254.len().div_ceil(BN254_CALL_ROWS),
+            ),
+        ]);
+        tables.sort_by_key(|&(kind, _)| kind);
         let call_counts = crate::call_tables::stated_pairs(&tables);
         crate::call_tables::call_tables_under(skip.memory_format, &call_counts)?;
         if cpu_heights.len() != table_counts.cpu {
@@ -1822,6 +1863,7 @@ impl<'a> FinishPlan<'a> {
                     sha256_ops: &word_rows.sha256,
                     arithmetic: &word_rows.arithmetic,
                     field_calls: word_rows.field_calls.each_ref().map(Vec::as_slice),
+                    bn254: &word_rows.bn254,
                     is_wh_rows: &is_wh_rows,
                     max_rows,
                     num_padding_rows,
@@ -2510,6 +2552,14 @@ impl<'a> FinishPlan<'a> {
             pack,
             form,
         )?);
+        // The bn254 multiplications', their steps made from each call.
+        call_tables.extend(super::bn254_call_tables(
+            &word_rows.bn254,
+            skip.bn254_steps_cut(),
+            pack,
+            form,
+        )?);
+        call_tables.sort_by_key(|(kind, _)| *kind);
         let traces = Traces {
             cpus,
             bitwise,
@@ -2799,7 +2849,7 @@ pub(crate) struct Emitted {
 /// The rest's families in AIR order (`VmAirs::air_refs`), each with its
 /// columns at eight bytes a cell: what a family's first table is estimated
 /// at, before one of them has been built.
-const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
+const FAMILIES: [(&str, usize); 47 + Field::ALL.len()] = [
     ("BITWISE", bitwise::cols::NUM_COLUMNS),
     ("DECODE", decode::cols::NUM_COLUMNS),
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
@@ -2845,6 +2895,8 @@ const FAMILIES: [(&str, usize); 45 + Field::ALL.len()] = [
     ("SHA256_K", super::super::sha256_k::WIDTH),
     (arith256::NAME, arith256::cols::NUM_COLUMNS),
     (arith256_wide::NAME, arith256_wide::cols::NUM_COLUMNS),
+    (bn254_steps::NAME, bn254_steps::cols::NUM_COLUMNS),
+    (bn254::NAME, bn254::cols::NUM_COLUMNS),
     (arith256_div::NAME, arith256_div::cols::NUM_COLUMNS),
     (
         fp381::name(Field::Fp),
@@ -3324,6 +3376,7 @@ impl<'a> FinishPlan<'a> {
             sha256_ops: Arc::new(std::mem::take(&mut word_rows.sha256)),
             arithmetic: Arc::new(std::mem::take(&mut word_rows.arithmetic)),
             field_calls: std::mem::take(&mut word_rows.field_calls).map(Arc::new),
+            bn254: Arc::new(std::mem::take(&mut word_rows.bn254)),
             is_wh_rows: Arc::new(is_wh_rows),
         };
 
@@ -3899,6 +3952,7 @@ impl<'a> FinishPlan<'a> {
                 sha256: _,
                 arithmetic: _,
                 field_calls: _,
+                bn254: _,
             } = word_rows;
             units.extend(vec_units(
                 family("MEM_LOAD8"),
@@ -4024,6 +4078,48 @@ impl<'a> FinishPlan<'a> {
             |rows| &rows.wide,
             (pack, form),
             arith256_wide::try_generate_arith256_wide_trace_as,
+        )?);
+        // The bn254 multiplications' steps, each job one cut of the steps
+        // (its calls' ladders made in it), then their calls.
+        let ops = &shared.bn254;
+        let starts = Arc::new(bn254_steps::step_starts(ops));
+        units.extend(chunked_units(
+            family(bn254_steps::NAME),
+            starts.last().copied().unwrap_or(0),
+            skip.bn254_steps_cut(),
+            0,
+            false,
+            true,
+            |start, end| {
+                let (ops, starts) = (Arc::clone(ops), Arc::clone(&starts));
+                Box::new(move || {
+                    bn254_steps::try_generate_steps_trace_as(
+                        &ops,
+                        &starts,
+                        (start, end),
+                        rows_of(end - start),
+                        form,
+                    )
+                    .map(|table| packed_if(pack, table))
+                    .map_err(Error::Prover)
+                })
+            },
+        )?);
+        units.extend(chunked_units(
+            family(bn254::NAME),
+            ops.len(),
+            BN254_CALL_ROWS,
+            0,
+            false,
+            true,
+            |start, end| {
+                let ops = Arc::clone(ops);
+                Box::new(move || {
+                    bn254::try_generate_bn254_trace_as(&ops[start..end], rows_of(end - start), form)
+                        .map(|table| packed_if(pack, table))
+                        .map_err(Error::Prover)
+                })
+            },
         )?);
         units.extend(arithmetic_units(
             CallTable::Arith256Div,

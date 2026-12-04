@@ -517,6 +517,20 @@ fn ecall(memory: &mut impl Accesses, regs: &mut Registers, op: CpuOp<'_>, ts: u6
         }
         regs.write(13, operation, ts + 1);
     }
+    if op.ecall_bn254() {
+        // A bn254 multiplication: P's eight words read at T, K's four at
+        // T + 1, the result's eight written at T + 2, the registers as a
+        // field call's.
+        let operation = regs.value(13);
+        for (reg, at, words) in [(11u8, ts, 8u64), (12, ts + 1, 4), (10, ts + 2, 8)] {
+            let address = regs.value(reg);
+            regs.write(reg, address, at);
+            for i in 0..words {
+                memory.access(address.wrapping_add(8 * i), 8, Some(at));
+            }
+        }
+        regs.write(13, operation, ts + 1);
+    }
     if op.ecall_hint() {
         let (id, input, out) = (regs.value(10), regs.value(11), regs.value(12));
         for (reg, value) in [(10u8, id), (11, input), (12, out)] {
