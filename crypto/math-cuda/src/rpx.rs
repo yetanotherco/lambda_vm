@@ -926,73 +926,6 @@ pub fn permute_probe(states: &[[u64; STATE_FELTS]]) -> Result<Vec<[u64; STATE_FE
         .collect())
 }
 
-/// Measure RPX permutation throughput at the cubin's register cap
-/// (`LAMBDA_VM_RPX_MAXRREGCOUNT`). Run one build per cap to compare occupancy.
-#[derive(Clone, Copy, Debug)]
-pub struct ProbeSweepPoint {
-    /// States permuted per launch.
-    pub n: u64,
-    /// Timed launches (excludes a warm-up launch).
-    pub iters: u64,
-    /// Wall time for the `iters` launches (host-to-device copy done ONCE before
-    /// the clock, so the cross-build delta is kernel time, not transfer).
-    pub secs: f64,
-    /// The probe kernel's registers/thread as compiled — the ACHIEVED cap, read
-    /// back from the loaded function, not the requested `-maxrregcount`.
-    pub regs: u32,
-    /// Blocks/SM the driver reports resident at [`RPX_BLOCK_DIM`] for that cap.
-    pub blocks_per_sm: u32,
-}
-
-/// Time `iters` launches of the permute probe over `n` states and report the
-/// achieved register cap. See [`ProbeSweepPoint`]. Deterministic dummy states;
-/// the outputs are not checked here (parity is [`permute_probe`]'s job, and a
-/// register cap cannot change a result — it only moves spills and occupancy).
-pub fn permute_probe_sweep(n: usize, iters: usize) -> Result<ProbeSweepPoint> {
-    let be = backend()?;
-    let stream = be.next_stream();
-    let flat: Vec<u64> = (0..(n as u64) * (STATE_FELTS as u64)).collect();
-    let states_dev = stream.clone_htod(&flat)?;
-    let mut out_dev = stream.alloc_zeros::<u64>(n * STATE_FELTS)?;
-    let n_u64 = n as u64;
-    let cfg = rpx_launch_cfg(n_u64);
-    // Warm-up (cubin resident, caches primed), excluded by name.
-    unsafe {
-        stream
-            .launch_builder(&be.rpx_permute_probe)
-            .arg(&states_dev)
-            .arg(&n_u64)
-            .arg(&mut out_dev)
-            .launch(cfg)?;
-    }
-    stream.synchronize()?;
-    let start = std::time::Instant::now();
-    for _ in 0..iters {
-        unsafe {
-            stream
-                .launch_builder(&be.rpx_permute_probe)
-                .arg(&states_dev)
-                .arg(&n_u64)
-                .arg(&mut out_dev)
-                .launch(cfg)?;
-        }
-    }
-    stream.synchronize()?;
-    let secs = start.elapsed().as_secs_f64();
-    let regs = be.rpx_permute_probe.num_regs().unwrap_or(0).max(0) as u32;
-    let blocks_per_sm = be
-        .rpx_permute_probe
-        .occupancy_max_active_blocks_per_multiprocessor(RPX_BLOCK_DIM, 0, None)
-        .unwrap_or(0);
-    Ok(ProbeSweepPoint {
-        n: n_u64,
-        iters: iters as u64,
-        secs,
-        regs,
-        blocks_per_sm,
-    })
-}
-
 // ===========================================================================
 // Parity probes and benches for the half-warp Merkle kernels and the
 // permutation variants. None of these is a proving path; each exists so a test
@@ -1107,26 +1040,6 @@ impl ChainBench {
     pub fn ns_per_perm(&self) -> f64 {
         self.secs * 1e9 / (self.n * self.k * self.iters) as f64
     }
-}
-
-/// Threads of [`RPX_BLOCK_DIM`] the chained probe at `variant` keeps
-/// resident on this card (multiprocessors × the driver's occupancy for that
-/// kernel), so a bench can launch whole waves: variants differ in registers,
-/// and a fixed launch size would give each a different wave tail.
-pub fn chain_probe_resident_threads(variant: u32) -> Result<u64> {
-    use cudarc::driver::sys::CUdevice_attribute;
-    let be = backend()?;
-    // The occupancy query needs the context current on this thread, and cudarc
-    // does not bind it for that call (see `grinding::queue_grid`).
-    be.ctx.bind_to_thread()?;
-    let sms = be
-        .ctx
-        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
-        .max(1) as u64;
-    let per_sm = chain_probe_kernel(be, variant)
-        .occupancy_max_active_blocks_per_multiprocessor(RPX_BLOCK_DIM, 0, None)?
-        .max(1) as u64;
-    Ok(sms * per_sm * RPX_BLOCK_DIM as u64)
 }
 
 /// Bench: `iters` launches of `n` threads × `k` chained permutations
