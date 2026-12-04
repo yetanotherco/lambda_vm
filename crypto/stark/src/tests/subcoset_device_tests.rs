@@ -14,7 +14,7 @@ use crate::config::Blake3StarkHash;
 use crate::gpu_lde::{gpu_composition_calls, gpu_device_only_calls, gpu_extend_halves_calls};
 use crate::proof::options::ProofFormat;
 use crate::prover::{composition_subcoset_tables, set_composition_subcoset};
-use crate::tests::zf_golden_tests::{golden_options, prove_logup, sha3_hex, verify_logup};
+use crate::tests::golden_proof_tests::{golden_options, prove_logup, sha3_hex, verify_logup};
 
 struct Restore;
 impl Drop for Restore {

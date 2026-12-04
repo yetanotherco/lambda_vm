@@ -5,7 +5,7 @@
 //!   node for node: leaf `g` = the configuration's `Batched` leaf over the
 //!   `2^d` consecutive values from `g·2^d`, parents the pair hash. Keccak and
 //!   Blake3 against the host backends, d = 1..=6 at several sizes.
-//! - Against the checked-in S3 vectors (`crypto/stark/tests/vectors/zf_fri`):
+//! - Against the checked-in S3 vectors (`crypto/stark/tests/vectors/format`):
 //!   (c) the first-leaf digest and the layer root of the KAT codeword for
 //!   d = 1..=6 under Keccak, Blake3 AND RPX (the host RPX backend lives in the
 //!   prover crate; the vector is its output); (b) the KAT codeword folded d
@@ -34,7 +34,7 @@ type Fp = FieldElement<F>;
 type Fp3 = FieldElement<E>;
 
 fn vectors_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../stark/tests/vectors/zf_fri")
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../stark/tests/vectors/format")
 }
 
 fn read_vector(name: &str) -> String {

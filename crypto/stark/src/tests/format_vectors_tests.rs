@@ -1,8 +1,8 @@
-//! The exported S3 and S2 vectors ((a)–(e) in the README) under Keccak and Blake3 are
+//! The exported FRI and one-row vectors ((a)–(e) in the README) under Keccak and Blake3 are
 //! current: regenerated in memory and byte-equal to the checked-in files in
-//! `crypto/stark/tests/vectors/zf_fri/` (the RPX files: the prover crate's
-//! `tests::zf_rpx_vectors`). Regenerate after a deliberate format change:
-//! `cargo test -p stark --lib zf_fri_vectors::write_vectors -- --ignored`.
+//! `crypto/stark/tests/vectors/format/` (the RPX files: the prover crate's
+//! `tests::rpx_format_vectors_tests`). Regenerate after a deliberate format change:
+//! `cargo test -p stark --lib format_vectors_tests::write_vectors -- --ignored`.
 
 use crate::config::{Blake3StarkHash, KeccakStarkHash};
 use crate::fri::vectors::{
@@ -35,12 +35,12 @@ fn vectors_are_current() {
     assert!(
         bad.is_empty(),
         "stale or missing vector files {bad:?}; regenerate with \
-         `cargo test -p stark --lib zf_fri_vectors::write_vectors -- --ignored`"
+         `cargo test -p stark --lib format_vectors_tests::write_vectors -- --ignored`"
     );
 }
 
 #[test]
-#[ignore = "writes crypto/stark/tests/vectors/zf_fri"]
+#[ignore = "writes crypto/stark/tests/vectors/format"]
 fn write_vectors() {
     assert!(check_or_write(&all(), true).is_empty());
 }

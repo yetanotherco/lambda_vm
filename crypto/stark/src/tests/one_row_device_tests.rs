@@ -1,7 +1,6 @@
-//! S2 on the device: one-row trees and
-//! openings, and the committed input tree from the DEEP codeword, against the
-//! host CPU paths, under Keccak and Blake3 (the RPX twins live in the prover
-//! crate's `tests::zf_rpx_device_tests`).
+//! One-row trees and openings on the device, and the committed input tree
+//! from the DEEP codeword, against the host CPU paths, under Keccak and Blake3
+//! (the RPX twins live in the prover crate's `tests::rpx_device_parity_tests`).
 //!
 //! Every test here needs a GPU and fails loudly when the device path does not
 //! run (a declined commit is an `Err`, a vector proof must move the one-row
@@ -9,11 +8,11 @@
 //!
 //! ```text
 //! cargo test -p stark --release --features cuda --lib \
-//!     tests::zf_s2_device_tests::trees_ -- --ignored
+//!     tests::one_row_device_tests::trees_ -- --ignored
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=2 cargo test -p stark --release --features cuda --lib \
-//!     tests::zf_s2_device_tests::fri_ -- --ignored
+//!     tests::one_row_device_tests::fri_ -- --ignored
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=1024 cargo test -p stark --release --features cuda --lib \
-//!     tests::zf_s2_device_tests::proved_one_row_vectors_equal_the_cpu_bytes \
+//!     tests::one_row_device_tests::proved_one_row_vectors_equal_the_cpu_bytes \
 //!     -- --ignored --exact --test-threads=1
 //! ```
 

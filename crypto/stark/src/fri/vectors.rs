@@ -1,11 +1,11 @@
 //! The S3 test vectors the host prover exports ((a)–(d) in the README) for the
 //! device prover and the in-guest verifier, checked in under
-//! `crypto/stark/tests/vectors/zf_fri/` (see the README there).
+//! `crypto/stark/tests/vectors/format/` (see the README there).
 //!
 //! Compiled only for tests and the `test-utils` feature. Everything here is
 //! deterministic: the KAT inputs come from [`splitmix64`], proofs are made at
-//! `grinding_factor = 0`. `tests::zf_fri_vectors` (Keccak, Blake3) and the
-//! prover crate's `tests::zf_rpx_vectors` (RPX) regenerate every file in memory
+//! `grinding_factor = 0`. `tests::format_vectors_tests` (Keccak, Blake3) and the
+//! prover crate's `tests::rpx_format_vectors_tests` (RPX) regenerate every file in memory
 //! and require it byte-equal to the checked-in one.
 
 use std::fmt::Write as _;
@@ -44,9 +44,9 @@ type E = Degree3GoldilocksExtensionField;
 type Felt = FieldElement<F>;
 type Ext = FieldElement<E>;
 
-/// The vectors directory: `crypto/stark/tests/vectors/zf_fri`.
+/// The vectors directory: `crypto/stark/tests/vectors/format`.
 pub fn vectors_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/zf_fri")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/format")
 }
 
 /// One vector file: its name in [`vectors_dir`] and its exact bytes.

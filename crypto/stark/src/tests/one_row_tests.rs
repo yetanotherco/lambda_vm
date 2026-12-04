@@ -33,7 +33,7 @@ use crate::tests::opening_width_tests::FibonacciSplitAIR;
 use crate::traits::AIR;
 use crate::verifier::{IsStarkVerifier, Verifier};
 
-use super::zf_golden_tests::{
+use super::golden_proof_tests::{
     golden_options, prove_logup, prove_simple_addition, verify_logup, verify_simple_addition,
 };
 

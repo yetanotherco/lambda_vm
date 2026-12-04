@@ -1,8 +1,7 @@
-//! The adversarial review REV-P1-A's prover tests (the subset REV-P1-JUDGE §7
-//! keeps), flipped where the judge's fixes change their expectation: the
-//! uncapped odd-depth top's padding is bound on the host as in-guest (F4), and
-//! a raw sample under Poseidon1 is refused loudly. The statement tag's test
-//! (F2) is the WHIR block's own (`tests::block_whir_p1_tests`).
+//! Poseidon1 trees in the prover: the uncapped odd-depth top's padding is bound
+//! on the host as in-guest, and a raw sample under Poseidon1 is refused loudly.
+//! The statement tag's test is the WHIR block's own
+//! (`tests::block_whir_p1_tests`).
 
 use crate::tables::types::{FE, GoldilocksField};
 use crypto::merkle_tree::cap::CappedRoot;

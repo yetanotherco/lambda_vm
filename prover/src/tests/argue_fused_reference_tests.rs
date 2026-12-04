@@ -1,6 +1,5 @@
-//! D-ARGUE's stage 1 on the tables the argue really proves — the VM's
-//! (Q1a, `thoughts/zf/gap2/fix2/D-ARGUE.md` §4.1): the base-field
-//! precondition, parity of the host reference (`multilinear::fused`) with
+//! The fused argue's host reference on the tables the argue really proves —
+//! the VM's: the base-field precondition, parity of the host reference (`multilinear::fused`) with
 //! today's rounds, its negative controls, a census of what each technique
 //! works on, and the op report that sizes the stage.
 //!
@@ -12,8 +11,8 @@
 //! without constraint roots.
 //!
 //! ```text
-//! cargo test -p lambda-vm-prover --lib tests::argue_stage1_tests
-//! cargo test -p lambda-vm-prover --lib tests::argue_stage1_tests::the_stage1 -- --ignored --nocapture
+//! cargo test -p lambda-vm-prover --lib tests::argue_fused_reference_tests
+//! cargo test -p lambda-vm-prover --lib tests::argue_fused_reference_tests::the_stage1 -- --ignored --nocapture
 //! ```
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;

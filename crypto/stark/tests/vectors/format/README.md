@@ -11,8 +11,8 @@ test that regenerates it in memory and requires it byte-equal to this copy:
 
 | files | test (fails if stale) | regenerate |
 |---|---|---|
-| `a_*`, `b_*`, `c_*_keccak`, `c_*_blake3`, `d_*_keccak_*`, `d_*_blake3_*`, `e_*_keccak*`, `e_*_blake3*` | `cargo test -p stark --lib zf_fri_vectors::vectors_are_current` | `cargo test -p stark --lib zf_fri_vectors::write_vectors -- --ignored` |
-| `c_*_rpx`, `d_*_rpx_*`, `e_*_rpx*` | `cargo test -p lambda-vm-prover --lib tests::zf_rpx_vectors::rpx_vectors_are_current` | `cargo test -p lambda-vm-prover --lib tests::zf_rpx_vectors::write_vectors -- --ignored` |
+| `a_*`, `b_*`, `c_*_keccak`, `c_*_blake3`, `d_*_keccak_*`, `d_*_blake3_*`, `e_*_keccak*`, `e_*_blake3*` | `cargo test -p stark --lib format_vectors_tests::vectors_are_current` | `cargo test -p stark --lib format_vectors_tests::write_vectors -- --ignored` |
+| `c_*_rpx`, `d_*_rpx_*`, `e_*_rpx*` | `cargo test -p lambda-vm-prover --lib tests::rpx_format_vectors_tests::rpx_vectors_are_current` | `cargo test -p lambda-vm-prover --lib tests::rpx_format_vectors_tests::write_vectors -- --ignored` |
 
 Regenerate only for a deliberate format change (the schedule DP, its weights,
 the fold, the leaf encoding): a stale file means the format moved.

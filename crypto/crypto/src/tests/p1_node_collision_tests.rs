@@ -1,7 +1,6 @@
-//! The adversarial review REV-P1-A's crypto tests (the subset the judge,
-//! REV-P1-JUDGE §7, keeps): the node compression's collisions under the inverse
+//! Poseidon1 tree nodes: the node compression's collisions under the inverse
 //! permutation (the documented assumption: a tree binds through its anchored
-//! leaves), and the uncapped odd-depth top's padding, which the host now binds.
+//! leaves), and the uncapped odd-depth top's padding, which the host binds.
 
 use alloc::vec::Vec;
 

@@ -10,7 +10,7 @@ use crate::config::Blake3StarkHash;
 use crate::examples::read_only_memory_logup::LogReadOnlyRAP;
 use crate::proof::options::ProofFormat;
 use crate::prover::{set_warm_prove_constants, warm_prove_constants, warmed_prove_constants};
-use crate::tests::zf_golden_tests::{golden_options, prove_logup, sha3_hex, verify_logup};
+use crate::tests::golden_proof_tests::{golden_options, prove_logup, sha3_hex, verify_logup};
 use crate::traits::AIR;
 
 struct Restore;

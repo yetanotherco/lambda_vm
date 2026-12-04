@@ -1,7 +1,7 @@
-//! Reviewer r-p1w-b's tests on the Poseidon1 WHIR leaf (REV-P1W-B): the
+//! The Poseidon1 WHIR leaf's query binding: the
 //! child-order walk is bound to the transcript's query index (no sidecar), and
 //! the sparse width-8 permutation is the dense one. (The grind's accept set is
-//! pinned by `rp1wa_review_tests`.)
+//! pinned by `p1_whir_leaf_grind_walk_tests`.)
 
 use crypto::fiat_shamir::p1_transcript::P1Transcript;
 use multilinear::mle::Mle;

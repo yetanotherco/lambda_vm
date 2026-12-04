@@ -179,6 +179,12 @@ mod p1w16_emit_tests;
 mod p1w16_machine_tests;
 
 #[cfg(test)]
+mod p1_top_padding_tests;
+#[cfg(test)]
+mod p1_whir_leaf_grind_walk_tests;
+#[cfg(test)]
+mod p1_whir_leaf_query_binding_tests;
+#[cfg(test)]
 mod p1w16_socket_tests;
 #[cfg(test)]
 mod preprocessed_tests;
@@ -188,12 +194,6 @@ mod program_fast_tests;
 mod public_tree_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod round_form_level_tests;
-#[cfg(test)]
-mod rp1a_review_tests;
-#[cfg(test)]
-mod rp1wa_review_tests;
-#[cfg(test)]
-mod rp1wb_review_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod sampler_range_tests;
 #[cfg(all(test, feature = "parallel"))]

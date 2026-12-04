@@ -1,5 +1,5 @@
 //! Test-only capture of the verifier's FRI challenges and DEEP values, for the
-//! exported test vectors (`tests/vectors/zf_fri`, the README's (d)): a vector
+//! exported test vectors (`tests/vectors/format`, the README's (d)): a vector
 //! carries a proof AND the ζ, ι and DEEP values a correct verifier derives
 //! from it, so the device prover and the in-guest verifier can check each stage separately.
 //!

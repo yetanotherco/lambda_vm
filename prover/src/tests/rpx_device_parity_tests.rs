@@ -1,5 +1,5 @@
-//! S3 on the device under the production RPX pin: the RPX
-//! twins of the stark crate's `tests::zf_fri_device_tests` (which cover Keccak
+//! The device FRI phases under the production RPX pin: the RPX
+//! twins of the stark crate's `tests::fri_device_parity_tests` (which cover Keccak
 //! and Blake3; the stark crate cannot name `RpxStarkHash`).
 //!
 //! Every `#[ignore]`d test needs a GPU and a lowered
@@ -7,15 +7,15 @@
 //!
 //! ```text
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=2 cargo test --release -p lambda-vm-prover --features cuda \
-//!     --lib tests::zf_rpx_device_tests::parity_ -- --ignored
+//!     --lib tests::rpx_device_parity_tests::parity_ -- --ignored
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=1024 cargo test --release -p lambda-vm-prover --features cuda \
-//!     --lib tests::zf_rpx_device_tests::proved_rpx_vectors_equal_the_cpu_bytes \
+//!     --lib tests::rpx_device_parity_tests::proved_rpx_vectors_equal_the_cpu_bytes \
 //!     -- --ignored --exact --test-threads=1
 //! ```
 //!
 //! S2 on the device: `trees_one_row_rpx` (default threshold),
 //! `fri_one_row_*` (threshold 2), `proved_rpx_one_row_vectors_equal_the_cpu_bytes`
-//! (threshold 1024, alone), the RPX twins of `stark`'s `tests::zf_s2_device_tests`.
+//! (threshold 1024, alone), the RPX twins of `stark`'s `tests::one_row_device_tests`.
 
 use stark::fri::device_parity::{
     Case, legacy_cases, production_cases, resident_cases, run_cases, sweep_cases,

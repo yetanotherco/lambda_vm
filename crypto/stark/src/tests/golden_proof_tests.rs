@@ -13,14 +13,14 @@
 //! terminal coefficients, an ι drift moves the decommitment and opening digests.
 //!
 //! Coverage: both byte hashes this crate owns (Keccak, Blake3; RPX is pinned
-//! the same way in the prover crate, `tests::zf_rpx_golden_tests`), blowup 2 and
+//! the same way in the prover crate, `tests::rpx_golden_proof_tests`), blowup 2 and
 //! 4, a base-field AIR (`SimpleAddition`, E = F) and an extension-field AIR with
 //! an aux trace (`LogReadOnlyRAP`, E = F³), `total_folds` ∈ {0, 1, 2, ≥ 3}, and
 //! one multi-table bus proof (CPU/ADD/MUL, `multi_prove`).
 //!
 //! Generated at the default format BEFORE any S3 prover code existed (the
 //! schedule DP alone changes no prover path). Regenerate only for a deliberate format change:
-//! `cargo test -p stark --lib zf_golden_tests::print_goldens -- --ignored --nocapture`.
+//! `cargo test -p stark --lib golden_proof_tests::print_goldens -- --ignored --nocapture`.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use math::field::element::FieldElement;
@@ -104,11 +104,11 @@ macro_rules! fingerprint {
     ($proof:expr) => {{
         let proof = $proof;
         let rk = |bytes: Result<rkyv::util::AlignedVec, rkyv::rancor::Error>| {
-            $crate::tests::zf_golden_tests::sha3_hex(&bytes.expect("rkyv"))
+            $crate::tests::golden_proof_tests::sha3_hex(&bytes.expect("rkyv"))
         };
-        $crate::tests::zf_golden_tests::Fingerprint {
+        $crate::tests::golden_proof_tests::Fingerprint {
             proof: rk(rkyv::to_bytes::<rkyv::rancor::Error>(proof)),
-            fri_roots: $crate::tests::zf_golden_tests::sha3_hex(
+            fri_roots: $crate::tests::golden_proof_tests::sha3_hex(
                 &proof.fri_layers_merkle_roots.concat(),
             ),
             num_fri_roots: proof.fri_layers_merkle_roots.len(),

@@ -2,8 +2,8 @@
 //!
 //! Compiled for `cuda` builds with tests or `test-utils`; every entry needs a
 //! GPU, so the callers are `#[ignore]`d box tests. The stark crate instantiates
-//! them under Keccak and Blake3 (`tests::zf_s2_device_tests`), the prover crate
-//! under the production RPX pin (`tests::zf_rpx_device_tests`).
+//! them under Keccak and Blake3 (`tests::one_row_device_tests`), the prover crate
+//! under the production RPX pin (`tests::rpx_device_parity_tests`).
 //!
 //! Each entry builds a tree on the device at `rows_per_leaf` 1 (and, as the
 //! control, 2) and pins against the host commit over the SAME evaluations:

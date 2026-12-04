@@ -1,6 +1,6 @@
-//! S3 on the device: the device FRI commit and
+//! The device FRI commit and
 //! query phases against the host CPU loop, under Keccak and Blake3 (the RPX
-//! twins live in the prover crate's `tests::zf_rpx_device_tests`).
+//! twins live in the prover crate's `tests::rpx_device_parity_tests`).
 //!
 //! Every `#[ignore]`d test here needs a GPU and a lowered
 //! `LAMBDA_VM_GPU_LDE_THRESHOLD`; each one fails loudly when the device path
@@ -9,9 +9,9 @@
 //!
 //! ```text
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=2 cargo test -p stark --release --features cuda \
-//!     --lib tests::zf_fri_device_tests::parity_ -- --ignored
+//!     --lib tests::fri_device_parity_tests::parity_ -- --ignored
 //! LAMBDA_VM_GPU_LDE_THRESHOLD=1024 cargo test -p stark --release --features cuda \
-//!     --lib tests::zf_fri_device_tests::proved_vectors_equal_the_cpu_bytes \
+//!     --lib tests::fri_device_parity_tests::proved_vectors_equal_the_cpu_bytes \
 //!     -- --ignored --exact --test-threads=1
 //! ```
 //!

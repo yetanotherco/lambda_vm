@@ -23,7 +23,7 @@ use crate::merkle_caps::TreeCheck;
 use crate::proof::options::{FriMode, FriScheduleOverride, ProofFormat};
 use crate::traits::AIR;
 
-use super::zf_golden_tests::{
+use super::golden_proof_tests::{
     fingerprint, golden_options, prove_logup, prove_simple_addition, verify_logup,
     verify_simple_addition,
 };

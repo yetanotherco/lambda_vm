@@ -1,7 +1,7 @@
 //! Golden proofs under the production RPX pin, in TWO formats:
 //!
 //! - the LEGACY format (every ZF lever off; `ProofFormat::LEGACY`, the stark
-//!   crate's default): the RPX half of `stark::tests::zf_golden_tests` (which
+//!   crate's default): the RPX half of `stark::tests::golden_proof_tests` (which
 //!   covers Keccak and Blake3 and cannot name `RpxStarkHash`, a prover-crate
 //!   type). It keeps the legacy bytes pinned after the default flip, so
 //!   the rollback arm (every knob off) is still checked against bytes, not
@@ -16,7 +16,7 @@
 //! coefficients, FRI decommitments and trace/composition openings. The legacy
 //! pins were generated at the (then default) legacy format before any S3 prover
 //! code existed; regenerate either set only for a deliberate format change:
-//! `cargo test -p lambda-vm-prover --lib tests::zf_rpx_golden_tests::print_goldens -- --ignored --nocapture`.
+//! `cargo test -p lambda-vm-prover --lib tests::rpx_golden_proof_tests::print_goldens -- --ignored --nocapture`.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use math::field::element::FieldElement;

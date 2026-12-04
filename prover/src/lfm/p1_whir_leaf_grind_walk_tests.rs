@@ -1,6 +1,6 @@
-//! REV-P1W-A (break reviewer) probes of the Poseidon1 WHIR leaf: the width-8
-//! grind check against the host's accept set, bit for bit, and the
-//! child-order 4-ary walk + cap mux against the host's trees at every index.
+//! The Poseidon1 WHIR leaf: the width-8 grind check against the host's accept
+//! set, bit for bit, and the child-order 4-ary walk + cap mux against the
+//! host's trees at every index.
 
 use crate::tables::types::{FE, GoldilocksField};
 use crypto::merkle_tree::merkle::MerkleTree;

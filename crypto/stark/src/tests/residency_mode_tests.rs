@@ -97,7 +97,7 @@ pub(super) fn traces() -> (TraceTable<F, E>, TraceTable<F, E>, TraceTable<F, E>)
 /// rayon's `find_any`, so two proves of the same instance can return different
 /// valid nonces, and the nonce is absorbed before the queries are drawn: a
 /// ground proof is not byte-reproducible, whatever the residency mode (the
-/// reason `zf_golden_tests` proves at `grinding_factor = 0` too). The mode acts
+/// reason `golden_proof_tests` proves at `grinding_factor = 0` too). The mode acts
 /// on the main LDE, which the grind never reads, so nothing it could move is
 /// lost.
 fn test_options() -> ProofOptions {

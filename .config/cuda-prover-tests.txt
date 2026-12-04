@@ -28,5 +28,5 @@ stark tests::device_cap_tests::*
 stark tests::local_lookup_tests::the_device_prover_proves_the_host_bytes_under_local_lookups
 stark tests::phase_b_overlap_tests::phase_a_stamps_each_groups_card_price_and_its_host_fallbacks
 stark tests::prover_tests::cuda_table_parallelism_defaults_to_num_airs
-stark tests::zf_fri_device_tests::dp_shapes_are_pinned
-stark tests::zf_s2_device_tests::one_row_case_lists_are_pinned
+stark tests::fri_device_parity_tests::dp_shapes_are_pinned
+stark tests::one_row_device_tests::one_row_case_lists_are_pinned

@@ -1,5 +1,5 @@
 #[cfg(test)]
-pub mod argue_stage1_tests;
+pub mod argue_fused_reference_tests;
 #[cfg(test)]
 pub mod batched_argue_tests;
 #[cfg(test)]
@@ -181,7 +181,15 @@ pub mod word_memory_block_tests;
 pub mod shift_tests;
 
 #[cfg(test)]
+pub mod air_cache_format_tests;
+#[cfg(test)]
 pub mod lean_diff;
+#[cfg(all(test, feature = "cuda"))]
+pub mod rpx_device_parity_tests;
+#[cfg(test)]
+pub mod rpx_format_vectors_tests;
+#[cfg(test)]
+pub mod rpx_golden_proof_tests;
 #[cfg(test)]
 pub mod skip_empty_tables_tests;
 #[cfg(test)]
@@ -200,11 +208,3 @@ pub mod trace_test_helpers;
 pub mod verifier_pin_tests;
 #[cfg(test)]
 pub mod whir_identity_tests;
-#[cfg(test)]
-pub mod zf_air_cache_tests;
-#[cfg(all(test, feature = "cuda"))]
-pub mod zf_rpx_device_tests;
-#[cfg(test)]
-pub mod zf_rpx_golden_tests;
-#[cfg(test)]
-pub mod zf_rpx_vectors;

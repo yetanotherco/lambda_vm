@@ -324,7 +324,7 @@ pub const MERKLE_CAP_IMPLEMENTED: bool = true;
 ///   layer commit, the device query gather) run both encodings: the group
 ///   loop (`gpu_lde::fri_commit_gpu_drive_groups`,
 ///   `math_cuda::fri::FriCommitState::fold_and_commit_group`) is the CPU
-///   loop's device twin, byte for byte (`tests::zf_fri_device_tests`).
+///   loop's device twin, byte for byte (`tests::fri_device_parity_tests`).
 ///
 /// - the in-guest (LFM) STARK verifier (G1 + G2): `lfm::fri::FriShape` takes
 ///   the same schedule, and the emitter verifies group layers (slot check,
