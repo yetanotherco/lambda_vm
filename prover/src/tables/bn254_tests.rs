@@ -503,6 +503,8 @@ struct Scene {
     extra_rows: Vec<CallRow>,
     /// Where the step rows are cut into two step tables (a shard's cut).
     step_cut: Option<usize>,
+    /// The timestamps the CPU makes the call at, if not each call's own.
+    cpu_calls: Option<Vec<u64>>,
     /// The value the register file holds in x13 at each call (the executor
     /// takes only [`executor::bn254::OP_MUL`]), and whether the call row
     /// reads it (a mutant's does not, and the file then answers no read).
@@ -523,6 +525,7 @@ impl Scene {
             op_register: executor::bn254::OP_MUL,
             reads_x13: true,
             step_cut: None,
+            cpu_calls: None,
         }
     }
 
@@ -637,7 +640,10 @@ impl Scene {
             });
         }
         // The CPU's calls, and the register file's values, the verifier's.
-        let ecalls: Vec<u64> = self.calls.iter().map(|c| c.op.timestamp).collect();
+        let ecalls: Vec<u64> = self
+            .cpu_calls
+            .clone()
+            .unwrap_or_else(|| self.calls.iter().map(|c| c.op.timestamp).collect());
         let calls = table(ecalls.len(), cpu::NUM_COLUMNS, |t, row| {
             t.main_table.set(row, cpu::TS, FE::from(ecalls[row]));
             t.main_table.set(row, cpu::MU, FE::one());
@@ -4570,31 +4576,24 @@ fn bn_raw_bad_op_is_refused() {
     }
 }
 
-/// ★ One call row an ECALL (`bn_two_call_rows_for_one_ecall_refused`): a
-/// second row at the same timestamp, a copy of the call's own, is refused
-/// on the bus: the CPU sends the call once and two rows receive it.
+/// ★ One call row an ECALL (`bn_two_call_rows_for_one_ecall_refused`): two
+/// calls at one timestamp, each with its own point, scalar, places, steps and
+/// memory (every bus of theirs balanced), against one ECALL the CPU makes
+/// there, are refused on the `Ecall` bus alone. The control: with the CPU
+/// making the call twice at that timestamp (which one instruction cannot), the
+/// same rows are taken.
 #[test]
 fn bn_two_call_rows_for_one_ecall_refused() {
-    let call = honest_call(op(Rng(371).point(), Rng(372).scalar()));
-    let second = call_row_values(&call.row);
-    let mut bench = Scene::of(vec![call]).bench();
-    assert!(real(&bench).accepted());
-    bench.pieces.push(Piece {
-        name: format!("{NAME}_1"),
-        interactions: bus_interactions(),
-        trace: table(1, cols::NUM_COLUMNS, |t, r| {
-            for (c, x) in second.iter().enumerate() {
-                t.main_table.set(r, c, *x);
-            }
-        }),
-        preprocessed: Vec::new(),
-        constraints: Some(call_eval),
-    });
-    let v = real(&bench);
-    assert!(
-        v.broken.is_empty() && v.unanswered.is_empty() && !v.left_on(BusId::Ecall).is_empty(),
-        "{v:?}"
-    );
+    let mut rng = Rng(371);
+    let first = op_at(rng.point(), rng.scalar(), places(0), TS);
+    let second = op_at(rng.point(), rng.scalar(), places(1), TS);
+    let mut scene = honest_scene(vec![first, second]);
+    scene.cpu_calls = Some(vec![TS]);
+    let v = real(&scene.bench());
+    assert!(v.refused_only_on(BusId::Ecall), "{v:?}");
+    scene.cpu_calls = Some(vec![TS, TS]);
+    let v = real(&scene.bench());
+    assert!(v.accepted(), "{v:?}");
 }
 
 // =========================================================================
