@@ -34,15 +34,12 @@ pub enum RoundSlotSetting {
 /// the next round queued behind a card-side wait, is not built.
 pub fn round_slot_setting(value: Option<&str>) -> RoundSlotSetting {
     match value {
-        None | Some("") | Some("1") => RoundSlotSetting::On,
+        None | Some("") | Some("1") | Some("on") => RoundSlotSetting::On,
         Some("check") => RoundSlotSetting::Check,
-        Some(other) => {
-            eprintln!(
-                "[argue] LAMBDA_VM_ARGUE_ROUND_SLOT={other} is not 1 or check; reading the GKR rounds' \
-                 sums from a slot (the default)"
-            );
-            RoundSlotSetting::On
-        }
+        Some(other) => panic!(
+            "LAMBDA_VM_ARGUE_ROUND_SLOT={other} is refused: it takes 1, on or check (the rounds' sums \
+             are always read from the slot)"
+        ),
     }
 }
 
@@ -153,19 +150,14 @@ mod tests {
     fn the_knob_reads_its_variable() {
         assert_eq!(round_slot_setting(None), RoundSlotSetting::On);
         assert_eq!(round_slot_setting(Some("")), RoundSlotSetting::On);
-        assert_eq!(
-            round_slot_setting(Some("0")),
-            RoundSlotSetting::On,
-            "today's round trips are a test's override only"
-        );
         assert_eq!(round_slot_setting(Some("1")), RoundSlotSetting::On);
         assert_eq!(round_slot_setting(Some("check")), RoundSlotSetting::Check);
-        assert_eq!(
-            round_slot_setting(Some("wait")),
-            RoundSlotSetting::On,
-            "the queued round is not built"
-        );
         assert_eq!(round_slot_setting(Some("on")), RoundSlotSetting::On);
+        // Today's round trips are a test's override only, and the queued round
+        // is not built: either word refuses.
+        for refused in ["0", "wait"] {
+            assert!(std::panic::catch_unwind(|| round_slot_setting(Some(refused))).is_err());
+        }
     }
 
     /// ★ The default reads the GKR rounds' sums from a slot — the same proof

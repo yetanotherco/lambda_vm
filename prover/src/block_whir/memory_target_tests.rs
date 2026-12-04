@@ -9,7 +9,7 @@ use crate::alloc_purge::{NoDisk, has_room};
 const GIB: u64 = 1 << 30;
 
 /// The memory target's knob is read under its name only (its old name
-/// refuses the prove, [`super::regen::refuse_removed_spill_words`]); its
+/// is unregistered and refuses the prove, [`crate::env_words`]); its
 /// value is GiB above 0, else the machine's.
 #[test]
 fn the_memory_target_knob_reads_its_name_only() {

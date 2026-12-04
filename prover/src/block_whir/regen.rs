@@ -86,35 +86,6 @@ pub(crate) fn production_regen_from(regen: Option<&str>) -> Option<RegenMode> {
     }
 }
 
-/// The words of the block's removed disk store, each refusing the prove when
-/// set in `env`, whatever its value, so a run that still sets one fails
-/// instead of running without what it asked for:
-/// - `LAMBDA_VM_BLOCK_SPILL` used to switch regeneration off when
-///   `LAMBDA_VM_BLOCK_REGEN` was unset; `LAMBDA_VM_BLOCK_REGEN=off` holds every
-///   table.
-/// - `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is the memory target's old name;
-///   `LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB` sets the target
-///   ([`super::memory_target_bytes`]).
-pub(crate) fn refuse_removed_spill_words(
-    env: impl Fn(&str) -> Option<String>,
-) -> Result<(), Error> {
-    if let Some(v) = env("LAMBDA_VM_BLOCK_SPILL") {
-        return Err(Error::Prover(format!(
-            "LAMBDA_VM_BLOCK_SPILL={} is no longer read: the block has no disk store; unset it \
-             (LAMBDA_VM_BLOCK_REGEN=off holds every table in memory)",
-            v.trim()
-        )));
-    }
-    if let Some(v) = env("LAMBDA_VM_BLOCK_SPILL_TARGET_GIB") {
-        return Err(Error::Prover(format!(
-            "LAMBDA_VM_BLOCK_SPILL_TARGET_GIB={} is no longer read: the memory target is \
-             LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB; set that instead",
-            v.trim()
-        )));
-    }
-    Ok(())
-}
-
 /// The `BLOCK REGEN mode` line: the mode a prove runs, its knob as set (the
 /// production default is `auto` when `LAMBDA_VM_BLOCK_REGEN` is unset), and
 /// `no disk` when live regeneration runs.
@@ -3204,31 +3175,6 @@ mod tests {
             regen_mode_line(RegenMode::Off, false, Some(" off ")),
             "BLOCK REGEN mode: Off · LAMBDA_VM_BLOCK_REGEN=off"
         );
-    }
-
-    /// The disk store's two words refuse the prove when set, whatever their
-    /// value, each naming what replaces it; unset (or another word), nothing.
-    #[test]
-    fn the_disk_stores_words_refuse_the_prove_when_set() {
-        let one = |name: &'static str, value: &'static str| {
-            move |n: &str| (n == name).then(|| value.to_string())
-        };
-        assert!(refuse_removed_spill_words(|_| None).is_ok());
-        assert!(refuse_removed_spill_words(one("LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB", "54")).is_ok());
-        for value in ["off", "auto", "always", "2.5", "", "0"] {
-            let Err(Error::Prover(why)) =
-                refuse_removed_spill_words(one("LAMBDA_VM_BLOCK_SPILL", value))
-            else {
-                panic!("LAMBDA_VM_BLOCK_SPILL={value} must refuse the prove");
-            };
-            assert!(why.contains("LAMBDA_VM_BLOCK_REGEN=off"), "{why}");
-            let Err(Error::Prover(why)) =
-                refuse_removed_spill_words(one("LAMBDA_VM_BLOCK_SPILL_TARGET_GIB", value))
-            else {
-                panic!("LAMBDA_VM_BLOCK_SPILL_TARGET_GIB={value} must refuse the prove");
-            };
-            assert!(why.contains("LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB"), "{why}");
-        }
     }
 
     /// The head-start line, with a start and without.

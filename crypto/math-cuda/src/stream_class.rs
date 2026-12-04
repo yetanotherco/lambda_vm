@@ -62,18 +62,13 @@ impl StreamClasses {
     }
 }
 
-/// The process's setting, read once. A value the knob does not take is read as
-/// [`StreamClasses::Off`] and said once: the backend has no caller to refuse
-/// to, and a measurement that needs the pools checks [`setting`] itself.
+/// The process's setting, read once. A value the knob does not take refuses
+/// the run.
 pub fn setting() -> StreamClasses {
     static SETTING: OnceLock<StreamClasses> = OnceLock::new();
     *SETTING.get_or_init(|| {
-        StreamClasses::parse(std::env::var(STREAM_CLASSES_ENV).ok().as_deref()).unwrap_or_else(
-            |e| {
-                eprintln!("[gpu] stream classes: {e} — read as off");
-                StreamClasses::Off
-            },
-        )
+        StreamClasses::parse(math::env_word::read(STREAM_CLASSES_ENV).as_deref())
+            .unwrap_or_else(|e| panic!("{e}"))
     })
 }
 

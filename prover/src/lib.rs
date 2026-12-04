@@ -35,6 +35,7 @@ pub mod cluster_runner;
 pub mod constraints;
 #[cfg(feature = "debug-checks")]
 mod debug_report;
+pub mod env_words;
 mod epoch_air_fixtures;
 mod genesis;
 pub mod hash_pin;

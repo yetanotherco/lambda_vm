@@ -568,6 +568,12 @@ fn main() -> ExitCode {
             | Commands::ProveBase { .. }
             | Commands::Worker { .. }
     ) {
+        // A LAMBDA_VM_* or LFM_* word this build does not read refuses the
+        // command before anything runs (`prover::env_words`).
+        if let Err(why) = prover::env_words::check_environment() {
+            eprintln!("{why}");
+            return ExitCode::FAILURE;
+        }
         for line in posture_lines() {
             eprintln!("{line}");
         }

@@ -56,15 +56,12 @@ pub enum InputReal {
 /// ([`InputReal::Off`]) is a test's override only.
 pub fn input_real_setting(value: Option<&str>) -> InputReal {
     match value {
-        None | Some("") | Some("1") => InputReal::On,
+        None | Some("") | Some("1") | Some("on") => InputReal::On,
         Some("check") => InputReal::Check,
-        Some(other) => {
-            eprintln!(
-                "[gkr] LAMBDA_VM_ARGUE_INPUT_REAL={other} is not 1 or check; keeping each input layer \
-                 without its padding (the default)"
-            );
-            InputReal::On
-        }
+        Some(other) => panic!(
+            "LAMBDA_VM_ARGUE_INPUT_REAL={other} is refused: it takes 1, on or check (the input layers \
+             are always kept without their padding)"
+        ),
     }
 }
 
@@ -275,15 +272,14 @@ mod tests {
     fn the_knob_reads_its_variable() {
         assert_eq!(input_real_setting(None), InputReal::On);
         assert_eq!(input_real_setting(Some("")), InputReal::On);
-        assert_eq!(
-            input_real_setting(Some("0")),
-            InputReal::On,
-            "the padded layer is a test's override only"
-        );
         assert_eq!(input_real_setting(Some("1")), InputReal::On);
         assert_eq!(input_real_setting(Some("check")), InputReal::Check);
         assert_eq!(input_real_setting(Some("on")), InputReal::On);
-        assert_eq!(input_real_setting(Some("2")), InputReal::On);
+        // The padded layer is a test's override only: `0` refuses, as any
+        // other word does.
+        for refused in ["0", "2"] {
+            assert!(std::panic::catch_unwind(|| input_real_setting(Some(refused))).is_err());
+        }
     }
 
     /// ★ The default keeps each input layer without its padding — the same
