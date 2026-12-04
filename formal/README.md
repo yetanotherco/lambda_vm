@@ -389,10 +389,12 @@ pulls, and `Bitwise.IsHalf.toRaw`, which `Tables/Eq.lean` and `Tables/Shift.lean
 pull through Clean's `Channel.pullIf`, are two different `RawChannel`s both
 called `IS_HALF`, and `Ensemble.unique_channel_names` rejects a `tables` list
 holding both. `MSB16` is
-the same. A combined ensemble would have to put EQ and SHIFT on the *same*
-counted channel LT uses, at `N = 255`. Dropping them onto `Channel.counted 1`
-would not do: it keeps the base name too, so it collides with `Channel.counted
-255` for exactly the reason above, and the pinned fork has no lemma collapsing it
+the same, and there MUL and DVRM join EQ and SHIFT on the plain channel, because
+`Templates/Sign.lean` pulls it through `Channel.pullIf`: LT cannot share an
+ensemble with MUL or DVRM either. A combined ensemble would have to put the plain
+pullers on the *same* counted channel LT uses, at `N = muMax`. Dropping them onto
+`Channel.counted 1` would not do: it keeps the base name too, so it collides with
+`Channel.counted muMax` for exactly the reason above, and the pinned fork has no lemma collapsing it
 to the plain channel either. EQ and SHIFT reach the channel through Clean's
 `Channel.pullIf`, so moving them is a proof obligation about their rows, not a
 rename. No ensemble
