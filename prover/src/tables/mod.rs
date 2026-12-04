@@ -202,10 +202,7 @@ pub struct MaxRowsConfig {
 /// posture the epochs were not chunked at — and the transcript pin is exactly
 /// such a label, since its counts ARE the chunking.
 pub(crate) fn max_rows_log2_override() -> Option<u32> {
-    let v = std::env::var("LAMBDA_VM_MAX_ROWS_LOG2").ok()?;
-    let n: u32 = v
-        .parse()
-        .expect("LAMBDA_VM_MAX_ROWS_LOG2 must be an integer");
+    let n: u32 = math::env_word::number("LAMBDA_VM_MAX_ROWS_LOG2")?;
     assert!(
         (5..=26).contains(&n),
         "LAMBDA_VM_MAX_ROWS_LOG2 must be in 5..=26, got {n}"

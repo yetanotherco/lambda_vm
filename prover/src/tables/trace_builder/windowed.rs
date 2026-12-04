@@ -5685,7 +5685,7 @@ fn finish_head_parallel() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         cfg!(feature = "parallel")
-            && std::env::var("LAMBDA_VM_FINISH_HEAD_PARALLEL").as_deref() == Ok("1")
+            && math::env_word::switch_or("LAMBDA_VM_FINISH_HEAD_PARALLEL", false)
     })
 }
 

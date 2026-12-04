@@ -642,7 +642,7 @@ pub fn claims_tiled() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LAMBDA_VM_CLAIMS_TILED").is_ok_and(|v| v.trim() == "0"))
+    *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_CLAIMS_TILED", true))
 }
 
 #[cfg(test)]

@@ -521,9 +521,7 @@ pub const DEFAULT_MEMPOOL_RELEASE_THRESHOLD_BYTES: u64 = u64::MAX;
 pub fn mempool_release_threshold_bytes() -> u64 {
     static CACHED: OnceLock<u64> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var(MEMPOOL_RELEASE_ENV)
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
+        math::env_word::number::<u64>(MEMPOOL_RELEASE_ENV)
             .map(|mb| mb.saturating_mul(1024 * 1024))
             .unwrap_or(DEFAULT_MEMPOOL_RELEASE_THRESHOLD_BYTES)
     })
@@ -1079,9 +1077,7 @@ pub fn alloc_zeros_or_trim<T: cudarc::driver::DeviceRepr + cudarc::driver::Valid
 /// query failure, which disables budgeting (chunks fall back to the core bound
 /// size alone).
 fn detect_vram_budget_bytes(ctx: &CudaContext) -> u64 {
-    if let Ok(mb) = std::env::var("LAMBDA_VM_VRAM_BUDGET_MB")
-        && let Ok(mb) = mb.parse::<u64>()
-    {
+    if let Some(mb) = math::env_word::number::<u64>("LAMBDA_VM_VRAM_BUDGET_MB") {
         return mb.saturating_mul(1024 * 1024);
     }
     use cudarc::driver::sys;
@@ -2107,7 +2103,7 @@ pub fn card_set() -> &'static CardSet {
         let configured = match std::env::var("LAMBDA_VM_CARDS") {
             Ok(word) => parse_cards(
                 Some(&word),
-                std::env::var("LAMBDA_VM_CARD_ALIASES").as_deref() == Ok("1"),
+                math::env_word::switch_or("LAMBDA_VM_CARD_ALIASES", false),
             ),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(e) => Err(format!("LAMBDA_VM_CARDS: {e}")),

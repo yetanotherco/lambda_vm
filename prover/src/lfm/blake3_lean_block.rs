@@ -1341,7 +1341,7 @@ fn lvp_narrow_and_wide_prove_the_same_bytes_on_the_card() {
         .map(|s| s.parse().expect("LVP_ID_LOGN: an integer"))
         .unwrap_or(19);
     let ops = mixed_ops(1 << log_n, 0x5EED_0000 + u64::from(log_n));
-    let deterministic = std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some();
+    let deterministic = crypto::grinding::deterministic();
     let mut all_same = true;
     {
         let digest = |hold: Hold| {

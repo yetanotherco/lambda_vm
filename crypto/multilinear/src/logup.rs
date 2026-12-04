@@ -195,7 +195,7 @@ pub const HOST_TREE_LEAN_ENV: &str = "LAMBDA_VM_ARGUE_HOST_TREE_LEAN";
 /// Whether [`HOST_TREE_LEAN_ENV`] is on.
 pub fn host_tree_lean() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(HOST_TREE_LEAN_ENV).is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| math::env_word::switch_or(HOST_TREE_LEAN_ENV, false))
 }
 
 /// [`input_layer`] of `interactions` over a table's factors, lifting only the

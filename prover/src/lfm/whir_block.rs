@@ -110,13 +110,7 @@ pub const CARRIER: usize = 0;
 /// programs, so the verifier's setting is part of the tree identity it derives.
 pub fn share_inverse() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(
-        || match std::env::var("LFM_WHIR_SHARE_INVERSE").as_deref() {
-            Err(_) | Ok("1") => true,
-            Ok("0") => false,
-            Ok(v) => panic!("LFM_WHIR_SHARE_INVERSE must be 0 or 1, got `{v}`"),
-        },
-    )
+    *ON.get_or_init(|| math::env_word::switch_or("LFM_WHIR_SHARE_INVERSE", true))
 }
 
 /// One table's share `p/q` of the block's bus sum. XALU division constrains

@@ -149,14 +149,11 @@ fn a_twice_written_address_compiles_in_parallel_to_a_refused_program() {
     assert!(verdict(&program).is_err());
 }
 
-/// The beside-nice knob's name; only `1` turns it on, and it is off by
-/// default.
+/// The beside-nice knob's name; it is off by default.
 #[test]
 fn the_beside_nice_knob_is_named_and_off_by_default() {
     use super::levels::{BESIDE_NICE_ENV, beside_nice};
-    use super::wlfm_knobs::knob_word_on;
     assert_eq!(BESIDE_NICE_ENV, "LAMBDA_VM_LEVELS_BESIDE_NICE");
-    assert!(knob_word_on(Some("1")) && !knob_word_on(Some("0")) && !knob_word_on(None));
     if std::env::var_os(BESIDE_NICE_ENV).is_none() {
         assert!(!beside_nice());
     }

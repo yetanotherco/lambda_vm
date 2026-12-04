@@ -23,13 +23,15 @@ macro_rules! test_setting {
 
 /// A performance diagnostic: a forced host path or a cross-check
 /// (`LAMBDA_VM_NO_GPU_*`, `*_XCHECK`, `LAMBDA_VM_TOP_PATHS_HOST`,
-/// `LAMBDA_VM_DISABLE_*`), set to anything but empty or `0`. Read from the
+/// `LAMBDA_VM_DISABLE_*`), a switch ([`math::env_word::switch`]). Read from the
 /// environment only in a build with the `diagnostics` feature (which
 /// `test-faults` turns on); a release build never reads one and always takes
 /// the card paths without cross-checks. The words are listed in
 /// `scripts/profiling/README.md`.
 pub fn diagnostic_word(name: &str) -> bool {
-    diagnostic_value(name).is_some_and(|v| !v.is_empty() && v != "0")
+    math::env_word::switch_word(name, diagnostic_value(name).as_deref())
+        .unwrap_or_else(|why| panic!("{why}"))
+        .unwrap_or(false)
 }
 
 /// A diagnostic probe's value ([`diagnostic_word`]'s build rule): the

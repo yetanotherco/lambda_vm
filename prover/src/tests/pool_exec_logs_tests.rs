@@ -6,27 +6,14 @@
 //! counted, and the block still proves the same bytes; a purge hands none of
 //! the pool's pages back.
 
-use crate::block_whir::{
-    POOL_EXEC_LOGS_ENV, pool_exec_logs, pool_exec_logs_word, set_pool_exec_logs_for_test,
-};
+use crate::block_whir::{POOL_EXEC_LOGS_ENV, pool_exec_logs, set_pool_exec_logs_for_test};
 
-/// The knob's name; on by default, and only `0` turns it off.
+/// The knob's name; on by default.
 #[test]
 fn the_pool_exec_logs_knob_is_named_and_on_by_default() {
     assert_eq!(POOL_EXEC_LOGS_ENV, "LAMBDA_VM_POOL_EXEC_LOGS");
     if std::env::var_os(POOL_EXEC_LOGS_ENV).is_none() {
         assert!(pool_exec_logs());
-    }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-        (Some("on"), true),
-        (Some("1"), true),
-        (Some(" 1 "), true),
-    ] {
-        assert_eq!(pool_exec_logs_word(word), on, "{word:?}");
     }
     set_pool_exec_logs_for_test(Some(true));
     assert!(pool_exec_logs());
@@ -338,7 +325,7 @@ fn pooled_executor_logs_prove_the_same_bytes_on_the_card() {
     }
     let _restore = Restore;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     assert!(multilinear::gpu::reserve_budget() > 0, "needs a card");

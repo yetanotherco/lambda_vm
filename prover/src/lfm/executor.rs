@@ -1277,12 +1277,11 @@ pub fn default_schedule() -> Schedule {
         // An EMPTY value reads as unset: `FOO= cmd` is the shell's way of
         // clearing a variable, and panicking on it would fail a run for a
         // spelling of "default".
-        || match std::env::var("LFM_EXEC_PARALLEL").ok().as_deref() {
-            Some("0") => Schedule::Serial,
-            None | Some("") | Some("1") => Schedule::LevelParallel {
+        || match math::env_word::switch_or("LFM_EXEC_PARALLEL", true) {
+            false => Schedule::Serial,
+            true => Schedule::LevelParallel {
                 coalesce_below: PRODUCTION_COALESCE_BELOW,
             },
-            Some(other) => panic!("LFM_EXEC_PARALLEL must be `0` or `1`, got `{other}`"),
         },
     )
 }

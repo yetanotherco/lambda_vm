@@ -340,12 +340,7 @@ pub(crate) const REGEN_LEAD: usize = 4;
 /// waited 0.31-0.45 s at the median (measured on a 118 GiB host with one RTX
 /// 5090).
 pub(crate) fn regen_lead() -> usize {
-    parse_lead(std::env::var("LAMBDA_VM_BLOCK_REGEN_LEAD").ok().as_deref())
-}
-
-fn parse_lead(value: Option<&str>) -> usize {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    math::env_word::number::<usize>("LAMBDA_VM_BLOCK_REGEN_LEAD")
         .filter(|n| *n <= 64)
         .unwrap_or(REGEN_LEAD)
 }
@@ -518,11 +513,7 @@ pub(super) fn memory_workspace_bytes(cycles: u64, windows: [u64; 2]) -> u64 {
 }
 
 fn gib_knob(var: &str, default: f64) -> u64 {
-    let gib = std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|g| g.is_finite() && *g >= 0.0)
-        .unwrap_or(default);
+    let gib = math::env_word::number::<f64>(var).unwrap_or(default);
     (gib * GIB) as u64
 }
 
@@ -546,11 +537,7 @@ pub(crate) const REGEN_REST_GENERATORS: usize = 4;
 /// Generator threads of the streamed chunks' regenerator:
 /// `LAMBDA_VM_BLOCK_REGEN_GENERATORS` (1..=16), unset [`REGEN_GENERATORS`].
 pub(crate) fn regen_generators() -> usize {
-    parse_generators(
-        std::env::var("LAMBDA_VM_BLOCK_REGEN_GENERATORS")
-            .ok()
-            .as_deref(),
-    )
+    parse_generators(math::env_word::read("LAMBDA_VM_BLOCK_REGEN_GENERATORS").as_deref())
 }
 
 fn parse_generators(value: Option<&str>) -> usize {
@@ -563,12 +550,8 @@ fn parse_generators(value: Option<&str>) -> usize {
 /// neither set, [`REGEN_REST_GENERATORS`].
 pub(crate) fn rest_generators() -> usize {
     parse_rest_generators(
-        std::env::var("LAMBDA_VM_BLOCK_REGEN_REST_GENERATORS")
-            .ok()
-            .as_deref(),
-        std::env::var("LAMBDA_VM_BLOCK_REGEN_GENERATORS")
-            .ok()
-            .as_deref(),
+        math::env_word::read("LAMBDA_VM_BLOCK_REGEN_REST_GENERATORS").as_deref(),
+        math::env_word::read("LAMBDA_VM_BLOCK_REGEN_GENERATORS").as_deref(),
     )
 }
 
@@ -578,9 +561,11 @@ fn parse_rest_generators(rest: Option<&str>, shared: Option<&str>) -> usize {
         .unwrap_or(REGEN_REST_GENERATORS)
 }
 
+/// A generator count from 1 to 16; out of that range, `None` (the default).
+/// A word that is not a number refuses the run ([`math::env_word::number_word`]).
 fn parse_count(value: Option<&str>) -> Option<usize> {
-    value
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    math::env_word::number_word::<usize>("LAMBDA_VM_BLOCK_REGEN_GENERATORS", value)
+        .unwrap_or_else(|why| panic!("{why}"))
         .filter(|n| (1..=16).contains(n))
 }
 
@@ -3278,7 +3263,7 @@ mod tests {
     }
 
     /// `LAMBDA_VM_BLOCK_REGEN_GENERATORS`: a count from 1 to 16, else the
-    /// streamed regenerator's default, 3.
+    /// streamed regenerator's default, 3; a word that is not a number refuses.
     #[test]
     fn the_generators_read_their_knob() {
         assert_eq!(REGEN_GENERATORS, 3);
@@ -3286,8 +3271,12 @@ mod tests {
         assert_eq!(parse_generators(Some("1")), 1);
         assert_eq!(parse_generators(Some(" 3 ")), 3);
         assert_eq!(parse_generators(Some("16")), 16);
-        for bad in ["", "0", "17", "-1", "many"] {
+        for bad in ["", "0", "17"] {
             assert_eq!(parse_generators(Some(bad)), REGEN_GENERATORS, "{bad:?}");
+        }
+        for junk in ["-1", "many"] {
+            let refused = std::panic::catch_unwind(|| parse_generators(Some(junk)));
+            assert!(refused.is_err(), "{junk:?} refuses the run");
         }
     }
 
@@ -3298,7 +3287,7 @@ mod tests {
     fn the_rest_generators_read_their_knob_then_the_shared_one() {
         assert_eq!(REGEN_REST_GENERATORS, 4);
         assert_eq!(parse_rest_generators(None, None), REGEN_REST_GENERATORS);
-        for bad in ["", "0", "17", "-1", "many"] {
+        for bad in ["", "0", "17"] {
             assert_eq!(
                 parse_rest_generators(Some(bad), None),
                 REGEN_REST_GENERATORS,

@@ -193,9 +193,9 @@ pub fn per_launch_block(grinding_factor: u8) -> u64 {
 /// One knob, parsed from the environment or defaulted, refused outside its
 /// range with the offending value and the range both named.
 fn read_knob(env: &str, default: u32, range: &std::ops::RangeInclusive<u32>) -> u32 {
-    match std::env::var(env) {
-        Err(_) => default,
-        Ok(raw) => parse_knob(raw.trim(), range).unwrap_or_else(|| {
+    match math::env_word::read(env).filter(|raw| !raw.trim().is_empty()) {
+        None => default,
+        Some(raw) => parse_knob(raw.trim(), range).unwrap_or_else(|| {
             // eprintln then abort rather than a panic: a configuration error at
             // startup, where the operator needs the accepted range and not a
             // backtrace through the prover.
@@ -211,7 +211,7 @@ fn read_knob(env: &str, default: u32, range: &std::ops::RangeInclusive<u32>) -> 
 
 /// The accepted spellings: a plain decimal integer inside `range`.
 fn parse_knob(raw: &str, range: &std::ops::RangeInclusive<u32>) -> Option<u32> {
-    let value: u32 = raw.parse().ok()?;
+    let value: u32 = math::env_word::number_word("", Some(raw)).ok()??;
     range.contains(&value).then_some(value)
 }
 

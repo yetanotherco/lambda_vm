@@ -1,6 +1,7 @@
-//! The W-LFM prover's knobs read from the environment. They choose how the
-//! prove holds its tables, never what the proof is; [`super::wlfm`] holds the
-//! format and reads no environment.
+//! The W-LFM prover's knobs read from the environment, each a switch
+//! ([`math::env_word::switch`]). They choose how the prove holds its tables,
+//! never what the proof is; [`super::wlfm`] holds the format and reads no
+//! environment.
 
 /// `LAMBDA_VM_WLFM_NARROW_CHIPS=1` packs chip columns before upload. The device widens the same
 /// values, so proof bytes stay fixed. Off by default and read once per process.
@@ -14,43 +15,12 @@ pub fn narrow_chips() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(NARROW_CHIPS_ENV).is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| math::env_word::switch_or(NARROW_CHIPS_ENV, false))
 }
 
 /// `LAMBDA_VM_WLFM_CHIP_RECORDS=1` uploads packed prefixes and executor records for non-hash LFM
 /// chips. The device reconstructs the same table values. Off by default and read once per process.
 pub const CHIP_RECORDS_ENV: &str = "LAMBDA_VM_WLFM_CHIP_RECORDS";
-
-/// The environment's word for knob `name` (`None` when unset or not
-/// unicode): the one place the W-LFM knobs read the environment, so the
-/// format module ([`super::wlfm`]) reads none.
-pub fn env_word(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
-/// Whether a knob's word turns it on: `1` (spaces around it ignored), and
-/// nothing else.
-pub fn knob_word_on(word: Option<&str>) -> bool {
-    word.is_some_and(|v| v.trim() == "1")
-}
-
-/// Whether a default-on knob's word turns it off: `0` (spaces around it
-/// ignored), and nothing else; unset, empty or any other word leaves it on.
-pub fn knob_word_off(word: Option<&str>) -> bool {
-    word.is_some_and(|v| v.trim() == "0")
-}
-
-/// A two-card chain knob's word: `Some(true)` for `1`, `Some(false)` for
-/// `0` (spaces around either ignored); unset, empty or any other word `None`,
-/// the default, on exactly where the process proves over two cards
-/// ([`two_cards`]).
-pub fn knob_word_two_card(word: Option<&str>) -> Option<bool> {
-    match word.map(str::trim) {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    }
-}
 
 /// Whether the base or levels driver places work on a second card. Their `auto` defaults require at
 /// least two devices.
@@ -66,7 +36,7 @@ pub fn chip_records() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| !knob_word_off(std::env::var(CHIP_RECORDS_ENV).ok().as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(CHIP_RECORDS_ENV, true))
 }
 
 /// `LAMBDA_VM_WLFM_LEAN_BESIDE=1` fills lean round tables as execution waves finish. It requires
@@ -83,11 +53,6 @@ pub const LEAN_BESIDE_ENV: &str = "LAMBDA_VM_WLFM_LEAN_BESIDE";
 /// (any other word leaves it on); the same bytes either way. Read once a
 /// process.
 pub const TAIL_ENV: &str = "LAMBDA_VM_LEVELS_TAIL";
-
-/// [`TAIL_ENV`]'s word: on unless it is `0`.
-pub fn tail_word(word: Option<&str>) -> bool {
-    !knob_word_off(word)
-}
 
 /// A test's [`tail`], process wide (0 the knob, 1 off, 2 on).
 static TAIL_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -112,7 +77,7 @@ pub fn tail() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| tail_word(std::env::var(TAIL_ENV).ok().as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(TAIL_ENV, true))
 }
 
 /// `LAMBDA_VM_LEVELS_UNTRIMMED=1`: [`TAIL_ENV`]'s second half alone, every card
@@ -144,7 +109,7 @@ fn untrimmed_only() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| knob_word_on(std::env::var(UNTRIMMED_ENV).ok().as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(UNTRIMMED_ENV, false))
 }
 
 /// Whether the level driver reads the card inside the levels without
@@ -164,5 +129,5 @@ pub fn lean_beside() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| knob_word_on(std::env::var(LEAN_BESIDE_ENV).ok().as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(LEAN_BESIDE_ENV, false))
 }

@@ -140,10 +140,7 @@ pub(crate) fn clears_device_floor(lde_size: usize) -> bool {
 fn gpu_lde_threshold() -> usize {
     static CACHED: OnceLock<usize> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("LAMBDA_VM_GPU_LDE_THRESHOLD")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_GPU_LDE_THRESHOLD)
+        math::env_word::number("LAMBDA_VM_GPU_LDE_THRESHOLD").unwrap_or(DEFAULT_GPU_LDE_THRESHOLD)
     })
 }
 
@@ -173,9 +170,7 @@ const DEFAULT_DEVICE_ONLY_MIN_LDE: usize = 1 << 19;
 fn gpu_device_only_threshold() -> usize {
     static CACHED: OnceLock<usize> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD")
-            .ok()
-            .and_then(|s| s.parse().ok())
+        math::env_word::number("LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD")
             .unwrap_or(DEFAULT_DEVICE_ONLY_MIN_LDE)
     })
 }
@@ -350,7 +345,7 @@ pub(crate) fn test_only_host_fallback() -> bool {
 pub(crate) fn test_only_host_fallback() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        let by_env = std::env::var(TEST_ONLY_HOST_FALLBACK_ENV).is_ok_and(|v| v != "0");
+        let by_env = math::env_word::switch_or(TEST_ONLY_HOST_FALLBACK_ENV, false);
         let by_hook = gpu_force_downgrade();
         let by_feature = cfg!(feature = "test-cuda-faults");
         let on = by_env || by_hook || by_feature;
@@ -483,7 +478,7 @@ pub(crate) fn gpu_force_downgrade() -> bool {
 #[cfg(any(test, feature = "test-faults"))]
 pub(crate) fn gpu_force_downgrade() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| std::env::var("LAMBDA_VM_GPU_FORCE_DOWNGRADE").is_ok_and(|v| v != "0"))
+    *CACHED.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_GPU_FORCE_DOWNGRADE", false))
 }
 
 /// Diagnostic hook: recompute the R2 composition parts and the R3 OOD
@@ -514,7 +509,7 @@ pub(crate) fn gpu_xcheck() -> bool {
 /// the underlying race is fixed).
 pub(crate) fn r2_serialize_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if std::env::var("LAMBDA_VM_GPU_SERIALIZE_R2").as_deref() != Ok("0") {
+    if math::env_word::switch_or("LAMBDA_VM_GPU_SERIALIZE_R2", true) {
         // The guarded state is (), so a panic while holding the lock carries
         // no information — recover instead of burying the original panic
         // under a cascade of PoisonErrors from every other table.
@@ -1841,10 +1836,7 @@ const DEFAULT_GPU_BARY_THRESHOLD: usize = 1 << 14;
 fn gpu_bary_threshold() -> usize {
     static CACHED: OnceLock<usize> = OnceLock::new();
     *CACHED.get_or_init(|| {
-        std::env::var("LAMBDA_VM_GPU_BARY_THRESHOLD")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_GPU_BARY_THRESHOLD)
+        math::env_word::number("LAMBDA_VM_GPU_BARY_THRESHOLD").unwrap_or(DEFAULT_GPU_BARY_THRESHOLD)
     })
 }
 

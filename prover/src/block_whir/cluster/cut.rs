@@ -187,7 +187,7 @@ fn new_pass(
 ) -> Result<FastExecutor, executor::vm::execution::ExecutorError> {
     // A test's refusal of the pass, in every process of a test run alike.
     #[cfg(test)]
-    if std::env::var("LV_CUT_PASS_REFUSES").as_deref() == Ok("1") {
+    if math::env_word::switch_or("LV_CUT_PASS_REFUSES", false) {
         return Err(executor::vm::execution::ExecutorError::History(
             "the count pass refused by the test".into(),
         ));

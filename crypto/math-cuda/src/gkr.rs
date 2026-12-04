@@ -422,10 +422,7 @@ pub mod two_level_folds {
             _ => {}
         }
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LAMBDA_VM_GKR_TWO_LEVEL_FOLDS")
-                .map_or(true, |v| v != "0" && v != "false")
-        })
+        *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_GKR_TWO_LEVEL_FOLDS", true))
     }
 
     /// Forces [`enabled`] for trees built after it; `None` back to the

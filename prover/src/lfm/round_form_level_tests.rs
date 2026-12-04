@@ -733,7 +733,7 @@ fn b3_lean_pin_print() {
     use crypto::hash::blake3::Blake3Std;
     use digest::Digest;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the pin needs the deterministic grind"
     );
     let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -1095,7 +1095,7 @@ fn the_round_form_driver_with_retired_stacks_proves_the_held_levels_bytes() {
     };
     use super::wlfm::StackPlace;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let first6 = WhirFolds::First(multilinear::whir_chain::FirstFold::new(6).expect("a fold"));
@@ -1468,7 +1468,7 @@ fn the_last_levels_levers_prove_a_small_block() {
         );
         verify_levels(&plan, today_last).expect("the verifier for every lever off, its proof");
     }
-    if std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some() {
+    if crypto::grinding::deterministic() {
         assert_eq!(
             super::wire::encode(&proofs[0]),
             super::wire::encode(&today_proofs[0]),

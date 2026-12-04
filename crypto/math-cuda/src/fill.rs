@@ -1082,12 +1082,8 @@ pub static FAULT_RECORDS_SKIP: std::sync::atomic::AtomicUsize =
 #[cfg(feature = "test-faults")]
 fn fault_records_skip() -> usize {
     static FROM_ENV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let from_env = *FROM_ENV.get_or_init(|| {
-        std::env::var("LAMBDA_VM_TEST_FAULT_CARD_FILL_SKIP")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
-    });
+    let from_env = *FROM_ENV
+        .get_or_init(|| math::env_word::number("LAMBDA_VM_TEST_FAULT_CARD_FILL_SKIP").unwrap_or(0));
     from_env + FAULT_RECORDS_SKIP.load(std::sync::atomic::Ordering::Relaxed)
 }
 

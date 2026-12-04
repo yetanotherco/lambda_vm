@@ -5162,11 +5162,6 @@ pub fn overlap_resident() -> bool {
 /// prover reads it, once a process.
 pub const NARROW_STORE_ENV: &str = "LAMBDA_VM_LEVELS_NARROW_STORE";
 
-/// [`NARROW_STORE_ENV`]'s word: on unless it is `0` after trimming.
-pub fn narrow_store_word(word: Option<&str>) -> bool {
-    !super::wlfm_knobs::knob_word_off(word)
-}
-
 thread_local! {
     /// A test's [`narrow_store`] on this thread.
     static NARROW_STORE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -5185,7 +5180,7 @@ pub fn narrow_store() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| narrow_store_word(super::wlfm_knobs::env_word(NARROW_STORE_ENV).as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(NARROW_STORE_ENV, true))
 }
 
 /// `LAMBDA_VM_LEVELS_NARROW_COMMIT=1`: a W-LFM build commits each prepared
@@ -5234,7 +5229,7 @@ pub fn narrow_commit_staged() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        narrow_commit_mode_word(super::wlfm_knobs::env_word(NARROW_COMMIT_ENV).as_deref()) == 2
+        narrow_commit_mode_word(math::env_word::read(NARROW_COMMIT_ENV).as_deref()) == 2
     })
 }
 
@@ -5268,9 +5263,7 @@ pub fn narrow_commit() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        narrow_commit_word(super::wlfm_knobs::env_word(NARROW_COMMIT_ENV).as_deref())
-    })
+    *ON.get_or_init(|| narrow_commit_word(math::env_word::read(NARROW_COMMIT_ENV).as_deref()))
 }
 
 thread_local! {
@@ -5309,9 +5302,7 @@ pub const PREPARE_PAR_ENV: &str = "LAMBDA_VM_LEVELS_PREPARE_PAR";
 /// Whether [`PREPARE_PAR_ENV`] is on.
 pub fn prepare_par() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(super::wlfm_knobs::env_word(PREPARE_PAR_ENV).as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(PREPARE_PAR_ENV, false))
 }
 
 /// Prepare a filled level's proof tables in parallel, using layouts made at build time.
@@ -5334,11 +5325,7 @@ fn prepare_parallel() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(
-            super::wlfm_knobs::env_word(PREPARE_PARALLEL_ENV).as_deref(),
-        )
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(PREPARE_PARALLEL_ENV, true))
 }
 
 /// `LAMBDA_VM_LEVELS_COLUMNS_TILED=1`: a W-LFM build's host part turns its
@@ -5378,12 +5365,8 @@ pub fn columns_tiled() -> bool {
         _ => {}
     }
     static WORD: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    WORD.get_or_init(|| {
-        super::wlfm_knobs::knob_word_two_card(
-            super::wlfm_knobs::env_word(COLUMNS_TILED_ENV).as_deref(),
-        )
-    })
-    .unwrap_or(true)
+    WORD.get_or_init(|| math::env_word::switch(COLUMNS_TILED_ENV))
+        .unwrap_or(true)
 }
 
 /// `LAMBDA_VM_LEVELS_BUILDER_WHOLE_POOL=1`: level 1's builder, which makes
@@ -5420,11 +5403,7 @@ pub fn builder_whole_pool() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(
-            super::wlfm_knobs::env_word(BUILDER_WHOLE_POOL_ENV).as_deref(),
-        )
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(BUILDER_WHOLE_POOL_ENV, false))
 }
 
 thread_local! {

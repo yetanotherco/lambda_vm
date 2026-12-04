@@ -1398,16 +1398,15 @@ impl<'a> Coordinator<'a> {
         } else {
             Clock::default()
         };
-        let trace_seed =
-            if std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").is_ok_and(|value| value.trim() == "1") {
-                [0; 16]
-            } else {
-                let mut seed = wire::random().map_err(fail)?;
-                while seed == [0; 16] {
-                    seed = wire::random().map_err(fail)?;
-                }
-                seed
-            };
+        let trace_seed = if math::env_word::switch_or("LAMBDA_VM_FIXED_TRACE_HASH", false) {
+            [0; 16]
+        } else {
+            let mut seed = wire::random().map_err(fail)?;
+            while seed == [0; 16] {
+                seed = wire::random().map_err(fail)?;
+            }
+            seed
+        };
         let mut settings = BUILD_SETTINGS
             .iter()
             .map(|name| std::env::var(name).ok())
@@ -2830,9 +2829,7 @@ fn on_lane<T: Send>(
 /// the chain's own Rayon work spreads beside the base openings.
 #[cfg(feature = "parallel")]
 fn leaf_lane_threads() -> usize {
-    std::env::var("LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS")
-        .ok()
-        .and_then(|word| word.trim().parse::<usize>().ok())
+    math::env_word::number::<usize>("LAMBDA_VM_CLUSTER_LEAF_LANE_THREADS")
         .filter(|n| (1..=16).contains(n))
         .unwrap_or(1)
 }

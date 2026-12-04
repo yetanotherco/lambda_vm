@@ -186,11 +186,7 @@ const KERNEL_FAULTS: u32 = REGISTER_FAULT_SLOT | REGISTER_FAULT_VALUE_AT;
 fn budget_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var(CARD_ROWS_CACHE_ENV)
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_CACHE_MIB)
-            << 20
+        math::env_word::number::<u64>(CARD_ROWS_CACHE_ENV).unwrap_or(DEFAULT_CACHE_MIB) << 20
     })
 }
 

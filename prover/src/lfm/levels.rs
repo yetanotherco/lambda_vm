@@ -930,9 +930,7 @@ pub fn beside_nice() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(std::env::var(BESIDE_NICE_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(BESIDE_NICE_ENV, false))
 }
 
 #[cfg(test)]
@@ -1061,9 +1059,7 @@ pub fn validate_at_once() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(std::env::var(VALIDATE_AT_ONCE_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(VALIDATE_AT_ONCE_ENV, false))
 }
 
 /// `LAMBDA_VM_LEVELS_VALIDATE_AFTER_FILL=1`: level 1's admission validator,
@@ -1100,9 +1096,7 @@ pub fn validate_after_fill() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(std::env::var(VALIDATE_AFTER_FILL_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(VALIDATE_AFTER_FILL_ENV, false))
 }
 
 /// A test's fault in level 1's emitted program (process wide): a constant's
@@ -1366,9 +1360,7 @@ pub fn packs_beside() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(PACKS_BESIDE_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(PACKS_BESIDE_ENV, true))
 }
 
 /// The threads a level's host part packs its prepared stacks narrow on
@@ -1487,9 +1479,7 @@ pub fn stacks_by_card() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(std::env::var(STACKS_BY_CARD_ENV).ok().as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(STACKS_BY_CARD_ENV, true))
 }
 
 /// Whether [`stacks_by_card`] uses the legacy split's two backends.
@@ -2001,9 +1991,7 @@ pub fn free_beside() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !super::wlfm_knobs::knob_word_off(super::wlfm_knobs::env_word(FREE_BESIDE_ENV).as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(FREE_BESIDE_ENV, true))
 }
 
 /// Drop level 2's filled program on a scoped thread beside the prove.
@@ -2011,9 +1999,7 @@ pub const FREE_L2_BESIDE_ENV: &str = "LAMBDA_VM_LEVELS_FREE_L2_BESIDE";
 
 fn free_l2_beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(super::wlfm_knobs::env_word(FREE_L2_BESIDE_ENV).as_deref())
-    })
+    *ON.get_or_init(|| math::env_word::switch_or(FREE_L2_BESIDE_ENV, false))
 }
 
 /// What [`take_program`] took out of a program: dropped wherever it goes.
@@ -2197,18 +2183,13 @@ pub fn set_settle_late_for_test(on: Option<bool>) {
     SETTLE_LATE_FOR_TEST.with(|c| c.set(on));
 }
 
-/// [`SETTLE_LATE_ENV`]'s word: on only for `1`.
-pub fn settle_late_word(word: Option<&str>) -> bool {
-    super::wlfm_knobs::knob_word_on(word)
-}
-
 /// Whether [`SETTLE_LATE_ENV`] is on (or this thread's test override).
 pub fn settle_late() -> bool {
     if let Some(on) = SETTLE_LATE_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| settle_late_word(super::wlfm_knobs::env_word(SETTLE_LATE_ENV).as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(SETTLE_LATE_ENV, false))
 }
 
 /// The card read at the base's end, before level 1's stacks are committed:
@@ -3559,17 +3540,12 @@ fn knob_word<T>(name: &str, parse: fn(Option<&str>) -> Result<T, String>) -> Res
 }
 
 /// `LAMBDA_VM_LFM_HASH_SPLIT`'s word as `chunking::hash_split_setting` reads
-/// it, refused rather than panicked on when it is not `0` or `1`.
+/// it (a switch), refused rather than panicked on.
 fn hash_split_word(raw: Option<&str>) -> Result<bool, String> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(super::chunking::HASH_SPLIT_DEFAULT),
-        Some("0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(other) => Err(format!(
-            "{} must be 0 or 1, got {other:?}",
-            super::chunking::HASH_SPLIT_ENV
-        )),
-    }
+    Ok(
+        math::env_word::switch_word(super::chunking::HASH_SPLIT_ENV, raw)?
+            .unwrap_or(super::chunking::HASH_SPLIT_DEFAULT),
+    )
 }
 
 /// [`check_process_format`] at the family's pinned last level (the one

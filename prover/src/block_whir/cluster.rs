@@ -782,7 +782,7 @@ mod tests {
     #[test]
     #[ignore = "large mainnet witness build and parity timing"]
     fn cluster_parity_mainnet() {
-        let parallel = std::env::var("LAMBDA_VM_TEST_CLUSTER_SERIAL_HASH").as_deref() != Ok("1");
+        let parallel = !math::env_word::switch_or("LAMBDA_VM_TEST_CLUSTER_SERIAL_HASH", false);
         let elf =
             std::fs::read(std::env::var_os("BLOCK_WHIR_ELF").expect("guest ELF path")).unwrap();
         let input =

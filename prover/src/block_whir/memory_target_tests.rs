@@ -35,15 +35,12 @@ fn the_memory_target_knob_reads_its_name_only() {
         parse_target_gib(Some(" 2.5 ".to_string())),
         Some(5 * GIB / 2)
     );
-    for bad in [
-        None,
-        Some("0"),
-        Some("-1"),
-        Some("nan"),
-        Some("inf"),
-        Some("x"),
-    ] {
-        assert_eq!(parse_target_gib(bad.map(str::to_string)), None, "{bad:?}");
+    for none in [None, Some(""), Some("0")] {
+        assert_eq!(parse_target_gib(none.map(str::to_string)), None, "{none:?}");
+    }
+    for bad in ["-1", "nan", "inf", "x"] {
+        let refused = std::panic::catch_unwind(|| parse_target_gib(Some(bad.to_string())));
+        assert!(refused.is_err(), "{bad:?} refuses the run");
     }
 }
 
@@ -238,12 +235,14 @@ fn the_auto_rule_wants_a_table_out_only_past_the_target() {
         (22.5 * GIB as f64) as u64
     );
     // The knob's retune: 0.5 GiB per G cells is 6 + 5 GiB at 10 G cells;
-    // unset or not a number ≥ 0 is today's 1.65.
+    // unset is today's 1.65; a word that is not a number refuses.
     assert_eq!(memory_reserve_bytes(cells, 0.5), 11 * GIB);
     assert_eq!(parse_reserve_per_g(Some(" 0.5 ")), 0.5);
     assert_eq!(parse_reserve_per_g(Some("0")), 0.0);
-    for bad in [None, Some("-1"), Some("nan"), Some("inf"), Some("x")] {
-        assert_eq!(parse_reserve_per_g(bad), MEMORY_RESERVE_PER_G, "{bad:?}");
+    assert_eq!(parse_reserve_per_g(None), MEMORY_RESERVE_PER_G);
+    for bad in ["-1", "nan", "inf", "x"] {
+        let refused = std::panic::catch_unwind(|| parse_reserve_per_g(Some(bad)));
+        assert!(refused.is_err(), "{bad:?} refuses the run");
     }
     let wanted =
         |target: u64, per_g: f64, host: u64| drop_wanted(target, per_g, cells, GIB, || host);

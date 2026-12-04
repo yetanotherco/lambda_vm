@@ -81,7 +81,7 @@ pub fn trace_hash_state() -> TraceHashState {
     }
     STATE
         .get_or_init(|| {
-            if std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").is_ok_and(|v| v.trim() == "1") {
+            if math::env_word::switch_or("LAMBDA_VM_FIXED_TRACE_HASH", false) {
                 TraceHashState::fixed()
             } else {
                 TraceHashState::Process(RandomState::new())

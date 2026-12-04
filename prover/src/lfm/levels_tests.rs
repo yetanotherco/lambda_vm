@@ -388,7 +388,7 @@ fn the_blake3_driver_with_retired_stacks_proves_the_held_levels_bytes() {
     use super::levels::{prove_block_levels, set_stacks_for_test};
     use super::wlfm::StackPlace;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -449,7 +449,7 @@ fn the_blake3_driver_with_retired_stacks_proves_the_held_levels_bytes() {
 fn the_blake3_driver_with_its_program_fast_proves_the_same_level_bytes() {
     use super::levels::prove_block_levels;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -558,7 +558,7 @@ fn the_blake3_driver_on_each_program_pool_proves_the_same_bytes() {
 fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
     use super::levels::prove_block_levels;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -607,7 +607,7 @@ fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
 fn the_blake3_driver_with_level_2_streamed_proves_the_same_level_bytes() {
     use super::levels::prove_block_levels;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -700,7 +700,7 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
     } = steps;
 
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -1167,7 +1167,7 @@ fn the_early_statement_is_the_final_one() {
 #[ignore = "proves two small blocks' bases twice; box tier, deterministic grind"]
 fn the_finish_starting_its_late_tables_first_proves_the_same_base_bytes() {
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = at_blowup_4(small_format());
@@ -1334,7 +1334,7 @@ fn driven_under_levels_split_stacks(
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let _restore = Restore;
@@ -1732,7 +1732,7 @@ fn driven_with_commits_by_card(setting: math_cuda::device::TwoCardSplit) -> usiz
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let _restore = Restore;
@@ -2036,7 +2036,7 @@ fn the_blake3_driver_with_the_planned_overlap_proves_the_same_level_bytes() {
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -2105,7 +2105,7 @@ fn the_blake3_driver_uploading_once_proves_the_same_level_bytes() {
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -2183,7 +2183,7 @@ fn the_blake3_driver_with_a_narrow_store_proves_the_same_level_bytes() {
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     assert!(
@@ -2330,24 +2330,13 @@ fn a_taken_program_is_left_as_a_released_one() {
     assert_eq!(held.instrs_len(), instrs, "every instruction taken");
 }
 
-/// The settle-late knob's name; it is off by default, and only `1` turns it
-/// on.
+/// The settle-late knob's name; it is off by default.
 #[test]
 fn the_settle_late_knob_is_named_and_off_by_default() {
-    use super::levels::{SETTLE_LATE_ENV, settle_late, settle_late_word};
+    use super::levels::{SETTLE_LATE_ENV, settle_late};
     assert_eq!(SETTLE_LATE_ENV, "LAMBDA_VM_LEVELS_SETTLE_LATE");
     if std::env::var_os(SETTLE_LATE_ENV).is_none() {
         assert!(!settle_late());
-    }
-    for (word, on) in [
-        (None, false),
-        (Some(""), false),
-        (Some("0"), false),
-        (Some("on"), false),
-        (Some("1"), true),
-        (Some(" 1 "), true),
-    ] {
-        assert_eq!(settle_late_word(word), on, "{word:?}");
     }
 }
 
@@ -2368,7 +2357,7 @@ fn the_blake3_driver_settling_late_proves_the_same_level_bytes() {
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let format = b3_format();
@@ -2412,38 +2401,25 @@ fn the_blake3_driver_settling_late_proves_the_same_level_bytes() {
     }
 }
 
-/// The levels' tail knob's name; it is on by default, and only `0` turns it
-/// off.
+/// The levels' tail knob's name; it is on by default.
 #[test]
 fn the_levels_tail_knob_is_named_and_on_by_default() {
-    use super::wlfm_knobs::{TAIL_ENV, tail, tail_word};
+    use super::wlfm_knobs::{TAIL_ENV, tail};
     assert_eq!(TAIL_ENV, "LAMBDA_VM_LEVELS_TAIL");
     if std::env::var_os(TAIL_ENV).is_none() {
         assert!(tail());
     }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-        (Some("on"), true),
-        (Some("1"), true),
-    ] {
-        assert_eq!(tail_word(word), on, "{word:?}");
-    }
 }
 
-/// The untrimmed-readings knob's name; it is off by default, and only `1`
-/// turns it on.
+/// The untrimmed-readings knob's name; it is off by default.
 #[test]
 fn the_levels_untrimmed_knob_is_named_and_off_by_default() {
-    use super::wlfm_knobs::{TAIL_ENV, UNTRIMMED_ENV, knob_word_on, levels_untrimmed};
+    use super::wlfm_knobs::{TAIL_ENV, UNTRIMMED_ENV, levels_untrimmed};
     assert_eq!(UNTRIMMED_ENV, "LAMBDA_VM_LEVELS_UNTRIMMED");
     if std::env::var_os(UNTRIMMED_ENV).is_none() && std::env::var_os(TAIL_ENV).is_none() {
         // The tail, on by default, takes its readings untrimmed.
         assert!(levels_untrimmed());
     }
-    assert!(knob_word_on(Some("1")) && !knob_word_on(Some("0")) && !knob_word_on(None));
 }
 
 /// ★ The levels' tail taken off the path, in parts and whole
@@ -2471,7 +2447,7 @@ fn the_blake3_driver_with_the_tail_off_the_path_proves_the_same_level_bytes() {
         }
     }
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     let _records = test_hold::set(B3lHold::Records);
@@ -2673,8 +2649,7 @@ fn rta_a_real_block_through_its_levels() {
         .unwrap_or_else(|e| panic!("{e}"));
     // A cross-process proof comparison needs both the nonce and the row
     // order fixed. Keep an explicit trace hash setting for measurement runs.
-    if std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some()
-        && std::env::var_os("LAMBDA_VM_FIXED_TRACE_HASH").is_none()
+    if crypto::grinding::deterministic() && std::env::var_os("LAMBDA_VM_FIXED_TRACE_HASH").is_none()
     {
         crate::tables::trace_hash::fix_trace_hash_for_test();
     }
@@ -3410,7 +3385,7 @@ fn rta_one_run(
     }
     println!(
         "RTA PROOF DIGEST: deterministic grind {} · base {} B {} · {}",
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         base_bytes.len(),
         &blake3::hash(&base_bytes).to_hex()[..16],
         run.proofs
@@ -3569,7 +3544,7 @@ fn rta_one_run(
     // run took (the large's retired path among them).
     if std::env::var("RTA_IDENTITY").is_ok_and(|v| v.trim() == "host") {
         assert!(
-            std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+            crypto::grinding::deterministic(),
             "the identity needs the deterministic grind"
         );
         let host = {

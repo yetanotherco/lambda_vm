@@ -384,9 +384,12 @@ pub const HASH_SPLIT_DEFAULT: bool = false;
 /// unset is [`HASH_SPLIT_DEFAULT`]. Anything else stops the run.
 pub const HASH_SPLIT_ENV: &str = "LAMBDA_VM_LFM_HASH_SPLIT";
 
-/// [`HASH_SPLIT_ENV`]'s reading of a raw value.
+/// [`HASH_SPLIT_ENV`]'s reading of a raw value (a switch,
+/// [`math::env_word::switch_word`]); anything else stops the run.
 pub fn hash_split_setting(raw: Option<&str>) -> bool {
-    super::airs::env_switch(HASH_SPLIT_ENV, raw).unwrap_or(HASH_SPLIT_DEFAULT)
+    math::env_word::switch_word(HASH_SPLIT_ENV, raw)
+        .unwrap_or_else(|why| panic!("{why}"))
+        .unwrap_or(HASH_SPLIT_DEFAULT)
 }
 
 /// Whether this process splits `LFM_HASH` by the rule. Read once; the setting is

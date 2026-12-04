@@ -138,7 +138,7 @@ pub fn logup_term_columns(
 ) -> Result<Vec<u64>> {
     let be = backend()?;
     let stream = be.next_stream();
-    let timing = std::env::var_os("LAMBDA_VM_LOGUP_TIMING").is_some();
+    let timing = math::env_word::switch_or("LAMBDA_VM_LOGUP_TIMING", false);
     let t0 = std::time::Instant::now();
     let main_dev = stream.clone_htod(main_cols)?;
     if timing {
@@ -320,7 +320,7 @@ pub fn logup_aux_resident(
     let be = backend()?;
     // Per-phase timing (env LAMBDA_VM_LOGUP_TIMING): sync between phases so wall
     // time is attributed correctly. Off = no extra syncs, production path.
-    let timing = std::env::var_os("LAMBDA_VM_LOGUP_TIMING").is_some();
+    let timing = math::env_word::switch_or("LAMBDA_VM_LOGUP_TIMING", false);
     let sync_if = |on: bool| -> Result<()> {
         if on {
             stream.synchronize()?;

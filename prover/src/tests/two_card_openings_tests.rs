@@ -117,7 +117,7 @@ fn forced_two_card_openings_prove_the_same_bytes_on_one_card() {
     use math_cuda::device::{TwoCardOpenings, set_two_card_openings_for_test};
     let _restore = Restore;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     assert!(multilinear::gpu::reserve_budget() > 0, "needs a card");
@@ -153,7 +153,7 @@ fn two_card_openings_prove_the_same_bytes_on_card_1() {
     };
     let _restore = Restore;
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     assert!(card_count() >= 2, "needs two cards, saw {}", card_count());

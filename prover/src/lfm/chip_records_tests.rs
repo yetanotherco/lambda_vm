@@ -20,7 +20,6 @@ use super::wlfm::{
     execute_and_fill_unmerged, prove_wlfm_as, prove_wlfm_traces, take_wlfm_stamps, test_format,
     verify_wlfm,
 };
-use super::wlfm_knobs::knob_word_off;
 use super::wlfm_tests::{HASHER, arenas};
 
 const P_MINUS_ONE: u64 = 0xFFFF_FFFF_0000_0000;
@@ -75,27 +74,13 @@ fn canonical(f: &FE) -> u64 {
 // The knob
 // =============================================================================
 
-/// The chips are held as records by default, and the knob turns off for
-/// `0` alone.
+/// The chips are held as records by default; the knob is a switch
+/// ([`math::env_word::switch`]).
 #[test]
-fn the_chip_records_are_on_by_default_and_off_for_zero_alone() {
+fn the_chip_records_are_on_by_default() {
     assert_eq!(CHIP_RECORDS_ENV, "LAMBDA_VM_WLFM_CHIP_RECORDS");
     if std::env::var_os(CHIP_RECORDS_ENV).is_none() {
         assert!(chip_records(), "the chips are held as records by default");
-    }
-    assert!(knob_word_off(Some("0")));
-    assert!(knob_word_off(Some(" 0 ")));
-    for word in [
-        None,
-        Some(""),
-        Some("1"),
-        Some(" 1 "),
-        Some("true"),
-        Some("on"),
-        Some("11"),
-        Some("yes"),
-    ] {
-        assert!(!knob_word_off(word), "{word:?} turns the knob off");
     }
     let program = every_chip(5, 9);
     {

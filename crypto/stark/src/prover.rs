@@ -355,9 +355,7 @@ pub fn set_precomputed_tree_cache_cap_default(n: usize) {
 fn precomputed_tree_cache_cap() -> Option<usize> {
     static CAP: OnceLock<Option<usize>> = OnceLock::new();
     *CAP.get_or_init(|| {
-        std::env::var(PRECOMPUTED_TREE_CACHE_CAP_ENV)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        math::env_word::number::<usize>(PRECOMPUTED_TREE_CACHE_CAP_ENV)
             .filter(|&n| n > 0)
             .or_else(|| {
                 Some(PRECOMPUTED_TREE_CACHE_CAP_DEFAULT.load(Ordering::Relaxed)).filter(|&n| n > 0)
@@ -1424,9 +1422,7 @@ pub fn set_table_parallelism_default(k: usize) {
 /// the installed default ([`set_table_parallelism_default`]).
 #[cfg(feature = "parallel")]
 fn parallelism_override() -> Option<usize> {
-    std::env::var("TABLE_PARALLELISM")
-        .ok()
-        .and_then(|s| s.parse().ok())
+    math::env_word::number("TABLE_PARALLELISM")
         .or_else(|| Some(TABLE_PARALLELISM_DEFAULT.load(Ordering::Relaxed)).filter(|&k| k > 0))
 }
 

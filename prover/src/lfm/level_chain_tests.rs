@@ -23,7 +23,6 @@ use super::proof::{LfmFilled, lfm_fill_executed_parts, take_fill_split, take_lea
 use super::wlfm::{
     WlfmProving, WlfmRate, build_wlfm, prove_wlfm_traces_as, test_format, verify_wlfm,
 };
-use super::wlfm_knobs::knob_word_on;
 use super::wlfm_tests::HASHER;
 use super::word::LfmWord;
 
@@ -188,34 +187,11 @@ fn the_chain_steps_are_on_by_default() {
         waves_in_order,
     };
     use super::wlfm::COLUMNS_TILED_ENV;
-    use super::wlfm_knobs::{knob_word_two_card, two_cards};
+    use super::wlfm_knobs::two_cards;
     if !cfg!(feature = "cuda") {
         assert!(!two_cards(), "two cards without a device build");
     }
     assert_eq!(COLUMNS_TILED_ENV, "LAMBDA_VM_LEVELS_COLUMNS_TILED");
-    for (word, on) in [
-        (None, None),
-        (Some(""), None),
-        (Some("on"), None),
-        (Some("true"), None),
-        (Some("0"), Some(false)),
-        (Some(" 0 "), Some(false)),
-        (Some("1"), Some(true)),
-        (Some(" 1 "), Some(true)),
-    ] {
-        assert_eq!(knob_word_two_card(word), on, "{word:?}");
-    }
-    for (word, on) in [
-        (None, false),
-        (Some(""), false),
-        (Some("0"), false),
-        (Some("on"), false),
-        (Some("true"), false),
-        (Some("1"), true),
-        (Some(" 1 "), true),
-    ] {
-        assert_eq!(knob_word_on(word), on, "{word:?}");
-    }
     for on in [true, false] {
         set_fill_parts_for_test(Some(on));
         set_commit_next_early_for_test(Some(on));

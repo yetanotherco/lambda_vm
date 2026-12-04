@@ -651,24 +651,13 @@ fn next_columns_overlap_pricing_moves_no_bytes_under_blake3() {
     assert_next_columns_pricing_moves_no_bytes();
 }
 
-/// The narrow-store knob's name and default, with `0` as the only opt-out.
+/// The narrow-store knob's name and default (on).
 #[test]
 fn the_narrow_store_knob_is_named_and_on_by_default() {
-    use super::wlfm::{NARROW_STORE_ENV, narrow_store, narrow_store_word};
+    use super::wlfm::{NARROW_STORE_ENV, narrow_store};
     assert_eq!(NARROW_STORE_ENV, "LAMBDA_VM_LEVELS_NARROW_STORE");
     if std::env::var_os(NARROW_STORE_ENV).is_none() {
         assert!(narrow_store());
-    }
-    for (word, on) in [
-        (None, true),
-        (Some(""), true),
-        (Some("0"), false),
-        (Some(" 0 "), false),
-        (Some("yes"), true),
-        (Some("1"), true),
-        (Some(" 1 "), true),
-    ] {
-        assert_eq!(narrow_store_word(word), on, "{word:?}");
     }
 }
 

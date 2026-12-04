@@ -171,9 +171,9 @@ mod tests {
             "POSTURE_TREE_CACHE_KNOB => stark::prover::set_precomputed_tree_cache_cap_default(n)"
         ));
         let whir = include_str!("../../crypto/math-cuda/src/whir.rs");
-        assert!(whir.contains("std::env::var(\"LFM_WHIR_RETENTION\")\n            .map(|v| v != \"0\")\n            .unwrap_or(true)"));
+        assert!(whir.contains("math::env_word::switch_or(\"LFM_WHIR_RETENTION\", true)"));
         let executor = include_str!("lfm/executor.rs");
-        assert!(executor.contains("None | Some(\"\") | Some(\"1\") => Schedule::LevelParallel"));
+        assert!(executor.contains("math::env_word::switch_or(\"LFM_EXEC_PARALLEL\", true)"));
         let grinding = include_str!("../../crypto/math-cuda/src/grinding.rs");
         for (name, value) in POSTURE {
             match *name {

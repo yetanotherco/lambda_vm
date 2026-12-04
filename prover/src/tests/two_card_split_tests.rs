@@ -99,7 +99,7 @@ fn proved_counted() -> (Vec<u8>, [u64; 5]) {
 
 fn needs_grind_and_card() {
     assert!(
-        std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some(),
+        crypto::grinding::deterministic(),
         "the identity needs the deterministic grind"
     );
     assert!(multilinear::gpu::reserve_budget() > 0, "needs a card");

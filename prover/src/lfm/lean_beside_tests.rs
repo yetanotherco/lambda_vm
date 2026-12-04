@@ -22,7 +22,6 @@ use super::wlfm::{
     LEAN_BESIDE_ENV, WlfmBuild, WlfmProving, WlfmRate, build_wlfm, lean_beside,
     prove_wlfm_traces_as, test_format, verify_wlfm,
 };
-use super::wlfm_knobs::knob_word_on;
 use super::wlfm_tests::HASHER;
 use super::word::LfmWord;
 
@@ -205,17 +204,6 @@ fn the_lean_fill_beside_follows_the_tail_and_its_own_knob_is_on_for_one_alone() 
             super::wlfm_knobs::tail(),
             "the tail's by default"
         );
-    }
-    assert!(knob_word_on(Some("1")));
-    for word in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("true"),
-        Some("on"),
-        Some("11"),
-    ] {
-        assert!(!knob_word_on(word), "{word:?} turns the knob on");
     }
     let on = test_format::set_lean_beside(true);
     assert!(lean_beside(), "the override");

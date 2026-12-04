@@ -203,12 +203,6 @@ pub struct ChipSet {
 /// against the mask it was handed (`proof::verify_against_chunked_with`).
 pub const KEEP_BITWISE_ENV: &str = "LAMBDA_VM_LFM_KEEP_BITWISE";
 
-/// [`KEEP_BITWISE_ENV`]'s reading of a raw value: unset keeps the default
-/// (drop the table where nothing sends to it).
-pub fn keep_bitwise_setting(raw: Option<&str>) -> bool {
-    env_switch(KEEP_BITWISE_ENV, raw).unwrap_or(false)
-}
-
 /// Whether this process keeps `BITWISE` in every program it builds
 /// ([`KEEP_BITWISE_ENV`]). Read once; prints the setting either way — to stderr,
 /// so a generator's stdout stays its output — and a log states which programs
@@ -216,7 +210,8 @@ pub fn keep_bitwise_setting(raw: Option<&str>) -> bool {
 pub fn keep_bitwise() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KEEP.get_or_init(|| {
-        let keep = keep_bitwise_setting(std::env::var(KEEP_BITWISE_ENV).ok().as_deref());
+        // Unset keeps the default: drop the table where nothing sends to it.
+        let keep = math::env_word::switch_or(KEEP_BITWISE_ENV, false);
         announce(&if keep {
             format!("LFM BITWISE: kept in every program ({KEEP_BITWISE_ENV}=1)")
         } else {
@@ -236,18 +231,6 @@ pub fn keep_bitwise() -> bool {
 pub fn announce(line: &str) {
     use std::io::Write;
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
-}
-
-/// A `LAMBDA_VM_*` on/off switch's value: unset or empty is `None` (the
-/// switch's default), `0` is off, `1` is on, and anything else stops the run —
-/// a typo read as the default would prove one arm under the other's name.
-pub fn env_switch(name: &str, raw: Option<&str>) -> Option<bool> {
-    match raw.map(str::trim) {
-        None | Some("") => None,
-        Some("0") => Some(false),
-        Some("1") => Some(true),
-        Some(other) => panic!("{name} must be 0 or 1, got {other:?}"),
-    }
 }
 
 impl ChipSet {

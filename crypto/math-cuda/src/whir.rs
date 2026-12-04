@@ -435,11 +435,7 @@ fn unix_secs() -> f64 {
 /// flag. Read once and cached; default ON.
 fn retention_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("LFM_WHIR_RETENTION")
-            .map(|v| v != "0")
-            .unwrap_or(true)
-    })
+    *ENABLED.get_or_init(|| math::env_word::switch_or("LFM_WHIR_RETENTION", true))
 }
 
 /// A handle the allocator can walk to reclaim a codeword's retained layer under
@@ -2759,7 +2755,7 @@ fn defer_mobius(fused: Option<u32>) -> bool {
             .unwrap_or_else(|| {
                 static DEFER_MOBIUS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 *DEFER_MOBIUS_ENABLED.get_or_init(|| {
-                    std::env::var_os("LAMBDA_VM_ENCODE_MOBIUS_IN_NTT").is_none_or(|v| v != "0")
+                    math::env_word::switch_or("LAMBDA_VM_ENCODE_MOBIUS_IN_NTT", true)
                 })
             })
 }
@@ -3893,9 +3889,8 @@ pub fn ntt_last_pass_hashes(log_n: u32, log_folding: usize, log_blowup: usize) -
     NTT_LAST_PASS_HASHES_OVERRIDE
         .with(std::cell::Cell::get)
         .unwrap_or_else(|| {
-            *LAST_PASS_HASHES_ENABLED.get_or_init(|| {
-                std::env::var_os("LAMBDA_VM_NTT_LAST_PASS_HASHES").is_none_or(|v| v != "0")
-            })
+            *LAST_PASS_HASHES_ENABLED
+                .get_or_init(|| math::env_word::switch_or("LAMBDA_VM_NTT_LAST_PASS_HASHES", true))
         })
         && log_folding == 6
         && crate::lde_cm::spread_supports(log_n, log_blowup as u32)

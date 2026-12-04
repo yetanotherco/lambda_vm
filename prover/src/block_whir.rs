@@ -278,12 +278,13 @@ fn memory_target_knob(env: impl Fn(&str) -> Option<String>) -> Option<u64> {
     parse_target_gib(env("LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB"))
 }
 
-/// The memory target's knob in GiB as bytes; unset, or not a finite number
-/// above 0, is `None` (the machine's target).
+/// The memory target's knob in GiB as bytes; unset or 0 is `None` (the
+/// machine's target). A word that is not a number refuses the run
+/// ([`math::env_word::number_word`]).
 fn parse_target_gib(value: Option<String>) -> Option<u64> {
-    value
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|g| g.is_finite() && *g > 0.0)
+    math::env_word::number_word::<f64>("LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB", value.as_deref())
+        .unwrap_or_else(|why| panic!("{why}"))
+        .filter(|g| *g > 0.0)
         .map(|gib| (gib * (1u64 << 30) as f64) as u64)
 }
 
@@ -646,17 +647,16 @@ const MEMORY_RESERVE_PER_G: f64 = 1.65;
 /// it still budgets the finish's transient S2b removed); unset, or not a finite
 /// number ≥ 0, is [`MEMORY_RESERVE_PER_G`].
 fn memory_reserve_per_g() -> f64 {
-    parse_reserve_per_g(
-        std::env::var("LAMBDA_VM_BLOCK_MEMORY_RESERVE_PER_G")
-            .ok()
-            .as_deref(),
-    )
+    parse_reserve_per_g(math::env_word::read(RESERVE_PER_G_ENV).as_deref())
 }
 
+const RESERVE_PER_G_ENV: &str = "LAMBDA_VM_BLOCK_MEMORY_RESERVE_PER_G";
+
+/// [`RESERVE_PER_G_ENV`]'s GiB per G cells; unset is
+/// [`MEMORY_RESERVE_PER_G`], and a word that is not a number refuses the run.
 fn parse_reserve_per_g(value: Option<&str>) -> f64 {
-    value
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|g| g.is_finite() && *g >= 0.0)
+    math::env_word::number_word::<f64>(RESERVE_PER_G_ENV, value)
+        .unwrap_or_else(|why| panic!("{why}"))
         .unwrap_or(MEMORY_RESERVE_PER_G)
 }
 
@@ -1964,11 +1964,6 @@ pub(crate) fn exec_mode(walkers: usize) -> Result<(EngineKind, bool), Error> {
 /// same bytes. Read once a process.
 pub const POOL_EXEC_LOGS_ENV: &str = "LAMBDA_VM_POOL_EXEC_LOGS";
 
-/// [`POOL_EXEC_LOGS_ENV`]'s word: on unless it is `0`.
-pub fn pool_exec_logs_word(word: Option<&str>) -> bool {
-    !crate::lfm::wlfm_knobs::knob_word_off(word)
-}
-
 /// A test's [`pool_exec_logs`], process wide (0 the knob, 1 off, 2 on).
 static POOL_EXEC_LOGS_FOR_TEST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -1992,7 +1987,7 @@ pub fn pool_exec_logs() -> bool {
         _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pool_exec_logs_word(std::env::var(POOL_EXEC_LOGS_ENV).ok().as_deref()))
+    *ON.get_or_init(|| math::env_word::switch_or(POOL_EXEC_LOGS_ENV, true))
 }
 
 /// An empty log buffer of `capacity` logs, from the page-locked pool when it

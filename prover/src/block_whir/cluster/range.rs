@@ -1354,7 +1354,7 @@ pub(super) fn airs(
 }
 
 pub(super) fn seed() -> Result<[u8; 16], Error> {
-    if std::env::var("LAMBDA_VM_FIXED_TRACE_HASH").is_ok_and(|value| value.trim() == "1") {
+    if math::env_word::switch_or("LAMBDA_VM_FIXED_TRACE_HASH", false) {
         Ok([0; 16])
     } else {
         wire::random().map_err(|e| Error::Prover(format!("cluster trace seed: {e}")))
@@ -1709,7 +1709,7 @@ pub(super) fn assemble(
 }
 
 pub(in crate::block_whir) fn owner_groups() -> bool {
-    std::env::var("LAMBDA_VM_CLUSTER_OWNER_GROUPS").as_deref() != Ok("0")
+    math::env_word::switch_or("LAMBDA_VM_CLUSTER_OWNER_GROUPS", true)
 }
 
 pub(in crate::block_whir) fn commit_many<'a, H: multilinear::whir_hash::WhirHash>(

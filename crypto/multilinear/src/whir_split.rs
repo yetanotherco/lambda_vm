@@ -12,7 +12,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use math::field::{element::FieldElement, traits::IsField};
 
-/// `LAMBDA_VM_BASE_SPLIT=1` (any non-empty value other than `0`) turns the
+/// `LAMBDA_VM_BASE_SPLIT=1` (a switch, [`math::env_word::switch`]) turns the
 /// lines and the records on.
 ///
 /// The same spelling as `prover::continuation`'s own gate, deliberately: the
@@ -20,10 +20,7 @@ use math::field::{element::FieldElement, traits::IsField};
 /// the knob means.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LAMBDA_VM_BASE_SPLIT") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    })
+    *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_BASE_SPLIT", false))
 }
 
 /// Unix epoch seconds, for aligning a stage with an external GPU sampler.

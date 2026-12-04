@@ -2793,7 +2793,7 @@ fn check_on_card() -> bool {
     if CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get) {
         return true;
     }
-    std::env::var(CHECK_ON_CARD).as_deref() == Ok("1")
+    math::env_word::switch_or(CHECK_ON_CARD, false)
 }
 
 /// The coordinator's check of a range file: the public verifier's derivation
@@ -3337,7 +3337,7 @@ pub(crate) mod pin_process {
     pub(crate) fn deterministic() -> bool {
         FIXED
             .iter()
-            .all(|key| std::env::var(key).as_deref() == Ok("1"))
+            .all(|key| math::env_word::switch_or(key, false))
     }
 
     /// Whether a libtest run reports exactly one test, passed.

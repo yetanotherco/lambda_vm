@@ -29,14 +29,7 @@ pub struct BlockSettings {
 
 /// A count knob: unset is `None`; anything but a count is an error.
 fn count_knob(name: &str) -> Result<Option<usize>, String> {
-    match std::env::var(name) {
-        Err(_) => Ok(None),
-        Ok(v) => v
-            .trim()
-            .parse()
-            .map(Some)
-            .map_err(|_| format!("{name} is a count, got `{v}`")),
-    }
+    math::env_word::number_word(name, math::env_word::read(name).as_deref())
 }
 
 /// `LAMBDA_VM_WHIR_GROUP`'s reading: unset or `indexed` is one chain per run

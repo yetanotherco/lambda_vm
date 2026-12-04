@@ -71,21 +71,20 @@ where
 /// recover the agreement**, because the divergence is not in the nonce fields.
 ///
 /// [`deterministic`] is the escape hatch a byte gate needs: with
-/// `LAMBDA_VM_DETERMINISTIC_GRIND` set, the search returns the SMALLEST valid
+/// `LAMBDA_VM_DETERMINISTIC_GRIND=1`, the search returns the SMALLEST valid
 /// nonce, which is a function of the seed alone, so the whole proof becomes
 /// reproducible. It is off by default and changes nothing about validity — the
 /// verifier accepts any nonce passing [`is_valid_nonce`] — only about which of
 /// them is chosen. Prove time rises: the smallest-first search cannot stop at
 /// the first hit any worker finds.
 ///
-/// Read once, cached, presence-based: a set word turns it on whatever its value, so
-/// `LAMBDA_VM_DETERMINISTIC_GRIND=0` (or `=false`, or empty) turns the
-/// smallest-first search ON. Unset the word to turn it off; a timed run must
-/// not carry it at all.
+/// Read once and cached, a switch ([`math::env_word::switch`]): `1` or `on`
+/// turns it on; unset, empty, `0` or `off` leaves it off; any other word
+/// refuses the run.
 #[cfg(feature = "std")]
 pub fn deterministic() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LAMBDA_VM_DETERMINISTIC_GRIND").is_some())
+    *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_DETERMINISTIC_GRIND", false))
 }
 
 #[cfg(not(feature = "std"))]
@@ -374,9 +373,8 @@ where
     #[cfg(any(test, feature = "diagnostics"))]
     {
         static GPU_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *GPU_DISABLED.get_or_init(|| {
-            std::env::var_os("LAMBDA_VM_NO_GPU_GRIND").is_some_and(|v| !v.is_empty() && v != "0")
-        }) {
+        if *GPU_DISABLED.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_NO_GPU_GRIND", false))
+        {
             return generate_nonce::<D>(seed, grinding_factor);
         }
     }

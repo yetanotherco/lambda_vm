@@ -46,9 +46,7 @@ pub mod bus_rows {
             _ => {}
         }
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            std::env::var("LAMBDA_VM_ZC_BUS_FROM_ROWS").map_or(true, |v| v != "0" && v != "false")
-        })
+        *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_ZC_BUS_FROM_ROWS", true))
     }
 
     /// Forces [`enabled`] for sessions made after it; `None` back to the

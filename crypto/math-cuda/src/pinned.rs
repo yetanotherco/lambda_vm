@@ -62,9 +62,10 @@ const MAX_CHUNKS: usize = 1 << 14;
 /// The pool's size, `LAMBDA_VM_PINNED_POOL_GIB` GiB; 0 is off. Unset, it is
 /// sized from the smaller of physical RAM and the process's cgroup limit.
 pub fn pool_gib() -> usize {
-    *POOL_GIB.get_or_init(|| match std::env::var("LAMBDA_VM_PINNED_POOL_GIB") {
-        Ok(v) => v.trim().parse().unwrap_or(0),
-        Err(_) => default_pool_gib(host_memory_bytes().map(|bytes| (bytes >> 30) as usize)),
+    *POOL_GIB.get_or_init(|| {
+        math::env_word::number("LAMBDA_VM_PINNED_POOL_GIB").unwrap_or_else(|| {
+            default_pool_gib(host_memory_bytes().map(|bytes| (bytes >> 30) as usize))
+        })
     })
 }
 
@@ -132,18 +133,7 @@ static POOL_GIB: OnceLock<usize> = OnceLock::new();
 static POOL_PREFAULT: OnceLock<bool> = OnceLock::new();
 #[cfg(target_os = "linux")]
 fn pool_prefault() -> bool {
-    *POOL_PREFAULT.get_or_init(|| {
-        prefault_word(
-            std::env::var("LAMBDA_VM_PINNED_POOL_PREFAULT")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn prefault_word(word: Option<&str>) -> bool {
-    word.is_none_or(|value| value.trim() != "0")
+    *POOL_PREFAULT.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_PINNED_POOL_PREFAULT", true))
 }
 
 /// Whether the pool is asked for.
@@ -1317,21 +1307,6 @@ mod tests {
         assert!(!binds(1 << 30, false));
         assert!(!binds(MIN_BYTES - 1, true));
         assert!(binds(MIN_BYTES, true));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_prefault_knob_is_on_by_default_and_off_for_zero_alone() {
-        for (word, on) in [
-            (None, true),
-            (Some("0"), false),
-            (Some(" 0 "), false),
-            (Some("1"), true),
-            (Some(""), true),
-            (Some("junk"), true),
-        ] {
-            assert_eq!(prefault_word(word), on, "{word:?}");
-        }
     }
 
     #[cfg(target_os = "linux")]
