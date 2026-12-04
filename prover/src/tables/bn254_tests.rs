@@ -4681,3 +4681,95 @@ fn bn_padding_row_cannot_move_a_ticket() {
         assert_eq!(scene.written(0), words_of_point(&r).to_vec());
     }
 }
+
+// ---- a measurement ----
+
+/// One step table's cut at 2^16, 2^17 and 2^18 rows, and one full call table
+/// (2^16 calls), made as the finish's job makes them, on one thread, with
+/// dense scalars: the calls' ladders and rows, the lookups counted into a
+/// plane, then the trace written at 8 bytes a cell and packed. A box
+/// measurement, not a check: it prints each part's seconds.
+#[test]
+#[ignore = "box measurement: prints seconds, checks nothing"]
+fn bn_measure_one_cut_of_each_table() {
+    use crate::tables::bitwise::BitwisePlane;
+    use std::time::Instant;
+
+    fn count<R>(rows: &[R], ops: impl Fn(&R) -> Vec<BitwiseOperation>) -> (f64, u64) {
+        let t = Instant::now();
+        let mut plane = BitwisePlane::new();
+        let mut n = 0u64;
+        for row in rows {
+            for op in ops(row) {
+                plane.bump_n(op, 1);
+                n += 1;
+            }
+        }
+        std::hint::black_box(&plane);
+        (t.elapsed().as_secs_f64(), n)
+    }
+
+    let mut rng = Rng(0x5eed_cafe);
+    let mut ops: Vec<Bn254Operation> = Vec::new();
+    for log in [16usize, 17, 18] {
+        let rows = 1usize << log;
+        while steps::step_starts(&ops).last().copied().unwrap_or(0) < rows {
+            let i = ops.len() as u64;
+            ops.push(op_at(rng.point(), rng.scalar(), places(i), TS + 16 * i));
+        }
+        let starts = steps::step_starts(&ops);
+        let calls = starts.iter().filter(|&&s| s < rows).count();
+        let t = Instant::now();
+        let made = steps::step_rows_in(&ops, &starts, 0, rows).expect("honest calls");
+        let ladders = t.elapsed().as_secs_f64();
+        let (lookups, n) = count(&made, steps::row_bitwise_ops);
+        let t = Instant::now();
+        drop(std::hint::black_box(steps::generate_step_rows(
+            &made,
+            rows,
+            TraceForm::Wide,
+        )));
+        let wide = t.elapsed().as_secs_f64();
+        let t = Instant::now();
+        drop(std::hint::black_box(steps::generate_step_rows(
+            &made,
+            rows,
+            TraceForm::Narrow,
+        )));
+        let narrow = t.elapsed().as_secs_f64();
+        eprintln!(
+            "BN254 STEP CUT 2^{log}: {calls} calls · ladders and rows {ladders:.3} s · \
+             {n} lookups counted {lookups:.3} s · written {wide:.3} s (8 bytes a cell, \
+             {:.0} MiB) · packed {narrow:.3} s",
+            (rows * steps::cols::NUM_COLUMNS * 8) as f64 / (1u64 << 20) as f64
+        );
+    }
+    let calls = 1usize << 16;
+    while ops.len() < calls {
+        let i = ops.len() as u64;
+        ops.push(op_at(rng.point(), rng.scalar(), places(i), TS + 16 * i));
+    }
+    let t = Instant::now();
+    let made = try_call_rows(&ops[..calls]).expect("honest calls");
+    let witnesses = t.elapsed().as_secs_f64();
+    let (lookups, n) = count(&made, row_bitwise_ops);
+    let t = Instant::now();
+    drop(std::hint::black_box(generate_call_rows(
+        &made,
+        calls,
+        TraceForm::Wide,
+    )));
+    let wide = t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    drop(std::hint::black_box(generate_call_rows(
+        &made,
+        calls,
+        TraceForm::Narrow,
+    )));
+    let narrow = t.elapsed().as_secs_f64();
+    eprintln!(
+        "BN254 CALL TABLE 2^16: rows {witnesses:.3} s · {n} lookups counted {lookups:.3} s · \
+         written {wide:.3} s (8 bytes a cell, {:.0} MiB) · packed {narrow:.3} s",
+        (calls * cols::NUM_COLUMNS * 8) as f64 / (1u64 << 20) as f64
+    );
+}
