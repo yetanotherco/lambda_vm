@@ -231,24 +231,59 @@ pub fn field_op(
 
 /// Compute the witness in ordinary integer form. An extension divisor has
 /// inverse (a-bu)/(a²+b²), since -1 is a nonsquare in both base fields.
+#[cfg(target_pointer_width = "64")]
 fn inverse(field: Field, y: &Value) -> Result<Value, FieldRefusal> {
-    use num_bigint::BigUint;
+    use k256::elliptic_curve::bigint::{
+        Uint,
+        modular::runtime_mod::{DynResidue, DynResidueParams},
+    };
 
-    #[cfg(target_pointer_width = "64")]
-    if field == Field::Fp254 {
-        use k256::elliptic_curve::bigint::U256;
+    const BN: Uint<4> = Uint::from_words([P254[0], P254[1], P254[2], P254[3]]);
+    const BLS: Uint<6> = Uint::from_words(P);
+    const BN_PARAMS: DynResidueParams<4> = DynResidueParams::new(&BN);
+    const BLS_PARAMS: DynResidueParams<6> = DynResidueParams::new(&BLS);
 
-        // The ABI supplies four words, including unreduced values. field_op
-        // uses the original Y to compute the quotient after inversion.
-        let low = |v: &U384| U256::from_words([v[0], v[1], v[2], v[3]]);
-        let (inverse, exists) = low(&y[0]).inv_odd_mod(&low(&P254));
+    fn base<const N: usize>(a: Uint<N>, p: &Uint<N>) -> Result<Value, FieldRefusal> {
+        let (inv, exists) = a.inv_odd_mod(p);
         if !bool::from(exists) {
             return Err(FieldRefusal::InverseOfZero);
         }
         let mut d = [[0; 6]; 2];
-        d[0][..4].copy_from_slice(inverse.as_words());
-        return Ok(d);
+        d[0][..N].copy_from_slice(inv.as_words());
+        Ok(d)
     }
+
+    fn extension<const N: usize>(
+        a: Uint<N>,
+        b: Uint<N>,
+        params: DynResidueParams<N>,
+    ) -> Result<Value, FieldRefusal> {
+        // Each input is below R = 2^(64N), including unreduced ABI inputs.
+        // Multiplication by R² mod p is then below R*p on entry to REDC.
+        let a = DynResidue::new(&a, params);
+        let b = DynResidue::new(&b, params);
+        let (inv, exists) = (a.square() + b.square()).invert();
+        if !bool::from(exists) {
+            return Err(FieldRefusal::InverseOfZero);
+        }
+        let mut d = [[0; 6]; 2];
+        d[0][..N].copy_from_slice((a * inv).retrieve().as_words());
+        d[1][..N].copy_from_slice((b.neg() * inv).retrieve().as_words());
+        Ok(d)
+    }
+
+    let low = |v: &U384| Uint::from_words([v[0], v[1], v[2], v[3]]);
+    match field {
+        Field::Fp254 => base(low(&y[0]), &BN),
+        Field::Fp => base(Uint::from_words(y[0]), &BLS),
+        Field::Fp2Bn254 => extension(low(&y[0]), low(&y[1]), BN_PARAMS),
+        Field::Fp2 => extension(Uint::from_words(y[0]), Uint::from_words(y[1]), BLS_PARAMS),
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn inverse(field: Field, y: &Value) -> Result<Value, FieldRefusal> {
+    use num_bigint::BigUint;
 
     let integer = |v: &U384| {
         let bytes: Vec<_> = v[..field.words()]
@@ -628,6 +663,89 @@ mod tests {
                 biased_numerator(field, op, x, y, c),
                 "{field:?} {op:?} component {c}"
             );
+        }
+    }
+
+    /// Independent integer oracle for the residue and signed quotient of
+    /// multiplication and inversion. Include both sides of every multiple of
+    /// p in the ABI range, in each component, as well as full-width random words.
+    #[test]
+    fn all_field_inverses_and_products_match_the_integer_identities() {
+        use num_bigint::{BigInt, BigUint};
+
+        fn integer(words: &[u64]) -> BigUint {
+            BigUint::from_bytes_le(
+                &words
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        }
+        fn words(n: &BigUint) -> U384 {
+            let mut out = [0; 6];
+            for (word, digit) in out.iter_mut().zip(n.iter_u64_digits()) {
+                *word = digit;
+            }
+            out
+        }
+
+        let mut rng = Rng(0x1fac_ed42_fa27_aeb1);
+        for field in Field::ALL {
+            let width = field.words();
+            let modulus = integer(field.modulus());
+            let limit = BigUint::from(1u8) << (64 * width);
+            let mut edges = vec![0u8.into(), 1u8.into(), &limit - 1u8];
+            let mut multiple = modulus.clone();
+            while multiple < limit {
+                edges.extend([&multiple - 1u8, multiple.clone(), &multiple + 1u8]);
+                multiple += &modulus;
+            }
+            let mut cases: Vec<Value> = edges
+                .iter()
+                .flat_map(|a| edges.iter().map(move |b| [words(a), words(b)]))
+                .collect();
+            cases.extend(
+                (0..256).map(|_| std::array::from_fn(|_| std::array::from_fn(|_| rng.next()))),
+            );
+            let offset = BigInt::from(QUOTIENT_TOP_OFFSET) << (64 * width);
+            for (j, y) in cases.iter().enumerate() {
+                let x = &cases[(j * 53 + 17) % cases.len()];
+                let is_zero = y[..field.components()]
+                    .iter()
+                    .all(|v| integer(&v[..width]) % &modulus == BigUint::from(0u8));
+                for op in [FieldOp::Inv, FieldOp::Mul] {
+                    let result = field_op(field, op, x, y);
+                    if op == FieldOp::Inv && is_zero {
+                        assert_eq!(result, Err(FieldRefusal::InverseOfZero), "{field:?} {j}");
+                        continue;
+                    }
+                    let answer = result.unwrap();
+                    let left = if op == FieldOp::Inv { &answer.d } else { x };
+                    let component = |v: U384| BigInt::from(integer(&v[..width]));
+                    let [a, b] = left.map(component);
+                    let [c, d] = y.map(component);
+                    let product = if field.components() == 1 {
+                        [&a * &c, 0u8.into()]
+                    } else {
+                        [&a * &c - &b * &d, &a * &d + &b * &c]
+                    };
+                    for (i, n) in product.iter().enumerate().take(field.components()) {
+                        let residue = integer(&answer.d[i]);
+                        assert!(residue < modulus);
+                        let q = BigInt::from(integer(&answer.q[i])) - &offset;
+                        let remainder = if op == FieldOp::Inv {
+                            BigInt::from(u8::from(i == 0))
+                        } else {
+                            BigInt::from(residue)
+                        };
+                        assert_eq!(
+                            q * BigInt::from(modulus.clone()) + remainder,
+                            *n,
+                            "{field:?} {op:?} case {j} component {i}"
+                        );
+                    }
+                }
+            }
         }
     }
 
