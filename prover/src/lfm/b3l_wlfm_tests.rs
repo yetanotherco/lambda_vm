@@ -988,7 +988,7 @@ fn an_observed_prove_hands_out_the_next_levels_arena_group_by_group() {
 /// without the stream: the level-shaped probe proved under both families, its
 /// W-leg executed over the arena's pieces as the observed prove hands them out
 /// (`levels::stream_level_over_pieces` on a thread of its own, as the levels
-/// driver runs it under `LAMBDA_VM_LEVELS_STREAM_NEXT`), and over the arena
+/// driver runs it), and over the arena
 /// written from the finished proof: one proof, byte for byte. A piece of the
 /// wrong length, or pieces that stop short, refuse.
 fn assert_the_streamed_next_level() {

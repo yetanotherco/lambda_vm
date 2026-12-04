@@ -439,9 +439,9 @@ fn the_blake3_driver_with_retired_stacks_proves_the_held_levels_bytes() {
 }
 
 /// ★ Level 1's program compiled in parallel and validated beside its
-/// execution (`LAMBDA_VM_LEVELS_PROGRAM_FAST`) is the same program and the
-/// same proofs: a small BLAKE3 block driven with
-/// the knob on proves each level's bytes as [`prove_levels`] does over the
+/// execution is the same program and the
+/// same proofs: a small BLAKE3 block driven
+/// as always proves each level's bytes as [`prove_levels`] does over the
 /// same base, and the driver reports the validator's verdict. Needs
 /// `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed identity check.
 #[test]
@@ -548,8 +548,8 @@ fn the_blake3_driver_on_each_program_pool_proves_the_same_bytes() {
 }
 
 /// ★ Level 1 filled on its own thread beside the stacks' commit
-/// (`LAMBDA_VM_LEVELS_FILL_BESIDE`) is the same fill and the same proofs: a
-/// small BLAKE3 block driven with the knob on proves each level's bytes as
+/// is the same fill and the same proofs: a
+/// small BLAKE3 block driven as always proves each level's bytes as
 /// [`prove_levels`] does over the same base, and the driver reports the fill
 /// as done beside. Needs `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed identity
 /// check.
@@ -598,7 +598,7 @@ fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
 }
 
 /// The BLAKE3 driver with level 2 executed beside level 1's prove
-/// (`LAMBDA_VM_LEVELS_STREAM_NEXT`, its arena landing piece by piece as level 1
+/// (its arena landing piece by piece as level 1
 /// opens its groups) proves the same level bytes as [`prove_levels`] does over
 /// the same base, and the driver reports every piece landed. Needs
 /// `LAMBDA_VM_DETERMINISTIC_GRIND=1`; an untimed identity check.
@@ -3034,8 +3034,8 @@ fn rta_one_run(
             .join(" ")
     );
     // Level 1's prove starts once its stacks are committed and its traces
-    // filled: after one another, or, filled beside the commit
-    // (`LAMBDA_VM_LEVELS_FILL_BESIDE`), at the later of the two.
+    // filled: after one another, or, filled beside the commit, at the later
+    // of the two.
     let l1_prove_from = match t.fill_beside {
         Some((_, done)) => t.built.max(done),
         None => t.built + t.levels.first().map_or(0.0, |l| l.fill),
@@ -3059,7 +3059,7 @@ fn rta_one_run(
             super::levels::untrimmed_readings()
         );
     }
-    // Level 2 streamed beside level 1's prove (`LAMBDA_VM_LEVELS_STREAM_NEXT`):
+    // Level 2 streamed beside level 1's prove:
     // its pieces' landing against level 1's proved time, and level 1's own
     // prove seconds (the stream must not slow it).
     let l1 = t.levels.first().copied().unwrap_or_default();
