@@ -14,7 +14,7 @@ from it, so Clean's ordered-channel soundness applies: in any witness whose cons
 and whose channels balance, every EQ row with `μ = 1` and range-checked operands computes the
 equality bit.
 
-BITWISE is idealized by `pushStatic`: one provider row whose columns are the multiplicities of
+BITWISE is idealized by `countedPushStatic`: one provider row whose columns are the multiplicities of
 every table entry. Nothing pulls from ALU yet (the CPU is not modelled), so balance on the ALU
 channel forces `μ = 0` on every EQ row and `eq_rows_correct` is trivially true. That the chain
 composes is shown by `eqLookup` type-checking as a `SoundEnsemble`, not by the theorem; the
