@@ -1,7 +1,7 @@
-//! Every environment word the workspace reads under the `LAMBDA_VM_` and
-//! `LFM_` prefixes, each with one line saying what it does.
+//! Every environment word the workspace reads under the `BLOCK_WHIR_`,
+//! `LAMBDA_VM_` and `LFM_` prefixes, each with one line saying what it does.
 //!
-//! A `LAMBDA_VM_*` or `LFM_*` word set in the environment that is not in
+//! A word under those prefixes set in the environment that is not in
 //! [`WORDS`] refuses the block prove and the CLI's block commands
 //! ([`check_environment`]), naming the closest registered word: a typo, or a
 //! word a change removed, fails at once instead of running the default under
@@ -14,11 +14,31 @@
 //! fails until it is.
 
 /// The prefixes the registry covers.
-pub const PREFIXES: [&str; 2] = ["LAMBDA_VM_", "LFM_"];
+pub const PREFIXES: [&str; 3] = ["BLOCK_WHIR_", "LAMBDA_VM_", "LFM_"];
 
 /// The registered words, sorted, each with its one-line description.
 #[rustfmt::skip]
 pub const WORDS: &[(&str, &str)] = &[
+    ("BLOCK_WHIR_ARGUE", "the block's argue: `per-table` or `batched`"),
+    ("BLOCK_WHIR_ARGUE_CAP", "number: the batched argue's cap"),
+    ("BLOCK_WHIR_ARGUE_PACK", "the batched argue's pack: `off` or a count in 0..=40"),
+    ("BLOCK_WHIR_COPY_LOG2", "number: COPY's chunk rows (log2)"),
+    ("BLOCK_WHIR_ECDAS", "ECDAS's form: `halves` or `bytes`"),
+    ("BLOCK_WHIR_ECSM_LOG2", "number: ECSM's chunk rows (log2)"),
+    ("BLOCK_WHIR_ELF", "test only: the guest ELF a block test proves"),
+    ("BLOCK_WHIR_INPUT", "test only: the private input a block test proves"),
+    ("BLOCK_WHIR_KECCAK_LOG2", "number: KECCAK's chunk rows (log2)"),
+    ("BLOCK_WHIR_KECCAK_RND", "KECCAK_RND's form: `full` or `lean`"),
+    ("BLOCK_WHIR_LAYOUT_AHEAD", "the layout's look-ahead"),
+    ("BLOCK_WHIR_LAYOUT_WORKERS", "number: the layout's workers"),
+    ("BLOCK_WHIR_MEMORY", "the memory format: `split`, `fused` or `words`"),
+    ("BLOCK_WHIR_MEMW_A", "MEMW_A's order: `limbs` or `lt`"),
+    ("BLOCK_WHIR_NARROW", "where the narrowing runs: `wide`, `card` or `host`"),
+    ("BLOCK_WHIR_PAGE_RUN", "number: the page run (log2)"),
+    ("BLOCK_WHIR_PREPARED", "test only: the prepared openings on (default) or `0` off, for a pricing arm"),
+    ("BLOCK_WHIR_REGISTERS", "the register format: `tokens32` or `in-row`"),
+    ("BLOCK_WHIR_REST_BUILD", "number: the rest's build budget in MiB"),
+    ("BLOCK_WHIR_REST_LAYOUT", "the rest's layout"),
     ("LAMBDA_VM_ALLOC_PURGE", "jemalloc purge points: `auto` (default), `off`, or a comma list of points that always purge"),
     ("LAMBDA_VM_ALLOC_PURGE_ROOM", "`auto` (default) lets a no-disk block with room skip `auto`'s purges; `off` purges whenever memory is short"),
     ("LAMBDA_VM_ALLOC_WATERMARK", "the allocator's watermark purge: `auto` (default) fires past the memory target's share, `off` never"),
@@ -369,8 +389,8 @@ impl Value {
 /// sorted, with what each takes. Their values are checked before any work
 /// starts ([`check_vars`]), so the readers' own refusal, which can come
 /// mid-proof, is a guard that never fires. A few have no registered prefix
-/// (`TABLE_PARALLELISM`, `BLOCK_WHIR_*`, test words); the other words name a
-/// form and keep their own parsers.
+/// (`TABLE_PARALLELISM`, test words); the other words name a form and keep
+/// their own parsers.
 pub const VALUES: &[(&str, Value)] = &[
     ("BLOCK_WHIR_ARGUE_CAP", Value::Count),
     ("BLOCK_WHIR_LAYOUT_WORKERS", Value::Count),

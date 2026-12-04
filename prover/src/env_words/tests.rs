@@ -25,7 +25,7 @@ const NOT_WORDS: &[&str] = &[
 ];
 
 /// Unregistered words a test names on purpose, to show they refuse.
-const REFUSED_EXAMPLES: &[&str] = &["LAMBDA_VM_BLOCK_SPILL_TARGET_GIB"];
+const REFUSED_EXAMPLES: &[&str] = &["LAMBDA_VM_BLOCK_SPILL_TARGET_GIB", "BLOCK_WHIR_BASE"];
 
 #[test]
 fn the_registry_is_sorted_unique_and_documented() {
@@ -52,6 +52,10 @@ fn the_registry_is_sorted_unique_and_documented() {
 fn an_unregistered_word_refuses_naming_the_closest() {
     assert!(check_names(["LAMBDA_VM_DETERMINISTIC_GRIND", "LFM_EXEC_PARALLEL"]).is_ok());
     assert!(check_names(["PATH", "BLOCK_WHIR_ARGUE", "TABLE_PARALLELISM"]).is_ok());
+    assert!(
+        check_names([concat!("BLOCK_WHIR", "_ARGUES")]).is_err(),
+        "a BLOCK_WHIR_ typo"
+    );
     let typo = concat!("LAMBDA_VM_DETERMINISTIC", "_GRIN");
     let why = check_names(["PATH", typo]).unwrap_err();
     assert!(
