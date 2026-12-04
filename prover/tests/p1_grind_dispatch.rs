@@ -44,8 +44,7 @@ fn the_p1_grind_dispatch_reaches_its_own_kernel() {
     assert_eq!(
         crypto::grinding::gpu_grind_calls_p1(),
         p1 + 1,
-        "the P1 arm must have run on the device (LAMBDA_VM_NO_GPU_GRIND makes this fail, which \
-         is the point)"
+        "the P1 arm must have run on the device"
     );
     assert_eq!(crypto::grinding::gpu_grind_calls_rpx(), rpx, "no RPX grind");
     assert_eq!(

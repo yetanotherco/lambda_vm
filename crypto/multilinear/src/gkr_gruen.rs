@@ -64,15 +64,7 @@ pub fn argue_gkr_gruen() -> bool {
 /// and a difference fails the prove. The bound factors are compared too.
 pub fn argue_gkr_gruen_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let default = || {
-        *ON.get_or_init(|| {
-            on_from(
-                std::env::var("LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK")
-                    .ok()
-                    .as_deref(),
-            )
-        })
-    };
+    let default = || *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK"));
     test_setting!(forced(&XCHECK_FORCED, default), default())
 }
 
@@ -113,10 +105,6 @@ fn tail_from(value: Option<&str>) -> usize {
             GRUEN_TAIL_DEFAULT
         }
     }
-}
-
-fn on_from(value: Option<&str>) -> bool {
-    value.is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 #[cfg(any(test, feature = "test-faults"))]
@@ -800,10 +788,6 @@ mod tests {
 
     #[test]
     fn the_knobs_read_their_variables() {
-        assert!(!on_from(None));
-        assert!(!on_from(Some("0")));
-        assert!(!on_from(Some("")));
-        assert!(on_from(Some("1")));
         assert_eq!(tail_from(None), GRUEN_TAIL_DEFAULT);
         assert_eq!(tail_from(Some("32")), 32);
         assert_eq!(tail_from(Some("512")), 512);

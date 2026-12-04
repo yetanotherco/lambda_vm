@@ -374,10 +374,6 @@ where
 
 // ── knobs, counters, faults ──────────────────────────────────────────────────
 
-fn env_is(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|v| v == "1" || v == "true")
-}
-
 /// Walk degree-three constraint grids as separate quadratic and cubic parts.
 /// On by default. A trimmed `LAMBDA_VM_ZC_GRID_SPLIT=0` disables the split.
 /// Corner checks and grids that retain the corners use the whole program.
@@ -434,7 +430,7 @@ pub fn force_argue_fused(on: Option<bool>) {
 /// (`LAMBDA_VM_ARGUE_FUSED_XCHECK=1`; default off). Read once.
 pub fn argue_fused_xcheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let default = || *ON.get_or_init(|| env_is("LAMBDA_VM_ARGUE_FUSED_XCHECK"));
+    let default = || *ON.get_or_init(|| crate::fault_word("LAMBDA_VM_ARGUE_FUSED_XCHECK"));
     test_setting!(forced(&FUSED_XCHECK_FORCED, default), default())
 }
 

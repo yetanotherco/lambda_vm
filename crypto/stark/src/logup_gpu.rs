@@ -363,9 +363,8 @@ where
     if trace_len < GPU_LOGUP_MIN_ROWS || main_cols.is_empty() || interactions.is_empty() {
         return None;
     }
-    // Escape hatch for A/B measurement: force the CPU aux build. Presence-based:
-    // any value turns it on, `0` included.
-    if std::env::var_os("LAMBDA_VM_NO_GPU_LOGUP").is_some() {
+    // Test and diagnosis builds only: force the CPU aux build.
+    if multilinear::fault_word("LAMBDA_VM_NO_GPU_LOGUP") {
         return None;
     }
 
@@ -436,7 +435,7 @@ where
     if trace_len < GPU_LOGUP_MIN_ROWS || num_cols == 0 || interactions.is_empty() {
         return None;
     }
-    if std::env::var_os("LAMBDA_VM_NO_GPU_LOGUP").is_some() {
+    if multilinear::fault_word("LAMBDA_VM_NO_GPU_LOGUP") {
         return None;
     }
     let desc = build_fingerprint_descriptor(interactions);

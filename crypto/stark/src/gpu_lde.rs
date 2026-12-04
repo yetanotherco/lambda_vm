@@ -491,7 +491,7 @@ pub(crate) fn gpu_force_downgrade() -> bool {
 /// and stage) on any mismatch. Localizes silent device-side corruption.
 pub(crate) fn gpu_xcheck() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
-    *CACHED.get_or_init(|| std::env::var("LAMBDA_VM_GPU_XCHECK").is_ok_and(|v| v != "0"))
+    *CACHED.get_or_init(|| multilinear::fault_word("LAMBDA_VM_GPU_XCHECK"))
 }
 
 /// Serialize the SUBMISSION of the device R2 window (constraint eval +
@@ -660,47 +660,19 @@ pub fn gpu_device_only_calls() -> u64 {
     GPU_DEVICE_ONLY_CALLS.load(Ordering::Relaxed)
 }
 
-/// Runtime override to force the GPU composition path off (→ CPU accumulation).
-/// An escape hatch, and the A/B toggle for benchmarking the path against the CPU
-/// baseline in one process (no rebuild). Default off (path enabled).
-static GPU_COMPOSITION_DISABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub fn set_gpu_composition_disabled(v: bool) {
-    GPU_COMPOSITION_DISABLED.store(v, Ordering::Relaxed);
-}
+/// `LAMBDA_VM_DISABLE_GPU_COMPOSITION` (a `test-faults` build only): the GPU
+/// composition path is declined and the CPU accumulates. Read once.
 pub(crate) fn gpu_composition_disabled() -> bool {
-    if GPU_COMPOSITION_DISABLED.load(Ordering::Relaxed) {
-        return true;
-    }
-    // Env fallback (cached), so an unmodified prove binary can A/B the path:
-    // `LAMBDA_VM_DISABLE_GPU_COMPOSITION=1`.
-    static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
-    *ENV_DISABLED.get_or_init(|| {
-        std::env::var("LAMBDA_VM_DISABLE_GPU_COMPOSITION")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    })
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| multilinear::fault_word("LAMBDA_VM_DISABLE_GPU_COMPOSITION"))
 }
 
-/// Runtime override to force the Stage-3 device-only path off (keeps the round-1
-/// host D2H). Independent of the composition toggle, so the residency win can be
-/// A/B-benched with the GPU composition path left on. Default off (path enabled).
-static DEVICE_ONLY_DISABLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-pub fn set_device_only_disabled(v: bool) {
-    DEVICE_ONLY_DISABLED.store(v, Ordering::Relaxed);
-}
+/// `LAMBDA_VM_DISABLE_DEVICE_ONLY` (a `test-faults` build only): the Stage-3
+/// device-only path is declined and the round-1 LDE comes back to the host.
+/// Read once.
 pub(crate) fn device_only_disabled() -> bool {
-    if DEVICE_ONLY_DISABLED.load(Ordering::Relaxed) {
-        return true;
-    }
-    // Env fallback (cached): `LAMBDA_VM_DISABLE_DEVICE_ONLY=1`.
-    static ENV_DISABLED: OnceLock<bool> = OnceLock::new();
-    *ENV_DISABLED.get_or_init(|| {
-        std::env::var("LAMBDA_VM_DISABLE_DEVICE_ONLY")
-            .map(|v| v == "1")
-            .unwrap_or(false)
-    })
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| multilinear::fault_word("LAMBDA_VM_DISABLE_DEVICE_ONLY"))
 }
 
 /// Stage-3 device-only gate: `true` when a table's round-1 LDE can be left

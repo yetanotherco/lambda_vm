@@ -151,13 +151,10 @@ fn the_device_reproduces_the_oracle_grind_vectors() {
     }
 }
 
-/// ✓ The kill switch still works, and its effect is visible in the counter —
-/// so a zero counter in a real run can be read as "no device grind" rather than
-/// ambiguously.
-///
-/// `LAMBDA_VM_NO_GPU_GRIND` is read once into a `OnceLock`, so this cannot be
-/// toggled mid-process; it is asserted structurally instead, by requiring the
-/// counter and the search to agree about whether a device was used.
+/// ✓ The counter reports every device grind, so a zero counter in a real run
+/// can be read as "no device grind" rather than ambiguously. Asserted by
+/// requiring the counter and the search to agree about whether a device was
+/// used.
 #[test]
 fn a_device_grind_is_exactly_what_the_counter_reports() {
     let _serial = serial();

@@ -100,22 +100,20 @@ Environment variables the tooling understands:
 | `LAMBDA_VM_NVTX_LIB=<path>` | where to dlopen `libnvToolsExt.so.1` from |
 | `LAMBDA_VM_NVCC_LINEINFO=1` | build cubins with SASS→source mapping for ncu |
 
-Useful prover knobs for A/B experiments (pre-existing, see plan §11):
-`LAMBDA_VM_DISABLE_GPU_COMPOSITION`, `LAMBDA_VM_NO_GPU_LOGUP`,
-`LAMBDA_VM_DISABLE_DEVICE_ONLY`, `LAMBDA_VM_GPU_LDE_THRESHOLD`,
-`LAMBDA_VM_GPU_BARY_THRESHOLD`, `LAMBDA_VM_VRAM_BUDGET_MB`,
-`TABLE_PARALLELISM`.
+Useful prover knobs for A/B experiments: `LAMBDA_VM_GPU_LDE_THRESHOLD`,
+`LAMBDA_VM_GPU_BARY_THRESHOLD`, `LAMBDA_VM_VRAM_BUDGET_MB`, `TABLE_PARALLELISM`.
 
-| var | effect |
-|---|---|
-| `LAMBDA_VM_NO_GPU_GRIND=1` | force the round-4 proof-of-work nonce search onto the CPU (presence-based, like `LAMBDA_VM_NO_GPU_LOGUP`). The production escape hatch if the device search ever misbehaves; also the way to A/B the grind on its own. Below grinding factor 12 the GPU path declines regardless, so wrap and recursion proves (factor 1) never use it |
+The forced host paths and cross-checks (`LAMBDA_VM_NO_GPU_*`,
+`LAMBDA_VM_DISABLE_GPU_COMPOSITION`, `LAMBDA_VM_DISABLE_DEVICE_ONLY`,
+`LAMBDA_VM_TOP_PATHS_HOST`, `LAMBDA_VM_*_XCHECK`) are read only by a build with
+the `test-faults` feature; a release build ignores them.
 
 Residency and diagnostic knobs:
 
 | var | effect |
 |---|---|
-| `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>` | minimum LDE size for the device-only envelope (default 2^19), independent of `LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without giving up GPU commits — a finer instrument than `LAMBDA_VM_DISABLE_DEVICE_ONLY=1` |
-| `LAMBDA_VM_GPU_XCHECK=1` | after each table, re-run the verifier's composition consistency check in-process; on a mismatch, recompute each device stage on host, report which one diverged, and abort. For localizing silent device-side corruption |
+| `LAMBDA_VM_GPU_DEVICE_ONLY_THRESHOLD=<lde_size>` | minimum LDE size for the device-only envelope (default 2^19), independent of `LAMBDA_VM_GPU_LDE_THRESHOLD`. Raise it to shed device-only tables without giving up GPU commits |
+| `LAMBDA_VM_GPU_XCHECK=1` (`test-faults` build) | after each table, re-run the verifier's composition consistency check in-process; on a mismatch, recompute each device stage on host, report which one diverged, and abort. For localizing silent device-side corruption |
 
 ## Proof profiles
 

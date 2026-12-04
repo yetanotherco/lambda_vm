@@ -553,8 +553,7 @@ fn the_rpx_dispatch_reaches_the_device_and_blake3_does_not() {
     assert_eq!(
         stark::gpu_lde::gpu_grind_calls_rpx(),
         before + 1,
-        "the RPX arm must have run on the device (set LAMBDA_VM_NO_GPU_GRIND and this fails, \
-         which is the point)"
+        "the RPX arm must have run on the device"
     );
 
     // CONTROL: a configuration whose digest declares no kernel must not pay a

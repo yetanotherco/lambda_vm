@@ -846,7 +846,7 @@ impl BlockOptions {
             && !multilinear::gpu::two_card_split_on()
             && !multilinear::gpu::two_card_levels_on()
             && !multilinear::gpu::two_card_openings()
-            && std::env::var_os("LAMBDA_VM_NO_GPU_WHIR_COMMIT").is_none()
+            && !multilinear::fault_word("LAMBDA_VM_NO_GPU_WHIR_COMMIT")
             && multilinear::gpu::card_memory(0).is_some()
     }
 
