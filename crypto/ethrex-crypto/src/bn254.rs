@@ -120,11 +120,38 @@ fn mul_glv(p: Affine<Fp>, scalar: &[u8]) -> Affine<Fp> {
     acc
 }
 
+/// `[K]P` by the bn254 multiplication call (`ECALL −17`) for a 32-byte
+/// scalar. `p` passed `g1`: on the curve, its coordinates reduced. The call
+/// takes a finite point and a scalar not `≡ 0 (mod r)`, so infinity and the
+/// six multiples of `r` below `2^256` are answered here, with infinity; every
+/// other input is one call on aligned copies.
+#[cfg(all(feature = "bn254-mul-call", target_arch = "riscv64"))]
+fn mul_call(p: Affine<Fp>, scalar: &[u8]) -> Affine<Fp> {
+    use lambda_vm_syscalls::bn254::{g1_mul, is_zero_residue};
+    let mut k = [0u64; 4];
+    for (word, chunk) in k.iter_mut().zip(scalar[..32].rchunks_exact(8)) {
+        *word = u64::from_be_bytes(chunk.try_into().unwrap());
+    }
+    if p.infinity() || is_zero_residue(&k) {
+        return Affine::IDENTITY;
+    }
+    let (x, y) = (p.x.0, p.y.0);
+    let r = g1_mul(&[x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]], &k);
+    Affine {
+        x: Fp([r[0], r[1], r[2], r[3]]),
+        y: Fp([r[4], r[5], r[6], r[7]]),
+    }
+}
+
 pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
     if scalar.len() < 32 {
         return Err(CryptoError::InvalidInput("invalid input length"));
     }
     let p = g1(p, "invalid input length", "G1 point not on curve")?;
+    #[cfg(all(feature = "bn254-mul-call", target_arch = "riscv64"))]
+    if scalar.len() == 32 {
+        return Ok(encode(&mul_call(p, scalar)));
+    }
     // A joint multiplication takes about 200 point operations. Shorter
     // scalars can already fit that budget with the four-bit window. Direct
     // provider calls with more than 32 bytes keep the full integer path.
