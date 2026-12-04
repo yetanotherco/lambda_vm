@@ -627,9 +627,10 @@ fn count_bitwise(
         }
     }
     // The bn254 multiplications' rows' lookups: a call's row and its steps'
-    // (each call's ladder made again here), a collector a block of calls.
+    // (each call's ladder made again here), a collector a block of calls;
+    // none when their tables count them as they build them (`from_tables`).
     starts.push((bn254::NAME, collectors.len()));
-    for slice in bn254.chunks(16) {
+    for slice in bn254.chunks(16).filter(|_| !from_tables) {
         collectors.push(Box::new(move |h| {
             for op in slice {
                 let (row, steps) =
@@ -4080,7 +4081,9 @@ impl<'a> FinishPlan<'a> {
             arith256_wide::try_generate_arith256_wide_trace_as,
         )?);
         // The bn254 multiplications' steps, each job one cut of the steps
-        // (its calls' ladders made in it), then their calls.
+        // (the witness of each call it holds made in it: its ladder, its rows),
+        // then their calls; with the tables counting BITWISE's lookups, each
+        // job counts its rows' as it makes them.
         let ops = &shared.bn254;
         let starts = Arc::new(bn254_steps::step_starts(ops));
         units.extend(chunked_units(
@@ -4092,16 +4095,21 @@ impl<'a> FinishPlan<'a> {
             true,
             |start, end| {
                 let (ops, starts) = (Arc::clone(ops), Arc::clone(&starts));
+                let from_tables = from_tables.clone();
                 Box::new(move || {
-                    bn254_steps::try_generate_steps_trace_as(
-                        &ops,
-                        &starts,
-                        (start, end),
-                        rows_of(end - start),
-                        form,
-                    )
-                    .map(|table| packed_if(pack, table))
-                    .map_err(Error::Prover)
+                    let rows = bn254_steps::step_rows_in(&ops, &starts, start, end)
+                        .map_err(Error::Prover)?;
+                    if let Some(tables) = &from_tables {
+                        let mut plane = bitwise::BitwisePlane::new();
+                        for row in &rows {
+                            for op in bn254_steps::row_bitwise_ops(row) {
+                                plane.bump_n(op, 1);
+                            }
+                        }
+                        tables.add(&plane)?;
+                    }
+                    let table = bn254_steps::generate_step_rows(&rows, rows_of(end - start), form);
+                    Ok(packed_if(pack, table))
                 })
             },
         )?);
@@ -4114,10 +4122,20 @@ impl<'a> FinishPlan<'a> {
             true,
             |start, end| {
                 let ops = Arc::clone(ops);
+                let from_tables = from_tables.clone();
                 Box::new(move || {
-                    bn254::try_generate_bn254_trace_as(&ops[start..end], rows_of(end - start), form)
-                        .map(|table| packed_if(pack, table))
-                        .map_err(Error::Prover)
+                    let rows = bn254::try_call_rows(&ops[start..end]).map_err(Error::Prover)?;
+                    if let Some(tables) = &from_tables {
+                        let mut plane = bitwise::BitwisePlane::new();
+                        for row in &rows {
+                            for op in bn254::row_bitwise_ops(row) {
+                                plane.bump_n(op, 1);
+                            }
+                        }
+                        tables.add(&plane)?;
+                    }
+                    let table = bn254::generate_call_rows(&rows, rows_of(end - start), form);
+                    Ok(packed_if(pack, table))
                 })
             },
         )?);
@@ -4162,7 +4180,13 @@ impl<'a> FinishPlan<'a> {
             &header.call_counts,
         )?;
         if let Some(tables) = &from_tables {
-            let adding = [family("LT"), family("BRANCH"), family("BYTEWISE")];
+            let adding = [
+                family("LT"),
+                family("BRANCH"),
+                family("BYTEWISE"),
+                family(bn254_steps::NAME),
+                family(bn254::NAME),
+            ];
             let built = units
                 .iter()
                 .filter(

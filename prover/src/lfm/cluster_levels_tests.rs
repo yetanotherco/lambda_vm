@@ -1999,6 +1999,46 @@ fn two_ecrec_tables_from_two_ranges_verify() {
 const SPLIT: crate::tables::fused_memory::MemoryFormat =
     crate::tables::fused_memory::MemoryFormat::Split;
 
+/// ★ A bn254 run cut into two ranges, each holding calls
+/// (`bn_chain_crosses_shard_and_cluster`, its cluster half): test_bn254_mul
+/// in windows of 4 cycles cut after 5 windows (its first two calls, one with
+/// steps, in the first range; the other five in the second) states a call
+/// table and a step table a range, each range's chains in its own tables,
+/// and its base verifies: the chain's, the tickets', the calls' and the
+/// words' buses balance over the whole block, across the cut.
+#[test]
+fn bn254_calls_in_two_ranges_verify() {
+    use crate::call_tables::CallTable;
+    let elf = crate::test_utils::asm_elf_bytes("test_bn254_mul");
+    let format = range_block_format().unwrap();
+    let opts = crate::lfm::proof::block_base_options_under(&format.zf);
+    let labels = LABEL_FAULT.with(|f| f.replace(Some(LabelFault::ByPlace)));
+    let proved = prove_range_reference(
+        &elf,
+        &[],
+        &opts,
+        &format,
+        &options(),
+        &[5],
+        Clock::default(),
+    );
+    LABEL_FAULT.with(|f| f.set(labels));
+    let (base, _, (map, _)) = proved.expect("the range reference proves what it built");
+    assert_eq!(
+        map.expect("two ranges, two leaves").partition.num_leaves(),
+        2
+    );
+    assert_eq!(
+        base.statement().call_tables,
+        &[[CallTable::Bn254Steps.id(), 2], [CallTable::Bn254.id(), 2]][..],
+        "a step table and a call table a range"
+    );
+    assert_eq!(
+        base_verdicts(&elf, &base, &format, &[VerifierChecks::ALL]),
+        [Ok(())]
+    );
+}
+
 /// A tamper of the two-range ECREC layout under `memory`, proved over:
 /// refused by the full verifier, and accepted with the bus balance switched
 /// off, so that check is what refuses it (each group's local balance holds

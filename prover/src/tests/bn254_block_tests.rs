@@ -193,7 +193,8 @@ fn mul_steps() -> usize {
 /// `−G`, the result over the point, the scalar inside the result, the result
 /// half over the point); the proof states one step table and one call
 /// table, its public output is the calls' replayed here, and it is refused
-/// under the split and fused formats.
+/// under the split and fused formats. BITWISE's lookups of its rows counted
+/// by the tables' jobs or by phase 4, the block is the same and verifies.
 #[test]
 fn a_bn254_block_proves_and_verifies() {
     let elf = asm_elf_bytes("test_bn254_mul");
@@ -213,6 +214,21 @@ fn a_bn254_block_proves_and_verifies() {
             !verifies(&proof, &elf, &words.with_memory(other)),
             "refused under {other:?}"
         );
+    }
+    // BITWISE's lookups of the bn254 rows counted by their tables' jobs as
+    // they make the rows, or by phase 4 from the calls: the same block.
+    for from_tables in [false, true] {
+        let other = prove_with(
+            &elf,
+            &Deviations {
+                bitwise_from_tables: Some(from_tables),
+                ..Deviations::default()
+            },
+        )
+        .expect("the block proves");
+        assert_eq!(other.call_tables, proof.call_tables);
+        assert_eq!(other.public_output, proof.public_output);
+        assert!(verifies(&other, &elf, &words), "from tables {from_tables}");
     }
     let mut traces = windowed_build(&elf);
     let calls: Vec<_> = traces

@@ -709,8 +709,14 @@ pub fn try_generate_bn254_trace_as(
             ops.len()
         ));
     }
-    let rows = ops
-        .iter()
+    let rows = try_call_rows(ops)?;
+    Ok(generate_call_rows(&rows, num_rows, form))
+}
+
+/// The rows of `ops`' calls, refusing, named by its row and timestamp, a
+/// call whose result is not `[K]P` or that the executor refuses.
+pub(crate) fn try_call_rows(ops: &[Bn254Operation]) -> Result<Vec<CallRow>, String> {
+    ops.iter()
         .enumerate()
         .map(|(i, op)| {
             let refused =
@@ -720,8 +726,7 @@ pub fn try_generate_bn254_trace_as(
             }
             CallRow::honest(op).map_err(refused)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(generate_call_rows(&rows, num_rows, form))
+        .collect()
 }
 
 /// A table of `rows` then all-zero padding to `num_rows`.
