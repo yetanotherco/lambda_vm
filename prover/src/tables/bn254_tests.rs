@@ -908,7 +908,8 @@ fn bn_carry_and_quotient_bounds_are_computed() {
     let conv = |coef: i128, k: usize| scaled(coef, products_at(k) * TOP * TOP);
     let lin = |coef: i128, k: usize| if k < LIMBS { scaled(coef, TOP) } else { (0, 0) };
     // Each identity's terms before the quotient, for op = 0 and op = 1.
-    let identities: Vec<(&str, Box<dyn Fn(usize) -> (i128, i128)>)> = vec![
+    type Terms = Box<dyn Fn(usize) -> (i128, i128)>;
+    let identities: Vec<(&str, Terms)> = vec![
         // 2·b·m − 3·a² (double).
         (
             "step slope, double",
@@ -1198,6 +1199,10 @@ fn bn_every_honest_row_holds() {
                 sent(&step_calls, &step_row_values(s))
             );
         }
+        assert_eq!(
+            steps::bitwise_ops(&o).unwrap().len(),
+            steps.len() * (144 + 23)
+        );
     }
     // The mainnet frames' first calls.
     let data = include_bytes!("../../../crypto/ecsm/testdata/bn254-ecmul-block-26551942.bin");
@@ -2234,11 +2239,8 @@ fn bn_chain_binds_time_base_acc_both_coordinates() {
     }
     // The round: the double of a clear bit (round 6) left out.
     {
-        let skipped: Vec<(u8, bool, bool)> = sched
-            .iter()
-            .copied()
-            .filter(|s| !(s.0 == 6 && !s.1))
-            .collect();
+        let skipped: Vec<(u8, bool, bool)> =
+            sched.iter().copied().filter(|s| s.0 != 6 || s.1).collect();
         assert!(!ecsm::bn254::bit(&k, 6));
         assert_eq!(skipped.len() + 1, sched.len());
         let (rows, a) = forged_chain(TS, &p, &skipped, None);
@@ -2317,14 +2319,11 @@ fn bn_chain_cannot_skip_or_repeat_a_round() {
     let p = Rng(121).point();
     let k: U256 = [0b1100_1011, 0, 0, 0];
     let sched = schedule(&k);
-    let variants: Vec<(&str, Vec<(u8, bool, bool)>, BusId)> = vec![
+    type Variant<'a> = (&'a str, Vec<(u8, bool, bool)>, BusId);
+    let variants: Vec<Variant> = vec![
         (
             "skip a double",
-            sched
-                .iter()
-                .copied()
-                .filter(|s| !(s.0 == 5 && !s.1))
-                .collect(),
+            sched.iter().copied().filter(|s| s.0 != 5 || s.1).collect(),
             BusId::BnChain,
         ),
         (
@@ -2677,7 +2676,7 @@ fn bn_range_only_cells() {
     let mut v = step_row_values(&step);
     let (lo, hi) = (steps::cols::lo(1) + 3, steps::cols::hi(1) + 3);
     if v[hi] != FE::zero() {
-        v[lo] = v[lo] + FE::from(1u64 << 16);
+        v[lo] += FE::from(1u64 << 16);
         v[hi] = v[hi] - FE::one();
         assert!(nonzero(&constraint_values(&Bn254StepConstraints, &v)).is_empty());
         assert!(unanswered(&step_all, &v).is_some());
@@ -2910,7 +2909,7 @@ fn solve_linear(mut rows: Vec<Vec<FE>>, unknowns: usize) -> Vec<FE> {
         rows.swap(r, p);
         let inv = rows[r][c].inv().unwrap();
         for x in rows[r].iter_mut() {
-            *x = *x * inv;
+            *x *= inv;
         }
         for i in 0..rows.len() {
             if i != r && rows[i][c] != FE::zero() {
@@ -3076,9 +3075,9 @@ fn split_odd(row: &mut [FE], col: usize) {
     let inv16 = two16().inv().unwrap();
     if row[col] != FE::zero() {
         row[col] = row[col] - FE::one();
-        row[col + 1] = row[col + 1] + inv16;
+        row[col + 1] += inv16;
     } else {
-        row[col] = row[col] + FE::one();
+        row[col] += FE::one();
         row[col + 1] = row[col + 1] - inv16;
     }
 }
@@ -3509,11 +3508,11 @@ fn bn_every_range_checked_cell_is_its_own() {
             let (lo, hi) = (steps::cols::lo(r) + i, steps::cols::hi(r) + i);
             let mut v = honest.clone();
             if v[hi] != FE::zero() {
-                v[lo] = v[lo] + two16();
+                v[lo] += two16();
                 v[hi] = v[hi] - FE::one();
             } else {
                 v[lo] = v[lo] - two16();
-                v[hi] = v[hi] + FE::one();
+                v[hi] += FE::one();
             }
             step_check(&format!("step LO {r} {i}"), &v, lo, &mut count);
         }
@@ -3668,11 +3667,11 @@ fn bn_every_range_checked_cell_is_its_own() {
         for i in 0..CARRIES {
             let mut v = honest.clone();
             if v[hi0 + i] != FE::zero() {
-                v[lo0 + i] = v[lo0 + i] + two16();
+                v[lo0 + i] += two16();
                 v[hi0 + i] = v[hi0 + i] - FE::one();
             } else {
                 v[lo0 + i] = v[lo0 + i] - two16();
-                v[hi0 + i] = v[hi0 + i] + FE::one();
+                v[hi0 + i] += FE::one();
             }
             call_check(&format!("call LO {lo0} {i}"), &v, lo0 + i, &mut count);
         }

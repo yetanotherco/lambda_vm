@@ -322,6 +322,13 @@ pub(crate) fn row_bitwise_ops(row: &StepRow) -> Vec<BitwiseOperation> {
     out
 }
 
+/// The BITWISE lookups of a call's step rows, row by row, each in
+/// [`bus_interactions`]' order; refuses a call [`call_rows`] refuses.
+pub fn bitwise_ops(op: &Bn254Operation) -> Result<Vec<BitwiseOperation>, String> {
+    let (_, steps) = call_rows(op)?;
+    Ok(steps.iter().flat_map(row_bitwise_ops).collect())
+}
+
 // =========================================================================
 // Bus interactions
 // =========================================================================
