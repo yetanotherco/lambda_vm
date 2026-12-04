@@ -841,7 +841,13 @@ impl NativeBlocks {
             }
             let log = match fast_cycle(op, vm.pc, &mut vm.regs, &mut vm.memory) {
                 Some(log) => log,
-                None => reference_cycle(vm.pc, &mut vm.regs, &mut vm.memory, &vm.instructions)?,
+                None => reference_cycle(
+                    vm.pc,
+                    &mut vm.regs,
+                    &mut vm.memory,
+                    &vm.instructions,
+                    &mut vm.bn254_budget,
+                )?,
             };
             vm.pc = log.next_pc;
             vm.cycles += 1;

@@ -24,7 +24,9 @@
 //! - an operation other than [`OP_MUL`];
 //! - a coordinate of `P` at or above `p`, or `P` off the curve (`(0, 0)`,
 //!   the EVM's infinity, is off it);
-//! - `K ≡ 0 (mod r)`, whose product is the point at infinity.
+//! - `K ≡ 0 (mod r)`, whose product is the point at infinity;
+//! - a call that takes the run past what a block's tables hold
+//!   ([`MAX_CALLS`] calls, [`MAX_STEPS`] steps; [`Bn254Budget`]).
 //!
 //! The EVM adapter in the guest checks the point and the six multiples of `r`
 //! below `2^256` before it calls, so an EVM input reaches none of these.
@@ -37,6 +39,13 @@ pub const BN254_SYSCALL_NUMBER: u64 = u64::MAX - 16;
 
 /// The multiply operation, the one value `a3` may hold.
 pub const OP_MUL: u64 = 1;
+
+/// The calls a run may make: what a block's call tables hold (64 tables of
+/// `2^16` rows, the prover's caps for its BN254 kind).
+pub const MAX_CALLS: u64 = 64 << 16;
+/// The steps a run's calls may take: what a block's step tables hold at the
+/// prover's cut (256 tables of `2^17` rows).
+pub const MAX_STEPS: u64 = 256 << 17;
 
 /// Bytes of a point operand (`P` and `R`).
 pub const POINT_BYTES: u64 = 64;
@@ -56,6 +65,92 @@ pub enum Bn254Refusal {
     Memory(u64),
     #[error("bn254 call: {0}")]
     Input(InputError),
+    #[error(
+        "bn254 call: the run's {calls} calls and {steps} steps would pass a block's \
+         {max_calls} calls or {max_steps} steps"
+    )]
+    OverBudget {
+        calls: u64,
+        steps: u64,
+        max_calls: u64,
+        max_steps: u64,
+    },
+}
+
+/// A run's bn254 calls and their steps so far, against its caps (a block's,
+/// [`MAX_CALLS`] and [`MAX_STEPS`], unless a test or a direct VM program
+/// sets others). Each engine takes a call into it before the call runs
+/// ([`Bn254Budget::take`]), so a run over the caps stops at the call that
+/// crosses them, nothing of it read or written, before any table is built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bn254Budget {
+    calls: u64,
+    steps: u64,
+    max_calls: u64,
+    max_steps: u64,
+}
+
+impl Default for Bn254Budget {
+    fn default() -> Self {
+        Self::with_caps(MAX_CALLS, MAX_STEPS)
+    }
+}
+
+impl Bn254Budget {
+    /// No call or step yet, under these caps.
+    pub const fn with_caps(max_calls: u64, max_steps: u64) -> Self {
+        Self {
+            calls: 0,
+            steps: 0,
+            max_calls,
+            max_steps,
+        }
+    }
+
+    /// No cap: for a replay of cycles a run has already taken.
+    pub const fn unlimited() -> Self {
+        Self::with_caps(u64::MAX, u64::MAX)
+    }
+
+    /// The calls and steps taken so far.
+    pub const fn taken(&self) -> (u64, u64) {
+        (self.calls, self.steps)
+    }
+
+    /// These counts as taken so far (a budget moved under new caps).
+    pub fn restore(&mut self, calls: u64, steps: u64) {
+        (self.calls, self.steps) = (calls, steps);
+    }
+
+    /// Takes the call at hand (its scalar at `k_addr`) into the count before
+    /// it runs: its steps from `K mod r` (`ecsm::bn254::step_count`).
+    /// Refused, nothing counted, when either count would pass its cap. A
+    /// scalar the memory cannot read is not counted: the call refuses it.
+    pub fn take<M: GuestMemory>(&mut self, memory: &M, k_addr: u64) -> Result<(), Bn254Refusal> {
+        let mut k = [0u64; 4];
+        for (i, w) in k.iter_mut().enumerate() {
+            let Some(value) = k_addr
+                .checked_add(8 * i as u64)
+                .and_then(|at| memory.load_doubleword(at).ok())
+            else {
+                return Ok(());
+            };
+            *w = value;
+        }
+        let (_, reduced) = ecsm::bn254::reduce_scalar(&k);
+        let steps = ecsm::bn254::step_count(&reduced) as u64;
+        let (calls, steps) = (self.calls + 1, self.steps.saturating_add(steps));
+        if calls > self.max_calls || steps > self.max_steps {
+            return Err(Bn254Refusal::OverBudget {
+                calls,
+                steps,
+                max_calls: self.max_calls,
+                max_steps: self.max_steps,
+            });
+        }
+        (self.calls, self.steps) = (calls, steps);
+        Ok(())
+    }
 }
 
 /// The address rule: each operand 8-aligned, its bytes below one `2^32`

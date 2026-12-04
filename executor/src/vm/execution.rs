@@ -54,11 +54,22 @@ pub struct Executor {
     logs: Vec<Log>,
     /// A handed-out window's buffer given back ([`Executor::recycle`]).
     spare: Option<Vec<Log>>,
+    /// The run's bn254 calls and steps against a block's caps.
+    bn254_budget: crate::bn254::Bn254Budget,
 }
 
 impl Executor {
     pub fn new(program: &Elf, private_inputs: Vec<u8>) -> Result<Self, ExecutorError> {
         Self::with_memory(program, private_inputs, Memory::default())
+    }
+
+    /// The run's bn254 caps from now on, instead of a block's
+    /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
+    pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
+        let (calls, steps) = self.bn254_budget.taken();
+        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
+        budget.restore(calls, steps);
+        self.bn254_budget = budget;
     }
 
     /// [`Executor::new`] on the given access paths (the default is
@@ -88,6 +99,7 @@ impl Executor {
             instructions,
             logs: Vec::with_capacity(CHUNK_SIZE),
             spare: None,
+            bn254_budget: crate::bn254::Bn254Budget::default(),
         })
     }
 
@@ -158,6 +170,7 @@ impl Executor {
                 &mut self.registers,
                 &mut self.memory,
                 &self.instructions,
+                &mut self.bn254_budget,
             )?;
             self.logs.push(log);
         }
@@ -274,6 +287,7 @@ pub(crate) fn step<M: GuestMemory>(
     registers: &mut Registers,
     memory: &mut M,
     instructions: &InstructionCache,
+    bn254: &mut crate::bn254::Bn254Budget,
 ) -> Result<Log, ExecutorError> {
     if !pc.is_multiple_of(4) {
         return Err(ExecutorError::InstructionAddressMisaligned(*pc));
@@ -285,6 +299,14 @@ pub(crate) fn step<M: GuestMemory>(
             Instruction::parse(next_instruction)?
         }
     };
+    // A bn254 call is taken into the run's budget before it runs: a run over
+    // a block's caps stops at the call that crosses them.
+    if matches!(instruction, Instruction::EcallEbreak)
+        && registers.read(17).map_err(ExecutionError::from)? == crate::bn254::BN254_SYSCALL_NUMBER
+    {
+        let k_addr = registers.read(12).map_err(ExecutionError::from)?;
+        bn254.take(memory, k_addr).map_err(ExecutionError::Bn254)?;
+    }
     Ok(instruction.run(pc, registers, memory)?)
 }
 

@@ -525,6 +525,85 @@ fn bn254_calls_run_alike() {
     }
 }
 
+/// ★ The run's bn254 budget (`bn_last_call_under_the_cap_and_first_over`),
+/// on both engines alike: four calls of `[5]G` (three steps each, twelve in
+/// all) run to the end under caps of four calls and twelve steps; under
+/// three calls, or eleven steps, the fourth call is refused by name before
+/// it writes, and both engines stop with the same error at the same cycle.
+#[test]
+fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
+    use crate::bn254::{OP_MUL, words_of_point};
+    let g = ecsm::bn254::Affine {
+        x: [1, 0, 0, 0],
+        y: [2, 0, 0, 0],
+    };
+    // G at 0, K = 5 at 0x40, four results from 0x80.
+    let mut extra = vec![0u8; 0x180];
+    for (i, w) in words_of_point(&g).iter().enumerate() {
+        extra[8 * i..8 * i + 8].copy_from_slice(&w.to_le_bytes());
+    }
+    extra[0x40] = 5;
+    let prologue: Vec<u64> = (1..32).map(|r| if r == 1 { 1 } else { r }).collect();
+    let calls = 4;
+    let extra_base = DATA_BASE + 8 * (prologue.len() + 5 * calls) as u64;
+    let mut regs = prologue;
+    let mut body = Vec::new();
+    for n in 0..calls {
+        let at = 31 + 5 * n as u64;
+        for (j, rd) in [10u32, 11, 12, 13, 17].into_iter().enumerate() {
+            body.push(ld_data(rd, at + j as u64));
+        }
+        body.push(0x73);
+        regs.extend([
+            extra_base + 0x80 + 0x40 * n as u64,
+            extra_base,
+            extra_base + 0x40,
+            OP_MUL,
+            BN254_SYSCALL_NUMBER,
+        ]);
+    }
+    let elf = program(0x1000, &regs, &extra, &body);
+    let last = extra_base + 0x80 + 0x40 * (calls as u64 - 1);
+    let run = |caps: (u64, u64)| -> [Result<u64, String>; 2] {
+        let mut reference = Executor::new(&elf, vec![]).expect("the executor");
+        reference.set_bn254_caps(caps.0, caps.1);
+        let mut fast = FastExecutor::new(&elf, vec![]).expect("the fast engine");
+        fast.set_bn254_caps(caps.0, caps.1);
+        let a = (|| {
+            while reference.resume_with_limit(1 << 10)?.is_some() {}
+            Ok::<_, ExecutorError>(())
+        })()
+        .map(|()| reference.memory().load_doubleword(last).unwrap())
+        .map_err(|e| error(&e));
+        let b = (|| {
+            while fast.resume_with_limit(1 << 10)?.is_some() {}
+            Ok::<_, ExecutorError>(())
+        })()
+        .map(|()| GuestMemory::load_doubleword(fast.memory(), last).unwrap())
+        .map_err(|e| error(&e));
+        [a, b]
+    };
+    let five = ecsm::bn254::mul(&g, &[5, 0, 0, 0]).unwrap();
+    for result in run((4, 12)) {
+        assert_eq!(result, Ok(five.x[0]), "at the caps");
+    }
+    for (caps, refusal) in [
+        (
+            (3, 100),
+            "OverBudget { calls: 4, steps: 12, max_calls: 3, max_steps: 100 }",
+        ),
+        (
+            (100, 11),
+            "OverBudget { calls: 4, steps: 12, max_calls: 100, max_steps: 11 }",
+        ),
+    ] {
+        let [a, b] = run(caps);
+        assert_eq!(a, b, "{caps:?}: both engines alike");
+        let why = a.expect_err("the fourth call is refused");
+        assert!(why.contains(refusal), "{caps:?}: {why}");
+    }
+}
+
 /// An ecall operand: an address near an edge (aligned or not), a buffer in
 /// the data segment, a length or a count, a selector, a flag word.
 fn ecall_operand() -> impl Strategy<Value = u64> {

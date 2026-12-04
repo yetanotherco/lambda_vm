@@ -283,6 +283,13 @@ pub(crate) const BN254_STEPS_CUT: usize = 1 << 17;
 /// bn254 step tables a block may state: 33.5 M steps at the producer's cut.
 pub const BN254_STEPS_MAX_TABLES: usize = 256;
 
+// The executor stops a run at the call that would pass what these tables
+// hold (`executor::bn254::Bn254Budget`): its caps are these.
+const _: () = assert!(
+    (BN254_CALL_MAX_TABLES * BN254_CALL_ROWS) as u64 == executor::bn254::MAX_CALLS
+        && (BN254_STEPS_MAX_TABLES * BN254_STEPS_CUT) as u64 == executor::bn254::MAX_STEPS
+);
+
 /// A rule between two kinds' table counts, checked by the verifier on every
 /// list it takes ([`call_tables_under`]), after each kind's own rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

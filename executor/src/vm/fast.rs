@@ -359,6 +359,8 @@ pub struct FastExecutor {
     uses: Box<[Option<RegUse>]>,
     /// ECALLs counted by syscall number ([`FastExecutor::enable_ecall_counts`]).
     ecall_counts: Option<Box<EcallCounts>>,
+    /// The run's bn254 calls and steps against a block's caps.
+    pub(super) bn254_budget: crate::bn254::Bn254Budget,
 }
 
 /// ECALLs a state-only run took, by syscall number: entry `k` counts the
@@ -434,7 +436,17 @@ impl FastExecutor {
             word_history: None,
             uses: Box::new([]),
             ecall_counts: None,
+            bn254_budget: crate::bn254::Bn254Budget::default(),
         })
+    }
+
+    /// The run's bn254 caps from now on, instead of a block's
+    /// ([`crate::bn254::Bn254Budget`]; a test's, or a direct VM program's).
+    pub fn set_bn254_caps(&mut self, max_calls: u64, max_steps: u64) {
+        let (calls, steps) = self.bn254_budget.taken();
+        let mut budget = crate::bn254::Bn254Budget::with_caps(max_calls, max_steps);
+        budget.restore(calls, steps);
+        self.bn254_budget = budget;
     }
 
     /// Counts every ECALL a state-only run takes from now on, by syscall
@@ -693,6 +705,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
+            &mut self.bn254_budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -716,6 +729,7 @@ impl FastExecutor {
             &mut self.logs,
             (self.pc, self.cycles),
             limit,
+            &mut self.bn254_budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -751,6 +765,7 @@ impl FastExecutor {
             &mut count,
             (self.pc, self.cycles),
             limit,
+            &mut self.bn254_budget,
         );
         self.pc = pc;
         self.cycles = cycle;
@@ -855,6 +870,7 @@ impl FastExecutor {
         let memory = &mut self.memory;
         let instructions = &self.instructions;
         let logs = &mut self.logs;
+        let bn254 = &mut self.bn254_budget;
         let before = RecordSink::cycles(logs);
         let mut pc = self.pc;
         let result = loop {
@@ -874,7 +890,7 @@ impl FastExecutor {
                     pc = log.next_pc;
                     logs.record(log);
                 }
-                None => match reference_cycle(pc, regs, memory, instructions) {
+                None => match reference_cycle(pc, regs, memory, instructions, bn254) {
                     Ok(log) => {
                         pc = log.next_pc;
                         logs.record(log);
@@ -945,6 +961,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
     logs: &mut S,
     (mut pc, mut cycle): (u64, u64),
     limit: usize,
+    bn254: &mut crate::bn254::Bn254Budget,
 ) -> (u64, u64, Result<(), ExecutorError>) {
     let result = loop {
         if pc == 0 || RecordSink::cycles(logs) >= limit {
@@ -1003,7 +1020,7 @@ fn run_kept<K: Keeper, S: RecordSink>(
         };
         let log = match fast_cycle(op, pc, regs, memory) {
             Some(log) => log,
-            None => match reference_cycle(pc, regs, memory, instructions) {
+            None => match reference_cycle(pc, regs, memory, instructions, bn254) {
                 Ok(log) => log,
                 Err(e) => break Err(e),
             },
@@ -1068,10 +1085,11 @@ fn reference_cycle<M: GuestMemory>(
     regs: &mut [u64; 32],
     memory: &mut M,
     instructions: &InstructionCache,
+    bn254: &mut crate::bn254::Bn254Budget,
 ) -> Result<Log, ExecutorError> {
     let mut registers = Registers::from_array(regs);
     let mut next = pc;
-    let log = step(&mut next, &mut registers, memory, instructions)?;
+    let log = step(&mut next, &mut registers, memory, instructions, bn254)?;
     *regs = registers.to_array();
     Ok(log)
 }
@@ -1430,7 +1448,14 @@ impl Replay {
         }
         let log = match fast_cycle(op, pc, &mut at.regs, &mut memory) {
             Some(log) => log,
-            None => reference_cycle(pc, &mut at.regs, &mut memory, &self.instructions)?,
+            // A replay runs cycles its run took: no budget of its own.
+            None => reference_cycle(
+                pc,
+                &mut at.regs,
+                &mut memory,
+                &self.instructions,
+                &mut crate::bn254::Bn254Budget::unlimited(),
+            )?,
         };
         if memory.fault.get() {
             return Err(replay_error(format!(
