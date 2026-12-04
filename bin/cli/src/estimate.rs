@@ -7,23 +7,21 @@ use std::path::{Path, PathBuf};
 
 const PHASES: [&str; 5] = ["Execute", "Build", "Phase A", "Phase B", "Levels"];
 
-// Divide 1,000 by the weighted work of mainnet block 25475471 with the
-// bench-fixtures-v1 guest and input. Apply that scale to every model weight.
-const POINTS_PER_MODEL_UNIT: f64 = 117.506_355_139_040_79;
-
-// Cost points per work unit.
-const CYCLE_POINTS: f64 = 1.0831494107e-08 * POINTS_PER_MODEL_UNIT;
-const BASE_FIELD_POINTS: f64 = 1.6556306291e-06 * POINTS_PER_MODEL_UNIT;
-const EXTENSION_FIELD_POINTS: f64 = 9.5142391992e-07 * POINTS_PER_MODEL_UNIT;
-const ECREC_POINTS: f64 = 6.3050306907e-04 * POINTS_PER_MODEL_UNIT;
-const BUILD_FIXED_POINTS: f64 = 8.3054310096e-01 * POINTS_PER_MODEL_UNIT;
-const BUILD_ROW_POINTS: f64 = 1.0407409410e-09 * POINTS_PER_MODEL_UNIT;
-const BUILD_FIELD_WORD_POINTS: f64 = 2.5475818402e-08 * POINTS_PER_MODEL_UNIT;
-const MAIN_CELL_POINTS: f64 = 1.2029769410e-11 * POINTS_PER_MODEL_UNIT;
-const LOOKUP_POINTS: f64 = 6.3810185090e-10 * POINTS_PER_MODEL_UNIT;
-const OPEN_COLUMN_POINTS: f64 = 0.0000000000e+00 * POINTS_PER_MODEL_UNIT;
-const LEVEL_FIXED_POINTS: f64 = 3.9292346833e-01 * POINTS_PER_MODEL_UNIT;
-const LEVEL_COLUMN_POINTS: f64 = 2.6897321300e-05 * POINTS_PER_MODEL_UNIT;
+// Fit relative proving costs by weighting fixed work, field work, recursion
+// opening width, and the remaining variable work independently. Scale the fit
+// so block 25475471 scores 1,000 points with the benchmark guest and input.
+const CYCLE_POINTS: f64 = 1.383_089_098_787_4e-6;
+const BASE_FIELD_POINTS: f64 = 1.396_668_946_094_9e-4;
+const EXTENSION_FIELD_POINTS: f64 = 8.026_091_207_593e-5;
+const ECREC_POINTS: f64 = 8.050_984_591_489_9e-2;
+const BUILD_FIXED_POINTS: f64 = 114.692_116_859_06;
+const BUILD_ROW_POINTS: f64 = 1.328_937_112_405e-7;
+const BUILD_FIELD_WORD_POINTS: f64 = 2.149_107_645_934_7e-6;
+const MAIN_CELL_POINTS: f64 = 1.536_098_599_836_2e-9;
+const LOOKUP_POINTS: f64 = 8.148_014_532_228_6e-8;
+const OPEN_COLUMN_POINTS: f64 = 0.0;
+const LEVEL_FIXED_POINTS: f64 = 54.259_946_647_3;
+const LEVEL_COLUMN_POINTS: f64 = 1.685_340_753_503_9e-3;
 
 #[derive(Default)]
 struct PrecompileCost {
@@ -306,8 +304,8 @@ mod tests {
 
     #[test]
     fn anchor_work_scores_one_thousand_points() {
-        // The benchmark guest and input for mainnet block 25475471.
-        // ECRECOVER was the only syscall with a nonzero host-work weight.
+        // The c644fd2ff benchmark guest and input for mainnet block 25475471.
+        // ECRECOVER is the only syscall in this fixture with a host-work charge.
         let execution = EstimateLayout {
             cycles: 118_997_134,
             tables: Vec::new(),
