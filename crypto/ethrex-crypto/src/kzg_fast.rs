@@ -615,6 +615,11 @@ fn mul_line(
 /// from `f`. `t` is two free slots.
 #[inline(never)]
 fn cyc_sqr(d: *mut Fp2, f: *const Fp2, t: *mut Fp2) {
+    cyc_sqr_in::<false>(d, f, t);
+}
+
+#[inline(never)]
+fn cyc_sqr_in<const COMPRESSED: bool>(d: *mut Fp2, f: *const Fp2, t: *mut Fp2) {
     let (t0, t1) = (t, t.wrapping_add(1));
     let f = |i: usize| f.wrapping_add(i);
     let d = |i: usize| d.wrapping_add(i);
@@ -625,7 +630,7 @@ fn cyc_sqr(d: *mut Fp2, f: *const Fp2, t: *mut Fp2) {
         (1, 4, 2, 5, &K.six),
         (2, 5, 4, 1, &K.six_xi),
     ];
-    for &(a, b, minus, plus, six) in &pairs {
+    for &(a, b, minus, plus, six) in &pairs[usize::from(COMPRESSED)..] {
         m2(t0, f(a), f(a));
         m2(t1, f(b), f(b));
         m2(t1, t1, xi());
@@ -755,17 +760,70 @@ fn inv12(d: *mut Fp2, f: *const Fp2, s: *mut Fp2) {
     }
 }
 
+/// Restore the coefficients of w^0 and w^3 from a Karabina square.
+fn decompress_cyclotomic(f: *mut Fp2, t: *mut Fp2) {
+    let [f0, f1, f2, f3, f4, f5] = core::array::from_fn(|i| f.wrapping_add(i));
+    let (num, den) = (t, t.wrapping_add(1));
+    if unsafe { *f1 == K.zero } {
+        if unsafe { *f4 == K.zero } {
+            // The only cyclotomic element with both these entries zero is 1.
+            unsafe {
+                f.cast::<Fp12>()
+                    .write([K.one, K.zero, K.zero, K.zero, K.zero, K.zero])
+            };
+            return;
+        }
+        m2(num, f2, f5);
+        a2(num, num, num);
+        unsafe { fp2_raw(den, f4, f4, INV) };
+    } else {
+        // f3 = (ξ·f5² + 3·f2² − 2·f4)/(4·f1).
+        m2(num, f2, f2);
+        m2(num, num, &K.three);
+        a2(den, f4, f4);
+        s2(num, num, den);
+        m2(den, f5, f5);
+        m2(den, den, xi());
+        a2(num, num, den);
+        a2(den, f1, f1);
+        a2(den, den, den);
+        unsafe { fp2_raw(den, den, den, INV) };
+    }
+    m2(f3, num, den);
+    // f0 = 1 + ξ·(2·f3² − 3·f4·f2 + f1·f5).
+    m2(num, f3, f3);
+    m2(den, f4, f2);
+    s2(num, num, den);
+    a2(num, num, num);
+    s2(num, num, den);
+    m2(den, f1, f5);
+    a2(num, num, den);
+    m2(num, num, xi());
+    a2(f0, num, &K.one);
+}
+
 /// `d = m^x` for the curve's (negative) parameter, `m` in the cyclotomic
 /// subgroup; `d` apart from `m`. `bufs` is two free `Fp12`, `t` two free
 /// `Fp2` slots.
 fn exp_x(d: *mut Fp2, m: *const Fp2, bufs: [*mut Fp2; 2], t: *mut Fp2) {
+    // |x| has bits 63, 62, 60, 57, 48, and 16 set. In a long run of
+    // squarings, keep only four coefficients until the next multiply.
     let mut src = m;
     let mut next = 0;
-    for i in (0..63).rev() {
-        cyc_sqr(bufs[next], src, t);
-        src = bufs[next];
-        next ^= 1;
-        if (X_ABS >> i) & 1 == 1 {
+    for (run, squares) in [1, 2, 3, 9, 32, 16].into_iter().enumerate() {
+        for _ in 0..squares {
+            if squares >= 9 {
+                cyc_sqr_in::<true>(bufs[next], src, t);
+            } else {
+                cyc_sqr(bufs[next], src, t);
+            }
+            src = bufs[next];
+            next ^= 1;
+        }
+        if squares >= 9 {
+            decompress_cyclotomic(bufs[next ^ 1], t);
+        }
+        if run != 5 {
             mul12(bufs[next], src, m, t);
             src = bufs[next];
             next ^= 1;
@@ -869,6 +927,10 @@ fn final_exponentiation(f: *mut Fp2, w: [*mut Fp2; 7], s: *mut Fp2) -> *const Fp
     mul12(b, f, a, t2);
     frob12_2(a, b);
     mul12(m, a, b, t2);
+    // Zero is outside the cyclotomic subgroup and its exponent stays zero.
+    if unsafe { *m.cast::<Fp12>() == [K.zero; 6] } {
+        return m;
+    }
     // a = m^(x − 1), then a = m^((x − 1)²).
     exp_x(e, m, bufs, t2);
     copy12(c, m);
