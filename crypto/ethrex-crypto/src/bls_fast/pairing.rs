@@ -13,9 +13,17 @@ struct Pair {
 
 pub(crate) fn pairing_check(pairs: &[(G1Bytes, G2Bytes)]) -> Result<bool, CryptoError> {
     let mut active = Vec::new();
-    for (p, q) in pairs {
-        let p = subgroup1(p)?;
-        let q = subgroup2(q)?;
+    let mut terms = pairs.iter().peekable();
+    while let Some((p, encoded)) = terms.next() {
+        let mut p = subgroup1(p)?;
+        let q = subgroup2(encoded)?;
+        // Combine e(P,Q)e(S,Q) only after both G1 checks and the G2 check.
+        while let Some((next, _)) = terms.next_if(|(_, next_q)| next_q == encoded) {
+            let next = subgroup1(next)?;
+            if !q.infinity() {
+                p = p.add(&next);
+            }
+        }
         if !p.infinity() && !q.infinity() {
             active.push(Pair {
                 px: Fp2::new(p.x, Fp::ZERO),

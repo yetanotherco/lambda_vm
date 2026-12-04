@@ -92,6 +92,20 @@ pub fn random_cases() -> Vec<(u8, Vec<u8>, Option<Vec<u8>>)> {
     }
     // A nonzero 254-bit input can reduce to zero in the GLV decomposition.
     let generator = g1(G1Affine::generator());
+    let q = g2(G2Affine::generator());
+    let minus_g = g1(-G1Affine::generator());
+    let twice_q = g2((G2Affine::generator() * Fr::from(2u64)).into_affine());
+    // Combine the adjacent Q terms before the distinct 2Q term.
+    let mut one = vec![0; 32];
+    one[31] = 1;
+    cases.push((
+        8,
+        [&generator[..], &q, &generator, &q, &minus_g, &twice_q].concat(),
+        Some(one),
+    ));
+    let mut off_curve = generator.clone();
+    off_curve[63] = 3;
+    cases.push((8, [&generator[..], &q, &off_curve, &q].concat(), None));
     cases.push((
         7,
         [generator, Fr::MODULUS.to_bytes_be()].concat(),

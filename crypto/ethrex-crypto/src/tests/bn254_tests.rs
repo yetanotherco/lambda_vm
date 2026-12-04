@@ -76,7 +76,31 @@ fn bn254_provider_slice_contract() {
     point[32..64].fill(0);
     for provider in [&fast as &dyn Crypto, &software] {
         assert_eq!(provider.bn254_g1_add(&point, &point).unwrap(), [0; 64]);
-        assert!(provider.bn254_pairing_check(&[(&point, &[0; 130])]).unwrap());
+        assert!(provider
+            .bn254_pairing_check(&[(&point, &[0; 130])])
+            .unwrap());
+    }
+    // The provider consumes only the first 128 G2 bytes and reduces its
+    // coordinates. LEVM separately rejects these unreduced encodings.
+    let pair = super::repeated_g2::adjacency(super::repeated_g2::Curve::Bn254)[0].clone();
+    let (g, q) = pair[..192].split_at(64);
+    let extended = [q, &[0x11, 0x22]].concat();
+    let other_tail = [q, &[0xff]].concat();
+    let mut unreduced_q = q.to_vec();
+    let x = num_bigint::BigUint::from_bytes_be(&q[..32])
+        + num_bigint::BigUint::from_bytes_be(&modulus.to_bytes_be());
+    unreduced_q[..32].copy_from_slice(&x.to_bytes_be());
+    for pairs in [
+        vec![(g, extended.as_slice()), (g, &other_tail)],
+        vec![(g, q), (g, &unreduced_q)],
+        vec![(g, &unreduced_q), (point.as_slice(), &unreduced_q)],
+    ] {
+        let reference = software.bn254_pairing_check(&pairs);
+        assert!(reference.is_ok());
+        assert_eq!(
+            format!("{:?}", fast.bn254_pairing_check(&pairs)),
+            format!("{reference:?}")
+        );
     }
     for (p, q) in [
         (&point[..63], &[0u8; 128][..]),

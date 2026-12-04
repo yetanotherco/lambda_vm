@@ -1127,6 +1127,7 @@ dependencies = [
 name = "ethrex-tests"
 version = "0.1.0"
 dependencies = [
+ "ark-bls12-381",
  "ark-bn254",
  "ark-ec",
  "ark-ff",
@@ -1135,6 +1136,7 @@ dependencies = [
  "ethrex-config",
  "ethrex-crypto",
  "ethrex-guest-program",
+ "ethrex-levm",
  "executor",
  "flate2",
  "rkyv",

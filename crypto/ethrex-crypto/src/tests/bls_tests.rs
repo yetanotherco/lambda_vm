@@ -391,6 +391,17 @@ fn pairings_match_blst() {
             _ => halts += 1,
         }
     }
+    // (0,2) has order three. It must fail its own G1 subgroup check even
+    // after the preceding term has validated the same G2 encoding.
+    let p = pad_point(&encode_g1(&G1Affine::generator()));
+    let q = pad_point(&encode_g2(&G2Affine::generator()));
+    let mut torsion = vec![0; 128];
+    torsion[127] = 2;
+    let repeated = [&p[..], &q, &torsion, &q].concat();
+    assert!(matches!(
+        agree(PAIRING, &repeated, "repeated G2"),
+        Outcome::Halt
+    ));
     println!("PAIRING DIFFERENTIAL: {holds} hold, {fails} fail, {halts} halted");
     assert!(holds >= 40 && fails > 0 && halts > 0);
 }

@@ -925,6 +925,84 @@ fn field_calls_at_60m_gas_fit_the_caps() {
              {tables} tables of 128"
         );
         assert!(*per_gas > 0.0, "{kind}: measured");
-        assert!(rows <= cap, "{kind}: {rows:.0} rows at 60 M gas over the cap");
+        assert!(
+            rows <= cap,
+            "{kind}: {rows:.0} rows at 60 M gas over the cap"
+        );
     }
+}
+
+#[path = "common/precompile_call.rs"]
+mod precompile_call;
+#[path = "common/repeated_g2.rs"]
+mod repeated_g2;
+
+fn repeated_g2_in_guest(curve: repeated_g2::Curve, fields: [u64; 2]) {
+    let address = curve.address();
+    let native_call = |input: Vec<u8>, name: String| {
+        let want = match precompile_call::call(address, &input, &ethrex_crypto::NativeCrypto) {
+            precompile_call::Outcome::Success { output, gas } => {
+                assert_eq!(gas, curve.gas(input.len()), "{name}");
+                Outcome::Success { output, gas }
+            }
+            precompile_call::Outcome::Halt => Outcome::Halt,
+            other => panic!("{name}: {other:?}"),
+        };
+        Call {
+            name,
+            address,
+            input,
+            want,
+        }
+    };
+    let calls: Vec<_> = repeated_g2::cases(curve, 64)
+        .into_iter()
+        .enumerate()
+        .map(|(i, input)| native_call(input, format!("{curve:?} repeated G2 {i}")))
+        .collect();
+    check_all(&calls, 4);
+
+    let [adjacent, separate] = repeated_g2::adjacency(curve)
+        .map(|input| native_call(input, format!("{curve:?} adjacency")));
+    assert_eq!(adjacent.want, separate.want);
+    let (gas, [_, merged]) = field_counts(&adjacent, fields);
+    let (_, [_, unmerged]) = field_counts(&separate, fields);
+    assert!(
+        merged > 0 && unmerged > merged,
+        "{curve:?}: {unmerged} vs {merged}"
+    );
+    assert_eq!(run_with_gas(&[&adjacent], gas - 1).0, [Outcome::Halt]);
+
+    // Both bad inputs halt. The field-call counts tell which validation
+    // actually ran before that halt, even on the guest's consensus-only ABI.
+    let fingerprints = repeated_g2::error_order(curve).map(|(prefix, both)| {
+        let [first, competing] = [prefix, both].map(|input| {
+            let call = native_call(input, format!("{curve:?} first error"));
+            assert_eq!(call.want, Outcome::Halt);
+            let (out, _, counts) = run_guest(&[&call], START_GAS, Some(fields));
+            assert_eq!(out, [Outcome::Halt]);
+            counts
+        });
+        assert_eq!(first, competing);
+        first
+    });
+    assert_ne!(fingerprints[0], fingerprints[1]);
+}
+
+#[test]
+fn bn254_pairing_repeated_g2_differential_in_the_guest() {
+    use executor::fp381::{FP2_254_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER};
+    repeated_g2_in_guest(
+        repeated_g2::Curve::Bn254,
+        [FP254_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER],
+    );
+}
+
+#[test]
+fn bls_pairing_repeated_g2_differential_in_the_guest() {
+    use executor::fp381::{FP2_381_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER};
+    repeated_g2_in_guest(
+        repeated_g2::Curve::Bls,
+        [FP381_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER],
+    );
 }

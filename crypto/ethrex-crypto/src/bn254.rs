@@ -138,9 +138,21 @@ pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
 
 pub(super) fn pairing(pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
     let mut active = Vec::new();
-    for &(a, b) in pairs {
-        let p = g1(a, "G1 must be 64 bytes", "G1 not on BN254 curve")?;
+    let read_g1 = |bytes: &[u8]| g1(bytes, "G1 must be 64 bytes", "G1 not on BN254 curve");
+    let mut terms = pairs.iter().peekable();
+    while let Some(&(a, b)) = terms.next() {
+        let mut p = read_g1(a)?;
         let q = g2(b)?;
+        // e(P,Q)e(S,Q) = e(P+S,Q). Only reuse a validated G2 encoding.
+        // The provider ignores any bytes beyond its 128-byte G2 input.
+        let encoded = &b[..128];
+        while let Some(&(next, _)) = terms.next_if(|(_, next_q)| next_q.get(..128) == Some(encoded))
+        {
+            let next = read_g1(next)?;
+            if !q.infinity() {
+                p = p.add(&next);
+            }
+        }
         if !p.infinity() && !q.infinity() {
             active.push(pairing::Pair::new(p, q));
         }
