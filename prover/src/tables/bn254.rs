@@ -656,46 +656,6 @@ fn lt(v: &[i64; LIMBS], m: &U256) -> bool {
 /// (`tables::gpack`).
 pub(crate) static WIDTHS: WidthHint = WidthHint::new();
 
-/// The call table of `ops`, wide, padded to a power of two (at least four
-/// rows). A call with no witness (one the executor refuses) is laid out with
-/// its values and no witness, which its constraints refuse.
-pub fn generate_bn254_trace(
-    ops: &[Bn254Operation],
-) -> TraceTable<GoldilocksField, GoldilocksExtension> {
-    let rows: Vec<CallRow> = ops
-        .iter()
-        .map(|op| CallRow::honest(op).unwrap_or_else(|_| bare_row(op)))
-        .collect();
-    generate_call_rows(&rows, ops.len().next_power_of_two().max(4), TraceForm::Wide)
-}
-
-/// The values of a call with no witness: its operands and result.
-fn bare_row(op: &Bn254Operation) -> CallRow {
-    let call = &op.call;
-    CallRow {
-        timestamp: op.timestamp,
-        addr_r: op.addr_r,
-        addr_p: op.addr_p,
-        addr_k: op.addr_k,
-        mu: 1,
-        h: 0,
-        px: limbs(&call.p.x),
-        py: limbs(&call.p.y),
-        rx: limbs(&call.r.x),
-        ry: limbs(&call.r.y),
-        k: limbs(&call.k),
-        u: [0; LIMBS],
-        kbits: [0; K_BITS],
-        qbits: [0; 3],
-        kc: [0; CARRIES],
-        sub: [[0; LIMBS]; 5],
-        qx: [0; QUOTIENT_LIMBS],
-        qy: [0; QUOTIENT_LIMBS],
-        cx: [0; CARRIES],
-        cy: [0; CARRIES],
-    }
-}
-
 /// The call table of `ops` in `form`, `num_rows` rows, refusing a call its
 /// row cannot hold, named by its row and timestamp.
 pub fn try_generate_bn254_trace_as(
