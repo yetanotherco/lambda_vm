@@ -1000,12 +1000,14 @@ type Ext = GoldilocksExtension;
 ///   which the reduction (its top carry zero, `K` in 16 halfwords) refuses;
 /// - `h`'s byte check: an `h` of 254 or above leaves its own ticket with no
 ///   receive (the bits stop at 253);
-/// - each `kᵢ`'s bit rule: the steps of a call form one path with one
-///   double a round, so at most one ticket for bit `i`, and its receive at
-///   `kᵢ` balances only at 0 or 1;
 /// - `R`'s halfword checks: the drain's tuple is matched only by a step's
 ///   send of its checked `R`, or, for `k = 1`, by the call's own seed of its
 ///   checked `P`.
+///
+/// The scalar bits' rules `kᵢ·(1 − kᵢ)` are not implied: a padding row
+/// (`MU = 0`) receives its bit tickets at `kᵢ`, which the padding rule bounds
+/// only in sum, so bits `1` and `−1` at two rounds move a ticket from one
+/// round to the other (`bn_padding_row_cannot_move_a_ticket`).
 ///
 /// `MU`'s bit rule is not implied: a row at `MU = −1` sends every lookup
 /// negated, which could answer an out-of-range cell of another row. No

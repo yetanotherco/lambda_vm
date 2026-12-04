@@ -3292,12 +3292,11 @@ fn bn_step_mu_is_a_bit() {
 /// ★ Each scalar bit's rule alone refuses its forged row (all 254): bit `i`
 /// at 2 (`k = 2^(i+1)`, `K` the same, so the reduction and `k < r` hold),
 /// or, at the top bit, at `1/2` (`k = 2^252`). The mutant without the rule
-/// takes the row. On the bus each is a guard the tickets imply: a path has
-/// one double a round, so at most one ticket for bit `i`, and the call
-/// row's receive at 2 is left over (shown at bit 3 with the rule out). Each
-/// `q` bit's rule alone refuses `q₀ = 2` (`q = 2`), `q₁ = 2` (`q = 4`) and
-/// `q₂ = 1/2` (`q = 2`): the true `q` each time, the rules keep the trace
-/// canonical (the reduction fixes `q`).
+/// takes the row. On the bus the rules are load-bearing too, through a
+/// padding row (`bn_padding_row_cannot_move_a_ticket`). Each `q` bit's rule
+/// alone refuses `q₀ = 2` (`q = 2`), `q₁ = 2` (`q = 4`) and `q₂ = 1/2`
+/// (`q = 2`): the true `q` each time, the rules keep the trace canonical (the
+/// reduction fixes `q`).
 #[test]
 fn bn_every_scalar_bit_rule_is_its_own() {
     let call_all = bus_interactions();
@@ -3332,20 +3331,6 @@ fn bn_every_scalar_bit_rule_is_its_own() {
         );
         assert_eq!(call_refusal(&v, &rule, 3, &call_all), None, "bit {i}");
     }
-    // On the bus: bit 3 at 2, h = 3, the chain of 8P from round 2.
-    let k16: U256 = [16, 0, 0, 0];
-    let (rows, r) = forged_chain(TS, &p, &schedule(&[8, 0, 0, 0]), None);
-    let mut call = call_with_steps(p, k16, rows, r);
-    call.row.kbits = [0; K_BITS];
-    call.row.kbits[3] = 2;
-    call.row.h = 3;
-    lenient(&mut call.row);
-    let bench = Scene::of(vec![call]).bench();
-    let rule = [constraint::K_BIT + 3];
-    assert!(refused_by_constraints(&real(&bench), NAME, &rule) || !real(&bench).accepted());
-    let m = verdict_under(&bench, (&rule, 3), &[]);
-    assert!(m.refused_only_on(BusId::BnBit), "{m:?}");
-
     // The q bits.
     let base = reduced_of(&Rng(232).scalar());
     for (q, bits, j) in [
@@ -4599,4 +4584,79 @@ pub(in crate::tables) fn call_constraints(row: &[FE]) -> Vec<FE> {
 /// The step table's constraints on one row.
 pub(in crate::tables) fn step_constraints(row: &[FE]) -> Vec<FE> {
     constraint_values(&Bn254StepConstraints, row)
+}
+
+/// ★ A padding row cannot move a ticket (the scalar bits' rules are
+/// load-bearing on the bus). An honest call row for `k` (bit `a` set, bit `b`
+/// clear, its top bit above both) whose steps follow `k' = k − 2^a + 2^b` (an
+/// add at round `b`, none at round `a`) and drain `[k']P`; beside it a padding
+/// call row (`MU = 0`) at the same timestamp with bit `b` at 1 and bit `a` at
+/// −1, its `K` and its `k < r` slack the limbs those bits make (every other
+/// cell 0). The padding row's constraints all hold but `K_BIT + a`: the
+/// padding rule reads `(1 − 1)·1 = 0`, the reduction and the slack chain read
+/// the same limbs on both sides, the curve identities and lookups are at `MU
+/// = 0`. On the bit bus it takes the forged step's ticket for round `b` and
+/// pays the call row's receive for bit `a` (a receive at −1). So the real
+/// tables refuse it by `K_BIT + a` alone, and the mutant without that one
+/// rule writes `[k']P`. Shown for two pairs of rounds, one inside a limb and
+/// one across limbs.
+#[test]
+fn bn_padding_row_cannot_move_a_ticket() {
+    let p = Rng(381).point();
+    for (a, b) in [(5usize, 3usize), (20, 3)] {
+        let mut k: U256 = [(1 << 24) | 0b1011_0110_1001, 0, 0, 0];
+        k[0] |= 1 << a;
+        k[0] &= !(1 << b);
+        let mut moved = k;
+        moved[0] = moved[0] - (1 << a) + (1 << b);
+        let (rows, r) = forged_chain(TS, &p, &schedule(&moved), None);
+        assert_eq!(r, ecsm::bn254::mul(&p, &moved).unwrap());
+        assert_ne!(r, ecsm::bn254::mul(&p, &k).unwrap(), "a wrong result");
+        let call = call_with_steps(p, k, rows, r);
+        let mut pad = call.row.clone();
+        pad.mu = 0;
+        pad.h = 0;
+        pad.addr_r = 0;
+        pad.addr_p = 0;
+        pad.addr_k = 0;
+        for v in [
+            &mut pad.px,
+            &mut pad.py,
+            &mut pad.rx,
+            &mut pad.ry,
+            &mut pad.u,
+        ] {
+            *v = [0; LIMBS];
+        }
+        pad.kbits = [0; K_BITS];
+        pad.kbits[b] = 1;
+        pad.kbits[a] = -1;
+        pad.k = pad.k_reduced();
+        pad.qbits = [0; 3];
+        pad.kc = [0; CARRIES];
+        pad.sub = [[0; LIMBS]; 5];
+        pad.sub[4] = pad.k_reduced();
+        (pad.qx, pad.qy, pad.cx, pad.cy) = (
+            [0; QUOTIENT_LIMBS],
+            [0; QUOTIENT_LIMBS],
+            [0; CARRIES],
+            [0; CARRIES],
+        );
+        assert_eq!(pad.timestamp, TS);
+        let mut scene = Scene::of(vec![call]);
+        scene.extra_rows.push(pad);
+        let bench = scene.bench();
+        let rule = [constraint::K_BIT + a];
+        assert!(
+            refused_by_constraints(&real(&bench), NAME, &rule),
+            "rounds {a} to {b}: {:?}",
+            real(&bench)
+        );
+        let m = verdict_under(&bench, (&rule, 3), &[]);
+        assert!(
+            m.accepted(),
+            "rounds {a} to {b}: the mutant takes it: {m:?}"
+        );
+        assert_eq!(scene.written(0), words_of_point(&r).to_vec());
+    }
 }
