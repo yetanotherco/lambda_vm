@@ -9,13 +9,13 @@ use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DevicePtrMut};
 use crate::Result;
 use crate::device::{DeviceReservation, alloc_or_trim, backend};
 
-/// `LAMBDA_VM_CARD_UPLOAD_TIMES=1`: each packed table's copy and widen, and
+/// `LAMBDA_VM_TRACE=uploads`: each packed table's copy and widen, and
 /// each records table's copy and fill, in a group's upload is timed by events
 /// on its stream and summed ([`upload_kernel_times`]). Read once; unset, no
 /// event is made. A measurement; the store is the same.
 fn timed_uploads() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LAMBDA_VM_CARD_UPLOAD_TIMES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| math::trace::on("uploads"))
 }
 
 /// The tables timed and their summed nanoseconds: packed (copy and widen),
@@ -25,7 +25,7 @@ static WIDEN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static FILL_TABLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FILL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Under `LAMBDA_VM_CARD_UPLOAD_TIMES=1`, the tables whose upload was timed
+/// Under `LAMBDA_VM_TRACE=uploads`, the tables whose upload was timed
 /// since the process started and their card seconds:
 /// `((packed tables, copy and widen s), (records tables, copy and fill s))`.
 /// Zeros otherwise.

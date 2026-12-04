@@ -1332,7 +1332,7 @@ fn head_stamps(item: &str, prefixes: &[char]) -> Vec<f64> {
     out
 }
 
-/// ★ Phase A's head stamped (`LAMBDA_VM_BLOCK_HEAD_LOG`) moves no byte: with
+/// ★ Phase A's head stamped (`LAMBDA_VM_TRACE=head`) moves no byte: with
 /// it on, the streamed prove hands back its four `BLOCK HEAD` lines — every
 /// stamped window passed before it was handed out, walked, then absorbed in
 /// window order; every stamped chunk handed out, laid out, then placed, one
@@ -2010,17 +2010,6 @@ fn the_phase_b_overlap_knob_reads_one_as_on() {
     assert_eq!(phase_b_overlap_from(Some("Pinned")), Off);
     assert_eq!(phase_b_overlap_from(Some("blocking")), Off);
     assert_eq!(phase_b_overlap_from(Some("2")), Off);
-}
-
-/// `LAMBDA_VM_BLOCK_SCHEDSTAT`: `1` on, anything else off.
-#[test]
-fn the_schedstat_knob_reads_one_as_on() {
-    use crate::block_whir::phase_b_sched_from;
-    assert!(!phase_b_sched_from(None));
-    assert!(!phase_b_sched_from(Some("0")));
-    assert!(phase_b_sched_from(Some("1")));
-    assert!(phase_b_sched_from(Some(" 1 ")));
-    assert!(!phase_b_sched_from(Some("on")));
 }
 
 /// The driver thread's schedstat readout, from stamps alone: each turn's CPU

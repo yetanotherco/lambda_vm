@@ -1,20 +1,14 @@
-//! With `LAMBDA_VM_LEVELS_PLACEMENT=1`, report the streamed waves' CPU and shared-cache placement,
+//! With `LAMBDA_VM_TRACE=placement`, report the streamed waves' CPU and shared-cache placement,
 //! page faults and context switches on Linux. The instrumentation leaves the schedule untouched.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// The knob.
-pub const PLACEMENT_ENV: &str = "LAMBDA_VM_LEVELS_PLACEMENT";
-
 /// The most L3s counted; a CPU in a later one is counted in the last.
 pub const MAX_L3: usize = 8;
 
-/// Whether [`PLACEMENT_ENV`] is on.
+/// Whether `LAMBDA_VM_TRACE` lists `placement`.
 pub fn placement() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        super::wlfm_knobs::knob_word_on(std::env::var(PLACEMENT_ENV).ok().as_deref())
-    })
+    math::trace::on("placement")
 }
 
 /// Whether the executor's hash jobs are being counted now.
@@ -169,13 +163,9 @@ pub struct Placement {
 mod tests {
     use super::*;
 
-    /// The knob is named and opt-in; a delta never underflows.
+    /// A delta never underflows.
     #[test]
-    fn the_placement_knob_is_named_and_off_by_default() {
-        assert_eq!(PLACEMENT_ENV, "LAMBDA_VM_LEVELS_PLACEMENT");
-        assert!(!super::super::wlfm_knobs::knob_word_on(None));
-        assert!(!super::super::wlfm_knobs::knob_word_on(Some("0")));
-        assert!(super::super::wlfm_knobs::knob_word_on(Some("1")));
+    fn a_placement_delta_never_underflows() {
         assert_eq!(usage_delta((5, 1, 9, 2), (7, 1, 12, 1)), (2, 0, 3, 0));
         // Counting reads back what it counted, and zeroes.
         let _ = take_jobs();

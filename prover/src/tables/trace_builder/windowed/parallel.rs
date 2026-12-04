@@ -771,7 +771,7 @@ pub struct ParallelWalk {
     pub state_bytes: usize,
     /// Walked from the executor's history ([`walk_windows_from_history`]).
     pub from_history: bool,
-    /// The walkers' timed parts, summed, under `LAMBDA_VM_WALK_TIMES`.
+    /// The walkers' timed parts, summed, under `LAMBDA_VM_TRACE=walk`.
     pub walk_times: Option<super::WalkTimes>,
     waits: WalkerWaits,
     handout_waits: HandoutWaits,

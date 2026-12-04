@@ -1860,7 +1860,7 @@ where
 }
 
 /// A measurement, never a byte of the proof
-/// (`LAMBDA_VM_ARGUE_HOST_ROUND_TIMES=1`): one ladder's host rounds and binds
+/// (`LAMBDA_VM_TRACE=argue-rounds`): one ladder's host rounds and binds
 /// in wall seconds, printed as one `LADDER HOST ROUNDS` line at its end.
 struct HostRoundTimes {
     on: bool,
@@ -1873,9 +1873,7 @@ struct HostRoundTimes {
 impl HostRoundTimes {
     fn start(trees: usize) -> Self {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let on = *ON.get_or_init(|| {
-            std::env::var("LAMBDA_VM_ARGUE_HOST_ROUND_TIMES").is_ok_and(|v| v.trim() == "1")
-        });
+        let on = *ON.get_or_init(|| math::trace::on("argue-rounds"));
         Self {
             on,
             trees,

@@ -1591,7 +1591,7 @@ impl<'a> WindowedTraceBuilder<'a> {
     /// What the builder holds on the heap, list by list (capacities): the
     /// kept tails and lists, the kept windows, the routed segments, what was
     /// counted ahead and the walk's memory state. A measurement
-    /// (`LAMBDA_VM_BLOCK_MEMLOG`); it changes nothing.
+    /// (`LAMBDA_VM_TRACE=memlog`); it changes nothing.
     pub fn heap_parts(&self) -> Vec<(String, usize)> {
         let mut parts = self.kept.as_ref().map_or_else(Vec::new, Kept::heap_parts);
         parts.push((
@@ -1606,7 +1606,7 @@ impl<'a> WindowedTraceBuilder<'a> {
 
     /// Each list the builder holds, its largest single allocation (a block, a
     /// window's list, or the list): the most one append or one list's growth
-    /// can allocate at once. A measurement (`LAMBDA_VM_BLOCK_MEMLOG`).
+    /// can allocate at once. A measurement (`LAMBDA_VM_TRACE=memlog`).
     pub fn largest_parts(&self) -> Vec<(String, usize)> {
         let mut parts = self
             .kept
@@ -2250,201 +2250,12 @@ pub struct WalkedWindow {
     times: WalkTimes,
 }
 
-/// `LAMBDA_VM_WALK_TIMES=1`: each window's walk timed by its parts
+/// `LAMBDA_VM_TRACE=walk`: each window's walk timed by its parts
 /// ([`WalkTimes`]), summed over the run on the `BLOCK WALKERS` line. A
-/// measurement: the walk, its lists and the tables are the same either way;
-/// unset or any other word omits the per-part times from the line.
-pub(crate) const WALK_TIMES_ENV: &str = "LAMBDA_VM_WALK_TIMES";
-
-/// Whether the walk's parts are timed ([`WALK_TIMES_ENV`]).
+/// measurement: the walk, its lists and the tables are the same either way.
 fn walk_times_on() -> bool {
-    walk_times_word(std::env::var(WALK_TIMES_ENV).ok().as_deref())
+    math::trace::on("walk")
 }
-
-/// [`walk_times_on`] of the knob's value: on for `1` alone.
-fn walk_times_word(value: Option<&str>) -> bool {
-    value.map(str::trim) == Some("1")
-}
-
-/// MEASUREMENT PROBE: `LAMBDA_VM_EXEC_PAD_PROBE=<executor bytes>,<walker
-/// bytes>[,w|r]` makes the executor, and each walker, write that many dead
-/// bytes a cycle into a buffer of its own reused window after window, to
-/// price a byte a cycle on each thread inside a prove. A third part `r` makes
-/// each walker read its bytes instead (the buffer written once, then read
-/// window after window); `w`, or none, writes. Unset, empty or `0,0`: none
-/// (today). Each byte part a multiple of 8 up to [`PAD_MOST`]; anything else
-/// refuses the prove. The bytes never reach a table: the tables are the same.
-pub(crate) const EXEC_PAD_PROBE_ENV: &str = "LAMBDA_VM_EXEC_PAD_PROBE";
-
-/// The most dead bytes a cycle the pad probe writes on one thread.
-pub(crate) const PAD_MOST: usize = 256;
-
-/// The pad probe's setting ([`EXEC_PAD_PROBE_ENV`]): bytes a cycle on the
-/// executor and on each walker, and whether the walkers read theirs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PadProbe {
-    pub executor: usize,
-    pub walker: usize,
-    pub walker_reads: bool,
-}
-
-/// The pad probe's setting of the process's environment.
-pub fn exec_pad_probe() -> Result<PadProbe, String> {
-    parse_pad_probe(std::env::var(EXEC_PAD_PROBE_ENV).ok().as_deref())
-}
-
-/// [`exec_pad_probe`] of the knob's value.
-fn parse_pad_probe(value: Option<&str>) -> Result<PadProbe, String> {
-    let refuse = || {
-        format!(
-            "{EXEC_PAD_PROBE_ENV}={}: <executor bytes>,<walker bytes>[,w|r], each a multiple of 8 up to {PAD_MOST}",
-            value.unwrap_or_default()
-        )
-    };
-    match value.map(str::trim) {
-        None | Some("") => Ok(PadProbe::default()),
-        Some(v) => {
-            let parts: Vec<&str> = v.split(',').map(str::trim).collect();
-            let part = |x: &str| {
-                x.parse::<usize>()
-                    .ok()
-                    .filter(|n| *n <= PAD_MOST && n % 8 == 0)
-                    .ok_or_else(refuse)
-            };
-            let walker_reads = match parts.get(2).copied() {
-                None | Some("w") => false,
-                Some("r") => true,
-                Some(_) => return Err(refuse()),
-            };
-            match parts.as_slice() {
-                [a, b] | [a, b, _] => Ok(PadProbe {
-                    executor: part(a)?,
-                    walker: part(b)?,
-                    walker_reads,
-                }),
-                _ => Err(refuse()),
-            }
-        }
-    }
-}
-
-/// Writes `bytes` dead bytes a cycle for `cycles` cycles from cycle `from`
-/// of `buf` (grown once to the most it is asked for, then reused): eight
-/// bytes at a time, each word its cycle's number from `seed`, so the stores
-/// are real ones. `bytes` 0 writes nothing.
-pub fn pad_write(buf: &mut Vec<u8>, from: usize, cycles: usize, bytes: usize, seed: u64) {
-    if bytes == 0 || cycles == 0 {
-        return;
-    }
-    let end = (from + cycles) * bytes;
-    if buf.len() < end {
-        buf.resize(end, 0);
-    }
-    for (c, row) in buf[from * bytes..end].chunks_exact_mut(bytes).enumerate() {
-        let word = (seed + (from + c) as u64).to_le_bytes();
-        for w in row.chunks_exact_mut(8) {
-            w.copy_from_slice(&word);
-        }
-    }
-    std::hint::black_box(buf.as_ptr());
-}
-
-/// Reads `bytes` a cycle for `cycles` cycles from cycle `from` of `buf`,
-/// eight bytes at a time, and returns their sum (kept, so the loads are real
-/// ones); a range past the buffer's end is first written as [`pad_write`]
-/// writes it (once). `bytes` 0 reads nothing.
-pub fn pad_read(buf: &mut Vec<u8>, from: usize, cycles: usize, bytes: usize, seed: u64) -> u64 {
-    if bytes == 0 || cycles == 0 {
-        return 0;
-    }
-    let end = (from + cycles) * bytes;
-    if buf.len() < end {
-        let have = buf.len() / bytes;
-        buf.truncate(have * bytes);
-        pad_write(buf, have, end / bytes - have, bytes, seed);
-    }
-    let sum = buf[from * bytes..end].chunks_exact(8).fold(0u64, |sum, w| {
-        sum.wrapping_add(u64::from_le_bytes(w.try_into().unwrap_or([0; 8])))
-    });
-    std::hint::black_box(sum)
-}
-
-#[cfg(test)]
-mod pad_probe_tests {
-    use super::{PAD_MOST, PadProbe, pad_read, pad_write, parse_pad_probe};
-
-    /// Unset, empty or `0,0` is none; each part a multiple of 8 up to the
-    /// most; anything else refuses.
-    #[test]
-    fn the_pad_probe_knob_reads_two_parts_and_refuses_the_rest() {
-        let pad = |executor, walker, walker_reads| PadProbe {
-            executor,
-            walker,
-            walker_reads,
-        };
-        for (value, want) in [
-            (None, pad(0, 0, false)),
-            (Some(""), pad(0, 0, false)),
-            (Some("0,0"), pad(0, 0, false)),
-            (Some("16,0"), pad(16, 0, false)),
-            (Some(" 32 , 0 "), pad(32, 0, false)),
-            (Some("0,16"), pad(0, 16, false)),
-            (Some("00,40,w"), pad(0, 40, false)),
-            (Some("00,40,r"), pad(0, 40, true)),
-            (Some("256,256"), pad(PAD_MOST, PAD_MOST, false)),
-        ] {
-            assert_eq!(parse_pad_probe(value), Ok(want), "{value:?}");
-        }
-        for value in [
-            "16", "12,0", "0,4", "264,0", "-8,0", "a,0", "8,8,8", "8,8,x", "8,8,r,r", ",",
-        ] {
-            assert!(parse_pad_probe(Some(value)).is_err(), "{value}");
-        }
-    }
-
-    /// The read form writes its buffer once, then reads its range back: the
-    /// sum is the range's words', and a second read neither grows nor moves
-    /// the buffer. 0 bytes reads nothing.
-    #[test]
-    fn the_pad_reads_its_range_after_writing_it_once() {
-        let mut buf = Vec::new();
-        assert_eq!(pad_read(&mut buf, 0, 3, 0, 7), 0);
-        assert!(buf.is_empty());
-        let sum = pad_read(&mut buf, 0, 4, 16, 10);
-        assert_eq!(buf.len(), 4 * 16);
-        assert_eq!(sum, (10..14u64).map(|w| 2 * w).sum::<u64>());
-        let at = buf.as_ptr();
-        assert_eq!(
-            pad_read(&mut buf, 1, 2, 16, 99),
-            2 * 11 + 2 * 12,
-            "the words written first"
-        );
-        assert_eq!((buf.len(), buf.as_ptr()), (4 * 16, at), "reused, not grown");
-    }
-
-    /// The pad writes `bytes` a cycle over exactly its cycles' range, grows
-    /// the buffer once and reuses it, and writes nothing at 0 bytes.
-    #[test]
-    fn the_pad_writes_its_range_and_reuses_its_buffer() {
-        let mut buf = Vec::new();
-        pad_write(&mut buf, 0, 3, 0, 7);
-        assert!(buf.is_empty(), "0 bytes writes nothing");
-        pad_write(&mut buf, 2, 3, 16, 100);
-        assert_eq!(buf.len(), 5 * 16);
-        assert!(buf[..32].iter().all(|&b| b == 0), "before its range");
-        for c in 2..5usize {
-            let word = (100 + c as u64).to_le_bytes();
-            assert_eq!(&buf[c * 16..c * 16 + 8], &word);
-            assert_eq!(&buf[c * 16 + 8..c * 16 + 16], &word);
-        }
-        let at = buf.as_ptr();
-        pad_write(&mut buf, 0, 4, 16, 0);
-        assert_eq!((buf.len(), buf.as_ptr()), (5 * 16, at), "reused, not grown");
-    }
-}
-
-#[cfg(test)]
-mod walk_times_tests {}
 
 /// A window walk's parts, in seconds: the pre-scan for a halting cycle, the
 /// lists' allocation, and per batch the operations collected from the logs,
@@ -2822,10 +2633,6 @@ fn walk_window(
             .routing_stores(routes_stores(memory_format))
     });
     lap(|t| &mut t.lists, &mut times);
-    // The pad probe's walker part (`LAMBDA_VM_EXEC_PAD_PROBE`, refused at the
-    // prove's start when malformed): dead bytes a cycle beside the batch.
-    let pad = exec_pad_probe().unwrap_or_default();
-    let pad_bytes = pad.walker;
     // Without the list, each batch's ops in one buffer, reused.
     let mut from = 0usize;
     let mut regrown_word_row_bytes = 0;
@@ -2864,20 +2671,6 @@ fn walk_window(
             if before != after {
                 regrown_word_row_bytes += bytes;
             }
-        }
-        if pad_bytes > 0 {
-            WALK_PAD.with(|buf| {
-                let (buf, at, seed) = (
-                    &mut buf.borrow_mut(),
-                    from - part.len(),
-                    (first + from) as u64,
-                );
-                if pad.walker_reads {
-                    pad_read(buf, at, part.len(), pad_bytes, seed);
-                } else {
-                    pad_write(buf, at, part.len(), pad_bytes, seed);
-                }
-            });
         }
         lap(|t| &mut t.walk, &mut times);
         if let (Some(counts), Some(last_ecall)) = (counts.as_deref_mut(), made.as_mut()) {
@@ -2943,11 +2736,6 @@ fn walk_window(
         routed,
         times,
     })
-}
-
-thread_local! {
-    /// A walker thread's pad probe buffer, reused window after window.
-    static WALK_PAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The cycles of a walk's batch (`batch`, `0`: the whole window of `cycles`).

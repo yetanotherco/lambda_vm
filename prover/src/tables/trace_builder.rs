@@ -1024,7 +1024,7 @@ pub(crate) use windowed::DECODE_TRACE_DELAY;
 pub use windowed::{
     Accumulator, CardFillStamps, ChunkJob, CountThreadStamps, RecordsRoom, RegenBuilder,
     RowFamilies, SetupStamps, StreamTable, StreamedChunk, WalkedWindow, Walker, WindowStamps,
-    WindowedTraceBuilder, exec_pad_probe, pad_write,
+    WindowedTraceBuilder,
 };
 #[cfg(feature = "parallel")]
 pub(crate) use windowed::{DeferredChunk, head_log, keccak_rnd_arrivals, parallel};
@@ -10199,7 +10199,7 @@ pub(crate) mod build_stamps {
     static ON: AtomicBool = AtomicBool::new(false);
     static LOG: Mutex<Option<Marks>> = Mutex::new(None);
     /// Called with each mark's label while a build records: a memory log's
-    /// line at each phase end (`LAMBDA_VM_BLOCK_MEMLOG`).
+    /// line at each phase end (`LAMBDA_VM_TRACE=memlog`).
     static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
 
     pub(crate) type Hook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
@@ -10355,7 +10355,7 @@ pub(crate) fn runtime_page_ranges_of(page_configs: &[PageConfig]) -> Vec<crate::
 
 impl Traces {
     /// The bytes the main tables take: eight a cell, or their packed bytes
-    /// (the page configs and the touched cells left out). A measurement (`LAMBDA_VM_BLOCK_MEMLOG`):
+    /// (the page configs and the touched cells left out). A measurement (`LAMBDA_VM_TRACE=memlog`):
     /// every table field is named, so a new one does not compile until it is
     /// counted here.
     pub fn main_bytes(&self) -> usize {

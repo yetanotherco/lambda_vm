@@ -1,4 +1,4 @@
-//! `LAMBDA_VM_BLOCK_MEMLOG=1` ([`super::BlockOptions::memlog`]) samples block host memory and logs
+//! `LAMBDA_VM_TRACE=memlog` ([`super::BlockOptions::memlog`]) samples block host memory and logs
 //! major build, commit and proof boundaries. Lines include RSS, minor faults, jemalloc counters,
 //! pinned buffers, and named allocations. Unnamed bytes are allocated minus named. Jemalloc can
 //! count untouched pages as resident, so RSS minus allocator resident can be negative.
@@ -19,9 +19,9 @@ fn gib(bytes: usize) -> f64 {
     bytes as f64 / GIB
 }
 
-/// What `LAMBDA_VM_BLOCK_MEMLOG=1` turns on. Read where the options are made.
+/// What `LAMBDA_VM_TRACE=memlog` turns on. Read where the options are made.
 pub(crate) fn from_env() -> bool {
-    std::env::var("LAMBDA_VM_BLOCK_MEMLOG").is_ok_and(|v| v.trim() == "1")
+    math::trace::on("memlog")
 }
 
 /// The block's host bytes by where they are; every list at its capacity.

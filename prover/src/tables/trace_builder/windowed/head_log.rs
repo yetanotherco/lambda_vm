@@ -1,4 +1,4 @@
-//! The head of a streamed phase A, stamped (`LAMBDA_VM_BLOCK_HEAD_LOG=1`):
+//! The head of a streamed phase A, stamped (`LAMBDA_VM_TRACE=head`):
 //! for the run's first windows, when the pass took each from the executor,
 //! passed it and handed it out, when a walker walked it (and how much of that
 //! went on seeding its entries) and when it was absorbed; for the first streamed chunks, when each was handed out, laid
@@ -11,10 +11,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
 
-use crate::Error;
-
-pub(crate) const HEAD_LOG_ENV: &str = "LAMBDA_VM_BLOCK_HEAD_LOG";
-
 /// The windows and chunks stamped one by one; past them a chunk counts only
 /// in its table's sums.
 const WINDOWS: usize = 48;
@@ -23,20 +19,9 @@ const CHUNKS: usize = 128;
 static ON: AtomicBool = AtomicBool::new(false);
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
-/// [`HEAD_LOG_ENV`]: unset, empty or `0` is off, `1` on; anything else
-/// refuses the prove.
-pub(crate) fn knob() -> Result<bool, Error> {
-    parse(std::env::var(HEAD_LOG_ENV).ok().as_deref())
-}
-
-fn parse(value: Option<&str>) -> Result<bool, Error> {
-    match value.map(str::trim) {
-        None | Some("" | "0") => Ok(false),
-        Some("1") => Ok(true),
-        Some(v) => Err(Error::Prover(format!(
-            "{HEAD_LOG_ENV}={v}: 1 (phase A's head stamped) or 0"
-        ))),
-    }
+/// `LAMBDA_VM_TRACE=head`.
+pub(crate) fn knob() -> bool {
+    math::trace::on("head")
 }
 
 /// A window of the run, as the head saw it.
@@ -311,18 +296,6 @@ pub(crate) fn take_lines() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_knob_is_off_unless_its_variable_is_one() {
-        assert!(!parse(None).unwrap());
-        assert!(!parse(Some("")).unwrap());
-        assert!(!parse(Some(" 0 ")).unwrap());
-        assert!(parse(Some("1")).unwrap());
-        assert!(parse(Some(" 1")).unwrap());
-        for v in ["2", "on", "true", "01"] {
-            assert!(parse(Some(v)).is_err(), "{v} must refuse the prove");
-        }
-    }
 
     #[test]
     fn the_head_lines_name_each_window_and_chunk_and_the_layout_by_table() {

@@ -33,14 +33,11 @@ static HELD_NANOS: AtomicU64 = AtomicU64::new(0);
 /// carries. Separate from `ACQUISITIONS`, which a level clears.
 static TRACE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
-/// `LFM_CARD_TRACE=1` logs each phase's wait, held duration and wall-clock bounds for matching
+/// `LAMBDA_VM_TRACE=card` logs each phase's wait, held duration and wall-clock bounds for matching
 /// external samples.
 pub fn trace_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LFM_CARD_TRACE") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    })
+    *ON.get_or_init(|| math::trace::on("card"))
 }
 
 thread_local! {
@@ -290,7 +287,7 @@ impl PermitStats {
 pub struct CardPermit {
     guard: Option<std::sync::MutexGuard<'static, ()>>,
     since: Instant,
-    /// Trace-only, `None` unless `LFM_CARD_TRACE` is set: which device phase
+    /// Trace-only, `None` unless `LAMBDA_VM_TRACE` lists `card`: which device phase
     /// this hold is, the seconds it queued, its sequence number, and the epoch
     /// second it was acquired.
     trace: Option<(&'static str, f64, usize, f64)>,

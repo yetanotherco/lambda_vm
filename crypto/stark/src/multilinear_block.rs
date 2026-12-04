@@ -1234,7 +1234,7 @@ impl Narrowing {
 pub const NARROW_MIN_CELLS: usize = 1 << 16;
 
 /// Where a block's committed columns are on the host as they move, in bytes:
-/// a memory log's terms (the block prover's `LAMBDA_VM_BLOCK_MEMLOG`), read
+/// a memory log's terms (the block prover's `LAMBDA_VM_TRACE=memlog`), read
 /// by its sampler while the block proves. It counts and changes nothing.
 pub struct BlockMem {
     /// The group phase A is uploading and committing, eight bytes a cell.

@@ -2651,16 +2651,16 @@ mod tests {
     }
 }
 
-// ───────────────────────── the opening trace (`LAMBDA_VM_WHIR_OPEN_TRACE=1`) ─────
+// ───────────────────────── the opening trace (`LAMBDA_VM_TRACE=open`) ─────
 
-/// `LAMBDA_VM_WHIR_OPEN_TRACE=1`: each WHIR chain's prove synchronizes the card
+/// `LAMBDA_VM_TRACE=open`: each WHIR chain's prove synchronizes the card
 /// at its stage boundaries and prints one `WHIR OPEN TRACE` line with the
 /// seconds each stage took, by round (round 0, round 1, the rest). A
 /// measurement for an untimed run: the synchronizations serialize what the
 /// card would otherwise overlap. It moves no proof byte. Off by default.
 pub fn open_trace_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LAMBDA_VM_WHIR_OPEN_TRACE").as_deref() == Ok("1"))
+    *ON.get_or_init(|| math::trace::on("open"))
 }
 
 /// The stages an opening trace attributes time to, in print order.

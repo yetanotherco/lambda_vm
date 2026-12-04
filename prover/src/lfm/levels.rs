@@ -82,13 +82,8 @@ fn level_rate() -> WlfmRate {
     LEVEL_RATE
 }
 
-/// `LAMBDA_VM_LEVELS_PREFIX_CHECK=1`: the levels' prover checks each table's
-/// preprocessed prefix against the program's before it commits, in a release
-/// build too ([`prefix_check`]).
-pub const PREFIX_CHECK_ENV: &str = "LAMBDA_VM_LEVELS_PREFIX_CHECK";
-
 /// Whether the levels' prover runs its prefix self-check: in a debug build, or
-/// when [`PREFIX_CHECK_ENV`] says so; not in a release prove. It is the
+/// when `LAMBDA_VM_TRACE` lists `prefix-check`; not in a release prove. It is the
 /// prover checking itself and nothing more. The verifier binds every table's
 /// preprocessed prefix itself: through the prepared openings under
 /// [`Level1Binding::Prepared`], through its host comparison of level 1's
@@ -104,7 +99,7 @@ pub fn prefix_check() -> bool {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var(PREFIX_CHECK_ENV).is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| math::trace::on("prefix-check"))
 }
 
 /// Where a chain stops: a verifier constant, named by both sides.
@@ -946,7 +941,7 @@ pub struct Level1Landing {
     /// The groups whose arena words the landing thread made, and the seconds
     /// it took ([`super::whir_block::group_arena_words`]).
     pub words: (usize, f64),
-    /// Where the execution ran, under `LAMBDA_VM_LEVELS_PLACEMENT`.
+    /// Where the execution ran, under `LAMBDA_VM_TRACE=placement`.
     pub placement: Option<super::placement::Placement>,
 }
 

@@ -37,7 +37,7 @@ pub fn fills() -> (u64, u64) {
     )
 }
 
-/// Under `LAMBDA_VM_CARD_UPLOAD_TIMES=1`, the group uploads' tables timed on
+/// Under `LAMBDA_VM_TRACE=uploads`, the group uploads' tables timed on
 /// the card since the process started:
 /// `((packed tables, copy and widen s), (records tables, copy and fill s))`
 /// (`math_cuda::columns::upload_kernel_times`). Zeros otherwise, and in a

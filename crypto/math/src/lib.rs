@@ -12,6 +12,8 @@ pub mod unsigned_integer;
 pub mod fft;
 #[cfg(feature = "alloc")]
 pub mod polynomial;
+#[cfg(feature = "std")]
+pub mod trace;
 
 #[cfg(test)]
 pub mod tests;

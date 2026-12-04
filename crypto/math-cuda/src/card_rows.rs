@@ -1247,7 +1247,7 @@ pub(crate) fn upload_tables(tables: &[TableUpload<'_>]) -> Option<DeviceColumns>
         .flatten();
 
     // ---- pass 2: every kernel ----
-    // `LAMBDA_VM_CARD_UPLOAD_TIMES=1` times each kernel here (its copy was
+    // `LAMBDA_VM_TRACE=uploads` times each kernel here (its copy was
     // made in pass 1), and a derived family's launch as one table.
     let mut clocks = Vec::new();
     for ((table, s), &offset) in tables.iter().zip(&staged).zip(&offsets) {

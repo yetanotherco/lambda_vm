@@ -1,4 +1,4 @@
-//! One `PROVE SPLIT:` line per `multi_prove`, behind `LFM_PROVE_SPLIT=1`.
+//! One `PROVE SPLIT:` line per `multi_prove`, behind `LAMBDA_VM_TRACE=split`.
 //!
 //! # Why this exists next to `instruments`
 //!
@@ -50,13 +50,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// `LFM_PROVE_SPLIT=1` (any non-empty value other than `0`) turns the line on.
+/// `LAMBDA_VM_TRACE=split` turns the line on.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LFM_PROVE_SPLIT") {
-        Ok(v) => !v.is_empty() && v != "0",
-        Err(_) => false,
-    })
+    *ON.get_or_init(|| math::trace::on("split"))
 }
 
 /// Unix epoch seconds, for aligning a phase with an external sampler
