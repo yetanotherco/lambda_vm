@@ -63,6 +63,17 @@ meta def exportBitwise : IO Unit := do
   IO.FS.writeFile "export/bitwise.json" json.compress
   IO.println "wrote export/bitwise.json"
 
+/-- KECCAK_RC is small enough to export whole: 24 rows, one message each, and the message
+is exactly the nine precomputed columns. So there is no sampling here and no separate
+`rows` field -- the channel's messages *are* the table, and `lean_diff_keccak_rc` checks
+every one of them against `generate_row`. -/
+meta def exportKeccakRc : IO Unit := do
+  let channel ← channelJson KeccakRc.table 1 (List.range KeccakRc.numRows)
+  let json := Json.mkObj [("name", "keccak_rc"), ("numRows", KeccakRc.numRows),
+    ("channels", Json.arr #[channel])]
+  IO.FS.writeFile "export/keccak_rc.json" json.compress
+  IO.println "wrote export/keccak_rc.json"
+
 public meta def main : IO Unit := do
   exportCircuit "lt" LT.main
   exportCircuit "eq" EQ.main
@@ -72,3 +83,4 @@ public meta def main : IO Unit := do
   exportCircuit "dvrm" DVRM.main
   exportCircuit "branch" BRANCH.main
   exportBitwise
+  exportKeccakRc
