@@ -64,8 +64,8 @@ theorem canonical_cons {c : RawChannel (F p)} {l : List (RawChannel (F p))}
   · exact hl x hx
 
 /-- Peel the channel list one entry at a time, closing each by evaluating `busOf` on a string
-literal. No two channels are ever compared, so no `Guarantees` closure is ever unfolded: that
-is what keeps this affordable on a chip with 35 interactions. -/
+literal; the `rfl` that follows then meets two syntactically equal channels, so no `Guarantees`
+closure is ever unfolded: that is what keeps this affordable on a chip with 35 interactions. -/
 macro "canonical_channels" : tactic =>
   `(tactic| repeat first
       | exact canonical_nil

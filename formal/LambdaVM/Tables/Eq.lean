@@ -79,9 +79,9 @@ def main (r : Var Row (F p)) : Circuit (F p) Unit := do
 This used to admit `μ = 0` and still ask for the semantics of an active row, which made it
 false on the rows the prover actually emits for padding: `generate_eq_trace` starts from
 `zeroed_fe_vec` and writes only the real rows, so a padding row has `a = b = 0`, where the
-clause below demands `eq = 1` while the trace carries `0`. EQ is the only chip where that
-bites, because it is the only one whose honest value on an all-zero row is not zero: the
-equality of zeros is true. `Padding` covers those rows instead. -/
+clause below demands `eq = 1` while the trace carries `0`. SHIFT and DVRM have the same
+problem, each for its own reason; for EQ it is that the equality of zeros is true. `Padding`
+covers those rows instead. -/
 def Honest (r : Row (F p)) : Prop :=
   r.mu = 1 ∧ IsBool r.invert ∧
   r.a0.val < 2^32 ∧ r.a1.val < 2^32 ∧ r.b0.val < 2^32 ∧ r.b1.val < 2^32 ∧

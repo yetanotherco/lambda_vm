@@ -64,7 +64,8 @@ FRI / WHIR prover, the LogUp argument itself, the executor, GPU code.
 - `LambdaVM/Ensembles/` — tables wired together through their channels.
   `EqLookup.lean` is the first one: `pushStatic` is the provider side of any
   static lookup channel (its row is the vector of multiplicities, the role of
-  the `μ` columns of BITWISE), and `eqLookup` chains the IS_HALF provider, the
+  the `μ` columns of BITWISE), `countedPushStatic` the same on the counted
+  channel, which is the one `eqLookup` uses, and `eqLookup` chains the IS_HALF provider, the
   ZERO provider and the EQ chip in dependency order. `eq_rows_correct` states
   that, for any witness whose constraints hold and whose channels balance,
   every EQ row with `μ = 1` and range-checked operands carries the equality
@@ -343,14 +344,15 @@ only requirement on ALU is a count of one, which holds without relying on any gu
 it is met whatever the finishing order and `tableSoundness_of_stagedRequirements` still
 applies.
 
-`EqLookup`, already in the model (PR #1027), is the contrast. Its `pushStatic` emits the
-entries of a real `StaticLookupChannel` and proves the guarantee from
-membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
-outright — "no component assumes anything" — and states a conclusion about
-rows: every EQ row with `μ = 1` and range-checked operands carries the
-equality bit. There is no `lt_rows_correct`. Writing one needs `pushStatic`,
-or a counted analogue of it, behind LT's three range checks, and this branch
-has neither. What `LtStaged` does establish is that the staged finishing order
+`EqLookup`, already in the model (PR #1027), is the contrast on the providers. Its
+`countedPushStatic` emits the entries of a real `StaticLookupChannel` and proves the guarantee
+from membership in the table, so `eq_rows_correct` discharges `witness.Assumptions`
+outright — "no component assumes anything". It has no ALU consumer, though, so its
+conclusion about EQ rows is vacuous for now (see `Ensembles/` above). There is no
+`lt_rows_correct`. Writing one needs LT's three range checks served by the static-table
+providers (`pushStatic` for `ARE_BYTES`, `countedPushStatic` for `IS_HALF` and `MSB16`)
+rather than by stand-ins, together with an ALU consumer, and `LtStaged` has only the
+consumer. What `LtStaged` does establish is that the staged finishing order
 admits counted pulls, which is what it was written for.
 
 A prototype of the counted channel lived in `LambdaVM/Channels/Counted.lean`
@@ -378,8 +380,9 @@ not at the next ensemble. Adding a bus means adding a line, so a new bus arrives
 spelling decided rather than defaulted.
 
 The check is stated through `busOf`, which looks a name up in `modelChannels`, so each step
-closes by evaluating a `String` and no two channels are ever compared. Comparing them would
-mean unfolding the `Guarantees` closures of a chip with 35 interactions.
+closes by evaluating a `String` and then by `rfl` on two syntactically equal channels, so no
+`Guarantees` closure is ever unfolded. Comparing channels structurally would mean unfolding the
+closures of a chip with 35 interactions.
 
 It leaves `model_channels_agree` behind, which is the `tables_channels` premise of an
 ensemble over all six chips, and `modelChannels_unique_names` is its `unique_channel_names`.
@@ -394,7 +397,7 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The lookups a row makes are assumed, not proven.** Every chip theorem is
   about one row, given that each range check or lookup the row pulls is
   answered correctly. Nothing discharges that for the whole system:
-  `eq_rows_correct` is trivially true because no ALU consumer is modelled, the
+  `eq_rows_correct` is trivially true because `EqLookup` has no ALU consumer, the
   ensembles this branch adds prove `Ensemble.TableSoundness` from providers
   that assume their own answers, and SHIFT has no ensemble. A negative
   multiplicity in an unmodelled table that shares `IS_HALF` (the bug PR #1016
@@ -406,8 +409,8 @@ Scope limits, not bugs. Each is also noted where it applies.
 - **The Lean BITWISE table is compared with Rust on 656 sampled rows.** The
   loop over all 2^20 rows compares `generate_bitwise_row` with a Rust
   transcription of `Bitwise.row`, not with Lean.
-- **The meaning side is not checked.** The ALU guarantee has no consumer,
-  since the CPU is not modelled. "Proved against the spec" means
+- **The meaning side is not checked.** The ALU guarantee has no CPU consumer,
+  since the CPU is not modelled; `LtStaged`'s stand-in consumer concludes `True`. "Proved against the spec" means
   `spec/main@2eaf1f080`, not the `spec/` copy in this repository.
 
 ## Known differences from the Rust prover

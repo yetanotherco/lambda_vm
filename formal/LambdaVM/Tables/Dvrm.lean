@@ -1404,12 +1404,12 @@ theorem requirementsChannelsLawful_of_shallowChannels_subset {F : Type} [FiniteF
   rw [Operations.shallowChannels_eq_interactions_map]
   exact List.mem_map.mpr ⟨i, hi, rfl⟩
 
-/-- The chip touches seven raw channels. `pullUpTo` puts the range checks and the three borrowed
-`ALU` messages on the *counted* channels `IsHalfC`, `ZeroC` and `AluC`, while `Channel.pushIf`
-(the two `DIVREM` pushes) and `Channel.pullIf` (the `ZERO` pulls inlined from `neg`, and the
-`MSB16` pulls from `sign`) stay on the plain `toRaw` channels. A counted channel is *not* the
-`toRaw` one — their pull requirement is `mult ∈ {0, 1}` against `mult ∈ {0, 1, …, N}` — so both
-spellings of `ALU` and of `ZERO` have to be declared. -/
+/-- The chip touches five raw channels and declares all five. Every bus but `ARE_BYTES` is on
+its *counted* channel, the one spelling `Buses/Canonical.lean` fixes for it: `pullUpTo` puts the
+range checks, the `ZERO` checks (the `neg` ones included), the `MSB16` pulls from `sign` and the
+three borrowed `ALU` messages on `IsHalfC`, `ZeroC`, `Msb16C` and `AluC`, and `emitUpTo` puts the
+two `DIVREM` pushes on `AluC` too. `ARE_BYTES` stays on `toRaw`, pulled once with
+multiplicity `1`. -/
 theorem requirementsChannelsLawful : ∀ (input : Var Row (F p)) (offset : ℕ),
     ((main input).operations offset).RequirementsChannelsLawful
       elaborated.channelsWithGuarantees
