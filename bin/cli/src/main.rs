@@ -1291,6 +1291,8 @@ struct AccelCounts {
     arith256: u64,
     arith256_wide: u64,
     arith256_div: u64,
+    /// bn254 G1 scalar multiplications.
+    bn254: u64,
     /// Bytes copied and DMA table rows those copies consume. Keccak and ECSM
     /// cost the same per call, so DMA is the only accelerator whose report needs
     /// a size next to its count: one `memcpy` becomes as many ecalls as the
@@ -1323,6 +1325,7 @@ impl AccelCounts {
             Accelerator::Arith256 => self.arith256 += 1,
             Accelerator::Arith256Wide => self.arith256_wide += 1,
             Accelerator::Arith256Div => self.arith256_div += 1,
+            Accelerator::Bn254 => self.bn254 += 1,
             Accelerator::Fp381 => self.fp381 += 1,
             Accelerator::Fp2Bls381 => self.fp2_381 += 1,
             Accelerator::Fp254 => self.fp254 += 1,
@@ -1529,6 +1532,7 @@ fn cmd_execute(
             println!("Arith256 calls: {}", counts.arith256);
             println!("Arith256Wide calls: {}", counts.arith256_wide);
             println!("Arith256Div calls: {}", counts.arith256_div);
+            println!("Bn254 calls: {}", counts.bn254);
         }
     }
 
@@ -1841,6 +1845,7 @@ mod tests {
             Some(Accelerator::Arith256Wide),
         ),
         (SyscallNumbers::Arith256Div, Some(Accelerator::Arith256Div)),
+        (SyscallNumbers::Bn254, Some(Accelerator::Bn254)),
         (SyscallNumbers::Fp381, Some(Accelerator::Fp381)),
         (SyscallNumbers::Fp2Bls381, Some(Accelerator::Fp2Bls381)),
         (SyscallNumbers::Fp254, Some(Accelerator::Fp254)),
@@ -1914,6 +1919,7 @@ mod tests {
                     + counts.arith256
                     + counts.arith256_wide
                     + counts.arith256_div
+                    + counts.bn254
                     + counts.fp381
                     + counts.fp2_381
                     + counts.fp254
@@ -1936,6 +1942,7 @@ mod tests {
                 Accelerator::Arith256 => counts.arith256,
                 Accelerator::Arith256Wide => counts.arith256_wide,
                 Accelerator::Arith256Div => counts.arith256_div,
+                Accelerator::Bn254 => counts.bn254,
             };
             assert_eq!(
                 expected, 1,

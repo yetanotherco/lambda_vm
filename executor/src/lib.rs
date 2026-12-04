@@ -1,4 +1,5 @@
 pub mod arith;
+pub mod bn254;
 pub mod elf;
 pub mod ethrex_output;
 pub mod flamegraph;

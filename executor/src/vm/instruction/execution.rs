@@ -73,6 +73,10 @@ syscall_numbers! {
     /// ARITH256_DIV table.
     Arith256Div = 103,
     /// Placeholder discriminant. The actual syscall value is
+    /// `BN254_SYSCALL_NUMBER`: one bn254 G1 scalar multiplication, proven by
+    /// the BN254 table and its step table, ECDAS_BN254 (`crate::bn254`).
+    Bn254 = 105,
+    /// Placeholder discriminant. The actual syscall value is
     /// `FP381_SYSCALL_NUMBER`: one multiply, add, subtract or invert in BLS12-381's
     /// base field, proven by the FP381 table (`crate::fp381`).
     Fp381 = 107,
@@ -103,6 +107,7 @@ pub use crate::arith::{
 /// `syscalls/src/sha256.rs`.
 pub const SHA256_SYSCALL_NUMBER: u64 = u64::MAX;
 
+pub use crate::bn254::BN254_SYSCALL_NUMBER;
 pub use crate::fp381::{
     FP2_254_SYSCALL_NUMBER, FP2_381_SYSCALL_NUMBER, FP254_SYSCALL_NUMBER, FP381_SYSCALL_NUMBER,
 };
@@ -416,6 +421,7 @@ impl TryFrom<u64> for SyscallNumbers {
             v if v == ARITH256_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256),
             v if v == ARITH256_WIDE_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Wide),
             v if v == ARITH256_DIV_SYSCALL_NUMBER => Ok(SyscallNumbers::Arith256Div),
+            v if v == BN254_SYSCALL_NUMBER => Ok(SyscallNumbers::Bn254),
             v if v == FP381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp381),
             v if v == FP254_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp254),
             v if v == FP2_381_SYSCALL_NUMBER => Ok(SyscallNumbers::Fp2Bls381),
@@ -456,6 +462,9 @@ pub enum Accelerator {
     Arith256Wide,
     /// A 512-by-256-bit division: one ARITH256_DIV row a call.
     Arith256Div,
+    /// A bn254 G1 scalar multiplication: one BN254 row a call and its
+    /// ECDAS_BN254 step rows.
+    Bn254,
 }
 
 impl SyscallNumbers {
@@ -473,6 +482,7 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256 => ARITH256_SYSCALL_NUMBER,
             SyscallNumbers::Arith256Wide => ARITH256_WIDE_SYSCALL_NUMBER,
             SyscallNumbers::Arith256Div => ARITH256_DIV_SYSCALL_NUMBER,
+            SyscallNumbers::Bn254 => BN254_SYSCALL_NUMBER,
             SyscallNumbers::Fp381 => FP381_SYSCALL_NUMBER,
             SyscallNumbers::Fp254 => FP254_SYSCALL_NUMBER,
             SyscallNumbers::Fp2Bls381 => FP2_381_SYSCALL_NUMBER,
@@ -507,6 +517,7 @@ impl SyscallNumbers {
             SyscallNumbers::Arith256 => Some(Accelerator::Arith256),
             SyscallNumbers::Arith256Wide => Some(Accelerator::Arith256Wide),
             SyscallNumbers::Arith256Div => Some(Accelerator::Arith256Div),
+            SyscallNumbers::Bn254 => Some(Accelerator::Bn254),
             SyscallNumbers::Fp381 => Some(Accelerator::Fp381),
             SyscallNumbers::Fp254 => Some(Accelerator::Fp254),
             SyscallNumbers::Fp2Bls381 => Some(Accelerator::Fp2Bls381),
@@ -1278,6 +1289,18 @@ impl Instruction {
                         )
                         .map_err(ExecutionError::Arith256)?;
                     }
+                    SyscallNumbers::Bn254 => {
+                        // BN254(-17): x10 = R's address, x11 = P's, x12 = K's,
+                        // x13 = the operation (1, multiply).
+                        crate::bn254::run_call(
+                            memory,
+                            registers.read(10)?,
+                            registers.read(11)?,
+                            registers.read(12)?,
+                            registers.read(13)?,
+                        )
+                        .map_err(ExecutionError::Bn254)?;
+                    }
                     SyscallNumbers::Fp381
                     | SyscallNumbers::Fp2Bls381
                     | SyscallNumbers::Fp254
@@ -1473,6 +1496,7 @@ pub fn ecall_log(pc: u64, regs: &[u64; 32]) -> Option<(Log, Option<u64>)> {
         | SyscallNumbers::Arith256
         | SyscallNumbers::Arith256Wide
         | SyscallNumbers::Arith256Div
+        | SyscallNumbers::Bn254
         | SyscallNumbers::Fp381
         | SyscallNumbers::Fp2Bls381
         | SyscallNumbers::Fp254
@@ -1690,6 +1714,8 @@ pub enum ExecutionError {
     Arith256(crate::arith::ArithRefusal),
     #[error("{0}")]
     FieldCall(crate::fp381::FieldRefusal),
+    #[error("{0}")]
+    Bn254(crate::bn254::Bn254Refusal),
 }
 
 // =============================================================================

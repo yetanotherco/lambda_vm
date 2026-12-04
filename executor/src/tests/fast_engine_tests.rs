@@ -10,9 +10,9 @@ use crate::vm::fast::FastExecutor;
 use crate::vm::flat_memory::{FlatLayout, FlatMemory};
 use crate::vm::history::NO_ACCESS;
 use crate::vm::instruction::execution::{
-    BLAKE3_ABSORB_SYSCALL_NUMBER, BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER,
-    DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER, ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER,
-    KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
+    BLAKE3_ABSORB_SYSCALL_NUMBER, BLAKE3_SYSCALL_NUMBER, BN254_SYSCALL_NUMBER,
+    DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER, ECREC_SYSCALL_NUMBER,
+    ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER, KECCAK256_SYSCALL_NUMBER,
 };
 use crate::vm::logs::Log;
 use crate::vm::memory::{GuestMemory, Memory, MemoryError};
@@ -82,7 +82,7 @@ fn value() -> impl Strategy<Value = u64> {
 }
 
 /// Every syscall number the executor knows, and some it does not.
-const SYSCALLS: [u64; 16] = [
+const SYSCALLS: [u64; 17] = [
     1,
     2,
     64,
@@ -96,6 +96,7 @@ const SYSCALLS: [u64; 16] = [
     DMA_MEMCPY_SYSCALL_NUMBER,
     DMA_MEMSET_SYSCALL_NUMBER,
     HINT_SYSCALL_NUMBER,
+    BN254_SYSCALL_NUMBER,
     0,
     77,
     u64::MAX - 40,
@@ -193,7 +194,7 @@ fn reg() -> impl Strategy<Value = u32> {
 /// The ecalls a random program makes, by number: every one whose operands
 /// cannot ask the host for a buffer of an arbitrary length (print, panic and
 /// Keccak-256 can: `ecalls_run_alike` bounds their lengths).
-const RANDOM_ECALLS: [i32; 10] = [64, 93, -2, -3, -4, -11, -12, -30, -31, -32];
+const RANDOM_ECALLS: [i32; 11] = [64, 93, -2, -3, -4, -11, -12, -17, -30, -31, -32];
 
 /// Any instruction word the decoder accepts, its fields at their edges; an
 /// ecall comes with the `addi a7, x0, n` that picks it.
@@ -449,6 +450,78 @@ proptest! {
             let elf = program(0x1000, &all, &extra, &body);
             same_run(&elf, input.clone(), layout, &[1, 2, 3], 1_000)?;
         }
+    }
+}
+
+/// ★ bn254 calls (`crate::bn254`) that the executor takes, run alike on both
+/// engines: random points and scalars, the result over the point, over the
+/// scalar and all three at one place, then one refused call (the zero
+/// residue) that stops both runs with the same error.
+#[test]
+fn bn254_calls_run_alike() {
+    use crate::bn254::{OP_MUL, words_of_point};
+    use ecsm::bn254::{Affine, mul};
+    let g = Affine {
+        x: [1, 0, 0, 0],
+        y: [2, 0, 0, 0],
+    };
+    let mut seed = 0x0bad_5eed_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Six calls: (dst, p, k) as offsets into the extra data, whose point and
+    // scalar slots are filled below.
+    let shape: [(u64, u64, u64); 6] = [
+        (0x300, 0x000, 0x200),
+        (0x340, 0x040, 0x220),
+        (0x080, 0x080, 0x240),
+        (0x260, 0x0c0, 0x260),
+        (0x100, 0x100, 0x100),
+        (0x380, 0x140, 0x2a0),
+    ];
+    let mut extra = vec![0u8; 0x400];
+    let mut fill = |at: u64, words: &[u64]| {
+        for (i, w) in words.iter().enumerate() {
+            let o = at as usize + 8 * i;
+            extra[o..o + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    for &(_, p, k) in &shape {
+        let s: [u64; 4] = std::array::from_fn(|_| next());
+        let point = mul(&g, &s).expect("a multiple of G");
+        let scalar: [u64; 4] = std::array::from_fn(|_| next());
+        fill(p, &words_of_point(&point));
+        if k != p {
+            fill(k, &scalar);
+        }
+    }
+    // The last call's scalar is r: refused.
+    fill(0x2a0, &ecsm::bn254::R);
+    let prologue: Vec<u64> = (1..32).map(|r| if r == 1 { 1 } else { r }).collect();
+    let regs_len = prologue.len() + 5 * shape.len();
+    let extra_base = DATA_BASE + 8 * regs_len as u64;
+    let mut regs = prologue;
+    let mut body = Vec::new();
+    for (n, &(d, p, k)) in shape.iter().enumerate() {
+        let at = 31 + 5 * n as u64;
+        for (j, rd) in [10u32, 11, 12, 13, 17].into_iter().enumerate() {
+            body.push(ld_data(rd, at + j as u64));
+        }
+        body.push(0x73);
+        regs.extend([
+            extra_base + d,
+            extra_base + p,
+            extra_base + k,
+            OP_MUL,
+            BN254_SYSCALL_NUMBER,
+        ]);
+    }
+    for layout in LAYOUTS {
+        let elf = program(0x1000, &regs, &extra, &body);
+        same_run(&elf, vec![], layout, &[1, 2, 3, 7], 1_000).unwrap();
     }
 }
 

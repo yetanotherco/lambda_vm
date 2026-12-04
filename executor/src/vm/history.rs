@@ -11,6 +11,7 @@
 //! accesses within the cycle. [`HISTORY_MAX_CYCLES`] keeps these timestamps in `u32`.
 use std::collections::BTreeMap;
 
+use crate::bn254::{BN254_SYSCALL_NUMBER, POINT_BYTES, SCALAR_BYTES};
 use crate::fp381::Field;
 
 use super::{
@@ -1051,7 +1052,10 @@ fn ecall_registers(cells: &mut RegisterCells, log: &Log, ts: u64, before: &mut V
             keep(cells, before, 12, ts + 1);
             keep(cells, before, 10, ts + 2);
         }
-        n if n == ECREC_SYSCALL_NUMBER || Field::from_syscall(n).is_some() => {
+        n if n == ECREC_SYSCALL_NUMBER
+            || n == BN254_SYSCALL_NUMBER
+            || Field::from_syscall(n).is_some() =>
+        {
             keep(cells, before, 11, ts);
             keep(cells, before, 12, ts + 1);
             keep(cells, before, 10, ts + 2);
@@ -1167,6 +1171,13 @@ pub fn ecall_accesses(
             for i in 0..4u64 {
                 access(state.wrapping_add(8 * i), 8, Some(ts + 1));
             }
+        }
+        n if n == BN254_SYSCALL_NUMBER => {
+            // P's words at T, K's at T + 1, the result's at T + 2.
+            let (out, point, scalar) = (r(10), r(11), r(12));
+            access(point, POINT_BYTES, Some(ts));
+            access(scalar, SCALAR_BYTES, Some(ts + 1));
+            access(out, POINT_BYTES, Some(ts + 2));
         }
         n if n == HINT_SYSCALL_NUMBER => {
             let (input, out) = (r(11), r(12));

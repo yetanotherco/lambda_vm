@@ -15,6 +15,7 @@
 //!
 //! Curve: secp256k1, `y^2 = x^3 + 7 mod p`, `p = 2^256 - 2^32 - 977`, order `N`.
 
+pub mod bn254;
 pub mod curve;
 pub mod ecrec;
 pub mod witness;
