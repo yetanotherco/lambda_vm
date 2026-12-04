@@ -234,6 +234,22 @@ pub fn field_op(
 fn inverse(field: Field, y: &Value) -> Result<Value, FieldRefusal> {
     use num_bigint::BigUint;
 
+    #[cfg(target_pointer_width = "64")]
+    if field == Field::Fp254 {
+        use k256::elliptic_curve::bigint::U256;
+
+        // The ABI supplies four words, including unreduced values. field_op
+        // uses the original Y to compute the quotient after inversion.
+        let low = |v: &U384| U256::from_words([v[0], v[1], v[2], v[3]]);
+        let (inverse, exists) = low(&y[0]).inv_odd_mod(&low(&P254));
+        if !bool::from(exists) {
+            return Err(FieldRefusal::InverseOfZero);
+        }
+        let mut d = [[0; 6]; 2];
+        d[0][..4].copy_from_slice(inverse.as_words());
+        return Ok(d);
+    }
+
     let integer = |v: &U384| {
         let bytes: Vec<_> = v[..field.words()]
             .iter()
@@ -354,8 +370,16 @@ pub fn div_rem_p(n: &[u64; 13]) -> ([u64; 8], U384) {
 }
 
 fn div_rem(field: Field, n: &[u64; 13]) -> ([u64; 8], U384) {
-    let words = field.words();
-    let modulus = field.modulus();
+    match field {
+        Field::Fp254 | Field::Fp2Bn254 => div_rem_fixed::<true>(n),
+        Field::Fp | Field::Fp2 => div_rem_fixed::<false>(n),
+    }
+}
+
+fn div_rem_fixed<const BN254: bool>(n: &[u64; 13]) -> ([u64; 8], U384) {
+    // Each field has a fixed divisor. Specializing both the width and the
+    // modulus lets the compiler normalize its digits at compile time.
+    let (words, modulus) = if BN254 { (4, &P254) } else { (6, &P) };
     let last = words - 1;
     let shift = modulus[last].leading_zeros();
     let n_len = 2 * words + 1;
@@ -779,6 +803,69 @@ mod tests {
                 field_op(field, FieldOp::Inv, &zero, &zero),
                 Err(FieldRefusal::InverseOfZero)
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod bn254_inverse_tests {
+    use super::*;
+    use num_bigint::BigUint;
+
+    fn big(v: &U384) -> BigUint {
+        let bytes: Vec<u8> = v.iter().flat_map(|w| w.to_le_bytes()).collect();
+        BigUint::from_bytes_le(&bytes)
+    }
+
+    fn words(y: &BigUint) -> U384 {
+        let mut v = [0u64; 6];
+        for (i, chunk) in y.to_bytes_le().chunks(8).enumerate() {
+            let mut b = [0u8; 8];
+            b[..chunk.len()].copy_from_slice(chunk);
+            v[i] = u64::from_le_bytes(b);
+        }
+        v
+    }
+
+    /// The four-word BN254 inverse agrees with the big-integer one on reduced
+    /// and unreduced operands (the ABI passes any four words), and refuses
+    /// every multiple of the modulus.
+    #[test]
+    fn the_four_word_bn254_inverse_matches_the_big_integer_inverse() {
+        let p = big(&P254);
+        let mut cases: Vec<BigUint> = vec![
+            0u32.into(),
+            1u32.into(),
+            2u32.into(),
+            &p - 1u32,
+            p.clone(),
+            &p + 1u32,
+            &p + &p - 1u32,
+            &p + &p,
+            (BigUint::from(1u32) << 256) - 1u32,
+        ];
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..256 {
+            let mut w = [0u64; 6];
+            for x in w.iter_mut().take(4) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *x = s;
+            }
+            cases.push(big(&w));
+        }
+        for y in cases {
+            let got = inverse(Field::Fp254, &[words(&y), [0; 6]]);
+            let reduced = &y % &p;
+            if reduced == BigUint::from(0u32) {
+                assert!(got.is_err(), "y = {y:x} is a multiple of p");
+                continue;
+            }
+            let expected = reduced.modpow(&(&p - 2u32), &p);
+            let got = got.expect("an inverse");
+            assert_eq!(big(&got[0]), expected, "y = {y:x}");
+            assert_eq!(got[1], [0; 6], "y = {y:x}: the second coordinate is zero");
         }
     }
 }

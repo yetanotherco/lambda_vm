@@ -1179,9 +1179,7 @@ pub fn ecall_accesses(
             if let Some(field) = Field::from_syscall(n) {
                 // X's words at T, Y's at T + 1, the result's at T + 2.
                 for (address, at) in [(r(11), ts), (r(12), ts + 1), (r(10), ts + 2)] {
-                    for i in 0..field.bytes() / 8 {
-                        access(address.wrapping_add(8 * i), 8, Some(at));
-                    }
+                    access(address, field.bytes(), Some(at));
                 }
             }
         }
