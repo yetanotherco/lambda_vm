@@ -954,7 +954,7 @@ pub struct AirWithBuses<
     /// Lazily captured flat IR of every transition constraint, built once on
     /// first request (prover/GPU/tests only — the verify path never forces it).
     /// Behind `Arc` so clones share the allocation instead of deep-copying the
-    /// program (16-25K nodes on the big tables) per epoch/shard instance.
+    /// program (16-25K nodes on the big tables) per shard instance.
     constraint_program:
         std::sync::OnceLock<std::sync::Arc<crate::constraint_ir::ConstraintProgram<F, E>>>,
     /// A build-time program supplied via [`Self::with_precaptured`], if any.
@@ -988,7 +988,7 @@ pub struct AirWithBuses<
 /// Cloning an `AirWithBuses` copies its derived artifacts — the MetaBuilder-run
 /// constraint metadata, the LogUp layout, and (if already forced) the captured
 /// constraint IR, shared via `Arc` — so a pre-built, pre-captured prototype
-/// clones into per-shard/per-epoch instances without re-running the constraint
+/// clones into per-shard instances without re-running the constraint
 /// bodies. `B`/`PI` ride in `PhantomData` and need no bounds.
 impl<
     F: IsFFTField + IsSubFieldOf<E> + IsPrimeField + Send + Sync,

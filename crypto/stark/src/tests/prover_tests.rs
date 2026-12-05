@@ -672,7 +672,7 @@ fn commit_rows_bit_reversed_matches_commit_bit_reversed() {
     }
 }
 
-/// The cuda default is every table: the sweep in `thoughts/k-sweep-877b/` found
+/// The cuda default is every table: a sweep over core counts found
 /// no core count at which a smaller `k` wins, and `T(k) = S + max(Tmax, W/k)`
 /// has no term that ever favours one. Skipped when the env var pins `k`.
 #[cfg(all(feature = "cuda", feature = "parallel"))]

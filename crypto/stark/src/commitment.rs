@@ -19,8 +19,8 @@
 //!   rows `2i` and `2i+1`). Used by BOTH the main/aux trace LDE and the
 //!   composition-polynomial parts: a FRI query opens a value and its symmetric
 //!   counterpart — exactly this pair — so one Merkle path authenticates both.
-//! - `rows_per_leaf == 1`: one row per leaf. No longer used by the prover; kept
-//!   only so the GPU parity tests can compare against the per-row code path.
+//! - `rows_per_leaf == 1`: one row per leaf. Not used by the prover; kept only
+//!   so the GPU parity tests can compare against the per-row code path.
 //!
 //! The field-element serialization (`write_bytes_be`) + `hash_bytes` path is kept
 //! exactly as before.
@@ -119,10 +119,9 @@ where
 /// [`leaves_bit_reversed_grouped`] at the keccak backend — the leaf hash the
 /// CUDA keccak kernels and their parity tests mirror.
 ///
-/// ⚠ Since the P-a flip this is no longer the *default* leaf hash; it is the
-/// keccak one, which is what the keccak kernels compute and therefore what
-/// their parity tests need. For the production leaf hash of the current
-/// configuration, use [`commit_bit_reversed`] or the alias directly.
+/// ⚠ This is not the *default* leaf hash; it is the keccak one, which is what
+/// the keccak kernels compute and therefore what their parity tests need. For
+/// the production leaf hash of the current configuration, use [`commit_bit_reversed`] or the alias directly.
 pub fn keccak_leaves_bit_reversed_grouped<E>(
     columns: &[Vec<FieldElement<E>>],
     rows_per_leaf: usize,

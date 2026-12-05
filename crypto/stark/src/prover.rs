@@ -290,16 +290,16 @@ where
 /// commitment root. The root fully determines the tree (column content,
 /// domain, blowup and leaf layout all feed the hash), so a hit needs no
 /// re-verification: the lookup key IS the root a rebuild would be checked
-/// against. This is what makes continuation epochs stop re-committing the
-/// same DECODE/BITWISE/range tables once per epoch — those trees are
-/// execution-independent; only the multiplicity columns change per run.
+/// against. This is what stops repeated proofs re-committing the same
+/// DECODE/BITWISE/range tables — those trees are execution-independent; only
+/// the multiplicity columns change per run.
 /// Type-erased so one static serves every field instantiation.
 ///
 /// # ⚠ It is CAPPED in recursion, and why
 ///
-/// The cache was built for the BASE, where the same execution-independent
-/// DECODE/BITWISE/range trees recur every epoch and hit. ✓ Measured on the
-/// block tree (2026-09-14): the recursion inserts **7–9 program-dependent trees
+/// The cache serves the BASE, where the same execution-independent
+/// DECODE/BITWISE/range trees recur from proof to proof and hit. Measured on
+/// the block tree: the recursion inserts **7–9 program-dependent trees
 /// per proof** whose roots never recur — a child's label is a program constant,
 /// so every node proves a distinct program — while still hitting ~35% on the
 /// shared tables. Unbounded, that reached **357 entries at ~99.7 MiB each =
@@ -456,8 +456,8 @@ pub fn precomputed_tree_cache_entries() -> usize {
 
 /// ★ WHETHER THE TREE CACHE EVER HITS — the reading that decides what it is.
 ///
-/// Its own doc says it was built for the BASE's repeating DECODE/BITWISE/range
-/// trees, which are execution-independent. ⚠ In RECURSION the key is the
+/// The cache serves the BASE's repeating DECODE/BITWISE/range trees, which are
+/// execution-independent. ⚠ In RECURSION the key is the
 /// precomputed ROOT and every level proves N DISTINCT programs (a child's label
 /// is a program constant), so the program-dependent tables would MISS on every
 /// proof forever — one insert per proof per table, never hitting, never evicted.
@@ -893,7 +893,7 @@ impl<F: IsFFTField> LdeTwiddles<F> {
     }
 
     /// `1/(2·g·ωⁱ)` for the degree-2 quotient decomposition, computed once per
-    /// domain (an LDE/2-size batch inversion per table per epoch otherwise).
+    /// domain (an LDE/2-size batch inversion per table per proof otherwise).
     /// `Arc`'d so the device-resident copy can pin it (see
     /// `gpu_interp::base_vec_device_handle`).
     fn inv_2x(&self, domain: &Domain<F>) -> &Arc<Vec<FieldElement<F>>> {
@@ -992,11 +992,11 @@ pub(crate) fn composition_eval_stride(blowup_factor: usize, number_of_parts: usi
 }
 
 /// Process-wide `Domain` + `LdeTwiddles` cache keyed by
-/// `(field, trace_length, blowup, coset_offset)`. Continuation epochs
-/// otherwise rebuild the same ~24 MB `Domain` and
-/// ~32 MB twiddle set per epoch; sharing the `Arc`s also lets every lazy
-/// domain-derived cache (composition twiddles, `inv_2x`, OOD constants, FRI
-/// inverse twiddles) fill once per process instead of once per epoch.
+/// `(field, trace_length, blowup, coset_offset)`. Without it every proof
+/// rebuilds the same ~24 MB `Domain` and ~32 MB twiddle set; sharing the `Arc`s
+/// also lets every lazy domain-derived cache (composition twiddles, `inv_2x`,
+/// OOD constants, FRI inverse twiddles) fill once per process instead of once
+/// per proof.
 #[allow(clippy::type_complexity)]
 fn domain_twiddle_cache() -> &'static std::sync::Mutex<
     std::collections::HashMap<(std::any::TypeId, usize, usize, u64), Box<dyn Any + Send + Sync>>,
@@ -1622,7 +1622,7 @@ fn name_panic_payload(
 /// `TABLE_PARALLELISM=1` it cannot change what is resident on the device (one
 /// table at a time, the gate never blocks). What it does change is the order
 /// the host allocator sees the per-table arenas in. Measured on the q=20 wrap
-/// (2^22, blowup 4, RTX 5090 box, 2026-09-07/08), `/usr/bin/time -v` max RSS,
+/// (2^22, blowup 4, RTX 5090 box), `/usr/bin/time -v` max RSS,
 /// proof bytes identical on every row:
 ///
 /// | walk | build | `MALLOC_MMAP_THRESHOLD_` | max RSS |
@@ -1743,7 +1743,7 @@ where
 /// installed on the `Round1` inside, because the two callers install it at
 /// different points: round 2 folds it into the table's own LDE session, the
 /// batched prover keeps every table's parts alive only until they have been
-/// absorbed into the epoch's MMCS.
+/// absorbed into the batched commitment.
 pub(crate) struct CompositionParts<F: IsField + 'static>
 where
     FieldElement<F>: AsBytes + Sync + Send,
@@ -2334,7 +2334,7 @@ pub trait IsStarkProver<
                 // precomputed-columns tree is a pure function of (content,
                 // domain) already pinned by `expected_precomputed_root`, so it
                 // is reused from the process cache when this exact commitment
-                // was built before — across epochs and across proves.
+                // was built before, across proves.
                 let cache_ok = true;
                 let precomputed_tree = match cache_ok
                     .then(|| {
@@ -5038,13 +5038,11 @@ pub trait IsStarkProver<
         let cap = device_cap();
         let vram_budget = cap.map_or(vram_budget, |cap| vram_budget.min(cap));
 
-        // NOTE: an earlier revision published prove-wide pinned-staging size
-        // hints here so worker slabs allocated once at final size. Measured on
-        // a 5090 it BACKFIRED: every worker slot then pays a max-size
-        // cuMemHostAlloc (~160ms avg, 7.5s total vs 4.2s of ladder churn), and
-        // those allocations convoy the driver lock. The mechanism was removed;
-        // don't re-add pre-sizing without a shared-slab design that bounds the
-        // number of allocations.
+        // NOTE: do not pre-size worker slabs from prove-wide pinned-staging
+        // hints. Measured on a 5090 it is slower: every worker slot then pays a
+        // max-size cuMemHostAlloc (~160ms avg, 7.5s total vs 4.2s of ladder
+        // churn), and those allocations convoy the driver lock. Pre-sizing
+        // needs a shared-slab design that bounds the number of allocations.
 
         let vram_gate = VramGate::new(vram_budget);
 
@@ -5153,7 +5151,7 @@ pub trait IsStarkProver<
         // R1 fused GPU pipeline produced one. Pairing is by index: this vector
         // is moved into the per-table `gpu_main_cells` mutex slots below, and
         // each driver only ever touches `gpu_main_cells[idx]` for its own
-        // table. (It used to ride a zip chain through the old phase D.)
+        // table.
         #[cfg(feature = "cuda")]
         let mut main_gpu_handles: Vec<Option<math_cuda::lde::GpuLdeBase>> =
             Vec::with_capacity(num_airs);
@@ -6311,8 +6309,8 @@ pub trait IsStarkProver<
             "[xcheck] table={name}: composition OOD inconsistency (R2 parts: {r2_verdict}; \
              R2 rerun: {rerun_verdict}; R3 trace_ood: {r3_trace_verdict}); aborting"
         );
-        // abort() and not panic!: a panicking prover thread deadlocks the
-        // epoch pipeline (producer stuck in a bounded send), which would turn
+        // abort() and not panic!: a panicking prover thread can deadlock
+        // the pipeline (producer stuck in a bounded send), which would turn
         // every diagnostic catch into a hung process.
         std::process::abort();
     }

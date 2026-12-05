@@ -103,9 +103,8 @@ fn the_blake3_and_keccak_transcripts_diverge() {
 
 /// The configurations' schedules, as a fact rather than as prose.
 ///
-/// The keccak arm MUST stay `None`. Rider 1 is adopted for BLAKE3 only, because
-/// changing the keccak schedule would move every existing proof's challenges —
-/// the one thing P-a's staging holds still until the flip.
+/// The keccak arm MUST stay `None`: the fixed schedule is BLAKE3 only, and
+/// changing the keccak schedule would move every keccak proof's challenges.
 #[test]
 fn only_the_blake3_configuration_takes_the_fixed_schedule() {
     assert!(

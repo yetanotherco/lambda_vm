@@ -1,4 +1,4 @@
-//! Merkle caps on univariate STARK proofs (lever S1).
+//! Merkle caps on univariate STARK proofs.
 //!
 //! Every tree of a proof — main, precomputed, aux, composition, each committed
 //! FRI layer — gets a height-`c` cap under a cap policy. The cap rides at the
@@ -80,7 +80,7 @@ fn verifies(air: &SimpleAdditionAIR<F>, proof: &Proof) -> bool {
 }
 
 /// The same proof over the wire: rkyv, then `multi_verify_archived` (the
-/// read-in-place path host continuation verification uses).
+/// read-in-place path the host verifier uses).
 fn verifies_archived(air: &SimpleAdditionAIR<F>, proof: &Proof) -> bool {
     let multi = MultiProof {
         proofs: vec![proof.clone()],

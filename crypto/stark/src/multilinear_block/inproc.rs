@@ -1,4 +1,4 @@
-//! Stage 2 control messages. The adapter shares the existing phase-A witness
+//! Control messages of the in-process adapter. The adapter shares the existing phase-A witness
 //! and phase-B card scheduler. One logical worker can own groups on any card.
 
 use std::num::NonZeroUsize;
@@ -585,7 +585,7 @@ where
     FieldElement<E>: AsBytes + Send + Sync,
     T: IsTranscript<E> + Default,
 {
-    // Stage 2 channels are process-local. The counter distinguishes
+    // The channels are process-local. The counter distinguishes
     // simultaneous and retried attempts within this process.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let attempt = (u128::from(std::process::id()) << 64) | u128::from(NEXT.fetch_add(1, Relaxed));

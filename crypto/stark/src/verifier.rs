@@ -52,8 +52,8 @@ pub struct GenericVerifier<
     phantom: PhantomData<(Field, FieldExtension, PI, H)>,
 }
 
-/// Production verifier using [`DefaultStarkHash`]. The recursion guest's blob and
-/// continuation entry points supply only proof options, so this alias selects their hash.
+/// Production verifier using [`DefaultStarkHash`]. Entry points that supply only
+/// proof options, such as the recursion guest's, use this alias to select the hash.
 pub type Verifier<Field, FieldExtension, PI> =
     GenericVerifier<Field, FieldExtension, PI, DefaultStarkHash>;
 

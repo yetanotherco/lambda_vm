@@ -1,4 +1,4 @@
-//! Merkle caps of a univariate STARK proof (lever S1).
+//! Merkle caps of a univariate STARK proof.
 //!
 //! Every tree of a proof is opened once per query: the trace trees (main,
 //! precomputed, aux), the composition tree and each committed FRI layer. Under

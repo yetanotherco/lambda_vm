@@ -136,8 +136,8 @@ pub static R4_DEEP_FRI: Slot = Slot::new();
 /// The scale that settles which arm ran: one 2^20 grind costs **~105 ms/table**
 /// on the host at BLAKE3's 100 ns. Single-digit milliseconds is the device.
 ///
-/// ⇒ and the line no longer makes anyone infer it: `on device` below counts the
-/// device dispatches this call actually made.
+/// `on device` below counts the device dispatches this call actually made, so
+/// the arm need not be inferred from the time.
 pub static R4_GRIND: Slot = Slot::new();
 /// Round 4: query sampling, the FRI query phase and the DEEP openings.
 pub static R4_QUERIES: Slot = Slot::new();
@@ -147,7 +147,7 @@ pub static R4_QUERIES: Slot = Slot::new();
 static GRIND_GPU_SEEN: AtomicU64 = AtomicU64::new(0);
 
 /// Device grinds so far on the keccak arm — the process total a line takes its
-/// `on device` delta of (the univariate prover grinds with keccak-256).
+/// `on device` delta of.
 pub fn device_grinds_now() -> u64 {
     #[cfg(feature = "cuda")]
     return crate::gpu_lde::gpu_grind_calls();

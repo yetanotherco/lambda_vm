@@ -1274,13 +1274,13 @@ pub fn gpu_leaf_hash_calls() -> u64 {
 ///
 /// # Why this exists
 ///
-/// `prover::lfm::registry::build_artifacts_with_hasher` commits every program's
-/// instruction column groups on the HOST — interpolate, coset-expand, Merkle —
-/// and lane P measured that at 12.6 s per epoch wrap and 22.0 s per interior
-/// node, the largest phase of the recursion pipeline, while the card sat at
-/// 1 MiB and 0%. The identical operation on the main trace already runs on the
-/// device inside `r1_main_commit`. This is the entry point that lets the
-/// artifact build reach it, and it is a `pub` wrapper rather than a visibility
+/// Committing every program's instruction column groups on the HOST —
+/// interpolate, coset-expand, Merkle — was the largest phase of the recursion
+/// pipeline while the card sat idle. The identical operation on the main trace
+/// already runs on the device inside `r1_main_commit`. This is the entry point
+/// that lets the artifact build reach it
+/// (`prover::lfm::commit::commit_group_device_or_host`), and it is a `pub`
+/// wrapper rather than a visibility
 /// change because the caller lives in another crate and should see one named
 /// function, not the dispatch layer's internals.
 ///
@@ -1308,9 +1308,8 @@ pub fn gpu_leaf_hash_calls() -> u64 {
 /// precomputed tree on the device from the row-major main trace and REFUSES the
 /// proof when its root differs from the one the AIR declares
 /// (`ProvingError::PrecomputedCommitmentMismatch`),
-/// and for an LFM proof the declared root is exactly what the host artifact build
-/// produced. Every GPU recursion proof passes that check today. The six
-/// `registry_drift_*` tests are the gate that keeps it true for this caller.
+/// and for an LFM proof the declared root is exactly what the artifact build
+/// produced, so a device path that hashed differently would fail that check.
 ///
 /// `None` means the device declined — admission said no, the field is not
 /// Goldilocks, or the shape is degenerate — and the caller must commit on the
@@ -2734,8 +2733,7 @@ where
 }
 
 /// The device's VRAM admission budget in bytes, if a CUDA backend is up.
-/// Lets callers outside this crate (the epoch builder's trace pre-upload)
-/// size their riding-ahead allocations relative to the same budget the
+/// Lets callers outside this crate size their riding-ahead allocations relative to the same budget the
 /// per-table scheduler admits against.
 pub fn device_vram_budget_bytes() -> Option<u64> {
     math_cuda::device::backend()
@@ -3636,7 +3634,7 @@ where
 /// Device-resident coset point buffers, keyed by `(len, points[0], points[1])`
 /// — a geometric coset is fully determined by its length and first two terms,
 /// so the key needs no allocation pinning. R3 OOD and the R4 DEEP inv_denoms
-/// build used to re-upload the SAME domain points per table per epoch (~19 GB
+/// build used to re-upload the SAME domain points per table per proof (~19 GB
 /// per 100tx prove measured); one upload per distinct coset now serves the
 /// whole process (a handful of sizes, ~2-16 MiB each, never evicted — same
 /// policy as the host-side domain caches).

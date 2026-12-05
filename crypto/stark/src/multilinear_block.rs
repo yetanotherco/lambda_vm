@@ -2264,7 +2264,7 @@ where
 /// group's prepared tables, opened on the group's fork after the group's own
 /// opening — each table's columns at that table's point.
 ///
-/// It is the epoch's prepared opening ([`crate::multilinear_table::Prepared`])
+/// It is the proof's prepared opening ([`crate::multilinear_table::Prepared`])
 /// per group: its roots are DERIVED by the verifier and absorbed after the group
 /// roots, before `z`; the columns stay in the group's stack too, and the opening
 /// proves the derived commitment takes the values each table's own argument

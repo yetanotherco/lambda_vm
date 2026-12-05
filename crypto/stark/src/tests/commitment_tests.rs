@@ -1,7 +1,7 @@
 //! Unit tests for the Merkle commitment layer (`crate::commitment`): they pin
 //! the bit-reversed, row-grouped leaf byte layout that the GPU kernels and the
-//! verifier's `verify_opening_pair` must match. Previously this layout was only
-//! covered transitively through full prove→verify.
+//! verifier's `verify_opening_pair` must match, directly rather than only through
+//! a full prove→verify.
 
 use crate::commitment::{
     ROWS_PER_LEAF, commit_bit_reversed, keccak_leaves_bit_reversed,
@@ -49,7 +49,7 @@ where
 }
 
 /// The keccak batched backend, named. `keccak_leaves_*` is the CUDA parity
-/// reference and computes keccak whatever the default is (P-a Stage 6), so a
+/// reference and computes keccak whatever the default is, so a
 /// test of THOSE helpers must say keccak on both sides.
 type KeccakBatched = <KeccakStarkHash as StarkHash>::Batched<F>;
 

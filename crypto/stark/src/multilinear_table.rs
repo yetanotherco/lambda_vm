@@ -654,7 +654,7 @@ where
     FieldElement<E>: AsBytes + Sync + Send,
 {
     tables: Vec<CommittedTable<'a, F, E>>,
-    /// The epoch's columns on the card, alive as long as the tables that read
+    /// The proof's columns on the card, alive as long as the tables that read
     /// them. `None` when there is no device or it would not promise the room.
     store: Option<Arc<multilinear::gpu::ResidentColumns>>,
     /// The stacks the tables are committed in, in table order. One is the usual
@@ -1064,8 +1064,8 @@ pub struct TableProof<E: IsField> {
 /// agreement, and it is public for exactly that reason: when the block grew the
 /// derived root, the two call sites inside this module grew with it and a
 /// hand-rolled replay in the prover crate did not, so the counterparty was
-/// computed at challenges no table had been checked at and every epoch that
-/// published output failed on `BusImbalance`. The epochs that published nothing
+/// computed at challenges no table had been checked at and every proof that
+/// published output failed on `BusImbalance`. The proofs that published nothing
 /// could not see it, because the counterparty is zero there without reading
 /// either challenge.
 ///
@@ -1132,13 +1132,13 @@ where
 ///
 /// ★ THE TABLE INDEX IS WHAT GENERALISED; THE COLUMN INDEX IS WHAT KEEPS IT
 /// HONEST. DECODE's prepared commitment covers ONE table's leading five columns.
-/// The cross-epoch genesis stack covers one table PER DENSE PAGE, each settled
+/// The genesis stack covers one table PER DENSE PAGE, each settled
 /// at its own reduced point — so the opening needed a table LIST, which is the
 /// change. The column index rides along because a list of tables alone cannot
 /// say WHICH columns of each, and the contract those columns must satisfy is
 /// exact: see [`prefix_at`].
 ///
-/// ⚠ A CROSS-EPOCH PAGE'S STACK CARRIES BOTH ITS COLUMNS, and that is a cost
+/// ⚠ A GENESIS PAGE'S STACK CARRIES BOTH ITS COLUMNS, and that is a cost
 /// paid to avoid changing a contract. A GLOBAL_MEMORY page presents
 /// `[OFFSET, INIT]`; only INIT is worth an opening, since OFFSET is the identity
 /// ramp whose extension costs `num_vars − 1` rows to check outright. But
@@ -1236,13 +1236,13 @@ where
 /// whose preprocessed columns it covers.
 ///
 /// DECODE's five preprocessed columns are ELF-derived: the same bytes in every
-/// epoch of every run of that program. Committing them per epoch and then
-/// re-evaluating their MLEs per epoch is work that depends on nothing the epoch
-/// chose. This carries a commitment built once per ELF, so the epoch pays an
-/// opening instead of five 2^20 folds.
+/// run of that program. Committing them per proof and then re-evaluating their
+/// MLEs is work that depends on nothing the proof chose. This carries a
+/// commitment built once per ELF, so the proof pays an opening instead of five
+/// 2^20 folds.
 ///
 /// ★ ONE STACK, SEVERAL TABLES, SEVERAL POINTS — and no new machinery for it.
-/// The cross-epoch proof's genesis pages are one table each, so their INIT
+/// The genesis pages are one table each, so their INIT
 /// columns are claimed at as many different reduced points as there are dense
 /// pages. [`stacked_eval::Claimed::PerColumn`] has always resolved the point
 /// per column — it is what every group opening in [`multi_prove`] already uses
@@ -1286,9 +1286,9 @@ pub struct MultiProof<F: IsField, E: IsField> {
     ///
     /// DECODE's five preprocessed columns are ELF-derived, so their commitment
     /// is a function of the program alone and is built ONCE per ELF rather than
-    /// per epoch. This opens it at DECODE's own reduced point, and the verifier
+    /// per proof. This opens it at DECODE's own reduced point, and the verifier
     /// compares the opened values against the ones DECODE's table settled on —
-    /// which replaces re-evaluating five 2^20 MLEs on every epoch.
+    /// which replaces re-evaluating five 2^20 MLEs on every proof.
     ///
     /// ⚠ Its ROOT IS NOT IN [`roots`](Self::roots), and that is deliberate. The
     /// verifier derives the root from the ELF it already holds and absorbs the
@@ -1709,10 +1709,10 @@ where
 /// columns a PREPARED OPENING already settled, and it is the whole saving: those
 /// columns are tied to an ELF-derived commitment by an opening at this very
 /// point, so evaluating their MLEs here would prove the same thing a second time
-/// at `5 * 2^20` folds an epoch.
+/// at `5 * 2^20` folds a proof.
 ///
 /// ⚠ A LEADING COUNT AND NOT A SET, deliberately, and a prepared commitment is
-/// shaped to fit it rather than the other way round. A cross-epoch genesis page
+/// shaped to fit it rather than the other way round. A genesis page
 /// presents `[OFFSET, INIT]` and only INIT is worth an opening — but `{1}` is
 /// not a prefix, so the stack carries BOTH of that page's columns and settles
 /// `2`. The page loses its OFFSET ramp, which on the block is 51 rows against
@@ -2310,7 +2310,7 @@ where
 
     // The out-of-band opening, each column at the reduced point of the table
     // whose preprocessed column it is. `PerColumn` because those points are in
-    // general different — a cross-epoch genesis page is a table of its own — and
+    // general different — a genesis page is a table of its own — and
     // settling each column at its own table's point is what makes the opened
     // values comparable to that table's own claimed values.
     //

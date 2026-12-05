@@ -58,7 +58,7 @@ pub struct Domain<F: IsFFTField> {
     pub(crate) blowup_factor: usize,
     pub(crate) interpolation_domain_size: usize,
     /// Domain-derived values that rounds 2-4 otherwise rebuild per table per
-    /// epoch (each involves an LDE-size-order batch inversion or clone).
+    /// proof (each involves an LDE-size-order batch inversion or clone).
     ood_constants: std::sync::OnceLock<DomainConstants<F>>,
     fri_inv_twiddles: std::sync::OnceLock<Vec<FieldElement<F>>>,
     boundary_z_inv: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<FieldElement<F>>>>>,
@@ -123,7 +123,7 @@ impl<F: IsFFTField> Domain<F> {
     }
 
     /// Boundary-zerofier inverse evaluations `1/(x − g^step)` over the LDE
-    /// coset, cached per step: boundary constraints, tables, and epochs that
+    /// coset, cached per step: boundary constraints, tables, and proofs that
     /// share this domain otherwise each pay an LDE-size batch inversion.
     pub(crate) fn boundary_zerofier_inv(&self, step: usize) -> Arc<Vec<FieldElement<F>>> {
         if let Some(v) = self.boundary_z_inv.lock().unwrap().get(&step) {

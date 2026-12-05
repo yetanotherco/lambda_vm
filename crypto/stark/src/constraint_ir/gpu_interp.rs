@@ -190,7 +190,7 @@ fn bzinv_device_handles(
 
 /// The program-derived half of a lowered call: the flat device blob plus its
 /// packed program uniforms. Depends only on the program content — identical
-/// across continuation epochs and table shards — so it is cached process-wide
+/// across proofs and table shards — so it is cached process-wide
 /// (see [`lowering_cache`]).
 struct LoweredProgram {
     dev: DeviceProgram,

@@ -5,7 +5,7 @@
 //! Retrying that challenge then costs `2^grinding_factor` hashes, which is what
 //! lets a query count buy more soundness than its own bits.
 //!
-//! Lives here rather than in a proof-system crate because both the univariate
+//! Lives here rather than in a proof-system crate because both the STARK
 //! prover and the multilinear one grind against the same primitive, and so does
 //! the device dispatch below: `multilinear` cannot reach `stark`, which depends
 //! on it.
@@ -63,7 +63,7 @@ where
 /// finished first, and on the device arm it is whatever the kernel's scan
 /// reached. That much is a known property. What makes it load-bearing for any
 /// byte gate is what happens next: **the nonce is absorbed into the
-/// transcript** (`multilinear::whir_chain::grind`, and the univariate prover
+/// transcript** (`multilinear::whir_chain::grind`, and the STARK prover
 /// likewise), so every challenge drawn after the first grind depends on which
 /// valid nonce the search happened to return. Two honest runs therefore differ
 /// in every Merkle root, every out-of-domain value and every opening from the

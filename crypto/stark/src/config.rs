@@ -29,7 +29,7 @@ pub type Commitment = [u8; COMMITMENT_SIZE];
 /// A cuda build honours it because `gpu_lde`'s tree entry points dispatch on
 /// the configuration: every backend they accept is a [`DeviceTreeBackend`],
 /// whose `COMMITMENT_HASH` constant selects the device kernel family
-/// (keccak or the Track G BLAKE3 kernels) at each leaf, level and FRI-layer
+/// (keccak or the BLAKE3 kernels) at each leaf, level and FRI-layer
 /// launch. The transcript and grinding follow the same configuration through
 /// [`StarkHash::Transcript`], and the pairing asserts at the bottom of this
 /// file keep a configuration's commitment and Fiat-Shamir hashes from ever
@@ -48,9 +48,8 @@ pub type BatchedMerkleTree<F> = MerkleTree<BatchedMerkleTreeBackend<F>>;
 ///
 /// The CUDA keccak kernels compute keccak whatever the host default is, so
 /// their parity tests need a CPU reference that says keccak rather than one
-/// that says "whatever is default". While keccak WAS the default the aliases
-/// served both purposes; the flip separated them, and a parity test left on an
-/// alias would report a hash change as a kernel bug.
+/// that says "whatever is default": a parity test left on an alias would report
+/// a hash change as a kernel bug.
 pub type KeccakBatchedMerkleTreeBackend<F> = BatchKeccak256Backend<F>;
 pub type KeccakFriLayerMerkleTreeBackend<F> = PairKeccak256Backend<F>;
 pub type KeccakFriLayerMerkleTree<F> = MerkleTree<KeccakFriLayerMerkleTreeBackend<F>>;
@@ -70,11 +69,9 @@ pub type FriLayerMerkleTree<F> = MerkleTree<FriLayerMerkleTreeBackend<F>>;
 ///
 /// This trait closes that hole: `COMMITMENT_HASH` is the dispatch key
 /// `gpu_lde` hands to `math-cuda`, which selects the kernel family at every
-/// leaf, level and FRI-layer launch — or, for a hash whose kernels are not yet
-/// ported (the algebraic three), aborts at that launch with `unimplemented!`
-/// naming the hash. Either way a tree labelled `Self` was hashed by `Self`'s
-/// kernels or was not built at all; what the trait rules out is the third
-/// outcome, a tree built by another hash's kernels and labelled `Self`.
+/// leaf, level and FRI-layer launch. A tree labelled `Self` is therefore hashed
+/// by `Self`'s kernels or is not built at all; what the trait rules out is the
+/// third outcome, a tree built by another hash's kernels and labelled `Self`.
 ///
 /// Implementing it is therefore the reviewable statement of WHICH hash the
 /// device must compute for this backend, not a claim that it already can. A
@@ -115,11 +112,9 @@ where
 ///
 /// It is the machine-readable form of what the aliases above say in types, and
 /// it exists so that code reasoning about *which hash is inside a root* can
-/// match on it exhaustively rather than assert it in prose — see
-/// `build_artifacts_with_hasher` in `prover/src/lfm/registry.rs`, whose
-/// artifacts name a hash. Every such match is a place that has to be revisited
-/// before this crate commits under a second hash; adding [`Self::Blake3`] broke
-/// them, which is what that mechanism is for.
+/// match on it exhaustively rather than assert it in prose — see the matches in
+/// `prover/src/zf_format.rs`. Every such match is a place that has to be
+/// revisited before this crate commits under a second hash.
 ///
 /// ★ Under `cuda` every variant also needs a `math_cuda::DeviceHash` twin.
 /// `gpu_lde`'s bridge is total in both directions and asserts the pairing at
@@ -131,7 +126,7 @@ pub enum CommitmentHash {
     /// Keccak-256 at both the leaf and the parent layer.
     Keccak256,
     /// `Blake3Chain` at both the leaf and the parent layer — the single-chunk
-    /// BLAKE3 chain of PA-PLAN §1.7, at the round count `crypto`'s
+    /// BLAKE3 chain ([`crypto::hash::blake3::chain`]), at the round count `crypto`'s
     /// `blake3-6round` feature selects.
     ///
     /// The round count is deliberately **not** a second variant. It is a
@@ -151,9 +146,8 @@ pub enum CommitmentHash {
 /// not know: it is a global, the configuration is per-type. Code that names the
 /// hash inside a *particular* proof's roots must read `H::COMMITMENT_HASH` at
 /// the call site; only code that names the hash of the aliases may read this.
-/// `prover::lfm::registry` reads this one because its commit helpers are
-/// hard-wired to the aliases — when they become generic over `H`, that read
-/// moves with them (PA-PLAN §4.2).
+/// A caller whose commit helpers are hard-wired to the aliases may read this
+/// one; when they become generic over `H`, the read moves to `H::COMMITMENT_HASH`.
 ///
 /// It is defined as [`DefaultStarkHash`]'s own constant rather than restated, so
 /// the `cuda` fork cannot be taken here and forgotten there.
@@ -316,7 +310,7 @@ impl StarkHash for KeccakStarkHash {
 /// Separately, and for the parent layer rather than the leaf: a parent's message
 /// is the two 32-byte children, and at 64 bytes `Blake3Chain` is a single BLAKE3
 /// compression in the framing the device kernels implement
-/// (`crypto::hash::blake3::chain`, PA-PLAN §1.7 P2).
+/// (`crypto::hash::blake3::chain`).
 ///
 /// # What selects it
 ///
@@ -325,7 +319,7 @@ impl StarkHash for KeccakStarkHash {
 /// and the transcript and grinding follow through [`StarkHash::Transcript`].
 /// The RV64 guest reaches it through the same aliases and hashes with the
 /// `blake3_compress_6round` precompile; a cuda build reaches it through
-/// `gpu_lde`'s [`DeviceTreeBackend`] dispatch onto the Track G BLAKE3
+/// `gpu_lde`'s [`DeviceTreeBackend`] dispatch onto the BLAKE3
 /// kernels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Blake3StarkHash;

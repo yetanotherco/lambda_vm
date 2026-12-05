@@ -10,7 +10,7 @@ pub type BatchKeccak256Backend<F> = FieldElementVectorBackend<F, Keccak256, 32>;
 pub type PairKeccak256Backend<F> = FieldElementPairBackend<F, Keccak256, 32>;
 
 /// The BLAKE3 batched-leaf backend, over [`Blake3Chain`] — the single-chunk
-/// chain specified in PA-PLAN §1.7.
+/// chain ([`crate::hash::blake3::Blake3Chain`]).
 ///
 /// It is the *same* generic backend the keccak alias is, with the digest
 /// swapped, and that is load-bearing rather than an economy. The leaf byte

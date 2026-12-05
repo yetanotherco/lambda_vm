@@ -289,7 +289,7 @@ pub fn unpack_syscall_out(state: &[u64; SYSCALL_STATE_DWORDS]) -> [u32; 16] {
 /// place where a guest reaches the accelerator and one framing above it. Adding
 /// a second call to [`blake3_compress_rounds`] in this file would put a
 /// compression outside the accelerator's reach on the guest and split the two
-/// paths silently — the trap PA-PLAN §1.4 names.
+/// paths silently.
 ///
 /// `t` is not a parameter: the construction is a single chunk that never ends,
 /// so the counter is 0 at every block (§1.7). The syscall ABI still carries a
@@ -572,7 +572,7 @@ impl Blake3Chain {
 
 /// ★ A 64-byte Merkle parent in ONE compression, with no sponge around it.
 ///
-/// **P2 is what makes this exact** (PA-PLAN §1.7.2): a 64-byte message is a
+/// **This is exact because** a 64-byte message is a
 /// single block, first and last at once, so `Blake3Chain::hash(left ‖ right)`
 /// IS `compress(IV, left‖right, t = 0, block_len = 64, FLAGS_ONE_BLOCK)`. This
 /// computes that directly — no `Blake3Chain` object, no incremental absorb, no
@@ -731,7 +731,7 @@ pub const fn kat_message_byte(i: usize) -> u8 {
     (i as u8).wrapping_mul(37).wrapping_add(11)
 }
 
-/// The lengths [`CHAIN_KAT_6ROUND`] covers, in order. PA-PLAN §1.7.4 says what
+/// The lengths [`CHAIN_KAT_6ROUND`] covers, in order, and what
 /// each one discriminates: the empty message is one block (0); `block_len` is
 /// the true length and the tail is zero-padded (1, 31, 63); a 64-byte message is
 /// the parent form (64); the chain's first step moves `CHUNK_END | ROOT` off
@@ -758,7 +758,7 @@ pub const CHAIN_KAT_LENS: [usize; 12] = [0, 1, 31, 63, 64, 65, 127, 128, 192, 25
 ///
 /// Every entry from length 0 to 1024 was **independently reproduced** by #903's
 /// Python oracle (`tooling/blake3-second-source/blake3-oracle/blake3_ref.py`) evaluated at
-/// `rounds = 6`, on 2026-08-14. That oracle is a full standard-BLAKE3
+/// `rounds = 6`. That oracle is a full standard-BLAKE3
 /// implementation with the round count as a parameter, written by another author
 /// for a different purpose, and at `rounds = 7` it reproduces the official
 /// `blake3` package bit-for-bit at every length checked — including the

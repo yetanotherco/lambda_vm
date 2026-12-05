@@ -60,7 +60,7 @@ where
     /// The incremental form of the same leaf hash. See [`IsLeafHasher`].
     ///
     /// `Send` because there is one of these per leaf and the base layer of a real
-    /// epoch has millions: absorbing them is parallel across leaves, exactly as
+    /// proof has millions: absorbing them is parallel across leaves, exactly as
     /// the one-shot leaf hashing is.
     type LeafHasher: IsLeafHasher<F, Node = Self::Node> + Send;
 
