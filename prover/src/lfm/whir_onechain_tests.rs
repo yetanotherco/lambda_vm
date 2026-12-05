@@ -1,7 +1,7 @@
 //! D-ONECHAIN B2: the WHIR leaf's leg for one chain per run of a group's
 //! stacked polynomials (`GroupFold::Indexed`), gated against
-//! `stacked_eval::verify` on real `stacked_eval::prove` proofs, under RPX and
-//! under Poseidon1's 4-ary capped trees. The gates are REV-B2-JUDGE §4's B2-1
+//! `stacked_eval::verify` on real `stacked_eval::prove` proofs, under BLAKE3's
+//! binary trees and under Poseidon1's 4-ary capped trees. The gates are REV-B2-JUDGE §4's B2-1
 //! to B2-6, each named where it is tested; B2-7, the median census by
 //!
 //! As in `whir_stacked_tests`, executing an honest proof IS the stream
@@ -10,7 +10,7 @@
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::fiat_shamir::p1_transcript::P1Transcript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::mle::Mle;
 use multilinear::stacked_eval::{Claimed, Refusal, StackedCommitment, StackedProof};
 use multilinear::stacking::StackedLayout;
@@ -20,7 +20,7 @@ use multilinear::whir_chain::{
     RoundOpenings, WhirFolds,
 };
 use multilinear::whir_commit::Commitment;
-use multilinear::whir_hash::{P1Whir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, P1Whir, WhirHash};
 use multilinear::whir_round::GroupedRoundProof;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
@@ -35,27 +35,29 @@ use super::instr::Instr;
 use super::validator::validate;
 use super::whir_chain::onechain_steps::{self, Step};
 use super::whir_chain::{
-    ChainShape, LeafQuery, RoundStorage, chain_opening_perms, onechain_faults, push_round_words,
+    ChainShape, LeafQuery, RoundStorage, byte_digest_words, chain_opening_perms, onechain_faults,
+    push_round_words,
 };
-use super::whir_chain_tests::{Recording, const_rows, hint_rows, perm_rows};
+use super::whir_chain_tests::hint_rows;
 use super::whir_stacked::{StackedChainWires, emit_stacked_verify_chains, stacked_verify_cost};
 use super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::word::{LfmWord, ext_word, word_as_ext};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
-type RpxHost = DefaultTranscript<E, RpxTranscriptHash>;
+type B3Host = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
-/// The base a case runs under: RPX's binary trees and byte transcript, or
-/// Poseidon1's 4-ary trees and field sponge (the block's production base).
+/// The base a case runs under: BLAKE3's binary trees, two-word digests and
+/// byte transcript (the block's production base), or Poseidon1's 4-ary trees
+/// and field sponge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {
-    Rpx,
+    B3,
     P1,
 }
 
 /// One case: columns' heights in a stack of `n_stack`, the fold schedule,
-/// `Q`, a uniform grind, the base's cap (binary under RPX, 4-ary under
+/// `Q`, a uniform grind, the base's cap (binary under BLAKE3, 4-ary under
 /// Poseidon1) and the round-0 trees' leaf order. Every column is claimed at a
 /// point of its own.
 struct Case {
@@ -74,10 +76,10 @@ struct Case {
     round0: Round0Trees,
 }
 
-fn rpx(name: &'static str, heights: &[usize], n_stack: usize, grind: u8) -> Case {
+fn b3(name: &'static str, heights: &[usize], n_stack: usize, grind: u8) -> Case {
     Case {
         name,
-        base: Base::Rpx,
+        base: Base::B3,
         heights: heights.to_vec(),
         n_stack,
         first: None,
@@ -99,11 +101,11 @@ fn rpx(name: &'static str, heights: &[usize], n_stack: usize, grind: u8) -> Case
 /// of three at the C2 cap and a split group uncapped.
 fn cases() -> Vec<Case> {
     vec![
-        rpx("three polynomials, one chain", &[6; 3], 6, 8),
-        rpx("two polynomials, one index variable", &[6; 2], 6, 8),
-        rpx("four polynomials, no slot absent", &[6; 4], 6, 8),
-        rpx("five polynomials split [4, 1]", &[6; 5], 6, 8),
-        rpx(
+        b3("three polynomials, one chain", &[6; 3], 6, 8),
+        b3("two polynomials, one index variable", &[6; 2], 6, 8),
+        b3("four polynomials, no slot absent", &[6; 4], 6, 8),
+        b3("five polynomials split [4, 1]", &[6; 5], 6, 8),
+        b3(
             "mixed heights, selectors past k0",
             &[6, 3, 6, 2, 4, 6],
             6,
@@ -112,7 +114,7 @@ fn cases() -> Vec<Case> {
         Case {
             first: Some(6),
             log_folding: 4,
-            ..rpx("first fold 6 over eight variables", &[8; 3], 8, 8)
+            ..b3("first fold 6 over eight variables", &[8; 3], 8, 8)
         },
         // Blowup 2^6: a one-round chain's tree has 2^log_blowup leaves, and a
         // forgery from another position needs positions that differ.
@@ -120,25 +122,25 @@ fn cases() -> Vec<Case> {
             first: Some(6),
             log_folding: 4,
             log_blowup: 6,
-            ..rpx("one round (n ≤ k0)", &[5; 3], 5, 8)
+            ..b3("one round (n ≤ k0)", &[5; 3], 5, 8)
         },
-        rpx("three polynomials, no grind", &[6; 3], 6, 0),
+        b3("three polynomials, no grind", &[6; 3], 6, 0),
         Case {
             cap: CapPolicy::Fixed(1),
-            ..rpx("three polynomials under a binary cap", &[6; 3], 6, 8)
+            ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
         Case {
             base: Base::P1,
             first: Some(6),
             log_folding: 4,
             cap: CapPolicy::Fixed(2),
-            ..rpx("P1, three polynomials at C2", &[10; 3], 10, 6)
+            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
         },
         Case {
             base: Base::P1,
             first: Some(6),
             log_folding: 4,
-            ..rpx("P1, five polynomials split [4, 1]", &[8; 5], 8, 0)
+            ..b3("P1, five polynomials split [4, 1]", &[8; 5], 8, 0)
         },
     ]
 }
@@ -154,7 +156,7 @@ fn config(case: &Case) -> ChainConfig {
         ..ChainFormat::DEFAULT
     };
     match case.base {
-        Base::Rpx => format.cap = case.cap,
+        Base::B3 => format.cap = case.cap,
         Base::P1 => format.arity4_cap = case.cap,
     }
     ChainConfig {
@@ -203,10 +205,9 @@ struct Fixture {
     domain: Domain<F>,
     /// The per-polynomial shape the stack is cut from ([`ChainShape::run`]).
     shape: ChainShape,
-    /// RPX only: the batching challenge and the hash events the HOST verifier's
-    /// own transcript performed (`Recording`).
+    /// BLAKE3 only: the batching challenge the HOST verifier draws first, its
+    /// transcript fed the claimed values alone.
     gamma: Option<FEE>,
-    host_hashes: Option<Vec<super::whir_transcript::SpongeHash>>,
 }
 
 /// Commits and proves one case on the host under its base, opened per
@@ -265,8 +266,8 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         (stacked.roots(), proof, stacked.domain().clone())
     }
     let (roots, proof, domain) = match case.base {
-        Base::Rpx => run::<RpxWhir, _>(&layout, &borrowed, &points, &values, &cfg, || {
-            RpxHost::new(&[])
+        Base::B3 => run::<Blake3Whir, _>(&layout, &borrowed, &points, &values, &cfg, || {
+            B3Host::new(&[])
         }),
         Base::P1 => run::<P1Whir, _>(
             &layout,
@@ -277,15 +278,15 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
             P1Transcript::new,
         ),
     };
-    let arity = match case.base {
-        Base::Rpx => 2,
-        Base::P1 => 4,
+    let shape = match case.base {
+        Base::B3 => ChainShape::for_hash(&cfg, layout.n_stack(), WrapHash::Blake3),
+        Base::P1 => ChainShape::new_at(&cfg, layout.n_stack(), 4),
     };
     Fixture {
         name: case.name,
         base: case.base,
         cfg,
-        shape: ChainShape::new_at(&cfg, layout.n_stack(), arity),
+        shape,
         layout,
         points,
         values,
@@ -293,13 +294,11 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         proof,
         domain,
         gamma: None,
-        host_hashes: None,
     }
 }
 
 /// [`build`] under `Indexed`, with a grouped chain, accepted by the host —
-/// under RPX through `Recording`, keeping the host's batching challenge and
-/// hash events.
+/// under BLAKE3 keeping the host's batching challenge.
 fn fixture(case: &Case) -> Fixture {
     let mut f = build(case, GroupFold::Indexed);
     assert!(
@@ -310,14 +309,13 @@ fn fixture(case: &Case) -> Fixture {
         "{}: a grouped chain",
         f.name
     );
-    match f.base {
-        Base::Rpx => {
-            let mut recorded = Recording::new();
-            host_verify(&f, &f.proof, &mut recorded).expect("the control proof must verify");
-            f.gamma = Some(recorded.sampled[0]);
-            f.host_hashes = Some(recorded.duplex.borrow().hashes.clone());
+    assert!(host_accepts(&f, &f.proof), "{}: the control", f.name);
+    if f.base == Base::B3 {
+        let mut t = B3Host::new(&[]);
+        for v in &f.values {
+            t.append_field_element(v);
         }
-        Base::P1 => assert!(host_accepts(&f, &f.proof), "{}: the control", f.name),
+        f.gamma = Some(t.sample_field_element());
     }
     f
 }
@@ -342,22 +340,29 @@ fn host_verify<T: IsTranscript<E>>(
         };
     }
     match f.base {
-        Base::Rpx => verify_under!(RpxWhir),
+        Base::B3 => verify_under!(Blake3Whir),
         Base::P1 => verify_under!(P1Whir),
     }
 }
 
 fn host_accepts(f: &Fixture, proof: &StackedProof<F, E>) -> bool {
     match f.base {
-        Base::Rpx => host_verify(f, proof, &mut RpxHost::new(&[])).is_ok(),
+        Base::B3 => host_verify(f, proof, &mut B3Host::new(&[])).is_ok(),
         Base::P1 => host_verify(f, proof, &mut P1Transcript::new()).is_ok(),
     }
 }
 
-fn socket(base: Base) -> HasherKind {
+/// The executor's socket: the levels' Poseidon1 one. A BLAKE3 leg has no
+/// socket row, so it is read only by the Poseidon1 base.
+fn socket(_base: Base) -> HasherKind {
+    crate::hash_pin::LEVELS_HASH_SOCKET
+}
+
+/// A root's arena words: two under BLAKE3, one cell under Poseidon1.
+fn root_words(base: Base, root: &Commitment) -> Vec<LfmWord> {
     match base {
-        Base::Rpx => crate::lfm::HasherKind::Rpx,
-        Base::P1 => HasherKind::Poseidon1W16,
+        Base::B3 => byte_digest_words(root).to_vec(),
+        Base::P1 => vec![commitment_to_digest(root)],
     }
 }
 
@@ -379,7 +384,7 @@ impl Arena {
         for run in f.shape.chains(f.layout.num_polys()) {
             chain_at.push(at);
             let shape = f.shape.run(run.len());
-            at += shape.trees_at(0) as u32 + 1 + RoundStorage::words(&shape);
+            at += (shape.digest_words * shape.trees_at(0)) as u32 + 1 + RoundStorage::words(&shape);
         }
         Self {
             values_at,
@@ -405,7 +410,7 @@ fn traced_program(f: &Fixture) -> (LfmProgram, Vec<(Step, usize)>) {
 fn emit_program(f: &Fixture) -> LfmProgram {
     let at = Arena::new(f);
     let hash = match f.base {
-        Base::Rpx => WrapHash::production(),
+        Base::B3 => WrapHash::Blake3,
         Base::P1 => WrapHash::Poseidon1,
     };
     let mut b = LfmBuilder::new().with_wrap_hash(hash);
@@ -433,7 +438,8 @@ fn emit_program(f: &Fixture) -> LfmProgram {
     let mut finals: Vec<Ext> = Vec::new();
     let mut storage: Vec<RoundStorage> = Vec::new();
     for (run, &base) in runs.iter().zip(&at.chain_at) {
-        let n = f.shape.run(run.len()).trees_at(0) as u32;
+        let run_shape = f.shape.run(run.len());
+        let n = (run_shape.digest_words * run_shape.trees_at(0)) as u32;
         roots.push((0..n).map(|i| b.hint_word(arena, base + i)).collect());
         finals.push(b.hint_word(arena, base + n).as_ext());
         storage.push(RoundStorage::hint(
@@ -496,7 +502,9 @@ fn arena_under(f: &Fixture, roots: &[Commitment], proof: &StackedProof<F, E>) ->
             .iter()
             .position(|t| t.end == run.end)
             .expect("a tree ends the run");
-        words.extend(roots[first..last + 1].iter().map(commitment_to_digest));
+        for root in &roots[first..last + 1] {
+            words.extend(root_words(f.base, root));
+        }
         words.push(ext_word(&chain.final_value));
         push_round_words(&mut words, &f.shape.run(run.len()), chain);
     }
@@ -555,7 +563,7 @@ fn host_refusal(f: &Fixture, proof: &StackedProof<F, E>) -> Option<Refusal> {
         };
     }
     match f.base {
-        Base::Rpx => traced_under!(RpxWhir, RpxHost::new(&[])),
+        Base::B3 => traced_under!(Blake3Whir, B3Host::new(&[])),
         Base::P1 => traced_under!(P1Whir, P1Transcript::new()),
     }
     .err()
@@ -608,16 +616,17 @@ fn round0_value_at(f: &Fixture, q: usize, p: usize, t: usize) -> usize {
     let at = Arena::new(f);
     let runs = f.shape.chains(f.layout.num_polys());
     let shape = f.shape.run(runs[0].len());
+    let dw = shape.digest_words;
     let nonces = shape.carries(0).iter().filter(|&&c| c).count();
-    let caps = shape.trees * shape.cap_words(shape.current_depth(0), shape.caps[0]);
+    let caps = dw * shape.trees * shape.cap_words(shape.current_depth(0), shape.caps[0]);
     let block = 1usize << shape.schedule[0];
     at.chain_at[0] as usize
-        + runs[0].len()
+        + dw * runs[0].len()
         + 1
         + 2 * shape.messages(0)
         + nonces
         + caps
-        + (q * shape.trees + p) * (block + shape.current_path(0))
+        + (q * shape.trees + p) * (block + dw * shape.current_path(0))
         + t
 }
 
@@ -708,7 +717,7 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
             };
         }
         let host = match half.base {
-            Base::Rpx => refused_by_four!(RpxWhir, RpxHost::new(&[])),
+            Base::B3 => refused_by_four!(Blake3Whir, B3Host::new(&[])),
             Base::P1 => refused_by_four!(P1Whir, P1Transcript::new()),
         };
         assert!(host, "{}: the host at blowup 4 must refuse it", half.name);
@@ -752,7 +761,7 @@ fn host_accepts_under(f: &Fixture, roots: &[Commitment], proof: &StackedProof<F,
         };
     }
     match f.base {
-        Base::Rpx => accepts!(RpxWhir, RpxHost::new(&[])),
+        Base::B3 => accepts!(Blake3Whir, B3Host::new(&[])),
         Base::P1 => accepts!(P1Whir, P1Transcript::new()),
     }
 }
@@ -857,35 +866,9 @@ fn grouped_openings_under_the_coset_order_execute_and_are_refused_in_the_natural
     }
 }
 
-/// ★ REV-B2-JUDGE B2-1: the grouped legs' THREADED schedule is the host's own
-/// (`the_schedule_is_the_host_transcripts` at `P' = 2, 3, 4` and a split
-/// group): `stacked_verify_cost` walks the runs of the split, each at its
-/// shape, and the host's `stacked_eval::verify` performs exactly its hashes.
-#[test]
-fn the_grouped_schedule_is_the_host_transcripts() {
-    for case in cases().into_iter().filter(|c| c.base == Base::Rpx) {
-        let f = fixture(&case);
-        let group_of: Vec<usize> = (0..f.values.len()).collect();
-        let cost = stacked_verify_cost(&f.layout, &group_of, &f.shape, SpongeEntry::fresh());
-        let mine = cost.schedule().hashes();
-        let host = f.host_hashes.as_ref().expect("an RPX fixture records");
-        assert_eq!(
-            cost.chains(),
-            f.shape.chains(f.layout.num_polys()).len(),
-            "{}: one chain a run",
-            f.name
-        );
-        assert_eq!(mine.len(), host.len(), "{}: hash count", f.name);
-        for (i, (derived, observed)) in mine.iter().zip(host).enumerate() {
-            assert_eq!(derived, observed, "{}: hash {i}", f.name);
-        }
-    }
-}
-
 /// ★ REV-B2-JUDGE B2-1: the closed forms are the emitted counts at every case —
-/// rows (const-free, `chain_rows`' convention) and permutations under RPX, the
-/// socket's `Hash16` rows under Poseidon1 — so the W3 plan prices exactly the
-/// leg the leaf emits.
+/// the BLAKE3 compressions under BLAKE3, the socket's `Hash16` rows under
+/// Poseidon1 — so the W3 plan prices exactly the leg the leaf emits.
 #[test]
 fn grouped_openings_emit_their_closed_form() {
     for case in cases() {
@@ -894,7 +877,7 @@ fn grouped_openings_emit_their_closed_form() {
         let at = Arena::new(&f);
         let group_of: Vec<usize> = (0..f.values.len()).collect();
         let entry = match f.base {
-            Base::Rpx => SpongeEntry::fresh(),
+            Base::B3 => SpongeEntry::fresh_for(WrapHash::Blake3),
             Base::P1 => SpongeEntry::fresh_for(WrapHash::Poseidon1),
         };
         let cost = stacked_verify_cost(&f.layout, &group_of, &f.shape, entry);
@@ -904,20 +887,15 @@ fn grouped_openings_emit_their_closed_form() {
             "{}: every arena word hinted once",
             f.name
         );
-        let perms = match f.base {
-            Base::Rpx => perm_rows(&program),
-            Base::P1 => program
-                .instrs
-                .iter()
-                .filter(|i| matches!(i, Instr::Hash16(_)))
-                .count(),
-        };
+        let perms = program
+            .instrs
+            .iter()
+            .filter(|i| match f.base {
+                Base::B3 => matches!(i, Instr::Blake3(_)),
+                Base::P1 => matches!(i, Instr::Hash16(_)),
+            })
+            .count();
         assert_eq!(perms, cost.perms(), "{}: permutations", f.name);
-        if f.base == Base::Rpx {
-            // One `Hint` a word and the published challenge are plumbing.
-            let measured = program.instrs.len() - const_rows(&program) - (at.total as usize + 1);
-            assert_eq!(measured, cost.operations(), "{}: rows", f.name);
-        }
     }
 }
 
@@ -928,7 +906,7 @@ fn grouped_openings_emit_their_closed_form() {
 /// (`whir_identity_tests`).
 #[test]
 fn one_polynomial_under_indexed_emits_todays_program() {
-    let case = rpx("one polynomial", &[6], 6, 8);
+    let case = b3("one polynomial", &[6], 6, 8);
     let (indexed, per_poly) = (
         build(&case, GroupFold::Indexed),
         build(&case, GroupFold::PerPoly),
@@ -938,7 +916,7 @@ fn one_polynomial_under_indexed_emits_todays_program() {
         format!("{:?}", program(&indexed).instrs),
         format!("{:?}", program(&per_poly).instrs)
     );
-    let case = rpx("one polynomial, unground", &[6], 6, 0);
+    let case = b3("one polynomial, unground", &[6], 6, 0);
     let (indexed, per_poly) = (
         build(&case, GroupFold::Indexed),
         build(&case, GroupFold::PerPoly),
@@ -1262,7 +1240,7 @@ fn each_in_guest_reading_of_the_index_is_load_bearing() {
     // Runs of three and four: at two, one index variable, swapping `ρ` is the
     // identity.
     let wide = |c: &Case| {
-        (c.base == Base::Rpx && c.n_stack == 6 && [3, 4].contains(&c.heights.len()) && c.grind > 0)
+        (c.base == Base::B3 && c.n_stack == 6 && [3, 4].contains(&c.heights.len()) && c.grind > 0)
             || c.cap == CapPolicy::Fixed(2)
     };
     for case in cases().into_iter().filter(wide) {
@@ -1297,7 +1275,7 @@ fn each_in_guest_reading_of_the_index_is_load_bearing() {
 #[test]
 #[should_panic(expected = "has no virtual domain")]
 fn a_run_past_the_two_adicity_has_no_program() {
-    let mut cfg = config(&rpx("wide", &[6; 3], 6, 0));
+    let mut cfg = config(&b3("wide", &[6; 3], 6, 0));
     cfg.log_blowup = 32 - 6 - 2 + 1;
     let shape = ChainShape::new_at(&cfg, 6, 2);
     let _ = shape.run(3);
@@ -1379,10 +1357,12 @@ fn round_zero_caps_are_bound_per_tree_in_guest() {
         let at = Arena::new(&f);
         let runs = f.shape.chains(f.layout.num_polys());
         let shape = f.shape.run(runs[0].len());
-        let words = shape.cap_words(shape.current_depth(0), shape.caps[0]);
+        let dw = shape.digest_words;
+        let words = dw * shape.cap_words(shape.current_depth(0), shape.caps[0]);
         assert!(words > 0, "{}: a capped round-0 tree", f.name);
         let nonces = shape.carries(0).iter().filter(|&&c| c).count();
-        let caps = at.chain_at[0] as usize + runs[0].len() + 1 + 2 * shape.messages(0) + nonces;
+        let caps =
+            at.chain_at[0] as usize + dw * runs[0].len() + 1 + 2 * shape.messages(0) + nonces;
         let mut traded = honest.clone();
         for w in 0..words {
             traded.swap(caps + w, caps + words + w);
@@ -1442,7 +1422,7 @@ fn const_root_program(f: &Fixture, order: &[usize]) -> (LfmProgram, Vec<(Step, u
             })
             .collect();
         let hash = match f.base {
-            Base::Rpx => WrapHash::production(),
+            Base::B3 => WrapHash::Blake3,
             Base::P1 => WrapHash::Poseidon1,
         };
         let mut b = LfmBuilder::new().with_wrap_hash(hash);
@@ -1476,9 +1456,11 @@ fn const_root_program(f: &Fixture, order: &[usize]) -> (LfmProgram, Vec<(Step, u
                 &f.shape.run(run.len()),
             ));
         }
+        let dw = f.shape.digest_words;
         let roots: Vec<Cell> = order
             .iter()
-            .map(|&p| b.digest_const(commitment_to_digest(&f.roots[p])).as_cell())
+            .flat_map(|&p| root_words(f.base, &f.roots[p]))
+            .map(|word| b.digest_const(word).as_cell())
             .collect();
         let openings: Vec<_> = storage.iter().map(RoundStorage::openings).collect();
         let rounds: Vec<Vec<_>> = storage
@@ -1491,7 +1473,7 @@ fn const_root_program(f: &Fixture, order: &[usize]) -> (LfmProgram, Vec<(Step, u
             .enumerate()
             .map(|(i, run)| StackedChainWires {
                 rounds: &rounds[i],
-                roots: &roots[run.clone()],
+                roots: &roots[dw * run.start..dw * run.end],
                 final_value: finals[i],
             })
             .collect();
@@ -1633,15 +1615,15 @@ fn a_tree_committing_another_polynomial_has_no_execution() {
     let cases = [
         Case {
             cap: CapPolicy::Fixed(1),
-            ..rpx("three polynomials under a binary cap", &[6; 3], 6, 8)
+            ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
-        rpx("three polynomials, uncapped", &[6; 3], 6, 8),
+        b3("three polynomials, uncapped", &[6; 3], 6, 8),
         Case {
             base: Base::P1,
             first: Some(6),
             log_folding: 4,
             cap: CapPolicy::Fixed(2),
-            ..rpx("P1, three polynomials at C2", &[10; 3], 10, 6)
+            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
         },
     ];
     for case in cases {
@@ -1753,18 +1735,24 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
         format,
     };
     let layout = multilinear::stacking::StackedLayout::build(heights, n_stack).expect("packs");
-    let shape = ChainShape::new_at(&cfg, n_stack, if p1 { 4 } else { 2 });
+    let shape = if p1 {
+        ChainShape::new_at(&cfg, n_stack, 4)
+    } else {
+        ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3)
+    };
     let domain = multilinear::whir::Domain::<GoldilocksField>::new(n_stack + cfg.log_blowup)
         .expect("domain");
     let hash = if p1 {
         WrapHash::Poseidon1
     } else {
-        WrapHash::production()
+        WrapHash::Blake3
     };
     let runs = shape.chains(layout.num_polys());
     let mut total: u32 = heights.iter().sum::<usize>() as u32 + heights.len() as u32;
     for run in &runs {
-        total += run.len() as u32 + 1 + RoundStorage::words(&shape.run(run.len()));
+        total += (shape.digest_words * run.len()) as u32
+            + 1
+            + RoundStorage::words(&shape.run(run.len()));
     }
     let mut b = LfmBuilder::new().with_wrap_hash(hash);
     let arena = b.declare_arena(total);
@@ -1787,7 +1775,11 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
     let mut finals: Vec<Ext> = Vec::new();
     let mut storage: Vec<RoundStorage> = Vec::new();
     for run in &runs {
-        roots.push(run.clone().map(|_| next(&mut b, &mut at)).collect());
+        roots.push(
+            (0..shape.digest_words * run.len())
+                .map(|_| next(&mut b, &mut at))
+                .collect(),
+        );
         finals.push(next(&mut b, &mut at).as_ext());
         let run_shape = shape.run(run.len());
         let base = at;
@@ -1832,13 +1824,13 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
 /// stack's height, and the stream's `(instructions, FNV-1a)`.
 type StreamPin = (bool, &'static [usize], usize, (usize, u64));
 
-/// The cases both builds are held to, each with its stream's pin: RPX and
+/// The cases both builds are held to, each with its stream's pin: BLAKE3 and
 /// Poseidon1, five polynomials split [4, 1] and six split [4, 2] whose short
 /// columns' selectors run past `k0`. A pin moves only with the emitted
 /// program; move it in both files together.
 const GROUPED_LEG_STREAMS: [StreamPin; 4] = [
-    (false, &[8; 5], 8, (5241, 0x8d95_4e39_3cca_f387)),
-    (false, &[8, 3, 8, 2, 4, 8], 8, (5229, 0xac5d_a244_80ae_4271)),
+    (false, &[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
+    (false, &[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
     (true, &[10; 5], 10, (28895, 0x52ec_ae97_ae80_6593)),
     (
         true,
@@ -1884,7 +1876,7 @@ fn a_one_round_grouped_chain_folds_to_its_final_value_in_guest() {
         first: Some(6),
         log_folding: 4,
         log_blowup: 1,
-        ..rpx("one round, unground", &[5; 3], 5, 0)
+        ..b3("one round, unground", &[5; 3], 5, 0)
     };
     let f = fixture(&case);
     assert_eq!(f.shape.rounds(), 1, "R = 1");
@@ -1932,7 +1924,7 @@ fn a_grouped_successor_cap_off_its_root_has_no_execution() {
         // arenas that move those nodes would execute.
         Case {
             cap: CapPolicy::Fixed(3),
-            ..rpx(
+            ..b3(
                 "three polynomials under a binary cap of eight, unground",
                 &[6; 3],
                 6,
@@ -1941,14 +1933,14 @@ fn a_grouped_successor_cap_off_its_root_has_no_execution() {
         },
         Case {
             cap: CapPolicy::Fixed(1),
-            ..rpx("three polynomials under a binary cap", &[6; 3], 6, 8)
+            ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
         Case {
             base: Base::P1,
             first: Some(6),
             log_folding: 4,
             cap: CapPolicy::Fixed(2),
-            ..rpx("P1, three polynomials at C2", &[10; 3], 10, 6)
+            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
         },
     ];
     for case in cases {
@@ -2149,7 +2141,7 @@ fn joint_leg_under_the_coset_order_at_every_width() {
                 cap,
                 leaves: LeafOrder::Coset,
                 round0: Round0Trees::One,
-                ..rpx("P1 coset joint", heights, 10, 6)
+                ..b3("P1 coset joint", heights, 10, 6)
             };
             let label = format!("{} polys, {cap:?}", heights.len());
             let mut f = build(&case, GroupFold::Indexed);

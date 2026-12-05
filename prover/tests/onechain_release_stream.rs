@@ -44,18 +44,24 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
         format,
     };
     let layout = multilinear::stacking::StackedLayout::build(heights, n_stack).expect("packs");
-    let shape = ChainShape::new_at(&cfg, n_stack, if p1 { 4 } else { 2 });
+    let shape = if p1 {
+        ChainShape::new_at(&cfg, n_stack, 4)
+    } else {
+        ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3)
+    };
     let domain = multilinear::whir::Domain::<GoldilocksField>::new(n_stack + cfg.log_blowup)
         .expect("domain");
     let hash = if p1 {
         WrapHash::Poseidon1
     } else {
-        WrapHash::production()
+        WrapHash::Blake3
     };
     let runs = shape.chains(layout.num_polys());
     let mut total: u32 = heights.iter().sum::<usize>() as u32 + heights.len() as u32;
     for run in &runs {
-        total += run.len() as u32 + 1 + RoundStorage::words(&shape.run(run.len()));
+        total += (shape.digest_words * run.len()) as u32
+            + 1
+            + RoundStorage::words(&shape.run(run.len()));
     }
     let mut b = LfmBuilder::new().with_wrap_hash(hash);
     let arena = b.declare_arena(total);
@@ -78,7 +84,11 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
     let mut finals: Vec<Ext> = Vec::new();
     let mut storage: Vec<RoundStorage> = Vec::new();
     for run in &runs {
-        roots.push(run.clone().map(|_| next(&mut b, &mut at)).collect());
+        roots.push(
+            (0..shape.digest_words * run.len())
+                .map(|_| next(&mut b, &mut at))
+                .collect(),
+        );
         finals.push(next(&mut b, &mut at).as_ext());
         let run_shape = shape.run(run.len());
         let base = at;
@@ -123,13 +133,13 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
 /// stack's height, and the stream's `(instructions, FNV-1a)`.
 type StreamPin = (bool, &'static [usize], usize, (usize, u64));
 
-/// The cases both builds are held to, each with its stream's pin: RPX and
+/// The cases both builds are held to, each with its stream's pin: BLAKE3 and
 /// Poseidon1, five polynomials split [4, 1] and six split [4, 2] whose short
 /// columns' selectors run past `k0`. A pin moves only with the emitted
 /// program; move it in both files together.
 const GROUPED_LEG_STREAMS: [StreamPin; 4] = [
-    (false, &[8; 5], 8, (5241, 0x8d95_4e39_3cca_f387)),
-    (false, &[8, 3, 8, 2, 4, 8], 8, (5229, 0xac5d_a244_80ae_4271)),
+    (false, &[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
+    (false, &[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
     (true, &[10; 5], 10, (28895, 0x52ec_ae97_ae80_6593)),
     (
         true,
