@@ -35,7 +35,6 @@ pub mod chunking;
 pub mod cluster_levels;
 pub mod commit;
 pub mod compiler;
-pub mod deep;
 pub mod device_permit;
 pub mod edsl;
 pub mod epoch;
@@ -77,7 +76,6 @@ pub mod proof_arena;
 #[cfg(test)]
 pub mod proof_fixture;
 pub mod statement;
-pub mod sub_proof;
 pub mod trace;
 pub mod transcript_replay;
 pub mod validator;
