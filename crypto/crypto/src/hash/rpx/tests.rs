@@ -33,6 +33,9 @@
 use super::constants::{INV_ALPHA, MDS_CIRC_ROW, NUM_ROUNDS};
 use super::*;
 use alloc::vec::Vec;
+use math::field::element::FieldElement;
+use math::field::goldilocks::GoldilocksField;
+use math::field::traits::IsPrimeField;
 
 /// The Goldilocks prime.
 const P: u64 = 0xFFFF_FFFF_0000_0001;

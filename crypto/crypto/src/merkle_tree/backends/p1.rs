@@ -22,11 +22,11 @@ use math::{
     traits::AsBytes,
 };
 
-use crate::hash::poseidon1_stark::{joint_linear_hash, linear_hash};
-use crate::hash::poseidon1_w16;
-use crate::hash::rpx::{
+use crate::hash::felt_bytes::{
     Fp, commitment_to_digest, digest_to_commitment, element_felts, felts_from_bytes,
 };
+use crate::hash::poseidon1_stark::{joint_linear_hash, linear_hash};
+use crate::hash::poseidon1_w16;
 use crate::merkle_tree::traits::{IsLeafHasher, IsMerkleTreeBackend, IsStreamingLeafBackend};
 
 /// ZisK's tagged leaf hash over felts, as a node.

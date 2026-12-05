@@ -241,7 +241,7 @@ fn the_joint_leaf_is_the_spelled_out_chain() {
             // The tree's leaf is that digest's bytes.
             assert_eq!(
                 P1Whir::joint_leaf(&felts, blocks).unwrap(),
-                crypto::hash::rpx::digest_to_commitment(&by_hand(&felts, tag)),
+                crypto::hash::felt_bytes::digest_to_commitment(&by_hand(&felts, tag)),
             );
             let plain = [tag[0], tag[1], FE::zero(), FE::zero()];
             assert_eq!(leaf_capacity(len), plain);

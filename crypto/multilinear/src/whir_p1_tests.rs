@@ -4,8 +4,8 @@
 //! group is two real nodes and two padding digests.
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
+use crypto::hash::felt_bytes::digest_to_commitment;
 use crypto::hash::poseidon1_stark::{Merkle4, linear_hash};
-use crypto::hash::rpx::digest_to_commitment;
 use crypto::merkle_tree::cap::{CapPolicy, cap_len};
 use math::field::{
     element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,

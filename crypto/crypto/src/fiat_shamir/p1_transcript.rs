@@ -24,9 +24,9 @@ use math::field::traits::IsPrimeField;
 use crate::fiat_shamir::is_transcript::{IsStarkTranscript, IsTranscript};
 use crate::fiat_shamir::transcript_hash::{HasTranscriptHash, TranscriptHash};
 use crate::grinding::{DeviceGrindKey, GrindDigest};
+use crate::hash::felt_bytes::{BYTES_PER_FELT, Fp, digest_to_commitment, felts_from_bytes};
 use crate::hash::poseidon1_stark::{self as p1, linear_hash};
 use crate::hash::poseidon1_w8;
-use crate::hash::rpx::{BYTES_PER_FELT, Fp, digest_to_commitment, felts_from_bytes};
 
 type Ext = FieldElement<Degree3GoldilocksExtensionField>;
 
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn the_width8_grind_credits_its_bits() {
         use crate::grinding::is_valid_nonce;
-        use crate::hash::rpx::commitment_to_digest;
+        use crate::hash::felt_bytes::commitment_to_digest;
         use digest::Digest;
 
         let seed: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ 0x5a);

@@ -411,7 +411,7 @@ fn p1_bare_trees_match_the_host() {
                     Fp::from(rng.next()),
                     Fp::from(rng.next()),
                 ];
-                crypto::hash::rpx::digest_to_commitment(&d)
+                crypto::hash::felt_bytes::digest_to_commitment(&d)
             })
             .collect();
         let host =
