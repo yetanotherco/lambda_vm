@@ -290,7 +290,7 @@ pub const BLAKE3_ABSORB_CTRL_DWORDS: u64 = 8;
 pub const BLAKE3_ABSORB_CV_OUT_DWORD: u64 = 4;
 /// Bound one chained absorb to 1024 blocks. The BLAKE3 chip's field countdown
 /// relies on a bounded count to fix the row count. The cap also bounds
-/// `num_blocks * 64` and the trace growth from a single CPU cycle, since epochs
+/// `num_blocks * 64` and the trace growth from a single CPU cycle, since windows
 /// split on cycles and the BLAKE3 table has no separate sizing limit.
 pub const BLAKE3_ABSORB_MAX_BLOCKS: u64 = 1 << 10;
 

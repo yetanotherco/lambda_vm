@@ -15,8 +15,7 @@ const _: () = assert!(MAX_MEMORY_SIZE < 1 << 32);
 const WORD_SIZE: usize = 4;
 
 // Guest global allocator, selectable at build time. The default was chosen on measured A/Bs
-// against embedded-alloc's TLSF heap (the previous default, now removed) on guest cycles, and
-// against dlmalloc on cycles, proving time, proof size and peak RSS: bump spends the fewest
+// against embedded-alloc's TLSF heap on guest cycles, and against dlmalloc on cycles, proving time, proof size and peak RSS: bump spends the fewest
 // guest cycles and proves fastest at the epochs worth running, and against dlmalloc it pays
 // for that with a 0.6..1.0% larger proof bundle at every epoch and a loss at epoch 2^20, where
 // eight epochs amplify the pages its non-reuse touches. Numbers, fixtures and method are in

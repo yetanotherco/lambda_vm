@@ -174,7 +174,7 @@ memcpy:
 // optimized guests: the final ELF still jumped to compiler_builtins'
 // implementation. LLVM still inlines statically-sized tiny copies. Remaining
 // out-of-line copies are split into bounded DMA ecalls so a single guest
-// instruction cannot create an unbounded continuation trace.
+// instruction cannot create an unbounded trace.
 //
 // `.p2align 2` is load-bearing: a bare `.section` gives sh_addralign = 1, so the
 // linker is free to place `memcpy` at an address that is not a multiple of 4 and

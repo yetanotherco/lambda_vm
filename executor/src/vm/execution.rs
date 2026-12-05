@@ -34,9 +34,9 @@ pub(crate) const CHUNK_SIZE: usize = 100_000;
 /// (2^22, 160 MiB); past it the buffer grows as logs are written.
 const MAX_RESERVED_LOGS: usize = 1 << 22;
 
-/// Result of executing one continuation epoch: the logs produced during the
-/// epoch and the VM state at the epoch boundary. The boundary state is the
-/// starting state of the next epoch.
+/// Result of executing one window (`epoch_size` cycles) of [`Executor::run_epochs`]:
+/// the logs produced during the window and the VM state at its end. That state
+/// is the starting state of the next window.
 #[derive(Debug)]
 pub struct EpochExecution {
     pub logs: Vec<Log>,
@@ -253,13 +253,12 @@ impl Executor {
         })
     }
 
-    /// Run to completion, splitting execution into epochs of at most `epoch_size`
-    /// cycles. Each epoch captures its logs and the VM state at the epoch
-    /// boundary, which is the starting state of the next epoch. Consumes the
-    /// executor.
+    /// Run to completion, splitting execution into windows of at most `epoch_size`
+    /// cycles. Each window captures its logs and the VM state at its end, which is
+    /// the starting state of the next window. Consumes the executor.
     ///
-    /// Test/bench helper — the production continuation prover streams epochs via
-    /// `resume_with_limit` directly.
+    /// Test/bench helper: the block prover streams windows via
+    /// `resume_owned` / `resume_with_limit` directly.
     pub fn run_epochs(mut self, epoch_size: usize) -> Result<Vec<EpochExecution>, ExecutorError> {
         assert!(epoch_size > 0, "epoch_size must be greater than zero");
 

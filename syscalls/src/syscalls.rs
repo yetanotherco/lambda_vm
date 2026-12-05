@@ -57,7 +57,7 @@ const ECREC_SYSCALL_NUMBER: usize = usize::MAX - 11;
 #[cfg(all(target_arch = "riscv64", not(feature = "fast-memcpy")))]
 pub(crate) const DMA_MEMCPY_SYSCALL_NUMBER: usize = usize::MAX - 29;
 /// Maximum bytes sent in one DMA ecall. Larger `memcpy` calls are split by the
-/// strong assembly stub so continuation table height remains bounded by cycles.
+/// strong assembly stub so the COPY table's height stays bounded by cycles.
 #[cfg(all(target_arch = "riscv64", not(feature = "fast-memcpy")))]
 pub(crate) const DMA_MEMCPY_MAX_BYTES: usize = 256;
 

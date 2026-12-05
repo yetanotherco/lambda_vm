@@ -44,7 +44,7 @@ pub type U64HashMap<V> = HashMap<u64, V, U64BuildHasher>;
 /// is enforced as a running-total budget rather than a per-call limit.
 pub const MAX_PUBLIC_OUTPUT_TOTAL_SIZE: u64 = 1024 * 1024;
 /// Maximum size of the private input memory region (in bytes). 512 MiB so a
-/// real proof (e.g. a continuation bundle) fits as private input.
+/// real proof fits as private input.
 pub const MAX_PRIVATE_INPUT_SIZE: u64 = 512 * 1024 * 1024;
 /// Fixed high address where private input is mapped. Guest programs can read
 /// directly from this address (ZisK-style memory-mapped input).
@@ -448,7 +448,7 @@ impl Memory {
 
     /// Iterate over all stored bytes as `(address, value)` pairs. Each
     /// 4-byte word ever written yields its four byte addresses. Used to
-    /// snapshot memory at an epoch boundary.
+    /// snapshot memory at a window boundary.
     pub fn iter_bytes(&self) -> Box<dyn Iterator<Item = (u64, u8)> + '_> {
         Box::new(self.store.iter_bytes())
     }
