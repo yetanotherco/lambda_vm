@@ -9,8 +9,9 @@ they call.
 
 This gate came with the round and schedule tables from upstream's SHA-256
 branch, where it follows the method of that branch's keccak gate (not on this
-line). The round and schedule lemmas (1-5) are upstream's, for files that are
-upstream's byte for byte. The core row here is a different row (it reads and
+line). The round and schedule lemmas (1-5) come from upstream. The schedule
+lemma describes the production `AMOUNT` rule, which a test-only fault switch
+can disable. The core row here is a different row (it reads and
 writes memory as 8-byte words, with no pointer arithmetic of its own), so its
 lemma 7 is new; lemmas 6 and 8 are upstream's.
 
@@ -85,10 +86,10 @@ Every lifted width and the constraint that backs it:
 
 | value | width | backed by |
 |---|---|---|
-| `A[i]`, `E_[i]`, `B15[i]`, `B2[i]` | 1 bit | `check_bits` (`sha256_round.rs:215-217`, `sha256_schedule.rs:158-160`) |
+| `A[i]`, `E_[i]`, `B15[i]`, `B2[i]` | 1 bit | `check_bits` (`sha256_round.rs:202-204`, `sha256_schedule.rs:169-171`) |
 | `B,C,FF,G[j]` and the BYTE_ALU outputs | 8 bits | the BYTE_ALU contract: the table has only byte rows |
-| `OUT_A/E` halves, schedule `OUT` halves | 16 bits | `IsHalfword` (`sha256_round.rs:162-165`, `sha256_schedule.rs:98-100`) |
-| `CARRY_A/E`, schedule `CARRY` | 8 bits | `AreBytes` (`sha256_round.rs:167`, `sha256_schedule.rs:101-106`) |
+| `OUT_A/E` halves, schedule `OUT` halves | 16 bits | `IsHalfword` (`sha256_round.rs:149-153`, `sha256_schedule.rs:109-111`) |
+| `CARRY_A/E`, schedule `CARRY` | 8 bits | `AreBytes` (`sha256_round.rs:154`, `sha256_schedule.rs:112-116`) |
 | `d`, `h` | 32 bits | **not pinned locally** — the ShaRound bus carries them from the previous row's range-checked halves |
 
 **The bit columns are modeled as 8-bit vectors with an explicit `ULE(v, 1)`,

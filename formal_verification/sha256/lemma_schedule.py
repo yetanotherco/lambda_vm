@@ -2,18 +2,18 @@
 Lemma 5: SHA256MSGSCHED computes the message-schedule recurrence.
 
 prover/src/tables/sha256_schedule.rs emits, for each row i in 16..64:
-    BACK16 + sigma0(B15) + BACK7 + sigma1(B2) - half(OUT) - 2^32*CARRY = 0   (:166-172)
-    (1 - MU) * AMOUNT = 0                                                     (:174)
+    BACK16 + sigma0(B15) + BACK7 + sigma1(B2) - half(OUT) - 2^32*CARRY = 0   (:174-182)
+    (1 - MU) * AMOUNT = 0                                                     (:185-192)
 against the spec's
     w[i] = w[i-16] + sigma0(w[i-15]) + w[i-7] + sigma1(w[i-2])   (FIPS 180-4 6.2.2)
 
-sigma0/sigma1 over the bit columns are already discharged by lemma_sigma.py
-(kinds 0 and 1), so they enter here as free 32-bit values.
+The model derives sigma0/sigma1 from the bit columns using the expressions
+checked by lemma_sigma.py (kinds 0 and 1).
 
-COLUMN-ROLE MAP (sha256_schedule.rs:28-43)
+COLUMN-ROLE MAP (sha256_schedule.rs:40-54)
   TS     0..2   timestamp
   INDEX  2      i, keys the four ShaM sends at i-2, i-7, i-15, i-16
-  AMOUNT 3      how many later rows read w[i]; the receive's multiplicity
+  AMOUNT 3      how many rounds and later schedule rows read w[i]; the receive's multiplicity
   OUT    4..6   w[i] as WordHL: lo + 2^16*hi
   BACK7  6      w[i-7], a single field element
   BACK16 7      w[i-16]
@@ -24,11 +24,11 @@ COLUMN-ROLE MAP (sha256_schedule.rs:28-43)
 
 WIDTH AUDIT
   B15/B2 bits  1 bit   `check_bits(b, &mut id, B15, 32)` / `..., B2, 32)`
-                       (:158-160). Modeled as 8-bit with an explicit ULE(.,1),
+                       (:169-171). Modeled as 8-bit with an explicit ULE(.,1),
                        never a 1-bit sort — see lemma_sigma.py.
-  OUT halves   16 bits the two `IsHalfword` sends (:98-100). This is what makes
+  OUT halves   16 bits the two `IsHalfword` sends (:109-111). This is what makes
                        the (out, carry) split unique.
-  CARRY        8 bits  the paired `AreBytes` send (:101-106), which also
+  CARRY        8 bits  the paired `AreBytes` send (:112-116), which also
                        range-checks INDEX-16. The spec's argument: adding four
                        range-checked words needs only the carry bounded, and
                        the carry of four 32-bit values does not reach a byte.

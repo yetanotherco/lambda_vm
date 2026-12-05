@@ -2,7 +2,7 @@
 Lemma 2: the five BYTE_ALU results, summed the way the AIR sums them, are Ch
 and Maj.
 
-sha256_round.rs:221-222 computes
+sha256_round.rs:208-209 computes
     ch  = word(E_AND_F) + word(NOT_E_AND_G)
     maj = word(A_AND_B) + word(C_AND_A_XOR_B)
 with ADDITION where FIPS 180-4 has XOR. That is only sound because the operands

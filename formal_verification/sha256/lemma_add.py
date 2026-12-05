@@ -2,7 +2,7 @@
 Lemma 3: the two addition constraints force out_a and out_e to the round's
 outputs, and nothing else.
 
-sha256_round.rs:226-234 emits
+sha256_round.rs:213-221 emits
     temp1 + temp2 - half(OUT_A) - 2^32 * CARRY_A = 0
     D     + temp1 - half(OUT_E) - 2^32 * CARRY_E = 0
 with temp1 = H + S1 + ch + K + W and temp2 = S0 + maj. Lemmas 1 and 2 have
@@ -19,11 +19,11 @@ vacuous in this file, and it is deliberately absent rather than listed green.
 That claim belongs to lemma_compose.py.
 
 WIDTH AUDIT for this lemma
-  OUT_A/E halves  16 bits  the four `IsHalfword` sends (sha256_round.rs:162-165).
+  OUT_A/E halves  16 bits  the four `IsHalfword` sends (sha256_round.rs:149-153).
                            THIS is what makes the split unique: with out < 2^32
                            the carry is determined. Dropping it is falsifiable
                            here (`bug="drop_halfword_bounds"` -> sat).
-  CARRY_A/E       8 bits   the paired `AreBytes` send (:168). NOT needed for
+  CARRY_A/E       8 bits   the paired `AreBytes` send (:154). NOT needed for
                            uniqueness — it is needed so the field arithmetic
                            cannot wrap the modulus, which QF-BV cannot see. The
                            true carry is at most 6; the byte bound is loose but

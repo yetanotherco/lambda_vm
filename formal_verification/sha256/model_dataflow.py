@@ -11,7 +11,7 @@ The `bug` flag lets each negative control be confirmed to genuinely perturb the
 output. Line citations are to sha256_round.rs on the branch this gate was
 authored against; `python3 check_citations.py` re-checks them against the file.
 
-COLUMN-ROLE MAP (sha256_round.rs:28-55)
+COLUMN-ROLE MAP (sha256_round.rs:15-42)
   TS      0..2    timestamp, not part of the round function
   INDEX   2       round index t, keys the ShaK and ShaM lookups
   A       3..35   `a`, 32 bit columns, least-significant first
@@ -44,12 +44,12 @@ from sha256_ref import MASK32
 
 # ---------------------------------------------------------------- helpers ----
 def word_to_bits(v):
-    """The 32 bit columns at A / E_ (sha256_round.rs:79,84 (put_bits) via put_bits)."""
+    """The 32 bit columns at A / E_ (sha256_round.rs:72-76, via put_bits)."""
     return [(v >> i) & 1 for i in range(32)]
 
 
 def word_to_bytes(v):
-    """The 4 byte columns at B / C / FF / G (sha256_round.rs:74-78 put_bytes)."""
+    """The 4 byte columns at B / C / FF / G (sha256_round.rs:73-78, via put_bytes)."""
     return [(v >> (8 * j)) & 0xFF for j in range(4)]
 
 
@@ -59,7 +59,7 @@ def bits_to_word(bits):
 
 
 def bytes_to_word(bs):
-    """`word(b, c)` in the Constraints closure, sha256_round.rs:207-211."""
+    """`word(b, c)` in the Constraints closure, sha256_round.rs:194-198."""
     return sum(int(x) << (8 * j) for j, x in enumerate(bs))
 
 
@@ -71,12 +71,12 @@ def byte_of_bits(bits, j, complement=False):
 
 
 def halves(v):
-    """The WordHL pair at OUT_A / OUT_E (sha256_round.rs:111-115)."""
+    """The WordHL pair at OUT_A / OUT_E (sha256_round.rs:91-94)."""
     return [v & 0xFFFF, (v >> 16) & 0xFFFF]
 
 
 def from_halves(hl):
-    """`half(b, c)` in the Constraints closure, sha256_round.rs:212."""
+    """`half(b, c)` in the Constraints closure, sha256_round.rs:199."""
     return int(hl[0]) + 65536 * int(hl[1])
 
 
@@ -95,7 +95,7 @@ def round_dataflow(state, k_t, w_t, bug=None):
     E = word_to_bits(e)
     B, C, FF, G = word_to_bytes(b), word_to_bytes(c), word_to_bytes(f), word_to_bytes(g)
 
-    # --- the five BYTE_ALU sends, sha256_round.rs:135-152 --------------------
+    # --- five BYTE_ALU operations per byte, sha256_round.rs:114-140 ---------
     # Contract: ByteAlu(op, x, y, z) guarantees x,y,z are bytes and z = x op y.
     A_AND_B = [byte_of_bits(A, j) & B[j] for j in range(4)]
     A_XOR_B = [byte_of_bits(A, j) ^ B[j] for j in range(4)]
@@ -109,7 +109,7 @@ def round_dataflow(state, k_t, w_t, bug=None):
     else:
         NOT_E_AND_G = [byte_of_bits(E, j, complement=True) & G[j] for j in range(4)]
 
-    # --- ch and maj as the circuit sums them, sha256_round.rs:221-222 --------
+    # --- ch and maj as the circuit sums them, sha256_round.rs:208-209 --------
     # Addition, not XOR: (e&f) and (!e&g) are bit-disjoint, and so are (a&b) and
     # (c&(a^b)) — if a&b is set then a=b so a^b is clear. Equality of + and ^
     # here is a property of SHA-256, and test_dataflow.py checks it exhaustively
@@ -132,7 +132,7 @@ def round_dataflow(state, k_t, w_t, bug=None):
     else:
         S1 = sigma_from_bits(E, 3)
 
-    # --- the two addition constraints, sha256_round.rs:226-234 ---------------
+    # --- the two addition constraints, sha256_round.rs:213-221 ---------------
     temp1 = int(h) + S1 + ch + int(k_t) + int(w_t)
     temp2 = S0 + maj
     if bug == "drop_h_from_temp1":
@@ -149,7 +149,7 @@ def round_dataflow(state, k_t, w_t, bug=None):
     out_a = from_halves(OUT_A)
     out_e = from_halves(OUT_E)
 
-    # --- the ShaRound send, sha256_round.rs:191-192 --------------------------
+    # --- the ShaRound send, sha256_round.rs:167-179 --------------------------
     # The next row's state is (out_a, a, b, c, out_e, e, f, g).
     return [out_a, a, b, c, out_e, e, f, g], {
         "carry_a": CARRY_A, "carry_e": CARRY_E, "ch": ch, "maj": maj,

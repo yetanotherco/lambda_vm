@@ -25,6 +25,9 @@ jobs:
       - name: Checkout sources
         uses: actions/checkout@v4
 
+      - name: Check SHA-256 model citations
+        run: python3 -B formal_verification/sha256/check_citations.py
+
       - name: Setup Rust Environment
         uses: ./.github/actions/setup-rust
 
