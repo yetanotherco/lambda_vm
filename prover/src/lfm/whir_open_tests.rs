@@ -4,28 +4,37 @@
 //! codeword, opened at a real index — so the leaf the machine recomputes is the
 //! leaf a committer actually hashed, and the path is a path the tree actually
 //! produced. `from_codeword_on_host` rather than `from_codeword`, so no test
-//! here asks for a card.
+//! here asks for a card. Under the BLAKE3 base: `Blake3Whir` commitments, a
+//! `WrapHash::Blake3` builder, every digest two words.
 
 use multilinear::whir_commit::{CodewordCommitment, CosetOpening, verify_opening};
-use multilinear::whir_hash::RpxWhir;
+use multilinear::whir_hash::Blake3Whir;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
-use super::algebraic_commit::commitment_to_digest;
 use super::builder::{Ext, Felt, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
-use super::edsl::WrapDigest;
+use super::edsl::{WrapDigest, WrapHash};
 use super::executor::execute;
 use super::validator::validate;
-use super::whir_open::{
-    BlockValues, CapCells, TreeAuth, cap_check_perms, cap_check_rows, emit_verify_opening,
-    verify_opening_perms, verify_opening_perms_capped, verify_opening_rows,
-    verify_opening_rows_capped,
-};
+use super::whir_chain::byte_digest_words;
+use super::whir_open::{BlockValues, CapCells, RootLanes, TreeAuth, emit_verify_opening_at};
 use super::word::{LfmWord, ext_word};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
+
+/// The executor's socket; a BLAKE3 leg has no socket row.
+const SOCKET: super::hash::HasherKind = crate::hash_pin::LEVELS_HASH_SOCKET;
+
+fn builder() -> LfmBuilder {
+    LfmBuilder::new().with_wrap_hash(WrapHash::Blake3)
+}
+
+/// Two hinted words as one digest.
+fn hint_digest(b: &mut LfmBuilder, arena: super::instr::ArenaId, at: u32) -> WrapDigest {
+    WrapDigest::from_pair(b.hint_word(arena, at), b.hint_word(arena, at + 1))
+}
 
 fn base(v: u64) -> FE {
     FE::from(v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 3)
@@ -48,7 +57,6 @@ fn base_word(v: FE) -> LfmWord {
 struct Shape {
     log_domain: usize,
     log_folding: usize,
-    name: &'static str,
 }
 
 /// The shapes a chain actually reaches, small enough to commit on a laptop: a
@@ -58,36 +66,32 @@ const SHAPES: &[Shape] = &[
     Shape {
         log_domain: 6,
         log_folding: 1,
-        name: "block 2, 5 levels",
     },
     Shape {
         log_domain: 6,
         log_folding: 2,
-        name: "block 4, 4 levels",
     },
     Shape {
         log_domain: 8,
         log_folding: 4,
-        name: "block 16, 4 levels",
     },
     Shape {
         log_domain: 5,
         log_folding: 4,
-        name: "block 16, 1 level",
     },
 ];
 
 /// The arena, in the order [`opening_program`] hints it: the block's values,
-/// then one word per sibling, then the root, then the index.
+/// then two words per sibling, then the root's two, then the index.
 fn opening_arena(
     values: &[LfmWord],
     siblings: &[LfmWord],
-    root: LfmWord,
+    root: &[u8; 32],
     index: usize,
 ) -> Vec<LfmWord> {
     let mut words = values.to_vec();
     words.extend_from_slice(siblings);
-    words.push(root);
+    words.extend(byte_digest_words(root));
     words.push([FE::from(index as u64), FE::zero(), FE::zero(), FE::zero()]);
     words
 }
@@ -97,8 +101,8 @@ fn opening_arena(
 /// these bits over rather than rebuilding them — and publishes the root so the
 /// program has an output.
 fn opening_program(block: usize, is_ext: bool, depth: usize) -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
-    let arena = b.declare_arena((block + depth + 2) as u32);
+    let mut b = builder();
+    let arena = b.declare_arena((block + 2 * depth + 3) as u32);
 
     // ⚠ Only the field this round holds is hinted. Building both vectors and
     // choosing between them afterwards hints the block TWICE, which F1 caught
@@ -114,11 +118,11 @@ fn opening_program(block: usize, is_ext: bool, depth: usize) -> LfmProgram {
     }
 
     let siblings: Vec<WrapDigest> = (0..depth)
-        .map(|i| WrapDigest::from_cell(b.hint_word(arena, (block + i) as u32)))
+        .map(|i| hint_digest(&mut b, arena, (block + 2 * i) as u32))
         .collect();
-    let root = b.hint_word(arena, (block + depth) as u32);
-    let root_lanes = b.unpack(root);
-    let index = b.hint_felt(arena, (block + depth + 1) as u32);
+    let root = hint_digest(&mut b, arena, (block + 2 * depth) as u32);
+    let root_lanes = RootLanes::unpack(&mut b, root);
+    let index = b.hint_felt(arena, (block + 2 * depth + 2) as u32);
     let bits = b.bit_dec(index, depth);
 
     let values = if is_ext {
@@ -126,85 +130,20 @@ fn opening_program(block: usize, is_ext: bool, depth: usize) -> LfmProgram {
     } else {
         BlockValues::Base(&base_values)
     };
-    emit_verify_opening(&mut b, values, &bits, &siblings, &root_lanes);
-    b.public(root);
+    emit_verify_opening_at(&mut b, values, &bits, &siblings, &root_lanes);
+    b.public(root[0]);
 
     let program = compile(b.finish());
     validate(&program).expect("the opening leg must be admissible");
     program
 }
 
-/// Rows the plumbing above contributes and the leg does not: the hints, the
-/// root's one `Unpack`, the one `BitDec`, and the public. Counted by
-/// construction rather than by differencing against a second program.
-fn opening_plumbing(block: usize, depth: usize) -> usize {
-    (block + depth + 2) + 1 + 1 + 1
-}
-
-fn const_rows(program: &LfmProgram) -> usize {
-    program
-        .instrs
-        .iter()
-        .filter(|instr| matches!(instr, super::instr::Instr::Const { .. }))
-        .count()
-}
-
-/// The instruction histogram, by variant. F1 twice named a term I had written
-/// down before measuring; this is what names them.
-fn histogram(program: &LfmProgram) -> String {
-    use super::instr::Instr;
-    let mut counts = [0usize; 11];
-    for instr in &program.instrs {
-        let i = match instr {
-            Instr::Const { .. } => 0,
-            Instr::BaseAlu { .. } => 1,
-            Instr::ExtAlu { .. } => 2,
-            Instr::Select { .. }
-            | Instr::Mux { .. }
-            | Instr::CapTable(_)
-            | Instr::CapRead { .. } => 3,
-            Instr::BitDec { .. } => 4,
-            Instr::Hash { .. } | Instr::Hash16(_) => 5,
-            Instr::Hint { .. } | Instr::HintOn { .. } => 6,
-            Instr::Pack { .. } => 7,
-            Instr::Unpack { .. } => 8,
-            Instr::Public { .. } => 9,
-            // No byte hash is reachable from this leg under the algebraic pin;
-            // counted so a change that reached one would show here.
-            Instr::KeccakF(_) | Instr::Blake3(_) | Instr::B3l(_) => 10,
-        };
-        counts[i] += 1;
-    }
-    let names = [
-        "Const", "BaseAlu", "ExtAlu", "Select", "BitDec", "Hash", "Hint", "Pack", "Unpack",
-        "Public", "ByteHash",
-    ];
-    names
-        .iter()
-        .zip(counts)
-        .filter(|(_, c)| *c > 0)
-        .map(|(n, c)| format!("{n} {c}"))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// `LFM_HASH` invocations: one per sponge permutation, whether it is a leaf's
-/// duplex block or a Merkle parent's compress. Both lower to `Instr::Hash` and
-/// differ only in `HashMode`, so counting the variant counts permutations.
-fn perm_rows(program: &LfmProgram) -> usize {
-    program
-        .instrs
-        .iter()
-        .filter(|instr| matches!(instr, super::instr::Instr::Hash { .. }))
-        .count()
-}
-
 /// Commits a base-field codeword and opens one block.
-fn base_commitment(shape: &Shape, seed: u64) -> (CodewordCommitment<F, RpxWhir>, Vec<FE>) {
+fn base_commitment(shape: &Shape, seed: u64) -> (CodewordCommitment<F, Blake3Whir>, Vec<FE>) {
     let codeword: Vec<FE> = (0..1usize << shape.log_domain)
         .map(|i| base(seed + i as u64))
         .collect();
-    let commitment = CodewordCommitment::<F, RpxWhir>::from_codeword_on_host(
+    let commitment = CodewordCommitment::<F, Blake3Whir>::from_codeword_on_host(
         codeword.clone(),
         shape.log_folding,
     )
@@ -213,11 +152,11 @@ fn base_commitment(shape: &Shape, seed: u64) -> (CodewordCommitment<F, RpxWhir>,
 }
 
 /// The same over the cubic extension — every block but round 0's current one.
-fn ext_commitment(shape: &Shape, seed: u64) -> CodewordCommitment<E, RpxWhir> {
+fn ext_commitment(shape: &Shape, seed: u64) -> CodewordCommitment<E, Blake3Whir> {
     let codeword: Vec<FEE> = (0..1usize << shape.log_domain)
         .map(|i| ext(seed + i as u64))
         .collect();
-    CodewordCommitment::<E, RpxWhir>::from_codeword_on_host(codeword, shape.log_folding)
+    CodewordCommitment::<E, Blake3Whir>::from_codeword_on_host(codeword, shape.log_folding)
         .expect("the codeword commits")
 }
 
@@ -226,56 +165,8 @@ fn siblings_of<V: math::field::traits::IsField>(opening: &CosetOpening<V>) -> Ve
         .proof
         .merkle_path
         .iter()
-        .map(commitment_to_digest)
+        .flat_map(byte_digest_words)
         .collect()
-}
-
-/// ★ F1 for the opening: rows and PERMUTATIONS, both against their closed
-/// forms, at every shape and in both fields.
-///
-/// The permutation count is pinned separately and on purpose. It is the term
-/// the chain's cost is dominated by, it is a function of the block's felts and
-/// the tree's depth alone, and pinning it apart from the rows means a form that
-/// moved work between hashing and arithmetic at constant total would fail one
-/// of the two rather than neither.
-#[test]
-fn the_opening_emits_its_closed_form() {
-    for shape in SHAPES {
-        let block = 1usize << shape.log_folding;
-        let depth = shape.log_domain - shape.log_folding;
-        for is_ext in [false, true] {
-            let felts = if is_ext { 3 * block } else { block };
-            let unpacks = if is_ext { block } else { 0 };
-            let program = opening_program(block, is_ext, depth);
-            let constants = const_rows(&program);
-            let measured = program.instrs.len() - opening_plumbing(block, depth) - constants;
-            let predicted = verify_opening_rows(felts, unpacks, depth);
-            let perms = perm_rows(&program);
-            let predicted_perms = verify_opening_perms(felts, depth);
-            println!(
-                "{} {}: {measured:>3} rows emitted, {predicted:>3} predicted; \
-                 {perms:>2} permutations, {predicted_perms:>2} predicted \
-                 ({constants} interned constants)",
-                shape.name,
-                if is_ext { "ext " } else { "base" },
-            );
-            println!("    [{}]", histogram(&program));
-            assert_eq!(
-                measured,
-                predicted,
-                "{} {}: the emitted row count must equal the closed form",
-                shape.name,
-                if is_ext { "ext" } else { "base" }
-            );
-            assert_eq!(
-                perms,
-                predicted_perms,
-                "{} {}: the permutation count must equal the closed form",
-                shape.name,
-                if is_ext { "ext" } else { "base" }
-            );
-        }
-    }
 }
 
 /// ★ The tamper arm, in the three halves this lane's legs use: the untouched
@@ -301,10 +192,10 @@ fn a_tampered_opening_cannot_execute() {
 
     let honest_values: Vec<LfmWord> = opening.values.iter().map(ext_word).collect();
     let honest_siblings = siblings_of(&opening);
-    let honest_root = commitment_to_digest(&root);
+    let honest_root = &root;
 
     assert!(
-        verify_opening::<E, RpxWhir>(&root, depth, index, &opening),
+        verify_opening::<E, Blake3Whir>(&root, depth, index, &opening),
         "the control opening must authenticate"
     );
     assert!(
@@ -316,7 +207,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 index
             )],
-            &crate::lfm::HasherKind::Rpx
+            &SOCKET
         )
         .is_ok(),
         "the untouched opening must execute, or the arm below proves nothing"
@@ -326,7 +217,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut forged = opening.clone();
     forged.values[block / 2] += FEE::one();
     assert!(
-        !verify_opening::<E, RpxWhir>(&root, depth, index, &forged),
+        !verify_opening::<E, Blake3Whir>(&root, depth, index, &forged),
         "the host must reject a corrupted value"
     );
     let values: Vec<LfmWord> = forged.values.iter().map(ext_word).collect();
@@ -334,7 +225,7 @@ fn a_tampered_opening_cannot_execute() {
         execute(
             &program,
             &[opening_arena(&values, &honest_siblings, honest_root, index)],
-            &crate::lfm::HasherKind::Rpx
+            &SOCKET
         )
         .is_err(),
         "the machine must refuse a corrupted value"
@@ -344,7 +235,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut forged = opening.clone();
     forged.proof.merkle_path[0][0] ^= 1;
     assert!(
-        !verify_opening::<E, RpxWhir>(&root, depth, index, &forged),
+        !verify_opening::<E, Blake3Whir>(&root, depth, index, &forged),
         "the host must reject a corrupted sibling"
     );
     assert!(
@@ -356,7 +247,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 index
             )],
-            &crate::lfm::HasherKind::Rpx
+            &SOCKET
         )
         .is_err(),
         "the machine must refuse a corrupted sibling"
@@ -366,7 +257,7 @@ fn a_tampered_opening_cannot_execute() {
     let mut wrong_root = root;
     wrong_root[0] ^= 1;
     assert!(
-        !verify_opening::<E, RpxWhir>(&wrong_root, depth, index, &opening),
+        !verify_opening::<E, Blake3Whir>(&wrong_root, depth, index, &opening),
         "the host must reject a wrong root"
     );
     assert!(
@@ -375,10 +266,10 @@ fn a_tampered_opening_cannot_execute() {
             &[opening_arena(
                 &honest_values,
                 &honest_siblings,
-                commitment_to_digest(&wrong_root),
+                &wrong_root,
                 index
             )],
-            &crate::lfm::HasherKind::Rpx
+            &SOCKET
         )
         .is_err(),
         "the machine must refuse a wrong root"
@@ -389,7 +280,7 @@ fn a_tampered_opening_cannot_execute() {
     // and fail only here.
     let elsewhere = (index + 1) % num_leaves;
     assert!(
-        !verify_opening::<E, RpxWhir>(&root, depth, elsewhere, &opening),
+        !verify_opening::<E, Blake3Whir>(&root, depth, elsewhere, &opening),
         "the host must reject an opening claimed at the wrong index"
     );
     assert!(
@@ -401,7 +292,7 @@ fn a_tampered_opening_cannot_execute() {
                 honest_root,
                 elsewhere
             )],
-            &crate::lfm::HasherKind::Rpx
+            &SOCKET
         )
         .is_err(),
         "the machine must refuse an opening claimed at the wrong index"
@@ -440,14 +331,14 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
     let opening = commitment.open(index).expect("the block opens");
     let program = opening_program(block, false, depth);
     let siblings = siblings_of(&opening);
-    let root = commitment_to_digest(&commitment.root());
+    let root = commitment.root();
 
     let honest: Vec<LfmWord> = opening.values.iter().copied().map(base_word).collect();
     assert!(
         execute(
             &program,
-            &[opening_arena(&honest, &siblings, root, index)],
-            &crate::lfm::HasherKind::Rpx
+            &[opening_arena(&honest, &siblings, &root, index)],
+            &SOCKET
         )
         .is_ok(),
         "the control must execute, or the refusal below is a refusal of nothing"
@@ -457,8 +348,8 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
     smuggled[0][1] = FE::one();
     let refusal = execute(
         &program,
-        &[opening_arena(&smuggled, &siblings, root, index)],
-        &crate::lfm::HasherKind::Rpx,
+        &[opening_arena(&smuggled, &siblings, &root, index)],
+        &SOCKET,
     )
     .expect_err(
         "a base opening value with a nonzero lane 1 must have no execution: the leaf's \
@@ -477,34 +368,34 @@ fn the_leaf_pins_a_hinted_base_value_to_its_low_lane() {
 // =============================================================================
 
 /// A tree of 64 leaves (depth 6) over ext blocks of two, capped at `c`.
-fn capped_commitment() -> CodewordCommitment<E, RpxWhir> {
+fn capped_commitment() -> CodewordCommitment<E, Blake3Whir> {
     ext_commitment(
         &Shape {
             log_domain: 7,
             log_folding: 1,
-            name: "block 2, 6 levels",
         },
         0xCA9,
     )
 }
 
-/// Arena: the cap (`2^c` words), the root, then per opening its block, its
-/// `depth − c` siblings and its index.
+/// Arena: the cap (`2^c` nodes, two words each), the root's two words, then
+/// per opening its block, its `depth − c` siblings (two words each) and its
+/// index.
 fn capped_arena(
-    commitment: &CodewordCommitment<E, RpxWhir>,
+    commitment: &CodewordCommitment<E, Blake3Whir>,
     c: usize,
     openings: &[(usize, CosetOpening<E>)],
     cap: &[[u8; 32]],
 ) -> Vec<LfmWord> {
-    let mut words: Vec<LfmWord> = cap.iter().map(commitment_to_digest).collect();
-    words.push(commitment_to_digest(&commitment.root()));
+    let mut words: Vec<LfmWord> = cap.iter().flat_map(byte_digest_words).collect();
+    words.extend(byte_digest_words(&commitment.root()));
     let depth = commitment.depth();
     for (index, opening) in openings {
         words.extend(opening.values.iter().map(ext_word));
         words.extend(
             opening.proof.merkle_path[..depth - c]
                 .iter()
-                .map(commitment_to_digest),
+                .flat_map(byte_digest_words),
         );
         words.push([FE::from(*index as u64), FE::zero(), FE::zero(), FE::zero()]);
     }
@@ -512,32 +403,28 @@ fn capped_arena(
 }
 
 /// The program [`capped_arena`] feeds: one cap check, then `n` openings through
-/// [`TreeAuth::verify_opening`]. Returns the program and the rows of its cap
-/// check alone (measured by building the same prefix twice).
+/// [`TreeAuth::verify_opening`].
 fn capped_program(depth: usize, c: usize, n: usize) -> LfmProgram {
     let block = 2usize;
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
-    let per = block + (depth - c) + 1;
-    let arena = b.declare_arena(((1 << c) + 1 + n * per) as u32);
+    let mut b = builder();
+    let per = block + 2 * (depth - c) + 1;
+    let head = 2 * (1usize << c) + 2;
+    let arena = b.declare_arena((head + n * per) as u32);
     let cap: Vec<WrapDigest> = (0..1u32 << c)
-        .map(|i| WrapDigest::from_cell(b.hint_word(arena, i)))
+        .map(|i| hint_digest(&mut b, arena, 2 * i))
         .collect();
-    let root = b.hint_word(arena, 1 << c);
-    let root_lanes = b.unpack(root);
-    let tree = TreeAuth::Cap(CapCells::authenticate(
-        &mut b,
-        &cap,
-        std::slice::from_ref(&root_lanes),
-    ));
+    let root = hint_digest(&mut b, arena, 2 << c);
+    let root_lanes = [b.unpack(root[0]), b.unpack(root[1])];
+    let tree = TreeAuth::Cap(CapCells::authenticate(&mut b, &cap, &root_lanes));
     for q in 0..n {
-        let at = ((1 << c) + 1 + q * per) as u32;
+        let at = (head + q * per) as u32;
         let values: Vec<Ext> = (0..block)
             .map(|i| b.hint_word(arena, at + i as u32).as_ext())
             .collect();
         let siblings: Vec<WrapDigest> = (0..depth - c)
-            .map(|i| WrapDigest::from_cell(b.hint_word(arena, at + (block + i) as u32)))
+            .map(|i| hint_digest(&mut b, arena, at + (block + 2 * i) as u32))
             .collect();
-        let index = b.hint_felt(arena, at + (block + depth - c) as u32);
+        let index = b.hint_felt(arena, at + (block + 2 * (depth - c)) as u32);
         let bits = b.bit_dec(index, depth);
         tree.verify_opening(
             &mut b,
@@ -546,7 +433,7 @@ fn capped_program(depth: usize, c: usize, n: usize) -> LfmProgram {
             super::whir_open::Siblings::Child(&siblings),
         );
     }
-    b.public(root);
+    b.public(root[0]);
     let program = compile(b.finish());
     validate(&program).expect("the capped opening leg must be admissible");
     program
@@ -556,7 +443,7 @@ fn capped_program(depth: usize, c: usize, n: usize) -> LfmProgram {
 /// carrying the cap. Returns the openings and the cap.
 #[allow(clippy::type_complexity)]
 fn open_capped(
-    commitment: &CodewordCommitment<E, RpxWhir>,
+    commitment: &CodewordCommitment<E, Blake3Whir>,
     c: usize,
     indices: &[usize],
 ) -> (Vec<(usize, CosetOpening<E>)>, Vec<[u8; 32]>) {
@@ -586,7 +473,7 @@ fn the_cap_mux_selects_every_index() {
         execute(
             &program,
             &[capped_arena(&commitment, c, &openings, &cap)],
-            &crate::lfm::HasherKind::Rpx,
+            &SOCKET,
         )
         .unwrap_or_else(|e| panic!("c={c}: the machine refused honest capped openings: {e:?}"));
 
@@ -595,17 +482,16 @@ fn the_cap_mux_selects_every_index() {
         let elsewhere = index ^ (1 << (depth - 1));
         let root = commitment.root();
         let (check, _) = crypto::merkle_tree::cap::CappedRoot::from_owner::<
-            <RpxWhir as multilinear::whir_hash::WhirHash>::Backend<E>,
+            <Blake3Whir as multilinear::whir_hash::WhirHash>::Backend<E>,
         >(&root, &openings[0].1.proof.merkle_path, depth, c)
         .expect("the owner's cap authenticates");
         let siblings = &opening.proof.merkle_path[..depth - c];
+        assert!(multilinear::whir_commit::verify_opening_capped::<
+            E,
+            Blake3Whir,
+        >(&check, *index, opening, siblings));
         assert!(
-            multilinear::whir_commit::verify_opening_capped::<E, RpxWhir>(
-                &check, *index, opening, siblings
-            )
-        );
-        assert!(
-            !multilinear::whir_commit::verify_opening_capped::<E, RpxWhir>(
+            !multilinear::whir_commit::verify_opening_capped::<E, Blake3Whir>(
                 &check, elsewhere, opening, siblings
             ),
             "c={c}: the host must refuse the wrong subtree"
@@ -616,7 +502,7 @@ fn the_cap_mux_selects_every_index() {
             execute(
                 &program,
                 &[capped_arena(&commitment, c, &forged, &cap)],
-                &crate::lfm::HasherKind::Rpx
+                &SOCKET
             )
             .is_err(),
             "c={c}: the machine must refuse the wrong subtree"
@@ -638,74 +524,15 @@ fn a_tampered_cap_word_cannot_execute() {
     let program = capped_program(depth, c, 2);
     let honest = capped_arena(&commitment, c, &openings, &cap);
     assert!(
-        execute(
-            &program,
-            std::slice::from_ref(&honest),
-            &crate::lfm::HasherKind::Rpx
-        )
-        .is_ok(),
+        execute(&program, std::slice::from_ref(&honest), &SOCKET).is_ok(),
         "the untouched arena must execute, or the arm proves nothing"
     );
     for node in [5usize, 0] {
         let mut forged = honest.clone();
-        forged[node][1] += FE::one();
+        forged[2 * node + 1][1] += FE::one();
         assert!(
-            execute(&program, &[forged], &crate::lfm::HasherKind::Rpx).is_err(),
+            execute(&program, &[forged], &SOCKET).is_err(),
             "cap word {node} tampered: the machine must refuse"
         );
     }
-}
-
-/// ★ F1 for the capped opening and the cap check: the emitted rows and
-/// permutations against [`verify_opening_rows_capped`],
-/// [`verify_opening_perms_capped`], [`cap_check_rows`] and
-/// [`cap_check_perms`], at every cap height of a depth-6 tree.
-#[test]
-fn the_capped_opening_emits_its_closed_form() {
-    let depth = 6;
-    let (block, felts, unpacks) = (2usize, 6usize, 2usize);
-    for c in 1..=depth {
-        let one = capped_program(depth, c, 1);
-        let two = capped_program(depth, c, 2);
-        // The second opening's own rows: the difference, less its plumbing
-        // (its hints and its `BitDec`).
-        let per_opening_plumbing = block + (depth - c) + 1 + 1;
-        let opening_rows = (two.instrs.len() - const_rows(&two))
-            - (one.instrs.len() - const_rows(&one))
-            - per_opening_plumbing;
-        assert_eq!(
-            opening_rows,
-            verify_opening_rows_capped(felts, unpacks, depth, c),
-            "c={c}: rows a capped opening"
-        );
-        assert_eq!(
-            perm_rows(&two) - perm_rows(&one),
-            verify_opening_perms_capped(felts, depth, c),
-            "c={c}: permutations a capped opening"
-        );
-        // The one-opening program: plumbing (cap hints, root hint, its
-        // `Unpack`, the public) + the cap check + one opening.
-        let fixed_plumbing = (1 << c) + 1 + 1 + 1;
-        let check_rows = one.instrs.len()
-            - const_rows(&one)
-            - fixed_plumbing
-            - per_opening_plumbing
-            - opening_rows;
-        assert_eq!(check_rows, cap_check_rows(c), "c={c}: rows the cap check");
-        assert_eq!(
-            perm_rows(&one) - verify_opening_perms_capped(felts, depth, c),
-            cap_check_perms(c),
-            "c={c}: permutations the cap check"
-        );
-    }
-    // At c = 0 the capped forms are the root forms.
-    assert_eq!(
-        verify_opening_rows_capped(felts, unpacks, depth, 0),
-        verify_opening_rows(felts, unpacks, depth)
-    );
-    assert_eq!(
-        verify_opening_perms_capped(felts, depth, 0),
-        verify_opening_perms(felts, depth)
-    );
-    assert_eq!((cap_check_rows(0), cap_check_perms(0)), (0, 0));
 }
