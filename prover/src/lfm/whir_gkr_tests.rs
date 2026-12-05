@@ -97,7 +97,7 @@ fn gkr_public_words(layers: usize) -> usize {
 }
 
 fn gkr_program(layers: usize) -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena(gkr_arena_words(layers) as u32);
     let mut idx = 0u32;
     let next = |b: &mut LfmBuilder, idx: &mut u32| -> Ext {
@@ -243,7 +243,7 @@ fn a_corrupted_proof_value_cannot_execute() {
     let program = gkr_program(layers);
     let honest = gkr_arena(output, &proved.proof, &verifying.sampled);
     assert!(
-        execute(&program, &[honest], &crate::lfm::HasherKind::Rpx).is_ok(),
+        execute(&program, &[honest], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok(),
         "the untouched proof must execute, or the arm below proves nothing"
     );
 
@@ -267,7 +267,7 @@ fn a_corrupted_proof_value_cannot_execute() {
 
             let arena = gkr_arena(output, &forged, &verifying.sampled);
             assert!(
-                execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).is_err(),
+                execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET).is_err(),
                 "layer {layer}, {which}: the machine must refuse the forgery too"
             );
         }

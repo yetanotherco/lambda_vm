@@ -79,7 +79,7 @@ const SHAPES: &[(usize, usize, usize)] = &[
 fn lean_fold_program(log_domain: usize, levels: usize, index_bits: usize) -> LfmProgram {
     let block = 1usize << levels;
     let domain = Domain::<F>::new(log_domain).expect("a domain of that size");
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena((block + levels + 1) as u32);
 
     let values: Vec<Ext> = (0..block)
@@ -161,7 +161,7 @@ fn the_lean_fold_moves_with_every_input() {
         let exec = execute(
             &program,
             &[fold_arena(&words, alphas, index)],
-            &crate::lfm::HasherKind::Rpx,
+            &crate::hash_pin::LEVELS_HASH_SOCKET,
         )
         .expect("the lean fold executes");
         word_as_ext(&exec.public_words[0].1).expect("a value")
