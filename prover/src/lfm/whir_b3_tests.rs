@@ -211,10 +211,6 @@ fn emit_script(script: &Script) -> Emitted {
         .map(|index| b.hint_word(arena, index as u32).as_ext())
         .collect();
     let mut transcript = WhirTranscript::for_builder(&mut b);
-    assert!(
-        transcript.is_bytes(),
-        "a BLAKE3 builder replays the byte sponge"
-    );
     let mut next_input = 0usize;
     let mut sampled: Vec<Ext> = Vec::new();
     let mut drawn: Vec<Vec<Bit>> = Vec::new();
@@ -3050,8 +3046,7 @@ fn the_lean_lowering_moves_the_chip_and_the_byte_work_only() {
 /// The production chain's compressions under BLAKE3, by closed form (the cost
 /// model the chain gates hold to the emission): a run of `P'` stacked
 /// polynomials of the default stack, one tree a run (joint leaves) and one a
-/// polynomial, against the same run's Poseidon1 permutations. Prints, asserts
-/// only the forms' internal consistency.
+/// polynomial. Prints, asserts only the forms' internal consistency.
 #[test]
 fn the_production_blake3_run_costs_its_closed_form() {
     use super::whir_chain::{
@@ -3069,21 +3064,17 @@ fn the_production_blake3_run_costs_its_closed_form() {
         config.format.round0 = trees;
         for run in [1usize, 2, 3] {
             let b3 = ChainShape::for_hash(&config, n, WrapHash::Blake3).run(run);
-            let p1 = ChainShape::for_hash(&config, n, WrapHash::Poseidon1).run(run);
             let b3_total = chain_perms(&b3, SpongeEntry::fresh_for(WrapHash::Blake3));
-            let p1_total = chain_perms(&p1, SpongeEntry::fresh_for(WrapHash::Poseidon1));
             assert!(chain_opening_perms(&b3) <= b3_total);
             println!(
                 "PRODUCTION RUN {trees:?} x{run}: stack 2^{n} · schedule {:?} · Q {} · caps {:?} · \
-                 BLAKE3 compressions {b3_total} (openings {} incl. caps {}, grinds {}) · Poseidon1 \
-                 permutations {p1_total} (openings {})",
+                 BLAKE3 compressions {b3_total} (openings {} incl. caps {}, grinds {})",
                 b3.schedule,
                 b3.num_queries,
                 b3.caps,
                 chain_opening_perms(&b3),
                 chain_cap_perms(&b3),
                 chain_grind_perms(&b3),
-                chain_opening_perms(&p1),
             );
         }
     }

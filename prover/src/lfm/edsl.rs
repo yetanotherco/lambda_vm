@@ -163,19 +163,10 @@ impl SpongeVar {
     }
 }
 
-/// Arena words one commitment DIGEST occupies under this builder's
-/// configuration — two on a byte hash, ONE on an algebraic one.
-///
-/// ★ The single definition of that stride. Six sites used to spell it as the
-/// literal `2`, three of them carrying a comment saying "two arena words per
-/// sibling IS the digest's width — when the algebraic path lands this stride
-/// follows the width rather than the literal". This is that.
-pub fn digest_words(b: &LfmBuilder) -> u32 {
-    if b.wrap_hash().one_cell_digest() {
-        1
-    } else {
-        2
-    }
+/// Arena words one commitment DIGEST occupies: two, a byte hash's 32 bytes.
+/// The single definition of that stride.
+pub fn digest_words(_b: &LfmBuilder) -> u32 {
+    2
 }
 
 /// Read one commitment digest out of an arena at `base`, consuming
@@ -545,48 +536,14 @@ pub enum WrapHash {
     Keccak,
     #[default]
     Blake3,
-    /// ZisK's Poseidon1 at width 16 (`super::p1w16_emit`): a one-cell digest
-    /// of four felts, its own leaf (rate 12), 4-ary trees, sponge transcript
-    /// and width-8 grinding. The configuration of a level-0
-    /// program that verifies a Poseidon1 base proof; its hash rows are
-    /// `Instr::Hash16`.
-    Poseidon1,
 }
 
 impl WrapHash {
-    /// Whether a digest is ONE cell of four field elements (Poseidon1) rather
-    /// than a byte digest's two words.
-    pub const fn one_cell_digest(self) -> bool {
-        matches!(self, WrapHash::Poseidon1)
-    }
-
-    /// Children per Merkle node.
-    pub const fn arity(self) -> usize {
+    /// This configuration's byte-stream hash.
+    pub const fn byte_hash(self) -> ByteWrapHash {
         match self {
-            WrapHash::Poseidon1 => 4,
-            _ => 2,
-        }
-    }
-
-    /// Path hints one opening of a tree with `nbits` index bits walks: one per
-    /// binary level, or [`super::p1w16_emit::path_hints`] at arity 4.
-    pub const fn path_hints(self, nbits: usize) -> usize {
-        match self {
-            WrapHash::Poseidon1 => super::p1w16_emit::path_hints(nbits),
-            _ => nbits,
-        }
-    }
-
-    /// This configuration's BYTE-stream hash, when it has one: `None` under
-    /// Poseidon1, whose digest is four felts (one cell) rather than 32 bytes,
-    /// so no byte-digest construction has a meaning there. The byte
-    /// constructions live on [`ByteWrapHash`], which a one-cell configuration
-    /// cannot name; every caller's `None` arm is its Poseidon1 implementation.
-    pub const fn byte_hash(self) -> Option<ByteWrapHash> {
-        match self {
-            WrapHash::Keccak => Some(ByteWrapHash::Keccak),
-            WrapHash::Blake3 => Some(ByteWrapHash::Blake3),
-            WrapHash::Poseidon1 => None,
+            WrapHash::Keccak => ByteWrapHash::Keccak,
+            WrapHash::Blake3 => ByteWrapHash::Blake3,
         }
     }
 
@@ -598,37 +555,22 @@ impl WrapHash {
     /// per BLAKE3 compression.
     pub fn leaf_hash(self, b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
         match self.byte_hash() {
-            None => super::p1w16_emit::leaf_hash(b, values),
-            Some(ByteWrapHash::Blake3) if b.b3_lean() => {
+            ByteWrapHash::Blake3 if b.b3_lean() => {
                 assert!(!values.is_empty(), "a leaf covers at least one column");
                 b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
             }
-            Some(h) => {
+            h => {
                 let (stream, len_bytes) = leaf_stream(b, values);
                 h.hash_bytes(b, &stream, len_bytes)
             }
         }
     }
 
-    /// The one-cell parent: one `compress` row, one cell out. Poseidon1's
-    /// trees are 4-ary ([`super::p1w16_emit::node4`]): its walks and tree
-    /// builds never take a binary parent, so no Poseidon1 program reaches
-    /// this.
-    fn one_cell_hash_pair(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
-        debug_assert_eq!(left.len(), 1, "a one-cell digest is one cell");
-        debug_assert_eq!(right.len(), 1, "a one-cell digest is one cell");
-        WrapDigest::from_cell(
-            b.compress(left[0].as_digest(), right[0].as_digest())
-                .as_cell(),
-        )
-    }
-
     /// The production Merkle PARENT hash: `hash(left ‖ right)`.
     ///
     /// One invocation under every hash — 64 bytes fits inside keccak's 136-byte
-    /// rate and IS exactly one BLAKE3 block. The byte arms build a stream
-    /// through `parent_stream`; the one-cell arm compresses cells and builds
-    /// no stream. This is the step
+    /// rate and IS exactly one BLAKE3 block, built through `parent_stream`
+    /// (or as the lean block's four lanes). This is the step
     /// [`WrapHash::merkle_walk`] performs once per level after its `Select`, and
     /// the step a whole-tree build performs once per internal node with no
     /// `Select` at all: a tree's child ORDER is known when the program is
@@ -636,8 +578,7 @@ impl WrapHash {
     /// and the build hash the same way" a property of the code.
     pub fn hash_pair(self, b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
         match self.byte_hash() {
-            None => Self::one_cell_hash_pair(b, left, right),
-            Some(ByteWrapHash::Blake3) if b.b3_lean() => {
+            ByteWrapHash::Blake3 if b.b3_lean() => {
                 // One block, the two digests' four words as they stand: no
                 // `Unpack` or `Pack`, the head range-checks every lane.
                 let (out, _) = b3_lean_compress(
@@ -650,7 +591,7 @@ impl WrapHash {
                 );
                 WrapDigest::from_pair(out[0], out[1])
             }
-            Some(h) => {
+            h => {
                 let stream = parent_stream(b, left, right);
                 h.hash_bytes(b, &stream, 2 * COMMITMENT_BYTES)
             }
@@ -679,9 +620,6 @@ impl WrapHash {
         bits: &[Bit],
         siblings: &[WrapDigest],
     ) -> WrapDigest {
-        if self == WrapHash::Poseidon1 {
-            return super::p1w16_emit::walk4(b, leaf, bits, siblings);
-        }
         assert_eq!(bits.len(), siblings.len(), "one sibling per level");
         let mut current = leaf;
         for (bit, sibling) in bits.iter().zip(siblings) {
@@ -729,9 +667,6 @@ impl WrapHash {
             "leaf counts are shape and must be a power of two; production would \
              pad by repeating the last leaf and no caller here needs that"
         );
-        if self == WrapHash::Poseidon1 {
-            return super::p1w16_emit::tree_root4(b, leaves);
-        }
         let mut level = leaves.to_vec();
         while level.len() > 1 {
             level = level
@@ -796,28 +731,6 @@ pub fn pow_bits(b: &mut LfmBuilder, bits: &[Bit], factors: &[FE], scale: FE) -> 
         acc = b.mul(acc, Felt(chosen.0));
     }
     acc
-}
-
-/// [`pow_bits`] at a scale of one with no `Select`: each bit's factor is
-/// `1 + b·(f − 1)` (one `MulAdd`, the bit a boolean cell of the index's
-/// `BitDec`), multiplied in (one `Mul`; the first factor starts the
-/// accumulator). Two base-ALU rows a bit, less one, against one `Select` and
-/// one `Mul`: the form for a program whose `Select` table binds and whose base
-/// ALU does not (the Poseidon1 leaf's, I-WHIR-P1 §S5.4). The same value: the
-/// bit is 0 or 1.
-pub fn pow_bits_alu(b: &mut LfmBuilder, bits: &[Bit], factors: &[FE]) -> Felt {
-    assert_eq!(bits.len(), factors.len());
-    let mut acc: Option<Felt> = None;
-    for (bit, factor) in bits.iter().zip(factors) {
-        let one = b.felt_const(FE::one());
-        let step = b.felt_const(*factor - FE::one());
-        let chosen = b.mul_add(Felt(bit.addr()), step, one);
-        acc = Some(match acc {
-            None => chosen,
-            Some(acc) => b.mul(acc, chosen),
-        });
-    }
-    acc.unwrap_or_else(|| b.felt_const(FE::one()))
 }
 
 /// `Σ_i coeffs[i]·α^i` over ext, coeffs given low-to-high (base cells are
@@ -924,8 +837,7 @@ impl ByteWrapHash {
 /// ⚠ It takes the hash rather than reading `b.wrap_hash()`, and that asymmetry
 /// with the other free functions here is deliberate: the rest are total over
 /// every configuration, this one is not. A caller reaches it by matching on
-/// [`WrapHash::byte_hash`], which is where its algebraic case is handled — so
-/// the parameter is the proof that the case was handled.
+/// [`WrapHash::byte_hash`].
 pub fn wrap_hash_bytes(
     b: &mut LfmBuilder,
     h: ByteWrapHash,

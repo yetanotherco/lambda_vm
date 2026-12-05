@@ -22,20 +22,16 @@ use lambda_vm_prover::tables::types::GoldilocksField;
 /// `prover/src/lfm/whir_onechain_tests.rs`, built WITH `cfg(test)` (the
 /// emitter faults and the step marks), and both builds are held to the same
 /// pins: the test build emits exactly the release build's program.
-fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u64) {
+fn grouped_leg_stream(heights: &[usize], n_stack: usize) -> (usize, u64) {
     use multilinear::whir_chain::{
         CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,
     };
-    let mut format = ChainFormat {
+    let format = ChainFormat {
         folds: WhirFolds::First(FirstFold::new(6).expect("first6")),
         group: GroupFold::Indexed,
+        cap: CapPolicy::Fixed(1),
         ..ChainFormat::DEFAULT
     };
-    if p1 {
-        format.arity4_cap = CapPolicy::Fixed(2);
-    } else {
-        format.cap = CapPolicy::Fixed(1);
-    }
     let cfg = ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -44,18 +40,10 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
         format,
     };
     let layout = multilinear::stacking::StackedLayout::build(heights, n_stack).expect("packs");
-    let shape = if p1 {
-        ChainShape::new_at(&cfg, n_stack, 4)
-    } else {
-        ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3)
-    };
+    let shape = ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3);
     let domain = multilinear::whir::Domain::<GoldilocksField>::new(n_stack + cfg.log_blowup)
         .expect("domain");
-    let hash = if p1 {
-        WrapHash::Poseidon1
-    } else {
-        WrapHash::Blake3
-    };
+    let hash = WrapHash::Blake3;
     let runs = shape.chains(layout.num_polys());
     let mut total: u32 = heights.iter().sum::<usize>() as u32 + heights.len() as u32;
     for run in &runs {
@@ -129,37 +117,27 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
     (program.instrs.len(), digest)
 }
 
-/// One pinned case: the base (`true` for Poseidon1), the columns' heights, the
-/// stack's height, and the stream's `(instructions, FNV-1a)`.
-type StreamPin = (bool, &'static [usize], usize, (usize, u64));
+/// One pinned case: the columns' heights, the stack's height, and the
+/// stream's `(instructions, FNV-1a)`.
+type StreamPin = (&'static [usize], usize, (usize, u64));
 
-/// The cases both builds are held to, each with its stream's pin: BLAKE3 and
-/// Poseidon1, five polynomials split [4, 1] and six split [4, 2] whose short
-/// columns' selectors run past `k0`. A pin moves only with the emitted
-/// program; move it in both files together.
-const GROUPED_LEG_STREAMS: [StreamPin; 4] = [
-    (false, &[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
-    (false, &[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
-    (true, &[10; 5], 10, (28895, 0x52ec_ae97_ae80_6593)),
-    (
-        true,
-        &[10, 3, 10, 2, 4, 10],
-        10,
-        (28868, 0x02e6_e3fd_5c51_0e98),
-    ),
+/// The cases both builds are held to, each with its stream's pin: five
+/// polynomials split [4, 1] and six split [4, 2] whose short columns'
+/// selectors run past `k0`. A pin moves only with the emitted program; move it
+/// in both files together.
+const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
+    (&[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
+    (&[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
 ];
 
 #[test]
 fn the_grouped_leg_stream_of_a_release_build() {
-    for (p1, heights, n, pin) in GROUPED_LEG_STREAMS {
-        let stream = grouped_leg_stream(p1, heights, n);
+    for (heights, n, pin) in GROUPED_LEG_STREAMS {
+        let stream = grouped_leg_stream(heights, n);
         println!(
-            "ONECHAIN STREAM p1={p1} heights={heights:?}: {} instructions, digest {:016x}",
+            "ONECHAIN STREAM heights={heights:?}: {} instructions, digest {:016x}",
             stream.0, stream.1
         );
-        assert_eq!(
-            stream, pin,
-            "p1={p1} heights={heights:?}: the pinned stream"
-        );
+        assert_eq!(stream, pin, "heights={heights:?}: the pinned stream");
     }
 }

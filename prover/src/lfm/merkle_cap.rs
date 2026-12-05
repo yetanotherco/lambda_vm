@@ -2,10 +2,7 @@
 //! cap nodes to the tree root. [`CapCells::verify_path`] walks the low bits of the supplied leaf
 //! index, uses the remaining bits to select from those same nodes and checks equality.
 //!
-//! For a binary tree, height `c` means `2^c` nodes and `c` mux bits. For Poseidon1's four-ary tree
-//! the depth in levels is `⌈D/2⌉`. An odd binary depth has two real top children, so the cap has
-//! `2·4^(c−1)` real nodes instead of `4^c`. Split at [`mux_bits`], walk the remaining whole levels
-//! with three siblings each, and reconstruct the root with Merkle4 zero padding.
+//! Height `c` means `2^c` nodes and `c` mux bits.
 //!
 //! Pass the transcript's full leaf-index bits, or the relevant suffix for a grouped FRI layer. A
 //! hint here could select a leaf independently of the transcript.
@@ -15,57 +12,33 @@ use super::edsl::{self, WrapDigest};
 use super::instr::ArenaId;
 use stark::config::Commitment;
 
-/// Nodes in the height-`c` cap of a tree of `arity` children per node over
-/// `2^depth` leaves: `2^c` at arity 2, the real nodes of the level `c` below
-/// the root at arity 4 (`crypto`'s `cap_len`, the host's own count); `1` (the
-/// root) at `c = 0`.
-pub fn cap_nodes(depth: usize, c: usize, arity: usize) -> usize {
-    crypto::merkle_tree::cap::cap_len(depth, c, arity)
-        .unwrap_or_else(|| panic!("a height-{c} cap over depth {depth} at arity {arity}"))
+/// Nodes in the height-`c` cap of a binary tree over `2^depth` leaves:
+/// `2^c` (`crypto`'s `cap_len`, the host's own count); `1` (the root) at
+/// `c = 0`.
+pub fn cap_nodes(depth: usize, c: usize) -> usize {
+    crypto::merkle_tree::cap::cap_len(depth, c, 2)
+        .unwrap_or_else(|| panic!("a height-{c} cap over depth {depth}"))
 }
 
-/// Index bits the cap's mux reads: `log2(cap_nodes)` (`c` at arity 2, none
-/// uncapped).
-pub fn mux_bits(depth: usize, c: usize, arity: usize) -> usize {
-    cap_nodes(depth, c, arity).trailing_zeros() as usize
+/// Index bits the cap's mux reads: `log2(cap_nodes)` (`c`, none uncapped).
+pub fn mux_bits(depth: usize, c: usize) -> usize {
+    cap_nodes(depth, c).trailing_zeros() as usize
 }
 
 /// Sibling digests one opening's path to the cap carries: one per walked
-/// level at arity 2 (`D − c`), three per walked 4-ary level at arity 4 and one
-/// at an uncapped odd-depth top (`p1w16_emit::path_hints` over the walked
-/// bits).
-pub fn path_hints(depth: usize, c: usize, arity: usize) -> usize {
-    let walked = depth - mux_bits(depth, c, arity);
-    if arity == 4 {
-        super::p1w16_emit::path_hints(walked)
-    } else {
-        walked
-    }
+/// level (`D − c`).
+pub fn path_hints(depth: usize, c: usize) -> usize {
+    depth - mux_bits(depth, c)
 }
 
-/// Node hashes one opening's walk to the cap costs: one per walked level
-/// (`⌈walked bits / 2⌉` at arity 4).
-pub fn path_permutations(depth: usize, c: usize, arity: usize) -> usize {
-    let walked = depth - mux_bits(depth, c, arity);
-    if arity == 4 {
-        walked.div_ceil(2)
-    } else {
-        walked
-    }
+/// Node hashes one opening's walk to the cap costs: one per walked level.
+pub fn path_permutations(depth: usize, c: usize) -> usize {
+    depth - mux_bits(depth, c)
 }
 
-/// Node hashes a cap of `nodes` costs up to its root: `nodes − 1` at arity 2,
-/// `⌈n/4⌉` per level at arity 4 (a short group padded). None for `nodes = 1`.
-pub fn cap_root_permutations(nodes: usize, arity: usize) -> usize {
-    if arity != 4 {
-        return nodes - 1;
-    }
-    let (mut n, mut perms) = (nodes, 0);
-    while n > 1 {
-        n = n.div_ceil(4);
-        perms += n;
-    }
-    perms
+/// Node hashes a cap of `nodes` costs up to its root: `nodes − 1`.
+pub fn cap_root_permutations(nodes: usize) -> usize {
+    nodes - 1
 }
 
 /// How a BLAKE3 opening is checked against its tree's cap ([`CAP_MUX_ENV`]).
@@ -171,7 +144,7 @@ pub fn pack_digest(b: &mut LfmBuilder, d: WrapDigest) -> Cell {
 /// One tree's authenticated Merkle cap.
 pub struct CapCells {
     cap: Vec<WrapDigest>,
-    /// The cap height in the tree's own levels (4-ary under Poseidon1).
+    /// The cap height.
     height: usize,
     /// Index bits the mux reads, `log2(cap.len())`.
     mux_bits: usize,
@@ -184,21 +157,15 @@ pub struct CapCells {
 }
 
 impl CapCells {
-    /// Bind the `2^c` binary cap nodes to the root, with `c ≥ 1`. Uncapped openings compare
-    /// directly to the root. [`Self::authenticate_at`] handles four-ary caps.
+    /// Bind the `2^c` cap nodes to the root, with `c ≥ 1`. Uncapped openings compare
+    /// directly to the root.
     pub fn authenticate(b: &mut LfmBuilder, cap: &[WrapDigest], root_lanes: &[[Felt; 4]]) -> Self {
-        assert_eq!(
-            b.wrap_hash().arity(),
-            2,
-            "an arity-4 cap names its height (authenticate_at)"
-        );
         let height = cap.len().trailing_zeros() as usize;
         Self::authenticate_at(b, cap, height, root_lanes)
     }
 
-    /// [`Self::authenticate`] for a cap of `height` levels of the builder's
-    /// arity: `2^height` digests at arity 2, `4^height` or `2·4^(height−1)`
-    /// at arity 4 ([`cap_nodes`]). The root is the arity's own build.
+    /// [`Self::authenticate`] for a cap that names its height: `2^height`
+    /// digests ([`cap_nodes`]).
     pub fn authenticate_at(
         b: &mut LfmBuilder,
         cap: &[WrapDigest],
@@ -211,15 +178,11 @@ impl CapCells {
             cap.len()
         );
         let mux_bits = cap.len().trailing_zeros() as usize;
-        let fits = match b.wrap_hash().arity() {
-            4 => mux_bits == 2 * height || mux_bits + 1 == 2 * height,
-            _ => mux_bits == height,
-        };
-        assert!(
-            fits,
-            "{} cap nodes are not a height-{height} cap at arity {}",
-            cap.len(),
-            b.wrap_hash().arity()
+        assert_eq!(
+            mux_bits,
+            height,
+            "{} cap nodes are not a height-{height} cap",
+            cap.len()
         );
         let root = edsl::wrap_merkle_tree_root(b, cap);
         edsl::assert_digest_eq_lanes(b, root, root_lanes);
@@ -275,30 +238,6 @@ impl CapCells {
         index_bits: &[Bit],
         siblings: &[WrapDigest],
     ) {
-        self.verify_path_by(b, leaf, index_bits, siblings, false);
-    }
-
-    /// [`Self::verify_path`] with an arity-4 path's siblings in CHILD order, as
-    /// the proof carries them ([`super::p1w16_emit::walk4_child`]); at arity 2
-    /// it is [`Self::verify_path`].
-    pub fn verify_path_child(
-        &self,
-        b: &mut LfmBuilder,
-        leaf: WrapDigest,
-        index_bits: &[Bit],
-        siblings: &[WrapDigest],
-    ) {
-        self.verify_path_by(b, leaf, index_bits, siblings, true);
-    }
-
-    fn verify_path_by(
-        &self,
-        b: &mut LfmBuilder,
-        leaf: WrapDigest,
-        index_bits: &[Bit],
-        siblings: &[WrapDigest],
-        child_order: bool,
-    ) {
         assert!(
             index_bits.len() >= self.mux_bits,
             "the index covers the cap: {} bits under a {}-bit mux",
@@ -306,22 +245,13 @@ impl CapCells {
             self.mux_bits
         );
         let walked = index_bits.len() - self.mux_bits;
-        let hash = b.wrap_hash();
-        assert!(
-            hash.arity() != 4 || walked.is_multiple_of(2),
-            "an arity-4 cap sits on a 4-ary level: {walked} walked bits"
-        );
         assert_eq!(
             siblings.len(),
-            hash.path_hints(walked),
+            walked,
             "a path to the cap: its hints for every level below it"
         );
         let (walk_bits, top_bits) = index_bits.split_at(walked);
-        let walked = if child_order && hash.arity() == 4 {
-            super::p1w16_emit::walk4_child(b, leaf, walk_bits, siblings)
-        } else {
-            edsl::wrap_merkle_walk(b, leaf, walk_bits, siblings)
-        };
+        let walked = edsl::wrap_merkle_walk(b, leaf, walk_bits, siblings);
         if let Some(table) = self.table {
             // The walked digest against the packed node read at the index.
             let node = b.cap_read(table, top_bits);
@@ -380,7 +310,7 @@ impl CapCells {
 }
 
 /// Hint the height-`c` cap of a tree over `2^depth` leaves — [`cap_nodes`]
-/// digests at the builder's arity, [`edsl::digest_words`] words each — out of
+/// digests, [`edsl::digest_words`] words each — out of
 /// `arena` from word `base`, and authenticate it against `root_lanes`.
 /// Returns the cells and the next free word.
 pub fn hint_and_authenticate(
@@ -392,7 +322,7 @@ pub fn hint_and_authenticate(
     root_lanes: &[[Felt; 4]],
 ) -> (CapCells, u32) {
     let dw = edsl::digest_words(b);
-    let nodes = cap_nodes(depth, c, b.wrap_hash().arity());
+    let nodes = cap_nodes(depth, c);
     let mut cursor = base;
     let cap: Vec<WrapDigest> = (0..nodes)
         .map(|_| {
@@ -406,95 +336,25 @@ pub fn hint_and_authenticate(
 
 /// One opening's path, cut to the cap, in the arena's order, and the cap
 /// itself when this is the tree's owner path (its first opening in proof
-/// order, of a capped tree).
-///
-/// At arity 2 the path to the cap is the first `D − c` siblings as the proof
-/// carries them. At arity 4 the proof carries three siblings per 4-ary level in
-/// child order (`3(⌈D/2⌉ − c)` of them, the owner path then the cap's nodes);
-/// they are laid out in the walk's hint order for the opening at `index`
-/// ([`super::p1w16_emit::hint_order`], which drops an uncapped odd-depth top's
-/// two padding siblings), so an arity-4 path needs its leaf index.
-pub fn path_to_cap(
-    path: &[Commitment],
-    depth: usize,
-    c: usize,
-    arity: usize,
-    owner: bool,
-    index: Option<usize>,
-) -> Result<(Vec<Commitment>, Option<Vec<Commitment>>), String> {
-    let check = |got: usize, want: usize, what: &str| {
-        if got == want {
-            Ok(())
-        } else {
-            Err(format!("{what}: {got} nodes, the shape takes {want}"))
-        }
-    };
-    let (siblings, cap) = if c == 0 || !owner {
-        let kept = if arity == 4 {
-            3 * (crypto::merkle_tree::cap::tree_levels(depth, 4) - c)
-        } else {
-            depth - c
-        };
-        check(path.len(), kept, "a path to the cap")?;
-        (path, None)
-    } else {
-        let (siblings, cap) =
-            crypto::merkle_tree::cap::split_owner_path_arity(path, depth, c, arity)
-                .ok_or("the owner path is the path to the cap, then the cap")?;
-        (siblings, Some(cap.to_vec()))
-    };
-    if arity != 4 {
-        return Ok((siblings.to_vec(), cap));
-    }
-    let index = index.ok_or("an arity-4 path is laid out at its leaf index")?;
-    let walked = depth - mux_bits(depth, c, 4);
-    check(
-        siblings.len(),
-        3 * walked.div_ceil(2),
-        "three siblings per walked 4-ary level",
-    )?;
-    let triples: Vec<[Commitment; 3]> = siblings
-        .chunks_exact(3)
-        .map(|t| [t[0], t[1], t[2]])
-        .collect();
-    Ok((super::p1w16_emit::hint_order(index, walked, &triples), cap))
-}
-
-/// [`path_to_cap`] with an arity-4 path left in CHILD order (the proof's own,
-/// [`super::p1w16_emit::walk4_child`]'s hints), so it needs no leaf index. An
-/// uncapped odd-depth tree's top triple keeps only its first sibling, the
-/// partner: the other two are the padding the walk supplies as constants.
+/// order, of a capped tree): the first `D − c` siblings as the proof carries
+/// them.
 pub fn child_path_to_cap(
     path: &[Commitment],
     depth: usize,
     c: usize,
-    arity: usize,
     owner: bool,
 ) -> Result<(Vec<Commitment>, Option<Vec<Commitment>>), String> {
-    if arity != 4 {
-        return path_to_cap(path, depth, c, arity, owner, None);
-    }
-    let levels = crypto::merkle_tree::cap::tree_levels(depth, 4);
-    let (siblings, cap) = if c == 0 || !owner {
-        if path.len() != 3 * (levels - c) {
+    if c == 0 || !owner {
+        let kept = depth - c;
+        if path.len() != kept {
             return Err(format!(
-                "a path to the cap: {} nodes, the shape takes {}",
-                path.len(),
-                3 * (levels - c)
+                "a path to the cap: {} nodes, the shape takes {kept}",
+                path.len()
             ));
         }
-        (path, None)
-    } else {
-        let (siblings, cap) = crypto::merkle_tree::cap::split_owner_path_arity(path, depth, c, 4)
-            .ok_or("the owner path is the path to the cap, then the cap")?;
-        (siblings, Some(cap.to_vec()))
-    };
-    let walked = depth - mux_bits(depth, c, 4);
-    let mut out = siblings.to_vec();
-    if walked % 2 == 1 {
-        // The uncapped odd top: drop its two padding siblings.
-        out.truncate(out.len() - 2);
+        return Ok((path.to_vec(), None));
     }
-    debug_assert_eq!(out.len(), super::p1w16_emit::path_hints(walked));
-    Ok((out, cap))
+    let (siblings, cap) = crypto::merkle_tree::cap::split_owner_path(path, depth, c)
+        .ok_or("the owner path is the path to the cap, then the cap")?;
+    Ok((siblings.to_vec(), Some(cap.to_vec())))
 }

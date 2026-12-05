@@ -94,9 +94,6 @@ pub struct SubProofShape {
     /// Verifier options fix the shared cap height. For a positive height, authenticate each cap
     /// once and stop each query walk at the cap.
     pub trace_cap: usize,
-    /// The child's verifier configuration fixes the tree arity. Four-ary cap heights count whole
-    /// four-ary levels, with three siblings per walked level.
-    pub arity: usize,
     /// Resolve [`LeafLayout::Row`] from the AIR widths and trace length. It opens one row at the
     /// full LDE index and evaluates DEEP at `x_r`.
     pub layout: LeafLayout,
@@ -153,23 +150,21 @@ impl SubProofShape {
     }
 
     /// Sibling digests one query's path carries per group: the tree's depth
-    /// less its cap height at arity 2, three per walked 4-ary level at arity 4
-    /// ([`super::merkle_cap::path_hints`]; the owner path's cap is split off
-    /// into the caps arena).
+    /// less its cap height ([`super::merkle_cap::path_hints`]; the owner
+    /// path's cap is split off into the caps arena).
     pub fn path_len(&self) -> usize {
-        super::merkle_cap::path_hints(self.merkle_depth, self.trace_cap, self.arity)
+        super::merkle_cap::path_hints(self.merkle_depth, self.trace_cap)
     }
 
-    /// Node hashes one query's walk costs per group: [`Self::path_len`] at
-    /// arity 2, one per walked 4-ary level at arity 4.
+    /// Node hashes one query's walk costs per group: [`Self::path_len`].
     pub fn path_permutations(&self) -> usize {
-        super::merkle_cap::path_permutations(self.merkle_depth, self.trace_cap, self.arity)
+        super::merkle_cap::path_permutations(self.merkle_depth, self.trace_cap)
     }
 
     /// Digests in one committed matrix's cap ([`super::merkle_cap::cap_nodes`]:
-    /// `2^c`, or the 4-ary level's real nodes).
+    /// `2^c`).
     pub fn cap_nodes(&self) -> usize {
-        super::merkle_cap::cap_nodes(self.merkle_depth, self.trace_cap, self.arity)
+        super::merkle_cap::cap_nodes(self.merkle_depth, self.trace_cap)
     }
 
     /// Arena words the committed matrices' caps occupy, once per sub-proof:
@@ -185,23 +180,17 @@ impl SubProofShape {
     /// Permutations the committed matrices' cap checks cost, once per
     /// sub-proof: the cap hashed to its root per group (nothing uncapped).
     pub fn cap_permutations(&self) -> usize {
-        self.groups().len() * super::merkle_cap::cap_root_permutations(self.cap_nodes(), self.arity)
+        self.groups().len() * super::merkle_cap::cap_root_permutations(self.cap_nodes())
     }
 
     /// Checked invariants of a shape, so a caller cannot assemble one whose
     /// groups do not cover the fold.
     fn check(&self) {
         assert!(
-            matches!(self.arity, 2 | 4),
-            "a tree has 2 or 4 children per node, not {}",
-            self.arity
-        );
-        assert!(
-            self.trace_cap <= crypto::merkle_tree::cap::tree_levels(self.merkle_depth, self.arity),
-            "a cap is at most the tree: height {} over depth {} at arity {}",
+            self.trace_cap <= crypto::merkle_tree::cap::tree_levels(self.merkle_depth, 2),
+            "a cap is at most the tree: height {} over depth {}",
             self.trace_cap,
-            self.merkle_depth,
-            self.arity
+            self.merkle_depth
         );
         let width: usize = self.trace_groups.iter().map(|g| g.num_columns).sum();
         assert_eq!(
@@ -337,16 +326,7 @@ pub fn emit_leaf_hash_rows(
         return edsl::wrap_leaf_hash(b, &felts);
     }
 
-    // A one-cell (Poseidon1) leaf absorbs the original coordinate felts in unpack order, which
-    // matches the host's three-coordinate big-endian stream.
-    let Some(byte_hash) = b.wrap_hash().byte_hash() else {
-        let mut felts = Vec::with_capacity(3 * values.len());
-        for v in values {
-            let lanes = b.unpack(*v);
-            felts.extend_from_slice(&lanes[..3]);
-        }
-        return edsl::wrap_leaf_hash(b, &felts);
-    };
+    let byte_hash = b.wrap_hash().byte_hash();
 
     let mut stream = Vec::with_capacity(6 * values.len());
     for v in values {
@@ -395,12 +375,6 @@ pub fn emit_group_authentication_at(
 /// (low first, one per binary level): against the root by walking every level
 /// when the tree is uncapped, against the cap's node otherwise
 /// ([`CapCells::verify_path`]: the cap splits the index, walk low, mux top).
-/// At arity 4 the siblings are in the walk's HINT order
-/// ([`super::p1w16_emit::walk4`]: the partner, then the other pair, per
-/// level), laid out by the harvest at the transcript's index
-/// (`merkle_cap::path_to_cap`): every placement is a `Select` on an index bit,
-/// so the node hashed is the one the transcript's index names, whatever the
-/// hints — three `Select`s a level against the child order's five.
 pub(crate) fn authenticate_leaf(
     b: &mut LfmBuilder,
     leaf: WrapDigest,
@@ -413,7 +387,7 @@ pub(crate) fn authenticate_leaf(
         None => {
             assert_eq!(
                 siblings.len(),
-                b.wrap_hash().path_hints(bits.len()),
+                bits.len(),
                 "a path's hints for every level, and every group walks the same index"
             );
             let root = edsl::wrap_merkle_walk(b, leaf, bits, siblings);
@@ -604,11 +578,6 @@ pub fn emit_query_from_bits(
     openings: &[GroupOpening],
 ) -> QueryOutput {
     shape.check();
-    assert_eq!(
-        b.wrap_hash().arity(),
-        shape.arity,
-        "the builder hashes the trees the shape describes"
-    );
     let groups = shape.groups();
     assert_eq!(commitments.len(), groups.len(), "one commitment per group");
     assert_eq!(openings.len(), groups.len(), "one opening per group");

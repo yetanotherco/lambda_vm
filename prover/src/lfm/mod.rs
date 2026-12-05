@@ -16,7 +16,6 @@
 //! three being the production keccak family hosted unchanged (see `airs`).
 
 pub mod airs;
-pub mod algebraic_commit;
 pub mod b3l;
 pub mod b3l_tables;
 pub mod blake3;
@@ -60,8 +59,6 @@ pub mod levels;
 pub mod levels_file;
 pub mod merge;
 pub mod merkle_cap;
-pub mod p1_commit;
-pub mod p1w16_emit;
 pub mod p1w16_socket;
 pub mod per_table_aggregator;
 /// A level program checked and evaluated piece by piece.
@@ -168,16 +165,8 @@ mod levels_probe;
 mod levels_tests;
 
 #[cfg(test)]
-mod p1w16_emit_tests;
-#[cfg(test)]
 mod p1w16_machine_tests;
 
-#[cfg(test)]
-mod p1_top_padding_tests;
-#[cfg(test)]
-mod p1_whir_leaf_grind_walk_tests;
-#[cfg(test)]
-mod p1_whir_leaf_query_binding_tests;
 #[cfg(test)]
 mod p1w16_socket_tests;
 #[cfg(test)]

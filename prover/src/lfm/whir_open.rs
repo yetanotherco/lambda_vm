@@ -1,26 +1,20 @@
 //! Verify WHIR openings with the configured leaf hash and Merkle walk. A leaf hashes one felt per
 //! base value or three coordinates per extension value.
 //!
-//! Round-zero values are hinted into full words and lifted into the fold. Poseidon1 leaves pack
-//! them via a base-token receive. The memory bus balances that receive only when the arena
-//! word's upper lanes are zero. BLAKE3's `BitDec` input enforces the same rule while rendering each
-//! value as eight canonical big-endian bytes. Keep the folded base values in the authenticated
-//! leaf; a standalone hint does not enforce the upper-lane bound.
-//!
-//! The lean Poseidon1 path hashes rate words directly and folds their [`BlockValues::BaseWords`]
-//! unpacks. `Unpack` sends base tokens for those same lanes. In the four-ary walk, the executor
-//! reads siblings in the required hint order and selects their placement from the index bits.
+//! Round-zero values are hinted into full words and lifted into the fold. BLAKE3's `BitDec` input
+//! holds each arena word's upper lanes to zero while rendering each value as eight canonical
+//! big-endian bytes. Keep the folded base values in the authenticated leaf; a standalone hint does
+//! not enforce the upper-lane bound.
 //!
 //! BLAKE3 uses binary trees and two digest words. A joint opening starts from the constant prefix
 //! midstate, derived from the chain's shape by [`emit_joint_block_leaf`].
 
-use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
+use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::edsl::{self, MAX_DIGEST_CELLS, WrapDigest, WrapHash};
-use super::instr::ArenaId;
 
 /// A tree's root, unpacked once and compared against every opening of the
-/// tree: one `[Felt; 4]` a digest cell — one under Poseidon1 (four felts),
-/// two under BLAKE3 (eight `u32` lanes).
+/// tree: one `[Felt; 4]` a digest cell, two under BLAKE3 (eight `u32`
+/// lanes).
 #[derive(Clone, Copy, Debug)]
 pub struct RootLanes {
     words: [[Felt; 4]; MAX_DIGEST_CELLS],
@@ -92,14 +86,6 @@ pub enum BlockValues<'a> {
     /// Round 0's current codeword, before any extension challenge has touched
     /// it — `RoundOpenings::Base` on the host.
     Base(&'a [Felt]),
-    /// [`Self::Base`] as a lean leaf hints it (`LeafQuery::Lean`): the
-    /// values four a hinted word, which the leaf hash takes as its rate words,
-    /// and the felts each word's `Unpack` writes, which the fold reads (the
-    /// module doc's "Under the lean query").
-    BaseWords {
-        words: &'a [Cell],
-        felts: &'a [Felt],
-    },
     /// Every successor block, and every current block after round 0.
     Ext(&'a [Ext]),
 }
@@ -109,7 +95,6 @@ impl BlockValues<'_> {
     pub fn len(&self) -> usize {
         match self {
             BlockValues::Base(v) => v.len(),
-            BlockValues::BaseWords { felts, .. } => felts.len(),
             BlockValues::Ext(v) => v.len(),
         }
     }
@@ -122,7 +107,6 @@ impl BlockValues<'_> {
     pub fn felts(&self) -> usize {
         match self {
             BlockValues::Base(v) => v.len(),
-            BlockValues::BaseWords { felts, .. } => felts.len(),
             BlockValues::Ext(v) => FELTS_PER_EXT * v.len(),
         }
     }
@@ -217,14 +201,6 @@ pub const fn cap_check_rows(cap: usize) -> usize {
 pub fn emit_block_leaf(b: &mut LfmBuilder, values: BlockValues<'_>) -> WrapDigest {
     match values {
         BlockValues::Base(felts) => edsl::wrap_leaf_hash(b, felts),
-        BlockValues::BaseWords { words, felts } => {
-            assert_eq!(
-                b.wrap_hash(),
-                edsl::WrapHash::Poseidon1,
-                "packed round-0 words hash under the Poseidon1 leaf"
-            );
-            super::p1w16_emit::leaf_hash_words(b, words, felts.len())
-        }
         BlockValues::Ext(cells) => {
             let mut felts = Vec::with_capacity(FELTS_PER_EXT * cells.len());
             for value in cells {
@@ -238,31 +214,22 @@ pub fn emit_block_leaf(b: &mut LfmBuilder, values: BlockValues<'_>) -> WrapDiges
 
 /// The joint leaf of a grouped run's round-0 tree
 /// (`whir_commit::verify_joint_opening_capped`): `values` is `blocks` base
-/// blocks end to end, hashed under the Poseidon1 joint tag, or under BLAKE3
-/// as `Blake3Std(prefix ‖ values)` ([`emit_blake3_joint_leaf`]).
+/// blocks end to end, hashed under BLAKE3 as `Blake3Std(prefix ‖ values)`
+/// ([`emit_blake3_joint_leaf`]).
 pub fn emit_joint_block_leaf(
     b: &mut LfmBuilder,
     values: BlockValues<'_>,
     blocks: usize,
 ) -> WrapDigest {
-    if b.wrap_hash() == WrapHash::Blake3 {
-        let BlockValues::Base(felts) = values else {
-            panic!("a BLAKE3 joint leaf hashes its round-0 base values one a word");
-        };
-        return emit_blake3_joint_leaf(b, felts, blocks);
-    }
     assert_eq!(
         b.wrap_hash(),
-        edsl::WrapHash::Poseidon1,
-        "a joint leaf hashes under the Poseidon1 or the BLAKE3 leaf"
+        WrapHash::Blake3,
+        "a joint leaf hashes under the BLAKE3 leaf"
     );
-    match values {
-        BlockValues::Base(felts) => super::p1w16_emit::joint_leaf_hash(b, felts, blocks),
-        BlockValues::BaseWords { words, felts } => {
-            super::p1w16_emit::joint_leaf_hash_words(b, words, felts.len(), blocks)
-        }
-        BlockValues::Ext(_) => panic!("a joint leaf is a round-0 leaf, base-field"),
-    }
+    let BlockValues::Base(felts) = values else {
+        panic!("a BLAKE3 joint leaf hashes its round-0 base values one a word");
+    };
+    emit_blake3_joint_leaf(b, felts, blocks)
 }
 
 /// Hash the joint prefix followed by canonical big-endian values. The prefix fills a whole block,
@@ -295,18 +262,13 @@ pub fn emit_verify_opening_at(
     siblings: &[WrapDigest],
     root: &RootLanes,
 ) {
-    let hash = b.wrap_hash();
     assert_eq!(
-        hash.path_hints(index_bits.len()),
+        index_bits.len(),
         siblings.len(),
         "the path's siblings for every level of the tree"
     );
     let leaf = emit_block_leaf(b, values);
-    let walked = if hash.arity() == 4 {
-        super::p1w16_emit::walk4_child(b, leaf, index_bits, siblings)
-    } else {
-        edsl::wrap_merkle_walk(b, leaf, index_bits, siblings)
-    };
+    let walked = edsl::wrap_merkle_walk(b, leaf, index_bits, siblings);
     edsl::assert_digest_eq_lanes(b, walked, root.words());
 }
 
@@ -318,14 +280,8 @@ pub use super::merkle_cap::CapCells;
 /// An opening's authentication path as the leaf takes it.
 #[derive(Clone, Copy)]
 pub enum Siblings<'a> {
-    /// Hinted with the round's other wires, in the proof's child order
-    /// ([`super::p1w16_emit::walk4_child`] at arity 4).
+    /// Hinted with the round's other wires, in the proof's order.
     Child(&'a [WrapDigest]),
-    /// Left in `arena` from word `at`, in the proof's child order, and hinted
-    /// at the walk in hint order (`LeafQuery::Lean`,
-    /// [`super::p1w16_emit::hint_path_rotated`]) for
-    /// [`super::p1w16_emit::walk4`]'s three `Select`s a level. Arity 4 only.
-    Rotated { arena: ArenaId, at: u32 },
 }
 
 /// How one tree's openings are authenticated in-guest: against its root
@@ -354,44 +310,20 @@ impl TreeAuth {
         index_bits: &[Bit],
         siblings: Siblings<'_>,
     ) {
-        if let Siblings::Rotated { .. } = siblings {
-            assert_eq!(b.wrap_hash().arity(), 4, "a rotated path is 4-ary");
-        }
-        match (self, siblings) {
-            (TreeAuth::Root(root), Siblings::Child(siblings)) => {
-                emit_verify_opening_at(b, values, index_bits, siblings, root)
-            }
-            (TreeAuth::Root(root), Siblings::Rotated { arena, at }) => {
-                let leaf = emit_block_leaf(b, values);
-                let hints = super::p1w16_emit::hint_path_rotated(b, arena, at, index_bits);
-                let walked = super::p1w16_emit::walk4(b, leaf, index_bits, &hints);
-                edsl::assert_digest_eq_lanes(b, walked, root.words());
-            }
-            (TreeAuth::Cap(cap), siblings) => {
+        let Siblings::Child(siblings) = siblings;
+        match self {
+            TreeAuth::Root(root) => emit_verify_opening_at(b, values, index_bits, siblings, root),
+            TreeAuth::Cap(cap) => {
                 // The cap checks the path's length against the index and its
-                // height at the builder's arity.
+                // height.
                 let leaf = emit_block_leaf(b, values);
-                match siblings {
-                    Siblings::Child(siblings) => {
-                        cap.verify_path_child(b, leaf, index_bits, siblings)
-                    }
-                    Siblings::Rotated { arena, at } => {
-                        let walked = index_bits.len().saturating_sub(cap.mux_bits());
-                        let hints = super::p1w16_emit::hint_path_rotated(
-                            b,
-                            arena,
-                            at,
-                            &index_bits[..walked],
-                        );
-                        cap.verify_path(b, leaf, index_bits, &hints);
-                    }
-                }
+                cap.verify_path(b, leaf, index_bits, siblings)
             }
         }
     }
 
-    /// Hash all round-zero blocks in order under the joint leaf domain, then authenticate at the
-    /// shared index. Poseidon1 uses a joint tag; BLAKE3 uses a prefix.
+    /// Hash all round-zero blocks in order under the joint leaf domain (BLAKE3's prefix), then
+    /// authenticate at the shared index.
     pub fn verify_joint_opening(
         &self,
         b: &mut LfmBuilder,
@@ -400,39 +332,19 @@ impl TreeAuth {
         index_bits: &[Bit],
         siblings: Siblings<'_>,
     ) {
-        let arity = b.wrap_hash().arity();
-        if let Siblings::Rotated { .. } = siblings {
-            assert_eq!(arity, 4, "a rotated path is 4-ary");
-        }
+        let Siblings::Child(siblings) = siblings;
         let leaf = emit_joint_block_leaf(b, values, blocks);
-        match (self, siblings) {
-            (TreeAuth::Root(root), Siblings::Child(siblings)) => {
-                let walked = if arity == 4 {
-                    super::p1w16_emit::walk4_child(b, leaf, index_bits, siblings)
-                } else {
-                    assert_eq!(
-                        b.wrap_hash().path_hints(index_bits.len()),
-                        siblings.len(),
-                        "the path's siblings for every level of the tree"
-                    );
-                    edsl::wrap_merkle_walk(b, leaf, index_bits, siblings)
-                };
+        match self {
+            TreeAuth::Root(root) => {
+                assert_eq!(
+                    index_bits.len(),
+                    siblings.len(),
+                    "the path's siblings for every level of the tree"
+                );
+                let walked = edsl::wrap_merkle_walk(b, leaf, index_bits, siblings);
                 edsl::assert_digest_eq_lanes(b, walked, root.words());
             }
-            (TreeAuth::Root(root), Siblings::Rotated { arena, at }) => {
-                let hints = super::p1w16_emit::hint_path_rotated(b, arena, at, index_bits);
-                let walked = super::p1w16_emit::walk4(b, leaf, index_bits, &hints);
-                edsl::assert_digest_eq_lanes(b, walked, root.words());
-            }
-            (TreeAuth::Cap(cap), Siblings::Child(siblings)) => {
-                cap.verify_path_child(b, leaf, index_bits, siblings)
-            }
-            (TreeAuth::Cap(cap), Siblings::Rotated { arena, at }) => {
-                let walked = index_bits.len().saturating_sub(cap.mux_bits());
-                let hints =
-                    super::p1w16_emit::hint_path_rotated(b, arena, at, &index_bits[..walked]);
-                cap.verify_path(b, leaf, index_bits, &hints);
-            }
+            TreeAuth::Cap(cap) => cap.verify_path(b, leaf, index_bits, siblings),
         }
     }
 }

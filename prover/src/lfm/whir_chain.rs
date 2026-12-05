@@ -90,8 +90,7 @@ use multilinear::whir_chain::{
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 use stark::config::Commitment;
 
-use super::algebraic_commit::commitment_to_digest;
-use super::builder::{Bit, Cell, Ext, Felt, LfmBuilder};
+use super::builder::{Bit, Ext, Felt, LfmBuilder};
 use super::edsl::{WrapDigest, WrapHash};
 use super::whir_fold::{RoundFold, fold_coset_rows_lean, lean_prepare_rows};
 use super::whir_open::{
@@ -195,9 +194,6 @@ pub struct ChainShape {
     pub caps: Vec<usize>,
     /// Which nonces a round's arena words carry (P2): the config's own.
     pub nonces: NonceLayout,
-    /// Children per Merkle node: 2, or 4 for a Poseidon1 base's trees, whose
-    /// caps then count 4-ary levels (`ChainConfig::tree_caps_at`).
-    pub arity: usize,
     /// How a stack's polynomials are cut into chains (D-ONECHAIN, W-14): the
     /// config's own, so the emitter, the arena and the plan split a stack as
     /// the host does ([`Self::chains`]).
@@ -217,10 +213,8 @@ pub struct ChainShape {
     /// ([`Self::joint`]).
     pub round0: Round0Trees,
     /// Arena words one Merkle node (a root, a cap node, a path sibling)
-    /// occupies: one under the felt hashes (four canonical felts), two under
-    /// BLAKE3 (eight `u32` lanes) — `edsl::digest_words` of the builder the
-    /// chain is emitted by, and the width [`push_round_words`] lays a node out
-    /// in.
+    /// occupies: two, eight `u32` lanes (`edsl::digest_words`), the width
+    /// [`push_round_words`] lays a node out in.
     pub digest_words: usize,
     /// The final-polynomial round and the variables left after it
     /// (`ChainConfig::final_round`, the config's own): that round commits no
@@ -238,8 +232,7 @@ pub enum LeafQuery {
     /// Every round's queries opened and folded one by one. Selectable by name
     /// (`v1`); the leaves' check before [`Self::Lean`].
     V1,
-    /// As [`Self::V1`], except round 0's base values arrive four to a hinted
-    /// word ([`ChainShape::round0_packed`]) and the chain's tail rounds
+    /// As [`Self::V1`], except the chain's tail rounds
     /// ([`ChainShape::tail_round`]): a round whose current tree lies wholly in
     /// its cap, with at least [`TAIL_QUERIES_A_LEAF`] queries a leaf, is
     /// checked at EVERY leaf once, each leaf's block hashed against its cap
@@ -264,12 +257,6 @@ pub const TAIL_QUERIES_A_LEAF: usize = 24;
 
 impl ChainShape {
     pub fn new(config: &ChainConfig, num_vars: usize) -> Self {
-        Self::new_at(config, num_vars, 2)
-    }
-
-    /// [`Self::new`] over trees of `arity` children per node: the hash's
-    /// arity, as the host's prover and verifier take it.
-    pub fn new_at(config: &ChainConfig, num_vars: usize, arity: usize) -> Self {
         // The host's prover and verifier refuse a round-form config whose
         // stamped target does not give its own round-0 count (a count or fold
         // set by hand after the form was stamped); no program is emitted for
@@ -290,7 +277,7 @@ impl ChainShape {
             RoundForm::Fri => Vec::new(),
             RoundForm::Whir(_) => config.round_queries(num_vars),
         };
-        let caps = config.tree_caps_at(num_vars, arity);
+        let caps = config.tree_caps_at(num_vars, 2);
         debug_assert_eq!(caps.len(), schedule.len(), "one cap height per tree");
         Self {
             query: LeafQuery::V1,
@@ -300,7 +287,7 @@ impl ChainShape {
             num_queries: config.num_queries,
             form: config.format.rounds,
             round_queries,
-            digest_words: 1,
+            digest_words: 2,
             final_at: config.final_round(num_vars),
             caps,
             grind: (
@@ -309,7 +296,6 @@ impl ChainShape {
                 config.grind.query as usize,
             ),
             nonces: config.format.nonces,
-            arity,
             group: config.format.group,
             trees: 1,
             leaves: config.format.leaves,
@@ -317,13 +303,10 @@ impl ChainShape {
         }
     }
 
-    /// [`Self::new_at`] for a chain a builder under `hash` emits: the hash's
-    /// arity and digest width.
-    pub fn for_hash(config: &ChainConfig, num_vars: usize, hash: WrapHash) -> Self {
-        Self {
-            digest_words: if hash.one_cell_digest() { 1 } else { 2 },
-            ..Self::new_at(config, num_vars, hash.arity())
-        }
+    /// [`Self::new`] for a chain a builder under `hash` emits: both byte
+    /// hashes take binary trees and two-word digests.
+    pub fn for_hash(config: &ChainConfig, num_vars: usize, _hash: WrapHash) -> Self {
+        Self::new(config, num_vars)
     }
 
     /// Whether round 0 opens ONE joint tree over the run's polynomials
@@ -405,37 +388,11 @@ impl ChainShape {
     fn tail_shaped(&self, r: usize) -> bool {
         let depth = self.current_depth(r);
         let c = self.caps[r];
-        self.arity == 2
-            && self.digest_words == 2
+        self.digest_words == 2
             && self.trees_at(r) == 1
             && c > 0
-            && super::merkle_cap::mux_bits(depth, c, self.arity) == depth
+            && super::merkle_cap::mux_bits(depth, c) == depth
             && TAIL_QUERIES_A_LEAF << depth <= self.num_queries
-    }
-
-    /// Whether round 0's base values arrive four to a hinted word
-    /// ([`LeafQuery::Lean`] on a 4-ary tree): hashed as the leaf hash's rate
-    /// words and unpacked into the felts the fold reads.
-    pub fn round0_packed(&self) -> bool {
-        self.query == LeafQuery::Lean && self.arity == 4
-    }
-
-    /// Whether the openings' paths stay in the arena until their walk, which
-    /// hints each 4-ary level's siblings in hint order on its `b1` bit and
-    /// places them with three `Select`s ([`LeafQuery::Lean`] on a 4-ary tree,
-    /// [`Siblings::Rotated`]). The arena keeps the proof's child order.
-    pub fn paths_rotated(&self) -> bool {
-        self.query == LeafQuery::Lean && self.arity == 4
-    }
-
-    /// Hinted words one round-0 block of `block` values takes: one a value, or
-    /// four values a word when packed.
-    pub fn round0_block_words(&self, block: usize) -> usize {
-        if self.round0_packed() {
-            block.div_ceil(4)
-        } else {
-            block
-        }
     }
 
     /// Leaves of round `r`'s current tree: the blocks a tail round checks.
@@ -558,49 +515,30 @@ impl ChainShape {
     }
 
     /// Sibling words one opening's path to a height-`c` cap carries in a tree
-    /// of `depth` index bits: `depth − c` at arity 2, three a walked 4-ary
-    /// level and one at an uncapped odd top at arity 4
-    /// ([`super::merkle_cap::path_hints`]).
+    /// of `depth` index bits: `depth − c`.
     pub fn path_words(&self, depth: usize, c: usize) -> usize {
-        if self.arity == 4 {
-            super::merkle_cap::path_hints(depth, c, 4)
-        } else {
-            depth - c
-        }
+        depth - c
     }
 
-    /// Words a height-`c` cap of a tree of `depth` index bits occupies: `2^c`
-    /// at arity 2, its real nodes at arity 4
-    /// ([`super::merkle_cap::cap_nodes`]); none uncapped.
-    pub fn cap_words(&self, depth: usize, c: usize) -> usize {
-        match (c, self.arity) {
-            (0, _) => 0,
-            (_, 4) => super::merkle_cap::cap_nodes(depth, c, 4),
+    /// Words a height-`c` cap occupies: `2^c`; none uncapped.
+    pub fn cap_words(&self, _depth: usize, c: usize) -> usize {
+        match c {
+            0 => 0,
             _ => 1usize << c,
         }
     }
 
     /// Permutations one opening of `felts` felts costs against a height-`c`
     /// cap of a tree of `depth` index bits: the leaf's blocks and a node a
-    /// walked level (`Hash16` rows at arity 4: rate-12 blocks, 4-ary levels).
+    /// walked level.
     pub fn opening_perms(&self, felts: usize, depth: usize, c: usize) -> usize {
-        if self.arity == 4 {
-            felts.div_ceil(super::p1w16_emit::RATE_FELTS)
-                + super::merkle_cap::path_permutations(depth, c, 4)
-        } else {
-            verify_opening_perms_capped(felts, depth, c)
-        }
+        verify_opening_perms_capped(felts, depth, c)
     }
 
-    /// Permutations a height-`c` cap of a tree of `depth` index bits costs up
-    /// to its root, once a tree.
-    pub fn cap_perms(&self, depth: usize, c: usize) -> usize {
-        match (c, self.arity) {
-            (0, _) => 0,
-            (_, 4) => super::merkle_cap::cap_root_permutations(
-                super::merkle_cap::cap_nodes(depth, c, 4),
-                4,
-            ),
+    /// Permutations a height-`c` cap costs up to its root, once a tree.
+    pub fn cap_perms(&self, _depth: usize, c: usize) -> usize {
+        match c {
+            0 => 0,
             _ => cap_check_perms(c),
         }
     }
@@ -893,11 +831,6 @@ const fn grind_fixed(bits: usize) -> usize {
 /// terms it comes from so a config that grinds in only one place still reads
 /// correctly.
 pub fn chain_grind_perms(shape: &ChainShape) -> usize {
-    if shape.arity == 4 {
-        // The width-8 grind is ALU instructions, not socket rows; the
-        // `state()` it reads is in the schedule.
-        return 0;
-    }
     let (folding, ood, query) = shape.grind;
     let rounds = shape.rounds();
     // The out-of-domain grind where a round commits a successor, the query
@@ -994,8 +927,7 @@ pub fn chain_schedule_rows(shape: &ChainShape, entry: SpongeEntry) -> usize {
     sponge.rows()
 }
 
-/// PERMUTATIONS the schedule costs: one per rate-8 block of every hash (a
-/// `Hash16` row per Poseidon1 permutation).
+/// PERMUTATIONS the schedule costs: one per BLAKE3 compression.
 pub fn chain_schedule_perms(shape: &ChainShape, entry: SpongeEntry) -> usize {
     let mut sponge = SpongeSchedule::new(entry);
     chain_sponge(shape, &mut sponge);
@@ -1143,8 +1075,6 @@ fn emit_chain(
         .map(|(p, lanes)| {
             tree_auth(
                 b,
-                shape,
-                depth0,
                 shape.caps[0],
                 &rounds[0].current_cap[p * cap_words..(p + 1) * cap_words],
                 lanes,
@@ -1337,14 +1267,7 @@ fn emit_chain(
                 } else {
                     round.next_cap
                 };
-                Some(tree_auth(
-                    b,
-                    shape,
-                    shape.current_depth(r + 1),
-                    shape.caps[r + 1],
-                    next_cap,
-                    &lanes,
-                ))
+                Some(tree_auth(b, shape.caps[r + 1], next_cap, &lanes))
             }
             (None, None, None) => {
                 assert!(round.next_cap.is_empty(), "the last round has no successor");
@@ -1734,7 +1657,7 @@ fn emit_combine(b: &mut LfmBuilder, eqs: &[Ext], blocks: &[QueryOpening<'_>]) ->
     let felts: Vec<&[Felt]> = blocks
         .iter()
         .map(|block| match block.values {
-            BlockValues::Base(felts) | BlockValues::BaseWords { felts, .. } => felts,
+            BlockValues::Base(felts) => felts,
             BlockValues::Ext(_) => panic!("a grouped round 0's blocks are base-field"),
         })
         .collect();
@@ -1776,8 +1699,6 @@ fn emit_spent_grind(
 /// tree's [`CapCells`] are made.
 fn tree_auth(
     b: &mut LfmBuilder,
-    shape: &ChainShape,
-    depth: usize,
     cap_height: usize,
     cap: &[WrapDigest],
     root_lanes: &RootLanes,
@@ -1785,18 +1706,6 @@ fn tree_auth(
     if cap_height == 0 {
         assert!(cap.is_empty(), "an uncapped tree carries no cap wires");
         TreeAuth::Root(*root_lanes)
-    } else if shape.arity == 4 {
-        assert_eq!(
-            cap.len(),
-            shape.cap_words(depth, cap_height),
-            "a 4-ary cap is its level's real nodes"
-        );
-        TreeAuth::Cap(CapCells::authenticate_at(
-            b,
-            cap,
-            cap_height,
-            root_lanes.words(),
-        ))
     } else {
         assert_eq!(cap.len(), 1usize << cap_height, "a cap is 2^c digests");
         TreeAuth::Cap(CapCells::authenticate(b, cap, root_lanes.words()))
@@ -2421,7 +2330,7 @@ fn folded_block(b: &mut LfmBuilder, blocks: &[QueryOpening<'_>], eqs: &[Ext]) ->
 /// lift is pinned as [`emit_combine`]'s is.
 fn emit_combine_joint(b: &mut LfmBuilder, eqs: &[Ext], leaf: &QueryOpening<'_>) -> Vec<Ext> {
     let felts = match leaf.values {
-        BlockValues::Base(felts) | BlockValues::BaseWords { felts, .. } => felts,
+        BlockValues::Base(felts) => felts,
         BlockValues::Ext(_) => panic!("a joint round 0's leaf is base-field"),
     };
     assert_eq!(
@@ -2446,9 +2355,7 @@ fn emit_combine_joint(b: &mut LfmBuilder, eqs: &[Ext], leaf: &QueryOpening<'_>) 
 /// those lanes; [`super::whir_open`]'s module doc carries that obligation.
 fn block_ext(values: BlockValues<'_>) -> Vec<Ext> {
     match values {
-        BlockValues::Base(felts) | BlockValues::BaseWords { felts, .. } => {
-            felts.iter().map(|f| f.as_ext()).collect()
-        }
+        BlockValues::Base(felts) => felts.iter().map(|f| f.as_ext()).collect(),
         BlockValues::Ext(cells) => cells.to_vec(),
     }
 }
@@ -2506,39 +2413,19 @@ pub fn chain_shape_rows(shape: &ChainShape) -> usize {
 // Nothing about them changed but their visibility and `round_words` losing an
 // `impl` block: the chain suite is the control that says so.
 
-/// An opening's path as [`RoundStorage`] holds it.
-enum PathStore {
-    /// Hinted with the round's other wires, in the proof's child order.
-    Hinted(Vec<WrapDigest>),
-    /// Left in the arena from word `at`, for its walk to hint
-    /// ([`ChainShape::paths_rotated`]).
-    Arena {
-        arena: super::instr::ArenaId,
-        at: u32,
-    },
-}
+/// An opening's path as [`RoundStorage`] holds it: hinted with the round's
+/// other wires, in the proof's order.
+struct PathStore(Vec<WrapDigest>);
 
 impl PathStore {
     fn siblings(&self) -> Siblings<'_> {
-        match self {
-            PathStore::Hinted(path) => Siblings::Child(path),
-            PathStore::Arena { arena, at } => Siblings::Rotated {
-                arena: *arena,
-                at: *at,
-            },
-        }
+        Siblings::Child(&self.0)
     }
 }
 
 /// A current block's wires, in the field its round holds them in.
 pub enum CurrentBlock {
     Base(Vec<Felt>),
-    /// Round 0's base values hinted four a word, and the felts their
-    /// `Unpack`s write ([`ChainShape::round0_packed`]).
-    BaseWords {
-        words: Vec<Cell>,
-        felts: Vec<Felt>,
-    },
     Ext(Vec<Ext>),
 }
 
@@ -2546,7 +2433,6 @@ impl CurrentBlock {
     fn as_block(&self) -> BlockValues<'_> {
         match self {
             CurrentBlock::Base(v) => BlockValues::Base(v),
-            CurrentBlock::BaseWords { words, felts } => BlockValues::BaseWords { words, felts },
             CurrentBlock::Ext(v) => BlockValues::Ext(v),
         }
     }
@@ -2612,15 +2498,9 @@ impl RoundStorage {
                 let cells: Vec<_> = (0..shape.digest_words).map(|_| next_word(b, at)).collect();
                 WrapDigest::from_cells(&cells)
             };
-            // A path of `words` words: hinted now, or left for its walk.
+            // A path of `words` siblings, hinted now.
             let next_path = |b: &mut LfmBuilder, at: &mut u32, words: usize| {
-                if shape.paths_rotated() {
-                    let path = PathStore::Arena { arena, at: *at };
-                    *at += words as u32;
-                    path
-                } else {
-                    PathStore::Hinted((0..words).map(|_| next_digest(b, at)).collect())
-                }
+                PathStore((0..words).map(|_| next_digest(b, at)).collect())
             };
             let sumcheck: Vec<Vec<Ext>> = (0..shape.messages(r))
                 .map(|_| (0..2).map(|_| next_word(b, &mut at).as_ext()).collect())
@@ -2667,19 +2547,7 @@ impl RoundStorage {
             };
             let current: Vec<(CurrentBlock, PathStore)> = (0..openings)
                 .map(|_| {
-                    let values = if r == 0 && shape.round0_packed() {
-                        // Four values a word: the leaf hash takes the words,
-                        // the fold the felts their `Unpack`s write.
-                        let words: Vec<Cell> = (0..shape.round0_block_words(block))
-                            .map(|_| next_word(b, &mut at))
-                            .collect();
-                        let felts: Vec<Felt> = words
-                            .iter()
-                            .flat_map(|w| b.unpack(*w))
-                            .take(block)
-                            .collect();
-                        CurrentBlock::BaseWords { words, felts }
-                    } else if r == 0 {
+                    let values = if r == 0 {
                         let felts: Vec<Felt> = (0..block)
                             .map(|_| {
                                 let f = b.hint_felt(arena, at);
@@ -2694,7 +2562,7 @@ impl RoundStorage {
                         )
                     };
                     let path = if shape.tail_round(r) {
-                        PathStore::Hinted(Vec::new())
+                        PathStore(Vec::new())
                     } else {
                         next_path(b, &mut at, depth)
                     };
@@ -2853,14 +2721,8 @@ pub fn round_words(shape: &ChainShape, r: usize) -> u32 {
         // A tail round: every leaf's block once, in leaf order, and no path.
         n += (shape.current_leaves(r) * block) as u32;
     } else {
-        // A grouped round 0 opens each of its trees at every query; round 0's
-        // base values four a word when packed.
-        let words = if r == 0 {
-            shape.round0_block_words(block)
-        } else {
-            block
-        };
-        n += (shape.queries(r) * shape.trees_at(r) * (words + depth)) as u32;
+        // A grouped round 0 opens each of its trees at every query.
+        n += (shape.queries(r) * shape.trees_at(r) * (block + depth)) as u32;
     }
     if shape.owns_current(r) {
         // W1: tree 0's cap words, a grouped round 0's trees' each; under the
@@ -3075,7 +2937,6 @@ fn tail_cap(
         &owner.proof.merkle_path,
         shape.current_depth(t),
         shape.caps[t],
-        shape.arity,
         true,
     )?;
     match cap {
@@ -3159,9 +3020,6 @@ struct PathSide {
 /// ahead of every block, and the path is written without them. No cap at the
 /// default. A malformed path is not repaired here: its words are written as
 /// they are, and the arena's length (a verifier constant) refuses it.
-///
-/// At arity 4 each path keeps the proof's child order and an uncapped
-/// odd-depth top keeps only its partner ([`super::merkle_cap::child_path_to_cap`]).
 fn push_openings(
     words: &mut Vec<LfmWord>,
     shape: &ChainShape,
@@ -3174,10 +3032,6 @@ fn push_openings(
     } else {
         0
     };
-    if shape.arity == 4 {
-        push_openings4(words, round, current, tree, shape.round0_packed());
-        return;
-    }
     let dw = shape.digest_words;
     fn side<V>(
         words: &mut Vec<LfmWord>,
@@ -3270,19 +3124,11 @@ fn push_openings(
 }
 
 /// One Merkle node's arena words in a chain of `digest_words`-word digests:
-/// the four canonical felts of a felt hash's node ([`commitment_to_digest`]),
-/// or a byte hash's 32 bytes as two words of `u32` lanes, lane `h` of word `w`
+/// a byte hash's 32 bytes as two words of `u32` lanes, lane `h` of word `w`
 /// the little-endian `u32` of bytes `4(4w + h)..` ([`byte_digest_words`]).
 pub fn push_node(words: &mut Vec<LfmWord>, node: &Commitment, digest_words: usize) {
-    debug_assert!(
-        (1..=2).contains(&digest_words),
-        "a digest is one or two words"
-    );
-    if digest_words == 1 {
-        words.push(commitment_to_digest(node));
-    } else {
-        words.extend(byte_digest_words(node));
-    }
+    debug_assert_eq!(digest_words, 2, "a digest is two words");
+    words.extend(byte_digest_words(node));
 }
 
 /// A byte hash's 32-byte digest as the two words of `u32` lanes the machine
@@ -3294,141 +3140,14 @@ pub fn byte_digest_words(node: &Commitment) -> [LfmWord; 2] {
     [words[0], words[1]]
 }
 
-/// Round 0's base block: a `(v, 0, 0, 0)` word a value, or four values a word,
-/// the last zero-filled, when `packed` ([`ChainShape::round0_packed`]).
-fn push_base_block(words: &mut Vec<LfmWord>, values: &[FE], packed: bool) {
-    if packed {
-        for lanes in values.chunks(4) {
-            let mut word = [FE::zero(); 4];
-            word[..lanes.len()].copy_from_slice(lanes);
-            words.push(word);
-        }
-    } else {
-        words.extend(
-            values
-                .iter()
-                .map(|v| [*v, FE::zero(), FE::zero(), FE::zero()]),
-        );
-    }
-}
-
-/// [`push_openings`] at arity 4: the owner's cap, then per opening its block
-/// and its path in child order, cut to the cap. Only a current base side is
-/// ever `packed`.
-fn push_openings4(
-    words: &mut Vec<LfmWord>,
-    round: &ChainRound<GoldilocksField, GoldilocksExtension>,
-    current: bool,
-    tree: PathSide,
-    packed: bool,
-) {
-    fn side<V>(
-        words: &mut Vec<LfmWord>,
-        openings: &[multilinear::whir_commit::CosetOpening<V>],
-        tree: PathSide,
-        block: impl Fn(&mut Vec<LfmWord>, &[math::field::element::FieldElement<V>]),
-    ) where
-        V: math::field::traits::IsField,
-    {
-        let laid: Vec<(Vec<_>, Option<Vec<_>>)> = openings
-            .iter()
-            .enumerate()
-            .map(|(i, o)| {
-                let path = &o.proof.merkle_path;
-                super::merkle_cap::child_path_to_cap(
-                    path,
-                    tree.depth,
-                    tree.cap,
-                    4,
-                    tree.owner && i == 0,
-                )
-                // A path of another shape goes in as it is: the arena's length
-                // refuses it.
-                .unwrap_or_else(|_| (path.clone(), None))
-            })
-            .collect();
-        if let Some((_, Some(cap))) = laid.first() {
-            for node in cap {
-                words.push(commitment_to_digest(node));
-            }
-        }
-        for (opening, (path, _)) in openings.iter().zip(&laid) {
-            block(words, &opening.values);
-            for node in path {
-                words.push(commitment_to_digest(node));
-            }
-        }
-    }
-    let ext_block = |words: &mut Vec<LfmWord>, values: &[FEE]| {
-        words.extend(values.iter().map(ext_word));
-    };
-    match &round.openings {
-        // A joint round 0 lays out as a polynomial's own: one leaf a query.
-        RoundOpenings::Base(p) | RoundOpenings::BaseJoint(p) => {
-            if current {
-                side(words, &p.current, tree, |words, values| {
-                    push_base_block(words, values, packed)
-                });
-            } else {
-                side(words, &p.next, tree, ext_block);
-            }
-        }
-        RoundOpenings::Extension(p) => {
-            let openings = if current { &p.current } else { &p.next };
-            side(words, openings, tree, ext_block);
-        }
-        // See `push_openings`: the trees' caps in tree order, then per query
-        // each tree's block and path.
-        RoundOpenings::BaseGrouped(p) => {
-            if current {
-                let laid: Vec<Vec<(Vec<_>, Option<Vec<_>>)>> = p
-                    .current
-                    .iter()
-                    .enumerate()
-                    .map(|(i, row)| {
-                        row.iter()
-                            .map(|o| {
-                                let path = &o.proof.merkle_path;
-                                super::merkle_cap::child_path_to_cap(
-                                    path,
-                                    tree.depth,
-                                    tree.cap,
-                                    4,
-                                    tree.owner && i == 0,
-                                )
-                                .unwrap_or_else(|_| (path.clone(), None))
-                            })
-                            .collect()
-                    })
-                    .collect();
-                for (_, cap) in laid.first().into_iter().flatten() {
-                    for node in cap.iter().flatten() {
-                        words.push(commitment_to_digest(node));
-                    }
-                }
-                for (row, laid_row) in p.current.iter().zip(&laid) {
-                    for (opening, (path, _)) in row.iter().zip(laid_row) {
-                        push_base_block(words, &opening.values, packed);
-                        for node in path {
-                            words.push(commitment_to_digest(node));
-                        }
-                    }
-                }
-            } else {
-                side(words, &p.next, tree, ext_block);
-            }
-        }
-    }
-}
-
 // =============================================================================
-// A program's rows by chip — what a Poseidon1 leaf's partition bounds
+// A program's rows by chip
 // =============================================================================
 
 /// Rows a leaf part spends in each chip of the LFM machine, one a chip's
 /// instruction (`exec_schedule`'s census holds a program's chips to its
-/// instruction counts), so a leaf's padded heights follow from its sum: what a
-/// Poseidon1 leaf's partition bounds ([`super::whir_block::leaf_partition_rows`]).
+/// instruction counts), so a leaf's padded heights follow from its sum
+/// ([`super::whir_block::chip_loads_by_emission`]).
 /// `LFM_RANGE` is the one chip no instruction opens — a fixed table, the same in
 /// every leaf. `consts` counts distinct constants (the builder interns them), so
 /// a leaf's is at most its parts' sum.

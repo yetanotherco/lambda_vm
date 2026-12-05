@@ -1,7 +1,7 @@
 //! D-ONECHAIN B2: the WHIR leaf's leg for one chain per run of a group's
 //! stacked polynomials (`GroupFold::Indexed`), gated against
 //! `stacked_eval::verify` on real `stacked_eval::prove` proofs, under BLAKE3's
-//! binary trees and under Poseidon1's 4-ary capped trees. The gates are REV-B2-JUDGE §4's B2-1
+//! binary trees. The gates are REV-B2-JUDGE §4's B2-1
 //! to B2-6, each named where it is tested; B2-7, the median census by
 //!
 //! As in `whir_stacked_tests`, executing an honest proof IS the stream
@@ -9,7 +9,6 @@
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::p1_transcript::P1Transcript;
 use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::mle::Mle;
 use multilinear::stacked_eval::{Claimed, Refusal, StackedCommitment, StackedProof};
@@ -20,12 +19,11 @@ use multilinear::whir_chain::{
     RoundOpenings, WhirFolds,
 };
 use multilinear::whir_commit::Commitment;
-use multilinear::whir_hash::{Blake3Whir, P1Whir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 use multilinear::whir_round::GroupedRoundProof;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
-use super::algebraic_commit::commitment_to_digest;
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::edsl::WrapHash;
@@ -35,8 +33,7 @@ use super::instr::Instr;
 use super::validator::validate;
 use super::whir_chain::onechain_steps::{self, Step};
 use super::whir_chain::{
-    ChainShape, LeafQuery, RoundStorage, byte_digest_words, chain_opening_perms, onechain_faults,
-    push_round_words,
+    ChainShape, RoundStorage, byte_digest_words, onechain_faults, push_round_words,
 };
 use super::whir_chain_tests::hint_rows;
 use super::whir_stacked::{StackedChainWires, emit_stacked_verify_chains, stacked_verify_cost};
@@ -48,17 +45,15 @@ type E = GoldilocksExtension;
 type B3Host = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 /// The base a case runs under: BLAKE3's binary trees, two-word digests and
-/// byte transcript (the block's production base), or Poseidon1's 4-ary trees
-/// and field sponge.
+/// byte transcript (the block's production base).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Base {
     B3,
-    P1,
 }
 
 /// One case: columns' heights in a stack of `n_stack`, the fold schedule,
-/// `Q`, a uniform grind, the base's cap (binary under BLAKE3, 4-ary under
-/// Poseidon1) and the round-0 trees' leaf order. Every column is claimed at a
+/// `Q`, a uniform grind, the base's binary cap and the round-0 trees' leaf
+/// order. Every column is claimed at a
 /// point of its own.
 struct Case {
     name: &'static str,
@@ -97,8 +92,7 @@ fn b3(name: &'static str, heights: &[usize], n_stack: usize, grind: u8) -> Case 
 /// slot absent); a split group (five → [4, 1]); mixed heights whose short
 /// columns' selectors run past `k0`; a first fold of six over eight variables
 /// (round 0 carries 6 + 2 messages); a grouped chain of one round (`n ≤ k0`,
-/// R = 1, REV-B2-JUDGE J2); no grind; a binary cap; and under Poseidon1 a run
-/// of three at the C2 cap and a split group uncapped.
+/// R = 1, REV-B2-JUDGE J2); no grind; and a binary cap.
 fn cases() -> Vec<Case> {
     vec![
         b3("three polynomials, one chain", &[6; 3], 6, 8),
@@ -129,19 +123,6 @@ fn cases() -> Vec<Case> {
             cap: CapPolicy::Fixed(1),
             ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
-        Case {
-            base: Base::P1,
-            first: Some(6),
-            log_folding: 4,
-            cap: CapPolicy::Fixed(2),
-            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
-        },
-        Case {
-            base: Base::P1,
-            first: Some(6),
-            log_folding: 4,
-            ..b3("P1, five polynomials split [4, 1]", &[8; 5], 8, 0)
-        },
     ]
 }
 
@@ -157,7 +138,6 @@ fn config(case: &Case) -> ChainConfig {
     };
     match case.base {
         Base::B3 => format.cap = case.cap,
-        Base::P1 => format.arity4_cap = case.cap,
     }
     ChainConfig {
         log_blowup: case.log_blowup,
@@ -269,18 +249,9 @@ fn build_over(case: &Case, group: GroupFold, other: Option<(usize, u64)>) -> Fix
         Base::B3 => run::<Blake3Whir, _>(&layout, &borrowed, &points, &values, &cfg, || {
             B3Host::new(&[])
         }),
-        Base::P1 => run::<P1Whir, _>(
-            &layout,
-            &borrowed,
-            &points,
-            &values,
-            &cfg,
-            P1Transcript::new,
-        ),
     };
     let shape = match case.base {
         Base::B3 => ChainShape::for_hash(&cfg, layout.n_stack(), WrapHash::Blake3),
-        Base::P1 => ChainShape::new_at(&cfg, layout.n_stack(), 4),
     };
     Fixture {
         name: case.name,
@@ -341,28 +312,24 @@ fn host_verify<T: IsTranscript<E>>(
     }
     match f.base {
         Base::B3 => verify_under!(Blake3Whir),
-        Base::P1 => verify_under!(P1Whir),
     }
 }
 
 fn host_accepts(f: &Fixture, proof: &StackedProof<F, E>) -> bool {
     match f.base {
         Base::B3 => host_verify(f, proof, &mut B3Host::new(&[])).is_ok(),
-        Base::P1 => host_verify(f, proof, &mut P1Transcript::new()).is_ok(),
     }
 }
 
-/// The executor's socket: the levels' Poseidon1 one. A BLAKE3 leg has no
-/// socket row, so it is read only by the Poseidon1 base.
+/// The executor's socket: the levels' one. A BLAKE3 leg has no socket row.
 fn socket(_base: Base) -> HasherKind {
     crate::hash_pin::LEVELS_HASH_SOCKET
 }
 
-/// A root's arena words: two under BLAKE3, one cell under Poseidon1.
+/// A root's arena words: two under BLAKE3.
 fn root_words(base: Base, root: &Commitment) -> Vec<LfmWord> {
     match base {
         Base::B3 => byte_digest_words(root).to_vec(),
-        Base::P1 => vec![commitment_to_digest(root)],
     }
 }
 
@@ -411,7 +378,6 @@ fn emit_program(f: &Fixture) -> LfmProgram {
     let at = Arena::new(f);
     let hash = match f.base {
         Base::B3 => WrapHash::Blake3,
-        Base::P1 => WrapHash::Poseidon1,
     };
     let mut b = LfmBuilder::new().with_wrap_hash(hash);
     let arena = b.declare_arena(at.total);
@@ -564,7 +530,6 @@ fn host_refusal(f: &Fixture, proof: &StackedProof<F, E>) -> Option<Refusal> {
     }
     match f.base {
         Base::B3 => traced_under!(Blake3Whir, B3Host::new(&[])),
-        Base::P1 => traced_under!(P1Whir, P1Transcript::new()),
     }
     .err()
 }
@@ -718,7 +683,6 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
         }
         let host = match half.base {
             Base::B3 => refused_by_four!(Blake3Whir, B3Host::new(&[])),
-            Base::P1 => refused_by_four!(P1Whir, P1Transcript::new()),
         };
         assert!(host, "{}: the host at blowup 4 must refuse it", half.name);
         assert!(
@@ -734,141 +698,9 @@ fn grouped_openings_at_blowup_2_execute_and_are_refused_at_blowup_4() {
     }
 }
 
-/// `case` with its round-0 trees in `leaves`' order, everything else the same.
-fn in_order(case: &Case, leaves: LeafOrder) -> Case {
-    Case {
-        leaves,
-        ..at_blowup(case, case.log_blowup)
-    }
-}
-
-/// Whether the host verifier of `f`'s config accepts `proof` over `roots`,
-/// which may be another fixture's.
-fn host_accepts_under(f: &Fixture, roots: &[Commitment], proof: &StackedProof<F, E>) -> bool {
-    macro_rules! accepts {
-        ($h:ty, $t:expr) => {
-            multilinear::stacked_eval::verify::<F, E, _, $h>(
-                proof,
-                &f.layout,
-                roots,
-                &Claimed::PerColumn(&f.points),
-                &f.values,
-                &f.domain,
-                &f.cfg,
-                &mut $t,
-            )
-            .is_ok()
-        };
-    }
-    match f.base {
-        Base::B3 => accepts!(Blake3Whir, B3Host::new(&[])),
-        Base::P1 => accepts!(P1Whir, P1Transcript::new()),
-    }
-}
-
-/// ★ The composed format at laptop width — one chain a run, the coset round-0
-/// order and blowup 2 (`LAMBDA_VM_ZF_WHIR_LEAVES=coset`,
-/// `LAMBDA_VM_ZF_WHIR_BLOWUP=2`): every Poseidon1 case executes on the machine
-/// built for it over a proof the host accepts, and the host and the machine of
-/// each format one setting away — the coset order at blowup 4, the natural
-/// order at blowup 2 — refuse it over its roots.
-#[test]
-fn grouped_openings_under_the_composed_format_execute_and_are_refused_one_setting_away() {
-    for case in cases().into_iter().filter(|c| c.base == Base::P1) {
-        let composed = fixture(&in_order(&at_blowup(&case, 1), LeafOrder::Coset));
-        assert_eq!(
-            composed.domain.log_size(),
-            composed.layout.n_stack() + 1,
-            "{}: blowup 2",
-            composed.name
-        );
-        assert_eq!(composed.shape.leaves, LeafOrder::Coset);
-        machine_runs(
-            &composed,
-            &program(&composed),
-            arena(&composed, &composed.proof),
-        )
-        .unwrap_or_else(|e| {
-            panic!(
-                "{}: the machine under the composed format refused an accepted proof: {e}",
-                composed.name
-            )
-        });
-        let coset_four = fixture(&in_order(&case, LeafOrder::Coset));
-        let natural_two = fixture(&at_blowup(&case, 1));
-        for (label, verifier) in [
-            ("the coset order at blowup 4", &coset_four),
-            ("the natural order at blowup 2", &natural_two),
-        ] {
-            assert!(
-                !host_accepts_under(verifier, &composed.roots, &composed.proof),
-                "{}: {label} (host)",
-                case.name
-            );
-            assert!(
-                machine_runs(
-                    verifier,
-                    &program(verifier),
-                    arena_under(verifier, &composed.roots, &composed.proof)
-                )
-                .is_err(),
-                "{}: {label} (machine)",
-                case.name
-            );
-        }
-    }
-}
-
-/// ★ The coset round-0 leaf order (`LAMBDA_VM_ZF_WHIR_LEAVES`, Poseidon1 only)
-/// under `Indexed`: every Poseidon1 case — a run of three at the C2 cap, a
-/// split group — executes on the machine built for it over a proof the host
-/// accepts, so EVERY round-0 tree of a run is walked at the position the order
-/// puts the block at (one tree walked at the index would refuse the honest
-/// proof). Across the two orders the host and the machine each refuse the
-/// other order's proof over its roots, both ways.
-#[test]
-fn grouped_openings_under_the_coset_order_execute_and_are_refused_in_the_natural_one() {
-    for case in cases().into_iter().filter(|c| c.base == Base::P1) {
-        let coset = fixture(&in_order(&case, LeafOrder::Coset));
-        let natural = fixture(&case);
-        assert_eq!(coset.shape.leaves, LeafOrder::Coset);
-        assert_ne!(
-            coset.roots, natural.roots,
-            "{}: the order moves the roots",
-            coset.name
-        );
-        machine_runs(&coset, &program(&coset), arena(&coset, &coset.proof)).unwrap_or_else(|e| {
-            panic!(
-                "{}: the machine under the coset order refused an accepted proof: {e}",
-                coset.name
-            )
-        });
-        for (label, verifier, prover) in [
-            ("natural refuses coset", &natural, &coset),
-            ("coset refuses natural", &coset, &natural),
-        ] {
-            assert!(
-                !host_accepts_under(verifier, &prover.roots, &prover.proof),
-                "{}: {label} (host)",
-                case.name
-            );
-            assert!(
-                machine_runs(
-                    verifier,
-                    &program(verifier),
-                    arena_under(verifier, &prover.roots, &prover.proof)
-                )
-                .is_err(),
-                "{}: {label} (machine)",
-                case.name
-            );
-        }
-    }
-}
-
 /// ★ REV-B2-JUDGE B2-1: the closed forms are the emitted counts at every case —
-/// the BLAKE3 compressions under BLAKE3, the socket's `Hash16` rows under
-/// Poseidon1 — so the W3 plan prices exactly the leg the leaf emits.
+/// the BLAKE3 compressions — so the W3 plan prices exactly the leg the leaf
+/// emits.
 #[test]
 fn grouped_openings_emit_their_closed_form() {
     for case in cases() {
@@ -878,7 +710,6 @@ fn grouped_openings_emit_their_closed_form() {
         let group_of: Vec<usize> = (0..f.values.len()).collect();
         let entry = match f.base {
             Base::B3 => SpongeEntry::fresh_for(WrapHash::Blake3),
-            Base::P1 => SpongeEntry::fresh_for(WrapHash::Poseidon1),
         };
         let cost = stacked_verify_cost(&f.layout, &group_of, &f.shape, entry);
         assert_eq!(
@@ -892,7 +723,6 @@ fn grouped_openings_emit_their_closed_form() {
             .iter()
             .filter(|i| match f.base {
                 Base::B3 => matches!(i, Instr::Blake3(_)),
-                Base::P1 => matches!(i, Instr::Hash16(_)),
             })
             .count();
         assert_eq!(perms, cost.perms(), "{}: permutations", f.name);
@@ -961,64 +791,6 @@ fn every_slots_round_zero_value_is_pinned_to_its_low_lane() {
     }
 }
 
-/// The arena word and lane of value `t` of tree `p`'s block at query `q` in
-/// chain 0, under [`LeafQuery::Lean`]: [`round0_value_at`]'s layout with each
-/// block four values a word.
-fn round0_lane_at(f: &Fixture, q: usize, p: usize, t: usize) -> (usize, usize) {
-    let at = Arena::new(f);
-    let runs = f.shape.chains(f.layout.num_polys());
-    let shape = f.shape.run(runs[0].len());
-    assert!(shape.round0_packed(), "a lean P1 shape");
-    let nonces = shape.carries(0).iter().filter(|&&c| c).count();
-    let caps = shape.trees * shape.cap_words(shape.current_depth(0), shape.caps[0]);
-    let words = shape.round0_block_words(1usize << shape.schedule[0]);
-    let word = at.chain_at[0] as usize
-        + runs[0].len()
-        + 1
-        + 2 * shape.messages(0)
-        + nonces
-        + caps
-        + (q * shape.trees + p) * (words + shape.current_path(0))
-        + t / 4;
-    (word, t % 4)
-}
-
-/// ★ Under [`LeafQuery::Lean`] a grouped round 0's blocks arrive four values a
-/// word: every Poseidon1 case executes on the proof the host accepts, with
-/// fewer hinted words and the same socket rows as under V1, and a value one
-/// off in any lane of any slot's tree has no execution.
-#[test]
-fn grouped_round_zero_words_under_the_lean_query_execute_and_refuse_a_lane_off() {
-    for case in cases().into_iter().filter(|c| c.base == Base::P1) {
-        let mut f = fixture(&case);
-        let v1 = program(&f);
-        f.shape.query = LeafQuery::Lean;
-        let lean = program(&f);
-        let honest = arena(&f, &f.proof);
-        machine_runs(&f, &lean, honest.clone())
-            .unwrap_or_else(|e| panic!("{}: the machine refused an accepted proof: {e}", f.name));
-        assert!(
-            hint_rows(&lean) < hint_rows(&v1),
-            "{}: fewer hinted words",
-            f.name
-        );
-        let block = 1usize << f.shape.schedule[0];
-        let trees = f.shape.chains(f.layout.num_polys())[0].len();
-        for p in 0..trees {
-            for t in [0, 1, 2, 3, block - 1] {
-                let (word, lane) = round0_lane_at(&f, 1, p, t);
-                let mut forged = honest.clone();
-                forged[word][lane] += FE::one();
-                assert!(
-                    execute(&lean, &[forged], &socket(f.base)).is_err(),
-                    "{} slot {p}: value {t} one off must have no execution",
-                    f.name
-                );
-            }
-        }
-    }
-}
-
 // ────────────── B2-3, B2-4, B2-6: every forgery has no execution ──────────────
 
 /// A forgery: what it is, the forged proof, the host's cause when it is fixed
@@ -1051,10 +823,7 @@ fn every_grouped_forgery_the_host_refuses_has_no_execution() {
     use multilinear::Error as H;
     use multilinear::whir_chain::GroupedShape as S;
     let three = |c: &Case| c.heights.len() == 3 && c.cap == CapPolicy::Off;
-    for case in cases()
-        .into_iter()
-        .filter(|c| three(c) || c.base == Base::P1)
-    {
+    for case in cases().into_iter().filter(three) {
         // Eight queries: a block from another position needs one whose
         // position differs from query 1's.
         let f = fixture(&Case {
@@ -1277,73 +1046,14 @@ fn each_in_guest_reading_of_the_index_is_load_bearing() {
 fn a_run_past_the_two_adicity_has_no_program() {
     let mut cfg = config(&b3("wide", &[6; 3], 6, 0));
     cfg.log_blowup = 32 - 6 - 2 + 1;
-    let shape = ChainShape::new_at(&cfg, 6, 2);
+    let shape = ChainShape::new(&cfg, 6);
     let _ = shape.run(3);
-}
-
-// ─────────────────── the production shape's cost (B2-7) ───────────────────
-
-/// ★ The production grouped chain's in-guest openings, from the closed form
-/// the W3 plan prices with: Poseidon1, C2, Q 114, schedule [6, 4, 4, 4, 4, 4,
-/// 1] at a 2^27 stack — D-ONECHAIN §4.1's B2-sep column (`size_b2.py`), to the
-/// permutation: 11,191 for one polynomial (today's chain), 13,018 / 14,845 /
-/// 16,672 for runs of two, three and four, against today's 22,382 / 33,573 /
-/// 44,764 for the same polynomials chained apart.
-#[test]
-fn the_production_grouped_chain_costs_what_the_design_sized() {
-    let mut cfg = ChainConfig::with_security_folds(
-        2,
-        4,
-        WhirFolds::First(FirstFold::new(6).expect("first6")),
-        27,
-        128,
-        GrindBits::query_only(18),
-    );
-    cfg.format.arity4_cap = CapPolicy::Fixed(2);
-    cfg.format.group = GroupFold::Indexed;
-    let shape = ChainShape::new_at(&cfg, 27, 4);
-    assert_eq!(shape.schedule, [6, 4, 4, 4, 4, 4, 1]);
-    assert_eq!(shape.num_queries, 114);
-    let one = chain_opening_perms(&shape.run(1));
-    assert_eq!(one, 11_191, "today's chain");
-    for (trees, want) in [(2usize, 13_018usize), (3, 14_845), (4, 16_672)] {
-        let grouped = chain_opening_perms(&shape.run(trees));
-        println!(
-            "P1 C2 Q114 n27: a run of {trees} opens for {grouped} permutations (apart {})",
-            trees * one
-        );
-        assert_eq!(grouped, want, "a run of {trees}");
-    }
-    // ★ The B2 gate's per-group figure (D-ONECHAIN §5, "14,845 + sponge ±
-    // 3 %"): a three-polynomial group's whole opening leg is the chain's
-    // openings and its threaded sponge, and the sponge is inside the 3 %. The
-    // design's ≈ 720 a chain [I] (`size_b2.py`, read off W3 PLAN costs that
-    // also hold the tables' legs) is not the sponge: one grouped chain's is
-    // 99 here, three per-polynomial chains' 289.
-    let layout = StackedLayout::build(&[27; 3], 27).expect("three 2^27 polynomials");
-    let entry = SpongeEntry::fresh_for(WrapHash::Poseidon1);
-    let opening = stacked_verify_cost(&layout, &[0, 1, 2], &shape, entry).perms();
-    let mut per_poly = shape.clone();
-    per_poly.group = GroupFold::PerPoly;
-    let today = stacked_verify_cost(&layout, &[0, 1, 2], &per_poly, entry).perms();
-    println!(
-        "P1 C2 Q114 n27, a three-polynomial group's opening leg: {opening} permutations \
-         Indexed (sponge {}), {today} PerPoly (sponge {}), {:+.1} %",
-        opening - 14_845,
-        today - 3 * 11_191,
-        100.0 * (opening as f64 / today as f64 - 1.0)
-    );
-    assert_eq!((opening, today), (14_845 + 99, 33_573 + 289));
-    assert!(
-        (opening - 14_845) * 100 <= 3 * 14_845,
-        "the sponge within the gate's 3 %"
-    );
 }
 
 // ─────────────────── from the code review (REV-OC-B) ───────────────────
 
 /// The code review's M-a, in guest: each round-0 tree's cap is authenticated
-/// against ITS root, by position. Under the binary cap and Poseidon1's C2 cap,
+/// against ITS root, by position. Under the binary cap,
 /// the arena words of trees 0's and 1's caps traded have no execution, and
 /// the failing assert lies in the chain's cap authentication — after its
 /// `Chain` mark and before round 0's first check; the honest arena executes.
@@ -1423,7 +1133,6 @@ fn const_root_program(f: &Fixture, order: &[usize]) -> (LfmProgram, Vec<(Step, u
             .collect();
         let hash = match f.base {
             Base::B3 => WrapHash::Blake3,
-            Base::P1 => WrapHash::Poseidon1,
         };
         let mut b = LfmBuilder::new().with_wrap_hash(hash);
         let arena = b.declare_arena(total);
@@ -1514,15 +1223,14 @@ fn const_root_arena(f: &Fixture, proof: &StackedProof<F, E>) -> Vec<LfmWord> {
 /// prepared branch. The honest arena executes; with the constants of trees 0
 /// and 1 exchanged it has no execution (tree 0's opening at query 0, or its cap
 /// where the tree is capped); a value of tree 1's block at query 1 is refused
-/// at tree 1's opening there. Under Poseidon1 (C2, and a split).
+/// at tree 1's opening there.
 #[test]
 fn grouped_chains_open_against_constant_roots() {
     let picked = |c: &Case| {
-        c.base == Base::P1
-            || (c.n_stack == 6
-                && [3, 5].contains(&c.heights.len())
-                && c.grind > 0
-                && c.cap == CapPolicy::Off)
+        c.n_stack == 6
+            && [3, 5].contains(&c.heights.len())
+            && c.grind > 0
+            && c.cap == CapPolicy::Off
     };
     for case in cases().into_iter().filter(picked) {
         let f = fixture(&Case {
@@ -1617,13 +1325,6 @@ fn a_tree_committing_another_polynomial_has_no_execution() {
             ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
         b3("three polynomials, uncapped", &[6; 3], 6, 8),
-        Case {
-            base: Base::P1,
-            first: Some(6),
-            log_folding: 4,
-            cap: CapPolicy::Fixed(2),
-            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
-        },
     ];
     for case in cases {
         let capped = case.cap != CapPolicy::Off;
@@ -1712,20 +1413,16 @@ fn a_tree_committing_another_polynomial_has_no_execution() {
 /// `prover/tests/onechain_release_stream.rs`, built against the library
 /// WITHOUT `cfg(test)` (no faults, no step marks), and both builds are held to
 /// the same pins: the test build emits exactly the release build's program.
-fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u64) {
+fn grouped_leg_stream(heights: &[usize], n_stack: usize) -> (usize, u64) {
     use multilinear::whir_chain::{
         CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,
     };
-    let mut format = ChainFormat {
+    let format = ChainFormat {
         folds: WhirFolds::First(FirstFold::new(6).expect("first6")),
         group: GroupFold::Indexed,
+        cap: CapPolicy::Fixed(1),
         ..ChainFormat::DEFAULT
     };
-    if p1 {
-        format.arity4_cap = CapPolicy::Fixed(2);
-    } else {
-        format.cap = CapPolicy::Fixed(1);
-    }
     let cfg = ChainConfig {
         log_blowup: 2,
         log_folding: 4,
@@ -1734,18 +1431,10 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
         format,
     };
     let layout = multilinear::stacking::StackedLayout::build(heights, n_stack).expect("packs");
-    let shape = if p1 {
-        ChainShape::new_at(&cfg, n_stack, 4)
-    } else {
-        ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3)
-    };
+    let shape = ChainShape::for_hash(&cfg, n_stack, WrapHash::Blake3);
     let domain = multilinear::whir::Domain::<GoldilocksField>::new(n_stack + cfg.log_blowup)
         .expect("domain");
-    let hash = if p1 {
-        WrapHash::Poseidon1
-    } else {
-        WrapHash::Blake3
-    };
+    let hash = WrapHash::Blake3;
     let runs = shape.chains(layout.num_polys());
     let mut total: u32 = heights.iter().sum::<usize>() as u32 + heights.len() as u32;
     for run in &runs {
@@ -1819,24 +1508,17 @@ fn grouped_leg_stream(p1: bool, heights: &[usize], n_stack: usize) -> (usize, u6
     (program.instrs.len(), digest)
 }
 
-/// One pinned case: the base (`true` for Poseidon1), the columns' heights, the
-/// stack's height, and the stream's `(instructions, FNV-1a)`.
-type StreamPin = (bool, &'static [usize], usize, (usize, u64));
+/// One pinned case: the columns' heights, the stack's height, and the
+/// stream's `(instructions, FNV-1a)`.
+type StreamPin = (&'static [usize], usize, (usize, u64));
 
-/// The cases both builds are held to, each with its stream's pin: BLAKE3 and
-/// Poseidon1, five polynomials split [4, 1] and six split [4, 2] whose short
-/// columns' selectors run past `k0`. A pin moves only with the emitted
-/// program; move it in both files together.
-const GROUPED_LEG_STREAMS: [StreamPin; 4] = [
-    (false, &[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
-    (false, &[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
-    (true, &[10; 5], 10, (28895, 0x52ec_ae97_ae80_6593)),
-    (
-        true,
-        &[10, 3, 10, 2, 4, 10],
-        10,
-        (28868, 0x02e6_e3fd_5c51_0e98),
-    ),
+/// The cases both builds are held to, each with its stream's pin: five
+/// polynomials split [4, 1] and six split [4, 2] whose short columns'
+/// selectors run past `k0`. A pin moves only with the emitted program; move it
+/// in both files together.
+const GROUPED_LEG_STREAMS: [StreamPin; 2] = [
+    (&[8; 5], 8, (9261, 0x84d9_d1a1_64aa_4ce6)),
+    (&[8, 3, 8, 2, 4, 8], 8, (9254, 0x2b72_14f6_ed41_1bba)),
 ];
 
 /// Under `Fault::None`, and with the step marks recorded or not, the test
@@ -1845,20 +1527,20 @@ const GROUPED_LEG_STREAMS: [StreamPin; 4] = [
 /// to as well: the test build's program is the release build's.
 #[test]
 fn the_grouped_leg_stream_of_a_test_build() {
-    for (p1, heights, n, pin) in GROUPED_LEG_STREAMS {
-        let plain = grouped_leg_stream(p1, heights, n);
+    for (heights, n, pin) in GROUPED_LEG_STREAMS {
+        let plain = grouped_leg_stream(heights, n);
         let (marked, marks) = onechain_steps::record(|| {
             onechain_faults::with(onechain_faults::Fault::None, || {
-                grouped_leg_stream(p1, heights, n)
+                grouped_leg_stream(heights, n)
             })
         });
         assert_eq!(plain, marked, "the marks and Fault::None emit nothing");
         assert!(!marks.is_empty(), "the marks were recorded");
         println!(
-            "ONECHAIN STREAM p1={p1} heights={heights:?}: {} instructions, digest {:016x}",
+            "ONECHAIN STREAM heights={heights:?}: {} instructions, digest {:016x}",
             plain.0, plain.1
         );
-        assert_eq!(plain, pin, "p1={p1} heights={heights:?}: the pinned stream");
+        assert_eq!(plain, pin, "heights={heights:?}: the pinned stream");
     }
 }
 
@@ -1934,13 +1616,6 @@ fn a_grouped_successor_cap_off_its_root_has_no_execution() {
             cap: CapPolicy::Fixed(1),
             ..b3("three polynomials under a binary cap", &[6; 3], 6, 8)
         },
-        Case {
-            base: Base::P1,
-            first: Some(6),
-            log_folding: 4,
-            cap: CapPolicy::Fixed(2),
-            ..b3("P1, three polynomials at C2", &[10; 3], 10, 6)
-        },
     ];
     for case in cases {
         let f = build(&case, GroupFold::Indexed);
@@ -1990,199 +1665,5 @@ fn a_grouped_successor_cap_off_its_root_has_no_execution() {
              the cap is authenticated by the machine; not so: {elsewhere:?}",
             case.name
         );
-    }
-}
-
-// ─────────────────── one round-0 tree a run, in guest ───────────────────
-
-/// `case` under one round-0 tree a run.
-fn joint(case: Case) -> Case {
-    Case {
-        round0: Round0Trees::One,
-        ..case
-    }
-}
-
-/// ★ One round-0 tree a run, in guest: under Poseidon1, a run's joint leaf
-/// (every polynomial's block end to end, under the joint tag) and its one
-/// path execute on the proofs the host accepts — under the per-query check
-/// and the lean one — and the program is its closed form (every arena word
-/// hinted once, its permutations the cost model's). A value off in any block
-/// of a leaf, or a path node off, has no execution.
-#[test]
-fn joint_round_zero_trees_execute_and_refuse_a_forgery() {
-    for case in cases().into_iter().filter(|c| c.base == Base::P1) {
-        let mut f = build(&joint(case), GroupFold::Indexed);
-        assert!(host_accepts(&f, &f.proof), "{}: the control", f.name);
-        let runs = f.shape.chains(f.layout.num_polys());
-        assert!(
-            runs.iter().any(|run| f.shape.run(run.len()).joint()),
-            "{}: a joint run",
-            f.name
-        );
-        for query in [LeafQuery::V1, LeafQuery::Lean] {
-            f.shape.query = query;
-            let program = program(&f);
-            let honest = arena(&f, &f.proof);
-            machine_runs(&f, &program, honest.clone()).unwrap_or_else(|e| {
-                panic!(
-                    "{} {query:?}: the machine refused an accepted proof: {e}",
-                    f.name
-                )
-            });
-            let at = Arena::new(&f);
-            assert_eq!(
-                hint_rows(&program),
-                at.total as usize,
-                "{} {query:?}: every arena word hinted once",
-                f.name
-            );
-            let group_of: Vec<usize> = (0..f.values.len()).collect();
-            let cost = stacked_verify_cost(
-                &f.layout,
-                &group_of,
-                &f.shape,
-                SpongeEntry::fresh_for(WrapHash::Poseidon1),
-            );
-            let perms = program
-                .instrs
-                .iter()
-                .filter(|i| matches!(i, Instr::Hash16(_)))
-                .count();
-            assert_eq!(perms, cost.perms(), "{} {query:?}: permutations", f.name);
-        }
-        // Forgeries, on the per-query check: the host refuses each, and the
-        // machine has no execution.
-        f.shape.query = LeafQuery::V1;
-        let program = program(&f);
-        let width = f.shape.run(runs[0].len()).current_block(0);
-        for t in [0usize, 63, 64, width - 1] {
-            let mut forged = f.proof.clone();
-            match &mut forged.polys[0].rounds[0].openings {
-                RoundOpenings::BaseJoint(p) => p.current[1].values[t] += FE::one(),
-                _ => panic!("{}: chain 0 is joint", f.name),
-            }
-            assert!(!host_accepts(&f, &forged), "{}: value {t}", f.name);
-            assert!(
-                execute(&program, &[arena(&f, &forged)], &socket(f.base)).is_err(),
-                "{}: value {t} of a joint leaf off must have no execution",
-                f.name
-            );
-        }
-        let mut forged = f.proof.clone();
-        match &mut forged.polys[0].rounds[0].openings {
-            RoundOpenings::BaseJoint(p) => p.current[2].proof.merkle_path[0][0] ^= 1,
-            _ => panic!("{}: chain 0 is joint", f.name),
-        }
-        assert!(!host_accepts(&f, &forged), "{}: a path node", f.name);
-        assert!(
-            execute(&program, &[arena(&f, &forged)], &socket(f.base)).is_err(),
-            "{}: a joint path node off must have no execution",
-            f.name
-        );
-    }
-}
-
-/// A joint leg does not execute a per-tree proof, nor the per-tree leg a
-/// joint one. This is a shape fact — the two arenas have other lengths (one
-/// root and one path a query against `P'`) — not the soundness mechanism,
-/// which is the format the statement binds, the host's variant rule and the
-/// leaf tag. (The joint leg executing an honest proof pins its leaf tag to the
-/// host committer's; the host's refusal of a leaf under another tag is
-/// `multilinear`'s.)
-#[test]
-fn a_joint_leg_and_a_per_tree_leg_refuse_each_others_proofs() {
-    for case in cases().into_iter().filter(|c| c.base == Base::P1) {
-        let each = build(&case, GroupFold::Indexed);
-        let one = build(&joint(case), GroupFold::Indexed);
-        let (each_program, one_program) = (program(&each), program(&one));
-        machine_runs(&each, &each_program, arena(&each, &each.proof)).unwrap();
-        machine_runs(&one, &one_program, arena(&one, &one.proof)).unwrap();
-        assert_ne!(
-            arena(&each, &each.proof).len(),
-            arena(&one, &one.proof).len(),
-            "{}: the arenas differ in length",
-            one.name
-        );
-        assert!(
-            execute(
-                &one_program,
-                &[arena(&each, &each.proof)],
-                &socket(one.base)
-            )
-            .is_err()
-        );
-        assert!(
-            execute(
-                &each_program,
-                &[arena(&one, &one.proof)],
-                &socket(each.base)
-            )
-            .is_err()
-        );
-    }
-}
-
-/// The joint leg under the coset order — the block's production order, whose
-/// round-0 walk reverses the index bits — at runs of two, three and four and a
-/// [4, 2] split, uncapped and at the C2 cap, under the per-query and the lean
-/// check: the host-accepted proof executes; a value off in slot 1, two swapped
-/// blocks and a path node off are refused by the host and have no execution,
-/// under either check.
-#[test]
-fn joint_leg_under_the_coset_order_at_every_width() {
-    for heights in [&[10usize; 2][..], &[10; 3], &[10; 4], &[10; 6]] {
-        for cap in [CapPolicy::Off, CapPolicy::Fixed(2)] {
-            let case = Case {
-                base: Base::P1,
-                first: Some(6),
-                log_folding: 4,
-                cap,
-                leaves: LeafOrder::Coset,
-                round0: Round0Trees::One,
-                ..b3("P1 coset joint", heights, 10, 6)
-            };
-            let label = format!("{} polys, {cap:?}", heights.len());
-            let mut f = build(&case, GroupFold::Indexed);
-            assert!(host_accepts(&f, &f.proof), "{label}: the control");
-            let mut forgeries = Vec::new();
-            let mut slot1 = f.proof.clone();
-            match &mut slot1.polys[0].rounds[0].openings {
-                RoundOpenings::BaseJoint(p) => p.current[1].values[64 + 5] += FE::one(),
-                _ => panic!("{label}: chain 0 is joint"),
-            }
-            forgeries.push(("a value in slot 1", slot1));
-            let mut swapped = f.proof.clone();
-            match &mut swapped.polys[0].rounds[0].openings {
-                RoundOpenings::BaseJoint(p) => {
-                    for opening in &mut p.current {
-                        let (a, b) = opening.values.split_at_mut(64);
-                        a.swap_with_slice(&mut b[..64]);
-                    }
-                }
-                _ => panic!("{label}: chain 0 is joint"),
-            }
-            forgeries.push(("blocks 0 and 1 swapped", swapped));
-            let mut node = f.proof.clone();
-            match &mut node.polys[0].rounds[0].openings {
-                RoundOpenings::BaseJoint(p) => p.current[2].proof.merkle_path[0][0] ^= 1,
-                _ => panic!("{label}: chain 0 is joint"),
-            }
-            forgeries.push(("a path node", node));
-            for query in [LeafQuery::V1, LeafQuery::Lean] {
-                f.shape.query = query;
-                let program = program(&f);
-                machine_runs(&f, &program, arena(&f, &f.proof)).unwrap_or_else(|e| {
-                    panic!("{label} {query:?}: refused an accepted proof: {e}")
-                });
-                for (what, forged) in &forgeries {
-                    assert!(!host_accepts(&f, forged), "{label}: {what}: host");
-                    assert!(
-                        execute(&program, &[arena(&f, forged)], &socket(f.base)).is_err(),
-                        "{label} {query:?}: {what} must have no execution"
-                    );
-                }
-            }
-        }
     }
 }

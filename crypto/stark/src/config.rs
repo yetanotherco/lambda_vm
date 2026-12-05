@@ -82,8 +82,7 @@ pub type FriLayerMerkleTree<F> = MerkleTree<FriLayerMerkleTreeBackend<F>>;
 /// device must compute for this backend, not a claim that it already can. A
 /// backend whose hash no [`CommitmentHash`] variant names has no true constant
 /// to supply, so writing the impl is a deliberate false statement rather than
-/// an omission nobody had to make. The algebraic impls live beside their
-/// backends in `prover::lfm::algebraic_commit`.
+/// an omission nobody had to make.
 pub trait DeviceTreeBackend: IsMerkleTreeBackend<Node = Commitment> {
     /// The hash the device kernels must compute for trees labelled `Self`.
     const COMMITMENT_HASH: CommitmentHash;
@@ -461,8 +460,7 @@ const _: fn() = || {
 ///
 /// A `const` block rather than a never-called closure, so the value comparison
 /// is evaluated at compile time and not merely type-checked. Discriminants are
-/// compared because `PartialEq` is not `const`. The algebraic configurations
-/// carry the same check beside their impls in `prover::lfm::algebraic_commit`.
+/// compared because `PartialEq` is not `const`.
 const _: () = {
     const fn assert_device_hash<B: DeviceTreeBackend>(expect: CommitmentHash) {
         assert!(

@@ -64,13 +64,10 @@ pub fn halves_to_arena(halves: Vec<FE>) -> Vec<LfmWord> {
     halves.into_iter().map(base_word).collect()
 }
 
-/// Arena words one commitment occupies, HOST side, under the wrap hash
-/// `hash`: one word for a one-cell digest (Poseidon1), two for a byte digest.
-/// The counterpart of `edsl::digest_words` of a builder under `hash`, the
-/// machine side's reader; both are functions of the digest width and neither
-/// restates it.
-pub fn words_per_root_for(hash: super::edsl::WrapHash) -> usize {
-    if hash.one_cell_digest() { 1 } else { 2 }
+/// Arena words one commitment occupies, HOST side: two, a byte digest's. The
+/// counterpart of `edsl::digest_words`, the machine side's reader.
+pub fn words_per_root_for(_hash: super::edsl::WrapHash) -> usize {
+    2
 }
 
 // ==================== one query's main-trace opening ====================
@@ -281,14 +278,9 @@ pub fn commitments_to_arena_for(roots: &[Commitment], hash: super::edsl::WrapHas
 }
 
 /// A 32-byte commitment as the arena words the machine reads it under the wrap
-/// hash `hash`. A byte digest is two words of `u32` halves, half `h` = bytes
-/// `4h..4h+4` little-endian. A one-cell digest (Poseidon1: four canonical
-/// big-endian felts) is one word, the backend's own conversion
-/// (`algebraic_commit::commitment_to_digest`).
-pub fn commitment_words_for(c: &Commitment, hash: super::edsl::WrapHash) -> Vec<LfmWord> {
-    if hash.one_cell_digest() {
-        return vec![super::algebraic_commit::commitment_to_digest(c)];
-    }
+/// hash `hash`: two words of `u32` halves, half `h` = bytes `4h..4h+4`
+/// little-endian.
+pub fn commitment_words_for(c: &Commitment, _hash: super::edsl::WrapHash) -> Vec<LfmWord> {
     let halves = pack_stream(c);
     debug_assert_eq!(halves.len(), ROOT_HALVES);
     vec![

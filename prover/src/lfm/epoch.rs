@@ -29,12 +29,8 @@ impl RootCells {
     ///
     /// Read from the emitter's own `WrapDigest` shape rather than restated, so
     /// the machine side and `proof_arena`'s writer cannot disagree about it.
-    pub fn words_per_root(b: &LfmBuilder) -> u32 {
-        if b.wrap_hash().one_cell_digest() {
-            1
-        } else {
-            DIGEST_WORDS as u32
-        }
+    pub fn words_per_root(_b: &LfmBuilder) -> u32 {
+        DIGEST_WORDS as u32
     }
 
     /// Read and unpack a root at `base`. Advance arena cursors by [`RootCells::words_per_root`] to
@@ -80,16 +76,7 @@ impl RootCells {
 
     /// Serialize a root for the byte-stream `program_id` fold. `recursion::program_id_from_digest`
     /// uses Keccak regardless of the proof hash, so keep the canonical byte encoding on both arms.
-    pub fn byte_halves(&self, b: &mut LfmBuilder) -> Vec<Felt> {
-        if b.wrap_hash().one_cell_digest() {
-            let mut out = Vec::with_capacity(4 * DIGEST_WORDS);
-            for lanes in &self.lanes {
-                for lane in lanes {
-                    out.extend_from_slice(&super::transcript_replay::felt_be_halves(b, *lane));
-                }
-            }
-            return out;
-        }
+    pub fn byte_halves(&self, _b: &mut LfmBuilder) -> Vec<Felt> {
         self.lanes_flat()
     }
 
@@ -107,17 +94,6 @@ impl RootCells {
     /// Intern roots that depend only on proof options, such as BITWISE and KECCAK_RC. A per-proof
     /// root in program text would change program identity with each proof.
     pub fn constant(b: &mut LfmBuilder, root: &[u8; 4 * 4 * DIGEST_WORDS]) -> Self {
-        // A Poseidon1 digest serialises the same way (`p1_commit`'s node
-        // encoding is `digest_to_commitment`), so one conversion serves both.
-        if b.wrap_hash().one_cell_digest() {
-            // ★ The same 32 bytes read as the FOUR CANONICAL FELTS an algebraic
-            // backend serialised them from — one interned cell, not eight
-            // interned halves. The conversion is the backend's own, not a
-            // second spelling of it.
-            let cell = super::algebraic_commit::commitment_to_digest(root);
-            let d = b.digest_const(cell);
-            return Self::from_cells(b, &[d.as_cell()]);
-        }
         let halves: Vec<Felt> = root
             .chunks(4)
             .map(|c| {
@@ -160,11 +136,8 @@ impl RootCells {
 /// every query index at zero cost.
 pub(super) fn emit_grinding_check(
     b: &mut LfmBuilder,
-    // `seed` carries its own width: one cell under Poseidon1, two words under
-    // a byte hash.
+    // The transcript state: two words.
     seed: super::edsl::WrapDigest,
-    // The nonce as a FELT rather than as its two big-endian halves: the halves
-    // are the byte hash's rendering of it, and the Poseidon1 arm needs the value.
     nonce: Felt,
     factor: u8,
 ) {
@@ -173,10 +146,7 @@ pub(super) fn emit_grinding_check(
         "a grinding factor is in 1..=64 (grinding.rs:22-25), got {factor}"
     );
 
-    let Some(byte_hash) = b.wrap_hash().byte_hash() else {
-        emit_p1_grinding_check(b, seed, nonce, factor);
-        return;
-    };
+    let byte_hash = b.wrap_hash().byte_hash();
 
     let nonce_halves = nonce_halves(b, nonce);
     let mut inner = ByteString::new();
@@ -223,58 +193,6 @@ pub(super) fn emit_grinding_check(
         };
         let v = Felt(bits[8 * (byte % 4) + bit].addr());
         b.assert_eq(v, zero);
-    }
-}
-
-/// The POSEIDON1 arm of [`emit_grinding_check`]: `p1_commit::P1GrindDigest`'s
-/// two width-8 permutations, emulated in their sparse form with the constant
-/// input lanes folded and only the lanes read computed
-/// ([`super::p1w16_emit::w8_permute_lanes`]: four for the inner digest, lane 0
-/// of the outer), then the top `factor` bits of lane 0's canonical value.
-///
-/// The inner preimage is `PREFIX ‖ state ‖ factor` (41 bytes) read as 8-byte
-/// big-endian felts: the prefix felt, the state's four lanes (a Poseidon1
-/// digest serialises as its canonical lanes, so the 32 bytes ARE them), and
-/// `factor` in the top byte of the sixth. The outer one is the inner digest's
-/// four lanes and the nonce. The digest's first eight bytes are lane 0's
-/// canonical value big-endian, so "below `2^(64 − g)`" is its top `g` bits zero.
-fn emit_p1_grinding_check(
-    b: &mut LfmBuilder,
-    seed: super::edsl::WrapDigest,
-    nonce: Felt,
-    factor: u8,
-) {
-    use super::p1w16_emit::{Lane, w8_permute_lanes};
-
-    assert_eq!(seed.len(), 1, "a Poseidon1 transcript state is ONE cell");
-    let [s0, s1, s2, s3] = b.unpack(seed[0]);
-    let prefix = FE::from(u64::from_be_bytes(GRINDING_PREFIX));
-    let fac = FE::from(u64::from(factor) << 56);
-    let (c, v) = (Lane::Const, Lane::Var);
-    let z = FE::zero();
-    let inner = w8_permute_lanes(
-        b,
-        [c(prefix), v(s0), v(s1), v(s2), v(s3), c(fac), c(z), c(z)],
-        4,
-    );
-    let outer = w8_permute_lanes(
-        b,
-        [
-            v(inner[0]),
-            v(inner[1]),
-            v(inner[2]),
-            v(inner[3]),
-            v(nonce),
-            c(z),
-            c(z),
-            c(z),
-        ],
-        1,
-    );
-    let zero = b.felt_const(FE::zero());
-    let bits = b.bit_dec(outer[0], 64);
-    for bit in &bits[64 - factor as usize..] {
-        b.assert_eq(Felt(bit.addr()), zero);
     }
 }
 

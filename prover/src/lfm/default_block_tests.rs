@@ -2048,9 +2048,8 @@ const MUTANTS: &[Mutant] = &[
         env: &[],
         change: |c| c.format.leaf_query = super::whir_chain::LeafQuery::V1,
         expect: Expect::Inert(
-            "the lean check differs from v1 on 4-ary trees and outside the round form only \
-             (`ChainShape::tail_round`, `round0_packed`, `paths_rotated`): the default base's \
-             trees are binary and its chains take the round form",
+            "the lean check differs from v1 outside the round form only \
+             (`ChainShape::tail_round`): the default base's chains take the round form",
         ),
     },
     // The share's division form with its inverse off leaves the share free: a

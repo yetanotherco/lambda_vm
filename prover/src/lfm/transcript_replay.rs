@@ -6,11 +6,10 @@
 //! [`TranscriptReplay::sample`]. Each candidate stays in two halves until [`assert_canonical`]
 //! enforces the Goldilocks bound.
 //!
-//! Byte packing happens per segment, so adjacent constants share a cursor. Poseidon1 appends
-//! preserve host call boundaries because each call prefixes its own length.
+//! Byte packing happens per segment, so adjacent constants share a cursor.
 //!
 //! The program fixes candidate consumption. If all candidates for a coordinate miss, the host
-//! redraws and the machine has no witness. Poseidon1 squeezes produce canonical felts directly.
+//! redraws and the machine has no witness.
 
 use crate::tables::types::FE;
 
@@ -31,8 +30,7 @@ const CANDIDATES_PER_SQUEEZE: usize = SQUEEZE_LEN / CANDIDATE_BYTES;
 /// `2^32 − 1` — the only `hi` half that can put a candidate at or above `p`.
 const HI_MAX: u64 = 0xFFFF_FFFF;
 
-/// Preserve each host `append_bytes` call. The byte arm concatenates them, while the Poseidon1 arm
-/// prefixes each call with its own length. Merging calls changes the Poseidon1 transcript.
+/// One host `append_bytes` call; the byte stream concatenates them.
 #[derive(Clone)]
 enum Append {
     /// Compile-time bytes, any length, any alignment.
@@ -99,8 +97,7 @@ struct SqueezeBuf {
 #[derive(Clone)]
 pub struct TranscriptReplay {
     /// The pending appends — the hasher's unfinalized input. Turned into halves
-    /// (byte arm) or driven into the sponge (Poseidon1 arm) at the squeeze,
-    /// never at the append.
+    /// at the squeeze, never at the append.
     segment: Vec<Append>,
     /// The segment's length in BYTES: what drives keccak's length-dependent
     /// padding, and what decides where every half boundary falls.
@@ -109,11 +106,6 @@ pub struct TranscriptReplay {
     /// Bytes already handed out of the buffer; `SQUEEZE_LEN` means "empty, the
     /// next candidate forces a squeeze".
     out_pos: usize,
-    /// ★ The POSEIDON1 arm's sponge (ZisK's transcript, `p1w16_emit`),
-    /// initialized on the first builder-taking call, because the builder
-    /// selects the hash. Every append drains into it in host order at the next
-    /// builder-taking call.
-    p1: Option<super::p1w16_emit::P1SpongeVar>,
 }
 
 impl TranscriptReplay {
@@ -127,7 +119,6 @@ impl TranscriptReplay {
             segment_len: 0,
             buf: None,
             out_pos: SQUEEZE_LEN,
-            p1: None,
         };
         t.append_const_bytes(seed);
         t
@@ -155,23 +146,8 @@ impl TranscriptReplay {
         self.append_halves(&lanes);
     }
 
-    /// Absorb one 32-byte commitment using the configured digest width. For a Poseidon1 root, the
-    /// host's canonical big-endian serialization recovers the original four felts. A noncanonical
-    /// byte group would reduce, so use this shortcut only for the hash backend's digest cells.
+    /// Absorb one 32-byte commitment: its words' `u32` halves.
     pub fn append_root_cells(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        if Self::is_p1(b) {
-            // `P1Transcript::append_bytes(root)`: the length 32, then the root's
-            // 8-byte big-endian groups — its four digest lanes, by the node
-            // encoding's cancellation (`digest_to_commitment`).
-            assert_eq!(cells.len(), 1, "a Poseidon1 root is ONE cell");
-            let mut sponge = self.drive_p1(b);
-            sponge.put_const(b, FE::from(32u64));
-            for lane in b.unpack(cells[0]) {
-                sponge.put_felt(b, lane);
-            }
-            self.p1 = Some(sponge);
-            return;
-        }
         let mut halves = Vec::with_capacity(4 * cells.len());
         for c in cells {
             halves.extend_from_slice(&b.unpack(*c));
@@ -180,13 +156,8 @@ impl TranscriptReplay {
     }
 
     /// [`Self::append_root_cells`] where the cursor is not 4-byte aligned — the
-    /// statement leg's position. Identical on the Poseidon1 arm, which has no
-    /// cursor at all.
+    /// statement leg's position.
     pub fn append_root_cells_misaligned(&mut self, b: &mut LfmBuilder, cells: &[Cell]) {
-        if Self::is_p1(b) {
-            self.append_root_cells(b, cells);
-            return;
-        }
         let mut halves = Vec::with_capacity(4 * cells.len());
         for c in cells {
             halves.extend_from_slice(&b.unpack(*c));
@@ -194,8 +165,7 @@ impl TranscriptReplay {
         self.append_halves_misaligned(&halves);
     }
 
-    /// Keep the digest in a single append. Splitting the words adds another length prefix on the
-    /// Poseidon1 arm.
+    /// Absorb a two-word digest as one append.
     pub fn append_digest(&mut self, b: &mut LfmBuilder, words: &[Cell; DIGEST_WORDS]) {
         let mut halves = Vec::with_capacity(4 * DIGEST_WORDS);
         for w in words {
@@ -204,34 +174,15 @@ impl TranscriptReplay {
         self.append_halves(&halves);
     }
 
-    /// Match the host's canonical eight-byte big-endian encoding. The byte path uses
-    /// [`felt_be_halves`]. The Poseidon1 path puts the length, then the felt itself.
+    /// Match the host's canonical eight-byte big-endian encoding ([`felt_be_halves`]).
     pub fn append_felt(&mut self, b: &mut LfmBuilder, v: Felt) {
-        if Self::is_p1(b) {
-            // `append_bytes(&canonical(v).to_be_bytes())`: the length 8, then the
-            // one 8-byte big-endian group, which is `v`.
-            let mut sponge = self.drive_p1(b);
-            sponge.put_const(b, FE::from(8u64));
-            sponge.put_felt(b, v);
-            self.p1 = Some(sponge);
-            return;
-        }
         let halves = felt_be_halves(b, v);
         self.append_halves(&halves);
     }
 
     /// Absorb the three coordinates in order 0, 1, 2 as one host call. Each streams eight
-    /// big-endian bytes; under Poseidon1 they are three felts with no length.
+    /// big-endian bytes.
     pub fn append_ext(&mut self, b: &mut LfmBuilder, coords: [Felt; 3]) {
-        if Self::is_p1(b) {
-            // `append_field_element`: the three coefficients, no length.
-            let mut sponge = self.drive_p1(b);
-            for c in coords {
-                sponge.put_felt(b, c);
-            }
-            self.p1 = Some(sponge);
-            return;
-        }
         for c in coords {
             self.append_felt(b, c);
         }
@@ -239,7 +190,7 @@ impl TranscriptReplay {
 
     /// Queue constant bytes at any cursor. On the byte arm pack the whole segment at squeeze time,
     /// so a constant tail can share a half with the next append. Use the misaligned append for
-    /// runtime halves that straddle this boundary. Keep call boundaries for the Poseidon1 arm.
+    /// runtime halves that straddle this boundary.
     pub fn append_const_bytes(&mut self, bytes: &[u8]) {
         self.segment.push(Append::Const(bytes.to_vec()));
         self.segment_len += bytes.len();
@@ -257,44 +208,6 @@ impl TranscriptReplay {
              byte-level splice that only the statement-absorb leg will build",
             self.segment_len
         );
-    }
-
-    /// Whether this builder replays ZisK's Poseidon1 transcript.
-    fn is_p1(b: &LfmBuilder) -> bool {
-        b.wrap_hash() == WrapHash::Poseidon1
-    }
-
-    /// The Poseidon1 arm's drain: every pending append into
-    /// the sponge, in order, under `P1Transcript::append_bytes`' encoding —
-    /// the length, then the bytes as 8-byte big-endian felts, the last
-    /// zero-padded.
-    fn drive_p1(&mut self, b: &mut LfmBuilder) -> super::p1w16_emit::P1SpongeVar {
-        let mut sponge = self
-            .p1
-            .take()
-            .unwrap_or_else(|| super::p1w16_emit::P1SpongeVar::new(b));
-        for append in core::mem::take(&mut self.segment) {
-            match append {
-                Append::Const(bytes) => {
-                    for v in super::p1_commit::P1Transcript::append_bytes_felts(&bytes) {
-                        sponge.put_const(b, v);
-                    }
-                }
-                Append::Bytes { halves, byte_len } => {
-                    sponge.put_const(b, FE::from(byte_len as u64));
-                    // The 32-byte cells of the big-endian grouping, cut back to
-                    // the host's felt count (the rule's 8-byte groups).
-                    let felts = byte_len.div_ceil(8);
-                    let cells = cells_from_halves_be(b, &halves, byte_len);
-                    let lanes: Vec<Felt> = cells.iter().flat_map(|c| b.unpack(*c)).collect();
-                    for lane in lanes.into_iter().take(felts) {
-                        sponge.put_felt(b, lane);
-                    }
-                }
-            }
-        }
-        self.segment_len = 0;
-        sponge
     }
 
     /// Append runtime halves at an unaligned cursor. [`TranscriptReplay::pack_segment`] knows the
@@ -339,14 +252,7 @@ impl TranscriptReplay {
     /// The byte squeeze resets the segment to the reversed digest and returns those same bytes. It
     /// also invalidates the output buffer.
     pub fn sample(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        let Some(h) = b.wrap_hash().byte_hash() else {
-            // Poseidon1 has no raw sample: ZisK's sponge squeezes felts
-            // (`sample_felt`, `sample_ext`). This arm emits one twelve-felt
-            // `Hash` row, so a Poseidon1 program that reaches it mixes hash
-            // widths and the validator refuses it (`MixedHashWidths`).
-            let zero = b.digest_const([FE::zero(); 4]);
-            return edsl::WrapDigest::from_cell(b.compress(zero, zero).as_cell());
-        };
+        let h = b.wrap_hash().byte_hash();
         let (_plain, rev) = self.squeeze(b, h);
         self.buf = None;
         self.out_pos = SQUEEZE_LEN;
@@ -434,12 +340,7 @@ impl TranscriptReplay {
     /// canonical one. If every candidate misses, the host redraws and the program has no witness.
     /// Fixed consumption keeps refills synchronized. Power-of-two draws use one raw candidate.
     pub fn sample_felt(&mut self, b: &mut LfmBuilder) -> Felt {
-        let Some(h) = b.wrap_hash().byte_hash() else {
-            let mut sponge = self.drive_p1(b);
-            let f = sponge.squeeze(b);
-            self.p1 = Some(sponge);
-            return f;
-        };
+        let h = b.wrap_hash().byte_hash();
         let n = candidates_per_coordinate(b.wrap_hash());
         let candidates: Vec<Candidate> = (0..n).map(|_| self.next_candidate(b, h)).collect();
         felt_of_candidates(b, &candidates)
@@ -447,13 +348,6 @@ impl TranscriptReplay {
 
     /// Draw a cubic extension in the host's coordinate order 0, 1, 2.
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        if Self::is_p1(b) {
-            // `sample_field_element`: three consecutive squeezed felts.
-            let mut sponge = self.drive_p1(b);
-            let c: [Felt; 3] = core::array::from_fn(|_| sponge.squeeze(b));
-            self.p1 = Some(sponge);
-            return b.pack_ext(c[0], c[1], c[2]);
-        }
         let a0 = self.sample_felt(b);
         let a1 = self.sample_felt(b);
         let a2 = self.sample_felt(b);
@@ -472,14 +366,7 @@ impl TranscriptReplay {
             "sample_u64_pow2: nbits must be at most 32, got {nbits} — above 32 the \
              answer would span both halves of the candidate"
         );
-        let Some(h) = b.wrap_hash().byte_hash() else {
-            // `P1Transcript::sample_u64`: one squeezed felt, canonical, masked —
-            // the low `nbits` of its canonical decomposition.
-            let mut sponge = self.drive_p1(b);
-            let f = sponge.squeeze(b);
-            self.p1 = Some(sponge);
-            return b.bit_dec(f, nbits);
-        };
+        let h = b.wrap_hash().byte_hash();
         let c = self.next_candidate(b, h);
         b.bit_dec(c.lo, nbits)
     }
@@ -487,13 +374,7 @@ impl TranscriptReplay {
     /// Read the digest without advancing the segment or output cursor. Grinding reads this state
     /// before absorbing the nonce.
     pub fn state(&mut self, b: &mut LfmBuilder) -> edsl::WrapDigest {
-        let Some(h) = b.wrap_hash().byte_hash() else {
-            // `P1Transcript::state`: lanes 0..4 after flushing a COPY.
-            let sponge = self.drive_p1(b);
-            let cell = sponge.digest(b);
-            self.p1 = Some(sponge);
-            return edsl::WrapDigest::from_cell(cell);
-        };
+        let h = b.wrap_hash().byte_hash();
         let packed = self.pack_segment(b);
         edsl::wrap_hash_bytes(b, h, &packed, self.segment_len)
     }
@@ -720,61 +601,6 @@ pub fn felt_be_halves(b: &mut LfmBuilder, v: Felt) -> [Felt; 2] {
     b.bit_dec_be_halves(v)
 }
 
-/// Recover the Poseidon1 payload by grouping big-endian bytes. Canonical roots bypass this work
-/// because serializing their four felts and decoding those bytes recovers the same cell. Arbitrary
-/// byte fields still need grouping, and a noncanonical group reduces mod `p`.
-fn cells_from_halves_be(b: &mut LfmBuilder, halves: &[Felt], byte_len: usize) -> Vec<Cell> {
-    assert_eq!(
-        halves.len(),
-        byte_len.div_ceil(BYTES_PER_HALF),
-        "byte_len must match the supplied halves"
-    );
-
-    let byte_radix = b.felt_const(FE::from(1u64 << 8));
-    let mut bytes: Vec<Felt> = Vec::with_capacity(byte_len);
-    for (h, half) in halves.iter().enumerate() {
-        let live = (byte_len - h * BYTES_PER_HALF).min(BYTES_PER_HALF);
-        let bits = b.bit_dec(*half, 8 * live);
-        let half_bytes: Vec<Felt> = (0..live)
-            .map(|t| edsl::bits_to_felt(b, &bits[8 * t..8 * t + 8]))
-            .collect();
-        // The half IS its live bytes: `bit_dec` exposes only the low `8·live`
-        // bits and leaves the rest free, so without this a half at or above
-        // `2^(8·live)` (a hinted one: `hint_public_words`) would absorb the
-        // bytes of its low bits while the caller uses its whole value.
-        let mut recomposed = half_bytes[live - 1];
-        for byte in half_bytes[..live - 1].iter().rev() {
-            recomposed = b.mul_add(recomposed, byte_radix, *byte);
-        }
-        b.assert_eq(*half, recomposed);
-        bytes.extend(half_bytes);
-    }
-
-    let mut felts: Vec<Felt> = Vec::with_capacity(bytes.len().div_ceil(8));
-    for group in bytes.chunks(8) {
-        let mut acc = group[0];
-        for byte in &group[1..] {
-            acc = b.mul_add(acc, byte_radix, *byte);
-        }
-        if group.len() < 8 {
-            let shift = b.felt_const(FE::from(1u64 << (8 * (8 - group.len()))));
-            acc = b.mul(acc, shift);
-        }
-        felts.push(acc);
-    }
-
-    // A cell is four felts and a short final cell is zero-filled, again matching
-    // `bytes_to_cell`'s buffer rather than restating a convention.
-    let zero = b.felt_const(FE::zero());
-    while !felts.len().is_multiple_of(4) {
-        felts.push(zero);
-    }
-    felts
-        .chunks(4)
-        .map(|c| b.pack_word([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// A 64-bit candidate is out of range with probability `(2^64 − p)/2^64`. Power-of-two index draws
 /// accept any candidate.
 pub fn reject_probability_per_candidate() -> f64 {
@@ -889,10 +715,6 @@ fn candidates_per_coordinate(hash: WrapHash) -> usize {
         // (`Blake3StdTranscriptHash`, the WHIR base proof's transcript) share
         // one schedule: the const below refuses a build where they part.
         WrapHash::Blake3 => Blake3TranscriptHash::CANDIDATES_PER_COORDINATE,
-        // ZisK's transcript squeezes canonical felts too: one per coordinate.
-        WrapHash::Poseidon1 => {
-            <super::p1_commit::P1TranscriptHash as TranscriptHash>::CANDIDATES_PER_COORDINATE
-        }
     };
     schedule.map_or(1, core::num::NonZeroUsize::get)
 }
