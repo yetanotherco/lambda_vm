@@ -1,6 +1,8 @@
 use crate::fiat_shamir::is_transcript::{IsStarkTranscript, IsTranscript};
+use crate::fiat_shamir::transcript_hash::{
+    Blake3TranscriptHash, KeccakTranscriptHash, TranscriptHash,
+};
 
-use crate::hash::platform_keccak::PlatformKeccak256 as Keccak256;
 use core::marker::PhantomData;
 use digest::Digest;
 use math::{
@@ -16,20 +18,15 @@ use math::{
 /// per squeeze).
 const SQUEEZE_LEN: usize = 32;
 
-/// Keccak-sponge Fiat-Shamir transcript with a Plonky3-style duplex output
-/// buffer.
-///
-/// Challenges are derived by squeezing the sponge and rejection-sampling field
-/// coordinates directly from those bytes — there is **no CSPRNG**. Earlier this
-/// type seeded a `ChaCha20Rng` from every squeeze and pulled the field element
-/// from the keystream; on the recursion guest that ChaCha block was pure
-/// software (Keccak is a precompile, ChaCha is not), so it dominated the
-/// challenge-sampling cost while producing bytes the sponge already gives for
-/// free. The output buffer amortizes one squeeze across up to `SQUEEZE_LEN / 8`
-/// 64-bit candidates, so a cubic-extension element (3 coordinates) usually costs
-/// a single squeeze.
-pub struct DefaultTranscript<F: HasDefaultTranscript> {
-    hasher: Keccak256,
+/// Bytes in a field element, for the window alignment the counter reports.
+#[cfg(feature = "hash-metrics")]
+const FELT_BYTES: usize = 8;
+
+/// Fiat–Shamir transcript over the hash named by `T`, defaulting to
+/// [`KeccakTranscriptHash`]. Buffer squeeze output so one digest supplies
+/// several 64-bit rejection-sampling candidates.
+pub struct DefaultTranscript<F: HasDefaultTranscript, T: TranscriptHash = KeccakTranscriptHash> {
+    hasher: T::Digest,
     /// Duplex output buffer: bytes squeezed from the sponge, consumed 8 at a
     /// time by field/`u64` sampling. Positions `[out_pos, SQUEEZE_LEN)` are the
     /// bytes not yet handed out; `out_pos == SQUEEZE_LEN` means "empty, squeeze
@@ -37,52 +34,96 @@ pub struct DefaultTranscript<F: HasDefaultTranscript> {
     /// squeeze can never reflect input appended after it was produced.
     out_buf: [u8; SQUEEZE_LEN],
     out_pos: usize,
-    phantom: PhantomData<F>,
+    /// Byte offset in the squeeze window. The in-guest verifier reads eight-byte
+    /// felts, so an unaligned absorb can straddle two. Count such absorbs after
+    /// the statement, where its padding promises alignment.
+    ///
+    /// A squeeze resets the window and reabsorbs `SQUEEZE_LEN` bytes. `state()`
+    /// finalizes a clone and leaves the offset alone. Keep the offset behind the
+    /// metrics feature so normal absorbs do no counting work.
+    #[cfg(feature = "hash-metrics")]
+    window: usize,
+    /// Whether `mark_statement_end` has enabled alignment counting.
+    /// Statement fields may be unaligned. Counting only later absorbs measures
+    /// whether the challenge schedule stays aligned after the statement.
+    /// Transcripts that never mark have no post-statement counts.
+    #[cfg(feature = "hash-metrics")]
+    counting: bool,
+    phantom: PhantomData<(F, T)>,
 }
 
-impl<F: HasDefaultTranscript> Clone for DefaultTranscript<F> {
+impl<F: HasDefaultTranscript, T: TranscriptHash> Clone for DefaultTranscript<F, T> {
     fn clone(&self) -> Self {
         Self {
             hasher: self.hasher.clone(),
             out_buf: self.out_buf,
             out_pos: self.out_pos,
+            // The window travels with the clone: a fork replays the same stream
+            // from the same offset, so its absorbs are aligned exactly when the
+            // original's are.
+            #[cfg(feature = "hash-metrics")]
+            window: self.window,
+            // …and so does the mark. A replay of a stream that is past its
+            // statement is past it too — the `owed` fork is exactly that.
+            #[cfg(feature = "hash-metrics")]
+            counting: self.counting,
             phantom: PhantomData,
         }
     }
 }
 
-impl<F> DefaultTranscript<F>
+impl<F, T> DefaultTranscript<F, T>
 where
     F: HasDefaultTranscript,
+    T: TranscriptHash,
     FieldElement<F>: AsBytes,
 {
     pub fn new(data: &[u8]) -> Self {
         let mut res = Self {
-            hasher: Keccak256::new(),
+            hasher: T::Digest::new(),
             out_buf: [0u8; SQUEEZE_LEN],
             // Empty: the first sample forces a squeeze.
             out_pos: SQUEEZE_LEN,
+            #[cfg(feature = "hash-metrics")]
+            window: 0,
+            #[cfg(feature = "hash-metrics")]
+            counting: false,
             phantom: PhantomData,
         };
+        // The seed goes through `append_bytes`, so a non-empty one advances the
+        // window like any other absorb — which is why the WHIR byte gate's own
+        // first window, 13 seed bytes then a root, is NOT aligned.
         res.append_bytes(data);
         res
     }
 
-    /// Raw squeeze: finalize the current sponge state, advance the hash chain by
-    /// absorbing the (reversed) output, and return it. Also invalidates the
-    /// duplex output buffer, so interleaving raw `sample()` calls with buffered
-    /// field/`u64` sampling can never reuse stale squeeze bytes.
+    /// Finalize and advance the hash chain by reabsorbing the returned bytes in
+    /// the same order, selected by [`TranscriptHash::REVERSES_SQUEEZE`].
+    /// Invalidate the buffer so a later buffered draw cannot reuse bytes from
+    /// before this squeeze.
     pub fn sample(&mut self) -> [u8; 32] {
+        // ★ Hash-agnostic, and deliberately here rather than inside a digest:
+        // a counter that lives in keccak reads ZERO for an algebraic
+        // transcript, which is indistinguishable from "no transcript ran".
+        crate::hash_metrics::count_transcript_squeeze::<T::Digest>();
         let mut result_hash: [u8; 32] = self.hasher.finalize_reset().into();
-        result_hash.reverse();
+        if T::REVERSES_SQUEEZE {
+            result_hash.reverse();
+        }
         self.hasher.update(result_hash);
         self.out_pos = SQUEEZE_LEN;
+        // A new window, holding the 32 bytes just re-absorbed.
+        #[cfg(feature = "hash-metrics")]
+        {
+            self.window = SQUEEZE_LEN;
+        }
         result_hash
     }
 
-    /// Next 64-bit candidate from the duplex output buffer, refilling with one
-    /// squeeze when fewer than 8 bytes remain. Big-endian, matching the byte
-    /// order `sample_u64` used when it read directly from `sample()`.
+    /// Read one big-endian 64-bit candidate, refilling when the buffer is empty.
+    /// A 32-byte squeeze is divisible into whole eight-byte reads. For a hash
+    /// emitting canonical felts in sampler order this makes one candidate enough.
+    /// Absorbing invalidates the entire buffer, preserving group boundaries.
     fn next_sample_u64(&mut self) -> u64 {
         if self.out_pos + 8 > SQUEEZE_LEN {
             self.out_buf = self.sample();
@@ -93,11 +134,50 @@ where
         self.out_pos += 8;
         u64::from_be_bytes(bytes)
     }
+
+    /// Draw `n` candidates and use the first accepted by `F`. Consume all `n`
+    /// even after a hit so replay can use a fixed batch size. If every candidate
+    /// misses, return the last and let `F` retry the batch. Rejection preserves
+    /// uniformity without reducing out-of-range values.
+    fn next_candidate_fixed(&mut self, n: usize) -> u64 {
+        candidate_under_fixed_schedule::<F>(n, || self.next_sample_u64())
+    }
 }
 
-impl<F> Default for DefaultTranscript<F>
+/// Sample a batch using the supplied candidate source. A counting test can
+/// check consumption independently of the selected value.
+pub(crate) fn candidate_under_fixed_schedule<F: HasDefaultTranscript>(
+    n: usize,
+    mut next: impl FnMut() -> u64,
+) -> u64 {
+    let mut chosen: Option<u64> = None;
+    let mut last = 0u64;
+    for _ in 0..n {
+        let candidate = next();
+        last = candidate;
+        if chosen.is_none() && F::candidate_in_range(candidate) {
+            chosen = Some(candidate);
+        }
+    }
+    chosen.unwrap_or(last)
+}
+
+/// The BLAKE3 Fiat-Shamir transcript: `Blake3Chain` in the sponge, and rider
+/// 1's constant-consumption sampling.
+pub type Blake3Transcript<F> = DefaultTranscript<F, Blake3TranscriptHash>;
+
+impl<F, T> crate::fiat_shamir::transcript_hash::HasTranscriptHash for DefaultTranscript<F, T>
 where
     F: HasDefaultTranscript,
+    T: TranscriptHash,
+{
+    type Hash = T;
+}
+
+impl<F, T> Default for DefaultTranscript<F, T>
+where
+    F: HasDefaultTranscript,
+    T: TranscriptHash,
     FieldElement<F>: AsBytes,
 {
     fn default() -> Self {
@@ -105,9 +185,10 @@ where
     }
 }
 
-impl<F> IsTranscript<F> for DefaultTranscript<F>
+impl<F, T> IsTranscript<F> for DefaultTranscript<F, T>
 where
     F: HasDefaultTranscript,
+    T: TranscriptHash,
     FieldElement<F>: AsBytes,
 {
     fn append_bytes(&mut self, new_bytes: &[u8]) {
@@ -115,24 +196,68 @@ where
         // subsequent challenge must depend on this input, so drop the bytes
         // squeezed before it.
         self.out_pos = SQUEEZE_LEN;
+        crate::hash_metrics::count_transcript_absorb::<T::Digest>();
+        #[cfg(feature = "hash-metrics")]
+        {
+            if self.counting && !self.window.is_multiple_of(FELT_BYTES) {
+                crate::hash_metrics::count_transcript_misaligned_absorb();
+            }
+            self.window += new_bytes.len();
+        }
         self.hasher.update(new_bytes);
     }
 
     fn append_field_element(&mut self, element: &FieldElement<F>) {
-        // Absorb, same invalidation as `append_bytes` (the field element's bytes
-        // are streamed straight into the sponge with no intermediate `Vec`).
+        // Stream bytes into the sponge with the same invalidation as `append_bytes`.
+        // Count each sponge update: a serializer may write one element in several pieces.
         self.out_pos = SQUEEZE_LEN;
-        element.stream_bytes(&mut |b| self.hasher.update(b));
+        // ⚠ Per `update`, the unit the absorb counter already uses and the one
+        // `WindowRecorder` mirrors: an element streamed in pieces is several
+        // absorbs in both instruments or in neither.
+        #[cfg(feature = "hash-metrics")]
+        let window = &mut self.window;
+        #[cfg(feature = "hash-metrics")]
+        let counting = self.counting;
+        let hasher = &mut self.hasher;
+        element.stream_bytes(&mut |b| {
+            crate::hash_metrics::count_transcript_absorb::<T::Digest>();
+            #[cfg(feature = "hash-metrics")]
+            {
+                if counting && !window.is_multiple_of(FELT_BYTES) {
+                    crate::hash_metrics::count_transcript_misaligned_absorb();
+                }
+                *window += b.len();
+            }
+            hasher.update(b);
+        });
+    }
+
+    fn mark_statement_end(&mut self) {
+        // The window is DELIBERATELY untouched: see the trait's documentation.
+        // If the statement ended off a boundary the next absorb is counted, and
+        // that is the whole point of the mark existing at all.
+        #[cfg(feature = "hash-metrics")]
+        {
+            self.counting = true;
+        }
     }
 
     fn state(&self) -> [u8; 32] {
+        // Count clone finalization separately from squeezing. It neither resets nor
+        // advances the chain, so a counter on `sample` would miss it.
+        crate::hash_metrics::count_transcript_state::<T::Digest>();
         self.hasher.clone().finalize().into()
     }
 
     fn sample_field_element(&mut self) -> FieldElement<F> {
-        F::sample_field_element_from(|| self.next_sample_u64())
+        match T::CANDIDATES_PER_COORDINATE {
+            None => F::sample_field_element_from(|| self.next_sample_u64()),
+            Some(n) => F::sample_field_element_from(|| self.next_candidate_fixed(n.get())),
+        }
     }
 
+    /// FRI queries use a power-of-two bound, making this rejection threshold zero.
+    /// Other bounds can retry.
     fn sample_u64(&mut self, upper_bound: u64) -> u64 {
         assert!(upper_bound > 0, "upper_bound must be greater than 0");
         let threshold = upper_bound.wrapping_neg() % upper_bound;
@@ -145,9 +270,10 @@ where
     }
 }
 
-impl<F, S> IsStarkTranscript<F, S> for DefaultTranscript<F>
+impl<F, T, S> IsStarkTranscript<F, S> for DefaultTranscript<F, T>
 where
     F: HasDefaultTranscript,
+    T: TranscriptHash,
     FieldElement<F>: AsBytes,
     S: IsField + IsSubFieldOf<F>,
 {

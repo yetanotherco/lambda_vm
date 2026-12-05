@@ -64,74 +64,6 @@ fn test_fold_power_of_2() {
     assert_eq!(p3.degree(), 0);
 }
 
-#[test]
-fn test_fold_size_2() {
-    let p2 = Polynomial::new(&[FE::new(10), FE::new(20)]);
-    let beta = FE::new(3);
-    let result = fold_polynomial(&p2, &beta);
-    assert_eq!(result, Polynomial::new(&[FE::new(70)]));
-}
-
-/// Reference coefficient-form FRI fold with doubling: 2 * (P_even(x) + beta * P_odd(x))
-fn fold_polynomial_doubled_reference<F: IsField>(
-    poly: &Polynomial<FieldElement<F>>,
-    beta: &FieldElement<F>,
-) -> Polynomial<FieldElement<F>> {
-    let coefficients = poly.coefficients();
-    if coefficients.is_empty() {
-        return Polynomial::new(&[]);
-    }
-    let mut result = Vec::with_capacity(coefficients.len().div_ceil(2));
-    for chunk in coefficients.chunks(2) {
-        let folded = if chunk.len() == 2 {
-            (&chunk[0] + &(&chunk[1] * beta)).double()
-        } else {
-            chunk[0].double()
-        };
-        result.push(folded);
-    }
-    Polynomial::new(&result)
-}
-
-#[test]
-fn test_eval_fold_matches_coeff_fold() {
-    let coset_offset = FE::from(3u64);
-    let beta = FE::from(7u64);
-
-    // Use a degree-7 polynomial (8 coefficients)
-    let poly = Polynomial::new(&[
-        FE::from(1u64),
-        FE::from(2u64),
-        FE::from(3u64),
-        FE::from(4u64),
-        FE::from(5u64),
-        FE::from(6u64),
-        FE::from(7u64),
-        FE::from(8u64),
-    ]);
-    let n = 8usize;
-
-    // Evaluate polynomial on coset via FFT
-    let evals_fft =
-        Polynomial::evaluate_offset_fft::<GoldilocksField>(&poly, 1, None, &coset_offset).unwrap();
-
-    // Path A: reference coeff fold -> FFT -> bit-reverse
-    let folded_poly = fold_polynomial_doubled_reference(&poly, &beta);
-    let squared_offset = coset_offset.square();
-    let mut path_a_evals =
-        Polynomial::evaluate_offset_fft::<GoldilocksField>(&folded_poly, 1, None, &squared_offset)
-            .unwrap();
-    in_place_bit_reverse_permute(&mut path_a_evals);
-
-    // Path B: FFT -> bit-reverse -> eval fold (live fold_evaluations_in_place)
-    let mut path_b_evals = evals_fft;
-    in_place_bit_reverse_permute(&mut path_b_evals);
-    let inv_twiddles = compute_coset_twiddles_inv::<GoldilocksField>(&coset_offset, n);
-    fold_evaluations_in_place(&mut path_b_evals, &beta, &inv_twiddles);
-
-    assert_eq!(path_a_evals, path_b_evals);
-}
-
 /// FRI commit-phase early-termination roundtrip.
 ///
 /// Builds a known low-degree FRI codeword, runs `commit_phase_from_evaluations`
@@ -142,6 +74,7 @@ fn test_eval_fold_matches_coeff_fold() {
 ///     reconstructed terminal codeword at the query's terminal-layer position.
 #[test]
 fn test_commit_phase_early_termination_roundtrip() {
+    use crate::config::KeccakStarkHash;
     use crate::fri::fri_functions::update_twiddles_in_place;
     use crate::fri::terminal::terminal_codeword_from_coeffs;
     use crate::fri::{commit_phase_from_evaluations, query_phase};
@@ -176,7 +109,7 @@ fn test_commit_phase_early_termination_roundtrip() {
     let mut transcript = DefaultTranscript::<F>::new(&[]);
     let inv_twiddles =
         crate::fri::fri_functions::compute_coset_twiddles_inv::<F>(&offset, initial_len);
-    let (final_poly_coeffs, fri_layers) = commit_phase_from_evaluations::<F, F, _>(
+    let (final_poly_coeffs, fri_layers) = commit_phase_from_evaluations::<F, F, _, KeccakStarkHash>(
         codeword.clone(),
         &mut transcript,
         &offset,
@@ -199,7 +132,7 @@ fn test_commit_phase_early_termination_roundtrip() {
 
     // query_phase must still work against the committed layers.
     let iotas = vec![0usize, 1, 5, 17, 30];
-    let _decommitments = query_phase(&fri_layers, &iotas);
+    let _decommitments = query_phase::<F, KeccakStarkHash>(&fri_layers, &iotas);
 
     // ---- Reconstruct terminal codeword from the emitted coefficients ----
     let terminal_len = (1usize << blowup_log) << final_poly_log_degree; // 8

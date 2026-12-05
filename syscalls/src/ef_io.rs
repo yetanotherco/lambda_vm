@@ -41,14 +41,8 @@ pub unsafe extern "C" fn read_input(buf_ptr: *mut *const u8, buf_size: *mut usiz
     }
 }
 
-/// EF IO: append `size` bytes from `output` to the public output.
-///
-/// Multiple calls concatenate. Per the spec this function cannot fail; in
-/// practice the executor enforces a total-output cap (see
-/// `MAX_PUBLIC_OUTPUT_TOTAL_SIZE` in `executor::vm::memory`). Exceeding it
-/// causes the executor to return an error and abort proving — not a graceful
-/// failure mode at the C boundary, but consistent with "cannot fail" for
-/// well-formed programs that stay under the limit.
+/// Append `size` bytes to public output. The executor enforces
+/// `MAX_PUBLIC_OUTPUT_TOTAL_SIZE` across all calls. Exceeding it aborts execution.
 ///
 /// # Safety
 ///

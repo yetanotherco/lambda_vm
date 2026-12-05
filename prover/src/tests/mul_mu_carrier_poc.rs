@@ -23,7 +23,6 @@
 
 use std::collections::HashMap;
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{
@@ -33,7 +32,7 @@ use stark::lookup::{
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
 use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
+use stark::verifier::IsStarkVerifier;
 
 use crate::tables::mul::{MulOperation, bus_interactions, cols, generate_mul_trace};
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
@@ -228,7 +227,13 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
         (&arebytes_air, &mut arebytes_trace, &()),
         (&carrier_air, &mut carrier_trace, &()),
     ];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![
         &cpu_air,
         &mul_air,
@@ -237,10 +242,12 @@ fn prove_and_verify(rows: &[Vec<FE>], extra_half: Option<u64>) -> bool {
         &arebytes_air,
         &carrier_air,
     ];
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }

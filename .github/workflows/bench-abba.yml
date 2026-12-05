@@ -19,18 +19,12 @@ name: Bench ABBA tiebreaker
 #   20      ~1h55m     0.9% / 0.5%
 #   32      ~3h        0.7% / 0.4%
 #
-# Wall is 2 x 158.8 s per pair (the runner's measured prove at epoch 2^22) plus ~8 min
+# Wall is 2 x 158.8 s per pair (the earlier measurement used for this estimate) plus ~8 min
 # of setup. The FIRST run measures the sd — it is the `sd` field of the paired-t line
 # in the result comment — and this table should be re-pinned to it then.
 on:
   issue_comment:
     types: [created]
-
-env:
-  # The epoch /bench proves this block at, so the tiebreaker resolves the same
-  # configuration and not just the same block. Memory picks it: this runner peaks at
-  # ~52 GB here against its >=64 GiB floor. See benchmark-pr.yml's REAL_BLOCK_EPOCH_LOG2.
-  ABBA_REAL_EPOCH_LOG2: "22"
 
 concurrency:
   # See bench-verify.yml. The single self-hosted bench runner serializes across PRs.
@@ -96,12 +90,12 @@ jobs:
             echo "::notice::rounded odd pair count up to $PAIRS so AB/BA orders balance"
           fi
           # The block's identity lives in the Makefile; this job never names one.
-          WORKLOAD="ethrex real block, continuations"
+          WORKLOAD="ethrex real block, BLAKE3 levels"
           {
             echo "pairs=$PAIRS"
             echo "workload=$WORKLOAD"
           } >> "$GITHUB_OUTPUT"
-          echo "Using $PAIRS A/B/B/A pairs on $WORKLOAD at epoch 2^$ABBA_REAL_EPOCH_LOG2"
+          echo "Using $PAIRS A/B/B/A pairs on $WORKLOAD"
 
       - name: Acknowledge (react + occupancy notice)
         uses: actions/github-script@v7
@@ -141,11 +135,8 @@ jobs:
           HEAD_SHA: ${{ steps.cfg.outputs.head_sha }}
           PAIRS: ${{ steps.cfg.outputs.pairs }}
           # WORKLOAD=real is bench_abba.sh's own default; pinned here so the workload
-          # this job measures is stated in the job rather than inherited. The epoch is
-          # NOT the script's default (2^20, laptop-safe) — it is the runner's tier, the
-          # same one /bench proves at.
+          # this job measures is stated in the workflow.
           WORKLOAD: real
-          EPOCH_SIZE_LOG2: ${{ env.ABBA_REAL_EPOCH_LOG2 }}
         run: |
           export SYSROOT_DIR="$HOME/.lambda-vm-sysroot"
           set -o pipefail

@@ -1,61 +1,14 @@
-//! HINT table — receiver for the non-constraining `hint` ecall.
+//! HINT binds the `-32` ECALL to its register operands and four memory writes. The value is chosen
+//! by the witness and verified by guest code.
 //!
-//! The `hint` ecall (syscall `u64::MAX - 31`, i.e. `-32`) lets the executor hand the
-//! guest a
-//! value that is expensive to compute but cheap to verify (modular inverse, sqrt,
-//! …); the guest verifies it with ordinary constrained instructions. Unlike a
-//! normal `STORE`, the ecall writes the 32-byte output to guest memory *directly*
-//! (not through the CPU load/store decode), so those writes are invisible to the
-//! CPU op stream — this table is what puts them into the memory argument.
+//! Memw binds x12 to the write base, preventing arbitrary placement. x10 and x11 bind the selector
+//! and input pointer for the ABI checks. The hint's input read is omitted because it changes no
+//! state and the guest verifies the result separately. AreBytes bounds the 32 output cells, since
+//! MEMW does not range-check fresh bytes. ALU LT matches the executor's selector and pointer
+//! bounds.
 //!
-//! The table therefore does exactly four things, and constrains **nothing** about
-//! *which* value was hinted (that is the point — soundness lives in the guest's
-//! verify). It does constrain *where* the value lands and that it is 32 bytes:
-//!
-//! 1. **Receives** the `Hint` ecall on the `Ecall` bus (balances the CPU's send;
-//!    a syscall with no receiver leaves the LogUp argument unbalanced).
-//! 2. **Reads `x12`** (`a2`) through the memory argument, which pins `out_addr` to
-//!    the value the CPU had in that register. The writes below take their base from
-//!    an ordinary trace column, so without this read that column is free and the
-//!    witness chooses *where* the 32 bytes land — an arbitrary memory write, which
-//!    is a strictly larger hole than the unconstrained value.
-//! 3. **Sends** the four 8-byte MEMW writes of the output at `out_addr` +0/8/16/24
-//!    (received by the MEMW table). Without these the output's initial→final
-//!    memory chain is unexplained and the memory argument fails to balance.
-//! 4. **Range-checks** the 32 output cells as bytes (`AreBytes`). MEMW does not
-//!    range-check what it receives, so each table that writes fresh values into
-//!    memory checks its own cells; skipping it lets the witness put arbitrary field
-//!    elements where loads and the ALU expect bytes.
-//!
-//! The input read (the ecall also reads `in_addr`) is intentionally **not** modeled:
-//! a read leaves the value unchanged, the guest supplies the input via ordinary
-//! stores, and nothing depends on the ecall having re-read it — so omitting it is
-//! sound and avoids the mixed-timestamp bookkeeping of a partial-buffer read.
-//!
-//! `mu` is constrained to a bit (`IS_BIT`, the table's only algebraic constraint) —
-//! the same guard every other multiplicity-column table carries (ECSM/ECDAS/COPY/
-//! STORE/MEMW_R). The `Ecall` bus alone does not establish it: its tuple carries the
-//! timestamp, a free column, so the LogUp identity pins only the *sum* of `mu` over
-//! the rows sharing a `(ts, syscall)` tuple to the CPU's send — it does not rule out
-//! a witness that spreads `mu` across rows with integer weights summing to 1 (a `+1`
-//! row plus a `+1`/`-1` pair, each keeping its own `out_addr`, the base the four
-//! output writes take). MEMW does NOT catch this: it only ever receives the legal
-//! `+1`, while the `-1` cancels an honest STORE on the sender side, so MEMW's own
-//! multiplicity constraints stay satisfied and nothing downstream rejects it. The
-//! `IS_BIT` on `mu` here is therefore load-bearing -- not a redundant restatement of
-//! a check some other table performs.
-//!
-//! ## Columns (41)
-//! - `timestamp[0..1]` (DWordWL): the ecall timestamp `T`
-//! - `out_addr[0..1]` (DWordWL): base address of the 32-byte output buffer
-//! - `out_bytes[0..31]`: the 32 output bytes (the hint) — **unconstrained**
-//! - `mu`: multiplicity flag (1 = real hint call, 0 = padding) — gates every bus
-//! - `selector[0..1]` (DWordWL): `a0`, bound to `x10` and range-checked `< 3`
-//! - `in_addr[0..1]` (DWordWL): `a1`, bound to `x11`; its low limb is range-checked
-//!   so the ecall's input range cannot straddle the 32-bit limb boundary
-//!
-//! Both address low limbs are range-checked against [`HINT_ADDR_LIMB_BOUND`]; see that
-//! constant for why the memory bus alone does not bound `out_addr` tightly enough.
+//! Keep boolean `mu`: the Ecall bus fixes only the sum at each timestamp. Negative rows could
+//! otherwise cancel valid sends while positive rows write unchecked effects.
 
 use executor::vm::instruction::execution::HINT_SYSCALL_NUMBER;
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
@@ -64,6 +17,7 @@ use stark::trace::TraceTable;
 
 use crate::constraints::templates::emit_is_bit;
 
+use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable, alu_op};
 
 /// One past the largest valid hint selector (`a0 ∈ {0, 1, 2}` = FIELD_INV / SCALAR_INV /
@@ -136,29 +90,33 @@ pub struct HintOperation {
 pub fn generate_hint_trace(
     ops: &[HintOperation],
 ) -> TraceTable<GoldilocksField, GoldilocksExtension> {
+    generate_hint_trace_as(ops, TraceForm::Wide)
+}
+
+/// The widths HINT traces needed so far in this process (`tables::gpack`).
+static WIDTHS: WidthHint = WidthHint::new();
+
+/// [`generate_hint_trace`] in `form` (`tables::gpack`).
+pub fn generate_hint_trace_as(
+    ops: &[HintOperation],
+    form: TraceForm,
+) -> TraceTable<GoldilocksField, GoldilocksExtension> {
     let num_rows = ops.len().next_power_of_two().max(4);
-    let mut trace = TraceTable::new_main(
-        crate::tables::types::zeroed_fe_vec(num_rows * cols::NUM_COLUMNS),
-        cols::NUM_COLUMNS,
-        1,
-    );
-    let table = &mut trace.main_table;
-
-    for (row, op) in ops.iter().enumerate() {
-        debug_assert!(
-            op.timestamp <= u32::MAX as u64,
-            "HINT timestamp {} exceeds u32",
-            op.timestamp
-        );
-        table.set_dword_wl(row, cols::TIMESTAMP_0, op.timestamp);
-        table.set_dword_wl(row, cols::ADDR_OUT_0, op.out_addr);
-        table.set_bytes(row, cols::OUT, &op.out_bytes);
-        table.set_dword_wl(row, cols::SEL_0, op.hint_id);
-        table.set_dword_wl(row, cols::ADDR_IN_0, op.in_addr);
-        table.set_fe(row, cols::MU, FE::one());
-    }
-
-    trace
+    generate_main!(form, &WIDTHS, num_rows, cols::NUM_COLUMNS, |table| {
+        for (row, op) in ops.iter().enumerate() {
+            debug_assert!(
+                op.timestamp <= u32::MAX as u64,
+                "HINT timestamp {} exceeds u32",
+                op.timestamp
+            );
+            table.set_dword_wl(row, cols::TIMESTAMP_0, op.timestamp);
+            table.set_dword_wl(row, cols::ADDR_OUT_0, op.out_addr);
+            table.set_bytes(row, cols::OUT, &op.out_bytes);
+            table.set_dword_wl(row, cols::SEL_0, op.hint_id);
+            table.set_dword_wl(row, cols::ADDR_IN_0, op.in_addr);
+            table.set_fe(row, cols::MU, FE::one());
+        }
+    })
 }
 
 // =========================================================================
@@ -216,25 +174,9 @@ fn memw_register_read(reg: u64, lo_col: usize, hi_col: usize) -> Vec<BusValue> {
     v
 }
 
-/// Bus interactions:
-/// - **`Ecall` receiver** (mult `mu`): `[timestamp, cast(HINT_SYSCALL_NUMBER,
-///   DWordWL)]` — HALT-shaped, balances the CPU's ECALL send.
-/// - **MEMW register-read sender** (mult `mu`): binds `out_addr` to `x12`, the
-///   ecall's `a2`. Without it the write addresses below are free columns, so a
-///   witness could place the output bytes at any address it likes — an arbitrary
-///   memory write, independent of whether the hinted *value* is constrained.
-/// - **MEMW write senders** (mult `mu`, ×4): the four 8-byte writes of the output
-///   at `out_addr` +0/8/16/24, timestamp `T`. Received by the MEMW table.
-/// - **`AreBytes` senders** (mult `mu`, ×16): range-check the 32 output cells.
-///
-/// - **MEMW register-read senders** (mult `mu`, ×2): bind `a0` (`x10`, the selector)
-///   and `a1` (`x11`, the input address) to their register columns.
-/// - **ALU `LT` senders** (mult `mu`, ×3): assert `selector < 3` and that both
-///   `in_addr`'s and `out_addr`'s low limbs are `< 2^32 − 31`, matching the executor's
-///   up-front rejections (`HintUnknownSelector`, `HintAddressOverflow`). Without them
-///   the AIR would accept hints the executor rejects — a malicious prover could prove
-///   an execution the VM would halt on. The value stays unconstrained (the guest
-///   verifies it); this only pins the *operands* to the executor's accepted set.
+/// Ecall anchors the timestamp. Register Memw reads bind the selector, input and output pointers.
+/// LT checks the selector and both low-limb spans. The four output writes and AreBytes sends bind
+/// the chosen bytes to memory at the syscall's timestamp.
 pub fn bus_interactions() -> Vec<BusInteraction> {
     let mu = || Multiplicity::Column(cols::MU);
     let mut out = Vec::with_capacity(27);

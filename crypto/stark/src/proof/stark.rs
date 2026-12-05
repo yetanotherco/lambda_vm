@@ -17,7 +17,7 @@ use crate::{
 // dependency on these types.
 
 // With no pointer-width feature enabled rkyv silently falls back to 32-bit
-// rel-ptrs, capping an archive at ~2 GiB — which large continuation proofs
+// rel-ptrs, capping an archive at ~2 GiB — which large proofs
 // exceed, and which CI round-trips (all under 2 GiB) can't catch. Pinned here,
 // where the archived proof types live, so standalone builds of this crate fail
 // if a Cargo.toml loses `pointer_width_64`; lambda-vm-prover repeats the

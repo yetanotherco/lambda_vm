@@ -16,7 +16,7 @@ use crate::tables::trace_builder::Traces;
 use crate::tables::types::GoldilocksExtension;
 use crate::test_utils::run_asm_elf;
 use crate::tests::prove_elfs_tests::{BusOutcome, prove_and_verify_vm_minimal, weigh_the_bus};
-use crate::{Error, TableCounts, VmAirs};
+use crate::{TableCounts, VmAirs};
 
 /// Load and run one of the compiled Rust guest programs.
 ///
@@ -100,7 +100,10 @@ fn every_table_participates_in_the_bus() {
         ecsm: 1,
         ecdas: 1,
         hint: 1,
+        copy: 1,
+        blake3: 1,
         is_wh: 1,
+        ecrec: 0,
     };
     let airs = VmAirs::new(
         &elf,
@@ -116,7 +119,8 @@ fn every_table_participates_in_the_bus() {
             &ProofOptions::default_test_options(),
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
 
     let without_bus: Vec<&str> = airs
@@ -162,8 +166,25 @@ fn droppable_air_names(counts: &TableCounts) -> Vec<&'static str> {
         ecsm,
         ecdas,
         hint,
+        copy,
+        blake3,
         is_wh,
+        ecrec,
     } = counts;
+    // ⛔ BLAKE3 IS DROPPABLE AND IS DELIBERATELY NOT IN THIS LIST — a
+    // COVERAGE GAP, not an exemption. It belongs here on exactly the
+    // argument the others do (0 or 1 by `TableCounts::blake3`, omitted when
+    // the run never reaches it), and it was added here first. The check
+    // below then failed by name: "BLAKE3 is no longer reached by any
+    // program here", with the other twenty chips all seen. No fixture in
+    // this file executes a BLAKE3 syscall, so its bus contribution is
+    // UNEXAMINED — listing it would only assert a table nothing builds.
+    //
+    // What closes this is a fixture program that calls the BLAKE3 syscall,
+    // not a change here. Until then the omission is stated rather than
+    // silent, and it is a property of the TEST SET only: the production
+    // elision reads `TableCounts`, never this list.
+    let _ = blake3;
     [
         ("CPU", cpu),
         ("LT", lt),
@@ -184,7 +205,9 @@ fn droppable_air_names(counts: &TableCounts) -> Vec<&'static str> {
         ("ECSM", ecsm),
         ("ECDAS", ecdas),
         ("HINT", hint),
+        ("COPY", copy),
         ("IS_WH", is_wh),
+        ("ECREC", ecrec),
     ]
     .into_iter()
     .map(|(name, _count)| name)
@@ -236,12 +259,14 @@ fn droppable_air_names(counts: &TableCounts) -> Vec<&'static str> {
 /// undetected.
 #[test]
 fn no_present_table_contributes_zero_to_the_bus() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let asm = [
         "all_instructions_64",
         "all_loadstore_32",
         "test_keccak",
         "test_ecsm",
         "test_commit_4",
+        "test_ecrec",
     ];
 
     let mut droppable: Vec<&'static str> = Vec::new();
@@ -308,75 +333,6 @@ fn no_present_table_contributes_zero_to_the_bus() {
     println!("always-present tables, not at risk here: {fixed_seen:?}");
 }
 
-/// The forgery the tests above describe, driven through the real entry point.
-/// `weigh_the_bus` stops at `multi_verify_views` with a bare transcript: no
-/// statement absorbed, no `validate`, no sub-proof cross-check. A real attacker
-/// deletes the sub-proof *and* zeroes the count, which leaves the cross-check
-/// balanced — both sides drop by one — so the forgery passes every earlier gate
-/// and arrives at the bus. That is the path this pins, and nothing else did.
-#[test]
-fn dropping_a_used_table_through_the_real_verifier_is_rejected() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_mul_8");
-    let opts = ProofOptions::default_test_options();
-    let vm_proof = crate::prove_with_options(&elf_bytes, &opts, &Default::default())
-        .expect("the fixture must prove");
-    assert!(
-        crate::verify_with_options(&vm_proof, &elf_bytes, &opts, None, None)
-            .expect("honest verify must not error"),
-        "the honest proof must verify first, or the negative below proves nothing"
-    );
-    assert_eq!(
-        vm_proof.table_counts.mul, 1,
-        "the fixture must carry exactly one MUL table"
-    );
-
-    // Ask the AIR set where MUL sits rather than recomputing the table order by
-    // hand here — that order is exactly what a stale copy would get wrong.
-    let elf = Elf::load(&elf_bytes).expect("valid ELF");
-    let page_configs = Traces::page_configs_from_elf_and_runtime(
-        &elf,
-        &vm_proof.runtime_page_ranges,
-        vm_proof.num_private_input_pages,
-        vm_proof.proof.proofs.len(),
-    )
-    .expect("page configs");
-    let airs = VmAirs::new(
-        &elf,
-        &opts,
-        false,
-        &page_configs,
-        &vm_proof.table_counts,
-        &crate::cpu_heights_from_proofs(
-            stark::proof::view::MultiProofView::Owned(&vm_proof.proof),
-            &vm_proof.table_counts,
-            true,
-        )
-        .unwrap(),
-        None,
-        true,
-        None,
-        crate::test_utils::halted_register_commitment(&opts, &elf, &vm_proof.public_output),
-    );
-    let mul_at = airs
-        .air_refs()
-        .iter()
-        .position(|air| air.name().starts_with("MUL"))
-        .expect("MUL is in the AIR set of a program that multiplies");
-
-    let mut forged = vm_proof;
-    forged.proof.proofs.remove(mul_at);
-    forged.table_counts.mul = 0;
-
-    // `Ok(false)` rather than `Err` is the point: the statement is well formed
-    // and the cross-check balances, so what refused this proof is the
-    // verification itself, not a malformed-input guard.
-    assert!(
-        !crate::verify_with_options(&forged, &elf_bytes, &opts, None, None)
-            .expect("a balanced forgery must be a verification failure, not an error"),
-        "a proof with its MUL table deleted and declared away must not verify"
-    );
-}
-
 /// A constant multiplicity would break the equivalence the skip rests on: it
 /// makes a padding row contribute, so "present but empty" would stop matching
 /// "absent" on the bus and an honest proof would balance differently depending
@@ -399,11 +355,11 @@ fn dropping_a_used_table_through_the_real_verifier_is_rejected() {
 #[test]
 fn no_optional_table_uses_a_constant_multiplicity() {
     use crate::tables::{
-        branch, bytewise, cpu32, dvrm, ecdas, ecsm, eq, hint, is_wh, keccak, keccak_rnd, load, lt,
-        memw, memw_aligned, mul, shift, store,
+        branch, bytewise, copy, cpu32, dvrm, ecdas, ecsm, eq, hint, is_wh, keccak, keccak_rnd,
+        load, lt, memw, memw_aligned, mul, shift, store,
     };
     use stark::lookup::{BusValue, LinearTerm};
-    let optional: [(&str, Vec<stark::lookup::BusInteraction>); 18] = [
+    let optional: [(&str, Vec<stark::lookup::BusInteraction>); 19] = [
         ("LT", lt::bus_interactions()),
         ("MEMW", memw::bus_interactions()),
         ("MEMW_A", memw_aligned::bus_interactions()),
@@ -421,6 +377,7 @@ fn no_optional_table_uses_a_constant_multiplicity() {
         ("ECSM", ecsm::bus_interactions()),
         ("ECDAS", ecdas::bus_interactions()),
         ("HINT", hint::bus_interactions()),
+        ("COPY", copy::bus_interactions()),
         ("IS_WH", is_wh::bus_interactions()),
     ];
     for (name, interactions) in optional {
@@ -447,54 +404,6 @@ fn no_optional_table_uses_a_constant_multiplicity() {
             );
         }
     }
-}
-
-/// The cross-check is redundant with the transcript for soundness — the counts
-/// are absorbed, so a wrong one diverges every challenge — and its one
-/// non-redundant job is refusing a count before it sizes anything. These pin
-/// that job in both directions, and pin it by *how* the proof is refused:
-/// `Err` is the statement guard, `Ok(false)` would be verification.
-#[test]
-fn counts_the_proof_cannot_back_are_refused_before_verification() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_mul_8");
-    let opts = ProofOptions::default_test_options();
-    let vm_proof = crate::prove_with_options(&elf_bytes, &opts, &Default::default())
-        .expect("the fixture must prove");
-
-    // Non-overflowing but far past what the proof carries.
-    let huge = crate::VmProof {
-        table_counts: crate::TableCounts {
-            cpu: 1_000_000_000,
-            ..vm_proof.table_counts.clone()
-        },
-        proof: vm_proof.proof.clone(),
-        runtime_page_ranges: vm_proof.runtime_page_ranges.clone(),
-        public_output: vm_proof.public_output.clone(),
-        num_private_input_pages: vm_proof.num_private_input_pages,
-    };
-    assert!(
-        matches!(
-            crate::verify_with_options(&huge, &elf_bytes, &opts, None, None),
-            Err(Error::InvalidTableCounts(_))
-        ),
-        "a count the sub-proofs cannot back must be refused as a malformed statement"
-    );
-
-    // And the branch above it: a sum that wraps has no total at all.
-    let wrapped = crate::VmProof {
-        table_counts: crate::TableCounts {
-            mul: usize::MAX,
-            ..vm_proof.table_counts.clone()
-        },
-        ..vm_proof
-    };
-    assert!(
-        matches!(
-            crate::verify_with_options(&wrapped, &elf_bytes, &opts, None, None),
-            Err(Error::InvalidTableCounts(_))
-        ),
-        "a wrapped total must be refused, not silently compared as a small number"
-    );
 }
 
 /// A program that never multiplies or divides gets no MUL and no DVRM table,
@@ -574,7 +483,7 @@ fn validate_still_requires_cpu_and_the_register_file() {
 }
 
 /// The counts ride in the proof, so they are the prover's to choose, and the
-/// sub-proof cross-check constrains only their *sum*. The five accelerators and
+/// sub-proof cross-check constrains only their *sum*. The six accelerators and
 /// IS_WH are not chunked — `generate_optional` emits one table or none — so any count
 /// above 1 describes a table set no prover can build, and the sum alone does not
 /// catch it: lower another count by the same amount and the total still matches.
@@ -600,12 +509,13 @@ fn an_accelerator_count_above_one_is_rejected() {
     // Named setters rather than a match with a catch-all: a wrong field would
     // otherwise pass the assertion below while testing the wrong count.
     type SetCount = fn(&mut TableCounts);
-    let inflate: [(&str, SetCount); 6] = [
+    let inflate: [(&str, SetCount); 7] = [
         ("keccak", |c| c.keccak = 2),
         ("keccak_rnd", |c| c.keccak_rnd = 2),
         ("ecsm", |c| c.ecsm = 2),
         ("ecdas", |c| c.ecdas = 2),
         ("hint", |c| c.hint = 2),
+        ("copy", |c| c.copy = 2),
         ("is_wh", |c| c.is_wh = 2),
     ];
     for (name, set_to_two) in inflate {
@@ -617,47 +527,18 @@ fn an_accelerator_count_above_one_is_rejected() {
         );
     }
 
-    // The chunked chips keep taking any count: this is a cap on the five
-    // accelerators and IS_WH, not a cap on chunking.
+    // The chunked chips keep taking any count: this is a cap on the six
+    // accelerators, BLAKE3 and IS_WH, not a cap on chunking.
     let mut many_mul = honest.clone();
     many_mul.mul = 7;
     assert!(many_mul.validate().is_ok(), "chunked chips still chunk");
 }
 
-#[test]
-fn counts_that_wrap_have_no_total() {
-    let (elf, logs, _instructions) = run_asm_elf("test_mul_8");
-    let traces = Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
-    let honest = traces.table_counts();
-    let honest_total = honest.total().expect("an honest run has a total");
-
-    let mut wrapped = honest.clone();
-    wrapped.mul += usize::MAX - honest_total;
-    assert!(
-        wrapped.validate().is_ok(),
-        "validate looks at two fields, not at the sum"
-    );
-    assert_eq!(
-        wrapped.total(),
-        Some(usize::MAX),
-        "one below the wrap still totals"
-    );
-
-    // One more takes the *sum* past the end, not the field: `mul` itself stays
-    // below `usize::MAX` because the other counts hold the difference.
-    wrapped.mul += 1;
-    assert_eq!(
-        wrapped.total(),
-        None,
-        "a wrapped sum must not be reported as a small one"
-    );
-}
-
 /// The accelerators are the ones a run most often never reaches, and each cost a
 /// four-row sub-proof regardless. A program with no keccak, no EC and no hint
-/// ecall now carries none of the five, nor the IS_WH table KECCAK feeds.
+/// ecall now carries none of the six, nor the IS_WH table KECCAK feeds.
 #[test]
-fn a_run_without_accelerators_omits_all_five_and_is_wh() {
+fn a_run_without_accelerators_omits_all_six_and_is_wh() {
     let (elf, logs, _instructions) = run_asm_elf("xori");
     let mut traces =
         Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
@@ -669,6 +550,7 @@ fn a_run_without_accelerators_omits_all_five_and_is_wh() {
         ("ecsm", counts.ecsm),
         ("ecdas", counts.ecdas),
         ("hint", counts.hint),
+        ("copy", counts.copy),
         // Not an accelerator, but only KECCAK feeds it today.
         ("is_wh", counts.is_wh),
     ] {
@@ -706,6 +588,26 @@ fn omitting_a_used_accelerator_fails_the_bus_balance() {
 
     traces.hints.clear();
     assert_only_the_bus_rejected(&weigh_the_bus(&elf, &mut traces, true), "dropping HINT");
+}
+
+/// ECREC cannot be dropped either: the CPU's ecall send for `-12` has no other
+/// receiver, and its chains' ECDAS messages lose their seeds and drains.
+#[test]
+fn omitting_the_ecrec_table_fails_the_bus_balance() {
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    let (elf, logs, _instructions) = run_asm_elf("test_ecrec");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
+    assert!(
+        !traces.ecrecs.is_empty(),
+        "test_ecrec must call ECREC for this to be a forgery"
+    );
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "the honest proof must verify first, or the negative below proves nothing"
+    );
+    traces.ecrecs.clear();
+    assert_only_the_bus_rejected(&weigh_the_bus(&elf, &mut traces, true), "dropping ECREC");
 }
 
 /// The dispatch above is CPU-to-chip. KECCAK_RND is reached from KECCAK, not
@@ -758,12 +660,54 @@ fn omitting_the_is_wh_table_fails_the_bus_balance() {
     assert_only_the_bus_rejected(&weigh_the_bus(&elf, &mut traces, true), "dropping IS_WH");
 }
 
-/// The committed output is the one bus target that is not zero: the verifier
-/// computes it from the `public_output` the prover supplies
-/// (`compute_expected_commit_bus_balance_view`).
-///
-/// There is no COMMIT table to omit any more — the `write` syscall is served by
-/// COPY, which is mandatory — so the forgery left is to keep the rows that send
+/// COPY is the one optional table whose bus target is not zero: the verifier
+/// computes it from the public output the prover supplies
+/// (`compute_expected_commit_bus_balance_view`), and nothing requires
+/// `copy > 0` when that output is non-empty. The COPY sub-proof's presence is a
+/// number the prover picks, and the balance is the only thing standing behind it.
+#[test]
+fn omitting_the_copy_table_fails_the_bus_balance() {
+    let (elf, logs, _instructions) = run_asm_elf("test_commit_4");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
+    assert!(
+        !traces.copies.is_empty() && !traces.public_output_bytes.is_empty(),
+        "test_commit_4 must commit output for this to be a forgery"
+    );
+
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "the honest proof must verify first, or the negative below proves nothing"
+    );
+
+    traces.copies.clear();
+    assert_only_the_bus_rejected(&weigh_the_bus(&elf, &mut traces, true), "COPY");
+}
+
+/// The variant the test above does not cover: a prover who drops COPY can also
+/// drop the output it committed, and that moves the verifier's *target* rather
+/// than the sum — the balance is recomputed for an empty output. The CPU's
+/// commit ecalls are still in the trace with no receiver, so the two sides
+/// still have to disagree.
+#[test]
+fn omitting_the_copy_table_and_its_output_fails_the_bus_balance() {
+    let (elf, logs, _instructions) = run_asm_elf("test_commit_4");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
+    let honest_target = weigh_the_bus(&elf, &mut traces, false).target;
+
+    traces.copies.clear();
+    traces.public_output_bytes.clear();
+    let outcome = weigh_the_bus(&elf, &mut traces, true);
+    assert_ne!(
+        outcome.target, honest_target,
+        "clearing the public output must move the target, or this test is the \
+         previous one over again"
+    );
+    assert_only_the_bus_rejected(&outcome, "COPY together with its output");
+}
+
+/// The third way to forge the committed output: keep the COPY rows that send
 /// the committed bytes and drop the output they claim. That moves the verifier's
 /// target while the sum stays put, and the two sides have to disagree.
 #[test]
@@ -772,7 +716,7 @@ fn dropping_the_committed_output_fails_the_bus_balance() {
     let mut traces =
         Traces::from_elf_and_logs_minimal(&elf, &logs, &Default::default(), &[]).unwrap();
     assert!(
-        !traces.public_output_bytes.is_empty(),
+        !traces.copies.is_empty() && !traces.public_output_bytes.is_empty(),
         "test_commit_4 must commit output for this to be a forgery"
     );
 

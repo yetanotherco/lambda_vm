@@ -163,7 +163,7 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     };
 
     vec![
-        // IS_B20[μ] ×1: bounds μ (spec is_wh.toml, #1017).
+        // IsB20 bounds `mu` so it cannot cancel other range sends with a negative weight.
         BusInteraction::sender(BusId::IsB20, Multiplicity::One, vec![column(cols::MU)]),
         // IS_HALF[value[i]] ×μ, i = 0..2 (is_wh:c:range_value).
         BusInteraction::sender(BusId::IsHalfword, mu(), vec![column(cols::VALUE_0)]),
@@ -190,15 +190,9 @@ pub fn bus_interactions() -> Vec<BusInteraction> {
     ]
 }
 
-/// The `IS_WHH` template (spec `is_whh.toml`, #1015): range-checks the
-/// `DWordWHH` `[half_lo, half_mid, word_hi]` at `start_column` by sending
-/// `IS_WH[word_hi, half_mid]` and `IS_HALF[half_lo]`, both with multiplicity
-/// `cond`.
-///
-/// `cond` must be constrained to a bit by the caller (spec `cond: Bit`). These
-/// are bus sends, not constraints, so the template cannot enforce it: with
-/// `cond = −1` the row would *receive* both checks, cancelling forged sends
-/// elsewhere.
+/// Check a DWordWHH with IS_WH on the high word and middle half, and IS_HALF on the low half. The
+/// caller must constrain `cond` to a bit. A negative multiplicity would turn both sends into
+/// receivers and cancel invalid lookups elsewhere.
 pub fn is_whh(start_column: usize, cond: Multiplicity) -> [BusInteraction; 2] {
     let column = |c: usize| BusValue::Packed {
         start_column: c,

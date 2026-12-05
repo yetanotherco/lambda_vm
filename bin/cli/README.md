@@ -43,41 +43,193 @@ cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--
 | `--flamegraph <FILE>` | Generate folded-stack flamegraph output. See [Guest Program Flamegraphs](#guest-program-flamegraphs). |
 | `--cycles` | Count instructions during execution and print the dynamic instruction count. Also reports `Keccak calls` / `Ecsm calls` / `Dma calls` (accelerator syscall invocations), plus `Dma bytes` copied and the `Dma rows` those copies add to the trace before its power-of-two padding. One guest `memcpy` is chunked into several DMA ecalls, so the byte and row lines, not the call count, are what the copies cost. The lines cover `memcpy`, `memmove` and `memset`, which share one ecall path and one table; the commit byte loop lives in that same table but is not tallied here. Combined with `--flamegraph`, the accelerator lines are omitted (the flamegraph path exposes no per-log data). |
 
-### Prove
+### Estimate proving cost
 
-Generate a STARK proof for a RISC-V ELF program execution.
+Use a release build of the CLI. Estimation runs the guest and counts rows for the default single-card `prove` pipeline. It works with the CPU-only CLI and creates no proof.
 
 ```sh
-cargo run -p cli --release -- prove <PROGRAM.elf> -o proof.bin [flags]
+cli estimate before.elf --input block.bin
+cli estimate before.elf --input block.bin --compare after.elf --input2 block.bin
+```
+
+The estimator reports dimensionless cost points, scaled so mainnet block
+25475471 scores 1,000 points with the benchmark guest and input. Use point
+differences and ratios to compare two executions or two versions of a guest.
+Lower scores indicate cheaper executions to prove. In comparison mode, a
+total B/A ratio of `0.900x` means the model scores the second run 10% cheaper.
+The phase and syscall comparisons show where the cost changed. Wall-clock
+predictions on any machine are outside the scope of the score.
+
+The score adds five phase contributions. Execute uses guest cycles and
+grouped host syscall work. Build uses rows written and field operand words.
+Phase A uses padded main cells. Phase B uses padded lookup slots. Levels use
+a fixed term and the base opening width as a proxy for the first level's size.
+
+Precompile contributions are shown by guest syscall. Higher-level
+operations such as BN254 pairing and KZG evaluation use these field and
+arithmetic syscalls, and their work is included in the corresponding rows.
+The precompile table shows direct trace families and host work. Ordinary
+guest instructions and accesses to shared tables remain part of the phase
+totals.
+
+The table view shows real rows, padded rows, rows of headroom before the
+height grows, the AIR widths and lookup counts, and the commitment group.
+A dash means the table is fixed-size or at its chunk cap. A full cut may still have empty rows, and
+filling those rows can avoid adding another table. Deduplication happens
+before padding, so a change in operands can affect rows even when cycles stay
+the same. The Aux column is the AIR's legacy LogUp width. The default WHIR
+pipeline instead argues lookups with GKR.
+
+The instruction equivalents compare marginal trace work before padding
+and grouping. They price an extra operation's trace rows in plain RISC-V
+CPU rows. The precompile contributions and total additionally account for
+the operation's host work. The estimator counts the actual ECRECOVER helper
+rows for each execution. The score can move in steps at padding or grouping
+boundaries.
+
+### Prove
+
+Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
+The first level verifies the base and the second verifies the first level.
+The output file contains the block statement, the second level's proof, and the
+points at which the verifier evaluates the first level's instruction columns (a
+version-4 last-level file).
+For GPU proving, build with `cargo build --release -p cli --features cuda`.
+
+The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
+checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
+proof format. Each compression level has fixed recursion parameters.
+
+**128-bit security target.** The weakest round is 129.06 bits given mutual correlated agreement
+up to the Johnson radius. Summing all errors in the default published block proof gives about
+123 bits. BLAKE3's 256-bit output caps the claim at 128 bits. [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
+
+Run `verify` on the proof file.
+
+```sh
+cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof [--compression 1|2|3|4] [--time] [--digest]
 ```
 
 | Flag | Description |
 |---|---|
-| `-o, --output <FILE>` | Output path for the serialized proof bundle. Required. |
-| `--private-input <FILE>` | Pass private input bytes to the guest. |
-| `--blowup <N>` | FRI blowup factor (power of 2). Higher = fewer queries, smaller proof, slower proving. [default: 2] |
-| `--time` | Print total proving time. |
-| `--cycles` | Run one extra execution outside the timer and print the dynamic instruction count. Also supported with `--continuations`. |
-| `--elements` | Build traces and print main-trace and aux-trace field element counts. Monolithic proving only; conflicts with `--continuations`. |
-| `--continuations` | Prove as a continuation bundle split into fixed-size epochs. |
-| `--epoch-size-log2 <N>` | Continuation epoch size as `2^N` cycles. Requires `--continuations`. Defaults to `20`; values below `18` are rejected. |
+| `--input <FILE>` | The block's private input (the guest reads it with `get_private_input()`). |
+| `-o, --output <FILE>` | Output path for the block proof. Required. |
+| `--time` | Print the proving time from the levels driver's clock, from its start (after the allocator's purge and the card's settle) to the last level's end. It includes the process's first lock of the pinned-memory pool, which the base takes at its entry (seconds at a 32 GiB pool; the `BLOCK PINNED POOL LOCKED` line on stderr gives them), and leaves out reading the files and writing the proof, so it is not the process's wall time. |
+| `--digest` | Print the BLAKE3 digest of the last level's file. |
+| `--compression <1\|2\|3\|4>` | Select a fixed compression level. The flag overrides `LAMBDA_VM_COMPRESSION`. |
+| `--pipeline levels` | Explicit spelling for the default. |
+
+Compression level 1 is the default. It uses two recursion levels and the file grows with the block.
+Levels 2–4 stop when the final recursion program fits one group of at most two
+stacked polynomials. Usually this takes three recursion levels. Larger inputs
+can add an ordinary level. The wrap uses blowup 4, 8 or 16 (levels 2, 3 and 4
+respectively) and produces near-constant file sizes. The help reports sizes
+for mainnet blocks 25475471 (median) and 25481021 (large), in decimal KB.
+Added time is relative to compression level 1.
+
+The levels files use a flat statement and a tight version-5 proof encoding.
+The verifier reads the compression level from the file header. The
+environment only selects a level when proving.
+
+stdout carries the public output and the requested numbers; the run's progress lines go to stderr.
+
+The word memory format supports halt, `memcpy`, `memmove`, `memset`, commit, `keccak256`,
+ECREC, SHA-256 compression, MULMOD, MODEXP, the BLS12-381 and BN254 base and
+extension field calls, and the bn254 G1 scalar multiplication. The prover names any
+unsupported syscall. Guests that call HINT,
+ECSM, BLAKE3 compression or the Keccak permutation can use
+`BLOCK_WHIR_MEMORY=split cli prove-base` to prove and verify the base.
+
+The block commands and the cluster runner install the production settings in
+`prover/src/setup.rs` as the library's defaults for any unset posture knobs; nothing is
+written to the environment. These include table parallelism, WHIR retention, the Merkle
+tree cache cap, execution scheduling, and the grind search. The `BLOCK POSTURE` lines
+on stderr show the resulting settings. The binary uses jemalloc's never-purge posture.
+
+#### Running on a smaller machine
+
+`prove` sizes its host memory to a target: by default the smaller of the cgroup's memory limit and the
+machine's `MemTotal`, less 10 GiB. When the trace it holds would pass that target, it drops tables after committing
+them and rebuilds them for the openings (live regeneration), so the same proof comes out with less memory held. To
+run on a machine with less memory than it reports, or to leave room for other processes, set the target yourself:
+
+```sh
+LAMBDA_VM_BLOCK_MEMORY_TARGET_GIB=24 cli prove <PROGRAM.elf> --input <INPUT.bin> -o block.proof
+```
+
+The value is in GiB (fractions allowed); the proof's bytes do not depend on it, only the peak memory and the time.
+The `BLOCK DROPS` and `BLOCK REGEN` lines on stderr say whether regeneration armed and how much it dropped. The old
+name `LAMBDA_VM_BLOCK_SPILL_TARGET_GIB` is refused.
 
 ### Verify
 
-Verify a proof generated by `prove`.
-
 ```sh
-cargo run -p cli --release -- verify <PROOF> <PROGRAM.elf> [flags]
+cli verify <block.proof> <ethrex.elf> [--chain-config-hash <HEX>] [--compression 1|2|3|4] [--time]
 ```
 
-| Flag | Description |
-|---|---|
-| `--blowup <N>` | FRI blowup factor used during proving. Must match. [default: 2] |
-| `--time` | Print verification time. |
-| `--continuations` | Verify a continuation proof bundle produced by `prove --continuations`. |
+The ELF is the trusted ethrex guest built from this tree
+(`executor/program_artifacts/rust/ethrex.elf`). Its public output is 192 bytes:
+ethrex's five 32-byte fields (initial state root, final state root, last block
+hash, chain ID, transaction count) and the Keccak-256 of the chain
+configuration the block was executed under. Any other output, such as the
+160-byte output of an older guest, is refused by name. Before the proof is
+checked, the configuration hash is checked: a block of mainnet, Sepolia or
+Hoodi is accepted only under that network's own configuration hash (fixed in
+`executor/src/ethrex_output.rs`), and a block of any other chain ID only with
+`--chain-config-hash <HEX>`, the hash you trust for that chain. Compute it from
+the chain's genesis file, never from a proof:
 
-Returns exit code `0` on successful verification, `1` on failure. `--blowup` must
-match the value used during proving.
+```sh
+cd tooling/ethrex-tests && cargo run --release --example chain_config_hash -- <genesis.json>
+```
+
+The verifier prints `Chain configuration hash: 0x…` and then `Output: …`.
+
+The verifier derives the recursion programs from the trusted ELF and the claimed
+block statement. It evaluates the instruction columns of each ordinary level
+at the group's point and compares the resulting digest with the one the final
+proof publishes. It then verifies the final proof and checks the statement's
+claim. An optional `--compression` requires the file to declare that level.
+
+The same verifier accepts tight range archives from `prove --topology`, which
+uses the same compression flag, environment word and default. The range archive
+carries its canonical leaf map and each leaf's grouped evaluation points.
+Unknown levels and older formats are refused before decoding the proof.
+`--time` prints one `VERIFY STEP:` line per step. The command exits 0 on success
+and 1 on failure.
+
+The derivation runs before the proof is checked and its work grows with the block the statement states, so a
+large block takes tens of seconds to verify on a many-core host. `--time` prints the verification alone, after the
+file and the ELF are read.
+
+### Prove across machines
+
+```sh
+cli worker <TOPOLOGY> <ID> [--runs N]          # on each worker
+cli prove <PROGRAM.elf> --topology <TOPOLOGY> [--input <INPUT.bin>] --output <FILE>
+    [--runs N] [--compression 1|2|3|4]         # on the coordinator
+cli verify <FILE> <PROGRAM.elf> --statement <STATEMENT|->
+```
+
+The coordinator splits the block over the topology's TCP workers, publishes
+each run's file at `<FILE>`, then checks it. A refused file is recorded in
+`<FILE>.refused` and replaced with a checked local proof. `verify --statement`
+checks such a file against an archived statement (`-`: the one published with
+it). It checks the proof only, for any guest, and prints `CLUSTER VERIFY
+ACCEPTED` with the chain configuration the output states; it applies no chain
+configuration policy.
+
+### Prove a WHIR base
+
+```sh
+cli prove-base <PROGRAM.elf> [--input <INPUT.bin>] [--output <FILE>]
+    [--base b3] [--group indexed|per-poly] [--blowup 2|4]
+    [--leaves coset|natural] [--trees each|one]
+```
+
+Proves the WHIR base and verifies it on the host. The base uses BLAKE3.
+Use the format flags above and `BLOCK_WHIR_MEMORY=split|fused|words` to select the
+base format. An optional output contains the base proof archive.
 
 ### Count Elements
 
@@ -96,36 +248,25 @@ make compile-programs-asm
 # Execute a simple program
 cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
-# Generate and verify a proof
-cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
+# Prove an ethrex block with its input and report the proving time
+make compile-programs-rust
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex.elf \
+    --input executor/tests/ethrex_empty_block.bin -o /tmp/block.proof --time
 
-# Generate and verify a continuation proof
-cargo run -p cli --release -- prove program.elf -o /tmp/cont.bin --continuations --epoch-size-log2 20
-cargo run -p cli --release -- verify /tmp/cont.bin program.elf --continuations
-
-# Generate a continuation proof and print total dynamic instruction count
-cargo run -p cli --release -- prove program.elf -o /tmp/cont.bin --continuations --cycles
-
-# Prove with private input and print metrics
-cargo run -p cli --release -- prove program.elf -o /tmp/proof.bin --private-input input.bin --time --cycles
+# Verify it. The fixture's block is on a test chain, not a public network, so
+# pass the configuration hash computed from its genesis file (see Verify).
+cargo run -p cli --release -- verify /tmp/block.proof executor/program_artifacts/rust/ethrex.elf \
+    --chain-config-hash <HEX>
 ```
 
-For continuation proofs, `--epoch-size-log2` is the power in `2^N` cycles. Larger
-values reduce epoch count and fixed per-epoch overhead, but increase peak memory.
-As rough ethrex 10-transfer distinct-account reference points from a local sweep:
-`19` used about 6.9 GB peak heap, `20` about 9.5 GB, `21` about 15.8 GB, and `22`
-about 26.8 GB. For a new workload, use the highest value the machine can run
-without swapping.
+The former `prove-block`, `verify-block`, and `prove-block-base` spellings
+are deprecated aliases. The old standalone FRI prover and verifier were
+removed. Reprove FRI executions to obtain a BLAKE3 levels proof.
 
-Continuation proof bundles are self-contained for standalone verification: the
-verifier needs only the proof file and the ELF. When `--private-input` is used,
-the serialized proof does **not** include the raw private input bytes — it
-carries only the private-input page count; the private genesis lives in
-committed, bus-enforced columns the verifier never recomputes (see
-`docs/continuations_design.md` §3.6). This is not a zero-knowledge guarantee,
-though: committed columns are still opened at STARK query positions, so do not
-treat proof files as cryptographically hiding the private input.
+The `prove` and `verify` commands refuse the retired `--blowup`, `--cells`,
+`--cycles`, `--elements`, `--whir`, `--continuations`, and `--epoch-size-log2`
+flags. Use `prove-base --blowup` to select a base-only blowup, `execute
+--cycles` for cycle counts, and `count-elements` for trace sizes.
 
 ## Guest Program Flamegraphs
 

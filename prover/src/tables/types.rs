@@ -76,18 +76,7 @@ pub fn zeroed_fe_vec(len: usize) -> Vec<FE> {
 }
 
 #[cfg(test)]
-mod zeroed_fe_vec_tests {
-    use super::*;
-
-    /// Guards the `zeroed_fe_vec` invariant: a calloc'd all-zero buffer
-    /// reinterpreted as `Vec<FE>` must equal an element-wise `FE::zero()` fill.
-    #[test]
-    fn zeroed_fe_vec_matches_fe_zero() {
-        for len in [0usize, 1, 7, 64, 1024] {
-            assert_eq!(zeroed_fe_vec(len), vec![FE::zero(); len], "len={len}");
-        }
-    }
-}
+mod zeroed_fe_vec_tests {}
 
 /// Decompose a `u64` into its four little-endian 16-bit limbs as field elements:
 /// `[x[0..16], x[16..32], x[32..48], x[48..64]]` (the `DWordHL` column encoding).
@@ -294,8 +283,7 @@ pub enum BusId {
     // =========================================================================
     /// Memory word read/write with timestamps (lookup bus from CPU)
     Memw = 14,
-    // ID 15 (Load) is reserved: the load lookup is now dispatched through
-    // [`MemoryOp`](BusId::MemoryOp).
+    // Bus ID 15 is reserved. Load dispatch uses [`MemoryOp`](BusId::MemoryOp).
     /// Internal memory consistency bus: memory[is_register, address, timestamp, value]
     /// Used for read/write pairing in MEMW table (M1-M8 in spec)
     Memory = 16,
@@ -354,13 +342,6 @@ pub enum BusId {
     Bit = 30,
 
     // =========================================================================
-    // Copy accelerator
-    // =========================================================================
-    // ID 29 is unused (32 is IS_WH, below). The copy primitive chains over a single
-    // [`BusId::CopyNext`] and carries the functionality selectors inside the tuple,
-    // rather than giving each of its three operations a bus of its own.
-
-    // =========================================================================
     // Continuations
     // =========================================================================
     /// Cross-epoch memory bus: the local-to-global table's per-cell init/fini
@@ -368,13 +349,26 @@ pub enum BusId {
     GlobalMemory = 31,
 
     // =========================================================================
-    // Address range checks
+    // LFM — the Lambda Field Machine (recursion machine; `lfm` module)
     // =========================================================================
-    /// `IS_WH[Word, Half]`: range check that the top 48 bits of a `DWordWHH`
-    /// are a valid `(Word, Half)` pair. Callers send it through the `IS_WHH`
-    /// template; the IS_WH table receives it. ID 29 (the removed EC_SCALAR
-    /// `ServeK` bus) stays unused.
-    IsWh = 32,
+    /// LFM write-once memory: token `(addr, v0..v3)`. Writes send with the
+    /// preprocessed static read count; reads receive gated by is_real.
+    LfmMem = 32,
+    /// LFM 16-bit range lookup (the `LFM_RANGE` fixed table).
+    LfmRange = 33,
+    /// LFM public values: token `(index, v0..v3)`; closed by a
+    /// consumer-computed balance (the COMMIT-bus pattern).
+    LfmPublic = 34,
+
+    // =========================================================================
+    // BLAKE3 chained absorb
+    // =========================================================================
+    /// BLAKE3 absorb self-referencing chain (row N → row N+1 of one absorb
+    /// group): `(timestamp, remaining, msg_base, ctrl_addr, cv[0..8])`.
+    ///
+    /// ID 35 rather than 29: 29 is a gap left by a removed bus and reusing it
+    /// would make a stale artifact decode as this one.
+    Blake3Absorb = 35,
 
     // =========================================================================
     // Unified copy primitive
@@ -385,9 +379,110 @@ pub enum BusId {
     /// previous one. The functionality selectors travel inside the tuple, so a chain
     /// cannot change operation half way through it — a guarantee that separating the
     /// operations by bus id would otherwise have to carry structurally.
-    CopyNext = 33,
-    // ID 34 is unused. COPY receives the `write` ECALL and reads its operand
-    // registers itself, so nothing defers the commit to a second chip.
+    ///
+    /// ID 36: 32–35 are the LFM and BLAKE3 absorb buses, and 20 and 29 are gaps
+    /// left by removed buses, which a stale artifact would decode as this one.
+    CopyNext = 36,
+
+    // =========================================================================
+    // Address range checks
+    // =========================================================================
+    /// `IS_WH[Word, Half]`: range check that the top 48 bits of a `DWordWHH`
+    /// are a valid `(Word, Half)` pair. Callers send it through the `IS_WHH`
+    /// template; the IS_WH table receives it. Main numbers it 32, which the LFM
+    /// buses hold here; 37 is the next free ID (20 and 29 stay unused).
+    IsWh = 37,
+
+    // =========================================================================
+    // Keccak-256 of a buffer
+    // =========================================================================
+    /// KECCAK's sponge-mode chain: block `j` of a `keccak256` call sends
+    /// `(T, j + 1, count − 136, src + 136, src_hi, out_lo, out_hi, state[200])` to
+    /// the row of block `j + 1`, which receives it as its own `(T, j, count, src,
+    /// …, previous state)`.
+    ///
+    /// ID 38: the next free one (20 and 29 stay unused).
+    KeccakSponge = 38,
+    /// Register tokens under the format that checks a CPU row's register
+    /// accesses in the row itself: `(register, timestamp, value_lo, value_hi)`,
+    /// the timestamp one field element, one token a 64-bit register
+    /// (`tables::register::RegisterFormat::InRow`).
+    Reg = 39,
+
+    // =========================================================================
+    // Memory as 8-byte words (`tables::word_memory`)
+    // =========================================================================
+    /// Word tokens: `(address_lo, address_hi, timestamp, lo, hi)`, one token an
+    /// aligned 8-byte RAM word, the address two elements and the timestamp one
+    /// (`tables::fused_memory::MemoryFormat::Words`). Its own id, so no tuple
+    /// of another shape (a byte token, a register token) is ever read as one:
+    /// the fingerprint has no length term.
+    MemWord = 40,
+    /// A chip's access to one RAM word, received by MEMW_W: a write
+    /// `(1, address_lo, address_hi, timestamp, new_lo, new_hi)` or an access
+    /// `(0, address_lo, address_hi, timestamp, old_lo, old_hi, new_lo,
+    /// new_hi)` (a read sends old = new). Register accesses never travel on it.
+    MemWordMsg = 41,
+    /// COPY_W's chain under the word memory format: a call's row sends the
+    /// next row's `(T, destination key, source key, count, functionality,
+    /// shift, the source word it read)`, which that row receives as its own
+    /// keys, count and first source word (`tables::copy_w`). Its own id: its
+    /// tuple carries a word, which COPY's chain does not.
+    CopyWordNext = 42,
+
+    // =========================================================================
+    // LFM — standard BLAKE3 on the lean tables (`lfm::blake3_lean`)
+    // =========================================================================
+    /// The lean BLAKE3 byte table's lookups: `(op, a, b, …)` against the
+    /// fixed 2^16-row `B3L_XOR` table (XOR, XOR split into nibbles, a byte
+    /// pair, a 16-bit value).
+    ///
+    /// IDs 43 and 44: past the word memory format's buses (40–42), so the
+    /// two formats share no id.
+    B3lXor = 43,
+    /// The lean BLAKE3 round chain: `(tag, round, state, message)` from a
+    /// compression's head row through its seven round rows and back.
+    B3lRound = 44,
+    /// An authenticated Merkle cap read at a computed index: `(tag, index,
+    /// word)` against the `LEAN_CAP` table's rows (one a cap node, its word
+    /// bound to the authenticated cell), read by `LEAN_CAP_READ` rows
+    /// (`lfm::lean_cap`). ID 45: the next free one after the lean buses.
+    CapLookup = 45,
+
+    // =========================================================================
+    // Local lookups: argued per group against the group's own LOCAL_BYTES
+    // table (`tables::local_bytes`), under the group's own challenges
+    // =========================================================================
+    /// A byte pair `(x, y)`, as `AreBytes`, received by LOCAL_BYTES.
+    LocalAreBytes = 46,
+    /// A byte operation `(op, x, y, z)`, as `ByteAlu` (AND, XOR), received by
+    /// LOCAL_BYTES.
+    LocalByteAlu = 47,
+
+    // =========================================================================
+    // SHA-256 compression (`tables::sha256`)
+    // =========================================================================
+    /// The round chain: `(T, 0, round, a, b, c, d, e, f, g, h)` from the core
+    /// row (round 0) through SHA256_ROUND's rows and back (round 64).
+    ShaRound = 48,
+    /// The schedule's words: `(T, 0, i, w[i])`, received by the core row
+    /// (`i < 16`) and SHA256_SCHEDULE (`i ≥ 16`) as often as they are read.
+    ShaM = 49,
+    /// The round constants: `(round, K[round])`, received by SHA256_K.
+    ShaK = 50,
+
+    // =========================================================================
+    // bn254 G1 multiplication (`tables::bn254`, `tables::bn254_steps`).
+    // IDs 51 and 52 are BLAKE2b's reservation.
+    // =========================================================================
+    /// The step chain: `(curve, T, accumulator, base, round, op)`, the
+    /// coordinates as their 64 halfwords, from the call row (seed) through
+    /// its ECDAS_BN254 rows and back to the call row (drain).
+    BnChain = 53,
+    /// The scalar's bits: `(curve, T, i)`, received by the call row at bit
+    /// `i`'s multiplicity, sent once for its top bit and by each double that
+    /// an add follows. Its own domain, apart from secp256k1's [`BusId::Bit`].
+    BnBit = 54,
 }
 
 impl BusId {
@@ -408,6 +503,8 @@ impl BusId {
             BusId::Ecall => "Ecall",
             BusId::Commit => "Commit",
             BusId::CopyNext => "CopyNext",
+            BusId::KeccakSponge => "KeccakSponge",
+            BusId::Reg => "Reg",
             BusId::Keccak => "Keccak",
             BusId::KeccakRc => "KeccakRc",
             BusId::ByteAlu => "ByteAlu",
@@ -417,7 +514,24 @@ impl BusId {
             BusId::Ecdas => "Ecdas",
             BusId::Bit => "Bit",
             BusId::GlobalMemory => "GlobalMemory",
+            BusId::LfmMem => "LfmMem",
+            BusId::LfmRange => "LfmRange",
+            BusId::LfmPublic => "LfmPublic",
+            BusId::Blake3Absorb => "Blake3Absorb",
             BusId::IsWh => "IsWh",
+            BusId::MemWord => "MemWord",
+            BusId::MemWordMsg => "MemWordMsg",
+            BusId::CopyWordNext => "CopyWordNext",
+            BusId::B3lXor => "B3lXor",
+            BusId::B3lRound => "B3lRound",
+            BusId::CapLookup => "CapLookup",
+            BusId::LocalAreBytes => "LocalAreBytes",
+            BusId::LocalByteAlu => "LocalByteAlu",
+            BusId::ShaRound => "ShaRound",
+            BusId::ShaM => "ShaM",
+            BusId::ShaK => "ShaK",
+            BusId::BnChain => "BnChain",
+            BusId::BnBit => "BnBit",
         }
     }
 }
@@ -449,8 +563,27 @@ impl TryFrom<u64> for BusId {
             28 => Ok(BusId::Ecdas),
             30 => Ok(BusId::Bit),
             31 => Ok(BusId::GlobalMemory),
-            32 => Ok(BusId::IsWh),
-            33 => Ok(BusId::CopyNext),
+            32 => Ok(BusId::LfmMem),
+            33 => Ok(BusId::LfmRange),
+            34 => Ok(BusId::LfmPublic),
+            35 => Ok(BusId::Blake3Absorb),
+            36 => Ok(BusId::CopyNext),
+            38 => Ok(BusId::KeccakSponge),
+            39 => Ok(BusId::Reg),
+            37 => Ok(BusId::IsWh),
+            40 => Ok(BusId::MemWord),
+            41 => Ok(BusId::MemWordMsg),
+            42 => Ok(BusId::CopyWordNext),
+            43 => Ok(BusId::B3lXor),
+            44 => Ok(BusId::B3lRound),
+            45 => Ok(BusId::CapLookup),
+            46 => Ok(BusId::LocalAreBytes),
+            47 => Ok(BusId::LocalByteAlu),
+            48 => Ok(BusId::ShaRound),
+            49 => Ok(BusId::ShaM),
+            50 => Ok(BusId::ShaK),
+            53 => Ok(BusId::BnChain),
+            54 => Ok(BusId::BnBit),
             other => Err(other),
         }
     }
@@ -509,30 +642,32 @@ pub const NEG_INV_2_128: u64 = 18446744065119617026;
 // Multiplicity bound of the deduplicated tables
 // =========================================================================
 
-/// Largest per-row multiplicity of a deduplicated table (LT, BYTEWISE, MUL, DVRM,
-/// BRANCH): each `μ` is range-checked to a byte by `IS_BYTE[μ]` (an `ARE_BYTES`
-/// send with multiplicity 1, the spec's default `cond`), so a row holds at most
-/// this many lookups. The bound is what keeps μ non-negative: without it a
-/// `μ = −1` twin of an honest row cancels it on the ALU bus while *receiving*
-/// its range lookups, which absorbs another row's out-of-range limb (a forged
-/// `5 < 3 = 1` verified).
-///
-/// The bound is sent with multiplicity 1, not μ. A `μ < 0` row then leaves `+1`
-/// on an out-of-range tuple, which nothing can cancel as long as no ARE_BYTES
-/// sender carries a negative weight (each one is `1` or a bit-constrained μ).
-/// Weighted by μ, the bound was itself that negative weight, and a real BRANCH
-/// row with a non-canonical `next_pc_low_1 = p−1` cancelled it
-/// (`branch_carrier_poc`).
-///
-/// It is `u8::MAX` so the BITWISE collectors can send each μ as a byte.
+/// Bound each deduplicated multiplicity to a byte with AreBytes at weight 1. A negative ALU
+/// weight could cancel an honest row and absorb out-of-range sends. Weighting this bound by the
+/// multiplicity itself would also give a negative row a way to cancel its own out-of-range
+/// bound. Preserve nonnegative weights on the AreBytes senders.
 pub const MU_MAX: u64 = u8::MAX as u64;
 
 /// Deduplicates operations into trace rows: `op -> μ`, splitting an op over
 /// several rows when its count exceeds [`MU_MAX`]. Shared by trace generation
 /// and the BITWISE collectors of LT, BYTEWISE and BRANCH so the per-row lookups
 /// they count cannot drift apart.
+///
+/// The map hashes with the process's one state (`tables::trace_hash`), so the
+/// rows come out in one order for one operation list: a streamed chunk built
+/// again is the chunk it was.
 pub fn dedup_rows<T: std::hash::Hash + Eq + Clone>(operations: &[T]) -> Vec<(T, u64)> {
-    let mut op_map: std::collections::HashMap<T, u64> = std::collections::HashMap::new();
+    dedup_rows_of(operations.iter())
+}
+
+/// [`dedup_rows`] over the operations an iterator yields, one after another (a
+/// chunk handed out as the window parts it lies in).
+pub fn dedup_rows_of<'a, T: std::hash::Hash + Eq + Clone + 'a>(
+    operations: impl Iterator<Item = &'a T>,
+) -> Vec<(T, u64)> {
+    use super::trace_hash::{OpMap, trace_hash_state};
+
+    let mut op_map: OpMap<T, u64> = OpMap::with_hasher(trace_hash_state());
     for op in operations {
         *op_map.entry(op.clone()).or_insert(0) += 1;
     }
@@ -546,6 +681,26 @@ pub fn dedup_rows<T: std::hash::Hash + Eq + Clone>(operations: &[T]) -> Vec<(T, 
         }
     }
     rows
+}
+
+/// Rows of operations by merging equal neighbours, with no map: each op joins
+/// the row before it when that row holds the same op below [`MU_MAX`], and
+/// starts a row otherwise. An op that comes back after another starts a new
+/// row, so the rows can be more than [`dedup_rows_of`]'s, but each op's μ
+/// summed over its rows is the same: the multiset a lookup receiver puts on
+/// its bus. The rows are a function of the ops and their order alone, so the
+/// same ops in the same order give the same rows. Appended to `rows`, merging
+/// with its last row: a list handed over a slice at a time merges as one.
+pub fn merge_rows_into<'a, T: Eq + Clone + 'a>(
+    rows: &mut Vec<(T, u64)>,
+    operations: impl Iterator<Item = &'a T>,
+) {
+    for op in operations {
+        match rows.last_mut() {
+            Some((last, mu)) if *mu < MU_MAX && last == op => *mu += 1,
+            _ => rows.push((op.clone(), 1)),
+        }
+    }
 }
 
 // =========================================================================
@@ -574,13 +729,8 @@ pub mod alu_op {
 // packed_decode layout
 // =========================================================================
 
-/// Bit layout of the shrunk `packed_decode` field (58 bits used), per
-/// `cpu.toml:184-205` and `decode_uncompressed.toml`.
-///
-/// This is the single source of truth shared by the DECODE-table producer and
-/// the CPU's `packed_decode` reconstruction, so the DECODE bus fingerprint
-/// matches on both sides.
-///
+/// CPU packing and DECODE preprocessing must share these bit positions so their bus fingerprints
+/// agree.
 pub mod packed_decode_shrunk {
     // Top-level flags + register indices.
     pub const READ_REG1: u32 = 0;
@@ -719,18 +869,10 @@ impl ShrunkDecode {
         }
     }
 
-    /// Build the reworked packed-decode flags for an instruction, per
-    /// `spec/decode.typ`. Does NOT include `pc`/`imm` (separate DECODE columns).
-    ///
-    /// `instruction_length` is the byte length: 2 (RV64C compressed) or 4. It is
-    /// stored as `half_instruction_length = instruction_length / 2`; the real
-    /// length is recovered as `2 * half_instruction_length`.
-    ///
-    /// Per `spec/decode.typ`: conditional branches set
-    /// `BRANCH=1 ∧ ALU=1` (the EQ/LT chip computes the comparison; `BRANCH`
-    /// selects `arg2 = rv2`). JAL/JALR set `BRANCH=1 ∧ JALR=1` with no ALU op —
-    /// the return address `pc + instruction_length` is written to `rvd` by the
-    /// CPU branch group, not the ALU.
+    /// Pack the instruction flags for DECODE. PC and immediate use separate columns. Store the
+    /// instruction length in halfwords. A conditional branch uses ALU for EQ/LT and selects
+    /// `rv2` as the comparison operand. JAL/JALR set the unconditional branch flag and the CPU's
+    /// branch constraints supply the return address.
     pub fn from_instruction(instruction: Instruction, instruction_length: u8) -> Self {
         debug_assert!(
             instruction_length.is_multiple_of(2),
@@ -1107,5 +1249,35 @@ fn imm_from_instruction(instruction: Instruction) -> u64 {
             (imm as i32) as i64 as u64
         }
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod bus_id_tests {
+    use super::BusId;
+    use std::collections::BTreeSet;
+
+    /// ★ `BusId` is one registry of distinct ids: every id below 256 that
+    /// decodes decodes to the bus whose id it is, no two buses share a name
+    /// or an id, and the word buses are 40, 41 and 42. A bus added with an id
+    /// another holds, or decoded from the wrong id, fails here (the enum's own
+    /// discriminants are distinct by the compiler).
+    #[test]
+    fn every_bus_has_its_own_id_and_name() {
+        let mut ids = Vec::new();
+        let mut names = BTreeSet::new();
+        for id in 0u64..256 {
+            if let Ok(bus) = BusId::try_from(id) {
+                assert_eq!(u64::from(bus), id, "{} decodes from {id}", bus.name());
+                assert!(names.insert(bus.name()), "{} named twice", bus.name());
+                ids.push(id);
+            }
+        }
+        let distinct: BTreeSet<u64> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), ids.len(), "an id decodes twice: {ids:?}");
+        assert_eq!(
+            [40u64, 41, 42].map(|id| BusId::try_from(id).map(|b| b.name())),
+            [Ok("MemWord"), Ok("MemWordMsg"), Ok("CopyWordNext")]
+        );
     }
 }

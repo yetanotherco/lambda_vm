@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+num-bigint = "0.4.6"
 thiserror = "1.0.68"
 rustc-demangle = "0.1"
 ecsm = { path = "../crypto/ecsm" }
@@ -12,6 +13,12 @@ ecsm = { path = "../crypto/ecsm" }
 # `Hint` ecall — same k256 arithmetic the guest verifies against. Production code:
 # `compute_hint` runs in every proving execution of a hint-using guest.
 k256 = { version = "0.13", default-features = false, features = ["arithmetic", "expose-field"] }
+
+# The fast engine's flat guest memory maps its regions anonymously (lazily
+# zeroed, unmapped on drop) rather than through the global allocator, which
+# could hand back a reused range it would then have to zero in full.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 proptest = "1.9"

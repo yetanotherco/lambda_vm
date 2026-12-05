@@ -146,33 +146,64 @@ fn check_air_device(
 
 #[test]
 fn all_table_programs_lower_and_match_folders() {
-    let opts = GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 valid");
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    let airs = production_airs(&opts);
+    assert_eq!(
+        airs.len(),
+        NUM_PRODUCTION_AIRS,
+        "production AIR list changed size"
+    );
 
-    check_air_device(&create_cpu_air(&opts, 0), "CPU");
-    check_air_device(&create_copy_air(&opts), "copy");
-    check_air_device(&create_bitwise_air(&opts), "BITWISE");
-    check_air_device(&create_lt_air(&opts), "LT");
-    check_air_device(&create_shift_air(&opts), "SHIFT");
-    check_air_device(&create_eq_air(&opts), "EQ");
-    check_air_device(&create_bytewise_air(&opts), "BYTEWISE");
-    check_air_device(&create_store_air(&opts), "STORE");
-    check_air_device(&create_cpu32_air(&opts), "CPU32");
-    check_air_device(&create_memw_air(&opts), "MEMW");
-    check_air_device(&create_memw_aligned_air(&opts), "MEMW_A");
-    check_air_device(&create_memw_register_air(&opts), "MEMW_R");
-    check_air_device(&create_load_air(&opts), "LOAD");
-    check_air_device(&create_decode_air(&opts), "DECODE");
-    check_air_device(&create_mul_air(&opts), "MUL");
-    check_air_device(&create_dvrm_air(&opts), "DVRM");
-    check_air_device(&create_branch_air(&opts), "BRANCH");
-    check_air_device(&create_halt_air(&opts), "HALT");
-    check_air_device(&create_page_air(&opts, 0x1000), "PAGE");
-    check_air_device(&create_register_air(&opts, 0), "REGISTER");
-    check_air_device(&create_keccak_air(&opts), "KECCAK");
-    check_air_device(&create_keccak_rnd_air(&opts), "KECCAK_RND");
-    check_air_device(&create_keccak_rc_air(&opts), "KECCAK_RC");
-    check_air_device(&create_ecsm_air(&opts), "ECSM");
-    check_air_device(&create_ecdas_air(&opts), "ECDAS");
-    check_air_device(&create_hint_air(&opts), "HINT");
-    check_air_device(&create_is_wh_air(&opts), "IS_WH");
+    for (label, air) in &airs {
+        check_air_device(&**air, label);
+    }
+    use crate::call_tables::{CallTable, call_table_air};
+    for kind in [
+        CallTable::Sha256,
+        CallTable::Sha256Round,
+        CallTable::Sha256Schedule,
+        CallTable::Sha256K,
+    ] {
+        let air = call_table_air(kind, 0, &opts).expect("SHA-256 AIR");
+        check_air_device(&*air, air.name());
+    }
+    for kind in [
+        CallTable::Arith256,
+        CallTable::Arith256Wide,
+        CallTable::Arith256Div,
+    ] {
+        let air = call_table_air(kind, 0, &opts).expect("arithmetic AIR");
+        check_air_device(&*air, air.name());
+    }
+}
+
+/// The BLS12-381 and BN254 field tables are call tables, outside
+/// the production list above: their programs lower and match their folders
+/// too.
+#[test]
+fn the_field_call_programs_lower_and_match_folders() {
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    for field in executor::fp381::Field::ALL {
+        let air = create_fp381_air(&opts, field);
+        check_air_device(&air, crate::tables::fp381::name(field));
+    }
+}
+
+/// The bn254 multiplication's two call tables (its call row's degree-2 and
+/// its step row's degree-3 constraints): their programs lower and match
+/// their folders.
+#[test]
+fn the_bn254_call_programs_lower_and_match_folders() {
+    use crate::call_tables::{CallTable, call_table_air};
+    let opts = GoldilocksCubicProofOptions::with_blowup(2)
+        .map(crate::security_posture::stark_options)
+        .expect("blowup=2 valid");
+    for kind in [CallTable::Bn254Steps, CallTable::Bn254] {
+        let air = call_table_air(kind, 0, &opts).expect("bn254 AIR");
+        check_air_device(&*air, air.name());
+    }
 }

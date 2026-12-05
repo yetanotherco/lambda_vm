@@ -1,0 +1,41 @@
+[workspace]
+
+# The ethrex guest's release profile, so the provider runs the code shape the
+# block guest runs.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[package]
+name = "arith256_cycles"
+version = "0.1.0"
+edition = "2024"
+
+# Prices the 256-bit modular arithmetic call: the block guest's crypto provider
+# (MULMOD's hook `mulmod256`, MODEXP) against ethrex's software defaults, a case
+# once and then many times, one commit after each, so the host reads a call's
+# guest cycles between commits (tooling/arith256-cycles/README.md). Built by hand
+# (not by `make compile-programs-rust`, which builds every guest under
+# executor/programs/rust).
+
+[dependencies]
+lambda-vm-syscalls = { path = "../../../syscalls" }
+# The block guest's crypto provider.
+lambda-vm-ethrex-crypto = { path = "../../../crypto/ethrex-crypto" }
+# The block guest's ethrex crates, rev and patch, so ethrex-crypto's features
+# (`std`: malachite for MODEXP) resolve as they do there. ethrex-guest-program is
+# listed for that alone; ethrex-common for U256.
+ethrex-guest-program = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-guest-program", default-features = false }
+ethrex-common = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-common", default-features = false }
+ethrex-crypto = { git = "https://github.com/lambdaclass/ethrex.git", rev = "797df5540c7d35cafd69b6971a74b2a49c67d1dd", package = "ethrex-crypto", default-features = false }
+
+# ethrex-fork-base: 797df5540c7d35cafd69b6971a74b2a49c67d1dd
+[patch."https://github.com/lambdaclass/ethrex.git"]
+ethrex-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-crypto = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-guest-program = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-l2-common = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-levm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-rlp = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-trie = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }
+ethrex-vm = { git = "https://github.com/yetanotherco/ethrex.git", rev = "b65f285921f069244947c26fce867a57b3ac3e95" }

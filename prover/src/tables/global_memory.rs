@@ -1,45 +1,13 @@
-//! GLOBAL_MEMORY table for cross-epoch memory initialization and finalization.
+//! GLOBAL_MEMORY bookends the cross-epoch chain with one table per touched page. Each row sends a
+//! genesis byte and receives the final byte on GlobalMemory. An untouched byte cancels at the
+//! genesis label.
 //!
-//! The cross-epoch analog of PAGE (`page.rs`): one dense table instance per
-//! touched page, bookending the `GlobalMemory` bus that links each epoch's
-//! local-to-global (`local_to_global.rs`) boundary claims. For every byte of the
-//! page it **sends** a genesis token (the cell's program-start value) and
-//! **receives** a finalization token (the cell's value after the last epoch that
-//! touched it). Untouched bytes send and receive the identical token, so they
-//! cancel — exactly as PAGE's init/fini bookend does on the epoch-local bus.
+//! OFFSET is preprocessed. ELF and runtime INIT is also preprocessed and bound by
+//! [`page::compute_precomputed_commitment`]. Private INIT is a committed trace column, as in PAGE.
+//! The proof need not bundle the raw page, but openings can expose committed values.
 //!
-//! For ELF/runtime pages the genesis value lives in a PREPROCESSED column (OFFSET +
-//! INIT, byte-for-byte identical to PAGE's), so the verifier recomputes the same
-//! commitment from the ELF via [`page::compute_precomputed_commitment`]. This binds
-//! the program's initial memory to the ELF binary.
-//!
-//! Private-input pages are the exception: the AIR is built NON-preprocessed (see
-//! `continuation::global_memory_air`), so INIT is a committed main-trace column the
-//! verifier never recomputes from the ELF — the raw private input is neither bundled nor
-//! reconstructed by the verifier, and correctness is enforced by the GlobalMemory bus,
-//! exactly as the monolithic PAGE does. (This is not zero-knowledge: the committed column
-//! is still opened at STARK query positions; it is not a cryptographic hiding guarantee.)
-//!
-//! ## Columns
-//!
-//! | Column | Type | Description |
-//! |--------|------|-------------|
-//! | offset | RowIndex | 0, 1, ..., page_size-1 (preprocessed) |
-//! | init | Byte | Genesis value (from ELF or 0) (preprocessed) |
-//! | fini | Byte | Value after the last touching epoch |
-//! | fini_epoch | Epoch | Last touching epoch (`GENESIS_EPOCH` if untouched) |
-//!
-//! Virtual: `address = page_base + offset`, `page_base` constant per instance.
-//!
-//! ## Bus Interactions
-//!
-//! GlobalMemory token: `[address_lo, address_hi, value, epoch]` (same order as
-//! `local_to_global::bus_interactions`; no timestamp — the chain is ordered by epoch).
-//!
-//! | Tag | Bus | Token | Multiplicity |
-//! |-----|-----|-------|--------------|
-//! | GM-GENESIS | GlobalMemory | `[address, init, GENESIS]` | 1 (sender) |
-//! | GM-FINAL   | GlobalMemory | `[address, fini, fini_epoch]` | 1 (receiver) |
+//! Tokens use `(address_lo, address_hi, value, epoch)`. The address is the page base plus OFFSET,
+//! and L2G proves ordering by epoch because timestamps restart each epoch.
 
 use std::collections::HashMap;
 
@@ -158,17 +126,8 @@ pub fn generate_global_trace(
 // Bus interactions
 // =========================================================================
 
-/// Creates the GlobalMemory bus interactions for a GLOBAL_MEMORY table.
-///
-/// The token order matches `local_to_global::bus_interactions` exactly:
-/// `[address_lo, address_hi, value, epoch]` (no timestamp — the cross-epoch chain
-/// is ordered by epoch). The address is computed as `page_base + offset` via a
-/// linear combination, like PAGE.
-///
-/// - GM-GENESIS: sends `[address, init, GENESIS]` — the token an L2G
-///   init-receiver consumes for a genesis-origin cell.
-/// - GM-FINAL: receives `[address, fini, fini_epoch]` — the token the
-///   last touching epoch's L2G fini-sender produces.
+/// Send genesis and receive finalization using `local_to_global::bus_interactions` token order. The
+/// address is the page base plus preprocessed offset.
 pub fn bus_interactions(page_base: u64) -> Vec<BusInteraction> {
     let page_base_lo = page_base & 0xFFFF_FFFF;
     let page_base_hi = page_base >> 32;
@@ -195,11 +154,8 @@ pub fn bus_interactions(page_base: u64) -> Vec<BusInteraction> {
                 BusValue::constant(GENESIS_EPOCH),
             ],
         ),
-        // GM-FINAL: receive the finalization token [address, fini, fini_epoch].
-        // Note: FINI has no explicit AreBytes range check here (unlike PAGE's fini).
-        // It's byte-checked transitively: this receiver must match an L2G fini token
-        // on the GlobalMemory bus, and L2G already AreBytes-checks its fini value. So
-        // a non-byte FINI could never balance. Do not "add a missing AreBytes" here.
+        // FINI inherits AreBytes from the matching L2G final token. A separate lookup would
+        // duplicate that check.
         BusInteraction::receiver(
             BusId::GlobalMemory,
             Multiplicity::One,

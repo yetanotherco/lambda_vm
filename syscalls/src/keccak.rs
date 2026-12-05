@@ -9,18 +9,9 @@
 //! let digest = lambda_vm_syscalls::keccak::keccak256(b"hello");
 //! ```
 //!
-//! The sponge absorbs IN PLACE: the `[u64; 25]` state is the only buffer, and
-//! input bytes are XORed directly into its rate lanes at a running offset
-//! (tiny-keccak's design). There is no staging block, no per-block copy, and
-//! no lane re-extraction — the permutation cost is the ecall itself, so every
-//! byte moved around it is pure overhead the VM retires as real cycles.
-//!
-//! The VM traps on unaligned doubleword loads, so the whole-lane fast path is
-//! gated on the input pointer's runtime alignment; misaligned input falls back
-//! to byte-wise absorption. Correctness never depends on alignment.
-//!
-//! On a non-`riscv64` host, `keccak_permute` panics — this module is only
-//! meant to be used from guest programs (compiled to `riscv64im-lambda-vm-elf`).
+//! XOR into the sponge's rate lanes in place to avoid copying blocks in the
+//! guest. The VM traps on unaligned doubleword loads. Check alignment before
+//! the whole-lane path and absorb misaligned input byte by byte.
 
 #[cfg(not(all(test, not(target_arch = "riscv64"))))]
 use crate::syscalls::keccak_permute;
@@ -122,12 +113,8 @@ impl Keccak256 {
                     self.offset = 0;
                 }
             } else {
-                // Byte-wise fallback for misaligned input. A middle path that
-                // assembled each lane with `from_le_bytes` was tried in three
-                // formulations and measured +4.7% cycles at the blowup8 preset
-                // (see PR #847's measurement notes): on this
-                // 1-cycle-per-instruction VM the extra shifts/ORs cost more than
-                // the byte loop they replace, so don't re-propose it.
+                // Use byte-wise absorption for misaligned input. Assembling lanes in software
+                // adds shifts and ORs that outweigh the saved byte-loop work on the VM.
                 self.absorb_byte(input[0]);
                 input = &input[1..];
             }
@@ -147,14 +134,9 @@ impl Keccak256 {
     }
 }
 
-/// Squeeze the 32-byte Keccak-256 digest out of a permuted state into `out`:
-/// rate lanes 0..4, little-endian. Shared by the streaming
-/// [`Keccak256::finalize`] and the fixed-shape [`keccak256_pair`] so the squeeze
-/// loop lives in exactly one place. Writes into a caller-owned buffer (rather
-/// than returning `[u8; 32]`) so `finalize` fills its `output` reference in
-/// place, keeping the guest codegen identical to the pre-dedup loop. Do NOT
-/// "simplify" this to a return-value form: that shape was measured at +81k
-/// guest cycles (min preset) from the extra stack temporary it introduces.
+/// Write the first four lanes in little-endian order for [`Keccak256::finalize`]
+/// and [`keccak256_pair`]. Keep the caller-owned output buffer to avoid a guest
+/// stack temporary.
 #[inline(always)]
 fn squeeze32_into(state: &[u64; 25], out: &mut [u8; 32]) {
     for (i, chunk) in out.chunks_exact_mut(8).enumerate() {
@@ -171,16 +153,9 @@ pub fn keccak256(input: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Keccak-256 of exactly two concatenated 32-byte nodes (64 bytes) — the fixed
-/// shape of every Merkle parent hash. 64 bytes fit the 136-byte rate in one
-/// block, so this skips the incremental sponge entirely: load the eight data
-/// lanes straight from `left`/`right`, XOR the `pad10*1` bits in place, run one
-/// permutation, squeeze four lanes. Byte-identical to feeding `left` then
-/// `right` through the streaming [`Keccak256`] and finalizing.
-///
-/// The nodes are only byte-aligned, so lanes are assembled with `from_le_bytes`
-/// over owned arrays — never an aligned doubleword load, which the VM would trap
-/// on at a misaligned address.
+/// Keccak-256 over two concatenated 32-byte Merkle nodes. Both fit in one rate
+/// block, so load eight lanes, add padding and permute once. The nodes are
+/// byte-aligned. Use `from_le_bytes` because unaligned doubleword loads trap.
 pub fn keccak256_pair(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut state = [0u64; 25];
     // Bytes 0..64 span rate lanes 0..8: lanes 0..4 from `left`, 4..8 from `right`.

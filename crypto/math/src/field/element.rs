@@ -41,9 +41,8 @@ use super::traits::{IsPrimeField, IsSubFieldOf, LegendreSymbol};
 /// A field element with operations algorithms defined in `F`
 ///
 /// `#[repr(transparent)]` makes `FieldElement<F>` byte-identical to
-/// `F::BaseType`, which [`SpillSafe`](crate::spill_safe::SpillSafe)
-/// requires. Changing the `repr` or adding fields breaks this and
-/// is UB in any function that requires `T: SpillSafe`.
+/// `F::BaseType`. Changing the `repr` or adding fields breaks any code that
+/// reinterprets a `FieldElement<F>` as its base type.
 #[allow(clippy::derived_hash_with_manual_eq)]
 #[repr(transparent)]
 #[derive(Debug, Clone, Hash, Copy)]
@@ -54,20 +53,14 @@ pub struct FieldElement<F: IsField> {
 #[cfg(feature = "alloc")]
 impl<F: IsField> FieldElement<F> {
     // Source: https://en.wikipedia.org/wiki/Modular_multiplicative_inverse#Multiple_inverses
-    /// Computes the multiplicative inverses of a slice of field elements
-    /// The algorithm just performs one inversion and several multiplications and should be used
-    /// when wanting to invert several elements together.
-    ///
-    /// On `Err(InvZeroError)` the input slice is left unchanged (all-or-nothing).
-    /// The parallel path enforces this with a zero pre-scan; the sequential
-    /// path checks before any mutation.
+    /// Invert a slice using one field inversion and several multiplications.
+    /// Check for zeros before mutation on both paths so `InvZeroError` leaves the
+    /// input intact.
     pub fn inplace_batch_inverse(numbers: &mut [Self]) -> Result<(), FieldError> {
         #[cfg(feature = "parallel")]
         {
-            // Montgomery batch inverse has a serial prefix-product dependency, but
-            // chunks are independent — each chunk inverts its own elements without
-            // needing values from other chunks. Trade K-1 extra field inversions
-            // (negligible vs ~2N mults per chunk) for K-way parallelism.
+            // Prefix products are serial within each chunk. Invert chunks independently
+            // to trade one extra inversion per chunk for parallelism.
             const PARALLEL_BATCH_INV_THRESHOLD: usize = 1 << 16;
             if numbers.len() >= PARALLEL_BATCH_INV_THRESHOLD {
                 use rayon::prelude::*;
@@ -87,11 +80,8 @@ impl<F: IsField> FieldElement<F> {
         Self::inplace_batch_inverse_sequential(numbers)
     }
 
-    /// Single-threaded batch inversion. Callers that run inside a lazy-init
-    /// cell (e.g. `OnceLock::get_or_init`) MUST use this variant: the parallel
-    /// one farms work to the rayon pool, and if pool workers are blocked
-    /// waiting on that same cell the initializer starves and the prove
-    /// deadlocks.
+    /// Single-threaded batch inversion. Use inside lazy initialization: the
+    /// parallel variant can deadlock if Rayon workers are waiting on that cell.
     pub fn inplace_batch_inverse_sequential(numbers: &mut [Self]) -> Result<(), FieldError> {
         if numbers.is_empty() {
             return Ok(());
@@ -960,26 +950,10 @@ const _: () = {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Zero-copy native views (little-endian only)
-// ----------------------------------------------------------------------------
-//
-// rkyv archives integers as `rend::*_le` types, which are `#[repr(C, align(N))]`
-// and bit-identical to the native little-endian primitive. `FieldElement<F>` is
-// `#[repr(transparent)]` over `F::BaseType` and `ArchivedFieldElement<F>` is
-// `#[repr(transparent)]` over `<F::BaseType as Archive>::Archived`. So on a
-// little-endian target the two types share size, alignment, and bit layout —
-// an archived field element *is* a native field element. These views let the
-// verifier read field elements straight out of the proof buffer with no copy
-// and no allocation.
-//
-// Restricted to `target_endian = "little"` (the lambda-vm guest target). On a
-// big-endian host these would be wrong, so they simply don't exist there.
-// `IsField` is a public trait, so an arbitrary `F::BaseType: Archive` gives no
-// guarantee that `Archived` shares size/align/layout with the base type —
-// only rkyv's own primitive archived forms (and types built from them) do.
-// `NativeArchived` is sealed to just those, so the views below are only
-// callable for base types this crate has vetted.
+// Zero-copy views rely on rkyv's archived primitives sharing the native
+// size, alignment and layout on little-endian targets. Both field wrappers
+// are transparent. The sealed `NativeArchived` trait restricts these views
+// to checked base types, since arbitrary `Archive` types may differ.
 #[cfg(all(feature = "rkyv", target_endian = "little"))]
 mod sealed {
     pub trait Sealed {}

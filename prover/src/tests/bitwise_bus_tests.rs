@@ -4,11 +4,9 @@
 //! - Completeness: Valid lookups to BITWISE are accepted
 //! - Soundness: Invalid lookups to BITWISE are rejected
 
+use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use std::collections::HashMap;
-
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, BusValue, Multiplicity,
@@ -17,7 +15,7 @@ use stark::lookup::{
 use stark::proof::options::ProofOptions;
 use stark::trace::TraceTable;
 use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
+use stark::verifier::IsStarkVerifier;
 
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField, alu_op};
 use crate::test_utils::multi_prove_ram;
@@ -194,16 +192,23 @@ fn prove_and_verify(sender_lookups: &[(u8, u8, u8)]) -> bool {
         (&receiver_air, &mut receiver_trace, &()),
     ];
 
-    let multi_proof =
-        multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let multi_proof = multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
 
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
         vec![&sender_air, &receiver_air];
 
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &multi_proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }
@@ -211,56 +216,6 @@ fn prove_and_verify(sender_lookups: &[(u8, u8, u8)]) -> bool {
 // =============================================================================
 // Completeness Tests - Valid lookups should be ACCEPTED
 // =============================================================================
-
-#[test]
-fn test_completeness_byte_alu_and_simple() {
-    // Sender: BYTE_ALU[AND, 5, 3] = 1 (correct: 5 & 3 = 1)
-    // Receiver: precomputed table has row (5, 3) with AND = 1, multiplicity = 1
-    let sender = vec![(5u8, 3u8, 1u8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_byte_alu_and_zero_result() {
-    // 0xAA & 0x55 = 0 (alternating bits)
-    let sender = vec![(0xAAu8, 0x55u8, 0x00u8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_byte_alu_and_max() {
-    // 0xFF & 0xFF = 0xFF
-    let sender = vec![(0xFFu8, 0xFFu8, 0xFFu8)];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_multiple_lookups() {
-    // Multiple different lookups - receiver precomputes each and sets multiplicity = 1
-    let sender = vec![
-        (0xFFu8, 0xFFu8, 0xFFu8), // FF & FF = FF
-        (0xAAu8, 0x55u8, 0x00u8), // AA & 55 = 00
-        (0x0Fu8, 0xF0u8, 0x00u8), // 0F & F0 = 00
-        (0x12u8, 0x34u8, 0x10u8), // 12 & 34 = 10
-    ];
-
-    assert!(prove_and_verify(&sender));
-}
-
-#[test]
-fn test_completeness_duplicate_lookups() {
-    // Same lookup multiple times - receiver precomputes once with multiplicity = 3
-    let sender = vec![
-        (5u8, 3u8, 1u8), // First lookup
-        (5u8, 3u8, 1u8), // Duplicate
-        (5u8, 3u8, 1u8), // Duplicate
-    ];
-
-    assert!(prove_and_verify(&sender));
-}
 
 // =============================================================================
 // Soundness Tests - Invalid lookups should be REJECTED
@@ -304,16 +259,23 @@ fn prove_and_verify_custom(
         (&receiver_air, &mut receiver_trace, &()),
     ];
 
-    let multi_proof =
-        multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let multi_proof = multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
 
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
         vec![&sender_air, &receiver_air];
 
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &multi_proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }

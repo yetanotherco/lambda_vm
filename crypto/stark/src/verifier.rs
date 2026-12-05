@@ -1,14 +1,16 @@
 use super::{
-    config::BatchedMerkleTreeBackend,
+    config::{DefaultStarkHash, StarkHash},
     domain::VerifierDomain,
     grinding,
     proof::stark::StarkProof,
     traits::{AIR, TransitionEvaluationContext},
 };
+use crate::leaf_layout::LeafLayout;
+use crate::merkle_caps::{StarkCaps, TableTreeChecks, TreeCheck};
 pub use crate::proof::view::PiDeserializer;
 use crate::{
     config::Commitment,
-    domain::new_verifier_domain,
+    domain::try_new_verifier_domain,
     lookup::{BusPublicInputs, LOGUP_CHALLENGE_ALPHA, LOGUP_NUM_CHALLENGES, compute_alpha_powers},
     proof::stark::{ArchivedMultiProof, MultiProof},
     proof::view::{
@@ -18,7 +20,8 @@ use crate::{
     table::Table,
 };
 use crypto::fiat_shamir::is_transcript::IsStarkTranscript;
-use crypto::merkle_tree::proof::{verify_merkle_path, verify_merkle_path_from_leaf_hash};
+use crypto::merkle_tree::traits::IsMerkleTreeBackend;
+use crypto::merkle_tree::traits::IsStreamingLeafBackend;
 #[cfg(not(feature = "test_fiat_shamir"))]
 use log::error;
 #[cfg(feature = "debug-checks")]
@@ -36,20 +39,30 @@ use std::marker::PhantomData;
 #[cfg(feature = "instruments")]
 use std::time::Instant;
 
-/// A default STARK verifier implementing `IsStarkVerifier`.
-pub struct Verifier<
+/// A default STARK verifier implementing `IsStarkVerifier`, generic over the
+/// commitment configuration `H`. Mirrors `GenericProver`: `H` rides on the
+/// concrete type so [`Verifier`] pins it and existing call sites resolve
+/// unchanged.
+pub struct GenericVerifier<
     Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync,
     FieldExtension: Send + Sync + IsField,
     PI,
+    H,
 > {
-    phantom: PhantomData<(Field, FieldExtension, PI)>,
+    phantom: PhantomData<(Field, FieldExtension, PI, H)>,
 }
 
+/// Production verifier using [`DefaultStarkHash`]. Entry points that supply only
+/// proof options, such as the recursion guest's, use this alias to select the hash.
+pub type Verifier<Field, FieldExtension, PI> =
+    GenericVerifier<Field, FieldExtension, PI, DefaultStarkHash>;
+
 impl<
-    Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync,
-    FieldExtension: IsField + Send + Sync,
+    Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync + 'static,
+    FieldExtension: IsField + Send + Sync + 'static,
     PI,
-> IsStarkVerifier<Field, FieldExtension, PI> for Verifier<Field, FieldExtension, PI>
+    H: StarkHash,
+> IsStarkVerifier<Field, FieldExtension, PI, H> for GenericVerifier<Field, FieldExtension, PI, H>
 where
     Field::BaseType: math::field::element::NativeArchived,
     FieldExtension::BaseType: math::field::element::NativeArchived,
@@ -82,6 +95,24 @@ where
     pub rap_challenges: Vec<FieldElement<FieldExtension>>,
     /// The seed used to verify the proof-of-work nonce.
     pub grinding_seed: [u8; 32],
+    /// The commitment-time answers' DEEP term, on a bound proof
+    /// (`crate::commit_ood`).
+    pub commit_ood: Option<CommitOodDeep<FieldExtension>>,
+}
+
+/// One table's commitment-time answers as its DEEP reconstruction folds them:
+/// `Σ_i coeffs[i]·(t_{first+i}(x) − v_i)/(x − point)`, which with each
+/// answered column's quotient at `z` forms its two-point quotient.
+pub struct CommitOodDeep<FieldExtension: IsField> {
+    /// `z0`.
+    pub point: FieldElement<FieldExtension>,
+    /// The first answered column in `precomputed ‖ main ‖ aux` order.
+    pub first_col: usize,
+    /// Minus each answered column's current-row coefficient
+    /// (`crate::commit_ood::answer_coefficient`).
+    pub coeffs: Vec<FieldElement<FieldExtension>>,
+    /// `Σ_i coeffs[i]·v_i`, the same for every query.
+    pub answers_sum: FieldElement<FieldExtension>,
 }
 
 pub type DeepPolynomialEvaluations<F> = (Vec<FieldElement<F>>, Vec<FieldElement<F>>);
@@ -94,15 +125,15 @@ where
 {
     /// `ood_row_sum[row] = sum_col trace_term_coeffs[col][row] * ood(row, col)`,
     /// over the reconstructed full OOD grid (g·z-pruned positions are zero).
-    ood_row_sum: Vec<FieldElement<FieldExtension>>,
+    pub(crate) ood_row_sum: Vec<FieldElement<FieldExtension>>,
     /// Width of the reconstructed full OOD grid (= full trace width).
-    ood_width: usize,
-    /// Derived from `proof.composition_poly_parts_ood_evaluation().len()`.
-    number_of_parts: usize,
+    pub(crate) ood_width: usize,
+    /// Derived from the proof's `composition_poly_parts_ood_evaluation` length.
+    pub(crate) number_of_parts: usize,
     /// `challenges.z.pow(number_of_parts)`.
-    z_pow: FieldElement<FieldExtension>,
+    pub(crate) z_pow: FieldElement<FieldExtension>,
     /// `sum_j composition_poly_parts_ood_evaluation[j] * challenges.gammas[j]`.
-    h_sum_zpow: FieldElement<FieldExtension>,
+    pub(crate) h_sum_zpow: FieldElement<FieldExtension>,
 }
 
 // The verifier reads proofs in place from their rkyv archive; archived field
@@ -110,42 +141,49 @@ where
 #[cfg(not(target_endian = "little"))]
 compile_error!("the zero-copy STARK verifier requires a little-endian target");
 
-/// The functionality of a STARK verifier providing methods to run the STARK Verify protocol
-/// https://lambdaclass.github.io/lambdaworks/starks/protocol.html
-///
-/// Every method below takes proof data through a [`StarkProofView`] (and its
-/// nested `*View` types), a borrowed view implemented once for a real owned
-/// [`StarkProof`] and once for an rkyv-archived proof read in place. This is
-/// the single verification implementation: [`Self::multi_verify`] (owned) and
-/// [`Self::multi_verify_archived`] (archived, used by the recursion guest)
-/// are thin entry points that build the matching view and share every
-/// downstream check — no serialization, no duplicated logic.
+/// STARK verification shared by owned and archived [`StarkProofView`]s.
+/// [`Self::multi_verify`] and [`Self::multi_verify_archived`] differ only in how
+/// they borrow the proof, so the recursion guest runs the same checks.
 pub trait IsStarkVerifier<
-    Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync,
-    FieldExtension: Send + Sync + IsField,
+    Field: IsSubFieldOf<FieldExtension> + IsFFTField + Send + Sync + 'static,
+    FieldExtension: Send + Sync + IsField + 'static,
     PI,
+    H: StarkHash,
 > where
     Field::BaseType: math::field::element::NativeArchived,
     FieldExtension::BaseType: math::field::element::NativeArchived,
     PI: rkyv::Archive + Clone,
     <PI as rkyv::Archive>::Archived: rkyv::Deserialize<PI, PiDeserializer>,
 {
+    /// The query indexes: leaf indexes of the trace trees, uniform below
+    /// [`LeafLayout::query_bound`] — `lde / 2` (a row PAIR) today, `lde` under
+    /// one-row openings, where each index is one point of `D₀` (soundness:
+    /// sampling a pair and opening one of its points would bias `x₀`).
     fn sample_query_indexes(
         number_of_queries: usize,
         domain: &VerifierDomain<Field>,
+        leaf_layout: LeafLayout,
         transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
     ) -> Vec<usize> {
-        let domain_size = domain.lde_length as u64;
+        let bound = leaf_layout.query_bound(domain.lde_length as u64);
         (0..number_of_queries)
-            .map(|_| (transcript.sample_u64(domain_size >> 1)) as usize)
+            .map(|_| (transcript.sample_u64(bound)) as usize)
             .collect::<Vec<usize>>()
     }
 
-    /// The pruned-OOD layout for this AIR — the single place in the verifier that
-    /// reads the shape metadata (`trace_columns`, `step_size`, the
-    /// transition-offset count, and the next-row column set). Everything that used
-    /// to recompute these values now derives them from the returned
-    /// [`crate::ood::OodLayout`]. Pure AIR metadata, never a proof dimension.
+    /// The trace-tree leaf layout of `air`'s proof over `trace_length` rows
+    /// (row pairs, or one row under S2): a verifier-side constant from the
+    /// AIR's options and widths and the trace length the FRI layout already
+    /// trusts ([`crate::leaf_layout::table_leaf_layout`]).
+    fn leaf_layout(
+        air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
+        trace_length: usize,
+    ) -> LeafLayout {
+        crate::leaf_layout::table_leaf_layout(air, trace_length)
+    }
+
+    /// The AIR supplies the pruned [`crate::ood::OodLayout`] used by transcript
+    /// replay and verification. Proof dimensions are checked against it.
     fn ood_layout(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
     ) -> crate::ood::OodLayout {
@@ -157,20 +195,13 @@ pub trait IsStarkVerifier<
         )
     }
 
-    /// Checks whether the purported evaluations of the composition polynomial parts and the trace
-    /// polynomials at the out-of-domain challenge are consistent.
-    /// See https://lambdaclass.github.io/lambdaworks/starks/protocol.html#step-2-verify-claimed-composition-polynomial
-    /// Soundness (I3): both OOD blocks' shapes are a public function of the AIR,
-    /// never of the (prover-controlled) proof. The current-row block opens every
-    /// column over `step_size` rows; the next-row block opens only the
-    /// transition-window columns over the remaining rows, and is empty when the
-    /// AIR reads none.
+    /// Check consistency of the claimed trace and composition evaluations at the
+    /// out-of-domain challenge. The AIR fixes both OOD shapes: every column in the
+    /// `step_size` current rows and only transition-window columns in later rows.
     ///
-    /// Must run before Round 3, which absorbs the next-row block through
-    /// `get_row` — an unchecked `data[start..start + width]` slice. A hostile
-    /// archive whose advertised dims disagree with its data length would panic
-    /// there rather than be rejected as a false proof; `dimensions_consistent()`
-    /// closes that gap, which rkyv's bytecheck leaves open.
+    /// Check dimensions and backing length before Round 3 absorbs the next-row
+    /// block. Archive validation alone does not ensure they agree, and `get_row`
+    /// could panic on a malformed proof.
     fn ood_blocks_well_formed(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -196,24 +227,12 @@ pub trait IsStarkVerifier<
             && next.height() == expected_next_height
     }
 
-    /// Soundness (I3, opening side): every query opening's column counts are a
-    /// public function of the AIR, never of the (prover-controlled) proof.
-    ///
-    /// An opening splits the trace row into `precomputed ‖ main` (base) and `aux`
-    /// (extension), which the DEEP reconstruction consumes as one concatenated
-    /// row — so only their *sum* was pinned, against the AIR-pinned OOD width.
-    /// The leaf hash pins neither split either: `hash_data_from_slices` streams
-    /// `evaluations ‖ evaluations_sym` with no length prefix or separator.
-    ///
-    /// That is exploitable because the three trees are absorbed at different
-    /// times: the precomputed root not at all for a non-preprocessed AIR, and the
-    /// aux root only after the LogUp challenges. An unpinned split therefore lets
-    /// a prover pick columns *after* challenges they must precede. Both variants
-    /// accepted a false statement before this check; see `tests::opening_width_tests`
-    /// and `tests::aux_opening_width_tests`.
-    ///
-    /// Runs once per table, before any opening is read. Both slots are checked:
-    /// they are separate prover-supplied vectors.
+    /// Pin each query opening's precomputed, main and auxiliary widths to the AIR,
+    /// for both the regular and symmetric row. DEEP sees their concatenation and
+    /// the leaf hash does not bind the split. The precomputed root can be absent
+    /// and the auxiliary root follows the LogUp challenges. Without separate
+    /// width checks a prover could move columns across those commitment boundaries
+    /// and choose values after the challenges they must precede.
     fn trace_opening_widths_well_formed(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -236,6 +255,16 @@ pub trait IsStarkVerifier<
             None => return false,
         };
         let expected_aux = air.num_auxiliary_rap_columns();
+        // The symmetric slot exists only for row pairs: a one-row leaf holds
+        // the queried row alone, so every `evaluations_sym` must be EMPTY (a
+        // non-empty one would be hashed into the leaf and read by nothing).
+        let one_row = Self::leaf_layout(air, proof.trace_length()).is_one_row();
+        let sym = |n: usize| if one_row { 0 } else { n };
+        let (sym_precomputed, sym_main, sym_aux) = (
+            sym(expected_precomputed),
+            sym(expected_main),
+            sym(expected_aux),
+        );
 
         if proof.deep_poly_openings_len() < num_queries {
             return false;
@@ -255,36 +284,40 @@ pub trait IsStarkVerifier<
             let main = opening.main_trace_polys();
 
             precomputed == expected_precomputed
-                && precomputed_sym == expected_precomputed
+                && precomputed_sym == sym_precomputed
                 && main.evaluations().len() == expected_main
-                && main.evaluations_sym().len() == expected_main
+                && main.evaluations_sym().len() == sym_main
                 && aux == expected_aux
-                && aux_sym == expected_aux
+                && aux_sym == sym_aux
+                && (!one_row || opening.composition_poly().evaluations_sym().is_empty())
         })
     }
 
+    /// The three proof-derived inputs are passed as plain data rather than read
+    /// off a `StarkProofView`, so the check does not require its caller to hold
+    /// one. One constraint check, whatever the caller reads it from.
+    #[allow(clippy::too_many_arguments)]
     fn step_2_verify_claimed_composition_polynomial(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
-        proof: StarkProofView<'_, Field, FieldExtension, PI>,
+        trace_length: usize,
+        bus_table_contribution: Option<FieldElement<FieldExtension>>,
+        ood_current_row: &[FieldElement<FieldExtension>],
+        composition_parts_ood: &[FieldElement<FieldExtension>],
         public_inputs: &PI,
         domain: &VerifierDomain<Field>,
         challenges: &Challenges<FieldExtension>,
-        // The full current+next-row OOD grid, shape-checked and reconstructed once
-        // by the caller (after `ood_blocks_well_formed`) and shared with
-        // `step_3_verify_fri`. Its pruned next-row entries are zero — those are
-        // never read by any constraint. `step_size` accompanies it for the frame
-        // split below.
+        // The caller shape-checks and reconstructs this OOD grid for both verify steps.
+        // Pruned next-row entries are zero because the AIR never reads them.
         ood_full: &Table<FieldExtension>,
         step_size: usize,
     ) -> bool {
         crate::profile_markers::step_marker::<
             { crate::profile_markers::STEP_VERIFY_CLAIMED_COMPOSITION_POLYNOMIAL },
         >();
-        let trace_length = proof.trace_length();
         // Owned `BusPublicInputs` (just the table contribution L — one field
         // element) reconstructed for the AIR boundary call.
-        let bus_public_inputs = proof
-            .bus_table_contribution()
+        let bus_public_inputs = bus_table_contribution
+            .clone()
             .map(BusPublicInputs::from_contribution);
 
         let boundary_constraints = air.boundary_constraints(
@@ -309,8 +342,7 @@ pub trait IsStarkVerifier<
             .collect();
 
         let main_trace_width = air.trace_layout().0;
-        let trace_ood_evaluations = proof.trace_ood_evaluations();
-        let ood_row = trace_ood_evaluations.get_row(0);
+        let ood_row = ood_current_row;
 
         let (boundary_c_i_evaluations_num, mut boundary_c_i_evaluations_den): (
             Vec<FieldElement<FieldExtension>>,
@@ -352,8 +384,8 @@ pub trait IsStarkVerifier<
         // aux count; reject instead of underflowing. The current-row block keeps
         // the full trace width even under g·z pruning, so this still yields the
         // main width.
-        let num_main_trace_columns = match trace_ood_evaluations
-            .width()
+        let num_main_trace_columns = match ood_current_row
+            .len()
             .checked_sub(air.num_auxiliary_rap_columns())
         {
             Some(n) => n,
@@ -370,7 +402,7 @@ pub trait IsStarkVerifier<
                 Vec::new()
             };
 
-        let logup_table_offset = match proof.bus_table_contribution() {
+        let logup_table_offset = match bus_table_contribution {
             Some(contribution) => {
                 let n = FieldElement::<Field>::from(trace_length as u64);
                 match n.inv() {
@@ -418,8 +450,7 @@ pub trait IsStarkVerifier<
         let composition_poly_ood_evaluation =
             &boundary_quotient_ood_evaluation + transition_c_i_evaluations_sum;
 
-        let composition_poly_claimed_ood_evaluation = proof
-            .composition_poly_parts_ood_evaluation()
+        let composition_poly_claimed_ood_evaluation = composition_parts_ood
             .iter()
             .rev()
             .fold(FieldElement::zero(), |acc, coeff| {
@@ -429,28 +460,30 @@ pub trait IsStarkVerifier<
         composition_poly_claimed_ood_evaluation == composition_poly_ood_evaluation
     }
 
-    /// The FRI fold layout for this proof, derived from options + domain.
-    ///
-    /// Delegates to the shared [`crate::fri::terminal::FriFoldLayout`] so the
-    /// verifier's Fiat-Shamir replay and structural checks use exactly the same
-    /// arithmetic as the CPU and GPU provers; drift between them would break all
-    /// proofs. `VerifierDomain.lde_length` is the codeword size and
-    /// `lde_length / trace_length` the blowup factor.
+    /// Derive the fold layout from the AIR's options and the domain. The CPU prover,
+    /// GPU prover and verifier share [`crate::fri::terminal::FriFoldLayout`] so they
+    /// absorb the same roots and challenges. Reject layouts that cannot fit the table.
     // `FriFoldLayout` is a crate-internal helper type returned from a default method
     // of this public trait; the exposure is intentional (internal helper).
     #[allow(private_interfaces)]
     fn fri_termination_params(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         domain: &VerifierDomain<Field>,
-    ) -> crate::fri::terminal::FriFoldLayout {
-        let k = air.options().fri_final_poly_log_degree as u32;
+    ) -> Option<crate::fri::terminal::FriFoldLayout> {
         let blowup_log = (domain.lde_length / domain.trace_length).trailing_zeros();
-        crate::fri::terminal::FriFoldLayout::new(domain.lde_length.trailing_zeros(), blowup_log, k)
+        crate::fri::terminal::FriFoldLayout::for_options(
+            domain.lde_length.trailing_zeros(),
+            blowup_log,
+            air.options(),
+            Self::leaf_layout(air, domain.trace_length).is_one_row(),
+        )
+        .ok()
     }
 
     /// Reconstructs the Deep composition polynomial evaluations at the challenge indices values using the provided
     /// openings of the trace polynomials and the composition polynomial parts. It then uses these to verify that the
     /// FRI decommitments are valid and correspond to the Deep composition polynomial.
+    #[allow(clippy::too_many_arguments)]
     fn step_3_verify_fri(
         air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -462,31 +495,41 @@ pub trait IsStarkVerifier<
         ood_full: &Table<FieldExtension>,
         next_row_cols: &[usize],
         step_size: usize,
+        // The per-tree Merkle checks (`table_tree_checks`); this step reads the
+        // committed FRI layers' ones.
+        checks: &TableTreeChecks<'_>,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
         FieldElement<FieldExtension>: AsBytes + Sync + Send,
     {
         crate::profile_markers::step_marker::<{ crate::profile_markers::STEP_VERIFY_FRI }>();
+        // ---- Reconstruct the FRI terminal codeword from the final-poly coeffs ----
+        // The prover folds the deep composition codeword down to a terminal
+        // codeword of length `terminal_len = 2^(blowup_log + effective_k)` and sends
+        // the `2^effective_k` coefficients of the low-degree polynomial it encodes.
+        let Some(layout) = Self::fri_termination_params(air, domain) else {
+            return false;
+        };
+        let num_committed = layout.num_committed;
+        // Row pairs: DEEP at `x` and `−x` per query. One row: DEEP at the one
+        // point `x_r` (the sym vector comes back empty).
+        let leaf_layout = LeafLayout::from_one_row(layout.one_row);
         let (deep_poly_evaluations, deep_poly_evaluations_sym) =
-            match Self::reconstruct_deep_composition_poly_evaluations_for_all_queries(
+            match Self::reconstruct_deep_composition_poly_evaluations_for_layout(
                 challenges,
                 domain,
                 proof,
                 ood_full,
                 next_row_cols,
                 step_size,
+                leaf_layout,
             ) {
                 Some(pair) => pair,
                 None => return false,
             };
-
-        // ---- Reconstruct the FRI terminal codeword from the final-poly coeffs ----
-        // The prover folds the deep composition codeword down to a terminal
-        // codeword of length `terminal_len = 2^(blowup_log + effective_k)` and sends
-        // the `2^effective_k` coefficients of the low-degree polynomial it encodes.
-        let layout = Self::fri_termination_params(air, domain);
-        let num_committed = layout.num_committed;
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::fri::capture::record_deep(&deep_poly_evaluations, &deep_poly_evaluations_sym);
 
         // Structural check: number of committed FRI layers must equal
         // `num_committed` (zero when no fold or a single final fold happened).
@@ -498,19 +541,21 @@ pub trait IsStarkVerifier<
         if proof.fri_final_poly_coeffs().len() != (1usize << layout.effective_k) {
             return false;
         }
-        // Structural check: every per-query FRI decommitment must carry exactly
-        // `num_committed` layers. The fold loop in `verify_query_and_sym_openings`
-        // zips these untrusted, variable-length vecs against the committed layer
-        // roots, and they are NOT bound into the Fiat-Shamir transcript. Without
-        // this check a prover could send them empty (making the fold run zero
-        // iterations and accept the query vacuously) or padded (making the loop
-        // skip the terminal low-degree check), bypassing FRI entirely. This length
-        // check is the only thing that pins them, so it must run before the loop.
+        // Require exactly `num_committed` openings before zipping them with the roots.
+        // The transcript does not bind these lengths. An empty list skips the fold
+        // and padding can skip the terminal check. The format fixes each opening's
+        // width: one sibling for the legacy encoding or a full group otherwise.
+        let values_per_query = layout.opened_values_per_query();
         if (0..proof.query_list_len()).any(|i| {
             let decommitment = proof.query(i);
             decommitment.layers_auth_paths_len() != num_committed
-                || decommitment.layers_evaluations_sym().len() != num_committed
+                || decommitment.layers_evaluations_sym().len() != values_per_query
         }) {
+            return false;
+        }
+
+        // One check per committed layer, built with the same layer count.
+        if checks.fri.len() != num_committed {
             return false;
         }
 
@@ -526,11 +571,45 @@ pub trait IsStarkVerifier<
         let mut evaluation_point_inverse = challenges
             .iotas
             .iter()
-            .map(|iota| Self::query_challenge_to_evaluation_point(*iota, false, domain))
+            .map(|iota| Self::query_point(leaf_layout, *iota, domain))
             .collect::<Vec<FieldElement<Field>>>();
         // Any zero evaluation point means a malformed query index, reject.
         if FieldElement::inplace_batch_inverse(&mut evaluation_point_inverse).is_err() {
             return false;
+        }
+
+        if !layout.is_legacy() {
+            // Group encoding (S3): the ω_{2^d} tables once, then every query.
+            let mut roots_tables: Vec<Vec<FieldElement<Field>>> = Vec::new();
+            for &d in &layout.schedule {
+                let d = d as usize;
+                if roots_tables.len() <= d {
+                    roots_tables.resize(d + 1, Vec::new());
+                }
+                if roots_tables[d].is_empty() {
+                    match crate::fri::group::roots_of_unity_table::<Field>(d as u32) {
+                        Some(t) => roots_tables[d] = t,
+                        None => return false,
+                    }
+                }
+            }
+            return (0..challenges.iotas.len())
+                .zip(evaluation_point_inverse)
+                .all(|(i, eval)| {
+                    Self::verify_query_groups(
+                        &layout,
+                        &checks.fri,
+                        i,
+                        &challenges.zetas,
+                        challenges.iotas[i],
+                        proof.query(i),
+                        eval,
+                        &deep_poly_evaluations[i],
+                        deep_poly_evaluations_sym.get(i),
+                        &terminal_codeword,
+                        &roots_tables,
+                    )
+                });
         }
 
         (0..challenges.iotas.len())
@@ -545,8 +624,21 @@ pub trait IsStarkVerifier<
                     &deep_poly_evaluations[i],
                     &deep_poly_evaluations_sym[i],
                     &terminal_codeword,
+                    &checks.fri,
+                    i,
                 )
             })
+    }
+
+    /// The LDE-coset point query `q` opens first under `leaf_layout`: the row
+    /// at bit-reversed position `2q` for row pairs (as
+    /// [`Self::query_challenge_to_evaluation_point`]), `q` for one row.
+    fn query_point(
+        leaf_layout: LeafLayout,
+        q: usize,
+        domain: &VerifierDomain<Field>,
+    ) -> FieldElement<Field> {
+        domain.lde_coset_element(leaf_layout.query_rows(q, domain.lde_length).0)
     }
 
     /// Returns the field element element of the domain `domain` corresponding to the given FRI query index challenge `iota`.
@@ -562,41 +654,37 @@ pub trait IsStarkVerifier<
         domain.lde_coset_element(reverse_index(raw, domain.lde_length as u64))
     }
 
-    /// Verify a row-paired `PolynomialOpenings` against `root`. The row pair
-    /// (`2·iota`, `2·iota+1`) is committed as the single leaf at position `iota`,
-    /// so one Merkle path authenticates both `evaluations` (the row) and
-    /// `evaluations_sym` (its symmetric). Same layout used for trace and composition.
+    /// Authenticate both rows at leaf `iota`, which commits to rows `2·iota` and
+    /// `2·iota+1`. The tree's [`TreeCheck`] supplies the exact path length and, for
+    /// a capped tree, the authenticated cap owned by the first query.
     fn verify_opening_pair<E>(
         opening: PolynomialOpeningsView<'_, E>,
-        root: &Commitment,
+        check: &TreeCheck<'_>,
+        query: usize,
         iota: usize,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
         FieldElement<E>: AsBytes + Sync + Send,
-        E: IsField,
+        E: IsField + 'static,
         E::BaseType: math::field::element::NativeArchived,
         Field: IsSubFieldOf<E>,
     {
         // Two-slice leaf hash: the committed leaf is `evaluations ‖ evaluations_sym`,
         // hashed without allocating the concatenation (see `hash_data_from_slices`).
-        let leaf_hash = BatchedMerkleTreeBackend::<E>::hash_data_from_slices(
+        let leaf_hash = <H::Batched<E> as IsStreamingLeafBackend<E>>::hash_data_from_slices(
             opening.evaluations(),
             opening.evaluations_sym(),
         );
-        verify_merkle_path_from_leaf_hash::<BatchedMerkleTreeBackend<E>>(
-            opening.merkle_path(),
-            root,
-            iota,
-            leaf_hash,
-        )
+        check.verify::<H::Batched<E>>(query, opening.merkle_path(), iota, leaf_hash)
     }
 
     /// Verify opening Open(tⱼ(D_LDE), 𝜐) and Open(tⱼ(D_LDE), -𝜐) for all trace polynomials tⱼ,
     /// where 𝜐 and -𝜐 are the elements corresponding to the index challenge `iota`.
     fn verify_trace_openings(
-        proof: StarkProofView<'_, Field, FieldExtension, PI>,
         deep_poly_openings: DeepPolynomialOpeningView<'_, Field, FieldExtension>,
+        checks: &TableTreeChecks<'_>,
+        query: usize,
         iota: usize,
     ) -> bool
     where
@@ -606,42 +694,31 @@ pub trait IsStarkVerifier<
         // Main trace (multiplicities for preprocessed, full trace for normal).
         let mut ok = Self::verify_opening_pair::<Field>(
             deep_poly_openings.main_trace_polys(),
-            proof.lde_trace_main_merkle_root(),
+            &checks.main,
+            query,
             iota,
         );
 
-        // Precomputed trace (preprocessed tables only). Mismatched presence:
-        // `(Some(root), None)` and any `(None, Some(opening))` carrying at least
-        // one column are rejected upstream by `trace_opening_widths_well_formed`
-        // (which pins the precomputed opening width to the AIR — zero for a
-        // non-preprocessed AIR) and, for the missing-root case, by the round-1
-        // preprocessed-commitment check. What is left for this arm is the
-        // degenerate `(None, Some(opening))` with a zero-width opening, which
-        // upstream cannot distinguish from an absent one. Keep it: this is the
-        // only site that rejects that shape, and the check keeps the function
-        // self-contained.
+        // The AIR width and Round 1 root checks reject mismatched precomputed data
+        // except an explicit zero-width opening with no root. Keep this presence
+        // check: it is the only check that rejects that case.
         ok &= match (
-            proof.lde_trace_precomputed_merkle_root(),
+            checks.precomputed.as_ref(),
             deep_poly_openings.precomputed_trace_polys(),
         ) {
-            (Some(root), Some(opening)) => Self::verify_opening_pair::<Field>(opening, root, iota),
+            (Some(check), Some(opening)) => {
+                Self::verify_opening_pair::<Field>(opening, check, query, iota)
+            }
             (None, None) => true,
             _ => false,
         };
 
-        // Auxiliary trace. This authenticates the opening against the aux root;
-        // it does NOT constrain how many columns that opening has. Nothing here
-        // did, and that was a live break: the aux root is absorbed only after the
-        // shared LogUp challenges, so a prover that moved main columns into the
-        // aux tree got to choose them after seeing `z`/`alpha`
-        // (`tests::aux_opening_width_tests`). The width is pinned upstream by
-        // `trace_opening_widths_well_formed`; do not re-derive it from the proof.
-        ok &= match (
-            proof.lde_trace_aux_merkle_root(),
-            deep_poly_openings.aux_trace_polys(),
-        ) {
-            (Some(root), Some(opening)) => {
-                Self::verify_opening_pair::<FieldExtension>(opening, root, iota)
+        // This path binds values to the aux root, which follows the LogUp challenges.
+        // `trace_opening_widths_well_formed` pins the aux width to the AIR. Keep that
+        // check so a prover cannot move main columns into this later commitment.
+        ok &= match (checks.aux.as_ref(), deep_poly_openings.aux_trace_polys()) {
+            (Some(check), Some(opening)) => {
+                Self::verify_opening_pair::<FieldExtension>(opening, check, query, iota)
             }
             (None, None) => true,
             _ => false,
@@ -654,8 +731,9 @@ pub trait IsStarkVerifier<
     /// polynomial, where 𝜐 and -𝜐 are the elements corresponding to the index challenge `iota`.
     fn verify_composition_poly_opening(
         deep_poly_openings: DeepPolynomialOpeningView<'_, Field, FieldExtension>,
-        composition_poly_merkle_root: &Commitment,
-        iota: &usize,
+        check: &TreeCheck<'_>,
+        query: usize,
+        iota: usize,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
@@ -663,15 +741,17 @@ pub trait IsStarkVerifier<
     {
         let composition_poly = deep_poly_openings.composition_poly();
         // Two-slice leaf hash of `evaluations ‖ evaluations_sym`, no concat alloc.
-        let leaf_hash = BatchedMerkleTreeBackend::<FieldExtension>::hash_data_from_slices(
+        let leaf_hash = <H::Batched<FieldExtension> as IsStreamingLeafBackend<
+            FieldExtension,
+        >>::hash_data_from_slices(
             composition_poly.evaluations(),
             composition_poly.evaluations_sym(),
         );
 
-        verify_merkle_path_from_leaf_hash::<BatchedMerkleTreeBackend<FieldExtension>>(
+        check.verify::<H::Batched<FieldExtension>>(
+            query,
             composition_poly.merkle_path(),
-            composition_poly_merkle_root,
-            *iota,
+            iota,
             leaf_hash,
         )
     }
@@ -682,6 +762,7 @@ pub trait IsStarkVerifier<
     fn step_4_verify_trace_and_composition_openings(
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
         challenges: &Challenges<FieldExtension>,
+        checks: &TableTreeChecks<'_>,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
@@ -692,19 +773,112 @@ pub trait IsStarkVerifier<
         >();
         // `step_3_verify_fri` (which runs before this) already rejects proofs
         // whose `deep_poly_openings` is shorter than `challenges.iotas`.
-        challenges.iotas.iter().enumerate().all(|(i, iota_n)| {
+        challenges.iotas.iter().enumerate().all(|(i, &iota_n)| {
             let deep_poly_opening = proof.deep_poly_opening(i);
-            Self::verify_composition_poly_opening(
-                deep_poly_opening,
-                proof.composition_poly_root(),
-                iota_n,
-            ) && Self::verify_trace_openings(proof, deep_poly_opening, *iota_n)
+            Self::verify_composition_poly_opening(deep_poly_opening, &checks.composition, i, iota_n)
+                && Self::verify_trace_openings(deep_poly_opening, checks, i, iota_n)
+        })
+    }
+
+    /// Build a Merkle check per tree from the AIR's options and LDE size.
+    /// [`StarkCaps`] fixes the depths and cap heights. Trace, precomputed, aux
+    /// and composition depth is `log2(lde) − 1`. FRI depth follows the fold layout.
+    /// Require exactly `depth − c` siblings even at cap height zero, or an internal
+    /// node could authenticate as a leaf.
+    ///
+    /// The first opening owns each nonzero cap. The caller checks opening counts
+    /// and widths first. Use checked access here so missing openings or layers
+    /// reject cleanly. At cap height zero no opening is read. The fold layout
+    /// also fixes the exact number of FRI roots.
+    fn table_tree_checks<'a>(
+        air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
+        proof: StarkProofView<'a, Field, FieldExtension, PI>,
+        domain: &VerifierDomain<Field>,
+    ) -> Option<TableTreeChecks<'a>>
+    where
+        FieldElement<Field>: AsBytes + Sync + Send,
+        FieldElement<FieldExtension>: AsBytes + Sync + Send,
+    {
+        let options = air.options();
+        // A format this verifier cannot lay out rejects here, as in step 3.
+        let layout = Self::fri_termination_params(air, domain)?;
+        let num_committed = layout.num_committed;
+        let lde_log = domain.lde_length.trailing_zeros() as usize;
+        // Every depth from the table's layouts (row pairs: `log2(lde) − 1`;
+        // one row: `log2(lde)`; a group tree per FRI layer under a fold
+        // schedule) — at the default exactly `StarkCaps::new`'s.
+        let caps = StarkCaps::from_layout(
+            options.format.merkle_cap,
+            options.fri_number_of_queries,
+            lde_log,
+            &layout,
+        );
+        let fri_roots = proof.fri_layers_merkle_roots();
+        if fri_roots.len() != num_committed {
+            return None;
+        }
+        // The owner opening: query 0, read only for a capped tree and only
+        // once it is known to exist.
+        let owner = || (proof.deep_poly_openings_len() > 0).then(|| proof.deep_poly_opening(0));
+        let (d, c) = (caps.trace_depth, caps.trace);
+
+        let main = TreeCheck::build::<H::Batched<Field>>(
+            proof.lde_trace_main_merkle_root(),
+            d,
+            c,
+            || owner().map(|o| o.main_trace_polys().merkle_path()),
+        )?;
+        let precomputed = match proof.lde_trace_precomputed_merkle_root() {
+            Some(root) => Some(TreeCheck::build::<H::Batched<Field>>(root, d, c, || {
+                owner()?.precomputed_trace_polys().map(|p| p.merkle_path())
+            })?),
+            None => None,
+        };
+        let aux = match proof.lde_trace_aux_merkle_root() {
+            Some(root) => Some(TreeCheck::build::<H::Batched<FieldExtension>>(
+                root,
+                d,
+                c,
+                || owner()?.aux_trace_polys().map(|p| p.merkle_path()),
+            )?),
+            None => None,
+        };
+        let composition = TreeCheck::build::<H::Batched<FieldExtension>>(
+            proof.composition_poly_root(),
+            d,
+            c,
+            || owner().map(|o| o.composition_poly().merkle_path()),
+        )?;
+        let fri = fri_roots
+            .iter()
+            .enumerate()
+            .map(|(i, root)| {
+                TreeCheck::build::<H::Batched<FieldExtension>>(
+                    root,
+                    caps.fri_depths[i],
+                    caps.fri[i],
+                    || {
+                        (proof.query_list_len() > 0)
+                            .then(|| proof.query(0))
+                            .filter(|q| q.layers_auth_paths_len() > i)
+                            .map(|q| q.layer_auth_path(i))
+                    },
+                )
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(TableTreeChecks {
+            main,
+            precomputed,
+            aux,
+            composition,
+            fri,
         })
     }
 
     /// Verifies the openings of a fold polynomial of an inner layer of FRI.
     fn verify_fri_layer_openings(
-        merkle_root: &Commitment,
+        check: &TreeCheck<'_>,
+        query: usize,
         auth_path_sym: &[Commitment],
         evaluation: &FieldElement<FieldExtension>,
         evaluation_sym: &FieldElement<FieldExtension>,
@@ -720,22 +894,79 @@ pub trait IsStarkVerifier<
             vec![evaluation.clone(), evaluation_sym.clone()]
         };
 
-        verify_merkle_path::<BatchedMerkleTreeBackend<FieldExtension>>(
+        check.verify::<H::Batched<FieldExtension>>(
+            query,
             auth_path_sym,
-            merkle_root,
             iota >> 1,
-            &evaluations,
+            <H::Batched<FieldExtension> as IsMerkleTreeBackend>::hash_data(&evaluations),
         )
     }
 
-    /// Verify a single FRI query
-    /// `zetas`: the vector of all challenges sent by the verifier to the prover at the commit
-    /// phase to fold polynomials.
-    /// `iota`: the index challenge of this FRI query. This index uniquely determines two elements 𝜐 and -𝜐
-    /// of the evaluation domain of FRI layer 0.
-    /// `evaluation_point_inv`: precomputed value of 𝜐⁻¹.
-    /// `deep_composition_evaluation`: precomputed value of p₀(𝜐), where p₀ is the deep composition polynomial.
-    /// `deep_composition_evaluation_sym`: precomputed value of p₀(-𝜐), where p₀ is the deep composition polynomial.
+    /// Verify a FRI query under the group encoding. For row pairs, fold the two
+    /// DEEP evaluations into the first committed layer. With zero folds, check
+    /// both against the terminal codeword. For a single row, the input slot
+    /// holds `DEEP(x_r)` itself, including at `terminal[r]` when there are no folds.
+    /// [`crate::fri::group::verify_query_groups`] checks the committed groups and terminal.
+    // Crate-internal layout type on a default method, as `fri_termination_params`.
+    #[allow(clippy::too_many_arguments, private_interfaces)]
+    fn verify_query_groups(
+        layout: &crate::fri::terminal::FriFoldLayout,
+        // One per committed layer (`table_tree_checks`, at the layout's group
+        // tree depths), and this query's position in proof order (query 0 is
+        // every capped layer's owner).
+        fri_checks: &[TreeCheck<'_>],
+        query: usize,
+        zetas: &[FieldElement<FieldExtension>],
+        iota: usize,
+        fri_decommitment: FriDecommitmentView<'_, FieldExtension>,
+        evaluation_point_inv: FieldElement<Field>,
+        p0_eval: &FieldElement<FieldExtension>,
+        p0_eval_sym: Option<&FieldElement<FieldExtension>>,
+        terminal_codeword: &[FieldElement<FieldExtension>],
+        roots_tables: &[Vec<FieldElement<Field>>],
+    ) -> bool
+    where
+        FieldElement<Field>: AsBytes + Sync + Send,
+        FieldElement<FieldExtension>: AsBytes + Sync + Send,
+    {
+        // The encoding of the DEEP value(s) must match the layout: a
+        // one-row layout has no symmetric value, a row-pair one needs it.
+        let (v, y_inv) = match (layout.one_row, p0_eval_sym) {
+            (true, None) => (p0_eval.clone(), evaluation_point_inv),
+            (false, Some(p0_eval_sym)) => {
+                if zetas.is_empty() {
+                    return terminal_codeword
+                        .get(iota * 2)
+                        .is_some_and(|t| p0_eval == t)
+                        && terminal_codeword
+                            .get(iota * 2 + 1)
+                            .is_some_and(|t| p0_eval_sym == t);
+                }
+                // Fold 0 (binary, uncommitted) consumes the DEEP pair: p₁(𝜐²).
+                let v = (p0_eval + p0_eval_sym)
+                    + &evaluation_point_inv * &zetas[0] * (p0_eval - p0_eval_sym);
+                (v, evaluation_point_inv.square())
+            }
+            _ => return false,
+        };
+        crate::fri::group::verify_query_groups::<Field, FieldExtension, H::Batched<FieldExtension>>(
+            layout,
+            fri_checks,
+            query,
+            |j| fri_decommitment.layer_auth_path(j),
+            fri_decommitment.layers_evaluations_sym(),
+            zetas,
+            iota,
+            v,
+            y_inv,
+            terminal_codeword,
+            roots_tables,
+        )
+    }
+
+    /// Verify the binary FRI query at `iota`, which identifies `υ` and `−υ`.
+    /// The caller supplies the inverse of `υ`, the two DEEP evaluations and the
+    /// fold challenges `zetas` from the commitment transcript.
     #[allow(clippy::too_many_arguments)]
     fn verify_query_and_sym_openings(
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
@@ -746,6 +977,10 @@ pub trait IsStarkVerifier<
         deep_composition_evaluation: &FieldElement<FieldExtension>,
         deep_composition_evaluation_sym: &FieldElement<FieldExtension>,
         terminal_codeword: &[FieldElement<FieldExtension>],
+        // One per committed layer (`table_tree_checks`), and this query's
+        // position in proof order (query 0 is every capped layer's owner).
+        fri_checks: &[TreeCheck<'_>],
+        query: usize,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
@@ -781,24 +1016,22 @@ pub trait IsStarkVerifier<
             (p0_eval + p0_eval_sym) + evaluation_point_inv * &zetas[0] * (p0_eval - p0_eval_sym);
         let mut index = iota;
 
-        // Fold through every committed layer: use the proof to verify the openings
-        // of pᵢ(−𝜐^(2ⁱ)) (given by the prover) and pᵢ(𝜐^(2ⁱ)) (computed on the
-        // previous iteration), then obtain pᵢ₊₁(𝜐^(2ⁱ⁺¹)). When there are no
-        // committed layers (`total_folds == 1`, a single final fold) this fold is
-        // empty and `v`/`index` already hold the terminal-layer value/position.
-        let openings_ok = fri_layers_merkle_roots
+        // Authenticate the running value and its sibling, then fold to the next layer.
+        // With no committed layers, `v` and `index` already address the terminal codeword.
+        let openings_ok = fri_checks
             .iter()
             .zip(fri_decommitment.layers_evaluations_sym())
             .zip(evaluation_point_vec)
             .enumerate()
             .fold(
                 true,
-                |result, (i, ((merkle_root, evaluation_sym), evaluation_point_inv))| {
+                |result, (i, ((check, evaluation_sym), evaluation_point_inv))| {
                     // Verify opening Open(pᵢ(Dₖ), −𝜐^(2ⁱ)) and Open(pᵢ(Dₖ), 𝜐^(2ⁱ)).
                     // `v` is pᵢ(𝜐^(2ⁱ)).
                     // `evaluation_sym` is pᵢ(−𝜐^(2ⁱ)).
                     let openings_ok = Self::verify_fri_layer_openings(
-                        merkle_root,
+                        check,
+                        query,
                         fri_decommitment.layer_auth_path(i),
                         &v,
                         evaluation_sym,
@@ -818,27 +1051,36 @@ pub trait IsStarkVerifier<
                 },
             );
 
-        // After folding through all committed layers, `v` is the query's value at
-        // the terminal layer and `index` its FRI-order position there. Check it
-        // against the reconstructed terminal codeword. This single check covers
-        // both the single-fold (`total_folds == 1`, empty fold above) and
-        // multi-fold regimes; `.get()` fails closed on an out-of-range index.
+        // Check the folded value against the terminal codeword even if the committed
+        // layer loop was empty. Checked access rejects an out-of-range position.
         let terminal_ok = terminal_codeword.get(index).is_some_and(|t| &v == t);
         openings_ok & terminal_ok
     }
 
-    /// Sums that depend only on `challenges` and proof-level OOD/gamma data —
-    /// identical for every FRI query — computed once instead of once per
-    /// query.
-    ///
-    /// g·z pruning: the trace OOD values come from the reconstructed full grid
-    /// `ood_full` (current-row block plus the scattered next-row window, zeros
-    /// elsewhere), not from `proof.trace_ood_evaluations()` which now carries
-    /// only the current-row block. Pruned positions are zero in both the grid
-    /// and `trace_term_coeffs`, so next rows sum only the window columns.
+    /// Compute the DEEP terms shared by all queries from the proof view.
+    /// The OOD grid includes the scattered next-row window. Pruned positions
+    /// have zero coefficients and contribute nothing.
+    /// [`Self::query_invariant_deep_terms_from_parts`] also serves slice-based callers.
     fn compute_query_invariant_deep_terms(
         challenges: &Challenges<FieldExtension>,
         proof: StarkProofView<'_, Field, FieldExtension, PI>,
+        ood_full: &Table<FieldExtension>,
+        next_row_cols: &[usize],
+        step_size: usize,
+    ) -> Option<QueryInvariantDeepTerms<FieldExtension>> {
+        Self::query_invariant_deep_terms_from_parts(
+            challenges,
+            proof.composition_poly_parts_ood_evaluation(),
+            ood_full,
+            next_row_cols,
+            step_size,
+        )
+    }
+
+    /// `composition_parts_ood` is the proof's `Hᵢ(z^N)` values.
+    fn query_invariant_deep_terms_from_parts(
+        challenges: &Challenges<FieldExtension>,
+        composition_parts_ood: &[FieldElement<FieldExtension>],
         ood_full: &Table<FieldExtension>,
         next_row_cols: &[usize],
         step_size: usize,
@@ -874,7 +1116,6 @@ pub trait IsStarkVerifier<
             ood_row_sum.push(sum);
         }
 
-        let composition_parts_ood = proof.composition_poly_parts_ood_evaluation();
         let number_of_parts = composition_parts_ood.len();
         let z_pow = challenges.z.pow(number_of_parts);
 
@@ -906,15 +1147,35 @@ pub trait IsStarkVerifier<
         next_row_cols: &[usize],
         step_size: usize,
     ) -> Option<DeepPolynomialEvaluations<FieldExtension>> {
+        Self::reconstruct_deep_composition_poly_evaluations_for_layout(
+            challenges,
+            domain,
+            proof,
+            ood_full,
+            next_row_cols,
+            step_size,
+            LeafLayout::RowPair,
+        )
+    }
+
+    /// [`Self::reconstruct_deep_composition_poly_evaluations_for_all_queries`]
+    /// under a leaf layout: for row pairs, DEEP at each query's two points
+    /// (`x`, `−x`); for one row, DEEP at the query's one point `x_r` and an
+    /// EMPTY symmetric vector (the openings carry no symmetric row).
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_deep_composition_poly_evaluations_for_layout(
+        challenges: &Challenges<FieldExtension>,
+        domain: &VerifierDomain<Field>,
+        proof: StarkProofView<'_, Field, FieldExtension, PI>,
+        ood_full: &Table<FieldExtension>,
+        next_row_cols: &[usize],
+        step_size: usize,
+        leaf_layout: LeafLayout,
+    ) -> Option<DeepPolynomialEvaluations<FieldExtension>> {
         let num_queries = challenges.iotas.len();
 
-        // `deep_poly_openings` comes straight from the untrusted proof and its
-        // length is not otherwise pinned (the `query_list.len()` guard checks a
-        // different field). The loop below indexes `deep_poly_openings[i]` for
-        // every `i` in `0..num_queries`, so a truncated Vec would panic the
-        // verifier with an out-of-bounds index on a malicious proof. Reject
-        // instead. (Extra entries are harmless — they are never indexed —
-        // matching the `<` convention of the `query_list` guard.)
+        // The query-list guard covers a different field. Check the DEEP opening count
+        // before indexing it by query so a truncated proof cannot panic.
         if proof.deep_poly_openings_len() < num_queries {
             return None;
         }
@@ -928,13 +1189,41 @@ pub trait IsStarkVerifier<
         let primitive_root = &Field::get_primitive_root_of_unity(domain.root_order as u64)
             .expect("verifier domain root_order is a valid power of two");
 
-        let query_invariant_terms = Self::compute_query_invariant_deep_terms(
+        let query_invariant_terms = Self::query_invariant_deep_terms_from_parts(
             challenges,
-            proof,
+            proof.composition_poly_parts_ood_evaluation(),
             ood_full,
             next_row_cols,
             step_size,
         )?;
+
+        if leaf_layout.is_one_row() {
+            for (i, r) in challenges.iotas.iter().enumerate() {
+                let opening = proof.deep_poly_opening(i);
+                let lde_precomputed: &[FieldElement<Field>] = opening
+                    .precomputed_trace_polys()
+                    .map(|p| p.evaluations())
+                    .unwrap_or(&[]);
+                let lde_aux: &[FieldElement<FieldExtension>] = opening
+                    .aux_trace_polys()
+                    .map(|a| a.evaluations())
+                    .unwrap_or(&[]);
+                let point = Self::query_point(leaf_layout, *r, domain);
+                deep_poly_evaluations.push(Self::reconstruct_deep_composition_poly_evaluation_at(
+                    &point,
+                    primitive_root,
+                    challenges,
+                    &query_invariant_terms,
+                    next_row_cols,
+                    step_size,
+                    lde_precomputed,
+                    opening.main_trace_polys().evaluations(),
+                    lde_aux,
+                    opening.composition_poly().evaluations(),
+                )?);
+            }
+            return Some((deep_poly_evaluations, deep_poly_evaluations_sym));
+        }
 
         for (i, iota) in challenges.iotas.iter().enumerate() {
             let opening = proof.deep_poly_opening(i);
@@ -992,15 +1281,105 @@ pub trait IsStarkVerifier<
         Some((deep_poly_evaluations, deep_poly_evaluations_sym))
     }
 
-    /// Reconstructs the deep composition polynomial evaluation at a query's
-    /// point and its symmetric counterpart together. Rewriting the per-element
-    /// trace term `coeff*(base-ood)*denom` as `denom*(coeff*base - coeff*ood)`
-    /// isolates `coeff*ood` (identical for both points, hoisted into
-    /// `query_invariant_terms`) from `coeff*base` (per-point), so both points
-    /// share the OOD walk and a single batch-inverse for their denominators.
-    /// g·z pruning restricts next rows (`row_idx >= step_size`) to the
-    /// transition-window columns `next_row_cols` — all other next-row
-    /// coefficients are zero, so those terms vanish from both sums.
+    /// The deep composition polynomial at ONE point (one-row openings, S2):
+    /// the same terms as [`Self::reconstruct_deep_composition_poly_evaluation_pair`]
+    /// at `evaluation_point` alone, with the same panic guards (a malformed
+    /// width, a zero denominator → `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_deep_composition_poly_evaluation_at(
+        evaluation_point: &FieldElement<Field>,
+        primitive_root: &FieldElement<Field>,
+        challenges: &Challenges<FieldExtension>,
+        query_invariant_terms: &QueryInvariantDeepTerms<FieldExtension>,
+        next_row_cols: &[usize],
+        step_size: usize,
+        lde_trace_precomputed_evaluations: &[FieldElement<Field>],
+        lde_trace_main_evaluations: &[FieldElement<Field>],
+        lde_trace_aux_evaluations: &[FieldElement<FieldExtension>],
+        lde_composition_poly_parts_evaluation: &[FieldElement<FieldExtension>],
+    ) -> Option<FieldElement<FieldExtension>> {
+        let height = query_invariant_terms.ood_row_sum.len();
+        let width = query_invariant_terms.ood_width;
+        let trace_term_coeffs = &challenges.trace_term_coeffs;
+        let num_precomputed = lde_trace_precomputed_evaluations.len();
+        let num_base = num_precomputed + lde_trace_main_evaluations.len();
+        let base_at = |col: usize| -> &FieldElement<Field> {
+            if col < num_precomputed {
+                &lde_trace_precomputed_evaluations[col]
+            } else {
+                &lde_trace_main_evaluations[col - num_precomputed]
+            }
+        };
+        if num_base + lde_trace_aux_evaluations.len() != width {
+            return None;
+        }
+
+        let mut denoms = Vec::with_capacity(height);
+        let mut current_z = challenges.z.clone();
+        for _ in 0..height {
+            denoms.push(evaluation_point - &current_z);
+            current_z = primitive_root * &current_z;
+        }
+        FieldElement::inplace_batch_inverse(&mut denoms).ok()?;
+
+        let mut trace_term = FieldElement::<FieldExtension>::zero();
+        for (row_idx, denom) in denoms.iter().enumerate() {
+            let ood_row_sum = &query_invariant_terms.ood_row_sum[row_idx];
+            let mut base_row_sum = FieldElement::<FieldExtension>::zero();
+            let mut add = |col_idx: usize, coeff: &FieldElement<FieldExtension>| {
+                if col_idx < num_base {
+                    base_row_sum += base_at(col_idx) * coeff;
+                } else {
+                    base_row_sum += coeff * &lde_trace_aux_evaluations[col_idx - num_base];
+                }
+            };
+            if row_idx < step_size {
+                for (col_idx, coeff_col) in trace_term_coeffs.iter().enumerate() {
+                    add(col_idx, &coeff_col[row_idx]);
+                }
+            } else {
+                for &col_idx in next_row_cols {
+                    add(col_idx, &trace_term_coeffs[col_idx][row_idx]);
+                }
+            }
+            trace_term += denom * &(&base_row_sum - ood_row_sum);
+        }
+
+        // The commitment-time answers' quotients (`crate::commit_ood`).
+        if let Some(ood) = &challenges.commit_ood {
+            let denom = (evaluation_point - &ood.point).inv().ok()?;
+            let mut sum = FieldElement::<FieldExtension>::zero();
+            for (i, coeff) in ood.coeffs.iter().enumerate() {
+                let col = ood.first_col + i;
+                if col >= num_base {
+                    return None;
+                }
+                sum += base_at(col) * coeff;
+            }
+            trace_term += denom * (sum - &ood.answers_sum);
+        }
+
+        let number_of_parts = query_invariant_terms.number_of_parts;
+        if lde_composition_poly_parts_evaluation.len() != number_of_parts {
+            return None;
+        }
+        let denom_composition = (evaluation_point - &query_invariant_terms.z_pow)
+            .inv()
+            .ok()?;
+        let mut h_sum = FieldElement::<FieldExtension>::zero();
+        for (h, gamma) in lde_composition_poly_parts_evaluation
+            .iter()
+            .zip(&challenges.gammas)
+        {
+            h_sum += h * gamma;
+        }
+        let h_terms = (&h_sum - &query_invariant_terms.h_sum_zpow) * denom_composition;
+        Some(trace_term + h_terms)
+    }
+
+    /// Compute both symmetric DEEP evaluations with one batch inverse.
+    /// The OOD terms in `query_invariant_terms` are common to both points.
+    /// Only `next_row_cols` contribute because the other coefficients are zero.
     #[allow(clippy::too_many_arguments)]
     fn reconstruct_deep_composition_poly_evaluation_pair<'b>(
         evaluation_point: &FieldElement<Field>,
@@ -1045,20 +1424,10 @@ pub trait IsStarkVerifier<
             }
         };
 
-        // Runtime guards: a malformed proof may supply opening evaluations
-        // whose column count does not match the OOD table width, or whose
-        // regular/symmetric base-column split disagree. Without these checks
-        // the indexing below would panic in release builds.
-        //
-        // These are panic guards on the *sum* only, and are redundant for proofs
-        // that reached here through `verify_rounds_2_to_4`:
-        // `trace_opening_widths_well_formed` already pinned each of the three
-        // widths (precomputed, main, aux) to the AIR, for both the regular and
-        // the symmetric slot. That is the authoritative check — soundness must
-        // not be argued from the sum alone, since the precomputed↔main and
-        // main↔aux splits move columns between trees that are transcript-bound at
-        // different times. This function has no AIR, so it keeps the weaker
-        // guards to stay panic-free on its own.
+        // Check total width and the symmetric split before indexing so direct callers
+        // reject malformed rows. `trace_opening_widths_well_formed` separately checks
+        // each width against the AIR, which is required because the three roots bind
+        // their columns at different transcript stages.
         if num_base != num_base_sym {
             return None;
         }
@@ -1105,11 +1474,8 @@ pub trait IsStarkVerifier<
                     }
                 }
             } else {
-                // g·z pruning: the next-row block opens only transition-window
-                // columns; every other column's coefficient is zero
-                // (`build_pruned_trace_term_coeffs`), so summing the window
-                // alone is exact — and skipping the rest is where the
-                // verifier/recursion cycle saving lands.
+                // `build_pruned_trace_term_coeffs` zeros the coefficients outside the AIR's
+                // next-row window. Only that window contributes to the sum.
                 for &col_idx in next_row_cols {
                     let coeff = &trace_term_coeffs[col_idx][row_idx];
                     if col_idx < num_base {
@@ -1124,6 +1490,28 @@ pub trait IsStarkVerifier<
             }
             trace_term += &denoms_trace[row_idx] * &(&base_row_sum - ood_row_sum);
             trace_term_sym += &denoms_trace_sym[row_idx] * &(&base_row_sum_sym - ood_row_sum);
+        }
+
+        // The commitment-time answers' quotients (`crate::commit_ood`), at
+        // both points.
+        if let Some(ood) = &challenges.commit_ood {
+            let mut denoms = [
+                evaluation_point - &ood.point,
+                evaluation_point_sym - &ood.point,
+            ];
+            FieldElement::inplace_batch_inverse(&mut denoms).ok()?;
+            let mut sum = FieldElement::<FieldExtension>::zero();
+            let mut sum_sym = FieldElement::<FieldExtension>::zero();
+            for (i, coeff) in ood.coeffs.iter().enumerate() {
+                let col = ood.first_col + i;
+                if col >= num_base {
+                    return None;
+                }
+                sum += base_at(col) * coeff;
+                sum_sym += base_at_sym(col) * coeff;
+            }
+            trace_term += &denoms[0] * (sum - &ood.answers_sum);
+            trace_term_sym += &denoms[1] * (sum_sym - &ood.answers_sum);
         }
 
         let number_of_parts = query_invariant_terms.number_of_parts;
@@ -1229,6 +1617,128 @@ pub trait IsStarkVerifier<
         FieldElement<Field>: AsBytes + Sync + Send,
         FieldElement<FieldExtension>: AsBytes + Sync + Send,
     {
+        Self::multi_verify_views_with(airs, proofs, None, transcript, expected_bus_balance)
+    }
+
+    /// Verifies a proof made by `multi_prove_bound`, with every table's
+    /// commitment-time answers (`crate::commit_ood`): the answer counts are
+    /// the AIRs', checked before anything is absorbed; `z0` is drawn after the
+    /// last root and every answer absorbed before the shared LogUp challenges;
+    /// each table's DEEP polynomial carries its answers.
+    fn multi_verify_views_bound<'p>(
+        airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
+        proofs: impl ProofViewSource<'p, Field, FieldExtension, PI>,
+        commit_ood: &[Vec<FieldElement<FieldExtension>>],
+        transcript: &mut (impl IsStarkTranscript<FieldExtension, Field> + Clone),
+        expected_bus_balance: &FieldElement<FieldExtension>,
+    ) -> bool
+    where
+        Field: 'p,
+        FieldExtension: 'p,
+        PI: 'p,
+        FieldElement<Field>: AsBytes + Sync + Send,
+        FieldElement<FieldExtension>: AsBytes + Sync + Send,
+    {
+        Self::multi_verify_views_with(
+            airs,
+            proofs,
+            Some(commit_ood),
+            transcript,
+            expected_bus_balance,
+        )
+    }
+
+    /// After all roots, check the commitment-time answer counts and coset offsets
+    /// against the AIRs, draw `z0`, and absorb the answers. Verification and Phase A
+    /// replay share this schedule.
+    fn absorb_commit_ood<'p>(
+        airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
+        proofs: &impl ProofViewSource<'p, Field, FieldExtension, PI>,
+        commit_ood: &[Vec<FieldElement<FieldExtension>>],
+        transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
+    ) -> Option<FieldElement<FieldExtension>>
+    where
+        Field: 'p,
+        FieldExtension: 'p,
+        PI: 'p,
+    {
+        if commit_ood.len() != airs.len() || proofs.view_len() != airs.len() {
+            return None;
+        }
+        let mut shapes = Vec::with_capacity(airs.len());
+        for ((air, proof), answers) in airs.iter().zip(proofs.view_iter()).zip(commit_ood) {
+            if answers.len() != crate::commit_ood::answered_columns(*air).len() {
+                error!(
+                    "{} commitment-time answers for {} answered columns",
+                    answers.len(),
+                    crate::commit_ood::answered_columns(*air).len()
+                );
+                return None;
+            }
+            shapes.push((
+                proof.trace_length(),
+                air.options().blowup_factor as usize,
+                air.options().coset_offset,
+            ));
+        }
+        let domain = crate::commit_ood::point_domain(shapes)?;
+        let z0 = crate::commit_ood::draw_point::<Field, FieldExtension>(transcript, domain);
+        crate::commit_ood::absorb_answers::<Field, FieldExtension>(transcript, commit_ood);
+        Some(z0)
+    }
+
+    /// Replay the Phase A roots and [`Self::absorb_commit_ood`] before drawing shared LogUp
+    /// challenges. Preprocessed roots come from the AIR. Reject a missing required
+    /// root or an invalid commitment-time answer shape.
+    fn replay_phase_a_bound<'p>(
+        airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
+        proofs: impl ProofViewSource<'p, Field, FieldExtension, PI>,
+        commit_ood: &[Vec<FieldElement<FieldExtension>>],
+        transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
+    ) -> Option<Vec<FieldElement<FieldExtension>>>
+    where
+        Field: 'p,
+        FieldExtension: 'p,
+        PI: 'p,
+    {
+        if airs.len() != proofs.view_len() {
+            return None;
+        }
+        for (air, proof) in airs.iter().zip(proofs.view_iter()) {
+            if !crate::domain::trace_length_in_range(*air, proof.trace_length()) {
+                return None;
+            }
+            if air.is_preprocessed() {
+                let layout = Self::leaf_layout(*air, proof.trace_length());
+                transcript.append_bytes(&air.precomputed_commitment_for(layout)?);
+            }
+            transcript.append_bytes(proof.lde_trace_main_merkle_root());
+        }
+        Self::absorb_commit_ood(airs, &proofs, commit_ood, transcript)?;
+        Some(
+            (0..LOGUP_NUM_CHALLENGES)
+                .map(|_| transcript.sample_field_element())
+                .collect(),
+        )
+    }
+
+    /// The one implementation of [`Self::multi_verify_views`] (`commit_ood`
+    /// `None`) and [`Self::multi_verify_views_bound`].
+    #[doc(hidden)]
+    fn multi_verify_views_with<'p>(
+        airs: &[&dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>],
+        proofs: impl ProofViewSource<'p, Field, FieldExtension, PI>,
+        commit_ood: Option<&[Vec<FieldElement<FieldExtension>>]>,
+        transcript: &mut (impl IsStarkTranscript<FieldExtension, Field> + Clone),
+        expected_bus_balance: &FieldElement<FieldExtension>,
+    ) -> bool
+    where
+        Field: 'p,
+        FieldExtension: 'p,
+        PI: 'p,
+        FieldElement<Field>: AsBytes + Sync + Send,
+        FieldElement<FieldExtension>: AsBytes + Sync + Send,
+    {
         if airs.len() != proofs.view_len() {
             error!(
                 "AIR count ({}) does not match proof count ({})",
@@ -1241,11 +1751,8 @@ pub trait IsStarkVerifier<
         // Check if any AIR has an auxiliary trace
         let needs_lookup_challenges = airs.iter().any(|air| air.has_aux_trace());
 
-        // =====================================================================
-        // Round 1, Phase A: Replay main trace commitments
-        // =====================================================================
-        // For preprocessed tables, use the hardcoded commitment (verifier cannot
-        // trust the prover). For normal tables, use the commitment from the proof.
+        // Replay main commitments. For preprocessed tables the AIR supplies the
+        // fixed root, so the proof cannot choose a different preprocessed trace.
 
         for (idx, (air, proof)) in airs.iter().zip(proofs.view_iter()).enumerate() {
             // Soundness: the number of composition-poly parts is fixed by the AIR's
@@ -1254,27 +1761,43 @@ pub trait IsStarkVerifier<
             // polynomial's degree space and weakening the low-degree test. Reject any
             // proof whose advertised part count disagrees with the AIR.
             let trace_length = proof.trace_length();
-            if trace_length == 0
-                || proof.composition_poly_parts_ood_evaluation().len()
-                    != air.composition_poly_degree_bound(trace_length) / trace_length
+            // Soundness: the claimed length is the proof's, and the LDE size,
+            // the blowup log and the FRI fold layout are all derived from it.
+            // Refuse a length no honest proof has (not a power of two, or an
+            // LDE that overflows or exceeds the two-adic subgroup) before any
+            // of that arithmetic runs: a product that wraps would leave the
+            // FRI check with nothing to fold, accepting any codeword.
+            if !crate::domain::trace_length_in_range(*air, trace_length) {
+                error!(
+                    "Table {idx}: claimed trace length {trace_length} is not a power of two \
+                     whose LDE fits the field's two-adic subgroup"
+                );
+                return false;
+            }
+            if proof.composition_poly_parts_ood_evaluation().len()
+                != air.composition_poly_degree_bound(trace_length) / trace_length
             {
                 return false;
             }
-            // The archive is read in place without validation, so both OOD blocks
-            // must be shape-checked here — before Round 3 absorbs the next-row
-            // block and before any row access indexes into either. The width check
-            // is load-bearing: it stops the AIR-derived column index
-            // `main_trace_width + c.col` in `step_2_verify_claimed_composition_polynomial`
-            // from indexing past a too-narrow OOD row, and it rejects a width-0
-            // table, whose `width * height == 0 == data.len()` would otherwise
-            // satisfy `dimensions_consistent()` for any advertised height.
+            // Check both archived OOD blocks before Round 3 absorbs or indexes them.
+            // A consistent backing length can still describe a zero-width or too-narrow
+            // row. The AIR's dimensions rule those out before column access can panic.
             if !Self::ood_blocks_well_formed(*air, proof) {
                 return false;
             }
             if air.is_preprocessed() {
                 // Preprocessed table: VERIFY precomputed commitment matches hardcoded.
                 // This is the critical soundness check - ensures prover used correct precomputed values.
-                let expected_precomputed = air.precomputed_commitment();
+                // The root of THIS table's leaf layout (a verifier constant);
+                // a layout the AIR has no root for rejects (never a recompute).
+                let layout = Self::leaf_layout(*air, trace_length);
+                let Some(expected_precomputed) = air.precomputed_commitment_for(layout) else {
+                    error!(
+                        "Preprocessed table {idx}: no precomputed commitment for the {layout:?} \
+                         leaf layout"
+                    );
+                    return false;
+                };
                 match proof.lde_trace_precomputed_merkle_root() {
                     Some(actual) if *actual == expected_precomputed => {
                         // OK - commitment matches hardcoded
@@ -1303,10 +1826,18 @@ pub trait IsStarkVerifier<
             }
         }
 
-        // =====================================================================
-        // Round 1, Phase B: Sample shared LogUp challenges
-        // =====================================================================
-        // Must match exactly what the prover sampled.
+        // The commitment-time answers (bound proofs): after every root, before
+        // the shared challenges.
+        let z0 = match commit_ood {
+            Some(answers) => match Self::absorb_commit_ood(airs, &proofs, answers, transcript) {
+                Some(z0) => Some(z0),
+                None => return false,
+            },
+            None => None,
+        };
+        let deep_term = crate::commit_ood::deep_term_on();
+
+        // Draw shared LogUp challenges after every table's main commitment.
 
         let lookup_challenges: Vec<FieldElement<FieldExtension>> = if needs_lookup_challenges {
             (0..LOGUP_NUM_CHALLENGES)
@@ -1339,12 +1870,8 @@ pub trait IsStarkVerifier<
             }
         }
 
-        // =====================================================================
-        // Phase C + Rounds 2-4: Forked per table
-        // =====================================================================
-        // Each table gets an independent transcript fork (cloned from the shared
-        // state after Phase B, domain-separated by table index). This matches
-        // the prover's forking and makes per-table verification independent.
+        // Fork from the shared LogUp transcript by table index, matching the prover
+        // and binding each table's challenges to its position.
 
         for (idx, (air, proof)) in airs.iter().zip(proofs.view_iter()).enumerate() {
             // Must match prover: fork with domain separator for multi-table,
@@ -1373,12 +1900,22 @@ pub trait IsStarkVerifier<
             };
 
             // Rounds 2-4: verify
+            let table_ood = match (&z0, commit_ood) {
+                (Some(point), Some(answers)) if deep_term => {
+                    Some(crate::commit_ood::CommitOodTable {
+                        point,
+                        answers: &answers[idx],
+                    })
+                }
+                _ => None,
+            };
             if !Self::verify_rounds_2_to_4(
                 *air,
                 proof,
                 &public_inputs,
                 &mut table_transcript,
                 lookup_challenges.clone(),
+                table_ood,
             ) {
                 error!(
                     "Table {} failed verify_rounds_2_to_4 (num_constraints={}, trace_cols={})",
@@ -1454,6 +1991,38 @@ pub trait IsStarkVerifier<
         transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
         rap_challenges: Vec<FieldElement<FieldExtension>>,
         layout: &crate::ood::OodLayout,
+    ) -> Challenges<FieldExtension>
+    where
+        FieldElement<Field>: AsBytes,
+        FieldElement<FieldExtension>: AsBytes,
+    {
+        Self::replay_rounds_after_round_1_bound(
+            air,
+            proof,
+            public_inputs,
+            domain,
+            transcript,
+            rap_challenges,
+            layout,
+            None,
+        )
+    }
+
+    /// [`Self::replay_rounds_after_round_1`] for a table of a bound proof: the
+    /// same draws, and the DEEP coefficients of its answers (minus each
+    /// answered column's current-row one, `crate::commit_ood`) in
+    /// `Challenges::commit_ood`. The answer count is
+    /// the caller's to have checked.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_rounds_after_round_1_bound(
+        air: &dyn AIR<Field = Field, FieldExtension = FieldExtension, PublicInputs = PI>,
+        proof: StarkProofView<'_, Field, FieldExtension, PI>,
+        public_inputs: &PI,
+        domain: &VerifierDomain<Field>,
+        transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
+        rap_challenges: Vec<FieldElement<FieldExtension>>,
+        layout: &crate::ood::OodLayout,
+        commit_ood: Option<crate::commit_ood::CommitOodTable<'_, FieldExtension>>,
     ) -> Challenges<FieldExtension>
     where
         FieldElement<Field>: AsBytes,
@@ -1548,24 +2117,57 @@ pub trait IsStarkVerifier<
         // <<<< Receive challenges: 𝛾ⱼ, 𝛾ⱼ'
         let gammas = deep_composition_coefficients;
 
-        // FRI commit phase
+        // Each answered column's coefficient at z0 is minus its current-row
+        // one: the column's two quotients form its one two-point quotient
+        // (`crate::commit_ood`).
+        let commit_ood = commit_ood.map(|ood| {
+            let columns = crate::commit_ood::answered_columns(air);
+            let coeffs: Vec<_> = columns
+                .clone()
+                .map(|c| crate::commit_ood::answer_coefficient(&trace_term_coeffs[c][0]))
+                .collect();
+            let answers_sum = coeffs
+                .iter()
+                .zip(ood.answers)
+                .fold(FieldElement::<FieldExtension>::zero(), |acc, (c, v)| {
+                    acc + c * v
+                });
+            CommitOodDeep {
+                point: ood.point.clone(),
+                first_col: columns.start,
+                coeffs,
+                answers_sum,
+            }
+        });
+
+        // FRI commit phase. Under one-row openings (S2) the first root is the
+        // input tree (the DEEP codeword itself), absorbed BEFORE any folding
+        // challenge; every other root follows its challenge as today.
+        let leaf_layout = Self::leaf_layout(air, trace_length);
         let merkle_roots = proof.fri_layers_merkle_roots();
-        let mut zetas = merkle_roots
-            .iter()
-            .map(|root| {
+        let mut zetas = Vec::with_capacity(merkle_roots.len() + 1);
+        for (j, root) in merkle_roots.iter().enumerate() {
+            if !(leaf_layout.is_one_row() && j == 0) {
                 // >>>> Send challenge 𝜁ₖ
-                let element = transcript.sample_field_element();
-                // <<<< Receive commitment: [pₖ] (the first one is [p₀])
-                transcript.append_bytes(root);
-                element
-            })
-            .collect::<Vec<FieldElement<FieldExtension>>>();
+                zetas.push(transcript.sample_field_element());
+            }
+            // <<<< Receive commitment: [pₖ] (the first one is [p₀])
+            transcript.append_bytes(root);
+        }
 
         // The prover only samples the final-fold challenge when the codeword
         // actually folds past the committed layers. For tiny traces (the clamp
         // case) no fold happens, so no challenge is drawn. This must mirror the
         // prover's `commit_phase_from_evaluations` exactly.
-        let total_folds = Self::fri_termination_params(air, domain).total_folds;
+        // `total_folds` does not depend on the format (only its split into
+        // committed layers does), so the replay reads it from today's layout;
+        // a format the verifier cannot lay out is rejected in step 3.
+        let total_folds = crate::fri::terminal::FriFoldLayout::new(
+            domain.lde_length.trailing_zeros(),
+            (domain.lde_length / domain.trace_length).trailing_zeros(),
+            u32::from(air.options().fri_final_poly_log_degree),
+        )
+        .total_folds;
 
         // >>>> Send final-fold challenge 𝜁_final (only when folding occurs)
         if total_folds > 0 {
@@ -1591,7 +2193,7 @@ pub trait IsStarkVerifier<
         // FRI query phase
         // <<<< Send challenges 𝜄ₛ (iota_s)
         let number_of_queries = air.options().fri_number_of_queries;
-        let iotas = Self::sample_query_indexes(number_of_queries, domain, transcript);
+        let iotas = Self::sample_query_indexes(number_of_queries, domain, leaf_layout, transcript);
 
         Challenges {
             z,
@@ -1603,6 +2205,7 @@ pub trait IsStarkVerifier<
             iotas,
             rap_challenges,
             grinding_seed,
+            commit_ood,
         }
     }
 
@@ -1613,12 +2216,19 @@ pub trait IsStarkVerifier<
         public_inputs: &PI,
         transcript: &mut impl IsStarkTranscript<FieldExtension, Field>,
         rap_challenges: Vec<FieldElement<FieldExtension>>,
+        commit_ood: Option<crate::commit_ood::CommitOodTable<'_, FieldExtension>>,
     ) -> bool
     where
         FieldElement<Field>: AsBytes + Sync + Send,
         FieldElement<FieldExtension>: AsBytes + Sync + Send,
     {
-        let domain = new_verifier_domain(air, proof.trace_length());
+        // The claimed length was range-checked in Phase A; a direct caller gets
+        // the same check here, and a rejection rather than a panic.
+        let Some(domain) = try_new_verifier_domain(air, proof.trace_length()) else {
+            #[cfg(not(feature = "test_fiat_shamir"))]
+            error!("Claimed trace length does not fit the field's two-adic subgroup");
+            return false;
+        };
 
         // Verify there are enough queries
         if proof.query_list_len() < air.options().fri_number_of_queries {
@@ -1640,10 +2250,19 @@ pub trait IsStarkVerifier<
             return false;
         }
 
-        // The pruned-OOD layout, read from the AIR once and shared by the round-4
-        // challenge replay, the block-shape guard, the single grid reconstruction,
-        // and both verify steps below — one reconstruction instead of the previous
-        // two, and no chance of the sites drifting apart.
+        // The per-tree Merkle checks, built once per tree and only now: after
+        // the two count guards above, so a capped tree's owner opening (query
+        // 0) is known to exist before it is read. A capped
+        // tree's cap is authenticated against its root here; at the default
+        // format this reads no opening at all.
+        let Some(tree_checks) = Self::table_tree_checks(air, proof, &domain) else {
+            #[cfg(not(feature = "test_fiat_shamir"))]
+            error!("Merkle cap or path shape does not match the proof format");
+            return false;
+        };
+
+        // Use one AIR-derived OOD layout for transcript replay, shape checks and both
+        // verification steps so they agree on the reconstructed frame.
         let layout = Self::ood_layout(air);
 
         #[cfg(feature = "instruments")]
@@ -1651,7 +2270,7 @@ pub trait IsStarkVerifier<
         #[cfg(feature = "instruments")]
         let timer1 = Instant::now();
 
-        let challenges = Self::replay_rounds_after_round_1(
+        let challenges = Self::replay_rounds_after_round_1_bound(
             air,
             proof,
             public_inputs,
@@ -1659,13 +2278,38 @@ pub trait IsStarkVerifier<
             transcript,
             rap_challenges,
             &layout,
+            commit_ood,
         );
+        #[cfg(any(test, feature = "test-utils"))]
+        crate::fri::capture::record_challenges(&challenges.zetas, &challenges.iotas);
+
+        // A bound proof's answers are checked by their quotients at `z0`; at a
+        // point where DEEP already has a quotient (`z·gʳ`, `z^P`) a false
+        // answer could cancel, so such a draw is refused.
+        if let Some(ood) = &challenges.commit_ood {
+            let z0 = crate::commit_ood::z0_for_point_check(&ood.point, &challenges.z);
+            if crate::commit_ood::meets_deep_point(
+                z0,
+                &challenges.z,
+                &domain.trace_primitive_root,
+                layout.num_eval_points(),
+                proof.composition_poly_parts_ood_evaluation().len(),
+            ) {
+                #[cfg(not(feature = "test_fiat_shamir"))]
+                error!("The commitment-time point meets a DEEP point");
+                return false;
+            }
+        }
 
         // verify grinding
         let grinding_factor = air.context().proof_options.grinding_factor;
         if grinding_factor > 0 {
             let nonce_is_valid = proof.nonce().is_some_and(|nonce_value| {
-                grinding::is_valid_nonce(&challenges.grinding_seed, nonce_value, grinding_factor)
+                grinding::is_valid_nonce::<crate::config::GrindingDigest<H>>(
+                    &challenges.grinding_seed,
+                    nonce_value,
+                    grinding_factor,
+                )
             });
 
             if !nonce_is_valid {
@@ -1685,14 +2329,9 @@ pub trait IsStarkVerifier<
         #[cfg(feature = "instruments")]
         let timer2 = Instant::now();
 
-        // Reject either OOD block whose shape disagrees with the AIR before
-        // reconstructing or using it, so a malicious prover cannot reshape them
-        // to dodge a check or desync the frame reconstruction. This guard used to
-        // run at the top of `step_2`; `step_3` silently relied on it. Now it runs
-        // once here, before both steps, and the full grid is reconstructed once
-        // and shared with them (one reconstruction instead of two). The Phase A
-        // loop in `multi_verify_views` runs the same guard even earlier, before
-        // Round 3 absorbs the next-row block.
+        // Reject proof dimensions that disagree with the AIR before reconstructing
+        // the OOD grid used by both verify steps. `multi_verify_views` also checks
+        // the shape before Round 3 absorbs the next-row block.
         if !Self::ood_blocks_well_formed(air, proof) {
             #[cfg(not(feature = "test_fiat_shamir"))]
             error!("Composition Polynomial verification failed");
@@ -1710,7 +2349,10 @@ pub trait IsStarkVerifier<
 
         if !Self::step_2_verify_claimed_composition_polynomial(
             air,
-            proof,
+            proof.trace_length(),
+            proof.bus_table_contribution(),
+            proof.trace_ood_evaluations().get_row(0),
+            proof.composition_poly_parts_ood_evaluation(),
             public_inputs,
             &domain,
             &challenges,
@@ -1739,6 +2381,7 @@ pub trait IsStarkVerifier<
             &ood_full,
             layout.next_row_cols(),
             layout.step_size(),
+            &tree_checks,
         ) {
             #[cfg(not(feature = "test_fiat_shamir"))]
             error!("FRI verification failed");
@@ -1756,7 +2399,7 @@ pub trait IsStarkVerifier<
         let timer4 = Instant::now();
 
         #[allow(clippy::let_and_return)]
-        if !Self::step_4_verify_trace_and_composition_openings(proof, &challenges) {
+        if !Self::step_4_verify_trace_and_composition_openings(proof, &challenges, &tree_checks) {
             #[cfg(not(feature = "test_fiat_shamir"))]
             error!("DEEP Composition Polynomial verification failed");
             return false;

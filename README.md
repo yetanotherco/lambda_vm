@@ -2,7 +2,7 @@
 
 A verifiable virtual machine developed in collaboration with [Lambdaclass](https://lambdaclass.com/) and [3MI Labs](https://www.3milabs.tech/).
 
-This open-source zkVM lets users prove the correct execution of a program over a given input stream. The current implementation generates base proofs using STARKs over the Goldilocks field, with 128 bits of security and LogUp as the lookup argument linking tables.
+This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in two BLAKE3 recursion levels. LogUp links the execution tables.
 
 Proof accelerators, GPU support, and proof compression are under development; see the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
 
@@ -131,7 +131,17 @@ Verify a proof against the ELF it was generated from. The command exits `0` on s
 cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
 ```
 
-For the full CLI reference — including private inputs, blowup factor tuning, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
+For block proofs, `cli prove --compression 1|2|3|4` selects a
+compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
+passing the flag. The verifier reads the level from the file, and
+`cli verify --compression` can require a specific level.
+
+The BLAKE3 range coordinator and the single-process range reference take
+`--compression 1|2|3|4` after their positional arguments. Both also read
+`LAMBDA_VM_COMPRESSION`. Their version-`0x83` archives verify with
+`cli verify`. Workers keep the same leaf proof settings for every level.
+
+For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
 ### Writing a guest program
 
@@ -143,7 +153,9 @@ To add a new Rust guest, drop a project under `executor/programs/rust/<name>/` a
 
 - The Instruction Set Architecture is RISCV64IM
 - The proof system is transparent (no trusted setup) and post-quantum secure (hash-based)
-- The security is over 100 bits of provable security (not conjectured)
+- **128-bit security target.** The weakest round is 129.06 bits given mutual correlated
+  agreement up to the Johnson radius. Summing all errors in the default published block proof
+  gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits. [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 - The codebase of the whole project must be simple and minimalistic
 
 ## Design principles
@@ -186,10 +198,9 @@ See [`spec/README.md`](./spec/README.md) for full setup instructions.
 | `make test-rust` | Compile and run Rust tests |
 | `make test-executor` | Compile all programs and run executor tests |
 | `make test-math-cuda` | math-cuda GPU kernel parity tests (requires NVIDIA GPU + nvcc; see GPU Tests) |
-| `make test-cuda-integration` | End-to-end GPU dispatch + proof verification (requires NVIDIA GPU + nvcc) |
 | `make test-cuda-fallback` | GPU error-path / CPU-fallback tests (requires NVIDIA GPU + nvcc) |
-| `make test-prover-cuda` | Prover/stark/crypto/ecsm suite on the GPU path (requires NVIDIA GPU + nvcc) |
-| `make test-prover-comprehensive-cuda` | Comprehensive all-instructions prove on the GPU path (requires NVIDIA GPU + nvcc) |
+| `make test-prover-cuda` | Selected prover and STARK device tests (requires NVIDIA GPU + nvcc) |
+| `make test-prover-comprehensive-cuda` | Production-posture proof through the CUDA levels driver |
 | `make build` | Build all workspace crates |
 | `make check` | Check all crates (faster than build, no codegen) |
 | `make clippy` | Run clippy on all crates |
@@ -228,10 +239,13 @@ You can run it with
 The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 
 - `make test-math-cuda` — GPU-vs-CPU kernel parity (NTT, LDE, barycentric, FRI, …)
-- `make test-cuda-integration` — proves a guest on GPU and checks every dispatch fired + the proof verifies
 - `make test-cuda-fallback` — forces GPU dispatch errors and checks the CPU fallback still verifies
-- `make test-prover-cuda` — the prover/stark/crypto/ecsm suite with the GPU path enabled
-- `make test-prover-comprehensive-cuda` — the comprehensive all-instructions prove on the GPU path
+- `make test-prover-cuda` — device test selection in `.config/cuda-prover-tests.txt`
+- `make test-prover-comprehensive-cuda` — production-posture proof through the CUDA levels driver
+- `make test-cluster-cuda-smoke` — a TCP range proof compared with the local proof
+
+The dedicated box targets `make test-cluster-cuda` and `make test-prover-identities-cuda`
+run their full scenario lists.
 
 The kernels are AOT-compiled by `nvcc` into native cubin (SASS) for the host GPU's real arch
 (detected via `nvidia-smi`, or overridden with `CUDARC_NVCC_ARCH`), not PTX. This sidesteps the
@@ -254,10 +268,11 @@ You can create a flamegraph for proof generation using the following target:
 make flamegraph-prover
 ```
 
-This profiles the synthetic `fibonacci_multi_column` STARK example in `crypto/stark` (i.e. the STARK engine itself, not a real guest ELF). To profile the VM prover end-to-end on a real ELF, use the dedicated bench in the `prover` crate:
+This profiles the synthetic `fibonacci_multi_column` example in `crypto/stark`.
+To profile a RISC-V ELF through the CLI, use the profiling scripts.
 
 ```sh
-samply record cargo bench --bench profile_vm_prover --features parallel
+scripts/profiling/flamegraphs.sh program.elf
 ```
 
 For a quick GPU microbench (requires an NVIDIA GPU + `nvcc`):

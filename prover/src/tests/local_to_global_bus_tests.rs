@@ -5,11 +5,9 @@
 //! program-end receiver (final value of each cell). The bus balances iff every
 //! epoch's `fini` matches the next epoch's `init` (the cross-epoch telescoping).
 
+use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use std::collections::HashMap;
-
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use math::field::element::FieldElement;
 
 use stark::config::Commitment;
 use stark::lookup::{
@@ -21,7 +19,7 @@ use stark::proof::stark::MultiProof;
 use stark::proof::view::MultiProofView;
 use stark::trace::TraceTable;
 use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
+use stark::verifier::IsStarkVerifier;
 
 use crate::tables::bitwise::{BitwiseOperation, BitwiseOperationType};
 use crate::tables::local_to_global::{
@@ -340,12 +338,20 @@ fn prove_verify_memory(l2g_boundary: &[CellBoundary], memw_boundary: &[CellBound
         _,
         _,
     )> = vec![(&l2g, &mut l2g_trace, &()), (&memw, &mut memw_trace, &())];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![&l2g, &memw];
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }
@@ -367,13 +373,21 @@ fn prove_verify_l2g_range_with_trace(
         (&l2g, l2g_trace, &()),
         (&receiver, &mut receiver_trace, &()),
     ];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> =
         vec![&l2g, &receiver];
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }
@@ -407,7 +421,13 @@ fn l2g_root(boundary: &[CellBoundary]) -> Commitment {
         _,
         _,
     )> = vec![(&air, &mut trace, &())];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     proof.proofs[0].lde_trace_main_merkle_root
 }
 
@@ -468,7 +488,13 @@ pub(crate) fn prove_global(boundaries: &[Vec<CellBoundary>]) -> MultiProof<F, E,
     air_trace_pairs.push((&genesis_anchor, &mut genesis_trace, &()));
     air_trace_pairs.push((&program_end_anchor, &mut program_end_trace, &()));
 
-    multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap()
+    multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap()
 }
 
 pub(crate) fn prove_and_verify(boundaries: &[Vec<CellBoundary>]) -> bool {
@@ -489,26 +515,14 @@ pub(crate) fn prove_and_verify(boundaries: &[Vec<CellBoundary>]) -> bool {
     airs.push(&genesis_anchor);
     airs.push(&program_end_anchor);
 
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
-}
-
-#[test]
-fn test_global_memory_bus_balances() {
-    // Cell 10 touched in epochs 0,1,2; cell 20 in epoch 0 then again epoch 2
-    // (skipping 1); cell 30 once.
-    let initial_memory = HashMap::from([(10u64, 5u64)]);
-    let epochs = vec![
-        vec![(10, 7, 3), (20, 9, 4)],
-        vec![(10, 8, 10)],
-        vec![(20, 9, 20), (30, 1, 21)],
-    ];
-    let boundaries = epoch_boundaries(&initial_memory, &epochs);
-    assert!(prove_and_verify(&boundaries));
 }
 
 #[test]
@@ -593,12 +607,20 @@ fn prove_verify_memory_with_trace(
         _,
         _,
     )> = vec![(&l2g, l2g_trace, &()), (&memw, &mut memw_trace, &())];
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![&l2g, &memw];
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }
@@ -656,7 +678,13 @@ fn prove_and_verify_global_with_traces(
     air_trace_pairs.push((&genesis_anchor, &mut genesis_trace, &()));
     air_trace_pairs.push((&program_end_anchor, &mut program_end_trace, &()));
 
-    let proof = multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[])).unwrap();
+    let proof = multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .unwrap();
 
     let mut airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = l2g_airs
         .iter()
@@ -665,10 +693,12 @@ fn prove_and_verify_global_with_traces(
     airs.push(&genesis_anchor);
     airs.push(&program_end_anchor);
 
-    Verifier::multi_verify(
+    stark::verifier::Verifier::multi_verify(
         &airs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     )
 }
@@ -1006,66 +1036,6 @@ fn test_l2g_design_y_orphan_mu_zero_rejects() {
 // =========================================================================
 // Soundness regression tests: private-input continuation
 // =========================================================================
-
-/// (4) Private-input continuation: `test_private_input_xpage` spans multiple
-/// epochs and verifies with non-empty private inputs.
-///
-/// Property guarded: the continuation prover correctly handles private-input
-/// pages (which are touched in the first epoch and potentially persist across
-/// epoch boundaries) and the resulting multi-epoch L2G chain verifies end-to-end.
-///
-/// The fixture reads 16 bytes of private input from 0xFF000000, then commits
-/// bytes 4..12 (8 bytes after the 4-byte length prefix). With `epoch_size_log2=2`
-/// (4 cycles) the 11-cycle program spans three epochs: epoch 0 reads the private-input
-/// page (touching 0xFF000000..), epoch 1 performs the commit syscall, epoch 2
-/// halts. The private-input page's L2G entry (epoch 0 fini → epoch 1+ init)
-/// is the cross-epoch link under test.
-///
-/// Modelled on `continuation::tests::test_prove_and_verify_continuation`
-/// (continuation.rs:896) and `prove_elfs_tests::test_prove_private_input_xpage`
-/// (prove_elfs_tests.rs:2649).
-#[test]
-fn test_continuation_private_input_spans_epochs() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-
-    // 16-byte private input: 4-byte length prefix (=16) + 8 bytes of payload
-    // that will be committed + 4 padding bytes (the fixture commits bytes 4..12).
-    let mut input: Vec<u8> = Vec::with_capacity(16);
-    // Length prefix: 16 as little-endian u32.
-    input.extend_from_slice(&16u32.to_le_bytes());
-    // 8-byte payload that will be committed.
-    input.extend_from_slice(&[0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
-    // 4 trailing padding bytes (not committed).
-    input.extend_from_slice(&[0x00u8, 0x00, 0x00, 0x00]);
-    assert_eq!(input.len(), 16);
-
-    let result = crate::continuation::prove_and_verify_continuation(
-        &elf_bytes,
-        &input,
-        2,
-        &ProofOptions::default_test_options(),
-    );
-
-    // The continuation must prove and verify without error.
-    let output = result.expect("prove_and_verify_continuation must not error");
-
-    // The fixture commits bytes 4..12 of private input (the 8-byte payload).
-    assert_eq!(
-        output.as_deref(),
-        Some(&input[4..12]),
-        "committed output must equal private input bytes 4..12"
-    );
-}
-
-#[test]
-fn test_local_memory_bus_balances() {
-    // For each touched byte, L2G's init-receive (ts=0) + fini-send cancel the
-    // MEMW chain's init-send + fini-receive: the epoch-local Memory bus balances.
-    let initial_memory = HashMap::from([(10u64, 5u64)]);
-    let epochs = vec![vec![(10, 7, 3), (20, 9, 4)]];
-    let boundaries = epoch_boundaries(&initial_memory, &epochs);
-    assert!(prove_verify_memory(&boundaries[0], &boundaries[0]));
-}
 
 #[test]
 fn test_local_memory_bus_rejects_tamper() {

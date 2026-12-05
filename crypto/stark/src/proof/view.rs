@@ -481,11 +481,8 @@ where
     }
 }
 
-/// Borrowed view over a [`MultiProof`] (owned or archived-in-place),
-/// producing per-proof [`StarkProofView`]s without ever materializing an
-/// owned `MultiProof` from an archive. Replaces the
-/// `proofs.iter().map(StarkProofView::Owned/Archived).collect()` boilerplate
-/// that used to appear at every `MultiProof` verify call site.
+/// Borrowed views over a [`MultiProof`]. Obtain per-proof [`StarkProofView`]s
+/// without materializing an owned proof from the archive.
 pub enum MultiProofView<'a, F: IsSubFieldOf<E>, E: IsField, PI>
 where
     F::BaseType: math::field::element::NativeArchived,

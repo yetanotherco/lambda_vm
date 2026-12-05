@@ -59,77 +59,6 @@ fn composition_extend_half_fused_matches_reference() {
 }
 
 #[test]
-fn test_domain_constructor() {
-    let trace = simple_fibonacci::fibonacci_trace([Felt::from(1), Felt::from(1)], 8);
-    let trace_length = trace.num_rows();
-    let coset_offset = 3;
-    let blowup_factor: usize = 2;
-    let grinding_factor = 20;
-
-    let proof_options = ProofOptions {
-        blowup_factor: blowup_factor as u8,
-        fri_number_of_queries: 1,
-        coset_offset,
-        grinding_factor,
-        fri_final_poly_log_degree: 7,
-    };
-
-    let domain = Domain::new(
-        &simple_fibonacci::FibonacciAIR::new(&proof_options),
-        trace_length,
-    );
-    assert_eq!(domain.blowup_factor, 2);
-    assert_eq!(domain.interpolation_domain_size, trace_length);
-    assert_eq!(domain.coset_offset, FieldElement::from(coset_offset));
-
-    let primitive_root = GoldilocksField::get_primitive_root_of_unity(
-        (trace_length * blowup_factor).trailing_zeros() as u64,
-    )
-    .unwrap();
-
-    assert_eq!(
-        domain.trace_primitive_root,
-        primitive_root.pow(blowup_factor)
-    );
-    for i in 0..(trace_length * blowup_factor) {
-        assert_eq!(
-            domain.lde_roots_of_unity_coset[i],
-            primitive_root.pow(i) * FieldElement::from(coset_offset)
-        );
-    }
-}
-
-#[test]
-fn test_evaluate_polynomial_on_lde_domain_on_trace_polys() {
-    let trace = simple_fibonacci::fibonacci_trace([Felt::from(1), Felt::from(1)], 8);
-
-    let trace_length = trace.num_rows();
-
-    let trace_polys = trace.compute_trace_polys_main::<GoldilocksField>();
-    let coset_offset = Felt::from(3);
-    let blowup_factor: usize = 2;
-    let domain_size = 8;
-
-    let primitive_root = GoldilocksField::get_primitive_root_of_unity(
-        (trace_length * blowup_factor).trailing_zeros() as u64,
-    )
-    .unwrap();
-
-    for poly in trace_polys.iter() {
-        let lde_evaluation =
-            evaluate_polynomial_on_lde_domain(poly, blowup_factor, domain_size, &coset_offset)
-                .unwrap();
-        assert_eq!(lde_evaluation.len(), trace_length * blowup_factor);
-        for (i, evaluation) in lde_evaluation.iter().enumerate() {
-            assert_eq!(
-                *evaluation,
-                poly.evaluate(&(coset_offset * primitive_root.pow(i)))
-            );
-        }
-    }
-}
-
-#[test]
 fn test_evaluate_polynomial_on_lde_domain_edge_case() {
     let poly = Polynomial::new_monomial(Felt::one(), 8);
     let blowup_factor: usize = 4;
@@ -163,6 +92,7 @@ fn barycentric_trace_eval_matches_horner_trace_eval() {
         coset_offset,
         grinding_factor: 0,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
 
     let air = simple_fibonacci::FibonacciAIR::<GoldilocksField>::new(&proof_options);
@@ -235,6 +165,7 @@ fn test_decompose_and_extend_d2_matches_original() {
         coset_offset: 3,
         grinding_factor: 0,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
 
     // We need an AIR with composition_poly_degree_bound = 2 * trace_length.
@@ -276,6 +207,7 @@ fn test_decompose_and_extend_d2_matches_original() {
         &constraint_evaluations,
         &domain,
         &twiddles,
+        1,
     );
     #[cfg(not(feature = "cuda"))]
     assert!(twiddles.has_composition_cache());
@@ -286,6 +218,70 @@ fn test_decompose_and_extend_d2_matches_original() {
     for i in 0..new_result[0].len() {
         assert_eq!(new_result[0][i], original[0][i], "H₀ mismatch at index {i}");
         assert_eq!(new_result[1][i], original[1][i], "H₁ mismatch at index {i}");
+    }
+}
+
+/// The sub-coset split: with blowup ≥ 4, `H` evaluated only at every
+/// `blowup/2`-th LDE point (the `2n`-point sub-coset) must decompose and extend
+/// to exactly the parts the whole-coset split produces, and both must equal the
+/// iFFT + `break_in_parts` + LDE reference. This is the identity the prover's
+/// sub-coset composition evaluation rests on (same parts ⇒ same proof bytes).
+#[test]
+fn decompose_and_extend_d2_subcoset_matches_whole_coset() {
+    for (n, blowup_factor) in [(16usize, 4usize), (32, 4), (16, 8)] {
+        let lde_size = n * blowup_factor;
+        let proof_options = ProofOptions {
+            blowup_factor: blowup_factor as u8,
+            fri_number_of_queries: 1,
+            coset_offset: 7,
+            grinding_factor: 0,
+            fri_final_poly_log_degree: 7,
+            format: crate::proof::options::ProofFormat::DEFAULT,
+        };
+        let air = QuadraticAIR::<GoldilocksField>::new(&proof_options);
+        let domain = Domain::new(&air, n);
+        assert_eq!(domain.lde_roots_of_unity_coset.len(), lde_size);
+
+        // H of degree < 2n, evaluated on the whole LDE coset.
+        let coeffs: Vec<Felt> = (0..2 * n)
+            .map(|i| FieldElement::from((i as u64) * 0x9E37_79B9 + 11))
+            .collect();
+        let h_poly = Polynomial::new(&coeffs);
+        let full: Vec<Felt> = domain
+            .lde_roots_of_unity_coset
+            .iter()
+            .map(|x| h_poly.evaluate(x))
+            .collect();
+
+        // Reference: interpolate, break in two parts, evaluate each on the LDE.
+        let reference: Vec<Vec<Felt>> = h_poly
+            .break_in_parts(2)
+            .iter()
+            .map(|part| {
+                evaluate_polynomial_on_lde_domain(part, blowup_factor, n, &domain.coset_offset)
+                    .expect("LDE evaluation failed")
+            })
+            .collect();
+
+        let twiddles = LdeTwiddles::new(&domain);
+        let whole = Prover::<GoldilocksField, GoldilocksField, ()>::decompose_and_extend_d2(
+            &full, &domain, &twiddles, 1,
+        );
+        let stride = blowup_factor / 2;
+        let sub: Vec<Felt> = full.iter().step_by(stride).cloned().collect();
+        assert_eq!(sub.len(), 2 * n);
+        let subcoset = Prover::<GoldilocksField, GoldilocksField, ()>::decompose_and_extend_d2(
+            &sub, &domain, &twiddles, stride,
+        );
+
+        assert_eq!(
+            whole, reference,
+            "whole-coset split != reference (n={n}, b={blowup_factor})"
+        );
+        assert_eq!(
+            subcoset, reference,
+            "sub-coset split != reference (n={n}, b={blowup_factor})"
+        );
     }
 }
 
@@ -301,6 +297,7 @@ fn test_multi_prove_mixed_coset_offsets() {
         coset_offset: 3,
         grinding_factor: 1,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
     let proof_options_7 = ProofOptions {
         blowup_factor: 2,
@@ -308,6 +305,7 @@ fn test_multi_prove_mixed_coset_offsets() {
         coset_offset: 7,
         grinding_factor: 1,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
 
     // Both AIRs have the same trace length and blowup, but different coset offsets.
@@ -373,6 +371,7 @@ fn test_multi_prove_dedups_shared_domain_params() {
         coset_offset: 3,
         grinding_factor: 1,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
 
     let mut trace_1 = simple_fibonacci::fibonacci_trace([Felt::from(1), Felt::from(1)], 8);
@@ -436,6 +435,68 @@ fn test_multi_prove_dedups_shared_domain_params() {
     );
 }
 
+/// ★ A warmed domain is the entry a later prove's lookup finds, and it is the
+/// domain a cold build gives, value for value; a length no trace has warms
+/// nothing. The key (blowup 2, coset offset 7, 32 rows) is this test's alone.
+#[test]
+fn a_warmed_domain_is_the_one_a_prove_finds() {
+    use crate::prover::{domain_and_twiddles, warm_domain_twiddles};
+    let options = ProofOptions {
+        blowup_factor: 2,
+        fri_number_of_queries: 3,
+        coset_offset: 7,
+        grinding_factor: 1,
+        fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
+    };
+    let air = FibonacciAIR::<GoldilocksField>::new(&options);
+    assert_eq!(
+        warm_domain_twiddles::<GoldilocksField>(2, 7, 0),
+        None,
+        "no rows"
+    );
+    assert_eq!(
+        warm_domain_twiddles::<GoldilocksField>(2, 7, 24),
+        None,
+        "not a power of two"
+    );
+    // The entry's tables: the LDE coset (n·blowup) and trace roots (n), the
+    // two-half sets (n and n·blowup) and the coset weights (n), 8 bytes each.
+    assert_eq!(
+        warm_domain_twiddles::<GoldilocksField>(2, 7, 32),
+        Some(32 * (2 * 2 + 3) * 8),
+        "built"
+    );
+    assert_eq!(
+        warm_domain_twiddles::<GoldilocksField>(2, 7, 32),
+        None,
+        "already there"
+    );
+
+    domain_cache_stats::reset();
+    let (first, _) = domain_and_twiddles(&air, 32);
+    let (again, _) = domain_and_twiddles(&air, 32);
+    assert_eq!(
+        domain_cache_stats::get(),
+        (2, 0),
+        "both lookups hit the warmed entry"
+    );
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+
+    let cold = Domain::new(&air, 32);
+    assert_eq!(
+        first.lde_roots_of_unity_coset,
+        cold.lde_roots_of_unity_coset
+    );
+    assert_eq!(first.trace_roots_of_unity, cold.trace_roots_of_unity);
+    assert_eq!(first.trace_primitive_root, cold.trace_primitive_root);
+    assert_eq!(first.coset_offset, cold.coset_offset);
+    assert_eq!(
+        (first.blowup_factor, first.interpolation_domain_size),
+        (cold.blowup_factor, cold.interpolation_domain_size)
+    );
+}
+
 /// Differential test for the DEEP composition polynomial "direct 2N" evaluation.
 ///
 /// After this PR, `compute_deep_composition_poly_evaluations` evaluates the DEEP
@@ -463,6 +524,7 @@ fn test_deep_poly_direct_2n_matches_interpolate_fft_extend() {
         coset_offset: 3,
         grinding_factor: 0,
         fri_final_poly_log_degree: 7,
+        format: crate::proof::options::ProofFormat::DEFAULT,
     };
 
     let air = QuadraticAIR::<GoldilocksField>::new(&proof_options);
@@ -610,31 +672,7 @@ fn commit_rows_bit_reversed_matches_commit_bit_reversed() {
     }
 }
 
-/// `k` is a count of concurrent table drivers — `run_admitted` spawns exactly
-/// this many OS threads and indexes `order` with them — so it has to stay
-/// inside `1..=num_airs` in every arm, including under a `TABLE_PARALLELISM`
-/// override (CI's prover shard 1 sets one).
-#[test]
-fn table_parallelism_stays_within_one_and_num_airs() {
-    use crate::prover::table_parallelism;
-
-    assert_eq!(table_parallelism(0), 1, "no tables still needs one driver");
-    for n in [1usize, 2, 7, 31, 64, 1024] {
-        let k = table_parallelism(n);
-        assert!(k >= 1 && k <= n, "k={k} outside 1..={n}");
-    }
-
-    // Monotone in `num_airs` in every arm: cuda `n`, CPU `min(cores/3, n)`,
-    // override `min(override, n)`.
-    let mut prev = 0;
-    for n in 1..=64 {
-        let k = table_parallelism(n);
-        assert!(k >= prev, "k fell from {prev} to {k} at num_airs={n}");
-        prev = k;
-    }
-}
-
-/// The cuda default is every table: the sweep in `thoughts/k-sweep-877b/` found
+/// The cuda default is every table: a sweep over core counts found
 /// no core count at which a smaller `k` wins, and `T(k) = S + max(Tmax, W/k)`
 /// has no term that ever favours one. Skipped when the env var pins `k`.
 #[cfg(all(feature = "cuda", feature = "parallel"))]

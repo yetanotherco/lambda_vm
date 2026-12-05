@@ -974,3 +974,39 @@ fn test_run_epochs_splits_execution_into_n_cycle_epochs() {
     // The program finished, so the final epoch's boundary pc is 0.
     assert_eq!(last.end_pc, 0);
 }
+
+/// A raw FP381 inversion of `p` (zero modulo `p`): the executor refuses the
+/// call with `InverseOfZero` and the run stops there, before the result is
+/// written and before the halt: all six words of the destination keep their
+/// sentinel 7.
+#[test]
+fn test_fp381_inverse_of_zero_stops_the_run() {
+    use executor::fp381::FieldRefusal;
+    use executor::vm::instruction::execution::ExecutionError;
+    let elf_data = std::fs::read("./program_artifacts/asm/test_fp381_inverse_zero.elf").unwrap();
+    let program = Elf::load(&elf_data).unwrap();
+    let mut executor = Executor::new(&program, vec![]).expect("Failed to create executor");
+    let err = loop {
+        match executor.resume() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("expected the inversion of zero to stop the run"),
+            Err(e) => break e,
+        }
+    };
+    assert!(
+        matches!(
+            err,
+            ExecutorError::ExecutionError(ExecutionError::FieldCall(FieldRefusal::InverseOfZero))
+        ),
+        "expected FieldCall(InverseOfZero), got {err:?}"
+    );
+    // a0 still holds D's address (`d_val`, six words of 7).
+    let d = executor.registers().read(10).expect("x10");
+    for i in 0..6 {
+        let word = executor
+            .memory()
+            .load_doubleword(d + 8 * i)
+            .expect("D's word");
+        assert_eq!(word, 7, "D[{i}] kept its sentinel");
+    }
+}

@@ -1,28 +1,16 @@
-//! CPU table constraints for the 64-bit VM.
+//! CPU row constraints for the 64-bit VM. Decode and the other lookup buses bind the instruction
+//! flags, operands and delegated results through `tables::cpu::bus_interactions`.
 //!
-//! Translates the `cpu.toml` constraint groups onto the shrunk CPU layout
-//! (`tables::cpu::cols`). Byte/half range checks (`IS_BYTE`/`IS_HALF`) and all
-//! lookups (`DECODE`/`ALU`/`MEMORY`/`CPU32`/`MEMW`/`BRANCH`/`ECALL`) live in
-//! `tables::cpu::bus_interactions`; this module holds only the algebraic
-//! (transition) constraints:
-//!
-//! - **decode**: `word_instr · {MEMORY,BRANCH,ECALL} = 0` mutex.
-//! - **range**: `IS_BIT` for the flag columns + the inline-PC bits + `non_padding`.
-//! - **alu**: `arg2` multiplex, `ADD`/`SUB` fast-path templates on `rv1`/`arg2`.
-//! - **mem**: `¬read_registerN ⇒ rvN = 0`, `¬MEMORY ⇒ rvd = cast(res, WL)`.
-//! - **branch**: `branch_cond = BRANCH·(JALR + (1−JALR)·res[0])`, `next_pc = pc + len`.
-//!
-//! `JALR` is the `mem_flags` byte read directly: under `BRANCH` only the JALR bit
-//! of `mem_flags` can be set, so `mem_flags ∈ {0,1} = JALR` there.
+//! These constraints enforce boolean flags, mutually exclusive instruction paths, operand
+//! selection, ADD/SUB and PC carries, and branch choice. On branch rows, the decode mutex excludes
+//! MEMORY and the `mem_flags` bit is JALR, so it can select an unconditional branch directly.
 
 use crate::tables::cpu::cols;
 use crate::tables::types::{GoldilocksExtension, GoldilocksField, SHIFT_16};
 
 use super::templates::AddOperand;
 
-// =========================================================================
-// Range: IS_BIT flag columns
-// =========================================================================
+// Bit-constrained CPU flags.
 
 /// Bit columns that need `IS_BIT` (`x·(x−1) = 0`) constraints.
 pub const BIT_FLAG_COLUMNS: &[usize] = &[
@@ -39,31 +27,11 @@ pub const BIT_FLAG_COLUMNS: &[usize] = &[
     cols::PC_DOUBLE_READ,
 ];
 
-// =========================================================================
-// Assembly
-// =========================================================================
-
-/// Total number of CPU transition constraints (excludes bus lookups):
-/// - IS_BIT: 11
-/// - decode mutex: 6 (`word_instr · {MEMORY, BRANCH, ECALL, WRITE_REGISTER,
-///   READ_REGISTER1, READ_REGISTER2}`)
-/// - ADD pair: 2, SUB pair: 2
-/// - arg2 multiplex: 2
-/// - register zero-forcing: 4 (`rv1[0..1]`, `rv2[0..1]`)
-/// - rvd = res: 2
-/// - branch rvd (`pc + len`): 2
-/// - branch_cond: 1
-/// - next_pc: 2
-/// - assumptions: 4 (MEMORY·BRANCH mutex 1 + arg2 exclusivity 2 + mem_flags IS_BIT 1)
+/// Number of row-local CPU constraints. Lookup constraints live in the bus interactions.
 pub const NUM_CPU_CONSTRAINTS: usize = 11 + 6 + 2 + 2 + 2 + 4 + 2 + 2 + 1 + 2 + 4;
 
-// =========================================================================
-// Single-body emit functions (ConstraintBuilder front-end)
-// =========================================================================
-//
-// One body per constraint against the generic `ConstraintBuilder` serves the
-// compiled prover folder, the verifier folder and IR capture. All constraints
-// here use the default zerofier shape (every row, no exemptions).
+// ConstraintBuilder shares each body between the prover, verifier and IR capture. All constraints
+// apply to every row.
 
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet};
 
@@ -179,9 +147,8 @@ pub fn emit_rvd_eq_res<B: ConstraintBuilder<GoldilocksField, GoldilocksExtension
     b.emit_base(idx, (one - memory - branch) * (rvd - res_w));
 }
 
-/// The `pc + instruction_length` carry pair against a destination dword
-/// (`rvd` or `next_pc`), gated by `gate`; shared body of
-/// [`emit_branch_rvd_pair`] and [`emit_next_pc_add_pair`]:
+/// Check the carries of `pc + instruction_length` for `rvd` or `next_pc`, under the caller's gate.
+/// The PC and length bounds come from their row representation and lookups.
 ///
 /// ```text
 /// carry_0 = (pc[0] + 2·half_len − dst[0])·2⁻³²
@@ -251,10 +218,6 @@ pub fn emit_next_pc_add_pair<B: ConstraintBuilder<GoldilocksField, GoldilocksExt
         one - b.main(0, cols::BRANCH_COND)
     });
 }
-
-// =========================================================================
-// Single-source constraint set (ConstraintBuilder front-end)
-// =========================================================================
 
 /// The CPU table's transition constraints as a single [`ConstraintSet`]
 /// ([`NUM_CPU_CONSTRAINTS`] = 39 constraints, all base-field):
@@ -354,9 +317,8 @@ impl ConstraintSet<GoldilocksField, GoldilocksExtension> for CpuConstraints {
         emit_branch_cond(b, idx);
         idx += 1;
 
-        // idx 33,34: next_pc = pc + instruction_length. With pc even and an even
-        // length, next_pc stays even, so no real row writes `next_pc = 1` (the final
-        // PC pinned in `register::halted_fini`).
+        // Even PC and instruction length keep the fallthrough even, so no real row can write the
+        // sentinel `next_pc = 1` used by `register::halted_fini`.
         emit_next_pc_add_pair(b, idx);
         idx += 2;
 

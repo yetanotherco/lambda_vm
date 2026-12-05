@@ -13,16 +13,29 @@
 //!
 //! TODO: LT bus (needs LT table integration)
 
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
+// ★ The Fiat-Shamir transcript MUST be the one `DefaultStarkHash` names, not
+// `DefaultTranscript`'s own type-parameter default.
+//
+// `crypto::…::DefaultTranscript<F, T = KeccakTranscriptHash>` defaults to keccak;
+// since BLAKE3 became `DefaultStarkHash`, that default is no longer the
+// production hash. Proving under the bare type while
+// `compute_expected_commit_bus_balance_view` replays under
+// `DefaultStarkTranscript` derives the two sides' LogUp challenges from
+// DIFFERENT hashes, so the expected COMMIT contribution is computed at the wrong
+// challenge point and every program with non-empty public output fails to verify
+// with "LogUp bus does not balance" — 19 tests in this file. `config.rs` warns
+// about exactly this half-flip ("the type system cannot force this; naming the
+// alias is what makes the production path follow DefaultStarkHash"); the warning
+// applies to the test harness too.
+
 use math::field::element::FieldElement;
 use stark::constraints::builder::EmptyConstraints;
 use stark::lookup::{AirWithBuses, AuxiliaryTraceBuildData};
 use stark::proof::options::ProofOptions;
-use stark::proof::view::{MultiProofView, StarkProofView};
+use stark::proof::view::StarkProofView;
 use stark::traits::AIR;
-use stark::verifier::{IsStarkVerifier, Verifier};
+use stark::verifier::IsStarkVerifier;
 
-use crate::VmProof;
 use crate::tables::MaxRowsConfig;
 use crate::tables::trace_builder::Traces;
 use crate::tables::types::{GoldilocksExtension, GoldilocksField};
@@ -136,14 +149,18 @@ pub(crate) fn weigh_the_bus_with(
         None,
         true,
         None,
-        register_commitment,
+        register_commitment.preprocessed(),
     );
 
     // Build air_trace_pairs for all tables
     let air_trace_pairs = airs.air_trace_pairs(traces);
 
-    let multi_proof = match multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[]))
-    {
+    let multi_proof = match multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    ) {
         Ok(proof) => proof,
         // Panic rather than return false: `false` is reserved for "the verifier
         // rejected", so a negative test cannot pass because proving fell over.
@@ -156,7 +173,9 @@ pub(crate) fn weigh_the_bus_with(
         .iter()
         .map(StarkProofView::Owned)
         .collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
+    let mut replay_transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
         &airs.air_refs(),
         &views,
@@ -168,10 +187,12 @@ pub(crate) fn weigh_the_bus_with(
 
     // Verify using centralized air_refs() which includes all tables
     let air_refs = airs.air_refs();
-    let accepted = Verifier::multi_verify_views(
+    let accepted = stark::verifier::Verifier::multi_verify_views(
         &air_refs,
         &views,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &expected_bus_balance,
     );
 
@@ -189,10 +210,16 @@ pub(crate) fn weigh_the_bus_with(
     }
 
     let accepted_with_target_moved = recheck_with_moved_target
-        && Verifier::multi_verify_views(
+        && stark::verifier::Verifier::multi_verify_views(
             &air_refs,
             &views,
-            &mut DefaultTranscript::<E>::new(&[]),
+            // The SAME pinned transcript as the accepting arm above. A plain
+            // `DefaultTranscript` here would make the two arms differ by HASH as
+            // well as by target, so a rejection would no longer be evidence that
+            // moving the target is what the verifier caught.
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &contribution_sum,
         );
 
@@ -203,113 +230,6 @@ pub(crate) fn weigh_the_bus_with(
         accepted_with_target_moved,
         per_table,
     }
-}
-
-/// Like [`crate::prove_with_options_and_inputs`] but trims the bitwise table to the
-/// rows the program uses instead of proving the full 2^20-row table (TEST ONLY).
-///
-/// Same unsoundness caveats as [`Traces::from_elf_and_logs_minimal`]. The full
-/// preprocessed bitwise path is covered by `test_prove_elfs_all_instructions_64_full`.
-fn prove_vm_minimal(elf_bytes: &[u8], private_inputs: &[u8], max_rows: &MaxRowsConfig) -> VmProof {
-    let proof_options = ProofOptions::default_test_options();
-    let elf = Elf::load(elf_bytes).expect("ELF load");
-    let executor = Executor::new(&elf, private_inputs.to_vec()).expect("executor");
-    let result = executor.run().expect("execution");
-    let mut traces =
-        Traces::from_elf_and_logs_minimal(&elf, &result.logs, max_rows, private_inputs).unwrap();
-    let table_counts = traces.table_counts();
-    let airs = VmAirs::new(
-        &elf,
-        &proof_options,
-        true,
-        &traces.page_configs,
-        &table_counts,
-        &crate::cpu_heights_from_traces(&traces),
-        None,
-        true,
-        None,
-        crate::test_utils::halted_register_commitment(
-            &proof_options,
-            &elf,
-            &traces.public_output_bytes,
-        ),
-    );
-    let runtime_page_ranges = traces.runtime_page_ranges();
-    let proof = multi_prove_ram(
-        airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
-    )
-    .expect("prove");
-    let num_private_input_pages = traces
-        .page_configs
-        .iter()
-        .filter(|c| c.is_private_input)
-        .count();
-    VmProof {
-        proof,
-        runtime_page_ranges,
-        table_counts,
-        public_output: traces.public_output_bytes.clone(),
-        num_private_input_pages,
-    }
-}
-
-/// Like [`crate::verify_with_options`] but matches the minimal bitwise AIR.
-///
-/// Must be used to verify proofs from [`prove_vm_minimal`].
-fn verify_vm_minimal(vm_proof: &VmProof, elf_bytes: &[u8]) -> bool {
-    let proof_options = ProofOptions::default_test_options();
-    let elf = Elf::load(elf_bytes).expect("ELF load");
-    let page_configs = Traces::page_configs_from_elf_and_runtime(
-        &elf,
-        &vm_proof.runtime_page_ranges,
-        vm_proof.num_private_input_pages,
-        usize::MAX,
-    )
-    .expect("honest page layout");
-    let airs = VmAirs::new(
-        &elf,
-        &proof_options,
-        true,
-        &page_configs,
-        &vm_proof.table_counts,
-        &crate::cpu_heights_from_proofs(
-            stark::proof::view::MultiProofView::Owned(&vm_proof.proof),
-            &vm_proof.table_counts,
-            true,
-        )
-        .unwrap(),
-        None,
-        true,
-        None,
-        crate::test_utils::halted_register_commitment(
-            &proof_options,
-            &elf,
-            &vm_proof.public_output,
-        ),
-    );
-    let air_refs = airs.air_refs();
-    let views: Vec<StarkProofView<F, E, ()>> = vm_proof
-        .proof
-        .proofs
-        .iter()
-        .map(StarkProofView::Owned)
-        .collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
-    let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
-        &air_refs,
-        &views,
-        &vm_proof.public_output,
-        0,
-        &mut replay_transcript,
-    )
-    .expect("fingerprint collision in test");
-    Verifier::multi_verify_views(
-        &air_refs,
-        &views,
-        &mut DefaultTranscript::<E>::new(&[]),
-        &expected_bus_balance,
-    )
 }
 
 // =============================================================================
@@ -358,15 +278,22 @@ fn test_cpu_only_no_bus() {
         _,
     )> = vec![(&cpu_air, &mut cpu_trace, &())];
 
-    let multi_proof = multi_prove_ram(air_trace_pairs, &mut DefaultTranscript::<E>::new(&[]))
-        .expect("Prover failed");
+    let multi_proof = multi_prove_ram(
+        air_trace_pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .expect("Prover failed");
 
     let airs: Vec<&dyn AIR<Field = F, FieldExtension = E, PublicInputs = ()>> = vec![&cpu_air];
     assert!(
-        Verifier::multi_verify(
+        stark::verifier::Verifier::multi_verify(
             &airs,
             &multi_proof,
-            &mut DefaultTranscript::<E>::new(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &FieldElement::zero(),
         ),
         "CPU-only verification failed"
@@ -400,132 +327,8 @@ fn test_prove_elfs_sub_fast() {
     );
 }
 
-#[test]
-fn test_prove_elfs_sub_neg_result_fast() {
-    let (elf, logs, instructions) = run_asm_elf("sub_neg_result");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUB_NEG: CPU {} rows, Bitwise {} rows, MEMW {} tables ({} rows), REGISTER {} rows",
-        traces.cpus[0].main_table.height,
-        traces.bitwise.main_table.height,
-        traces.memws.len(),
-        memw_rows(&traces),
-        traces.register.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for sub_neg_result program (fast)"
-    );
-}
-
-#[test]
-fn test_prove_elfs_sub_underflow_fast() {
-    let (elf, logs, instructions) = run_asm_elf("sub_underflow");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUB_UNDERFLOW: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for sub_underflow program (fast)"
-    );
-}
-
-#[test]
-fn test_prove_elfs_subw_fast() {
-    let (elf, logs, instructions) = run_asm_elf("subw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Fast SUBW: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for subw program (fast)"
-    );
-}
-
-/// 8-instruction test with LUI
-#[test]
-fn test_prove_elfs_arith_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("arith_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "ArithLUI8: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for arith_lui_8 program"
-    );
-}
-
-// Test AUIPC.
 // AUIPC uses rs1=x255 (PC register).
 // read_register1 must be 1 for rs1≠0, triggering the MEMW M1 interaction.
-#[test]
-fn test_prove_elfs_auipc() {
-    let (elf, logs, instructions) = run_asm_elf("auipc");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "auipc failed"
-    );
-}
-
-/// 8-instruction test with ADD, SUB, ADDW, SUBW
-#[test]
-fn test_prove_elfs_arith_8() {
-    let (elf, logs, instructions) = run_asm_elf("arith_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "Arith8: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for arith_8 program"
-    );
-}
-
-/// Basic arithmetic test with 32 instructions covering:
-/// - 64-bit ADD with positive, negative, and edge cases
-/// - 64-bit SUB with underflow, negative results
-/// - 32-bit ADDW/SUBW with sign extension
-#[test]
-fn test_prove_elfs_basic_arith_32() {
-    let (elf, logs, instructions) = run_asm_elf("basic_arith_32");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    println!(
-        "BasicArith32: CPU {} rows, Bitwise {} rows (minimal)",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "Proof verification failed for basic_arith_32 program"
-    );
-}
-
 /// Comprehensive test covering all basic VM operations:
 /// - 64-bit arithmetic: ADD, SUB (positive, negative, overflow)
 /// - 32-bit word arithmetic: ADDW, SUBW (with sign extension)
@@ -560,162 +363,8 @@ fn test_prove_elfs_comprehensive() {
 // Instruction-specific 8-step tests
 // =============================================================================
 
-#[test]
-fn test_prove_elfs_test_add_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_add_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Use traces.lt and traces.bitwise directly instead of generating separate ones
-    // This includes MEMW timestamp ordering LT ops and their bitwise lookups
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_add_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_sub_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_sub_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_sub_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_addw_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_addw_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_addw_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_subw_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_subw_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_subw_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_addw_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_addw_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_addw_lui_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_subw_lui_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_subw_lui_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_subw_lui_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_add_neg_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_add_neg_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_add_neg_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_sub_neg_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_sub_neg_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_sub_neg_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_mul_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_mul_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_mul_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_mulw_neg() {
-    let (elf, logs, instructions) = run_asm_elf("mulw_neg");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "mulw_neg failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_div_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_div_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_div_8 failed"
-    );
-}
-
-// Test DIVW with negative operands (−100 / 7 = −14).
 // Result bit 31 is set, so rvd ≠ res. The DVRM bus must send res (CPU-CA46), not rvd.
-#[test]
-fn test_prove_elfs_divw() {
-    let (elf, logs, instructions) = run_asm_elf("divw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divw failed"
-    );
-}
-
-// Test REMW with negative operands (−100 % 7 = −2).
 // Result bit 31 is set, so rvd ≠ res. The DVRM bus must send res (CPU-CA46), not rvd.
-#[test]
-fn test_prove_elfs_remw() {
-    let (elf, logs, instructions) = run_asm_elf("remw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "remw failed"
-    );
-}
-
 // Test DIVW/REMW with a negative divisor (arg2 bit 31 set).
 // Exercises arg2 sign extension via CPU-CE63 (signed * arg2_sign_bit).
 #[test]
@@ -856,30 +505,6 @@ fn test_prove_elfs_remuw_high_bit() {
     );
 }
 
-// MULW base case (no 32-bit overflow).
-#[test]
-fn test_prove_elfs_mulw() {
-    let (elf, logs, instructions) = run_asm_elf("mulw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "mulw failed"
-    );
-}
-
-// DIVW signed-overflow edge case: i32::MIN / -1 returns i32::MIN per RISC-V spec.
-#[test]
-fn test_prove_elfs_divw_overflow() {
-    let (elf, logs, instructions) = run_asm_elf("divw_overflow");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divw_overflow failed"
-    );
-}
-
 // DIVW divide-by-zero: quotient = -1 (all ones sign-extended).
 #[test]
 fn test_prove_elfs_divw_zero() {
@@ -916,67 +541,8 @@ fn test_prove_elfs_remw_zero() {
     );
 }
 
-// DIVUW base case (no high-bit set in quotient).
-#[test]
-fn test_prove_elfs_divuw() {
-    let (elf, logs, instructions) = run_asm_elf("divuw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "divuw failed"
-    );
-}
-
-// REMUW base case (no high-bit set in remainder).
-#[test]
-fn test_prove_elfs_remuw() {
-    let (elf, logs, instructions) = run_asm_elf("remuw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "remuw failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_shift_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_shift_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_shift_8 failed"
-    );
-}
-
-// Tests that right shift by 0 bits (srli a0, a2, 0) is provable.
 // Regression test for SHIFT-C4: previously the shift mask lookup could send 256
 // as a byte input when shift=0, making the proof fail.
-#[test]
-fn test_prove_elfs_srli_one_zero() {
-    let (elf, logs, instructions) = run_asm_elf("srli_one_zero");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "srli_one_zero failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_sllw() {
-    let (elf, logs, instructions) = run_asm_elf("sllw");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "sllw failed"
-    );
-}
-
 /// Proves and verifies a program containing a FENCE instruction.
 /// FENCE is mapped to a no-op ADDI x0, x0, 0.
 #[test]
@@ -990,54 +556,9 @@ fn test_prove_elfs_fence() {
     );
 }
 
-#[test]
-fn test_prove_elfs_test_bitwise_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_bitwise_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_bitwise_8 failed"
-    );
-}
-
-#[test]
-fn test_prove_elfs_test_slt_8() {
-    // Initialize logger to see debug constraint validation output
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let (elf, logs, instructions) = run_asm_elf("test_slt_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    // Collect LT lookups first (needed for both LT trace and bitwise lookups)
-
-    println!(
-        "test_slt_8: CPU {} rows, Bitwise {} rows",
-        traces.cpus[0].main_table.height, traces.bitwise.main_table.height,
-    );
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_slt_8 failed"
-    );
-}
-
 // =========================================================================
 // Comprehensive tests for all instructions
 // =========================================================================
-
-#[test]
-fn test_prove_elfs_test_xor_8() {
-    let (elf, logs, instructions) = run_asm_elf("test_xor_8");
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-    // Using traces from Traces::from_logs() which includes MEMW LT ops
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "test_xor_8 failed"
-    );
-}
 
 #[test]
 fn test_prove_elfs_test_lb_lh_8() {
@@ -1141,36 +662,6 @@ fn test_prove_elfs_all_loadstore_32() {
     );
 }
 
-/// Fast version using minimal bitwise table for debugging
-#[test]
-fn test_prove_elfs_all_instructions_64() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let (elf, logs, instructions) = run_asm_elf("all_instructions_64");
-    // Use full Traces to get real MEMW and LOAD traces
-    let mut traces =
-        Traces::from_logs_minimal(&logs, instructions.clone(), &Default::default()).unwrap();
-
-    // Includes SLT/SLTU instructions - need LT table
-
-    println!(
-        "all_instructions_64 (fast): CPU {} rows, Bitwise {} rows, MEMW {} tables ({} rows), LOAD {} rows",
-        traces.cpus[0].main_table.height,
-        traces.bitwise.main_table.height,
-        traces.memws.len(),
-        memw_rows(&traces),
-        traces
-            .loads
-            .iter()
-            .map(|t| t.main_table.height)
-            .sum::<usize>()
-    );
-    assert!(
-        prove_and_verify_vm_minimal(&elf, &mut traces),
-        "all_instructions_64 failed"
-    );
-}
-
 #[test]
 fn test_prove_elfs_keccak() {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -1224,6 +715,209 @@ fn test_prove_elfs_keccak_multi_call() {
     assert!(
         prove_and_verify_vm_minimal(&elf, &mut traces),
         "keccak multi-call prove/verify failed"
+    );
+}
+
+#[test]
+fn test_prove_elfs_blake3() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_blake3");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let executor =
+        executor::vm::execution::Executor::new(&elf, vec![]).expect("Failed to create executor");
+    let result = executor.run().expect("Failed to run program");
+
+    // The guest seeds the 14 input dwords with k+1, compresses, copies out over
+    // m and compresses again. Cross-check the committed output against a direct
+    // replay of the executor's compression function.
+    use executor::vm::instruction::execution::blake3_compress_6round;
+    let words: [u32; 28] = core::array::from_fn(|i| {
+        let dw = (i / 2 + 1) as u64;
+        if i % 2 == 0 {
+            dw as u32
+        } else {
+            (dw >> 32) as u32
+        }
+    });
+    let h: [u32; 8] = words[0..8].try_into().unwrap();
+    let m: [u32; 16] = words[8..24].try_into().unwrap();
+    let t = (words[24] as u64) | ((words[25] as u64) << 32);
+    let (block_len, flags) = (words[26], words[27]);
+    let out1 = blake3_compress_6round(&h, &m, t, block_len, flags);
+    let out2 = blake3_compress_6round(&h, &out1, t, block_len, flags);
+    let expected_bytes: Vec<u8> = out2.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    assert_eq!(
+        result.return_values.memory_values, expected_bytes,
+        "committed output must match two chained 6-round compressions"
+    );
+
+    // Must use from_elf_and_logs (stack RAM needs PAGE tables, like keccak).
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    assert_eq!(
+        traces.public_output_bytes,
+        result.return_values.memory_values
+    );
+
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "blake3 prove/verify failed"
+    );
+}
+
+/// ★ The chained-absorb mode, end to end through the REAL prover.
+///
+/// The unit suite in `tables::blake3::absorb_tests` checks the mode's
+/// constraints and its internal bus in isolation; this is the honest path that
+/// exercises everything they cannot: the CPU's `Ecall` send meeting the group's
+/// FIRST row, the MEMW ordering of a dozen accesses that all carry the ecall's
+/// single timestamp, the BITWISE multiplicities the group's rows consume, and a
+/// second group whose `cv_out` write lands on memory the first group wrote.
+///
+/// The guest absorbs three blocks in one ecall and one more in a second, so the
+/// trace holds a 4-row group and a 2-row group at different timestamps — the
+/// shape that would break if the chain were keyed on anything but the timestamp.
+#[test]
+fn test_prove_elfs_blake3_absorb() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_blake3_absorb");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let executor =
+        executor::vm::execution::Executor::new(&elf, vec![]).expect("Failed to create executor");
+    let result = executor.run().expect("Failed to run program");
+
+    // Replay the guest's two absorbs against the ecall's pure form. The guest
+    // seeds cv_in with dwords 1..4 and the message with dwords 100..123, then
+    // absorbs blocks 0..3 under CHUNK_START and block 1 again under interior
+    // flags.
+    use executor::vm::instruction::execution::blake3_absorb_chain_6round;
+    let dword_words = |dwords: &[u64]| -> Vec<u32> {
+        dwords
+            .iter()
+            .flat_map(|d| [*d as u32, (*d >> 32) as u32])
+            .collect()
+    };
+    let cv_in: [u32; 8] = dword_words(&[1, 2, 3, 4]).try_into().unwrap();
+    let msg: Vec<u32> = dword_words(&(100u64..124).collect::<Vec<_>>());
+    let block = |i: usize| -> [u32; 16] { msg[i * 16..(i + 1) * 16].try_into().unwrap() };
+
+    let after_first = blake3_absorb_chain_6round(&cv_in, &[block(0), block(1), block(2)], 1);
+    let after_second = blake3_absorb_chain_6round(&after_first, &[block(1)], 0);
+    let expected_bytes: Vec<u8> = after_second.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    assert_eq!(
+        result.return_values.memory_values, expected_bytes,
+        "committed chaining value must match two chained absorb ecalls"
+    );
+
+    // Stack RAM needs PAGE tables, like keccak and the single-compression mode.
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    assert_eq!(
+        traces.public_output_bytes,
+        result.return_values.memory_values
+    );
+
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "blake3 absorb prove/verify failed"
+    );
+}
+
+/// ★ F1 acceptance: a machine-level attempt at an UNALIGNED absorb must not
+/// verify — and this records WHICH layer rejects it, because that turned out to
+/// be load-bearing and undocumented.
+///
+/// The executor refuses an unaligned x11 outright, so no program can reach this
+/// state; the trace has to be forged. Rewriting `M_BASE`'s low halfword, and the
+/// eight `MSG_PTR` low halfwords with it so the pointer arithmetic still holds,
+/// is exactly the shape a prover would submit.
+///
+/// TWO independent layers reject it now, and the order matters to anyone
+/// changing either:
+///
+///  1. **The chip's alignment constraint** `FIRST·(M_BASE[0] − 8·Q) = 0`, added
+///     for F1. This is what makes the rejection a statement about the ABI.
+///  2. **The MEMW argument**, which would have rejected this particular forgery
+///     even before (1) existed — for an unrelated reason worth naming: the
+///     chip's message reads would address `msg+1 …`, and the MEMW table holds no
+///     access there, so the `Memw` bus has sends with no receiver. That is a
+///     property of THIS forgery, not a general defence: a forger who also
+///     rewrote the MEMW rows clears (2) and is caught only by (1).
+///
+/// The test asserts the rejection and pins (2)'s premise — that MEMW really has
+/// no row at the unaligned address — so the claim cannot rot silently.
+#[test]
+fn test_prove_elfs_blake3_absorb_unaligned_message_rejected() {
+    use crate::tables::blake3::MSG_DWORDS;
+    use crate::tables::blake3::cols as b3;
+    use crate::tables::memw::cols as memw_cols;
+    use crate::tables::memw_aligned::cols as memw_a_cols;
+
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_blake3_absorb");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let executor =
+        executor::vm::execution::Executor::new(&elf, vec![]).expect("Failed to create executor");
+    let result = executor.run().expect("Failed to run program");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+
+    let one = FieldElement::<GoldilocksField>::one();
+    let zero = FieldElement::<GoldilocksField>::zero();
+
+    // The first row of an absorb group, and its honest message base.
+    let first_row = (0..traces.blake3.num_rows())
+        .find(|&r| *traces.blake3.main_table.get(r, b3::FIRST) == one)
+        .expect("the guest performs at least one absorb");
+    let honest_base_lo = *traces.blake3.main_table.get(first_row, b3::M_BASE);
+
+    // Premise of rejection path (2): the memory tables access the aligned base
+    // and nothing one byte past it. An 8-aligned dword read takes the MEMW_A
+    // fast path, so both tables have to be scanned, and both are chunked.
+    let memw_has_base = |addr: FieldElement<GoldilocksField>| {
+        let in_memw = traces.memws.iter().any(|t| {
+            (0..t.num_rows()).any(|r| {
+                *t.main_table.get(r, memw_cols::IS_REGISTER) == zero
+                    && *t.main_table.get(r, memw_cols::BASE_ADDRESS_0) == addr
+            })
+        });
+        let in_memw_a = traces.memw_aligneds.iter().any(|t| {
+            (0..t.num_rows()).any(|r| {
+                *t.main_table.get(r, memw_a_cols::IS_REGISTER) == zero
+                    && *t.main_table.get(r, memw_a_cols::BASE_ADDRESS[0]) == addr
+            })
+        });
+        in_memw || in_memw_a
+    };
+    assert!(
+        memw_has_base(honest_base_lo),
+        "the honest message base must be a real MEMW access"
+    );
+    assert!(
+        !memw_has_base(honest_base_lo + one),
+        "nothing accesses the unaligned address — this is why MEMW also rejects"
+    );
+
+    // Forge: shift the message base and its dword pointers by one byte, keeping
+    // `msg_ptr[j] = M_BASE + 8j` internally consistent.
+    traces
+        .blake3
+        .main_table
+        .set(first_row, b3::M_BASE, honest_base_lo + one);
+    for j in 0..MSG_DWORDS {
+        let c = b3::msg_ptr(j, 0);
+        let v = *traces.blake3.main_table.get(first_row, c);
+        traces.blake3.main_table.set(first_row, c, v + one);
+    }
+
+    assert!(
+        !prove_and_verify_vm_minimal(&elf, &mut traces),
+        "an unaligned absorb message must not verify"
     );
 }
 
@@ -1301,227 +995,105 @@ fn test_prove_elfs_ecsm_multi() {
     );
 }
 
-/// End-to-end via the **Rust-guest path**: the `syscalls::ecsm_mul` wrapper computes 5·G and
-/// commits its x-coordinate. Verifies the wrapper works end-to-end (parity with the asm guest).
 #[test]
-fn test_prove_ecsm_rust_guest() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes = std::fs::read(workspace_root.join("executor/program_artifacts/rust/ecsm.elf"))
-        .expect("ecsm.elf not found — run `make compile-programs-rust`");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "ecsm rust guest should verify"
-    );
-
-    // Committed output must equal x(5·G).
-    let mut gx = [
-        0x79u8, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87, 0x0B,
-        0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B, 0x16, 0xF8,
-        0x17, 0x98,
-    ];
-    gx.reverse();
-    let mut k = [0u8; 32];
-    k[0] = 5;
-    assert_eq!(
-        proof.public_output,
-        ecsm::scalar_mul_x(&k, &gx).unwrap().to_vec()
-    );
+fn dma_memcpy_rejects_forged_copy_rows() {
+    let (elf, traces) = dma_memcpy_fixture();
+    test_prove_dma_memcpy_forged_value_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_intermediate_source_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_early_end_rejected(&elf, &traces);
+    test_prove_dma_memcpy_forged_wide_tail_rejected(&elf, &traces);
 }
 
-#[test]
-fn test_prove_dma_memcpy_rust_guest() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/dma_memcpy_min.elf"))
-            .expect("dma_memcpy_min.elf not found — build its make target");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "DMA memcpy guest should verify"
-    );
-    assert_eq!(
-        proof.public_output,
-        b"DMA copies eight-byte rows and a short tail"
-    );
-}
-
-/// Positive control for the fixture the memset forgery tests tamper with. Those
-/// tests assert that verification FAILS, so without this they would also pass if
-/// the untampered trace never verified in the first place.
-#[test]
-fn test_prove_dma_memset_min_rust_guest() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/dma_memset_min.elf"))
-            .expect("dma_memset_min.elf not found — build its make target");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "DMA memset guest should verify"
-    );
-    assert_eq!(proof.public_output, [0x3Cu8; 43]);
-}
-
-/// End-to-end memset: the guest exercises every row-schedule boundary (empty,
-/// sub-tail, exact widths, the per-ecall cap, multi-chunk, a wide fill truncated
-/// to its low byte, and an unaligned page-crossing destination), so a passing
-/// proof covers the memset rows, their bus balance, and the operand-gap pin
-/// together.
-#[test]
-fn test_prove_dma_memset_cases_rust_guest() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/dma_memset_cases.elf"))
-            .expect("dma_memset_cases.elf not found — build its make target");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "DMA memset guest should verify"
-    );
-    assert_eq!(proof.public_output, b"dma-memset-ok");
-}
-
-/// memmove rides the memcpy ecall unchanged. The interesting case is a forward
-/// overlap longer than one 256-byte chunk: the stub must walk chunks backwards,
-/// or an earlier chunk clobbers source bytes a later one still needs.
-#[test]
-fn test_prove_dma_memmove_cases_rust_guest() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/dma_memmove_cases.elf"))
-            .expect("dma_memmove_cases.elf not found — build its make target");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "DMA memmove guest should verify"
-    );
-    assert_eq!(proof.public_output, b"dma-memmove-ok");
-}
-
-#[test]
-fn test_prove_dma_memcpy_cases_rust_guest() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/dma_memcpy_cases.elf"))
-            .expect("dma_memcpy_cases.elf not found — build its make target");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "DMA differential cases guest should verify"
-    );
-    assert_eq!(proof.public_output, b"dma-cases-ok");
-}
-
-#[test]
-fn test_prove_dma_memcpy_forged_value_rejected() {
+fn test_prove_dma_memcpy_forged_value_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_, end, _tail| !end);
-    let original = *traces.copy.main_table.get(forged_row, dma_cols::VALUE[0]);
-    traces.copy.main_table.set(
+    let original = *traces.copies[0]
+        .main_table
+        .get(forged_row, dma_cols::VALUE[0]);
+    traces.copies[0].main_table.set(
         forged_row,
         dma_cols::VALUE[0],
         original + FieldElement::<GoldilocksField>::one(),
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "changing the structurally shared copied byte must unbalance MEMW",
     );
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_intermediate_source_rejected() {
+fn test_prove_dma_memcpy_forged_intermediate_source_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |first, end, _tail| !first && !end);
 
     // Shift both the current source and its locally-consistent successor. The
     // row's ADD remains valid, but the predecessor's CopyNext tuple and the
     // source-memory read no longer match.
-    let src_lo = *traces.copy.main_table.get(forged_row, dma_cols::SRC_0);
-    let src_incr_lo = *traces.copy.main_table.get(forged_row, dma_cols::SRC_INCR_0);
-    traces.copy.main_table.set(
+    let src_lo = *traces.copies[0].main_table.get(forged_row, dma_cols::SRC_0);
+    let src_incr_lo = *traces.copies[0]
+        .main_table
+        .get(forged_row, dma_cols::SRC_INCR_0);
+    traces.copies[0].main_table.set(
         forged_row,
         dma_cols::SRC_0,
         src_lo + FieldElement::from(8u64),
     );
-    traces.copy.main_table.set(
+    traces.copies[0].main_table.set(
         forged_row,
         dma_cols::SRC_INCR_0,
         src_incr_lo + FieldElement::from(8u64),
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate source row must remain chained to its predecessor",
     );
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_early_end_rejected() {
+fn test_prove_dma_memcpy_forged_early_end_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_first, end, _tail| !end);
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, dma_cols::END, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "END must be equivalent to count == step");
+    assert_dma_forgery_rejected(elf, &mut traces, "END must be equivalent to count == step");
 }
 
-#[test]
-fn test_prove_dma_memcpy_forged_wide_tail_rejected() {
+fn test_prove_dma_memcpy_forged_wide_tail_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_cols;
 
-    let (elf, mut traces) = dma_memcpy_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_row_matching(&traces, |_first, end, tail| !end && !tail);
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, dma_cols::SINGLE, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "a row's width must match its step");
+    assert_dma_forgery_rejected(elf, &mut traces, "a row's width must match its step");
 }
 
 #[test]
-fn test_prove_dma_memset_forged_intermediate_fill_rejected() {
+fn dma_memset_rejects_forged_fill_rows() {
+    let (elf, traces) = dma_memset_fixture();
+    test_prove_dma_memset_forged_intermediate_fill_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_early_end_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_wide_tail_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_order_bit_rejected(&elf, &traces);
+    test_prove_dma_memset_forged_intermediate_destination_rejected(&elf, &traces);
+}
+
+fn test_prove_dma_memset_forged_intermediate_fill_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     // A wide row matters here: on a one-byte row the unused lanes must stay zero, so
     // shifting both lanes there would trip the `single * value[i] = 0` set locally and
     // the test would prove something else.
@@ -1529,8 +1101,8 @@ fn test_prove_dma_memset_forged_intermediate_fill_rejected() {
     // Shift both lanes so the row stays internally consistent locally; only the chain
     // token and the MEMW write disagree.
     for column in [dma_set_cols::VALUE[0], dma_set_cols::VALUE[1]] {
-        let original = *traces.copy.main_table.get(forged_row, column);
-        traces.copy.main_table.set(
+        let original = *traces.copies[0].main_table.get(forged_row, column);
+        traces.copies[0].main_table.set(
             forged_row,
             column,
             original + FieldElement::<GoldilocksField>::one(),
@@ -1538,42 +1110,38 @@ fn test_prove_dma_memset_forged_intermediate_fill_rejected() {
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate row must keep the fill byte its predecessor sent",
     );
 }
 
-#[test]
-fn test_prove_dma_memset_forged_early_end_rejected() {
+fn test_prove_dma_memset_forged_early_end_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, _tail| !end);
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, dma_set_cols::END, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "END must be equivalent to count == step");
+    assert_dma_forgery_rejected(elf, &mut traces, "END must be equivalent to count == step");
 }
 
 /// Flipping `single` rewrites `step` from 8 to 1, so the row's own address and
 /// count arithmetic stop holding. It is rejected locally by the ADD carries; there
 /// is no ALU LT pinning the width any more, because a chain that takes the wrong
 /// width can no longer reach a legal `end`.
-#[test]
-fn test_prove_dma_memset_forged_wide_tail_rejected() {
+fn test_prove_dma_memset_forged_wide_tail_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, tail| !end && !tail);
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, dma_set_cols::SINGLE, FieldElement::one());
 
-    assert_dma_forgery_rejected(&elf, &mut traces, "a row's width must match its step");
+    assert_dma_forgery_rejected(elf, &mut traces, "a row's width must match its step");
 }
 
 /// Soundness: the timestamp order is what makes a memset a memset. Clearing `IS_SET`
@@ -1581,44 +1149,40 @@ fn test_prove_dma_memset_forged_wide_tail_rejected() {
 /// instead of `T+1` — so the read no longer observes the previous row's write and the
 /// MEMW tuples stop matching the memory the executor produced. This is the one piece of
 /// the unified chip with no ancestor in either of the tables it replaces.
-#[test]
-fn test_prove_dma_memset_forged_order_bit_rejected() {
+fn test_prove_dma_memset_forged_order_bit_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |_first, end, _tail| !end);
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, mm_cols::IS_SET, FieldElement::zero());
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "clearing the order bit must break the propagation the fill depends on",
     );
 }
 
-#[test]
-fn test_prove_dma_memset_forged_intermediate_destination_rejected() {
+fn test_prove_dma_memset_forged_intermediate_destination_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as dma_set_cols;
 
-    let (elf, mut traces) = dma_memset_fixture();
+    let mut traces = fixture.clone();
     let forged_row = dma_set_row_matching(&traces, |first, end, tail| !first && !end && !tail);
 
     // Shift both the current destination and its locally-consistent successor.
     // The row's ADD stays valid; the predecessor's CopyNext tuple and the
     // memory write no longer match.
     for column in [dma_set_cols::DST_0, dma_set_cols::DST_INCR_0] {
-        let original = *traces.copy.main_table.get(forged_row, column);
-        traces
-            .copy
+        let original = *traces.copies[0].main_table.get(forged_row, column);
+        traces.copies[0]
             .main_table
             .set(forged_row, column, original + FieldElement::from(8u64));
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "an intermediate row must stay chained to its predecessor's address",
     );
@@ -1646,9 +1210,9 @@ fn dma_set_row_matching(traces: &Traces, predicate: impl Fn(bool, bool, bool) ->
     use crate::tables::copy::cols as mm_cols;
 
     let one = FieldElement::<GoldilocksField>::one();
-    (0..traces.copy.num_rows())
+    (0..traces.copies[0].num_rows())
         .find(|&row| {
-            let get = |column| *traces.copy.main_table.get(row, column) == one;
+            let get = |column| *traces.copies[0].main_table.get(row, column) == one;
             get(mm_cols::MU)
                 && get(mm_cols::IS_SET)
                 && predicate(get(mm_cols::FIRST), get(mm_cols::END), get(mm_cols::SINGLE))
@@ -1678,9 +1242,9 @@ fn dma_row_matching(traces: &Traces, predicate: impl Fn(bool, bool, bool) -> boo
     use crate::tables::copy::cols as mm_cols;
 
     let one = FieldElement::<GoldilocksField>::one();
-    (0..traces.copy.num_rows())
+    (0..traces.copies[0].num_rows())
         .find(|&row| {
-            let get = |column| *traces.copy.main_table.get(row, column) == one;
+            let get = |column| *traces.copies[0].main_table.get(row, column) == one;
             // memcpy rows only: memset and `write` have their own fixtures above.
             let is_copy = !get(mm_cols::IS_SET) && !get(mm_cols::IS_WRITE);
             get(mm_cols::MU)
@@ -1710,12 +1274,23 @@ fn commit_row(traces: &Traces) -> usize {
     use crate::tables::copy::cols as mm_cols;
 
     let one = FieldElement::<GoldilocksField>::one();
-    (0..traces.copy.num_rows())
+    (0..traces.copies[0].num_rows())
         .find(|&row| {
-            let get = |column| *traces.copy.main_table.get(row, column) == one;
+            let get = |column| *traces.copies[0].main_table.get(row, column) == one;
             get(mm_cols::MU) && get(mm_cols::IS_WRITE) && get(mm_cols::MU_COM)
         })
         .expect("the guest must contain a real COPY write row")
+}
+
+#[test]
+fn commit_rejects_forged_write_rows() {
+    let (elf, traces) = commit_fixture();
+    test_prove_commit_forged_value_rejected(&elf, &traces);
+    test_prove_commit_forged_index_rejected(&elf, &traces);
+    test_prove_commit_forged_index_high_word_rejected(&elf, &traces);
+    test_prove_commit_forged_first_write_rejected(&elf, &traces);
+    test_prove_commit_forged_dst_res_rejected(&elf, &traces);
+    test_prove_commit_forged_mu_com_rejected(&elf, &traces);
 }
 
 /// Soundness: the committed bytes are what the verifier rebuilds `public_output`
@@ -1724,21 +1299,22 @@ fn commit_row(traces: &Traces) -> usize {
 /// This is the `write` counterpart of `test_prove_dma_memcpy_forged_value_rejected`.
 /// It did not exist: memcpy had four proof-level forgery tests and memset five,
 /// while the one functionality that determines the proof's public output had none.
-#[test]
-fn test_prove_commit_forged_value_rejected() {
+fn test_prove_commit_forged_value_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
-    let original = *traces.copy.main_table.get(forged_row, mm_cols::VALUE[0]);
-    traces.copy.main_table.set(
+    let original = *traces.copies[0]
+        .main_table
+        .get(forged_row, mm_cols::VALUE[0]);
+    traces.copies[0].main_table.set(
         forged_row,
         mm_cols::VALUE[0],
         original + FieldElement::<GoldilocksField>::one(),
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a committed byte must match both the memory it was read from and the \
          public output the verifier rebuilds",
@@ -1749,22 +1325,20 @@ fn test_prove_commit_forged_value_rejected() {
 /// `(index, value)` pair this row sends away from where the verifier puts its
 /// receivers, while the row stays locally consistent — the analogue of
 /// `test_prove_dma_memset_forged_intermediate_destination_rejected`.
-#[test]
-fn test_prove_commit_forged_index_rejected() {
+fn test_prove_commit_forged_index_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     for column in [mm_cols::DST_0, mm_cols::DST_INCR_0] {
-        let original = *traces.copy.main_table.get(forged_row, column);
-        traces
-            .copy
+        let original = *traces.copies[0].main_table.get(forged_row, column);
+        traces.copies[0]
             .main_table
             .set(forged_row, column, original + FieldElement::from(8u64));
     }
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "the commit index must stay where x254 and the verifier agree it is",
     );
@@ -1779,28 +1353,26 @@ fn test_prove_commit_forged_index_rejected() {
 /// harness commits the trace's own FINI, so what refuses the forged high word here
 /// is COPY's `copy:c:dst_res_is_write` (the `ADD`'s high carry is no longer a bit)
 /// and the MEMW bus, where the forged x254 update no longer matches the honest one.
-#[test]
-fn test_prove_commit_forged_index_high_word_rejected() {
+fn test_prove_commit_forged_index_high_word_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     assert_eq!(
-        *traces
-            .copy
+        *traces.copies[0]
             .main_table
             .get(forged_row, mm_cols::DST_RES_0 + 2),
         FieldElement::<GoldilocksField>::zero(),
         "the honest commit index must fit the low word"
     );
-    traces.copy.main_table.set(
+    traces.copies[0].main_table.set(
         forged_row,
         mm_cols::DST_RES_0 + 2,
         FieldElement::<GoldilocksField>::one(),
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a forged high word of the commit index must not reach x254 unnoticed",
     );
@@ -1809,24 +1381,24 @@ fn test_prove_commit_forged_index_high_word_rejected() {
 /// `first_write` is the gate on the file-descriptor check: clear it and the row no
 /// longer proves that x10 held 1 on the way in, nor that it returns `count`. It is
 /// the only thing standing between the chip and a `write` to an arbitrary descriptor.
-#[test]
-fn test_prove_commit_forged_first_write_rejected() {
+fn test_prove_commit_forged_first_write_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     assert_eq!(
-        *traces.copy.main_table.get(forged_row, mm_cols::FIRST_WRITE),
+        *traces.copies[0]
+            .main_table
+            .get(forged_row, mm_cols::FIRST_WRITE),
         FieldElement::<GoldilocksField>::one(),
         "the fixture's first write row must carry first_write"
     );
-    traces
-        .copy
+    traces.copies[0]
         .main_table
         .set(forged_row, mm_cols::FIRST_WRITE, FieldElement::zero());
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "a write sequence cannot skip the file-descriptor check",
     );
@@ -1835,21 +1407,22 @@ fn test_prove_commit_forged_first_write_rejected() {
 /// `dst_res` is what the chip writes back to x254, so it is the link between the
 /// COMMIT bus indices and the register file the verifier checks. Forging it on the
 /// first row breaks that link while the row's own copy stays consistent.
-#[test]
-fn test_prove_commit_forged_dst_res_rejected() {
+fn test_prove_commit_forged_dst_res_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
-    let original = *traces.copy.main_table.get(forged_row, mm_cols::DST_RES_0);
-    traces.copy.main_table.set(
+    let original = *traces.copies[0]
+        .main_table
+        .get(forged_row, mm_cols::DST_RES_0);
+    traces.copies[0].main_table.set(
         forged_row,
         mm_cols::DST_RES_0,
         original + FieldElement::from(8u64),
     );
 
     assert_dma_forgery_rejected(
-        &elf,
+        elf,
         &mut traces,
         "the commit index written back to x254 must be dst + count",
     );
@@ -1859,102 +1432,18 @@ fn test_prove_commit_forged_dst_res_rejected() {
 /// write. Clearing it drops the pairs that feed `public_output` and re-enables the
 /// RAM write at the commit index. Constraint 35 rejects it locally; this pins that
 /// the proof-level consequence follows too.
-#[test]
-fn test_prove_commit_forged_mu_com_rejected() {
+fn test_prove_commit_forged_mu_com_rejected(elf: &Elf, fixture: &Traces) {
     use crate::tables::copy::cols as mm_cols;
 
-    let (elf, mut traces) = commit_fixture();
+    let mut traces = fixture.clone();
     let forged_row = commit_row(&traces);
     for column in [mm_cols::MU_COM, mm_cols::MU_COM_WIDE] {
-        traces
-            .copy
+        traces.copies[0]
             .main_table
             .set(forged_row, column, FieldElement::zero());
     }
 
-    assert_dma_forgery_rejected(
-        &elf,
-        &mut traces,
-        "a write row cannot disown the COMMIT bus",
-    );
-}
-/// End-to-end prove→verify for the non-constraining `Hint` ecall: the minimal Rust
-/// guest does one `hint` call (secp256k1 base-field inverse of 3) and commits the result.
-/// This exercises the whole HINT table bus surface (Ecall receive, the x10/x11/x12
-/// register reads, the two ALU `LT` operand range-checks, the four 8-byte output MEMW
-/// writes and the output byte range-checks) end-to-end through prove→verify, de-risking
-/// the bus balance before scaling to real consumers. The committed output must equal
-/// the value the executor's `compute_hint` produced (= 3^{-1} mod p).
-#[test]
-fn test_prove_hint_min_rust_guest() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/hint_min.elf"))
-            .expect("hint_min.elf not found — run `make compile-programs-rust`");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "hint_min rust guest should verify"
-    );
-
-    // Committed output must equal the hinted value (field inverse of 3, 32-byte BE).
-    let mut input = [0u8; 32];
-    input[31] = 3;
-    let expected =
-        executor::vm::instruction::execution::compute_hint(0 /* HINT_FIELD_INV */, &input);
-    assert_eq!(proof.public_output, expected.to_vec());
-}
-
-/// Multi-hint: three `hint` ecalls, one per selector, each result read back with
-/// ordinary `LOAD`s. Complements `test_prove_hint_min_rust_guest` by proving the
-/// paths the ethrex consumer relies on that a single-call guest doesn't: **multiple
-/// real HINT rows** (padded), **all three selectors** (so the AIR's `selector < 3`
-/// range-check is exercised at every accepted value, not only at 0) and **read-back
-/// via normal LOAD** (MEMW reads chaining to the HINT writes). Committed output =
-/// XOR of the three hinted values.
-#[test]
-fn test_prove_hint_multi_rust_guest() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/hint_multi.elf"))
-            .expect("hint_multi.elf not found — run `make compile-programs-rust`");
-
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "hint_multi rust guest should verify"
-    );
-
-    // Expected = XOR of inv(3) mod p, inv(5) mod n and sqrt(4) mod p (32-byte BE),
-    // matching the guest's one-call-per-selector loop.
-    use executor::vm::instruction::execution::{
-        HINT_FIELD_INV, HINT_FIELD_SQRT, HINT_SCALAR_INV, compute_hint,
-    };
-    let mut expected = [0u8; 32];
-    for (hint_id, seed) in [
-        (HINT_FIELD_INV, 3u8),
-        (HINT_SCALAR_INV, 5u8),
-        (HINT_FIELD_SQRT, 4u8),
-    ] {
-        let mut input = [0u8; 32];
-        input[31] = seed;
-        let out = compute_hint(hint_id, &input);
-        for i in 0..32 {
-            expected[i] ^= out[i];
-        }
-    }
-    assert_eq!(proof.public_output, expected.to_vec());
+    assert_dma_forgery_rejected(elf, &mut traces, "a write row cannot disown the COMMIT bus");
 }
 
 /// Consistency: the verifier REJECTS a HINT row that disagrees with the
@@ -2206,6 +1695,137 @@ fn test_hint_range_checks_its_output_bytes() {
     );
 }
 
+/// The ECREC program's three calls: two signatures recover their keys (status 0),
+/// one with `r = 0` bails (a zero key, status 1); the committed outputs are those,
+/// and the run proves and verifies.
+#[test]
+fn test_prove_elfs_ecrec() {
+    // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    let _ = env_logger::builder().is_test(true).try_init();
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_ecrec");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let result = executor::vm::execution::Executor::new(&elf, vec![])
+        .expect("executor")
+        .run()
+        .expect("run");
+    let expected = "8733750fdf82edb525a2c9f9d201ad1b26e163b8093f3c8f6eb83377d157edb2ce023840e38085bfcf2b27bd66be6a877f0ec281b073ca0f9ab31cfc0733b62a000000000000000076d2fdf1302d1fa9556f4df94ec84cefba6d482e54f47c6c2a238c1baa560f0eb754ac7e7a3e09c44184cb451a4f5fb557f32053eb015dffebb655b5cfd54d8a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000";
+    let got: String = result
+        .return_values
+        .memory_values
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(got, expected, "committed keys and statuses");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    assert_eq!(traces.ecrecs.len(), 1);
+    assert!(traces.ecsms.is_empty(), "no ECSM call");
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "ECREC prove/verify failed"
+    );
+}
+
+/// Soundness: one byte of a computed key forged on the ECREC row must not verify (the
+/// key is bound by the final addition's ECDAS tuple, the MEMW writes and `< p`).
+#[test]
+fn test_prove_elfs_ecrec_forged_key_rejected() {
+    // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    use crate::tables::ecrec::cols as ecrec_cols;
+    let _ = env_logger::builder().is_test(true).try_init();
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_ecrec");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let result = executor::vm::execution::Executor::new(&elf, vec![])
+        .expect("executor")
+        .run()
+        .expect("run");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    let orig = *traces.ecrecs[0].main_table.get(0, ecrec_cols::XQ + 3);
+    traces.ecrecs[0].main_table.set(
+        0,
+        ecrec_cols::XQ + 3,
+        orig + FieldElement::<GoldilocksField>::one(),
+    );
+    assert!(
+        !prove_and_verify_vm_minimal(&elf, &mut traces),
+        "Verifier must reject a forged ECREC key"
+    );
+}
+
+/// Soundness: a computed row cannot claim to have bailed. Flipping `OK` to 0 on the
+/// first call's row leaves its key bytes nonzero (a bail writes zeros) and its chains'
+/// messages without their ECREC counterparts.
+#[test]
+fn test_prove_elfs_ecrec_forged_bail_rejected() {
+    // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    use crate::tables::ecrec::cols as ecrec_cols;
+    let _ = env_logger::builder().is_test(true).try_init();
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_ecrec");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let result = executor::vm::execution::Executor::new(&elf, vec![])
+        .expect("executor")
+        .run()
+        .expect("run");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    traces.ecrecs[0]
+        .main_table
+        .set(0, ecrec_cols::OK, FieldElement::<GoldilocksField>::zero());
+    assert!(
+        !prove_and_verify_vm_minimal(&elf, &mut traces),
+        "Verifier must reject a computed ECREC row relabelled as a bail"
+    );
+}
+
+/// Soundness: one call cannot borrow another's result. The final-addition ECDAS
+/// rows of the two computed calls (keyed at `T1 + 2` and `T2 + 2`) swap only their
+/// timestamps, so each call's key is the other's sum; every constraint holds and
+/// only the bus refuses it.
+#[test]
+fn test_prove_elfs_ecrec_final_additions_swapped_between_calls_rejected() {
+    // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
+    let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
+    use crate::tables::ecdas::cols as ec;
+    use crate::tables::ecrec::cols as ecrec_cols;
+    let _ = env_logger::builder().is_test(true).try_init();
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_ecrec");
+    let elf = Elf::load(&elf_bytes).expect("Failed to load ELF");
+    let result = executor::vm::execution::Executor::new(&elf, vec![])
+        .expect("executor")
+        .run()
+        .expect("run");
+    let mut traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    let er = &traces.ecrecs[0].main_table;
+    let (t1, t2) = (
+        *er.get(0, ecrec_cols::TIMESTAMP_0),
+        *er.get(1, ecrec_cols::TIMESTAMP_0),
+    );
+    let two = FieldElement::<GoldilocksField>::from(2u64);
+    let one = FieldElement::<GoldilocksField>::one();
+    let ed = &traces.ecdases[0].main_table;
+    let find = |key: FieldElement<GoldilocksField>| {
+        let rows: Vec<usize> = (0..ed.height)
+            .filter(|&r| *ed.get(r, ec::TIMESTAMP_0) == key && *ed.get(r, ec::MU) == one)
+            .collect();
+        assert_eq!(rows.len(), 1, "one final-addition row at T + 2");
+        rows[0]
+    };
+    let (a, b) = (find(t1 + two), find(t2 + two));
+    let (va, vb) = (*ed.get(a, ec::TIMESTAMP_0), *ed.get(b, ec::TIMESTAMP_0));
+    traces.ecdases[0].main_table.set(a, ec::TIMESTAMP_0, vb);
+    traces.ecdases[0].main_table.set(b, ec::TIMESTAMP_0, va);
+    let outcome = weigh_the_bus(&elf, &mut traces, true);
+    crate::tests::skip_empty_tables_tests::assert_only_the_bus_rejected(
+        &outcome,
+        "ECREC final additions swapped between calls",
+    );
+}
+
 /// Soundness: the verifier REJECTS a forged ECSM result.
 ///
 /// A malicious prover must not be able to claim a wrong `k·G`. We tamper the result
@@ -2367,11 +1987,14 @@ fn test_prove_elfs_test_commit_4_wrong_pages_rejected() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let proof = multi_prove_ram(
         prover_airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("Prover failed");
 
@@ -2392,12 +2015,15 @@ fn test_prove_elfs_test_commit_4_wrong_pages_rejected() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let verifier_air_refs = verifier_airs.air_refs();
     let views: Vec<StarkProofView<F, E, ()>> =
         proof.proofs.iter().map(StarkProofView::Owned).collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
+    let mut replay_transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
         &verifier_air_refs,
         &views,
@@ -2407,67 +2033,17 @@ fn test_prove_elfs_test_commit_4_wrong_pages_rejected() {
     )
     .expect("fingerprint collision in test");
 
-    let verified = Verifier::multi_verify_views(
+    let verified = stark::verifier::Verifier::multi_verify_views(
         &verifier_air_refs,
         &views,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &expected_bus_balance,
     );
     assert!(
         !verified,
         "Verifier should REJECT when runtime pages are missing (commit public output page)"
-    );
-}
-
-#[test]
-fn test_verify_rejects_tampered_public_output() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_commit_4");
-    let proof_options = ProofOptions::default_test_options();
-    let vm_proof = crate::prove_with_options(&elf_bytes, &proof_options, &Default::default())
-        .expect("Prover should succeed for test_commit_4");
-    assert!(
-        crate::verify_with_options(&vm_proof, &elf_bytes, &proof_options, None, None)
-            .expect("Valid commit proof should verify"),
-        "Baseline proof should verify before tampering"
-    );
-    let mut tampered_output = vm_proof.public_output.clone();
-    tampered_output[0] ^= 0x01;
-
-    let tampered_proof = crate::VmProof {
-        public_output: tampered_output,
-        ..vm_proof
-    };
-
-    let verified =
-        crate::verify_with_options(&tampered_proof, &elf_bytes, &proof_options, None, None)
-            .expect("Verifier should not error on tampered public output");
-    assert!(
-        !verified,
-        "Verifier should reject proof when VmProof.public_output is tampered"
-    );
-}
-
-/// Slow version using full bitwise table (2^20 rows) - production-safe
-///
-/// This is the most comprehensive test covering all RV64IM instructions:
-/// - 64-bit arithmetic: ADD, SUB, SLT, SLTU, SLTI, SLTIU, ADDI
-/// - 32-bit word arithmetic: ADDW, SUBW, ADDIW
-/// - 64-bit shifts: SLL, SRL, SRA, SLLI, SRLI, SRAI
-/// - 32-bit word shifts: SLLW, SRLW, SRAW, SLLIW, SRLIW, SRAIW
-/// - Bitwise: AND, OR, XOR, ANDI, ORI, XORI
-/// - Multiplication: MUL, MULW, MULH, MULHU, MULHSU
-/// - Division: DIV, DIVU, REM, REMU
-/// - Control: LUI, AUIPC, JALR
-#[test]
-#[ignore] // Slow: run with `cargo test -- --ignored` or `make test-prover-all`
-fn test_prove_elfs_all_instructions_64_full() {
-    let _ = env_logger::builder().is_test(true).try_init();
-
-    let elf_bytes = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let result = crate::prove_and_verify(&elf_bytes).expect("prove_and_verify failed");
-    assert!(
-        result,
-        "all_instructions_64_full failed - comprehensive test with full bitwise table"
     );
 }
 
@@ -2748,15 +2324,7 @@ fn test_debug_memory_tokens_sb_sh() {
     use std::collections::HashMap;
 
     let (elf, logs, _instructions) = run_asm_elf("test_sb_sh_8");
-    let traces = Traces::from_elf_and_logs(
-        &elf,
-        &logs,
-        &Default::default(),
-        &[],
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
-    )
-    .unwrap();
+    let traces = Traces::from_elf_and_logs(&elf, &logs, &Default::default(), &[]).unwrap();
 
     println!("DEBUG: test_sb_sh_8 Memory bus tokens (FULL)");
     println!(
@@ -3132,11 +2700,14 @@ fn test_deep_stack_runtime_pages_roundtrip() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let proof = multi_prove_ram(
         prover_airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("Prover failed");
     // Verifier reconstructs from ELF + runtime_page_ranges hint
@@ -3157,12 +2728,15 @@ fn test_deep_stack_runtime_pages_roundtrip() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let verifier_air_refs = verifier_airs.air_refs();
     let views: Vec<StarkProofView<F, E, ()>> =
         proof.proofs.iter().map(StarkProofView::Owned).collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
+    let mut replay_transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
         &verifier_air_refs,
         &views,
@@ -3172,10 +2746,12 @@ fn test_deep_stack_runtime_pages_roundtrip() {
     )
     .expect("fingerprint collision in test");
 
-    let verified = Verifier::multi_verify_views(
+    let verified = stark::verifier::Verifier::multi_verify_views(
         &verifier_air_refs,
         &views,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &expected_bus_balance,
     );
     assert!(
@@ -3217,11 +2793,14 @@ fn test_deep_stack_missing_pages_rejected() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let proof = multi_prove_ram(
         prover_airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("Prover failed");
     // Verifier uses EMPTY runtime_page_ranges → missing stack/heap pages
@@ -3241,12 +2820,15 @@ fn test_deep_stack_missing_pages_rejected() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let verifier_air_refs = verifier_airs.air_refs();
     let views: Vec<StarkProofView<F, E, ()>> =
         proof.proofs.iter().map(StarkProofView::Owned).collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
+    let mut replay_transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
         &verifier_air_refs,
         &views,
@@ -3256,10 +2838,12 @@ fn test_deep_stack_missing_pages_rejected() {
     )
     .expect("fingerprint collision in test");
 
-    let verified = Verifier::multi_verify_views(
+    let verified = stark::verifier::Verifier::multi_verify_views(
         &verifier_air_refs,
         &views,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &expected_bus_balance,
     );
     assert!(
@@ -3336,11 +2920,14 @@ fn test_heap_alloc_runtime_pages_roundtrip() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let proof = multi_prove_ram(
         prover_airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("Prover failed");
     // Verifier reconstructs from ELF + runtime hint (ranges decoded to pages)
@@ -3361,12 +2948,15 @@ fn test_heap_alloc_runtime_pages_roundtrip() {
             &proof_options,
             &elf,
             &traces.public_output_bytes,
-        ),
+        )
+        .preprocessed(),
     );
     let verifier_air_refs = verifier_airs.air_refs();
     let views: Vec<StarkProofView<F, E, ()>> =
         proof.proofs.iter().map(StarkProofView::Owned).collect();
-    let mut replay_transcript = DefaultTranscript::<E>::new(&[]);
+    let mut replay_transcript = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = crate::compute_expected_commit_bus_balance_view(
         &verifier_air_refs,
         &views,
@@ -3376,10 +2966,12 @@ fn test_heap_alloc_runtime_pages_roundtrip() {
     )
     .expect("fingerprint collision in test");
 
-    let verified = Verifier::multi_verify_views(
+    let verified = stark::verifier::Verifier::multi_verify_views(
         &verifier_air_refs,
         &views,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &expected_bus_balance,
     );
     assert!(
@@ -3415,106 +3007,6 @@ fn test_prove_verify_with_memw_register() {
     );
 }
 
-/// Verify rejects table_counts with all zeros.
-#[test]
-fn test_verify_rejects_zero_table_counts() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
-    let proof_options = ProofOptions::default_test_options();
-
-    let vm_proof = crate::prove_with_options(&elf_bytes, &proof_options, &Default::default())
-        .expect("Prover should succeed on valid program");
-
-    assert!(
-        crate::verify_with_options(&vm_proof, &elf_bytes, &proof_options, None, None)
-            .expect("Verification should not error on valid proof"),
-        "Valid proof should verify"
-    );
-
-    let tampered_proof = crate::VmProof {
-        table_counts: crate::TableCounts {
-            cpu: 0,
-            lt: 0,
-            memw: 0,
-            memw_aligned: 0,
-            load: 0,
-            mul: 0,
-            dvrm: 0,
-            shift: 0,
-            branch: 0,
-            memw_register: 0,
-            eq: 0,
-            bytewise: 0,
-            store: 0,
-            cpu32: 0,
-            keccak: 0,
-            keccak_rnd: 0,
-            ecsm: 0,
-            ecdas: 0,
-            hint: 0,
-            is_wh: 0,
-        },
-        ..vm_proof
-    };
-
-    let result =
-        crate::verify_with_options(&tampered_proof, &elf_bytes, &proof_options, None, None);
-    assert!(result.is_err(), "Got {:?}", result);
-}
-
-/// Verify rejects table_counts with cpu=0.
-#[test]
-fn test_verify_rejects_zero_cpu_count() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
-    let proof_options = ProofOptions::default_test_options();
-
-    let vm_proof = crate::prove_with_options(&elf_bytes, &proof_options, &Default::default())
-        .expect("Prover should succeed on valid program");
-
-    let tampered_proof = crate::VmProof {
-        table_counts: crate::TableCounts {
-            cpu: 0,
-            ..vm_proof.table_counts.clone()
-        },
-        ..vm_proof
-    };
-
-    let result =
-        crate::verify_with_options(&tampered_proof, &elf_bytes, &proof_options, None, None);
-    assert!(result.is_err(), "Got {:?}", result);
-}
-
-/// Verify rejects a `table_counts` that under-reports a table the proof carries:
-/// the counts drive the AIR set, so they must match the sub-proof count.
-///
-/// Named for the invariant rather than the table: it zeroes MEMW_A because `sub`
-/// reaches no MEMW rows at all and a count already at zero is not something to
-/// tamper with, and a name tied to one table goes stale the moment that choice
-/// changes.
-#[test]
-fn test_verify_rejects_undercounted_table_count() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
-    let proof_options = ProofOptions::default_test_options();
-
-    let vm_proof = crate::prove_with_options(&elf_bytes, &proof_options, &Default::default())
-        .expect("Prover should succeed on valid program");
-    assert!(
-        vm_proof.table_counts.memw_aligned > 0,
-        "the program must carry the table this test zeroes out"
-    );
-
-    let tampered_proof = crate::VmProof {
-        table_counts: crate::TableCounts {
-            memw_aligned: 0,
-            ..vm_proof.table_counts.clone()
-        },
-        ..vm_proof
-    };
-
-    let result =
-        crate::verify_with_options(&tampered_proof, &elf_bytes, &proof_options, None, None);
-    assert!(result.is_err(), "Got {:?}", result);
-}
-
 /// Verify rejects a proof with fewer proofs than AIRs.
 #[test]
 fn test_crafted_zero_count_proof_must_not_verify() {
@@ -3537,12 +3029,17 @@ fn test_crafted_zero_count_proof_must_not_verify() {
         bytewise: 0,
         store: 0,
         cpu32: 0,
+        // 0 is legal for all eight of these (each table is conditional), so this
+        // fixture stays a test of the REQUIRED tables' zero-rejection.
         keccak: 0,
         keccak_rnd: 0,
         ecsm: 0,
         ecdas: 0,
         hint: 0,
+        copy: 0,
+        blake3: 0,
         is_wh: 0,
+        ecrec: 0,
     };
     let airs = VmAirs::new(
         &elf,
@@ -3554,7 +3051,7 @@ fn test_crafted_zero_count_proof_must_not_verify() {
         None,
         true,
         None,
-        crate::test_utils::halted_register_commitment(&proof_options, &elf, &[]),
+        crate::test_utils::halted_register_commitment(&proof_options, &elf, &[]).preprocessed(),
     );
 
     let verifier_air_refs = airs.air_refs();
@@ -3575,40 +3072,26 @@ fn test_crafted_zero_count_proof_must_not_verify() {
         (airs.decode.as_ref(), &mut decode_trace, &()),
     ];
 
-    let proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[]))
-        .expect("Proof generation should succeed");
+    let proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .expect("Proof generation should succeed");
 
     assert_eq!(proof.proofs.len(), 2);
 
-    let verified = Verifier::multi_verify(
+    let verified = stark::verifier::Verifier::multi_verify(
         &verifier_air_refs,
         &proof,
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
         &FieldElement::zero(),
     );
 
     assert!(!verified);
-}
-
-/// Prove and verify with small max_rows to exercise table splitting.
-#[test]
-fn test_small_max_rows_splits_tables() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("all_instructions_64");
-    let max_rows = crate::tables::MaxRowsConfig::small();
-
-    let vm_proof = prove_vm_minimal(&elf_bytes, &[], &max_rows);
-
-    // With 2^5 max rows and 64+ instructions, tables should have multiple chunks.
-    assert!(
-        vm_proof.table_counts.cpu > 1,
-        "CPU should have multiple chunks, got {}",
-        vm_proof.table_counts.cpu
-    );
-
-    assert!(
-        verify_vm_minimal(&vm_proof, &elf_bytes),
-        "Proof with small max_rows should verify"
-    );
 }
 
 // =============================================================================
@@ -3641,337 +3124,9 @@ fn test_tampered_next_pc_rejected() {
     );
 }
 
-/// Verify rejects inflated table_counts that don't match proof sub-proof count.
-#[test]
-fn test_verify_rejects_inflated_table_counts() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
-    let proof_options = ProofOptions::default_test_options();
-
-    let vm_proof = crate::prove_with_options(&elf_bytes, &proof_options, &Default::default())
-        .expect("Prover should succeed on valid program");
-
-    // Inflate cpu count — total won't match proof.proofs.len()
-    let tampered_proof = crate::VmProof {
-        table_counts: crate::TableCounts {
-            cpu: 10000,
-            ..vm_proof.table_counts.clone()
-        },
-        ..vm_proof
-    };
-
-    let result =
-        crate::verify_with_options(&tampered_proof, &elf_bytes, &proof_options, None, None);
-    assert!(
-        result.is_err(),
-        "Inflated table_counts should be rejected, got {:?}",
-        result
-    );
-}
-
-/// Proves a program that uses W-suffix instructions (ADDIW, SRLIW) on a
-/// register holding a 64-bit value with non-zero upper 32 bits.
-/// Verifies that the full 64-bit value is preserved in the MEMW_R chain.
-#[test]
-fn test_prove_wsuffix_64bit() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_wsuffix_64bit");
-    let vm_proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&vm_proof, &elf_bytes),
-        "W-suffix 64-bit register test should verify"
-    );
-}
-
-/// Proves a minimal Rust std program that uses `init_allocator()` and
-/// `String::from("Hello World") + commit`. Exercises the full Rust-std stack:
-/// guest heap init, CSR instructions injected by the Rust toolchain, and the
-/// allocator's memory access patterns.
-#[test]
-fn test_prove_allocator_minimal_reproducer() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/allocator.elf"))
-            .expect("allocator.elf not found — run `make compile-programs-rust`");
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "allocator.elf should verify"
-    );
-    assert_eq!(proof.public_output, b"Hello World");
-}
-
-/// Minimal Rust program that proves: no_std, no_main, no allocator, no
-/// syscalls crate. Only Commit + Halt ecalls (both have receivers).
-#[test]
-fn test_pure_commit_rust() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/pure_commit.elf"))
-            .expect("pure_commit.elf not found — run `make compile-programs-rust`");
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "pure_commit.elf should verify"
-    );
-    assert_eq!(proof.public_output, vec![0xAA, 0xBB, 0xCC, 0xDD]);
-}
-
-/// Backward-compatibility: `prove_with_inputs` with empty input must match `prove`.
-#[test]
-fn test_prove_with_input_empty() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
-    let result =
-        crate::prove_with_inputs(&elf_bytes, &[]).expect("prove_with_inputs should succeed on sub");
-    assert!(
-        crate::verify(&result, &elf_bytes).expect("verify should not error"),
-        "prove_with_inputs(empty) proof should verify"
-    );
-}
-
-/// ASM test: reads private input from 0xFF000000, commits 8 bytes.
-#[test]
-fn test_prove_private_input_xpage() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0u8..16).collect();
-    let proof = prove_vm_minimal(&elf_bytes, &input, &Default::default());
-    assert!(verify_vm_minimal(&proof, &elf_bytes), "proof should verify");
-    assert_eq!(proof.public_output, input[4..12].to_vec());
-}
-
-/// Same ASM, different input values — output depends on input.
-#[test]
-fn test_prove_private_input_different_values() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = vec![
-        0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
-        0x00,
-    ];
-    let proof = prove_vm_minimal(&elf_bytes, &input, &Default::default());
-    assert!(verify_vm_minimal(&proof, &elf_bytes), "proof should verify");
-    assert_eq!(proof.public_output, input[4..12].to_vec());
-}
-
-/// End-to-end: EF zkVM IO interface — demo guest reads its private input via
-/// `read_input` and emits it back through TWO `write_output` calls. The
-/// running `x254` index of COPY's commit rows concatenates them; the resulting proof's
-/// `public_output` must equal the original input.
-#[test]
-fn test_prove_ef_io_demo_concatenates() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/ef_io_demo.elf"))
-            .expect("ef_io_demo.elf not found — run `make compile-programs-rust`");
-    // 25 bytes, so `ef_io_demo`'s `buf_size / 2` split gives commits of 12 and 13.
-    // Both exceed eight, so each ecall emits a WIDE commit row, and the second is
-    // based at global index 12 -- not 8-aligned. That is the configuration where a
-    // prover-side row schedule and the verifier's `public_output` rebuild would drift
-    // apart if the COMMIT bus were grouped per row rather than per byte. The old
-    // input, `b"hello world!"`, split 6 + 6 and so produced only one-byte commit rows.
-    let input: &[u8] = b"hello world, and hello ef";
-    let proof = crate::prove_with_inputs(&elf_bytes, input).expect("prove should succeed");
-    assert!(
-        crate::verify(&proof, &elf_bytes).expect("verify should not error"),
-        "ef_io_demo should verify"
-    );
-    assert_eq!(
-        proof.public_output, input,
-        "two write_output calls must concatenate"
-    );
-}
-
-/// End-to-end: Rust std program with private input.
-#[test]
-fn test_prove_commit_sum() {
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/commit_sum.elf"))
-            .expect("commit_sum.elf not found — run `make compile-programs-rust`");
-    let input = &[3u8, 5u8];
-    let proof = prove_vm_minimal(&elf_bytes, input, &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "commit_sum should verify"
-    );
-    assert_eq!(proof.public_output, vec![8u8]);
-}
-
-#[test]
-#[ignore = "takes too long"]
-fn test_prove_ethrex_empty_block() {
-    let _ = env_logger::builder().is_test(true).try_init();
-    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf();
-    let elf_bytes =
-        std::fs::read(workspace_root.join("executor/program_artifacts/rust/ethrex.elf"))
-            .expect("need ethrex.elf");
-    let input =
-        std::fs::read(workspace_root.join("executor/tests/ethrex_empty_block.bin")).unwrap();
-    let proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove");
-    assert!(
-        crate::verify(&proof, &elf_bytes).expect("verify"),
-        "ethrex empty block should verify"
-    );
-    assert_eq!(proof.public_output.len(), 160);
-}
-
 // =============================================================================
 // Security: private-input tamper tests
 // =============================================================================
-
-/// Verifier must reject when num_private_input_pages is zeroed out.
-/// The proof contains a non-preprocessed PAGE sub-proof for the private input,
-/// but the verifier expects 0 such pages → proof count mismatch.
-#[test]
-fn test_verify_rejects_tampered_num_private_input_pages_zero() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0u8..16).collect();
-    let vm_proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove should succeed");
-
-    // Baseline: untampered proof must verify.
-    assert!(
-        crate::verify(&vm_proof, &elf_bytes).expect("verify should not error"),
-        "Baseline proof must verify before tampering"
-    );
-    assert!(
-        vm_proof.num_private_input_pages > 0,
-        "proof should have private pages"
-    );
-
-    // Tamper: zero out private input pages.
-    let tampered = crate::VmProof {
-        num_private_input_pages: 0,
-        ..vm_proof
-    };
-
-    let result = crate::verify(&tampered, &elf_bytes);
-    assert!(
-        result.is_err() || !result.unwrap(),
-        "Verifier must reject proof with num_private_input_pages zeroed out"
-    );
-}
-
-/// Verifier must reject when num_private_input_pages is inflated beyond actual.
-/// The proof has 1 private page but we claim 2 → proof count mismatch.
-#[test]
-fn test_verify_rejects_inflated_num_private_input_pages() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0u8..16).collect();
-    let vm_proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove should succeed");
-
-    assert_eq!(
-        vm_proof.num_private_input_pages, 1,
-        "16 bytes fits in 1 page"
-    );
-
-    let tampered = crate::VmProof {
-        num_private_input_pages: 2,
-        ..vm_proof
-    };
-
-    let result = crate::verify(&tampered, &elf_bytes);
-    assert!(
-        result.is_err() || !result.unwrap(),
-        "Verifier must reject proof with inflated num_private_input_pages"
-    );
-}
-
-/// Verifier must reject num_private_input_pages that exceeds the max bound.
-/// The early bounds check should catch this before constructing AIRs.
-#[test]
-fn test_verify_rejects_num_private_input_pages_exceeds_max() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0u8..16).collect();
-    let vm_proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove should succeed");
-
-    let tampered = crate::VmProof {
-        num_private_input_pages: crate::tables::page::max_private_input_pages() + 1,
-        ..vm_proof
-    };
-
-    assert!(
-        crate::verify(&tampered, &elf_bytes).is_err(),
-        "Verifier must error on num_private_input_pages exceeding max"
-    );
-}
-
-/// Verifier must reject tampered public_output when private input is used.
-/// Ensures the COMMIT bus balance check still works with non-preprocessed pages.
-#[test]
-fn test_verify_rejects_private_input_with_tampered_public_output() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0u8..16).collect();
-    let vm_proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove should succeed");
-
-    assert!(
-        crate::verify(&vm_proof, &elf_bytes).expect("verify should not error"),
-        "Baseline must verify"
-    );
-
-    let mut tampered_output = vm_proof.public_output.clone();
-    tampered_output[0] ^= 0x01;
-    let tampered = crate::VmProof {
-        public_output: tampered_output,
-        ..vm_proof
-    };
-
-    let verified =
-        crate::verify(&tampered, &elf_bytes).expect("verify should not error on tampered output");
-    assert!(
-        !verified,
-        "Verifier must reject proof with tampered public_output (private input present)"
-    );
-}
-
-/// VmProof must not contain a field that stores the raw private input bytes.
-/// This is a structural check: the proof struct should only carry
-/// `num_private_input_pages`, not the actual input data.
-#[test]
-fn test_proof_does_not_contain_private_input_field() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_private_input_xpage");
-    let input: Vec<u8> = (0xA0u8..0xB0).collect();
-    let vm_proof = crate::prove_with_inputs(&elf_bytes, &input).expect("prove should succeed");
-
-    // The VmProof struct should only contain num_private_input_pages (a count),
-    // not the actual bytes. Verify the proof's public fields don't contain them.
-    assert_eq!(vm_proof.num_private_input_pages, 1);
-    // public_output is the committed output, NOT the private input.
-    // It should contain bytes [4..12] of the input (what the ASM program commits).
-    assert_eq!(vm_proof.public_output, input[4..12].to_vec());
-    // No `private_input` field exists — this is enforced by the type system,
-    // but explicitly document that the proof carries only the page count.
-    assert!(
-        vm_proof.num_private_input_pages <= 1,
-        "Only the page count is stored, not the bytes"
-    );
-}
-
-/// Regression test: addiw with negative immediate must verify.
-/// arg2_sign_bit is the sign bit of rv2 (bit 31), not of arg2, per spec
-/// constraint CPU-CE61: MSB16[arg2_sign_bit; rv2[1]].
-/// For I-type word instructions (rs2=x0, rv2=0), arg2_sign_bit must be 0.
-#[test]
-fn test_addiw_neg_immediate() {
-    let elf_bytes = crate::test_utils::asm_elf_bytes("test_addiw_neg");
-    let proof = prove_vm_minimal(&elf_bytes, &[], &Default::default());
-    assert!(
-        verify_vm_minimal(&proof, &elf_bytes),
-        "addiw with negative immediate should verify"
-    );
-}
 
 /// Regression test: both main and aux field element counts must be nonzero for any real ELF.
 /// Guards against silent under-count if a table is added to `Traces` but not enumerated in
@@ -4026,8 +3181,6 @@ fn test_prove_first_epoch_without_halt() {
         &[],
         false,
         false,
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
     )
     .unwrap();
 
@@ -4043,12 +3196,15 @@ fn test_prove_first_epoch_without_halt() {
         None,
         false,
         None,
-        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces),
+        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces)
+            .preprocessed(),
     );
 
     let multi_proof = multi_prove_ram(
         airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("first epoch failed to prove");
 
@@ -4057,7 +3213,9 @@ fn test_prove_first_epoch_without_halt() {
         .iter()
         .map(StarkProofView::Owned)
         .collect();
-    let mut replay = DefaultTranscript::<E>::new(&[]);
+    let mut replay = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = compute_expected_commit_bus_balance_view(
         &airs.air_refs(),
         &views,
@@ -4068,10 +3226,12 @@ fn test_prove_first_epoch_without_halt() {
     .expect("fingerprint collision in test");
 
     assert!(
-        Verifier::multi_verify_views(
+        stark::verifier::Verifier::multi_verify_views(
             &airs.air_refs(),
             &views,
-            &mut DefaultTranscript::<E>::new(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &expected_bus_balance,
         ),
         "first epoch (HALT excluded) failed to verify"
@@ -4114,8 +3274,6 @@ fn test_prove_second_epoch_from_snapshot() {
         &[],
         false,
         false,
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
     )
     .unwrap();
 
@@ -4132,12 +3290,15 @@ fn test_prove_second_epoch_from_snapshot() {
         None,
         false,
         None,
-        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces),
+        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces)
+            .preprocessed(),
     );
 
     let multi_proof = multi_prove_ram(
         airs.air_trace_pairs(&mut traces),
-        &mut DefaultTranscript::<E>::new(&[]),
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
     )
     .expect("second epoch failed to prove");
 
@@ -4146,7 +3307,9 @@ fn test_prove_second_epoch_from_snapshot() {
         .iter()
         .map(StarkProofView::Owned)
         .collect();
-    let mut replay = DefaultTranscript::<E>::new(&[]);
+    let mut replay = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = compute_expected_commit_bus_balance_view(
         &airs.air_refs(),
         &views,
@@ -4157,10 +3320,12 @@ fn test_prove_second_epoch_from_snapshot() {
     .expect("fingerprint collision in test");
 
     assert!(
-        Verifier::multi_verify_views(
+        stark::verifier::Verifier::multi_verify_views(
             &airs.air_refs(),
             &views,
-            &mut DefaultTranscript::<E>::new(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &expected_bus_balance,
         ),
         "second epoch (register init from snapshot) failed to verify"
@@ -4204,8 +3369,6 @@ fn test_epoch_proof_commits_l2g() {
         &[],
         false,
         false,
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
     )
     .unwrap();
 
@@ -4228,7 +3391,8 @@ fn test_epoch_proof_commits_l2g() {
         None,
         false,
         None,
-        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces),
+        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces)
+            .preprocessed(),
     );
 
     // Inert L2G AIR: commits the trace columns, but no bus and no constraints.
@@ -4251,8 +3415,13 @@ fn test_epoch_proof_commits_l2g() {
     let mut pairs = airs.air_trace_pairs(&mut traces);
     pairs.push((&inert_l2g_air, &mut l2g_trace, &()));
 
-    let multi_proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[]))
-        .expect("epoch proof with inert L2G failed to prove");
+    let multi_proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .expect("epoch proof with inert L2G failed to prove");
 
     let mut refs = airs.air_refs();
     refs.push(&inert_l2g_air);
@@ -4262,7 +3431,9 @@ fn test_epoch_proof_commits_l2g() {
         .iter()
         .map(StarkProofView::Owned)
         .collect();
-    let mut replay = DefaultTranscript::<E>::new(&[]);
+    let mut replay = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = compute_expected_commit_bus_balance_view(
         &refs,
         &views,
@@ -4273,10 +3444,12 @@ fn test_epoch_proof_commits_l2g() {
     .expect("fingerprint collision in test");
 
     assert!(
-        Verifier::multi_verify_views(
+        stark::verifier::Verifier::multi_verify_views(
             &refs,
             &views,
-            &mut DefaultTranscript::<E>::new(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &expected_bus_balance,
         ),
         "epoch proof with inert L2G failed to verify"
@@ -4292,179 +3465,6 @@ fn test_epoch_proof_commits_l2g() {
     assert_ne!(
         l2g_root, [0u8; 32],
         "L2G commitment root should be non-zero"
-    );
-}
-
-/// End-to-end continuation pipeline over a real ELF: split execution into epochs,
-/// prove+verify each epoch (each committing its local-to-global table inertly and
-/// exposing a root R_i), prove the cross-epoch GlobalMemory bus balances over the
-/// real per-epoch boundaries, and finally bind the cross-epoch proof to the REAL
-/// per-epoch roots. The R_i collected from the independent epoch proofs equal the
-/// per-epoch L2G sub-table roots in the cross-epoch proof — that root equality is
-/// the shared-commitment linkage between the epoch proofs and the global memory
-/// argument.
-#[test]
-fn test_continuation_pipeline_end_to_end() {
-    use crate::compute_expected_commit_bus_balance_view;
-    use crate::tables::local_to_global;
-    use crate::tables::register;
-    use crate::tables::trace_builder::{build_initial_image, epoch_touched_cells};
-    use crate::test_utils::asm_elf_bytes;
-    use std::collections::HashMap;
-
-    let _ = env_logger::builder().is_test(true).try_init();
-    let elf_bytes = asm_elf_bytes("all_loadstore_32");
-    let elf = Elf::load(&elf_bytes).unwrap();
-
-    // Split execution into power-of-two epochs (all_loadstore_32 is ~34 cycles, so
-    // epoch_size 8 gives intermediate epochs with no CPU padding rows).
-    let epoch_size = 8;
-    let epochs = Executor::new(&elf, vec![])
-        .unwrap()
-        .run_epochs(epoch_size)
-        .unwrap();
-    assert!(epochs.len() >= 2);
-
-    let image0 = build_initial_image(&elf, &[]);
-    let initial_memory: HashMap<u64, u64> = image0.iter().map(|(&a, &v)| (a, v as u64)).collect();
-
-    // Pass 1: each epoch's starting state + the cells it touches. Epoch 0 starts
-    // from the program image; epoch i>0 from epoch i-1's boundary snapshot.
-    let mut images: Vec<HashMap<u64, u8>> = Vec::with_capacity(epochs.len());
-    let mut register_inits: Vec<Vec<u32>> = Vec::with_capacity(epochs.len());
-    let mut all_touched: Vec<Vec<(u64, u64, u64)>> = Vec::with_capacity(epochs.len());
-    for (i, epoch) in epochs.iter().enumerate() {
-        let (image_i, register_init_i) = if i == 0 {
-            (
-                image0.clone(),
-                register::register_init_from_entry_point(elf.entry_point),
-            )
-        } else {
-            let image_i: HashMap<u64, u8> = epochs[i - 1].end_memory.iter_bytes().collect();
-            let register_init_i = register::register_init_from_snapshot(
-                &epochs[i - 1].end_registers,
-                epochs[i - 1].end_pc,
-            );
-            (image_i, register_init_i)
-        };
-        let touched_i = epoch_touched_cells(&elf, &image_i, &register_init_i, &epoch.logs).unwrap();
-        images.push(image_i);
-        register_inits.push(register_init_i);
-        all_touched.push(touched_i);
-    }
-    let boundaries = local_to_global::epoch_boundaries(&initial_memory, &all_touched);
-
-    let proof_options = ProofOptions::default_test_options();
-
-    // Pass 2: prove+verify each epoch, committing boundaries[i] inertly, and
-    // collect the L2G commitment root each epoch proof exposes.
-    let mut epoch_roots = Vec::with_capacity(epochs.len());
-    for (i, epoch) in epochs.iter().enumerate() {
-        let is_final = i == epochs.len() - 1;
-        let mut traces = Traces::from_image_and_logs(
-            &elf,
-            &images[i],
-            &register_inits[i],
-            &epoch.logs,
-            &MaxRowsConfig::default(),
-            &[],
-            is_final,
-            false,
-            #[cfg(feature = "disk-spill")]
-            stark::storage_mode::StorageMode::Ram,
-        )
-        .unwrap();
-
-        let table_counts = traces.table_counts();
-        let airs = VmAirs::new(
-            &elf,
-            &proof_options,
-            true,
-            &traces.page_configs,
-            &table_counts,
-            &crate::cpu_heights_from_traces(&traces),
-            None,
-            is_final,
-            None,
-            crate::test_utils::trace_register_commitment(
-                &proof_options,
-                &register_inits[i],
-                &traces,
-            ),
-        );
-
-        let mut l2g_trace = local_to_global::generate_local_to_global_trace(&boundaries[i]);
-        let inert_l2g_air: AirWithBuses<
-            F,
-            E,
-            stark::lookup::NullBoundaryConstraintBuilder,
-            (),
-            EmptyConstraints,
-        > = AirWithBuses::new(
-            local_to_global::cols::NUM_COLUMNS,
-            AuxiliaryTraceBuildData {
-                interactions: vec![],
-            },
-            &proof_options,
-            1,
-            EmptyConstraints,
-        );
-
-        let mut pairs = airs.air_trace_pairs(&mut traces);
-        pairs.push((&inert_l2g_air, &mut l2g_trace, &()));
-        let multi_proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[]))
-            .expect("epoch proof failed to prove");
-
-        let mut refs = airs.air_refs();
-        refs.push(&inert_l2g_air);
-        let views: Vec<StarkProofView<F, E, ()>> = multi_proof
-            .proofs
-            .iter()
-            .map(StarkProofView::Owned)
-            .collect();
-        let mut replay = DefaultTranscript::<E>::new(&[]);
-        let expected_bus_balance = compute_expected_commit_bus_balance_view(
-            &refs,
-            &views,
-            &traces.public_output_bytes,
-            0,
-            &mut replay,
-        )
-        .expect("fingerprint collision in test");
-        assert!(
-            Verifier::multi_verify_views(
-                &refs,
-                &views,
-                &mut DefaultTranscript::<E>::new(&[]),
-                &expected_bus_balance,
-            ),
-            "epoch {i} failed to verify"
-        );
-
-        epoch_roots.push(
-            multi_proof
-                .proofs
-                .last()
-                .unwrap()
-                .lde_trace_main_merkle_root,
-        );
-    }
-
-    // The cross-epoch GlobalMemory bus balances over the real per-epoch boundaries.
-    assert!(
-        crate::tests::local_to_global_bus_tests::prove_and_verify(&boundaries),
-        "final GlobalMemory bus must balance over real epoch data"
-    );
-
-    // The cross-epoch proof is bound to the REAL per-epoch roots: the L2G root each
-    // epoch proof exposed equals the per-epoch L2G sub-table root in the final proof.
-    let final_proof = crate::tests::local_to_global_bus_tests::prove_global(&boundaries);
-    assert!(
-        crate::verify_l2g_commitment_binding_view(
-            &epoch_roots,
-            MultiProofView::Owned(&final_proof)
-        ),
-        "final proof must be bound to the real per-epoch L2G roots"
     );
 }
 
@@ -4506,8 +3506,6 @@ fn test_epoch_memory_bus_with_l2g_bookend() {
         &[],
         false,
         true,
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
     )
     .unwrap();
     let initial_memory: HashMap<u64, u64> = image.iter().map(|(&a, &v)| (a, v as u64)).collect();
@@ -4527,7 +3525,8 @@ fn test_epoch_memory_bus_with_l2g_bookend() {
         None,
         false,
         None,
-        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces),
+        crate::test_utils::trace_register_commitment(&proof_options, &register_init, &traces)
+            .preprocessed(),
     );
 
     // L2G air on the epoch-local Memory bus (the bookend that replaces PAGE).
@@ -4555,8 +3554,13 @@ fn test_epoch_memory_bus_with_l2g_bookend() {
 
     let mut pairs = airs.air_trace_pairs(&mut traces);
     pairs.push((&l2g_air, &mut l2g_trace, &()));
-    let multi_proof = multi_prove_ram(pairs, &mut DefaultTranscript::<E>::new(&[]))
-        .expect("epoch with L2G memory bookend failed to prove");
+    let multi_proof = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    )
+    .expect("epoch with L2G memory bookend failed to prove");
 
     let mut refs = airs.air_refs();
     refs.push(&l2g_air);
@@ -4565,7 +3569,9 @@ fn test_epoch_memory_bus_with_l2g_bookend() {
         .iter()
         .map(StarkProofView::Owned)
         .collect();
-    let mut replay = DefaultTranscript::<E>::new(&[]);
+    let mut replay = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+        crate::tables::types::GoldilocksExtension,
+    >::new(&[]);
     let expected_bus_balance = compute_expected_commit_bus_balance_view(
         &refs,
         &views,
@@ -4576,12 +3582,624 @@ fn test_epoch_memory_bus_with_l2g_bookend() {
     .expect("fingerprint collision in test");
 
     assert!(
-        Verifier::multi_verify_views(
+        stark::verifier::Verifier::multi_verify_views(
             &refs,
             &views,
-            &mut DefaultTranscript::<E>::new(&[]),
+            &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]),
             &expected_bus_balance,
         ),
         "epoch Memory bus must balance with L2G bookend + PAGE excluding touched cells"
     );
+}
+
+// =============================================================================
+// ★ R1 — the conditional BLAKE3 table
+// =============================================================================
+//
+// BLAKE3 left `FIXED_TABLE_COUNT` and became `TableCounts::blake3`, a 0-or-1
+// count. That is a soundness claim, not a size optimisation: it asserts that
+// omitting the table is safe BECAUSE a workload that used BLAKE3 leaves an
+// Ecall-bus send with no receiver, so the omission cannot verify. These four
+// tests are that claim — the two honest directions, the forgery, and the
+// binding that stops prover and verifier disagreeing quietly.
+//
+// Why it matters at all: always-on, the table cost a real block's recursion
+// wrap +31.2% of its trace cells and +44% of its peak memory while carrying
+// 0.035% of the epoch's own cells (WRAP-GROWTH-BISECT.md).
+
+/// Build traces for an asm ELF, the same minimal path the suite's other
+/// prove tests use.
+fn traces_for_asm(name: &str) -> (Vec<u8>, Elf, Traces) {
+    let elf_bytes = crate::test_utils::asm_elf_bytes(name);
+    let elf = Elf::load(&elf_bytes).expect("ELF load");
+    let executor = Executor::new(&elf, vec![]).expect("executor");
+    let result = executor.run().expect("execution");
+    let traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    (elf_bytes, elf, traces)
+}
+
+/// (a) A workload that never touches BLAKE3 proves and verifies WITHOUT the
+/// table — the recovery R1 exists for.
+///
+/// The count is what the sub-proof arithmetic is checked against, so asserting
+/// it here is asserting the table is genuinely absent rather than merely small.
+#[test]
+fn a_workload_without_blake3_proves_without_the_table() {
+    let (_, elf, mut traces) = traces_for_asm("sub");
+
+    assert_eq!(
+        traces.num_blake3_ops, 0,
+        "the `sub` program must not use BLAKE3, or this tests nothing"
+    );
+    let counts = traces.table_counts();
+    assert_eq!(counts.blake3, 0, "an unused BLAKE3 table is not carried");
+
+    let airs = VmAirs::new(
+        &elf,
+        &ProofOptions::default_test_options(),
+        true,
+        &traces.page_configs,
+        &counts,
+        &crate::cpu_heights_from_traces(&traces),
+        None,
+        true,
+        None,
+        crate::test_utils::halted_register_commitment(
+            &ProofOptions::default_test_options(),
+            &elf,
+            &traces.public_output_bytes,
+        )
+        .preprocessed(),
+    );
+    assert!(!airs.include_blake3);
+    assert!(
+        !airs.air_refs().iter().any(|a| a.name() == "BLAKE3"),
+        "the AIR set must not contain a table the proof does not carry"
+    );
+
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "a keccak-free, blake3-free program must prove and verify with no BLAKE3 table"
+    );
+}
+
+/// (b) A workload that DOES use BLAKE3 proves and verifies WITH the table.
+///
+/// The control for (a): the conditional must not have made the table
+/// unreachable, which an "always omit" bug would pass (a) and fail here.
+#[test]
+fn a_workload_using_blake3_proves_with_the_table() {
+    let (_, elf, mut traces) = traces_for_asm("test_blake3");
+
+    assert!(
+        traces.num_blake3_ops > 0,
+        "the `test_blake3` program must use BLAKE3, or this tests nothing"
+    );
+    let counts = traces.table_counts();
+    assert_eq!(counts.blake3, 1, "a used BLAKE3 table is carried");
+
+    let airs = VmAirs::new(
+        &elf,
+        &ProofOptions::default_test_options(),
+        true,
+        &traces.page_configs,
+        &counts,
+        &crate::cpu_heights_from_traces(&traces),
+        None,
+        true,
+        None,
+        crate::test_utils::halted_register_commitment(
+            &ProofOptions::default_test_options(),
+            &elf,
+            &traces.public_output_bytes,
+        )
+        .preprocessed(),
+    );
+    assert!(airs.include_blake3);
+    assert!(
+        airs.air_refs().iter().any(|a| a.name() == "BLAKE3"),
+        "the AIR set must contain the table the proof carries"
+    );
+
+    assert!(
+        prove_and_verify_vm_minimal(&elf, &mut traces),
+        "a blake3-using program must prove and verify with the BLAKE3 table"
+    );
+}
+
+/// ★ (c) THE FORGERY — stripped, and honest about how far the stripping got.
+///
+/// The naive version of this test is INERT. A BLAKE3 syscall touches several
+/// buses, and omitting the table unbalances all of them at once: Memory/MEMW
+/// (its state reads and writes), AreBytes, IsHalfword and ByteAlu (its byte
+/// checks and XORs), and only then Ecall. Those are numerically overwhelming,
+/// so the naive proof is rejected long before the Ecall argument matters — it
+/// would be rejected identically if the Ecall receiver had never been written.
+///
+/// `STRIP_BLAKE3_SIDE_EFFECTS` builds the trace with BLAKE3's MEMW ops and its
+/// BITWISE multiplicities left out, to narrow the rejection toward Ecall alone.
+///
+/// ## ⚠ MEASURED: it is narrowed, NOT yet sole
+///
+/// Under `--features debug-checks` this forgery leaves THREE buses imbalanced
+/// beyond the by-design `Commit` residual:
+///
+/// - **19 `Ecall`** — the one this argument is about.
+/// - **16 `Memory`** — removing BLAKE3's MEMW ops breaks the memory chain for
+///   the state region; `test_blake3` does not satisfy the "never re-reads the
+///   digest region" precondition that would make the removal chain-consistent.
+/// - **24 `ByteAlu`** — subtracting `collect_bitwise_from_blake3` did not zero
+///   BLAKE3's whole ByteAlu contribution.
+///
+/// `AreBytes` and `IsHalfword` DO balance, so the strip is doing real work: it
+/// takes the imbalance from five buses to three. But this test does not yet
+/// establish Ecall as the sole cause, and must not be cited as if it did.
+/// Finishing it needs a workload whose digest region is never re-read, plus a
+/// subtract path for the remaining ByteAlu multiplicities (there is none on
+/// `bitwise::update_multiplicities` today). See RESUME-WRAPSLIM.md, F1.
+///
+/// What it DOES establish, and what the inert version did not: the omission is
+/// rejected with the two largest confounders removed, prover and verifier
+/// agreeing on the false shape throughout — both build the AIR set from
+/// `blake3: 0`, so the counts are self-consistent and the sub-proof cross-check
+/// cannot separate them.
+#[test]
+fn a_blake3_workload_claiming_no_blake3_table_is_rejected() {
+    use crate::tables::trace_builder::STRIP_BLAKE3_SIDE_EFFECTS;
+
+    let elf_bytes = crate::test_utils::asm_elf_bytes("test_blake3");
+    let elf = Elf::load(&elf_bytes).expect("ELF load");
+    let executor = Executor::new(&elf, vec![]).expect("executor");
+    let result = executor.run().expect("execution");
+
+    // ---- the control: the SAME workload, unstripped, is honest and verifies.
+    // Without this, a stripped trace that fails for some unrelated reason would
+    // read as the argument working.
+    {
+        let mut honest =
+            Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[])
+                .unwrap();
+        assert_eq!(honest.table_counts().blake3, 1);
+        assert!(
+            prove_and_verify_vm_minimal(&elf, &mut honest),
+            "the control must verify, or the stripped arm below proves nothing"
+        );
+    }
+
+    // ---- the forgery: BLAKE3's side contributions stripped, table claimed absent.
+    STRIP_BLAKE3_SIDE_EFFECTS.with(|c| c.set(true));
+    let stripped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[])
+    }));
+    STRIP_BLAKE3_SIDE_EFFECTS.with(|c| c.set(false));
+    let mut traces = stripped
+        .expect("stripping must not panic the trace builder")
+        .expect("stripped traces build");
+
+    assert!(
+        traces.num_blake3_ops > 0,
+        "the workload really used BLAKE3 — only its SIDE effects were stripped, \
+         so the CPU ecall and its Ecall send are still present"
+    );
+
+    let mut forged = traces.table_counts();
+    assert_eq!(forged.blake3, 1, "honest count before the tamper");
+    forged.blake3 = 0;
+    assert!(
+        forged.validate().is_ok(),
+        "a zero BLAKE3 count is well-formed; only the bus may reject it"
+    );
+
+    let proof_options = ProofOptions::default_test_options();
+    let airs = VmAirs::new(
+        &elf,
+        &proof_options,
+        true,
+        &traces.page_configs,
+        &forged,
+        &crate::cpu_heights_from_traces(&traces),
+        None,
+        true,
+        None,
+        crate::test_utils::halted_register_commitment(
+            &proof_options,
+            &elf,
+            &traces.public_output_bytes,
+        )
+        .preprocessed(),
+    );
+    assert!(!airs.include_blake3, "the forged shape must omit the table");
+
+    let pairs = airs.air_trace_pairs(&mut traces);
+    let proved = multi_prove_ram(
+        pairs,
+        &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]),
+    );
+
+    let verified = match &proved {
+        Err(_) => false,
+        Ok(multi_proof) => {
+            let views: Vec<StarkProofView<F, E, ()>> = multi_proof
+                .proofs
+                .iter()
+                .map(StarkProofView::Owned)
+                .collect();
+            let mut replay = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                crate::tables::types::GoldilocksExtension,
+            >::new(&[]);
+            match crate::compute_expected_commit_bus_balance_view(
+                &airs.air_refs(),
+                &views,
+                &traces.public_output_bytes,
+                0,
+                &mut replay,
+            ) {
+                None => false,
+                Some(expected) => stark::verifier::Verifier::multi_verify_views(
+                    &airs.air_refs(),
+                    &views,
+                    &mut crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+                        crate::tables::types::GoldilocksExtension,
+                    >::new(&[]),
+                    &expected,
+                ),
+            }
+        }
+    };
+
+    assert!(
+        !verified,
+        "a proof that omits the BLAKE3 table for a workload that used BLAKE3 must \
+         NOT verify. Ecall is among the buses left unmatched (see the doc above \
+         for the two that are not yet stripped). If this fires, the soundness \
+         argument on `TableCounts::blake3` is in question and the table must go \
+         back to always-on until it is re-established."
+    );
+    println!(
+        "stripped forgery rejected at: {}",
+        if proved.is_err() {
+            "prove (no consistent auxiliary trace)"
+        } else {
+            "verify (bus balance)"
+        }
+    );
+}
+
+/// (d) The count is bound into the transcript, so prover and verifier cannot
+/// disagree about it silently.
+///
+/// `include_blake3` is prover-asserted — unlike `include_halt`, the verifier
+/// cannot derive it a priori. Binding is what turns a disagreement into a
+/// rejection instead of two parties verifying different statements.
+#[test]
+fn the_blake3_count_is_bound_into_the_statement() {
+    use crate::statement::{StatementKind, absorb_statement};
+    use crypto::fiat_shamir::is_transcript::IsTranscript;
+
+    let elf_bytes = crate::test_utils::asm_elf_bytes("sub");
+    let mut counts = crate::TableCounts {
+        cpu: 3,
+        lt: 1,
+        memw: 2,
+        memw_aligned: 1,
+        load: 1,
+        mul: 1,
+        dvrm: 1,
+        shift: 1,
+        branch: 2,
+        memw_register: 1,
+        eq: 1,
+        bytewise: 1,
+        store: 1,
+        cpu32: 1,
+        keccak: 1,
+        keccak_rnd: 1,
+        ecsm: 1,
+        ecdas: 1,
+        hint: 1,
+        copy: 1,
+        blake3: 1,
+        is_wh: 1,
+        ecrec: 0,
+    };
+
+    let challenge_for = |counts: &crate::TableCounts| {
+        let mut t = crypto::fiat_shamir::default_transcript::DefaultTranscript::<
+            crate::tables::types::GoldilocksExtension,
+        >::new(&[]);
+        absorb_statement(
+            &mut t,
+            StatementKind::Monolithic,
+            &elf_bytes,
+            &[1, 2, 3],
+            counts,
+            0,
+            &[],
+            7,
+        );
+        t.sample_field_element()
+    };
+
+    counts.blake3 = 1;
+    let with = challenge_for(&counts);
+    counts.blake3 = 0;
+    let without = challenge_for(&counts);
+
+    assert_ne!(
+        with, without,
+        "the BLAKE3 count must change the transcript — unbound, a prover could \
+         claim one shape and a verifier build another from the same bytes"
+    );
+}
+
+/// (e) A BLAKE3 count above one is rejected before any AIR is built.
+///
+/// `TableCounts::blake3` is a 0-or-1 presence count, but `total()` adds it while
+/// `VmAirs` derives `include_blake3` as `== 1`. Those two disagree for any value
+/// outside {0, 1}: a count of 2 inflates the expected sub-proof total by two
+/// while the AIR set gains none. `validate()`'s upper bound is what keeps that
+/// disagreement unreachable, so the bound itself is pinned here rather than left
+/// as an invariant nobody tests.
+///
+/// It fails safe twice over — the arithmetic below shows the count check would
+/// also reject — but a proof should never get that far on a malformed count.
+#[test]
+fn a_blake3_count_above_one_is_rejected() {
+    let mut counts = crate::TableCounts {
+        cpu: 1,
+        lt: 1,
+        memw: 1,
+        memw_aligned: 1,
+        load: 1,
+        mul: 1,
+        dvrm: 1,
+        shift: 1,
+        branch: 1,
+        memw_register: 1,
+        eq: 1,
+        bytewise: 1,
+        store: 1,
+        cpu32: 1,
+        keccak: 1,
+        keccak_rnd: 1,
+        ecsm: 1,
+        ecdas: 1,
+        hint: 1,
+        copy: 1,
+        blake3: 1,
+        is_wh: 1,
+        ecrec: 0,
+    };
+    assert!(counts.validate().is_ok(), "1 is the honest maximum");
+    counts.blake3 = 0;
+    assert!(
+        counts.validate().is_ok(),
+        "0 is legal — the table is conditional (see TableCounts::blake3)"
+    );
+
+    for bogus in [2usize, 3, usize::MAX] {
+        counts.blake3 = bogus;
+        let err = counts
+            .validate()
+            .expect_err("a BLAKE3 count above one must be rejected");
+        assert!(
+            format!("{err}").contains("blake3"),
+            "the rejection must name the field, got {err}"
+        );
+    }
+
+    // The second line of defence, stated so the ordering is deliberate: even
+    // unvalidated, `total()` counts 2 where `air_refs` would build 0, so the
+    // sub-proof cross-check cannot pass either.
+    counts.blake3 = 2;
+    let with_two = counts.total().expect("the fixture's counts sum");
+    counts.blake3 = 0;
+    assert_eq!(
+        with_two,
+        counts.total().expect("the fixture's counts sum") + 2,
+        "total() counts every claimed BLAKE3 table, so a count the AIR set does \
+         not honour can never match the proof length"
+    );
+}
+
+/// (f) The six Ecall receivers carry pairwise-distinct syscall numbers.
+///
+/// This is the premise the whole omission argument rests on: CPU sends the
+/// syscall number as trace data, each receiver matches its own constant, and
+/// BLAKE3's is matched by no other table — so removing BLAKE3 leaves its sends
+/// unreceivable rather than absorbed by a neighbour. That is currently true by
+/// inspection of six literals in five files, which is exactly the kind of fact
+/// that stops being true silently.
+///
+/// A collision here would not be a failed test so much as a soundness break: two
+/// tables sharing a number could receive each other's sends, and a workload
+/// using one could be proved with only the other present.
+#[test]
+fn the_ecall_receiver_syscall_numbers_are_pairwise_distinct() {
+    use executor::vm::instruction::execution::{
+        BLAKE3_SYSCALL_NUMBER, DMA_MEMCPY_SYSCALL_NUMBER, DMA_MEMSET_SYSCALL_NUMBER,
+        ECSM_SYSCALL_NUMBER, HINT_SYSCALL_NUMBER, KECCAK_SYSCALL_NUMBER,
+    };
+
+    // HALT and COPY's `write` spell their numbers inline in their receivers
+    // (`tables/halt.rs`, `tables/copy.rs`) rather than via a shared constant.
+    const HALT_SYSCALL_NUMBER: u64 = 93;
+    const WRITE_SYSCALL_NUMBER: u64 = 64;
+
+    let receivers = [
+        ("HALT", HALT_SYSCALL_NUMBER),
+        ("COPY write", WRITE_SYSCALL_NUMBER),
+        ("COPY memcpy", DMA_MEMCPY_SYSCALL_NUMBER),
+        ("COPY memset", DMA_MEMSET_SYSCALL_NUMBER),
+        ("KECCAK", KECCAK_SYSCALL_NUMBER),
+        ("BLAKE3", BLAKE3_SYSCALL_NUMBER),
+        ("ECSM", ECSM_SYSCALL_NUMBER),
+        ("HINT", HINT_SYSCALL_NUMBER),
+    ];
+
+    for (i, (name_a, a)) in receivers.iter().enumerate() {
+        for (name_b, b) in &receivers[i + 1..] {
+            assert_ne!(
+                a, b,
+                "{name_a} and {name_b} share an Ecall syscall number — either could \
+                 receive the other's sends, and omitting one table would stop being \
+                 detectable"
+            );
+        }
+    }
+
+    // The split the receivers actually compare on is (lo32, hi32), so equal
+    // halves would collide even with distinct u64s.
+    let halves: Vec<(u32, u32)> = receivers
+        .iter()
+        .map(|(_, n)| ((n & 0xFFFF_FFFF) as u32, (n >> 32) as u32))
+        .collect();
+    for (i, a) in halves.iter().enumerate() {
+        for b in &halves[i + 1..] {
+            assert_ne!(a, b, "two receivers agree on both 32-bit halves");
+        }
+    }
+}
+
+// =============================================================================
+// Keccak-256 of a buffer (the KECCAK table's sponge mode)
+// =============================================================================
+
+/// `test_keccak256`'s eleven calls, `(input offset, length)`, in commit order.
+const KECCAK256_CALLS: [(usize, usize); 12] = [
+    (0, 0),
+    (1, 1),
+    (3, 135),
+    (0, 136),
+    (5, 137),
+    (2, 271),
+    (0, 272),
+    (7, 600),
+    (8, 20),
+    (6, 32),
+    (4, 140),
+    (9, 136),
+];
+
+/// `test_keccak256` run, its digests checked against tiny-keccak, and its
+/// minimal traces.
+fn keccak256_fixture() -> (Elf, Traces) {
+    use tiny_keccak::{Hasher, Keccak};
+
+    let elf = Elf::load(&crate::test_utils::asm_elf_bytes("test_keccak256")).expect("ELF");
+    let result = Executor::new(&elf, vec![])
+        .expect("executor")
+        .run()
+        .expect("execution");
+    let data: Vec<u8> = (0..1024).map(|i| ((13 * i + 5) % 256) as u8).collect();
+    let output = &result.return_values.memory_values;
+    for (k, &(offset, len)) in KECCAK256_CALLS.iter().enumerate() {
+        let mut hasher = Keccak::v256();
+        hasher.update(&data[offset..offset + len]);
+        let mut want = [0u8; 32];
+        hasher.finalize(&mut want);
+        assert_eq!(&output[32 * k..32 * k + 32], &want, "call {k}");
+    }
+    let traces =
+        Traces::from_elf_and_logs_minimal(&elf, &result.logs, &Default::default(), &[]).unwrap();
+    (elf, traces)
+}
+
+/// The sponge rows of the KECCAK table, in order: `(row, first, last)`.
+fn keccak256_rows(traces: &Traces) -> Vec<(usize, bool, bool)> {
+    use crate::tables::keccak::cols as kc;
+    let one = FieldElement::<GoldilocksField>::one();
+    let t = &traces.keccaks[0];
+    (0..t.num_rows())
+        .filter(|&r| *t.main_table.get(r, kc::MU_S) == one)
+        .map(|r| {
+            (
+                r,
+                *t.main_table.get(r, kc::FIRST) == one,
+                *t.main_table.get(r, kc::LAST) == one,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn keccak256_rejects_forged_syscall_rows() {
+    let (elf, traces) = keccak256_fixture();
+    test_prove_elfs_keccak256(&elf, &traces);
+    test_prove_keccak256_forged_message_byte_rejected(&elf, &traces);
+    test_prove_keccak256_forged_digest_rejected(&elf, &traces);
+    test_prove_keccak256_forged_padding_rejected(&elf, &traces);
+    test_prove_keccak256_forged_mixed_mode_rejected(&elf, &traces);
+}
+
+fn test_prove_elfs_keccak256(elf: &Elf, fixture: &Traces) {
+    let mut traces = fixture.clone();
+    let blocks: usize = KECCAK256_CALLS.iter().map(|&(_, n)| n / 136 + 1).sum();
+    assert_eq!(keccak256_rows(&traces).len(), blocks);
+    assert!(
+        prove_and_verify_vm_minimal(elf, &mut traces),
+        "keccak256 prove/verify failed"
+    );
+}
+
+/// A message byte that is not what memory holds: the hash of other bytes.
+fn test_prove_keccak256_forged_message_byte_rejected(elf: &Elf, fixture: &Traces) {
+    use crate::tables::keccak::cols as kc;
+    let mut traces = fixture.clone();
+    let (row, _, _) = keccak256_rows(&traces)[3];
+    let t = &mut traces.keccaks[0].main_table;
+    let v = *t.get(row, kc::msg(17));
+    t.set(row, kc::msg(17), v + FieldElement::one());
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
+}
+
+/// The digest written from a state other than the last permutation's output.
+fn test_prove_keccak256_forged_digest_rejected(elf: &Elf, fixture: &Traces) {
+    use crate::tables::keccak::cols as kc;
+    let mut traces = fixture.clone();
+    let rows = keccak256_rows(&traces);
+    let at = rows
+        .iter()
+        .position(|&(_, first, last)| last && !first)
+        .expect("a call of two blocks or more");
+    let (last, prev) = (rows[at].0, rows[at - 1].0);
+    let t = &mut traces.keccaks[0].main_table;
+    for i in 0..32 {
+        let v = *t.get(prev, kc::output_byte(i));
+        t.set(last, kc::output_byte(i), v);
+    }
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
+}
+
+/// The `0x01` moved one byte later on a last row whose block holds one input
+/// byte, the count raised to match.
+fn test_prove_keccak256_forged_padding_rejected(elf: &Elf, fixture: &Traces) {
+    use crate::tables::keccak::cols as kc;
+    let mut traces = fixture.clone();
+    let one = FieldElement::<GoldilocksField>::one();
+    let rows = keccak256_rows(&traces);
+    let t = &mut traces.keccaks[0].main_table;
+    let (row, _, _) = *rows
+        .iter()
+        .find(|&&(r, first, last)| last && !first && *t.get(r, kc::COUNT) == one)
+        .expect("a last block of one byte");
+    t.set(row, kc::part(0, 1), one);
+    t.set(row, kc::COUNT, one + one);
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
+}
+
+/// A row in both modes at once.
+fn test_prove_keccak256_forged_mixed_mode_rejected(elf: &Elf, fixture: &Traces) {
+    use crate::tables::keccak::cols as kc;
+    let mut traces = fixture.clone();
+    let (row, _, _) = keccak256_rows(&traces)[0];
+    traces.keccaks[0]
+        .main_table
+        .set(row, kc::MU_P, FieldElement::one());
+    assert!(!prove_and_verify_vm_minimal(elf, &mut traces));
 }

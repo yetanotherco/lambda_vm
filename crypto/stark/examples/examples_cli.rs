@@ -7,7 +7,7 @@
 //!   examples_cli verify <example-name> <proof.bin>
 //!
 //! Proofs are bincode-serialized (this example's own format); `bin/cli`'s
-//! VM-proof format is now rkyv, so this no longer mirrors it.
+//! VM-proof format is rkyv, which this does not mirror.
 //! Trace sizes and public inputs mirror the existing stark tests
 //! (`src/tests/air_tests.rs`, `src/tests/small_trace_tests.rs`,
 //! `src/tests/bus_tests/completeness_tests.rs`) so a proof produced by one
@@ -574,8 +574,7 @@ fn prove_multi_table_lookup() -> Result<Vec<u8>, String> {
     let multi_proof = Prover::<Gl, Gl3, ()>::multi_prove(
         air_trace_pairs,
         &mut DefaultTranscript::<Gl3>::new(&[]),
-        #[cfg(feature = "disk-spill")]
-        stark::storage_mode::StorageMode::Ram,
+        stark::residency_mode::ResidencyMode::Retain,
     )
     .map_err(|e| format!("prove failed: {e:?}"))?;
     ser(&multi_proof)

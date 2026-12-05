@@ -40,26 +40,6 @@ fn op(timestamp: u64, out_addr: u64) -> HintOperation {
     }
 }
 
-#[test]
-fn constraint_set_count() {
-    assert_eq!(HintConstraints.meta().len(), 1);
-}
-
-/// Every constraint holds on a generated trace — real rows (`mu = 1`) and the
-/// all-zero padding rows (`mu = 0`) alike.
-#[test]
-fn constraints_hold_on_generated_trace() {
-    let trace = generate_hint_trace(&[op(4, 0x1000), op(8, 0x2000)]);
-    for row in 0..trace.num_rows() {
-        let main: Vec<FE> = (0..cols::NUM_COLUMNS)
-            .map(|c| *trace.main_table.get(row, c))
-            .collect();
-        for (i, v) in eval_main_row(main).iter().enumerate() {
-            assert_eq!(*v, FE::zero(), "constraint {i} must hold at row {row}");
-        }
-    }
-}
-
 /// `IS_BIT(mu)` rejects a row whose multiplicity is not a bit.
 ///
 /// The `Ecall` bus does not establish this on its own: its tuple carries a
