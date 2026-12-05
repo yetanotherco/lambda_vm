@@ -1,9 +1,8 @@
-//! Verify WHIR openings with the configured leaf hash and Merkle walk. RPX hashes one felt per base
-//! value or three coordinates per extension value. Key its leaf capacity on the felt count; using
-//! the value count gives the wrong digest on short extension blocks.
+//! Verify WHIR openings with the configured leaf hash and Merkle walk. A leaf hashes one felt per
+//! base value or three coordinates per extension value.
 //!
-//! Round-zero values are hinted into full words and lifted into the fold. RPX and Poseidon1 leaves
-//! pack them via a base-token receive. The memory bus balances that receive only when the arena
+//! Round-zero values are hinted into full words and lifted into the fold. Poseidon1 leaves pack
+//! them via a base-token receive. The memory bus balances that receive only when the arena
 //! word's upper lanes are zero. BLAKE3's `BitDec` input enforces the same rule while rendering each
 //! value as eight canonical big-endian bytes. Keep the folded base values in the authenticated
 //! leaf; a standalone hint does not enforce the upper-lane bound.
@@ -80,11 +79,8 @@ impl From<&RootLanes> for RootLanes {
 /// Base felts a cubic extension element decomposes to.
 const FELTS_PER_EXT: usize = 3;
 
-/// The sponge's rate, in felts — the block size `leaf_capacity` is keyed on.
-///
-/// Shared with [`super::whir_transcript`], whose sponge is the same one: a
-/// second spelling of the rate is a second thing to keep in step.
-pub(super) const RATE_FELTS: usize = 8;
+/// A rate block, in felts: eight (64 bytes, one BLAKE3 block).
+const RATE_FELTS: usize = 8;
 
 /// Felts a `Pack` assembles into one sponge word.
 const FELTS_PER_WORD: usize = 4;
@@ -122,7 +118,7 @@ impl BlockValues<'_> {
         self.len() == 0
     }
 
-    /// Base felts the leaf hashes — the number `leaf_capacity` is keyed on.
+    /// Base felts the leaf hashes.
     pub fn felts(&self) -> usize {
         match self {
             BlockValues::Base(v) => v.len(),
@@ -142,8 +138,7 @@ impl BlockValues<'_> {
 /// `ceil(felts/8)` at every width.
 pub const fn block_leaf_rows(felts: usize, unpacks: usize) -> usize {
     if felts == 0 {
-        // `sponge_leaf` returns the zero digest without permuting, and so does
-        // the emitter. Unreachable from a chain — a block is `2^k` values with
+        // An empty leaf hashes nothing. Unreachable from a chain — a block is `2^k` values with
         // `k >= 1` — and stated rather than left to underflow.
         return unpacks;
     }

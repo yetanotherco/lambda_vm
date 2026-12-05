@@ -251,12 +251,11 @@ fn a_mode_swap_is_rejected() {
 }
 
 /// The evaluation cost the census does not see: hash-consed constraint-program
-/// nodes (and multiplications) per row, for both layouts against the RPX and
-/// W12 Poseidon chips. Informational (`--nocapture`); asserts only that the
-/// programs are non-empty.
+/// nodes (and multiplications) per row, for both layouts and both MDS forms.
+/// Informational (`--nocapture`); asserts only that the programs are
+/// non-empty.
 #[test]
 fn constraint_program_sizes() {
-    use super::chips::hash::HashConstraints;
     use stark::constraint_ir::ir::Op;
 
     fn size<S: ConstraintSet<Gl, Gl3>>(set: &S) -> (usize, usize) {
@@ -293,7 +292,6 @@ fn constraint_program_sizes() {
             p1(Layout::Compact, Mds::Cauchy),
             Layout::Compact.value_columns(),
         ),
-        ("rpx", size(&HashConstraints::RPX), 0),
     ] {
         assert!(nodes > 0);
         println!("PROGRAM {name}: nodes {nodes} muls {muls} value-cols {cols}");

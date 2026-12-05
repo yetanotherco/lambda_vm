@@ -80,8 +80,6 @@ pub mod proof;
 pub mod proof_arena;
 #[cfg(test)]
 pub mod proof_fixture;
-pub mod rpo;
-pub mod rpx;
 pub mod statement;
 pub mod sub_proof;
 pub mod trace;

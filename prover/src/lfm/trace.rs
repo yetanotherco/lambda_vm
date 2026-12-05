@@ -14,7 +14,7 @@ use super::blake3_socket;
 use super::chips::{balu, bitdec, const_, hash, hint, keccak, lanes, public, select, xalu};
 use super::compiler::{ColumnGroup, LfmProgram};
 use super::executor::LfmRecords;
-use super::hash::{HASH_STATE_FELTS, HasherKind, LfmHasher};
+use super::hash::{HasherKind, LfmHasher};
 use super::instr::{HashMode, Instr};
 use super::keccak_adapter::{self, KeccakAdapterOperation};
 use super::layout;
@@ -343,56 +343,6 @@ fn fill_rows_serial_reference(
     }
 }
 
-/// Read the permutation input from the row's `IN` and `S` columns. Round zero uses those cells, so
-/// the witness must follow the row's mode-dependent input.
-pub(super) fn fill_rpx_witness(out: &mut [FE]) {
-    use super::chips::hash::rpx_cols as rc;
-    use super::rpx::{
-        EXT_DEGREE, EXT_ELEMENTS, NUM_ROUNDS, is_fb_round, is_final_round, kind_index,
-        permutation_witness,
-    };
-
-    let state: [FE; HASH_STATE_FELTS] = core::array::from_fn(|i| {
-        if i < 8 {
-            out[hash::cols::IN0 + i]
-        } else {
-            out[hash::cols::S8 + (i - 8)]
-        }
-    });
-    let w = permutation_witness(state);
-    for r in 0..NUM_ROUNDS {
-        if is_final_round(r) {
-            continue; // the M round's output IS `OUT`, already written.
-        }
-        if is_fb_round(r) {
-            let round = &w.fb[kind_index(r)];
-            for lane in 0..HASH_STATE_FELTS {
-                out[rc::u2(r, lane)] = round.u2[lane];
-                out[rc::u3(r, lane)] = round.u3[lane];
-                out[rc::y2(r, lane)] = round.y2[lane];
-                out[rc::y3(r, lane)] = round.y3[lane];
-                out[rc::out(r, lane)] = round.y[lane];
-            }
-        } else {
-            let round = &w.ext[kind_index(r)];
-            for e in 0..EXT_ELEMENTS {
-                for k in 0..EXT_DEGREE {
-                    out[rc::t2(r, e, k)] = round.t2[e * EXT_DEGREE + k];
-                    out[rc::t3(r, e, k)] = round.t3[e * EXT_DEGREE + k];
-                }
-            }
-            for j in 0..HASH_STATE_FELTS {
-                out[rc::out(r, j)] = round.out[j];
-            }
-        }
-    }
-    debug_assert_eq!(
-        &out[hash::cols::OUT0..hash::cols::OUT0 + HASH_STATE_FELTS],
-        w.final_out.as_slice(),
-        "the M round's output is the OUT columns the executor already wrote"
-    );
-}
-
 /// Fill the shared hash prefix and its mode-dependent capacity, then write the selected hasher's
 /// witness.
 pub(super) fn fill_hash_row(
@@ -405,9 +355,9 @@ pub(super) fn fill_hash_row(
     for k in 0..4 {
         // S_i = MODE_P·IN_i + (MODE_C + MODE_T + MODE_L)·IV_i, materialized.
         // Every mode but the permutation takes the IV. The capacity a row takes
-        // is its MODE's, not one value for the whole trace: RPO separates its
-        // socket domains through the capacity, so a transcript row and a parent
-        // row carry different constants. `mode_iv` is the one rule the executor
+        // is its MODE's, not one value for the whole trace: a hasher may
+        // separate its socket domains through the capacity, so a transcript
+        // row and a parent row can carry different constants. `mode_iv` is the one rule the executor
         // reads too.
         out[hash::cols::S8 + k] = if mode == HashMode::Permute {
             r.ins[8 + k]
@@ -422,7 +372,6 @@ pub(super) fn fill_hash_row(
         // populated before calling this — the same discipline
         // `fill_poseidon_witness` follows for its input.
         HasherKind::Blake3 => blake3_socket::fill_socket_witness(out),
-        HasherKind::Rpx => fill_rpx_witness(out),
         // No twelve-felt row exists under the width-16 socket: the executor's
         // `admits` refuses one, so its program's `hash` records are empty and
         // `LFM_HASH` fills from `hash16` instead (`build_traces_walked`).

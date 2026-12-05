@@ -45,7 +45,7 @@ pub trait LfmHasher {
     /// The default is [`LfmHasher::compress_iv`], which is the single-domain
     /// reading and carries the weakening [`LfmHasher::transcript_out`] records.
     /// A hasher that separates its domains through the CAPACITY — the natural
-    /// hook for a sponge, and what RPX uses — overrides this instead of
+    /// hook for a sponge — overrides this instead of
     /// overriding `transcript_out`, because then the chip's `S8` copy
     /// constraint separates the domains too rather than the host doing it alone.
     fn transcript_iv(&self) -> LfmWord {
@@ -123,9 +123,9 @@ pub trait LfmHasher {
     ///
     /// A production candidate must separate them, by ONE of two mechanisms:
     /// override this function (BLAKE3 does — its domain rides in a message
-    /// word), or override `transcript_iv` and let this default carry it (RPX
-    /// does — its domain rides in the capacity, which has the advantage that the
-    /// chip's `S8` copy constraint separates the domains too).
+    /// word), or override `transcript_iv` and let this default carry it (the
+    /// domain rides in the capacity, which has the advantage that the chip's
+    /// `S8` copy constraint separates the domains too).
     fn transcript_out(&self, a: &LfmWord, b: &LfmWord) -> [FE; HASH_STATE_FELTS] {
         self.permute_two_cells(a, b, &self.transcript_iv())
     }
@@ -160,7 +160,8 @@ pub trait LfmHasher {
     /// escapes: a hasher that overrides neither this nor
     /// [`LfmHasher::leaf_iv`] does not separate a leaf from a parent, so under
     /// `Test` the O5 second-preimage split is carried by fixed tree depth alone.
-    /// BLAKE3 escapes by overriding this; RPX escapes by overriding `leaf_iv`.
+    /// BLAKE3 escapes by overriding this; a capacity-domain sponge escapes by
+    /// overriding `leaf_iv`.
     fn leaf_out(&self, acc: &LfmWord, felts: &LfmWord) -> [FE; HASH_STATE_FELTS] {
         self.permute_two_cells(acc, felts, &self.leaf_iv())
     }
@@ -299,8 +300,8 @@ impl LfmHasher for TestPermutation {
 /// The discriminants are written out and `#[repr(u8)]` because [`as_tag`] feeds
 /// `lfm_program_id`'s preimage: the wire value must never follow declaration
 /// order, or inserting a variant would silently move every program digest.
-/// Values 1 and 3 belonged to the retired Poseidon-original and RPO arms and
-/// are never reused.
+/// Values 1, 3 and 4 belonged to the retired Poseidon-original, RPO and RPX
+/// arms and are never reused.
 ///
 /// [`as_tag`]: HasherKind::as_tag
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -318,14 +319,6 @@ pub enum HasherKind {
     /// with a restricted domain — no `permute` socket, and `u32` lanes — which
     /// [`LfmHasher::admits`] enforces.
     Blake3 = 2,
-    /// [`super::rpx::Rpx256`] — Rescue-Prime eXtended (XHash12), width 12,
-    /// `FB E FB E FB E M`.
-    ///
-    /// RPO's geometry with RPO's constants and a different round schedule:
-    /// three of the seven rounds trade the ~2^63-dense inverse S-box for a
-    /// seventh power in the degree-3 EXTENSION field, and the last round is
-    /// linear. The constants and round primitives live in [`super::rpo`].
-    Rpx = 4,
     /// ZisK's Poseidon1 at width 16 (`crypto::hash::poseidon1_w16`) behind
     /// the width-16 socket ([`super::p1w16_socket`]): four cells in, four out,
     /// one mode, `Instr::Hash16` rows only. Its tag and AIR geometry remain
@@ -349,7 +342,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.permute(state),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.permute(state),
-            HasherKind::Rpx => super::rpx::Rpx256.permute(state),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.permute(state),
         }
     }
@@ -358,13 +350,12 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.compress_iv(),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.compress_iv(),
-            HasherKind::Rpx => super::rpx::Rpx256.compress_iv(),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.compress_iv(),
         }
     }
 
-    /// Delegated explicitly, for the same reason `compress_out` is: RPX's
-    /// transcript CAPACITY differs from its compress one,
+    /// Delegated explicitly, for the same reason `compress_out` is: a
+    /// transcript CAPACITY that differs from the compress one,
     /// and a dispatch that fell through to this enum's own `compress_iv` would
     /// hand the executor and the trace filler a capacity the chip does not
     /// constrain — a host/chip disagreement, not a wrong answer the chip
@@ -373,7 +364,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.transcript_iv(),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.transcript_iv(),
-            HasherKind::Rpx => super::rpx::Rpx256.transcript_iv(),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.transcript_iv(),
         }
     }
@@ -383,7 +373,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.leaf_iv(),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.leaf_iv(),
-            HasherKind::Rpx => super::rpx::Rpx256.leaf_iv(),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.leaf_iv(),
         }
     }
@@ -394,7 +383,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.compress(a, b),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.compress(a, b),
-            HasherKind::Rpx => super::rpx::Rpx256.compress(a, b),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.compress(a, b),
         }
     }
@@ -406,7 +394,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.compress_out(a, b),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.compress_out(a, b),
-            HasherKind::Rpx => super::rpx::Rpx256.compress_out(a, b),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.compress_out(a, b),
         }
     }
@@ -420,7 +407,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.transcript_out(a, b),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.transcript_out(a, b),
-            HasherKind::Rpx => super::rpx::Rpx256.transcript_out(a, b),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.transcript_out(a, b),
         }
     }
@@ -429,7 +415,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.transcript(a, b),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.transcript(a, b),
-            HasherKind::Rpx => super::rpx::Rpx256.transcript(a, b),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.transcript(a, b),
         }
     }
@@ -442,7 +427,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.leaf_out(acc, felts),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.leaf_out(acc, felts),
-            HasherKind::Rpx => super::rpx::Rpx256.leaf_out(acc, felts),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.leaf_out(acc, felts),
         }
     }
@@ -451,7 +435,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.leaf(acc, felts),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.leaf(acc, felts),
-            HasherKind::Rpx => super::rpx::Rpx256.leaf(acc, felts),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.leaf(acc, felts),
         }
     }
@@ -460,7 +443,6 @@ impl LfmHasher for HasherKind {
         match self {
             HasherKind::Test => TestPermutation.admits(mode, state),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.admits(mode, state),
-            HasherKind::Rpx => super::rpx::Rpx256.admits(mode, state),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.admits(mode, state),
         }
     }
