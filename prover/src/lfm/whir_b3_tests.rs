@@ -1504,9 +1504,13 @@ mod chain {
         matches!(verdict, Err(multilinear::Error::GrindingRejected { .. }))
     }
 
-    /// Four flips of one nonce: the machine agrees with the host on each, a
-    /// host refusal is at the grind, and at least one flip is refused (a flip
-    /// passes an 8-bit grind with probability `2^-8`).
+    /// Single-bit flips of one nonce, low bit first, until four of them fail
+    /// the host's grind (`GrindingRejected`); the machine refuses each of those
+    /// four too. A flip passes an 8-bit grind with probability `2^-8`, so a
+    /// fixed set of flips can land on one that passes and is then refused
+    /// later, for another reason; such a flip is skipped (the machine must
+    /// still agree with the host on it), which keeps the test deterministic
+    /// and its reason the grind.
     fn check_nonce_flips(
         f: &Fixture,
         cfg: &ChainConfig,
@@ -1514,23 +1518,26 @@ mod chain {
         tag: &str,
         set: impl Fn(&mut ChainProof<F, E>, u64),
     ) {
+        const WANT: usize = 4;
         let mut refused = 0;
-        for flip in [1u64, 2, 4, 8] {
+        for bit in 0..u64::BITS {
+            let flip = 1u64 << bit;
             let mut forged = f.proof.clone();
             set(&mut forged, flip);
             let host = host_verdict(f, cfg, &f.domain, &forged);
-            assert!(
-                host.is_ok() || grind_refused(&host),
-                "{tag} ^ {flip}: the host refuses at the grind, got {host:?}"
-            );
             assert_eq!(
                 runs(program, arena(f, &forged)),
                 host.is_ok(),
                 "{tag} ^ {flip}: the machine and the host disagree"
             );
-            refused += usize::from(host.is_err());
+            if grind_refused(&host) {
+                refused += 1;
+                if refused == WANT {
+                    return;
+                }
+            }
         }
-        assert!(refused > 0, "{tag}: no flip was refused");
+        panic!("{tag}: only {refused} of 64 single-bit flips fail the grind, want {WANT}");
     }
 
     /// ★ Every grind nonce a uniform chain spends is checked on both sides:
