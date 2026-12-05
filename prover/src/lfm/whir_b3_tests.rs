@@ -1101,7 +1101,7 @@ mod chain {
 
     /// ★ Under the lean query check a BLAKE3 chain's tail rounds — a tree
     /// wholly in its binary cap with [`TAIL_QUERIES_A_LEAF`] queries a leaf —
-    /// are checked once a leaf, as Poseidon1's 4-ary tail is: the honest proof
+    /// are checked once a leaf: the honest proof
     /// executes, the compressions are the closed form's (fewer than the
     /// per-query check's), a tail block's value off has no execution, and the
     /// tail's compare reading the neighbouring slot refuses the honest proof.

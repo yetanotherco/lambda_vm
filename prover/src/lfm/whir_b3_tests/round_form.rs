@@ -1087,8 +1087,8 @@ fn a_round_form_config_the_host_refuses_emits_no_chain() {
         ..c
     });
     assert_ne!(
-        cfg.tree_caps_at(c.n, 2),
-        policy.tree_caps_at(c.n, 2),
+        cfg.tree_caps(c.n),
+        policy.tree_caps(c.n),
         "{c:?}: the rule moves a cap"
     );
     assert!(multilinear::whir_chain::check_round_form(&cfg).is_ok());

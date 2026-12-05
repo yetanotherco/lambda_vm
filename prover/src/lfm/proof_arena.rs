@@ -187,18 +187,6 @@ impl MainTraceOpening {
         use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 
         let leaf = self.leaf_hash();
-        if MainBackend::ARITY != 2 {
-            return (0..(1usize << self.depth()))
-                .filter(|&index| {
-                    verify_merkle_path_from_leaf_hash::<MainBackend>(
-                        &self.siblings,
-                        &self.root,
-                        index,
-                        leaf,
-                    )
-                })
-                .collect();
-        }
 
         fn search(
             node: Commitment,

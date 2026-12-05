@@ -277,7 +277,7 @@ impl ChainShape {
             RoundForm::Fri => Vec::new(),
             RoundForm::Whir(_) => config.round_queries(num_vars),
         };
-        let caps = config.tree_caps_at(num_vars, 2);
+        let caps = config.tree_caps(num_vars);
         debug_assert_eq!(caps.len(), schedule.len(), "one cap height per tree");
         Self {
             query: LeafQuery::V1,

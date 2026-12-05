@@ -748,13 +748,11 @@ fn the_grouped_schedule_widens_round_zero_only() {
             assert_eq!(messages[0], folds[0] + m, "n={n} m={m}");
             assert_eq!(messages[1..], folds[1..], "n={n} m={m}: the tail");
         }
-        for arity in [2, 4] {
-            assert_eq!(
-                grouped.tree_caps_at(n, arity),
-                per_poly.tree_caps_at(n, arity),
-                "n={n}: tree caps"
-            );
-        }
+        assert_eq!(
+            grouped.tree_caps(n),
+            per_poly.tree_caps(n),
+            "n={n}: tree caps"
+        );
     }
     assert_eq!(grouped.index_schedule(27, 2), vec![8, 4, 4, 4, 4, 4, 1]);
     assert_ne!(grouped.index_schedule(27, 2), grouped.schedule(29));
@@ -1160,7 +1158,7 @@ fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
 fn a_grouped_successor_cap_off_its_root_is_refused_at_the_cap() {
     let mut cfg = indexed(Some(6), 4, 3);
     cfg.format.cap = CapPolicy::Fixed(1);
-    let caps = cfg.tree_caps_at(N3, 2);
+    let caps = cfg.tree_caps(N3);
     assert!(caps[1] >= 1, "a capped successor: {caps:?}");
     let o = open_tower(&[N3; 3], N3, &cfg);
     check_tower(&o, &o.proof, &cfg).unwrap();

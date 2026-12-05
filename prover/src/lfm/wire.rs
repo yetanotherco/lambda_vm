@@ -100,8 +100,7 @@ pub struct Reader<'a> {
 pub const MAX_WIRE_BYTES: usize = 64 << 20;
 
 /// The most siblings a Merkle path may carry: a path of a tree of `2^64`
-/// leaves under binary trees, and of `2^42` under 4-ary ones (3 siblings a
-/// level), past any tree a proof commits. A longer path is refused before
+/// leaves, past any tree a proof commits. A longer path is refused before
 /// anything is allocated for it.
 pub const MAX_PATH_SIBLINGS: usize = 64;
 
@@ -946,14 +945,13 @@ fn tight_rounds(
     num_vars: usize,
     width: usize,
 ) -> Result<Vec<TightRound>, String> {
-    use crypto::merkle_tree::cap::{cap_len, tree_levels};
+    use crypto::merkle_tree::cap::cap_len;
     use multilinear::whir_chain::index_vars;
-    let arity = multilinear::whir_hash::arity::<F, super::wlfm::WlfmB3Hash>();
     let schedule = config.schedule(num_vars);
     let messages = config.index_schedule(num_vars, index_vars(width));
     let queries = config.round_queries(num_vars);
     let domains = config.round_domain_logs(num_vars);
-    let caps = config.tree_caps_at(num_vars, arity);
+    let caps = config.tree_caps(num_vars);
     let final_round = config.final_round(num_vars);
     schedule
         .iter()
@@ -965,13 +963,13 @@ fn tight_rounds(
             let cap = if caps[r] == 0 {
                 0
             } else {
-                cap_len(depth, caps[r], arity).ok_or("a tight proof cap does not fit its tree")?
+                cap_len(depth, caps[r]).ok_or("a tight proof cap does not fit its tree")?
             };
             Ok(TightRound {
                 messages: messages[r],
                 queries: if tail { 0 } else { queries[r] },
                 block: 1 << fold,
-                siblings: (arity - 1) * (tree_levels(depth, arity) - caps[r]),
+                siblings: depth - caps[r],
                 cap,
                 successor,
                 final_poly: final_round

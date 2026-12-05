@@ -276,7 +276,7 @@ fn a_wide_singleton_group_splits_into_runs_of_four() {
 
 /// REV-B2-JUDGE B1-5 at the block, and the grouped chain's round trip
 /// through it: at up to two, three and four polynomials a group, under the
-/// block's base (Poseidon1's 4-ary capped trees), an `Indexed` block proves and
+/// block's base, an `Indexed` block proves and
 /// verifies with grouped chains — each group's chains exactly the verifier's
 /// split of its stack, runs of at most `MAX_INDEX_POLYS` whatever the group
 /// budget is (the budget bounds a group of several tables; a table that alone

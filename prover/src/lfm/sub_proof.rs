@@ -187,7 +187,7 @@ impl SubProofShape {
     /// groups do not cover the fold.
     fn check(&self) {
         assert!(
-            self.trace_cap <= crypto::merkle_tree::cap::tree_levels(self.merkle_depth, 2),
+            self.trace_cap <= self.merkle_depth,
             "a cap is at most the tree: height {} over depth {}",
             self.trace_cap,
             self.merkle_depth

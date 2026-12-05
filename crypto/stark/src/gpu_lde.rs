@@ -3806,9 +3806,6 @@ pub(crate) fn read_cap_dev(
             tree.leaves_len
         ));
     }
-    if tree.arity != 2 {
-        return Err(format!("a cap of an arity-{} device tree", tree.arity));
-    }
     let depth = tree.leaves_len.trailing_zeros() as usize;
     if cap_height > depth {
         return Err(format!(

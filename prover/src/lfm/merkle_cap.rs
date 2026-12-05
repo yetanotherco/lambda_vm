@@ -16,7 +16,7 @@ use stark::config::Commitment;
 /// `2^c` (`crypto`'s `cap_len`, the host's own count); `1` (the root) at
 /// `c = 0`.
 pub fn cap_nodes(depth: usize, c: usize) -> usize {
-    crypto::merkle_tree::cap::cap_len(depth, c, 2)
+    crypto::merkle_tree::cap::cap_len(depth, c)
         .unwrap_or_else(|| panic!("a height-{c} cap over depth {depth}"))
 }
 

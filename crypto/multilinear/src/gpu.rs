@@ -1082,12 +1082,10 @@ const COMMIT_THRESHOLD: usize = 1 << 16;
 /// Per query an authentication path, and the tree's Merkle cap.
 pub(crate) type PathsAndCap = (Vec<Vec<[u8; 32]>>, Vec<[u8; 32]>);
 
-/// Siblings on a full path of a tree over `leaves` leaves under `hash`: one
-/// per level of a binary tree, three per level of an arity-4 one.
+/// Siblings on a full path of a tree over `leaves` leaves: one per level.
 #[cfg(feature = "cuda")]
-fn path_len(leaves: usize, hash: crate::whir_hash::DeviceHashKey) -> usize {
-    let arity = hash.arity();
-    (arity - 1) * crypto::merkle_tree::cap::tree_levels(leaves.trailing_zeros() as usize, arity)
+fn path_len(leaves: usize) -> usize {
+    leaves.trailing_zeros() as usize
 }
 
 /// A byte buffer of Merkle nodes, relabelled as nodes without copying.
@@ -9818,7 +9816,7 @@ impl DeviceCodeword {
         let nodes = nodes_in_place(bytes)?;
         Some(
             nodes
-                .chunks_exact(path_len(leaves, hash))
+                .chunks_exact(path_len(leaves))
                 .map(<[_]>::to_vec)
                 .collect(),
         )
@@ -9837,10 +9835,7 @@ impl DeviceCodeword {
     ) -> Option<PathsAndCap> {
         let leaves = self.0.elements() >> log_folding;
         let depth = leaves.trailing_zeros() as usize;
-        let arity = hash.arity();
-        if indices.iter().any(|index| *index >= leaves)
-            || cap_height > crypto::merkle_tree::cap::tree_levels(depth, arity)
-        {
+        if indices.iter().any(|index| *index >= leaves) || cap_height > depth {
             return None;
         }
         let positions: Vec<u32> = indices.iter().map(|index| *index as u32).collect();
@@ -9849,10 +9844,10 @@ impl DeviceCodeword {
             .paths_and_cap(log_folding, &positions, cap_height, hash.into_math_cuda())
             .ok()?;
         let nodes = nodes_in_place(bytes)?;
-        // `2^c` nodes (`cap_len` at arity 4): copied rather than reinterpreted
-        // in place, because a cap is a few hundred bytes and its allocation's
-        // capacity is not ours to vouch for.
-        let len = crypto::merkle_tree::cap::cap_len(depth, cap_height, arity)?;
+        // `2^c` nodes: copied rather than reinterpreted in place, because a
+        // cap is a few hundred bytes and its allocation's capacity is not ours
+        // to vouch for.
+        let len = crypto::merkle_tree::cap::cap_len(depth, cap_height)?;
         if cap_bytes.len() != 32 * len {
             return None;
         }
@@ -9865,7 +9860,7 @@ impl DeviceCodeword {
         }
         Some((
             nodes
-                .chunks_exact(path_len(leaves, hash))
+                .chunks_exact(path_len(leaves))
                 .map(<[_]>::to_vec)
                 .collect(),
             cap,
@@ -10130,16 +10125,9 @@ impl std::fmt::Debug for JointTree {
 
 #[cfg(feature = "cuda")]
 impl JointTree {
-    /// Children per node of the tree: 4 under Poseidon1, 2 under BLAKE3.
-    fn arity(&self) -> usize {
-        self.0.hash().arity()
-    }
-
     /// Siblings a path of the tree holds.
     fn path_len(&self) -> usize {
-        let arity = self.arity();
-        let depth = self.0.num_leaves().trailing_zeros() as usize;
-        (arity - 1) * crypto::merkle_tree::cap::tree_levels(depth, arity)
+        path_len(self.0.num_leaves())
     }
 
     /// The tree's first `nodes` nodes (whole top levels, root first), home.
@@ -10163,7 +10151,7 @@ impl JointTree {
         )
     }
 
-    /// [`Self::paths`] and the tree's cap at `cap_height` levels of its arity.
+    /// [`Self::paths`] and the tree's cap at `cap_height`.
     pub(crate) fn paths_and_cap(
         &self,
         indices: &[usize],
@@ -10171,16 +10159,13 @@ impl JointTree {
     ) -> Option<PathsAndCap> {
         let leaves = self.0.num_leaves();
         let depth = leaves.trailing_zeros() as usize;
-        let arity = self.arity();
-        if indices.iter().any(|index| *index >= leaves)
-            || cap_height > crypto::merkle_tree::cap::tree_levels(depth, arity)
-        {
+        if indices.iter().any(|index| *index >= leaves) || cap_height > depth {
             return None;
         }
         let positions: Vec<u32> = indices.iter().map(|index| *index as u32).collect();
         let (bytes, cap_bytes) = self.0.paths_and_cap(&positions, cap_height).ok()?;
         let nodes = nodes_in_place(bytes)?;
-        let len = crypto::merkle_tree::cap::cap_len(depth, cap_height, arity)?;
+        let len = crypto::merkle_tree::cap::cap_len(depth, cap_height)?;
         if cap_bytes.len() != 32 * len {
             return None;
         }

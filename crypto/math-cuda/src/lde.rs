@@ -1202,7 +1202,6 @@ fn coset_lde_row_major_inner_col_major(
     let tree = GpuMerkleTree {
         nodes: Arc::new(nodes_dev),
         leaves_len: num_leaves,
-        arity: hash.arity(),
         root,
     };
     Ok((tree, buf, trace_col_major, Arc::new(ready)))
@@ -1564,7 +1563,6 @@ fn coset_lde_row_major_inner(
     let tree = GpuMerkleTree {
         nodes: Arc::new(nodes_dev),
         leaves_len: num_leaves,
-        arity: hash.arity(),
         root,
     };
     Ok((
@@ -1912,7 +1910,6 @@ pub fn coset_lde_row_major_split_trees_rpl(
         GpuMerkleTree {
             nodes: Arc::new(nodes_dev),
             leaves_len: num_leaves,
-            arity: hash.arity(),
             root,
         }
     };
@@ -2037,7 +2034,6 @@ fn coset_lde_row_major_split_trees_col_major(
         GpuMerkleTree {
             nodes: Arc::new(nodes_dev),
             leaves_len: num_leaves,
-            arity: hash.arity(),
             root,
         }
     };
@@ -2253,8 +2249,6 @@ impl GpuLdeExt3 {
 pub struct GpuMerkleTree {
     pub nodes: Arc<CudaSlice<u8>>,
     pub leaves_len: usize,
-    /// Children per node: 2.
-    pub arity: usize,
     /// The Merkle root (node 0), copied to host at build time so the commitment
     /// is available without copying the whole tree.
     pub root: [u8; 32],

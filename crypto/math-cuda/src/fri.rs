@@ -286,7 +286,6 @@ impl FriCommitState {
         let tree = crate::lde::GpuMerkleTree {
             nodes: std::sync::Arc::new(nodes_dev),
             leaves_len: num_leaves,
-            arity: self.hash.arity(),
             root,
         };
         Ok((layer_evals, out, tree))
@@ -418,7 +417,6 @@ impl FriCommitState {
         let tree = crate::lde::GpuMerkleTree {
             nodes: Arc::new(nodes_dev),
             leaves_len: num_leaves,
-            arity: self.hash.arity(),
             root,
         };
         Ok((layer_evals, Arc::clone(&self.current), tree))

@@ -2,7 +2,6 @@ use crypto::fiat_shamir::transcript_hash::{
     Blake3TranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
 use crypto::merkle_tree::backends::types::{BatchBlake3Backend, PairBlake3Backend};
-use crypto::merkle_tree::cap::CapPolicy;
 use crypto::merkle_tree::{
     backends::types::{BatchKeccak256Backend, PairKeccak256Backend},
     merkle::MerkleTree,
@@ -254,68 +253,6 @@ pub trait StarkHash: Send + Sync + 'static {
     /// What both Merkle families hash with. The name a proof's roots may be
     /// called by.
     const COMMITMENT_HASH: CommitmentHash;
-
-    /// Children per Merkle node in both families (`IsMerkleTreeBackend::ARITY`;
-    /// a configuration states it once, and its backends must agree). At 4 the
-    /// format's binary cap policy does not apply: the trees take
-    /// [`Self::ARITY4_CAP`] instead ([`effective_cap_policy`]).
-    const ARITY: usize = 2;
-
-    /// The cap policy of an arity-4 configuration's trees, heights in 4-ary
-    /// levels (`crypto::merkle_tree::cap`'s arity-4 shape). The format's
-    /// `merkle_cap` prices binary caps, so an arity-4 configuration states its
-    /// own: a verifier constant of the configuration, never read from a proof
-    /// or the environment. Unused at arity 2.
-    const ARITY4_CAP: CapPolicy = CapPolicy::Off;
-}
-
-/// The cap policy a configuration actually runs: the format's `merkle_cap`
-/// (`format_cap`) at arity 2, the configuration's own
-/// [`StarkHash::ARITY4_CAP`] at arity 4 (heights in 4-ary levels). A verifier
-/// constant, from the configuration and the verifier's format, never from the
-/// proof.
-pub fn effective_cap_policy<H: StarkHash>(format_cap: CapPolicy) -> CapPolicy {
-    TreeGeometry::of::<H>().cap_policy(format_cap)
-}
-
-/// A configuration's tree shape as a value — its arity and its own arity-4
-/// cap ([`StarkHash::ARITY`], [`StarkHash::ARITY4_CAP`]) — for code that lays
-/// out a proof's trees without naming the configuration type (the in-guest
-/// verifier's shapes). Taken from the configuration ([`Self::of`]), never
-/// from a proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TreeGeometry {
-    /// Children per node: 2 or 4.
-    pub arity: usize,
-    /// The cap policy at arity 4, heights in 4-ary levels (unused at 2).
-    pub arity4_cap: CapPolicy,
-}
-
-impl TreeGeometry {
-    /// Binary trees under the format's cap policy: every configuration but an
-    /// arity-4 one, and today's shapes.
-    pub const BINARY: Self = Self {
-        arity: 2,
-        arity4_cap: CapPolicy::Off,
-    };
-
-    /// The geometry of the configuration `H`.
-    pub const fn of<H: StarkHash>() -> Self {
-        Self {
-            arity: H::ARITY,
-            arity4_cap: H::ARITY4_CAP,
-        }
-    }
-
-    /// The cap policy these trees run under a format whose binary policy is
-    /// `format_cap` ([`effective_cap_policy`]).
-    pub fn cap_policy(self, format_cap: CapPolicy) -> CapPolicy {
-        if self.arity == 2 {
-            format_cap
-        } else {
-            self.arity4_cap
-        }
-    }
 }
 
 /// The digest a configuration grinds over: its transcript's hash, because the

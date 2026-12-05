@@ -476,16 +476,6 @@ impl ChainFormat {
             && self.final_poly == FinalPoly::Off
             && self.rounds == RoundForm::Fri
     }
-
-    /// The cap policy of trees with `arity` children per node:
-    /// [`cap`](Self::cap) at arity 2, [`arity4_cap`](Self::arity4_cap) at 4.
-    pub fn cap_policy_at(&self, arity: usize) -> CapPolicy {
-        if arity == 4 {
-            self.arity4_cap
-        } else {
-            self.cap
-        }
-    }
 }
 
 /// How a proof's tables argue their constraints and buses (D-BATCH,
@@ -920,9 +910,8 @@ impl WhirRounds {
     }
 
     /// ★ CAPS BY Q: whether each tree's cap is at most the height its own
-    /// round's openings pay for — `⌈log2 Q_t⌉` binary levels (`⌈log4 Q_t⌉`
-    /// at arity 4) — below the policy's height
-    /// ([`ChainConfig::tree_caps_at`]). A binary cap of `c` levels costs
+    /// round's openings pay for — `⌈log2 Q_t⌉` levels — below the policy's
+    /// height ([`ChainConfig::tree_caps`]). A binary cap of `c` levels costs
     /// `2^c − 1` nodes once and saves one sibling an opening a level, so past
     /// `2^c ≥ Q_t` it costs more than it saves: under the round form the later
     /// trees are opened fewer times than round 0's (114, 76, 57, … against
@@ -939,16 +928,14 @@ impl WhirRounds {
 /// [`FOLD_WORD_FINAL`]'s `v` at 36..=39).
 pub const FOLD_WORD_WHIR_CAPS_BY_Q: u64 = 1 << 32;
 
-/// `⌈log_arity(openings)⌉` in that arity's levels: the tallest cap
-/// `openings` openings of one tree pay for ([`WhirRounds::caps_by_queries`]).
-/// `0` for one opening or none.
-pub fn cap_paid_by(openings: usize, arity: usize) -> usize {
-    let bits = if openings <= 1 {
+/// `⌈log2(openings)⌉`: the tallest cap `openings` openings of one tree pay
+/// for ([`WhirRounds::caps_by_queries`]). `0` for one opening or none.
+pub fn cap_paid_by(openings: usize) -> usize {
+    if openings <= 1 {
         0
     } else {
         (usize::BITS - (openings - 1).leading_zeros()) as usize
-    };
-    if arity == 4 { bits.div_ceil(2) } else { bits }
+    }
 }
 
 /// The bit of [`ChainConfig::fold_word`] that says [`RoundForm::Whir`], always
@@ -1569,16 +1556,7 @@ impl ChainConfig {
     /// prover, the host verifier and the in-guest emitter derive the same
     /// heights from the config alone. All zero at the default.
     pub fn tree_caps(&self, num_vars: usize) -> Vec<usize> {
-        self.tree_caps_at(num_vars, 2)
-    }
-
-    /// [`tree_caps`](Self::tree_caps) for trees of `arity` children per node:
-    /// the policy at that arity ([`ChainFormat::cap_policy_at`]) over that
-    /// arity's levels ([`crate::whir_commit::tree_cap_height`]). At arity 2 it
-    /// is `tree_caps`; the chain's prover and verifier call it with their
-    /// hash's arity.
-    pub fn tree_caps_at(&self, num_vars: usize, arity: usize) -> Vec<usize> {
-        let policy = self.format.cap_policy_at(arity);
+        let policy = self.format.cap;
         if let RoundForm::Whir(w) = self.format.rounds {
             // Each tree is opened by its own round alone, `Q_t` times, and
             // has depth `D_t − k_t` over its round's own domain; under caps
@@ -1592,14 +1570,9 @@ impl ChainConfig {
                 .zip(self.schedule(num_vars))
                 .zip(queries)
                 .map(|((&domain_log, k), openings)| {
-                    let c = crate::whir_commit::tree_cap_height(
-                        policy,
-                        openings,
-                        domain_log - k,
-                        arity,
-                    );
+                    let c = policy.height(openings, domain_log - k);
                     if by_queries {
-                        c.min(cap_paid_by(openings, arity))
+                        c.min(cap_paid_by(openings))
                     } else {
                         c
                     }
@@ -1617,7 +1590,7 @@ impl ChainConfig {
                 } else {
                     2 * self.num_queries
                 };
-                crate::whir_commit::tree_cap_height(policy, openings, domain_log, arity)
+                policy.height(openings, domain_log)
             })
             .collect()
     }
@@ -3100,9 +3073,8 @@ where
     // several (`stacked_eval::prove` runs one per commitment).
     crate::whir_split::bump(&crate::whir_split::CHAIN_COUNT);
     let schedule = config.schedule(num_vars);
-    // One cap height per tree, in the hash's tree levels; all zero at the
-    // default format.
-    let caps = config.tree_caps_at(num_vars, crate::whir_hash::arity::<F, H>());
+    // One cap height per tree; all zero at the default format.
+    let caps = config.tree_caps(num_vars);
     // Each round's query count: `num_queries` every round under the FRI-style
     // form, the count for its own rate under the round form.
     let mut queries = config.round_queries(num_vars);
@@ -4167,9 +4139,9 @@ where
     let mut alphas: Vec<FieldElement<E>> = Vec::with_capacity(num_vars + index);
     // Tree 0 is authenticated by the cap round 0's first current opening
     // carries; every later tree by the check the round that committed it
-    // returned. A verifier constant per tree, derived from the config and the
-    // hash alone. A grouped round 0 has `P'` trees 0, each today's tree 0.
-    let caps = config.tree_caps_at(num_vars, crate::whir_hash::arity::<F, H>());
+    // returned. A verifier constant per tree, derived from the config alone.
+    // A grouped round 0 has `P'` trees 0, each today's tree 0.
+    let caps = config.tree_caps(num_vars);
     // Which nonce slots the proof carries: a verifier constant too.
     let layout = config.format.nonces;
     // Round-0 trees put their leaves in the chain's order; every later tree is

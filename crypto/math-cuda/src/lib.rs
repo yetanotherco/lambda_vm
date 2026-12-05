@@ -124,13 +124,6 @@ impl DeviceHash {
             Self::Blake3 => "blake3-chain",
         }
     }
-
-    /// Children per Merkle node: 2 under every key.
-    pub const fn arity(self) -> usize {
-        match self {
-            Self::Keccak256 | Self::Blake3 => 2,
-        }
-    }
 }
 
 /// Stored nodes of a device tree over `leaves` leaves under `hash`: the binary

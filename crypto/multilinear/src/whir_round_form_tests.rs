@@ -224,7 +224,7 @@ fn the_fri_form_is_the_default_and_moves_no_count_cap_or_word() {
                         } else {
                             2 * cfg.num_queries
                         };
-                        crate::whir_commit::tree_cap_height(cap, openings, depth, 2)
+                        cap.height(openings, depth)
                     })
                     .collect();
                 assert_eq!(capped.tree_caps(n), today, "{cap:?} at {n}");
@@ -1271,9 +1271,9 @@ fn the_out_of_domain_point_is_kept_off_the_successors_domain() {
 
 // ───────────────────────────── caps by Q ─────────────────────────────────────
 
-/// ★ CAPS BY Q, the counts: `cap_paid_by` is `⌈log2 Q⌉` binary levels
-/// (`⌈log4 Q⌉` at arity 4), and at the production shape (blowup 2, first fold
-/// 4, shrink 3, a `2^27` stack, 18 query-grind bits, cap 8) each tree's cap
+/// ★ CAPS BY Q, the counts: `cap_paid_by` is `⌈log2 Q⌉` levels, and at the
+/// production shape (blowup 2, first fold 4, shrink 3, a `2^27` stack, 18
+/// query-grind bits, cap 8) each tree's cap
 /// is the design model's compression optimum, 8 · 7 · 7 · 6 · 6 over the
 /// queried rounds — against 8 at every tree without it. Round 0's is today's
 /// 8. The fold word differs by exactly [`FOLD_WORD_WHIR_CAPS_BY_Q`].
@@ -1289,13 +1289,10 @@ fn caps_by_q_hold_each_tree_to_what_its_openings_pay_for() {
         (5, 3),
         (229, 8),
     ] {
-        assert_eq!(cap_paid_by(q, 2), want, "Q {q}");
+        assert_eq!(cap_paid_by(q), want, "Q {q}");
     }
-    assert_eq!(cap_paid_by(256, 2), 8);
-    assert_eq!(cap_paid_by(257, 2), 9);
-    assert_eq!(cap_paid_by(229, 4), 4);
-    assert_eq!(cap_paid_by(16, 4), 2);
-    assert_eq!(cap_paid_by(17, 4), 3);
+    assert_eq!(cap_paid_by(256), 8);
+    assert_eq!(cap_paid_by(257), 9);
 
     let mut plain = production(1, 4, Some(3), 18);
     plain.format.cap = CapPolicy::Fixed(8);

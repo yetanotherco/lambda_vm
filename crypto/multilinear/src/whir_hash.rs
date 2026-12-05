@@ -87,13 +87,6 @@ impl DeviceHashKey {
         }
     }
 
-    /// Children per node of a tree this key's kernels build: 2.
-    pub const fn arity(self) -> usize {
-        match self {
-            Self::Keccak256 | Self::Blake3 => 2,
-        }
-    }
-
     /// The name a tree built under this key may be called by.
     pub const fn name(self) -> &'static str {
         match self {
@@ -247,16 +240,6 @@ impl WhirHash for Blake3Whir {
     {
         crypto::merkle_tree::backends::blake3_joint::joint_leaf(values, blocks)
     }
-}
-
-/// Children per node of `H`'s trees over `F`.
-pub fn arity<F, H>() -> usize
-where
-    F: IsField + 'static,
-    FieldElement<F>: AsBytes + Sync + Send,
-    H: WhirHash,
-{
-    <H::Backend<F> as IsMerkleTreeBackend>::ARITY
 }
 
 /// ✓ Both configurations are INHABITED at the fields the prover actually

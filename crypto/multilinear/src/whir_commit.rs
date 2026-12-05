@@ -4,11 +4,10 @@
 //! `{ j, j + N/2^k, …, j + (2^k - 1)·N/2^k }`.
 
 use crypto::merkle_tree::{
-    cap::{CapPolicy, CappedRoot, MAX_CAP_HEIGHT, embed_cap_arity, tree_levels},
+    cap::{CappedRoot, embed_cap},
     merkle::MerkleTree,
     proof::Proof,
     traits::IsMerkleTreeBackend,
-    utils::{level_offsets4, level_sizes4},
 };
 use math::{
     field::{
@@ -238,53 +237,6 @@ impl TreeDrop {
         let wanted = if on_device { self.device } else { self.host };
         wanted.min(depth.saturating_sub(tallest_cap))
     }
-
-    /// [`Self::levels`] for a tree of `arity` children per node over
-    /// `2^depth` leaves, `tallest_cap` counting that arity's levels. At arity
-    /// 4 the drop counts 4-ary levels, half the binary count, so a dropped
-    /// block keeps the leaves it has at arity 2 (8 → 4: 256 leaves); and it
-    /// stops where a kept node covers `4^dropped` whole leaves, which an odd
-    /// tree's two-node top does not.
-    pub fn levels_at(
-        self,
-        on_device: bool,
-        depth: usize,
-        tallest_cap: usize,
-        arity: usize,
-    ) -> usize {
-        if arity != 4 {
-            return self.levels(on_device, depth, tallest_cap);
-        }
-        let wanted = if on_device { self.device } else { self.host } / 2;
-        wanted
-            .min(depth / 2)
-            .min(tree_levels(depth, 4).saturating_sub(tallest_cap))
-    }
-}
-
-/// The cap height of one tree over `2^depth` leaves of `arity` children per
-/// node, opened `openings` times under `policy`: `policy.height` over the
-/// tree's levels (4-ary levels at arity 4), and at arity 4 no taller than a cap
-/// of `2^MAX_CAP_HEIGHT` nodes. At arity 2 it is `policy.height(openings,
-/// depth)`, today's. Prover and verifier both derive it from public numbers.
-pub fn tree_cap_height(policy: CapPolicy, openings: usize, depth: usize, arity: usize) -> usize {
-    let c = policy.height(openings, tree_levels(depth, arity));
-    if arity == 4 {
-        c.min(MAX_CAP_HEIGHT / 2)
-    } else {
-        c
-    }
-}
-
-/// Nodes a kept top holds: the levels above the `dropped` bottom ones, root
-/// first — `2^(depth − dropped + 1) − 1` at arity 2, the matching prefix of
-/// the arity-4 layout (`MerkleTree`'s, top-down) at arity 4.
-fn kept_top_nodes(num_leaves: usize, depth: usize, dropped: usize, arity: usize) -> usize {
-    if arity == 4 {
-        level_sizes4(num_leaves)[dropped..].iter().sum()
-    } else {
-        (1usize << (depth - dropped + 1)) - 1
-    }
 }
 
 impl std::fmt::Display for TreeDrop {
@@ -296,16 +248,14 @@ impl std::fmt::Display for TreeDrop {
 /// A round-0 opening's paths and the queried blocks' values, in query order.
 type PathsAndValues<F> = (Vec<Proof<Commitment>>, Vec<Vec<FieldElement<F>>>);
 
-/// Keep the top of a retired tree down to nodes covering `2^dropped` leaves
-/// (`4^dropped` for arity four). Rebuild the lower levels from the queried
+/// Keep the top of a retired tree down to nodes covering `2^dropped` leaves.
+/// Rebuild the lower levels from the queried
 /// cosets and check the rebuilt root against the retained node before
 /// returning a path. The resulting path matches the full tree.
 #[derive(Clone, Debug)]
 pub struct TreeTop {
-    /// `2^(depth − dropped + 1) − 1` nodes, root first (the host layout), or
-    /// the arity-4 layout's top levels.
+    /// `2^(depth − dropped + 1) − 1` nodes, root first (the host layout).
     nodes: Vec<Commitment>,
-    /// Levels dropped, in the tree's own levels (4-ary at arity 4).
     dropped: usize,
 }
 
@@ -988,27 +938,9 @@ where
         1usize << (self.log_domain_size - self.log_folding)
     }
 
-    /// `log2(num_leaves)`: the index bits, whatever the arity (siblings on a
-    /// full path at arity 2).
+    /// Siblings on a full authentication path: `log2(num_leaves)`.
     pub fn depth(&self) -> usize {
         self.log_domain_size - self.log_folding
-    }
-
-    /// Children per node of this commitment's tree.
-    pub fn arity() -> usize {
-        <Backend<F, H> as IsMerkleTreeBackend>::ARITY
-    }
-
-    /// The tree's levels: [`Self::depth`] at arity 2, `⌈depth / 2⌉` at arity
-    /// 4. Cap heights and kept tops count these.
-    pub fn levels(&self) -> usize {
-        tree_levels(self.depth(), Self::arity())
-    }
-
-    /// Siblings on a full authentication path: one per level at arity 2,
-    /// three per level at arity 4.
-    pub fn path_len(&self) -> usize {
-        (Self::arity() - 1) * self.levels()
     }
 
     pub fn log_folding(&self) -> usize {
@@ -1050,8 +982,7 @@ where
     /// but the bottom `drop` levels for where the codeword is ([`TreeDrop`]) —
     /// fewer when the tree is shallower, and never into the Merkle cap `cap`
     /// may ask this tree for, which is read from the kept levels. What the
-    /// block prover holds between committing a group and opening it. `cap` is
-    /// the policy at this tree's arity (`ChainFormat::cap_policy_at`).
+    /// block prover holds between committing a group and opening it.
     pub fn retire(
         self,
         drop: TreeDrop,
@@ -1070,17 +1001,16 @@ where
             });
         }
         let depth = self.depth();
-        let arity = Self::arity();
         // The tallest cap the policy gives a tree this deep, whatever its
         // opening count (the height is monotone in it).
-        let tallest_cap = tree_cap_height(cap, usize::MAX, depth, arity);
+        let tallest_cap = cap.height(usize::MAX, depth);
         // A streamed joint codeword was on the card, and its tree still is.
         let on_device = matches!(
             self.codeword,
             Codeword::Device(_) | Codeword::Streamed { .. }
         );
-        let dropped = drop.levels_at(on_device, depth, tallest_cap, arity);
-        let keep = kept_top_nodes(self.num_leaves(), depth, dropped, arity);
+        let dropped = drop.levels(on_device, depth, tallest_cap);
+        let keep = (1usize << (depth - dropped + 1)) - 1;
         let nodes = match &self.codeword {
             // A joint tree is the card's node buffer, not a codeword's.
             Codeword::Device(_) | Codeword::Streamed { .. } if self.joint_tree.is_some() => self
@@ -1224,7 +1154,7 @@ where
         indices: &[usize],
     ) -> Option<Result<Vec<Proof<Commitment>>, Error>> {
         let dropped = top.dropped;
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let span = 1usize << block_bits;
         let mut blocks: Vec<usize> = indices.iter().map(|index| index >> block_bits).collect();
         blocks.sort_unstable();
@@ -1238,7 +1168,7 @@ where
             self.leaves,
         )?;
         let leaves = (blocks.len() << block_bits).next_power_of_two().max(2);
-        if nodes.len() != Self::gathered_nodes(leaves) {
+        if nodes.len() != 2 * leaves - 1 {
             // The card answered, wrongly: an error, not a card that declined.
             return Some(Err(Error::DeviceFailed {
                 stage: "a joint tree's block subtrees came back the wrong length",
@@ -1281,7 +1211,7 @@ where
                 stage: "a joint tree's codewords held in different places",
             })?;
         let depth = self.depth();
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let wanted: Vec<usize> = indices
             .iter()
             .map(|&index| self.leaves.position(index, depth))
@@ -1410,7 +1340,7 @@ where
         indices: &[usize],
     ) -> Option<Result<Vec<Proof<Commitment>>, Error>> {
         let dropped = top.dropped;
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let span = 1usize << block_bits;
         let mut blocks: Vec<usize> = indices.iter().map(|index| index >> block_bits).collect();
         blocks.sort_unstable();
@@ -1418,7 +1348,7 @@ where
         let nodes =
             device.block_subtrees(self.log_folding, &blocks, dropped, H::DEVICE, self.leaves)?;
         let leaves = (blocks.len() << block_bits).next_power_of_two().max(2);
-        if nodes.len() != Self::gathered_nodes(leaves) {
+        if nodes.len() != 2 * leaves - 1 {
             // The card answered, wrongly: an error, not a card that declined.
             return Some(Err(Error::DeviceFailed {
                 stage: "a tree's block subtrees came back the wrong length",
@@ -1443,26 +1373,6 @@ where
         Some(self.gathered_paths(top, &nodes, leaves, &blocks, indices, &slots))
     }
 
-    /// A block's binary levels under its kept node: `dropped`, or twice that
-    /// at arity 4.
-    fn block_bits(&self, top: &TreeTop) -> usize {
-        if Self::arity() == 4 {
-            2 * top.dropped
-        } else {
-            top.dropped
-        }
-    }
-
-    /// Nodes of one tree over `leaves` gathered leaves in this arity's layout:
-    /// the binary heap, or the arity-4 levels top-down.
-    fn gathered_nodes(leaves: usize) -> usize {
-        if Self::arity() == 4 {
-            level_sizes4(leaves).iter().sum()
-        } else {
-            2 * leaves - 1
-        }
-    }
-
     /// The paths of tree positions `indices` from one tree over gathered
     /// blocks (`nodes`, `leaves` leaves with the padding): gathered block `k`
     /// is the kept block at position `blocks[k]`, and query `i` is leaf
@@ -1477,65 +1387,37 @@ where
         indices: &[usize],
         slots: &[(usize, usize)],
     ) -> Result<Vec<Proof<Commitment>>, Error> {
-        let arity = Self::arity();
         let dropped = top.dropped;
-        let block_bits = self.block_bits(top);
-        let span = 1usize << block_bits;
-        let sizes4 = level_sizes4(leaves);
-        let offsets4 = level_offsets4(&sizes4);
-        if nodes.len() != Self::gathered_nodes(leaves) {
+        let span = 1usize << dropped;
+        if nodes.len() != 2 * leaves - 1 {
             return Err(Error::RecomputedCodewordMismatch { block: 0 });
         }
         let frontier = self.frontier(top);
         // The blocks are `span`-aligned among the gathered leaves, so block
         // `k`'s root sits `dropped` levels up, `k`-th on its level.
-        let roots_at = if arity == 4 {
-            offsets4[dropped]
-        } else {
-            (leaves >> dropped) - 1
-        };
+        let roots_at = (leaves >> dropped) - 1;
         for (k, &block) in blocks.iter().enumerate() {
             if top.nodes.get(frontier + block) != Some(&nodes[roots_at + k]) {
                 return Err(Error::RecomputedCodewordMismatch { block });
             }
         }
-        let pad = Backend::<F, H>::padding_node();
         indices
             .iter()
             .zip(slots)
             .map(|(&index, &(k, slot))| {
-                let block = index >> block_bits;
+                let block = index >> dropped;
                 if blocks.get(k) != Some(&block) || slot != index & (span - 1) {
                     return Err(Error::QueryOutOfRange {
                         index,
                         bound: self.num_leaves(),
                     });
                 }
-                let mut merkle_path = Vec::with_capacity(self.path_len());
-                let leaf = (k << block_bits) + slot;
-                if arity == 4 {
-                    // Inside an aligned block every group is whole; the
-                    // padding arm is the layout's rule, not a case reached.
-                    let mut pos = leaf;
-                    for level in 0..dropped {
-                        let first = pos / 4 * 4;
-                        for c in (first..first + 4).filter(|&c| c != pos) {
-                            let node = if c < sizes4[level] {
-                                Some(nodes[offsets4[level] + c])
-                            } else {
-                                pad
-                            };
-                            merkle_path
-                                .push(node.ok_or(Error::RecomputedCodewordMismatch { block })?);
-                        }
-                        pos /= 4;
-                    }
-                } else {
-                    let mut pos = (leaves - 1) + leaf;
-                    for _ in 0..dropped {
-                        merkle_path.push(nodes[sibling(pos)]);
-                        pos = (pos - 1) / 2;
-                    }
+                let mut merkle_path = Vec::with_capacity(self.depth());
+                let leaf = (k << dropped) + slot;
+                let mut pos = (leaves - 1) + leaf;
+                for _ in 0..dropped {
+                    merkle_path.push(nodes[sibling(pos)]);
+                    pos = (pos - 1) / 2;
                 }
                 self.push_kept_siblings(top, block, &mut merkle_path)?;
                 Ok(Proof { merkle_path })
@@ -1556,7 +1438,7 @@ where
         indices: &[usize],
     ) -> Result<Vec<Proof<Commitment>>, Error> {
         let depth = self.depth();
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let wanted: Vec<usize> = indices
             .iter()
             .map(|&index| self.leaves.position(index, depth))
@@ -1628,9 +1510,9 @@ where
 
     /// The kept blocks `indices` fall in (sorted, once each), and every leaf
     /// position under them in tree order. A block is the `span` leaves under
-    /// one kept frontier node: `2^d` at arity 2, `4^d` at arity 4.
+    /// one kept frontier node: `2^d`.
     fn queried_blocks(&self, top: &TreeTop, indices: &[usize]) -> (Vec<usize>, Vec<usize>) {
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let mut blocks: Vec<usize> = indices.iter().map(|index| index >> block_bits).collect();
         blocks.sort_unstable();
         blocks.dedup();
@@ -1653,7 +1535,7 @@ where
         values: &[Vec<FieldElement<F>>],
     ) -> Result<Vec<Proof<Commitment>>, Error> {
         let num_leaves = self.num_leaves();
-        let block_bits = self.block_bits(top);
+        let block_bits = top.dropped;
         let span = 1usize << block_bits;
         let rehashing = std::time::Instant::now();
         TOP_PATH_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1715,17 +1597,11 @@ where
     /// Where the kept top's frontier level (the nodes over the dropped
     /// blocks) starts in its node vector.
     fn frontier(&self, top: &TreeTop) -> usize {
-        if Self::arity() == 4 {
-            level_offsets4(&level_sizes4(self.num_leaves()))[top.dropped]
-        } else {
-            (1usize << (self.depth() - top.dropped)) - 1
-        }
+        (1usize << (self.depth() - top.dropped)) - 1
     }
 
     /// The siblings of frontier node `block`'s path up the kept levels, read
-    /// from the top: one per level at arity 2; at arity 4 the three other
-    /// children of its group in child order, the padding digest where the
-    /// group is short (an odd tree's top), as `MerkleTree`'s own paths.
+    /// from the top: one per level.
     fn push_kept_siblings(
         &self,
         top: &TreeTop,
@@ -1733,29 +1609,10 @@ where
         path: &mut Vec<Commitment>,
     ) -> Result<(), Error> {
         let missing = || Error::RecomputedCodewordMismatch { block };
-        if Self::arity() != 4 {
-            let mut pos = self.frontier(top) + block;
-            while pos != 0 {
-                path.push(*top.nodes.get(sibling(pos)).ok_or_else(missing)?);
-                pos = (pos - 1) / 2;
-            }
-            return Ok(());
-        }
-        let sizes = level_sizes4(self.num_leaves());
-        let offsets = level_offsets4(&sizes);
-        let pad = Backend::<F, H>::padding_node();
-        let mut pos = block;
-        for level in top.dropped..sizes.len() - 1 {
-            let first = pos / 4 * 4;
-            for c in (first..first + 4).filter(|&c| c != pos) {
-                let node = if c < sizes[level] {
-                    top.nodes.get(offsets[level] + c).copied()
-                } else {
-                    pad
-                };
-                path.push(node.ok_or_else(missing)?);
-            }
-            pos /= 4;
+        let mut pos = self.frontier(top) + block;
+        while pos != 0 {
+            path.push(*top.nodes.get(sibling(pos)).ok_or_else(missing)?);
+            pos = (pos - 1) / 2;
         }
         Ok(())
     }
@@ -1974,9 +1831,7 @@ where
             return self.paths_at(indices);
         }
         let depth = self.depth();
-        let arity = Self::arity();
-        let levels = self.levels();
-        if cap_height > levels {
+        if cap_height > depth {
             return Err(Error::CapEmbedFailed {
                 reason: "cap taller than the tree",
             });
@@ -1986,21 +1841,13 @@ where
         };
         let (mut proofs, cap) = if owner && let Some(top) = &self.top {
             // The cap is kept whole when it sits in the kept levels.
-            if cap_height > levels - top.dropped {
+            if cap_height > depth - top.dropped {
                 return Err(Error::CapEmbedFailed {
                     reason: "cap below the kept top of a retired tree",
                 });
             }
-            let range = if arity == 4 {
-                // The real nodes of the level `cap_height` below the root.
-                let sizes = level_sizes4(self.num_leaves());
-                let level = levels - cap_height;
-                let start = level_offsets4(&sizes)[level];
-                start..start + sizes[level]
-            } else {
-                let start = (1usize << cap_height) - 1;
-                start..2 * start + 1
-            };
+            let start = (1usize << cap_height) - 1;
+            let range = start..2 * start + 1;
             let cap = top
                 .nodes
                 .get(range)
@@ -2082,21 +1929,7 @@ where
             Some(cap) => {
                 let mut refs: Vec<&mut Vec<Commitment>> =
                     proofs.iter_mut().map(|p| &mut p.merkle_path).collect();
-                embed_cap_arity(&mut refs, depth, &cap, arity).map_err(embed_failed)?;
-            }
-            None if arity == 4 => {
-                // Every path whole (three siblings a level), then cut to the
-                // levels under the cap.
-                let full = self.path_len();
-                let keep = 3 * (levels - cap_height);
-                for proof in &mut proofs {
-                    if proof.merkle_path.len() != full {
-                        return Err(Error::CapEmbedFailed {
-                            reason: "path or cap of the wrong length",
-                        });
-                    }
-                    proof.merkle_path.truncate(keep);
-                }
+                embed_cap(&mut refs, depth, &cap).map_err(embed_failed)?;
             }
             None => {
                 for proof in &mut proofs {
@@ -2471,8 +2304,8 @@ mod tests {
     }
 
     /// ★ The card's re-hash of a retired tree's queried blocks (box only, a
-    /// codeword big enough for the card): at 4, 6 and 8 dropped levels (2, 3
-    /// and 4 four-ary ones under Poseidon1), under every hash, the card's paths
+    /// codeword big enough for the card): at 4, 6 and 8 dropped levels, under
+    /// every hash, the card's paths
     /// are the host's and the kept tree's, byte for byte; a kept node flipped
     /// is refused on the card as on the host.
     #[cfg(feature = "cuda")]
@@ -2525,8 +2358,7 @@ mod tests {
                         "the codeword is on the card"
                     );
                     let top = c.top.clone().expect("a kept top");
-                    let four = CodewordCommitment::<F, H>::arity() == 4;
-                    assert_eq!(top.dropped, if four { d / 2 } else { d });
+                    assert_eq!(top.dropped, d);
                     let card = c
                         .card_top_paths(&top, &indices)
                         .expect("the card re-hashes")
@@ -2544,9 +2376,8 @@ mod tests {
                     );
                     // A kept node under a queried block flipped: refused on both.
                     let frontier = c.frontier(&top);
-                    let block_bits = if four { 2 * top.dropped } else { top.dropped };
                     let mut bad = top.clone();
-                    bad.nodes[frontier + (indices[0] >> block_bits)][0] ^= 1;
+                    bad.nodes[frontier + (indices[0] >> top.dropped)][0] ^= 1;
                     assert!(matches!(
                         c.card_top_paths(&bad, &indices),
                         Some(Err(Error::RecomputedCodewordMismatch { .. }))
