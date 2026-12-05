@@ -284,7 +284,10 @@ pub(crate) const BN254_STEPS_CUT: usize = 1 << 17;
 pub const BN254_STEPS_MAX_TABLES: usize = 256;
 
 // The executor stops a run at the call that would pass what these tables
-// hold (`executor::bn254::Bn254Budget`): its caps are these.
+// hold (`executor::bn254::Bn254Budget`): its caps are these, one machine's.
+// A cluster's ranges each pad their own last table of a kind, so a run within
+// `R - 1` tables of a cap is refused at assembly by name
+// (`cluster::range::block_calls_under`).
 const _: () = assert!(
     (BN254_CALL_MAX_TABLES * BN254_CALL_ROWS) as u64 == executor::bn254::MAX_CALLS
         && (BN254_STEPS_MAX_TABLES * BN254_STEPS_CUT) as u64 == executor::bn254::MAX_STEPS

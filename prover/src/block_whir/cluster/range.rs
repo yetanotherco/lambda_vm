@@ -1486,7 +1486,11 @@ pub(super) type BlockCalls = (Vec<[u64; 2]>, Vec<(crate::call_tables::CallTable,
 /// Apply the verifier's per-block table caps to the sum from [`block_call_tables`], before building
 /// AIRs. Each range may be below the cap while the combined block exceeds it. Independently padded
 /// range tables can exceed the single-process count, so such blocks can fall back to single-process
-/// proving.
+/// proving. A named limit: each range pads its own last table of a kind, so a run within `R − 1`
+/// tables of a kind's cap (`R` ranges) is refused here, by name ("BN254 count is 65 — a block takes
+/// at most 64"), while one machine proves it (and `fallback local` does). The executor's bn254 caps
+/// are the one-machine ones. No EVM block comes near: 200 M gas of ecMul is about 33,000 calls (one
+/// call table) and 129 step tables.
 pub(super) fn block_calls_under(
     memory: crate::tables::fused_memory::MemoryFormat,
     metas: &[Metadata],
@@ -2900,6 +2904,64 @@ mod tests {
             ..meta(0)
         };
         assert!(block_calls_under(MemoryFormat::Split, &[none]).is_ok());
+    }
+
+    /// The bn254 kinds are capped over the sum of the ranges too: two ranges
+    /// that each pad their last call table state 65 call tables for a run
+    /// one machine states in 64, and two that pad their last step table 257;
+    /// both are refused by name (the cluster's named limit within `R − 1`
+    /// tables of a cap).
+    #[test]
+    fn the_blocks_bn254_tables_are_capped_over_the_sum_of_its_ranges() {
+        use crate::call_tables::{BN254_CALL_MAX_TABLES, BN254_STEPS_MAX_TABLES, CallTable};
+        use crate::tables::fused_memory::MemoryFormat;
+        let meta = |calls: usize, steps: usize| Metadata {
+            start: 0,
+            end: 0,
+            tables: (0..steps)
+                .map(|i| (format!("{}[{i}]", CallTable::Bn254Steps.name()), (1, 17)))
+                .chain((0..calls).map(|i| (format!("{}[{i}]", CallTable::Bn254.name()), (1, 16))))
+                .collect(),
+            groups: Vec::new(),
+            streamed: 0,
+            finish: 0,
+            call_counts: vec![
+                [CallTable::Bn254Steps.id(), steps as u64],
+                [CallTable::Bn254.id(), calls as u64],
+            ],
+        };
+        let (calls, steps) = (BN254_CALL_MAX_TABLES / 2, BN254_STEPS_MAX_TABLES / 2);
+        let (_, kinds) = block_calls_under(
+            MemoryFormat::Words,
+            &[meta(calls, steps), meta(calls, steps)],
+        )
+        .unwrap();
+        assert_eq!(
+            kinds,
+            vec![
+                (CallTable::Bn254Steps, BN254_STEPS_MAX_TABLES),
+                (CallTable::Bn254, BN254_CALL_MAX_TABLES)
+            ]
+        );
+        for (over, name, cap) in [
+            (
+                [meta(calls, steps), meta(calls + 1, steps)],
+                "BN254",
+                BN254_CALL_MAX_TABLES,
+            ),
+            (
+                [meta(calls, steps), meta(calls, steps + 1)],
+                "ECDAS_BN254",
+                BN254_STEPS_MAX_TABLES,
+            ),
+        ] {
+            let error = block_calls_under(MemoryFormat::Words, &over).unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidTableCounts(why)
+                    if why == &format!("{name} count is {} — a block takes at most {cap}", cap + 1)),
+                "{error:?}"
+            );
+        }
     }
 
     /// SHA256_K is one global table a block: a terminal range that built
