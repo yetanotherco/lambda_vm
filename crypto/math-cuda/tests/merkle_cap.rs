@@ -77,41 +77,6 @@ fn keccak_cap_matches_the_host_cap_large() {
     }
 }
 
-/// RPX trees: the read is hash-agnostic (a D2H of the heap slice), so it is
-/// pinned against the device builder's own full node buffer, whose layout the
-/// existing RPX tree parity tests pin against the host.
-#[test]
-fn rpx_cap_is_the_heap_slice() {
-    for log_n in [1u32, 2, 5, 10, 16] {
-        let leaves_len = 1usize << log_n;
-        // RPX digests are four canonical Goldilocks limbs; reduce the random
-        // bytes below the modulus so the device hashes valid field elements.
-        let leaves: Vec<[u8; 32]> = random_leaves(leaves_len, 77 + log_n as u64)
-            .into_iter()
-            .map(|mut l| {
-                for limb in l.chunks_exact_mut(8) {
-                    limb[7] &= 0x7f;
-                }
-                l
-            })
-            .collect();
-        let gpu_nodes = math_cuda::rpx::build_merkle_tree_on_device(&flat(&leaves)).unwrap();
-        let be = math_cuda::device::backend().unwrap();
-        let stream = be.next_stream();
-        let nodes_dev = stream.clone_htod(&gpu_nodes).unwrap();
-        stream.synchronize().unwrap();
-        let depth = log_n as usize;
-        for c in 0..=depth.min(6) {
-            let got = math_cuda::merkle::read_cap_dev(&nodes_dev, leaves_len, c, &stream).unwrap();
-            assert_eq!(
-                got,
-                gpu_nodes[((1 << c) - 1) * 32..((2 << c) - 1) * 32],
-                "rpx: log_n={log_n} c={c}"
-            );
-        }
-    }
-}
-
 /// The resident tree a real R2 commit keeps (`GpuMerkleTree`): the cap read
 /// off it equals its full node buffer's heap slice, and `c = 0` its root.
 #[test]

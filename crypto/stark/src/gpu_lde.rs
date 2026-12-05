@@ -561,25 +561,11 @@ pub fn reset_all_gpu_call_counters() {
 /// Successful GPU proof-of-work grind dispatches on the KECCAK kernel. Counted
 /// by [`crypto::grinding`], which owns the dispatch both provers share.
 ///
-/// ⚠ Keccak only. A proof under an algebraic pin increments
-/// [`gpu_grind_calls_rpx`] instead, and reading this one alone would report
-/// ZERO for a run whose every grind reached the device.
+/// ⚠ Keccak only: the BLAKE3 and Poseidon1 arms count apart
+/// (`crypto::grinding::gpu_grind_calls_b3` / `gpu_grind_calls_p1`).
 pub fn gpu_grind_calls() -> u64 {
     #[cfg(feature = "cuda")]
     return crypto::grinding::gpu_grind_calls();
-    #[cfg(not(feature = "cuda"))]
-    return 0;
-}
-
-/// Successful GPU proof-of-work grind dispatches on the RPX kernel.
-///
-/// ★ This is the falsifier for the whole algebraic grind path. Both arms return
-/// a valid nonce whether or not the device ran, so a zero here on a block proved
-/// under the RPX pin means every grind fell to the host rayon search — ~2^20 RPX
-/// permutations per table per epoch — with nothing failing and no other signal.
-pub fn gpu_grind_calls_rpx() -> u64 {
-    #[cfg(feature = "cuda")]
-    return crypto::grinding::gpu_grind_calls_rpx();
     #[cfg(not(feature = "cuda"))]
     return 0;
 }

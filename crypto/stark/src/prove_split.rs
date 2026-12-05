@@ -147,17 +147,11 @@ pub static R4_QUERIES: Slot = Slot::new();
 /// grinds of ITS OWN call rather than the process total.
 static GRIND_GPU_SEEN: AtomicU64 = AtomicU64::new(0);
 
-/// Device grinds so far on EITHER arm — the process total a line takes its
-/// `on device` delta of.
-///
-/// ⛔ It read the keccak arm's counter alone, which an RPX configuration never
-/// moves: RPX device grinds count in `gpu_grind_calls_rpx`. So under RPX every
-/// line read `0/airs on device` while every table ground on the card — the
-/// WHIR block's root printed `0/11` beside the harness's own count of 11 RPX
-/// device grinds (job 160).
+/// Device grinds so far on the keccak arm — the process total a line takes its
+/// `on device` delta of (the univariate prover grinds with keccak-256).
 pub fn device_grinds_now() -> u64 {
     #[cfg(feature = "cuda")]
-    return crate::gpu_lde::gpu_grind_calls() + crate::gpu_lde::gpu_grind_calls_rpx();
+    return crate::gpu_lde::gpu_grind_calls();
     #[cfg(not(feature = "cuda"))]
     return 0;
 }

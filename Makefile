@@ -3,7 +3,7 @@ compile-programs compile-recursion-elfs clean-asm clean-rust clean-bench clean-s
 clean-recursion-elfs clean test test-asm \
 test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
 \
-test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-rpx-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
+test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
 test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
 bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
@@ -488,7 +488,6 @@ test: compile-programs test-syscalls test-ethrex-crypto
 	# that says the PROVER picked the configuration's sponge, which the
 	# type-level test next to it cannot observe.
 	cargo test -p lambda-vm-prover --features hash-metrics --test whir_transcript_configuration
-	$(MAKE) test-rpx-host-kat
 	$(MAKE) test-ntt-cm-host-kat
 	$(MAKE) test-whir-host-kat
 	$(MAKE) test-gkr-host-kat
@@ -573,28 +572,6 @@ test-blake3-host-kat:
 	$(CXX) $(HOST_KAT_CXXFLAGS) -DBLAKE3_ROUNDS=6 \
 	    -o target/host_kat/blake3_host_kat_6r $(HOST_KAT_DIR)/blake3_host_kat.cpp
 	./target/host_kat/blake3_host_kat_6r
-
-# Known-answer tests for the RPX256 device kernel source, run on the HOST through
-# the Track G shim (no GPU, no nvcc): the permutation, the rate-8 overwrite-duplex
-# leaf and the parent compress against vectors printed from the Rust oracle
-# (`prover/tests/rpx_host_kat_vectors.rs`), plus miden-crypto's 19 RPO vectors
-# through the shared FB round.
-#
-# ★ It also covers the two WHIR COSET kernels, which exist nowhere else and
-# which GPU CI would not see until merge_group. That is why this target is a
-# per-PR gate and not a GPU one.
-#
-# The second binary replays the kernels whose lanes cooperate (the half-warp
-# permutation and Merkle kernels, the work-queue grind) with every lane a real
-# thread (`cuda_host_simt_shim.h`), against the shipped kernels.
-test-rpx-host-kat:
-	@mkdir -p target/host_kat
-	$(CXX) $(HOST_KAT_CXXFLAGS) \
-	    -o target/host_kat/rpx_host_kat $(HOST_KAT_DIR)/rpx_host_kat.cpp
-	./target/host_kat/rpx_host_kat
-	$(CXX) $(HOST_KAT_CXXFLAGS) -pthread \
-	    -o target/host_kat/rpx_simt_host_kat $(HOST_KAT_DIR)/rpx_simt_host_kat.cpp
-	./target/host_kat/rpx_simt_host_kat
 
 # Known-answer tests for the Poseidon1 width-16 MEASUREMENT kernels
 # (`p1w16.cu`, D-HASH stage 1), run on the HOST through the same shim: the

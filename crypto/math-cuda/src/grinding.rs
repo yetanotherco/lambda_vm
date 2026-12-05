@@ -3,23 +3,24 @@
 //! it does per grind from the CPU — where they dominate the prove — to the
 //! otherwise-idle GPU.
 //!
-//! Two arms, one per outer hash: [`generate_nonce_gpu`] for keccak-256 and
-//! [`generate_nonce_rpx_gpu`] for RPX256. They differ in the kernel and in **how
-//! the 32-byte inner hash is read into four `u64`s** — LITTLE-endian lanes for
-//! keccak, BIG-endian felts for RPX. Everything else (the min-factor gate, the
-//! block sizing, the sentinel loop, the first-hit reduction) is one policy,
-//! written once in [`search`].
+//! One arm per outer hash: [`generate_nonce_gpu`] for keccak-256,
+//! [`generate_nonce_blake3_gpu`] for 7-round BLAKE3 and
+//! [`generate_nonce_p1_gpu`] for Poseidon1. They differ in the kernel and in
+//! **how the 32-byte inner hash is read into four `u64`s** — LITTLE-endian
+//! lanes for the byte hashes, BIG-endian felts for Poseidon1. Everything else
+//! (the min-factor gate, the block sizing, the sentinel loop, the first-hit
+//! reduction) is one policy, written once in [`search`].
 //!
-//! # ⚠ Why the two entry points are named rather than flagged
+//! # ⚠ Why the entry points are named rather than flagged
 //!
-//! The endianness is the whole difference and it is not cosmetic. An algebraic
-//! digest reads consecutive eight-byte groups big-endian, so those four `u64`s
-//! ARE the felts the host sponge absorbs; keccak reads its lanes little-endian.
-//! Crossing them compiles, runs, and searches for a nonce under a message the
-//! host never hashes: every returned nonce fails the host check, the prover
-//! falls back to the CPU on every grind, and nothing says so louder than one
-//! warning line. Two functions with two doc comments is the cheapest way to
-//! make that mistake hard to type.
+//! The endianness is not cosmetic. A felt digest reads consecutive eight-byte
+//! groups big-endian, so those four `u64`s ARE the felts the host sponge
+//! absorbs; keccak reads its lanes little-endian. Crossing them compiles, runs,
+//! and searches for a nonce under a message the host never hashes: every
+//! returned nonce fails the host check, the prover falls back to the CPU on
+//! every grind, and nothing says so louder than one warning line. Named
+//! functions with their own doc comments are the cheapest way to make that
+//! mistake hard to type.
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 
@@ -27,18 +28,10 @@ use crate::device::backend;
 
 /// Threads per block for the keccak arm.
 ///
-/// ⛔ NOT a knob, and neither is its RPX twin. The two block dims are tuned per
-/// kernel against register pressure, which is a property of the kernel body;
-/// the GRID is what a launch chooses, and that is [`GRID_ENV`].
+/// ⛔ NOT a knob. Block dims are tuned per kernel against register pressure,
+/// which is a property of the kernel body; the GRID is what a launch chooses,
+/// and that is [`GRID_ENV`].
 pub const BLOCK_DIM: u32 = 256;
-
-/// Threads per block for the RPX arm.
-///
-/// Half keccak's, for the reason every RPX kernel in this crate launches
-/// narrow: a thread carries a twelve-lane `u64` state plus the inverse S-box's
-/// live temporaries across a non-inlined `permute` call, so occupancy is bought
-/// with registers rather than threads.
-pub const RPX_BLOCK_DIM: u32 = 128;
 
 /// Below this grinding factor the CPU search finds a valid nonce in well under
 /// a microsecond, so a device launch + shared-stream `synchronize` (which also
@@ -105,10 +98,9 @@ pub const SCAN_FACTOR_RANGE: std::ops::RangeInclusive<u32> = 1..=64;
 ///   is pure added work — narrower is then strictly better.
 ///
 /// Which edge the default sits on is a residency question, and residency is
-/// decided by registers per thread, which is why [`BLOCK_DIM`] and
-/// [`RPX_BLOCK_DIM`] are NOT knobs: they are tuned per kernel body (lane K's
-/// territory), and moving them changes what an occupancy reading means.
-/// [`device_fill`] reads the answer off the driver instead of estimating it.
+/// decided by registers per thread, which is why [`BLOCK_DIM`] is NOT a knob:
+/// it is tuned per kernel body, and moving it changes what an occupancy
+/// reading means.
 pub const GRID_ENV: &str = "LAMBDA_VM_GRIND_GRID";
 
 /// The default, and the posture every recorded measurement was taken under.
@@ -118,7 +110,7 @@ pub const GRID_DEFAULT: u32 = 1024;
 ///
 /// The top is where the knob stops meaning anything rather than where CUDA
 /// stops accepting it (the driver allows 2^31−1 blocks in x): at 65,536 blocks
-/// the RPX stride is 8.4 M against an expected hit at 2^20, so the search would
+/// the keccak stride is 16.8 M against an expected hit at 2^20, so the search would
 /// be overshoot and nothing else. 0 is refused because a launch of no blocks
 /// scans nothing and the retry loop would spin forever.
 pub const GRID_RANGE: std::ops::RangeInclusive<u32> = 1..=65_536;
@@ -160,7 +152,7 @@ impl Knobs {
 /// ★ The knobs for this process, read once and cached.
 ///
 /// Prints ONE line on every setting including the defaults, carrying both
-/// knobs AND the stride each arm gets — the stride is the mechanism, so it is
+/// knobs AND the keccak arm's stride — the stride is the mechanism, so it is
 /// printed as a read rather than left for the reader to multiply. A log with no
 /// `★ GRIND KNOBS:` line is a run that never reached the device search.
 ///
@@ -174,10 +166,9 @@ pub fn knobs_in_effect() -> Knobs {
             grid: read_knob(GRID_ENV, GRID_DEFAULT, &GRID_RANGE),
         };
         println!(
-            "★ GRIND KNOBS: scan {} · grid {} · stride rpx {} / keccak {}",
+            "★ GRIND KNOBS: scan {} · grid {} · stride keccak {}",
             knobs.scan,
             knobs.grid,
-            knobs.stride(RPX_BLOCK_DIM),
             knobs.stride(BLOCK_DIM),
         );
         knobs
@@ -215,76 +206,10 @@ fn parse_knob(raw: &str, range: &std::ops::RangeInclusive<u32>) -> Option<u32> {
     range.contains(&value).then_some(value)
 }
 
-/// ★ What the driver says about filling this card with the RPX grind kernel.
-///
-/// Every field is READ, not estimated: the residency question the grid knob
-/// turns on is decided by registers per thread, and guessing that is how a
-/// sweep gets sized against a card nobody measured.
-#[derive(Clone, Copy, Debug)]
-pub struct DeviceFill {
-    /// Multiprocessors on the device.
-    pub sm_count: u32,
-    /// The device's own ceiling on resident threads per multiprocessor.
-    pub max_threads_per_sm: u32,
-    /// Registers the RPX grind kernel uses per thread.
-    pub rpx_regs_per_thread: i32,
-    /// Blocks of [`RPX_BLOCK_DIM`] the driver will keep resident per
-    /// multiprocessor — the occupancy the register count actually buys.
-    pub rpx_blocks_per_sm: u32,
-    /// The block dim those blocks carry.
-    pub rpx_block_dim: u32,
-}
-
-impl DeviceFill {
-    /// ⭐ Blocks that can be resident at once. A grid ABOVE this queues: the
-    /// extra blocks buy no parallelism and their stride is pure overshoot.
-    pub const fn resident_blocks(&self) -> u64 {
-        self.sm_count as u64 * self.rpx_blocks_per_sm as u64
-    }
-
-    /// Threads that can be resident at once, by the same reading.
-    pub const fn resident_threads(&self) -> u64 {
-        self.resident_blocks() * self.rpx_block_dim as u64
-    }
-
-    /// What fraction of the resident ceiling a grid of `grid` blocks asks for.
-    /// Above 1.0 the surplus queues.
-    pub fn fill(&self, grid: u32) -> f64 {
-        grid as f64 / self.resident_blocks() as f64
-    }
-}
-
-/// Reads [`DeviceFill`] off the driver, or `None` where there is no device.
-pub fn device_fill() -> Option<DeviceFill> {
-    use cudarc::driver::sys::CUdevice_attribute;
-    let be = backend().ok()?;
-    let sm_count = be
-        .ctx
-        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
-        .ok()?;
-    let max_threads_per_sm = be
-        .ctx
-        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR)
-        .ok()?;
-    let rpx_regs_per_thread = be.rpx_grind_search.num_regs().ok()?;
-    let rpx_blocks_per_sm = be
-        .rpx_grind_search
-        .occupancy_max_active_blocks_per_multiprocessor(RPX_BLOCK_DIM, 0, None)
-        .ok()?;
-    Some(DeviceFill {
-        sm_count: sm_count.max(0) as u32,
-        max_threads_per_sm: max_threads_per_sm.max(0) as u32,
-        rpx_regs_per_thread,
-        rpx_blocks_per_sm,
-        rpx_block_dim: RPX_BLOCK_DIM,
-    })
-}
-
 /// Which outer hash the search runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
     Keccak256,
-    Rpx256,
     Poseidon1,
     Blake3Std,
 }
@@ -365,225 +290,6 @@ pub fn generate_nonce_gpu_at(
     search(Arm::Keccak256, inner_lanes, grinding_factor, knobs)
 }
 
-/// Smallest nonce whose RPX grind head is `< limit`, or `None` when the CUDA
-/// path is unavailable/errors (the caller then runs the CPU search).
-///
-/// ⚠ `inner_felts` are the four **big-endian**-read `u64`s of the 32-byte inner
-/// hash — build them with `crypto::grinding::inner_hash_felts`, never with
-/// `inner_hash_lanes`. See the module header for what crossing them does.
-///
-/// # The preimage, stated where the kernel is called
-///
-/// The host predicate hashes `inner_hash ‖ nonce.to_be_bytes()` — **40 bytes,
-/// which is five felts, which is one rate-8 block and therefore exactly one
-/// permutation**. Its capacity is `leaf_capacity(5)`: lane 0 the padding flag
-/// `5 mod 8 = 5`, lane 1 the LEAF domain. `rpx_grind_search` builds the same
-/// block — `init(5)`, absorb `f0..f3` then `canonical(nonce)` — and compares
-/// `digest[0] < limit`, which is the same number the host compares because
-/// `u64::from_be_bytes(digest[..8])` IS felt 0's canonical value.
-///
-/// The four `inner_felts` need no reduction on either side: they are an
-/// algebraic digest's own output, which `digest_to_commitment` writes as four
-/// canonical big-endian `u64`s.
-pub fn generate_nonce_rpx_gpu(inner_felts: &[u64; 4], grinding_factor: u8) -> Option<u64> {
-    // The work-queue kernel on a card-filling grid (the default,
-    // `rpx_paths::grind_queue`). Same nonce — see `rpx_grind_search_queue`.
-    if crate::rpx_paths::grind_queue() {
-        return search_queue(
-            inner_felts,
-            grinding_factor,
-            knobs_in_effect(),
-            queue_grid()?,
-            false,
-        )
-        .map(|c| c.nonce);
-    }
-    search(Arm::Rpx256, inner_felts, grinding_factor, knobs_in_effect())
-}
-
-/// The RPX grind through the work-queue kernel, at the scan factor of `knobs`
-/// and a grid of `grid` blocks — the production arm passes [`queue_grid`].
-/// Returns the same nonce as [`generate_nonce_rpx_gpu_at`]: the smallest valid
-/// nonce, a function of the inner hash and the factor alone. Exposed so a test
-/// can run both arms in one process.
-pub fn generate_nonce_rpx_gpu_queue_at(
-    inner_felts: &[u64; 4],
-    grinding_factor: u8,
-    knobs: Knobs,
-    grid: u32,
-) -> Option<u64> {
-    search_queue(inner_felts, grinding_factor, knobs, grid, false).map(|c| c.nonce)
-}
-
-/// ⛔ DIAGNOSTIC: [`generate_nonce_rpx_gpu_queue_at`] with the counted twin, so
-/// a bench reads the permutations the queue EXECUTED — what the queue saves — in
-/// the same slots as [`search_counted`].
-pub fn search_queue_counted(
-    inner_felts: &[u64; 4],
-    grinding_factor: u8,
-    knobs: Knobs,
-    grid: u32,
-) -> Option<GrindCounts> {
-    search_queue(inner_felts, grinding_factor, knobs, grid, true)
-}
-
-/// Blocks of [`RPX_BLOCK_DIM`] the queue kernel keeps resident on this card —
-/// multiprocessors × the driver's occupancy for the kernel — so one launch
-/// fills the card exactly (the stride kernel's grid of 1024 is 0.86 of it on a
-/// 5090). Printed once.
-///
-/// ⚠ The occupancy query needs the context current on the CALLING thread.
-/// cudarc binds it before `num_regs` but not before this query, and
-/// `backend()` binds only the thread that created it. Unbound, the query
-/// failed, and while the failure was cached every RPX grind of the process
-/// then fell to the host search. So this binds first, and caches only a grid
-/// it read: a failed read sends that one grind to the host and the next grind
-/// reads again. `tests/grind_queue_grid_thread.rs` pins it.
-pub fn queue_grid() -> Option<u32> {
-    use cudarc::driver::sys::CUdevice_attribute;
-    // A value read from a card: one per card.
-    static GRID: crate::device::PerBackend<u32> = crate::device::PerBackend::new();
-    // `backend()` warns on its own failure.
-    let be = backend().ok()?;
-    let grid_cell = GRID.of(be);
-    if let Some(&grid) = grid_cell.get() {
-        return Some(grid);
-    }
-    let read = || -> crate::Result<(u32, u32)> {
-        be.ctx.bind_to_thread()?;
-        let sms = be
-            .ctx
-            .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?
-            .max(1) as u32;
-        let per_sm = be
-            .rpx_grind_search_queue
-            .occupancy_max_active_blocks_per_multiprocessor(RPX_BLOCK_DIM, 0, None)?
-            .max(1);
-        Ok((sms, per_sm))
-    };
-    match read() {
-        Ok((sms, per_sm)) => Some(*grid_cell.get_or_init(|| {
-            let regs = be.rpx_grind_search_queue.num_regs().unwrap_or(0);
-            eprintln!(
-                "[gpu] RPX grind queue: grid {} = {sms} SMs x {per_sm} blocks of {RPX_BLOCK_DIM} \
-                 ({regs} regs/thread), 32 nonces per warp claim",
-                sms * per_sm
-            );
-            sms * per_sm
-        })),
-        Err(e) => {
-            // eprintln for the reason the crypto dispatch gives for its own
-            // fallback line: it is the only sign the queue grind left the device.
-            eprintln!(
-                "[gpu] RPX grind queue: the grid could not be read ({e}); this grind falls \
-                 back to the CPU search"
-            );
-            None
-        }
-    }
-}
-
-/// The queue arm of [`search`]: the same contiguous range walk from 0, the
-/// same per-launch block, and a two-word device state — the running minimum
-/// and the queue head — reset before every launch.
-fn search_queue(
-    inner: &[u64; 4],
-    grinding_factor: u8,
-    knobs: Knobs,
-    grid: u32,
-    counted: bool,
-) -> Option<GrindCounts> {
-    if !(GRIND_MIN_FACTOR..=64).contains(&grinding_factor) || grid == 0 {
-        return None;
-    }
-    let limit: u64 = 1u64 << (64 - grinding_factor);
-    let be = backend().ok()?;
-    let stream = be.next_stream();
-    let inner_dev = stream.clone_htod(inner.as_slice()).ok()?;
-    let count = knobs.block(grinding_factor);
-    let cfg = LaunchConfig {
-        grid_dim: (grid, 1, 1),
-        block_dim: (RPX_BLOCK_DIM, 1, 1),
-        shared_mem_bytes: 0,
-    };
-    // `[result, head]`: the sentinel and an empty queue. A named binding so it
-    // outlives every async H2D below.
-    let reset = [u64::MAX, 0u64];
-    let mut state_dev = stream.clone_htod(&reset).ok()?;
-    // The counted twin's three counters, zeroed once and accumulated into by
-    // every launch; the production arm has none.
-    let zeros = [0u64; 3];
-    let mut counts_dev = if counted {
-        Some(stream.clone_htod(&zeros).ok()?)
-    } else {
-        None
-    };
-
-    let mut base: u64 = 0;
-    let mut launches: u64 = 0;
-    loop {
-        stream.memcpy_htod(&reset, &mut state_dev).ok()?;
-        launches += 1;
-        // SAFETY: the kernel reads four inner felts, and only `atomicAdd`s,
-        // `atomicMin`s and reads the two state words (and, counted, the three
-        // counters) — every buffer is allocated at those sizes above.
-        unsafe {
-            match counts_dev.as_mut() {
-                Some(counts) => stream
-                    .launch_builder(&be.rpx_grind_search_queue_counted)
-                    .arg(&inner_dev)
-                    .arg(&limit)
-                    .arg(&base)
-                    .arg(&count)
-                    .arg(&mut state_dev)
-                    .arg(counts)
-                    .launch(cfg)
-                    .ok()?,
-                None => stream
-                    .launch_builder(&be.rpx_grind_search_queue)
-                    .arg(&inner_dev)
-                    .arg(&limit)
-                    .arg(&base)
-                    .arg(&count)
-                    .arg(&mut state_dev)
-                    .launch(cfg)
-                    .ok()?,
-            };
-        }
-        let host = crate::readback::clone_dtoh(&stream, &state_dev).ok()?;
-        stream.synchronize().ok()?;
-        if host[0] != u64::MAX {
-            let counts = match counts_dev.as_ref() {
-                Some(counts) => {
-                    let c = crate::readback::clone_dtoh(&stream, counts).ok()?;
-                    stream.synchronize().ok()?;
-                    c
-                }
-                None => vec![0; 3],
-            };
-            return Some(GrindCounts {
-                nonce: host[0],
-                executed: counts[0],
-                max_iters: counts[1],
-                ran_to_end: counts[2],
-                launches,
-                poll_period: 1,
-            });
-        }
-        base = base.checked_add(count)?;
-    }
-}
-
-/// [`generate_nonce_rpx_gpu`] at knobs given here rather than read from the
-/// environment. See [`generate_nonce_gpu_at`] for why this exists.
-pub fn generate_nonce_rpx_gpu_at(
-    inner_felts: &[u64; 4],
-    grinding_factor: u8,
-    knobs: Knobs,
-) -> Option<u64> {
-    search(Arm::Rpx256, inner_felts, grinding_factor, knobs)
-}
-
 /// The range walk both arms share.
 ///
 /// `grinding_factor` (1..=64) fixes `limit = 1 << (64 - grinding_factor)` and
@@ -606,7 +312,6 @@ fn search(arm: Arm, inner: &[u64; 4], grinding_factor: u8, knobs: Knobs) -> Opti
     let be = backend().ok()?;
     let (kernel, block_dim) = match arm {
         Arm::Keccak256 => (&be.grind_search, BLOCK_DIM),
-        Arm::Rpx256 => (&be.rpx_grind_search, RPX_BLOCK_DIM),
         Arm::Poseidon1 => crate::p1_stark::grind_kernel().ok()?,
         Arm::Blake3Std => crate::blake3_whir::grind_kernel().ok()?,
     };
@@ -652,150 +357,6 @@ fn search(arm: Arm, inner: &[u64; 4], grinding_factor: u8, knobs: Knobs) -> Opti
     }
 }
 
-/// ⛔ DIAGNOSTIC: what one grind EXECUTED, beside what it returned.
-///
-/// Every field is counted ON THE DEVICE by the threads that did the work, so
-/// `executed - (h + stride)` is a READ rather than a model. See
-/// [`search_counted`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GrindCounts {
-    /// The nonce the search returned — must equal the shipped kernel's.
-    pub nonce: u64,
-    /// Permutations every thread of every launch actually ran.
-    pub executed: u64,
-    /// The most iterations any single thread ran, over every launch.
-    pub max_iters: u64,
-    /// Threads that left by the loop bound rather than by the early exit.
-    pub ran_to_end: u64,
-    /// Launches this search made: the hit's block, plus every miss before it.
-    pub launches: u64,
-    /// The poll period (`k`) this search launched the twin with, echoed back
-    /// from the launch so a report quotes the knob READ on the path rather than
-    /// the one the caller believes it passed. `1` is the shipped
-    /// every-iteration poll; the sweep uses powers of two.
-    pub poll_period: u64,
-}
-
-/// ⛔ THE DIAGNOSTIC TWIN OF [`search`], RPX ONLY, ON NO PROVING PATH.
-///
-/// Identical walk, identical exits, identical `atomicMin` — plus three device
-/// counters. It exists to separate two explanations of the same slow launch
-/// that no stopwatch can tell apart: MORE PERMUTATIONS (a thread that did not
-/// observe the early exit and kept hashing) against THE SAME PERMUTATIONS MORE
-/// SLOWLY (a cost outside this loop entirely).
-///
-/// ⚠ ITS OWN ADMISSIBILITY IS THE CALLER'S JOB, and it is not optional: a
-/// counted kernel with different register pressure has different occupancy and
-/// therefore measures a different kernel. The bench asserts this twin
-/// reproduces the shipped kernel's milliseconds per seed within the measured
-/// noise floor, and reports the instrument as having changed the phenomenon if
-/// it does not.
-///
-/// The counters accumulate ACROSS the launches of one search — `atomicAdd` for
-/// the two sums, `atomicMax` for the deepest thread — so a miss-and-relaunch
-/// seed reports the whole search and not only its last block. `launches` says
-/// how many blocks that was.
-///
-/// `poll_period` sets how often each thread polls `*result` for the early
-/// exit: every iteration at `1` (the shipped kernel's rate), every `k`-th at
-/// `k`, staggered across threads so the request rate falls by `k` in both
-/// average and peak. It exists to test whether the stale-poll overrun is
-/// contention on that one address — lower the rate and read whether the overrun
-/// falls (contention) or rises (a poll that is simply too coarse). It must be a
-/// power of two; it changes only how much a thread over-scans, never the nonce
-/// the search returns.
-///
-/// Returns `None` for the same reasons [`search`] does, plus a factor outside
-/// the supported range or a `poll_period` that is zero or not a power of two.
-pub fn search_counted(
-    inner: &[u64; 4],
-    grinding_factor: u8,
-    knobs: Knobs,
-    poll_period: u64,
-) -> Option<GrindCounts> {
-    if !(GRIND_MIN_FACTOR..=64).contains(&grinding_factor) {
-        return None;
-    }
-    // The kernel derives its stagger mask as `poll_period - 1` and polls when
-    // `(n + tid) & mask == 0`, which is a clean period of `poll_period` only
-    // when `poll_period` is a power of two. `poll_period == 1` (mask 0) polls
-    // every iteration — the shipped kernel's rate, the sweep's control; a zero
-    // would wrap the mask to all-ones and poll essentially never. Reject both.
-    if poll_period == 0 || !poll_period.is_power_of_two() {
-        return None;
-    }
-    let limit: u64 = 1u64 << (64 - grinding_factor);
-
-    let be = backend().ok()?;
-    let stream = be.next_stream();
-    let inner_dev = stream.clone_htod(inner.as_slice()).ok()?;
-
-    let count = knobs.block(grinding_factor);
-    let cfg = LaunchConfig {
-        grid_dim: (knobs.grid, 1, 1),
-        block_dim: (RPX_BLOCK_DIM, 1, 1),
-        shared_mem_bytes: 0,
-    };
-
-    let sentinel = [u64::MAX];
-    let mut result_dev = stream.clone_htod(&sentinel).ok()?;
-    // One slot each, zeroed once and accumulated into by every launch.
-    let zeros = [0u64; 3];
-    let mut counts_dev = stream.clone_htod(&zeros).ok()?;
-
-    let mut base: u64 = 0;
-    let mut launches: u64 = 0;
-    loop {
-        stream.memcpy_htod(&sentinel, &mut result_dev).ok()?;
-        launches += 1;
-        // SAFETY: the same contract as `search`'s launch, with three more
-        // device words the kernel only ever adds into or maxes against.
-        unsafe {
-            stream
-                .launch_builder(&be.rpx_grind_search_counted)
-                .arg(&inner_dev)
-                .arg(&limit)
-                .arg(&base)
-                .arg(&count)
-                .arg(&mut result_dev)
-                .arg(&mut counts_dev)
-                .arg(&poll_period)
-                .launch(cfg)
-                .ok()?;
-        }
-        let host = crate::readback::clone_dtoh(&stream, &result_dev).ok()?;
-        stream.synchronize().ok()?;
-        if host[0] != u64::MAX {
-            let counts = crate::readback::clone_dtoh(&stream, &counts_dev).ok()?;
-            stream.synchronize().ok()?;
-            return Some(GrindCounts {
-                nonce: host[0],
-                executed: counts[0],
-                max_iters: counts[1],
-                ran_to_end: counts[2],
-                launches,
-                poll_period,
-            });
-        }
-        base = base.checked_add(count)?;
-    }
-}
-
-/// Round-3 occupancy discriminator: the SHIPPED grind kernel's registers/thread
-/// and blocks/SM as the current build compiled it. Reads the ACHIEVED cap (from
-/// the loaded function) so a sweep over `LAMBDA_VM_RPX_MAXRREGCOUNT` builds can
-/// plot the grind's throughput against its real occupancy, not the requested
-/// cap. Diagnostic; touches no production path.
-pub fn grind_occupancy() -> Option<(u32, u32)> {
-    let be = backend().ok()?;
-    let regs = be.rpx_grind_search.num_regs().ok()?.max(0) as u32;
-    let blocks_per_sm = be
-        .rpx_grind_search
-        .occupancy_max_active_blocks_per_multiprocessor(RPX_BLOCK_DIM, 0, None)
-        .ok()?;
-    Some((regs, blocks_per_sm))
-}
-
 #[cfg(test)]
 mod tests {
     //! The knobs' parser and their launch arithmetic, card-free: nothing here
@@ -805,11 +366,11 @@ mod tests {
     //! a `OnceLock`, so a test that set a variable would fix the value for
     //! every other test in the binary and the second assertion would pass on
     //! the first one's cache. That is also why the sweep goes through
-    //! `generate_nonce_rpx_gpu_at` rather than through the environment.
+    //! `generate_nonce_gpu_at` rather than through the environment.
 
     use super::{
-        BLOCK_DIM, GRID_DEFAULT, GRID_RANGE, Knobs, MAX_BLOCK, MIN_BLOCK, RPX_BLOCK_DIM,
-        SCAN_FACTOR_DEFAULT, SCAN_FACTOR_RANGE, parse_knob,
+        BLOCK_DIM, GRID_DEFAULT, GRID_RANGE, Knobs, MAX_BLOCK, MIN_BLOCK, SCAN_FACTOR_DEFAULT,
+        SCAN_FACTOR_RANGE, parse_knob,
     };
 
     /// A knob at a named scan factor, the grid left at the record posture.
@@ -889,31 +450,25 @@ mod tests {
     /// absorbed by the formula under test.
     #[test]
     fn the_stride_is_the_grid_times_the_block_dim() {
-        assert_eq!(RPX_BLOCK_DIM, 128, "the RPX arm's block dim");
         assert_eq!(BLOCK_DIM, 256, "the keccak arm's block dim");
-        assert_eq!(
-            Knobs::DEFAULT.stride(RPX_BLOCK_DIM),
-            131_072,
-            "1024 blocks * 128 threads"
-        );
         assert_eq!(
             Knobs::DEFAULT.stride(BLOCK_DIM),
             262_144,
             "1024 blocks * 256 threads"
         );
         // Both directions of the sweep, as products.
-        for (grid, rpx) in [
-            (256u32, 32_768u64),
-            (512, 65_536),
-            (1024, 131_072),
-            (2048, 262_144),
-            (4096, 524_288),
+        for (grid, keccak) in [
+            (256u32, 65_536u64),
+            (512, 131_072),
+            (1024, 262_144),
+            (2048, 524_288),
+            (4096, 1_048_576),
         ] {
             let knobs = Knobs { scan: 8, grid };
             assert_eq!(
-                knobs.stride(RPX_BLOCK_DIM),
-                rpx,
-                "grid {grid} on the RPX arm"
+                knobs.stride(BLOCK_DIM),
+                keccak,
+                "grid {grid} on the keccak arm"
             );
         }
     }

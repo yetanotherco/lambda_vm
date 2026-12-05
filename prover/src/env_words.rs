@@ -223,7 +223,6 @@ pub const WORDS: &[(&str, &str)] = &[
     ("LAMBDA_VM_POOL_EXEC_LOGS", "switch: the executor's window logs in the page-locked pool (default on)"),
     ("LAMBDA_VM_PROBE_SKIP_REG_CHECK", "measurement: skip the walk's register check on non-ECALL cycles"),
     ("LAMBDA_VM_REST_AIRS_BESIDE", "the rest's AIRs built beside the build"),
-    ("LAMBDA_VM_RPX_MAXRREGCOUNT", "build time: the RPX kernels' register cap"),
     ("LAMBDA_VM_STREAM_CLASSES", "the card's background stream pool: `priority` (default) or `off`"),
     ("LAMBDA_VM_STREAM_KECCAK_RND", "KECCAK_RND's records streamed"),
     ("LAMBDA_VM_TEST_CLUSTER_BASE_ONLY", "test only: the cluster test proves the base alone"),

@@ -20,8 +20,7 @@ pub use crypto::grinding::{
 /// kernel its grinds ran on.
 #[cfg(feature = "cuda")]
 pub use crypto::grinding::{
-    gpu_grind_calls, gpu_grind_calls_b3, gpu_grind_calls_p1, gpu_grind_calls_rpx,
-    reset_gpu_grind_calls,
+    gpu_grind_calls, gpu_grind_calls_b3, gpu_grind_calls_p1, reset_gpu_grind_calls,
 };
 
 /// The hash the univariate prover and verifier grind with: keccak-256, the same

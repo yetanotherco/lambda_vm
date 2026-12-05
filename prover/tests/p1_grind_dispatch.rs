@@ -25,9 +25,9 @@ fn the_p1_grind_dispatch_reaches_its_own_kernel() {
     );
     let seed = [9u8; 32];
     let factor = 18u8;
-    let (p1, rpx, keccak) = (
+    let (p1, b3, keccak) = (
         crypto::grinding::gpu_grind_calls_p1(),
-        crypto::grinding::gpu_grind_calls_rpx(),
+        crypto::grinding::gpu_grind_calls_b3(),
         crypto::grinding::gpu_grind_calls(),
     );
     let nonce = crypto::grinding::generate_nonce_maybe_gpu::<P1GrindDigest>(&seed, factor)
@@ -46,7 +46,11 @@ fn the_p1_grind_dispatch_reaches_its_own_kernel() {
         p1 + 1,
         "the P1 arm must have run on the device"
     );
-    assert_eq!(crypto::grinding::gpu_grind_calls_rpx(), rpx, "no RPX grind");
+    assert_eq!(
+        crypto::grinding::gpu_grind_calls_b3(),
+        b3,
+        "no BLAKE3 grind"
+    );
     assert_eq!(
         crypto::grinding::gpu_grind_calls(),
         keccak,

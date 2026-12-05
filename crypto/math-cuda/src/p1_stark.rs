@@ -25,8 +25,7 @@ pub const ARITY: usize = 4;
 /// Felts a permutation absorbs into a leaf (the rate).
 pub const RATE_FELTS: usize = 12;
 
-/// Threads per block for the leaf and level kernels (a 16-lane state: the
-/// RPX kernels' 128).
+/// Threads per block for the leaf and level kernels (a 16-lane state).
 const BLOCK_DIM: u32 = 128;
 
 /// Threads of the one-block tail ([`TAIL_MAX_PARENTS`] parents a pass); at
@@ -360,7 +359,7 @@ pub fn build_merkle_tree_on_device(hashed_leaves: &[u8]) -> Result<Vec<u8>> {
 /// The composition tree straight from a resident slab buffer (`3·m` slabs of
 /// `lde_size`, component `k` of part `c` at `(c·3 + k)·lde_size`),
 /// `rows_per_leaf` rows a leaf. Twin of
-/// [`crate::rpx::build_comp_poly_tree_from_slabs_dev_rpl`].
+/// [`crate::blake3::build_comp_poly_tree_from_slabs_dev_rpl`].
 pub fn build_comp_poly_tree_from_slabs_dev_rpl(
     stream: &Arc<CudaStream>,
     buf: &CudaSlice<u64>,
@@ -404,7 +403,7 @@ pub fn build_comp_poly_tree_from_slabs_dev_rpl(
 }
 
 /// The composition tree from host interleaved ext3 parts, kept resident. Twin
-/// of [`crate::rpx::build_comp_poly_tree_from_evals_ext3_keep_rpl`].
+/// of [`crate::blake3::build_comp_poly_tree_from_evals_ext3_keep_rpl`].
 pub fn build_comp_poly_tree_from_evals_ext3_keep_rpl(
     parts_interleaved: &[&[u64]],
     rows_per_leaf: usize,

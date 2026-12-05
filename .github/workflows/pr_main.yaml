@@ -230,9 +230,6 @@ jobs:
       - name: BLAKE3 host-KAT (7-round and 6-round arms)
         run: make test-blake3-host-kat
 
-      - name: RPX host-KAT (permutation, leaf sponge, parent, leaf and tree kernels)
-        run: make test-rpx-host-kat
-
       - name: Column-major LDE engine host-KAT (NTT passes, coset LDE)
         run: make test-ntt-cm-host-kat
 

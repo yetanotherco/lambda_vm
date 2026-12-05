@@ -1,6 +1,6 @@
 //! D-HASH stage 1: the Poseidon1 width-16 measurement kernels against the Rust
 //! host reference (`crypto::hash::poseidon1_w16`), at both multiply variants,
-//! and the microbenchmark against the RPX kernels.
+//! and the microbenchmark.
 //!
 //! Needs a GPU (the box); the host half of the arithmetic is pinned per PR by
 //! `make test-p1w16-host-kat`.

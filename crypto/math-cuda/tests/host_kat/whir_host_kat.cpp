@@ -34,8 +34,7 @@
 //
 // WHAT IT DOES NOT COVER, and the GPU tests are still required for: whether
 // nvcc accepts the file, the shared-memory squares and block reductions,
-// grid-stride bounds under a real launch, register pressure. The field
-// primitives themselves are pinned by `rpx_host_kat.cpp`'s schoolbook layer.
+// grid-stride bounds under a real launch, register pressure.
 //
 // Build and run with `make test-whir-host-kat`.
 

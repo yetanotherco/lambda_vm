@@ -11,7 +11,7 @@ use crate::device::backend;
 
 const P1W16_CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/p1w16.cubin"));
 
-/// Threads per block, as RPX's kernels.
+/// Threads per block.
 const BLOCK_DIM: u32 = 128;
 
 /// Felts per permutation state, rate, digest.
@@ -227,7 +227,7 @@ fn median_ns(reps: u32, mut f: impl FnMut() -> Result<()>) -> Result<f64> {
 }
 
 /// Benchmark WHIR coset leaves, tree and grinding on the same base codeword
-/// under RPX and both Poseidon1 variants.
+/// under both Poseidon1 variants.
 pub fn microbench(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<String>> {
     let be = backend()?;
     let m = module()?;
@@ -255,31 +255,6 @@ pub fn microbench(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<Strin
             .launch(cfg(len))?;
     }
     stream.synchronize()?;
-
-    // RPX: the production coset leaves into a tree buffer, then the production walk.
-    let total_nodes = 2 * num_leaves as usize - 1;
-    let mut nodes = stream.alloc_zeros::<u8>(total_nodes * 32)?;
-    let leaves_off = (num_leaves as usize - 1) * 32;
-    let ns = median_ns(reps, || {
-        let mut leaves = nodes.slice_mut(leaves_off..leaves_off + num_leaves as usize * 32);
-        unsafe {
-            stream
-                .launch_builder(&be.rpx_leaves_base_coset)
-                .arg(&codeword)
-                .arg(&num_leaves)
-                .arg(&block)
-                .arg(&mut leaves)
-                .launch(crate::merkle::keccak_launch_cfg(num_leaves))?;
-        }
-        stream.synchronize()
-    })?;
-    line("leaf", "rpx", ns, num_leaves * block.div_ceil(8));
-    let ns = median_ns(reps, || {
-        crate::rpx::build_inner_tree_levels(&stream, be, &mut nodes, num_leaves as usize)?;
-        stream.synchronize()
-    })?;
-    line("node", "rpx", ns, num_leaves - 1);
-    drop(nodes);
 
     // Poseidon1 W16, both variants: the coset leaves, then 4-ary levels down to
     // fewer than four nodes.
@@ -348,20 +323,6 @@ pub fn microbench(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<Strin
             shared_mem_bytes: 0,
         };
         let mut result = stream.clone_htod(&[u64::MAX])?;
-        let ns = median_ns(reps, || {
-            unsafe {
-                stream
-                    .launch_builder(&be.rpx_grind_search)
-                    .arg(&inner_dev)
-                    .arg(&limit)
-                    .arg(&base)
-                    .arg(&grind_count)
-                    .arg(&mut result)
-                    .launch(launch)?;
-            }
-            stream.synchronize()
-        })?;
-        line("grind", &format!("rpx-g{grid}"), ns, grind_count);
         for (v, tag) in VARIANTS.iter().enumerate() {
             let k = &m.variants[v];
             let ns = median_ns(reps, || {
@@ -508,18 +469,16 @@ pub fn w8_grind(
 const ROW_PAIR_WIDTHS: [u64; 3] = [16, 48, 96];
 const ROW_WIDTHS: [u64; 2] = [24, 96];
 
-/// ★ Stage P1's microbenchmark: ZisK's instance against the production RPX
-/// kernels on one `2^log_len`-felt buffer.
+/// ★ Stage P1's microbenchmark: ZisK's instance on one `2^log_len`-felt
+/// buffer.
 ///
-/// - `leaf`: 64-felt cosets (the I-HASH geometry): RPX, the I-HASH leaf (v2,
-///   the continuity control for FAST 282) and ZisK's leaf.
-/// - `node` / `node4`, and `tree` (the whole tree's time per leaf): RPX's
-///   binary production walk against 4-ary levels.
+/// - `leaf`: 64-felt cosets (the I-HASH geometry): the I-HASH leaf (v2, the
+///   continuity control for FAST 282) and ZisK's leaf.
+/// - `node4`, and `tree` (the whole tree's time per leaf): 4-ary levels.
 /// - `rows*`: the STARK's column-major LDE rows at [`ROW_PAIR_WIDTHS`] and
-///   [`ROW_WIDTHS`]: RPX's production leaf kernels against ZisK's leaf, per
-///   permutation and per leaf.
-/// - `grind`: a full scan of `grind_count` nonces: RPX, the I-HASH W16 grind
-///   (v2) and ZisK's W8 grind at both variants, at two grids.
+///   [`ROW_WIDTHS`]: ZisK's leaf, per permutation and per leaf.
+/// - `grind`: a full scan of `grind_count` nonces: the I-HASH W16 grind (v2)
+///   and ZisK's W8 grind at both variants, at two grids.
 ///
 /// Every line is `BENCH <what> <hash> <ns> ns/perm [<ns> ns/leaf] (<perms> perms, <ms> ms)`.
 pub fn microbench_zisk(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<String>> {
@@ -551,40 +510,9 @@ pub fn microbench_zisk(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<
     }
     stream.synchronize()?;
 
-    // Cosets: RPX's production leaves into a tree buffer, then its walk.
+    // Cosets: 64-felt blocks.
     let block = 64u64;
     let num_leaves = len / block;
-    let total_nodes = 2 * num_leaves as usize - 1;
-    let mut nodes = stream.alloc_zeros::<u8>(total_nodes * 32)?;
-    let leaves_off = (num_leaves as usize - 1) * 32;
-    let ns = median_ns(reps, || {
-        let mut leaves = nodes.slice_mut(leaves_off..leaves_off + num_leaves as usize * 32);
-        unsafe {
-            stream
-                .launch_builder(&be.rpx_leaves_base_coset)
-                .arg(&buf)
-                .arg(&num_leaves)
-                .arg(&block)
-                .arg(&mut leaves)
-                .launch(crate::merkle::keccak_launch_cfg(num_leaves))?;
-        }
-        stream.synchronize()
-    })?;
-    line(
-        "leaf",
-        "rpx",
-        ns,
-        num_leaves * block.div_ceil(8),
-        Some(num_leaves),
-    );
-    let ns = median_ns(reps, || {
-        crate::rpx::build_inner_tree_levels(&stream, be, &mut nodes, num_leaves as usize)?;
-        stream.synchronize()
-    })?;
-    line("node", "rpx", ns, num_leaves - 1, None);
-    line("tree", "rpx", ns, num_leaves - 1, Some(num_leaves));
-    drop(nodes);
-
     let p1_perms = num_leaves * block.div_ceil(RATE as u64);
     let mut leaves = stream.alloc_zeros::<u64>(num_leaves as usize * DIGEST)?;
     for (tag, f) in [
@@ -645,28 +573,6 @@ pub fn microbench_zisk(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<
             let num_leaves = if pair { num_rows / 2 } else { num_rows };
             let felts = if pair { 2 * num_cols } else { num_cols };
             let what = format!("rows{}-w{num_cols}", if pair { "-pair" } else { "" });
-            let mut out = stream.alloc_zeros::<u8>(num_leaves as usize * 32)?;
-            let ns = median_ns(reps, || {
-                let mut view = out.slice_mut(..);
-                if pair {
-                    crate::rpx::launch_leaves_base_row_pair(
-                        &stream, &buf, num_rows, num_cols, num_rows, &mut view,
-                    )?;
-                } else {
-                    crate::rpx::launch_leaves_base(
-                        &stream, &buf, num_rows, num_cols, num_rows, &mut view,
-                    )?;
-                }
-                stream.synchronize()
-            })?;
-            line(
-                &what,
-                "rpx",
-                ns,
-                num_leaves * felts.div_ceil(8),
-                Some(num_leaves),
-            );
-            drop(out);
             let mut out = stream.alloc_zeros::<u64>(num_leaves as usize * DIGEST)?;
             let f = if pair {
                 &m.zisk.leaves_row_pair
@@ -713,10 +619,8 @@ pub fn microbench_zisk(log_len: u32, reps: u32, grind_count: u64) -> Result<Vec<
             shared_mem_bytes: 0,
         };
         let mut result = stream.clone_htod(&[u64::MAX])?;
-        let mut arms: Vec<(String, &CudaFunction)> = vec![
-            (format!("rpx-g{grid}"), &be.rpx_grind_search),
-            (format!("p1w16-v2-g{grid}"), &m.variants[2].grind_search),
-        ];
+        let mut arms: Vec<(String, &CudaFunction)> =
+            vec![(format!("p1w16-v2-g{grid}"), &m.variants[2].grind_search)];
         for (v, tag) in W8_VARIANTS.iter().enumerate() {
             arms.push((format!("p1w8-{tag}-g{grid}"), &m.zisk.w8_grind_search[v]));
         }

@@ -74,8 +74,6 @@ pub mod pinned;
 pub mod readback;
 pub mod registered;
 pub mod round_slot;
-pub mod rpx;
-pub mod rpx_paths;
 pub mod stream_class;
 pub mod sumcheck;
 pub mod whir;

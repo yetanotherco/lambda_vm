@@ -1074,9 +1074,8 @@ fn cmd_prove_block_base(
     eprint!("{}", stamps.report());
     #[cfg(feature = "cuda")]
     eprintln!(
-        "BLOCK BASE GRINDS ON THE CARD: keccak {} · rpx {} · p1 {} · b3 {}",
+        "BLOCK BASE GRINDS ON THE CARD: keccak {} · p1 {} · b3 {}",
         stark::grinding::gpu_grind_calls(),
-        stark::grinding::gpu_grind_calls_rpx(),
         stark::grinding::gpu_grind_calls_p1(),
         stark::grinding::gpu_grind_calls_b3()
     );

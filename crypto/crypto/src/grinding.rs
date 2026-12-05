@@ -233,29 +233,15 @@ where
 #[cfg(feature = "cuda")]
 static GPU_GRIND_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// ★ The same for RPX, counted SEPARATELY.
-///
-/// Two counters rather than one, because the question an assertion needs to
-/// answer is not "did a grind reach the device" but "did the RIGHT kernel run".
-/// A single counter is satisfied by the keccak arm firing under an RPX
-/// configuration — which is the precise failure this dispatch exists to make
-/// impossible, so it must not also be the failure the test cannot see.
-#[cfg(feature = "cuda")]
-static GPU_GRIND_CALLS_RPX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
 #[cfg(feature = "cuda")]
 pub fn gpu_grind_calls() -> u64 {
     GPU_GRIND_CALLS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Successful RPX device grinds. Zero under a keccak configuration.
-#[cfg(feature = "cuda")]
-pub fn gpu_grind_calls_rpx() -> u64 {
-    GPU_GRIND_CALLS_RPX.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// The same for ZisK's Poseidon1 (`p1/*` exploration branch), counted apart
-/// for the reason the RPX counter is.
+/// The same for ZisK's Poseidon1 (`p1/*` exploration branch), counted apart:
+/// the question an assertion needs to answer is not "did a grind reach the
+/// device" but "did the RIGHT kernel run", which one shared counter cannot
+/// say.
 #[cfg(feature = "cuda")]
 static GPU_GRIND_CALLS_P1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -265,8 +251,7 @@ pub fn gpu_grind_calls_p1() -> u64 {
     GPU_GRIND_CALLS_P1.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The same for the 7-round BLAKE3, counted apart for the reason the RPX
-/// counter is.
+/// The same for the 7-round BLAKE3, counted apart for the same reason.
 #[cfg(feature = "cuda")]
 static GPU_GRIND_CALLS_B3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -276,28 +261,25 @@ pub fn gpu_grind_calls_b3() -> u64 {
     GPU_GRIND_CALLS_B3.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// Zeroes BOTH counters — a measuring caller resets once and reads both, so an
-/// arm cannot inherit the previous arm's count.
+/// Zeroes every counter — a measuring caller resets once and reads them all, so
+/// an arm cannot inherit the previous arm's count.
 #[cfg(feature = "cuda")]
 pub fn reset_gpu_grind_calls() {
     GPU_GRIND_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
-    GPU_GRIND_CALLS_RPX.store(0, core::sync::atomic::Ordering::Relaxed);
     GPU_GRIND_CALLS_P1.store(0, core::sync::atomic::Ordering::Relaxed);
     GPU_GRIND_CALLS_B3.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which device grind kernel a digest takes, if it has one.
 ///
-/// The two arms read the SAME 32-byte inner hash in different byte orders —
-/// keccak's kernel as four LITTLE-endian lanes, RPX's as four BIG-endian felts
-/// — so this names the arm AND the encoding together. Crossing them compiles,
+/// The arms read the SAME 32-byte inner hash in different byte orders —
+/// keccak's and BLAKE3's kernels as four LITTLE-endian lanes, Poseidon1's as
+/// four BIG-endian felts — so this names the arm AND the encoding together. Crossing them compiles,
 /// runs, and searches for a nonce under a message the host never hashes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceGrindKey {
     /// `math_cuda::grinding::generate_nonce_gpu`, little-endian lanes.
     Keccak256,
-    /// `math_cuda::grinding::generate_nonce_rpx_gpu`, big-endian felts.
-    Rpx256,
     /// Device Poseidon1 grinding uses ZisK's width-eight permutation and big-endian felts.
     Poseidon1,
     /// `math_cuda::grinding::generate_nonce_blake3_gpu`, little-endian lanes
@@ -319,7 +301,8 @@ impl GrindDigest for crate::hash::platform_keccak::PlatformKeccak256 {
 }
 
 impl GrindDigest for crate::hash::rpx::Rpx256Digest {
-    const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Rpx256);
+    /// The host search only.
+    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
 }
 
 /// ★ The 7-round BLAKE3 has a nonce search on the card
@@ -348,17 +331,15 @@ impl GrindDigest for crate::hash::blake3::chain::Blake3Chain {
 /// digest's own configuration names, the host twin of the `DeviceHash` key the
 /// commit path carries.
 ///
-/// Two arms, and the endianness differs between them: keccak's kernel takes the
-/// inner hash as four LITTLE-endian lanes, RPX's as four BIG-endian felts. A
+/// The endianness differs between arms: the byte hashes' kernels take the inner
+/// hash as four LITTLE-endian lanes, Poseidon1's as four BIG-endian felts. A
 /// hash with no kernel takes the CPU search and is correct there, rather than
 /// being handed a nonce another hash's kernel found.
 ///
 /// ⚠ **This guard is load-bearing on the measurement, not only on correctness.**
-/// While it read "is `D` keccak", an RPX configuration fell to the host search:
-/// ~2^20 RPX permutations per grind, thousands of grinds per block proof. A
-/// measured WHIR block arm came in at 571 s against keccak's 39 s, and ~510 s of
-/// that was this line — the device idle, 31 host threads at 90%, with a
-/// correct, KAT-pinned `rpx_grind_search` sitting in the cubin unused.
+/// A configuration whose arm is not named here falls to the host search, about
+/// 2^20 hashes per grind and thousands of grinds per block proof, with the
+/// device idle and nothing failing.
 #[cfg(feature = "cuda")]
 pub fn generate_nonce_maybe_gpu<D>(seed: &[u8; 32], grinding_factor: u8) -> Option<u64>
 where
@@ -397,10 +378,6 @@ where
             &inner_hash_lanes::<D>(seed, grinding_factor),
             grinding_factor,
         ),
-        DeviceGrindKey::Rpx256 => math_cuda::grinding::generate_nonce_rpx_gpu(
-            &inner_hash_felts::<D>(seed, grinding_factor),
-            grinding_factor,
-        ),
         DeviceGrindKey::Poseidon1 => math_cuda::grinding::generate_nonce_p1_gpu(
             &inner_hash_felts::<D>(seed, grinding_factor),
             grinding_factor,
@@ -421,9 +398,6 @@ where
             match key {
                 DeviceGrindKey::Keccak256 => {
                     GPU_GRIND_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                }
-                DeviceGrindKey::Rpx256 => {
-                    GPU_GRIND_CALLS_RPX.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                 }
                 DeviceGrindKey::Poseidon1 => {
                     GPU_GRIND_CALLS_P1.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
@@ -536,7 +510,7 @@ where
 }
 
 /// ★ The inner hash as the four BIG-endian `u64`s an ALGEBRAIC sponge absorbs —
-/// the form the RPX device search takes as input.
+/// the form the Poseidon1 device search takes as input.
 ///
 /// ⚠ The endianness is the whole difference from [`inner_hash_lanes`], and it is
 /// not cosmetic. `felts_from_bytes` reads consecutive eight-byte groups
