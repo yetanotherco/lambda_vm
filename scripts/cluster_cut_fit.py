@@ -7,7 +7,7 @@ two-machine job's own stage marks, one stage at a time, and checks the cut it pl
 
 COUNTS: the count pass's per-window lines of one block, as the ignored test
 `block_whir::cluster::cut::tests::print_the_rule_on_named_blocks` prints them:
-    CUT WINDOW <label> <i> cycles=<n> keccak=<n> keccak256=<n> ecrec=<n> ecsm=<n> memcpy=<n> sha256=<n> arith256=<n> field=<n> other=<n>
+    CUT WINDOW <label> <i> cycles=<n> keccak=<n> keccak256=<n> ecrec=<n> ecsm=<n> memcpy=<n> sha256=<n> arith256=<n> field=<n> bn254=<n> other=<n>
 BLOCK is the block's name as the stage files' ATTEMPT lines give it.
 
 STAGES: files (or folders, read recursively) holding, for every attempt of a job, one header line and both
@@ -55,7 +55,7 @@ STAGE = re.compile(r"CLUSTER STAGE (\S+) ([0-9a-f]{32}) (\S+) t=([0-9.]+)")
 ATTEMPT = re.compile(r"^ATTEMPT ([0-9a-f]{32}) (.*)$")
 WINDOW = re.compile(r"CUT WINDOW \S+ (\d+) (.*)$")
 STACK_WORDS = ("LAMBDA_VM_EXEC_AOT", "LAMBDA_VM_CLUSTER_PREPARED_ON_OWN_CARD")
-FEATURES = ("window", "keccak", "keccak256", "ecrec", "ecsm", "memcpy", "sha256", "arith256", "field")
+FEATURES = ("window", "keccak", "keccak256", "ecrec", "ecsm", "memcpy", "sha256", "arith256", "field", "bn254")
 
 
 def fields(text):
