@@ -10,7 +10,8 @@
 //! itself, on a real `stacked_eval::prove` proof.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
+use crypto::fiat_shamir::is_transcript::IsTranscript;
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::mle::Mle;
 use multilinear::stacked_eval::{
     Claimed, StackedCommitment, StackedProof, WeightShare, weight_table,
@@ -18,29 +19,28 @@ use multilinear::stacked_eval::{
 use multilinear::stacking::StackedLayout;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::RpxWhir;
+use multilinear::whir_hash::Blake3Whir;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
-use super::algebraic_commit::{commitment_to_digest, leaf_capacity};
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
+use super::edsl::WrapHash;
 use super::executor::execute;
+use super::instr::Instr;
 use super::validator::validate;
-use super::whir_chain::{
-    ChainRoundWires, ChainShape, RoundStorage, chain_hash_schedule, push_round_words,
-};
-use super::whir_chain_tests::{Recording, chain_program, const_rows, hint_rows, perm_rows};
+use super::whir_chain::{ChainShape, RoundStorage, byte_digest_words, push_round_words};
+use super::whir_chain_tests::hint_rows;
 use super::whir_stacked::{
-    ColumnClaim, StackedPolyWires, emit_stacked_verify, emit_weight_at, stacked_verify_cost,
-    weight_at_consts, weight_at_rows,
+    ColumnClaim, StackedChainWires, emit_stacked_verify_chains, emit_weight_at,
+    stacked_verify_cost, weight_at_consts, weight_at_rows,
 };
-use super::whir_transcript::{SpongeEntry, SpongeHash, WhirTranscript};
+use super::whir_transcript::{SpongeEntry, WhirTranscript};
 use super::word::{LfmWord, ext_word, word_as_ext};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, RpxTranscriptHash>;
+type HostTranscript = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 fn fee(v: u64) -> FEE {
     FEE::new([
@@ -115,7 +115,7 @@ fn arena_words(shape: &Shape) -> usize {
 /// Hints `at`, then each group's point, then every column's weight — the order
 /// [`weight_arena`] fills.
 fn weight_program(shape: &Shape, poly: usize) -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let arena = b.declare_arena(arena_words(shape) as u32);
     let mut idx = 0u32;
     let next = |b: &mut LfmBuilder, idx: &mut u32| -> Ext {
@@ -232,7 +232,7 @@ fn the_weight_leg_computes_what_the_host_computes() {
 
                 let program = weight_program(&shape, poly);
                 let arena = weight_arena(&at, &points, &weights);
-                let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx)
+                let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
                     .expect("the weight leg executes");
                 let got = word_as_ext(&exec.public_words[0].1).expect("a published weight");
                 assert_eq!(
@@ -370,24 +370,18 @@ struct Fixture {
     /// is what `emit_weight_at` groups on.
     points: Vec<Vec<FEE>>,
     values: Vec<FEE>,
-    root_words: Vec<LfmWord>,
+    /// Each polynomial's root, two words.
+    root_words: Vec<[LfmWord; 2]>,
     proof: StackedProof<F, E>,
     domain: Domain<F>,
     shape: ChainShape,
-    /// The batching challenge the HOST verifier drew, read off the recorder
-    /// rather than recomputed.
+    /// The batching challenge the HOST verifier draws first: its transcript
+    /// fed the claimed values alone.
     gamma: FEE,
-    /// The hashes the host's own transcript performed, reconstructed from the
-    /// calls a real `stacked_eval::verify` made.
-    host_hashes: Vec<SpongeHash>,
 }
 
-/// Commits, proves and verifies one group on the host, keeping the verifier's
-/// draws and its hash events.
-///
-/// ⚠ Under `RpxTranscriptHash` and `RpxWhir`, not the default keccak pair — the
-/// machine replays that hash and no other, so a fixture on the default
-/// transcript would be a fixture of a different protocol.
+/// Commits, proves and verifies one group on the host under BLAKE3
+/// (`Blake3Whir`, the `Blake3Std` transcript), one chain a polynomial.
 fn fixture(group: &Group) -> Fixture {
     let config = group_config(group);
     let layout = StackedLayout::build(&group.heights, group.n_stack).expect("the layout packs");
@@ -432,11 +426,12 @@ fn fixture(group: &Group) -> Fixture {
         })
         .collect();
 
-    let stacked = StackedCommitment::<F, RpxWhir>::commit(layout.clone(), &borrowed, None, &config)
-        .expect("the group commits");
+    let stacked =
+        StackedCommitment::<F, Blake3Whir>::commit(layout.clone(), &borrowed, None, &config)
+            .expect("the group commits");
     let roots = stacked.roots();
     let mut proving = HostTranscript::new(&[]);
-    let proof = multilinear::stacked_eval::prove::<F, E, _, RpxWhir, _>(
+    let proof = multilinear::stacked_eval::prove::<F, E, _, Blake3Whir, _>(
         &stacked,
         &borrowed,
         None,
@@ -446,9 +441,7 @@ fn fixture(group: &Group) -> Fixture {
         &mut proving,
     )
     .expect("the group proves");
-
-    let mut recorded = Recording::new();
-    multilinear::stacked_eval::verify::<F, E, _, RpxWhir>(
+    multilinear::stacked_eval::verify::<F, E, _, Blake3Whir>(
         &proof,
         stacked.layout(),
         &roots,
@@ -456,36 +449,25 @@ fn fixture(group: &Group) -> Fixture {
         &values,
         stacked.domain(),
         &config,
-        &mut recorded,
+        &mut HostTranscript::new(&[]),
     )
     .expect("the control proof must verify");
+    let mut host = HostTranscript::new(&[]);
+    for v in &values {
+        host.append_field_element(v);
+    }
 
-    // ★ The host's draw stream has the shape the emitter's order assumes: the
-    // batching challenge FIRST, then each chain's own. Derived from the
-    // structure, not read off the recorder.
-    let shape = ChainShape::new(&config, layout.n_stack());
-    let polys = layout.num_polys();
-    assert_eq!(
-        recorded.sampled.len(),
-        1 + polys * (shape.num_vars + 2 * (shape.rounds() - 1)),
-        "{}: extension draws are gamma, then one a sumcheck round plus z0 and gamma on each \
-         round with a successor, in each of the {polys} chains",
-        group.name
-    );
-
-    let host_hashes = recorded.duplex.borrow().hashes.clone();
     Fixture {
         name: group.name,
+        shape: ChainShape::for_hash(&config, layout.n_stack(), WrapHash::Blake3),
         layout,
         group_of: group.group_of.clone(),
         points,
         values,
-        root_words: roots.iter().map(commitment_to_digest).collect(),
+        root_words: roots.iter().map(byte_digest_words).collect(),
         proof,
         domain: stacked.domain().clone(),
-        shape,
-        gamma: recorded.sampled[0],
-        host_hashes,
+        gamma: host.sample_field_element(),
     }
 }
 
@@ -511,8 +493,8 @@ impl Arena {
         let mut poly_at = Vec::with_capacity(fixture.layout.num_polys());
         for _ in 0..fixture.layout.num_polys() {
             poly_at.push(at);
-            // The root, the final value, then the chain's rounds.
-            at += 2 + RoundStorage::words(&fixture.shape);
+            // The root's two words, the final value, then the chain's rounds.
+            at += 3 + RoundStorage::words(&fixture.shape);
         }
         Self {
             group_at,
@@ -523,20 +505,13 @@ impl Arena {
     }
 }
 
-/// Rows the wrapper PROGRAM carries that are not the leg's own cost: one `Hint`
-/// per arena word, and the published batching challenge.
-///
-/// The root `Unpack`s and the weight closure are NOT subtracted here — unlike
-/// the chain's plumbing, they belong to this leg and its form charges them.
-fn plumbing(arena: &Arena) -> usize {
-    arena.total as usize + 1
-}
-
+/// The wrapper over one chain a polynomial
+/// ([`emit_stacked_verify_chains`]), its batching challenge published.
 fn stacked_program(fixture: &Fixture) -> LfmProgram {
     let at = Arena::new(fixture);
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(WrapHash::Blake3);
     let arena = b.declare_arena(at.total);
-    let mut transcript = WhirTranscript::new();
+    let mut transcript = WhirTranscript::for_builder(&mut b);
 
     let points: Vec<Vec<Ext>> = fixture
         .points
@@ -552,26 +527,26 @@ fn stacked_program(fixture: &Fixture) -> LfmProgram {
         .map(|i| b.hint_word(arena, at.values_at + i).as_ext())
         .collect();
 
-    let mut roots: Vec<Cell> = Vec::new();
+    let mut roots: Vec<Vec<Cell>> = Vec::new();
     let mut finals: Vec<Ext> = Vec::new();
     let mut storage: Vec<RoundStorage> = Vec::new();
     for poly in 0..fixture.layout.num_polys() {
         let base = at.poly_at[poly];
-        roots.push(b.hint_word(arena, base));
-        finals.push(b.hint_word(arena, base + 1).as_ext());
-        storage.push(RoundStorage::hint(&mut b, arena, base + 2, &fixture.shape));
+        roots.push(vec![b.hint_word(arena, base), b.hint_word(arena, base + 1)]);
+        finals.push(b.hint_word(arena, base + 2).as_ext());
+        storage.push(RoundStorage::hint(&mut b, arena, base + 3, &fixture.shape));
     }
 
     let openings: Vec<_> = storage.iter().map(RoundStorage::openings).collect();
-    let wires: Vec<Vec<ChainRoundWires<'_>>> = storage
+    let wires: Vec<Vec<_>> = storage
         .iter()
         .zip(&openings)
         .map(|(chain, (current, next))| chain.wires(current, next))
         .collect();
-    let polys: Vec<StackedPolyWires<'_>> = (0..fixture.layout.num_polys())
-        .map(|poly| StackedPolyWires {
+    let chains: Vec<StackedChainWires<'_>> = (0..fixture.layout.num_polys())
+        .map(|poly| StackedChainWires {
             rounds: &wires[poly],
-            root: roots[poly],
+            roots: &roots[poly],
             final_value: finals[poly],
         })
         .collect();
@@ -581,13 +556,14 @@ fn stacked_program(fixture: &Fixture) -> LfmProgram {
         .map(|&g| points[g].as_slice())
         .collect();
 
-    let gamma = emit_stacked_verify(
+    let gamma = emit_stacked_verify_chains(
         &mut b,
         &mut transcript,
         &fixture.layout,
-        &polys,
+        &chains,
         &claimed_at,
         &values,
+        None,
         &fixture.shape,
         &fixture.domain,
     );
@@ -599,29 +575,18 @@ fn stacked_program(fixture: &Fixture) -> LfmProgram {
 }
 
 /// The arena in the order [`stacked_program`] hints it.
-fn stacked_arena(fixture: &Fixture) -> Vec<LfmWord> {
+fn stacked_arena(fixture: &Fixture, proof: &StackedProof<F, E>) -> Vec<LfmWord> {
     let mut words: Vec<LfmWord> = Vec::new();
     for point in &fixture.points {
         words.extend(point.iter().map(ext_word));
     }
     words.extend(fixture.values.iter().map(ext_word));
-    for (poly, chain) in fixture.proof.polys.iter().enumerate() {
-        words.push(fixture.root_words[poly]);
+    for (poly, chain) in proof.polys.iter().enumerate() {
+        words.extend(fixture.root_words[poly]);
         words.push(ext_word(&chain.final_value));
         push_round_words(&mut words, &fixture.shape, chain);
     }
     words
-}
-
-fn const_words(program: &LfmProgram) -> Vec<LfmWord> {
-    program
-        .instrs
-        .iter()
-        .filter_map(|instr| match instr {
-            super::instr::Instr::Const { value, .. } => Some(*value),
-            _ => None,
-        })
-        .collect()
 }
 
 /// ★ GATE ONE: the wrapper executes on a proof `stacked_eval::verify` accepts,
@@ -631,87 +596,46 @@ fn const_words(program: &LfmProgram) -> Vec<LfmWord> {
 /// check, its out-of-domain checks, its openings — so executing IS the stream
 /// comparison. The published gamma turns the one thing that would otherwise
 /// show up only as an absence of execution, the position of the draw relative
-/// to the column absorbs, into a named assertion.
+/// to the column absorbs, into a named assertion. And a chain's tamper — its
+/// final value, in the LAST polynomial, so the threading reaches it — is
+/// refused by both sides.
 #[test]
 fn the_stacked_verify_executes_on_a_proof_the_host_accepts() {
     for group in groups() {
         let fixture = fixture(&group);
         let program = stacked_program(&fixture);
-        let arena = stacked_arena(&fixture);
-        let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
-            panic!(
-                "{}: the machine must execute the host's proof: {e:?}",
-                fixture.name
-            )
-        });
+        let arena = stacked_arena(&fixture, &fixture.proof);
+        let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}: the machine must execute the host's proof: {e:?}",
+                    fixture.name
+                )
+            });
         let gamma = word_as_ext(&exec.public_words[0].1).expect("a published challenge");
         assert_eq!(
             gamma, fixture.gamma,
             "{}: the batching challenge must be the one the host verifier sampled",
             fixture.name
         );
+        let mut forged = fixture.proof.clone();
+        let last = forged.polys.len() - 1;
+        forged.polys[last].final_value += FEE::one();
+        assert!(
+            execute(
+                &program,
+                &[stacked_arena(&fixture, &forged)],
+                &crate::hash_pin::LEVELS_HASH_SOCKET
+            )
+            .is_err(),
+            "{}: the last chain's final value off must have no execution",
+            fixture.name
+        );
     }
 }
 
-/// ★ GATE TWO: the THREADED schedule is the host's own.
-///
-/// `HostDuplex` reconstructs the host's hash events from the calls a real
-/// `stacked_eval::verify` makes, and is itself checked against a shadow
-/// transcript squeezed at exactly those points. This compares the wrapper's
-/// schedule against it event for event and felt count for felt count — which is
-/// what makes the threading a measurement rather than a claim: a chain entered
-/// fresh reads a different buffer at its very first hash.
-#[test]
-fn the_threaded_schedule_is_the_host_transcripts() {
-    for group in groups() {
-        let fixture = fixture(&group);
-        let cost = stacked_verify_cost(
-            &fixture.layout,
-            &fixture.group_of,
-            &fixture.shape,
-            SpongeEntry::fresh(),
-        );
-        let mine = cost.schedule().hashes();
-        let squeezes = mine
-            .iter()
-            .filter(|h| matches!(h, SpongeHash::Squeeze(_)))
-            .count();
-        println!(
-            "stacked [{}]: {} chains, {squeezes} squeezes, {} state reads, {} schedule rows, \
-             {} schedule permutations",
-            fixture.name,
-            cost.chains(),
-            mine.len() - squeezes,
-            cost.schedule().rows(),
-            cost.schedule().perms(),
-        );
-
-        assert_eq!(
-            mine.len(),
-            fixture.host_hashes.len(),
-            "{}: the host performs {} transcript hashes and the form says {}",
-            fixture.name,
-            fixture.host_hashes.len(),
-            mine.len()
-        );
-        for (i, (derived, observed)) in mine.iter().zip(&fixture.host_hashes).enumerate() {
-            assert_eq!(
-                derived,
-                observed,
-                "{}: hash {i} of {} — the form says {derived:?} and the host's own transcript \
-                 did {observed:?}",
-                fixture.name,
-                fixture.host_hashes.len()
-            );
-        }
-    }
-}
-
-/// ★ GATE THREE: the rows and the permutations against the program emitted.
-///
-/// Pinned apart for the chain leg's reason: a form that moved work between the
-/// sponge and the arithmetic at constant total would fail one of them rather
-/// than neither.
+/// ★ GATE TWO: the compressions against the program emitted, and every arena
+/// word hinted once.
 #[test]
 fn the_stacked_verify_emits_its_closed_form() {
     for group in groups() {
@@ -722,173 +646,27 @@ fn the_stacked_verify_emits_its_closed_form() {
             &fixture.layout,
             &fixture.group_of,
             &fixture.shape,
-            SpongeEntry::fresh(),
+            SpongeEntry::fresh_for(WrapHash::Blake3),
         );
-
-        let hints = hint_rows(&program);
         assert_eq!(
-            hints, at.total as usize,
-            "{}: every arena word is hinted exactly once — the subtraction below is only honest \
-             while this holds",
+            hint_rows(&program),
+            at.total as usize,
+            "{}: every arena word is hinted exactly once",
             fixture.name
         );
-        let consts = const_rows(&program);
-        let measured = program.instrs.len() - consts - plumbing(&at);
-        let perms = perm_rows(&program);
-
+        let compressions = program
+            .instrs
+            .iter()
+            .filter(|i| matches!(i, Instr::Blake3(_)))
+            .count();
         println!(
-            "stacked [{}]: {measured} rows emitted ({consts} constants, {hints} hints), \
-             {} predicted; {perms} permutations, {} predicted; {} instructions",
+            "stacked [{}]: {compressions} compressions, {} predicted; {} instructions",
             fixture.name,
-            cost.operations(),
             cost.perms(),
             program.instrs.len(),
         );
-
-        assert_eq!(
-            measured,
-            cost.operations(),
-            "{}: rows (const-free, the convention `chain_rows` is in)",
-            fixture.name
-        );
-        assert_eq!(perms, cost.perms(), "{}: permutations", fixture.name);
+        assert_eq!(compressions, cost.perms(), "{}: compressions", fixture.name);
     }
-}
-
-/// ★ GATE THREE's other half: the program interns EXACTLY the constants the
-/// chain's arithmetic does, plus the two kinds this leg names.
-///
-/// Instance 63's question, asked at the wrapper: a count that comes up short is
-/// a question and not a fudge, so this asserts the SET rather than the number.
-/// Both sides are derived independently — the left from a one-chain program at
-/// the same shape, with its own sponge's leaf capacities removed because a chain
-/// entered FRESH hashes different lengths than one entered mid-transcript; the
-/// right from `StackedCost::own_constants`.
-///
-/// ★ What it establishes for a census: the pool does NOT grow with the number of
-/// chains. Every chain of a group has the same shape and the same domain, so
-/// their constants collide in the one pool a program has — which is why a sum
-/// over a group's chains adds a chain's constants ONCE and not once each.
-#[test]
-fn the_wrapper_interns_the_chains_constants_once_and_names_its_own() {
-    for group in groups() {
-        let fixture = fixture(&group);
-        let program = stacked_program(&fixture);
-        let cost = stacked_verify_cost(
-            &fixture.layout,
-            &fixture.group_of,
-            &fixture.shape,
-            SpongeEntry::fresh(),
-        );
-
-        let standalone = chain_program(&fixture.shape);
-        let chain_leaves: Vec<LfmWord> = chain_hash_schedule(&fixture.shape, SpongeEntry::fresh())
-            .iter()
-            .map(|hash| leaf_capacity(hash.felts()))
-            .collect();
-        let arithmetic: Vec<LfmWord> = const_words(&standalone)
-            .into_iter()
-            .filter(|word| !chain_leaves.contains(word))
-            .collect();
-
-        let mut predicted = arithmetic.clone();
-        for word in cost.own_constants() {
-            if !predicted.contains(&word) {
-                predicted.push(word);
-            }
-        }
-
-        let interned = const_words(&program);
-        println!(
-            "stacked [{}]: {} constants interned, {} predicted ({} the chain's arithmetic + {} \
-             named by this leg), over {} chains",
-            fixture.name,
-            interned.len(),
-            predicted.len(),
-            arithmetic.len(),
-            cost.own_constants().len(),
-            cost.chains(),
-        );
-
-        for word in &interned {
-            assert!(
-                predicted.contains(word),
-                "{}: the program interns {word:?}, which the form does not name — ask which \
-                 constant it is before adding a number",
-                fixture.name
-            );
-        }
-        for word in &predicted {
-            assert!(
-                interned.contains(word),
-                "{}: the form names {word:?} and the program does not intern it",
-                fixture.name
-            );
-        }
-        assert_eq!(
-            interned.len(),
-            predicted.len(),
-            "{}: the pools are the same size",
-            fixture.name
-        );
-    }
-}
-
-/// ★ The PRODUCTION cross-check, from the form alone: the DECODE group's
-/// transcript counters as the box measured them.
-///
-/// Opening DECODE's out-of-band commitment is a WHIR chain per epoch inside the
-/// stacked wrapper (`n_stack` 23, five columns, one polynomial), and the box's
-/// `hash-metrics` counters read +202 squeezes and +17 state reads per epoch over
-/// the run without it — the second production point recorded in
-/// `V1-handoff-2026-09-18-V1d.md`. Those are `stacked_eval::verify`'s totals and
-/// not the chain's: a chain-only form is one squeeze short at that boundary,
-/// which is the boundary and not a discrepancy.
-///
-/// Needs no proof, no commitment and no guest ELF — the schedule is a function
-/// of the round structure, the column count and the polynomial count. ⚠ The
-/// column HEIGHTS below are not DECODE's; they are any heights that pack five
-/// columns into one polynomial of the right stack, and no term of the schedule
-/// reads them.
-#[test]
-fn the_decode_groups_threaded_schedule_reproduces_the_box() {
-    // The posture the whole VM proof runs at, read from `chain_config`
-    // (`multilinear_prove.rs:93`): blowup 2, fold 4, 128 bits, 20-bit grinds,
-    // with the query count sized by the TALLEST stack in the proof, 25.
-    let config = ChainConfig::with_security(2, 4, 25, 128, GrindBits::uniform(20));
-    let layout = StackedLayout::build(&[20; 5], 23).expect("five columns pack into one stack");
-    assert_eq!(
-        layout.num_polys(),
-        1,
-        "the DECODE group is one stacked polynomial"
-    );
-    let shape = ChainShape::new(&config, 23);
-    assert_eq!(shape.rounds(), 6, "n_stack 23 at fold 4 is six rounds");
-    assert_eq!(
-        shape.num_queries, 112,
-        "the shipped posture's query count for a seven-round tallest stack"
-    );
-
-    let cost = stacked_verify_cost(&layout, &[0; 5], &shape, SpongeEntry::fresh());
-    let hashes = cost.schedule().hashes();
-    let squeezes = hashes
-        .iter()
-        .filter(|hash| matches!(hash, SpongeHash::Squeeze(_)))
-        .count();
-    let states = hashes.len() - squeezes;
-    println!(
-        "DECODE group: {squeezes} squeezes, {states} state reads, {} schedule rows, \
-         {} permutations whole, chain rows {}",
-        cost.schedule().rows(),
-        cost.perms(),
-        cost.operations(),
-    );
-
-    assert_eq!(
-        squeezes, 202,
-        "the chain's 201 plus the wrapper's own batching draw"
-    );
-    assert_eq!(states, 17, "3R - 1 grinds, each reading the sponge once");
 }
 
 /// ★★ THE PIN: what the routing rule CHARGES a carried page, against what the

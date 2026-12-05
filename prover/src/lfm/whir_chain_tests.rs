@@ -4,22 +4,16 @@
 //! first fold, P2's nonce layout, the blowup and the posture) run over the
 //! BLAKE3 base in `whir_b3_tests::chain`. What stays here is hash-free: the
 //! two refusals no transcript reaches, the genesis routing constants against
-//! the chain's shape rows, and the production chain configs. The RPX host
-//! duplex and the felt-sponge chain program remain for the suites that still
-//! read them (`whir_onechain_tests`, `whir_stacked_tests`).
+//! the chain's shape rows, and the production chain configs. The felt-sponge
+//! chain program remains for the byte-identity pin that still reads it
+//! (`whir_b3_tests::todays_chain_programs_are_byte_identical`).
 
-use core::cell::RefCell;
-
-use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
-use math::traits::AsBytes;
 use multilinear::whir::Domain;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
 
-use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
+use crate::tables::types::{FEE, GoldilocksField};
 
 use super::builder::{Ext, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
@@ -29,191 +23,10 @@ use super::whir_chain::{
     ChainShape, RoundStorage, chain_shape_rows, emit_verify_weighted, round_words,
 };
 use super::whir_poly::emit_eq_eval;
-use super::whir_transcript::{SpongeHash, WhirTranscript};
+use super::whir_transcript::WhirTranscript;
 use super::word::{LfmWord, ext_word};
 
 type F = GoldilocksField;
-type E = GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, RpxTranscriptHash>;
-
-/// Bytes one squeeze hands out (`default_transcript.rs:19`).
-const SQUEEZE_BYTES: usize = 32;
-
-/// Bytes one candidate consumes (`:130-132`).
-const CANDIDATE_BYTES: usize = 8;
-
-/// ★ The host's duplex, reconstructed from the calls the VERIFIER makes.
-///
-/// This is the second derivation the chain's schedule half is gated against,
-/// and it reads nothing of the emitter. Every rule is the host's own:
-///
-/// - an absorb appends its bytes and invalidates the output buffer
-///   (`default_transcript.rs:205-210`);
-/// - a candidate is eight bytes, and refills with ONE `sample()` when fewer
-///   than eight remain (`:125-134`);
-/// - `sample()` hashes everything absorbed since the last one and RE-ABSORBS
-///   its 32-byte digest, so the buffer afterwards is four felts and not none
-///   (`:104-110`);
-/// - `state()` hashes that same buffer and leaves it alone (`:236-239`).
-///
-/// ★ **The reconstruction is not trusted, it is CHECKED.** `shadow` is a second
-/// `DefaultTranscript` fed exactly the same bytes and squeezed at exactly the
-/// points this reconstruction says the host squeezes; every value the real
-/// transcript hands back is compared against the one the shadow's bytes give.
-/// A squeeze in the wrong place leaves different bytes in the buffer, so the
-/// very next draw disagrees — which is what makes this a check and not a
-/// restatement of the same belief twice.
-pub(super) struct HostDuplex {
-    shadow: HostTranscript,
-    out: [u8; SQUEEZE_BYTES],
-    out_pos: usize,
-    /// Bytes absorbed since the last squeeze.
-    buffered: usize,
-    pub(super) hashes: Vec<SpongeHash>,
-}
-
-impl HostDuplex {
-    fn new() -> Self {
-        Self {
-            shadow: HostTranscript::new(&[]),
-            out: [0u8; SQUEEZE_BYTES],
-            out_pos: SQUEEZE_BYTES,
-            buffered: 0,
-            hashes: Vec::new(),
-        }
-    }
-
-    /// Felts in the buffer. A hash reads whole 8-byte groups, so a buffer that
-    /// is not a multiple of eight would mean a value straddling two felts —
-    /// the alignment the emitter refuses by construction, asserted here rather
-    /// than rounded away.
-    fn felts(&self) -> usize {
-        assert_eq!(
-            self.buffered % CANDIDATE_BYTES,
-            0,
-            "the chain absorbs whole felts: {} bytes buffered",
-            self.buffered
-        );
-        self.buffered / CANDIDATE_BYTES
-    }
-
-    fn absorb(&mut self, bytes: &[u8]) {
-        self.shadow.append_bytes(bytes);
-        self.buffered += bytes.len();
-        self.out_pos = SQUEEZE_BYTES;
-    }
-
-    /// `append_field_element` absorbs exactly the bytes the element streams
-    /// (`:193-206`), so the shadow is given those same bytes and their count is
-    /// MEASURED rather than assumed to be three felts.
-    fn absorb_element(&mut self, element: &FEE) {
-        let mut bytes = Vec::new();
-        element.stream_bytes(&mut |chunk| bytes.extend_from_slice(chunk));
-        self.absorb(&bytes);
-    }
-
-    fn state(&mut self) {
-        let felts = self.felts();
-        self.hashes.push(SpongeHash::State(felts));
-    }
-
-    fn candidate(&mut self) -> u64 {
-        if self.out_pos + CANDIDATE_BYTES > SQUEEZE_BYTES {
-            let felts = self.felts();
-            self.hashes.push(SpongeHash::Squeeze(felts));
-            self.out = self.shadow.sample();
-            self.buffered = SQUEEZE_BYTES;
-            self.out_pos = 0;
-        }
-        let mut bytes = [0u8; CANDIDATE_BYTES];
-        bytes.copy_from_slice(&self.out[self.out_pos..self.out_pos + CANDIDATE_BYTES]);
-        self.out_pos += CANDIDATE_BYTES;
-        u64::from_be_bytes(bytes)
-    }
-}
-
-/// A transcript that records what it hands out, delegating everything.
-///
-/// The chain's challenges are drawn interleaved with its sumchecks and never
-/// returned, and re-deriving them would mirror the host rather than read it.
-///
-/// It also carries [`HostDuplex`], which reconstructs the host's hash schedule
-/// from these same calls. `state()` takes `&self`, so the reconstruction lives
-/// behind a `RefCell`.
-pub(super) struct Recording {
-    inner: HostTranscript,
-    pub(super) sampled: Vec<FEE>,
-    pub(super) drawn_u64: Vec<u64>,
-    pub(super) duplex: RefCell<HostDuplex>,
-}
-
-impl Recording {
-    pub(super) fn new() -> Self {
-        Self {
-            inner: HostTranscript::new(&[]),
-            sampled: Vec::new(),
-            drawn_u64: Vec::new(),
-            duplex: RefCell::new(HostDuplex::new()),
-        }
-    }
-}
-
-/// ★ The recorder's hash, NAMED — because `multi_verify` will not take a
-/// transcript that does not name one.
-///
-/// This is not a convenience: the bound exists so that a keccak transcript
-/// cannot be passed under an RPX `H`, which is the half-configured arm that ran
-/// undetected for a day. It is TRUE here rather than asserted: `Recording`'s
-/// inner transcript is `DefaultTranscript<E, RpxTranscriptHash>` (the alias at
-/// the top of this file), so a recorder handed to an RPX verify runs the same
-/// sponge the verify does. Changing that alias must change this line with it.
-impl crypto::fiat_shamir::transcript_hash::HasTranscriptHash for Recording {
-    type Hash = RpxTranscriptHash;
-}
-
-impl IsTranscript<E> for Recording {
-    fn append_field_element(&mut self, element: &FEE) {
-        self.duplex.borrow_mut().absorb_element(element);
-        self.inner.append_field_element(element);
-    }
-    fn append_bytes(&mut self, new_bytes: &[u8]) {
-        self.duplex.borrow_mut().absorb(new_bytes);
-        self.inner.append_bytes(new_bytes);
-    }
-    fn state(&self) -> [u8; 32] {
-        self.duplex.borrow_mut().state();
-        self.inner.state()
-    }
-    fn sample_field_element(&mut self) -> FEE {
-        // Three candidates, one a coordinate and in coordinate order
-        // (`extensions_goldilocks.rs:574-581`); each coordinate IS its
-        // candidate, because `candidate_in_range` accepted it.
-        let mine: [FE; 3] = {
-            let mut duplex = self.duplex.borrow_mut();
-            core::array::from_fn(|_| FE::from(duplex.candidate()))
-        };
-        let drawn = self.inner.sample_field_element();
-        assert_eq!(
-            *drawn.value(),
-            mine,
-            "the reconstructed duplex must reproduce the host's challenge — a squeeze in the \
-             wrong place is what this catches"
-        );
-        self.sampled.push(drawn);
-        drawn
-    }
-    fn sample_u64(&mut self, upper_bound: u64) -> u64 {
-        let mine = self.duplex.borrow_mut().candidate();
-        let drawn = self.inner.sample_u64(upper_bound);
-        assert_eq!(
-            mine % upper_bound,
-            drawn,
-            "the reconstructed duplex must reproduce the host's query position"
-        );
-        self.drawn_u64.push(drawn);
-        drawn
-    }
-}
 
 fn config(num_queries: usize, grind: u8) -> ChainConfig {
     config_with(num_queries, grind, CapPolicy::Off)
@@ -402,12 +215,6 @@ pub(super) fn count_rows(program: &LfmProgram, want: fn(&super::instr::Instr) ->
 
 pub(super) fn const_rows(program: &LfmProgram) -> usize {
     count_rows(program, |i| matches!(i, super::instr::Instr::Const { .. }))
-}
-
-/// `LFM_HASH` invocations: one per sponge permutation, whether it is a leaf's
-/// duplex block or a Merkle parent's compress.
-pub(super) fn perm_rows(program: &LfmProgram) -> usize {
-    count_rows(program, |i| matches!(i, super::instr::Instr::Hash { .. }))
 }
 
 pub(super) fn hint_rows(program: &LfmProgram) -> usize {
