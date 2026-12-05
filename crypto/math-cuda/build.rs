@@ -228,8 +228,7 @@ fn main() {
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
-    // WHIR kernels and separate Poseidon1 measurement kernels. The latter are
-    // loaded by `src/p1w16.rs` and checked by `tests/host_kat/p1w16_host_kat.cpp`.
+    // The Poseidon1 base kernels (`p1s_*`), loaded by `src/p1_stark.rs`.
     println!("cargo:rerun-if-changed=kernels/p1w16_constants.cuh");
     println!("cargo:rerun-if-changed=kernels/p1w8_constants.cuh");
     compile_kernel("p1w16.cu", "p1w16.cubin", have_nvcc, &[]);

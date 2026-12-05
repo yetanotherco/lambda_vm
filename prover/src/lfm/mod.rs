@@ -61,7 +61,6 @@ pub mod levels_file;
 pub mod merge;
 pub mod merkle_cap;
 pub mod p1_commit;
-pub mod p1w16_chip;
 pub mod p1w16_emit;
 pub mod p1w16_socket;
 pub mod per_table_aggregator;
@@ -168,8 +167,6 @@ mod levels_probe;
 #[cfg(all(test, feature = "parallel"))]
 mod levels_tests;
 
-#[cfg(test)]
-mod p1w16_chip_tests;
 #[cfg(test)]
 mod p1w16_emit_tests;
 #[cfg(test)]

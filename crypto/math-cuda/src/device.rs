@@ -4329,7 +4329,6 @@ mod device_state_scan_tests {
         ("nvtx.rs", "API"),
         ("nvtx.rs", "API"),
         ("p1_stark.rs", "KERNELS"),
-        ("p1w16.rs", "MODULE"),
         ("pinned.rs", "ARENAS_MADE"),
         ("pinned.rs", "ONCE"),
         ("pinned.rs", "POOL_GIB"),

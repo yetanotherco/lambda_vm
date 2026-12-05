@@ -69,7 +69,6 @@ pub mod narrow;
 pub mod ntt;
 pub mod nvtx;
 pub mod p1_stark;
-pub mod p1w16;
 pub mod pinned;
 pub mod readback;
 pub mod registered;
@@ -118,7 +117,7 @@ pub enum DeviceHash {
     /// `Blake3Chain` leaves and parents at the compiled round count.
     Blake3,
     /// ZisK's Poseidon1 instance (width 16, rate 12, arity-4 trees) — the
-    /// `p1/*` exploration branch. Kernels in [`p1w16`]; a dispatch site not yet
+    /// `p1/*` exploration branch. Kernels in [`p1_stark`]; a dispatch site not yet
     /// wired aborts loudly on this key.
     Poseidon1,
 }

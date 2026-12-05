@@ -3,7 +3,7 @@ compile-programs compile-recursion-elfs clean-asm clean-rust clean-bench clean-s
 clean-recursion-elfs clean test test-asm \
 test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
 \
-test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
+test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
 test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
 bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
@@ -572,17 +572,6 @@ test-blake3-host-kat:
 	$(CXX) $(HOST_KAT_CXXFLAGS) -DBLAKE3_ROUNDS=6 \
 	    -o target/host_kat/blake3_host_kat_6r $(HOST_KAT_DIR)/blake3_host_kat.cpp
 	./target/host_kat/blake3_host_kat_6r
-
-# Known-answer tests for the Poseidon1 width-16 MEASUREMENT kernels
-# (`p1w16.cu`, D-HASH stage 1), run on the HOST through the same shim: the
-# permutation, the rate-12 coset leaves (base and ext3), the 4-ary node and the
-# grind, at both multiply variants, against the vectors the host reference and
-# Plonky3 agree on. Nothing on a proving path uses these kernels.
-test-p1w16-host-kat:
-	@mkdir -p target/host_kat
-	$(CXX) $(HOST_KAT_CXXFLAGS) \
-	    -o target/host_kat/p1w16_host_kat $(HOST_KAT_DIR)/p1w16_host_kat.cpp
-	./target/host_kat/p1w16_host_kat
 
 # Known-answer tests for the column-major LDE engine's passes (`ntt_cm.cu`), run
 # on the HOST through the same shim: every pass shape against the
