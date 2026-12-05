@@ -70,8 +70,7 @@ pub enum OutForm {
 }
 
 /// The form the machine wires (`HasherKind::Poseidon1W16`'s `LFM_HASH`): the
-/// outputs on the bus. BIG 664: 1.042–1.049× RPX's prove time per
-/// permutation, against 1.067–1.094× with the outputs in columns.
+/// outputs on the bus, the cheaper of the two forms measured (BIG 664).
 pub const SOCKET_FORM: OutForm = OutForm::OnBus;
 
 /// S-boxed lanes in round `r`.

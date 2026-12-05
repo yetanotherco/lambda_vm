@@ -1514,8 +1514,7 @@ fn const_root_arena(f: &Fixture, proof: &StackedProof<F, E>) -> Vec<LfmWord> {
 /// prepared branch. The honest arena executes; with the constants of trees 0
 /// and 1 exchanged it has no execution (tree 0's opening at query 0, or its cap
 /// where the tree is capped); a value of tree 1's block at query 1 is refused
-/// at tree 1's opening there. Under RPX (a run of three, a split [4, 1]) and
-/// Poseidon1 (C2, and a split).
+/// at tree 1's opening there. Under Poseidon1 (C2, and a split).
 #[test]
 fn grouped_chains_open_against_constant_roots() {
     let picked = |c: &Case| {

@@ -5,8 +5,8 @@
 //
 // CLEAN-ROOM. Written from the Poseidon paper (eprint 2019/458) and this
 // repository's host reference `crypto/crypto/src/hash/poseidon1_w16/mod.rs`,
-// with the field arithmetic of `goldilocks.cuh` and the limb multiply of our
-// own `rpx.cu`. No third-party GPU Poseidon code was read (pil2-stark's is
+// with the field arithmetic of `goldilocks.cuh` and a 32-bit-limb multiply.
+// No third-party GPU Poseidon code was read (pil2-stark's is
 // AGPL-3.0).
 //
 // THE ORACLE is the host reference, lane for lane:
@@ -18,26 +18,23 @@
 //                  block zero-padded; an empty leaf never permutes;
 //   4-ary node     the four child digests fill all 16 lanes, permute, keep 0..4;
 //   grind head     lane 0 of sponge_leaf([inner0..3, nonce]) — five felts, one
-//                  permutation — the RPX grind's construction (`rpx.cu`) with
-//                  this sponge.
+//                  permutation.
 // `tests/host_kat/p1w16_host_kat.cpp` checks all four on the host against the
 // vectors the Python reference, Plonky3's generator and Plonky3's Rust
 // permutation agree on; `tests/p1w16_device.rs` checks the device against the
 // Rust host reference.
 //
 // DIGESTS are four canonical u64s (32 bytes, native order) — a measurement
-// format, not the RPX kernels' big-endian commitment bytes.
+// format, not the big-endian commitment bytes of the production nodes below.
 //
 // COST MODEL (one permutation): 150 S-boxes × 4 multiplications = 600 field
 // multiplications; 30 MDS products of 256 small-constant 32×32→64 MACs on each
-// 32-bit half (15,360 MACs) plus 16 reductions. Against RPX's 2,736 field
-// multiplications + 2,016 MACs.
+// 32-bit half (15,360 MACs) plus 16 reductions.
 //
 // VARIANTS (template `V`; every entry below is instantiated so one job
 // measures them all):
 //   V = 0  every product through `goldilocks::mul`;
-//   V = 1  products and squares through the 32-bit-limb multiply (`rpx.cu`'s
-//          `RPX_V_LIMB_MUL | RPX_V_LIMB_SQR`, reproduced below);
+//   V = 1  products and squares through the 32-bit-limb multiply (below);
 //   V = 2  V = 1's multiply with the partial rounds in the Fourier domain of
 //          the circulant MDS (`permute_fourier`);
 //   V = 3  the Grain Cauchy MDS alternative (`permute_cauchy`: dense full
@@ -76,9 +73,7 @@ __device__ constexpr uint64_t DOMAIN_LEAF = 0x4C573150ull;
 __device__ constexpr uint64_t GRIND_FELTS = 5;
 
 // ---------------------------------------------------------------------------
-// The 32-bit-limb multiply and square — `rpx.cu`'s `reduce_limbs`, `mul_limb`,
-// `sqr_limb` (see the derivation there), reproduced so this module has no
-// dependency on the RPX kernel file.
+// The 32-bit-limb multiply and square: `reduce_limbs`, `mul_limb`, `sqr_limb`.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ uint64_t reduce_limbs(uint32_t t0, uint32_t t1, uint32_t t2,
                                                  uint32_t t3) {
@@ -180,7 +175,7 @@ __device__ __forceinline__ uint64_t sbox(uint64_t x) {
 // The circulant MDS, fully unrolled over compile-time entries: each lane is
 // Σ_j c·lo_j and Σ_j c·hi_j over the 32-bit halves (each < 371·2^32 < 2^41),
 // recombined to `hi·2^64 + lo` with `hi < 2^10` and folded by
-// `2^64 ≡ EPSILON` — `rpx.cu`'s `mds` at width 16. Inputs may be raw
+// `2^64 ≡ EPSILON` — the circulant MDS at width 16. Inputs may be raw
 // `[0, 2^64)` storage; the output is congruent, not canonical.
 __device__ __forceinline__ void mds(uint64_t s[WIDTH]) {
     uint32_t lo32[WIDTH], hi32[WIDTH];
@@ -756,7 +751,7 @@ __device__ __forceinline__ void permute_probe(const uint64_t *states, uint64_t n
 }
 
 // Base-field coset leaves: leaf `tid` hashes `codeword[tid + t·num_leaves]`,
-// `t` in `[0, block)` — `rpx_leaves_base_coset`'s geometry.
+// `t` in `[0, block)` — `keccak256_leaves_base_coset`'s geometry.
 template <int V>
 __device__ __forceinline__ void leaves_base_coset(const uint64_t *__restrict__ codeword,
                                                   uint64_t num_leaves, uint64_t block,
@@ -797,7 +792,7 @@ __device__ __forceinline__ void merkle_level4(const uint64_t *__restrict__ child
     for (int i = 0; i < p1w16::DIGEST; ++i) parents[tid * p1w16::DIGEST + i] = d[i];
 }
 
-// The grind search: `rpx_grind_search`'s loop, first-hit `atomicMin` and poll,
+// The grind search: the keccak `grind_search`'s loop, first-hit `atomicMin` and poll,
 // with this sponge. The head is lane 0, canonical after `permute`.
 template <int V>
 __device__ __forceinline__ void grind_search(const uint64_t *inner, uint64_t limit, uint64_t base,
@@ -910,8 +905,8 @@ extern "C" __global__ void p1w16_zleaves_ext3_coset_v2(const uint64_t *__restric
 
 // One leaf per bit-reversed LDE row: column `c` of row `br` at
 // `columns[c * col_stride + br]`, absorbed column by column —
-// `rpx_leaves_base_batched`'s geometry. An ext3 matrix stored as three base
-// slabs per column (`rpx_leaves_ext3_batched`) is this kernel over
+// `keccak256_leaves_base_batched`'s geometry. An ext3 matrix stored as three base
+// slabs per column (`keccak256_leaves_ext3_batched`) is this kernel over
 // `num_cols = 3 · ext3 columns`: felt `3c + k` is slab `3c + k`.
 extern "C" __global__ void p1w16_zleaves_rows_v2(const uint64_t *__restrict__ columns,
                                                  uint64_t col_stride, uint64_t num_cols,
@@ -928,7 +923,7 @@ extern "C" __global__ void p1w16_zleaves_rows_v2(const uint64_t *__restrict__ co
 }
 
 // Row-pair leaves: leaf `tid` hashes bit-reversed rows `2·tid` then `2·tid + 1`,
-// each column by column — `rpx_leaves_base_row_pair_batched`'s geometry.
+// each column by column — `keccak256_leaves_base_row_pair_batched`'s geometry.
 extern "C" __global__ void p1w16_zleaves_row_pair_v2(const uint64_t *__restrict__ columns,
                                                      uint64_t col_stride, uint64_t num_cols,
                                                      uint64_t num_rows, uint64_t log_num_rows,
@@ -1013,8 +1008,8 @@ extern "C" __global__ void p1w16_fill(uint64_t *out, uint64_t n) {
 // PRODUCTION (`p1/*` P2): ZisK's instance on the STARK's device commit paths,
 // launched by `src/p1_stark.rs` for `DeviceHash::Poseidon1`.
 //
-// NODE BYTES are the host's commitment bytes, as `rpx.cu`'s: four canonical
-// felts, each eight BIG-endian bytes (`algebraic_commit::digest_to_commitment`),
+// NODE BYTES are the host's commitment bytes: four canonical felts, each eight
+// BIG-endian bytes (`felt_bytes::digest_to_commitment`),
 // so a device node buffer is the host's byte for byte and a parent reads its
 // children back with `commitment_to_digest`'s decoding.
 //
@@ -1027,7 +1022,7 @@ extern "C" __global__ void p1w16_fill(uint64_t *out, uint64_t n) {
 // one permutation, lanes 0..4.
 //
 // LEAVES are `zisk_leaf` over the felt sequence the host leaf hashes: the read
-// patterns of `rpx.cu`'s leaf kernels (bit-reversed rows, column by column; a
+// patterns of the binary leaf kernels (bit-reversed rows, column by column; a
 // row pair is the first row then the second; an ext3 element as its three
 // components), which is what `element_felts` / `felts_from_bytes` give on the
 // host.
@@ -1035,7 +1030,7 @@ extern "C" __global__ void p1w16_fill(uint64_t *out, uint64_t n) {
 
 namespace p1s {
 
-// Byte-swap a u64 (`rpx::bswap64`).
+// Byte-swap a u64.
 __device__ __forceinline__ uint64_t bswap64(uint64_t x) {
     x = ((x & 0x00FF00FF00FF00FFull) << 8) | ((x >> 8) & 0x00FF00FF00FF00FFull);
     x = ((x & 0x0000FFFF0000FFFFull) << 16) | ((x >> 16) & 0x0000FFFF0000FFFFull);
@@ -1076,9 +1071,9 @@ __device__ __forceinline__ void parent4(uint8_t *nodes, uint64_t child_off, uint
 }  // namespace p1s
 
 // One leaf per bit-reversed row of a column-major matrix: column `c` of row
-// `br` at `cols[c * col_stride + br]` (`rpx_leaves_base_batched`'s geometry).
+// `br` at `cols[c * col_stride + br]` (`keccak256_leaves_base_batched`'s geometry).
 // An ext3 matrix stored as three base slabs per column
-// (`rpx_leaves_ext3_batched`) is this kernel over `num_cols = 3 · columns`.
+// (`keccak256_leaves_ext3_batched`) is this kernel over `num_cols = 3 · columns`.
 extern "C" __global__ void p1s_leaves_cols_row(const uint64_t *__restrict__ cols, uint64_t col_stride,
                                                uint64_t num_cols, uint64_t num_rows,
                                                uint64_t log_num_rows, uint8_t *__restrict__ out) {
@@ -1093,8 +1088,8 @@ extern "C" __global__ void p1s_leaves_cols_row(const uint64_t *__restrict__ cols
 
 // Row-pair leaves of a column-major matrix: leaf `tid` hashes bit-reversed rows
 // `2·tid` then `2·tid + 1`, each column by column
-// (`rpx_leaves_base_row_pair_batched`). Over `num_cols = 3 · parts` slabs it is
-// the composition tree's ext3 row-pair leaf (`rpx_comp_poly_leaves_ext3`).
+// (`keccak256_leaves_base_row_pair_batched`). Over `num_cols = 3 · parts` slabs it is
+// the composition tree's ext3 row-pair leaf (`keccak_comp_poly_leaves_ext3`).
 extern "C" __global__ void p1s_leaves_cols_pair(const uint64_t *__restrict__ cols, uint64_t col_stride,
                                                 uint64_t num_cols, uint64_t num_rows,
                                                 uint64_t log_num_rows, uint8_t *__restrict__ out) {
@@ -1113,7 +1108,7 @@ extern "C" __global__ void p1s_leaves_cols_pair(const uint64_t *__restrict__ col
 }
 
 // Row-major row-pair leaves over columns `[col_start, col_end)` of rows of
-// stride `m` (`rpx_leaves_base_row_major_row_pair[_range]`; the full row is
+// stride `m` (`keccak256_leaves_base_row_major_row_pair[_range]`; the full row is
 // the range `[0, m)`).
 extern "C" __global__ void p1s_leaves_rm_pair(const uint64_t *__restrict__ data, uint64_t m,
                                               uint64_t col_start, uint64_t col_end,
@@ -1131,7 +1126,7 @@ extern "C" __global__ void p1s_leaves_rm_pair(const uint64_t *__restrict__ data,
 }
 
 // Row-major one-row leaves over columns `[col_start, col_end)`
-// (`rpx_leaves_base_row_major_row_range`).
+// (`keccak256_leaves_base_row_major_row_range`).
 extern "C" __global__ void p1s_leaves_rm_row(const uint64_t *__restrict__ data, uint64_t m,
                                              uint64_t col_start, uint64_t col_end,
                                              uint64_t num_rows, uint64_t log_num_rows,
@@ -1147,7 +1142,7 @@ extern "C" __global__ void p1s_leaves_rm_row(const uint64_t *__restrict__ data, 
 
 // FRI leaves: leaf `tid` hashes the `3 · group` contiguous felts of the `group`
 // consecutive ext3 values from `tid · group` of an interleaved eval vector
-// (`rpx_fri_group_leaves_ext3`; the pair leaf is `group = 2`, six felts, as
+// (`keccak_fri_group_leaves_ext3`; the pair leaf is `group = 2`, six felts, as
 // `P1PairBackend::hash_data`).
 extern "C" __global__ void p1s_fri_group_leaves(const uint64_t *__restrict__ evals, uint64_t num_leaves,
                                                 uint64_t group, uint8_t *__restrict__ out) {
@@ -1162,7 +1157,7 @@ extern "C" __global__ void p1s_fri_group_leaves(const uint64_t *__restrict__ eva
 
 // WHIR coset leaves (`P1BatchBackend::hash_data` over a fold block): leaf
 // `tid` hashes `codeword[tid + t·num_leaves]` (base) or that element's three
-// components (ext3), `t` in `[0, block)` — `rpx_leaves_*_coset`'s geometry
+// components (ext3), `t` in `[0, block)` — `keccak256_leaves_*_coset`'s geometry
 // under the tagged leaf.
 extern "C" __global__ void p1s_leaves_base_coset(const uint64_t *__restrict__ codeword,
                                                  uint64_t num_leaves, uint64_t block,

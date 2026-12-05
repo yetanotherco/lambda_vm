@@ -52,7 +52,7 @@ pub const NUM_ROUNDS: usize = 2 * HALF_FULL_ROUNDS + PARTIAL_ROUNDS;
 pub const CAPACITY_PAD_LANE: usize = 0;
 /// Capacity lane carrying the domain tag.
 pub const CAPACITY_DOMAIN_LANE: usize = 1;
-/// The leaf domain, `"P1WL"` as a little-endian `u32` — distinct from RPX's.
+/// The leaf domain, `"P1WL"` as a little-endian `u32`.
 pub const DOMAIN_LEAF: u64 = u32::from_le_bytes(*b"P1WL") as u64;
 
 /// A four-felt digest.

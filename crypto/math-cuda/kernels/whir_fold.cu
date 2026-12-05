@@ -100,7 +100,7 @@ extern "C" __global__ void gather_cosets(const uint64_t *__restrict__ codeword,
 
 // The same gather into the strided layout the coset leaf kernels read: leaf `i`
 // of the `leaves` gathered (`indices[i]`) at slot `t` goes to
-// `out[(i + t*leaves)*limbs ..]`, so `rpx_leaves_*_coset` / `keccak256_leaves_*_coset`
+// `out[(i + t*leaves)*limbs ..]`, so the coset leaf kernels (`keccak256_leaves_*_coset`)
 // over `out` with `num_leaves = leaves` hash exactly the committed leaves. What a
 // retired tree's queried blocks are re-hashed from, on the card.
 extern "C" __global__ void gather_cosets_strided(const uint64_t *__restrict__ codeword,

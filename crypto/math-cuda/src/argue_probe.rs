@@ -1,7 +1,6 @@
 //! ⛔ ROUND-3 ARGUE DISCRIMINATOR (diagnostic; on NO production decision path).
 //!
-//! The occupancy sweep put the RPX permutation at its arithmetic floor, so round
-//! 3's only remaining stage is `argue` (the WHIR field-arithmetic argument:
+//! Round 3's remaining stage is `argue` (the WHIR field-arithmetic argument:
 //! sumcheck + gkr + columns, ~16.6s, per-table dominated by KECCAK_RND). STEP 1
 //! (the O5 device-fallback counter, read from the round-2 logs) established argue
 //! does NOT host-fall-back at the tip — it is device-side and stable. This

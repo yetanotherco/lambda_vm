@@ -17,7 +17,7 @@
 //!
 //! The leaf is the one place this instance departs from ZisK's: its first block's
 //! capacity carries the leaf's width and a leaf domain (the review's width tag,
-//! REV-P1-JUDGE §3.4), as RPX's leaf capacity does. So a leaf binds its own
+//! REV-P1-JUDGE §3.4). So a leaf binds its own
 //! width: a leaf of `n` felts and the same leaf zero-padded hash apart, and a
 //! 12-felt leaf is not a node whose fourth child is zero. It costs no
 //! permutation (the first block's capacity lanes are otherwise zero). The node
@@ -41,13 +41,12 @@ const RATE: usize = poseidon1_w16::RATE_FELTS;
 pub const SIBLING_FELTS: usize = (ARITY - 1) * DIGEST_FELTS;
 
 /// The leaf domain a leaf's first-block capacity carries: `"P1WL"`
-/// ([`poseidon1_w16::DOMAIN_LEAF`]), distinct from RPX's.
+/// ([`poseidon1_w16::DOMAIN_LEAF`]).
 pub const LEAF_DOMAIN: u64 = poseidon1_w16::DOMAIN_LEAF;
 
 /// ★ The width tag: the first block's capacity of a leaf of `num_felts` felts,
-/// `[num_felts, LEAF_DOMAIN, 0, 0]`. It mirrors RPX's `leaf_capacity` with the
-/// whole length rather than its residue, so two leaf widths never share a
-/// first block.
+/// `[num_felts, LEAF_DOMAIN, 0, 0]`. It carries the whole length rather than
+/// its residue mod the rate, so two leaf widths never share a first block.
 pub fn leaf_capacity(num_felts: usize) -> Digest {
     [
         Fp::from(num_felts as u64),

@@ -214,7 +214,7 @@ jobs:
     # The device kernels' known-answer gates. `make test-*-host-kat` compiles the
     # REAL `.cu` sources as host C++ through
     # `crypto/math-cuda/tests/host_kat/cuda_host_shim.h` and runs them against
-    # external vectors (the official BLAKE3 vectors, miden-crypto's RPO vectors)
+    # external vectors (the official BLAKE3 vectors)
     # and the committed oracle tables — g++ only, no CUDA, no cargo, seconds. It
     # is the only per-PR check on the kernel arithmetic: the GPU parity suites
     # (gpu-tests.yml) run on merge_group alone, and until this job existed the

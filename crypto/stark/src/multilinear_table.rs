@@ -1933,12 +1933,12 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     // ★★ The transcript's hash must BE the configuration's. Not "should": a
-    // caller that passes a keccak transcript under an RPX `H` does not compile.
+    // caller that passes a keccak transcript under another `H` does not compile.
     //
     // `DefaultTranscript`'s hash parameter has a default, so `DefaultTranscript::<E>`
     // is a keccak transcript that looks like it names no hash. Every call site
-    // wrote exactly that, and the RPX configuration therefore ran an RPX Merkle
-    // backend, an RPX grind and a KECCAK sponge — through four measured A/Bs,
+    // wrote exactly that, and an algebraic configuration therefore ran its own
+    // Merkle backend and grind and a KECCAK sponge — through four measured A/Bs,
     // with no instrument disagreeing, because nothing failed: the proofs were
     // valid and the arms did differ from each other.
     //
@@ -2090,12 +2090,12 @@ where
     FieldElement<F>: AsBytes + Sync + Send,
     FieldElement<E>: AsBytes + Sync + Send,
     // ★★ The transcript's hash must BE the configuration's. Not "should": a
-    // caller that passes a keccak transcript under an RPX `H` does not compile.
+    // caller that passes a keccak transcript under another `H` does not compile.
     //
     // `DefaultTranscript`'s hash parameter has a default, so `DefaultTranscript::<E>`
     // is a keccak transcript that looks like it names no hash. Every call site
-    // wrote exactly that, and the RPX configuration therefore ran an RPX Merkle
-    // backend, an RPX grind and a KECCAK sponge — through four measured A/Bs,
+    // wrote exactly that, and an algebraic configuration therefore ran its own
+    // Merkle backend and grind and a KECCAK sponge — through four measured A/Bs,
     // with no instrument disagreeing, because nothing failed: the proofs were
     // valid and the arms did differ from each other.
     //

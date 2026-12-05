@@ -356,10 +356,10 @@ mod tests {
         ));
     }
 
-    /// LFM_HASH under RPO — 2^21 rows x (436 value + 13 preprocessed) columns —
-    /// fits the card at blowup 2 with one LDE buffer and does not at blowup 4.
+    /// A 2^21-row table of 449 columns (436 value + 13 preprocessed) fits the
+    /// card at blowup 2 with one LDE buffer and does not at blowup 4.
     #[test]
-    fn lfm_hash_rpo_fits_at_blowup_2_and_not_at_4() {
+    fn a_449_column_table_fits_at_blowup_2_and_not_at_4() {
         let n = 1usize << 21;
         let b2 = commit_device_set(n, 449, 2, true);
         assert!(b2.total() > 21 * GIB && b2.total() < 22 * GIB, "{b2:?}");
@@ -372,13 +372,13 @@ mod tests {
         ));
     }
 
-    /// The whole-table set of LFM_HASH under RPO at blowup 2 — 3 aux columns,
+    /// The whole-table set of that table at blowup 2 — 3 aux columns,
     /// two parts, two eval points — is ~23 GiB: it proves alone inside the
     /// budget, and nothing else proves beside it. The old throttle model
     /// (two LDE buffers plus 256 B per LDE row) put the same table at
     /// 28.3 GiB, over the budget it is actually under.
     #[test]
-    fn lfm_hash_rpo_whole_table_set() {
+    fn a_449_column_whole_table_set() {
         let shape = TableShape {
             n: 1 << 21,
             blowup: 2,

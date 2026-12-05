@@ -3,11 +3,9 @@
 //!
 //! # Why this exists
 //!
-//! Lane E measured the executor at **83% one software RPX permutation per
-//! `Instr::Hash`** (644,250 of a wrap's 5,388,182 instructions, at 2,356 ns a
-//! permutation on Zen 5). That makes "run the permutations in parallel" the
-//! largest remaining lever on the host — and the case for it so far rests on
-//! *reading the emitters*: the per-table legs are transcript-forked, the
+//! When the executor's time is dominated by one software permutation per
+//! `Instr::Hash`, "run the permutations in parallel" is the largest lever on
+//! the host — and the case for it rests on *reading the emitters*: the per-table legs are transcript-forked, the
 //! per-query blocks are contiguous, so the hash DAG "should be" ~10⁴ wide and
 //! ~60 deep.
 //!

@@ -176,7 +176,7 @@ pub(crate) fn build_inner_tree_levels(
         // ⚠ REFUSE rather than fall through. BLAKE3 does have inner-tree
         // kernels, but they are walked by `crate::blake3` with its own tail
         // geometry; reaching them from here would build a second, differently
-        // shaped tree under the same name. RPO and Poseidon have none at all.
+        // shaped tree under the same name.
         other => unimplemented!(
             "no device Merkle kernels reachable here for {} ({other:?})",
             other.name()

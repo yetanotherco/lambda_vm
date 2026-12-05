@@ -787,7 +787,7 @@ impl ZfFormat {
             // caller until its wiring lands (D-BATCH B-4b), so a knob here could
             // only make those callers refuse.
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            // Read at arity 4 only, so a binary chain (keccak, RPX) moves
+            // Read at arity 4 only, so a binary chain (keccak, BLAKE3) moves
             // nothing.
             arity4_cap: self.base.arity4_cap,
             // The block's own constant (`BlockFormat::group`), set where the

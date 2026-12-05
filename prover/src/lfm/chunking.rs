@@ -419,8 +419,7 @@ pub const HASH_SPLIT_MIN_SAVING_LOG2: u32 = 15;
 ///
 /// # Why this chip, and why this rule
 ///
-/// `LFM_HASH` is the widest chip every recursion proof carries (329 value
-/// columns under RPX) and its height is a power of two like every other, so a
+/// `LFM_HASH` is the widest chip every recursion proof carries and its height is a power of two like every other, so a
 /// program with `R` hash rows pays for `R.next_power_of_two()` of them. On the
 /// block that is 56 % fill in the typical STARK wrap — 293,778 rows committed as
 /// 524,288, 75.8 M cells of padding. Two

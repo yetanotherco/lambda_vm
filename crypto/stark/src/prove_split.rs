@@ -134,8 +134,7 @@ pub static R4_DEEP_FRI: Slot = Slot::new();
 /// ⛔ READ THIS PER TABLE, NOT PER CALL — it is a Σ like every slot under the
 /// `tables[Σ]` prefix, and a per-call threshold read against it is meaningless.
 /// The scale that settles which arm ran: one 2^20 grind costs **~105 ms/table**
-/// on the host at BLAKE3's 100 ns, and **~5,830 s/table** at RPX's measured
-/// 5,561 ns. Single-digit milliseconds is the device.
+/// on the host at BLAKE3's 100 ns. Single-digit milliseconds is the device.
 ///
 /// ⇒ and the line no longer makes anyone infer it: `on device` below counts the
 /// device dispatches this call actually made.

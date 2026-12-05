@@ -47,8 +47,8 @@
 //!                                         capped path does not carry
 //! ```
 //!
-//! `leaf(d) = max(1, ⌈3·2^d / 8⌉)` (an ext3 group at the RPX rate of 8 felts);
-//! the digest is the production one-cell (algebraic) digest. Each row kind is
+//! `leaf(d) = max(1, ⌈3·2^d / 8⌉)` (an ext3 group at a rate of 8 felts);
+//! the digest is a one-cell digest. Each row kind is
 //! priced at one weight: `SELECT`, `LFM_HASH` (compress), `Unpack` and hint
 //! at the cap policy's (a `Pack` is an `LFM_LANES` row, as an `Unpack` is,
 //! and is priced like one), `XALU` at [`XALU_ROW_NS`], `BALU` at [`BALU_ROW_NS`].
@@ -64,7 +64,7 @@ use crate::proof::options::{FriMode, FriScheduleOverride, ProofOptions};
 pub const FRI_SCHEDULE_DMAX: u32 = 6;
 
 /// Leaf absorption rate of the cost model, in base-field elements per
-/// permutation (the RPX sponge rate).
+/// permutation (a rate-8 sponge).
 pub const FRI_LEAF_RATE_FELTS: u64 = 8;
 
 /// Extension degree of the FRI codeword values.

@@ -1,16 +1,14 @@
 //! The LFM hash interface — the machine's swap surface.
 //!
-//! The ecosystem hash decision is open (Poseidon2 is broken; candidates are
-//! Poseidon-original, RPO/XHash, Monolith and reduced-round Blake2s), so the
-//! machine freezes only the *contract*: `Compress` and `Transcript` map two
-//! digest cells to one — in different hash domains — `Permute` maps the
-//! three-cell state to itself, and the `LFM_HASH`
-//! bus tuples and opcode numbers are fixed. Whatever sits behind the trait is
-//! the only thing a hash migration replaces.
+//! The machine freezes only the *contract* of its hash socket: `Compress` and
+//! `Transcript` map two digest cells to one — in different hash domains —
+//! `Permute` maps the three-cell state to itself, and the `LFM_HASH` bus tuples
+//! and opcode numbers are fixed. Whatever sits behind the trait is the only
+//! thing another hash replaces.
 //!
 //! `TestPermutation` below is **NOT cryptographic**. It exists so the machine
-//! can be built, executed and proved end-to-end before the hash decision
-//! lands; it must never appear outside tests and pre-decision experiments.
+//! can be built, executed and proved end-to-end without a real hash; it must
+//! never appear outside tests.
 
 use crate::tables::types::FE;
 

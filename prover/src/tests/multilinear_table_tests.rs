@@ -645,7 +645,7 @@ fn prove_eq_with_prepared(
 /// Nothing verifies the opening until step 3, so the question this answers is
 /// the one that has gone wrong twice on this branch — **is the feature wired at
 /// all?** The transcript defaulting to keccak while everything else moved, and
-/// the grind dispatching keccak-only with a correct RPX kernel sitting unused,
+/// the grind dispatching keccak-only with another hash's kernel sitting unused,
 /// were both "not wired", not "wired wrongly".
 ///
 /// The absorb lands before `z`, so supplying a prepared commitment must move

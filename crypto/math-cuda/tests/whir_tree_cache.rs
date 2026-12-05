@@ -26,8 +26,7 @@
 //! `commit()` builds the tree and takes the root; `paths()` needs the same
 //! tree to read a kilobyte per query out of it. Every commitment on this path
 //! is opened, so without retention every one pays for two leaf-hash passes over
-//! its codeword — ~25 s of RPX device hashing on a real block, about half of it
-//! that second pass. H4 cached the first tree to remove the second pass. It was
+//! its codeword, the second about half of a real block's device hashing. H4 cached the first tree to remove the second pass. It was
 //! measured on the card and it LOST, ~+15 s in both hashes.
 //!
 //! # Why H4's tree could not work, and what the tests pin instead

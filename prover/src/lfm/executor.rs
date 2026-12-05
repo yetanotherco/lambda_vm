@@ -541,7 +541,7 @@ fn hash_compute(
         state[0..4].clone_from_slice(&a);
         state[4..8].clone_from_slice(&b);
         // The capacity is the MODE's, not always the compress one: a hasher that
-        // domain-separates through the capacity (RPO) makes a transcript step
+        // domain-separates through the capacity makes a transcript step
         // and a parent different functions here, and the chip's `S8` copy
         // constraint agrees because both read `LfmHasher::mode_iv`.
         state[8..12].clone_from_slice(&hasher.mode_iv(mode));

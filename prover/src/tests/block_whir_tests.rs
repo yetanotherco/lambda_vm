@@ -2363,8 +2363,7 @@ fn regenerated_with(
 /// prove the test timed before it, and at least ten minutes. A hang never
 /// returns, so any bound finds one; a bound scaled to the plain prove also
 /// holds where every prove is slower (a host without a card, a costlier base
-/// hash), where a fixed one fails a prove that completes: one-byte windows
-/// ran past 600 s on the laptop under the RPX base, phase B never waiting.
+/// hash), where a fixed one fails a prove that completes.
 fn hang_bound(plain: std::time::Duration) -> std::time::Duration {
     std::time::Duration::from_secs(600).max(plain.saturating_mul(10))
 }

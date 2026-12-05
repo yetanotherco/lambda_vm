@@ -512,9 +512,9 @@ pub(crate) fn commit_preprocessed_columns(
     // ★ Through the LFM commit helper, which commits under the BLOCK PATH's pin
     // rather than `stark`'s default aliases. This root is a PREPROCESSED
     // commitment the block path's verifier absorbs, so it has to be built with
-    // the hash that path commits under — on a branch that pins an algebraic
-    // hash, a root left on the alias would be the one BLAKE3 artifact in an RPO
-    // proof, and it would fail as a root nothing reconstructs.
+    // the hash that path commits under: a root left on the alias would be built
+    // under another hash than the proof's, and it would fail as a root nothing
+    // reconstructs.
     crate::lfm::commit::commit_lde_columns_with(&lde_columns, layout)
 }
 

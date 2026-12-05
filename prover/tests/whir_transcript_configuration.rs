@@ -11,8 +11,8 @@
 //! `the_transcript_follows_the_configuration` since the seam landed. It
 //! constructed both transcript types itself and showed they draw different
 //! challenges — true, and it never mentioned the prover. It was therefore true
-//! throughout the period in which **no WHIR call site built an RPX transcript
-//! at all**, and would have stayed true if none ever did. It is renamed to what
+//! throughout a period in which **no WHIR call site built the configuration's
+//! transcript at all**, and would have stayed true if none ever did. It is renamed to what
 //! its body asserts; this file is the claim its old name made.
 //!
 //! Here the transcript is the production one: a real `multi_prove` through the
