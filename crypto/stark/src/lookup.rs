@@ -11,7 +11,6 @@ use crate::{
     },
     context::AirContext,
     proof::options::ProofOptions,
-    table::TableView,
     trace::TraceTable,
     traits::TransitionEvaluationContext,
 };
@@ -748,71 +747,6 @@ impl BusValue {
                     }
                 }
                 vec![result]
-            }
-        }
-    }
-
-    /// Accumulates fingerprint from a `TableView` step (constraint evaluation path).
-    ///
-    /// Equivalent to `combine_from` + multiply by alpha powers, but avoids
-    /// the intermediate `Vec<FieldElement>` allocation per call.
-    /// Packed variants delegate to `Packing::accumulate_fingerprint_with`.
-    pub fn accumulate_fingerprint_from_step<A: IsSubFieldOf<B>, B: IsField>(
-        &self,
-        step: &TableView<A, B>,
-        alpha_powers: &[FieldElement<B>],
-        alpha_offset: usize,
-        acc: &mut FieldElement<B>,
-        shifts: &PackingShifts<A>,
-    ) -> usize {
-        match self {
-            BusValue::Packed {
-                start_column,
-                packing,
-            } => packing.accumulate_fingerprint_with(
-                *start_column,
-                |col| step.get_main_evaluation_element(0, col),
-                alpha_powers,
-                alpha_offset,
-                acc,
-                shifts,
-            ),
-            BusValue::Linear(terms) => {
-                debug_assert!(
-                    alpha_powers.len() > alpha_offset,
-                    "alpha_powers too short: len={}, need={}",
-                    alpha_powers.len(),
-                    alpha_offset + 1
-                );
-                let mut result = FieldElement::<A>::zero();
-                for term in terms {
-                    match term {
-                        LinearTerm::Column {
-                            coefficient,
-                            column,
-                        } => {
-                            let coeff = FieldElement::<A>::from(*coefficient);
-                            result += step.get_main_evaluation_element(0, *column) * coeff;
-                        }
-                        LinearTerm::ColumnUnsigned {
-                            coefficient,
-                            column,
-                        } => {
-                            let coeff = FieldElement::<A>::from(*coefficient);
-                            result += step.get_main_evaluation_element(0, *column) * coeff;
-                        }
-                        LinearTerm::Constant(value) => {
-                            result += FieldElement::<A>::from(*value);
-                        }
-                    }
-                }
-                // Bus elements that are zero on this row contribute nothing — skip the
-                // F×E multiply. (Covers the constant(0) bus-width padding plus any
-                // variable element that is zero on this row.)
-                if result != FieldElement::<A>::zero() {
-                    *acc += result * &alpha_powers[alpha_offset];
-                }
-                1
             }
         }
     }
@@ -2393,7 +2327,7 @@ where
 }
 
 /// Fold a [`BusValue`]'s fingerprint contribution into the running fingerprint
-/// `fp`, mirroring [`BusValue::accumulate_fingerprint_from_step`]. Returns the
+/// `fp`, mirroring [`BusValue::accumulate_fingerprint`]. Returns the
 /// updated fingerprint and the number of alpha powers consumed.
 fn emit_busvalue_fingerprint<F, E, B>(
     b: &B,
@@ -2686,6 +2620,7 @@ mod logup_single_source_tests {
         CaptureBuilder, ProverEvalFolder, RootKind, VerifierEvalFolder, num_base_from_meta,
     };
     use crate::frame::Frame;
+    use crate::table::TableView;
     use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext3;
     use math::field::goldilocks::GoldilocksField as Gl;
 

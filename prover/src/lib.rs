@@ -39,8 +39,6 @@ pub mod env_words;
 mod epoch_air_fixtures;
 mod genesis;
 pub mod hash_pin;
-#[cfg(feature = "instruments")]
-pub mod instruments;
 pub mod lfm;
 pub mod multilinear_prove;
 mod paged_mem;

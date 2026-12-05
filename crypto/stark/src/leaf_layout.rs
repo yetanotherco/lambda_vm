@@ -131,7 +131,7 @@ pub struct TableWidths {
 }
 
 /// `XALU` rows the in-guest verifier emits for DEEP at ONE query point
-/// (`prover/src/lfm/deep.rs::emit_deep_point`), for a table whose DEEP
+/// (the retired FRI-era DEEP emitter), for a table whose DEEP
 /// reconstruction folds `num_surviving` trace openings (the pruned OOD grid,
 /// [`crate::ood::OodLayout::num_surviving`]) over `num_eval_points` OOD rows
 /// and `num_parts` composition parts:

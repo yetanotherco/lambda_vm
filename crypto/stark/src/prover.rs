@@ -1165,49 +1165,6 @@ fn warm_table_constants<F, E, PI>(
     }
 }
 
-/// Whether every table's boundary-zerofier inverses are in the cache already:
-/// what [`warm_prove_constants`] would find without building anything. A table
-/// whose domain the cache does not hold yet is not warm. Builds nothing.
-pub fn prove_constants_warm<F, E, PI>(
-    tables: &[(
-        &dyn AIR<Field = F, FieldExtension = E, PublicInputs = PI>,
-        usize,
-        &PI,
-    )],
-) -> bool
-where
-    F: IsFFTField + IsSubFieldOf<E> + Send + Sync + 'static,
-    E: IsField + Send + Sync + 'static,
-    FieldElement<F>: Send + Sync,
-{
-    type Entry<F> = (Arc<Domain<F>>, Arc<LdeTwiddles<F>>);
-    tables.iter().all(|&(air, rows, pub_inputs)| {
-        if rows < 2 || !rows.is_power_of_two() {
-            return true;
-        }
-        let key = (
-            std::any::TypeId::of::<F>(),
-            rows,
-            air.options().blowup_factor as usize,
-            air.options().coset_offset,
-        );
-        let domain = domain_twiddle_cache()
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|b| b.downcast_ref::<Entry<F>>())
-            .map(|e| e.0.clone());
-        let Some(domain) = domain else {
-            return false;
-        };
-        let challenges = vec![FieldElement::<E>::zero(); LOGUP_NUM_CHALLENGES];
-        air.boundary_constraints(pub_inputs, &challenges, None, rows)
-            .constraints
-            .iter()
-            .all(|bc| domain.has_boundary_zerofier_inv(bc.step))
-    })
-}
-
 /// Makes the card's staging pairs a later transfer would make on first use,
 /// until `want` exist (`math_cuda::device::prewarm_staging_pairs`); returns
 /// how many this call made. Zero without a card.

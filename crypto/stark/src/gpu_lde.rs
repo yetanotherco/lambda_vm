@@ -517,41 +517,6 @@ pub(crate) fn r2_serialize_guard() -> Option<std::sync::MutexGuard<'static, ()>>
 /// GPU path fired.
 static GPU_LDE_CALLS: AtomicU64 = AtomicU64::new(0);
 
-pub fn gpu_lde_calls() -> u64 {
-    GPU_LDE_CALLS.load(Ordering::Relaxed)
-}
-
-/// Reset all GPU call counters at once. Useful between bench warm-up and
-/// profiled passes so the numbers reported aren't doubled by the warm-up.
-pub fn reset_all_gpu_call_counters() {
-    GPU_LDE_CALLS.store(0, Ordering::Relaxed);
-    GPU_EXTEND_HALVES_CALLS.store(0, Ordering::Relaxed);
-    GPU_COMP_H_SLABS_CALLS.store(0, Ordering::Relaxed);
-    GPU_LEAF_HASH_CALLS.store(0, Ordering::Relaxed);
-    GPU_MERKLE_TREE_CALLS.store(0, Ordering::Relaxed);
-    GPU_PARTS_LDE_CALLS.store(0, Ordering::Relaxed);
-    GPU_BARY_CALLS.store(0, Ordering::Relaxed);
-    GPU_COMP_POLY_TREE_CALLS.store(0, Ordering::Relaxed);
-    GPU_DEEP_CALLS.store(0, Ordering::Relaxed);
-    GPU_FUSED_DEEP_CALLS.store(0, Ordering::Relaxed);
-    GPU_FRI_CALLS.store(0, Ordering::Relaxed);
-    GPU_BATCH_INVERT_CALLS.store(0, Ordering::Relaxed);
-    GPU_LOGUP_CALLS.store(0, Ordering::Relaxed);
-    GPU_COMPOSITION_CALLS.store(0, Ordering::Relaxed);
-    GPU_OPENING_GATHER_CALLS.store(0, Ordering::Relaxed);
-    GPU_CAP_READ_CALLS.store(0, Ordering::Relaxed);
-    GPU_DEVICE_ONLY_CALLS.store(0, Ordering::Relaxed);
-    GPU_DEVICE_ONLY_DOWNGRADES.store(0, Ordering::Relaxed);
-    GPU_RESIDENT_AUX_RETRIES.store(0, Ordering::Relaxed);
-    GPU_RESIDENT_AUX_DOWNGRADES.store(0, Ordering::Relaxed);
-    GPU_COMPOSITION_PARTS_DOWNLOADS.store(0, Ordering::Relaxed);
-    GPU_ONE_ROW_TREES.store(0, Ordering::Relaxed);
-    GPU_ONE_ROW_TREE_PEAK_BYTES.store(0, Ordering::Relaxed);
-    GPU_ONE_ROW_FRI_CALLS.store(0, Ordering::Relaxed);
-    #[cfg(feature = "cuda")]
-    crypto::grinding::reset_gpu_grind_calls();
-}
-
 /// Successful GPU proof-of-work grind dispatches on the KECCAK kernel. Counted
 /// by [`crypto::grinding`], which owns the dispatch both provers share.
 ///
@@ -582,9 +547,6 @@ pub fn gpu_comp_h_slabs_calls() -> u64 {
 /// the resident or the term-column path; failed attempts fall back to CPU and
 /// are not counted).
 pub(crate) static GPU_LOGUP_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_logup_calls() -> u64 {
-    GPU_LOGUP_CALLS.load(Ordering::Relaxed)
-}
 
 /// Successful GPU composition-poly (`H(row)`) dispatches — one per table whose
 /// round-2 constraint evaluation took the fused on-device path (a failed attempt
@@ -609,9 +571,6 @@ pub fn gpu_composition_calls() -> u64 {
 /// is not counted). Guards against a silent regression where Stage-2 openings
 /// quietly revert to the host path.
 pub(crate) static GPU_OPENING_GATHER_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_opening_gather_calls() -> u64 {
-    GPU_OPENING_GATHER_CALLS.load(Ordering::Relaxed)
-}
 
 /// Merkle caps read off a device-resident tree ([`read_cap_dev`]) — one per
 /// capped tree whose nodes live on the device (main, aux, composition, FRI
@@ -1260,9 +1219,6 @@ pub(crate) fn download_comp_h_to_field<E: IsField + 'static>(
 }
 
 pub(crate) static GPU_LEAF_HASH_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_leaf_hash_calls() -> u64 {
-    GPU_LEAF_HASH_CALLS.load(Ordering::Relaxed)
-}
 
 /// Row-major GPU path: single H2D → row-major NTT → row-major Keccak →
 /// Merkle → single D2H. Keeps the Merkle tree resident on device (in the
@@ -1781,16 +1737,10 @@ fn note_one_row_trees(rows_per_leaf: usize, trees: u64, tree_bytes: u64) {
 /// R2 dispatch counter: incremented once per
 /// [`try_evaluate_parts_on_lde_gpu_keep`] call that actually routed to the GPU.
 pub(crate) static GPU_PARTS_LDE_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_parts_lde_calls() -> u64 {
-    GPU_PARTS_LDE_CALLS.load(Ordering::Relaxed)
-}
 
 /// R3 dispatch counter: incremented once per `try_barycentric_*_on_handle`
 /// call that actually routed to the GPU.
 pub(crate) static GPU_BARY_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_bary_calls() -> u64 {
-    GPU_BARY_CALLS.load(Ordering::Relaxed)
-}
 
 /// R2 comp-poly tree counter: incremented once per
 /// [`try_build_comp_poly_tree_gpu`] call that actually routed to the GPU.
@@ -2433,9 +2383,6 @@ pub fn gpu_deep_calls() -> u64 {
 /// Zero on the legacy path (`math_cuda::deep_inv`); at the default a resident table
 /// that stays at zero fell back to the buffered kernel and its inverse buffer.
 pub(crate) static GPU_FUSED_DEEP_CALLS: AtomicU64 = AtomicU64::new(0);
-pub fn gpu_fused_deep_calls() -> u64 {
-    GPU_FUSED_DEEP_CALLS.load(Ordering::Relaxed)
-}
 
 /// FRI commit-phase dispatch counter (one per successful commit, not per
 /// layer). Counts BOTH entry points, so a table whose device-resident attempt

@@ -1574,31 +1574,6 @@ fn coset_lde_row_major_inner(
     ))
 }
 
-/// Measure rebuilding the row-major coset LDE after commitment. This
-/// synchronizes after launch so the timing includes execution, not just submission.
-pub fn coset_lde_row_major_no_tree(
-    row_major: &[u64],
-    n: usize,
-    m: usize,
-    blowup_factor: usize,
-    weights: &[u64],
-) -> Result<CudaSlice<u64>> {
-    let be = backend()?;
-    let stream = be.next_stream();
-    let (buf, _) = expand_row_major_on_stream(
-        &stream,
-        be,
-        InnerInput::Host(row_major),
-        n,
-        m,
-        blowup_factor,
-        weights,
-        false,
-    )?;
-    stream.synchronize()?;
-    Ok(buf)
-}
-
 /// Row-major LDE + leaf hashing + Merkle, all on-device, keeping the Merkle
 /// tree
 /// resident on device (in the handle's `tree`). The host tree is not built, so
