@@ -2382,9 +2382,9 @@ fn one_leaf_matches_pinned_level_digests_and_file_bytes() {
     assert_eq!(
         observed,
         [
-            "927d67b99ef1f15ad0b2ab4496653534db641c89eefef6c93306c0d79e37b5c7",
-            "8c867a675783cf64bdc4b0cce2fe4178c56c9c7d9eb804df067f740fecd3741f",
-            "4d65171f7e3370691055a529dda697c06219a83a7498f2aea7bc940ced9b711b",
+            "08abbcb27ebc2ab57c786773fcc775af7e653d9a08f895c6a962212d46c471a8",
+            "04920694a54ca848b8c5a119e42c0eb86363a67bd8d37254626201dcf6f857e6",
+            "cd72dd982182734caf9f6534cbebc8fcf496575efe6147e3713ded820fb067ce",
         ]
     );
 }
@@ -2424,8 +2424,8 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         columns,
         [
-            "3ee0e7bbac8317b07cb00650b95edfd1cea1ceadbaf0291bf4c7358e1587c919",
-            "13c6b0db05d7ef031a5f7e6a715ab16c49ee93c11e5e46dec31f42219850377d",
+            "8b50d0839d8ddcfd1ef47c4f79fbb7cbced589d2c87a450554114f201f3ab701",
+            "e3dc8d9908a117ec7053553d899af7fe35922205c17a07707251111e76c84702",
         ]
     );
     let join = join_level(
@@ -2451,11 +2451,26 @@ fn two_leaf_program_ids_are_pinned() {
     assert_eq!(
         ids,
         [
-            "eaf3aceaca6526e0ac13741367bc8d2d79b1b9303b08772c7066227f6db508ee",
-            "293d1a284f2978c5b7b6fd99d4ceb25708d1f06b6ee5aa08fcbed5151fe90a56",
-            "f993eaf8ab32868d01eff08f248627c6bf8d844911cc3bfad1e8c486379ae719",
+            "f06046c2884cb9508d8cee9cbb5c689898294dad8e6b92841efa8517f8e52c57",
+            "75b531110c350d871e6a8e7ffe0f5c5206a8e3a4a12707064b0bd4c4f34cf5c1",
+            "173cd2c01167c51bbfa5b16746563ce51529a26ecfbd65657fae1f3d91fdbc55",
         ]
     );
+    // No leaf and no join carries `LFM_HASH`: no W-LFM program has a hash row.
+    for artifacts in children
+        .iter()
+        .map(|c| &c.artifacts)
+        .chain([&join.build.artifacts])
+    {
+        let airs = artifacts.airs();
+        let names: Vec<String> = airs
+            .air_refs()
+            .iter()
+            .map(|air| air.name().to_string())
+            .collect();
+        assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
+        assert!(!artifacts.chip_set.hash);
+    }
 }
 
 /// ★ A block with calls, pinned: calls_in_two_ranges cut at window 9 (a
@@ -2525,19 +2540,19 @@ fn calls_blocks_statements_programs_and_files_are_pinned() {
             // cut 9: the archived statement
             "611489d3255ae529b1ccfe8307ce46dacc9c07b70d861918361201166c85f434",
             // cut 9: leaf 0, leaf 1, the join
-            "ae89a0f439becb648336850ef0c7f4671d82a7512149c37f2d3298bb573f9ecc",
-            "465130fa4b8a91e3c8c714bb5182628c98d43a324fff2e7ce5676755334b99c8",
-            "feb674a64d9bd849b2ab0cf2eb2adb12998be7e4a21580f1570a4ba003c663b6",
+            "46f151cb2ee4a04cd28959c269ac006a23725766781ffbf01f61954e2518e817",
+            "df7ae67186ed6eb79f424d5e1d91fdf1f933ca70d57696c224a0dc17a45293fb",
+            "e0b1d6ce35799b5d1ac820d8199c5a36d7bebd1f26ed518e78eda5375bf2bf4c",
             // cut 9: the file (version 0x82)
-            "3c37a488afd348d44e7e51702008ea7d109a2aaa1504fb2775f40804a70d0635",
+            "c15efba6036b80b6f054914b68a90407fd746868ef884ea350c5b5167e31d0a9",
             // cut 18: the archived statement
             "8b2c12213670c31cb6191cb051eabf658d1408caed469c1cde900a85033f91dd",
             // cut 18: leaf 0, leaf 1, the join
-            "6fec12046661729be37b01c5775433b0eb9f6e26f738c434df48137efaa45249",
-            "1f1ead016292f70816321db9c296b018ead38c40d9d94f29115c725aa445af8d",
-            "fe55848d8a47aa80111a7026989d62757b63e9f3a847a4e8cc2bfef26b7ad1ee",
+            "fdba54c333188560fe186f042e2825b39849a69a1886f309439ec1505ef719fc",
+            "91d6f21e07906d30e75f33c7fe5a2a7b7f4018b7898836381d305461fb2e2069",
+            "2e37cba8ba14921100fd504fe42208bd9dc7e571533426ce166c670b687d6f68",
             // cut 18: the file (version 0x82)
-            "563dda7521a8916df4c466cbe0079a9755bd375c79c8faacf42ec532a69688f9",
+            "15f5db7bd01b8c8a92201654eb0c1dc2bd725bfcc42f4faf5acd3e2181fb68f9",
         ]
     );
 }
@@ -2988,7 +3003,7 @@ type Reshape = fn(&mut usize, &mut [bool; 3], &mut Vec<Vec<usize>>, &mut B3lShap
 
 /// Shapes a hostile worker may state for its leaf; the first is the honest
 /// leaf's shapes with placeholder prepared roots.
-fn hostile_reshapes() -> [(&'static str, Reshape); 6] {
+fn hostile_reshapes() -> [(&'static str, Reshape); 5] {
     [
         ("placeholder prepared roots", |_, _, _, _| {}),
         ("one row a table", |_, _, chunks, lean| {
@@ -3002,10 +3017,20 @@ fn hostile_reshapes() -> [(&'static str, Reshape); 6] {
             let rows = rows_mut(chunks, lean).count();
             chunks[0] = vec![2; 4096 - rows + chunks[0].len()];
         }),
-        ("the other hash chunk count", |hash, _, _, _| {
-            *hash = 3 - *hash
-        }),
         ("every chip", |_, chips, _, _| *chips = [true; 3]),
+    ]
+}
+
+/// Shapes no W-LFM leaf has, each refused by the shapes alone (an error, not
+/// a panic): two `LFM_HASH` instances (the count describes no table and is in
+/// the id, so one AIR set would have two ids) and a stated `LFM_HASH` table
+/// (one LFM table more than the set has).
+fn refused_reshapes() -> [(&'static str, Reshape); 2] {
+    [
+        ("two LFM_HASH instances", |hash, _, _, _| *hash = 2),
+        ("an LFM_HASH table stated", |_, _, chunks, _| {
+            chunks.insert(5, vec![4])
+        }),
     ]
 }
 
@@ -3040,6 +3065,13 @@ fn hostile_self_consistent_worker_shapes_are_an_error_not_a_panic() {
         &points,
     )
     .unwrap();
+    for (name, reshape) in refused_reshapes() {
+        let refused = LeafArtifacts::from_build(&b.0.artifacts)
+            .self_consistent(rounds, Some(bounds.leaves[1]), reshape)
+            .map(|_| ())
+            .expect_err(name);
+        eprintln!("{name}: refused ({refused})");
+    }
     let mut admitted = 0;
     for (name, reshape) in hostile_reshapes() {
         let forged = match LeafArtifacts::from_build(&b.0.artifacts).self_consistent(

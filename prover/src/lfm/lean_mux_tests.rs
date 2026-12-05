@@ -159,7 +159,7 @@ fn the_blake3_w_leg_takes_its_muxes_as_mux_rows() {
 #[test]
 fn the_blake3_w_leg_program_is_pinned() {
     use super::wlfm::{WlfmLevers, build_wlfm_under};
-    const DIGEST: &str = "f99ac481d3a7ecb9a5d68e3be60532cf2d56230bc5677476a18079a3bcac9bc7";
+    const DIGEST: &str = "6f6fe668cf2b4b1befef4cc404a799f3bdafa479738f34a71ab3794ed69beef6";
     let _fast = test_format::set(Some(2));
     let program = lean();
     let child_build = build_wlfm_under(&program, HASHER, WlfmRate::Two, WlfmLevers::DEFAULT, true)

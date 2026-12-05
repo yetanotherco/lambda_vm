@@ -1519,19 +1519,19 @@ fn round_form_level_pins() {
     // posture's query counts change every level.
     const PRODUCTION: [&str; 3] = [
         "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, 39, 33, 29, 26] · id \
-         9d4b916a9b89566c89739a682156d7f5f429bbb87611bbf786e6873e5ed9a596",
+         c8c00cc7dfe7f4c2877a00ff29e66a542263b12ca6eaeb98108f48d3ccac54e7",
         "fold word 0x8041eb0180070006 · Q 229 · rounds at 27 [229, 57, 46, 39, 33, 29, 26] · id \
-         fa5cfef110ee0bffa28d3b4adb5152b98ecd956e0b0723898596373908a82dc1",
+         e4304f677d0e18b91e8c00e745c4b60aa7d22bc2fe32acd0a0af7031c454f8ff",
         "fold word 0x8000fb9180070004 · Q 229 · rounds at 27 [229, 114, 76, 57, 46, 39, 33] · id \
-         ecdc68560e4d952e77c76fa1f715a8c4230f6e3b164622febdb8428e0f9135ef",
+         349cd309422613b1cf63f7e19a38750fed8f07f42d604ceb5e70c92c7683f2f8",
     ];
     const TEST: [&str; 3] = [
         "fold word 0x8041eb0120070006 · Q 55 · rounds at 27 [55, 14, 11, 10, 8, 7, 7] · id \
-         9414f076ad681cc8a530bbc569beb3a41f1c65cd4fe0a25cea9d3f45334d56b9",
+         880b9791a728cf3152ae92195cb7775766e4a5ce51f1407a6193e238f1a55c55",
         "fold word 0x8041eb0120060006 · Q 54 · rounds at 26 [54, 14, 11, 9, 8, 7] · id \
-         183c5d3f28a288e578b14a9b2fa97d709741522e9f62c30b23524f02427db2ab",
+         cf48a447b0364ad2953c1bc2ada59c4806f54d61e5360abc1665260724e25083",
         "fold word 0x8000fb9120070004 · Q 55 · rounds at 26 [55, 28, 19, 14, 11, 10, 8] · id \
-         dc62806ce1c87349b829196325095c3b6cc4155df4555479016a708cbcf53eb5",
+         7fd2bb89c837e0c5dc654968d72f928e213913f702e2b0509842a668dccb7a51",
     ];
     let [level_1, level_2_off, level_2_pinned] = if crate::security_posture::TEST_POSTURE {
         TEST
@@ -1556,5 +1556,17 @@ fn round_form_level_pins() {
     }
     for (name, pin, want) in got {
         assert_eq!(pin, want, "{name}");
+    }
+    // No level carries `LFM_HASH`: no W-LFM program has a hash row.
+    for level in pinned.iter().chain(&off) {
+        let a = &level.build.artifacts;
+        let airs = a.airs();
+        let names: Vec<String> = airs
+            .air_refs()
+            .iter()
+            .map(|air| air.name().to_string())
+            .collect();
+        assert!(!names.iter().any(|n| n == "LFM_HASH"), "{names:?}");
+        assert!(!a.chip_set.hash);
     }
 }

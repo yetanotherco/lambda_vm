@@ -660,7 +660,9 @@ fn a_forged_column_in_a_later_chunk_is_refused() {
 /// are the prover's holding: off by default, and on, a program of lean and
 /// chip tables, and one with a chip cut into chunks, prove the same bytes as
 /// with the chips wide, held and streamed; a forged constant in a cut chip's
-/// last chunk is still refused.
+/// last chunk is still refused. The chips are held wide here, not as their
+/// records (the default, [`super::wlfm::CHIP_RECORDS_ENV`]): only a wide chip
+/// packs narrow, and with records held no W-LFM chip table is wide.
 #[test]
 fn chips_packed_narrow_prove_the_same_bytes() {
     use super::wlfm::{WlfmProving, narrow_chips, prove_wlfm_as, take_wlfm_stamps};
@@ -668,6 +670,7 @@ fn chips_packed_narrow_prove_the_same_bytes() {
     let _fast = test_format::set(Some(2));
     let bytes = |program: &LfmProgram, build: &WlfmBuild, on: bool, proving: WlfmProving| {
         let _narrow = test_format::set_narrow_chips(on);
+        let _wide = test_format::set_chip_records(false);
         let _ = take_wlfm_stamps();
         let proof = prove_wlfm_as(program, build, &[], proving).expect("proves");
         let stamps = take_wlfm_stamps().expect("stamped");
@@ -706,6 +709,7 @@ fn chips_packed_narrow_prove_the_same_bytes() {
         "a cut chip narrow"
     );
     let _narrow = test_format::set_narrow_chips(true);
+    let _wide = test_format::set_chip_records(false);
     let filled = execute_and_fill_unmerged(&constants(40, 78), &[], HASHER).expect("executes");
     let forged = prove_wlfm_traces(&built, filled, false).expect("the forger's prover");
     assert!(verify_wlfm(&built.artifacts, &forged, &forged.public_words).is_err());

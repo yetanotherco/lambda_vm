@@ -160,6 +160,18 @@ pub const fn num_lfm_airs(keccak_rnd_chunks: usize, blake3_chunks: usize) -> usi
 /// [`KEEP_BITWISE_ENV`]. Derived from the chips' own interaction lists rather
 /// than from the two family bits, because the hash chip is a `BITWISE` sender
 /// under one hasher (`HasherKind::Blake3`) and not under the others.
+///
+/// ## `LFM_HASH`
+///
+/// [`Self::hash`] is the fourth bit, not a family either: it is on exactly
+/// when the program has a hash row. A program with none has an all-padding
+/// `LFM_HASH` group (validator check 6), and every interaction of the chip has
+/// a preprocessed multiplicity, so the table adds an exact zero to the
+/// `LfmMem` balance and touches no other bus: dropping it removes a term that
+/// is zero for every witness. A W-LFM program never has a hash row (the
+/// levels' socket admits none): `wlfm::check_chip_set` refuses the bit, so
+/// every W-LFM program drops the table, and `wlfm::wlfm_shape` derives the
+/// mask from the program's rows, never from a proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChipSet {
     /// `LFM_KECCAK`, every `KECCAK_RND` chunk, and `KECCAK_RC`.
@@ -169,6 +181,8 @@ pub struct ChipSet {
     /// `BITWISE`, the fixed `2^20`-row byte-lookup table. Off for a program
     /// whose chips send it nothing, unless [`KEEP_BITWISE_ENV`] keeps it.
     pub bitwise: bool,
+    /// `LFM_HASH` and its chunks. Off for a program with no hash row.
+    pub hash: bool,
 }
 
 /// ★ `LAMBDA_VM_LFM_KEEP_BITWISE=1` keeps `BITWISE` in every program this
@@ -239,6 +253,7 @@ impl ChipSet {
         keccak: true,
         blake3: true,
         bitwise: true,
+        hash: true,
     };
 
     /// The families a compiled program actually uses, for a program proved
@@ -267,16 +282,18 @@ impl ChipSet {
         Self::for_rows_under(
             program.groups.keccak.real_rows > 0,
             program.groups.blake3.real_rows > 0,
+            program.groups.hash.real_rows > 0,
             hasher,
             drop_unused_bitwise,
         )
     }
 
-    /// [`Self::for_program_under`] from whether the program has keccak rows
-    /// and BLAKE3 rows, the only two of its facts the mask reads.
+    /// [`Self::for_program_under`] from whether the program has keccak rows,
+    /// BLAKE3 rows and hash rows, the only three of its facts the mask reads.
     pub fn for_rows_under(
         keccak: bool,
         blake3: bool,
+        hash: bool,
         hasher: HasherKind,
         drop_unused_bitwise: bool,
     ) -> Self {
@@ -284,6 +301,7 @@ impl ChipSet {
             keccak,
             blake3,
             bitwise: true,
+            hash,
         };
         Self {
             bitwise: !drop_unused_bitwise || families.bitwise_required(hasher),
@@ -317,7 +335,9 @@ impl ChipSet {
         all.extend(xalu::bus_interactions());
         all.extend(select::bus_interactions());
         all.extend(bitdec::bus_interactions());
-        all.extend(hash::bus_interactions(hasher));
+        if self.hash {
+            all.extend(hash::bus_interactions(hasher));
+        }
         all.extend(lanes::bus_interactions());
         all.extend(hint::bus_interactions());
         all.extend(public::bus_interactions());
@@ -338,7 +358,8 @@ impl ChipSet {
         // The classes no family owns: all 15 less KECCAK_RND (counted per
         // chunk below), less LFM_KECCAK and KECCAK_RC (keccak's), less
         // LFM_BLAKE3 (blake3's, counted per chunk below). BITWISE is among
-        // them and leaves when no instantiated chip sends it a lookup.
+        // them and leaves when no instantiated chip sends it a lookup, and
+        // LFM_HASH (one instance here) leaves with the program's hash rows.
         let mut n = NUM_LFM_CHIPS - 4;
         if self.keccak {
             n += 2 + keccak_rnd_chunks;
@@ -347,6 +368,9 @@ impl ChipSet {
             n += blake3_chunks;
         }
         if !self.bitwise {
+            n -= 1;
+        }
+        if !self.hash {
             n -= 1;
         }
         n
@@ -371,9 +395,15 @@ impl ChipSet {
     /// `BITWISE` rides bit 2 INVERTED — set when the table is dropped — so every
     /// mask that keeps it has the tag it had before the table became
     /// conditional: a program that sends `BITWISE` lookups, and every program
-    /// under [`KEEP_BITWISE_ENV`], keeps its digest.
+    /// under [`KEEP_BITWISE_ENV`], keeps its digest. `LFM_HASH` rides bit 3,
+    /// inverted for the same reason: a mask that keeps the table keeps its
+    /// byte, and the W-LFM mask (no family, no `BITWISE`, no `LFM_HASH`) is
+    /// `0b1100`.
     pub const fn as_tag(self) -> u8 {
-        (self.keccak as u8) | ((self.blake3 as u8) << 1) | ((!self.bitwise as u8) << 2)
+        (self.keccak as u8)
+            | ((self.blake3 as u8) << 1)
+            | ((!self.bitwise as u8) << 2)
+            | ((!self.hash as u8) << 3)
     }
 }
 
@@ -706,6 +736,7 @@ pub fn lfm_chip_census_masked(
             slot
         };
         let present = match class {
+            HASH_SLOT => chip_set.hash,
             KECCAK_SLOT | KECCAK_RC_SLOT => chip_set.keccak,
             BLAKE3_SLOT => chip_set.blake3,
             BITWISE_SLOT => chip_set.bitwise,
@@ -1279,10 +1310,12 @@ impl LfmAirs {
         refs.push(&self.xalu);
         self.push_ref(&mut refs, 3, &self.select);
         refs.push(&self.bitdec);
-        refs.push(&self.hash);
-        refs.extend(self.hash_tail.iter().map(|a| a as DynLfmAir<'_>));
-        // The frozen order is unchanged; an absent family leaves a hole in it
-        // rather than moving anything after it.
+        // The frozen order is unchanged; an absent family (or `LFM_HASH`)
+        // leaves a hole in it rather than moving anything after it.
+        if self.chip_set.hash {
+            refs.push(&self.hash);
+            refs.extend(self.hash_tail.iter().map(|a| a as DynLfmAir<'_>));
+        }
         if self.chip_set.keccak {
             refs.push(&self.keccak);
         }
@@ -1373,19 +1406,24 @@ impl LfmAirs {
         pairs.push((&self.xalu, &mut traces.xalu, &()));
         push(&mut pairs, 3, &self.select, &mut traces.select);
         pairs.push((&self.bitdec, &mut traces.bitdec, &()));
-        pairs.push((&self.hash, &mut traces.hash, &()));
-        assert_eq!(
-            self.hash_tail.len(),
-            traces.hash_tail.len(),
-            "LFM_HASH chunk count differs between the AIR set and the traces \
-             — artifacts and traces were built from different hash-split policies"
-        );
-        pairs.extend(
-            self.hash_tail
-                .iter()
-                .zip(traces.hash_tail.iter_mut())
-                .map(|(air, trace)| (air as DynLfmAir<'a>, trace, &())),
-        );
+        // The trace builder fills `LFM_HASH` (its four padding rows, for a
+        // program with no hash row) whatever the mask; a set without the
+        // table never pairs it, as with an absent family.
+        if self.chip_set.hash {
+            pairs.push((&self.hash, &mut traces.hash, &()));
+            assert_eq!(
+                self.hash_tail.len(),
+                traces.hash_tail.len(),
+                "LFM_HASH chunk count differs between the AIR set and the traces \
+                 — artifacts and traces were built from different hash-split policies"
+            );
+            pairs.extend(
+                self.hash_tail
+                    .iter()
+                    .zip(traces.hash_tail.iter_mut())
+                    .map(|(air, trace)| (air as DynLfmAir<'a>, trace, &())),
+            );
+        }
         // Same gating as `air_refs`, in the same order — these two ARE the
         // proof's layout and must move together.
         if self.chip_set.keccak {

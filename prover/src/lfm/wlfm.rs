@@ -745,7 +745,8 @@ pub struct WlfmArtifacts {
     pub hasher: HasherKind,
     /// The WHIR recursion chip set ([`check_chip_set`]).
     pub chip_set: ChipSet,
-    /// `LFM_HASH` instances.
+    /// `LFM_HASH` instances; 1 for a program with no table (every W-LFM
+    /// program: the one value, as it is folded into the id).
     pub hash_chunks: usize,
     /// Each table's height in variables: the program's padded rows.
     pub table_num_vars: Vec<u8>,
@@ -908,19 +909,26 @@ impl LeafArtifacts {
         mut stack_roots: impl FnMut(usize) -> Result<Vec<Commitment>, String>,
     ) -> Result<WlfmArtifacts, String> {
         let [keccak, blake3, bitwise] = self.chips;
+        // No W-LFM program has a hash row ([`check_chip_set`]), so the bit
+        // is not the worker's to state: the frame carries three bits.
         let chip_set = ChipSet {
             keccak,
             blake3,
             bitwise,
+            hash: false,
         };
         check_chip_set(chip_set)?;
+        // With no `LFM_HASH` table the chunk count describes nothing, and it
+        // is folded into the id: one value, so one AIR set has one id.
+        if self.hash_chunks != 1 {
+            return Err(format!(
+                "worker leaf states {} LFM_HASH instances; a W-LFM program has no LFM_HASH \
+                 table, stated as 1",
+                self.hash_chunks
+            ));
+        }
         let hasher = crate::hash_pin::LEVELS_HASH_SOCKET;
-        let lfm = whir_lfm_airs(
-            hasher,
-            chip_set,
-            self.hash_chunks.clamp(1, 2),
-            &air_options(),
-        );
+        let lfm = whir_lfm_airs(hasher, chip_set, self.hash_chunks, &air_options());
         let lean_rows = self
             .b3l
             .rounds
@@ -930,8 +938,7 @@ impl LeafArtifacts {
             .chain(&self.b3l.caps)
             .chain(&self.b3l.cap_reads);
         let rows = self.lfm_chunks.iter().flatten().chain(lean_rows);
-        if !(1..=2).contains(&self.hash_chunks)
-            || self.lfm_chunks.len() != lfm.air_refs().len()
+        if self.lfm_chunks.len() != lfm.air_refs().len()
             || self.lfm_chunks.iter().any(Vec::is_empty)
             || self.b3l.is_empty()
             || self.b3l.rounds.is_empty()
@@ -2636,23 +2643,26 @@ pub(crate) fn table_rows(
     }
     let hash = rows.real[chip::HASH];
     let hash_chunks = rows.hash_chunk_count();
-    if hash_chunks > 1 {
-        for c in 0..hash_chunks {
-            let range = rows.hash_chunking.chunk_range(hash, c);
+    // A program with no hash row has no `LFM_HASH` table ([`ChipSet::hash`]).
+    if keeps_hash_table(hash) {
+        if hash_chunks > 1 {
+            for c in 0..hash_chunks {
+                let range = rows.hash_chunking.chunk_range(hash, c);
+                lfm.push((
+                    Some((chip::HASH, range.start)),
+                    range.len(),
+                    rows.width[chip::HASH],
+                    padded(range.len()),
+                ));
+            }
+        } else {
             lfm.push((
-                Some((chip::HASH, range.start)),
-                range.len(),
+                Some((chip::HASH, 0)),
+                hash,
                 rows.width[chip::HASH],
-                padded(range.len()),
+                padded(hash),
             ));
         }
-    } else {
-        lfm.push((
-            Some((chip::HASH, 0)),
-            hash,
-            rows.width[chip::HASH],
-            padded(hash),
-        ));
     }
     for c in [chip::LANES, chip::HINT, chip::PUBLIC] {
         lfm.push((
@@ -2772,14 +2782,22 @@ pub(crate) fn wlfm_shape(
     use super::compiler::chip;
     // The mask with `BITWISE` dropped where nothing sends it: the default, as a
     // constant (`for_program_with_hasher` reads it from the environment).
+    // `LFM_HASH` is kept by the predicate the table order reads
+    // ([`keeps_hash_table`]), and refused just below.
     let chip_set = ChipSet::for_rows_under(
         rows.real[chip::KECCAK] > 0,
         rows.real[chip::BLAKE3] > 0,
+        keeps_hash_table(rows.real[chip::HASH]),
         hasher,
         true,
     );
     check_chip_set(chip_set)?;
     let hash_chunks = rows.hash_chunk_count();
+    if !chip_set.hash && hash_chunks != 1 {
+        return Err(format!(
+            "a W-LFM program with no LFM_HASH table states it as 1 instance, not {hash_chunks}"
+        ));
+    }
     let (tables, lfm_chunks, b3l) = table_rows(rows, cut);
     let lfm = whir_lfm_airs(hasher, chip_set, hash_chunks, &air_options());
     let chip_count = lfm.air_refs().len();
@@ -4943,12 +4961,16 @@ fn verify_block_under<H: WhirHash>(
 // ============================ the AIR set helpers ===========================
 
 /// ⛔ The chip sets a W-LFM program may carry: the WHIR recursion programs'
-/// chips with no keccak family, no BLAKE3 family and no `BITWISE`.
+/// chips with no keccak family, no BLAKE3 family, no `BITWISE` and no
+/// `LFM_HASH`.
 ///
 /// The families carry FIXED preprocessed tables (`KECCAK_RC`, `BITWISE`) and a
 /// chip with none at all (`KECCAK_RND`); none of that has a route through the
 /// prepared stack here, so a program that instantiates them is refused rather
-/// than proved with columns nothing binds.
+/// than proved with columns nothing binds. `LFM_HASH` is on only for a program
+/// with a hash row, and the levels' socket executes none
+/// (`hash::Poseidon1W16Narrow::admits`): such a program is refused by name,
+/// so every W-LFM program has one AIR set without the table.
 pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
     if chip_set.keccak || chip_set.blake3 || chip_set.bitwise {
         return Err(format!(
@@ -4956,7 +4978,60 @@ pub fn check_chip_set(chip_set: ChipSet) -> Result<(), String> {
              BITWISE), and this one is {chip_set:?}"
         ));
     }
+    #[cfg(test)]
+    let hash = chip_set.hash && !hash_table_for_test::kept();
+    #[cfg(not(test))]
+    let hash = chip_set.hash;
+    if hash {
+        return Err(format!(
+            "a W-LFM program has no LFM_HASH row (the levels' socket executes none), and this \
+             one has: {chip_set:?}"
+        ));
+    }
     Ok(())
+}
+
+/// ★ Whether a W-LFM program whose `LFM_HASH` group holds `hash_rows` real
+/// rows carries the table: exactly when it has one. The one predicate the
+/// mask ([`wlfm_shape`]) and the table order ([`table_rows`],
+/// [`program_prep_groups`], [`prep_group_origins`]) read, so the AIR set and
+/// the committed groups cannot disagree; [`check_chip_set`] then refuses a
+/// program that keeps it.
+fn keeps_hash_table(hash_rows: usize) -> bool {
+    #[cfg(test)]
+    if hash_table_for_test::kept() {
+        return true;
+    }
+    hash_rows > 0
+}
+
+/// Tests only: this thread derives the W-LFM machine as it was before
+/// `LFM_HASH` became conditional (the table kept for every program, and
+/// [`check_chip_set`] admitting it), so a test can prove a program with the
+/// table and hand that proof to a verifier that derived none.
+#[cfg(test)]
+pub(crate) mod hash_table_for_test {
+    std::thread_local! {
+        static KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Whether this thread keeps the table.
+    pub(crate) fn kept() -> bool {
+        KEPT.with(std::cell::Cell::get)
+    }
+
+    /// Runs `f` with the table kept on this thread, restoring the setting
+    /// after.
+    pub(crate) fn with<R>(f: impl FnOnce() -> R) -> R {
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                KEPT.with(|c| c.set(self.0));
+            }
+        }
+        let _restore = Restore(KEPT.with(|c| c.replace(true)));
+        f()
+    }
 }
 
 /// The W-LFM AIR set: the program's chips, unmerged, with NO STARK
@@ -4978,17 +5053,19 @@ pub fn whir_lfm_airs(
     options: &ProofOptions,
 ) -> LfmAirs {
     let zero = [[0u8; 32]; NUM_LFM_CHIPS];
-    LfmAirs::new_chunked(&zero, &[], options, 0, hasher, chip_set).with_hash_tail(
-        &vec![[0u8; 32]; hash_chunks.max(1)],
-        options,
-        hasher,
-    )
+    let airs = LfmAirs::new_chunked(&zero, &[], options, 0, hasher, chip_set);
+    // With no `LFM_HASH` table there is no tail to build.
+    if !chip_set.hash {
+        return airs;
+    }
+    airs.with_hash_tail(&vec![[0u8; 32]; hash_chunks.max(1)], options, hasher)
 }
 
 /// Each table's preprocessed prefix as the program commits it, in
 /// `LfmAirs::air_refs` order for the WHIR recursion chip set: the five ALU
-/// groups, `LFM_HASH` (one group, or one per chunk), `LANES`, `HINT`,
-/// `PUBLIC` and the fixed `RANGE` group.
+/// groups, `LFM_HASH` (one group, or one per chunk; none for a program with
+/// no hash row, [`keeps_hash_table`]), `LANES`, `HINT`, `PUBLIC` and the fixed
+/// `RANGE` group.
 ///
 /// These are the SAME groups the trace builder copies into each chip's leading
 /// columns, so the prepared stack and the trace's prefix are one object; the
@@ -5002,12 +5079,14 @@ pub(crate) fn program_prep_groups(program: &LfmProgram) -> Vec<Cow<'_, ColumnGro
         Cow::Borrowed(&g.select),
         Cow::Borrowed(&g.bitdec),
     ];
-    if program.hash_chunk_count() > 1 {
-        out.extend(
-            (0..program.hash_chunk_count()).map(|c| Cow::Owned(program.hash_chunk_group(c))),
-        );
-    } else {
-        out.push(Cow::Borrowed(&g.hash));
+    if keeps_hash_table(g.hash.real_rows) {
+        if program.hash_chunk_count() > 1 {
+            out.extend(
+                (0..program.hash_chunk_count()).map(|c| Cow::Owned(program.hash_chunk_group(c))),
+            );
+        } else {
+            out.push(Cow::Borrowed(&g.hash));
+        }
     }
     out.push(Cow::Borrowed(&g.lanes));
     out.push(Cow::Borrowed(&g.hint));
@@ -5020,7 +5099,7 @@ pub(crate) fn program_prep_groups(program: &LfmProgram) -> Vec<Cow<'_, ColumnGro
 /// in their order: `(chip, first row)`, `None` for the fixed range group
 /// (an `LFM_HASH` chunk starts where its split puts it, every other group
 /// at its chip's first row).
-fn prep_group_origins(program: &LfmProgram) -> Vec<(Option<usize>, usize)> {
+pub(crate) fn prep_group_origins(program: &LfmProgram) -> Vec<(Option<usize>, usize)> {
     use super::compiler::chip;
     let mut out: Vec<(Option<usize>, usize)> = [
         chip::CONST,
@@ -5032,16 +5111,18 @@ fn prep_group_origins(program: &LfmProgram) -> Vec<(Option<usize>, usize)> {
     .map(|c| (Some(c), 0))
     .to_vec();
     let count = program.hash_chunk_count();
-    if count > 1 {
-        let rows = program.groups.hash.real_rows;
-        out.extend((0..count).map(|c| {
-            (
-                Some(chip::HASH),
-                program.hash_chunking.chunk_range(rows, c).start,
-            )
-        }));
-    } else {
-        out.push((Some(chip::HASH), 0));
+    let rows = program.groups.hash.real_rows;
+    if keeps_hash_table(rows) {
+        if count > 1 {
+            out.extend((0..count).map(|c| {
+                (
+                    Some(chip::HASH),
+                    program.hash_chunking.chunk_range(rows, c).start,
+                )
+            }));
+        } else {
+            out.push((Some(chip::HASH), 0));
+        }
     }
     out.extend([chip::LANES, chip::HINT, chip::PUBLIC].map(|c| (Some(c), 0)));
     out.push((None, 0));

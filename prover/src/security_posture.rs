@@ -342,7 +342,7 @@ mod tests {
         let bytes = include_bytes!("lfm/testdata/basic-program-levels-v5.wproof");
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "120cbb232fac0c6d5ce8de34c09a2d617794ec33c58b842a635afa1d9d40d87e"
+            "2a7cee0907b9384307b750f6bd0785bf07a6cf61286817c2629446e01e482962"
         );
         let (level, file) = BlockLevelsFile::from_published(bytes, Some(ProofCompression::DEFAULT))
             .expect("read the default test-security fixture");

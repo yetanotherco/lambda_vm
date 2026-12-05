@@ -66,8 +66,8 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         columns,
         [
-            "cbcd5eb6733c94bea121efbb6782781521c3e618afe29861a6aa51c33ca07193",
-            "86ff1563efeeb0b99d643f4b099e5426ccd55045f00137739fcd0ad97a80259b",
+            "4f8cc302d121dfea4bddedf4fbdafd4b17d60a7737286d4ef5c1791646cac0bf",
+            "dade17edfa2b391f7b689c6d2bfe0bb08e383b0564b27da522b3f9558edeff4d",
         ]
     );
     let join = join_level(
@@ -93,9 +93,9 @@ fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert_eq!(
         ids,
         [
-            "be295a850705e7ddbffce8e070c2c637bccdd082b36b8725001249552026f2ed",
-            "4ce0c3308da5ae78fe66e24cae572a9ff6010be33a38fcde76e9f9497c2430ba",
-            "b32fc2f903b4c66229cead4eb06f7f13de3be869f7e37a1d3b259421d27e95c0",
+            "c0c4181cd42c95d5a0cf5c2cf5d0540f2965cc0e4542992a69918399d73d39df",
+            "11ee1b45e01d54cb556b0a69f85e42eeae77fcccbc29dcee78b4eb53ab9d5b90",
+            "0309313a88838328a8cf477f7c9dae84f3d13c5e413371d8662559161011d795",
         ]
     );
 }
