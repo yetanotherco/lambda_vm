@@ -541,8 +541,7 @@ jobs:
 
       - name: Check production posture and prover doctests on the host
         run: |
-          cargo test --release -p lambda-vm-prover --lib -- \
-            --exact --include-ignored --test-threads=1 $(cat .config/production-posture-tests.txt)
+          make test-production-posture
           cargo test --release -p lambda-vm-prover -p stark -p crypto -p ecsm --doc
 
   # Seed ELF caches on refs/heads/main so merge-queue runs can restore them.

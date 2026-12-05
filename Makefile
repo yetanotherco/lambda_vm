@@ -4,7 +4,7 @@ clean-recursion-elfs clean test test-asm \
 test-rust test-ethrex test-ethrex-offline test-executor test-syscalls test-flamegraph flamegraph-prover \
 \
 test-fast test-prover test-prover-all test-prover-debug test-math-cuda test-blake3-host-kat test-rpx-host-kat test-p1w16-host-kat test-ntt-cm-host-kat test-whir-host-kat test-gkr-host-kat test-gkr2-host-kat test-eq-dot-host-kat test-round-slot-host-kat test-fill-host-kat test-blake3-second-source \
-test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda \
+test-prover-cuda test-prover-comprehensive-cuda test-prover-identities-cuda test-cluster-cuda test-cluster-host test-cross-posture test-cross-posture-cuda test-production-posture \
 bench-math-cuda build check clippy fmt lint regen-ethrex-fixtures \
 update-ethrex-fixture-checksums check-ethrex-fixture-checksums ethrex-real-block-fixture \
 ethrex-real-block-cache ethrex-real-block-converter-cache print-real-block-fixture \
@@ -1019,6 +1019,34 @@ test-cluster-host: compile-programs-asm
 	    >> "$$output" 2>&1 || { cat "$$output"; exit 1; }; \
 	tail -n 5 "$$output"; \
 	grep -Fq 'test result: ok. 1 passed;' "$$output"
+
+# The production-posture tests (`.config/production-posture-tests.txt`, one
+# exact name a line) in the default build, one at a time, ignored ones too.
+# A name that matches no test fails the target before anything runs (a renamed
+# or deleted test would otherwise be skipped in silence), and so does a run
+# whose passed count is not the list's length. Its files are overwritten in
+# target/production-posture on each run.
+POSTURE_TESTS := .config/production-posture-tests.txt
+test-production-posture:
+	@set -eu; \
+	dir=target/production-posture; mkdir -p "$$dir"; \
+	grep -v '^#' $(POSTURE_TESTS) | grep . > "$$dir/names"; \
+	cargo test --release -p lambda-vm-prover --lib -- --list --format terse > "$$dir/listed"; \
+	missing=0; \
+	while read -r name; do \
+	    if ! grep -qxF "$$name: test" "$$dir/listed"; then \
+	        echo "$(POSTURE_TESTS): $$name matches no test" >&2; missing=1; \
+	    fi; \
+	done < "$$dir/names"; \
+	[ "$$missing" -eq 0 ] || exit 1; \
+	want=$$(wc -l < "$$dir/names"); \
+	rc=0; cargo test --release -p lambda-vm-prover --lib -- --exact --include-ignored \
+	    --test-threads=1 $$(cat "$$dir/names") > "$$dir/output" 2>&1 || rc=$$?; \
+	cat "$$dir/output"; \
+	[ "$$rc" -eq 0 ] || exit "$$rc"; \
+	if ! grep -Fq "test result: ok. $$want passed;" "$$dir/output"; then \
+	    echo "$(POSTURE_TESTS): expected $$want tests to pass" >&2; exit 1; \
+	fi
 
 # Hand the default block file and a W-LFM chain from the TEST binary to the
 # production binary.
