@@ -230,7 +230,7 @@ fn the_base_commit_is_identical_through_either_staging() {
             let (handle, host) = math_cuda::lde::coset_lde_row_major_with_merkle_tree_keep_rpl(
                 &row_major,
                 None,
-                DeviceHash::Rpx256,
+                DeviceHash::Blake3,
                 n,
                 cols,
                 blowup,
@@ -272,7 +272,7 @@ fn the_ext3_commit_is_identical_through_either_staging() {
             let (handle, host) =
                 math_cuda::lde::coset_lde_ext3_row_major_with_merkle_tree_keep_rpl(
                     &row_major,
-                    DeviceHash::Rpx256,
+                    DeviceHash::Blake3,
                     n,
                     m,
                     blowup,
@@ -303,7 +303,7 @@ fn the_split_tree_commit_is_identical_through_either_staging() {
             let (pre, handle, host) = math_cuda::lde::coset_lde_row_major_split_trees_rpl(
                 &row_major,
                 None,
-                DeviceHash::Rpx256,
+                DeviceHash::Blake3,
                 n,
                 cols,
                 blowup,
@@ -345,7 +345,7 @@ fn the_engine_commit_is_identical_through_either_staging() {
                 let (handle, host) = math_cuda::lde::coset_lde_row_major_with_merkle_tree_keep_rpl(
                     &row_major,
                     None,
-                    DeviceHash::Rpx256,
+                    DeviceHash::Blake3,
                     n,
                     cols,
                     blowup,

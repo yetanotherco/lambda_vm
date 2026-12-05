@@ -148,7 +148,7 @@ fn commit(
         math_cuda::lde::coset_lde_row_major_split_trees_rpl(
             row_major,
             None,
-            DeviceHash::Rpx256,
+            DeviceHash::Blake3,
             n,
             cols,
             blowup,

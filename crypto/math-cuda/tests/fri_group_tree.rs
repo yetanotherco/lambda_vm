@@ -7,11 +7,10 @@
 //!   Blake3 against the host backends, d = 1..=6 at several sizes.
 //! - Against the checked-in S3 vectors (`crypto/stark/tests/vectors/format`):
 //!   (c) the first-leaf digest and the layer root of the KAT codeword for
-//!   d = 1..=6 under Keccak, Blake3 AND RPX (the host RPX backend lives in the
-//!   prover crate; the vector is its output); (b) the KAT codeword folded d
+//!   d = 1..=6 under Keccak and Blake3; (b) the KAT codeword folded d
 //!   times on the device with ζ, ζ², … equals the vector's `folded`.
 //! - At d = 1 the group kernel IS the legacy pair-leaf kernel (the two-element
-//!   invariant, on the device), under all three hashes.
+//!   invariant, on the device), under both hashes.
 //!
 //! Needs a GPU.
 
@@ -217,7 +216,6 @@ fn group_tree_matches_the_leaf_vectors() {
     for (hash, name) in [
         (DeviceHash::Keccak256, "keccak"),
         (DeviceHash::Blake3, "blake3"),
-        (DeviceHash::Rpx256, "rpx"),
     ] {
         for (d, first_leaf, root) in leaf_vector(name) {
             let nodes = build_fri_group_tree_from_evals_ext3(&codeword, d, hash).expect("device");
@@ -245,10 +243,6 @@ fn group_of_two_is_the_pair_leaf_kernel() {
         (
             DeviceHash::Blake3,
             math_cuda::blake3::build_fri_layer_tree_from_evals_ext3(&raw).expect("blake3"),
-        ),
-        (
-            DeviceHash::Rpx256,
-            math_cuda::rpx::build_fri_layer_tree_from_evals_ext3(&raw).expect("rpx"),
         ),
     ] {
         let group = build_fri_group_tree_from_evals_ext3(&raw, 1, hash).expect("group");
@@ -300,7 +294,6 @@ fn device_folds_match_the_fold_vector() {
     for (hash, name) in [
         (DeviceHash::Keccak256, "keccak"),
         (DeviceHash::Blake3, "blake3"),
-        (DeviceHash::Rpx256, "rpx"),
     ] {
         for (d, _, root) in leaf_vector(name) {
             let mut st = FriCommitState::new(&codeword, &tw, 128, hash).expect("state");

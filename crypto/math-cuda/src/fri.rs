@@ -205,13 +205,6 @@ impl FriCommitState {
                     num_leaves_u64,
                     &mut leaves_view,
                 )?,
-                DeviceHash::Rpx256 => crate::rpx::launch_fri_leaves_ext3(
-                    self.stream.as_ref(),
-                    be,
-                    &out,
-                    num_leaves_u64,
-                    &mut leaves_view,
-                )?,
                 // The pair leaf is the two-value group leaf (six felts).
                 DeviceHash::Poseidon1 => crate::p1_stark::launch_fri_group_leaves(
                     self.stream.as_ref(),
@@ -231,12 +224,6 @@ impl FriCommitState {
                 DeviceHash::Keccak256,
             )?,
             DeviceHash::Blake3 => crate::blake3::build_inner_tree_levels(
-                self.stream.as_ref(),
-                be,
-                &mut nodes_dev,
-                num_leaves,
-            )?,
-            DeviceHash::Rpx256 => crate::rpx::build_inner_tree_levels(
                 self.stream.as_ref(),
                 be,
                 &mut nodes_dev,
@@ -501,10 +488,6 @@ fn commit_group_leaves(
                 &be.blake3_fri_group_leaves_ext3,
                 crate::blake3::blake3_launch_cfg(num_leaves_u64),
             ),
-            DeviceHash::Rpx256 => (
-                &be.rpx_fri_group_leaves_ext3,
-                crate::rpx::rpx_launch_cfg(num_leaves_u64),
-            ),
         };
         unsafe {
             stream
@@ -526,9 +509,6 @@ fn commit_group_leaves(
         )?,
         DeviceHash::Blake3 => {
             crate::blake3::build_inner_tree_levels(stream.as_ref(), be, &mut nodes_dev, num_leaves)?
-        }
-        DeviceHash::Rpx256 => {
-            crate::rpx::build_inner_tree_levels(stream.as_ref(), be, &mut nodes_dev, num_leaves)?
         }
         DeviceHash::Poseidon1 => {
             crate::p1_stark::build_inner_tree_levels(stream.as_ref(), &mut nodes_dev, num_leaves)?

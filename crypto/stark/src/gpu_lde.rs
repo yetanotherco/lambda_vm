@@ -62,7 +62,6 @@ const fn device_hash_for(hash: CommitmentHash) -> math_cuda::DeviceHash {
     match hash {
         CommitmentHash::Keccak256 => math_cuda::DeviceHash::Keccak256,
         CommitmentHash::Blake3 => math_cuda::DeviceHash::Blake3,
-        CommitmentHash::Rpx256 => math_cuda::DeviceHash::Rpx256,
         CommitmentHash::Poseidon1 => math_cuda::DeviceHash::Poseidon1,
     }
 }
@@ -73,7 +72,6 @@ const fn commitment_hash_for(hash: math_cuda::DeviceHash) -> CommitmentHash {
     match hash {
         math_cuda::DeviceHash::Keccak256 => CommitmentHash::Keccak256,
         math_cuda::DeviceHash::Blake3 => CommitmentHash::Blake3,
-        math_cuda::DeviceHash::Rpx256 => CommitmentHash::Rpx256,
         math_cuda::DeviceHash::Poseidon1 => CommitmentHash::Poseidon1,
     }
 }
@@ -83,16 +81,15 @@ const fn commitment_hash_for(hash: math_cuda::DeviceHash) -> CommitmentHash {
 ///
 /// The two `match`es above being total already proves each side maps
 /// somewhere; this proves the two maps are inverse to each other, which is what
-/// rules out a mis-paired arm (`Rpx256 => DeviceHash::Poseidon1`) — the one
+/// rules out a mis-paired arm (`Blake3 => DeviceHash::Poseidon1`) — the one
 /// editing error that would hand a tree a name its kernels do not deserve. A
-/// fifth variant fails `device_hash_for` first
+/// fourth variant fails `device_hash_for` first
 /// and is added to this list with its arm. Discriminants are compared because
 /// `PartialEq` is not `const`.
 const _: () = {
-    const ALL: [CommitmentHash; 4] = [
+    const ALL: [CommitmentHash; 3] = [
         CommitmentHash::Keccak256,
         CommitmentHash::Blake3,
-        CommitmentHash::Rpx256,
         CommitmentHash::Poseidon1,
     ];
     let mut i = 0;
@@ -1973,9 +1970,6 @@ where
                 rows_per_leaf,
             )
         }
-        math_cuda::DeviceHash::Rpx256 => {
-            math_cuda::rpx::build_comp_poly_tree_from_evals_ext3_keep_rpl(&raw_parts, rows_per_leaf)
-        }
         math_cuda::DeviceHash::Poseidon1 => {
             math_cuda::p1_stark::build_comp_poly_tree_from_evals_ext3_keep_rpl(
                 &raw_parts,
@@ -2041,13 +2035,6 @@ where
                 rows_per_leaf,
             )
         }
-        math_cuda::DeviceHash::Rpx256 => math_cuda::rpx::build_comp_poly_tree_from_slabs_dev_rpl(
-            &stream,
-            handle.buf.as_ref(),
-            handle.m,
-            handle.lde_size,
-            rows_per_leaf,
-        ),
         math_cuda::DeviceHash::Poseidon1 => {
             math_cuda::p1_stark::build_comp_poly_tree_from_slabs_dev_rpl(
                 &stream,

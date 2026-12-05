@@ -132,7 +132,6 @@ pub fn grind(hash: crate::DeviceHash, factor: u8, seeds: usize) -> Option<f64> {
             crate::DeviceHash::Blake3 => crate::grinding::generate_nonce_blake3_gpu(&inner, factor),
             crate::DeviceHash::Poseidon1 => crate::grinding::generate_nonce_p1_gpu(&inner, factor),
             crate::DeviceHash::Keccak256 => crate::grinding::generate_nonce_gpu(&inner, factor),
-            _ => None,
         }?;
         times.push(t.elapsed().as_secs_f64());
     }

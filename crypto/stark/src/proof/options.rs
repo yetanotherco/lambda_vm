@@ -94,12 +94,6 @@ pub struct BaseFormat {
 }
 
 impl BaseFormat {
-    /// RPX256 over binary trees (the format's binary cap applies): today.
-    pub const RPX: Self = Self {
-        hash: crate::config::CommitmentHash::Rpx256,
-        arity4_cap: CapPolicy::Off,
-    };
-
     /// Standard 7-round BLAKE3 over binary trees (the format's binary cap
     /// applies; no 4-ary cap): the block base,
     /// `multilinear::whir_hash::Blake3Whir`. The hash is named
@@ -109,12 +103,6 @@ impl BaseFormat {
         hash: crate::config::CommitmentHash::Blake3,
         arity4_cap: CapPolicy::Off,
     };
-}
-
-impl Default for BaseFormat {
-    fn default() -> Self {
-        Self::RPX
-    }
 }
 
 /// The proof-format levers of a univariate STARK proof. Grouped so a literal

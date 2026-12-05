@@ -82,11 +82,7 @@ fn download(
     out
 }
 
-const HASHES: [DeviceHash; 3] = [
-    DeviceHash::Rpx256,
-    DeviceHash::Keccak256,
-    DeviceHash::Blake3,
-];
+const HASHES: [DeviceHash; 2] = [DeviceHash::Keccak256, DeviceHash::Blake3];
 
 /// (log_n, blowup, cols). The small shapes run in milliseconds; the last two
 /// put several columns in several L2 chunks (a 2^20-row column at blowup 4
@@ -302,7 +298,7 @@ fn host_lde_callers_keep_the_legacy_path() {
             math_cuda::lde::coset_lde_row_major_with_merkle_tree_keep(
                 &row_major,
                 None,
-                DeviceHash::Rpx256,
+                DeviceHash::Blake3,
                 n,
                 cols,
                 blowup,
@@ -534,7 +530,7 @@ fn whir_codeword_engine_matches_legacy() {
         let mut rng = ChaCha8Rng::seed_from_u64(0x3171_0000 + i as u64);
         // The commit takes canonical hypercube values.
         let evals = canon(&random(&mut rng, 1usize << log_evals));
-        let hash = [DeviceHash::Rpx256, DeviceHash::Keccak256][i % 2];
+        let hash = [DeviceHash::Blake3, DeviceHash::Keccak256][i % 2];
         let what = format!("whir log_evals={log_evals} log_blowup={log_blowup} {hash:?}");
         let before = codewords_encoded();
         let (engine_vals, engine_nodes) = with_engine(true, || {

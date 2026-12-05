@@ -167,12 +167,6 @@ pub(crate) fn build_inner_tree_levels(
 ) -> Result<()> {
     let (level_fn, tail_fn) = match hash {
         crate::DeviceHash::Keccak256 => (&be.keccak_merkle_level, &be.keccak_merkle_tail),
-        // The half-warp Merkle tops (the default, `rpx_paths::warp_merkle`)
-        // live in `crate::rpx`'s walk; switched off, RPX takes the walk below.
-        crate::DeviceHash::Rpx256 if crate::rpx_paths::warp_merkle() => {
-            return crate::rpx::build_inner_tree_levels(stream, be, nodes_dev, leaves_len);
-        }
-        crate::DeviceHash::Rpx256 => (&be.rpx_merkle_level, &be.rpx_merkle_tail),
         // ZisK's Poseidon1 trees are 4-ary in their own layout
         // (`crate::p1_stark`): the caller allocated `crate::tree_nodes` nodes
         // for it and wrote the leaves at `crate::leaves_offset`.

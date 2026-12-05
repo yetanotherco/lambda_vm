@@ -765,14 +765,6 @@ pub(crate) fn launch_col_major_leaves(
             &be.blake3_leaves_base_batched,
             crate::blake3::blake3_launch_cfg(threads),
         ),
-        (DeviceHash::Rpx256, 2) => (
-            &be.rpx_leaves_base_row_pair_batched,
-            crate::rpx::rpx_launch_cfg(threads),
-        ),
-        (DeviceHash::Rpx256, _) => (
-            &be.rpx_leaves_base_batched,
-            crate::rpx::rpx_launch_cfg(threads),
-        ),
         (DeviceHash::Poseidon1, _) => unreachable!("Poseidon1 leaves launched above"),
     };
     unsafe {

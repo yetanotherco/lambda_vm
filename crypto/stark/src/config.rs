@@ -155,10 +155,6 @@ pub enum CommitmentHash {
     /// proof's roots are named by this variant plus the build's feature set,
     /// exactly as the `LFM_BLAKE3` chip's round count is.
     Blake3,
-    /// RPX256 (XHash12) at both layers: RPO256's geometry and constants, a
-    /// different round schedule. Its backend lives in
-    /// `prover::lfm::algebraic_commit`, beside the machine's own chip.
-    Rpx256,
     /// Opt-in ZisK Poseidon1 commitments over Goldilocks with width 16, rate 12
     /// and arity-four trees.
     Poseidon1,

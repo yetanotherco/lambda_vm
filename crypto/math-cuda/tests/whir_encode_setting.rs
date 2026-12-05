@@ -28,7 +28,7 @@ fn the_whir_encoding_takes_the_column_engine() {
         .collect();
 
     let before = codewords_encoded();
-    math_cuda::whir::commit_codeword_to_host(&evals, LOG_BLOWUP, 4, DeviceHash::Rpx256)
+    math_cuda::whir::commit_codeword_to_host(&evals, LOG_BLOWUP, 4, DeviceHash::Blake3)
         .expect("the device commit");
     let through_engine = codewords_encoded() - before;
     println!(

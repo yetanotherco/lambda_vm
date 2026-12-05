@@ -1115,7 +1115,10 @@ mod tests {
         assert!(
             ZfFormat {
                 whir_trees: Round0Trees::One,
-                ..ZfFormat::DEFAULT.with_base(stark::proof::options::BaseFormat::RPX)
+                ..ZfFormat::DEFAULT.with_base(stark::proof::options::BaseFormat {
+                    hash: stark::config::CommitmentHash::Keccak256,
+                    ..stark::proof::options::BaseFormat::B3_WHIR
+                })
             }
             .check_trees()
             .is_err()
@@ -1187,12 +1190,16 @@ mod tests {
             assert!(err.contains("`natural` or `coset`"), "{bad:?}: {err}");
         }
         assert_eq!(coset.check_leaves(), Ok(()));
-        let err = coset.with_base(BaseFormat::RPX).check_leaves().unwrap_err();
+        let keccak = BaseFormat {
+            hash: stark::config::CommitmentHash::Keccak256,
+            ..BaseFormat::B3_WHIR
+        };
+        let err = coset.with_base(keccak).check_leaves().unwrap_err();
         assert!(
             err.contains("BLAKE3") && err.contains(ENV_WHIR_LEAVES),
             "{err}"
         );
-        assert_eq!(natural.with_base(BaseFormat::RPX).check_leaves(), Ok(()));
+        assert_eq!(natural.with_base(keccak).check_leaves(), Ok(()));
         assert_eq!(coset.with_base(BaseFormat::B3_WHIR).check_leaves(), Ok(()));
     }
 

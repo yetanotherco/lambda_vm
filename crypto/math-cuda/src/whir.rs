@@ -695,10 +695,10 @@ mod leaf_key_tests {
     /// ignoring two of its three arguments.
     #[test]
     fn a_retained_leaf_layer_is_served_only_under_its_own_key() {
-        let kept = (4usize, DeviceHash::Rpx256, 1024usize);
+        let kept = (4usize, DeviceHash::Blake3, 1024usize);
         assert!(leaf_key_matches(kept, kept), "an exact match must serve");
         assert!(
-            !leaf_key_matches(kept, (2, DeviceHash::Rpx256, 1024)),
+            !leaf_key_matches(kept, (2, DeviceHash::Blake3, 1024)),
             "a different FOLD WIDTH describes a different tree: serving it would              hand back paths of the wrong depth that verify against themselves"
         );
         assert!(
@@ -706,7 +706,7 @@ mod leaf_key_tests {
             "a different HASH describes a different tree"
         );
         assert!(
-            !leaf_key_matches(kept, (4, DeviceHash::Rpx256, 512)),
+            !leaf_key_matches(kept, (4, DeviceHash::Blake3, 512)),
             "the same width over a different codeword length is a different tree"
         );
         assert!(
@@ -936,8 +936,6 @@ pub(crate) fn coset_leaf_kernel(
     let kernel = match (hash, base) {
         (crate::DeviceHash::Keccak256, true) => &be.keccak256_leaves_base_coset,
         (crate::DeviceHash::Keccak256, false) => &be.keccak256_leaves_ext3_coset,
-        (crate::DeviceHash::Rpx256, true) => &be.rpx_leaves_base_coset,
-        (crate::DeviceHash::Rpx256, false) => &be.rpx_leaves_ext3_coset,
         (crate::DeviceHash::Poseidon1, base) => {
             let k = crate::p1_stark::kernels()?;
             let kernel = if base {
@@ -1119,7 +1117,7 @@ impl DeviceCodeword {
                 let block = 1u64 << log_folding;
                 // ★ The hash is chosen HERE, not by the host backend that will
                 // label the result. `hash` is the key the caller's `WhirHash`
-                // supplied, so a tree labelled RPX was hashed by RPX's kernels or
+                // supplied, so a tree labelled BLAKE3 was hashed by BLAKE3's kernels or
                 // was not built here at all.
                 match self.placement {
                     LeafPlacement::Natural => {

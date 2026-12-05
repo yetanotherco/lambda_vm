@@ -399,37 +399,6 @@ pub(crate) fn launch_leaves_base_row_major_row_pair_range(
     Ok(())
 }
 
-/// Composition-part leaf hashing under RPX: leaf `i` hashes the ext3
-/// components of every part at the two bit-reversed rows `2i`, `2i+1`, read
-/// from per-component slabs with stride `col_stride`. Device-buffer twin of
-/// the BLAKE3 launch the comp-poly tree build dispatches against.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn launch_comp_poly_leaves_ext3(
-    stream: &CudaStream,
-    be: &Backend,
-    buf: &CudaSlice<u64>,
-    col_stride: u64,
-    num_parts: u64,
-    num_rows: u64,
-    log_num_rows: u64,
-    leaves_out: &mut CudaViewMut<'_, u8>,
-) -> Result<()> {
-    debug_assert!(num_rows >= 2, "comp-poly rpx leaves require num_rows >= 2");
-    let cfg = rpx_launch_cfg(num_rows >> 1);
-    unsafe {
-        stream
-            .launch_builder(&be.rpx_comp_poly_leaves_ext3)
-            .arg(buf)
-            .arg(&col_stride)
-            .arg(&num_parts)
-            .arg(&num_rows)
-            .arg(&log_num_rows)
-            .arg(leaves_out)
-            .launch(cfg)?;
-    }
-    Ok(())
-}
-
 /// FRI-layer leaf hashing under RPX: leaf `i` hashes the two consecutive ext3
 /// evals `2i`, `2i+1` of an interleaved eval vector (six felts — one block).
 /// Device-buffer twin of the BLAKE3 launch the FRI layer commit dispatches

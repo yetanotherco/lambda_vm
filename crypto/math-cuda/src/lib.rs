@@ -108,20 +108,10 @@ pub(crate) fn invalid_value() -> cudarc::driver::DriverError {
 /// (keccak-256, or `Blake3Chain` at the compiled round count), exactly as on
 /// the host.
 ///
-/// ★ Of the three ALGEBRAIC keys, [`DeviceHash::Rpx256`] is ported
-/// ([`rpx`]); RPO256 and Poseidon name hashes whose device kernels are not.
-/// Every dispatch site in this crate carries an arm for the unported keys that
-/// aborts with `unimplemented!` naming the hash — never an arm that launches a
-/// byte-hash kernel in its place. The keys exist ahead of their kernels so the
-/// host side (`stark::config::DeviceTreeBackend`) can name every commitment
-/// hash under `cuda`: a tree labelled RPO is then built by RPO kernels or not
-/// built at all. Porting a family means replacing those arms with launches,
-/// and the set of arms is the checklist.
-///
 /// ★ **Why the key travels with the request at all.** On the host a Merkle
 /// backend both NAMES a hash and computes it, so a tree cannot wear a name its
 /// own code did not produce. On the device the backend only names it — the
-/// kernels hash — so without a key travelling alongside, a tree labelled RPX
+/// kernels hash — so without a key travelling alongside, a tree labelled BLAKE3
 /// could be built by keccak's kernels and nothing would notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceHash {
@@ -129,9 +119,6 @@ pub enum DeviceHash {
     Keccak256,
     /// `Blake3Chain` leaves and parents at the compiled round count.
     Blake3,
-    /// RPX256 (XHash12) leaves and parents — [`rpx`]'s kernels, the
-    /// algebraic family's first device port.
-    Rpx256,
     /// ZisK's Poseidon1 instance (width 16, rate 12, arity-4 trees) — the
     /// `p1/*` exploration branch. Kernels in [`p1w16`]; a dispatch site not yet
     /// wired aborts loudly on this key.
@@ -144,7 +131,6 @@ impl DeviceHash {
         match self {
             Self::Keccak256 => "keccak256",
             Self::Blake3 => "blake3-chain",
-            Self::Rpx256 => "rpx256",
             Self::Poseidon1 => "poseidon1-w16",
         }
     }
@@ -154,7 +140,7 @@ impl DeviceHash {
     pub const fn arity(self) -> usize {
         match self {
             Self::Poseidon1 => p1_stark::ARITY,
-            Self::Keccak256 | Self::Blake3 | Self::Rpx256 => 2,
+            Self::Keccak256 | Self::Blake3 => 2,
         }
     }
 }

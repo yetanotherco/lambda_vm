@@ -1247,9 +1247,6 @@ fn build_inner_tree_levels_for(
         DeviceHash::Blake3 => {
             crate::blake3::build_inner_tree_levels(stream, be, nodes_dev, leaves_len)
         }
-        DeviceHash::Rpx256 => {
-            crate::rpx::build_inner_tree_levels(stream, be, nodes_dev, leaves_len)
-        }
         DeviceHash::Poseidon1 => {
             crate::p1_stark::build_inner_tree_levels(stream, nodes_dev, leaves_len)
         }
@@ -1349,26 +1346,6 @@ pub(crate) fn launch_row_major_leaves(
                     leaves_out,
                 )
             }
-            (DeviceHash::Rpx256, true) => crate::rpx::launch_leaves_base_row_major_row_pair(
-                stream,
-                be,
-                buf,
-                m,
-                num_rows,
-                log_num_rows,
-                leaves_out,
-            ),
-            (DeviceHash::Rpx256, false) => crate::rpx::launch_leaves_base_row_major_row_pair_range(
-                stream,
-                be,
-                buf,
-                m,
-                col_start,
-                col_end,
-                num_rows,
-                log_num_rows,
-                leaves_out,
-            ),
             // Launched above (`p1_stark::launch_leaves_row_major`).
             (DeviceHash::Poseidon1, _) => Err(crate::invalid_value()),
         };
@@ -1382,10 +1359,6 @@ pub(crate) fn launch_row_major_leaves(
         DeviceHash::Blake3 => (
             &be.blake3_leaves_base_row_major_row_range,
             crate::blake3::blake3_launch_cfg(num_rows),
-        ),
-        DeviceHash::Rpx256 => (
-            &be.rpx_leaves_base_row_major_row_range,
-            crate::rpx::rpx_launch_cfg(num_rows),
         ),
         // Launched above (`p1_stark::launch_leaves_row_major`).
         DeviceHash::Poseidon1 => return Err(crate::invalid_value()),
@@ -2796,22 +2769,6 @@ fn coset_lde_batch_base_into_with_merkle_tree_inner(
                 lde_u64,
                 &mut leaves_view,
             )?,
-            (DeviceHash::Rpx256, true) => crate::rpx::launch_leaves_base_row_pair(
-                stream.as_ref(),
-                &buf,
-                col_stride_u64,
-                m as u64,
-                lde_u64,
-                &mut leaves_view,
-            )?,
-            (DeviceHash::Rpx256, false) => crate::rpx::launch_leaves_base(
-                stream.as_ref(),
-                &buf,
-                col_stride_u64,
-                m as u64,
-                lde_u64,
-                &mut leaves_view,
-            )?,
             (DeviceHash::Poseidon1, _) => crate::p1_stark::launch_leaves_cols(
                 stream.as_ref(),
                 &buf,
@@ -3038,16 +2995,6 @@ fn evaluate_poly_coset_batch_ext3_into_inner(
                     }
                 }
                 DeviceHash::Blake3 => crate::blake3::launch_comp_poly_leaves_ext3(
-                    stream.as_ref(),
-                    be,
-                    &buf,
-                    col_stride_u64,
-                    num_parts_u64,
-                    lde_u64,
-                    log_num_rows,
-                    &mut leaves_view,
-                )?,
-                DeviceHash::Rpx256 => crate::rpx::launch_comp_poly_leaves_ext3(
                     stream.as_ref(),
                     be,
                     &buf,
