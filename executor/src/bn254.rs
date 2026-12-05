@@ -81,7 +81,9 @@ pub enum Bn254Refusal {
 /// [`MAX_CALLS`] and [`MAX_STEPS`], unless a test or a direct VM program
 /// sets others). Each engine takes a call into it before the call runs
 /// ([`Bn254Budget::take`]), so a run over the caps stops at the call that
-/// crosses them, nothing of it read or written, before any table is built.
+/// crosses them, nothing of it read or written, before any bn254 table is
+/// built (only the finish builds them; a streamed prove may have built other
+/// tables of earlier windows by then).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bn254Budget {
     calls: u64,

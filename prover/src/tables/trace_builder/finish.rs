@@ -1030,14 +1030,15 @@ enum BitwiseJob<'a> {
 /// the pool.
 pub(super) type Side<'a> = Box<dyn FnOnce() + Send + 'a>;
 
-/// BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables
-/// ([`StreamSkip::bitwise_from_tables`]): each table's job adds its rows'
-/// lookups as it builds the table, and BITWISE's job, built after every one
-/// of them, takes the sum. A table that adds after BITWISE took it, or a sum
-/// short of a table, is refused.
+/// BITWISE's lookups from LT's, BRANCH's and BYTEWISE's tables, and the bn254
+/// multiplication's step and call tables ([`StreamSkip::bitwise_from_tables`]):
+/// each table's job adds its rows' lookups as it builds the table, and
+/// BITWISE's job, built after every one of them, takes the sum. A table that
+/// adds after BITWISE took it, or a sum short of a table, is refused.
 pub(super) struct FromTables {
     counted: std::sync::Mutex<Option<(bitwise::BitwiseHistogram, usize)>>,
-    /// The tables that add to it: LT's, BRANCH's and BYTEWISE's built units.
+    /// The tables that add to it: LT's, BRANCH's, BYTEWISE's, ECDAS_BN254's
+    /// and BN254's built units.
     tables: std::sync::atomic::AtomicUsize,
 }
 
