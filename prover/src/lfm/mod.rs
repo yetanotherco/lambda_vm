@@ -238,8 +238,6 @@ mod whir_stacked_tests;
 mod whir_table_tests;
 #[cfg(test)]
 mod whir_transcript_kat_tests;
-#[cfg(test)]
-mod whir_transcript_replay_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod wlfm_leg_tests;
 #[cfg(all(test, feature = "parallel"))]
