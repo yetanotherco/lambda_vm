@@ -410,7 +410,7 @@ fn whir_block_leaves_execute_and_close_the_bus() {
 #[test]
 fn a_zero_denominator_has_no_satisfying_assignment() {
     let run = |p: u64, q: u64, inverse: bool| {
-        let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+        let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
         let a = b.declare_arena(2);
         let p_wire = b.hint_word(a, 0).as_ext();
         let q_wire = b.hint_word(a, 1).as_ext();
@@ -421,7 +421,7 @@ fn a_zero_denominator_has_no_satisfying_assignment() {
             super::word::ext_word(&FEE::from(p)),
             super::word::ext_word(&FEE::from(q)),
         ];
-        execute(&program, &[words], &crate::lfm::HasherKind::Rpx).map(|_| ())
+        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).map(|_| ())
     };
     for inverse in [false, true] {
         assert!(run(7, 3, inverse).is_ok(), "inverse {inverse}: 7/3");
@@ -1490,7 +1490,7 @@ fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, k, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::lfm::HasherKind::Rpx);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let honest = block_leaf_arena(&plan, &proof, k).expect("the honest arena");
     super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, k).expect("the forged arena");
@@ -1631,7 +1631,7 @@ fn forged_prepared_chain(
     let (program, marks) = onechain_steps::record(|| {
         leaf_program_with(&plan, leaf, LeafChecks::ALL).expect("the leaf emits")
     });
-    let hasher = program.hasher(crate::lfm::HasherKind::Rpx);
+    let hasher = program.hasher(crate::hash_pin::LEVELS_HASH_SOCKET);
     let honest = block_leaf_arena(&plan, &proof, leaf).expect("the honest arena");
     super::executor::execute_serial(&program, &honest, &hasher).expect("the honest leaf executes");
     let forged_arena = block_leaf_arena(&plan, &forged, leaf).expect("the forged arena");
