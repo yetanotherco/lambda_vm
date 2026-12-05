@@ -219,28 +219,6 @@ fn columns_of(layout: &StackedLayout, poly: usize) -> Vec<usize> {
         .collect()
 }
 
-/// One stacked polynomial's side of the proof, as wires.
-pub struct StackedPolyWires<'a> {
-    /// Its chain, one entry per scheduled round.
-    pub rounds: &'a [ChainRoundWires<'a>],
-    /// Its commitment root, as a word. Unpacked by the wrapper, because the
-    /// wrapper is what holds it.
-    pub root: Cell,
-    /// The value its chain folds down to.
-    pub final_value: Ext,
-}
-
-impl<'a> StackedPolyWires<'a> {
-    /// The one-polynomial chain these wires are.
-    pub fn as_chain(&'a self) -> StackedChainWires<'a> {
-        StackedChainWires {
-            rounds: self.rounds,
-            roots: std::slice::from_ref(&self.root),
-            final_value: self.final_value,
-        }
-    }
-}
-
 /// One chain of a stacked opening, as wires: per polynomial under
 /// [`multilinear::whir_chain::GroupFold::PerPoly`], or per run of
 /// [`ChainShape::chains`] under `Indexed` (D-ONECHAIN).
@@ -273,38 +251,17 @@ fn emit_claimed(
     claimed.unwrap_or_else(|| b.ext_const(&FEE::zero()))
 }
 
-/// Absorb all column values before drawing `γ` so the claims cannot adapt to the batching
-/// challenge. Pass the same transcript from that draw through every chain. Give each column its
-/// claim-point wires so [`emit_weight_at`] can share equality factors. Returns `γ` for the host
-/// replay comparison.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_stacked_verify(
-    b: &mut LfmBuilder,
-    transcript: &mut WhirTranscript,
-    layout: &StackedLayout,
-    polys: &[StackedPolyWires<'_>],
-    points: &[&[Ext]],
-    values: &[Ext],
-    shape: &ChainShape,
-    domain: &Domain<GoldilocksField>,
-) -> Ext {
-    assert_eq!(
-        polys.len(),
-        layout.num_polys(),
-        "one chain per stacked polynomial"
-    );
-    let chains: Vec<StackedChainWires<'_>> = polys.iter().map(StackedPolyWires::as_chain).collect();
-    emit_stacked_verify_chains(
-        b, transcript, layout, &chains, points, values, None, shape, domain,
-    )
-}
-
 /// Follow the host's `stacked_eval::index_chains`. A singleton uses [`emit_verify_weighted`]. A
 /// grouped run uses [`emit_verify_grouped`] with the batched claim and slot-weighted sum of its
 /// polynomial weights, evaluated at the data coordinates.
 ///
 /// Commit-time answers add a challenge `γ'` after the batching draw. Weight each answer and its
 /// point equality by `γ'^(i+1)` at polynomial slot `i`.
+///
+/// Absorb all column values before drawing `γ` so the claims cannot adapt to the batching
+/// challenge. Pass the same transcript from that draw through every chain. Give each column its
+/// claim-point wires so [`emit_weight_at`] can share equality factors. Returns `γ` for the host
+/// replay comparison.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_stacked_verify_chains(
     b: &mut LfmBuilder,
@@ -554,7 +511,7 @@ impl StackedCost {
     }
 }
 
-/// ★ INSTRUCTIONS and permutations [`emit_stacked_verify`] costs, every term by
+/// ★ INSTRUCTIONS and permutations [`emit_stacked_verify_chains`] costs, every term by
 /// the shape it comes from.
 ///
 /// With `C` the layout's columns and `P` its polynomials:

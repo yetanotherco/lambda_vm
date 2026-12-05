@@ -20,8 +20,8 @@ use super::edsl::{self, MAX_DIGEST_CELLS, WrapDigest, WrapHash};
 use super::instr::ArenaId;
 
 /// A tree's root, unpacked once and compared against every opening of the
-/// tree: one `[Felt; 4]` a digest cell — one under the felt hashes (four
-/// felts), two under BLAKE3 (eight `u32` lanes).
+/// tree: one `[Felt; 4]` a digest cell — one under Poseidon1 (four felts),
+/// two under BLAKE3 (eight `u32` lanes).
 #[derive(Clone, Copy, Debug)]
 pub struct RootLanes {
     words: [[Felt; 4]; MAX_DIGEST_CELLS],
@@ -150,7 +150,7 @@ pub const fn block_leaf_rows(felts: usize, unpacks: usize) -> usize {
     unpacks + felts.div_ceil(FELTS_PER_WORD) + felts.div_ceil(RATE_FELTS)
 }
 
-/// INSTRUCTIONS [`emit_verify_opening`] emits for one query.
+/// INSTRUCTIONS [`emit_verify_opening_at`] emits for one query.
 ///
 /// The leaf, then the walk at two rows a level — one `Select` and one
 /// `compress`, because an algebraic digest is ONE cell and the whole digest
@@ -291,25 +291,8 @@ pub fn emit_blake3_joint_leaf(b: &mut LfmBuilder, felts: &[Felt], blocks: usize)
 const BYTES_PER_BASE: usize = 8;
 
 /// Verify a WHIR opening using the transcript's low-to-high leaf bits and the caller's shared root
-/// lanes. `assert_digest_eq_lanes` makes root equality a constraint, so a mismatched path has no
-/// satisfying witness.
-pub fn emit_verify_opening(
-    b: &mut LfmBuilder,
-    values: BlockValues<'_>,
-    index_bits: &[Bit],
-    siblings: &[WrapDigest],
-    root_lanes: &[Felt; 4],
-) {
-    emit_verify_opening_at(
-        b,
-        values,
-        index_bits,
-        siblings,
-        &RootLanes::one(*root_lanes),
-    );
-}
-
-/// [`emit_verify_opening`] against a root in the builder's digest width.
+/// lanes, in the builder's digest width. `assert_digest_eq_lanes` makes root equality a
+/// constraint, so a mismatched path has no satisfying witness.
 pub fn emit_verify_opening_at(
     b: &mut LfmBuilder,
     values: BlockValues<'_>,
@@ -368,7 +351,7 @@ impl TreeAuth {
     }
 
     /// Walk the low index bits to the cap and select its node with the high bits. For
-    /// [`TreeAuth::Root`] use [`emit_verify_opening`].
+    /// [`TreeAuth::Root`] use [`emit_verify_opening_at`].
     pub fn verify_opening(
         &self,
         b: &mut LfmBuilder,
