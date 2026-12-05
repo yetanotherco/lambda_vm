@@ -182,8 +182,6 @@ fn main() {
     compile_kernel("arith.cu", "arith.cubin", have_nvcc, &[]);
     // The table fills from records (`src/fill.rs`), loaded on first use, never
     // by the backend. Pinned on the host by `tests/host_kat/fill_host_kat.cpp`.
-    // `fill.cu` includes the levels' hash socket constants.
-    println!("cargo:rerun-if-changed=kernels/p1w16_constants.cuh");
     compile_kernel("fill.cu", "fill.cubin", have_nvcc, &[]);
     // The card-built LOAD, STORE and MEMW_R rows from the cached CPU logs
     // (`src/card_rows.rs`, `LAMBDA_VM_CARD_ROWS`: the default, words, and a

@@ -1,7 +1,7 @@
 //! The width-16 `LFM_HASH` socket for [`crypto::hash::poseidon1_w16`]. Each row reads four input
-//! cells and assigns a multiplicity to each of its four output cells. The 4-ary parent and leaf
-//! block consume cell 0; transcript updates can read every output. The caller supplies rate,
-//! capacity and any domain-tag lanes.
+//! cells and assigns a multiplicity to each of its four output cells. No program emits a width-16
+//! hash row, so every row of a proved trace is padding; the AIR (columns, constraints, constants)
+//! stays because the levels' socket is part of every prove and verify.
 //!
 //! The preprocessed prefix holds addresses, multiplicities and `IS_REAL`. S-box rows witness `x³`
 //! and `x⁷` at degree three and form intermediate inputs as affine combinations. [`OutForm::OnBus`]
@@ -20,8 +20,7 @@ use stark::proof::options::ProofOptions;
 
 use crate::tables::types::{BusId, FE, GoldilocksExtension, GoldilocksField};
 use crypto::hash::poseidon1_w16::{
-    self as p1, NUM_ROUNDS, STATE_FELTS, constants::MDS_CIRC_ROW, constants::ROUND_CONSTANTS,
-    is_full_round,
+    NUM_ROUNDS, STATE_FELTS, constants::MDS_CIRC_ROW, constants::ROUND_CONSTANTS, is_full_round,
 };
 use math::field::traits::IsPrimeField;
 
@@ -216,63 +215,6 @@ pub fn air(
     )
     .with_name("LFM_HASH16")
     .with_preprocessed(root, cols::PREP_WIDTH)
-}
-
-/// Runtime override of the lean upload: 0 = the default (on), 1 = off, 2 = on.
-static LEAN_UPLOAD_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Force the lean upload on (`Some(true)`), off (`Some(false)`) or back to the
-/// default (`None`, on): a test's control. It changes which bytes cross to the
-/// card, never the trace or the proof.
-pub fn set_lean_upload(on: Option<bool>) {
-    let v = match on {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    LEAN_UPLOAD_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Upload only preprocessed values and input lanes on the lean path. The card reconstructs the same
-/// round witness so the proof bytes are independent of the upload path.
-pub fn lean_upload_enabled() -> bool {
-    LEAN_UPLOAD_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) != 1
-}
-
-/// The device producer for a socket trace of `real_rows` permutation rows
-/// (the rest padding) under `form`: the R1 main commit uploads each row's
-/// prefix and inputs and rebuilds the witness on the card.
-#[cfg(feature = "cuda")]
-pub fn lean_upload_producer(form: OutForm, real_rows: usize) -> stark::trace::MainDevProducer {
-    stark::trace::MainDevProducer::poseidon1_w16_rows(
-        real_rows,
-        cols::PREP_WIDTH,
-        form.num_columns(),
-        form.rounds(),
-    )
-}
-
-/// Writes a permutation row's value columns for `input` (the preprocessed
-/// prefix is the caller's) and returns the permutation's output, which is the
-/// host reference's [`p1::permute`].
-pub fn fill_row(form: OutForm, input: [FE; STATE_FELTS], row: &mut [FE]) -> [FE; STATE_FELTS] {
-    row[cols::IN0..cols::IN0 + STATE_FELTS].copy_from_slice(&input);
-    let mut s = input;
-    for (r, rc) in ROUND_CONSTANTS.iter().enumerate() {
-        let mut f: [FE; STATE_FELTS] = core::array::from_fn(|i| s[i] + FE::from(rc[i]));
-        for (lane, a) in f.iter_mut().enumerate().take(sboxed_lanes(r)) {
-            let x3 = *a * *a * *a;
-            let x7 = x3 * x3 * *a;
-            row[form.x3(r, lane)] = x3;
-            row[form.x7(r, lane)] = x7;
-            *a = x7;
-        }
-        s = p1::mds(&f);
-    }
-    if form == OutForm::Columns {
-        row[form.out0()..form.out0() + STATE_FELTS].copy_from_slice(&s);
-    }
-    s
 }
 
 /// An affine form over the row: `Σ col[c]·main(c) + real·IS_REAL`.

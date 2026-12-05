@@ -83,51 +83,6 @@ impl core::fmt::Debug for MainDevProducer {
     }
 }
 
-#[cfg(feature = "cuda")]
-impl MainDevProducer {
-    /// The producer for a table whose row is one width-16 Poseidon1
-    /// permutation's witness: `prep_w` preprocessed words, the sixteen input
-    /// lanes, then from `rounds_off` the `x³`/`x⁷` of every S-boxed lane of every
-    /// round, for the first `real_rows` rows (padding rows hold zeros past their
-    /// inputs). It uploads the leading `prep_w + 16` words of each row and
-    /// derives the rest on the card (`math_cuda::fill::lfm_p1w16_socket_rows`),
-    /// word for word the host fill's. Declines (`None`) a trace of another
-    /// width or with more real rows than rows.
-    pub fn poseidon1_w16_rows(
-        real_rows: usize,
-        prep_w: usize,
-        width: usize,
-        rounds_off: usize,
-    ) -> Self {
-        Self(std::sync::Arc::new(
-            move |words: &[u64], rows: usize, cols: usize| {
-                const LANES: usize = 16;
-                let narrow_w = prep_w + LANES;
-                if cols != width || real_rows > rows || narrow_w > width || rounds_off < narrow_w {
-                    return None;
-                }
-                let mut narrow = vec![0u64; rows * narrow_w];
-                #[cfg(feature = "parallel")]
-                {
-                    use rayon::prelude::{ParallelSlice, ParallelSliceMut};
-                    narrow
-                        .par_chunks_mut(narrow_w)
-                        .zip(words.par_chunks(width))
-                        .for_each(|(n, w)| n.copy_from_slice(&w[..narrow_w]));
-                }
-                #[cfg(not(feature = "parallel"))]
-                for (n, w) in narrow.chunks_mut(narrow_w).zip(words.chunks(width)) {
-                    n.copy_from_slice(&w[..narrow_w]);
-                }
-                math_cuda::fill::lfm_p1w16_socket_rows(
-                    &narrow, rows, real_rows, prep_w, width, rounds_off,
-                )
-                .ok()
-            },
-        ))
-    }
-}
-
 /// Excluded from logical trace equality because it produces data the host
 /// trace already holds.
 #[cfg(feature = "cuda")]

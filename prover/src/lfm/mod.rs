@@ -155,8 +155,6 @@ mod lean_beside_tests;
 mod lean_cap_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod lean_mux_tests;
-#[cfg(all(test, feature = "cuda"))]
-mod lean_upload_tests;
 #[cfg(all(test, feature = "parallel"))]
 mod level_chain_tests;
 #[cfg(all(test, feature = "parallel"))]

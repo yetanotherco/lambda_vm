@@ -11,7 +11,9 @@ use stark::table::TableView;
 use stark::traits::TransitionEvaluationContext;
 
 use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
-use crypto::hash::poseidon1_w16 as p1;
+use crypto::hash::poseidon1_w16::{
+    self as p1, constants::MDS_CIRC_ROW, constants::ROUND_CONSTANTS,
+};
 use math::field::traits::IsPrimeField;
 
 use super::p1w16_socket::*;
@@ -55,6 +57,55 @@ fn violations(form: OutForm, row: &[FE]) -> Vec<usize> {
         .filter(|(_, v)| **v != FE::zero())
         .map(|(i, _)| i)
         .collect()
+}
+
+/// `permute(0, 1, …, 15)`: the crate's first known answer
+/// (`crypto::hash::poseidon1_w16::kat`), all sixteen lanes.
+const KAT0_OUT: [u64; p1::STATE_FELTS] = [
+    0x81c2ff551d3dd1a3,
+    0xa6f3ddabab7998e2,
+    0x4372186243233825,
+    0xd2bd8442c6cc6df7,
+    0x051a796f67578f23,
+    0x3b597e26481062ca,
+    0x19c3c48645baaabb,
+    0x7e142fc8bf48c2ce,
+    0x599ca659bfbf033f,
+    0x84e132ca4afd703d,
+    0xb758d5776f5185c3,
+    0xaf58bfc9cb74204e,
+    0x7015309157ec7e9c,
+    0xe57e7f42acfff2e0,
+    0x57043250e11a11bb,
+    0x656c21727540ab90,
+];
+
+/// Writes a permutation row's value columns for `input` (the preprocessed
+/// prefix is the caller's) and returns the permutation's output: the honest
+/// witness the constraint tests start from. No production path fills the
+/// socket (no program emits a width-16 hash row).
+fn fill_row(form: OutForm, input: [FE; p1::STATE_FELTS], row: &mut [FE]) -> [FE; p1::STATE_FELTS] {
+    row[cols::IN0..cols::IN0 + p1::STATE_FELTS].copy_from_slice(&input);
+    let mut s = input;
+    for (r, rc) in ROUND_CONSTANTS.iter().enumerate() {
+        let mut f: [FE; p1::STATE_FELTS] = core::array::from_fn(|i| s[i] + FE::from(rc[i]));
+        for (lane, a) in f.iter_mut().enumerate().take(sboxed_lanes(r)) {
+            let x3 = *a * *a * *a;
+            let x7 = x3 * x3 * *a;
+            row[form.x3(r, lane)] = x3;
+            row[form.x7(r, lane)] = x7;
+            *a = x7;
+        }
+        s = core::array::from_fn(|o| {
+            (0..p1::STATE_FELTS).fold(FE::zero(), |acc, i| {
+                acc + FE::from(MDS_CIRC_ROW[(i + p1::STATE_FELTS - o) % p1::STATE_FELTS]) * f[i]
+            })
+        });
+    }
+    if form == OutForm::Columns {
+        row[form.out0()..form.out0() + p1::STATE_FELTS].copy_from_slice(&s);
+    }
+    s
 }
 
 fn sample_input() -> [FE; p1::STATE_FELTS] {
@@ -144,11 +195,10 @@ fn every_constraint_is_degree_three_or_less_and_some_reach_three() {
     }
 }
 
-/// An honest row satisfies every constraint, and the filler's output is the
-/// host reference's permutation (and the first known answer).
+/// An honest row satisfies every constraint, and the witness's output is the
+/// first known answer, all sixteen lanes.
 #[test]
-fn honest_rows_satisfy_every_constraint_and_match_the_host_reference() {
-    const KAT0_OUT_LANE0: u64 = 9_350_316_517_402_464_675;
+fn honest_rows_satisfy_every_constraint_and_match_the_known_answer() {
     for form in FORMS {
         for input in [
             sample_input(),
@@ -156,12 +206,12 @@ fn honest_rows_satisfy_every_constraint_and_match_the_host_reference() {
             [FE::zero(); p1::STATE_FELTS],
             [-FE::one(); p1::STATE_FELTS],
         ] {
-            let (row, out) = real_row(form, input);
+            let (row, _) = real_row(form, input);
             assert_eq!(violations(form, &row), Vec::<usize>::new(), "{form:?}");
-            assert_eq!(out, p1::permute(input), "{form:?}");
         }
         let (_, out) = real_row(form, core::array::from_fn(|i| FE::from(i as u64)));
-        assert_eq!(out[0], FE::from(KAT0_OUT_LANE0), "{form:?}");
+        let out: Vec<u64> = out.iter().map(canon).collect();
+        assert_eq!(out, KAT0_OUT, "{form:?}");
     }
 }
 
@@ -310,8 +360,7 @@ fn composition_program_sizes() {
     }
 }
 
-/// Canonical `u64` of a felt (test printing).
-#[allow(dead_code)]
+/// Canonical `u64` of a felt.
 fn canon(x: &FE) -> u64 {
     Gl::canonical(x.value())
 }

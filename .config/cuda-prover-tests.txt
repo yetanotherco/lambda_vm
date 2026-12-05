@@ -1,10 +1,8 @@
 # Nextest binary ID and test-name glob. Include CUDA-specific tests and tests
 # that check a device path explicitly. Ignored cases have their own targets.
 lambda-vm-prover::gpu_constraint_interp_real *
-lambda-vm-prover::p1_grind_dispatch *
 lambda-vm-prover block_whir::card_rows_refusal_tests::*
 lambda-vm-prover lfm::commit::device_parity::*
-lambda-vm-prover lfm::lean_upload_tests::the_producer_is_attached_to_the_socket_trace_exactly_when_the_knob_is_on
 lambda-vm-prover tables::keccak_rnd::card_tests::*
 lambda-vm-prover tables::mem_card_tests::*
 lambda-vm-prover tables::trace_builder::windowed::card_records_card_tests::*
