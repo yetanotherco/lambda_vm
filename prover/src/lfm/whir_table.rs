@@ -11,7 +11,6 @@ use stark::multilinear_table::weight_slots;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension, GoldilocksField};
 
-use super::algebraic_commit::leaf_capacity;
 use super::builder::{Ext, LfmBuilder};
 use super::whir_air::{combine_rows, emit_combine};
 use super::whir_bus::{BusInputs, Cost, claim_statements_cost, emit_claim_statements};
@@ -529,12 +528,6 @@ pub fn table_verify_cost(shape: &TableShape<'_>, entry: SpongeEntry) -> TableCos
     for value in table_constants(shape, degree) {
         leg.constant(value);
     }
-    // Add one capacity constant per distinct hashed leaf width. The program's pooled count is a set
-    // of values, so repeated widths cost one row.
-    for hash in schedule.hashes() {
-        leg.constant_word(leaf_capacity(hash.felts()));
-    }
-
     TableCost { leg, schedule }
 }
 

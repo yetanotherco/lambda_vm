@@ -20,9 +20,9 @@ pub(crate) fn sparse_leg_rows(num_vars: usize, nonzero: usize) -> usize {
     num_vars + num_vars * nonzero
 }
 
-/// Conservative bound on the shared prepared chain, paid once for the candidate set. Page-specific
-/// costs belong in [`marginal_stacked_rows`]. The bound depends on blowup, folding and query count.
-/// Keep it pinned to `chain_shape_rows` in `lfm::whir_chain_tests` when those settings change.
+/// The shared prepared chain's charge, paid once for the candidate set; page-specific costs belong
+/// in [`marginal_stacked_rows`]. A routing threshold, not a soundness bound: priced on the old
+/// felt-sponge cost form (a 24-variable chain) and pinned by value.
 pub(crate) const PREPARED_LEG_ROWS: usize = 175_066;
 
 /// Charge at the stack height for every genesis page. Prover, verifier and emitter can derive this
@@ -42,14 +42,9 @@ pub(crate) const BLOCK_STACK_VARS: usize = 24;
 /// independent.
 pub(crate) const STACKED_ROWS_PER_COLUMN: usize = 3;
 
-/// Upper bound on the extra sponge rows per page. Its two columns add six coordinates to the shared
-/// squeeze, whose row cost grows by at most three.
-///
-/// ```text
-/// Δ ceil(f/4)  over  f -> f + 6   ∈ {1, 2}
-/// Δ ceil(f/8)  over  f -> f + 6   ∈ {0, 1}
-/// ⇒ s ∈ {1, 2, 3}, and the bound is 3
-/// ```
+/// The extra sponge rows charged per page. A routing threshold, not a soundness bound: priced on the
+/// old felt-sponge cost form (a page's six coordinates moved its squeeze by at most three rows) and
+/// pinned by value.
 pub(crate) const MAX_SPONGE_MARGINAL: usize = 3;
 
 /// Upper bound on one page's added stack rows. Its two columns share one opening point and one

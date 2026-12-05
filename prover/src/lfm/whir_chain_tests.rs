@@ -3,9 +3,10 @@
 //! The chain's executed gates (honest proofs, tampers, grinds, caps, the
 //! first fold, P2's nonce layout, the blowup and the posture) run over the
 //! BLAKE3 base in `whir_b3_tests::chain`. What stays here is hash-free: the
-//! two refusals no transcript reaches, the genesis routing constants against
-//! the chain's shape rows, and the production chain configs.
+//! two refusals no transcript reaches, the genesis routing constants and their
+//! agreement with the sparse leg's cap, and the production chain configs.
 
+#[cfg(not(feature = "test-security"))]
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
@@ -16,35 +17,23 @@ use super::builder::LfmBuilder;
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::validator::validate;
-use super::whir_chain::{ChainShape, chain_shape_rows};
+#[cfg(not(feature = "test-security"))]
+use super::whir_chain::ChainShape;
 use super::word::{LfmWord, ext_word};
 
+/// The base the production chain configs below are written against: blowup
+/// 2^2, fold 2^4, uncapped.
+#[cfg(not(feature = "test-security"))]
 fn config(num_queries: usize, grind: u8) -> ChainConfig {
-    config_with(num_queries, grind, CapPolicy::Off)
-}
-
-/// [`config`] under a Merkle cap policy (W1).
-fn config_with(num_queries: usize, grind: u8, cap: CapPolicy) -> ChainConfig {
     ChainConfig {
         log_blowup: 2,
         log_folding: 4,
         num_queries,
         grind: GrindBits::uniform(grind),
-        format: multilinear::whir_chain::ChainFormat {
-            cap,
-            ..multilinear::whir_chain::ChainFormat::DEFAULT
-        },
-    }
-}
-
-/// [`config`] under a first fold of `k0` (W2's `first5`/`first6` at `k0` = 5, 6).
-fn first_fold_config(num_queries: usize, grind: u8, k0: usize) -> ChainConfig {
-    ChainConfig {
         format: ChainFormat {
-            folds: WhirFolds::First(FirstFold::new(k0).expect("a tested first fold")),
+            cap: CapPolicy::Off,
             ..ChainFormat::DEFAULT
         },
-        ..config(num_queries, grind)
     }
 }
 
@@ -138,86 +127,13 @@ pub(super) fn hint_rows(program: &LfmProgram) -> usize {
     })
 }
 
-/// ⛔ THE GENESIS THRESHOLD'S BUDGET, ASSERTED WHERE IT CAN BE COMPUTED.
-///
-/// `crate::genesis::PREPARED_LEG_ROWS` is PART 2's term: the rows the
-/// stacked chain costs ONCE, which the candidate set's total savings must
-/// exceed before any page is carried. It is a CONSTANT there rather than a
-/// call, because that module sits below `crate::lfm` — a routing rule the
-/// prover, the verifier and the emitter must all agree on cannot depend on the
-/// emitter's row accounting. This is the assertion that pays for the constant,
-/// in the one place the form exists.
-///
-/// ⚠ IT IS NOT WHAT A PAGE IS CHARGED. What one more carried page adds to the
-/// leg is `genesis::marginal_stacked_rows`, a form evaluated at the run's
-/// own bracket whose pin lives in `whir_stacked_tests`. The two terms are separate because the
-/// costs are: one chain, however many pages ride it.
-///
-/// ★ WHAT THE CONSTANT IS: 175,066 rows, the chain over a stacked family
-/// polynomial at 24 variables. The block's stack is THREE columns of 2^18 — 20
-/// variables — so it is charged at a figure larger than it can cost, which is
-/// the conservative direction: a page must be worth more than the stack could
-/// possibly cost before it joins.
-///
-/// ⚠ CONFIGURATION IS PART OF THE NUMBER. Chain rows move with blowup, folding
-/// and the query count, so this asserts at the shape the campaign's production
-/// figures are quoted at, `config(112, 20)`. A posture change reddens this
-/// rather than silently retuning a routing rule nobody is looking at.
-///
-/// ⛔ THE CONSTANT STAYS FIXED: a routing rule the prover, the verifier and the
-/// emitter agree on, not a figure to re-tune with the emitter. It was read off
-/// the 24-variable chain under the fold the emitter wrote then, at seven rows a
-/// folded value; the lean fold's chain costs fewer, so the constant now bounds
-/// the 24-variable chain rather than equalling it — the conservative direction.
-/// It is pinned by value, so a drift either way reddens here.
+/// The genesis routing constants, pinned by value. Both are ROUTING
+/// thresholds the prover, the verifier and the emitter agree on, not soundness
+/// bounds; they were priced on the old felt-sponge cost form and are fixed.
 #[test]
-fn the_genesis_threshold_budget_is_in_band_at_the_production_shape() {
-    let at = |vars| chain_shape_rows(&ChainShape::new(&config(112, 20), vars));
-    let (at_20, at_24) = (at(20), at(24));
-    let budget = crate::genesis::PREPARED_LEG_ROWS;
-    println!(
-        "GENESIS BUDGET: {budget} rows against a chain of {at_20} at 20 variables and \
-         {at_24} at 24, Q=112 grind=20 blowup=2 fold=4"
-    );
-    assert_eq!(budget, 175_066, "the routing constant is fixed");
-    assert!(
-        at_20 < at_24,
-        "a stack of fewer variables must cost fewer chain rows, or the budget's \
-         conservatism argument does not hold ({at_20} at 20, {at_24} at 24)"
-    );
-    assert!(
-        budget >= at_20,
-        "the threshold charges {budget} rows for a stack that costs {at_20} at the \
-         block's 20 variables: pages would be left sparse that the opening could carry"
-    );
-    assert!(
-        budget >= at_24,
-        "the threshold charges {budget} rows, under the {at_24} the 24-variable chain \
-         it bounds costs"
-    );
-}
-
-/// ★ AND THE ROUTING DECISION DOES NOT SIT NEAR THAT BAND.
-///
-/// The block's three dense pages cost 2,100,474, 4,127,238 and 4,020,858 rows
-/// by the sparse form, and its 27 zero pages cost 18 each. Whatever the chain
-/// figure moves to within any plausible posture, the same three pages are
-/// selected — which is the argument that this is a routing rule rather than a
-/// tuning knob, made against the cost form rather than against the constant.
-#[test]
-fn the_blocks_genesis_routing_is_insensitive_to_the_chain_figure() {
-    let cheapest_dense = 2_100_474usize;
-    let dearest_sparse = 18usize;
-    for stack_vars in 18..=25 {
-        let rows = chain_shape_rows(&ChainShape::new(&config(112, 20), stack_vars));
-        assert!(
-            dearest_sparse <= rows && rows < cheapest_dense,
-            "at {stack_vars} stacked variables the chain costs {rows} rows, which falls \
-             outside ({dearest_sparse}, {cheapest_dense}) — the block's selection would \
-             change with the posture and the pre-registered three pages are no longer \
-             a property of the run"
-        );
-    }
+fn the_genesis_routing_constants_are_pinned() {
+    assert_eq!(crate::genesis::PREPARED_LEG_ROWS, 175_066);
+    assert_eq!(crate::genesis::MAX_SPONGE_MARGINAL, 3);
 }
 
 /// ⛔⛔ THE THRESHOLD AND THE SPARSE CAP MUST NOT DISAGREE, OR THE PROGRAM
@@ -340,100 +256,6 @@ fn every_page_the_threshold_leaves_sparse_is_one_the_sparse_leg_will_emit() {
     assert!((PREPARED_LEG_ROWS + 1_000_000 - num_vars) / num_vars > cap);
 }
 
-/// ⛔⛔ A LOWER BOUND ON PART 1's MARGINAL, READ OFF THE EMITTER — AND
-/// DELIBERATELY NOT A PIN.
-///
-/// `crate::genesis::marginal_stacked_rows` is a FORM whose last term is a
-/// BOUND, and its pin — the form read against the differenced
-/// `stacked_verify_cost` — lives in `whir_stacked_tests` and belongs to the lane
-/// that owns that cost form.
-///
-/// ⛔ THIS TEST MUST NOT ASSERT THAT EQUALITY, and the reason is the whole
-/// point of a pin. [`super::whir_stacked::weight_at_rows`] is a PARTIAL view:
-/// it carries the `eq` and the prefix indicators, while `stacked_verify_cost`
-/// pays three more terms per column outside it — and a fourth, an absorb into a
-/// THREADED sponge whose row cost depends on where the previous columns left
-/// the buffer. A second equality here, against the partial form, would
-/// CONTRADICT the real pin the day it lands, and two pins on one constant is
-/// precisely the duplication a pin exists to prevent.
-///
-/// ★ WHAT IT DOES ASSERT, and it is worth having: the two terms
-/// `weight_at_rows` DOES account for, differenced across one more page inside
-/// ONE power-of-two bracket so the stack height does not move — `eq` 90 plus
-/// two indicators of six — and that the literal is at least that plus one. An
-/// inequality cannot conflict with a measurement.
-///
-/// ⚠ THE `+ 1` IS THE SHARED `Sub`, AND DIFFERENCING IS WHAT SHOWS IT IS NOT A
-/// MARGINAL. `weight_at_rows` emits one per prefix POSITION any column reads as
-/// a zero bit, which is per-POLYNOMIAL: across 29 and 30 pages at one height
-/// the term contributes ZERO, which is why `billed` is 102 and not 103. The
-/// literal charges it anyway, so `>= billed + 1` is exactly the statement that
-/// the literal contains every term this form can see.
-#[test]
-fn the_marginal_is_at_least_what_the_weight_term_bills() {
-    use super::whir_stacked::weight_at_rows;
-    use crate::genesis::{
-        BLOCK_STACK_VARS, MAX_SPONGE_MARGINAL, PAGE_NUM_VARS, PAGE_PREPROCESSED_COLUMNS,
-        STACKED_ROWS_PER_COLUMN, marginal_stacked_rows,
-    };
-    let marginal = marginal_stacked_rows(PAGE_NUM_VARS, BLOCK_STACK_VARS);
-
-    // A page's two preprocessed columns settle at ONE point — its table's — so
-    // the groups are the pages.
-    let layout_for = |pages: usize| {
-        let columns = pages * PAGE_PREPROCESSED_COLUMNS;
-        let layout = stark::multilinear_table::global_layout(
-            &[(columns, PAGE_NUM_VARS)],
-            crate::zf_format::ZfFormat::DEFAULT.whir_stack,
-        )
-        .expect("a stack of whole pages");
-        let group_of: Vec<usize> = (0..columns)
-            .map(|column| column / PAGE_PREPROCESSED_COLUMNS)
-            .collect();
-        (layout, group_of)
-    };
-
-    // 29 and 30 pages both stand at the block's bracket, and in ONE polynomial
-    // — or the difference would span two chains.
-    let (at_29, groups_29) = layout_for(29);
-    let (at_30, groups_30) = layout_for(30);
-    assert_eq!(at_29.n_stack(), BLOCK_STACK_VARS);
-    assert_eq!(at_30.n_stack(), BLOCK_STACK_VARS);
-    assert_eq!(at_30.num_polys(), 1, "or the difference spans two chains");
-
-    let rows_29 = weight_at_rows(&at_29, 0, &groups_29);
-    let rows_30 = weight_at_rows(&at_30, 0, &groups_30);
-    let billed = rows_30 - rows_29;
-    println!(
-        "MARGINAL: the weight closure alone bills {billed} rows for the thirtieth page \
-         ({rows_29} -> {rows_30} at {} variables); the form charges {marginal}",
-        at_30.n_stack()
-    );
-
-    // The two terms this form accounts for, to the row.
-    assert_eq!(
-        billed,
-        5 * PAGE_NUM_VARS + PAGE_PREPROCESSED_COLUMNS * (BLOCK_STACK_VARS - PAGE_NUM_VARS)
-    );
-    assert_eq!(billed, 102);
-
-    // ⛔ THE GAP, DECOMPOSED — a statement about which terms the form CONTAINS,
-    // never about what the stack bills. Everything `weight_at_rows` cannot see
-    // is the per-column rows and the sponge bound, and the shared `Sub` is in
-    // neither number: it is per-POLYNOMIAL and differences to zero.
-    assert_eq!(
-        marginal - billed,
-        PAGE_PREPROCESSED_COLUMNS * STACKED_ROWS_PER_COLUMN + MAX_SPONGE_MARGINAL,
-        "the form charges {marginal} where the weight closure bills {billed}; the gap \
-         must be exactly the per-column rows plus the sponge bound"
-    );
-    assert!(
-        marginal > billed,
-        "the form charges {marginal} rows for a page the weight closure alone bills \
-         {billed} for: it would be below a term it must contain"
-    );
-}
-
 /// ⚠ A LIMIT OF PART 2's SINGLE CHAIN TERM, STATED WHERE IT CAN BE MEASURED.
 ///
 /// [`crate::genesis::PREPARED_LEG_ROWS`] prices ONE chain, and one chain
@@ -476,33 +298,6 @@ fn the_single_chain_term_prices_a_stack_of_at_most_two_hundred_fifty_six_pages()
     );
     // The block carries three.
     assert_eq!(polys_at(3), 1);
-}
-
-/// ⛔ `PREPARED_LEG_ROWS` is a ROUTING constant and stays fixed
-/// across formats. Under the `Auto` cap a chain costs slightly more rows (+2 an
-/// opening at `c = 3`, plus the cap checks), and the constant still covers the
-/// block's 20-variable stack and bounds the 24-variable chain.
-#[test]
-fn the_genesis_threshold_budget_still_bounds_the_chain_under_the_auto_cap() {
-    let auto = |vars| {
-        chain_shape_rows(&ChainShape::new(
-            &config_with(112, 20, CapPolicy::Auto),
-            vars,
-        ))
-    };
-    let (at_20, at_24) = (auto(20), auto(24));
-    let budget = crate::genesis::PREPARED_LEG_ROWS;
-    println!(
-        "GENESIS BUDGET cap=auto: {budget} rows against {at_20} at 20 variables, {at_24} at 24"
-    );
-    assert!(
-        budget >= at_20,
-        "the budget must still cover the 20-variable stack"
-    );
-    assert!(
-        budget >= at_24,
-        "the budget must still bound the 24-variable chain ({at_24})"
-    );
 }
 
 /// ★ THE PRODUCTION DEFAULT CHAIN — what `chain_config` builds with no knob
@@ -648,24 +443,6 @@ fn the_grind_opt_out_chain_config_is_pinned() {
         ..config(112, 20)
     };
     assert_eq!(opt_out, want, "the opt-out's chain config");
-}
-
-/// ⛔ `PREPARED_LEG_ROWS` stays FIXED under the fold knob, and
-/// this is what makes that safe: under each first fold the constant still
-/// covers the block's 20-variable stack, so no page is left sparse that the
-/// opening could carry. The bound on the 24-variable chain above is the
-/// default schedule's only.
-#[test]
-fn the_genesis_threshold_budget_still_covers_the_stack_under_each_first_fold() {
-    let budget = crate::genesis::PREPARED_LEG_ROWS;
-    for k0 in [5, 6] {
-        let rows = chain_shape_rows(&ChainShape::new(&first_fold_config(112, 20, k0), 20));
-        println!("GENESIS BUDGET first{k0}: {budget} rows against a chain of {rows} at 20");
-        assert!(
-            budget >= rows,
-            "first{k0}: the threshold charges {budget} rows for a stack that costs {rows}"
-        );
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {

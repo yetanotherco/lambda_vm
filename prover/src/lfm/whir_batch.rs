@@ -11,7 +11,6 @@ use stark::multilinear_table::{ArguePlan, weight_slots};
 
 use crate::tables::types::FEE;
 
-use super::algebraic_commit::leaf_capacity;
 use super::builder::{Ext, LfmBuilder};
 use super::whir_air::{combine_rows, emit_combine};
 use super::whir_bus::{
@@ -987,16 +986,12 @@ fn argue_rest_cost(
     }
 }
 
-/// The Newton constants of every sumcheck degree and the sponge's
-/// capacities, added to a leg's cost.
+/// The Newton constants of every sumcheck degree, added to a leg's cost.
 fn finish_cost(mut leg: Cost, schedule: SpongeSchedule, degrees: Vec<usize>) -> TableCost {
     for d in degrees {
         for value in newton_constants(d) {
             leg.constant(value);
         }
-    }
-    for hash in schedule.hashes() {
-        leg.constant_word(leaf_capacity(hash.felts()));
     }
     TableCost { leg, schedule }
 }

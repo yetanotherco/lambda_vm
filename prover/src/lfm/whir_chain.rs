@@ -102,7 +102,7 @@ use super::whir_poly::{
     emit_eq_eval, emit_sumcheck_round, eq_eval_rows_again, sumcheck_round_rows,
 };
 use super::whir_transcript::{
-    COORDINATES_PER_EXT, SpongeEntry, SpongeHash, SpongeSchedule, WhirTranscript, emit_grind_check,
+    COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, emit_grind_check,
 };
 use super::word::{LfmWord, ext_word};
 
@@ -763,10 +763,9 @@ pub fn chain_query_rows(shape: &ChainShape) -> usize {
 /// parts, the sumchecks, the out-of-domain chain, the claim updates, and the
 /// tail.
 ///
-/// ⚠ The grinds' `state_rows` term is NOT here. A `state()` hashes whatever the
-/// sponge is holding at that moment, which is a property of the schedule rather
-/// than of the shape; it is in [`chain_hash_schedule`], as a `State` event,
-/// beside the transcript's own squeezes.
+/// ⚠ The grinds' `state()` hash is NOT here. It hashes whatever the sponge is
+/// holding at that moment, which is a property of the schedule rather than of
+/// the shape; it is in [`chain_sponge`], beside the transcript's own squeezes.
 pub fn chain_fixed_rows(shape: &ChainShape) -> usize {
     let (folding, ood, query) = shape.grind;
     let mut rows = 0;
@@ -879,8 +878,8 @@ pub fn eq_index_rows(trees: usize) -> usize {
 }
 
 /// A grind's rows beyond the sponge state it reads — see
-/// [`super::whir_transcript::grind_check_rows`], whose `state_rows` term
-/// belongs to the schedule.
+/// [`super::whir_transcript::grind_check_rows`]; the state hash belongs to the
+/// schedule.
 const fn grind_fixed(bits: usize) -> usize {
     super::whir_transcript::grind_check_rows(bits)
 }
@@ -916,16 +915,15 @@ pub fn chain_grind_perms(shape: &ChainShape) -> usize {
 /// Permutations one grind check spends: its two hashes.
 const PERMS_PER_GRIND: usize = 2;
 
-/// ★ The chain's SCHEDULE: every hash its transcript performs, in order, and
-/// how many felts each one hashes.
+/// ★ The chain's SCHEDULE: every hash its transcript performs, in order,
+/// driven into a schedule the CALLER owns — so the sponge a chain leaves behind
+/// is reachable, and the next leg of the same program continues from it.
 ///
 /// This is the half of the chain's cost that the shape alone does not give,
-/// because a sponge's cost is what its BUFFER holds at each hash and the buffer
-/// is a running quantity. It is derived here from the round structure — the
-/// absorbs, the draws, the `state()` reads and the candidates a squeeze hands
-/// out — and NOT read off [`WhirTranscript`], which is a different state
-/// machine written for a different purpose. Its gate is the emitted program
-/// (`whir_b3_tests::chain::a_blake3_chain_emits_its_compression_closed_form`).
+/// because a sponge's cost is what it holds at each hash. It is derived here
+/// from the round structure — the absorbs, the draws, the `state()` reads and
+/// the candidates a squeeze hands out — and NOT read off [`WhirTranscript`],
+/// which is a different state machine written for a different purpose.
 ///
 /// Every absorb by the shape it comes from: `SUMCHECK_DEGREE ·
 /// COORDINATES_PER_EXT` felts a sumcheck round, `DIGEST_FELTS` for a successor
@@ -934,26 +932,15 @@ const PERMS_PER_GRIND: usize = 2;
 /// `gamma` on a round with a successor, and `num_queries` bounded draws in the
 /// query phase — which come FIRST and together, because `sample_queries` draws
 /// them all before any opening is checked (`whir_round.rs:68-76`).
-pub fn chain_hash_schedule(shape: &ChainShape, entry: SpongeEntry) -> Vec<SpongeHash> {
-    let mut sponge = SpongeSchedule::new(entry);
-    chain_sponge(shape, &mut sponge);
-    sponge.hashes().to_vec()
-}
-
-/// ★ The same round structure, driven into a schedule the CALLER owns — so the
-/// sponge a chain leaves behind is reachable, and the next leg of the same
-/// program continues from it.
 ///
-/// ⚠ **This is the one place the chain's round structure is written**, and
-/// [`chain_hash_schedule`] is a thin wrapper over it rather than a second copy.
-/// A caller that needs the successor entry — `stacked_eval`'s wrapper threading
+/// ⚠ **This is the one place the chain's round structure is written.** A
+/// caller that needs the successor entry — `stacked_eval`'s wrapper threading
 /// one sponge through every polynomial's chain — could instead replay the
 /// structure beside this one, and that replay would be a second thing to keep
 /// in step: the schedule's gate
 /// (`whir_b3_tests::chain::a_blake3_chain_emits_its_compression_closed_form`)
 /// compares THIS walk against the emitted program, and would say nothing about
 /// a copy.
-/// Sharing the walk puts the caller inside that gate.
 pub fn chain_sponge(shape: &ChainShape, sponge: &mut SpongeSchedule) {
     let (folding, ood, query) = shape.grind;
 

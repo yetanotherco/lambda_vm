@@ -13,7 +13,6 @@ use multilinear::whir::Domain;
 
 use crate::tables::types::{FEE, GoldilocksField};
 
-use super::algebraic_commit::leaf_capacity;
 use super::builder::{Cell, Ext, LfmBuilder};
 use super::edsl::WrapDigest;
 use super::instr::Addr;
@@ -541,33 +540,17 @@ impl StackedCost {
         &self.schedule
     }
 
-    /// ★ The `LFM_CONST` words this leg OWNS, deduplicated — the two kinds it
-    /// can name:
-    ///
-    /// - `FEE::one()`, ONE row for the whole program. [`emit_challenge_powers`]
-    ///   seeds its accumulator with it, [`emit_weight_at`] reaches for it for
-    ///   `1 − at_j` and for a full-height column's empty indicator, and every
-    ///   chain's `emit_verify_weighted` interns it as its `one`; the pool is
-    ///   keyed on the canonical word (`builder.rs:170-181`), so they are one row
-    ///   between them.
-    /// - `leaf_capacity(felts)` per hash of the THREADED schedule.
-    ///   `algebraic_leaf_hash` interns it for the leaf it is about to hash
-    ///   (`edsl.rs:676-692`), so a program pays one per distinct leaf length —
-    ///   and, because the word carries `felts % RATE_FELTS`, lengths sharing
-    ///   that residue share the row. No per-hash form can see this; it is taken
-    ///   off the finished schedule, the way `table_verify_cost` takes it.
+    /// ★ The `LFM_CONST` words this leg OWNS: `FEE::one()`, ONE row for the
+    /// whole program. [`emit_challenge_powers`] seeds its accumulator with it,
+    /// [`emit_weight_at`] reaches for it for `1 − at_j` and for a full-height
+    /// column's empty indicator, and every chain's `emit_verify_weighted`
+    /// interns it as its `one`; the pool is keyed on the canonical word
+    /// (`builder.rs:170-181`), so they are one row between them.
     ///
     /// The chains' OTHER constants are not named here, for the same reason
     /// `chain_rows` does not name them.
     pub fn own_constants(&self) -> Vec<LfmWord> {
-        let mut words: Vec<LfmWord> = vec![ext_word(&FEE::one())];
-        for hash in self.schedule.hashes() {
-            let word = leaf_capacity(hash.felts());
-            if !words.contains(&word) {
-                words.push(word);
-            }
-        }
-        words
+        vec![ext_word(&FEE::one())]
     }
 }
 
