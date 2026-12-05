@@ -98,7 +98,11 @@ For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
 checks RAM by aligned 8-byte words. Both commands refuse environment overrides for the
-proof format. Each compression level has fixed recursion parameters at the 128-bit production target.
+proof format. Each compression level has fixed recursion parameters.
+
+**128-bit security target.** The weakest round is 129.06 bits given mutual correlated agreement
+up to the Johnson radius. Summing all errors in the default published block proof gives about
+123 bits. BLAKE3's 256-bit output caps the claim at 128 bits. [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)
 
 Run `verify` on the proof file.
 

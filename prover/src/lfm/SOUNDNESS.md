@@ -439,10 +439,8 @@ one the width defects want: put the distinction in a TYPE, and the doc cannot li
 
 ## 8. Proven bits at the aggregation-era presets (the η re-tune, applied)
 
-Every security claim in this stack is quoted in PROVEN bits under the
-Johnson/proximity-gaps bound (1 − √ρ regime) — never the capacity conjecture.
-Two consequences of the adopted η re-tune, both derivation-level (no runtime
-parameter moved):
+The aggregation-era estimates below use the Johnson/proximity-gaps bound
+(1 − √ρ regime). The slack η in that calculation is an analysis parameter.
 
 1. **Per-table / per-proof base.** At blowup 4 / 110 queries the presets'
    proven soundness re-derives from ≈ 95.5 bits to ≈ 114–117 bits at the SAME
@@ -468,3 +466,9 @@ global wrap's 2^20, the aggregator's 2^21 — holds through q = 121
 global proof's terminal at 2^8 to keep the global wrap under its boundary.
 Raising q is a preset decision with registry consequences (new program
 identities), not part of this note.
+
+## 9. Production WHIR security
+
+**128-bit target.** The weakest round has a proven bound of 129.06 bits given mutual correlated
+agreement up to the Johnson radius. Summing all errors in the default published block proof
+gives about 123 bits. BLAKE3's 256-bit output caps the claim at 128 bits. [BCHKS25 Theorem 4.6](https://www.math.toronto.edu/swastik/rs-proximity-gaps-2025.pdf#page=28)

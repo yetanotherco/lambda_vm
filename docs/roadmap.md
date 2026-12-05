@@ -48,7 +48,7 @@ The first version is going to use the primitives contained in [lambdaworks](http
 | Lookup arguments            | Linking tables via lookup arguments | In progress |
 | Multi-table Merkle trees (MTMT)   | Merkle tree that can be used to commit to polynomials of various sizes | In progress
 | Multi-FRI                   | Perform FRI using MTMT | Planned |
-| Adjust parameters           | Adjust parameters for 128 bits of security | Planned |
+| 128-bit security target     | [Production proof security](cryptography/security.md) | Implemented |
 
 ## GPU and performance
 

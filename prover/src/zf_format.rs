@@ -143,10 +143,8 @@ pub const LEGACY_WHIR_LOG_BLOWUP: usize = 2;
 /// (`multilinear::query_count::num_queries`): at the default fold schedule and
 /// 18 query-grind bits, blowup 2 charges Q 229 at every stack of 23 variables or
 /// more (six rounds from 23, seven from 27) and 228 from 15 to 22 (five), where
-/// blowup 4 charges 114; a block's BITWISE holds its tallest stack at 25. Every
-/// phase keeps the conjectured (Johnson-regime) 128 bits: the binding phase is
-/// the unground fold at 27 variables, 130.393 → 130.344 per polynomial (128.393 →
-/// 128.344 under `GroupFold::Indexed`); the query phases move 130.907 → 130.946.
+/// blowup 4 charges 114; a block's BITWISE holds its tallest stack at 25.
+/// See [`crate::security_posture`] for the per-round security bound.
 /// The recursion's own proofs (`lfm::proof::aggregation_wrap_options`) do not
 /// read it. Widening this list is a format decision, not a parser one.
 pub const WHIR_BLOWUPS: [u8; 2] = [4, 2];
@@ -207,12 +205,8 @@ pub const PRODUCTION_WHIR_GRIND_BITS: u8 = 18;
 pub const LEGACY_WHIR_GRIND_BITS: u8 = 20;
 
 /// The grind bits `LAMBDA_VM_ZF_WHIR_GRIND_BITS` accepts. 18 trades two grind
-/// bits for two queries (Q 112 → 114 at every production height from 15 to 27
-/// variables), and every phase keeps at least the conjectured (Johnson-regime)
-/// minimum it has at 20: the binding phase is the unground fold at 27 variables
-/// (130.393 per polynomial; 128.393 under `GroupFold::Indexed`, D-ONECHAIN),
-/// which neither the query grind nor Q reaches; the query phases move 130.926 →
-/// 130.907.
+/// bits for two queries (Q 112 → 114 at blowup 4 for production heights
+/// from 15 to 27 variables).
 /// Not below 18: each bit given up costs every chain the recursion verifies a
 /// query (on the block, every block leaf's in-guest openings).
 /// Widening this list is a format decision, not a parser one.
@@ -351,17 +345,12 @@ impl ZfFormat {
     /// 8.0 s and 8 GiB of host memory on the STARK pipeline, so it is a knob
     /// (`LAMBDA_VM_ZF_ONE_ROW=auto`), recommended for the STARK pipeline.
     /// P2 `whir_grind=query` grinds the WHIR base chains before their queries
-    /// only. It costs no proven bits: of a round's three grinds only the query
-    /// one raises the proven minimum ([`WhirGrind`]), and the query counts, the
-    /// query grinds and the blowups are the legacy ones. It changes no STARK
-    /// proof. `LAMBDA_VM_ZF_WHIR_STACK=25` is the stack's rollback and
-    /// `LAMBDA_VM_ZF_WHIR_GRIND=all` the grind's. `whir_grind_bits=18` grinds
-    /// two bits fewer and buys them back with two queries (Q 112 → 114): the
-    /// conjectured (Johnson) minimum stays 130.393 bits per polynomial (128.393
-    /// under `GroupFold::Indexed`), at the unground fold (WHIR block base −0.90
-    /// s, FAST 320). `LAMBDA_VM_ZF_WHIR_GRIND_BITS=20` is its rollback.
+    /// only. `LAMBDA_VM_ZF_WHIR_STACK=25` is the stack's rollback and
+    /// `LAMBDA_VM_ZF_WHIR_GRIND=all` the grind's. `whir_grind_bits=18` trades
+    /// two grind bits for two queries at blowup 4 (Q 112 → 114).
+    /// `LAMBDA_VM_ZF_WHIR_GRIND_BITS=20` is its rollback.
     /// `whir_blowup` is 2: the base code at rate 1/2, Q 229 (228 below 23
-    /// variables) at the same conjectured 128 bits, the base proof x1.78. It
+    /// variables), the base proof x1.78. It
     /// halves the card's commit and costs recursion leaves; measured faster once
     /// the host stopped binding the commit phase (KECCAK_RND filled on the card:
     /// whole block -2.46 s median, -1.94 s large). `LAMBDA_VM_ZF_WHIR_BLOWUP=4` is

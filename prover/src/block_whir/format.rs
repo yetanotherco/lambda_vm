@@ -114,10 +114,8 @@ pub const BLOCK_CPU_MAX_VARS: usize = 21;
 
 /// The tallest table a block statement may state, in variables: a verifier
 /// constant ([`check_table_heights`]). A group stacks at `want.min(cap).max(tallest)`
-/// variables, so one taller table would make its chain taller than the 2^27
-/// stack and take its fold phase below the chains' conjectured (Johnson)
-/// 130.393 bits — 128.393 under [`GroupFold::Indexed`] — (127.39 at a 2^30
-/// table). Honest tables are at most 2^21 rows.
+/// variables. A taller table would exceed the 2^27 stack bound used in the
+/// per-round soundness calculation. Honest tables are at most 2^21 rows.
 pub const BLOCK_MAX_TABLE_VARS: usize = 27;
 
 const _: () = assert!(BLOCK_KECCAK_RND_ROWS_LOG2 <= BLOCK_KECCAK_RND_MAX_VARS);

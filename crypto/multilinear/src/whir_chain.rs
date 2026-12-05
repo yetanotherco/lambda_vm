@@ -1224,9 +1224,9 @@ pub enum GroupFold {
     Indexed,
 }
 
-/// The most index variables a grouped chain binds. `m = 3` drops the
-/// conjectured round-0 fold term below 128 bits (127.393 at a 2^27 stack,
-/// REV-B2-JUDGE §5), and past it Lemma B's virtual domain stops existing.
+/// The most index variables a grouped chain binds. The per-round soundness
+/// calculation covers up to this width. The virtual domain must also fit the
+/// field's two-adicity.
 pub const MAX_INDEX_VARS: usize = 2;
 
 /// The most polynomials one grouped chain opens: `2^MAX_INDEX_VARS`.

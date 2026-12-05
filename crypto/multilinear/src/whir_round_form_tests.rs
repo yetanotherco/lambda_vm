@@ -21,10 +21,9 @@
 //!    count from the proof accepts the short proof (the mutant).
 //! 4. The final weight sums every out-of-domain and shift claim: leaving
 //!    either out refuses an honest proof; a KAT pins a proof's bytes.
-//! 5. Per-phase proven bits against a reference calculator's printed values,
-//!    every round of the round form at or over 128 bits per proof; a rule
-//!    that overstates a later round's rate drops a round below it (the
-//!    mutant).
+//! 5. The weakest round under the Johnson-radius list agreement theorem,
+//!    with the slack fitted separately for each round and the shipped counts.
+//!    The pin detects the ordinary agreement multiplier and a missing query.
 //!
 //! Today's form ([`RoundForm::Fri`], the default) moves no byte: its fold
 //! word, counts and caps are pinned here, and the existing pins and KATs run
@@ -836,264 +835,195 @@ fn a_round_form_proof_is_pinned() {
 
 // ───────────────────────────── obligation 5: proven bits ─────────────────────
 
-/// Per-phase proven bits, ported from a reference calculator's formulas (its
-/// reading of BCHKS25 Thm 1.5 / 4.6, `m = max(⌈√ρ/(2η)⌉, 3)`, `η = 1/300`,
-/// the Johnson list bound, and ACFY24's round-by-round terms): the fold terms
-/// (mutual correlated agreement at each code a round folds through), the
-/// out-of-domain terms, each round's shift term and the final round's, for a
-/// grouped chain of `m = 2` index variables over a `2^27` stack. The
-/// schedule, shrinks and counts are the CONFIG's, so the counts the code
-/// derives are what is priced.
-struct Phases {
-    fold: f64,
-    ood: f64,
-    /// `shift[i - 1]`: round `i`'s, for `i` in `1..=last`.
-    shift: Vec<f64>,
-    final_round: f64,
+/// BCHKS25 Theorem 4.6 (list correlated agreement up to the Johnson radius)
+/// bounds the exceptional scalars for a binary fold (a line, so M = 1).
+/// The theorem's rate is the degree divided by the post-fold domain size.
+fn fold_exceptions(domain: f64, degree: f64, agreement: f64, slack_factor: f64) -> f64 {
+    if degree == 0.0 {
+        // For a constant code, two distinct coordinate tuples can agree
+        // after projection for at most one scalar per pair.
+        return domain * (domain - 1.0) / 2.0;
+    }
+    let rate = degree / domain;
+    let root_rate = rate.sqrt();
+    let gamma = 1.0 - agreement;
+    let eta = agreement - root_rate;
+    let m = (root_rate / (slack_factor * eta)).ceil().max(3.0) + 0.5;
+    (2.0 * m.powi(5) + 3.0 * m * gamma * rate) * domain / (3.0 * rate * root_rate) + m / root_rate
 }
 
-fn phase_bits(cfg: &ChainConfig, n: usize, m: usize, g: f64) -> Phases {
-    const ETA: f64 = 1.0 / 300.0;
-    let p = 18446744069414584321f64;
-    let log_e = 3.0 * p.log2();
-    let lsize = |rho: f64| (1.0 / (2.0 * ETA * rho.sqrt())).floor();
-    let fold_bits = |rho: f64, log_n: f64| {
-        let sr = rho.sqrt();
-        let gamma = 1.0 - sr - ETA;
-        let mm = (sr / (2.0 * ETA)).ceil().max(3.0) + 0.5;
-        let a = (2.0 * mm.powi(5) + 3.0 * mm * gamma * rho) / (3.0 * rho.powf(1.5))
-            * 2f64.powf(log_n)
-            + mm / sr;
-        log_e - (a + 3.0 * lsize(rho)).log2()
-    };
-    let shift_bits = |rho: f64, q: usize| q as f64 * -(rho.sqrt() + ETA).log2() + g;
-    let ood_bits = |rho: f64, n_i: f64| {
-        let l = lsize(rho);
-        log_e - (l * l * 2f64.powf(n_i) / 2.0).log2()
-    };
-
+/// Minimum round-by-round soundness, in bits. Each round fits one slack for
+/// its folds, queries, out-of-domain test and claim batching. The scan only
+/// chooses a bound to evaluate. Query counts still come from the config.
+fn per_round_floor(cfg: &ChainConfig, n: usize, index: usize, slack_factor: f64) -> f64 {
+    let field_size = (math::field::goldilocks::GOLDILOCKS_PRIME as f64).powi(3);
     let schedule = cfg.schedule(n);
     let queries = cfg.round_queries(n);
-    let mut ks = schedule.clone();
-    ks[0] += m;
-    let mut dims = vec![n + m];
-    for &k in &ks {
-        dims.push(dims[dims.len() - 1] - k);
+    let domain_logs = cfg.round_domain_logs(n);
+    let last = cfg.final_round(n).map_or(schedule.len() - 1, |(r, _)| r);
+    let mut vars = n;
+    let mut weakest = f64::INFINITY;
+    for round in 0..=last {
+        let index = if round == 0 { index } else { 0 };
+        let root_rate = 2f64.powf(-((domain_logs[round] - vars) as f64) / 2.0);
+        let fold_domains: Vec<_> = (1..=schedule[round] + index)
+            .map(|fold| {
+                let domain = (1u64 << (domain_logs[round] + index - fold)) as f64;
+                let degree = ((1u64 << (vars + index - fold)) - 1) as f64;
+                (domain, degree)
+            })
+            .collect();
+        let best_error = (12..=1000)
+            .map(|denominator| {
+                let eta = 1.0 / f64::from(denominator);
+                let agreement = root_rate + eta;
+                let list_size = (1.0 / (2.0 * eta * root_rate)).floor();
+                let fold = fold_domains
+                    .iter()
+                    .map(|&(domain, degree)| {
+                        fold_exceptions(domain, degree, agreement, slack_factor)
+                    })
+                    .fold(0.0, f64::max);
+                let fold_error = (fold + 3.0 * list_size) / field_size;
+                let query_error =
+                    agreement.powf(queries[round] as f64) * 2f64.powi(-i32::from(cfg.grind.query));
+                let mut error = fold_error.max(query_error);
+                if round > 0 {
+                    let ood = (1u64 << vars) as f64 * list_size.powi(2) / (2.0 * field_size);
+                    let batching = list_size * (queries[round - 1] + 2) as f64 / field_size;
+                    error = error.max(ood).max(batching);
+                }
+                error
+            })
+            .fold(f64::INFINITY, f64::min);
+        weakest = weakest.min(-best_error.log2());
+        vars -= schedule[round];
     }
-    let mut d = vec![n + m + cfg.log_blowup];
-    for (r, &k) in schedule.iter().enumerate().take(schedule.len() - 1) {
-        let s = cfg.shrink_of(k) + if r == 0 { m } else { 0 };
-        d.push(d[d.len() - 1] - s);
-    }
-    let lbr: Vec<usize> = (0..ks.len()).map(|r| d[r] - dims[r]).collect();
-    let last = cfg.final_round(n).map_or(ks.len() - 1, |(r, _)| r);
-    let rho = |r: usize| 2f64.powi(-(lbr[r] as i32));
-    let mut fold = f64::INFINITY;
-    for i in 0..=last {
-        for s in 1..=ks[i] {
-            fold = fold.min(fold_bits(rho(i), (d[i] - s) as f64));
-        }
-    }
-    let ood = (1..=last)
-        .map(|i| ood_bits(rho(i), dims[i] as f64))
-        .fold(f64::INFINITY, f64::min);
-    let shift = (1..=last)
-        .map(|i| shift_bits(rho(i - 1), queries[i - 1]))
-        .collect();
-    Phases {
-        fold,
-        ood,
-        shift,
-        final_round: shift_bits(rho(last), queries[last]),
-    }
+    weakest
 }
 
-/// The production shape the calculator reads: blowup 2 or 4, `first4` or
-/// `first6` then four a round, a `2^27` stack, the final polynomial at 9
-/// variables, 18 query-grind bits, 128 bits.
-fn production(lb: usize, k0: usize, shrink: Option<usize>, g: u8) -> ChainConfig {
-    let mut cfg =
-        ChainConfig::with_security_folds(lb, 4, folds(Some(k0)), 27, 128, GrindBits::query_only(g));
+const MAX_STACK_VARS: usize = crate::whir_chain::StackVars::WIDEST;
+const LIST_THEOREM_SLACK_FACTOR: f64 = 1.0;
+const SHIPPED_FLOOR: f64 = 129.057;
+
+fn production(lb: usize, k0: usize, shrink: Option<usize>, g: u8, tallest: usize) -> ChainConfig {
+    let mut cfg = ChainConfig::with_security_folds(
+        lb,
+        4,
+        folds(Some(k0)),
+        tallest,
+        128,
+        GrindBits::query_only(g),
+    );
     cfg.format.final_poly = FinalPoly::vars(9).unwrap();
     match shrink {
-        Some(s) => cfg.with_whir_rounds(s, 128, 27).unwrap(),
+        Some(s) => cfg.with_whir_rounds(s, 128, tallest).unwrap(),
         None => cfg,
     }
 }
 
-// The no-final cases' values, as the calculator prints them (first fold 6, then 4).
-const FOLD6: f64 = 128.344;
-const OOD6: f64 = 153.5;
-const SHIFT6: f64 = 130.911;
-const FINAL6: f64 = 132.272;
-const FOLD4: f64 = 128.344;
-const OOD4: f64 = 153.5;
-const SHIFT4: f64 = 130.907;
-const FINAL4: f64 = 131.738;
-
-fn close(got: f64, want: f64, places: i32) -> bool {
-    (got - want).abs() <= 0.5 * 10f64.powi(-places) + 1e-9
+fn matches_floor(bits: f64, expected: f64) -> bool {
+    (bits - expected).abs() < 0.0005
 }
 
-/// ★★ PROVEN BITS PER PHASE, pinned against the reference calculator's
-/// printed values, and EVERY round of the round form — each shift term, the
-/// final round's, the fold and the out-of-domain terms — at or over 128 bits
-/// per proof (bits are counted per proof: 128.34 on this reading, as the
-/// Poseidon1 pipeline reports).
 #[test]
-fn every_phase_of_the_round_form_keeps_the_per_proof_target() {
-    // (label, config, fold, ood, min shift, final): the calculator's printed
-    // values.
-    let cases: [(&str, ChainConfig, f64, f64, f64, f64); 6] = [
+fn every_production_chain_shape_keeps_the_per_round_floor() {
+    // Base uses the maximum stack height for its query union bound. Inner
+    // and last levels derive it from the tallest stack actually in the level.
+    let cases = [
+        ("FRI, first6", 1, 6, None, true, false, SHIPPED_FLOOR),
+        ("base", 1, 6, Some(3), true, false, SHIPPED_FLOOR),
+        ("blowup 4, first6", 2, 6, Some(3), true, false, 129.450),
+        ("blowup 4, first4", 2, 4, Some(3), true, false, 129.450),
         (
-            "today",
-            production(1, 6, None, 18),
-            128.344,
-            156.5,
-            130.946,
-            130.946,
+            "blowup 2, first4",
+            1,
+            4,
+            Some(3),
+            true,
+            false,
+            SHIPPED_FLOOR,
         ),
-        (
-            "C",
-            production(1, 6, Some(3), 18),
-            128.344,
-            153.5,
-            130.911,
-            133.519,
-        ),
-        (
-            "G",
-            production(2, 6, Some(3), 18),
-            128.393,
-            152.5,
-            130.907,
-            131.738,
-        ),
-        (
-            "J",
-            production(2, 4, Some(3), 18),
-            128.393,
-            152.5,
-            130.907,
-            133.519,
-        ),
-        (
-            "L",
-            production(2, 4, Some(2), 18),
-            128.393,
-            151.5,
-            130.907,
-            134.491,
-        ),
-        (
-            "M",
-            production(1, 4, Some(3), 18),
-            128.344,
-            153.5,
-            130.907,
-            131.760,
-        ),
+        ("inner", 1, 6, Some(3), false, true, SHIPPED_FLOOR),
+        ("inner, first4", 1, 4, Some(3), false, true, SHIPPED_FLOOR),
+        ("last, blowup 4", 2, 4, Some(2), true, true, 129.450),
+        ("last, blowup 8", 3, 4, Some(2), true, true, 129.546),
+        ("last, blowup 16", 4, 4, Some(2), true, true, 129.677),
     ];
-    for (label, cfg, fold, ood, shift, final_round) in cases {
-        let b = phase_bits(&cfg, 27, 2, 18.0);
-        let min_shift = b.shift.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!(close(b.fold, fold, 3), "{label}: fold {} vs {fold}", b.fold);
-        assert!(close(b.ood, ood, 1), "{label}: ood {} vs {ood}", b.ood);
-        assert!(
-            close(min_shift, shift, 3),
-            "{label}: shift {min_shift} vs {shift}"
-        );
-        assert!(
-            close(b.final_round, final_round, 3),
-            "{label}: final {} vs {final_round}",
-            b.final_round
-        );
-        assert!(
-            b.fold >= 128.0 && b.ood >= 128.0 && b.final_round >= 128.0,
-            "{label}"
-        );
-        for (i, s) in b.shift.iter().enumerate() {
-            assert!(*s >= 128.0, "{label}: round {}'s shift term {s}", i + 1);
+    let mut floor = f64::INFINITY;
+    for (label, lb, first, shrink, final_poly, level, expected) in cases {
+        let mut case_floor = f64::INFINITY;
+        let min_tallest = if level { 1 } else { MAX_STACK_VARS };
+        for tallest in min_tallest..=MAX_STACK_VARS {
+            let mut cfg = production(lb, first, shrink, 18, tallest);
+            if !final_poly {
+                cfg.format.final_poly = FinalPoly::Off;
+            }
+            for n in 1..=tallest {
+                for polys in 1..=crate::whir_chain::MAX_INDEX_POLYS {
+                    let index = crate::whir_chain::index_vars(polys);
+                    let two_adicity = <F as math::field::traits::IsFFTField>::TWO_ADICITY as usize;
+                    if crate::whir_chain::check_index_domain(n, index, lb, two_adicity).is_err() {
+                        continue;
+                    }
+                    let bits = per_round_floor(&cfg, n, index, LIST_THEOREM_SLACK_FACTOR);
+                    assert!(
+                        bits >= 129.05,
+                        "{label}, {n} vars, {polys} polys, tallest {tallest}: {bits:.6}"
+                    );
+                    case_floor = case_floor.min(bits);
+                }
+            }
         }
+        assert!(
+            matches_floor(case_floor, expected),
+            "{label}: {case_floor:.6} vs {expected:.3}"
+        );
+        println!("{label}: {case_floor:.6} bits per round");
+        floor = floor.min(case_floor);
     }
+    assert!(matches_floor(floor, SHIPPED_FLOOR), "{floor:.6}");
 }
 
-/// ★ THE ROUND FORM WITH NO FINAL POLYNOMIAL, first fold 4 and 6: every
-/// round's count pinned (all seven at a `2^27` stack), and every phase at or
-/// over 128 bits per proof, as the final-polynomial cases above. The last
-/// round of these chains is a query round (its count the rule's at its own
-/// rate), which the cases with a final polynomial never price.
+/// Pin every query count, including the last query round when the chain has
+/// no final polynomial.
 #[test]
-fn the_round_form_without_a_final_polynomial_keeps_the_per_proof_target() {
-    let off = |k0: usize| {
-        let mut cfg = production(1, k0, Some(3), 18);
+fn the_round_form_without_a_final_polynomial_keeps_its_query_counts() {
+    let cases = [
+        (6, [229, 57, 46, 39, 33, 29, 26]),
+        (4, [229, 114, 76, 57, 46, 39, 33]),
+    ];
+    for (first, counts) in cases {
+        let mut cfg = production(1, first, Some(3), 18, MAX_STACK_VARS);
         cfg.format.final_poly = FinalPoly::Off;
-        cfg
-    };
-    // (label, config, the seven counts, fold, ood, min shift, final).
-    type Case = (&'static str, ChainConfig, [usize; 7], f64, f64, f64, f64);
-    let cases: [Case; 2] = [
-        (
-            "first6, no final",
-            off(6),
-            [229, 57, 46, 39, 33, 29, 26],
-            FOLD6,
-            OOD6,
-            SHIFT6,
-            FINAL6,
-        ),
-        (
-            "first4, no final",
-            off(4),
-            [229, 114, 76, 57, 46, 39, 33],
-            FOLD4,
-            OOD4,
-            SHIFT4,
-            FINAL4,
-        ),
-    ];
-    for (label, cfg, counts, fold, ood, shift, final_round) in cases {
-        assert_eq!(cfg.final_round(27), None, "{label}: no final round");
-        assert_eq!(
-            cfg.round_queries(27),
-            counts.to_vec(),
-            "{label}: the counts"
-        );
-        let b = phase_bits(&cfg, 27, 2, 18.0);
-        let min_shift = b.shift.iter().copied().fold(f64::INFINITY, f64::min);
-        println!(
-            "NO FINAL {label}: fold {:.3} · ood {:.1} · min shift {min_shift:.3} · final {:.3} · shifts {:?}",
-            b.fold, b.ood, b.final_round, b.shift
-        );
-        assert!(close(b.fold, fold, 3), "{label}: fold {} vs {fold}", b.fold);
-        assert!(close(b.ood, ood, 1), "{label}: ood {} vs {ood}", b.ood);
-        assert!(
-            close(min_shift, shift, 3),
-            "{label}: shift {min_shift} vs {shift}"
-        );
-        assert!(
-            close(b.final_round, final_round, 3),
-            "{label}: final {} vs {final_round}",
-            b.final_round
-        );
-        assert!(
-            b.fold >= 128.0 && b.ood >= 128.0 && b.final_round >= 128.0,
-            "{label}"
-        );
-        for (i, s) in b.shift.iter().enumerate() {
-            assert!(*s >= 128.0, "{label}: round {}'s shift term {s}", i + 1);
-        }
+        assert_eq!(cfg.final_round(MAX_STACK_VARS), None);
+        assert_eq!(cfg.round_queries(MAX_STACK_VARS), counts);
     }
 }
 
-/// THE MUTANT: a count rule that overstates a later round's rate (its domain
-/// taken as unshrunk) leaves a round under the per-proof target, which the
-/// bits check above catches.
+#[test]
+fn the_per_round_floor_detects_the_ordinary_agreement_factor_and_a_missing_query() {
+    let mut cfg = production(1, 6, Some(3), 18, MAX_STACK_VARS);
+    let index = crate::whir_chain::index_vars(4);
+    let ordinary = per_round_floor(&cfg, MAX_STACK_VARS, index, 2.0);
+    assert!(matches_floor(ordinary, 130.430), "{ordinary:.6}");
+    assert!(!matches_floor(ordinary, SHIPPED_FLOOR), "{ordinary:.6}");
+
+    cfg.num_queries -= 1;
+    let fewer_queries = per_round_floor(&cfg, MAX_STACK_VARS, index, LIST_THEOREM_SLACK_FACTOR);
+    assert!(matches_floor(fewer_queries, 128.740), "{fewer_queries:.6}");
+    assert!(
+        !matches_floor(fewer_queries, SHIPPED_FLOOR),
+        "{fewer_queries:.6}"
+    );
+}
+
 #[test]
 fn a_rate_that_ignores_the_shrink_drops_a_round_below_the_target() {
-    let cfg = production(1, 4, Some(3), 18);
-    let b = with(Fault::RateIgnoresShrink, || phase_bits(&cfg, 27, 2, 18.0));
-    let worst = b.shift.iter().copied().fold(b.final_round, f64::min);
+    let cfg = production(1, 4, Some(3), 18, MAX_STACK_VARS);
+    let worst = with(Fault::RateIgnoresShrink, || {
+        per_round_floor(&cfg, MAX_STACK_VARS, 2, LIST_THEOREM_SLACK_FACTOR)
+    });
     assert!(worst < 128.0, "{worst}");
 }
 
@@ -1294,7 +1224,7 @@ fn caps_by_q_hold_each_tree_to_what_its_openings_pay_for() {
     assert_eq!(cap_paid_by(256), 8);
     assert_eq!(cap_paid_by(257), 9);
 
-    let mut plain = production(1, 4, Some(3), 18);
+    let mut plain = production(1, 4, Some(3), 18, MAX_STACK_VARS);
     plain.format.cap = CapPolicy::Fixed(8);
     let by_q = plain.with_caps_by_queries().expect("a round-form config");
     check_round_form(&by_q).unwrap();

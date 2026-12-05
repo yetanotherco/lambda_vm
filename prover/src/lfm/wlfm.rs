@@ -142,7 +142,7 @@ pub enum WlfmRate {
     Four,
     /// Blowup 8 at the calculator's query count, for host verification.
     Eight,
-    /// Blowup 16 at the production query rule (128 conjectured bits, the
+    /// Blowup 16 at the production query rule (128-bit target, with the
     /// format's query grind), under a 2^[`WLFM_B16_STACK`] stack: the
     /// compression step's rate, where a query buys the most bytes.
     Sixteen,
