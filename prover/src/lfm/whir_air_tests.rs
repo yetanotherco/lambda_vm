@@ -234,7 +234,7 @@ fn factor_values(shape: &Shape, seed: u64) -> Vec<FEE> {
 /// `combine` over hinted betas and hinted factor values, the answer published.
 fn combine_program(shape: &Shape, num_values: usize) -> LfmProgram {
     let roots = shape.num_roots();
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena((roots + num_values) as u32);
     let betas: Vec<_> = (0..roots)
         .map(|i| b.hint_word(arena, i as u32).as_ext())
@@ -281,7 +281,7 @@ fn the_combine_leg_computes_what_the_host_computes() {
                         .map(ext_word)
                         .collect::<Vec<_>>(),
                 ];
-                let exec = execute(&program, &arenas, &crate::lfm::HasherKind::Rpx)
+                let exec = execute(&program, &arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
                     .unwrap_or_else(|e| panic!("{name}: the combine leg must execute: {e:?}"));
                 let got =
                     word_as_ext(&exec.public_words[0].1).expect("a published extension value");
