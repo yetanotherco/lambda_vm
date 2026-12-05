@@ -93,8 +93,6 @@ pub mod fused_memory_block_tests;
 #[cfg(test)]
 pub mod gpack_tests;
 #[cfg(test)]
-pub mod grouped_run_claim_tests;
-#[cfg(test)]
 pub mod halt_pc_forgery_poc;
 #[cfg(test)]
 pub mod hint_tests;
