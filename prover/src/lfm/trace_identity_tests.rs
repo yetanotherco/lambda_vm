@@ -85,21 +85,12 @@ fn fri_arenas(inner: &super::fixture::FriToyProof) -> Vec<Vec<LfmWord>> {
 /// The cases, chosen for coverage rather than for size.
 ///
 /// `FriToyV0` is a real verification program over real FRI data and is what
-/// gives the value chips their rows; it appears twice because the `LFM_HASH`
-/// fill DISPATCHES on the hasher, so RPX (the production pin, and the most
-/// expensive filler — twelve lanes of `x^{1/7}` per round) and BLAKE3 (the
-/// socket filler, the one that reads its domain back off the row) are two
-/// different bodies under test. The two sponge programs are the smallest things
-/// that give `LFM_BLAKE3` and `LFM_KECCAK` rows.
+/// gives the value chips their rows, under the BLAKE3 socket filler (the one
+/// that reads its domain back off the row). The two sponge programs are the
+/// smallest things that give `LFM_BLAKE3` and `LFM_KECCAK` rows.
 pub(super) fn cases() -> Vec<Case> {
     let msg = message(202);
     vec![
-        Case {
-            name: "FriToyV0 @ RPX",
-            program: super::programs::fri_toy_program(),
-            arenas: fri_arenas(&super::fixture::fixture_prove_with_hasher(HasherKind::Rpx)),
-            hasher: HasherKind::Rpx,
-        },
         Case {
             name: "FriToyV0 @ BLAKE3",
             program: super::programs::fri_toy_program(),
@@ -331,7 +322,7 @@ fn threads() -> usize {
 // The scale probe
 // =========================================================================
 
-/// log2 of the row count the probe fills. 2^18 rows of RPX witness is 0.64 GiB
+/// log2 of the row count the probe fills. 2^18 rows of hash-chip witness is under a GiB
 /// of trace, which a laptop can hold twice; the box arm can raise it to the
 /// production 2^20 through the environment without a rebuild.
 fn probe_log_rows() -> u32 {
@@ -383,7 +374,7 @@ fn hash_modes(p: &LfmProgram) -> Vec<HashMode> {
 /// so the work per row is the real work.
 #[test]
 fn the_row_walk_scales_on_the_hash_chip() {
-    let hasher = HasherKind::Rpx;
+    let hasher = HasherKind::Blake3;
     let program = super::programs::fri_toy_program();
     let inner = super::fixture::fixture_prove_with_hasher(hasher);
     let exec = execute(&program, &fri_arenas(&inner), &hasher).expect("the fixture must execute");
@@ -420,7 +411,7 @@ fn the_row_walk_scales_on_the_hash_chip() {
     );
 
     println!(
-        "LFM_HASH @ RPX  {rows} rows x {num_columns} cols ({:.2} GiB)  {} threads  \
+        "LFM_HASH @ BLAKE3  {rows} rows x {num_columns} cols ({:.2} GiB)  {} threads  \
          parallel {:.3} s  serial {:.3} s  speedup {:.2}x",
         (rows * num_columns * 8) as f64 / (1u64 << 30) as f64,
         threads(),

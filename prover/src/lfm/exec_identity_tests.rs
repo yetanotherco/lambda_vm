@@ -301,7 +301,7 @@ fn the_parallel_executor_is_byte_identical_to_the_serial_reference() {
 
 /// ⛔ The laptop's case list is a TOY next to a wrap (17,627 wide and 2,237 deep
 /// on the 2026-09-12 reading; these cases measure **15 wide and 14 deep**, and
-/// only the two `FriToyV0` cases have any `Instr::Hash` at all — the two sponge
+/// only the `FriToyV0` case has any `Instr::Hash` at all — the two sponge
 /// programs drive the keccak and BLAKE3 chips, which are not hash rows). The
 /// floors below are what the list does provide, held against shrinkage; they are
 /// not a claim that this gate covers production shapes. The gate that does is

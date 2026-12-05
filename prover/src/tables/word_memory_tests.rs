@@ -4830,7 +4830,6 @@ fn no_other_table_or_program_uses_the_word_buses() {
     for hasher in [
         HasherKind::Test,
         HasherKind::Blake3,
-        HasherKind::Rpx,
         HasherKind::Poseidon1W16,
     ] {
         let airs = crate::lfm::wlfm::whir_lfm_airs(hasher, ChipSet::FULL, 2, &opts);

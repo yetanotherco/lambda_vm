@@ -51,7 +51,7 @@ use crypto::fiat_shamir::transcript_hash::{
     HasTranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{KeccakWhir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{KeccakWhir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -612,10 +612,9 @@ fn prove_through_production<H: WhirHash>(
 
 /// ★★ The end-to-end claim, on the production stream.
 ///
-/// Run under both configurations. The offsets are a property of the CALL
-/// SEQUENCE rather than of the sponge, so the two arms are expected to agree —
-/// which is exactly why running both is worth its seconds: a disagreement would
-/// mean one configuration absorbs something the other does not.
+/// Run under the keccak configuration, whose duplex the recorder mirrors. The
+/// offsets are a property of the CALL SEQUENCE rather than of the sponge, so
+/// one configuration reads them for every byte-transcript hash.
 #[test]
 fn every_absorb_of_a_real_prove_is_field_element_aligned() {
     // Two public-output lengths, so the statement ends at a different length in
@@ -624,66 +623,50 @@ fn every_absorb_of_a_real_prove_is_field_element_aligned() {
     let (air, columns) = eq_table();
 
     for po in [vec![], vec![0u8, 0u8, 0u8]] {
-        for arm in ["keccak", "rpx"] {
-            let (recorded, rec, produced) = match arm {
-                "keccak" => {
-                    let (b, r) = prove_through_recorder::<KeccakWhir>(air, &columns, &po);
-                    (
-                        b,
-                        r.absorbs.clone(),
-                        prove_through_production::<KeccakWhir>(air, &columns, &po),
-                    )
-                }
-                _ => {
-                    let (b, r) = prove_through_recorder::<RpxWhir>(air, &columns, &po);
-                    (
-                        b,
-                        r.absorbs.clone(),
-                        prove_through_production::<RpxWhir>(air, &columns, &po),
-                    )
-                }
-            };
+        let arm = "keccak";
+        let (recorded, recorder) = prove_through_recorder::<KeccakWhir>(air, &columns, &po);
+        let rec = recorder.absorbs;
+        let produced = prove_through_production::<KeccakWhir>(air, &columns, &po);
 
-            // The recorder is production's sponge with a tape attached, and this
-            // is what says so. A mirrored duplex buffer that drifted would draw
-            // different challenges and land here.
-            assert_eq!(
-                keccak_line(&recorded),
-                keccak_line(&produced),
-                "the {arm} arm's recorded prove is not the production prove \
-                 (po {} bytes): the recorder's mirror of the duplex buffer has \
-                 drifted, so its offsets describe some other transcript",
-                po.len(),
-            );
+        // The recorder is production's sponge with a tape attached, and this
+        // is what says so. A mirrored duplex buffer that drifted would draw
+        // different challenges and land here.
+        assert_eq!(
+            keccak_line(&recorded),
+            keccak_line(&produced),
+            "the {arm} arm's recorded prove is not the production prove \
+             (po {} bytes): the recorder's mirror of the duplex buffer has \
+             drifted, so its offsets describe some other transcript",
+            po.len(),
+        );
 
-            let statement_absorbs = monolithic_expected(po.len(), 0, 1).calls;
-            let bad = misaligned(&rec, statement_absorbs);
-            assert!(
-                bad.is_empty(),
-                "the {arm} arm absorbed {} of {} values at an offset that is not \
-                 a multiple of {FELT_BYTES} (po {} bytes). First few \
-                 (offset, len): {:?}",
-                bad.len(),
-                rec.len() - statement_absorbs,
-                po.len(),
-                &bad[..bad.len().min(8)],
-            );
+        let statement_absorbs = monolithic_expected(po.len(), 0, 1).calls;
+        let bad = misaligned(&rec, statement_absorbs);
+        assert!(
+            bad.is_empty(),
+            "the {arm} arm absorbed {} of {} values at an offset that is not \
+             a multiple of {FELT_BYTES} (po {} bytes). First few \
+             (offset, len): {:?}",
+            bad.len(),
+            rec.len() - statement_absorbs,
+            po.len(),
+            &bad[..bad.len().min(8)],
+        );
 
-            // A read that can fail in the other direction: a prove that absorbed
-            // nothing after the statement would satisfy the emptiness above.
-            // "None misaligned" is a statement only beside the count it is out of.
-            assert!(
-                rec.len() > statement_absorbs + 8,
-                "the {arm} arm absorbed only {} values in total, so the \
-                 alignment assertion above is about almost nothing",
-                rec.len(),
-            );
-            println!(
-                "ALIGNED {arm} po={} {} absorbs after the statement, 0 misaligned",
-                po.len(),
-                rec.len() - statement_absorbs,
-            );
-        }
+        // A read that can fail in the other direction: a prove that absorbed
+        // nothing after the statement would satisfy the emptiness above.
+        // "None misaligned" is a statement only beside the count it is out of.
+        assert!(
+            rec.len() > statement_absorbs + 8,
+            "the {arm} arm absorbed only {} values in total, so the \
+             alignment assertion above is about almost nothing",
+            rec.len(),
+        );
+        println!(
+            "ALIGNED {arm} po={} {} absorbs after the statement, 0 misaligned",
+            po.len(),
+            rec.len() - statement_absorbs,
+        );
     }
 }
 
