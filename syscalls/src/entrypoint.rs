@@ -48,10 +48,9 @@ pub unsafe extern "C" fn _start() -> ! {
 // code, and `ptr::copy` / `copy_within` lower to `memmove`. A C dependency linked into a guest
 // would be the first caller that might.
 //
-// Tests: `executor/programs/rust/mem_sweep` runs it in the VM at every length to 1100 and
-// every source and destination offset mod 8 (and more, see that guest), and
-// `memcpy_model.rs` checks a transliteration of it on the host for out-of-range accesses.
-// Change the two together.
+// Tests: `memcpy_model.rs` sweeps a host transliteration for out-of-range accesses
+// and aligned stores in the 32-byte loop. Keep it in sync with the assembly.
+// The default `executor/programs/rust/mem_sweep` ELF exercises the COPY accelerator.
 #[cfg(feature = "fast-memcpy")]
 core::arch::global_asm!(
     r#"

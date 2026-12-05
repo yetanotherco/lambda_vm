@@ -1,15 +1,14 @@
 //! Host-side model of the guest `memcpy` defined in `entrypoint.rs` (the
 //! `fast-memcpy` feature).
 //!
-//! The routine is RISC-V assembly, so it only runs inside the VM; the sweep that
-//! executes the real instructions is the guest `executor/programs/rust/mem_sweep`
-//! (`executor/tests/rust.rs::test_mem_sweep`). This file transliterates the
-//! assembly block for block over a flat byte array, so its index arithmetic (the
-//! head, the 32-byte groups, the 8-byte steps, the overlapping last doubleword and
-//! the short paths) can be swept natively. It checks three things the in-VM sweep
-//! can only see through guard bytes: every load stays inside the source range,
-//! every store stays inside the destination range, and the stores of the 32-byte
-//! loop are doubleword-aligned. A change to the assembly must be mirrored here.
+//! The in-VM `mem_sweep` guest (`executor/tests/rust.rs::test_mem_sweep`)
+//! exercises the default COPY-accelerator stubs for `memcpy`, `memmove`, and
+//! `memset`, along with the runtime's `memcmp`. This model sweeps the optional
+//! software `memcpy`'s address arithmetic on the host by transliterating the
+//! RISC-V assembly over a flat byte array. It checks that every load stays
+//! inside the source range, every store stays inside the destination range,
+//! and the stores in the 32-byte loop are doubleword-aligned. Keep the model
+//! in sync with the assembly.
 
 use std::ops::Range;
 
