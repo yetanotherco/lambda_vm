@@ -391,8 +391,8 @@ follow the configuration.
 
 **A consequence for widths.** Because the id stays a two-cell keccak digest while a commitment root
 becomes one algebraic cell, a schema holding both carries two different root widths. Anything that
-counts published words must read `proof_arena::lanes_per_root` for a COMMITMENT and keep the
-literal two for the ID. `epoch_tests::the_arena_writer_and_the_machine_reader_agree_on_a_roots_width`
+counts published words must read `proof_arena::words_per_root_for` (four lanes a word) for a
+COMMITMENT and keep the literal two for the ID. `epoch_tests::the_arena_writer_and_the_machine_reader_agree_on_a_roots_width`
 gates the first; the second is stated at `aggregator_tests::WrapPublicLayout`.
 
 ### 6.8 A FALSE DOC CLAIM RECRUITS THE NEXT CALLER — treat it as a defect, not a typo

@@ -64,71 +64,13 @@ pub fn halves_to_arena(halves: Vec<FE>) -> Vec<LfmWord> {
     halves.into_iter().map(base_word).collect()
 }
 
-/// Arena words one commitment occupies, HOST side — the counterpart of
-/// `edsl::digest_words`, which is the machine side's reader.
-///
-/// ⚠ These two must agree or every root in the arena is off by a word. They do
-/// because both are functions of the configuration's digest width and neither
-/// restates it: this reads `WrapHash::production()`, that reads the builder's.
-/// A program built under another wrap hash (a proof family's) is fed at
-/// [`words_per_root_for`] that hash.
-pub fn words_per_root() -> usize {
-    words_per_root_for(super::edsl::WrapHash::production())
-}
-
-/// [`words_per_root`] under the wrap hash `hash`: one word for a one-cell
-/// digest (every algebraic configuration, Poseidon1 included), two for a byte
-/// digest — `edsl::digest_words` of a builder under `hash`.
+/// Arena words one commitment occupies, HOST side, under the wrap hash
+/// `hash`: one word for a one-cell digest (Poseidon1), two for a byte digest.
+/// The counterpart of `edsl::digest_words` of a builder under `hash`, the
+/// machine side's reader; both are functions of the digest width and neither
+/// restates it.
 pub fn words_per_root_for(hash: super::edsl::WrapHash) -> usize {
     if hash.one_cell_digest() { 1 } else { 2 }
-}
-
-/// LANES one commitment occupies once its arena words are unpacked — four per
-/// word, so EIGHT on a byte hash and FOUR on an algebraic one.
-///
-/// This is the count a PUBLISHED root has: everything that publishes a root
-/// publishes `epoch::RootCells::lanes_flat`, which is the unpack of exactly
-/// [`commitment_words`].
-///
-/// ⚠ Equal to [`ROOT_HALVES`] on the byte arm and NOT the same quantity. A byte
-/// lane is a `u32` half of the root's 32 bytes; an algebraic lane is a full
-/// canonical felt. A reader that spells the count `8` therefore reads the
-/// algebraic arm at twice the stride and walks off the schema — the failure is
-/// an index into the wrong field, not an out-of-bounds, so it surfaces as a
-/// value comparison rather than a shape error.
-pub fn lanes_per_root() -> usize {
-    super::word::WORD_LANES * words_per_root()
-}
-
-/// A commitment as the LANES the machine publishes for it.
-///
-/// The flattened [`commitment_words`], which is by construction what
-/// `RootCells::lanes_flat` yields for a root hinted out of those same words —
-/// so a test comparing published roots against host material has one function
-/// to call instead of a rendering to re-spell per arm.
-pub fn commitment_lanes(c: &Commitment) -> Vec<FE> {
-    commitment_words(c).into_iter().flatten().collect()
-}
-
-/// A 32-byte commitment as the arena words the machine reads it from — TWO on a
-/// byte hash, ONE on an algebraic one.
-///
-/// A byte digest lives on the bus as eight `u32` halves, four per word, half `h`
-/// = bytes `4h..4h+4` little-endian, and must be handed to the chip that way.
-///
-/// ★ The algebraic arm is the layout this function's own doc used to name as the
-/// thing it was NOT: [`super::word::pack_digest`]'s four FULL felts, the
-/// `LFM_HASH` digest. An algebraic backend serialises its digest as four
-/// canonical big-endian felts, so those 32 bytes ARE that word — the conversion
-/// is the backend's own (`algebraic_commit::commitment_to_digest`), not a second
-/// spelling of it.
-///
-/// ⚠ The machine side reads the same count through
-/// `epoch::RootCells::words_per_root`, and the two must agree or every root in
-/// the arena is off by a word. They agree because both are functions of the
-/// configuration's `WrapDigest` width and neither restates it.
-pub fn commitment_words(c: &Commitment) -> Vec<LfmWord> {
-    commitment_words_for(c, super::edsl::WrapHash::production())
 }
 
 // ==================== one query's main-trace opening ====================
@@ -302,17 +244,6 @@ impl MainTraceOpening {
     pub fn leaf_arena(&self) -> Vec<LfmWord> {
         self.values.iter().copied().map(base_word).collect()
     }
-
-    /// The sibling digests as arena words, [`words_per_root`] per level, leaf
-    /// level first — TWO on a byte hash, ONE on an algebraic one.
-    pub fn sibling_arena(&self) -> Vec<LfmWord> {
-        self.siblings.iter().flat_map(commitment_words).collect()
-    }
-
-    /// The committed root as arena words.
-    pub fn root_arena(&self) -> Vec<LfmWord> {
-        commitment_words(&self.root)
-    }
 }
 
 /// Host mirror of the machine's walk, returning the root it reaches.
@@ -339,20 +270,9 @@ pub fn walk_to_root(leaf: Commitment, index: usize, siblings: &[Commitment]) -> 
 
 // ==================== the cross-epoch L2G binding ====================
 
-/// Commitments as arena words, two per root, in order.
-pub fn commitments_to_arena(roots: &[Commitment]) -> Vec<LfmWord> {
-    roots.iter().flat_map(commitment_words).collect()
-}
-
-/// [`commitments_to_arena`] at the width of an EXPLICIT wrap hash rather than
-/// the configuration's — the host half of the rule that the arena stride is the
-/// BUILDER's digest width.
-///
-/// A program that pins a byte hash on its own builder reads two words per root
-/// whatever the pin says (`edsl::digest_words` of that builder), so the host
-/// feeding it must serialise at that width too; under an algebraic pin the
-/// configuration-following [`commitments_to_arena`] would hand it one word per
-/// root and the executor's arena-length check refuses the program outright.
+/// Commitments as arena words, in order, at the width of the wrap hash
+/// `hash`: the arena stride is the BUILDER's digest width, so the host feeding
+/// a program serialises roots at that builder's hash.
 pub fn commitments_to_arena_for(roots: &[Commitment], hash: super::edsl::WrapHash) -> Vec<LfmWord> {
     roots
         .iter()
@@ -360,9 +280,11 @@ pub fn commitments_to_arena_for(roots: &[Commitment], hash: super::edsl::WrapHas
         .collect()
 }
 
-/// [`commitment_words`] at the width of an explicit wrap hash. See
-/// [`commitments_to_arena_for`]. A one-cell digest (RPX, Poseidon1: four
-/// canonical big-endian felts) is one word; a byte digest is two.
+/// A 32-byte commitment as the arena words the machine reads it under the wrap
+/// hash `hash`. A byte digest is two words of `u32` halves, half `h` = bytes
+/// `4h..4h+4` little-endian. A one-cell digest (Poseidon1: four canonical
+/// big-endian felts) is one word, the backend's own conversion
+/// (`algebraic_commit::commitment_to_digest`).
 pub fn commitment_words_for(c: &Commitment, hash: super::edsl::WrapHash) -> Vec<LfmWord> {
     if hash.one_cell_digest() {
         return vec![super::algebraic_commit::commitment_to_digest(c)];

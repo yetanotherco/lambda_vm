@@ -136,10 +136,10 @@ impl SubProofShape {
     /// argument rather than a read of the configuration: the machine side
     /// passes `edsl::digest_words(b)` — the BUILDER's width, the one every
     /// emitter advances its cursor by — and the host side passes
-    /// `proof_arena::words_per_root()`, the width it serialises roots at. A
-    /// shape that read the configuration here would agree with a builder at
-    /// `WrapHash::production()` and disagree with any other, and the
-    /// disagreement would surface as the emitter's own stride assertion.
+    /// `proof_arena::words_per_root_for(hash)`, the width it serialises roots
+    /// at. A shape that read a fixed hash here would agree with a builder at
+    /// that hash and disagree with any other, and the disagreement would
+    /// surface as the emitter's own stride assertion.
     pub fn query_words(&self, digest_words: usize) -> usize {
         1 + self.opening_words(digest_words)
     }
