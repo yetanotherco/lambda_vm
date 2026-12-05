@@ -1,38 +1,20 @@
-//! Sequence KATs for the WHIR transcript the LFM replay has to reproduce.
+//! Sequence scripts for the WHIR transcript the LFM replay has to reproduce.
 //!
-//! [`crypto::fiat_shamir::transcript_hash`]'s own tests pin what an RPX squeeze
-//! IS — unreversed, four canonical felts, consumed in whole groups, one
-//! candidate per coordinate. They say nothing about ORDER, because order is not
-//! a property of the sponge; it is a property of the verifier that drives it.
-//! The replay's failure mode is a sequence that differs from the host's by one
-//! absorb or one draw, which every one of those tests passes.
+//! A sponge's own tests say nothing about ORDER, because order is not a
+//! property of the sponge; it is a property of the verifier that drives it. The
+//! replay's failure mode is a sequence that differs from the host's by one
+//! absorb or one draw.
 //!
-//! So these are scripts. A [`Script`] is a list of [`Step`]s, running one
-//! produces the values it sampled and the state it left, and a vector is a
-//! script beside what it produced. When the emitter exists it replays the same
-//! scripts and is checked against the same vectors — the host is Rust driving a
-//! byte sponge and the emitter is a straight-line field machine, so agreement
-//! between them is a comparison of two constructions rather than a round trip
-//! through shared code.
-//!
-//! # ⚠ What these vectors are, and what they are not
-//!
-//! They are **RECORDINGS**, not a specification. The LFM's other transcript
-//! KATs ([`super::transcript_kats`]) come from an oracle written before any
-//! Rust existed, which is why they can say the implementation is right. These
-//! cannot: there is no second implementation of this sponge to take them from.
-//!
-//! What they catch is a transcript order that CHANGES — any edit to the
-//! verifier's sequence moves a vector, and an emitter that drifts from the host
-//! fails against one. What they cannot catch is the host and the emitter being
-//! wrong together, i.e. an order that was never right. That is guarded by prose
-//! instead: the sequence is written out in `V1-sizing-note.md` part (4) and the
-//! preprocessed root's position in W1-B's design note §8, and the vectors here
-//! are what makes an unintended divergence from those loud.
+//! So these are scripts. A [`Script`] is a list of [`Step`]s, and running one
+//! produces the values it sampled and the state it left. The emitter replays
+//! the same scripts and is checked against the host on each — the host is Rust
+//! driving a byte sponge and the emitter is a straight-line field machine, so
+//! agreement between them is a comparison of two constructions rather than a
+//! round trip through shared code.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::transcript_hash::{RpxTranscriptHash, TranscriptHash};
+use crypto::fiat_shamir::transcript_hash::TranscriptHash;
 
 use crate::tables::types::{FE, FEE, GoldilocksExtension};
 
@@ -84,13 +66,7 @@ pub fn ext_from(seed: u64) -> FEE {
     ])
 }
 
-/// Runs a script against the production transcript type.
-pub fn run(script: &Script) -> Observed {
-    run_with::<RpxTranscriptHash>(script)
-}
-
-/// Runs a script against `DefaultTranscript` over the hash `T` names: the same
-/// steps under another sponge, for a replay arm whose host is not RPX's.
+/// Runs a script against `DefaultTranscript` over the hash `T` names.
 pub fn run_with<T: TranscriptHash>(script: &Script) -> Observed {
     let mut t = DefaultTranscript::<GoldilocksExtension, T>::new(&[]);
     let mut ext = Vec::new();

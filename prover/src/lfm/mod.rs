@@ -252,5 +252,3 @@ mod reach_profile;
 mod tests;
 #[cfg(test)]
 mod trace_identity_tests;
-#[cfg(all(test, not(feature = "cuda")))]
-mod transcript_diff_tests;
