@@ -58,7 +58,7 @@ impl GrindDigest for P1GrindDigest {
     /// `math_cuda::grinding::generate_nonce_p1_gpu` (`p1s_grind_w8`): one
     /// width-8 permutation of `[inner0..3, nonce, 0, 0, 0]` per nonce, the
     /// per-nonce half of [`Self::finalize_digest`] over 40 bytes.
-    const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Poseidon1);
+    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
 }
 
 impl digest::HashMarker for P1GrindDigest {}
@@ -355,9 +355,6 @@ mod tests {
             "poseidon1-w16",
             "the name P1 artifacts carry"
         );
-        assert!(matches!(
-            <P1GrindDigest as GrindDigest>::DEVICE_GRIND,
-            Some(DeviceGrindKey::Poseidon1)
-        ));
+        assert!(<P1GrindDigest as GrindDigest>::DEVICE_GRIND.is_none());
     }
 }

@@ -19,9 +19,7 @@ pub use crypto::grinding::{
 /// ([`crypto::grinding`]): what a caller above this crate reads to say which
 /// kernel its grinds ran on.
 #[cfg(feature = "cuda")]
-pub use crypto::grinding::{
-    gpu_grind_calls, gpu_grind_calls_b3, gpu_grind_calls_p1, reset_gpu_grind_calls,
-};
+pub use crypto::grinding::{gpu_grind_calls, gpu_grind_calls_b3, reset_gpu_grind_calls};
 
 /// The hash the univariate prover and verifier grind with: keccak-256, the same
 /// hash their Merkle trees and their transcript use.

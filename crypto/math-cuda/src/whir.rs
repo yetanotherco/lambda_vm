@@ -936,15 +936,6 @@ pub(crate) fn coset_leaf_kernel(
     let kernel = match (hash, base) {
         (crate::DeviceHash::Keccak256, true) => &be.keccak256_leaves_base_coset,
         (crate::DeviceHash::Keccak256, false) => &be.keccak256_leaves_ext3_coset,
-        (crate::DeviceHash::Poseidon1, base) => {
-            let k = crate::p1_stark::kernels()?;
-            let kernel = if base {
-                &k.leaves_base_coset
-            } else {
-                &k.leaves_ext3_coset
-            };
-            return Ok((kernel, crate::p1_stark::launch_cfg(num_leaves)));
-        }
         // Standard 7-round BLAKE3 (`crate::blake3_whir`), not the STARK
         // cubin's build-count kernels.
         (crate::DeviceHash::Blake3, base) => {
@@ -960,27 +951,21 @@ pub(crate) fn coset_leaf_kernel(
     Ok((kernel, keccak_launch_cfg(num_leaves)))
 }
 
-/// The authentication paths of `positions` against a resident tree under
-/// `hash`: `depth` siblings a path in the binary heap, three a level under
-/// Poseidon1's arity-4 layout (`crate::p1_stark::gather_paths_dev`).
+/// The authentication paths of `positions` against a resident tree: `depth`
+/// siblings a path in the binary heap.
 fn gather_paths(
-    hash: crate::DeviceHash,
+    _hash: crate::DeviceHash,
     nodes: &CudaSlice<u8>,
     num_leaves: usize,
     positions: &[u32],
     stream: &Arc<CudaStream>,
 ) -> Result<Vec<u8>> {
-    if hash.arity() == crate::p1_stark::ARITY {
-        crate::p1_stark::gather_paths_dev(nodes, num_leaves, positions, stream)
-    } else {
-        crate::merkle::gather_merkle_paths_dev(nodes, num_leaves, positions, stream)
-    }
+    crate::merkle::gather_merkle_paths_dev(nodes, num_leaves, positions, stream)
 }
 
 /// Where a tree puts the leaf of fold block `j`: at position `j`, or at
 /// `bitrev(j)` over the tree's depth (`multilinear::whir_commit::LeafOrder`).
-/// Only a round-0 tree is ever reversed, and only under Poseidon1 or the
-/// 7-round BLAKE3.
+/// Only a round-0 tree is ever reversed, and only under the 7-round BLAKE3.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LeafPlacement {
     #[default]
@@ -1087,8 +1072,7 @@ impl DeviceCodeword {
     ///
     /// A leaf is the `2^log_folding` coset that folds onto one position, and
     /// the layout is the host's: `2*num_leaves - 1` nodes of 32 bytes, root
-    /// first — or, under [`crate::DeviceHash::Poseidon1`], the host's arity-4
-    /// layout ([`crate::tree_nodes`] nodes, the leaves last).
+    /// first.
     fn build_tree(
         &self,
         log_folding: usize,
@@ -1132,18 +1116,13 @@ impl DeviceCodeword {
                                 .launch(cfg)?;
                         }
                     }
-                    // Reversed leaves exist for the base trees of Poseidon1
-                    // (the round-0 trees of the production hash) and of the
-                    // 7-round BLAKE3 base.
+                    // Reversed leaves exist for the base trees of the 7-round
+                    // BLAKE3 base (its round-0 trees).
                     LeafPlacement::Reversed => {
                         if !self.base {
                             return Err(crate::invalid_value());
                         }
                         let (kernel, cfg) = match hash {
-                            crate::DeviceHash::Poseidon1 => (
-                                &crate::p1_stark::kernels()?.leaves_base_coset_rev,
-                                crate::p1_stark::launch_cfg(num_leaves_u64),
-                            ),
                             crate::DeviceHash::Blake3 => (
                                 &crate::blake3_whir::kernels()?.leaves_base_coset_rev,
                                 crate::blake3_whir::launch_cfg(num_leaves_u64),
@@ -1170,9 +1149,6 @@ impl DeviceCodeword {
             // offered for retention while it is in hand. Under `whole_trees` the
             // whole tree is offered instead, once it is built (`with_tree`).
             LEAF_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
-            if self.base && hash == crate::DeviceHash::Poseidon1 {
-                count_commit_leaves(num_leaves, 1usize << log_folding);
-            }
             self.leaf_passes.fetch_add(1, Ordering::Relaxed);
             if !whole_trees() {
                 self.capture_leaves(&nodes, leaves_offset, num_leaves, log_folding, hash);
@@ -1275,8 +1251,7 @@ impl DeviceCodeword {
         if held.as_ref().is_some_and(|kept| kept.whole) {
             return Some(nodes);
         }
-        // `tree_bytes` for a binary tree; the arity-4 layout's own count
-        // under Poseidon1.
+        // `tree_bytes` for a binary tree.
         let bytes = (crate::tree_nodes(hash, num_leaves) * 32) as u64;
         RETAIN_BYTES_ASKED.fetch_add(bytes, Ordering::Relaxed);
         let kept = match KeptNodes::promise(nodes, bytes, &self.room) {
@@ -1553,8 +1528,7 @@ impl DeviceCodeword {
     /// The first `nodes` nodes of the tree in the host layout (root first):
     /// its top levels, which is what a prover that lets the codeword go keeps
     /// to answer the paths later. `nodes` must be `2^(t+1) − 1` for some level
-    /// `t` of the tree — under Poseidon1, the arity-4 layout's top `t` levels
-    /// ([`crate::p1_stark::top_levels_nodes`]); anything else is refused.
+    /// `t` of the tree; anything else is refused.
     pub fn top_nodes_to_host(
         &self,
         log_folding: usize,
@@ -1562,18 +1536,10 @@ impl DeviceCodeword {
         nodes: usize,
     ) -> Result<Vec<u8>> {
         self.with_tree(log_folding, hash, |tree, num_leaves| {
-            if hash.arity() == crate::p1_stark::ARITY {
-                let levels = crate::p1_stark::level_sizes(num_leaves).len();
-                ensure!(
-                    (1..=levels).any(|t| crate::p1_stark::top_levels_nodes(num_leaves, t) == nodes),
-                    "not whole top levels of an arity-4 tree"
-                );
-            } else {
-                assert!(
-                    (nodes + 1).is_power_of_two() && nodes < 2 * num_leaves,
-                    "{nodes} nodes are not whole top levels of a tree of {num_leaves} leaves"
-                );
-            }
+            assert!(
+                (nodes + 1).is_power_of_two() && nodes < 2 * num_leaves,
+                "{nodes} nodes are not whole top levels of a tree of {num_leaves} leaves"
+            );
             #[cfg(feature = "test-faults")]
             check_top_readback_fault()?;
             let out = crate::readback::clone_dtoh(&self.stream, &tree.slice(0..nodes * 32))?;
@@ -1617,24 +1583,14 @@ impl DeviceCodeword {
         hash: crate::DeviceHash,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         self.with_tree(log_folding, hash, |nodes, num_leaves| {
-            let (start, end) = if hash.arity() == crate::p1_stark::ARITY {
-                // The real nodes of the 4-ary level `cap_height` below the root.
-                let sizes = crate::p1_stark::level_sizes(num_leaves);
-                ensure!(cap_height < sizes.len(), "a cap taller than the tree");
-                let level = sizes.len() - 1 - cap_height;
-                let at = crate::p1_stark::level_offsets(&sizes)[level];
-                (at * 32, (at + sizes[level]) * 32)
-            } else {
-                assert!(
-                    num_leaves.is_power_of_two()
-                        && cap_height <= num_leaves.trailing_zeros() as usize,
-                    "a cap of height {cap_height} does not fit a tree of {num_leaves} leaves"
-                );
-                (
-                    ((1usize << cap_height) - 1) * 32,
-                    ((2usize << cap_height) - 1) * 32,
-                )
-            };
+            assert!(
+                num_leaves.is_power_of_two() && cap_height <= num_leaves.trailing_zeros() as usize,
+                "a cap of height {cap_height} does not fit a tree of {num_leaves} leaves"
+            );
+            let (start, end) = (
+                ((1usize << cap_height) - 1) * 32,
+                ((2usize << cap_height) - 1) * 32,
+            );
             let paths = gather_paths(hash, nodes, num_leaves, positions, &self.stream)?;
             let cap = crate::readback::clone_dtoh(&self.stream, &nodes.slice(start..end))?;
             self.stream.synchronize()?;
@@ -1714,13 +1670,8 @@ impl DeviceCodeword {
         assert!(!blocks.is_empty(), "a round opens at least one block");
         let num_leaves = self.elements >> log_folding;
         // `dropped` counts the tree's own levels: a block is `2^dropped`
-        // leaves, or `4^dropped` under Poseidon1 (whose nodes, `dropped`
-        // 4-ary levels up, are then the blocks' roots in the arity-4 layout).
-        let span = if hash.arity() == crate::p1_stark::ARITY {
-            1u64 << (2 * dropped)
-        } else {
-            1u64 << dropped
-        };
+        // leaves.
+        let span = 1u64 << dropped;
         let real = blocks.len() * span as usize;
         let leaves = real.next_power_of_two().max(2);
         let depth = num_leaves.trailing_zeros();
@@ -3377,38 +3328,17 @@ pub fn commit_codeword_ext3(
 // Joint round-0 trees: one tree a grouped run (`Round0Trees::One`)
 // ===========================================================================
 
-/// Round-0 leaf permutations the commits paid: a base codeword's tree and a
-/// joint tree, `⌈felts / 12⌉` a leaf. What one tree a run saves is read here.
-static COMMIT_LEAF_PERMS: AtomicU64 = AtomicU64::new(0);
-
-/// [`COMMIT_LEAF_PERMS`]'s count.
-pub fn commit_leaf_perms() -> u64 {
-    COMMIT_LEAF_PERMS.load(Ordering::Relaxed)
-}
-
-/// Counts a base round-0 leaf pass of `num_leaves` leaves of `felts` felts.
-pub(crate) fn count_commit_leaves(num_leaves: usize, felts: usize) {
-    COMMIT_LEAF_PERMS.fetch_add(
-        (num_leaves * felts.div_ceil(crate::p1_stark::RATE_FELTS)) as u64,
-        Ordering::Relaxed,
-    );
-}
-
-/// Whether `hash` has a joint leaf on the card: Poseidon1's
-/// (`p1s_leaves_base_coset_joint`) and 7-round BLAKE3's
+/// Whether `hash` has a joint leaf on the card: 7-round BLAKE3's
 /// (`b3w_leaves_base_coset_joint`).
 pub fn has_joint_leaf(hash: crate::DeviceHash) -> bool {
-    matches!(
-        hash,
-        crate::DeviceHash::Poseidon1 | crate::DeviceHash::Blake3
-    )
+    matches!(hash, crate::DeviceHash::Blake3)
 }
 
 /// The joint leaves over `buffers` — a grouped run's 2–4 base codewords, or
 /// their gathered blocks, each `num_leaves · 2^log_block` values at stride
 /// `num_leaves` — into `out` (`num_leaves` nodes), leaf `j` at `bitrev(j)` over
 /// `leaf_bits` bits (at `j` when 0), under `hash`'s joint leaf:
-/// `p1s_leaves_base_coset_joint` or `b3w_leaves_base_coset_joint`.
+/// `b3w_leaves_base_coset_joint`.
 pub(crate) fn launch_joint_leaves(
     stream: &Arc<CudaStream>,
     buffers: &[&CudaSlice<u64>],
@@ -3427,10 +3357,6 @@ pub(crate) fn launch_joint_leaves(
         "a joint leaf's codeword is short"
     );
     let (kernel, cfg) = match hash {
-        crate::DeviceHash::Poseidon1 => (
-            &crate::p1_stark::kernels()?.leaves_base_coset_joint,
-            crate::p1_stark::launch_cfg(num_leaves as u64),
-        ),
         crate::DeviceHash::Blake3 => (
             &crate::blake3_whir::kernels()?.leaves_base_coset_joint,
             crate::blake3_whir::launch_cfg(num_leaves as u64),
@@ -3460,8 +3386,8 @@ pub(crate) fn launch_joint_leaves(
 }
 
 /// A joint round-0 tree the card built over a grouped run's codewords
-/// ([`commit_joint`]): its nodes in the host's layout under its hash (arity 4
-/// under Poseidon1, the binary heap under BLAKE3), held until the commitment
+/// ([`commit_joint`]): its nodes in the host's layout under its hash (the
+/// binary heap), held until the commitment
 /// is retired (its top comes home) or opened (its paths do).
 pub struct JointTree {
     nodes: CudaSlice<u8>,
@@ -3488,19 +3414,10 @@ impl JointTree {
 
     /// The first `nodes` nodes (whole top levels, root first), brought home.
     pub fn top_nodes_to_host(&self, nodes: usize) -> Result<Vec<u8>> {
-        if self.hash.arity() == crate::p1_stark::ARITY {
-            let levels = crate::p1_stark::level_sizes(self.num_leaves).len();
-            ensure!(
-                (1..=levels)
-                    .any(|t| crate::p1_stark::top_levels_nodes(self.num_leaves, t) == nodes),
-                "not whole top levels of an arity-4 tree"
-            );
-        } else {
-            ensure!(
-                (nodes + 1).is_power_of_two() && nodes < 2 * self.num_leaves,
-                "not whole top levels of a binary tree"
-            );
-        }
+        ensure!(
+            (nodes + 1).is_power_of_two() && nodes < 2 * self.num_leaves,
+            "not whole top levels of a binary tree"
+        );
         #[cfg(feature = "test-faults")]
         check_top_readback_fault()?;
         let out = crate::readback::clone_dtoh(&self.stream, &self.nodes.slice(0..nodes * 32))?;
@@ -3508,8 +3425,7 @@ impl JointTree {
         Ok(out)
     }
 
-    /// The authentication paths of `positions` (three siblings a level under
-    /// Poseidon1, one under BLAKE3).
+    /// The authentication paths of `positions` (one sibling a level).
     pub fn paths(&self, positions: &[u32]) -> Result<Vec<u8>> {
         gather_paths(
             self.hash,
@@ -3527,23 +3443,15 @@ impl JointTree {
         positions: &[u32],
         cap_height: usize,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        let (start, end) = if self.hash.arity() == crate::p1_stark::ARITY {
-            let sizes = crate::p1_stark::level_sizes(self.num_leaves);
-            ensure!(cap_height < sizes.len(), "a cap taller than the tree");
-            let level = sizes.len() - 1 - cap_height;
-            let at = crate::p1_stark::level_offsets(&sizes)[level];
-            (at * 32, (at + sizes[level]) * 32)
-        } else {
-            ensure!(
-                self.num_leaves.is_power_of_two()
-                    && cap_height <= self.num_leaves.trailing_zeros() as usize,
-                "a cap taller than the tree"
-            );
-            (
-                ((1usize << cap_height) - 1) * 32,
-                ((2usize << cap_height) - 1) * 32,
-            )
-        };
+        ensure!(
+            self.num_leaves.is_power_of_two()
+                && cap_height <= self.num_leaves.trailing_zeros() as usize,
+            "a cap taller than the tree"
+        );
+        let (start, end) = (
+            ((1usize << cap_height) - 1) * 32,
+            ((2usize << cap_height) - 1) * 32,
+        );
         let paths = self.paths(positions)?;
         let cap = crate::readback::clone_dtoh(&self.stream, &self.nodes.slice(start..end))?;
         self.stream.synchronize()?;
@@ -3554,7 +3462,7 @@ impl JointTree {
 /// ONE tree over a grouped run's base `codewords` (2–4, equal lengths, in slot
 /// order): leaf `j` hashes every codeword's fold block `j` end to end under
 /// the joint tag, placed by `placement`; then the inner levels. Returns the
-/// tree, kept on the card, and its root. Poseidon1 and 7-round BLAKE3 only
+/// tree, kept on the card, and its root. 7-round BLAKE3 only
 /// ([`has_joint_leaf`]).
 pub fn commit_joint(
     codewords: &[&DeviceCodeword],
@@ -3562,10 +3470,7 @@ pub fn commit_joint(
     hash: crate::DeviceHash,
     placement: LeafPlacement,
 ) -> Result<(JointTree, [u8; 32])> {
-    ensure!(
-        has_joint_leaf(hash),
-        "a joint tree is Poseidon1's or 7-round BLAKE3's"
-    );
+    ensure!(has_joint_leaf(hash), "a joint tree is 7-round BLAKE3's");
     ensure!(
         (2..=4).contains(&codewords.len()),
         "a joint tree is 2..=4 codewords"
@@ -3608,9 +3513,6 @@ pub fn commit_joint(
         )?;
     }
     LEAF_HASH_CALLS.fetch_add(1, Ordering::Relaxed);
-    if hash == crate::DeviceHash::Poseidon1 {
-        count_commit_leaves(num_leaves, codewords.len() << log_folding);
-    }
     build_inner_tree_levels(stream.as_ref(), be, &mut nodes, num_leaves, hash)?;
     TREE_BUILDS.fetch_add(1, Ordering::Relaxed);
     let head = crate::readback::clone_dtoh(&stream, &nodes.slice(0..32))?;
@@ -4127,10 +4029,7 @@ pub fn joint_block_subtrees(
     hash: crate::DeviceHash,
     placement: LeafPlacement,
 ) -> Result<Vec<u8>> {
-    ensure!(
-        has_joint_leaf(hash),
-        "a joint tree is Poseidon1's or 7-round BLAKE3's"
-    );
+    ensure!(has_joint_leaf(hash), "a joint tree is 7-round BLAKE3's");
     ensure!(
         (2..=4).contains(&codewords.len()),
         "a joint tree is 2..=4 codewords"
@@ -4147,13 +4046,8 @@ pub fn joint_block_subtrees(
         codeword.stream.synchronize()?;
     }
     let num_leaves = first.elements >> log_folding;
-    // A block is `2^dropped` leaves, or `4^dropped` under Poseidon1 (as
-    // `DeviceCodeword::block_subtrees_placed`).
-    let span = if hash.arity() == crate::p1_stark::ARITY {
-        1u64 << (2 * dropped)
-    } else {
-        1u64 << dropped
-    };
+    // A block is `2^dropped` leaves (as `DeviceCodeword::block_subtrees_placed`).
+    let span = 1u64 << dropped;
     ensure!(
         ((blocks[blocks.len() - 1] + 1) * span) as usize <= num_leaves,
         "block past the tree's leaves"

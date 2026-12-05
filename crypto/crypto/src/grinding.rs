@@ -238,20 +238,9 @@ pub fn gpu_grind_calls() -> u64 {
     GPU_GRIND_CALLS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-/// The same for ZisK's Poseidon1 (`p1/*` exploration branch), counted apart:
-/// the question an assertion needs to answer is not "did a grind reach the
-/// device" but "did the RIGHT kernel run", which one shared counter cannot
-/// say.
-#[cfg(feature = "cuda")]
-static GPU_GRIND_CALLS_P1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Successful Poseidon1 device grinds.
-#[cfg(feature = "cuda")]
-pub fn gpu_grind_calls_p1() -> u64 {
-    GPU_GRIND_CALLS_P1.load(core::sync::atomic::Ordering::Relaxed)
-}
-
-/// The same for the 7-round BLAKE3, counted apart for the same reason.
+/// The same for the 7-round BLAKE3, counted apart: the question an assertion
+/// needs to answer is not "did a grind reach the device" but "did the RIGHT
+/// kernel run", which one shared counter cannot say.
 #[cfg(feature = "cuda")]
 static GPU_GRIND_CALLS_B3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -266,22 +255,16 @@ pub fn gpu_grind_calls_b3() -> u64 {
 #[cfg(feature = "cuda")]
 pub fn reset_gpu_grind_calls() {
     GPU_GRIND_CALLS.store(0, core::sync::atomic::Ordering::Relaxed);
-    GPU_GRIND_CALLS_P1.store(0, core::sync::atomic::Ordering::Relaxed);
     GPU_GRIND_CALLS_B3.store(0, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Which device grind kernel a digest takes, if it has one.
 ///
-/// The arms read the SAME 32-byte inner hash in different byte orders —
-/// keccak's and BLAKE3's kernels as four LITTLE-endian lanes, Poseidon1's as
-/// four BIG-endian felts — so this names the arm AND the encoding together. Crossing them compiles,
-/// runs, and searches for a nonce under a message the host never hashes.
+/// Both arms read the 32-byte inner hash as four LITTLE-endian lanes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceGrindKey {
     /// `math_cuda::grinding::generate_nonce_gpu`, little-endian lanes.
     Keccak256,
-    /// Device Poseidon1 grinding uses ZisK's width-eight permutation and big-endian felts.
-    Poseidon1,
     /// `math_cuda::grinding::generate_nonce_blake3_gpu`, little-endian lanes
     /// (standard 7-round BLAKE3, [`crate::hash::blake3::Blake3Std`]).
     Blake3Std,
@@ -326,9 +309,8 @@ impl GrindDigest for crate::hash::blake3::chain::Blake3Chain {
 /// digest's own configuration names, the host twin of the `DeviceHash` key the
 /// commit path carries.
 ///
-/// The endianness differs between arms: the byte hashes' kernels take the inner
-/// hash as four LITTLE-endian lanes, Poseidon1's as four BIG-endian felts. A
-/// hash with no kernel takes the CPU search and is correct there, rather than
+/// Both arms take the inner hash as four LITTLE-endian lanes. A hash with no
+/// kernel takes the CPU search and is correct there, rather than
 /// being handed a nonce another hash's kernel found.
 ///
 /// ⚠ **This guard is load-bearing on the measurement, not only on correctness.**
@@ -366,15 +348,9 @@ where
         return generate_nonce::<D>(seed, grinding_factor);
     };
 
-    // Each arm reads the SAME 32 bytes in its own byte order — see
-    // `math_cuda::grinding`'s header for what crossing them does.
     let found = match key {
         DeviceGrindKey::Keccak256 => math_cuda::grinding::generate_nonce_gpu(
             &inner_hash_lanes::<D>(seed, grinding_factor),
-            grinding_factor,
-        ),
-        DeviceGrindKey::Poseidon1 => math_cuda::grinding::generate_nonce_p1_gpu(
-            &inner_hash_felts::<D>(seed, grinding_factor),
             grinding_factor,
         ),
         DeviceGrindKey::Blake3Std => math_cuda::grinding::generate_nonce_blake3_gpu(
@@ -386,16 +362,11 @@ where
     if let Some(nonce) = found {
         // Validate unconditionally (one host hash against the ~2^grinding_factor
         // device search): a kernel/driver defect must degrade to the CPU search,
-        // never append an unverifiable nonce to the transcript. This is also
-        // what would catch the two byte orders being crossed — the nonce would
-        // be valid under a message the host never hashed.
+        // never append an unverifiable nonce to the transcript.
         if is_valid_nonce::<D>(seed, nonce, grinding_factor) {
             match key {
                 DeviceGrindKey::Keccak256 => {
                     GPU_GRIND_CALLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
-                }
-                DeviceGrindKey::Poseidon1 => {
-                    GPU_GRIND_CALLS_P1.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
                 }
                 DeviceGrindKey::Blake3Std => {
                     GPU_GRIND_CALLS_B3.fetch_add(1, core::sync::atomic::Ordering::Relaxed)

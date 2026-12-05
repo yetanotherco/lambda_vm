@@ -68,7 +68,6 @@ pub mod merkle;
 pub mod narrow;
 pub mod ntt;
 pub mod nvtx;
-pub mod p1_stark;
 pub mod pinned;
 pub mod readback;
 pub mod registered;
@@ -77,7 +76,6 @@ pub mod stream_class;
 pub mod sumcheck;
 pub mod whir;
 pub mod whir_coset;
-pub mod whir_hash_bench;
 pub mod whir_open;
 
 // Re-exported for downstream crates so they can refer to CUDA primitive
@@ -116,10 +114,6 @@ pub enum DeviceHash {
     Keccak256,
     /// `Blake3Chain` leaves and parents at the compiled round count.
     Blake3,
-    /// ZisK's Poseidon1 instance (width 16, rate 12, arity-4 trees) — the
-    /// `p1/*` exploration branch. Kernels in [`p1_stark`]; a dispatch site not yet
-    /// wired aborts loudly on this key.
-    Poseidon1,
 }
 
 impl DeviceHash {
@@ -128,27 +122,21 @@ impl DeviceHash {
         match self {
             Self::Keccak256 => "keccak256",
             Self::Blake3 => "blake3-chain",
-            Self::Poseidon1 => "poseidon1-w16",
         }
     }
 
-    /// Children per Merkle node: 4 under ZisK's Poseidon1 (its trees are
-    /// 4-ary, [`p1_stark`]), 2 under every other key.
+    /// Children per Merkle node: 2 under every key.
     pub const fn arity(self) -> usize {
         match self {
-            Self::Poseidon1 => p1_stark::ARITY,
             Self::Keccak256 | Self::Blake3 => 2,
         }
     }
 }
 
 /// Stored nodes of a device tree over `leaves` leaves under `hash`: the binary
-/// heap's `2·leaves − 1`, or the arity-4 layout's count ([`p1_stark::tree_nodes`]).
-pub fn tree_nodes(hash: DeviceHash, leaves: usize) -> usize {
-    match hash.arity() {
-        2 => 2 * leaves - 1,
-        _ => p1_stark::tree_nodes(leaves),
-    }
+/// heap's `2·leaves − 1`.
+pub fn tree_nodes(_hash: DeviceHash, leaves: usize) -> usize {
+    2 * leaves - 1
 }
 
 /// Where the leaves start in that node buffer, in nodes: both layouts store

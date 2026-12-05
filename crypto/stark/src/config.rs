@@ -1,7 +1,6 @@
 use crypto::fiat_shamir::transcript_hash::{
     Blake3TranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
-use crypto::merkle_tree::backends::p1::{P1BatchBackend, P1PairBackend};
 use crypto::merkle_tree::backends::types::{BatchBlake3Backend, PairBlake3Backend};
 use crypto::merkle_tree::cap::CapPolicy;
 use crypto::merkle_tree::{
@@ -112,18 +111,6 @@ where
 {
     const COMMITMENT_HASH: CommitmentHash = CommitmentHash::Blake3;
 }
-impl<F> DeviceTreeBackend for P1BatchBackend<F>
-where
-    Self: IsMerkleTreeBackend<Node = Commitment>,
-{
-    const COMMITMENT_HASH: CommitmentHash = CommitmentHash::Poseidon1;
-}
-impl<F> DeviceTreeBackend for P1PairBackend<F>
-where
-    Self: IsMerkleTreeBackend<Node = Commitment>,
-{
-    const COMMITMENT_HASH: CommitmentHash = CommitmentHash::Poseidon1;
-}
 
 /// The hash every commitment this crate produces is built with.
 ///
@@ -154,9 +141,6 @@ pub enum CommitmentHash {
     /// proof's roots are named by this variant plus the build's feature set,
     /// exactly as the `LFM_BLAKE3` chip's round count is.
     Blake3,
-    /// Opt-in ZisK Poseidon1 commitments over Goldilocks with width 16, rate 12
-    /// and arity-four trees.
-    Poseidon1,
 }
 
 /// The hash behind [`Commitment`], [`BatchedMerkleTree`] and

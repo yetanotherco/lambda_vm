@@ -206,7 +206,7 @@ fn the_fused_mobius_encodes_todays_codeword() {
     // A whole stack, committed: the same field values give the same root.
     let commit = |what: &str, fused: bool, evals: &[u64]| {
         arm(fused, true, || {
-            commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Poseidon1)
+            commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Blake3)
                 .unwrap_or_else(|e| panic!("{what}: the commit failed: {e:?}"))
         })
     };

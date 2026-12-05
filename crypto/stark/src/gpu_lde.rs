@@ -62,7 +62,6 @@ const fn device_hash_for(hash: CommitmentHash) -> math_cuda::DeviceHash {
     match hash {
         CommitmentHash::Keccak256 => math_cuda::DeviceHash::Keccak256,
         CommitmentHash::Blake3 => math_cuda::DeviceHash::Blake3,
-        CommitmentHash::Poseidon1 => math_cuda::DeviceHash::Poseidon1,
     }
 }
 
@@ -72,7 +71,6 @@ const fn commitment_hash_for(hash: math_cuda::DeviceHash) -> CommitmentHash {
     match hash {
         math_cuda::DeviceHash::Keccak256 => CommitmentHash::Keccak256,
         math_cuda::DeviceHash::Blake3 => CommitmentHash::Blake3,
-        math_cuda::DeviceHash::Poseidon1 => CommitmentHash::Poseidon1,
     }
 }
 
@@ -81,17 +79,13 @@ const fn commitment_hash_for(hash: math_cuda::DeviceHash) -> CommitmentHash {
 ///
 /// The two `match`es above being total already proves each side maps
 /// somewhere; this proves the two maps are inverse to each other, which is what
-/// rules out a mis-paired arm (`Blake3 => DeviceHash::Poseidon1`) — the one
+/// rules out a mis-paired arm (`Blake3 => DeviceHash::Keccak256`) — the one
 /// editing error that would hand a tree a name its kernels do not deserve. A
 /// fourth variant fails `device_hash_for` first
 /// and is added to this list with its arm. Discriminants are compared because
 /// `PartialEq` is not `const`.
 const _: () = {
-    const ALL: [CommitmentHash; 3] = [
-        CommitmentHash::Keccak256,
-        CommitmentHash::Blake3,
-        CommitmentHash::Poseidon1,
-    ];
+    const ALL: [CommitmentHash; 2] = [CommitmentHash::Keccak256, CommitmentHash::Blake3];
     let mut i = 0;
     while i < ALL.len() {
         let back = commitment_hash_for(device_hash_for(ALL[i]));
@@ -561,8 +555,8 @@ pub fn reset_all_gpu_call_counters() {
 /// Successful GPU proof-of-work grind dispatches on the KECCAK kernel. Counted
 /// by [`crypto::grinding`], which owns the dispatch both provers share.
 ///
-/// ⚠ Keccak only: the BLAKE3 and Poseidon1 arms count apart
-/// (`crypto::grinding::gpu_grind_calls_b3` / `gpu_grind_calls_p1`).
+/// ⚠ Keccak only: the BLAKE3 arm counts apart
+/// (`crypto::grinding::gpu_grind_calls_b3`).
 pub fn gpu_grind_calls() -> u64 {
     #[cfg(feature = "cuda")]
     return crypto::grinding::gpu_grind_calls();
@@ -1956,12 +1950,6 @@ where
                 rows_per_leaf,
             )
         }
-        math_cuda::DeviceHash::Poseidon1 => {
-            math_cuda::p1_stark::build_comp_poly_tree_from_evals_ext3_keep_rpl(
-                &raw_parts,
-                rows_per_leaf,
-            )
-        }
     } {
         Ok(t) => t,
         Err(_) => return None,
@@ -2014,15 +2002,6 @@ where
         }
         math_cuda::DeviceHash::Blake3 => {
             math_cuda::blake3::build_comp_poly_tree_from_slabs_dev_rpl(
-                &stream,
-                handle.buf.as_ref(),
-                handle.m,
-                handle.lde_size,
-                rows_per_leaf,
-            )
-        }
-        math_cuda::DeviceHash::Poseidon1 => {
-            math_cuda::p1_stark::build_comp_poly_tree_from_slabs_dev_rpl(
                 &stream,
                 handle.buf.as_ref(),
                 handle.m,
@@ -3782,27 +3761,15 @@ pub(crate) fn gather_proofs_dev(
         "gather_proofs_dev: position exceeds u32 range"
     );
     let positions_u32: Vec<u32> = positions.iter().map(|&p| p as u32).collect();
-    // A path is `depth` nodes: one sibling per binary level, or three per
-    // 4-ary level (`MerkleTree::get_proof_by_pos` at arity 4).
-    let (bytes, depth) = if tree.arity == math_cuda::p1_stark::ARITY {
-        let bytes = math_cuda::p1_stark::gather_paths_dev(
-            &tree.nodes,
-            tree.leaves_len,
-            &positions_u32,
-            stream,
-        )
-        .ok()?;
-        (bytes, 3 * math_cuda::p1_stark::depth(tree.leaves_len))
-    } else {
-        let bytes = math_cuda::merkle::gather_merkle_paths_dev(
-            &tree.nodes,
-            tree.leaves_len,
-            &positions_u32,
-            stream,
-        )
-        .ok()?;
-        (bytes, tree.leaves_len.trailing_zeros() as usize)
-    };
+    // A path is `depth` nodes: one sibling per binary level.
+    let bytes = math_cuda::merkle::gather_merkle_paths_dev(
+        &tree.nodes,
+        tree.leaves_len,
+        &positions_u32,
+        stream,
+    )
+    .ok()?;
+    let depth = tree.leaves_len.trailing_zeros() as usize;
     debug_assert_eq!(bytes.len(), positions.len() * depth * 32);
     let mut proofs = Vec::with_capacity(positions.len());
     for q in 0..positions.len() {
@@ -3838,42 +3805,6 @@ pub(crate) fn read_cap_dev(
             "device tree has {} leaves, not a power of two",
             tree.leaves_len
         ));
-    }
-    // A 4-ary tree (top-down level layout, `math_cuda::p1_stark`): the real
-    // nodes of the level `cap_height` 4-ary levels below the root, the last
-    // level of the node buffer's top `cap_height + 1` levels.
-    if tree.arity == math_cuda::p1_stark::ARITY {
-        let sizes = math_cuda::p1_stark::level_sizes(tree.leaves_len);
-        let depth4 = sizes.len() - 1;
-        if cap_height > depth4 {
-            return Err(format!(
-                "cap height {cap_height} exceeds the arity-4 device tree's {depth4} levels"
-            ));
-        }
-        let prefix = math_cuda::p1_stark::top_levels_nodes(tree.leaves_len, cap_height + 1);
-        if tree.nodes.len() < prefix * 32 {
-            return Err(format!(
-                "device node buffer of {} bytes is too short for a height-{cap_height} cap",
-                tree.nodes.len()
-            ));
-        }
-        // The cap level is the prefix's tail: copy just its bytes, on the
-        // stream the tree's openings were gathered on.
-        let len = sizes[depth4 - cap_height];
-        let bytes = stream
-            .clone_dtoh(&tree.nodes.slice((prefix - len) * 32..prefix * 32))
-            .map_err(|e| format!("cudarc: {e:?}"))?;
-        stream.synchronize().map_err(|e| format!("cudarc: {e:?}"))?;
-        let cap: Vec<Commitment> = bytes
-            .chunks_exact(32)
-            .map(|c| {
-                let mut node: Commitment = [0u8; 32];
-                node.copy_from_slice(c);
-                node
-            })
-            .collect();
-        GPU_CAP_READ_CALLS.fetch_add(1, Ordering::Relaxed);
-        return Ok(cap);
     }
     if tree.arity != 2 {
         return Err(format!("a cap of an arity-{} device tree", tree.arity));

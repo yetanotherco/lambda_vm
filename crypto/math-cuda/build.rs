@@ -182,6 +182,8 @@ fn main() {
     compile_kernel("arith.cu", "arith.cubin", have_nvcc, &[]);
     // The table fills from records (`src/fill.rs`), loaded on first use, never
     // by the backend. Pinned on the host by `tests/host_kat/fill_host_kat.cpp`.
+    // `fill.cu` includes the levels' hash socket constants.
+    println!("cargo:rerun-if-changed=kernels/p1w16_constants.cuh");
     compile_kernel("fill.cu", "fill.cubin", have_nvcc, &[]);
     // The card-built LOAD, STORE and MEMW_R rows from the cached CPU logs
     // (`src/card_rows.rs`, `LAMBDA_VM_CARD_ROWS`: the default, words, and a
@@ -228,10 +230,6 @@ fn main() {
     // backend.
     println!("cargo:rerun-if-changed=kernels/blake3.cu");
     compile_kernel("blake3_whir.cu", "blake3_whir.cubin", have_nvcc, &[]);
-    // The Poseidon1 base kernels (`p1s_*`), loaded by `src/p1_stark.rs`.
-    println!("cargo:rerun-if-changed=kernels/p1w16_constants.cuh");
-    println!("cargo:rerun-if-changed=kernels/p1w8_constants.cuh");
-    compile_kernel("p1w16.cu", "p1w16.cubin", have_nvcc, &[]);
     compile_kernel("sumcheck.cu", "sumcheck.cubin", have_nvcc, &[]);
     compile_kernel("whir_fold.cu", "whir_fold.cubin", have_nvcc, &[]);
     // The first-round cosets evaluated from the polynomial (`src/whir_coset.rs`),

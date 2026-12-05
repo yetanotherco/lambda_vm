@@ -3,24 +3,11 @@
 //! it does per grind from the CPU — where they dominate the prove — to the
 //! otherwise-idle GPU.
 //!
-//! One arm per outer hash: [`generate_nonce_gpu`] for keccak-256,
-//! [`generate_nonce_blake3_gpu`] for 7-round BLAKE3 and
-//! [`generate_nonce_p1_gpu`] for Poseidon1. They differ in the kernel and in
-//! **how the 32-byte inner hash is read into four `u64`s** — LITTLE-endian
-//! lanes for the byte hashes, BIG-endian felts for Poseidon1. Everything else
-//! (the min-factor gate, the block sizing, the sentinel loop, the first-hit
-//! reduction) is one policy, written once in [`search`].
-//!
-//! # ⚠ Why the entry points are named rather than flagged
-//!
-//! The endianness is not cosmetic. A felt digest reads consecutive eight-byte
-//! groups big-endian, so those four `u64`s ARE the felts the host sponge
-//! absorbs; keccak reads its lanes little-endian. Crossing them compiles, runs,
-//! and searches for a nonce under a message the host never hashes: every
-//! returned nonce fails the host check, the prover falls back to the CPU on
-//! every grind, and nothing says so louder than one warning line. Named
-//! functions with their own doc comments are the cheapest way to make that
-//! mistake hard to type.
+//! One arm per outer hash: [`generate_nonce_gpu`] for keccak-256 and
+//! [`generate_nonce_blake3_gpu`] for 7-round BLAKE3. They differ in the kernel
+//! and read the 32-byte inner hash as four LITTLE-endian `u64` lanes.
+//! Everything else (the min-factor gate, the block sizing, the sentinel loop,
+//! the first-hit reduction) is one policy, written once in [`search`].
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 
@@ -210,7 +197,6 @@ fn parse_knob(raw: &str, range: &std::ops::RangeInclusive<u32>) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Arm {
     Keccak256,
-    Poseidon1,
     Blake3Std,
 }
 
@@ -223,25 +209,6 @@ pub fn generate_nonce_gpu(inner_lanes: &[u64; 4], grinding_factor: u8) -> Option
     search(
         Arm::Keccak256,
         inner_lanes,
-        grinding_factor,
-        knobs_in_effect(),
-    )
-}
-
-/// Smallest nonce whose Poseidon1 grind head is `< limit` (`p1/*`
-/// exploration branch: `prover::lfm::p1_commit::P1GrindDigest`), or `None` when
-/// the CUDA path is unavailable or errors.
-///
-/// The host predicate hashes `inner_hash ‖ nonce.to_be_bytes()`, 40 bytes =
-/// five big-endian felts, zero-padded to the eight lanes of ONE width-8
-/// permutation, and compares lane 0 with `limit`; `p1s_grind_w8` permutes
-/// `[f0, f1, f2, f3, canonical(nonce), 0, 0, 0]` and compares the same lane.
-/// `inner_felts` are the four big-endian `u64`s of the 32-byte inner hash
-/// (`crypto::grinding::inner_hash_felts`), canonical as a digest's output.
-pub fn generate_nonce_p1_gpu(inner_felts: &[u64; 4], grinding_factor: u8) -> Option<u64> {
-    search(
-        Arm::Poseidon1,
-        inner_felts,
         grinding_factor,
         knobs_in_effect(),
     )
@@ -312,7 +279,6 @@ fn search(arm: Arm, inner: &[u64; 4], grinding_factor: u8, knobs: Knobs) -> Opti
     let be = backend().ok()?;
     let (kernel, block_dim) = match arm {
         Arm::Keccak256 => (&be.grind_search, BLOCK_DIM),
-        Arm::Poseidon1 => crate::p1_stark::grind_kernel().ok()?,
         Arm::Blake3Std => crate::blake3_whir::grind_kernel().ok()?,
     };
     let stream = be.next_stream();

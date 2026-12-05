@@ -214,7 +214,7 @@ fn the_wide_ntt_encodes_todays_codeword() {
         // A whole stack, committed: the same field values give the same root.
         let commit = |what: &str, wide: bool, evals: &[u64]| {
             with_ntt_wide(wide, || {
-                commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Poseidon1)
+                commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Blake3)
                     .unwrap_or_else(|e| panic!("{what}: the commit failed: {e:?}"))
             })
         };

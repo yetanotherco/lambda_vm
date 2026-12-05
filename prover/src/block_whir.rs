@@ -58,7 +58,6 @@ use crate::{
     BlockAirInputs, Error, FIXED_TABLE_COUNT, MaxRowsConfig, ProofOptions, RuntimePageRange,
     TableCounts, VmAirs, block_airs,
 };
-use stark::config::CommitmentHash;
 use stark::proof::options::{BaseFormat, CapPolicy};
 
 pub(crate) mod cluster;

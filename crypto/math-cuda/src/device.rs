@@ -4328,7 +4328,6 @@ mod device_state_scan_tests {
         ("lde_cm.rs", "TABLES"),
         ("nvtx.rs", "API"),
         ("nvtx.rs", "API"),
-        ("p1_stark.rs", "KERNELS"),
         ("pinned.rs", "ARENAS_MADE"),
         ("pinned.rs", "ONCE"),
         ("pinned.rs", "POOL_GIB"),

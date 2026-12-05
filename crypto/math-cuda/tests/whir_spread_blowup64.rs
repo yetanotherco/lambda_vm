@@ -147,7 +147,7 @@ fn the_engine_encodes_the_legacy_codeword_at_blowups_32_and_64() {
 fn a_blowup_64_commit_has_the_legacy_root() {
     let commit = |what: &str, engine: bool, evals: &[u64]| {
         with_engine(engine, || {
-            commit_codeword(evals, 6, 6, true, math_cuda::DeviceHash::Poseidon1)
+            commit_codeword(evals, 6, 6, true, math_cuda::DeviceHash::Blake3)
                 .unwrap_or_else(|e| panic!("{what}: the commit failed: {e:?}"))
         })
     };

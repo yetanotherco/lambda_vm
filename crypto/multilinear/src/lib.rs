@@ -278,7 +278,7 @@ pub enum Error {
     #[error("query {query}: tree {tree}'s block does not open against its root")]
     GroupedOpeningRejected { query: usize, tree: usize },
     /// The format's round-0 leaf order is not defined for the hash its trees
-    /// are built with: the coset order is Poseidon1's alone. Refused before a
+    /// are built with: the coset order is 7-round BLAKE3's alone. Refused before a
     /// tree is built or a proof is read.
     #[error("the {order:?} round-0 leaf order is not defined under {hash}")]
     LeafOrderUnsupported {

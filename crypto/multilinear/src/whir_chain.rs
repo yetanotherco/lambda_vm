@@ -1190,7 +1190,7 @@ pub const FOLD_WORD_ONE_TREE: u64 = 1 << 45;
 /// ★ A FORMAT VALUE, NOT A HINT. A verifier-side constant like the rest of
 /// [`ChainFormat`], bound into the statement through
 /// [`ChainConfig::fold_word`] ([`FOLD_WORD_ONE_TREE`]), never read from a
-/// proof. It needs [`GroupFold::Indexed`] and Poseidon1 or 7-round BLAKE3
+/// proof. It needs [`GroupFold::Indexed`] and 7-round BLAKE3
 /// trees ([`check_round0_trees`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Round0Trees {
@@ -1203,8 +1203,7 @@ pub enum Round0Trees {
 
 /// Refuses a [`Round0Trees::One`] format that has no joint tree to build: one
 /// that does not group its polynomials ([`GroupFold::Indexed`]), or whose hash
-/// has no joint leaf ([`WhirHash::JOINT_LEAF`]: Poseidon1's and 7-round
-/// BLAKE3's). Called before a round-0 tree is built and before a proof is read.
+/// has no joint leaf ([`WhirHash::JOINT_LEAF`]: 7-round BLAKE3's). Called before a round-0 tree is built and before a proof is read.
 pub fn check_round0_trees<H: WhirHash>(format: &ChainFormat) -> Result<(), Error> {
     match format.round0 {
         Round0Trees::Each => Ok(()),

@@ -11161,19 +11161,6 @@ impl CosetSource {
     }
 }
 
-/// Round-0 leaf permutations the card's commits paid (`⌈felts / 12⌉` a leaf,
-/// a plain or a joint tree); 0 with no card.
-pub fn commit_leaf_perms() -> u64 {
-    #[cfg(feature = "cuda")]
-    {
-        math_cuda::whir::commit_leaf_perms()
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

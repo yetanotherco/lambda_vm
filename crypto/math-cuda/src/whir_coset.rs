@@ -988,7 +988,7 @@ pub struct CosetOpenings {
 /// commit's own kernels (so each block's subtree is the committed one, which
 /// the caller checks against its kept node), and the queried blocks gathered
 /// from the same buffer. `queried` are leaf indices, each in one of the plan's
-/// cosets. Poseidon1 and 7-round BLAKE3 trees only. `in_place`: the stack
+/// cosets. 7-round BLAKE3 trees only. `in_place`: the stack
 /// read where it lies ([`evaluate_slices`]); the same words either way.
 pub fn coset_openings(
     stack: &StackSlices,
@@ -997,10 +997,7 @@ pub fn coset_openings(
     hash: crate::DeviceHash,
     in_place: bool,
 ) -> Result<CosetOpenings> {
-    ensure!(matches!(
-        hash,
-        crate::DeviceHash::Poseidon1 | crate::DeviceHash::Blake3
-    ));
+    ensure!(matches!(hash, crate::DeviceHash::Blake3));
     ensure!(plan.num_vars == stack.num_vars && plan.log_blowup == stack.log_blowup);
     let be = backend()?;
     let m = module()?;

@@ -183,7 +183,7 @@ fn the_wide_mobius_encodes_todays_codeword() {
         let evals = words(9, 1 << l);
         let commit = |what: &str, wide: bool, evals: &[u64]| {
             with_mobius_wide(wide, || {
-                commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Poseidon1)
+                commit_codeword(evals, 1, 6, true, math_cuda::DeviceHash::Blake3)
                     .unwrap_or_else(|e| panic!("{what}: the commit failed: {e:?}"))
             })
         };

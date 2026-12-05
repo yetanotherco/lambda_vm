@@ -412,7 +412,7 @@ fn coset_openings_read_in_place_are_the_assembled_stacks() {
         let plan = CosetPlan::new(num_vars, LOG_BLOWUP, LOG_FOLD, KEPT, &leaves).expect("plan");
         let slices =
             StackSlices::from_resident(&store, &parts, num_vars, LOG_BLOWUP).expect("slices");
-        let hash = math_cuda::DeviceHash::Poseidon1;
+        let hash = math_cuda::DeviceHash::Blake3;
         let assembled = coset_openings(&slices, &plan, &leaves, hash, false).expect("assembled");
         let in_place = coset_openings(&slices, &plan, &leaves, hash, true).expect("in place");
         println!(
@@ -450,7 +450,7 @@ fn coset_kernels_under_a_grid_cap_give_the_full_grids_words() {
             let plan = CosetPlan::new(num_vars, log_blowup, LOG_FOLD, KEPT, &leaves).expect("plan");
             let slices =
                 StackSlices::from_resident(&store, &parts, num_vars, log_blowup).expect("slices");
-            let hash = math_cuda::DeviceHash::Poseidon1;
+            let hash = math_cuda::DeviceHash::Blake3;
             let run = || {
                 let assembled = evaluate_resident(&store, &parts, &plan, None)
                     .expect("assembled")
@@ -514,14 +514,8 @@ fn parts_the_kernels_cannot_place_are_assembled_after_all() {
     );
     let (asked, kinds) = evaluate_slices(&slices, &plan, true, None).expect("asked in place");
     let (off, _) = evaluate_slices(&slices, &plan, false, None).expect("assembled");
-    let opened = coset_openings(
-        &slices,
-        &plan,
-        &leaves,
-        math_cuda::DeviceHash::Poseidon1,
-        true,
-    )
-    .expect("openings");
+    let opened = coset_openings(&slices, &plan, &leaves, math_cuda::DeviceHash::Blake3, true)
+        .expect("openings");
     assert_eq!(kinds, None, "no tile kinds: assembled");
     assert_eq!(opened.in_place, None, "the openings assembled too");
     assert_eq!(

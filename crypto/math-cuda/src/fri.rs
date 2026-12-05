@@ -205,14 +205,6 @@ impl FriCommitState {
                     num_leaves_u64,
                     &mut leaves_view,
                 )?,
-                // The pair leaf is the two-value group leaf (six felts).
-                DeviceHash::Poseidon1 => crate::p1_stark::launch_fri_group_leaves(
-                    self.stream.as_ref(),
-                    &out,
-                    num_leaves_u64,
-                    2,
-                    &mut leaves_view,
-                )?,
             }
         }
         match self.hash {
@@ -226,11 +218,6 @@ impl FriCommitState {
             DeviceHash::Blake3 => crate::blake3::build_inner_tree_levels(
                 self.stream.as_ref(),
                 be,
-                &mut nodes_dev,
-                num_leaves,
-            )?,
-            DeviceHash::Poseidon1 => crate::p1_stark::build_inner_tree_levels(
-                self.stream.as_ref(),
                 &mut nodes_dev,
                 num_leaves,
             )?,
@@ -476,10 +463,6 @@ fn commit_group_leaves(
             nodes_dev.slice_mut(leaves_offset_bytes..leaves_offset_bytes + num_leaves * 32);
         let num_leaves_u64 = num_leaves as u64;
         let (kernel, cfg) = match hash {
-            DeviceHash::Poseidon1 => (
-                &crate::p1_stark::kernels()?.fri_group_leaves,
-                crate::p1_stark::launch_cfg(num_leaves_u64),
-            ),
             DeviceHash::Keccak256 => (
                 &be.keccak_fri_group_leaves_ext3,
                 crate::merkle::keccak_launch_cfg(num_leaves_u64),
@@ -509,9 +492,6 @@ fn commit_group_leaves(
         )?,
         DeviceHash::Blake3 => {
             crate::blake3::build_inner_tree_levels(stream.as_ref(), be, &mut nodes_dev, num_leaves)?
-        }
-        DeviceHash::Poseidon1 => {
-            crate::p1_stark::build_inner_tree_levels(stream.as_ref(), &mut nodes_dev, num_leaves)?
         }
     }
     Ok(nodes_dev)

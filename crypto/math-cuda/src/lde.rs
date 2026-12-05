@@ -1247,9 +1247,6 @@ fn build_inner_tree_levels_for(
         DeviceHash::Blake3 => {
             crate::blake3::build_inner_tree_levels(stream, be, nodes_dev, leaves_len)
         }
-        DeviceHash::Poseidon1 => {
-            crate::p1_stark::build_inner_tree_levels(stream, nodes_dev, leaves_len)
-        }
     }
 }
 
@@ -1289,18 +1286,6 @@ pub(crate) fn launch_row_major_leaves(
         "column range in bounds"
     );
     let log_num_rows = num_rows.trailing_zeros() as u64;
-    if hash == DeviceHash::Poseidon1 {
-        return crate::p1_stark::launch_leaves_row_major(
-            stream,
-            buf,
-            m,
-            col_start,
-            col_end,
-            num_rows,
-            rows_per_leaf,
-            leaves_out,
-        );
-    }
     let full = col_start == 0 && col_end == m;
     if rows_per_leaf == 2 {
         return match (hash, full) {
@@ -1346,8 +1331,6 @@ pub(crate) fn launch_row_major_leaves(
                     leaves_out,
                 )
             }
-            // Launched above (`p1_stark::launch_leaves_row_major`).
-            (DeviceHash::Poseidon1, _) => Err(crate::invalid_value()),
         };
     }
     // One row per leaf: one thread per row.
@@ -1360,8 +1343,6 @@ pub(crate) fn launch_row_major_leaves(
             &be.blake3_leaves_base_row_major_row_range,
             crate::blake3::blake3_launch_cfg(num_rows),
         ),
-        // Launched above (`p1_stark::launch_leaves_row_major`).
-        DeviceHash::Poseidon1 => return Err(crate::invalid_value()),
     };
     unsafe {
         stream
@@ -2267,13 +2248,12 @@ impl GpuLdeExt3 {
 /// paths on device instead of copying the whole tree to host. Node layout
 /// matches the CPU tree (`crypto/crypto/src/merkle_tree`): `nodes[0..leaves_len-1]`
 /// are inner nodes (root at 0), `nodes[leaves_len-1..]` are the leaves, each 32
-/// bytes. At [`Self::arity`] 4 it is the CPU tree's arity-4 layout instead
-/// ([`crate::p1_stark`]). Freed when the `nodes` Arc drops.
+/// bytes. Freed when the `nodes` Arc drops.
 #[derive(Clone)]
 pub struct GpuMerkleTree {
     pub nodes: Arc<CudaSlice<u8>>,
     pub leaves_len: usize,
-    /// Children per node: 2, or 4 under [`DeviceHash::Poseidon1`].
+    /// Children per node: 2.
     pub arity: usize,
     /// The Merkle root (node 0), copied to host at build time so the commitment
     /// is available without copying the whole tree.
@@ -2281,14 +2261,9 @@ pub struct GpuMerkleTree {
 }
 
 impl GpuMerkleTree {
-    /// Stored nodes: the binary heap's `2·leaves − 1`, or the arity-4 layout's
-    /// count.
+    /// Stored nodes: the binary heap's `2·leaves − 1`.
     pub fn total_nodes(&self) -> usize {
-        if self.arity == crate::p1_stark::ARITY {
-            crate::p1_stark::tree_nodes(self.leaves_len)
-        } else {
-            2 * self.leaves_len - 1
-        }
+        2 * self.leaves_len - 1
     }
 }
 
@@ -2769,15 +2744,6 @@ fn coset_lde_batch_base_into_with_merkle_tree_inner(
                 lde_u64,
                 &mut leaves_view,
             )?,
-            (DeviceHash::Poseidon1, _) => crate::p1_stark::launch_leaves_cols(
-                stream.as_ref(),
-                &buf,
-                col_stride_u64,
-                m as u64,
-                lde_u64,
-                rows_per_leaf,
-                &mut leaves_view,
-            )?,
         }
     }
 
@@ -3002,17 +2968,6 @@ fn evaluate_poly_coset_batch_ext3_into_inner(
                     num_parts_u64,
                     lde_u64,
                     log_num_rows,
-                    &mut leaves_view,
-                )?,
-                // The composition leaf is the column-major row-pair leaf over
-                // the parts' 3·m slabs (`p1s_leaves_cols_pair`).
-                DeviceHash::Poseidon1 => crate::p1_stark::launch_leaves_cols(
-                    stream.as_ref(),
-                    &buf,
-                    col_stride_u64,
-                    3 * num_parts_u64,
-                    lde_u64,
-                    2,
                     &mut leaves_view,
                 )?,
             }

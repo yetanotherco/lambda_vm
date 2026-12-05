@@ -401,11 +401,10 @@ pub(crate) fn check_group_count(groups: usize, max_groups: usize) -> Result<(), 
 /// Refuse a base other than the BLAKE3 block format.
 pub fn checked_base(base: &BaseFormat) -> Result<(), Error> {
     if *base != BaseFormat::B3_WHIR {
-        return Err(Error::Prover(if base.hash == CommitmentHash::Poseidon1 {
-            "the Poseidon1 block base was removed".into()
-        } else {
-            format!("the block base must use BLAKE3, got {:?}", base.hash)
-        }));
+        return Err(Error::Prover(format!(
+            "the block base must use BLAKE3, got {:?}",
+            base.hash
+        )));
     }
     Ok(())
 }
