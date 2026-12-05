@@ -1095,9 +1095,9 @@ impl ByteWrapHash {
 //
 // Every construction below reads `b.wrap_hash()`. Call sites take no hash
 // parameter, so there is no site to forget at the flip — and the emitters that
-// must NOT follow the configuration (`programs::emit_program_id`, the R1c
-// instruments) keep naming `keccak256` and friends directly, which makes a grep
-// for the pinned hash in `lfm/` return exactly the deliberate exceptions.
+// must NOT follow the configuration (the keccak instruments in `programs.rs`)
+// keep naming `keccak256` and friends directly, which makes a grep for the
+// pinned hash in `lfm/` return exactly the deliberate exceptions.
 
 /// [`ByteWrapHash::hash_bytes`] under a hash the CALLER has already established
 /// is a byte hash.

@@ -377,11 +377,11 @@ site rather than by search; two of them were on axis 3.
 
 ⛔ **TWO DELIBERATE CARVE-OUTS. Do not "fix" these — they are pinned KECCAK on every arm.**
 
-- `programs::emit_program_id` and its host counterpart `recursion::program_id_from_digest`. A
-  `program_id` identifies a program to CONSUMERS; it is not part of the proof system's commitment
-  layer. Following the configured hash would make the attestation join disagree with every host
-  consumer of a `program_id`, and the disagreement would surface as a consumer-side compare
-  failing rather than as an unprovable program. ✓ VERIFIED both name their hash explicitly.
+- `recursion::program_id_from_digest`. A `program_id` identifies a program to CONSUMERS; it is
+  not part of the proof system's commitment layer. Following the configured hash would make the
+  attestation join disagree with every host consumer of a `program_id`, and the disagreement would
+  surface as a consumer-side compare failing rather than as an unprovable program. ✓ VERIFIED it
+  names its hash explicitly.
 - `statement::elf_digest` (`prover/src/statement.rs:30`), same class: it names `Keccak256`
   directly. ✓ VERIFIED.
 
