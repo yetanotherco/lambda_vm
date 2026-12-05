@@ -22,8 +22,8 @@
 //! ```
 //!
 //! ⚠ **This is not a soundness analysis and this module does not make it one.**
-//! It is the conservative mirror of the parameters the univariate prover ships,
-//! as `with_security`'s own doc says. Moving it to integers changes who can
+//! It is a conservative count, no weaker than a plain FRI query count at the
+//! same rate and grinding, as `with_security`'s own doc says. Moving it to integers changes who can
 //! evaluate it, not what it claims.
 //!
 //! # Precision, and why the answers are the same
@@ -235,8 +235,7 @@ mod tests {
     }
 
     /// ★ The shipped posture, pinned to its literal: blowup 4, 128 bits, 20
-    /// bits of query grinding, one round — the same 110 the univariate
-    /// prover's own accounting gives.
+    /// bits of query grinding, one round.
     #[test]
     fn the_shipped_posture_is_110_at_one_round() {
         assert_eq!(num_queries(2, 1, 128, 20), 110);

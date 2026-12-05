@@ -1,8 +1,7 @@
 #![cfg(feature = "test-faults")]
 
 //! A table's GKR input layer written from its resident base columns against
-//! today's, from the lifted factors, on the card (`gpu::argue_gkr_input`,
-//! D-BATCH M1-2).
+//! today's, from the lifted factors, on the card (`gpu::argue_gkr_input`).
 //!
 //! ```text
 //! cargo test --release -p multilinear --features cuda,parallel,test-faults --test argue_gkr_input -- --test-threads=1

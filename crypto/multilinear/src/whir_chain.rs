@@ -420,10 +420,10 @@ pub struct ChainFormat {
     pub stack: StackVars,
     /// Which nonces a round carries (P2). [`NonceLayout::Three`] = today.
     pub nonces: NonceLayout,
-    /// How a proof's tables argue their constraints and buses (D-BATCH).
+    /// How a proof's tables argue their constraints and buses.
     /// [`ArgueFormat::PerTable`] = today.
     pub argue: ArgueFormat,
-    /// How a stack's polynomials are cut into chains (D-ONECHAIN, W-14).
+    /// How a stack's polynomials are cut into chains.
     /// [`GroupFold::PerPoly`] = today.
     pub group: GroupFold,
     /// Where the round-0 trees put their leaves. [`LeafOrder::Natural`] =
@@ -471,8 +471,7 @@ impl ChainFormat {
     }
 }
 
-/// How a proof's tables argue their constraints and buses (D-BATCH,
-/// `thoughts/zf/gap2/fix2/D-BATCH.md` §2).
+/// How a proof's tables argue their constraints and buses.
 ///
 /// [`PerTable`](Self::PerTable) is today's: each table runs its own LogUp-GKR,
 /// its own constraint sumcheck and its own claim reduction.
@@ -508,10 +507,8 @@ pub enum ArgueFormat {
 }
 
 impl ArgueFormat {
-    /// The production cap: `2^26` input cells a bin. D-BATCH §4.4 planned
-    /// `2^27` with `2^26` its fallback (§8.2); on the block's 15 epochs bins of
-    /// `2^27` overran the card (12 tree builds refused, FAST 347) and bins of
-    /// `2^26` refused none. Its trees are packed at
+    /// The production cap: `2^26` input cells a bin. Bins of `2^27` overran the card (tree
+    /// builds were refused) and bins of `2^26` refused none. Its trees are packed at
     /// [`GkrPack::PRODUCTION`].
     pub const BATCHED: Self = Self::batched(26);
 
@@ -1194,7 +1191,7 @@ pub fn check_round0_trees<H: WhirHash>(format: &ChainFormat) -> Result<(), Error
     }
 }
 
-/// How a stack's polynomials are opened (D-ONECHAIN, the ledger's W-14).
+/// How a stack's polynomials are opened.
 ///
 /// [`PerPoly`](Self::PerPoly) is today's: one chain per stacked polynomial.
 /// [`Indexed`](Self::Indexed) cuts them into consecutive runs of at most
@@ -1209,7 +1206,7 @@ pub fn check_round0_trees<H: WhirHash>(format: &ChainFormat) -> Result<(), Error
 ///
 /// A run of one polynomial is today's chain exactly. The chain is today's at
 /// `n + m` variables restricted to round-0 words whose absent slots are zero
-/// (D-ONECHAIN §3.3, Lemma B), which needs `m ≤ 2` and `n + m + log_blowup`
+/// (the absent slots add nothing), which needs `m ≤ 2` and `n + m + log_blowup`
 /// within the field's two-adicity ([`check_index_domain`]).
 ///
 /// ★ A FORMAT VALUE, NOT A HINT. A verifier-side constant like the rest of
@@ -1245,7 +1242,7 @@ pub const fn index_vars(polys: usize) -> usize {
 ///
 /// ★ THE ONE CONVENTION. The prover's factors after the index rounds, its
 /// round-0 successor, the verifier's combine and the verifier's weight all
-/// read it, so they cannot disagree (REV-B2-JUDGE B1-3).
+/// read it, so they cannot disagree.
 pub fn eq_index<E: IsField>(rho: &[FieldElement<E>], p: usize) -> FieldElement<E> {
     let m = rho.len();
     rho.iter()
@@ -1259,9 +1256,9 @@ pub fn eq_index<E: IsField>(rho: &[FieldElement<E>], p: usize) -> FieldElement<E
         })
 }
 
-/// Refuses an index width whose virtual chain has no domain: Lemma B's
-/// `H_{n+m+lb}` exists only when `n + m + log_blowup ≤` the field's two-adicity
-/// (REV-B2-A C5). A verifier constant check, run before anything is read.
+/// Refuses an index width whose virtual chain has no domain: the
+/// `H_{n+m+lb}` exists only when `n + m + log_blowup ≤` the field's two-adicity.
+/// A verifier constant check, run before anything is read.
 pub fn check_index_domain(
     num_vars: usize,
     index_vars: usize,
@@ -1280,8 +1277,8 @@ pub fn check_index_domain(
 }
 
 /// Test only: verifier faults a grouped-chain test switches on, one at a time,
-/// to show that each use of the index convention is load-bearing
-/// (REV-B2-JUDGE B1-3): with any of them an honest proof must be refused.
+/// to show that each use of the index convention is load-bearing:
+/// with any of them an honest proof must be refused.
 /// Thread-local, so a test that sets one moves no other test's verifier.
 #[cfg(test)]
 pub(crate) mod grouped_faults {
@@ -1322,7 +1319,7 @@ pub(crate) mod grouped_faults {
 }
 
 /// The shape a grouped opening must have, refused by name before any block is
-/// indexed or zipped (REV-B2-JUDGE B1-2). A lenient count would let a prover
+/// indexed or zipped. A lenient count would let a prover
 /// choose, after the positions are drawn, whether a slot reads its committed
 /// block or nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1364,18 +1361,17 @@ pub enum GroupedShape {
 }
 
 impl ChainConfig {
-    /// Parameters for a security target, in the **same regime the univariate
-    /// prover uses**: the Johnson bound, `proximity = 1 − √rate − 1/300`, so
-    /// each query buys `−log2(1 − proximity)` bits. Grinding on the query phase
-    /// is subtracted from what the queries have to buy, as it is there.
+    /// Parameters for a security target, in the **Johnson-bound regime**:
+    /// `proximity = 1 − √rate − 1/300`, so each query buys `−log2(1 − proximity)` bits. Grinding on the query phase
+    /// is subtracted from what the queries have to buy.
     ///
     /// Every round is spot-checked independently, so their errors add: the
     /// target carries `log2(rounds)` of margin on top (a union bound).
     ///
     /// **What this is not.** WHIR's own analysis is per-round and gets to use
-    /// the out-of-domain point, which this ignores entirely. So it is the
-    /// conservative mirror of the parameters the repo already ships — read it as
-    /// "no weaker than the FRI ones next door" — and **not** a soundness proof
+    /// the out-of-domain point, which this ignores entirely. So it is a
+    /// conservative count — read it as "no weaker than a plain FRI query count at
+    /// the same rate and grinding" — and **not** a soundness proof
     /// about this protocol. Doing that analysis is what would let the query
     /// count come down.
     pub fn with_security(
@@ -1524,7 +1520,7 @@ impl ChainConfig {
     /// polynomials carries when it binds `index_vars` index variables:
     /// [`schedule`](Self::schedule) with round 0 widened by them.
     ///
-    /// ★ (k0, m, tail), NEVER `schedule(n + m)` (REV-B2-JUDGE J1). The blocks
+    /// ★ (k0, m, tail), NEVER `schedule(n + m)`. The blocks
     /// round 0 opens are still `2^k0` wide — the index is folded by combining
     /// the trees' blocks, not by a wider block — so the folds, the trees, their
     /// caps, the round count and with it Q are the per-polynomial chain's.
@@ -1792,7 +1788,7 @@ pub struct RoundNonces {
 /// ⚠ APPEND ONLY. A variant's serde index is its position, and rkyv lays the
 /// enum out at its widest variant: [`BaseGrouped`](Self::BaseGrouped) is last
 /// and, like the others, two `Vec`s, so neither encoding of a proof that does
-/// not use it moves (REV-B2-JUDGE B1-6).
+/// not use it moves.
 #[derive(
     Clone,
     Debug,
@@ -2571,7 +2567,7 @@ where
     Ok((Codeword::Host(values), successor_domain))
 }
 
-/// Round 0 of a grouped chain's sumcheck, on the host (D-ONECHAIN §2.1, §2.5).
+/// Round 0 of a grouped chain's sumcheck, on the host.
 ///
 /// - `rounds` data rounds over the run's `P'` pairs IN LOCKSTEP: each round's
 ///   message is the sum of theirs and one challenge binds them all, since
@@ -2782,8 +2778,8 @@ where
     )
 }
 
-/// One chain over a run of `P'` stacked polynomials ([`GroupFold::Indexed`],
-/// D-ONECHAIN §2.1): `polys[p]` committed as `commitments[p]`, its weight
+/// One chain over a run of `P'` stacked polynomials ([`GroupFold::Indexed`]):
+/// `polys[p]` committed as `commitments[p]`, its weight
 /// given as `shares[p]`. The claim is the sum of the polynomials' claims.
 ///
 /// Round 0 runs its data rounds over the `P'` pairs in lockstep and then the
@@ -3747,7 +3743,7 @@ where
 /// ([`eq_index`]) — on the card when every fold landed there
 /// ([`crate::gpu::combine_codewords`]), on the host otherwise, a card fold
 /// brought home first. Block `j` of it is the fold of `Σ_p eq(ρ, p)·block_p(j)`,
-/// which is what the verifier checks (D-ONECHAIN §3.3, Lemma B item 5).
+/// which is what the verifier checks.
 fn fold_grouped<F, E>(
     held: &[&Codeword<F>],
     domain: &Domain<F>,
@@ -3946,7 +3942,7 @@ where
 }
 
 /// Verifies ONE chain over a run of `roots.len() = P'` stacked polynomials
-/// ([`GroupFold::Indexed`], D-ONECHAIN §2.6): `Σ_x Σ_p eq(y, p)·w_p(x)·f_p(x)
+/// ([`GroupFold::Indexed`]): `Σ_x Σ_p eq(y, p)·w_p(x)·f_p(x)
 /// = y_claim`, round 0 over the `P'` trees at one position set.
 ///
 /// `num_vars` is a polynomial's, without the index. `weight_at` is the
@@ -4030,7 +4026,7 @@ where
     )
 }
 
-/// Where a round's openings may be which variant (REV-B2-JUDGE B1-2):
+/// Where a round's openings may be which variant:
 /// [`RoundOpenings::BaseGrouped`] exactly at round 0 of a chain over `P' ≥ 2`
 /// (final or not), [`RoundOpenings::Base`] exactly at round 0 of a chain over
 /// one polynomial, [`RoundOpenings::Extension`] after round 0. A one-polynomial
@@ -5326,8 +5322,7 @@ mod tests {
 
     #[test]
     fn the_query_count_follows_the_johnson_bound() {
-        // Blowup 4, 128 bits, 20 bits of query grinding, one round: the same
-        // 110 the univariate prover's own accounting gives.
+        // Blowup 4, 128 bits, 20 bits of query grinding, one round.
         let cfg = ChainConfig::with_security(
             2,
             4,
@@ -5483,7 +5478,7 @@ mod tests {
 
     #[test]
     fn every_fold_word_is_distinct_and_the_non_default_ones_are_tagged() {
-        // {Uniform, First(k0)} × {PerPoly, Indexed} (REV-B2-JUDGE B1-5): every
+        // {Uniform, First(k0)} × {PerPoly, Indexed}: every
         // word distinct, and every non-default one tagged.
         let indexed = |mut c: ChainConfig| {
             c.format.group = GroupFold::Indexed;
@@ -5921,7 +5916,7 @@ mod tests {
     /// the fold of the codeword it opens — is the bound message encoded on the
     /// folded domain, byte for byte as the tree hashes it. So a successor can
     /// be encoded from the `2^(n−k)` message instead of folded from the
-    /// `2^(n+blowup)` codeword (D-SPEED lever 5a). The domain is the subgroup
+    /// `2^(n+blowup)` codeword. The domain is the subgroup
     /// itself: there is no coset offset to match.
     ///
     /// Two near misses must differ, so the equality is not one any encoding

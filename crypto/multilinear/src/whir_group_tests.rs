@@ -1,7 +1,6 @@
-//! D-ONECHAIN B1: one WHIR chain per run of a group's stacked polynomials
+//! One WHIR chain per run of a group's stacked polynomials
 //! ([`GroupFold::Indexed`]) on the host, through the stacked opening the
-//! block's groups use. The gates are REV-B2-JUDGE §4's B1-1 to B1-7, each named
-//! where it is tested; the mutations it lists are run by hand against these.
+//! block's groups use. Each gate is named where it is tested.
 
 use crypto::fiat_shamir::{default_transcript::DefaultTranscript, is_transcript::IsTranscript};
 use crypto::merkle_tree::cap::CapPolicy;
@@ -267,9 +266,9 @@ fn p3() -> (Opened<Ext>, ChainConfig) {
     (o, cfg)
 }
 
-// ───────────────────────────── B1-1: the split ─────────────────────────────
+// ───────────────────────────── the split ─────────────────────────────
 
-/// REV-B2-JUDGE B1-1: consecutive runs of at most four, the remainder last; a
+/// Consecutive runs of at most four, the remainder last; a
 /// 38-polynomial singleton (CPU stated at 2^27) is nine runs of 4 and one of
 /// 2, and nothing past `MAX_INDEX_VARS` index variables is ever cut.
 #[test]
@@ -306,7 +305,7 @@ fn index_chains_cut_consecutive_runs_of_at_most_four() {
     }
 }
 
-/// REV-B2-JUDGE B1-1 (b): a singleton of 5 and of 9 stacked polynomials splits
+/// A singleton of 5 and of 9 stacked polynomials splits
 /// into [4, 1] and [4, 4, 1] and verifies; the runs of 4 are grouped chains and
 /// the run of 1 is today's.
 #[test]
@@ -331,7 +330,7 @@ fn a_singleton_of_five_and_of_nine_split_and_verify() {
     }
 }
 
-/// REV-B2-JUDGE B1-1 (c) and B1-2's chain count: a proof whose chains are not
+/// And the chain count: a proof whose chains are not
 /// the derived split is refused by name before anything is absorbed — one
 /// chain over five, one chain fewer or one more — and a chain asked to open
 /// five polynomials is refused before anything is read.
@@ -386,8 +385,8 @@ fn a_chain_count_other_than_the_split_is_refused() {
     }
 }
 
-/// REV-B2-JUDGE B1-1: the runtime refusal when the virtual chain's domain does
-/// not exist, `n + m + log_blowup` past the two-adicity (REV-B2-A C5).
+/// The runtime refusal when the virtual chain's domain does
+/// not exist, `n + m + log_blowup` past the two-adicity.
 #[test]
 fn an_index_past_the_two_adicity_is_refused() {
     assert!(check_index_domain(27, 2, 2, 32).is_ok());
@@ -405,7 +404,7 @@ fn an_index_past_the_two_adicity_is_refused() {
     }
 }
 
-/// REV-B2-JUDGE B1-1: that refusal is the stacked verifier's, on its own
+/// That refusal is the stacked verifier's, on its own
 /// layout and config, before anything is read: a three-polynomial opening
 /// checked at a blowup where `n + m + log_blowup` passes the two-adicity is
 /// refused by name. A per-polynomial verifier binds no index there.
@@ -435,9 +434,9 @@ fn the_verifier_refuses_an_index_past_the_two_adicity_before_reading() {
     );
 }
 
-// ─────────────────────── B1-2: exact shapes, by name ───────────────────────
+// ─────────────────────── exact shapes, by name ───────────────────────
 
-/// REV-B2-JUDGE B1-2: one root per polynomial under `Indexed`, as today — a
+/// One root per polynomial under `Indexed`, as today — a
 /// root slice one short or one long is refused before anything is absorbed,
 /// whatever the chain count.
 #[test]
@@ -466,7 +465,7 @@ fn a_root_slice_other_than_one_per_polynomial_is_refused() {
     }
 }
 
-/// REV-B2-JUDGE B1-2: per query exactly `P'` blocks — one fewer, or one in the
+/// Per query exactly `P'` blocks — one fewer, or one in the
 /// absent slot, is refused by name.
 #[test]
 fn a_query_with_other_than_one_block_per_tree_is_refused() {
@@ -494,7 +493,7 @@ fn a_query_with_other_than_one_block_per_tree_is_refused() {
     );
 }
 
-/// REV-B2-JUDGE B1-2: every block exactly `2^k0` values — not the virtual
+/// Every block exactly `2^k0` values — not the virtual
 /// `2^(k0+m)`, not `2^(k0−1)`, not one more.
 #[test]
 fn a_block_of_another_width_is_refused() {
@@ -517,7 +516,7 @@ fn a_block_of_another_width_is_refused() {
     }
 }
 
-/// REV-B2-JUDGE B1-2: exactly one successor block a query, and `Q` queries.
+/// Exactly one successor block a query, and `Q` queries.
 #[test]
 fn a_missing_successor_block_or_query_is_refused() {
     let (o, cfg) = p3();
@@ -543,7 +542,7 @@ fn a_missing_successor_block_or_query_is_refused() {
     );
 }
 
-/// REV-B2-JUDGE B1-2: round 0 of a grouped chain carries exactly `k0 + m`
+/// Round 0 of a grouped chain carries exactly `k0 + m`
 /// messages — not `k0` (6 instead of 8), not `k0 + m + 1`.
 #[test]
 fn round_zero_with_other_than_k0_plus_m_messages_is_refused() {
@@ -589,7 +588,7 @@ fn as_grouped(openings: &RoundOpenings<F, Ext>) -> RoundOpenings<F, Ext> {
     }
 }
 
-/// REV-B2-JUDGE B1-2: `BaseGrouped` exactly at round 0 of a grouped chain
+/// `BaseGrouped` exactly at round 0 of a grouped chain
 /// (final or not). `Base` is refused there; `BaseGrouped` is refused at a
 /// later round, under `PerPoly`, and on a chain over one polynomial.
 #[test]
@@ -639,13 +638,13 @@ fn the_grouped_variant_is_refused_wherever_it_does_not_belong() {
     );
 }
 
-// ─────────────────── B1-3: one convention for the index ────────────────────
+// ─────────────────── one convention for the index ────────────────────
 
 /// Columns of mixed heights at their own points, so a column's selector — its
 /// prefix — runs past `k0` and straddles the index the chain inserts there.
 const MIXED: [usize; 9] = [8, 3, 5, 8, 2, 8, 6, 4, 8];
 
-/// REV-B2-JUDGE B1-3: mixed heights round-trip, with some column's selector
+/// Mixed heights round-trip, with some column's selector
 /// longer than `k0`, in a chain over three or four polynomials.
 #[test]
 fn mixed_heights_straddle_the_index_and_verify() {
@@ -667,7 +666,7 @@ fn mixed_heights_straddle_the_index_and_verify() {
     check_tower(&o, &o.proof, &cfg).unwrap();
 }
 
-/// REV-B2-JUDGE B1-3: each reading of the index is load-bearing. With `ρ`
+/// Each reading of the index is load-bearing. With `ρ`
 /// swapped in the combine only, `ρ` swapped in the weight only, the index
 /// factor dropped from the weight, or the absent slot given weight 1, the
 /// honest proof is refused; with none of them it verifies.
@@ -713,9 +712,9 @@ fn eq_index_reads_rho_against_the_high_bit() {
     assert_eq!(eq_index::<Ext>(&[], 0), one);
 }
 
-// ──────────────────────── B1-4: the grouped schedule ───────────────────────
+// ──────────────────────── the grouped schedule ───────────────────────
 
-/// REV-B2-JUDGE B1-4: `(k0, m, tail = schedule(n)[1..])` at the production
+/// `(k0, m, tail = schedule(n)[1..])` at the production
 /// config — the round count, the folds and so the trees and their caps are
 /// the per-polynomial chain's, `n + m` messages in all, Q 114 — and never
 /// `schedule(n + m)`.
@@ -759,7 +758,7 @@ fn the_grouped_schedule_widens_round_zero_only() {
     assert_eq!(grouped.schedule(29), vec![6, 4, 4, 4, 4, 4, 3]);
 }
 
-/// REV-B2-JUDGE B1-4 (J2): a grouped chain whose round 0 is its last round
+/// A grouped chain whose round 0 is its last round
 /// (`n ≤ k0`) round-trips for `P' = 2, 3, 4`; its round 0 opens no successor.
 #[test]
 fn grouped_chains_of_one_round_round_trip() {
@@ -777,9 +776,9 @@ fn grouped_chains_of_one_round_round_trip() {
     }
 }
 
-// ───────────────────────── B1-5: the format word ───────────────────────────
+// ───────────────────────── the format word ───────────────────────────
 
-/// REV-B2-JUDGE B1-5: a grouped proof is refused by a per-polynomial verifier
+/// A grouped proof is refused by a per-polynomial verifier
 /// and the reverse.
 #[test]
 fn an_indexed_proof_and_a_per_poly_proof_refuse_each_others_verifier() {
@@ -807,9 +806,9 @@ fn an_indexed_proof_and_a_per_poly_proof_refuse_each_others_verifier() {
     );
 }
 
-// ──────────────────────── B1-6: default bytes ─────────────────────────────
+// ──────────────────────── default bytes ─────────────────────────────
 
-/// REV-B2-JUDGE B1-6: the appended variant does not grow the archived enum,
+/// The appended variant does not grow the archived enum,
 /// so a proof without it keeps its rkyv layout.
 #[test]
 fn the_grouped_variant_does_not_grow_the_archived_enum() {
@@ -829,7 +828,7 @@ fn the_grouped_variant_does_not_grow_the_archived_enum() {
     );
 }
 
-/// REV-B2-JUDGE B1-7: one polynomial under `Indexed` is today's chain, byte for
+/// One polynomial under `Indexed` is today's chain, byte for
 /// byte, and so is a P = 5 split's singleton chain against a lone polynomial.
 #[test]
 fn one_polynomial_under_indexed_is_todays_chain() {
@@ -841,9 +840,9 @@ fn one_polynomial_under_indexed_is_todays_chain() {
     check_tower(&one, &one.proof, &grouped_cfg).unwrap();
 }
 
-// ──────────────────── B1-7: the note's vectors and negatives ──────────────
+// ──────────────────── vectors and negatives ──────────────
 
-/// REV-B2-JUDGE B1-7: round trips at stacks of 6 to 12 variables and 1 to 5
+/// Round trips at stacks of 6 to 12 variables and 1 to 5
 /// polynomials, over pseudo-random layouts (tall columns, and short ones packed
 /// among them).
 #[test]
@@ -887,7 +886,7 @@ fn random_layouts_round_trip() {
     }
 }
 
-/// REV-B2-JUDGE B1-7: a tampered value in any slot `p` is refused by tree
+/// A tampered value in any slot `p` is refused by tree
 /// `p`'s own opening at that query (and reported as the chain's).
 #[test]
 fn a_tampered_value_in_any_slot_is_refused() {
@@ -907,7 +906,7 @@ fn a_tampered_value_in_any_slot_is_refused() {
     }
 }
 
-/// REV-B2-JUDGE B1-7: blocks swapped between trees, and one tree's block from
+/// Blocks swapped between trees, and one tree's block from
 /// another position, are refused: each block opens against its own tree at the
 /// query's one position.
 #[test]
@@ -978,7 +977,7 @@ fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     check::<F, KeccakWhir, _>(&o, &o.proof, &cfg, base).unwrap();
 }
 
-// ─────────────────── from the code review (REV-OC-B) ───────────────────
+// ─────────────────── from the code review ───────────────────
 
 /// The code review's M-a, host: each round-0 tree is bound to its OWN cap and
 /// root. Under a binary cap, trees 0 and 1 trading the cap their owner paths

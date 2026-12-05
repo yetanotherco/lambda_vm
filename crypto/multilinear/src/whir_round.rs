@@ -471,7 +471,7 @@ impl<N: IsField> Clone for GroupedEnd<'_, N> {
 impl<N: IsField> Copy for GroupedEnd<'_, N> {}
 
 /// The shape a grouped round 0's openings must have, checked whole before any
-/// of them is indexed, zipped or hashed (REV-B2-JUDGE B1-2): `queries` queries,
+/// of them is indexed, zipped or hashed: `queries` queries,
 /// each exactly `trees` blocks of exactly `block` values, and `successors`
 /// successor blocks (one a query, or none on a final round).
 fn check_grouped_shape<C: IsField, N: IsField>(

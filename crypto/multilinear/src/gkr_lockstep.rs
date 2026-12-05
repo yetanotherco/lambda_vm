@@ -1,5 +1,5 @@
-//! LogUp-GKR over several fraction trees at once, in **lockstep** (D-BATCH §2.2,
-//! phase G): one sumcheck per step for every tree still descending.
+//! LogUp-GKR over several fraction trees at once, in **lockstep**: one sumcheck per step for
+//! every tree still descending.
 //!
 //! The trees stay separate and keep their own heights. What is shared is the
 //! ladder: they are aligned at the OUTPUT, so step `i` proves layer `i + 1` of

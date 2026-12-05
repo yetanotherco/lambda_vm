@@ -518,7 +518,7 @@ where
                 LayerRelation::new(here, &point, lambda, false)?,
             ),
             None => match tree.device() {
-                // D-ARGUE S1-3: the same rounds, from the card's `H(1), H(2)`.
+                // The same rounds, from the card's `H(1), H(2)`.
                 Some(device) if crate::gkr_gruen::argue_gkr_gruen() => {
                     let t = clock();
                     // Today's program, only for the cross-check to walk beside.

@@ -153,7 +153,7 @@ static HOST_FALLBACKS: ByCard = ByCard::new();
 /// launch that can never succeed is why this exists: a WHIR base commit at
 /// stack 27 launched a tile past CUDA's grid limit, every such commit fell back
 /// to the host, and the error — the one thing that named the cause — was
-/// dropped (`thoughts/zf/gap/fix/STRUCT.md` §9.2).
+/// dropped.
 static COMMIT_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// ★ Merkle trees the device was ASKED to build over a HOST codeword (an
 /// extension-field fold of a chain whose codeword is on the host, through
@@ -207,8 +207,8 @@ static FUSED_FOLD_CALLS: AtomicU64 = AtomicU64::new(0);
 /// [`FUSED_FOLD_CALLS`] is a share of.
 static RESIDENT_FOLD_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Successors encoded from their bound message instead of folded from the
-/// codeword (the default; `gpu::encode_successor_in_effect` off folds; D-SPEED
-/// lever 5a). Not in [`RESIDENT_FOLD_CALLS`]: no fold ran.
+/// codeword (the default; `gpu::encode_successor_in_effect` off folds). Not in
+/// [`RESIDENT_FOLD_CALLS`]: no fold ran.
 static ENCODED_SUCCESSORS: AtomicU64 = AtomicU64::new(0);
 /// ★ Successors the card was asked to encode — the encode on, the factors and
 /// the codeword on the card — and declined: the session would not write its
@@ -3422,10 +3422,6 @@ const EVALUATE_THRESHOLD: usize = 1 << 16;
 /// each column is that tall. On; a test's override
 /// (`force_argue_device_columns`) takes the old path exactly.
 ///
-/// The default was turned on by its A/B on the block (FAST, 2026-09-28): the
-/// whole run 1.05 s faster, the columns the host walked 24,195 → 3,478, every
-/// arm proved and verified on the record's identities.
-///
 /// # Why the height is the wrong measure for a resident table
 ///
 /// The threshold was set for columns that had to be uploaded first, where a
@@ -3435,7 +3431,7 @@ const EVALUATE_THRESHOLD: usize = 1 << 16;
 /// table's CELLS: the widest precompile — 1,480 columns of 2^15 rows — is a
 /// 48-million-cell walk the host did one column after another, 263–303 ms of a
 /// single thread per table, while the card reads it in well under a
-/// millisecond (`thoughts/zf/gap2/fix2/D-GFS-NOTE.md` §1.2, G2).
+/// millisecond.
 ///
 /// The values are the same either way — each is the column's multilinear
 /// extension at the point, in exact arithmetic — so the proof is too.
@@ -3513,17 +3509,12 @@ pub fn force_argue_xcheck(on: Option<bool>) {
 /// columns. On; a test's override (`force_argue_device_tables`) takes the old
 /// path exactly.
 ///
-/// The default was turned on by its A/B on the block (FAST, 2026-09-29): the
-/// whole run 5.20 s faster, the argue 19.7 → 14.7 s, 1,364 tables built on the
-/// card a run, every arm proved and verified on the record's identities, and
-/// the cross-check arm — every card table compared with the host's — clean.
-///
 /// # Why
 ///
 /// Off, both are host tables. They are built on the pool, and the ARGUE thread
 /// waits in the join — 3.56 s of it on the head's trace, where the producer's
 /// prep holds the pool at the same time — and then they cross as pageable
-/// uploads, 20 GB a block (`thoughts/zf/gap2/fix2/I-GFS.md` §6). On the card
+/// uploads, 20 GB a block. On the card
 /// they are the same values, made from a few kilobytes: the points, the columns
 /// each offset reads, and their weights.
 pub fn argue_device_tables() -> bool {
@@ -3555,14 +3546,12 @@ pub fn force_argue_device_tables(on: Option<bool>) {
 }
 
 /// Whether a table's GKR input layer is written straight from its resident
-/// base columns (D-BATCH M1-2): one launch for every interaction, base × ext3,
+/// base columns: one launch for every interaction, base × ext3,
 /// where the old path runs two programs an interaction over the lifted factors.
 /// The same cells, so the same tree and proof. On; a test's override
 /// (`force_argue_gkr_input`) takes the old path exactly.
 ///
-/// Turned on by its A/B on the block (FAST job 333, 4 + 4 arms): base −0.75 s,
-/// the argue −0.97 s, the whole run −0.73 s, the tree region 1.98 → 1.11 s,
-/// every arm on the record's program ids.
+/// On by default.
 pub fn argue_gkr_input() -> bool {
     match test_setting!(ARGUE_GKR_INPUT_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
@@ -3575,17 +3564,13 @@ pub fn argue_gkr_input() -> bool {
 static ARGUE_GKR_INPUT_FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Whether a table's factors stay base columns on the card, with no lift
-/// (D-BATCH M1-2, its second half). The input layer is written from the columns
+/// (its second half). The input layer is written from the columns
 /// ([`argue_gkr_input`], which this needs) and the fused zerocheck's first pass
 /// reads them where they lie, so the `W·rows·24 B` lift is made only when the
 /// old rounds need it. The same rounds and proof. On; a test's override
 /// (`force_argue_no_lift`) lifts every table's factors as before.
 ///
-/// Turned on by its A/B on the block (FAST job 335, 4 + 4 arms over the input
-/// from the columns): base −0.90 s, the whole run −1.55 s, the argue's
-/// reserved peak −1.5 GiB, kept WHIR trees evicted 13 → 2 a run and the
-/// openings' tree rebuilds 0.74 → 0.04 s, every arm on the record's program
-/// ids.
+/// On by default (when the input layer is written from the columns).
 pub fn argue_no_lift() -> bool {
     match test_setting!(ARGUE_NO_LIFT_FORCED.load(Ordering::Relaxed), 0) {
         1 => argue_gkr_input(),
@@ -3633,20 +3618,13 @@ pub fn force_argue_gkr_input(on: Option<bool>) {
 /// round values either way. On; a test's override
 /// (`force_argue_lean_program`) takes the old path exactly.
 ///
-/// The default was turned on by its A/B on the block (FAST, 2026-09-29): the
-/// whole run 1.35 s faster, the big batches' early device rounds 1,527 → 442 ms
-/// and the argue 1.43 s faster, every arm proved and verified on the record's
-/// identities, and the cross-check arm — every big session's rounds compared,
-/// round by round, with today's program over the same factors — clean.
-///
 /// A batch is big when the values its lowered program holds a thread, more
 /// than [`LEAN_ABOVE_SLOTS`], leave a round fewer than 64 k threads: the head's
 /// widest ran its first rounds on 8,096 threads, at 94 ms a launch. What fills
 /// that slot file is the order the batch was written in — every read held from
 /// its first use to its last, every root and every interaction's side held
 /// until the sum at the end. On demand the widest holds 207 values instead of
-/// 2,763, and the four big batches 14 to 207 (`thoughts/zf/gap2/fix2/I-GFS.md`
-/// §16).
+/// 2,763, and the four big batches 14 to 207.
 pub fn argue_lean_program() -> bool {
     match test_setting!(ARGUE_LEAN_PROGRAM_FORCED.load(Ordering::Relaxed), 0) {
         1 => true,
@@ -4747,7 +4725,7 @@ impl DeviceTree {
 }
 
 /// One layer's sumcheck on the card, stepped a round at a time by its caller:
-/// the batched argue's lockstep ladder (D-BATCH B-3), where every active tree's
+/// the batched argue's lockstep ladder, where every active tree's
 /// round is summed on the host before the one shared challenge is drawn.
 ///
 /// The same session [`DeviceTree::prove_layer`] opens — over the layer where it
@@ -6560,8 +6538,8 @@ impl DeviceFactors {
 #[derive(Debug)]
 pub struct DeviceFactors(std::convert::Infallible);
 
-/// A table's factors as its base columns on the card, with no lift (D-BATCH
-/// M1-2, `gpu::argue_no_lift`): the fused zerocheck's rounds 0 and 1 read
+/// A table's factors as its base columns on the card, with no lift
+/// (`gpu::argue_no_lift`): the fused zerocheck's rounds 0 and 1 read
 /// a committed factor where the epoch's columns reside, and a public one from a
 /// base copy. Keeps the columns alive for as long as it lives.
 #[cfg(feature = "cuda")]
@@ -6899,7 +6877,7 @@ where
 }
 
 /// The tree over a table's input layer written straight from its base
-/// columns (D-BATCH M1-2, `gpu::argue_gkr_input`): one launch writes
+/// columns (`gpu::argue_gkr_input`): one launch writes
 /// every interaction's two sides from the epoch's resident columns, where
 /// [`input_layer_tree`] runs two programs an interaction over the lifted
 /// factors. The same cells, so the same tree, output and GKR proof.
@@ -8388,10 +8366,10 @@ impl OpeningFactors {
     }
 }
 
-/// ★ A grouped chain's round 0 on a card (`GroupFold::Indexed`, D-ONECHAIN
-/// §2.5): one opening per polynomial of the run, in slot order, each in share
-/// or tile form for its lean rounds and materialised after them as a
-/// per-polynomial chain's is ([`open_shared`]).
+/// ★ A grouped chain's round 0 on a card (`GroupFold::Indexed`): one opening per
+/// polynomial of the run, in slot order, each in share or tile form for its
+/// lean rounds and materialised after them as a per-polynomial chain's is
+/// ([`open_shared`]).
 ///
 /// [`rounds`](Self::rounds) runs them in LOCKSTEP — each round's message the
 /// sum of theirs, one challenge binding every one — then the index rounds over

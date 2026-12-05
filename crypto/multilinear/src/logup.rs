@@ -242,7 +242,7 @@ where
     input_layer(&remapped, &factors)
 }
 
-/// A table's input layer as a plan over its base columns (D-BATCH M1-2): for
+/// A table's input layer as a plan over its base columns: for
 /// each interaction's two sides, its terms — where the column a factor reads
 /// starts in the table's run of columns (`column · rows`) and its shift, mod
 /// `rows` — with their ext3 coefficients, and the side's constant, all as raw

@@ -213,7 +213,7 @@ where
         P: FnOnce() -> Result<Vec<crate::mle::Mle<E>>, Error>,
     {
         // The fused rounds read the lifted factors when a device holds them,
-        // else the table's base columns where they lie (no lift, D-BATCH M1-2).
+        // else the table's base columns where they lie (no lift).
         #[cfg(feature = "cuda")]
         let source = fused.as_ref().and_then(|_| {
             device

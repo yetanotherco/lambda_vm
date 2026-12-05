@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 # Same feature set as `stark`: the proofs this crate produces have to serialize
-# in the same format the univariate ones do.
+# in the same format.
 math = { path = "../math", features = [
     "std",
     "lambdaworks-serde-binary",

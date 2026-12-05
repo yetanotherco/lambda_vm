@@ -1,7 +1,6 @@
-//! D-ARGUE stage 1 on the card (`thoughts/zf/gap2/fix2/D-ARGUE.md` §4.2): a
-//! table's zerocheck rounds with the bus as one column (S1-2), the weights
-//! pulled out (S1-4), rounds 0 and 1 from one base-field pass (S1-5) and
-//! integer nodes (S1-1) — every message today's.
+//! On the card: a table's zerocheck rounds with the bus as one column, the
+//! weights pulled out, rounds 0 and 1 from one base-field pass and integer
+//! nodes — every message the host's.
 //!
 //! [`fused`](crate::fused) is the host reference and this is its device twin,
 //! round for round: the same parts (`T`, `U`, `A`, `B`), the same messages out
@@ -13,12 +12,6 @@
 //! runs today's rounds after it over the same factors with the same
 //! challenges, refuses the prove at the first message that differs, times
 //! both, and checks the grid's corners.
-//!
-//! The default was turned on by its A/B on the block (FAST jobs 274 and 270,
-//! `thoughts/zf/gap2/fix2/I-ARGUE.md` §4.5–4.6): with integer nodes, the argue
-//! 11.70 → 8.75 s and the whole run 2.80 s faster at 9e2728955, every arm
-//! proved and verified on the record's identities, and the cross-check arm —
-//! 390 fused tables, every message compared with today's — clean.
 
 #[cfg(any(test, feature = "test-faults"))]
 use std::sync::atomic::AtomicU8;
@@ -46,7 +39,7 @@ pub struct FusedInput<'a, B: IsField, E: IsField> {
     pub claim_point: &'a [FieldElement<E>],
     pub r: &'a [FieldElement<E>],
     /// The table's base columns on the card as factors, with no lift
-    /// (`gpu::argue_no_lift`, D-BATCH M1-2): the rounds read them when no
+    /// (`gpu::argue_no_lift`): the rounds read them when no
     /// lifted factors were made.
     pub columns: Option<&'a crate::gpu::ColumnFactors>,
     /// A second bus at its own claim point (a table's local lookups): its two
@@ -62,7 +55,7 @@ pub struct SecondInput<'a, E: IsField> {
 }
 
 /// What the fused rounds read their factors through: the lifted factors, or
-/// the base columns where they lie (D-BATCH M1-2).
+/// the base columns where they lie.
 #[cfg(feature = "cuda")]
 #[derive(Clone, Copy)]
 pub(crate) enum FusedSource<'a> {
@@ -851,11 +844,11 @@ where
 
 /// A table's fused zerocheck rounds, stepped by its caller: the message of the
 /// round under way, then the challenge to bind it with — so several tables'
-/// rounds can share one challenge (the batched argue, D-BATCH B-3) and one
+/// rounds can share one challenge (the batched argue) and one
 /// table's can run alone ([`prove_fused`]) with the same messages.
 ///
-/// Rounds 0 and 1 come from the grid pass (S1-5), the later ones from the
-/// Gruen rounds (S1-4) until today's host crossover; [`Self::into_factors`]
+/// Rounds 0 and 1 come from the grid pass, the later ones from the
+/// Gruen rounds until today's host crossover; [`Self::into_factors`]
 /// then hands back every factor as the last fold left it, for the host tail.
 #[cfg(feature = "cuda")]
 #[doc(hidden)]

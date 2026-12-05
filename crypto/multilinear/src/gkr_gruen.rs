@@ -1,6 +1,5 @@
-//! A GKR layer's device rounds with Gruen's split (D-ARGUE S1-3,
-//! `gkr_gruen::argue_gkr_gruen`): the same round messages as today's, from half
-//! the work.
+//! A GKR layer's device rounds with Gruen's split (`gkr_gruen::argue_gkr_gruen`): the
+//! same round messages as today's, from half the work.
 //!
 //! # What a round sends, and what the card sums
 //!
@@ -26,8 +25,8 @@
 //! and `s(0) + s(1) = claim` holds for today's own messages — the verifier
 //! checks it — whenever the layer is the fold of the one below, which it is
 //! for a tree the card folded. So the transcript and the canonical bytes do not
-//! move. Raw limbs may (`thoughts/zf/gap2/fix2/D-ARGUE.md` §2.7 d); no host-only
-//! proof reaches this path.
+//! move; only the messages' unreduced limbs can differ, and those enter neither
+//! the transcript nor the proof bytes. No host-only proof reaches this path.
 //!
 //! The rounds stop at a cube of [`gkr_gruen_tail`] and hand the host today's
 //! five factors there, `eq` included, for the tail `gkr::prove` already runs.
@@ -50,10 +49,8 @@ use crate::gkr::Cubic;
 /// Whether a device GKR layer runs Gruen's rounds: on, unless a test forces
 /// the old layer rounds exactly.
 ///
-/// Turned on by its A/B on the block (FAST job 330, 4 + 4 arms): base −1.77 s,
-/// the argue −2.08 s, the whole run −1.57 s, the GKR 4.24 → 2.13 s, the same
-/// identities; the cross-check arm compared 3,381 real layers with the old
-/// rounds and found every one equal.
+/// On by default; the cross-check arm compares every layer with the old
+/// rounds.
 pub fn argue_gkr_gruen() -> bool {
     test_setting!(forced(&GRUEN_FORCED, || true), true)
 }

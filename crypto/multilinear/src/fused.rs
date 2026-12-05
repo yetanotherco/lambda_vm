@@ -120,11 +120,11 @@ impl Ops {
 /// What a variant did, by phase.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counters {
-    /// `L`, built once (S1-2).
+    /// `L`, built once.
     pub bus_column: Ops,
     /// The `eq` weight tables.
     pub weights: Ops,
-    /// Rounds 0 and 1's pass over the base columns (S1-5).
+    /// Rounds 0 and 1's pass over the base columns.
     pub grid: Ops,
     /// Every other round's walks.
     pub rounds: Ops,
@@ -400,7 +400,7 @@ impl<F: IsField + 'static> Constraints<F> {
     }
 }
 
-/// The bus's two rules as one column's coefficients (S1-2):
+/// The bus's two rules as one column's coefficients:
 /// `λ_N·N + λ_D·D = a₀ + Σ_k a_k·f_k`.
 ///
 /// `N = Σ_i w_i·num_i(f)` and `D = Σ_i w_i·den_i(f) + padding`, with `w` the
@@ -752,7 +752,7 @@ where
     )
 }
 
-/// S1-2's batch over `factors` trace factors: the weights at the two slots
+/// The bus column's batch over `factors` trace factors: the weights at the two slots
 /// after them, `L` at the next.
 pub fn column_program<F, E>(
     statement: &Statement<'_, F, E>,
@@ -768,7 +768,7 @@ where
     bus_batch(&zerocheck, factors + 1, factors + 2)
 }
 
-/// S1-2's batch: today's zerocheck rule plus the row weight times `L`, at
+/// The bus column's batch: today's zerocheck rule plus the row weight times `L`, at
 /// factor slots `weight` and `column`.
 pub fn bus_batch<E: IsField + 'static>(
     zerocheck: &Program<E>,
@@ -895,7 +895,7 @@ fn walk_ops(ops: &mut Ops, mix: &Mix, walks: u64) {
     ops.steps += walks * mix.steps();
 }
 
-/// S1-4 over `indices` indices: `C` walked at the `d` nodes `0, 2..=d` (node
+/// The weights-pulled-out round over `indices` indices: `C` walked at the `d` nodes `0, 2..=d` (node
 /// 0's reads plain, the rest interpolated), combined and weighted; `B`'s two
 /// sums.
 fn gruen_ops(ops: &mut Ops, mix: &Mix, roots: u64, selected: u64, d: u64, indices: u64) {
@@ -1073,8 +1073,8 @@ where
     Ok((SumcheckProof { rounds }, point, bound))
 }
 
-/// S1-4's rounds, from round 0 or — under [`Variant::Grid`], two variables up —
-/// from round 2, after S1-5's pass has sent rounds 0 and 1.
+/// The weights-pulled-out rounds, from round 0 or — under [`Variant::Grid`], two variables up —
+/// from round 2, after the grid pass has sent rounds 0 and 1.
 #[allow(clippy::too_many_arguments)]
 fn gruen<F, E, T>(
     statement: &Statement<'_, F, E>,
@@ -1239,7 +1239,7 @@ where
     for j in start..num_vars {
         let half = l.len() / 2;
         // Every read factor at index `i`, extended to the node `k` — by a base
-        // multiply, the node being an integer (S1-1).
+        // multiply, the node being an integer.
         let at_node = |values: &mut Vec<FieldElement<E>>,
                        tables: &[Option<Vec<FieldElement<E>>>],
                        i: usize,
@@ -1388,7 +1388,7 @@ pub(crate) fn with_bus<E: IsField>(
         .collect()
 }
 
-/// S1-5's pass: `T(a, b) = Σ_{x''} eq(r_{>1}, x'')·C(a, b, x'')` over the grid
+/// The grid pass: `T(a, b) = Σ_{x''} eq(r_{>1}, x'')·C(a, b, x'')` over the grid
 /// `{0..d}²` and `U(b, c) = Σ_{x''} eq(ρ_{>1}, x'')·L(b, c, x'')` over
 /// `{0,1}²`, group `x''`'s rows being `a·N/2 + b·N/4 + x''`.
 ///
@@ -1493,7 +1493,7 @@ pub struct Shape {
     pub factors: usize,
     /// The factors the constraint part reads ([`Constraints::reads`]).
     pub constraint_reads: usize,
-    /// The trace factors S1-2's batch program reads.
+    /// The trace factors the bus column's batch program reads.
     pub bus_batch_reads: usize,
     /// `L`'s terms: the distinct factors the bus reads.
     pub bus_terms: usize,
@@ -1504,7 +1504,7 @@ pub struct Shape {
     pub dag: Mix,
     /// Today's batch program, as the rounds walk it.
     pub batch: Mix,
-    /// S1-2's batch program ([`bus_batch`]), as the rounds walk it.
+    /// The bus column's batch program ([`bus_batch`]), as the rounds walk it.
     pub bus_batch: Mix,
 }
 
@@ -2051,7 +2051,7 @@ mod tests {
     /// ⛔ NEGATIVE CONTROL: one cell of a satisfying trace flipped. The prover
     /// still claims zero for the zerocheck; today's rounds send the broken
     /// trace's sums and the stage-1 ones do not, from round 0 — both proofs
-    /// rejected, with different bytes (D-ARGUE §2.7 (a)). The corner check
+    /// rejected, with different bytes. The corner check
     /// names the row.
     #[test]
     fn a_flipped_cell_parts_the_messages_and_the_check_names_its_row() {

@@ -56,12 +56,12 @@ use crate::{
 /// [`GroupFold::Indexed`], consecutive runs of [`MAX_INDEX_POLYS`], the
 /// remainder last (38 → nine runs of 4 and one of 2).
 ///
-/// ★ THE ONE SPLIT (REV-B2-JUDGE B1-1). A pure function of the verifier's own
+/// ★ THE ONE SPLIT. A pure function of the verifier's own
 /// layout and config, so the prover, the host verifier (groups and prepared
 /// stacks alike) and the recursion's plan and emitter all cut the same chains,
 /// and no chain binds more than `MAX_INDEX_VARS` index variables however wide
 /// a statement makes a group: a single table stated at 2^27 rows stacks into
-/// one polynomial per column (REV-B2-A §3), and a refusal would make that
+/// one polynomial per column, and a refusal would make that
 /// honest block unprovable where the per-polynomial format proves it.
 pub fn index_chains(num_polys: usize, group: GroupFold) -> Vec<std::ops::Range<usize>> {
     let run = match group {
@@ -986,7 +986,7 @@ type OodAt<'a, E> = (&'a [FieldElement<E>], &'a [FieldElement<E>]);
 /// A grouped chain's weight at its `n + m` challenges in binding order
 /// (`k0` data, `m` index, the rest): `Σ_p eq(ρ, p)·weight_at_p` with each
 /// polynomial's weight read at the `n` data challenges, `at[..k0] ‖
-/// at[k0+m..]` (REV-B2-JUDGE B1-3). The index sits after the column
+/// at[k0+m..]`. The index sits after the column
 /// selectors' first `k0` bits, so a selector longer than `k0` straddles it,
 /// and only the data challenges reach `weight_at`.
 ///
@@ -1671,7 +1671,7 @@ where
         }
         // The run's claim is its polynomials' claims summed: one γ for the
         // whole group, its powers indexed by the group's columns, so no two
-        // polynomials share an exponent (D-ONECHAIN §3.2, Lemma A). Their
+        // polynomials share an exponent (the exponents are distinct). Their
         // commit-time answers ride along at their own powers.
         let mut claim = FieldElement::<E>::zero();
         for i in run.clone() {

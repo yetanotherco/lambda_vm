@@ -15,9 +15,7 @@ use math::field::{element::FieldElement, traits::IsField};
 /// `LAMBDA_VM_BASE_SPLIT=1` (a switch, [`math::env_word::switch`]) turns the
 /// lines and the records on.
 ///
-/// The same spelling as `prover::continuation`'s own gate, deliberately: the
-/// two are read in different crates and must not be able to disagree about what
-/// the knob means.
+/// Read through [`math::env_word`], like every other switch.
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| math::env_word::switch_or("LAMBDA_VM_BASE_SPLIT", false))
@@ -184,10 +182,10 @@ pub static CHALLENGE: Slot = Slot::new();
 /// zerocheck and the constraint core. **Serial over the epoch's tables** — the
 /// loop has no rayon and no `k` — so this is both a sum and a wall.
 pub static ARGUE: Slot = Slot::new();
-/// The per-GROUP WHIR openings. Two per epoch: `epoch_groups(n)` is
-/// `[n - 1, 1]`, so every epoch pays two full chains.
+/// The per-GROUP WHIR openings: one full chain per group, the groups being
+/// the block's (`stark::multilinear_block::block_groups`).
 pub static OPEN_GROUPS: Slot = Slot::new();
-/// The out-of-band DECODE opening, one more chain on top of the two.
+/// The out-of-band DECODE opening, one more chain on top of the groups'.
 pub static OPEN_PREPARED: Slot = Slot::new();
 
 // ── inside an opening: the WHIR chain's round loop ──────────────────────────
@@ -364,7 +362,7 @@ pub static GKR_REBUILDS: Counter = Counter::new();
 /// Rounds the host finished after them.
 pub static GKR_TAIL_ROUNDS: Counter = Counter::new();
 /// Of [`GKR_LAYERS`], the ones that ran Gruen's rounds
-/// (`gkr_gruen::argue_gkr_gruen`, D-ARGUE S1-3) — the mechanism line of that knob.
+/// (`gkr_gruen::argue_gkr_gruen`) — the mechanism line of that knob.
 pub static GKR_GRUEN: Counter = Counter::new();
 /// Of [`GKR_GRUEN`], the ones `LAMBDA_VM_ARGUE_GKR_GRUEN_XCHECK` compared with
 /// today's rounds and found equal.
@@ -432,9 +430,8 @@ impl GkrSplit {
 
 // ── inside the argue: a table's work around its GKR layers and zerocheck ────
 //
-// D-BATCH S0. The argue's "rest" — what is neither a device GKR layer nor a
-// zerocheck round — was only known by subtraction (3.19 s a block at FAST job
-// 292), and a batched argument removes some of it and keeps the rest. These
+// The argue's "rest" — what is neither a device GKR layer nor a
+// zerocheck round — was only known by subtraction, and a batched argument removes some of it and keeps the rest. These
 // split it per table, in the order `stark::multilinear_table::prove` runs, so
 // the part batching removes is measured before it is built. Timed with
 // [`tick`], as the GKR regions are; instrumentation only, no proof byte moves.
@@ -568,8 +565,8 @@ impl RestSplit {
     }
 }
 
-/// One table's shape and its regions, for the census line D-BATCH's plan is
-/// sized from: `n`, the committed columns, the factors and how many read a
+/// One table's shape and its regions, for the census line the batched
+/// argue's plan is sized from: `n`, the committed columns, the factors and how many read a
 /// shifted row, the interactions, the input layer's variables `k`, the
 /// constraint degree and roots, and the widest bus message.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -654,7 +651,7 @@ pub static ZC_LEAN_XCHECKED: Counter = Counter::new();
 pub static ZC_BIG_EARLY_ROUNDS: Counter = Counter::new();
 /// The rounds in [`ZC_BIG_LATE`].
 pub static ZC_BIG_LATE_ROUNDS: Counter = Counter::new();
-/// Zerocheck sessions that ran D-ARGUE stage 1's fused rounds
+/// Zerocheck sessions that ran the card's fused rounds
 /// (`gpu_fused`, `gpu_fused::argue_fused`), their device rounds' time, and the
 /// sessions the fused rounds declined before round 0 (today's ran).
 pub static ZC_FUSED: Counter = Counter::new();
@@ -850,7 +847,7 @@ pub fn add(slot: &Slot, start: Option<(Instant, f64)>) -> f64 {
 }
 
 /// How many groups the last argument opened, so the record carries the count
-/// rather than a reader assuming `epoch_groups`' shape held.
+/// rather than a reader assuming a fixed group count.
 static GROUPS: AtomicUsize = AtomicUsize::new(0);
 /// The slowest single table of the current argument, by INDEX into the epoch's
 /// table order.
@@ -1195,7 +1192,7 @@ impl ProverSplit {
     /// `ARGUE ZEROCHECK #k: big sessions B (lean L · xchecked X) · early rounds
     /// E · late rounds R || big early X · big late Y · other Z · host tail T
     /// (ms) || lean program on|off · xcheck on|off || fused F (declined D) · M ms`
-    /// — the last part D-ARGUE stage 1's sessions and their device rounds' time.
+    /// — the last part the fused sessions and their device rounds' time.
     pub fn zerocheck_line(&self) -> String {
         let z = &self.zerocheck;
         let ms = |secs: f64| secs * 1e3;
@@ -1321,7 +1318,7 @@ impl ProverSplit {
     /// `ARGUE GKR #k: layers on the card N (rebuilt R) · host tail rounds T ||
     /// between layers B ms, M µs a layer: lambda · program · lower · session ·
     /// factors · tail (transcript) · close || rebuild · rounds · values (ms) ||
-    /// gruen G (xchecked X)` — the last part D-ARGUE S1-3's layers.
+    /// gruen G (xchecked X)` — the last part the Gruen layers.
     pub fn gkr_line(&self) -> String {
         let g = &self.gkr;
         let ms = |secs: f64| secs * 1e3;

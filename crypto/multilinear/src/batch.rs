@@ -399,9 +399,8 @@ where
     )
 }
 
-/// [`prove_resident_with`] for factors that may not be lifted yet (D-BATCH
-/// M1-2, `gpu::argue_no_lift`): with no `device` but the table's base
-/// columns in `fused`, the fused rounds read the columns where they lie, and
+/// [`prove_resident_with`] for factors that may not be lifted yet (`gpu::argue_no_lift`): with no
+/// `device` but the table's base columns in `fused`, the fused rounds read the columns where they lie, and
 /// `lift` makes the lifted factors only when today's rounds need them — the
 /// fused rounds declined, or the cross-check replays today's beside them. The
 /// same messages and proof either way.

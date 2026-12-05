@@ -10,8 +10,8 @@
 //! device commit returns `CUDA_ERROR_OUT_OF_MEMORY` through the same arm a
 //! launch error takes. That arm used to turn the error into a silent `None`:
 //! at WHIR stack 27 a tile launched past CUDA's grid limit, every commit fell
-//! back to the host, and only `host_fallbacks()` moved
-//! (`thoughts/zf/gap/fix/STRUCT.md` §9.2). Both device entry points are
+//! back to the host, and only `host_fallbacks()` moved.
+//! Both device entry points are
 //! driven — a polynomial uploaded for the commit (`parts`) and one already on
 //! the card (`resident`) — and each should print one
 //! `[whir] device commit (..) ... failed` line.
