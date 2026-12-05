@@ -150,6 +150,17 @@ impl Ledger {
     /// The line for `label` now, and the allocator's active bytes (0 when
     /// they are not read).
     fn sample(&self, label: &str) -> (String, usize, Vec<(&'static str, usize)>, i64) {
+        self.sample_with(label, heap_stats())
+    }
+
+    /// [`Self::sample`] with the allocator's figures given (`heap`, as
+    /// [`heap_stats`] reads them): a test formats a line from figures of
+    /// its own, whatever the process's other threads hold.
+    fn sample_with(
+        &self,
+        label: &str,
+        heap: Option<[usize; 5]>,
+    ) -> (String, usize, Vec<(&'static str, usize)>, i64) {
         let t = self.start.elapsed().as_secs_f64();
         let rss = proc_rss_bytes();
         if let Some(rss) = rss
@@ -160,7 +171,6 @@ impl Ledger {
         }
         let terms = self.terms();
         let named: usize = terms.iter().map(|&(_, b)| b).sum();
-        let heap = heap_stats();
         let unnamed = heap.map_or(0, |[allocated, ..]| allocated as i64 - named as i64);
         let signed = |b: i64| b as f64 / GIB;
         let mut line = format!(
@@ -565,25 +575,32 @@ mod tests {
     use super::*;
 
     /// A line carries the allocator's statistics and every term, and the
-    /// peak keeps the highest `active` seen.
+    /// peak keeps the highest `active` seen. The line is formatted from heap
+    /// figures the test passes in, so what the other tests in the process
+    /// hold cannot move it; the live statistics are only checked to be read.
     #[test]
     fn a_line_names_every_term_and_the_peak_is_kept() {
+        assert!(
+            heap_stats().is_some_and(|[_, active, ..]| active > 0),
+            "jemalloc's statistics are read in the lib's tests"
+        );
         let ledger = Ledger::new(Instant::now());
         ledger.thread("test");
         ledger.open.store(3 << 30, Relaxed);
-        let (line, active, terms, unnamed) = ledger.sample("test");
+        // 1 GiB allocated, 1.25 active, 1.5 resident, 2 mapped, 0.5 retained.
+        let heap = [1 << 30, 5 << 28, 3 << 29, 2 << 30, 1 << 29];
+        let (line, active, terms, unnamed) = ledger.sample_with("test", Some(heap));
+        assert_eq!(active, 5 << 28);
         assert!(
-            active > 0,
-            "jemalloc's statistics are read in the lib's tests"
-        );
-        assert!(
-            line.contains("alloc ") && line.contains("unnamed "),
+            line.contains("alloc 1.00 active 1.25 resident 1.50 mapped 2.00 retained 0.50"),
             "{line}"
         );
+        assert!(line.contains("named 3.00 · unnamed -2.00"), "{line}");
         assert!(line.contains("open 3.00"), "{line}");
         assert_eq!(terms.len(), 20);
-        assert!(
-            unnamed < 0,
+        assert_eq!(
+            unnamed,
+            -(2i64 << 30),
             "a term larger than the heap leaves unnamed below zero"
         );
         ledger.consider(line, active, terms.clone(), unnamed);
