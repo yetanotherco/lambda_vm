@@ -7787,10 +7787,10 @@ mod commit_ood_point_tests {
     use multilinear::{
         stacking::StackedLayout,
         whir_chain::{ChainConfig, ChainFormat, GrindBits, GroupFold},
-        whir_hash::{P1Whir, WhirHash},
+        whir_hash::{Blake3Whir, WhirHash},
     };
 
-    type T = <P1Whir as WhirHash>::Sponge;
+    type T = <Blake3Whir as WhirHash>::Sponge;
     type EE = FieldElement<Ext>;
 
     fn config(log_blowup: usize, group: GroupFold) -> ChainConfig {

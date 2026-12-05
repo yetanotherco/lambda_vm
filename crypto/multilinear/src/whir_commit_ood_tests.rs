@@ -29,7 +29,7 @@ use crate::{
         WhirFolds,
     },
     whir_commit::{Commitment, LeafOrder},
-    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
 };
 
 type EE = FieldElement<Ext>;
@@ -258,10 +258,6 @@ fn keccak() -> DefaultTranscript<Ext> {
     DefaultTranscript::new(b"commit-ood")
 }
 
-fn p1() -> <P1Whir as WhirHash>::Sponge {
-    P1Whir::sponge()
-}
-
 fn b3() -> <Blake3Whir as WhirHash>::Sponge {
     let mut t = Blake3Whir::sponge();
     t.append_bytes(b"commit-ood");
@@ -370,7 +366,7 @@ where
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
     every_way::<KeccakWhir, _>(Form::PerPoly, keccak);
-    every_way::<P1Whir, _>(Form::PerPoly, p1);
+    every_way::<Blake3Whir, _>(Form::PerPoly, b3);
 }
 
 /// A run's polynomials share one chain, each answer at its own power of `γ`,
@@ -378,14 +374,12 @@ fn an_opening_carries_its_answers_and_refuses_them_altered_per_polynomial() {
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_per_run() {
     every_way::<KeccakWhir, _>(Form::PerRun, keccak);
-    every_way::<P1Whir, _>(Form::PerRun, p1);
+    every_way::<Blake3Whir, _>(Form::PerRun, b3);
 }
 
-/// ★ The production split: one round-0 tree a run (joint leaves), under both
-/// hashes that have a joint leaf.
+/// ★ The production split: one round-0 tree a run (joint leaves).
 #[test]
 fn an_opening_carries_its_answers_and_refuses_them_altered_under_one_tree_a_run() {
-    every_way::<P1Whir, _>(Form::OneTree, p1);
     every_way::<Blake3Whir, _>(Form::OneTree, b3);
 }
 
@@ -432,8 +426,7 @@ fn a_runs_answers_cannot_trade_against_each_other() {
             "{form:?}: two answers of one run traded, their sum kept"
         );
     }
-    under::<P1Whir, _>(Form::PerRun, p1);
-    under::<P1Whir, _>(Form::OneTree, p1);
+    under::<Blake3Whir, _>(Form::PerRun, b3);
     under::<Blake3Whir, _>(Form::OneTree, b3);
     under::<Blake3Whir, _>(Form::Production, b3);
 }
@@ -481,12 +474,8 @@ fn an_answer_cannot_trade_against_column_zero() {
             "{form:?}: answer 0 traded against column 0's value"
         );
     }
-    under::<P1Whir, _>(Form::PerPoly, p1);
+    under::<Blake3Whir, _>(Form::PerPoly, b3);
     for form in RUN_FORMS {
-        if form != Form::Production {
-            under::<P1Whir, _>(form, p1);
-        }
+        under::<Blake3Whir, _>(form, b3);
     }
-    under::<Blake3Whir, _>(Form::OneTree, b3);
-    under::<Blake3Whir, _>(Form::Production, b3);
 }

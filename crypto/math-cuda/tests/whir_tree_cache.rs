@@ -108,7 +108,6 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 fn key<H: WhirHash>() -> DeviceHash {
     match H::DEVICE {
         DeviceHashKey::Keccak256 => DeviceHash::Keccak256,
-        DeviceHashKey::Poseidon1 => DeviceHash::Poseidon1,
         DeviceHashKey::Blake3 => DeviceHash::Blake3,
     }
 }

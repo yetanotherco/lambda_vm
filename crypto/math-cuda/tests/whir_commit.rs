@@ -24,7 +24,7 @@ use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, P1Whir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
 
 type FE = FieldElement<F>;
 
@@ -42,7 +42,6 @@ type FE = FieldElement<F>;
 fn device_key<H: WhirHash>() -> math_cuda::DeviceHash {
     match H::DEVICE {
         DeviceHashKey::Keccak256 => math_cuda::DeviceHash::Keccak256,
-        DeviceHashKey::Poseidon1 => math_cuda::DeviceHash::Poseidon1,
         DeviceHashKey::Blake3 => math_cuda::DeviceHash::Blake3,
     }
 }
@@ -136,12 +135,10 @@ fn device_commit_matches_the_host_pipeline() {
 /// ★ Blowup 2 (`LAMBDA_VM_ZF_WHIR_BLOWUP=2`): the device commit at the rate's
 /// production shapes is the host's, under each block hash — the first fold
 /// of `first6` at a production-like height and two others, and a later round's
-/// fold of four. Every tree is a level shallower than at blowup 4, so its depth
-/// parity flips (the arity-4 layout's odd tops move).
+/// fold of four. Every tree is a level shallower than at blowup 4.
 #[test]
 fn device_commit_matches_the_host_pipeline_at_blowup_two() {
     for (num_vars, log_folding) in [(16usize, 6usize), (13, 6), (14, 4), (15, 4)] {
-        parity::<P1Whir>(num_vars, 1, log_folding);
         parity::<Blake3Whir>(num_vars, 1, log_folding);
     }
 }
@@ -225,28 +222,4 @@ fn the_device_dispatch_really_selects_the_kernel_family() {
         keccak, b3,
         "the two kernel families produced identical trees, so the key is not being read"
     );
-}
-
-/// ★ The same under ZisK's Poseidon1: the tagged coset leaves and the 4-ary
-/// tree in the host's arity-4 layout, at every shape (odd and even depths).
-#[test]
-fn device_commit_matches_the_host_pipeline_under_p1() {
-    every_shape::<P1Whir>();
-}
-
-/// ★★ Poseidon1 is a family of its own on the device: its tree is the arity-4
-/// layout (fewer nodes than the binary heap) and its root is neither binary
-/// hash's.
-#[test]
-fn the_p1_dispatch_builds_its_own_arity_4_tree() {
-    let f = poly(12, 7);
-    let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-    let (_, b3) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<Blake3Whir>())
-        .expect("device commit (needs a GPU)");
-    let (_, p1) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<P1Whir>())
-        .expect("device commit (needs a GPU)");
-    let leaves = 1usize << (12 + 2 - 4);
-    assert_eq!(b3.len(), 32 * (2 * leaves - 1));
-    assert_eq!(p1.len(), 32 * math_cuda::p1_stark::tree_nodes(leaves));
-    assert_ne!(b3[..32], p1[..32], "the roots");
 }

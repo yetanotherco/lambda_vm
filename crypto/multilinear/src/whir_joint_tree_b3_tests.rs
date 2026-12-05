@@ -27,7 +27,7 @@ use crate::{
         RoundOpenings, WhirFolds, check_round0_trees,
     },
     whir_commit::{Commitment, LeafOrder, TreeDrop},
-    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
     whir_round::RoundProof,
 };
 
@@ -176,13 +176,13 @@ fn joint_mut(proof: &mut StackedProof<F, Ext>, chain: usize) -> &mut RoundProof<
     }
 }
 
-/// One tree a run is admitted under BLAKE3 and Poseidon1, whose trees have a
-/// joint leaf, and refused under Keccak, which has none, and under
+/// One tree a run is admitted under BLAKE3, whose trees have a joint leaf,
+/// and refused under Keccak, which has none, and under
 /// the per-polynomial split.
 #[test]
 fn one_tree_a_run_is_admitted_under_blake3() {
     const {
-        assert!(H::JOINT_LEAF && P1Whir::JOINT_LEAF);
+        assert!(H::JOINT_LEAF);
         assert!(!KeccakWhir::JOINT_LEAF);
     }
     assert!(check_round0_trees::<H>(&one().format).is_ok());

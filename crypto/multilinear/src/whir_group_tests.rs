@@ -32,7 +32,7 @@ use crate::{
         index_vars,
     },
     whir_commit::Commitment,
-    whir_hash::{KeccakWhir, P1Whir, WhirHash},
+    whir_hash::{KeccakWhir, WhirHash},
     whir_round::{GroupedRoundProof, RoundProof},
 };
 
@@ -167,12 +167,6 @@ where
 /// The tower production runs: base-field stacks, extension challenges.
 fn tower() -> <KeccakWhir as WhirHash>::Sponge {
     let mut t = KeccakWhir::sponge();
-    t.append_bytes(b"onechain");
-    t
-}
-
-fn tower_p1() -> <P1Whir as WhirHash>::Sponge {
-    let mut t = P1Whir::sponge();
     t.append_bytes(b"onechain");
     t
 }
@@ -986,52 +980,11 @@ fn a_combination_preserving_forgery_is_refused_by_the_paths() {
     check::<F, KeccakWhir, _>(&o, &o.proof, &cfg, base).unwrap();
 }
 
-/// The grouped opening under Poseidon1's 4-ary trees and their caps, as the
-/// block's base runs it: each round-0 tree carries its own cap; the proof is
-/// refused under another cap.
-#[test]
-fn a_grouped_opening_round_trips_under_p1_caps() {
-    for policy in [CapPolicy::Off, CapPolicy::Fixed(1)] {
-        let mut cfg = indexed(Some(6), 4, 3);
-        cfg.format.arity4_cap = policy;
-        for polys in [3usize, 5] {
-            let o = open::<Ext, P1Whir, _>(&vec![N3; polys], N3, &cfg, 9, tower_p1).unwrap();
-            check::<Ext, P1Whir, _>(&o, &o.proof, &cfg, tower_p1)
-                .unwrap_or_else(|e| panic!("{policy} P={polys}: {e:?}"));
-            let mut other = cfg;
-            other.format.arity4_cap = if policy == CapPolicy::Off {
-                CapPolicy::Fixed(1)
-            } else {
-                CapPolicy::Off
-            };
-            // Uncapped trees read under a cap have no cap to check; capped ones
-            // read uncapped walk the owner's cap words to no root.
-            let cause = if policy == CapPolicy::Off {
-                Error::CapRejected
-            } else {
-                Error::GroupedOpeningRejected { query: 0, tree: 0 }
-            };
-            assert_eq!(
-                trace::<Ext, P1Whir, _>(&o, &o.proof, &other, tower_p1),
-                in_chain_0(cause),
-                "{policy} P={polys}: read under {}",
-                other.format.arity4_cap
-            );
-        }
-    }
-    // And a binary cap under KeccakWhir.
-    let mut cfg = indexed(Some(6), 4, 3);
-    cfg.format.cap = CapPolicy::Fixed(2);
-    let o = open_tower(&[N3; 4], N3, &cfg);
-    check_tower(&o, &o.proof, &cfg).unwrap();
-}
-
 // ─────────────────── from the code review (REV-OC-B) ───────────────────
 
 /// The code review's M-a, host: each round-0 tree is bound to its OWN cap and
 /// root. Under a binary cap, trees 0 and 1 trading the cap their owner paths
-/// carry (query 0) is refused at tree 0's cap, `CapRejected`; under
-/// Poseidon1's 4-ary cap, trading the whole owner paths likewise.
+/// carry (query 0) is refused at tree 0's cap, `CapRejected`.
 #[test]
 fn round_zero_trees_cannot_trade_caps() {
     let mut cfg = indexed(Some(6), 4, 3);
@@ -1054,21 +1007,6 @@ fn round_zero_trees_cannot_trade_caps() {
         trace_tower(&o, &traded, &cfg),
         in_chain_0(Error::CapRejected),
         "tree 0's cap is tree 1's"
-    );
-
-    let mut cfg = indexed(Some(6), 4, 3);
-    cfg.format.arity4_cap = CapPolicy::Fixed(1);
-    let o = open::<Ext, P1Whir, _>(&[N3; 3], N3, &cfg, 9, tower_p1).unwrap();
-    check::<Ext, P1Whir, _>(&o, &o.proof, &cfg, tower_p1).unwrap();
-    let mut traded = o.proof.clone();
-    let g = grouped_mut(&mut traded, 0);
-    let path0 = g.current[0][0].proof.merkle_path.clone();
-    g.current[0][0].proof.merkle_path = g.current[0][1].proof.merkle_path.clone();
-    g.current[0][1].proof.merkle_path = path0;
-    assert_eq!(
-        trace::<Ext, P1Whir, _>(&o, &traded, &cfg, tower_p1),
-        in_chain_0(Error::CapRejected),
-        "P1: tree 0's owner path is tree 1's"
     );
 }
 
@@ -1211,11 +1149,6 @@ fn a_tree_committing_another_polynomial_is_refused_at_its_own_root() {
         let mut cfg = indexed(Some(6), 4, 3);
         cfg.format.cap = cap;
         case::<KeccakWhir, _>(&cfg, cap != CapPolicy::Off, tower);
-    }
-    for cap in [CapPolicy::Fixed(1), CapPolicy::Off] {
-        let mut cfg = indexed(Some(6), 4, 3);
-        cfg.format.arity4_cap = cap;
-        case::<P1Whir, _>(&cfg, cap != CapPolicy::Off, tower_p1);
     }
 }
 

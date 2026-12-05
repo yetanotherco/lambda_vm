@@ -1,7 +1,7 @@
 //! The coset leaf order ([`LeafOrder::Coset`]) on the host: a round-0 tree
 //! places block `j` at position `bitrev(j)`, the prover's paths (whole trees
 //! and kept tops) and the verifier read it there, and nothing else moves. The
-//! order is Poseidon1's and the 7-round BLAKE3 base's: under any other hash it
+//! order is the 7-round BLAKE3 base's: under any other hash it
 //! is refused by name.
 //!
 //! The refusals across orders are the mutations that show each side's map is
@@ -27,7 +27,7 @@ use crate::{
         FirstFold, GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
     },
     whir_commit::{CodewordCommitment, Commitment, TreeDrop, verify_opening},
-    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -216,7 +216,7 @@ fn the_coset_position_is_an_involution_that_keeps_an_index_past_the_tree() {
 /// `j`.
 #[test]
 fn a_coset_tree_holds_block_j_at_its_reversed_position() {
-    type H = P1Whir;
+    type H = Blake3Whir;
     let log_folding = 2;
     let codeword: Vec<FE> = (0..1u64 << 9).map(|i| FE::from(i * i + 17)).collect();
     let natural = CodewordCommitment::<F, H>::from_codeword_on_host_in(
@@ -264,12 +264,7 @@ fn a_coset_tree_holds_block_j_at_its_reversed_position() {
 /// kept top (the paths re-hashed from the kept blocks), and the retired
 /// proofs are the whole tree's, byte for byte. Per polynomial and grouped,
 /// uncapped and capped.
-#[test]
-fn a_coset_stack_verifies_whole_or_retired() {
-    a_coset_stack_verifies_whole_or_retired_under::<P1Whir>();
-}
-
-/// The same over the 7-round BLAKE3 base's binary trees.
+/// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn a_coset_stack_verifies_whole_or_retired_under_blake3_std() {
     a_coset_stack_verifies_whole_or_retired_under::<Blake3Whir>();
@@ -304,12 +299,7 @@ fn a_coset_stack_verifies_whole_or_retired_under<H: WhirHash>() {
 /// whose index is its own bit reversal opens the same leaf under either order
 /// (as it should), and a chain whose nine queries all are has probability
 /// 8^-9 there; on the 4-leaf tree of the one-round shape it is 2^-9 a chain.
-#[test]
-fn each_side_of_the_order_is_load_bearing() {
-    each_side_of_the_order_is_load_bearing_under::<P1Whir>();
-}
-
-/// The same over the 7-round BLAKE3 base's binary trees.
+/// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn each_side_of_the_order_is_load_bearing_under_blake3_std() {
     each_side_of_the_order_is_load_bearing_under::<Blake3Whir>();
@@ -349,12 +339,7 @@ fn each_side_of_the_order_is_load_bearing_under<H: WhirHash>() {
 }
 
 /// One sibling byte of a round-0 path moved: refused, by that opening.
-#[test]
-fn a_tampered_round0_sibling_is_refused_under_the_coset_order() {
-    a_tampered_round0_sibling_is_refused_under::<P1Whir>();
-}
-
-/// The same over the 7-round BLAKE3 base's binary trees.
+/// Over the 7-round BLAKE3 base's binary trees.
 #[test]
 fn a_tampered_round0_sibling_is_refused_under_the_coset_order_blake3_std() {
     a_tampered_round0_sibling_is_refused_under::<Blake3Whir>();
@@ -464,7 +449,7 @@ fn the_coset_order_has_its_own_fold_word_and_is_not_the_default() {
     assert_ne!(FOLD_WORD_COSET, FOLD_WORD_INDEXED);
 }
 
-/// ★ The coset order is Poseidon1's and BLAKE3's: under Keccak trees the
+/// ★ The coset order is BLAKE3's: under Keccak trees the
 /// config is refused by name before a tree is built (a stack's commit, a
 /// chain's commit) and before a proof is read (a stack's verifier, a chain's).
 fn the_coset_order_is_refused_by_name<H: WhirHash>() {
@@ -494,7 +479,7 @@ fn the_coset_order_is_refused_by_name<H: WhirHash>() {
         H::NAME
     );
     // A proof made where the order is defined, read under `H`.
-    let made = open::<P1Whir>(&heights(11), 11, &cfg, None);
+    let made = open::<Blake3Whir>(&heights(11), 11, &cfg, None);
     let r = check::<H>(&made, &made.proof, &cfg);
     assert!(
         matches!(&r, Err(Refusal::Before(e) | Refusal::Chain { cause: e, .. }) if *e == refused()),
@@ -536,7 +521,7 @@ fn the_coset_order_is_refused_by_name_under_keccak() {
 
 /// A coset round 0 whose successor was not encoded is refused by cause: the
 /// knob off whatever the factors, then factors on the host, then the card
-/// declining. (The paths themselves need a card: `tests/whir_coset_device.rs`.)
+/// declining. (The paths themselves need a card: `tests/whir_coset_device_b3.rs`.)
 #[test]
 fn an_unencoded_successor_is_named_by_its_cause() {
     assert_eq!(
@@ -580,14 +565,14 @@ fn a_commitment_in_another_order_is_not_proved() {
     let z: Vec<EE> = (0..11).map(|i| EE::from(5 + 2 * i as u64)).collect();
     for (committed_under, proved_under) in [(&natural, &coset), (&coset, &natural)] {
         let (commitment, domain) =
-            whir_chain::commit::<F, P1Whir>(&f, committed_under, true).unwrap();
-        let r = whir_chain::prove::<F, Ext, _, P1Whir>(
+            whir_chain::commit::<F, Blake3Whir>(&f, committed_under, true).unwrap();
+        let r = whir_chain::prove::<F, Ext, _, Blake3Whir>(
             &f,
             &z,
             &commitment,
             &domain,
             proved_under,
-            &mut sponge::<P1Whir>(),
+            &mut sponge::<Blake3Whir>(),
         );
         assert_eq!(
             r.err(),
