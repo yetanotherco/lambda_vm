@@ -43,10 +43,6 @@ where
     /// LDE did not run for this table.
     #[cfg(feature = "cuda")]
     pub(crate) main_trace_dev: Option<ResidentMainTrace>,
-    /// Builds the row-major main trace on the device from fewer bytes than the
-    /// whole trace (see [`MainDevProducer`]). The R1 main commit calls it.
-    #[cfg(feature = "cuda")]
-    pub(crate) main_dev_producer: Option<MainDevProducer>,
     /// The main trace packed at the bytes its columns need
     /// ([`Self::pack_main_narrow`]), column by column: `main_table` then holds
     /// no data, only its width and height. Only the WHIR block prover packs a
@@ -57,53 +53,6 @@ where
     /// its width and height. Only the WHIR block prover takes such a trace;
     /// the card fills its columns from the records.
     pub(crate) records_main: Option<multilinear::records::Records>,
-}
-
-/// A table's row-major main trace built on the device, called with the host
-/// row-major words and the trace's `(rows, columns)`: returns the whole trace on
-/// the card, word for word what the host buffer holds, or `None` (the commit
-/// then uploads the host buffer as before). It exists so a table whose columns
-/// are mostly a function of a few can upload the few and derive the rest on
-/// the card; the host trace stays complete, so every host reader is unchanged.
-/// The returned buffer must be ready for any stream (its producing stream
-/// synchronized).
-#[cfg(feature = "cuda")]
-#[derive(Clone)]
-pub struct MainDevProducer(
-    #[allow(clippy::type_complexity)]
-    pub  std::sync::Arc<
-        dyn Fn(&[u64], usize, usize) -> Option<math_cuda::CudaSlice<u64>> + Send + Sync,
-    >,
-);
-
-#[cfg(feature = "cuda")]
-impl core::fmt::Debug for MainDevProducer {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("MainDevProducer").finish_non_exhaustive()
-    }
-}
-
-/// Excluded from logical trace equality because it produces data the host
-/// trace already holds.
-#[cfg(feature = "cuda")]
-impl PartialEq for MainDevProducer {
-    fn eq(&self, _other: &Self) -> bool {
-        true
-    }
-}
-
-#[cfg(feature = "cuda")]
-impl Eq for MainDevProducer {}
-
-/// Tables whose R1 main commit took its trace from a [`MainDevProducer`].
-#[cfg(feature = "cuda")]
-pub(crate) static MAIN_DEV_PRODUCER_CALLS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// How many R1 main commits so far took their trace from a device producer.
-#[cfg(feature = "cuda")]
-pub fn main_dev_producer_calls() -> u64 {
-    MAIN_DEV_PRODUCER_CALLS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Device-resident trace-domain main columns (column-major `[col*rows + row]`),
@@ -164,8 +113,6 @@ where
             resident_aux_ok: true,
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_dev_producer: None,
             narrow_main: None,
             records_main: None,
         }
@@ -196,8 +143,6 @@ where
             resident_aux_ok: true,
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_dev_producer: None,
             narrow_main: None,
             records_main: None,
         }
@@ -221,8 +166,6 @@ where
             resident_aux_ok: true,
             #[cfg(feature = "cuda")]
             main_trace_dev: None,
-            #[cfg(feature = "cuda")]
-            main_dev_producer: None,
             narrow_main: None,
             records_main: None,
         }
@@ -386,57 +329,6 @@ where
     #[cfg(feature = "cuda")]
     pub fn clear_main_trace_dev(&mut self) {
         self.main_trace_dev = None;
-    }
-
-    /// Attach a [`MainDevProducer`]: the R1 main commit builds this table's
-    /// row-major trace on the card with it instead of uploading the host buffer.
-    #[cfg(feature = "cuda")]
-    pub fn set_main_dev_producer(&mut self, producer: MainDevProducer) {
-        self.main_dev_producer = Some(producer);
-    }
-
-    /// Whether a [`MainDevProducer`] is attached.
-    #[cfg(feature = "cuda")]
-    pub fn has_main_dev_producer(&self) -> bool {
-        self.main_dev_producer.is_some()
-    }
-
-    /// Detach the [`MainDevProducer`]: what a caller that edits the host trace
-    /// after it was built must do, or the card would rebuild the unedited rows.
-    #[cfg(feature = "cuda")]
-    pub fn clear_main_dev_producer(&mut self) {
-        self.main_dev_producer = None;
-    }
-
-    /// The row-major main trace on the card from the attached producer when
-    /// the host trace is held as 64-bit words. `None` means the commit uploads
-    /// the host buffer.
-    #[cfg(feature = "cuda")]
-    pub(crate) fn produce_main_dev(&self) -> Option<math_cuda::CudaSlice<u64>>
-    where
-        F: 'static,
-    {
-        let producer = self.main_dev_producer.as_ref()?;
-        if std::any::TypeId::of::<F>()
-            != std::any::TypeId::of::<math::field::goldilocks::GoldilocksField>()
-        {
-            return None;
-        }
-        let table = &self.main_table;
-        if table.width == 0 || table.data.len() != table.width * table.height {
-            return None;
-        }
-        // SAFETY: `F == GoldilocksField` (checked above), `#[repr(transparent)]`
-        // over `u64`.
-        let words = unsafe {
-            core::slice::from_raw_parts(table.data.as_ptr() as *const u64, table.data.len())
-        };
-        let buf = (producer.0)(words, table.height, table.width)?;
-        if buf.len() != words.len() {
-            return None;
-        }
-        MAIN_DEV_PRODUCER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Some(buf)
     }
 
     /// Free the auxiliary columns, keeping the declared aux width.

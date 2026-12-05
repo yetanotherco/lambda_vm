@@ -136,7 +136,6 @@ pub fn main_tree_parity<H: StarkHash>(
                 "s2_device_parity",
                 "S2 main parity",
                 &data,
-                None,
                 n,
                 m,
                 blowup,
@@ -225,7 +224,6 @@ pub fn split_tree_parity<H: StarkHash>(
             crate::gpu_lde::try_expand_split_trees_row_major_keep::<F, F, H::Batched<F>>(
                 "s2_device_parity",
                 &data,
-                None,
                 n,
                 m,
                 blowup,

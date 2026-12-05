@@ -1357,7 +1357,6 @@ where
         table,
         "LFM artifact prep commit",
         row_major,
-        None,
         rows,
         cols,
         blowup_factor,
@@ -1375,7 +1374,6 @@ pub(crate) fn try_expand_leaf_and_tree_row_major_keep<F, E, B>(
     table: &str,
     what: &'static str,
     row_major: &[FieldElement<E>],
-    predev: Option<&math_cuda::CudaSlice<u64>>,
     n: usize,
     m: usize,
     blowup_factor: usize,
@@ -1429,7 +1427,7 @@ where
     // Admitted means the device path is the only path: a failure here aborts.
     let (handle, lde_u64) = match math_cuda::lde::coset_lde_row_major_with_merkle_tree_keep_rpl(
         raw,
-        predev,
+        None,
         device_hash_of::<B>(),
         n,
         m,
@@ -1485,7 +1483,6 @@ where
 pub(crate) fn try_expand_split_trees_row_major_keep<F, E, B>(
     table: &str,
     row_major: &[FieldElement<E>],
-    predev: Option<&math_cuda::CudaSlice<u64>>,
     n: usize,
     m: usize,
     blowup_factor: usize,
@@ -1539,7 +1536,7 @@ where
     // Admitted means the device path is the only path: a failure here aborts.
     let (pre_nodes, handle, lde_u64) = match math_cuda::lde::coset_lde_row_major_split_trees_rpl(
         raw,
-        predev,
+        None,
         device_hash_of::<B>(),
         n,
         m,
@@ -4701,7 +4698,6 @@ mod admission_box_tests {
             "admission_box_test",
             "admission box",
             &data,
-            None,
             n,
             m,
             blowup,
@@ -4767,7 +4763,6 @@ mod split_tree_tests {
             try_expand_split_trees_row_major_keep::<F, F, BatchedMerkleTreeBackend<F>>(
                 "split_tree_test",
                 &data,
-                None,
                 n,
                 m,
                 blowup,
