@@ -6,5 +6,4 @@ pub mod poseidon;
 pub mod poseidon1_stark;
 pub mod poseidon1_w16;
 pub mod poseidon1_w8;
-pub mod rpx;
 pub mod sha3;

@@ -9,7 +9,6 @@ use digest::{Digest, FixedOutputReset, OutputSizeUser, typenum::U32};
 
 use crate::hash::blake3::chain::{Blake3Chain, Blake3Std};
 use crate::hash::platform_keccak::PlatformKeccak256;
-use crate::hash::rpx::Rpx256Digest;
 
 /// Name a transcript's [`TranscriptHash`] at the type level. WHIR entry points
 /// constrain it to their hash configuration so an accidental default Keccak
@@ -69,23 +68,6 @@ impl TranscriptHash for KeccakTranscriptHash {
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = None;
 }
 
-/// RPX256 emits four canonical big-endian felts. Preserve their order so
-/// each eight-byte candidate is in range. Reversal would force a field-native
-/// verifier to undo the encoding and invalidate the one-candidate schedule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RpxTranscriptHash;
-
-impl TranscriptHash for RpxTranscriptHash {
-    type Digest = Rpx256Digest;
-
-    const NAME: &'static str = "rpx256";
-
-    const REVERSES_SQUEEZE: bool = false;
-
-    /// Structural, not probabilistic: see the type's documentation.
-    const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(1);
-}
-
 /// The BLAKE3 configuration — `Blake3Chain` over the same sponge, with rider
 /// 1's constant-consumption sampling adopted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +83,7 @@ impl TranscriptHash for Blake3TranscriptHash {
     const REVERSES_SQUEEZE: bool = true;
 
     /// Two candidates per coordinate make the probability of both missing about
-    /// `2^-64`. Unlike canonical RPX output, a BLAKE3 squeeze can miss the range,
+    /// `2^-64`. Unlike a canonical felt squeeze, a BLAKE3 squeeze can miss the range,
     /// so the general sampler retains its retry path.
     const CANDIDATES_PER_COORDINATE: Option<NonZeroUsize> = NonZeroUsize::new(2);
 }

@@ -1,4 +1,4 @@
-//! ★★ The Fiat-Shamir counters answer "which sponge ran", on BOTH arms.
+//! ★★ The Fiat-Shamir counters answer "which sponge ran".
 //!
 //! ```text
 //! cargo test -p crypto --features hash-metrics --test transcript_counters
@@ -6,29 +6,14 @@
 //!
 //! # The trap these exist to close
 //!
-//! `hash_metrics`'s header already tells this story for Merkle: a counter that
-//! compares `TypeId` against keccak and does nothing otherwise "became a check
-//! that cannot fail the moment a second hash arrived — under RPX every Merkle
-//! counter would have read ZERO, reporting *no hashing* for precisely the arm
-//! whose purpose is to change the hashing".
-//!
-//! The transcript never got that treatment. `count_absorb` was bumped from one
-//! place, the keccak wrapper's `update`; `Rpx256Digest::update` was a bare
-//! `Vec::extend`; and `total`'s documentation claimed to count transcript
-//! squeezes while nothing on the RPX side bumped it. So an RPX proof read zero
-//! absorbs and zero transcript finalizes, and zero is exactly what a
-//! *correctly instrumented* keccak-free run would also read. The measurement
-//! could not distinguish "the other hash ran" from "nobody instrumented it".
-//!
-//! That is not hypothetical here: for four measured A/Bs the RPX arm ran a
-//! KECCAK transcript, and no instrument disagreed.
-//!
-//! # So every assertion below is two-sided
-//!
-//! Each arm asserts both that its own counters MOVED and that the other arm's
-//! are ZERO. One half alone is worthless: "rpx > 0, keccak 0" is equally true
-//! of a run where the keccak transcript was never instrumented, which is the
-//! state this file is about.
+//! A counter that compares `TypeId` against keccak and does nothing otherwise
+//! reads ZERO for any other sponge, and zero is exactly what a correctly
+//! instrumented keccak-free run would also read. So the transcript counters
+//! are counted in `DefaultTranscript` itself, for every configuration, and the
+//! keccak bucket is one tagged share of them: a non-keccak transcript must
+//! move the totals and leave the keccak bucket at zero (it lands in
+//! `transcript_unattributed`). Every assertion below is two-sided in that
+//! sense.
 //!
 //! # ⚠ Its own binary, AND a lock
 //!
@@ -49,10 +34,8 @@
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::transcript_hash::{KeccakTranscriptHash, RpxTranscriptHash};
-use crypto::hash::rpx::Rpx256Digest;
+use crypto::fiat_shamir::transcript_hash::{Blake3StdTranscriptHash, KeccakTranscriptHash};
 use crypto::hash_metrics;
-use digest::Update;
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
 
@@ -91,39 +74,29 @@ fn a_keccak_transcript_counts_as_keccak_and_nothing_else() {
 
     assert_eq!(c.transcript_absorbs_keccak, absorbs);
     assert_eq!(c.transcript_squeezes_keccak, squeezes);
-    // The other arm must be silent — and it must be silent because nothing RPX
-    // ran, which the totals below are what establish.
-    assert_eq!(c.transcript_absorbs_rpx, 0);
-    assert_eq!(c.transcript_squeezes_rpx, 0);
     assert_eq!(c.transcript_absorbs, absorbs);
     assert_eq!(c.transcript_squeezes, squeezes);
     assert_eq!(c.transcript_unattributed(), (0, 0, 0));
 }
 
+/// A BLAKE3 transcript is counted in the totals and NOT as keccak: it lands in
+/// `transcript_unattributed`, which is what an un-tagged sponge must read.
 #[test]
-fn an_rpx_transcript_counts_as_rpx_and_nothing_else() {
+fn a_blake3_transcript_is_counted_and_not_as_keccak() {
     let _serialised = serialise();
     hash_metrics::reset();
-    let (absorbs, squeezes) = drive::<RpxTranscriptHash>(b"seed");
+    let (absorbs, squeezes) = drive::<Blake3StdTranscriptHash>(b"seed");
     let c = hash_metrics::snapshot();
 
-    assert_eq!(
-        c.transcript_absorbs_rpx, absorbs,
-        "the RPX transcript absorbed {} times and the counter saw {} — an \
-         un-instrumented sponge reads zero, which is indistinguishable from \
-         one that never ran",
-        absorbs, c.transcript_absorbs_rpx
-    );
-    assert_eq!(c.transcript_squeezes_rpx, squeezes);
+    assert_eq!(c.transcript_absorbs, absorbs);
+    assert_eq!(c.transcript_squeezes, squeezes);
     assert_eq!(
         c.transcript_absorbs_keccak, 0,
-        "a keccak absorb during an RPX-only run: the transcript is not the \
+        "a keccak absorb during a BLAKE3-only run: the transcript is not the \
          configuration's"
     );
     assert_eq!(c.transcript_squeezes_keccak, 0);
-    assert_eq!(c.transcript_absorbs, absorbs);
-    assert_eq!(c.transcript_squeezes, squeezes);
-    assert_eq!(c.transcript_unattributed(), (0, 0, 0));
+    assert_eq!(c.transcript_unattributed(), (absorbs, squeezes, 0));
 }
 
 /// ★ The two configurations do the SAME amount of transcript work.
@@ -140,7 +113,7 @@ fn the_two_configurations_do_the_same_transcript_work() {
     let k = hash_metrics::snapshot();
 
     hash_metrics::reset();
-    drive::<RpxTranscriptHash>(b"same");
+    drive::<Blake3StdTranscriptHash>(b"same");
     let r = hash_metrics::snapshot();
 
     assert_eq!(k.transcript_absorbs, r.transcript_absorbs);
@@ -218,55 +191,16 @@ fn a_field_element_absorb_costs_the_same_on_both_arms() {
     let k = hash_metrics::snapshot();
 
     hash_metrics::reset();
-    let mut r = DefaultTranscript::<Ext, RpxTranscriptHash>::new(&[]);
+    let mut r = DefaultTranscript::<Ext, Blake3StdTranscriptHash>::new(&[]);
     r.append_field_element(&element);
     let r = hash_metrics::snapshot();
 
     assert_eq!(
-        k.transcript_absorbs_keccak, r.transcript_absorbs_rpx,
+        k.transcript_absorbs_keccak, r.transcript_absorbs,
         "the two arms disagree on how much one element absorbs"
     );
-    assert_eq!(k.transcript_absorbs_rpx, 0);
+    assert_eq!(k.transcript_absorbs, k.transcript_absorbs_keccak);
     assert_eq!(r.transcript_absorbs_keccak, 0);
-}
-
-/// ★★ …and the GENERIC counters are no longer keccak-only either.
-///
-/// `count_absorb` had exactly one call site — the keccak wrapper's `update` —
-/// so `absorb_calls` and `absorb_bytes` read ZERO for an RPX proof, and
-/// `total`'s documentation ("every finalize … transcript squeeze") was false
-/// for this sponge. This drives the digest directly, so it fails if either call
-/// is removed.
-#[test]
-fn the_rpx_digest_bumps_the_generic_counters() {
-    let _serialised = serialise();
-    hash_metrics::reset();
-    let mut d = Rpx256Digest::default();
-    Update::update(&mut d, b"twelve bytes");
-    Update::update(&mut d, b"and more");
-    let after_absorbs = hash_metrics::snapshot();
-
-    assert_eq!(
-        after_absorbs.absorb_calls, 2,
-        "absorbing into an RPX digest moved `absorb_calls` to {} — it read 0 \
-         before this was instrumented, for every RPX proof ever measured",
-        after_absorbs.absorb_calls
-    );
-    assert_eq!(after_absorbs.absorb_bytes, 12 + 8);
-    assert_eq!(
-        after_absorbs.total, 0,
-        "nothing has been finalized yet, so `total` must not have moved"
-    );
-
-    use digest::FixedOutputReset;
-    let mut out = digest::Output::<Rpx256Digest>::default();
-    d.finalize_into_reset(&mut out);
-    assert_eq!(
-        hash_metrics::snapshot().total,
-        1,
-        "an RPX finalize did not reach `total`, whose own doc says it counts \
-         every finalize"
-    );
 }
 
 /// ★★★ A `state()` IS COUNTED, AND IT IS NOT A SQUEEZE.
@@ -286,11 +220,11 @@ fn a_state_read_is_counted_separately_from_a_squeeze() {
     let _serialised = serialise();
 
     hash_metrics::reset();
-    let mut t = DefaultTranscript::<Ext, RpxTranscriptHash>::new(b"state");
+    let mut t = DefaultTranscript::<Ext, KeccakTranscriptHash>::new(b"state");
     let before = t.state();
     let c = hash_metrics::snapshot();
     assert_eq!(
-        (c.transcript_states, c.transcript_states_rpx),
+        (c.transcript_states, c.transcript_states_keccak),
         (1, 1),
         "a state() read was not counted"
     );
@@ -312,7 +246,7 @@ fn a_state_read_is_counted_separately_from_a_squeeze() {
     let _ = t.sample();
     let c = hash_metrics::snapshot();
     assert_eq!(
-        (c.transcript_squeezes, c.transcript_squeezes_rpx),
+        (c.transcript_squeezes, c.transcript_squeezes_keccak),
         (1, 1),
         "a squeeze was not counted"
     );
@@ -323,10 +257,8 @@ fn a_state_read_is_counted_separately_from_a_squeeze() {
     assert_eq!(c.transcript_unattributed(), (0, 0, 0));
 }
 
-/// ★ …and the keccak arm tags its state reads too.
-///
-/// One side is not evidence: "rpx states > 0, keccak 0" is equally true when
-/// the keccak path was never instrumented.
+/// ★ …and a state read is tagged by its sponge: keccak's as keccak, BLAKE3's
+/// in the totals only.
 #[test]
 fn a_keccak_state_read_is_tagged_as_keccak() {
     let _serialised = serialise();
@@ -337,8 +269,14 @@ fn a_keccak_state_read_is_tagged_as_keccak() {
     let c = hash_metrics::snapshot();
 
     assert_eq!((c.transcript_states, c.transcript_states_keccak), (1, 1));
-    assert_eq!(c.transcript_states_rpx, 0);
     assert_eq!(c.transcript_unattributed(), (0, 0, 0));
+
+    hash_metrics::reset();
+    let t = DefaultTranscript::<Ext, Blake3StdTranscriptHash>::new(b"state");
+    let _ = t.state();
+    let c = hash_metrics::snapshot();
+    assert_eq!((c.transcript_states, c.transcript_states_keccak), (1, 0));
+    assert_eq!(c.transcript_unattributed(), (1, 0, 1));
 }
 
 // =========================================================================
@@ -377,8 +315,8 @@ fn a_keccak_state_read_is_tagged_as_keccak() {
 /// exists to be called; its mutation is deleting the absorb, and that is the
 /// failure this branch has produced twice — the transcript defaulting to keccak
 /// while everything else moved, and the grind dispatching keccak-only with a
-/// correct RPX kernel sitting unused. **Both were the feature not wired, not
-/// the feature wired wrongly.** Until step 3, this file pins the specification
+/// correct kernel for another hash sitting unused. **Both were the feature not
+/// wired, not the feature wired wrongly.** Until step 3, this file pins the specification
 /// and the design note's ordering section is the normative statement.
 /// What one run of the roots-block script leaves behind: the sponge state, and
 /// the first challenge drawn from it. Named because the two travel together —
@@ -402,7 +340,7 @@ fn the_derived_root_is_absorbed_after_the_carried_ones() {
     // `z` comes back beside the state so a failure localises: "the challenge
     // moved" reads differently from "the state moved".
     let script = |order: &[&[u8; 32]], after_z: Option<&[u8; 32]>| -> Draw {
-        let mut t = DefaultTranscript::<Ext, RpxTranscriptHash>::new(b"w1b-roots");
+        let mut t = DefaultTranscript::<Ext, Blake3StdTranscriptHash>::new(b"w1b-roots");
         for root in order {
             t.append_bytes(*root);
         }

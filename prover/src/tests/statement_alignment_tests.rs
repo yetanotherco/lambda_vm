@@ -8,7 +8,7 @@
 //!
 //! The transcript hashes BYTES. The algebraic configuration's sponge re-slices
 //! everything absorbed since its last squeeze into field elements every 8 bytes
-//! (`crypto::hash::rpx::sponge_leaf_bytes`), so a value absorbed at an offset
+//! (`crypto::hash::felt_bytes::felts_from_bytes`), so a value absorbed at an offset
 //! that is not a multiple of 8 straddles two of them — which a field-machine
 //! verifier replaying the transcript can only reproduce by decomposing bits.
 //!

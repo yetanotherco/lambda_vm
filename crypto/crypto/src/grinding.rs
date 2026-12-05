@@ -300,11 +300,6 @@ impl GrindDigest for crate::hash::platform_keccak::PlatformKeccak256 {
     const DEVICE_GRIND: Option<DeviceGrindKey> = Some(DeviceGrindKey::Keccak256);
 }
 
-impl GrindDigest for crate::hash::rpx::Rpx256Digest {
-    /// The host search only.
-    const DEVICE_GRIND: Option<DeviceGrindKey> = None;
-}
-
 /// ★ The 7-round BLAKE3 has a nonce search on the card
 /// (`math_cuda::grinding::generate_nonce_blake3_gpu`). The build's
 /// [`Blake3Chain`](crate::hash::blake3::chain::Blake3Chain) below does not:

@@ -11,5 +11,3 @@ pub mod merkle_tests;
 pub mod merkle_utils_tests;
 pub mod p1_leaf_width_tag_tests;
 pub mod p1_node_collision_tests;
-pub mod rpx_grind_tests;
-pub mod rpx_transcript_tests;

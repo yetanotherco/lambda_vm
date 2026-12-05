@@ -170,7 +170,7 @@ pub(crate) fn absorb_statement_with_digest(
 }
 
 /// Bytes per field element, which is the granularity the algebraic transcript
-/// slices its absorbed buffer at (`rpx::sponge_leaf_bytes`).
+/// slices its absorbed buffer at (`crypto::hash::felt_bytes::felts_from_bytes`).
 pub(crate) const FELT_BYTES: usize = 8;
 
 /// Zeroes for [`absorb_statement_padding`]. A pad is at most `FELT_BYTES - 1`.
@@ -189,7 +189,7 @@ pub(crate) const fn statement_padding(len: usize) -> usize {
 ///
 /// The transcript hashes BYTES, and the algebraic configuration's sponge
 /// re-slices everything absorbed since the last squeeze into field elements
-/// every [`FELT_BYTES`] bytes (`crypto::hash::rpx::sponge_leaf_bytes`). A value
+/// every [`FELT_BYTES`] bytes (`crypto::hash::felt_bytes::felts_from_bytes`). A value
 /// absorbed at an offset that is not a multiple of 8 therefore STRADDLES two
 /// field elements, and a field-machine verifier replaying the transcript has to
 /// bit-decompose it to reproduce the absorb.

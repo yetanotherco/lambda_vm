@@ -1,11 +1,10 @@
 //! Host-only hash counters for measuring the cost of VERIFYING a proof — a
 //! proxy for a recursive verifier's dominant work, which is hashing.
 //!
-//! ⚠ **The counters follow the proof's CONFIGURATION, not one hash.** They were
-//! keccak-only when keccak was the only hash on the multilinear path. Under
-//! [`crate::hash::rpx`] every Merkle counter would then have read ZERO — a
+//! ⚠ **The counters follow the proof's CONFIGURATION, not one hash.** A
+//! keccak-only Merkle counter would read ZERO under an algebraic hash — a
 //! measurement that cannot fail, reporting "no hashing" for the arm whose whole
-//! purpose is to change the hashing. The algebraic backend bumps them through
+//! purpose is to change the hashing. An algebraic backend bumps them through
 //! [`count_merkle_direct`] / [`count_merkle_node_direct`] instead, which also
 //! bump `total`, because unlike the byte backends nothing downstream will.
 //!
@@ -56,15 +55,11 @@ pub struct Counts {
     pub transcript_absorbs: u64,
     /// Of those, the ones whose sponge is keccak.
     pub transcript_absorbs_keccak: u64,
-    /// Of those, the ones whose sponge is RPX256.
-    pub transcript_absorbs_rpx: u64,
     /// ★★ Fiat-Shamir SQUEEZES, ALL configurations — `finalize_reset`, which
     /// advances the chain (the output is re-absorbed).
     pub transcript_squeezes: u64,
     /// Of those, the ones whose sponge is keccak.
     pub transcript_squeezes_keccak: u64,
-    /// Of those, the ones whose sponge is RPX256.
-    pub transcript_squeezes_rpx: u64,
     /// ★★ Fiat-Shamir STATE reads, ALL configurations — `state()`, a finalize
     /// on a CLONE. No reset and no re-absorb, so it does NOT advance the chain.
     ///
@@ -82,8 +77,6 @@ pub struct Counts {
     pub transcript_states: u64,
     /// Of those, the ones whose sponge is keccak.
     pub transcript_states_keccak: u64,
-    /// Of those, the ones whose sponge is RPX256.
-    pub transcript_states_rpx: u64,
     /// ★★ Fiat-Shamir absorbs AFTER A STATEMENT that began at a byte offset
     /// which is NOT a multiple of 8, measured within the current WINDOW — the
     /// bytes absorbed since the sponge was last reset by a squeeze.
@@ -143,11 +136,9 @@ impl Counts {
     /// here instead of being silently folded into one of the two above.
     pub fn transcript_unattributed(&self) -> (u64, u64, u64) {
         (
-            self.transcript_absorbs - self.transcript_absorbs_keccak - self.transcript_absorbs_rpx,
-            self.transcript_squeezes
-                - self.transcript_squeezes_keccak
-                - self.transcript_squeezes_rpx,
-            self.transcript_states - self.transcript_states_keccak - self.transcript_states_rpx,
+            self.transcript_absorbs - self.transcript_absorbs_keccak,
+            self.transcript_squeezes - self.transcript_squeezes_keccak,
+            self.transcript_states - self.transcript_states_keccak,
         )
     }
 }
@@ -169,26 +160,16 @@ mod imp {
     static ABSORB_BYTES: AtomicU64 = AtomicU64::new(0);
     static T_ABSORBS: AtomicU64 = AtomicU64::new(0);
     static T_ABSORBS_KECCAK: AtomicU64 = AtomicU64::new(0);
-    static T_ABSORBS_RPX: AtomicU64 = AtomicU64::new(0);
     static T_SQUEEZES: AtomicU64 = AtomicU64::new(0);
     static T_SQUEEZES_KECCAK: AtomicU64 = AtomicU64::new(0);
-    static T_SQUEEZES_RPX: AtomicU64 = AtomicU64::new(0);
     static T_STATES: AtomicU64 = AtomicU64::new(0);
     static T_STATES_KECCAK: AtomicU64 = AtomicU64::new(0);
-    static T_STATES_RPX: AtomicU64 = AtomicU64::new(0);
     static T_MISALIGNED: AtomicU64 = AtomicU64::new(0);
 
-    /// Which known sponge `D` is, if any: `Some(true)` keccak, `Some(false)`
-    /// RPX256, `None` a configuration nobody has instrumented.
-    fn sponge<D: 'static>() -> Option<bool> {
-        let id = core::any::TypeId::of::<D>();
-        if id == core::any::TypeId::of::<crate::hash::platform_keccak::PlatformKeccak256>() {
-            Some(true)
-        } else if id == core::any::TypeId::of::<crate::hash::rpx::Rpx256Digest>() {
-            Some(false)
-        } else {
-            None
-        }
+    /// Whether the sponge `D` is keccak, the one instrumented configuration.
+    fn is_keccak<D: 'static>() -> bool {
+        core::any::TypeId::of::<D>()
+            == core::any::TypeId::of::<crate::hash::platform_keccak::PlatformKeccak256>()
     }
 
     /// Every keccak-256 finalize, from any site (host `PlatformKeccak256`).
@@ -247,7 +228,7 @@ mod imp {
     /// backend sponges FELTS and has no byte count to report, so it calls
     /// `count_total` and leaves `perms` alone — which is correct, since `perms`
     /// counts keccak-f. Collapsing the two would either invent a byte count for
-    /// RPX or lose the permutation count for keccak.
+    /// an algebraic hash or lose the permutation count for keccak.
     #[inline(always)]
     pub fn count_finalize(nbytes: usize) {
         TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -304,11 +285,9 @@ mod imp {
     #[inline(always)]
     pub fn count_transcript_absorb<D: 'static>() {
         T_ABSORBS.fetch_add(1, Ordering::Relaxed);
-        match sponge::<D>() {
-            Some(true) => T_ABSORBS_KECCAK.fetch_add(1, Ordering::Relaxed),
-            Some(false) => T_ABSORBS_RPX.fetch_add(1, Ordering::Relaxed),
-            None => 0,
-        };
+        if is_keccak::<D>() {
+            T_ABSORBS_KECCAK.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// ★★ One Fiat-Shamir absorb, PAST A STATEMENT, that began off a field
@@ -327,11 +306,9 @@ mod imp {
     #[inline(always)]
     pub fn count_transcript_squeeze<D: 'static>() {
         T_SQUEEZES.fetch_add(1, Ordering::Relaxed);
-        match sponge::<D>() {
-            Some(true) => T_SQUEEZES_KECCAK.fetch_add(1, Ordering::Relaxed),
-            Some(false) => T_SQUEEZES_RPX.fetch_add(1, Ordering::Relaxed),
-            None => 0,
-        };
+        if is_keccak::<D>() {
+            T_SQUEEZES_KECCAK.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// ★★ One `state()` — a finalize on a CLONE of the sponge.
@@ -343,11 +320,9 @@ mod imp {
     #[inline(always)]
     pub fn count_transcript_state<D: 'static>() {
         T_STATES.fetch_add(1, Ordering::Relaxed);
-        match sponge::<D>() {
-            Some(true) => T_STATES_KECCAK.fetch_add(1, Ordering::Relaxed),
-            Some(false) => T_STATES_RPX.fetch_add(1, Ordering::Relaxed),
-            None => 0,
-        };
+        if is_keccak::<D>() {
+            T_STATES_KECCAK.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Zero all counters.
@@ -361,13 +336,10 @@ mod imp {
         ABSORB_BYTES.store(0, Ordering::Relaxed);
         T_ABSORBS.store(0, Ordering::Relaxed);
         T_ABSORBS_KECCAK.store(0, Ordering::Relaxed);
-        T_ABSORBS_RPX.store(0, Ordering::Relaxed);
         T_SQUEEZES.store(0, Ordering::Relaxed);
         T_SQUEEZES_KECCAK.store(0, Ordering::Relaxed);
-        T_SQUEEZES_RPX.store(0, Ordering::Relaxed);
         T_STATES.store(0, Ordering::Relaxed);
         T_STATES_KECCAK.store(0, Ordering::Relaxed);
-        T_STATES_RPX.store(0, Ordering::Relaxed);
         T_MISALIGNED.store(0, Ordering::Relaxed);
     }
 
@@ -382,13 +354,10 @@ mod imp {
             absorb_bytes: ABSORB_BYTES.load(Ordering::Relaxed),
             transcript_absorbs: T_ABSORBS.load(Ordering::Relaxed),
             transcript_absorbs_keccak: T_ABSORBS_KECCAK.load(Ordering::Relaxed),
-            transcript_absorbs_rpx: T_ABSORBS_RPX.load(Ordering::Relaxed),
             transcript_squeezes: T_SQUEEZES.load(Ordering::Relaxed),
             transcript_squeezes_keccak: T_SQUEEZES_KECCAK.load(Ordering::Relaxed),
-            transcript_squeezes_rpx: T_SQUEEZES_RPX.load(Ordering::Relaxed),
             transcript_states: T_STATES.load(Ordering::Relaxed),
             transcript_states_keccak: T_STATES_KECCAK.load(Ordering::Relaxed),
-            transcript_states_rpx: T_STATES_RPX.load(Ordering::Relaxed),
             transcript_misaligned_absorbs_after_statement: T_MISALIGNED.load(Ordering::Relaxed),
         }
     }

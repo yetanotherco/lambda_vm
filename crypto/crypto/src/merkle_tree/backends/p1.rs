@@ -1,9 +1,8 @@
 //! ZisK's Poseidon1 Merkle backends (Goldilocks, width 16, rate 12; arity-4
-//! trees) — the algebraic sibling of [`RpxVectorBackend`](super::rpx::RpxVectorBackend).
+//! trees).
 //!
 //! The primitives are [`crate::hash::poseidon1_stark`] (checked against ZisK's
-//! own code). What this module fixes is the encoding at the backend's seams,
-//! the conventions [`super::rpx`] fixes for RPX:
+//! own code). What this module fixes is the encoding at the backend's seams:
 //!
 //! | seam | encoding |
 //! |---|---|
@@ -11,8 +10,7 @@
 //! | node | [`poseidon1_w16::compress4`] over four children; a node is four felts as 32 canonical big-endian bytes ([`digest_to_commitment`]) |
 //! | padding child | the zero digest, i.e. 32 zero bytes |
 //!
-//! Nothing proves with these backends unless a caller names them; RPX stays
-//! the default everywhere.
+//! Nothing proves with these backends unless a caller names them.
 
 use core::marker::PhantomData;
 
