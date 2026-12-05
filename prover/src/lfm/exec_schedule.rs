@@ -110,9 +110,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
 
     for (i, instr) in program.instrs.iter().enumerate() {
         scratch.clear();
-        // A `HintOn`'s bit orders it after the bit's writer, though no
-        // multiplicity counts it ([`Instr::schedule_reads_into`]).
-        instr.schedule_reads_into(&mut scratch);
+        instr.reads_into(&mut scratch);
         let mut d = 0u32;
         for r in &scratch {
             // Use a checked address lookup so the executor can report an out-of-range operand
@@ -121,7 +119,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
         }
         // A lean BLAKE3 compression runs in the levels as a hash does: a
         // recursion level is mostly them, in long independent chains.
-        let is_hash = matches!(instr, Instr::Hash { .. } | Instr::Hash16(_) | Instr::B3l(_));
+        let is_hash = matches!(instr, Instr::Hash { .. } | Instr::B3l(_));
         if is_hash {
             d += 1;
         }
@@ -189,7 +187,7 @@ pub fn build_with_merge(program: &LfmProgram, merge: u32) -> LevelSchedule {
     for (i, instr) in program.instrs.iter().enumerate() {
         let level = depth[i] as usize;
         record_row[i] = chip_rows.take(instr);
-        if matches!(instr, Instr::Hash { .. } | Instr::Hash16(_) | Instr::B3l(_)) {
+        if matches!(instr, Instr::Hash { .. } | Instr::B3l(_)) {
             hash_instr[row as usize] = i as u32;
             let at = &mut hash_cursor[level];
             hash_rows[*at as usize] = row;
@@ -252,14 +250,12 @@ impl ChipRows {
             Instr::ExtAlu { .. } => &mut self.xalu,
             Instr::Select { .. } => &mut self.select,
             Instr::BitDec { .. } => &mut self.bitdec,
-            // One chip: a program's `LFM_HASH` rows are all `Hash` or all
-            // `Hash16`.
-            Instr::Hash { .. } | Instr::Hash16(_) => &mut self.hash,
+            Instr::Hash { .. } => &mut self.hash,
             Instr::KeccakF(_) => &mut self.keccak,
             Instr::Blake3(_) => &mut self.blake3,
             // Pack and Unpack are one chip: both open an `LFM_LANES` row.
             Instr::Pack { .. } | Instr::Unpack { .. } => &mut self.lanes,
-            Instr::Hint { .. } | Instr::HintOn { .. } => &mut self.hint,
+            Instr::Hint { .. } => &mut self.hint,
             Instr::Public { .. } => &mut self.public,
             Instr::B3l(_) => &mut self.b3l,
             Instr::Mux { .. } => &mut self.mux,

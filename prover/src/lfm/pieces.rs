@@ -82,8 +82,8 @@ fn piece_err<T>(why: impl Into<String>) -> Result<T, Refusal> {
 /// What every piece of one level is checked and folded against: the level's
 /// tables, each table with instruction columns' row weights at its point,
 /// each chip's real rows in all, the whole program's multiplicity bound,
-/// whether its one-output select pass applies, whether it has lean
-/// compressions, and its hash width.
+/// whether its one-output select pass applies and whether it has lean
+/// compressions.
 pub(crate) struct LevelFrame {
     pub(crate) tables: Vec<TableRows>,
     pub(crate) weights: Vec<Option<Weights>>,
@@ -93,7 +93,6 @@ pub(crate) struct LevelFrame {
     pub(crate) mult_bound: u64,
     pub(crate) lean_selects: bool,
     pub(crate) lean_tables: bool,
-    pub(crate) hash16: bool,
 }
 
 impl LevelFrame {
@@ -107,7 +106,6 @@ impl LevelFrame {
         counts: &[usize],
         points: &[Vec<FEE>],
         totals: [usize; NUM_CHIPS],
-        hash16: bool,
         b3_lean: bool,
     ) -> Result<Self, Refusal> {
         if counts.len() != tables.len() {
@@ -155,10 +153,9 @@ impl LevelFrame {
             weights,
             by_chip,
             totals,
-            mult_bound: validator::mult_bound_of_rows(&totals, hash16),
+            mult_bound: validator::mult_bound_of_rows(&totals),
             lean_selects: b3_lean && lean_tables,
             lean_tables,
-            hash16,
         })
     }
 
@@ -210,8 +207,6 @@ pub(crate) struct PieceOut {
     pub(crate) keccak_tags: Vec<(u64, u64)>,
     /// The largest arena index each arena's hints name.
     pub(crate) max_hint: HashMap<u32, u32>,
-    pub(crate) has_hash: bool,
-    pub(crate) has_hash16: bool,
     /// Its reads recounted (its own and its outside ones), and the
     /// multiplicities its rows hold.
     pub(crate) reads_total: u64,
@@ -304,7 +299,7 @@ pub(crate) fn consume(
         instr.writes_into(&mut writes);
         let min_write = writes.iter().map(|a| a.0).min();
         reads.clear();
-        instr.schedule_reads_into(&mut reads);
+        instr.reads_into(&mut reads);
         for &Addr(r) in &reads {
             if r >= end {
                 return piece_err(format!(
@@ -389,16 +384,9 @@ pub(crate) fn consume(
         }
     }
     // Check 4: each multiplicity against the recount; check 4b.
-    let mut has_hash = false;
-    let mut has_hash16 = false;
     let mut max_hint: HashMap<u32, u32> = HashMap::new();
     for (idx, instr) in piece.instrs.iter().enumerate() {
-        match instr {
-            Instr::Hash { .. } => has_hash = true,
-            Instr::Hash16(_) => has_hash16 = true,
-            _ => {}
-        }
-        validator::check_instr_multiplicities(idx, instr, frame.hash16, &mut |a, found| {
+        validator::check_instr_multiplicities(idx, instr, &mut |a, found| {
             let expected = recount[(a.0 - first) as usize];
             if expected != found {
                 return Err(LfmViolation::MultMismatch {
@@ -410,17 +398,11 @@ pub(crate) fn consume(
             Ok(())
         })?;
         // Check 7's indices, for the join.
-        let (arena, indices) = match instr {
-            Instr::Hint { arena, index, .. } => (*arena, [Some(*index), None]),
-            Instr::HintOn {
-                arena, index, alt, ..
-            } => (*arena, [Some(*index), Some(*alt)]),
-            _ => continue,
+        let Instr::Hint { arena, index, .. } = instr else {
+            continue;
         };
-        for index in indices.into_iter().flatten() {
-            let m = max_hint.entry(arena).or_insert(index);
-            *m = (*m).max(index);
-        }
+        let m = max_hint.entry(*arena).or_insert(*index);
+        *m = (*m).max(*index);
     }
     drop(recount);
 
@@ -492,7 +474,6 @@ pub(crate) fn consume(
     timing.lap(4);
     validator::check_rows(
         &groups,
-        frame.hash16,
         RowStarts {
             b3l: start.rows[chip::B3L],
             cap_row: start.rows[chip::CAP],
@@ -500,7 +481,7 @@ pub(crate) fn consume(
         },
         frame.lean_tables,
     )?;
-    validator::check_mult_ranges_under(&groups, frame.hash16, frame.mult_bound)?;
+    validator::check_mult_ranges_under(&groups, frame.mult_bound)?;
     validator::check_keccak_tags(&groups.keccak)?;
     let keccak_tags: Vec<(u64, u64)> = (0..groups.keccak.real_rows)
         .map(|row| {
@@ -515,7 +496,7 @@ pub(crate) fn consume(
     timing.lap(5);
     // Every multiplicity the rows hold: the validator's send gates.
     let mut mults_total = 0u64;
-    for (_, group, cols) in validator::mult_columns(&groups, frame.hash16) {
+    for (_, group, cols) in validator::mult_columns(&groups) {
         for row in 0..group.real_rows {
             for &col in &cols {
                 mults_total += GoldilocksField::canonical(group.at(row, col).value());
@@ -556,8 +537,6 @@ pub(crate) fn consume(
         unwritten,
         keccak_tags,
         max_hint,
-        has_hash,
-        has_hash16,
         reads_total,
         mults_total,
     })
@@ -721,8 +700,6 @@ pub(crate) struct Joiner {
     scheduled: HashSet<u64>,
     tags: HashSet<(u64, u64)>,
     max_hint: HashMap<u32, u32>,
-    has_hash: bool,
-    has_hash16: bool,
     reads_total: u64,
     mults_total: u64,
     rows: [usize; NUM_CHIPS],
@@ -737,8 +714,6 @@ impl Joiner {
             scheduled: HashSet::new(),
             tags: HashSet::new(),
             max_hint: HashMap::new(),
-            has_hash: false,
-            has_hash16: false,
             reads_total: 0,
             mults_total: 0,
             rows: [0; NUM_CHIPS],
@@ -760,8 +735,6 @@ impl Joiner {
             unwritten,
             keccak_tags,
             max_hint,
-            has_hash,
-            has_hash16,
             reads_total,
             mults_total,
         } = out;
@@ -790,8 +763,6 @@ impl Joiner {
             let m = self.max_hint.entry(arena).or_insert(index);
             *m = (*m).max(index);
         }
-        self.has_hash |= has_hash;
-        self.has_hash16 |= has_hash16;
         self.reads_total += reads_total;
         self.mults_total += mults_total;
         for (total, n) in self.rows.iter_mut().zip(rows) {
@@ -943,14 +914,6 @@ impl Joiner {
                 return Err(LfmViolation::ArenaOutOfBounds { arena, index }.into());
             }
         }
-        // Recheck uniform hash width at the join. The piece check already compares its rows to the
-        // frame, but retaining the join check keeps the whole-program invariant explicit.
-        if self.has_hash && self.has_hash16 {
-            return Err(LfmViolation::MixedHashWidths { instr: 0 }.into());
-        }
-        if self.has_hash16 != frame.hash16 {
-            return piece_err("the pieces' hash width is not the frame's");
-        }
         // Check 11: cap rows only beside lean compressions.
         if (self.rows[chip::CAP] > 0 || self.rows[chip::CAP_READ] > 0) && self.rows[chip::B3L] == 0
         {
@@ -1000,7 +963,6 @@ pub(crate) struct PartCount {
     pub(crate) cap_tables: u64,
     pub(crate) arena_words: u32,
     pub(crate) outputs: usize,
-    pub(crate) hash16: bool,
     pub(crate) front_reads: Vec<u64>,
     pub(crate) selects: Vec<(u64, u64)>,
 }
@@ -1066,7 +1028,6 @@ impl ChunkCounter {
                     self.selects.push((out_l.0, out_r.0));
                 }
                 Instr::CapTable(_) => self.count.cap_tables += 1,
-                Instr::Hash16(_) => self.count.hash16 = true,
                 _ => {}
             }
         }
@@ -1148,7 +1109,6 @@ pub(crate) struct PiecesPlan {
     pub(crate) rows: Vec<[usize; NUM_CHIPS]>,
     pub(crate) totals: [usize; NUM_CHIPS],
     pub(crate) num_addrs: u64,
-    pub(crate) hash16: bool,
     pub(crate) lean_selects: bool,
 }
 
@@ -1186,7 +1146,6 @@ pub(crate) fn plan_pieces(counts: &ClosedCounts, b3_lean: bool) -> Result<Pieces
         rows: Vec::with_capacity(parts.len()),
         totals: [0; NUM_CHIPS],
         num_addrs: 0,
-        hash16: parts.iter().any(|p| p.hash16),
         lean_selects,
     };
     let mut start = PieceStart::default();

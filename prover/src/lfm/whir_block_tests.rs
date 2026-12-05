@@ -343,9 +343,8 @@ fn the_group_partition_refuses_a_gap_an_overlap_and_an_empty_leaf() {
 
 // ================================ the leaves ==============================
 
-/// ★ Every leaf executes over an honest block proof — on the width-16 socket,
-/// with no twelve-felt hash row — all of them publish the same id, state and
-/// output — the plan's — and their shares cancel: the block's bus, checked
+/// ★ Every leaf executes over an honest block proof, all of them publish the
+/// same id, state and output — the plan's — and their shares cancel: the block's bus, checked
 /// once over every table, closes across the leaves.
 ///
 /// At blowup 4 ([`at_blowup_4`]): the test format's small stack makes a lone
@@ -371,10 +370,6 @@ fn whir_block_leaves_execute_and_close_the_bus() {
             plan.partition().leaves(),
             plan.prepared().len()
         );
-        for k in 0..plan.partition().num_leaves() {
-            let program = plan.leaf_program(k).expect("the leaf emits");
-            assert!(program.hash16(), "leaf {k} proves on the socket");
-        }
         let words = leaves_words(&plan, &proof);
         let id = id_words(plan.id());
         let out: Vec<LfmWord> = out_halves(&proof.public_output)

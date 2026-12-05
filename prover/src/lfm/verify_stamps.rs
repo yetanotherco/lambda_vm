@@ -141,7 +141,6 @@ pub(crate) fn census_program(index: usize, program: &super::compiler::LfmProgram
             Instr::BitDec { bits, .. } => bits.capacity() * size_of::<(super::instr::Addr, u64)>(),
             Instr::KeccakF(k) => size_of_val(&**k),
             Instr::Blake3(k) => size_of_val(&**k),
-            Instr::Hash16(h) => size_of_val(&**h),
             Instr::B3l(k) => size_of_val(&**k),
             Instr::CapTable(c) => {
                 size_of_val(&**c) + c.nodes.capacity() * size_of::<super::instr::Addr>()

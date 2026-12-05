@@ -2554,8 +2554,6 @@ pub(crate) struct ProgramRows {
     pub(crate) width: [usize; super::compiler::NUM_CHIPS],
     pub(crate) hash_chunking: super::chunking::HashChunking,
     pub(crate) greedy_lean_tail: bool,
-    /// Whether the program's `LFM_HASH` rows are width-16 ([`LfmProgram::hash16`]).
-    pub(crate) hash16: bool,
 }
 
 impl ProgramRows {
@@ -2567,18 +2565,13 @@ impl ProgramRows {
             width: groups.map(|g| g.width),
             hash_chunking: program.hash_chunking,
             greedy_lean_tail: program.greedy_lean_tail,
-            hash16: program.hash16(),
         }
     }
 
     /// The `LFM_HASH` permutation the program proves under, as
-    /// [`LfmProgram::hasher`] names it.
+    /// [`LfmProgram::hasher`] names it: `default`.
     pub(crate) fn hasher(&self, default: HasherKind) -> HasherKind {
-        if self.hash16 {
-            HasherKind::Poseidon1W16
-        } else {
-            default
-        }
+        default
     }
 
     /// `LFM_HASH` instances, as [`LfmProgram::hash_chunk_count`] counts them.

@@ -3153,7 +3153,7 @@ pub fn byte_digest_words(node: &Commitment) -> [LfmWord; 2] {
 /// a leaf's is at most its parts' sum.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChipRows {
-    /// The socket (`Hash` or `Hash16`).
+    /// The socket (`Hash`).
     pub hash: usize,
     pub select: usize,
     pub balu: usize,
@@ -3251,7 +3251,7 @@ impl ChipRows {
                 continue;
             }
             let chip = match instr {
-                Instr::Hash { .. } | Instr::Hash16(_) => &mut rows.hash,
+                Instr::Hash { .. } => &mut rows.hash,
                 // A one-output select is a select row of a narrower table.
                 Instr::Select { .. } | Instr::Mux { .. } | Instr::CapRead { .. } => {
                     &mut rows.select
@@ -3260,7 +3260,7 @@ impl ChipRows {
                 Instr::BaseAlu { .. } => &mut rows.balu,
                 Instr::ExtAlu { .. } => &mut rows.xalu,
                 Instr::Pack { .. } | Instr::Unpack { .. } => &mut rows.lanes,
-                Instr::Hint { .. } | Instr::HintOn { .. } => &mut rows.hint,
+                Instr::Hint { .. } => &mut rows.hint,
                 Instr::BitDec { .. } => &mut rows.bitdec,
                 Instr::Const { .. } => &mut rows.consts,
                 Instr::Public { .. } => &mut rows.public,

@@ -157,14 +157,6 @@ pub struct HashRow {
     pub outs: [FE; HASH_STATE_FELTS],
 }
 
-/// One width-16 `LFM_HASH` row (`Instr::Hash16`): the sixteen lanes read and
-/// the sixteen the permutation returns.
-#[derive(Debug, Clone)]
-pub struct Hash16Row {
-    pub ins: [FE; 16],
-    pub outs: [FE; 16],
-}
-
 /// One `LFM_KECCAK` row. The 400 byte columns are derived from these two
 /// states; the tag is the row ordinal (`layout::keccak::tag_for_row`), so it is
 /// not recorded here — it is program data, not witness.
@@ -190,9 +182,6 @@ pub struct LfmRecords {
     pub select: Vec<SelectRow>,
     pub bitdec: Vec<BitDecRow>,
     pub hash: Vec<HashRow>,
-    /// The `LFM_HASH` rows of a width-16 program (`LfmProgram::hash16`); such a
-    /// program's `hash` is empty, and every other program's `hash16` is.
-    pub hash16: Vec<Hash16Row>,
     pub keccak: Vec<KeccakRow>,
     /// One `LFM_BLAKE3` row. Values only, like every other record: the chip's
     /// addresses and multiplicities are preprocessed program data.
@@ -214,20 +203,14 @@ pub struct LfmRecords {
 impl LfmRecords {
     /// Reserve each chip's exact witness length from `ColumnGroup::real_rows`. Each instruction of
     /// that chip contributes one record.
-    fn with_capacity(groups: &LfmColumnGroups, hash16: bool) -> Self {
-        let (narrow, wide) = if hash16 {
-            (0, groups.hash.real_rows)
-        } else {
-            (groups.hash.real_rows, 0)
-        };
+    fn with_capacity(groups: &LfmColumnGroups) -> Self {
         LfmRecords {
             num_consts: 0,
             balu: Vec::with_capacity(groups.balu.real_rows),
             xalu: Vec::with_capacity(groups.xalu.real_rows),
             select: Vec::with_capacity(groups.select.real_rows),
             bitdec: Vec::with_capacity(groups.bitdec.real_rows),
-            hash: Vec::with_capacity(narrow),
-            hash16: Vec::with_capacity(wide),
+            hash: Vec::with_capacity(groups.hash.real_rows),
             keccak: Vec::with_capacity(groups.keccak.real_rows),
             blake3: Vec::with_capacity(groups.blake3.real_rows),
             lanes: Vec::with_capacity(groups.lanes.real_rows),
@@ -263,7 +246,7 @@ impl LfmRecords {
     /// The caller must also call this ONLY on the success path. It is invoked at
     /// exactly one place for that reason: any `?` before it drops zero-length
     /// vectors, which frees the buffer without reading a slot.
-    unsafe fn commit_slots(&mut self, groups: &LfmColumnGroups, hash16: bool) {
+    unsafe fn commit_slots(&mut self, groups: &LfmColumnGroups) {
         // A `set_len` past the capacity would be the one way to turn the
         // reasoning above into unsoundness, so it is checked rather than
         // reasoned about, in every build.
@@ -277,38 +260,18 @@ impl LfmRecords {
             )+};
         }
         commit!(
-            balu, xalu, select, bitdec, keccak, blake3, lanes, hint, public, b3l, mux, cap,
+            balu, xalu, select, bitdec, hash, keccak, blake3, lanes, hint, public, b3l, mux, cap,
             cap_read
         );
-        // `LFM_HASH`'s rows are one vector or the other, by the program's width.
-        let rows = groups.hash.real_rows;
-        if hash16 {
-            assert!(
-                self.hash16.capacity() >= rows,
-                "record slots for hash16 were not reserved"
-            );
-            unsafe { self.hash16.set_len(rows) };
-        } else {
-            assert!(
-                self.hash.capacity() >= rows,
-                "record slots for hash were not reserved"
-            );
-            unsafe { self.hash.set_len(rows) };
-        }
     }
 
     /// Bytes the record vectors hold once filled — what `setup` first-touches.
-    fn bytes(groups: &LfmColumnGroups, hash16: bool) -> usize {
-        let hash_row = if hash16 {
-            size_of::<Hash16Row>()
-        } else {
-            size_of::<HashRow>()
-        };
+    fn bytes(groups: &LfmColumnGroups) -> usize {
         groups.balu.real_rows * size_of::<BaluRow>()
             + groups.xalu.real_rows * size_of::<XaluRow>()
             + groups.select.real_rows * size_of::<SelectRow>()
             + groups.bitdec.real_rows * size_of::<BitDecRow>()
-            + groups.hash.real_rows * hash_row
+            + groups.hash.real_rows * size_of::<HashRow>()
             + groups.keccak.real_rows * size_of::<KeccakRow>()
             + groups.blake3.real_rows * size_of::<Blake3Values>()
             + groups.b3l.real_rows * size_of::<B3lValues>()
@@ -604,28 +567,6 @@ fn hash_apply(
     Ok(())
 }
 
-/// A width-16 row's read-only half: the four input words, permuted.
-fn hash16_compute(
-    memory: &WriteOnceMemory,
-    hasher: &impl LfmHasher,
-    ins: &[Addr; 4],
-) -> Result<Hash16Row, LfmExecError> {
-    hasher
-        .admits_width16()
-        .map_err(LfmExecError::HasherRejected)?;
-    let mut state = [FE::zero(); 16];
-    for (cell, chunk) in ins.iter().zip(state.chunks_exact_mut(4)) {
-        chunk.copy_from_slice(&memory.read(*cell)?);
-    }
-    Ok(Hash16Row {
-        ins: state,
-        outs: crypto::hash::poseidon1_w16::permute(state),
-    })
-}
-
-/// A width-16 row's write half: all four output words. One nobody reads is
-/// written all the same (its multiplicity is zero), as `Instr::writes_into`
-/// lists it.
 /// One lean BLAKE3 compression's read-only half: its chaining value and block
 /// read from memory (every `u32` lane below 2^32: the head recomposes each
 /// from range-checked bytes, so no larger value exists on the AIR side), and
@@ -690,18 +631,6 @@ fn b3l_apply(
         {
             memory.write(*cell, word)?;
         }
-    }
-    Ok(())
-}
-
-fn hash16_apply(
-    memory: &mut WriteOnceMemory,
-    outs: &[Addr; 4],
-    row: &Hash16Row,
-) -> Result<(), LfmExecError> {
-    for (cell, chunk) in outs.iter().zip(row.outs.chunks_exact(4)) {
-        let w: LfmWord = core::array::from_fn(|i| chunk[i]);
-        memory.write(*cell, w)?;
     }
     Ok(())
 }
@@ -970,11 +899,6 @@ fn step(
                 hash_apply(&mut m.memory, *mode, outs, &row)?;
                 sink.put(&mut records.hash, row);
             }
-            Instr::Hash16(h) => {
-                let row = hash16_compute(&m.memory, hasher, &h.ins)?;
-                hash16_apply(&mut m.memory, &h.outs, &row)?;
-                sink.put(&mut records.hash16, row);
-            }
             Instr::KeccakF(op) => {
                 use super::layout::keccak as k;
                 // 13 words × 4 lanes → 50 u32 halves (+ 2 must-be-zero slots).
@@ -1126,25 +1050,7 @@ fn step(
             }
             Instr::Hint {
                 arena, index, out, ..
-            }
-            | Instr::HintOn {
-                arena, index, out, ..
             } => {
-                // A `HintOn` reads `alt` when its bit is 1: the bit was written
-                // before it (a schedule dependency, not a read).
-                let index = match instr {
-                    Instr::HintOn { alt, bit, .. } => {
-                        let v = m.read_base(*bit)?;
-                        if v == FE::one() {
-                            alt
-                        } else if v == FE::zero() {
-                            index
-                        } else {
-                            return Err(LfmExecError::NonBooleanBit(bit.0));
-                        }
-                    }
-                    _ => index,
-                };
                 let w = m.arena_word(*arena, *index)?;
                 m.write(*out, w)?;
                 sink.put(&mut records.hint, w);
@@ -1362,10 +1268,10 @@ fn execute_inner(
         pieces: Vec::new(),
         caps: Vec::new(),
     };
-    let mut records = LfmRecords::with_capacity(&program.groups, program.hash16());
+    let mut records = LfmRecords::with_capacity(&program.groups);
     let mut public_words = Vec::with_capacity(program.groups.public.real_rows);
     split.setup = t.elapsed().as_secs_f64();
-    split.record_bytes = LfmRecords::bytes(&program.groups, program.hash16());
+    split.record_bytes = LfmRecords::bytes(&program.groups);
 
     match &levels {
         None => {
@@ -1406,7 +1312,7 @@ fn execute_inner(
             // after the `?` so a failed walk never reaches it; the public
             // words' capacity covers the rows set (checked above).
             unsafe {
-                records.commit_slots(&program.groups, program.hash16());
+                records.commit_slots(&program.groups);
                 public_words.set_len(program.groups.public.real_rows);
             }
         }
@@ -1420,7 +1326,7 @@ fn execute_inner(
             records.xalu.len(),
             records.select.len(),
             records.bitdec.len(),
-            records.hash.len() + records.hash16.len(),
+            records.hash.len(),
             records.keccak.len(),
             records.blake3.len(),
             records.lanes.len(),
@@ -1682,8 +1588,7 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     /// its roots and answers, then each base group's words — streams this way
     /// as phase B finishes the groups; the program is unchanged.
     ///
-    /// A hint needs the group of the piece that holds its word (a `HintOn`,
-    /// both of its words'); an index in no piece reads as no group, and the
+    /// A hint needs the group of the piece that holds its word; an index in no piece reads as no group, and the
     /// read itself is then refused, as unstreamed.
     pub fn new_pieced(
         program: &'p LfmProgram,
@@ -1868,21 +1773,15 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
     /// a hint adds `hint_group(arena, index)`.
     fn need_of(program: &LfmProgram, hint_group: impl Fn(ArenaId, u32) -> u64) -> Vec<u64> {
         Self::forward(program, |instr| match instr {
-            Instr::Hint { arena, index, .. } | Instr::HintOn { arena, index, .. } => {
-                hint_group(*arena, *index)
-            }
+            Instr::Hint { arena, index, .. } => hint_group(*arena, *index),
             _ => 0,
         })
     }
 
-    /// [`Self::need_of`] for pieces: a `HintOn` needs the pieces of both of
-    /// its words.
+    /// [`Self::need_of`] for pieces.
     fn need_of_pieced(program: &LfmProgram, group_at: impl Fn(ArenaId, u32) -> u64) -> Vec<u64> {
         Self::forward(program, |instr| match instr {
             Instr::Hint { arena, index, .. } => group_at(*arena, *index),
-            Instr::HintOn {
-                arena, index, alt, ..
-            } => group_at(*arena, *index) | group_at(*arena, *alt),
             _ => 0,
         })
     }
@@ -1893,7 +1792,7 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         let mut scratch: Vec<Addr> = Vec::with_capacity(32);
         for (i, instr) in program.instrs.iter().enumerate() {
             scratch.clear();
-            instr.schedule_reads_into(&mut scratch);
+            instr.reads_into(&mut scratch);
             let n = scratch
                 .iter()
                 .map(|r| addr_need.get(r.0 as usize).copied().unwrap_or(0))
@@ -1958,10 +1857,10 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
             pieces: Vec::new(),
             caps: Vec::new(),
         };
-        let records = LfmRecords::with_capacity(&program.groups, program.hash16());
+        let records = LfmRecords::with_capacity(&program.groups);
         let public_words = Vec::with_capacity(program.groups.public.real_rows);
         split.setup = t.elapsed().as_secs_f64();
-        split.record_bytes = LfmRecords::bytes(&program.groups, program.hash16());
+        split.record_bytes = LfmRecords::bytes(&program.groups);
         let mut streamed = Self {
             program,
             hasher,
@@ -2210,7 +2109,7 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
                 let instr = &self.program.instrs[i];
                 let slot = self.levels.record_row(i);
                 match instr {
-                    Instr::Hash { .. } | Instr::Hash16(_) | Instr::B3l(_) => {
+                    Instr::Hash { .. } | Instr::B3l(_) => {
                         let out = hash_one(&self.m.memory, self.hasher, instr)?;
                         apply_hash_out(
                             &mut self.m,
@@ -2316,8 +2215,7 @@ impl<'p, 'a, H: LfmHasher + Sync> StreamedExecution<'p, 'a, H> {
         // written — `LfmRecords::commit_slots`'s condition, as in `execute`;
         // and the public words' capacity covers the rows set (checked above).
         unsafe {
-            self.records
-                .commit_slots(&self.program.groups, self.program.hash16());
+            self.records.commit_slots(&self.program.groups);
             self.public_words
                 .set_len(self.program.groups.public.real_rows);
         }
@@ -2498,10 +2396,6 @@ fn apply_hash_out(
             hash_apply(&mut m.memory, *mode, outs, r)?;
             Sink::Slot(slot).put(&mut records.hash, r.clone());
         }
-        (Instr::Hash16(h), HashOut::Wide(r)) => {
-            hash16_apply(&mut m.memory, &h.outs, r)?;
-            Sink::Slot(slot).put(&mut records.hash16, (**r).clone());
-        }
         (Instr::B3l(op), HashOut::Lean(values, digest)) => {
             b3l_apply(&mut m.memory, op, digest)?;
             if let Some(tap) = lean_tap {
@@ -2518,11 +2412,9 @@ fn apply_hash_out(
     Ok(())
 }
 
-/// A level's computed hash row: a twelve-felt one, or a width-16 one (boxed,
-/// so the twelve-felt level buffer keeps its size).
+/// A level's computed hash row: a twelve-felt one.
 enum HashOut {
     Narrow(HashRow),
-    Wide(Box<Hash16Row>),
     /// A lean BLAKE3 compression's values and digest.
     Lean(B3lValues, [u32; 8]),
 }
@@ -2536,9 +2428,6 @@ fn hash_one(
     match instr {
         Instr::Hash { mode, ins, .. } => {
             hash_compute(memory, hasher, *mode, ins).map(HashOut::Narrow)
-        }
-        Instr::Hash16(h) => {
-            hash16_compute(memory, hasher, &h.ins).map(|r| HashOut::Wide(Box::new(r)))
         }
         Instr::B3l(op) => b3l_compute(memory, op).map(|(v, d)| HashOut::Lean(v, d)),
         _ => Err(LfmExecError::Internal(
@@ -2612,7 +2501,6 @@ pub fn locate_addr(program: &LfmProgram, addr: u64) -> String {
                 .chain(halves.iter().flatten().map(|(a, _)| a.0))
                 .collect(),
             Instr::Hash { outs, .. } => outs.iter().map(|a| a.0).collect(),
-            Instr::Hash16(h) => h.outs.iter().map(|a| a.0).collect(),
             Instr::Unpack { outs, .. } => outs.iter().map(|a| a.0).collect(),
             Instr::Pack { out, .. } => vec![out.0],
             _ => Vec::new(),

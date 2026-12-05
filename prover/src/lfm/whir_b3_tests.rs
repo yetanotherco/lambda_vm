@@ -170,11 +170,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize) {
         .filter(|i| {
             matches!(
                 i,
-                Instr::Hash { .. }
-                    | Instr::Hash16(_)
-                    | Instr::KeccakF(_)
-                    | Instr::Blake3(_)
-                    | Instr::B3l(_)
+                Instr::Hash { .. } | Instr::KeccakF(_) | Instr::Blake3(_) | Instr::B3l(_)
             )
         })
         .count()

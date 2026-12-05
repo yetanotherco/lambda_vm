@@ -373,8 +373,7 @@ pub(super) fn fill_hash_row(
         // `fill_poseidon_witness` follows for its input.
         HasherKind::Blake3 => blake3_socket::fill_socket_witness(out),
         // No twelve-felt row exists under the width-16 socket: the executor's
-        // `admits` refuses one, so its program's `hash` records are empty and
-        // `LFM_HASH` fills from `hash16` instead (`build_traces_walked`).
+        // `admits` refuses one, so its program's `hash` records are empty.
         HasherKind::Poseidon1W16 => {}
     }
 }
@@ -564,33 +563,14 @@ pub(super) fn build_traces_merged(
         let chunk = (hash_count > 1).then(|| program.hash_chunk_group(c));
         let base = program.hash_chunking.chunk_range(g.hash.real_rows, c).start;
         let group = chunk.as_ref().unwrap_or(&g.hash);
-        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
-        let mut trace = chip_trace(walk, group, hash::num_columns(hasher), |row, out| {
-            if program.hash16() {
-                super::p1w16_socket::fill_row(
-                    super::p1w16_socket::SOCKET_FORM,
-                    records.hash16[base + row].ins,
-                    out,
-                );
-            } else {
-                fill_hash_row(
-                    hasher,
-                    &records.hash[base + row],
-                    hash_modes[base + row],
-                    out,
-                )
-            }
-        });
-        // The socket's witness is a function of each row's inputs: the card
-        // rebuilds it from the prefix and the inputs instead of receiving it.
-        #[cfg(feature = "cuda")]
-        if program.hash16() && super::p1w16_socket::lean_upload_enabled() {
-            trace.set_main_dev_producer(super::p1w16_socket::lean_upload_producer(
-                super::p1w16_socket::SOCKET_FORM,
-                group.real_rows,
-            ));
-        }
-        trace
+        chip_trace(walk, group, hash::num_columns(hasher), |row, out| {
+            fill_hash_row(
+                hasher,
+                &records.hash[base + row],
+                hash_modes[base + row],
+                out,
+            )
+        })
     };
 
     // The four chips a merge may take, as fillers both walks can run: a chip's

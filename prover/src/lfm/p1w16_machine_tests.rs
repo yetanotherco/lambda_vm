@@ -1,55 +1,16 @@
-//! The width-16 socket wired into the machine: `Instr::Hash16` from the
-//! builder through compilation, admission, both execution schedules and the
-//! `LFM_HASH` trace, under `HasherKind::Poseidon1W16`.
+//! The width-16 socket wired into the machine under
+//! `HasherKind::Poseidon1W16`: no twelve-felt row reaches it, through the
+//! executor's schedules or the trace filler, and the AIR set carries it.
 
 use crate::tables::types::FE;
-use crypto::hash::poseidon1_w16 as p1;
 
 use super::builder::{Cell, LfmBuilder};
 use super::compiler::{LfmProgram, compile};
 use super::executor::{LfmExecError, execute_serial, execute_with_merged_levels};
 use super::hash::HasherKind;
-use super::validator::{LfmViolation, validate};
 
 fn word(seed: u64) -> [FE; 4] {
     core::array::from_fn(|i| FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i as u64))
-}
-
-/// Two chained width-16 permutations over constant cells, the first's cell 0
-/// read twice and every output cell of the second published, so the
-/// multiplicities are 2, 0, 0, 0 and then 1, 1, 1, 1. Returns the program and
-/// the host's expected outputs of both rows.
-fn chained_program() -> (LfmProgram, [FE; 16], [FE; 16]) {
-    let mut b = LfmBuilder::new();
-    let ins: [Cell; 4] = core::array::from_fn(|k| b.digest_const(word(k as u64 + 1)).as_cell());
-    let first = b.hash16(ins);
-    let zero = b.digest_const([FE::zero(); 4]).as_cell();
-    let second = b.hash16([first[0], zero, first[0], ins[3]]);
-    for c in second {
-        b.public(c);
-    }
-    let program = compile(b.finish());
-
-    let mut s0 = [FE::zero(); 16];
-    for k in 0..4 {
-        s0[4 * k..4 * k + 4].copy_from_slice(&word(k as u64 + 1));
-    }
-    let o0 = p1::permute(s0);
-    let mut s1 = [FE::zero(); 16];
-    s1[0..4].copy_from_slice(&o0[0..4]);
-    s1[8..12].copy_from_slice(&o0[0..4]);
-    s1[12..16].copy_from_slice(&word(4));
-    (program, o0, p1::permute(s1))
-}
-
-#[test]
-fn a_width16_row_under_a_twelve_felt_hasher_is_refused() {
-    let (program, _, _) = chained_program();
-    let err = execute_serial(&program, &[], &HasherKind::Test).map(|_| ());
-    assert!(
-        matches!(err, Err(LfmExecError::HasherRejected(_))),
-        "{err:?}"
-    );
 }
 
 #[test]
@@ -60,7 +21,6 @@ fn a_twelve_felt_row_under_the_socket_is_refused() {
     let d = b.compress(a, c);
     b.public(d.as_cell());
     let program = compile(b.finish());
-    assert!(!program.hash16());
     let err = execute_serial(&program, &[], &HasherKind::Poseidon1W16).map(|_| ());
     assert!(
         matches!(err, Err(LfmExecError::HasherRejected(_))),
@@ -157,7 +117,6 @@ fn no_production_entry_point_reaches_the_twelve_felt_hash_under_the_socket() {
     ];
     let socket = HasherKind::Poseidon1W16;
     for (mode, program) in &programs {
-        assert!(!program.hash16(), "{mode}: a twelve-felt program");
         type Entry = fn(&LfmProgram, HasherKind) -> Result<(), LfmExecError>;
         let entries: [(&str, Entry); 3] = [
             ("execute (the default schedule)", |p, h| {
@@ -189,20 +148,6 @@ fn no_production_entry_point_reaches_the_twelve_felt_hash_under_the_socket() {
             "the trace filler hashed a {mode} row under the socket"
         );
     }
-}
-
-#[test]
-fn a_program_mixing_the_two_widths_is_not_admitted() {
-    let mut b = LfmBuilder::new();
-    let ins: [Cell; 4] = core::array::from_fn(|k| b.digest_const(word(k as u64)).as_cell());
-    let out = b.hash16(ins);
-    let d = b.compress(out[0].as_digest(), out[1].as_digest());
-    b.public(d.as_cell());
-    let program = compile(b.finish());
-    assert!(matches!(
-        validate(&program),
-        Err(LfmViolation::MixedHashWidths { .. })
-    ));
 }
 
 /// The AIR set under the socket: `LFM_HASH` is the socket's AIR, with its

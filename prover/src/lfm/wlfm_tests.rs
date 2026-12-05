@@ -2,7 +2,7 @@
 //! rate, and one named refusal per way a W-LFM proof can fail to bind its
 //! program or its words.
 //!
-//! ⚠ The fixture is a small `Hash16` program and a FORGED twin of it: the same
+//! ⚠ The fixture is a small program and a FORGED twin of it: the same
 //! program with one constant changed, so every table keeps its height and the
 //! execution completes. The twin's proof is a valid proof of a DIFFERENT
 //! program — exactly what the preprocessed columns must refuse, and nothing else
@@ -42,8 +42,8 @@ pub(super) fn arenas() -> Vec<Vec<LfmWord>> {
 }
 
 /// A program touching every WHIR recursion chip: the base ALU, the extension
-/// ALU, a bit decomposition driving two selects, two chained `Hash16` rows
-/// over hinted words, and four published words. `y` is the constant the
+/// ALU, a bit decomposition driving two selects over hinted words, and four
+/// published words. `y` is the constant the
 /// forged twin changes (`q = (x + y)·x / (x + y) = x` for any `y`).
 fn program(y: u64) -> LfmProgram {
     let mut b = LfmBuilder::new();
@@ -63,10 +63,8 @@ fn program(y: u64) -> LfmProgram {
     let bits = b.bit_dec(m, 8);
     let (l, _) = b.select(bits[4], h[0], h[1]);
     let (l2, _) = b.select(bits[0], l, h[2]);
-    let first = b.hash16([h[0], l2, h[2], h[3]]);
-    let second = b.hash16([first[0], h[1], first[1], h[3]]);
-    b.public(second[0]);
-    b.public(second[3]);
+    b.public(l2);
+    b.public(h[3]);
     b.public(pb.as_cell());
     b.public(m.as_cell());
     compile(b.finish())
@@ -123,7 +121,7 @@ fn forge(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
 #[test]
 fn the_fixture_round_trips_at_the_production_config() {
     let program = honest();
-    assert_eq!(program.hasher(HasherKind::Test), HASHER, "a Hash16 program");
+    assert_eq!(program.hasher(HASHER), HASHER, "the levels' socket");
     let build = build(&program, WlfmRate::Two);
     let a = &build.artifacts;
     assert_eq!(

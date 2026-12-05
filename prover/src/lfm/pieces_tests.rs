@@ -226,7 +226,6 @@ impl Fixture {
             &self.counts,
             points,
             self.rows.real,
-            self.program.hash16(),
             self.parts.b3_lean,
         )
         .expect("the frame")
@@ -343,9 +342,7 @@ fn kind_of_violation(v: &LfmViolation) -> Kind {
         V::ReadOfUnwritten { .. } | V::AddressOutOfRange { .. } | V::CyclicRead { .. } => {
             Kind::Read
         }
-        V::MultMismatch { .. }
-        | V::CompressSlotNotPlaceholder { .. }
-        | V::MixedHashWidths { .. } => Kind::Count,
+        V::MultMismatch { .. } | V::CompressSlotNotPlaceholder { .. } => Kind::Count,
         V::NonOneHotSelector { .. }
         | V::DirtyPadding { .. }
         | V::GroupShapeMismatch { .. }
@@ -944,7 +941,6 @@ fn the_count_pass_is_the_same_on_any_number_of_threads() {
     assert_eq!(predicted.starts, f.starts, "each part's start");
     let firsts: Vec<u64> = f.pieces.iter().map(|p| p.first_addr).collect();
     assert_eq!(predicted.first_addrs, firsts, "each part's first address");
-    assert_eq!(predicted.hash16, f.program.hash16());
 }
 
 /// ★ Tests 4 and 5 through the default verifier's public entry, with no
@@ -1152,7 +1148,7 @@ fn no_emitter_reads_the_instructions_it_emitted() {
             "whir_block.rs",
             "count_closed_block_parts_chunked",
             ".instrs()",
-            8,
+            7,
         ),
         (
             "whir_block.rs",
@@ -1302,7 +1298,6 @@ impl Hand {
             }
         }
         let whole_row = row.map(|(p, c, r, col, v)| (c, starts[p].rows[c] + r, col, v));
-        let hash16 = source.instrs.iter().any(|i| matches!(i, Instr::Hash16(_)));
         let whole = whole_verdict(source, whole_row);
         let rows = ProgramRows {
             greedy_lean_tail: false,
@@ -1311,7 +1306,6 @@ impl Hand {
                 .into_array()
                 .map(|b| b.width),
             hash_chunking: super::chunking::HashChunking::for_process(totals[chip::HASH]),
-            hash16,
         };
         let (mut tables, _, _) = table_rows(&rows, wlfm_chunk_log());
         // A level's tables hold no keccak rows (its chip set is refused
@@ -1334,8 +1328,8 @@ impl Hand {
             .map(|t| t.padded.trailing_zeros() as u8)
             .collect();
         let points = points_for(&num_vars, &counts, 9);
-        let frame = LevelFrame::new(tables, &counts, &points, totals, hash16, self.b3_lean)
-            .expect("the frame");
+        let frame =
+            LevelFrame::new(tables, &counts, &points, totals, self.b3_lean).expect("the frame");
         let run = || -> Result<(), Refusal> {
             let mut join = Joiner::new();
             for k in 1..pieces.len() {
@@ -1379,13 +1373,9 @@ fn one_compression(b: &mut super::builder::LfmBuilder) {
 }
 
 /// ★ The written set is taken after the one-output select pass, as the
-/// whole validator takes it: a select's dropped output is unwritten. Each
-/// case refused by both, as a read of an unwritten cell:
-/// - a conditional hint whose bit is a dropped output (the bit is a
-///   scheduled read, not a counted one), in the select's piece and in a
-///   later piece;
-/// - a counted read of a dropped output (its count zeroed while a row of
-///   its piece still reads it).
+/// whole validator takes it: a select's dropped output is unwritten. A
+/// counted read of a dropped output (its count zeroed while a row of its
+/// piece still reads it) is refused by both, as a read of an unwritten cell.
 ///
 /// Honest, both admit. Across pieces, a counted read whose count the later
 /// piece's builder lost is refused by both too (the pieces by the builder's
@@ -1393,58 +1383,6 @@ fn one_compression(b: &mut super::builder::LfmBuilder) {
 /// which is the net behind them).
 #[test]
 fn a_dropped_select_output_is_unwritten_in_pieces_as_in_the_whole_program() {
-    use super::builder::Bit;
-    let mut b = lean_builder();
-    let arena = b.declare_arena(4);
-    let mut hand = Hand::new(&b);
-    let l = b.hint_word(arena, 0);
-    let r = b.hint_word(arena, 1);
-    let bit = b.bit_const(true);
-    let (out_l, out_r) = b.select(bit, l, r);
-    b.public(out_l);
-    one_compression(&mut b);
-    // The bit of a conditional hint: out_r, which nothing counts.
-    let _ = b.hint_word_on(arena, 2, Bit(out_r.addr()), 3);
-    hand.cut(&mut b, &[]);
-    let read = b.hint_word(arena, 2);
-    b.public(read);
-    hand.cut(&mut b, &[]);
-    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
-    println!("HAND conditional hint on a dropped output: whole {whole:?} · pieces {pieces:?}");
-    assert_eq!(
-        whole,
-        Some(Kind::Read),
-        "the validator refuses the hint's bit"
-    );
-    assert!(
-        matches!(pieces, Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { addr })) if addr == out_r.addr().0),
-        "{pieces:?}"
-    );
-
-    // The same hint in a later piece.
-    let mut b = lean_builder();
-    let arena = b.declare_arena(4);
-    let mut hand = Hand::new(&b);
-    let l = b.hint_word(arena, 0);
-    let r = b.hint_word(arena, 1);
-    let bit = b.bit_const(true);
-    let (out_l, out_r) = b.select(bit, l, r);
-    b.public(out_l);
-    one_compression(&mut b);
-    hand.cut(&mut b, &[]);
-    let _ = b.hint_word_on(arena, 2, Bit(out_r.addr()), 3);
-    hand.cut(&mut b, &[]);
-    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
-    println!("HAND the hint in a later piece: whole {whole:?} · pieces {pieces:?}");
-    assert_eq!(whole, Some(Kind::Read));
-    assert!(
-        matches!(
-            pieces,
-            Err(Refusal::Admission(LfmViolation::ReadOfUnwritten { .. }))
-        ),
-        "{pieces:?}"
-    );
-
     // A counted read of a dropped output (its count zeroed while a row of
     // its piece still reads it), and honest.
     let mut b = lean_builder();
@@ -1689,27 +1627,7 @@ fn the_checks_no_fixture_carries_refuse_in_pieces_as_whole() {
         "{pieces:?}"
     );
 
-    // Both hash widths, one a piece; then a compress row's spare slot.
-    let mut b = super::builder::LfmBuilder::new();
-    let arena = b.declare_arena(8);
-    let mut hand = Hand::new(&b);
-    let d0 = b.hint_word(arena, 0).as_digest();
-    let d1 = b.hint_word(arena, 1).as_digest();
-    let c = b.compress(d0, d1);
-    b.public(c.as_cell());
-    hand.cut(&mut b, &[]);
-    let ins: [super::builder::Cell; 4] = core::array::from_fn(|i| b.hint_word(arena, 2 + i as u32));
-    let outs = b.hash16(ins);
-    b.public(outs[0]);
-    hand.cut(&mut b, &[]);
-    let (whole, pieces) = hand.verdicts(|_, _| {}, None);
-    println!("HAND both hash widths: whole {whole:?} · pieces {pieces:?}");
-    assert_eq!(whole, Some(Kind::Count));
-    assert_eq!(
-        pieces.as_ref().err().map(kind_of),
-        Some(Kind::Count),
-        "{pieces:?}"
-    );
+    // A compress row's spare slot.
     let mut b = super::builder::LfmBuilder::new();
     let arena = b.declare_arena(2);
     let mut hand = Hand::new(&b);
@@ -2149,8 +2067,8 @@ fn hand_front(
 
 /// The hand-built part: the front's constant reused and a constant of its
 /// own used twice; selects with no output read, one read at once, one read
-/// chunks later, both read later; two cap tables and their reads; a
-/// width-16 hash; reads of the front's cells throughout.
+/// chunks later, both read later; two cap tables and their reads; reads of
+/// the front's cells throughout.
 fn hand_part(
     b: &mut super::builder::LfmBuilder,
     (f, w, bit): (
@@ -2175,19 +2093,18 @@ fn hand_part(
     }
     let cap = b.cap_table(&[w[0], w[1]]);
     let cap_later = b.cap_table(&[w[2], w[3], both_later.0, both_later.1]);
-    let hashed = b.hash16([w[0], w[1], one_later.1, w[3]]);
     let r1 = b.cap_read_at(cap, f[2]);
     let r2 = b.cap_read_at(cap_later, f[3]);
     b.public(r1);
     b.public(r2);
-    b.public(hashed[0]);
+    b.public(one_later.1);
     b.public(v.as_cell());
     let both_now = b.select(bit, r1, r2);
     b.public(both_now.0);
     b.public(both_now.1);
 }
 
-/// ★ A hand-built part (cap tables and a width-16 hash, constants reused
+/// ★ A hand-built part (cap tables, constants reused
 /// across the front and within the part, selects with no, one and both
 /// outputs read, at once or chunks later, reads of the front) counted a
 /// chunk at a time is its count held whole, at every chunk size from one
@@ -2203,7 +2120,6 @@ fn a_hand_built_part_counted_a_chunk_at_a_time_is_its_held_count() {
     let held = super::whir_block::held_part_count(&b, from, from_addr, &before, 3, 2);
     let len = b.instrs().len() - from;
     assert_eq!(held.cap_tables, 2);
-    assert!(held.hash16);
     assert_eq!(held.consts.len(), 1, "seven, once");
     assert_eq!(held.one_output_selects, 2);
     assert!(held.front_reads.iter().any(|&n| n > 0));

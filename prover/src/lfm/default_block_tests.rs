@@ -3283,7 +3283,6 @@ fn pieces_costs(
             hash_chunking: super::chunking::HashChunking::for_process(
                 pieces.totals[super::compiler::chip::HASH],
             ),
-            hash16: pieces.hash16,
         };
         let (tables, _, _) = super::wlfm::table_rows(&rows, super::wlfm::wlfm_chunk_log());
         let counts_of: Vec<usize> = {
@@ -3297,15 +3296,9 @@ fn pieces_costs(
             .expect("the shape");
             build.artifacts.counts.clone()
         };
-        let frame = super::pieces::LevelFrame::new(
-            tables,
-            &counts_of,
-            points,
-            pieces.totals,
-            pieces.hash16,
-            b3_lean,
-        )
-        .expect("the frame");
+        let frame =
+            super::pieces::LevelFrame::new(tables, &counts_of, points, pieces.totals, b3_lean)
+                .expect("the frame");
         let _ = consume_timing::take();
         let mut b = plan.closed_block_builder();
         let (mut k, mut instrs) = (0usize, 0usize);

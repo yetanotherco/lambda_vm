@@ -62,12 +62,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize) {
     let other = program
         .instrs
         .iter()
-        .filter(|i| {
-            matches!(
-                i,
-                Instr::Hash { .. } | Instr::Hash16(_) | Instr::Blake3(_) | Instr::KeccakF(_)
-            )
-        })
+        .filter(|i| matches!(i, Instr::Hash { .. } | Instr::Blake3(_) | Instr::KeccakF(_)))
         .count();
     (lean, other)
 }

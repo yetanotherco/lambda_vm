@@ -243,11 +243,11 @@ pub(crate) fn chip_rows_of(instr: &Instr) -> (usize, usize) {
         Instr::ExtAlu { .. } => (chip::XALU, 1),
         Instr::Select { .. } => (chip::SELECT, 1),
         Instr::BitDec { .. } => (chip::BITDEC, 1),
-        Instr::Hash { .. } | Instr::Hash16(_) => (chip::HASH, 1),
+        Instr::Hash { .. } => (chip::HASH, 1),
         Instr::KeccakF(_) => (chip::KECCAK, 1),
         Instr::Blake3(_) => (chip::BLAKE3, 1),
         Instr::Pack { .. } | Instr::Unpack { .. } => (chip::LANES, 1),
-        Instr::Hint { .. } | Instr::HintOn { .. } => (chip::HINT, 1),
+        Instr::Hint { .. } => (chip::HINT, 1),
         Instr::Public { .. } => (chip::PUBLIC, 1),
         Instr::B3l(_) => (chip::B3L, 1),
         Instr::Mux { .. } => (chip::MUX, 1),
@@ -276,9 +276,6 @@ pub struct LfmProgram {
     /// [`Self::blake3_chunking`]'s terms: each chunk commits its own
     /// instruction group, and the split is bound into `program_id`.
     pub hash_chunking: HashChunking,
-    /// Derive width-16 hash use from `Instr::Hash16`. The admission validator refuses a program
-    /// mixing widths.
-    hash16: bool,
     /// The cluster's version 2 and mapless range reference use the original
     /// greedy cuts for lean tables. The entry point fixes this policy.
     pub(crate) greedy_lean_tail: bool,
@@ -291,20 +288,10 @@ impl LfmProgram {
         self
     }
 
-    /// Whether this program's `LFM_HASH` rows are width-16 (`Instr::Hash16`).
-    pub fn hash16(&self) -> bool {
-        self.hash16
-    }
-
-    /// The `LFM_HASH` permutation this program proves under: the width-16
-    /// socket's for a program with `Hash16` rows, else `default` (the block
-    /// hasher every other program uses).
+    /// The `LFM_HASH` permutation this program proves under: `default`, the
+    /// hasher its caller names (the levels' socket for a W-LFM level).
     pub fn hasher(&self, default: super::hash::HasherKind) -> super::hash::HasherKind {
-        if self.hash16 {
-            super::hash::HasherKind::Poseidon1W16
-        } else {
-            default
-        }
+        default
     }
 
     /// Change how the Keccak round rows are distributed across AIR instances. The compiled rows
@@ -445,7 +432,6 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
         | Instr::BaseAlu { out, mult, .. }
         | Instr::ExtAlu { out, mult, .. }
         | Instr::Hint { out, mult, .. }
-        | Instr::HintOn { out, mult, .. }
         | Instr::Pack { out, mult, .. } => {
             *mult = take_mult(*out);
         }
@@ -506,11 +492,6 @@ pub(crate) fn backfill(instr: &mut Instr, take_mult: &mut impl FnMut(Addr) -> u6
             let num_outs = mode.num_output_cells();
             for i in 0..num_outs {
                 mults[i] = take_mult(outs[i]);
-            }
-        }
-        Instr::Hash16(h) => {
-            for i in 0..4 {
-                h.mults[i] = take_mult(h.outs[i]);
             }
         }
         Instr::B3l(k) => {
@@ -574,10 +555,8 @@ pub fn compile(source: LfmProgramSource) -> LfmProgram {
     drop(written);
 
     let groups = emit_column_groups(&instrs, public_len);
-    let hash16 = instrs.iter().any(|i| matches!(i, Instr::Hash16(_)));
 
     LfmProgram {
-        hash16,
         greedy_lean_tail: false,
         instrs,
         num_addrs,
@@ -709,10 +688,8 @@ pub(crate) fn compile_parallel_sliced(source: LfmProgramSource, slice: usize) ->
     }
     let joined: Vec<ColumnGroup> = by_chip.into_iter().map(join_slices).collect();
     let groups = GroupBuilders::groups_from(joined);
-    let hash16 = instrs.par_iter().any(|i| matches!(i, Instr::Hash16(_)));
     LAST_COMPILE_SPLIT.with(|c| c.set(Some([multiplicities, rows, t.elapsed().as_secs_f64()])));
     LfmProgram {
-        hash16,
         greedy_lean_tail: false,
         instrs,
         num_addrs,
@@ -970,20 +947,6 @@ pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize)
                 hash.set(r, l::MULT1, fe(mults[1]));
                 hash.set(r, l::MULT2, fe(mults[2]));
             }
-            Instr::Hash16(h) => {
-                // The width-16 socket's instruction group: the same 13 columns
-                // as the twelve-felt socket's, in its own order
-                // (`p1w16_socket::cols`). A program carries one or the other,
-                // so the group is never mixed (the admission validator).
-                use super::p1w16_socket::cols as l;
-                let r = hash.open_row();
-                for k in 0..4 {
-                    hash.set(r, l::IN_ADDR0 + k, fe(h.ins[k].0));
-                    hash.set(r, l::OUT_ADDR0 + k, fe(h.outs[k].0));
-                    hash.set(r, l::MULT0 + k, fe(h.mults[k]));
-                }
-                hash.set(r, l::IS_REAL, FE::one());
-            }
             Instr::KeccakF(op) => {
                 use layout::keccak as k;
                 // The tag is the row ordinal, so uniqueness is structural and
@@ -1120,9 +1083,7 @@ pub(crate) fn emit_rows(instrs: &[Instr], keccak_first: usize, b3l_first: usize)
                     }
                 }
             }
-            // A `HintOn` is a hint row: which arena word it read is the
-            // executor's, not the row's.
-            Instr::Hint { out, mult, .. } | Instr::HintOn { out, mult, .. } => {
+            Instr::Hint { out, mult, .. } => {
                 use layout::hint as l;
                 let r = hint.open_row();
                 hint.set(r, l::OUT_ADDR, fe(out.0));

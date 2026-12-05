@@ -24,11 +24,11 @@ use super::wlfm_tests::{HASHER, arenas};
 
 const P_MINUS_ONE: u64 = 0xFFFF_FFFF_0000_0000;
 
-/// A program touching every chip the records hold, and `LFM_HASH`: `n`
+/// A program touching every chip the records hold (`LFM_HASH` at its padding): `n`
 /// constants summed (`last` the last, which a forged twin changes), bit
 /// decompositions of `p − 1` (top 32 bits all ones: `Z = 1`), of zero and of
 /// the sum, the extension ALU, two selects over hinted words, an unpack and a
-/// pack, a width-16 hash, and four published words.
+/// pack, and four published words.
 pub(super) fn every_chip(n: u64, last: u64) -> LfmProgram {
     let mut b = LfmBuilder::new();
     let arena = b.declare_arena(4);
@@ -53,8 +53,7 @@ pub(super) fn every_chip(n: u64, last: u64) -> LfmProgram {
     let (l2, _) = b.select(top[63], l, h[2]);
     let lanes = b.unpack(l2);
     let w = b.pack_word([lanes[1], lanes[0], hi, lo]);
-    let hashed = b.hash16([w, r, h[2], h[3]]);
-    b.public(hashed[0]);
+    b.public(r);
     b.public(pb.as_cell());
     b.public(acc.as_cell());
     b.public(w);

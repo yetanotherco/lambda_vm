@@ -112,7 +112,7 @@ fn hash_rows(program: &LfmProgram) -> (usize, usize, usize) {
         match instr {
             Instr::B3l(_) => out.0 += 1,
             Instr::Blake3(_) => out.1 += 1,
-            Instr::Hash { .. } | Instr::Hash16(_) | Instr::KeccakF(_) => out.2 += 1,
+            Instr::Hash { .. } | Instr::KeccakF(_) => out.2 += 1,
             _ => {}
         }
     }

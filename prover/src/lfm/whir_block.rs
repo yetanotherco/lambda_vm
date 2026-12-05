@@ -1262,10 +1262,6 @@ impl WhirBlockPlan {
                 rows
             },
             arena_words: front_at,
-            hash16: b
-                .instrs()
-                .iter()
-                .any(|i| matches!(i, super::instr::Instr::Hash16(_))),
             cap_tables: b
                 .instrs()
                 .iter()
@@ -3099,7 +3095,6 @@ pub(crate) fn held_part_count(
                 count.one_output_selects += 1;
             }
             super::instr::Instr::CapTable(_) => count.cap_tables += 1,
-            super::instr::Instr::Hash16(_) => count.hash16 = true,
             _ => {}
         }
     }

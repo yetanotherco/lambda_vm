@@ -128,7 +128,6 @@ pub(super) fn assert_executions_identical(
     assert_rows_identical(case, "LFM_LANES", &ra.lanes, &rb.lanes);
     assert_rows_identical(case, "LFM_HINT", &ra.hint, &rb.hint);
     assert_rows_identical(case, "LFM_PUBLIC", &ra.public, &rb.public);
-    assert_rows_identical(case, "LFM_HASH16", &ra.hash16, &rb.hash16);
     assert_rows_identical(case, "B3L_HEAD", &ra.b3l, &rb.b3l);
     assert_rows_identical(case, "LEAN_MUX", &ra.mux, &rb.mux);
     assert_rows_identical(case, "LEAN_CAP", &ra.cap, &rb.cap);
@@ -136,14 +135,12 @@ pub(super) fn assert_executions_identical(
     assert_rows_identical(case, "public_words", &a.public_words, &b.public_words);
 }
 
-/// ★ Lean BLAKE3 compressions run in the levels as hashes do, beside width-16
-/// hash rows: a program that interleaves the two in independent chains is
-/// byte-identical under the level schedule (forking at every level of width 2
-/// or more) and the serial reference — memory, every record vector, and each
-/// chip's rows in program order, though a level holds the two chips' rows
-/// together.
+/// ★ Lean BLAKE3 compressions run in the levels as hashes do: a program of
+/// independent chains of them is byte-identical under the level schedule
+/// (forking at every level of width 2 or more) and the serial reference —
+/// memory, every record vector, and each chip's rows in program order.
 #[test]
-fn lean_compressions_and_width_16_hashes_run_in_levels_identically() {
+fn lean_compressions_run_in_levels_identically() {
     use super::builder::{B3Block, B3Cv, Cell, LfmBuilder};
     use crate::tables::types::FE;
     let mut b = LfmBuilder::new();
@@ -153,7 +150,6 @@ fn lean_compressions_and_width_16_hashes_run_in_levels_identically() {
             .map(|k| b.digest_const([FE::from(chain * 100 + k); 4]).as_cell())
             .collect();
         let mut cv = B3Cv::Iv;
-        let mut h16 = [w[0], w[1], w[2], w[3]];
         for step in 0..5u64 {
             let d = b.b3_compress(
                 cv,
@@ -162,17 +158,14 @@ fn lean_compressions_and_width_16_hashes_run_in_levels_identically() {
                 (step % 16) as u8,
             );
             cv = B3Cv::Words(d);
-            h16 = b.hash16(h16);
             if step % 2 == 1 {
-                let (_, rev) =
-                    b.b3_compress_rev(B3Cv::Iv, B3Block::Felts([h16[0], h16[1]]), 64, 11);
+                let (_, rev) = b.b3_compress_rev(B3Cv::Iv, B3Block::Felts([w[0], w[1]]), 64, 11);
                 publics.push(rev[0]);
             }
         }
         if let B3Cv::Words(d) = cv {
             publics.push(d[1]);
         }
-        publics.push(h16[2]);
     }
     for c in &publics {
         b.public(*c);
@@ -190,10 +183,9 @@ fn lean_compressions_and_width_16_hashes_run_in_levels_identically() {
         },
     )
     .expect("levels");
-    assert_executions_identical("lean+hash16", program.num_addrs, &a, &c);
+    assert_executions_identical("lean", program.num_addrs, &a, &c);
     assert!(c.split.parallel_levels > 0, "the candidate forked");
     assert_eq!(a.records.b3l.len(), 6 * 7);
-    assert_eq!(a.records.hash16.len(), 6 * 5);
 }
 
 /// ★ The gate. Both schedules, every case, word for word.
@@ -640,8 +632,8 @@ fn a_streamed_execution_refuses_an_incomplete_or_malformed_landing() {
 
 /// A leaf-shaped program: ONE arena of three runs, each a BLAKE3 sponge over
 /// its own run (as a leaf verifies each base group from its run of the arena),
-/// then a little work over all three, and a `HintOn` whose two words sit in
-/// the first and the last run (so it needs both pieces).
+/// then a little work over all three, and two hints, one in the first and one
+/// in the last run.
 fn one_arena_case() -> (Case, u32) {
     use super::builder::LfmBuilder;
     use super::edsl::{ByteWrapHash, WrapHash, wrap_hash_bytes};
@@ -663,9 +655,10 @@ fn one_arena_case() -> (Case, u32) {
     let y = b.mul(x, firsts[1]);
     let joined = b.pack_word([x, y, x, y]);
     b.public(joined);
-    let one = b.bit_const(true);
-    let either = b.hint_word_on(arena, 1, one, 2 * halves + 1);
-    b.public(either);
+    let early = b.hint_word(arena, 1);
+    let late = b.hint_word(arena, 2 * halves + 1);
+    b.public(early);
+    b.public(late);
     let words: Vec<super::word::LfmWord> = (0..3u32)
         .flat_map(|seed| {
             let msg: Vec<u8> = (0..len)
@@ -1140,8 +1133,7 @@ fn an_in_order_execution_refuses_what_the_pieced_one_refuses() {
 
 /// ★ The pieced execution's gate: one arena landing in pieces, in any order,
 /// gives the serial reference's witness word for word — on the leaf-shaped
-/// case in all six orders (its `HintOn` reads the first and the last piece)
-/// and on every identity case cut in three pieces an arena, forwards and
+/// case in all six orders and on every identity case cut in three pieces an arena, forwards and
 /// backwards — and most of the leaf-shaped program runs before its last piece.
 #[test]
 fn a_pieced_execution_is_byte_identical_in_any_landing_order() {

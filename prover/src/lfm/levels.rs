@@ -3974,7 +3974,6 @@ fn level1_with_points<'a>(
         hash_chunking: super::chunking::HashChunking::for_process(
             pieces.totals[super::compiler::chip::HASH],
         ),
-        hash16: pieces.hash16,
     };
     let build = build_level_shape(
         &rows,
@@ -3990,7 +3989,6 @@ fn level1_with_points<'a>(
         &build.artifacts.counts,
         &points,
         pieces.totals,
-        pieces.hash16,
         b3_lean,
     )
     .map_err(|r| r.text())?;

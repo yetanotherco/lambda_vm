@@ -179,16 +179,6 @@ pub struct Blake3Operands {
     pub rev: Option<Blake3ReversedDigest>,
 }
 
-/// One width-16 Poseidon1 permutation (`super::p1w16_socket`): four input
-/// words read, all sixteen lanes permuted, four output words written. Every
-/// output is allocated; one nobody reads takes multiplicity zero.
-#[derive(Debug, Clone)]
-pub struct Hash16Operands {
-    pub ins: [Addr; 4],
-    pub outs: [Addr; 4],
-    pub mults: [u64; 4],
-}
-
 /// The reversed-digest outputs of a BLAKE3 row (see `layout::blake3::REV_ADDR0`).
 #[derive(Debug, Clone)]
 pub struct Blake3ReversedDigest {
@@ -367,23 +357,6 @@ pub enum Instr {
         out: Addr,
         mult: u64,
     },
-    /// A `Hint` whose arena word is `index` when the cell at `bit` holds 0
-    /// and `alt` when it holds 1: the same `LFM_HINT` row.
-    ///
-    /// Which word is executor-only, like a hint's index: the row carries the
-    /// output address and multiplicity and nothing else, and a hinted value is
-    /// free witness, so the choice changes no constraint. The bit is therefore
-    /// a SCHEDULE dependency ([`Instr::schedule_reads_into`]) and never a read
-    /// ([`Instr::reads_into`], whose recount sets the bit's multiplicity): a
-    /// bus read the chip does not make would unbalance it.
-    HintOn {
-        arena: ArenaId,
-        index: u32,
-        alt: u32,
-        bit: Addr,
-        out: Addr,
-        mult: u64,
-    },
     /// Assemble a word from four base cells (unused lanes take the shared
     /// zero-constant cell). The lane↔word coupling is enforced purely by the
     /// `LFM_LANES` chip's bus tokens — no constraints.
@@ -412,14 +385,6 @@ pub enum Instr {
     /// twice the next largest variant, and inlining them would grow every
     /// instruction in the program vector.
     Blake3(Box<Blake3Operands>),
-    /// One width-16 Poseidon1 permutation, the `LFM_HASH` row of a program
-    /// under `HasherKind::Poseidon1W16`. A program carries `Hash` rows or
-    /// `Hash16` rows, never both.
-    ///
-    /// Boxed for the reason `KeccakF` is: the 12-felt `Hash` is the default
-    /// path, and an inline 4-wide variant would grow every instruction of every
-    /// program.
-    Hash16(Box<Hash16Operands>),
     /// One standard 7-round BLAKE3 compression on the lean tables (`B3L_HEAD`,
     /// `B3L_ROUND`, `B3L_XOR`), which only the block prover (W-LFM) proves.
     ///
@@ -441,7 +406,6 @@ impl Instr {
             | Instr::BaseAlu { out: a, .. }
             | Instr::ExtAlu { out: a, .. }
             | Instr::Hint { out: a, .. }
-            | Instr::HintOn { out: a, .. }
             | Instr::Pack { out: a, .. } => out.push(*a),
             Instr::Unpack { outs, .. } => out.extend_from_slice(outs),
             Instr::KeccakF(k) => {
@@ -470,7 +434,6 @@ impl Instr {
             Instr::Hash { mode, outs, .. } => {
                 out.extend_from_slice(&outs[..mode.num_output_cells()])
             }
-            Instr::Hash16(h) => out.extend_from_slice(&h.outs),
             Instr::B3l(k) => {
                 out.extend_from_slice(&k.outs);
                 if let Some(rev) = &k.rev {
@@ -489,7 +452,7 @@ impl Instr {
     /// Does NOT clear `out`.
     pub fn reads_into(&self, out: &mut Vec<Addr>) {
         match self {
-            Instr::Const { .. } | Instr::Hint { .. } | Instr::HintOn { .. } => {}
+            Instr::Const { .. } | Instr::Hint { .. } => {}
             Instr::BaseAlu { op, a, b, c, .. } => {
                 out.push(*a);
                 out.push(*b);
@@ -522,7 +485,6 @@ impl Instr {
                 out.push(*index);
             }
             Instr::Hash { mode, ins, .. } => out.extend_from_slice(&ins[..mode.num_input_cells()]),
-            Instr::Hash16(h) => out.extend_from_slice(&h.ins),
             Instr::Pack { lanes, .. } => out.extend_from_slice(lanes),
             Instr::Unpack { input, .. } => out.push(*input),
             Instr::KeccakF(k) => {
@@ -553,25 +515,6 @@ impl Instr {
     pub fn reads(&self) -> Vec<Addr> {
         let mut v = Vec::new();
         self.reads_into(&mut v);
-        v
-    }
-
-    /// The addresses whose cells must be written before this instruction
-    /// runs: [`Self::reads_into`], plus a [`Instr::HintOn`]'s bit, which the
-    /// executor reads to pick the arena word and the machine never reads. For
-    /// schedules only; a multiplicity counts [`Self::reads_into`]. Does NOT
-    /// clear `out`.
-    pub fn schedule_reads_into(&self, out: &mut Vec<Addr>) {
-        self.reads_into(out);
-        if let Instr::HintOn { bit, .. } = self {
-            out.push(*bit);
-        }
-    }
-
-    /// [`Self::schedule_reads_into`] into a fresh vector.
-    pub fn schedule_reads(&self) -> Vec<Addr> {
-        let mut v = Vec::new();
-        self.schedule_reads_into(&mut v);
         v
     }
 }

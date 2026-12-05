@@ -119,12 +119,7 @@ pub(super) fn const_rows(program: &LfmProgram) -> usize {
 }
 
 pub(super) fn hint_rows(program: &LfmProgram) -> usize {
-    count_rows(program, |i| {
-        matches!(
-            i,
-            super::instr::Instr::Hint { .. } | super::instr::Instr::HintOn { .. }
-        )
-    })
+    count_rows(program, |i| matches!(i, super::instr::Instr::Hint { .. }))
 }
 
 /// The genesis routing constants, pinned by value. Both are ROUTING

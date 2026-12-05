@@ -55,10 +55,6 @@ pub enum LfmViolation {
     /// placeholders with `mults` fixed to 0"; this is what makes that a rule
     /// rather than a comment.
     CompressSlotNotPlaceholder { instr: usize },
-    /// A program with both twelve-felt (`Hash`) and width-16 (`Hash16`)
-    /// `LFM_HASH` rows: one chip proves one of the two, so the other half could
-    /// never be proved. `instr` is the first row of the minority width met.
-    MixedHashWidths { instr: usize },
     /// Check 5 — opcode selectors not one-hot / flags not boolean on a real row.
     NonOneHotSelector { chip: &'static str, row: usize },
     /// Check 6 — nonzero data beyond the program length.
@@ -190,9 +186,7 @@ fn check_writes_and_reads(program: &LfmProgram) -> Result<(), LfmViolation> {
     }
     for (idx, instr) in program.instrs.iter().enumerate() {
         let min_write = instr.writes().iter().map(|a| a.0).min();
-        // A `HintOn`'s bit is held to the same order as a read, though it is
-        // not one (`Instr::schedule_reads_into`).
-        for Addr(r) in instr.schedule_reads() {
+        for Addr(r) in instr.reads() {
             if !*written
                 .get(r as usize)
                 .ok_or(LfmViolation::AddressOutOfRange { addr: r })?
@@ -285,18 +279,16 @@ fn check_multiplicities_with(program: &LfmProgram, dense: bool) -> Result<(), Lf
     };
     let mut check = check;
     for (idx, instr) in program.instrs.iter().enumerate() {
-        check_instr_multiplicities(idx, instr, program.hash16(), &mut check)?;
+        check_instr_multiplicities(idx, instr, &mut check)?;
     }
     Ok(())
 }
 
-/// Check 4 on one instruction (`instrs[idx]` of a program whose hash rows
-/// are width-16 when `hash16`): `check` on each written cell and its
-/// multiplicity, and a one-output hash row's spare slots and the hash widths.
+/// Check 4 on one instruction (`instrs[idx]`): `check` on each written cell
+/// and its multiplicity, and a one-output hash row's spare slots.
 pub(crate) fn check_instr_multiplicities(
     idx: usize,
     instr: &Instr,
-    hash16: bool,
     check: &mut impl FnMut(Addr, u64) -> Result<(), LfmViolation>,
 ) -> Result<(), LfmViolation> {
     match instr {
@@ -304,7 +296,6 @@ pub(crate) fn check_instr_multiplicities(
         | Instr::BaseAlu { out, mult, .. }
         | Instr::ExtAlu { out, mult, .. }
         | Instr::Hint { out, mult, .. }
-        | Instr::HintOn { out, mult, .. }
         | Instr::Pack { out, mult, .. } => check(*out, *mult)?,
         Instr::Unpack { outs, mults, .. } => {
             for i in 0..4 {
@@ -359,17 +350,6 @@ pub(crate) fn check_instr_multiplicities(
             if ins[mode.num_input_cells()..].iter().any(|a| *a != Addr(0)) {
                 return Err(LfmViolation::CompressSlotNotPlaceholder { instr: idx });
             }
-            if hash16 {
-                return Err(LfmViolation::MixedHashWidths { instr: idx });
-            }
-        }
-        Instr::Hash16(h) => {
-            for i in 0..4 {
-                check(h.outs[i], h.mults[i])?;
-            }
-            if !hash16 {
-                return Err(LfmViolation::MixedHashWidths { instr: idx });
-            }
         }
         Instr::KeccakF(k) => {
             for i in 0..layout::keccak::NUM_WORDS {
@@ -410,21 +390,15 @@ pub(crate) fn check_instr_multiplicities(
 fn check_arenas(program: &LfmProgram) -> Result<(), LfmViolation> {
     let lens = &program.arena_schema.lens;
     for instr in &program.instrs {
-        let (arena, indices) = match instr {
-            Instr::Hint { arena, index, .. } => (arena, [Some(index), None]),
-            Instr::HintOn {
-                arena, index, alt, ..
-            } => (arena, [Some(index), Some(alt)]),
-            _ => continue,
+        let Instr::Hint { arena, index, .. } = instr else {
+            continue;
         };
-        for index in indices.into_iter().flatten() {
-            let ok = lens.get(*arena as usize).is_some_and(|&len| *index < len);
-            if !ok {
-                return Err(LfmViolation::ArenaOutOfBounds {
-                    arena: *arena,
-                    index: *index,
-                });
-            }
+        let ok = lens.get(*arena as usize).is_some_and(|&len| *index < len);
+        if !ok {
+            return Err(LfmViolation::ArenaOutOfBounds {
+                arena: *arena,
+                index: *index,
+            });
         }
     }
     Ok(())
@@ -440,7 +414,7 @@ fn is_bool(v: &FE) -> bool {
 fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
     let g = &program.groups;
     check_group_shapes(g, &program.instrs)?;
-    check_rows(g, program.hash16(), RowStarts::WHOLE, g.b3l.real_rows > 0)?;
+    check_rows(g, RowStarts::WHOLE, g.b3l.real_rows > 0)?;
 
     // Padding: everything beyond the real rows is zero.
     for (chip, group) in [
@@ -469,7 +443,7 @@ fn check_groups(program: &LfmProgram) -> Result<(), LfmViolation> {
         }
     }
 
-    check_mult_ranges(g, program.hash16())?;
+    check_mult_ranges(g)?;
     Ok(())
 }
 
@@ -526,11 +500,9 @@ impl RowStarts {
 
 /// Check 5 (selectors one-hot, real flags 1) and checks 10 and 11 on the
 /// real rows of `g`, a whole program's or a part's whose rows start at
-/// `starts`, in a program whose hash rows are width-16 when `hash16` and
-/// that has lean compressions when `lean_tables`.
+/// `starts`, in a program that has lean compressions when `lean_tables`.
 pub(crate) fn check_rows(
     g: &LfmColumnGroups,
-    hash16: bool,
     starts: RowStarts,
     lean_tables: bool,
 ) -> Result<(), LfmViolation> {
@@ -547,17 +519,12 @@ pub(crate) fn check_rows(
         layout::xalu::SEL_ADD,
         layout::xalu::NUM_SELECTORS,
     )?;
-    if hash16 {
-        // The width-16 socket has ONE mode, so its is-real flag is a flag.
-        flag_is_one(&g.hash, "LFM_HASH", super::p1w16_socket::cols::IS_REAL)?;
-    } else {
-        one_hot(
-            &g.hash,
-            "LFM_HASH",
-            layout::hash::MODE_C,
-            layout::hash::NUM_SELECTORS,
-        )?;
-    }
+    one_hot(
+        &g.hash,
+        "LFM_HASH",
+        layout::hash::MODE_C,
+        layout::hash::NUM_SELECTORS,
+    )?;
     one_hot(&g.lanes, "LFM_LANES", layout::lanes::MODE_PACK, 2)?;
     one_hot(&g.keccak, "LFM_KECCAK", layout::keccak::MODE_PERM, 2)?;
     // `LFM_BLAKE3` has ONE mode, so its is-real flag is a flag rather than a
@@ -592,36 +559,36 @@ const MULT_HARD_CAP: u64 = 1 << 32;
 /// counts mirror `chips::*::bus_interactions`; over-counting only widens an
 /// upper bound (safe), under-counting would reject honest programs, so where
 /// two receivers are mutually exclusive the count rounds up.
-fn mult_bound(g: &LfmColumnGroups, hash16: bool) -> u64 {
-    mult_bound_of_rows(&g.as_array().map(|group| group.real_rows), hash16)
+fn mult_bound(g: &LfmColumnGroups) -> u64 {
+    mult_bound_of_rows(&g.as_array().map(|group| group.real_rows))
 }
 
 /// [`mult_bound`] from each chip's real rows alone, in
 /// [`LfmColumnGroups::as_array`]'s order: all it reads.
-pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS], hash16: bool) -> u64 {
+pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS]) -> u64 {
     use super::compiler::chip;
     let receives_per_row: [(usize, u64); 15] = [
-        (chip::CONST, 0),                         // reads nothing
-        (chip::BALU, 3),                          // A, B, C
-        (chip::XALU, 3),                          // A, B, C
-        (chip::SELECT, 3),                        // BIT, IN_L, IN_R
-        (chip::BITDEC, 1),                        // IN
-        (chip::HASH, if hash16 { 4 } else { 3 }), // IN0..IN2, or the socket's four cells
+        (chip::CONST, 0),  // reads nothing
+        (chip::BALU, 3),   // A, B, C
+        (chip::XALU, 3),   // A, B, C
+        (chip::SELECT, 3), // BIT, IN_L, IN_R
+        (chip::BITDEC, 1), // IN
+        (chip::HASH, 3),   // IN0..IN2
         (
             chip::KECCAK,
             (layout::keccak::NUM_WORDS + layout::keccak::BLOCK_WORDS) as u64,
         ), // state + rate block
         (chip::BLAKE3, layout::blake3::IN_WORDS as u64), // h | m | params
-        (chip::LANES, 5),                         // the word (Unpack) or the four lanes (Pack)
-        (chip::HINT, 0),                          // reads nothing
-        (chip::PUBLIC, 1),                        // the published cell
+        (chip::LANES, 5),  // the word (Unpack) or the four lanes (Pack)
+        (chip::HINT, 0),   // reads nothing
+        (chip::PUBLIC, 1), // the published cell
         (
             chip::B3L,
             (layout::b3l::DIGEST_WORDS + layout::b3l::LANE_WORDS) as u64,
         ), // h | the block
-        (chip::MUX, 3),                           // BIT, IN_L, IN_R
-        (chip::CAP, 1),                           // the node
-        (chip::CAP_READ, 2),                      // the handle, the index
+        (chip::MUX, 3),    // BIT, IN_L, IN_R
+        (chip::CAP, 1),    // the node
+        (chip::CAP_READ, 2), // the handle, the index
     ];
     let reads = receives_per_row.iter().fold(0u64, |acc, &(c, per_row)| {
         acc.saturating_add((rows[c] as u64).saturating_mul(per_row))
@@ -636,10 +603,7 @@ pub(crate) fn mult_bound_of_rows(rows: &[usize; super::compiler::NUM_CHIPS], has
 /// check 5 pins to 1. Every other receive gate is likewise a selector already
 /// pinned to `{0,1}` on real rows by check 5 and to 0 on padding rows by
 /// check 6 — the send gates listed here are the only unbounded ones.
-pub(crate) fn mult_columns(
-    g: &LfmColumnGroups,
-    hash16: bool,
-) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
+pub(crate) fn mult_columns(g: &LfmColumnGroups) -> Vec<(&'static str, &ColumnGroup, Vec<usize>)> {
     use layout::{balu, bitdec, blake3, const_, hash, hint, keccak, lanes, select, xalu};
     vec![
         ("LFM_CONST", &g.const_, vec![const_::MULT]),
@@ -664,13 +628,7 @@ pub(crate) fn mult_columns(
         (
             "LFM_HASH",
             &g.hash,
-            if hash16 {
-                (0..4)
-                    .map(|k| super::p1w16_socket::cols::MULT0 + k)
-                    .collect()
-            } else {
-                vec![hash::MULT0, hash::MULT1, hash::MULT2]
-            },
+            vec![hash::MULT0, hash::MULT1, hash::MULT2],
         ),
         (
             "LFM_KECCAK",
@@ -804,18 +762,14 @@ fn check_cap_rows(
 /// value near `p` and dies here.
 ///
 /// Padding rows are skipped: check 6 already pins them to all-zero.
-fn check_mult_ranges(g: &LfmColumnGroups, hash16: bool) -> Result<(), LfmViolation> {
-    check_mult_ranges_under(g, hash16, mult_bound(g, hash16))
+fn check_mult_ranges(g: &LfmColumnGroups) -> Result<(), LfmViolation> {
+    check_mult_ranges_under(g, mult_bound(g))
 }
 
 /// [`check_mult_ranges`] under the bound `bound`, the whole program's
 /// ([`mult_bound`]), on `g`, the program's rows or a part's.
-pub(crate) fn check_mult_ranges_under(
-    g: &LfmColumnGroups,
-    hash16: bool,
-    bound: u64,
-) -> Result<(), LfmViolation> {
-    for (chip, group, cols) in mult_columns(g, hash16) {
+pub(crate) fn check_mult_ranges_under(g: &LfmColumnGroups, bound: u64) -> Result<(), LfmViolation> {
+    for (chip, group, cols) in mult_columns(g) {
         for row in 0..group.real_rows {
             for &col in &cols {
                 let mult = GoldilocksField::canonical(group.at(row, col).value());
@@ -911,7 +865,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::ExtAlu { .. } => c.xalu += 1,
             Instr::Select { .. } => c.select += 1,
             Instr::BitDec { .. } => c.bitdec += 1,
-            Instr::Hash { .. } | Instr::Hash16(_) => c.hash += 1,
+            Instr::Hash { .. } => c.hash += 1,
             Instr::KeccakF(_) => c.keccak += 1,
             Instr::Blake3(_) => c.blake3 += 1,
             Instr::B3l(_) => c.b3l += 1,
@@ -919,7 +873,7 @@ fn partition_counts(instrs: &[Instr]) -> PartitionCounts {
             Instr::CapTable(t) => c.cap += t.nodes.len(),
             Instr::CapRead { .. } => c.cap_read += 1,
             Instr::Pack { .. } | Instr::Unpack { .. } => c.lanes += 1,
-            Instr::Hint { .. } | Instr::HintOn { .. } => c.hint += 1,
+            Instr::Hint { .. } => c.hint += 1,
             Instr::Public { .. } => c.public += 1,
         }
     }

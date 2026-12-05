@@ -1,72 +1,43 @@
-//! The socket's lean upload: the `LFM_HASH` trace crosses to the card as each
-//! row's preprocessed prefix and sixteen input lanes, and the card rebuilds the
-//! round witness (`stark::trace::MainDevProducer::poseidon1_w16_rows`).
+//! The socket's lean upload kernel: the `LFM_HASH` trace of the width-16
+//! socket crosses to the card as each row's preprocessed prefix and sixteen
+//! input lanes, and the card rebuilds the round witness
+//! (`stark::trace::MainDevProducer::poseidon1_w16_rows`).
 //!
-//! - On the laptop (the `cuda` feature with no card): the producer is attached
-//!   to a `Poseidon1W16` program's socket traces exactly when the knob is on.
-//! - On the card (ignored; run on the box with `--ignored --test-threads=1`):
-//!   the card's trace equals the host fill word for word, raw `u64`s, padding
-//!   rows included; and a program whose socket table crosses the device
-//!   threshold proves to the same bytes with the lean upload on and off, the
-//!   "on" prove having taken its trace from the producer.
+//! On the card (ignored; run on the box with `--ignored --test-threads=1`):
+//! the card's trace equals the host fill (`p1w16_socket::fill_row`) word for
+//! word, raw `u64`s, padding rows included.
 
-use stark::trace::TraceTable;
+use crate::tables::types::FE;
 
-use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
+use super::p1w16_socket::{SOCKET_FORM, cols, fill_row, lean_upload_producer};
 
-use super::builder::{Cell, LfmBuilder};
-use super::compiler::{LfmProgram, compile};
-use super::executor::execute;
-use super::hash::HasherKind;
-use super::p1w16_socket::set_lean_upload;
-use super::trace::build_traces_with_hasher;
+fn word(seed: u64) -> FE {
+    FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5EED)
+}
 
-type F = GoldilocksField;
-type E = GoldilocksExtension;
-
-const KIND: HasherKind = HasherKind::Poseidon1W16;
-
-/// Restores the default (on) when a test ends, pass or fail.
-struct Restore;
-impl Drop for Restore {
-    fn drop(&mut self) {
-        set_lean_upload(None);
+/// A socket table of `rows` rows, the first `real` of them permutation rows
+/// over inputs drawn from their row, the prefix's addresses and multiplicities
+/// arbitrary and `IS_REAL` set; the rest all-zero padding. Row-major.
+fn host_socket_trace(real: usize, rows: usize) -> Vec<FE> {
+    let width = SOCKET_FORM.num_columns();
+    let mut data = vec![FE::zero(); rows * width];
+    for (r, row) in data.chunks_exact_mut(width).take(real).enumerate() {
+        for (c, cell) in row.iter_mut().enumerate().take(cols::IS_REAL) {
+            *cell = FE::from((r * width + c) as u64);
+        }
+        row[cols::IS_REAL] = FE::one();
+        for (c, cell) in row
+            .iter_mut()
+            .enumerate()
+            .take(cols::PREP_WIDTH)
+            .skip(cols::MULT0)
+        {
+            *cell = FE::from((c + r % 3) as u64);
+        }
+        let input = core::array::from_fn(|i| word((16 * r + i) as u64));
+        fill_row(SOCKET_FORM, input, row);
     }
-}
-
-fn word(seed: u64) -> [FE; 4] {
-    core::array::from_fn(|i| FE::from(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i as u64 + 1)))
-}
-
-/// `perms` chained width-16 permutations (each reads the previous output and
-/// three constants), the last output published.
-fn chained(perms: usize) -> LfmProgram {
-    let mut b = LfmBuilder::new();
-    let ins: [Cell; 4] = core::array::from_fn(|k| b.digest_const(word(k as u64 + 1)).as_cell());
-    let mut out = b.hash16(ins);
-    for _ in 1..perms {
-        out = b.hash16([out[0], ins[1], out[2], ins[3]]);
-    }
-    for c in out {
-        b.public(c);
-    }
-    compile(b.finish())
-}
-
-fn hash_trace(program: &LfmProgram) -> TraceTable<F, E> {
-    let exec = execute(program, &[], &KIND).expect("execute");
-    build_traces_with_hasher(program, &exec.records, KIND).hash
-}
-
-#[test]
-fn the_producer_is_attached_to_the_socket_trace_exactly_when_the_knob_is_on() {
-    let _restore = Restore;
-    let program = chained(3);
-    assert!(program.hash16(), "a Poseidon1W16 program builds the socket");
-    set_lean_upload(Some(true));
-    assert!(hash_trace(&program).has_main_dev_producer());
-    set_lean_upload(Some(false));
-    assert!(!hash_trace(&program).has_main_dev_producer());
+    data
 }
 
 /// The card's trace for a socket table of `2^12` rows, `3000` of them real, is
@@ -74,18 +45,9 @@ fn the_producer_is_attached_to_the_socket_trace_exactly_when_the_knob_is_on() {
 #[test]
 #[ignore = "card: rebuilds the socket witness on the GPU; run on the box with --ignored"]
 fn the_card_rebuilds_the_host_socket_trace_word_for_word() {
-    use super::p1w16_socket::{SOCKET_FORM, lean_upload_producer};
-
-    let program = chained(3000);
-    let trace = hash_trace(&program);
-    let (rows, cols) = (trace.num_rows(), trace.num_cols());
-    let real = program.groups.hash.real_rows;
-    assert!(
-        real < rows,
-        "padding rows are part of the check ({real} of {rows})"
-    );
-    let (data, width) = trace.main_data_row_major();
-    assert_eq!(width, cols);
+    let (real, rows) = (3000, 1 << 12);
+    let cols = SOCKET_FORM.num_columns();
+    let data = host_socket_trace(real, rows);
     // SAFETY: `FE` is `#[repr(transparent)]` over `u64`.
     let words: &[u64] =
         unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u64, data.len()) };

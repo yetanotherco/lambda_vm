@@ -182,17 +182,6 @@ pub trait LfmHasher {
         let _ = (mode, state);
         Ok(())
     }
-
-    /// Whether this hasher's socket takes width-16 rows (`Instr::Hash16`).
-    ///
-    /// Only [`HasherKind::Poseidon1W16`]'s does; every twelve-felt socket refuses
-    /// one here, so a width-16 row under the wrong hasher is an executor error
-    /// with a reason rather than a witness no AIR accepts.
-    fn admits_width16(&self) -> Result<(), &'static str> {
-        Err(
-            "this hasher's LFM_HASH socket is twelve felts wide; a width-16 row needs HasherKind::Poseidon1W16",
-        )
-    }
 }
 
 /// [`HasherKind::Poseidon1W16`]'s answers to the twelve-felt contract: none it
@@ -202,9 +191,8 @@ pub trait LfmHasher {
 /// ✗ The hashing methods are unreachable by construction, and they panic rather
 /// than return: every value they could return would be a hash no AIR proves (the
 /// socket review's A2), as `Blake3Permutation::permute` does for its missing
-/// mode. The executor checks `admits` before it hashes a row, the twelve-felt
-/// trace filler runs only for programs without `Hash16` rows (`trace.rs`), and
-/// the host transcripts are built over the block hasher, never over this one.
+/// mode. The executor checks `admits` before it hashes a row, the trace
+/// filler's socket arm hashes nothing (`trace.rs`), and the host transcripts are built over the block hasher, never over this one.
 /// Every derived hashing method (`compress`, `transcript`, `leaf` and their
 /// `_out` forms) goes through [`LfmHasher::permute`], so that one refusal
 /// covers the contract. The IVs stay the zero constant: they are not hashes,
@@ -215,8 +203,8 @@ impl Poseidon1W16Narrow {
     #[cold]
     fn no_twelve_felt_mode() -> ! {
         panic!(
-            "the width-16 Poseidon1 socket has no twelve-felt hash: emit Instr::Hash16 \
-             rows (admits refuses every twelve-felt mode)"
+            "the width-16 Poseidon1 socket has no twelve-felt hash (admits refuses every \
+             twelve-felt mode)"
         )
     }
 }
@@ -231,11 +219,7 @@ impl LfmHasher for Poseidon1W16Narrow {
     }
 
     fn admits(&self, _mode: HashMode, _state: &[FE; HASH_STATE_FELTS]) -> Result<(), &'static str> {
-        Err("the width-16 Poseidon1 socket has no twelve-felt mode; emit Instr::Hash16 rows")
-    }
-
-    fn admits_width16(&self) -> Result<(), &'static str> {
-        Ok(())
+        Err("the width-16 Poseidon1 socket has no twelve-felt mode")
     }
 }
 
@@ -319,8 +303,9 @@ pub enum HasherKind {
     Blake3 = 2,
     /// ZisK's Poseidon1 at width 16 (`crypto::hash::poseidon1_w16`) behind
     /// the width-16 socket ([`super::p1w16_socket`]): four cells in, four out,
-    /// one mode, `Instr::Hash16` rows only. Its tag and AIR geometry remain
-    /// part of the BLAKE3 levels program identity.
+    /// one mode. No instruction emits a row for it, so its table is all
+    /// padding; its tag and AIR geometry remain part of the BLAKE3 levels
+    /// program identity.
     Poseidon1W16 = 5,
 }
 
@@ -442,15 +427,6 @@ impl LfmHasher for HasherKind {
             HasherKind::Test => TestPermutation.admits(mode, state),
             HasherKind::Blake3 => super::blake3_socket::Blake3Permutation.admits(mode, state),
             HasherKind::Poseidon1W16 => Poseidon1W16Narrow.admits(mode, state),
-        }
-    }
-
-    fn admits_width16(&self) -> Result<(), &'static str> {
-        match self {
-            HasherKind::Poseidon1W16 => Poseidon1W16Narrow.admits_width16(),
-            _ => Err(
-                "this hasher's LFM_HASH socket is twelve felts wide; a width-16 row needs HasherKind::Poseidon1W16",
-            ),
         }
     }
 }

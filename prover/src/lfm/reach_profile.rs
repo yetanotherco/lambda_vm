@@ -109,7 +109,7 @@ pub fn profile(program: &LfmProgram) -> ReachProfile {
 
     for (i, instr) in program.instrs.iter().enumerate() {
         let (mut hd, mut id) = (0u32, 0u32);
-        for r in instr.schedule_reads() {
+        for r in instr.reads() {
             let w = writer[r.0 as usize];
             if w == NO_WRITER {
                 unwritten_reads += 1;
@@ -121,7 +121,7 @@ pub fn profile(program: &LfmProgram) -> ReachProfile {
             hd = hd.max(hash_depth[w as usize]);
             id = id.max(instr_depth[w as usize]);
         }
-        let is_hash = matches!(instr, Instr::Hash { .. } | Instr::Hash16(_));
+        let is_hash = matches!(instr, Instr::Hash { .. });
         if is_hash {
             hash_rows += 1;
             hd += 1;

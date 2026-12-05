@@ -610,23 +610,6 @@ impl LfmBuilder {
         outs.map(Cell)
     }
 
-    /// One width-16 Poseidon1 permutation (`Instr::Hash16`): four cells in,
-    /// all sixteen lanes permuted, four cells out. A program that emits one
-    /// emits no twelve-felt hash row (the admission validator), and proves
-    /// under `HasherKind::Poseidon1W16`.
-    pub fn hash16(&mut self, ins: [Cell; 4]) -> [Cell; 4] {
-        for c in &ins {
-            self.read(c.0);
-        }
-        let outs = [self.alloc(), self.alloc(), self.alloc(), self.alloc()];
-        self.push_instr(Instr::Hash16(Box::new(super::instr::Hash16Operands {
-            ins: ins.map(|c| c.0),
-            outs,
-            mults: [0; 4],
-        })));
-        outs.map(Cell)
-    }
-
     // ---- lane conversion (LFM_LANES) ----
 
     /// Split a word into its four lanes as base cells — the only route from
@@ -926,23 +909,6 @@ impl LfmBuilder {
         self.push_instr(Instr::Hint {
             arena,
             index,
-            out,
-            mult: 0,
-        });
-        Cell(out)
-    }
-
-    /// [`Self::hint_word`] reading arena word `alt` instead when `bit` is 1
-    /// ([`Instr::HintOn`]). The bit is not read: it costs no row and adds
-    /// nothing to its multiplicity, and it must be written before this hint
-    /// (the validator checks).
-    pub fn hint_word_on(&mut self, arena: ArenaId, index: u32, bit: Bit, alt: u32) -> Cell {
-        let out = self.alloc();
-        self.push_instr(Instr::HintOn {
-            arena,
-            index,
-            alt,
-            bit: bit.0,
             out,
             mult: 0,
         });
