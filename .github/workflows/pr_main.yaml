@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
+          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
 
       - name: Compile ASM programs to ELF
         if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
@@ -380,7 +380,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
+          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
 
       - name: Install clang and lld
         if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
@@ -472,7 +472,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
+          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
 
       - name: Install clang and lld
         if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
@@ -562,7 +562,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: executor/program_artifacts/asm
-          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**') }}
+          key: asm-elf-artifacts-${{ hashFiles('executor/programs/asm/**', 'Makefile') }}
 
       - name: Install clang and lld
         if: steps.cache-asm-elfs.outputs.cache-hit != 'true'
