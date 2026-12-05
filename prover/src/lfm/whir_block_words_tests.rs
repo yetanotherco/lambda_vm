@@ -109,7 +109,7 @@ fn leg_program(
     let view = route.view();
     let plan = preprocessed_plan(route, &view, num_vars);
     let columns = shape.num_columns;
-    let mut b = LfmBuilder::new().with_wrap_hash(super::super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena((num_vars + columns) as u32);
     let point: Vec<_> = (0..num_vars)
         .map(|i| b.hint_word(arena, i as u32).as_ext())
@@ -138,7 +138,7 @@ fn leg_program(
 /// Executes the leg at `point` with `values`.
 fn run_leg(program: &LfmProgram, point: &[FEE], values: &[FEE]) -> bool {
     let arena: Vec<_> = point.iter().chain(values).map(ext_word).collect();
-    execute(program, &[arena], &crate::lfm::HasherKind::Rpx).is_ok()
+    execute(program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
 }
 
 /// The host's values: each of `columns` (the table's own preprocessed

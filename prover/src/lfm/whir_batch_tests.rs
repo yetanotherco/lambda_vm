@@ -4,12 +4,12 @@
 //! Three tables of different heights — two with a shifted read (so a claim
 //! reduction), one without — argued in one bin and in several, the leg run
 //! over the proof values, and its verdict compared with the host's
-//! `verify_argue`. The closed form is gated as the per-table leg's is: the
-//! program's marginal rows against `batched_argue_cost`.
+//! `verify_argue`, under the BLAKE3 transcript. The closed form is gated on
+//! the BLAKE3 compressions against `batched_argue_cost`.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::whir_chain::{ArgueFormat, GkrLadder, GkrPack};
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet, RowDomain};
 use stark::lookup::{
@@ -43,7 +43,7 @@ use super::word::{LfmWord, ext_word, word_as_ext};
 
 type F = crate::tables::types::GoldilocksField;
 type E = crate::tables::types::GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, RpxTranscriptHash>;
+type HostTranscript = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 /// One `Public` instruction per published value.
 const PUBLISH_ROW: usize = 1;
@@ -570,12 +570,8 @@ impl RunView<'_> {
         flatten(self.argue, self.z, self.alpha_powers, self.beta)
     }
 
-    fn program(&self, leg: bool) -> LfmProgram {
-        self.program_with(leg, false)
-    }
-
     fn program_with(&self, leg: bool, stream: bool) -> LfmProgram {
-        self.program_under(leg, stream, super::edsl::WrapHash::production())
+        self.program_under(leg, stream, super::edsl::WrapHash::Blake3)
     }
 
     /// [`Self::program_with`] under `hash`.
@@ -605,7 +601,7 @@ impl RunView<'_> {
         execute(
             &program,
             &words(&self.values()),
-            &crate::lfm::HasherKind::Rpx,
+            &crate::hash_pin::LEVELS_HASH_SOCKET,
         )
         .map(|exec| {
             exec.public_words
@@ -661,58 +657,6 @@ fn the_batched_leg_computes_what_the_host_computes() {
                     run.plan.degree,
                     run.argue.reduces.iter().flatten().count()
                 );
-            },
-        );
-    }
-}
-
-/// ★ B-4a G2 — the closed form is the emitted census: the program's marginal
-/// rows against `batched_argue_cost`, and the form names every constant.
-#[test]
-fn the_batched_leg_emits_its_closed_form() {
-    for cap in [27u8, 0] {
-        with_run(
-            cap,
-            |_| {},
-            |run| {
-                let with = run.program(true);
-                let without = run.program(false);
-                let published = 2 * run.shapes.len()
-                    + run
-                        .host
-                        .as_ref()
-                        .expect("host")
-                        .iter()
-                        .map(|c| c.point.len() + c.column_values.len())
-                        .sum::<usize>();
-                let measured =
-                    with.instrs.len() - without.instrs.len() - (published - 2) * PUBLISH_ROW;
-                let cost =
-                    batched_argue_cost(run.shapes, run.plan, run.ladder, SpongeEntry::fresh());
-                let predicted = cost.leg.constant_values();
-                let mut unnamed: Vec<LfmWord> = Vec::new();
-                for instr in &with.instrs {
-                    if let super::instr::Instr::Const { value, .. } = instr
-                        && !predicted.contains(value)
-                        && !unnamed.contains(value)
-                    {
-                        unnamed.push(*value);
-                    }
-                }
-                assert!(
-                    unnamed.is_empty(),
-                    "cap {cap}: the form does not name {unnamed:?}"
-                );
-                println!(
-                    "batched leg cap={cap}: {measured} rows emitted, {} predicted ({} ops + {} \
-                     constants + {} sponge rows, {} permutations)",
-                    cost.rows(),
-                    cost.leg.operations(),
-                    cost.leg.constants(),
-                    cost.schedule.rows(),
-                    cost.perms()
-                );
-                assert_eq!(measured, cost.rows(), "cap {cap}");
             },
         );
     }
@@ -901,50 +845,6 @@ fn the_packed_leg_computes_what_the_host_computes() {
     }
 }
 
-/// ★ The closed form is the emitted census under the packing too: the
-/// combination's draws, its eq table, its sums and the added fractions.
-#[test]
-fn the_packed_leg_emits_its_closed_form() {
-    for cap in [27u8, 0] {
-        with_run_on(
-            Fixture::packed(),
-            cap,
-            |_| {},
-            |run| {
-                let with = run.program(true);
-                let without = run.program(false);
-                let published = 2 * run.shapes.len()
-                    + run
-                        .host
-                        .as_ref()
-                        .expect("host")
-                        .iter()
-                        .map(|c| c.point.len() + c.column_values.len())
-                        .sum::<usize>();
-                let measured =
-                    with.instrs.len() - without.instrs.len() - (published - 2) * PUBLISH_ROW;
-                let cost =
-                    batched_argue_cost(run.shapes, run.plan, run.ladder, SpongeEntry::fresh());
-                let predicted = cost.leg.constant_values();
-                let mut unnamed: Vec<LfmWord> = Vec::new();
-                for instr in &with.instrs {
-                    if let super::instr::Instr::Const { value, .. } = instr
-                        && !predicted.contains(value)
-                        && !unnamed.contains(value)
-                    {
-                        unnamed.push(*value);
-                    }
-                }
-                assert!(
-                    unnamed.is_empty(),
-                    "cap {cap}: the form does not name {unnamed:?}"
-                );
-                assert_eq!(measured, cost.rows(), "cap {cap}");
-            },
-        );
-    }
-}
-
 /// ★ Every tamper the host refuses under the packing, the leg refuses: a cut
 /// table's chunk output (either side), a chunk's halves at a mid step, two
 /// chunks' outputs swapped, and a ladder round.
@@ -1072,46 +972,6 @@ fn the_leg_is_the_host(run: &RunView<'_>, what: &str) {
     assert_eq!(got, want, "{what}: the leg's verdict is the host's");
 }
 
-/// The program's marginal rows against the closed form, and every constant
-/// named.
-fn the_leg_is_its_closed_form(run: &RunView<'_>, what: &str) {
-    let with = run.program(true);
-    let without = run.program(false);
-    let published = 2 * run.shapes.len()
-        + run
-            .host
-            .as_ref()
-            .expect("host")
-            .iter()
-            .map(|c| c.point.len() + c.column_values.len())
-            .sum::<usize>();
-    let measured = with.instrs.len() - without.instrs.len() - (published - 2) * PUBLISH_ROW;
-    let cost = batched_argue_cost(run.shapes, run.plan, run.ladder, SpongeEntry::fresh());
-    let predicted = cost.leg.constant_values();
-    let mut unnamed: Vec<LfmWord> = Vec::new();
-    for instr in &with.instrs {
-        if let super::instr::Instr::Const { value, .. } = instr
-            && !predicted.contains(value)
-            && !unnamed.contains(value)
-        {
-            unnamed.push(*value);
-        }
-    }
-    assert!(
-        unnamed.is_empty(),
-        "{what}: the form does not name {unnamed:?}"
-    );
-    assert_eq!(
-        measured,
-        cost.rows(),
-        "{what}: emitted rows against the closed form"
-    );
-    println!(
-        "{what}: {measured} rows emitted and predicted, {} permutations",
-        cost.perms()
-    );
-}
-
 /// BLAKE3 compressions a program emits, whichever lowering it took.
 fn blake3_compressions(program: &LfmProgram) -> usize {
     program
@@ -1132,8 +992,7 @@ fn blake3_compressions(program: &LfmProgram) -> usize {
 /// `SpongeEntry::fresh_for(Blake3)`, on one-layer and two-layer ladders, plain
 /// and packed, at both caps. Those permutations are what a BLAKE3 base's leaf
 /// partition is planned from (`WhirBlockPlan`'s group costs read `perms()`
-/// alone). The census tests above read the form under the felt sponge only
-/// (`SpongeEntry::fresh()`).
+/// alone).
 ///
 /// The form's ROWS are not pinned here: under BLAKE3 they count the felt
 /// sponge's rows, not the byte sponge's lowering, so the leg emits several
@@ -1208,12 +1067,12 @@ fn schedules(run: &RunView<'_>) -> Vec<Vec<multilinear::gkr_lockstep::LadderStep
         .collect()
 }
 
-/// ★ On the two-layer ladder the leg computes what the host computes and
-/// costs what its closed form says — the three tables in one bin and each
+/// ★ On the two-layer ladder the leg computes what the host computes — the
+/// three tables in one bin and each
 /// alone, and the packed fixture's cut tables — with steps of degree 5 and,
 /// for the odd trees, mixed steps among them.
 #[test]
-fn the_two_layer_leg_is_the_host_and_its_closed_form() {
+fn the_two_layer_leg_is_the_host() {
     for (name, fixture) in [
         ("plain", Fixture::new as fn() -> Fixture),
         ("packed", Fixture::packed),
@@ -1251,7 +1110,6 @@ fn the_two_layer_leg_is_the_host_and_its_closed_form() {
                         "{what}: a degree-5 round in the proof"
                     );
                     the_leg_is_the_host(&run, &what);
-                    the_leg_is_its_closed_form(&run, &what);
                 },
             );
         }
