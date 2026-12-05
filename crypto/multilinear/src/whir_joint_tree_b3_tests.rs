@@ -8,7 +8,6 @@
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::merkle_tree::backends::blake3_joint;
-use crypto::merkle_tree::cap::CapPolicy;
 use math::field::{
     element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
     goldilocks::GoldilocksField as F,
@@ -51,7 +50,6 @@ fn config(round0: Round0Trees, leaves: LeafOrder) -> ChainConfig {
             folds: WhirFolds::First(FirstFold::new(6).unwrap()),
             group: GroupFold::Indexed,
             leaves,
-            arity4_cap: CapPolicy::Off,
             round0,
             ..ChainFormat::DEFAULT
         },

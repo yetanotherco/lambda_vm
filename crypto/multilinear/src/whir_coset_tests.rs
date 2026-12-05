@@ -52,7 +52,6 @@ fn config(
             group,
             leaves,
             cap,
-            arity4_cap: cap,
             ..ChainFormat::DEFAULT
         },
     }

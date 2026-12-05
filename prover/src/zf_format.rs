@@ -725,7 +725,7 @@ impl ZfFormat {
         } + &if self.base == crate::hash_pin::BLOCK_BASE {
             String::new()
         } else {
-            format!(" base={:?}/c{}", self.base.hash, self.base.arity4_cap)
+            format!(" base={:?}", self.base.hash)
         } + match self.whir_leaves {
             // Printed only off the default (the coset order).
             LeafOrder::Coset => "",
@@ -787,9 +787,6 @@ impl ZfFormat {
             // caller until its wiring lands (D-BATCH B-4b), so a knob here could
             // only make those callers refuse.
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            // Read at arity 4 only, so a binary chain (keccak, BLAKE3) moves
-            // nothing.
-            arity4_cap: self.base.arity4_cap,
             // The block's own constant (`BlockFormat::group`), set where the
             // block builds its config: every other path opens per polynomial.
             group: multilinear::whir_chain::GroupFold::PerPoly,
@@ -1117,7 +1114,6 @@ mod tests {
                 whir_trees: Round0Trees::One,
                 ..ZfFormat::DEFAULT.with_base(stark::proof::options::BaseFormat {
                     hash: stark::config::CommitmentHash::Keccak256,
-                    ..stark::proof::options::BaseFormat::B3_WHIR
                 })
             }
             .check_trees()
@@ -1192,7 +1188,6 @@ mod tests {
         assert_eq!(coset.check_leaves(), Ok(()));
         let keccak = BaseFormat {
             hash: stark::config::CommitmentHash::Keccak256,
-            ..BaseFormat::B3_WHIR
         };
         let err = coset.with_base(keccak).check_leaves().unwrap_err();
         assert!(
@@ -1239,13 +1234,9 @@ mod tests {
         assert_eq!(f.chain_format(), legacy_chain_format());
     }
 
-    /// Today's chain format with the block family's base cap — the legacy
-    /// format's: every lever off.
+    /// Today's chain format, the legacy format's: every lever off.
     fn legacy_chain_format() -> ChainFormat {
-        ChainFormat {
-            arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
-            ..ChainFormat::DEFAULT
-        }
+        ChainFormat::DEFAULT
     }
 
     /// One knob at its off spelling turns off that lever ONLY; the others keep
@@ -1969,7 +1960,6 @@ mod tests {
                 stack: StackVars::new(27).unwrap(),
                 nonces: NonceLayout::Three,
                 argue: multilinear::whir_chain::ArgueFormat::PerTable,
-                arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
                 group: multilinear::whir_chain::GroupFold::PerPoly,
                 leaves: multilinear::whir_chain::LeafOrder::Natural,
                 round0: multilinear::whir_chain::Round0Trees::Each,

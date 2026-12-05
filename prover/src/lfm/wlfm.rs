@@ -538,9 +538,6 @@ fn wlfm_config_first(
         ..crate::block_whir::BlockFormat::pinned()
     };
     let mut config = format.group_chain_config(shapes);
-    // W-LFM has its own binary cap policy. Its program ID also commits the
-    // original arity-4 cap field, even though its commitments are binary.
-    config.format.arity4_cap = multilinear::whir_chain::CapPolicy::Fixed(2);
     #[cfg(test)]
     {
         config = test_format::apply_driver_options(config);
@@ -3663,6 +3660,13 @@ pub fn check_claims_against_columns(
 }
 
 /// A Merkle cap policy as two bytes: a variant tag and its height.
+/// The chain format's retired 4-ary cap as every W-LFM config set it while
+/// the format had the field. The commitments were binary, so nothing read it
+/// but the identity, which keeps its bytes ([`wlfm_program_id`]) and its text
+/// ([`format_identity_text`]) so no program's identity moves.
+pub(crate) const RETIRED_ARITY4_CAP: crypto::merkle_tree::cap::CapPolicy =
+    crypto::merkle_tree::cap::CapPolicy::Fixed(2);
+
 fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
     use crypto::merkle_tree::cap::CapPolicy;
     match cap {
@@ -3678,7 +3682,8 @@ fn cap_bytes(cap: crypto::merkle_tree::cap::CapPolicy) -> [u8; 2] {
 /// one-layer GKR ladder left out (a two-layer ladder stays in the text). So
 /// the identity of every program under today's form is the one it had before
 /// the round form and the ladder existed, byte for byte: the text is today's
-/// format as its `Debug` printed it then.
+/// format as its `Debug` printed it then, the retired 4-ary cap
+/// ([`RETIRED_ARITY4_CAP`]) back in its place after the argue.
 pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat) -> String {
     let today = multilinear::whir_chain::ChainFormat {
         rounds: multilinear::whir_chain::RoundForm::Fri,
@@ -3696,7 +3701,19 @@ pub(crate) fn format_identity_text(format: &multilinear::whir_chain::ChainFormat
         text.matches(ladder).count() <= 1,
         "the chain format's Debug names its GKR ladder at most once"
     );
-    text.replacen(field, "", 1).replacen(ladder, "", 1)
+    let group = ", group: ";
+    debug_assert_eq!(
+        text.matches(group).count(),
+        1,
+        "the chain format's Debug names its group fold once"
+    );
+    text.replacen(field, "", 1)
+        .replacen(ladder, "", 1)
+        .replacen(
+            group,
+            &format!(", arity4_cap: {RETIRED_ARITY4_CAP:?}{group}"),
+            1,
+        )
 }
 
 /// ★ The identity a parent holds for a W-LFM child: keccak over the tag, the
@@ -3759,7 +3776,7 @@ pub fn wlfm_program_id(a: &WlfmArtifacts) -> Commitment {
     }
     h.update([c.grind.folding, c.grind.ood, c.grind.query]);
     h.update(cap_bytes(c.format.cap));
-    h.update(cap_bytes(c.format.arity4_cap));
+    h.update(cap_bytes(RETIRED_ARITY4_CAP));
     match c.format.argue {
         ArgueFormat::PerTable => h.update([0u8, 0]),
         ArgueFormat::Batched { bin_log_cells, .. } => h.update([1u8, bin_log_cells]),

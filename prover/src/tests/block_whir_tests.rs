@@ -6085,9 +6085,8 @@ fn block_whir_on_a_real_block() {
         ..production
     };
     println!(
-        "BLOCK BASE: {:?} · arity-4 cap {} · statement tag {}",
+        "BLOCK BASE: {:?} · statement tag {}",
         base.hash,
-        base.arity4_cap,
         String::from_utf8_lossy(&block_whir::block_statement_tag(&base)),
     );
     let mut options = BlockOptions::production();

@@ -1023,8 +1023,9 @@ fn the_dedup_encoding_round_trips_every_wlfm_proof() {
 
 /// ★ The chain format's identity text under a batched argue on today's
 /// one-layer GKR ladder is the text it was before the ladder existed (the
-/// literal below, printed by the format's `Debug` then, less its round form);
-/// a two-layer ladder names itself in the text, so it moves the identity.
+/// literal below, printed by the format's `Debug` then, less its round form,
+/// with the retired 4-ary cap every W-LFM config set); a two-layer ladder
+/// names itself in the text, so it moves the identity.
 #[test]
 fn the_identity_text_of_a_one_layer_ladder_is_unmoved() {
     use multilinear::whir_chain::{ArgueFormat, ChainFormat, GkrLadder, GkrPack};
@@ -1035,8 +1036,8 @@ fn the_identity_text_of_a_one_layer_ladder_is_unmoved() {
     assert_eq!(
         super::wlfm::format_identity_text(&format(ArgueFormat::BATCHED)),
         "ChainFormat { cap: Off, folds: Uniform, stack: StackVars(25), nonces: Three, argue: \
-         Batched { bin_log_cells: 26, pack: Chunks { tree_log_cells: 22 } }, arity4_cap: Off, \
-         group: PerPoly, leaves: Natural, round0: Each, final_poly: Off }"
+         Batched { bin_log_cells: 26, pack: Chunks { tree_log_cells: 22 } }, arity4_cap: \
+         Fixed(2), group: PerPoly, leaves: Natural, round0: Each, final_poly: Off }"
     );
     let off = ArgueFormat::Batched {
         bin_log_cells: 25,
@@ -1046,8 +1047,8 @@ fn the_identity_text_of_a_one_layer_ladder_is_unmoved() {
     assert_eq!(
         super::wlfm::format_identity_text(&format(off)),
         "ChainFormat { cap: Off, folds: Uniform, stack: StackVars(25), nonces: Three, argue: \
-         Batched { bin_log_cells: 25, pack: Off }, arity4_cap: Off, group: PerPoly, leaves: \
-         Natural, round0: Each, final_poly: Off }"
+         Batched { bin_log_cells: 25, pack: Off }, arity4_cap: Fixed(2), group: PerPoly, \
+         leaves: Natural, round0: Each, final_poly: Off }"
     );
     let double = super::wlfm::format_identity_text(&format(
         ArgueFormat::BATCHED.with_ladder(GkrLadder::Double),

@@ -423,11 +423,6 @@ pub struct ChainFormat {
     /// How a proof's tables argue their constraints and buses (D-BATCH).
     /// [`ArgueFormat::PerTable`] = today.
     pub argue: ArgueFormat,
-    /// The Merkle cap policy of a hash whose trees are 4-ary (Poseidon1,
-    /// D-WHIR-P1 D2), its heights in 4-ary levels: [`cap`](Self::cap) prices
-    /// binary caps only. Read at arity 4 alone, so it cannot move a binary
-    /// hash's bytes; `Off` = today.
-    pub arity4_cap: CapPolicy,
     /// How a stack's polynomials are cut into chains (D-ONECHAIN, W-14).
     /// [`GroupFold::PerPoly`] = today.
     pub group: GroupFold,
@@ -454,7 +449,6 @@ impl ChainFormat {
         stack: StackVars::LEGACY,
         nonces: NonceLayout::Three,
         argue: ArgueFormat::PerTable,
-        arity4_cap: CapPolicy::Off,
         group: GroupFold::PerPoly,
         leaves: LeafOrder::Natural,
         round0: Round0Trees::Each,
@@ -469,7 +463,6 @@ impl ChainFormat {
             && self.stack == StackVars::LEGACY
             && self.nonces == NonceLayout::Three
             && self.argue == ArgueFormat::PerTable
-            && self.arity4_cap.is_off()
             && self.group == GroupFold::PerPoly
             && self.leaves == LeafOrder::Natural
             && self.round0 == Round0Trees::Each

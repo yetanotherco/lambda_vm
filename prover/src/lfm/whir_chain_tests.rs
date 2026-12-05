@@ -302,10 +302,6 @@ fn the_single_chain_term_prices_a_stack_of_at_most_two_hundred_fifty_six_pages()
 /// (`LAMBDA_VM_ZF_WHIR_BLOWUP=4`, Q 114), 20 bits there too
 /// (`LAMBDA_VM_ZF_WHIR_GRIND_BITS=20`, Q 112), and all three grinds at 20
 /// bits (`whir_grind=all`).
-///
-/// The format also carries the block base's 4-ary cap
-/// ([`crate::hash_pin::BLOCK_BASE`]), under every grind knob: a 4-ary chain
-/// alone reads it (`ChainFormat::cap_policy_at`).
 #[test]
 #[cfg(not(feature = "test-security"))]
 fn the_production_default_chain_is_first6_under_the_auto_cap() {
@@ -321,7 +317,6 @@ fn the_production_default_chain_is_first6_under_the_auto_cap() {
             stack: multilinear::whir_chain::StackVars::new(27).expect("27"),
             nonces: multilinear::whir_chain::NonceLayout::Spent,
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
             group: multilinear::whir_chain::GroupFold::PerPoly,
             leaves: multilinear::whir_chain::LeafOrder::Natural,
             round0: multilinear::whir_chain::Round0Trees::Each,
@@ -359,7 +354,6 @@ fn the_blowup_opt_out_chain_config_is_pinned() {
             stack: multilinear::whir_chain::StackVars::new(27).expect("27"),
             nonces: multilinear::whir_chain::NonceLayout::Spent,
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
             group: multilinear::whir_chain::GroupFold::PerPoly,
             leaves: multilinear::whir_chain::LeafOrder::Natural,
             round0: multilinear::whir_chain::Round0Trees::Each,
@@ -393,7 +387,6 @@ fn the_grind_bits_opt_out_chain_config_is_pinned() {
             stack: multilinear::whir_chain::StackVars::new(27).expect("27"),
             nonces: multilinear::whir_chain::NonceLayout::Spent,
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
             group: multilinear::whir_chain::GroupFold::PerPoly,
             leaves: multilinear::whir_chain::LeafOrder::Natural,
             round0: multilinear::whir_chain::Round0Trees::Each,
@@ -428,7 +421,6 @@ fn the_grind_opt_out_chain_config_is_pinned() {
             stack: multilinear::whir_chain::StackVars::new(27).expect("27"),
             nonces: multilinear::whir_chain::NonceLayout::Three,
             argue: multilinear::whir_chain::ArgueFormat::PerTable,
-            arity4_cap: crate::hash_pin::BLOCK_BASE.arity4_cap,
             group: multilinear::whir_chain::GroupFold::PerPoly,
             leaves: multilinear::whir_chain::LeafOrder::Natural,
             round0: multilinear::whir_chain::Round0Trees::Each,

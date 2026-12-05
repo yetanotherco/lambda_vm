@@ -82,26 +82,23 @@ pub struct ProofOptions {
     pub format: ProofFormat,
 }
 
-/// A base proof's commitment geometry: which hash commits it and, for an
-/// arity-4 hash, the height of its Merkle caps in 4-ary levels (the binary cap
-/// policies price binary trees only). The WHIR block path dispatches on it
-/// (`prover::block_whir`): a verifier-side constant from the caller, never
-/// read from a proof or the environment, never serialized.
+/// A base proof's commitment geometry: which hash commits it. The WHIR block
+/// path dispatches on it (`prover::block_whir`): a verifier-side constant
+/// from the caller, never read from a proof or the environment, never
+/// serialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BaseFormat {
     pub hash: crate::config::CommitmentHash,
-    pub arity4_cap: CapPolicy,
 }
 
 impl BaseFormat {
-    /// Standard 7-round BLAKE3 over binary trees (the format's binary cap
-    /// applies; no 4-ary cap): the block base,
+    /// Standard 7-round BLAKE3 over binary trees (the format's cap applies):
+    /// the block base,
     /// `multilinear::whir_hash::Blake3Whir`. The hash is named
     /// [`CommitmentHash::Blake3`](crate::config::CommitmentHash::Blake3); its
     /// round count is the configuration's (7).
     pub const B3_WHIR: Self = Self {
         hash: crate::config::CommitmentHash::Blake3,
-        arity4_cap: CapPolicy::Off,
     };
 }
 

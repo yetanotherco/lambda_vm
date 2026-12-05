@@ -161,11 +161,10 @@ fn first_difference(a: &BlockFormat, b: &BlockFormat) -> Option<String> {
 #[test]
 fn the_default_block_format_is_pinned_constant_by_constant() {
     let f = blake3_block_format().expect("the default format");
-    // Literals, so a change inside the base's constant (its hash, its 4-ary
-    // cap) fails here too.
+    // Literals, so a change inside the base's constant fails here too.
     assert_eq!(
         format!("{:?}", f.zf.base),
-        "BaseFormat { hash: Blake3, arity4_cap: Off }",
+        "BaseFormat { hash: Blake3 }",
         "the 7-round BLAKE3 base over binary trees"
     );
     let golden: [(&str, &str); 26] = [
@@ -181,7 +180,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         ("zf.whir_leaves", "Coset"),
         ("zf.whir_trees", "One"),
         ("zf.lfm_merge", "true"),
-        ("zf.base", "BaseFormat { hash: Blake3, arity4_cap: Off }"),
+        ("zf.base", "BaseFormat { hash: Blake3 }"),
         ("group_polys", "4"),
         ("b3_rounds", "Whir { shrink: 3, caps_by_q: true }"),
         ("max_groups", "1024"),

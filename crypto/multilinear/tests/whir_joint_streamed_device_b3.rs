@@ -14,7 +14,6 @@
 #![cfg(feature = "cuda")]
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
-use crypto::merkle_tree::cap::CapPolicy;
 use math::field::element::FieldElement;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField as Ext;
 use math::field::goldilocks::GoldilocksField as F;
@@ -52,7 +51,6 @@ fn config(round0: Round0Trees) -> ChainConfig {
         grind: GrindBits::default(),
         format: ChainFormat {
             folds: WhirFolds::First(FirstFold::new(6).unwrap()),
-            arity4_cap: CapPolicy::Auto,
             group: GroupFold::Indexed,
             leaves: LeafOrder::Coset,
             round0,

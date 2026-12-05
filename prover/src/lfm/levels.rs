@@ -377,8 +377,8 @@ pub fn check_base(base: &BaseFormat) -> Result<(), String> {
     let ok = *base == BaseFormat::B3_WHIR;
     if !ok {
         return Err(format!(
-            "BLAKE3 levels verify their own hash's base, not {:?} (4-ary cap {:?})",
-            base.hash, base.arity4_cap
+            "BLAKE3 levels verify their own hash's base, not {:?}",
+            base.hash
         ));
     }
     Ok(())

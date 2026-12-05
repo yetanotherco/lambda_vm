@@ -7,7 +7,6 @@
 
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::hash::blake3::{BLAKE3_STANDARD_ROUNDS, Blake3Chain};
-use crypto::merkle_tree::cap::CapPolicy;
 use math::field::{
     element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
     goldilocks::GoldilocksField as F,
@@ -38,7 +37,6 @@ fn digest_each(leaves: LeafOrder) -> String {
             folds: WhirFolds::First(FirstFold::new(6).unwrap()),
             group: GroupFold::Indexed,
             leaves,
-            arity4_cap: CapPolicy::Off,
             round0: Round0Trees::Each,
             ..ChainFormat::DEFAULT
         },

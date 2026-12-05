@@ -11,13 +11,10 @@ use crate::tables::memw_aligned::MemwAlignedOrder;
 use crate::tables::register::RegisterFormat;
 use crate::zf_format::WhirBlowup;
 
-/// The `BLOCK BASE:` line: the base hash and 4-ary cap the format names, the
-/// block path's only source for its hash.
+/// The `BLOCK BASE:` line: the base hash the format names, the block path's
+/// only source for its hash.
 pub fn base_line(base: &stark::proof::options::BaseFormat) -> String {
-    format!(
-        "BLOCK BASE: {:?} · 4-ary cap {:?}",
-        base.hash, base.arity4_cap
-    )
+    format!("BLOCK BASE: {:?}", base.hash)
 }
 
 /// The block base format and prover options selected by the environment.
