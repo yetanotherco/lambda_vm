@@ -17,7 +17,6 @@
 
 pub mod airs;
 pub mod algebraic_commit;
-pub mod algebraic_transcript;
 pub mod b3l;
 pub mod b3l_tables;
 pub mod blake3;

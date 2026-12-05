@@ -25,7 +25,7 @@
 //! # The conventions, and what pins them
 //!
 //! **Felt↔byte is canonical BIG-endian**, one rule shared with
-//! [`super::algebraic_transcript`] and with `ByteConversion::write_bytes_be`.
+//! `ByteConversion::write_bytes_be`.
 //!
 //! **A parent is `compress(left, right)`** — one permutation of
 //! `[left ‖ right ‖ capacity]` with the compress domain, which is zero, so a
@@ -424,9 +424,8 @@ where
 ///
 /// # Why this exists at all
 ///
-/// The CHALLENGE stream does not flow through here.
-/// [`super::algebraic_transcript::AlgebraicTranscript`] carries that, because
-/// `prove`/`verify` take the transcript as a parameter. What
+/// The CHALLENGE stream does not flow through here: `prove`/`verify` take the
+/// transcript as a parameter. What
 /// `StarkHash::Transcript` forces is what the prover and verifier derive
 /// *internally from the configuration* — grinding, whose seed is
 /// `transcript.state()` and whose proof-of-work is `H(seed ‖ nonce)`.

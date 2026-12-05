@@ -1,12 +1,6 @@
 //! Replay the WHIR Fiat–Shamir transcript inside the machine. The emitter tracks absorbs and output
 //! cursors so the program reproduces the host schedule.
 //!
-//! RPX uses `DefaultTranscript<E, RpxTranscriptHash>`. Each squeeze hashes the buffer, clears it
-//! and reabsorbs the digest. Candidates are canonical felt lanes in order. Big-endian serialization
-//! and parsing cancel for runtime values on eight-byte boundaries. Pack constant runs in eight-byte
-//! groups with low-side zero padding. [`WhirTranscript::absorb_felts`] rejects a runtime value that
-//! would straddle groups; the statement provides alignment padding.
-//!
 //! Poseidon1 follows `P1Transcript` through [`P1SpongeVar`]. `append_bytes` emits the call's length
 //! and its big-endian felt groups. Preserve each call boundary so roots, nonces and constants get
 //! their own length. Field elements enter as coordinates.
@@ -38,27 +32,20 @@ const BYTE_DIGEST_WORDS: usize = super::layout::blake3::DIGEST_WORDS;
 
 /// The WHIR transcript, replayed. A clone is a fork: the host's
 /// `transcript.clone()`, as the block's per-group forks take it.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct WhirTranscript {
-    /// Constant bytes absorbed but not yet packed into felts. Only a trailing
-    /// run of constants can be pending: any runtime absorb flushes.
-    pending: Vec<u8>,
-    /// Felts absorbed since the last squeeze, in order.
-    buf: Vec<Felt>,
-    /// The last squeeze's four lanes, and how many have been handed out.
-    /// `out_pos == CANDIDATES_PER_SQUEEZE` means "empty, squeeze to refill",
-    /// which is also what every absorb resets it to.
-    out: Option<[Felt; CANDIDATES_PER_SQUEEZE]>,
-    out_pos: usize,
-    /// Squeezes emitted, for the cost pins.
-    squeezes: usize,
-    /// The Poseidon1 sponge, when the builder verifies a Poseidon1 base: every
-    /// call below goes to it and the byte buffer above stays empty.
-    p1: Option<P1Arm>,
-    /// The BLAKE3 byte sponge, when the builder verifies a 7-round BLAKE3
-    /// base (the module doc's "The BLAKE3 arm"): every call below goes to it
-    /// and the felt buffer above stays empty.
-    bytes: Option<TranscriptReplay>,
+    arm: Arm,
+}
+
+/// Which sponge the builder's hash replays.
+#[derive(Clone)]
+enum Arm {
+    /// The Poseidon1 sponge, when the builder verifies a Poseidon1 base.
+    P1(P1Arm),
+    /// The byte sponge (`TranscriptReplay`), when the builder verifies a
+    /// 7-round BLAKE3 base (the module doc's "The BLAKE3 arm"). A Keccak
+    /// builder takes the same arm under its own byte hash.
+    Bytes(TranscriptReplay),
 }
 
 /// The Poseidon1 arm's state: the sponge, and constant lanes absorbed by a
@@ -81,89 +68,53 @@ impl P1Arm {
 }
 
 impl WhirTranscript {
-    /// `DefaultTranscript::new(&[])` — the empty seed is absorbed, which
-    /// appends nothing and invalidates the (already empty) output buffer.
-    pub fn new() -> Self {
-        Self {
-            pending: Vec::new(),
-            buf: Vec::new(),
-            out: None,
-            out_pos: CANDIDATES_PER_SQUEEZE,
-            squeezes: 0,
-            p1: None,
-            bytes: None,
-        }
-    }
-
     /// Start the configured WHIR transcript. Poseidon1 and BLAKE3 start empty, matching their host
-    /// `WhirHash::sponge` implementations.
+    /// `WhirHash::sponge` implementations (`DefaultTranscript::new(&[])` on the byte arm).
     pub fn for_builder(b: &mut LfmBuilder) -> Self {
-        let mut t = Self::new();
-        match b.wrap_hash() {
-            WrapHash::Poseidon1 => {
-                t.p1 = Some(P1Arm {
-                    sponge: P1SpongeVar::new(b),
-                    consts: Vec::new(),
-                });
-            }
-            WrapHash::Blake3 => t.bytes = Some(TranscriptReplay::new(&[])),
-            WrapHash::Keccak | WrapHash::Algebraic => {}
-        }
-        t
+        let arm = match b.wrap_hash() {
+            WrapHash::Poseidon1 => Arm::P1(P1Arm {
+                sponge: P1SpongeVar::new(b),
+                consts: Vec::new(),
+            }),
+            WrapHash::Blake3 | WrapHash::Keccak => Arm::Bytes(TranscriptReplay::new(&[])),
+        };
+        Self { arm }
     }
 
     /// Whether this transcript replays the BLAKE3 byte sponge.
     pub fn is_bytes(&self) -> bool {
-        self.bytes.is_some()
+        matches!(self.arm, Arm::Bytes(_))
     }
 
     /// Append a constant byte run. Poseidon1 prefixes its length for this call, while BLAKE3
     /// appends the raw bytes.
     pub fn absorb_const_bytes(&mut self, bytes: &[u8]) {
-        if let Some(arm) = &mut self.p1 {
-            arm.consts.push(FE::from(bytes.len() as u64));
-            arm.consts.extend(const_byte_felts(bytes));
-            return;
+        match &mut self.arm {
+            Arm::P1(arm) => {
+                arm.consts.push(FE::from(bytes.len() as u64));
+                arm.consts.extend(const_byte_felts(bytes));
+            }
+            Arm::Bytes(t) => t.append_const_bytes(bytes),
         }
-        if let Some(t) = &mut self.bytes {
-            t.append_const_bytes(bytes);
-            return;
-        }
-        self.pending.extend_from_slice(bytes);
-        self.invalidate();
     }
 
-    /// Absorb runtime felts. RPX requires the preceding constants to end at a felt boundary.
-    /// Poseidon1 absorbs field lanes without a length; BLAKE3 streams eight big-endian bytes per
-    /// felt.
+    /// Absorb runtime felts. Poseidon1 absorbs field lanes without a length; BLAKE3 streams eight
+    /// big-endian bytes per felt.
     pub fn absorb_felts(&mut self, b: &mut LfmBuilder, felts: &[Felt]) {
-        if let Some(arm) = &mut self.p1 {
-            let sponge = arm.ready(b);
-            for felt in felts {
-                sponge.put_felt(b, *felt);
+        match &mut self.arm {
+            Arm::P1(arm) => {
+                let sponge = arm.ready(b);
+                for felt in felts {
+                    sponge.put_felt(b, *felt);
+                }
             }
-            return;
-        }
-        if let Some(t) = &mut self.bytes {
-            for felt in felts {
-                let halves = super::transcript_replay::felt_be_halves(b, *felt);
-                append_runtime_halves(t, &halves);
+            Arm::Bytes(t) => {
+                for felt in felts {
+                    let halves = super::transcript_replay::felt_be_halves(b, *felt);
+                    append_runtime_halves(t, &halves);
+                }
             }
-            return;
         }
-        assert_eq!(
-            self.pending.len() % BYTES_PER_FELT,
-            0,
-            "a runtime value must start on a felt boundary — {} constant bytes are pending, \
-             which is {} short. The statement's computed padding is what guarantees this; \
-             emitting a byte shift here instead is the bug class that is correct on a fixture \
-             and wrong on a block.",
-            self.pending.len(),
-            BYTES_PER_FELT - self.pending.len() % BYTES_PER_FELT
-        );
-        self.flush_pending(b);
-        self.buf.extend_from_slice(felts);
-        self.invalidate();
     }
 
     /// `append_field_element` of a cubic extension element: its three
@@ -173,8 +124,8 @@ impl WhirTranscript {
         self.absorb_felts(b, &lanes[..COORDINATES_PER_EXT]);
     }
 
-    /// `append_bytes(root, 32)`: a commitment is four canonical felts, big-endian
-    /// (`digest_to_commitment`, `rpx/mod.rs:428`).
+    /// `append_bytes(root, 32)` of a one-cell commitment: four canonical felts,
+    /// big-endian (`digest_to_commitment`).
     pub fn absorb_digest(&mut self, b: &mut LfmBuilder, digest: Cell) {
         self.absorb_root(b, WrapDigest::from_cell(digest));
     }
@@ -191,10 +142,10 @@ impl WhirTranscript {
         self.absorb_digest_lanes(b, std::slice::from_ref(lanes));
     }
 
-    /// Absorb one 32-byte root. Felt hashes use four big-endian felts and BLAKE3 uses eight
+    /// Absorb one 32-byte root. Poseidon1 uses four big-endian felts and BLAKE3 uses eight
     /// little-endian halves.
     pub fn absorb_digest_lanes(&mut self, b: &mut LfmBuilder, lanes: &[[Felt; 4]]) {
-        if let Some(t) = &mut self.bytes {
+        if let Arm::Bytes(t) = &mut self.arm {
             assert_eq!(
                 lanes.len(),
                 BYTE_DIGEST_WORDS,
@@ -207,7 +158,7 @@ impl WhirTranscript {
         assert_eq!(
             lanes.len(),
             1,
-            "a felt-sponge digest is one cell of four felts"
+            "a Poseidon1 digest is one cell of four felts"
         );
         self.absorb_byte_felts(b, DIGEST_FELTS * BYTES_PER_FELT, &lanes[0]);
     }
@@ -219,7 +170,7 @@ impl WhirTranscript {
 
     /// One `append_bytes` of the canonical big-endian bytes of `felts`, eight
     /// a felt (a W-LFM statement's public word is four): under Poseidon1 the
-    /// length then the felts, under RPX the felts, under BLAKE3 the bytes.
+    /// length then the felts, under BLAKE3 the bytes.
     pub fn absorb_be_felts(&mut self, b: &mut LfmBuilder, felts: &[Felt]) {
         self.absorb_byte_felts(b, BYTES_PER_FELT * felts.len(), felts);
     }
@@ -228,62 +179,37 @@ impl WhirTranscript {
     /// endian: the felts on the byte arm, the length and then the felts under
     /// Poseidon1.
     fn absorb_byte_felts(&mut self, b: &mut LfmBuilder, len: usize, felts: &[Felt]) {
-        if let Some(arm) = &mut self.p1 {
+        if let Arm::P1(arm) = &mut self.arm {
             arm.consts.push(FE::from(len as u64));
         }
         self.absorb_felts(b, felts);
     }
 
-    /// Hash, clear and reabsorb the digest to refill. Keep the reabsorption: without it successive
-    /// draws can repeat, even if the first pinned value matches. BLAKE3 draws use
+    /// Four Poseidon1 candidates: the sponge squeezes lanes, not digests. BLAKE3 draws use
     /// [`Self::sample_ext`] and [`Self::sample_u64_pow2`].
     pub fn squeeze(&mut self, b: &mut LfmBuilder) -> [Felt; CANDIDATES_PER_SQUEEZE] {
-        assert!(
-            self.bytes.is_none(),
-            "a BLAKE3 squeeze is bytes, not four felts: draw through sample_ext / sample_u64_pow2"
+        let sponge = self.p1_sponge(
+            b,
+            "a BLAKE3 squeeze is bytes, not four felts: draw through sample_ext / sample_u64_pow2",
         );
-        if let Some(arm) = &mut self.p1 {
-            // Four candidates: the Poseidon1 sponge squeezes lanes, not digests.
-            let sponge = arm.ready(b);
-            return core::array::from_fn(|_| sponge.squeeze(b));
-        }
-        let felts = self.felts_now(b);
-        let digest = WrapHash::Algebraic.leaf_hash(b, &felts);
-        let lanes = b.unpack(digest.cells()[0]);
-        self.pending.clear();
-        self.buf = lanes.to_vec();
-        self.out = Some(lanes);
-        self.out_pos = 0;
-        self.squeezes += 1;
-        lanes
+        core::array::from_fn(|_| sponge.squeeze(b))
     }
 
-    /// `next_sample_u64` — one candidate, refilling with a squeeze when the
-    /// buffer is spent. A candidate is a squeeze lane: `digest_to_commitment`
-    /// writes felt `i` as the big-endian bytes `8i..8i+8` and the sampler reads
-    /// exactly those with `from_be_bytes`, so the two conversions cancel.
+    /// `next_sample_u64` under Poseidon1: one squeezed lane.
     pub fn next_candidate(&mut self, b: &mut LfmBuilder) -> Felt {
-        assert!(
-            self.bytes.is_none(),
+        self.p1_sponge(
+            b,
             "a BLAKE3 candidate is a 64-bit integer, not a felt: draw through sample_ext / \
-             sample_u64_pow2"
-        );
-        if let Some(arm) = &mut self.p1 {
-            return arm.ready(b).squeeze(b);
-        }
-        if self.out.is_none() || self.out_pos >= CANDIDATES_PER_SQUEEZE {
-            self.squeeze(b);
-        }
-        let lane = self.out.expect("a squeeze just filled the buffer")[self.out_pos];
-        self.out_pos += 1;
-        lane
+             sample_u64_pow2",
+        )
+        .squeeze(b)
     }
 
-    /// Draw three coordinates. Felt sponge lanes are already canonical. BLAKE3 consumes two
+    /// Draw three coordinates. Poseidon1 lanes are already canonical. BLAKE3 consumes two
     /// candidates per coordinate, and [`TranscriptReplay::sample_felt`] rejects only if both miss,
     /// where the host would draw again.
     pub fn sample_ext(&mut self, b: &mut LfmBuilder) -> Ext {
-        if let Some(t) = &mut self.bytes {
+        if let Arm::Bytes(t) = &mut self.arm {
             return t.sample_ext(b);
         }
         let a0 = self.next_candidate(b);
@@ -295,7 +221,7 @@ impl WhirTranscript {
     /// Sample the low `nbits` for the Merkle walk. The power-of-two bound gives threshold zero. On
     /// BLAKE3 the requested bits are in the low `u32` half.
     pub fn sample_u64_pow2(&mut self, b: &mut LfmBuilder, nbits: usize) -> Vec<Bit> {
-        if let Some(t) = &mut self.bytes {
+        if let Arm::Bytes(t) = &mut self.arm {
             return t.sample_u64_pow2(b, nbits);
         }
         let candidate = self.next_candidate(b);
@@ -307,69 +233,40 @@ impl WhirTranscript {
     /// digest.
     pub fn state(&mut self, b: &mut LfmBuilder) -> Cell {
         assert!(
-            self.bytes.is_none(),
+            !self.is_bytes(),
             "a BLAKE3 state is two words: read it with state_digest"
         );
         self.state_digest(b)[0]
     }
 
-    /// `state()` in the builder's digest width: one cell under the felt
-    /// sponges, two words of `u32` lanes under BLAKE3 (`Blake3Std` over the
-    /// segment, unreversed: production finalizes a clone, with no reversal).
+    /// `state()` in the builder's digest width: one cell under Poseidon1, two
+    /// words of `u32` lanes under BLAKE3 (`Blake3Std` over the segment,
+    /// unreversed: production finalizes a clone, with no reversal).
     pub fn state_digest(&mut self, b: &mut LfmBuilder) -> WrapDigest {
-        if let Some(t) = &mut self.bytes {
-            return t.state(b);
+        match &mut self.arm {
+            Arm::Bytes(t) => t.state(b),
+            Arm::P1(arm) => WrapDigest::from_cell(arm.ready(b).digest(b)),
         }
-        if let Some(arm) = &mut self.p1 {
-            return WrapDigest::from_cell(arm.ready(b).digest(b));
-        }
-        let felts = self.felts_now(b);
-        WrapHash::Algebraic.leaf_hash(b, &felts)
     }
 
     /// Whether a runtime absorb here starts on a 4-byte boundary of the
     /// BLAKE3 segment, where its halves go in as they stand: off one, each is
-    /// spliced byte by byte ([`append_runtime_halves`]). Always under the
-    /// felt sponges, which take whole felts.
+    /// spliced byte by byte ([`append_runtime_halves`]). Always under
+    /// Poseidon1, which takes whole felts.
     pub fn on_word_boundary(&self) -> bool {
-        self.bytes
-            .as_ref()
-            .is_none_or(|t| t.segment_len().is_multiple_of(4))
-    }
-
-    /// Squeezes emitted so far.
-    pub fn squeezes(&self) -> usize {
-        self.squeezes
-    }
-
-    /// Emit-time output position, for tests that pin the consumption schedule.
-    pub fn out_pos(&self) -> usize {
-        self.out_pos
-    }
-
-    /// Read buffered felts followed by the pending constants packed as in `sponge_leaf_bytes`.
-    /// Preserve the pending run so later absorbs can extend a partial group.
-    fn felts_now(&self, b: &mut LfmBuilder) -> Vec<Felt> {
-        let mut felts = self.buf.clone();
-        felts.extend(pack_const_bytes(b, &self.pending));
-        felts
-    }
-
-    /// Moves the pending constants into the felt buffer. Only called where the
-    /// run is known to end on a felt boundary, so no group is left partial.
-    fn flush_pending(&mut self, b: &mut LfmBuilder) {
-        if self.pending.is_empty() {
-            return;
+        match &self.arm {
+            Arm::Bytes(t) => t.segment_len().is_multiple_of(4),
+            Arm::P1(_) => true,
         }
-        let packed = pack_const_bytes(b, &self.pending);
-        self.pending.clear();
-        self.buf.extend(packed);
     }
 
-    /// Every absorb drops the buffered squeeze output, so a challenge can never
-    /// predate the input it must depend on (`default_transcript.rs:206-210`).
-    fn invalidate(&mut self) {
-        self.out_pos = CANDIDATES_PER_SQUEEZE;
+    /// The Poseidon1 sponge, its pending constants put; `refusal` names the
+    /// byte arm's draw to use instead.
+    fn p1_sponge(&mut self, b: &mut LfmBuilder, refusal: &str) -> &mut P1SpongeVar {
+        match &mut self.arm {
+            Arm::P1(arm) => arm.ready(b),
+            Arm::Bytes(_) => panic!("{refusal}"),
+        }
     }
 }
 
@@ -383,19 +280,9 @@ fn append_runtime_halves(t: &mut TranscriptReplay, halves: &[Felt]) {
     }
 }
 
-/// Constant bytes as the felts `sponge_leaf_bytes` would read: 8-byte
-/// BIG-endian groups, the trailing partial group zero-extended on the LOW side
-/// (`rpx/mod.rs:396-406` writes the available bytes at the FRONT of a zeroed
-/// eight-byte buffer, so the missing ones are the low bytes).
-fn pack_const_bytes(b: &mut LfmBuilder, bytes: &[u8]) -> Vec<Felt> {
-    const_byte_felts(bytes)
-        .into_iter()
-        .map(|felt| b.felt_const(felt))
-        .collect()
-}
-
-/// The values [`pack_const_bytes`] interns: `rpx::felts_from_bytes`, the rule
-/// both sponges read bytes by.
+/// Constant bytes as Poseidon1's `append_bytes` reads them: 8-byte BIG-endian
+/// groups, the trailing partial group zero-extended on the LOW side (the
+/// available bytes sit at the FRONT of a zeroed eight-byte buffer).
 fn const_byte_felts(bytes: &[u8]) -> Vec<FE> {
     bytes
         .chunks(BYTES_PER_FELT)
@@ -777,9 +664,8 @@ pub fn ext_from_lanes(a0: FE, a1: FE, a2: FE) -> FEE {
     FEE::new([a0, a1, a2])
 }
 
-/// Reuse [`super::epoch::emit_grinding_check`] for RPX's transcript digest. The host hashes
-/// `PREFIX ‖ seed ‖ factor` and then `inner ‖ nonce_be`. The inner digest is already the outer
-/// input's first rate cell. Check the top `bits` bits of the canonical first outer lane.
+/// Check the grinding nonce against the transcript's state with
+/// [`super::epoch::emit_grinding_check`], then absorb the nonce as the host does.
 pub fn emit_grind_check(
     b: &mut LfmBuilder,
     transcript: &mut WhirTranscript,

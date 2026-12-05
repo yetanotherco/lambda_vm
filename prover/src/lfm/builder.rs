@@ -143,10 +143,6 @@ pub struct LfmBuilder {
     /// The wrap hash belongs to the whole program. Every Merkle and transcript emitter reads this
     /// choice so commitments and replay stay aligned.
     wrap_hash: WrapHash,
-    /// D-HASH stage-0 census geometry (tests only; `None` everywhere else):
-    /// the arena the width-16 walk's third sibling is hinted from. See
-    /// [`LfmBuilder::with_p1w16_census`].
-    p1w16_census: Option<ArenaId>,
     /// Whether a [`WrapHash::Blake3`] program's compressions are the lean
     /// tables' standard 7-round rows ([`Self::b3_compress`]) rather than
     /// `LFM_BLAKE3`'s. Off by default: every program today emits what it
@@ -361,24 +357,6 @@ impl LfmBuilder {
             reads,
             outside,
         }
-    }
-
-    /// Census only. Emit rate-12 leaves and transcripts and four-ary paths to count the width-16
-    /// geometry. This mode does not produce an executable width-16 program.
-    #[cfg(test)]
-    pub fn with_p1w16_census(mut self) -> Self {
-        assert!(
-            self.instrs.is_empty() && self.sealed == 0 && self.next_addr == 0,
-            "the census geometry is program shape and must be chosen before emission"
-        );
-        let arena = self.declare_arena(1);
-        self.p1w16_census = Some(arena);
-        self
-    }
-
-    /// The census geometry's sibling arena, when the census geometry is on.
-    pub fn p1w16_census(&self) -> Option<ArenaId> {
-        self.p1w16_census
     }
 
     fn alloc(&mut self) -> Addr {

@@ -88,12 +88,10 @@ fn rp1a_uncapped_odd_top_host_and_guest_refuse() {
     }
 }
 
-/// `TranscriptReplay::sample` (the keccak duplex's raw sample) has NO
-/// Poseidon1 arm: under a Poseidon1 builder it falls to the RPX chain, which
-/// would drain the pending segment away from ZisK's sponge. It is caught
-/// LOUDLY, not silently: the chain's rows are twelve-felt `Hash` rows, and a
-/// program that also has the socket's `Hash16` rows is refused by the
-/// validator (`MixedHashWidths`).
+/// `TranscriptReplay::sample` (the byte duplex's raw sample) has NO
+/// Poseidon1 arm. It is caught LOUDLY, not silently: under a Poseidon1 builder
+/// it emits a twelve-felt `Hash` row, and a program that also has the socket's
+/// `Hash16` rows is refused by the validator (`MixedHashWidths`).
 #[test]
 fn rp1a_a_raw_sample_under_poseidon1_is_refused_not_silent() {
     use super::transcript_replay::TranscriptReplay;
@@ -104,7 +102,7 @@ fn rp1a_a_raw_sample_under_poseidon1_is_refused_not_silent() {
     let f = t.sample_felt(&mut b); // drives ZisK's sponge: Hash16 rows
     b.public(f.as_cell());
     t.append_word(&mut b, w); // lazily pending
-    let s = t.sample(&mut b); // the missing arm: the RPX chain takes it
+    let s = t.sample(&mut b); // the missing arm: one twelve-felt row
     b.public(s.cells()[0]);
     let f2 = t.sample_felt(&mut b);
     b.public(f2.as_cell());

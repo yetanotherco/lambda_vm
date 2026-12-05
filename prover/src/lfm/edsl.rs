@@ -117,8 +117,7 @@ impl SpongeVar {
         self.absorb(b, c1);
     }
 
-    /// The chain's state cell as it stands, WITHOUT advancing — what
-    /// `AlgebraicTranscript::state` serialises, and what grinding seeds from.
+    /// The chain's state cell as it stands, WITHOUT advancing.
     ///
     /// Observation only: nothing here absorbs or squeezes, so a later step sees
     /// the state this returned. That is the same contract
@@ -481,9 +480,8 @@ pub fn keccak_hash_pair(
 ///
 /// ⛔ **Byte arms only, and this doc used to say "hash-agnostic".** It is
 /// reached solely from [`WrapHash::hash_pair`]'s `Some(byte_hash)` arm, and it
-/// goes through [`digest_halves`], which is the byte digest's view — an
-/// algebraic digest has no `u32` halves to stream. The algebraic parent is
-/// `algebraic_hash_pair`, a compress over cells, and it builds no stream at all.
+/// goes through [`digest_halves`], which is the byte digest's view — a
+/// one-cell digest has no `u32` halves to stream.
 ///
 /// Across the TWO byte hashes it genuinely is uniform: `hash_new_parent`
 /// streams the two 32-byte nodes with no domain separation and no ordering
@@ -491,9 +489,6 @@ pub fn keccak_hash_pair(
 /// permutation (inside the 136-byte rate) and one BLAKE3 compression (exactly
 /// one 64-byte block). Both are one invocation, which is why the parent layer
 /// is 1:1 across that switch and the whole win there is per-compression cost.
-/// ⚖ One invocation is also what an algebraic parent costs (8 felts fills the
-/// rate exactly), so the LEVEL count is uniform across all three — it is only
-/// the byte STREAM that is not.
 fn parent_stream(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> Vec<Felt> {
     let left_halves = digest_halves(b, left);
     let right_halves = digest_halves(b, right);
@@ -544,40 +539,25 @@ pub fn keccak_merkle_tree_root(b: &mut LfmBuilder, leaves: &[KeccakDigest]) -> K
 ///   code) is a real control rather than a different code path.
 ///
 /// The default is [`Blake3`](WrapHash::Blake3); every published builder still
-/// names its hash, see [`WrapHash::production`] and the header of
-/// `programs.rs`.
+/// names its hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WrapHash {
     Keccak,
     #[default]
     Blake3,
-    /// ★ **One variant for the whole ALGEBRAIC family**, and that is the point.
-    ///
-    /// RPO, RPX and Poseidon share this arm because they share everything the
-    /// EMITTER cares about: state 12, rate 8, capacity 4, and a **one-cell
-    /// four-felt digest** against the byte hashes' two-cell 32-byte one. Which
-    /// permutation the emitted socket rows actually prove is `HasherKind`,
-    /// chosen when the AIR set is built — an orthogonal axis. So a fourth
-    /// algebraic candidate needs no emitter work at all.
-    ///
-    /// ⚠ The byte-stream constructions (`hash_bytes`, `hash_bytes_with_rev`)
-    /// have **no meaning here**: what they hash IS felts, serialised only
-    /// because the incumbent hashes are byte-oriented. On this arm the
-    /// serialisation is deleted at the call site rather than reimplemented.
-    Algebraic,
     /// ZisK's Poseidon1 at width 16 (`super::p1w16_emit`): a one-cell digest
-    /// like [`WrapHash::Algebraic`]'s, but its own leaf (rate 12), 4-ary trees,
-    /// sponge transcript and width-8 grinding. The configuration of a level-0
+    /// of four felts, its own leaf (rate 12), 4-ary trees, sponge transcript
+    /// and width-8 grinding. The configuration of a level-0
     /// program that verifies a Poseidon1 base proof; its hash rows are
     /// `Instr::Hash16`.
     Poseidon1,
 }
 
 impl WrapHash {
-    /// Whether a digest is ONE cell of four field elements (every algebraic
-    /// configuration) rather than a byte digest's two words.
+    /// Whether a digest is ONE cell of four field elements (Poseidon1) rather
+    /// than a byte digest's two words.
     pub const fn one_cell_digest(self) -> bool {
-        matches!(self, WrapHash::Algebraic | WrapHash::Poseidon1)
+        matches!(self, WrapHash::Poseidon1)
     }
 
     /// Children per Merkle node.
@@ -597,57 +577,16 @@ impl WrapHash {
         }
     }
 
-    /// The wrap hash for the generic RPX host-proof helpers.
-    ///
-    /// **Any wrap program that AUTHENTICATES a host proof must hash the way the
-    /// host committed.** Its Merkle walks re-derive roots the host built and its
-    /// leaf hashes reproduce leaves the host hashed; under the wrong hash none
-    /// of that reconstructs, and the leg is verifying nothing.
-    ///
-    /// ⚠ **It does not fail as a wrong digest.** The walk produces a root
-    /// matching nothing, the leg then inverts a difference that should have been
-    /// non-zero, and the executor reports `DivByZero` at some address. That is
-    /// the diagnostic signature of a leg left on the default — and it is why
-    /// this is a named function rather than a constant each site spells out,
-    /// because the failure names neither the hash nor the site.
-    ///
-    /// The published block and W-LFM builders select BLAKE3 explicitly. This
-    /// helper keeps the generic RPX fixture paths on their host's hash.
-    ///
-    /// **Not for programs that are ABOUT a hash.** The R1b/R1c/R1d keccak
-    /// instruments and `program_id_program_source` name their hash directly and
-    /// must keep doing so.
-    pub const fn production() -> Self {
-        WrapHash::Algebraic
-    }
-
-    /// This configuration's BYTE-stream hash, when it has one.
-    ///
-    /// ★ `None` on the algebraic arm is a FACT about that arm, not an error to
-    /// report. A byte-stream hash returns a 32-byte digest — two cells — and an
-    /// algebraic digest is four felts, one cell; there is no value of the return
-    /// type that would be correct. The "rev" half is worse still: a BYTE
-    /// reversal is not an operation on a field element at all.
-    ///
-    /// ⚠ **This replaces an emit-time panic, and the replacement is the point.**
-    /// While the byte constructions lived on [`WrapHash`] itself they needed an
-    /// algebraic arm, and that arm could only panic. The panic was recorded as an
-    /// INTERIM whose exit was "the algebraic path becomes UNABLE to reach a
-    /// byte-digest API, and then the panic is DELETED rather than kept as a
-    /// belt" — a retained defensive panic behind a type-level impossibility being
-    /// exactly the dead production panic this repo's no-production-panic policy
-    /// exists to prevent. Moving the constructions to [`ByteWrapHash`] is that
-    /// exit: an algebraic configuration cannot name them, so there is nothing
-    /// left to defend against.
-    ///
-    /// Every caller matches on this, and the `None` arm IS that caller's
-    /// algebraic implementation — so the exhaustiveness that used to be an
-    /// assertion is now the control flow.
+    /// This configuration's BYTE-stream hash, when it has one: `None` under
+    /// Poseidon1, whose digest is four felts (one cell) rather than 32 bytes,
+    /// so no byte-digest construction has a meaning there. The byte
+    /// constructions live on [`ByteWrapHash`], which a one-cell configuration
+    /// cannot name; every caller's `None` arm is its Poseidon1 implementation.
     pub const fn byte_hash(self) -> Option<ByteWrapHash> {
         match self {
             WrapHash::Keccak => Some(ByteWrapHash::Keccak),
             WrapHash::Blake3 => Some(ByteWrapHash::Blake3),
-            WrapHash::Algebraic | WrapHash::Poseidon1 => None,
+            WrapHash::Poseidon1 => None,
         }
     }
 
@@ -658,11 +597,8 @@ impl WrapHash {
     /// nowhere else: a leaf absorbs 136 bytes per keccak permutation against 64
     /// per BLAKE3 compression.
     pub fn leaf_hash(self, b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
-        if self == WrapHash::Poseidon1 {
-            return super::p1w16_emit::leaf_hash(b, values);
-        }
         match self.byte_hash() {
-            None => Self::algebraic_leaf_hash(b, values),
+            None => super::p1w16_emit::leaf_hash(b, values),
             Some(ByteWrapHash::Blake3) if b.b3_lean() => {
                 assert!(!values.is_empty(), "a leaf covers at least one column");
                 b3_felt_chain(b, ChainStart::Iv, 0, values, 8 * values.len())
@@ -674,87 +610,25 @@ impl WrapHash {
         }
     }
 
-    /// ★ The ALGEBRAIC parent: one `compress` row, one cell out.
-    ///
-    /// The socket primitive `b.compress` already exists and is gated; this is
-    /// the wrap-world name for it. Under RPO the compress domain is zero, so
-    /// this is literally `Rpo256::merge` and matches
-    /// `algebraic_commit`'s `parent` on the host.
-    fn algebraic_hash_pair(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
-        debug_assert_eq!(left.len(), 1, "an algebraic digest is one cell");
-        debug_assert_eq!(right.len(), 1, "an algebraic digest is one cell");
+    /// The one-cell parent: one `compress` row, one cell out. Poseidon1's
+    /// trees are 4-ary ([`super::p1w16_emit::node4`]): its walks and tree
+    /// builds never take a binary parent, so no Poseidon1 program reaches
+    /// this.
+    fn one_cell_hash_pair(b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
+        debug_assert_eq!(left.len(), 1, "a one-cell digest is one cell");
+        debug_assert_eq!(right.len(), 1, "a one-cell digest is one cell");
         WrapDigest::from_cell(
             b.compress(left[0].as_digest(), right[0].as_digest())
                 .as_cell(),
         )
     }
 
-    /// ★ The ALGEBRAIC leaf: the rate-8 OVERWRITE DUPLEX.
-    ///
-    /// Eight fresh felts per permutation, against the socket leaf chain's four —
-    /// the convention this lane priced at 25% of the aggregation program. Each
-    /// block overwrites the two rate cells and carries the capacity cell from
-    /// the previous permutation, which is exactly `MODE_P`: three cells in,
-    /// three out, already in the frozen bus contract.
-    ///
-    /// ⚠ Every constant comes from the ONE rule
-    /// (`algebraic_commit::leaf_capacity`), never restated here — the capacity
-    /// is program data under `MODE_P`, so a second definition of it is a root
-    /// the host cannot reproduce. This mirrors
-    /// `algebraic_commit::sponge_leaf` step for step.
-    fn algebraic_leaf_hash(b: &mut LfmBuilder, values: &[Felt]) -> WrapDigest {
-        use super::algebraic_commit::leaf_capacity;
-
-        let zero = b.felt_const(FE::zero());
-        let zero_cell = b.digest_const([FE::zero(); 4]).as_cell();
-
-        // Four felts per cell, the tail zero-padded.
-        let cells: Vec<Cell> = values
-            .chunks(4)
-            .map(|c| {
-                let lanes: [Felt; 4] = core::array::from_fn(|i| c.get(i).copied().unwrap_or(zero));
-                b.pack_word(lanes)
-            })
-            .collect();
-
-        // The capacity carries the padding flag and the leaf domain.
-        let mut cap = b.digest_const(leaf_capacity(values.len())).as_cell();
-        if cells.is_empty() {
-            // An empty leaf never permutes — the digest is the initial rate,
-            // which is zero. `sponge_leaf` returns the same.
-            return WrapDigest::from_cell(zero_cell);
-        }
-
-        if b.p1w16_census().is_some() {
-            // Census geometry: a rate-12 block is three words, one width-16
-            // permutation (stand-in row; the capacity chaining is not emitted).
-            let mut digest = zero_cell;
-            for block in cells.chunks(3) {
-                let w = |i: usize| block.get(i).copied().unwrap_or(zero_cell);
-                digest = b.permute([w(0), w(1), w(2)])[0];
-            }
-            let _ = cap;
-            return WrapDigest::from_cell(digest);
-        }
-
-        let mut digest = zero_cell;
-        for block in cells.chunks(2) {
-            let rate0 = block[0];
-            let rate1 = block.get(1).copied().unwrap_or(zero_cell);
-            let out = b.permute([rate0, rate1, cap]);
-            digest = out[0];
-            cap = out[2];
-        }
-        WrapDigest::from_cell(digest)
-    }
-
     /// The production Merkle PARENT hash: `hash(left ‖ right)`.
     ///
     /// One invocation under every hash — 64 bytes fits inside keccak's 136-byte
-    /// rate, IS exactly one BLAKE3 block, and an algebraic parent's two digest
-    /// cells fill the rate-8 sponge exactly. ⚠ Three arms, not two: the byte
-    /// ones build a stream through `parent_stream`, the algebraic one
-    /// compresses cells and builds no stream. This is the step
+    /// rate and IS exactly one BLAKE3 block. The byte arms build a stream
+    /// through `parent_stream`; the one-cell arm compresses cells and builds
+    /// no stream. This is the step
     /// [`WrapHash::merkle_walk`] performs once per level after its `Select`, and
     /// the step a whole-tree build performs once per internal node with no
     /// `Select` at all: a tree's child ORDER is known when the program is
@@ -762,7 +636,7 @@ impl WrapHash {
     /// and the build hash the same way" a property of the code.
     pub fn hash_pair(self, b: &mut LfmBuilder, left: WrapDigest, right: WrapDigest) -> WrapDigest {
         match self.byte_hash() {
-            None => Self::algebraic_hash_pair(b, left, right),
+            None => Self::one_cell_hash_pair(b, left, right),
             Some(ByteWrapHash::Blake3) if b.b3_lean() => {
                 // One block, the two digests' four words as they stand: no
                 // `Unpack` or `Pack`, the head range-checks every lane.
@@ -809,14 +683,10 @@ impl WrapHash {
             return super::p1w16_emit::walk4(b, leaf, bits, siblings);
         }
         assert_eq!(bits.len(), siblings.len(), "one sibling per level");
-        if let (Some(arena), None) = (b.p1w16_census(), self.byte_hash()) {
-            return p1w16_census_walk(b, arena, leaf, bits, siblings);
-        }
         let mut current = leaf;
         for (bit, sibling) in bits.iter().zip(siblings) {
             // ★ EVERY cell of the digest swaps on the SAME bit — a loop rather
-            // than two hard-coded halves, so a ONE-cell algebraic digest costs
-            // ONE select per level where a byte digest costs two.
+            // than two hard-coded halves.
             debug_assert_eq!(
                 current.len(),
                 sibling.len(),
@@ -863,24 +733,6 @@ impl WrapHash {
             return super::p1w16_emit::tree_root4(b, leaves);
         }
         let mut level = leaves.to_vec();
-        if b.p1w16_census().is_some() && self.byte_hash().is_none() {
-            // Census geometry: 4-ary nodes (one stand-in row each); an odd
-            // height leaves one binary level at the top.
-            while level.len() > 1 {
-                level = if level.len().is_multiple_of(4) {
-                    level
-                        .chunks_exact(4)
-                        .map(|q| WrapDigest::from_cell(b.permute([q[0][0], q[1][0], q[2][0]])[0]))
-                        .collect()
-                } else {
-                    level
-                        .chunks_exact(2)
-                        .map(|pair| self.hash_pair(b, pair[0], pair[1]))
-                        .collect()
-                };
-            }
-            return level[0];
-        }
         while level.len() > 1 {
             level = level
                 .chunks_exact(2)
@@ -889,39 +741,6 @@ impl WrapHash {
         }
         level[0]
     }
-}
-
-/// ⚠ CENSUS ONLY ([`LfmBuilder::with_p1w16_census`]): a 4-ary Merkle walk.
-///
-/// Per two index bits `(b0, b1)`: the current node and the level-0 sibling are
-/// placed by one `Select` on `b0`; that pair and the two level-1 siblings are
-/// placed by two `Select`s on `b1`; one width-16 node hashes the four
-/// (stand-in `permute` row over three of the cells). A 4-ary level carries
-/// THREE sibling digests where two binary levels carry two: the given
-/// `siblings[2k]`, `siblings[2k+1]` and one more hinted word. An odd walk
-/// ends with one binary level.
-fn p1w16_census_walk(
-    b: &mut LfmBuilder,
-    arena: super::instr::ArenaId,
-    leaf: WrapDigest,
-    bits: &[Bit],
-    siblings: &[WrapDigest],
-) -> WrapDigest {
-    let mut current = leaf[0];
-    let mut k = 0;
-    while k + 1 < bits.len() {
-        let extra = b.hint_word(arena, 0);
-        let (x0, x1) = b.select(bits[k], current, siblings[k][0]);
-        let (y0, _y2) = b.select(bits[k + 1], x0, siblings[k + 1][0]);
-        let (y1, _y3) = b.select(bits[k + 1], x1, extra);
-        current = b.permute([y0, y1, _y2])[0];
-        k += 2;
-    }
-    if k < bits.len() {
-        let (l, r) = b.select(bits[k], current, siblings[k][0]);
-        current = b.compress(l.as_digest(), r.as_digest()).as_cell();
-    }
-    WrapDigest::from_cell(current)
 }
 
 /// Bytes in a commitment / Merkle node.

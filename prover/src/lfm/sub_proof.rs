@@ -337,8 +337,8 @@ pub fn emit_leaf_hash_rows(
         return edsl::wrap_leaf_hash(b, &felts);
     }
 
-    // Algebraic leaves absorb the original coordinate felts in unpack order, which matches the
-    // host's three-coordinate big-endian stream.
+    // A one-cell (Poseidon1) leaf absorbs the original coordinate felts in unpack order, which
+    // matches the host's three-coordinate big-endian stream.
     let Some(byte_hash) = b.wrap_hash().byte_hash() else {
         let mut felts = Vec::with_capacity(3 * values.len());
         for v in values {

@@ -258,33 +258,6 @@ a design constraint to carry into that rebuild rather than a separate migration.
 costs nothing extra and removes this restriction for every future machine; retrofitting it onto the
 current transcript would be a second proof-breaking change for no other benefit.
 
-### 6.4 The algebraic transcript: the rebuild §6.3 anticipated, and it removes that restriction
-
-§6.3's closing note said the ecosystem hash migration would have to rebuild the transcript as a
-field-native sponge, and that constant-consumption sampling was a design constraint to carry into
-that rebuild rather than a separate migration. That rebuild is
-`lfm::algebraic_transcript::AlgebraicTranscript`, and the constraint was carried.
-
-For an algebraic configuration, `CANDIDATES_PER_COORDINATE = Some(1)` — **and it is guaranteed
-rather than probabilistic.** A squeeze returns four felts that are canonical *by construction*
-(they are field elements, not bytes reinterpreted), so the `u64`s carved out of their 32 canonical
-bytes are always in range. There is no rejection to schedule around: not "rejects with probability
-2^−32", but *cannot reject*.
-
-This is strictly stronger than the BLAKE3 configuration, which needs two candidates because its
-digest bytes are arbitrary and a single miss has nowhere to go (`transcript_hash.rs`), and it is
-stronger than keccak's `None`, which is the data-dependent loop §6.3 exists to talk about.
-
-**So §6.3's completeness restriction does not apply to an algebraic configuration.** The emitted
-program's no-rejection schedule is not a subset of the real relation there — it *is* the real
-relation, because the production sampler cannot take the other branch. The `q ≈ 2^−32` per-candidate
-bound and the `2^draws` program-explosion argument are both about the byte configurations and
-should not be quoted against an algebraic one.
-
-`algebraic_transcript::tests::the_host_transcript_and_the_machine_replay_derive_the_same_challenges`
-is the differential that pins host and machine to the same challenge stream, under every tenant.
-`sampling_is_constant_consumption` pins the one-cell-per-draw property directly.
-
 ### 6.5 Grinding reuses the LEAF domain — a recorded weakening, and why it does not bite
 
 **What the socket separates.** `LFM_HASH` pins a per-mode capacity for `MODE_C` (Merkle parent),
