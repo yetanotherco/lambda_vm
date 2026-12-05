@@ -27,7 +27,7 @@ use crate::{
         RoundOpenings, WhirFolds, check_round0_trees,
     },
     whir_commit::{Commitment, LeafOrder, TreeDrop},
-    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, RpxWhir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
     whir_round::RoundProof,
 };
 
@@ -177,22 +177,20 @@ fn joint_mut(proof: &mut StackedProof<F, Ext>, chain: usize) -> &mut RoundProof<
 }
 
 /// One tree a run is admitted under BLAKE3 and Poseidon1, whose trees have a
-/// joint leaf, and refused under Keccak and RPX, whose have none, and under
+/// joint leaf, and refused under Keccak, which has none, and under
 /// the per-polynomial split.
 #[test]
 fn one_tree_a_run_is_admitted_under_blake3() {
     const {
         assert!(H::JOINT_LEAF && P1Whir::JOINT_LEAF);
-        assert!(!KeccakWhir::JOINT_LEAF && !RpxWhir::JOINT_LEAF);
+        assert!(!KeccakWhir::JOINT_LEAF);
     }
     assert!(check_round0_trees::<H>(&one().format).is_ok());
     assert!(check_round0_trees::<H>(&each().format).is_ok());
-    for refused in [
+    assert!(matches!(
         check_round0_trees::<KeccakWhir>(&one().format),
-        check_round0_trees::<RpxWhir>(&one().format),
-    ] {
-        assert!(matches!(refused, Err(Error::JointTreeUnsupported { .. })));
-    }
+        Err(Error::JointTreeUnsupported { .. })
+    ));
     let mut per_poly = one();
     per_poly.format.group = GroupFold::PerPoly;
     assert!(matches!(

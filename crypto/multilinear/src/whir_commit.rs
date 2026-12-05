@@ -2559,7 +2559,7 @@ mod tests {
             }
         }
         check::<KeccakWhir>();
-        check::<crate::whir_hash::RpxWhir>();
+        check::<crate::whir_hash::Blake3Whir>();
         check::<crate::whir_hash::P1Whir>();
     }
 

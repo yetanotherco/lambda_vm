@@ -24,7 +24,7 @@ use math::field::goldilocks::GoldilocksField as F;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, P1Whir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, P1Whir, WhirHash};
 
 type FE = FieldElement<F>;
 
@@ -42,7 +42,6 @@ type FE = FieldElement<F>;
 fn device_key<H: WhirHash>() -> math_cuda::DeviceHash {
     match H::DEVICE {
         DeviceHashKey::Keccak256 => math_cuda::DeviceHash::Keccak256,
-        DeviceHashKey::Rpx256 => math_cuda::DeviceHash::Rpx256,
         DeviceHashKey::Poseidon1 => math_cuda::DeviceHash::Poseidon1,
         DeviceHashKey::Blake3 => math_cuda::DeviceHash::Blake3,
     }
@@ -134,21 +133,14 @@ fn device_commit_matches_the_host_pipeline() {
     every_shape::<KeccakWhir>();
 }
 
-/// ★ The same, under the algebraic hash — the kernels this branch adds.
-#[test]
-fn device_commit_matches_the_host_pipeline_under_rpx() {
-    every_shape::<RpxWhir>();
-}
-
 /// ★ Blowup 2 (`LAMBDA_VM_ZF_WHIR_BLOWUP=2`): the device commit at the rate's
-/// production shapes is the host's, under both block hashes — the first fold
+/// production shapes is the host's, under each block hash — the first fold
 /// of `first6` at a production-like height and two others, and a later round's
 /// fold of four. Every tree is a level shallower than at blowup 4, so its depth
 /// parity flips (the arity-4 layout's odd tops move).
 #[test]
 fn device_commit_matches_the_host_pipeline_at_blowup_two() {
     for (num_vars, log_folding) in [(16usize, 6usize), (13, 6), (14, 4), (15, 4)] {
-        parity::<RpxWhir>(num_vars, 1, log_folding);
         parity::<P1Whir>(num_vars, 1, log_folding);
         parity::<Blake3Whir>(num_vars, 1, log_folding);
     }
@@ -192,7 +184,7 @@ fn device_ext3_commit_matches_the_host_under_blake3_std() {
 }
 
 /// ★★ The 7-round BLAKE3 is a family of its own on the device: its binary
-/// tree has keccak's layout and neither keccak's nor RPX's root.
+/// tree has keccak's layout and not keccak's root.
 #[test]
 fn the_blake3_dispatch_builds_its_own_tree() {
     let f = poly(12, 7);
@@ -202,20 +194,18 @@ fn the_blake3_dispatch_builds_its_own_tree() {
             .expect("device commit (needs a GPU)")
             .1
     };
-    let (b3, keccak, rpx) = (
+    let (b3, keccak) = (
         commit(device_key::<Blake3Whir>()),
         commit(device_key::<KeccakWhir>()),
-        commit(device_key::<RpxWhir>()),
     );
     assert_eq!(b3.len(), keccak.len(), "the binary heap layout");
     assert_ne!(b3, keccak);
-    assert_ne!(b3, rpx);
 }
 
 /// ★★ The two hashes really do build DIFFERENT trees on the device.
 ///
 /// Without this, both tests above would pass on a dispatch that ignored its key
-/// and always launched keccak's kernels: the RPX host reference would be
+/// and always launched keccak's kernels: the BLAKE3 host reference would be
 /// compared against a keccak device tree and fail — unless the host side had
 /// been mis-wired the same way, which is exactly the failure a single-hash
 /// parity test cannot see. Comparing the two device roots directly closes it.
@@ -227,12 +217,12 @@ fn the_device_dispatch_really_selects_the_kernel_family() {
     let (_, keccak) =
         math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<KeccakWhir>())
             .expect("device commit (needs a GPU)");
-    let (_, rpx) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<RpxWhir>())
+    let (_, b3) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<Blake3Whir>())
         .expect("device commit (needs a GPU)");
 
-    assert_eq!(keccak.len(), rpx.len(), "the node layout must not change");
+    assert_eq!(keccak.len(), b3.len(), "the node layout must not change");
     assert_ne!(
-        keccak, rpx,
+        keccak, b3,
         "the two kernel families produced identical trees, so the key is not being read"
     );
 }
@@ -251,12 +241,12 @@ fn device_commit_matches_the_host_pipeline_under_p1() {
 fn the_p1_dispatch_builds_its_own_arity_4_tree() {
     let f = poly(12, 7);
     let raw: Vec<u64> = f.evals().iter().map(|v| *v.value()).collect();
-    let (_, rpx) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<RpxWhir>())
+    let (_, b3) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<Blake3Whir>())
         .expect("device commit (needs a GPU)");
     let (_, p1) = math_cuda::whir::commit_codeword_to_host(&raw, 2, 4, device_key::<P1Whir>())
         .expect("device commit (needs a GPU)");
     let leaves = 1usize << (12 + 2 - 4);
-    assert_eq!(rpx.len(), 32 * (2 * leaves - 1));
+    assert_eq!(b3.len(), 32 * (2 * leaves - 1));
     assert_eq!(p1.len(), 32 * math_cuda::p1_stark::tree_nodes(leaves));
-    assert_ne!(rpx[..32], p1[..32], "the roots");
+    assert_ne!(b3[..32], p1[..32], "the roots");
 }

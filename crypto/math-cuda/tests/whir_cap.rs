@@ -25,7 +25,7 @@ use math_cuda::DeviceHash;
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::CodewordCommitment;
-use multilinear::whir_hash::{DeviceHashKey, KeccakWhir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
 use std::sync::Mutex;
 
 type FE = FieldElement<F>;
@@ -59,7 +59,6 @@ impl Drop for WholeTrees {
 fn key<H: WhirHash>() -> DeviceHash {
     match H::DEVICE {
         DeviceHashKey::Keccak256 => DeviceHash::Keccak256,
-        DeviceHashKey::Rpx256 => DeviceHash::Rpx256,
         DeviceHashKey::Poseidon1 => DeviceHash::Poseidon1,
         DeviceHashKey::Blake3 => DeviceHash::Blake3,
     }
@@ -216,11 +215,11 @@ fn paths_and_cap_are_the_host_trees_served_or_rehashed() {
             },
             whole,
         );
-        run::<RpxWhir>(
+        run::<Blake3Whir>(
             if whole {
-                "rpx, whole trees"
+                "blake3, whole trees"
             } else {
-                "rpx, leaf layers"
+                "blake3, leaf layers"
             },
             whole,
         );
@@ -250,7 +249,7 @@ fn paths_and_cap_after_the_retained_layer_is_evicted() {
 fn evicted_regime(whole: bool) {
     let be = math_cuda::device::backend().expect("eviction test needs a GPU");
     let k = 4;
-    let (device, host_codeword, _) = setup::<RpxWhir>(14, k);
+    let (device, host_codeword, _) = setup::<Blake3Whir>(14, k);
     let layer_bytes = device.retained_leaf_bytes();
     assert!(layer_bytes > 0, "precondition: the commit retained a layer");
 
@@ -279,13 +278,13 @@ fn evicted_regime(whole: bool) {
         evictions += 1;
     };
 
-    let host = CodewordCommitment::<_, RpxWhir>::new(&host_codeword, k).expect("host commit");
+    let host = CodewordCommitment::<_, Blake3Whir>::new(&host_codeword, k).expect("host commit");
     let leaves = host_codeword.len() >> k;
     let positions = [0usize, 5, leaves / 2, leaves - 1];
     let name = if whole {
-        "rpx evicted, whole trees"
+        "blake3 evicted, whole trees"
     } else {
-        "rpx evicted, leaf layers"
+        "blake3 evicted, leaf layers"
     };
     assert_matches_host(name, &device, &host, k, &positions, evict, 1, |d| d == 1);
     assert_eq!(

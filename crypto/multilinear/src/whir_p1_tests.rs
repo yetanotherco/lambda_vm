@@ -23,7 +23,7 @@ use crate::{
     whir_commit::{
         Codeword, CodewordCommitment, Commitment, TreeDrop, tree_cap_height, verify_opening,
     },
-    whir_hash::{KeccakWhir, P1Whir, RpxWhir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -242,13 +242,13 @@ fn p1_chains_round_trip_with_the_owner_path_lengths() {
     }
 }
 
-/// The arity-4 cap is inert under a binary hash: an RPX proof under
+/// The arity-4 cap is inert under a binary hash: a BLAKE3 proof under
 /// `arity4_cap = Fixed(2)` is the default format's, byte for byte.
 #[test]
-fn an_arity4_cap_moves_no_rpx_byte() {
+fn an_arity4_cap_moves_no_binary_tree_byte() {
     for (num_vars, k) in SHAPES {
-        let a = prove_chain::<RpxWhir>(num_vars, &config(k, 3, CapPolicy::Off), 1);
-        let b = prove_chain::<RpxWhir>(num_vars, &config(k, 3, CapPolicy::Fixed(2)), 1);
+        let a = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Off), 1);
+        let b = prove_chain::<Blake3Whir>(num_vars, &config(k, 3, CapPolicy::Fixed(2)), 1);
         assert_eq!(
             rkyv::to_bytes::<rkyv::rancor::Error>(&a.proof)
                 .unwrap()
@@ -261,19 +261,19 @@ fn an_arity4_cap_moves_no_rpx_byte() {
     }
 }
 
-/// The hashes do not cross-verify: a P1 proof is refused by an RPX or a
-/// keccak verifier, and an RPX proof by a P1 verifier, whatever the cap.
+/// The hashes do not cross-verify: a P1 proof is refused by a BLAKE3 or a
+/// keccak verifier, and a BLAKE3 proof by a P1 verifier, whatever the cap.
 #[test]
 fn the_bases_do_not_cross_verify() {
     for policy in [CapPolicy::Off, CapPolicy::Fixed(2)] {
         let cfg = config(2, 3, policy);
         let p1 = prove_chain::<P1Whir>(6, &cfg, 4);
         check::<P1Whir>(&p1, &p1.proof, &cfg).unwrap();
-        assert!(check::<RpxWhir>(&p1, &p1.proof, &cfg).is_err());
+        assert!(check::<Blake3Whir>(&p1, &p1.proof, &cfg).is_err());
         assert!(check::<KeccakWhir>(&p1, &p1.proof, &cfg).is_err());
-        let rpx = prove_chain::<RpxWhir>(6, &cfg, 4);
-        check::<RpxWhir>(&rpx, &rpx.proof, &cfg).unwrap();
-        assert!(check::<P1Whir>(&rpx, &rpx.proof, &cfg).is_err());
+        let b3 = prove_chain::<Blake3Whir>(6, &cfg, 4);
+        check::<Blake3Whir>(&b3, &b3.proof, &cfg).unwrap();
+        assert!(check::<P1Whir>(&b3, &b3.proof, &cfg).is_err());
     }
 }
 
@@ -586,7 +586,7 @@ fn a_p1_stacked_opening_round_trips_and_survives_a_retire() {
             "{policy} read as {other}"
         );
         assert!(
-            verify::<F, _, _, RpxWhir>(
+            verify::<F, _, _, Blake3Whir>(
                 &proof,
                 &layout,
                 &roots,
@@ -594,10 +594,10 @@ fn a_p1_stacked_opening_round_trips_and_survives_a_retire() {
                 &claimed,
                 kept.domain(),
                 &cfg,
-                &mut sponge::<RpxWhir>(),
+                &mut sponge::<Blake3Whir>(),
             )
             .is_err(),
-            "{policy}: an RPX verifier"
+            "{policy}: a BLAKE3 verifier"
         );
         let want = format!("{proof:?}");
         for drop in [0usize, 1, 3, 8, 64] {
@@ -701,7 +701,7 @@ fn rp1wa_a_p1_chain_verifies_under_its_own_cap_only() {
                 "n {num_vars} k {log_folding}: a C2 proof verified under {other:?}"
             );
         }
-        assert!(check::<RpxWhir>(&chain, &chain.proof, &c2).is_err());
+        assert!(check::<Blake3Whir>(&chain, &chain.proof, &c2).is_err());
         assert!(check::<KeccakWhir>(&chain, &chain.proof, &c2).is_err());
         let off = config(log_folding, 5, CapPolicy::Off);
         let uncapped = prove_chain::<P1Whir>(num_vars, &off, 18);

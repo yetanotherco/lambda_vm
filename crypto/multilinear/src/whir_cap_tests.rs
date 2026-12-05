@@ -21,7 +21,7 @@ use crate::{
         commit, prove, verify,
     },
     whir_commit::Commitment,
-    whir_hash::{KeccakWhir, RpxWhir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -222,7 +222,7 @@ fn capped_chains_round_trip_with_the_owner_path_lengths() {
         }
     }
     run::<KeccakWhir>();
-    run::<RpxWhir>();
+    run::<Blake3Whir>();
 }
 
 /// The default moves no byte: `Off` and `Fixed(0)` give the same archived
@@ -252,9 +252,9 @@ fn the_default_format_is_byte_identical_to_a_zero_cap() {
 #[test]
 fn the_cap_moves_no_transcript_value() {
     for (num_vars, k) in SHAPES {
-        let base = prove_chain::<RpxWhir>(num_vars, &config(k, 25, CapPolicy::Off), 3);
+        let base = prove_chain::<Blake3Whir>(num_vars, &config(k, 25, CapPolicy::Off), 3);
         for policy in [CapPolicy::Fixed(3), CapPolicy::Auto] {
-            let capped = prove_chain::<RpxWhir>(num_vars, &config(k, 25, policy), 3);
+            let capped = prove_chain::<Blake3Whir>(num_vars, &config(k, 25, policy), 3);
             assert_eq!(capped.root, base.root);
             assert_eq!(capped.proof.final_value, base.proof.final_value);
             for (a, b) in capped.proof.rounds.iter().zip(&base.proof.rounds) {
@@ -393,16 +393,16 @@ fn a_tampered_cap_or_owner_path_is_rejected() {
 fn a_one_round_chain_carries_its_cap_on_the_final_openings() {
     let cfg = config(4, 25, CapPolicy::Auto);
     assert_eq!(cfg.tree_caps(3), vec![2]);
-    let c = prove_chain::<RpxWhir>(3, &cfg, 2);
+    let c = prove_chain::<Blake3Whir>(3, &cfg, 2);
     assert_eq!(c.proof.rounds.len(), 1);
-    check::<RpxWhir>(&c, &c.proof, &cfg).unwrap();
+    check::<Blake3Whir>(&c, &c.proof, &cfg).unwrap();
     let mut forged = c.proof.clone();
     let path = current_path(&mut forged.rounds[0], 0);
     // depth 2, cap 2: no siblings, four cap nodes.
     assert_eq!(path.len(), 4);
     path[3][7] ^= 1;
     assert!(matches!(
-        check::<RpxWhir>(&c, &forged, &cfg),
+        check::<Blake3Whir>(&c, &forged, &cfg),
         Err(Error::CapRejected)
     ));
 }

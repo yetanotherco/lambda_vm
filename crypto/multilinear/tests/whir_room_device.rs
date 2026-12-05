@@ -24,11 +24,11 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
-use multilinear::whir_hash::{RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
-type H = RpxWhir;
+type H = Blake3Whir;
 
 fn column(num_vars: usize, seed: u64) -> Mle<F> {
     Mle::new(

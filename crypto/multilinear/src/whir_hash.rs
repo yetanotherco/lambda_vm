@@ -43,13 +43,10 @@ use crypto::fiat_shamir::default_transcript::DefaultTranscript;
 use crypto::fiat_shamir::is_transcript::IsTranscript;
 use crypto::fiat_shamir::p1_transcript::{P1Transcript, P1TranscriptHash};
 use crypto::fiat_shamir::transcript_hash::{
-    Blake3StdTranscriptHash, HasTranscriptHash, KeccakTranscriptHash, RpxTranscriptHash,
-    TranscriptHash,
+    Blake3StdTranscriptHash, HasTranscriptHash, KeccakTranscriptHash, TranscriptHash,
 };
 use crypto::merkle_tree::backends::p1::P1BatchBackend;
-use crypto::merkle_tree::backends::types::{
-    BatchBlake3StdBackend, BatchKeccak256Backend, BatchRpx256Backend,
-};
+use crypto::merkle_tree::backends::types::{BatchBlake3StdBackend, BatchKeccak256Backend};
 use crypto::merkle_tree::traits::IsMerkleTreeBackend;
 use math::field::extensions_goldilocks::Degree3GoldilocksExtensionField;
 use math::field::{element::FieldElement, traits::IsField};
@@ -71,8 +68,6 @@ pub type GrindingDigest<H> = <<H as WhirHash>::Transcript as TranscriptHash>::Di
 pub enum DeviceHashKey {
     /// Keccak-256 at both the leaf and the parent layer.
     Keccak256,
-    /// RPX256 (XHash12) at both layers.
-    Rpx256,
     /// ZisK's Poseidon1 (width 16, rate 12): the tagged leaf and 4-ary nodes.
     Poseidon1,
     /// Standard 7-round BLAKE3 (`Blake3Std`) at both layers, binary trees.
@@ -92,7 +87,6 @@ impl DeviceHashKey {
     pub const fn into_math_cuda(self) -> math_cuda::DeviceHash {
         match self {
             Self::Keccak256 => math_cuda::DeviceHash::Keccak256,
-            Self::Rpx256 => math_cuda::DeviceHash::Rpx256,
             Self::Poseidon1 => math_cuda::DeviceHash::Poseidon1,
             Self::Blake3 => math_cuda::DeviceHash::Blake3,
         }
@@ -102,7 +96,7 @@ impl DeviceHashKey {
     /// Poseidon1, 2 under the others.
     pub const fn arity(self) -> usize {
         match self {
-            Self::Keccak256 | Self::Rpx256 | Self::Blake3 => 2,
+            Self::Keccak256 | Self::Blake3 => 2,
             Self::Poseidon1 => 4,
         }
     }
@@ -111,7 +105,6 @@ impl DeviceHashKey {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Keccak256 => "keccak256",
-            Self::Rpx256 => "rpx256",
             Self::Poseidon1 => "poseidon1-w16",
             Self::Blake3 => "blake3-std",
         }
@@ -129,7 +122,6 @@ const _: () = {
         DeviceHashKey::Keccak256,
         math_cuda::DeviceHash::Keccak256
     ));
-    assert!(paired(DeviceHashKey::Rpx256, math_cuda::DeviceHash::Rpx256));
     assert!(paired(
         DeviceHashKey::Poseidon1,
         math_cuda::DeviceHash::Poseidon1
@@ -219,40 +211,6 @@ impl WhirHash for KeccakWhir {
         FieldElement<F>: AsBytes + Sync + Send;
 
     type Sponge = DefaultTranscript<Degree3GoldilocksExtensionField, KeccakTranscriptHash>;
-
-    fn sponge() -> Self::Sponge {
-        DefaultTranscript::new(&[])
-    }
-}
-
-/// ★ The RPX256 configuration — the algebraic hash, and the only reason this
-/// trait exists.
-///
-/// Slower than keccak on a host by a wide margin, and that is not a defect to
-/// be fixed: the lever it pulls is elsewhere. A keccak-f[1600] costs roughly
-/// 73,700 trace cells in a field-native verifier against RPX's 325, so a WHIR
-/// proof verified inside another proof pays about 227x less for its hashing
-/// under this configuration. A proof that will only ever be checked by a host
-/// should use [`KeccakWhir`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RpxWhir;
-
-impl WhirHash for RpxWhir {
-    const NAME: &'static str = "rpx256";
-
-    const DEVICE: DeviceHashKey = DeviceHashKey::Rpx256;
-
-    type Transcript = RpxTranscriptHash;
-
-    type Backend<F>
-        = BatchRpx256Backend<F>
-    where
-        F: IsField + 'static,
-        FieldElement<F>: AsBytes + Sync + Send;
-
-    /// `DefaultTranscript::new(&[])`: the transcript the block has always
-    /// started from under RPX, byte for byte.
-    type Sponge = DefaultTranscript<Degree3GoldilocksExtensionField, RpxTranscriptHash>;
 
     fn sponge() -> Self::Sponge {
         DefaultTranscript::new(&[])
@@ -373,7 +331,6 @@ const _: fn() = || {
     }
 
     assert_usable::<KeccakWhir>();
-    assert_usable::<RpxWhir>();
     assert_usable::<P1Whir>();
     assert_usable::<Blake3Whir>();
 };
@@ -382,16 +339,13 @@ const _: fn() = || {
 ///
 /// The half-flip is unspellable because one trait supplies both halves — but
 /// only if the two impls actually name different transcripts. A copy-paste that
-/// left `RpxWhir` on `KeccakTranscriptHash` would be exactly the silent
+/// left `Blake3Whir` on `KeccakTranscriptHash` would be exactly the silent
 /// configuration this design exists to rule out, so it is made a compile error.
 const _: fn() = || {
     fn assert_same<T>(_: core::marker::PhantomData<(T, T)>) {}
 
     assert_same::<KeccakTranscriptHash>(
         core::marker::PhantomData::<(KeccakTranscriptHash, <KeccakWhir as WhirHash>::Transcript)>,
-    );
-    assert_same::<RpxTranscriptHash>(
-        core::marker::PhantomData::<(RpxTranscriptHash, <RpxWhir as WhirHash>::Transcript)>,
     );
     assert_same::<P1TranscriptHash>(
         core::marker::PhantomData::<(P1TranscriptHash, <P1Whir as WhirHash>::Transcript)>,
@@ -407,7 +361,7 @@ const _: fn() = || {
 /// ✓ A configuration and its device key answer to the SAME name.
 ///
 /// Both are string constants written by hand, so nothing but this stops
-/// `RpxWhir::NAME` from saying `rpx256` while its kernels are filed under
+/// `Blake3Whir::NAME` from saying `blake3-std` while its kernels are filed under
 /// `keccak256` — which is precisely the mislabelling the key exists to prevent,
 /// reintroduced one level up.
 const _: () = {
@@ -426,7 +380,6 @@ const _: () = {
         true
     }
     assert!(same(KeccakWhir::NAME, KeccakWhir::DEVICE.name()));
-    assert!(same(RpxWhir::NAME, RpxWhir::DEVICE.name()));
     assert!(same(P1Whir::NAME, P1Whir::DEVICE.name()));
     assert!(same(Blake3Whir::NAME, Blake3Whir::DEVICE.name()));
     // The sponge's hash is the configuration's name too.
@@ -435,7 +388,7 @@ const _: () = {
 
 #[cfg(test)]
 mod sponge_default_tests {
-    use super::{Blake3Whir, KeccakWhir, P1Whir, RpxWhir, WhirHash};
+    use super::{Blake3Whir, KeccakWhir, P1Whir, WhirHash};
     use crypto::fiat_shamir::is_transcript::IsTranscript;
     use math::field::{
         element::FieldElement, extensions_goldilocks::Degree3GoldilocksExtensionField as Ext,
@@ -458,7 +411,6 @@ mod sponge_default_tests {
     #[test]
     fn a_default_sponge_is_a_fresh_one() {
         same::<KeccakWhir>();
-        same::<RpxWhir>();
         same::<P1Whir>();
         same::<Blake3Whir>();
     }

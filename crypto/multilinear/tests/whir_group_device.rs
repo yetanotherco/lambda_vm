@@ -39,7 +39,7 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, RoundOpenings, WhirFolds,
 };
-use multilinear::whir_hash::{P1Whir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, P1Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -521,12 +521,12 @@ fn a_grouped_chain_on_the_card_proves_the_hosts_bytes() {
     );
     for c in &cases {
         every_arm::<P1Whir>(c);
-        every_arm::<RpxWhir>(c);
+        every_arm::<Blake3Whir>(c);
     }
     // Blowup 2: the same cases, every arm the host's bytes again.
     for c in cases.into_iter().map(|c| at_blowup(c, 1)) {
         every_arm::<P1Whir>(&c);
-        every_arm::<RpxWhir>(&c);
+        every_arm::<Blake3Whir>(&c);
     }
     release();
 }

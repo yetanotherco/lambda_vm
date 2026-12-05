@@ -74,7 +74,7 @@ use math_cuda::whir::{leaf_hash_calls, retention_report, tree_builds};
 use multilinear::mle::Mle;
 use multilinear::whir::{self, Domain};
 use multilinear::whir_commit::{CodewordCommitment, verify_opening};
-use multilinear::whir_hash::{DeviceHashKey, KeccakWhir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, DeviceHashKey, KeccakWhir, WhirHash};
 use std::sync::Mutex;
 
 type FE = FieldElement<F>;
@@ -109,7 +109,6 @@ fn exclusive() -> std::sync::MutexGuard<'static, ()> {
 fn key<H: WhirHash>() -> DeviceHash {
     match H::DEVICE {
         DeviceHashKey::Keccak256 => DeviceHash::Keccak256,
-        DeviceHashKey::Rpx256 => DeviceHash::Rpx256,
         DeviceHashKey::Poseidon1 => DeviceHash::Poseidon1,
         DeviceHashKey::Blake3 => DeviceHash::Blake3,
     }
@@ -183,7 +182,10 @@ fn a_commitment_hashes_its_leaves_once_per_tree_it_builds() {
         let _mode = WholeTrees::force(whole);
         // Trees an opening builds: one with leaf layers, none with whole trees.
         let per_open = u64::from(!whole);
-        for (name, hash) in [("keccak", key::<KeccakWhir>()), ("rpx", key::<RpxWhir>())] {
+        for (name, hash) in [
+            ("keccak", key::<KeccakWhir>()),
+            ("blake3", key::<Blake3Whir>()),
+        ] {
             let (codeword, _root) = commit_on_device(14, 4, hash);
             assert_eq!(
                 codeword.tree_builds(),
@@ -246,7 +248,10 @@ fn a_commitment_hashes_its_leaves_once_per_tree_it_builds() {
 #[test]
 fn the_paths_are_the_ones_a_fresh_tree_gives() {
     let _exclusive = exclusive();
-    for (name, hash) in [("keccak", key::<KeccakWhir>()), ("rpx", key::<RpxWhir>())] {
+    for (name, hash) in [
+        ("keccak", key::<KeccakWhir>()),
+        ("blake3", key::<Blake3Whir>()),
+    ] {
         let num_vars = 12;
         let log_folding = 4;
         let f = poly(num_vars);
@@ -313,7 +318,7 @@ fn the_openings_verify_against_the_device_commitment() {
         }
     }
     check::<KeccakWhir>("keccak");
-    check::<RpxWhir>("rpx");
+    check::<Blake3Whir>("blake3");
 }
 
 /// ★★ (3) THE RESERVATION SEES THE CODEWORD AND WHAT IT KEEPS, AND GETS IT
@@ -329,7 +334,7 @@ fn the_openings_verify_against_the_device_commitment() {
 fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
     let _exclusive = exclusive();
     let be = math_cuda::device::backend().expect("a device");
-    let hash = key::<RpxWhir>();
+    let hash = key::<Blake3Whir>();
     let num_vars = 14;
     let log_folding = 4;
     let codeword_bytes = ((1u64 << num_vars) << 2) * 8;
@@ -602,7 +607,7 @@ fn a_group_holds_only_its_codewords_before_any_open() {
 #[test]
 fn a_tree_is_built_for_the_blocking_that_is_asked_for() {
     let _exclusive = exclusive();
-    let hash = key::<RpxWhir>();
+    let hash = key::<Blake3Whir>();
     for whole in [false, true] {
         let _mode = WholeTrees::force(whole);
         let (codeword, _root) = commit_on_device(14, 4, hash);
@@ -662,9 +667,9 @@ fn the_two_hashes_build_different_trees() {
     let (_k, keccak_root) =
         math_cuda::whir::commit_codeword(&raw, 2, 4, false, key::<KeccakWhir>())
             .expect("device commit");
-    let (_r, rpx_root) = math_cuda::whir::commit_codeword(&raw, 2, 4, false, key::<RpxWhir>())
+    let (_b, b3_root) = math_cuda::whir::commit_codeword(&raw, 2, 4, false, key::<Blake3Whir>())
         .expect("device commit");
-    assert_ne!(keccak_root, rpx_root, "the two kernel families agreed");
+    assert_ne!(keccak_root, b3_root, "the two kernel families agreed");
 }
 
 /// ✓ The PROCESS-WIDE counter tracks the same passes — it is what the bench
@@ -834,9 +839,9 @@ fn the_live_footprint_and_reserved_high_water_track_the_retention() {
     let be = math_cuda::device::backend().expect("footprint test needs a GPU");
     let live_before = math_cuda::whir::retained_bytes_live();
     {
-        let (codeword, _root) = commit_on_device(14, 4, key::<RpxWhir>());
+        let (codeword, _root) = commit_on_device(14, 4, key::<Blake3Whir>());
         let _ = codeword
-            .paths(4, &[0, 1, 7], key::<RpxWhir>())
+            .paths(4, &[0, 1, 7], key::<Blake3Whir>())
             .expect("paths");
         // A leaf layer is captured and held on the codeword.
         let live = math_cuda::whir::retained_bytes_live();
@@ -879,7 +884,7 @@ fn a_budget_miss_evicts_a_retained_layer_and_the_reserve_succeeds() {
     let be = math_cuda::device::backend().expect("eviction test needs a GPU");
 
     // Commit captures the base leaf layer; hold the codeword so the layer stays.
-    let (codeword, _root) = commit_on_device(14, 4, key::<RpxWhir>());
+    let (codeword, _root) = commit_on_device(14, 4, key::<Blake3Whir>());
     let layer_bytes = codeword.retained_leaf_bytes();
     assert!(
         layer_bytes > 0,
@@ -950,7 +955,7 @@ fn a_miss_the_layers_cannot_cover_keeps_them_and_moves_no_path() {
     }
     let _restore = Restore;
     let be = math_cuda::device::backend().expect("futile-miss test needs a GPU");
-    let hash = key::<RpxWhir>();
+    let hash = key::<Blake3Whir>();
     let (num_vars, log_folding) = (14, 4);
     let raw: Vec<u64> = poly(num_vars).evals().iter().map(|v| *v.value()).collect();
     let leaves = (raw.len() << 2) >> log_folding;
@@ -1057,7 +1062,7 @@ fn a_kept_whole_tree_serves_its_openings_and_moves_no_byte() {
     // the end, it restores the environment's setting.
     let _mode = WholeTrees::force(false);
     let be = math_cuda::device::backend().expect("whole-tree test needs a GPU");
-    let hash = key::<RpxWhir>();
+    let hash = key::<Blake3Whir>();
     let (num_vars, log_folding, cap_height) = (14, 4, 3);
     let raw: Vec<u64> = poly(num_vars).evals().iter().map(|v| *v.value()).collect();
     let leaves = (raw.len() << 2) >> log_folding;
@@ -1173,7 +1178,7 @@ fn a_kept_tree_an_opening_reads_stays_promised_until_the_opening_lets_go() {
     let _exclusive = exclusive();
     let _mode = WholeTrees::force(true);
     let be = math_cuda::device::backend().expect("reader test needs a GPU");
-    let hash = key::<RpxWhir>();
+    let hash = key::<Blake3Whir>();
     let (num_vars, log_folding) = (14, 4);
 
     // Baselines, not assumed zeros: what this test is responsible for is the

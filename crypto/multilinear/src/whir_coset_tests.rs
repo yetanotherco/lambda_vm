@@ -27,7 +27,7 @@ use crate::{
         FirstFold, GrindBits, GroupFold, LeafOrder, UnencodedSuccessor, WhirFolds,
     },
     whir_commit::{CodewordCommitment, Commitment, TreeDrop, verify_opening},
-    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, RpxWhir, WhirHash},
+    whir_hash::{Blake3Whir, KeccakWhir, P1Whir, WhirHash},
 };
 
 type FE = FieldElement<F>;
@@ -464,7 +464,7 @@ fn the_coset_order_has_its_own_fold_word_and_is_not_the_default() {
     assert_ne!(FOLD_WORD_COSET, FOLD_WORD_INDEXED);
 }
 
-/// ★ The coset order is Poseidon1's and BLAKE3's: under Keccak and RPX trees the
+/// ★ The coset order is Poseidon1's and BLAKE3's: under Keccak trees the
 /// config is refused by name before a tree is built (a stack's commit, a
 /// chain's commit) and before a proof is read (a stack's verifier, a chain's).
 fn the_coset_order_is_refused_by_name<H: WhirHash>() {
@@ -532,11 +532,6 @@ fn the_coset_order_is_refused_by_name<H: WhirHash>() {
 #[test]
 fn the_coset_order_is_refused_by_name_under_keccak() {
     the_coset_order_is_refused_by_name::<KeccakWhir>();
-}
-
-#[test]
-fn the_coset_order_is_refused_by_name_under_rpx() {
-    the_coset_order_is_refused_by_name::<RpxWhir>();
 }
 
 /// A coset round 0 whose successor was not encoded is refused by cause: the

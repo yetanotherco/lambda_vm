@@ -38,7 +38,7 @@ use multilinear::stacking::StackedLayout;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, GroupFold, WhirFolds,
 };
-use multilinear::whir_hash::{P1Whir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{Blake3Whir, P1Whir, WhirHash};
 
 type FE = FieldElement<F>;
 type EE = FieldElement<Ext>;
@@ -309,7 +309,7 @@ fn an_opening_with_its_answers_on_the_card_proves_the_hosts_bytes() {
         );
         for group in [GroupFold::PerPoly, GroupFold::Indexed] {
             every_arm::<P1Whir>(&c, group, &store);
-            every_arm::<RpxWhir>(&c, group, &store);
+            every_arm::<Blake3Whir>(&c, group, &store);
         }
     }
     release();

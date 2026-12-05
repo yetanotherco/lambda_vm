@@ -88,7 +88,7 @@ fn whir_commit_tiles_split_into_grid_z_match_the_single_y_launch() {
                         &evals,
                         log_blowup,
                         2,
-                        DeviceHash::Rpx256,
+                        DeviceHash::Blake3,
                     )
                 })
             };
@@ -112,7 +112,7 @@ fn whir_commit_tiles_split_into_grid_z_match_the_single_y_launch() {
 fn commit_digest(evals: &[u64], log_blowup: usize, engine: bool) -> ([u8; 32], u64) {
     let t = std::time::Instant::now();
     let (values, nodes) = with_engine(engine, || {
-        math_cuda::whir::commit_codeword_to_host(evals, log_blowup, 4, DeviceHash::Rpx256)
+        math_cuda::whir::commit_codeword_to_host(evals, log_blowup, 4, DeviceHash::Blake3)
     })
     .unwrap_or_else(|e| panic!("commit (engine {engine}) failed: {e:?}"));
     let root: [u8; 32] = nodes[..32].try_into().unwrap();
@@ -128,7 +128,7 @@ fn commit_digest(evals: &[u64], log_blowup: usize, engine: bool) -> ([u8; 32], u
 
 /// Stack 27 against the host pipeline its commits fell back to (`multilinear`'s
 /// encode and tree, as `tests/whir_commit.rs` uses at small sizes), at the
-/// production shape: blowup 4, first6 leaves, RPX, under both encodings — the
+/// production shape: blowup 4, first6 leaves, BLAKE3, under both encodings — the
 /// legacy one, whose first tile is past what the unsplit launch could run at
 /// this 2^29 codeword, and the column engine's, the default. Equal codewords
 /// and roots are the pipeline's bytes at that size: what the fallback
@@ -142,7 +142,7 @@ fn the_stack_27_commit_matches_the_host_pipeline() {
     use multilinear::mle::Mle;
     use multilinear::whir::{self, Domain};
     use multilinear::whir_commit::CodewordCommitment;
-    use multilinear::whir_hash::RpxWhir;
+    use multilinear::whir_hash::Blake3Whir;
 
     const LOG_EVALS: usize = 27;
     const LOG_BLOWUP: usize = 2;
@@ -161,7 +161,7 @@ fn the_stack_27_commit_matches_the_host_pipeline() {
     let host_codeword =
         whir::encode::<F, F>(&whir::lift_coefficients(&f), &domain).expect("host encode");
     drop(f);
-    let host = CodewordCommitment::<F, RpxWhir>::from_codeword(host_codeword, LOG_FOLDING)
+    let host = CodewordCommitment::<F, Blake3Whir>::from_codeword(host_codeword, LOG_FOLDING)
         .expect("host commit");
     let host_values = host.codeword().host().expect("a host codeword");
     println!(
@@ -176,7 +176,7 @@ fn the_stack_27_commit_matches_the_host_pipeline() {
                 &evals,
                 LOG_BLOWUP,
                 LOG_FOLDING,
-                DeviceHash::Rpx256,
+                DeviceHash::Blake3,
             )
         })
         .unwrap_or_else(|e| panic!("the stack-27 device commit (engine {engine}) failed: {e:?}"));
