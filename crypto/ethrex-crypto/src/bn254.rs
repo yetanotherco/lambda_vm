@@ -75,57 +75,12 @@ pub(super) fn add(a: &[u8], b: &[u8]) -> Result<[u8; 64], CryptoError> {
     Ok(encode(&p.add(&q)))
 }
 
-/// Split k = a + λb modulo the group order. The image of P under λ is
-/// (βx, y). Two base-four digits index one joint multiple, so both
-/// half-length scalars share their doublings and each window takes one add.
-fn mul_glv(p: Affine<Fp>, scalar: &[u8]) -> Affine<Fp> {
-    use ark_bn254::{g1::Config, Fr};
-    use ark_ec::scalar_mul::glv::GLVConfig;
-    use ark_ff::{BigInteger, PrimeField};
-
-    let ((a_positive, a), (b_positive, b)) =
-        Config::scalar_decomposition(Fr::from_be_bytes_mod_order(scalar));
-    let beta = Fp(Config::ENDO_COEFFS[0].into_bigint().0);
-    let q = Affine {
-        x: p.x.mul(&beta),
-        y: if b_positive { p.y } else { p.y.neg() },
-    };
-    let p = Affine {
-        x: p.x,
-        y: if a_positive { p.y } else { p.y.neg() },
-    };
-
-    let mut table = [Affine::IDENTITY; 16];
-    table[1] = p;
-    table[4] = q;
-    for i in 2..4 {
-        table[i] = table[i - 1].add(&p);
-        table[4 * i] = table[4 * (i - 1)].add(&q);
-    }
-    for i in 1..4 {
-        for j in 1..4 {
-            table[4 * i + j] = table[4 * i].add(&table[j]);
-        }
-    }
-
-    let (a, b) = (a.into_bigint(), b.into_bigint());
-    let windows = a.num_bits().max(b.num_bits()).div_ceil(2);
-    let mut acc = Affine::IDENTITY;
-    for window in (0..windows as usize).rev() {
-        let shift = 2 * (window % 32);
-        let digit = |k: &[u64; 4]| ((k[window / 32] >> shift) & 3) as usize;
-        let multiple = &table[4 * digit(&b.0) + digit(&a.0)];
-        acc = acc.double().double().add(multiple);
-    }
-    acc
-}
-
 /// `[K]P` by the bn254 multiplication call (`ECALL −17`) for a 32-byte
 /// scalar. `p` passed `g1`: on the curve, its coordinates reduced. The call
 /// takes a finite point and a scalar not `≡ 0 (mod r)`, so infinity and the
 /// six multiples of `r` below `2^256` are answered here, with infinity; every
 /// other input is one call on aligned copies.
-#[cfg(all(feature = "bn254-mul-call", target_arch = "riscv64"))]
+#[cfg(target_arch = "riscv64")]
 fn mul_call(p: Affine<Fp>, scalar: &[u8]) -> Affine<Fp> {
     use lambda_vm_syscalls::bn254::{g1_mul, is_zero_residue};
     let mut k = [0u64; 4];
@@ -148,19 +103,26 @@ pub(super) fn mul(p: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
         return Err(CryptoError::InvalidInput("invalid input length"));
     }
     let p = g1(p, "invalid input length", "G1 point not on curve")?;
-    #[cfg(all(feature = "bn254-mul-call", target_arch = "riscv64"))]
-    if scalar.len() == 32 {
-        return Ok(encode(&mul_call(p, scalar)));
+    // Every multiplication is one call. ecMul passes 32 bytes; a longer
+    // scalar (a direct caller's) is first reduced modulo r, as by
+    // `NativeCrypto`: G1 has order r.
+    #[cfg(target_arch = "riscv64")]
+    {
+        use ark_ff::{BigInteger, PrimeField};
+        let reduced;
+        let scalar = if scalar.len() == 32 {
+            scalar
+        } else {
+            reduced = ark_bn254::Fr::from_be_bytes_mod_order(scalar)
+                .into_bigint()
+                .to_bytes_be();
+            &reduced[..]
+        };
+        Ok(encode(&mul_call(p, scalar)))
     }
-    // A joint multiplication takes about 200 point operations. Shorter
-    // scalars can already fit that budget with the four-bit window. Direct
-    // provider calls with more than 32 bytes keep the full integer path.
-    let product = if scalar.len() == 32 && scalar[..8].iter().any(|&b| b != 0) && !p.infinity() {
-        mul_glv(p, scalar)
-    } else {
-        p.mul(scalar)
-    };
-    Ok(encode(&product))
+    // The host's reference: the integer double-and-add.
+    #[cfg(not(target_arch = "riscv64"))]
+    Ok(encode(&p.mul(scalar)))
 }
 
 pub(super) fn pairing(pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {

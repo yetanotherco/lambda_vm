@@ -1,7 +1,7 @@
 //! Runs EVM precompile calls the way the ethrex block guest runs them (ethrex's
 //! precompile entry, `ethrex_levm::precompiles::execute_precompile`, under
-//! Osaka), with the block guest's crypto provider built with ecMul on the bn254
-//! multiplication call (`bn254-mul-call`). The vector driver is
+//! Osaka), with the block guest's crypto provider, whose ecMul is the bn254
+//! multiplication call. The vector driver is
 //! `tooling/ethrex-tests/tests/bn254_mul.rs`.
 //!
 //! The private input begins with the starting gas as a little-endian `u64`, then

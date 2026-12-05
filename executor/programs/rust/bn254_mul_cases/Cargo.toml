@@ -13,8 +13,8 @@ edition = "2024"
 
 [dependencies]
 lambda-vm-syscalls = { path = "../../../../syscalls" }
-# The ethrex guest's crypto provider with ecMul on the bn254 multiplication call.
-lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto", features = ["bn254-mul-call"] }
+# The ethrex guest's crypto provider (its ecMul is the bn254 multiplication call).
+lambda-vm-ethrex-crypto = { path = "../../../../crypto/ethrex-crypto" }
 # The precompiles themselves (`execute_precompile`: input checks, gas, encoding) and the
 # types they take: the same rev and the same patch as the ethrex guest
 # (executor/programs/rust/ethrex/Cargo.toml), default features off as there. Re-pinned

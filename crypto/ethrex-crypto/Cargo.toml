@@ -33,12 +33,6 @@ ark-ec = { version = "=0.5.0", default-features = false }
 ark-ff = { version = "=0.5.0", default-features = false }
 ark-serialize = { version = "=0.5.0", default-features = false }
 
-[features]
-# ecMul with a 32-byte scalar through the bn254 multiplication call (ECALL -17,
-# the BN254 and ECDAS_BN254 tables) in place of the guest's own ladder. Off by
-# default: the guest builds as before.
-bn254-mul-call = []
-
 # The ECREC / keccak ecalls only exist on the riscv64 guest target; on host the
 # crypto methods fall back to pure-Rust k256 / software keccak, so this dep
 # (which pulls riscv-only allocator crates that don't link on host) is gated out.

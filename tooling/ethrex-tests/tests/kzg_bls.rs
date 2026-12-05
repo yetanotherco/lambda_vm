@@ -636,11 +636,21 @@ fn bn254_costs_in_the_guest() {
             START_GAS,
             Some([FP254_SYSCALL_NUMBER, FP2_254_SYSCALL_NUMBER]),
         );
+        // ecMul is one bn254 multiplication call.
+        let (_, _, [mul, _]) = run_guest(
+            &[&call],
+            START_GAS,
+            Some([
+                executor::bn254::BN254_SYSCALL_NUMBER,
+                FP2_254_SYSCALL_NUMBER,
+            ]),
+        );
+        assert_eq!(mul, usize::from(address == 7), "{file} {name}");
         assert_eq!(got, [call.want]);
         assert!(fp > 0);
         assert_eq!(fp2 > 0, address == 8);
         println!(
-            "BN254 {file} {name} x{repeat} cycles={} FP254={fp} FP2_254={fp2}",
+            "BN254 {file} {name} x{repeat} cycles={} FP254={fp} FP2_254={fp2} BN254 MUL={mul}",
             total - empty
         );
     }

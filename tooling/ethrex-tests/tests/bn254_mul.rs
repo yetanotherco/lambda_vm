@@ -1,6 +1,6 @@
 //! ecMul (`0x07`) in the VM on the bn254 multiplication call: the
-//! `bn254_mul_cases` guest (the block guest's crypto provider built with
-//! `bn254-mul-call`) runs ethrex's precompile entry on
+//! `bn254_mul_cases` guest (the block guest's crypto provider, whose ecMul is
+//! the call) runs ethrex's precompile entry on
 //! - the ecMul calls of mainnet blocks 26427147 and 26551942 (their recorded
 //!   outputs, `crypto/ecsm/testdata`);
 //! - the inputs that must never reach the call: infinity with any scalar, the
@@ -12,8 +12,8 @@
 //! Each call's output and gas (or its failure) is checked against ethrex's
 //! native provider, and the VM never stops: every input the call refuses is
 //! answered before it. The guest instructions a call are printed against the
-//! scalar-one control: the current provider (`kzg_bls_cases`) on the same
-//! points with `K = 1` (`BN254 MUL INSTRUCTIONS` line).
+//! scalar-one control: the same provider in `kzg_bls_cases` on the same points
+//! with `K = 1` (`BN254 MUL INSTRUCTIONS` line).
 
 #[path = "common/precompile_call.rs"]
 #[allow(dead_code)]
@@ -278,9 +278,11 @@ fn bn_guest_reaches_no_refusal() {
 }
 
 /// The guest instructions an ecMul call takes on the call against the
-/// scalar-one control (the current provider, `K = 1`, the same points), on
-/// block 26427147's 1,008 calls; the call path must be within 300
-/// instructions a call of the control.
+/// scalar-one control (`kzg_bls_cases`, `K = 1`, the same points), on block
+/// 26427147's 1,008 calls: this guest's calls, and the same calls in
+/// `kzg_bls_cases` (the block guest's provider as it builds by default), must
+/// each be within 300 instructions a call of the control. A provider that
+/// multiplied in software would be tens of thousands over.
 #[test]
 fn bn_guest_instructions_a_call() {
     let frames: Vec<(Vec<u8>, Vec<u8>)> = mainnet_frames().into_iter().take(1008).collect();
@@ -303,12 +305,17 @@ fn bn_guest_instructions_a_call() {
         per(old, empty_old),
     );
     println!(
-        "BN254 MUL INSTRUCTIONS per call over {n} calls: call path {new:.1}, scalar-one control {control:.1}, current provider {old:.1}, call path less control {:.1}",
+        "BN254 MUL INSTRUCTIONS per call over {n} calls: call path {new:.1}, scalar-one control {control:.1}, block provider {old:.1}, call path less control {:.1}",
         new - control
     );
     assert!(
         new - control <= 300.0,
         "the call path is {:.1} over the control",
         new - control
+    );
+    assert!(
+        old - control <= 300.0,
+        "the block provider is {:.1} over the control",
+        old - control
     );
 }
