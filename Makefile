@@ -267,8 +267,8 @@ ETHREX_REAL_BLOCK_NETWORK := mainnet
 ETHREX_REAL_BLOCK := 25368371
 # The asset name carries the ethrex rev because the bytes are a function of it: the
 # archived ProgramInput layout moves with the pin, so one block has one fixture per rev.
-# Uploading under a new name rather than replacing the old one keeps `main` — which still
-# expects the pre-bump sha256 — fetching its own artifact while this branch is open.
+# Uploading under a new name rather than replacing the old one keeps older checkouts,
+# whose Makefile pins the previous sha256, fetching their own artifact.
 ETHREX_REAL_BLOCK_FIXTURE_URL := https://github.com/yetanotherco/lambda_vm/releases/download/bench-fixtures-v1/ethrex_mainnet_25368371_797df554.bin
 ETHREX_REAL_BLOCK_FIXTURE_SHA256 := 573004e62e3680a00d3cdbae19dc4897e2ec60d6ec0c1d05d9ef118cb8aef17f
 # The block's source cache, hosted in the same release. Only `regen-real-block-fixture`
@@ -288,8 +288,6 @@ ETHREX_REAL_BLOCK_CACHE := tooling/ethrex-block-converter/caches/cache_$(ETHREX_
 # block number, a corrupted file, and a hand-placed one — not just an absent file.
 # That is why these are phony targets rather than file rules: a file rule does not
 # run when its target exists, which is exactly the case that needs checking.
-# (It replaces the ethrex-replay rev stamp, which guarded the same class of
-# staleness for the one input that used to be pinned by rev.)
 #
 # On a miss it downloads to a temp file and verifies BEFORE moving into place, so an
 # interrupted or corrupted transfer cannot leave a file that later reads as valid and
@@ -481,8 +479,7 @@ test: compile-programs test-syscalls test-ethrex-crypto
 	cargo test -p crypto --features hash-metrics
 	# The transcript counters answer "which sponge ran". Their own integration
 	# binary, because the counters are process-global and a parallel neighbour's
-	# reset lands inside another test's measurement window — moving them out of
-	# the lib binary left four of five failing until they also took a lock.
+	# reset would land inside another test's measurement window.
 	cargo test -p crypto --features hash-metrics --test transcript_counters
 	# And the system test that reads them through a real prove: it is the one
 	# that says the PROVER picked the configuration's sponge, which the
@@ -523,7 +520,7 @@ test-prover-debug: compile-recursion-elfs
 GPU_TEST_TIMEOUT := timeout -k 30 2700
 
 # math-cuda kernel tests (requires NVIDIA GPU + nvcc). Group 1 of gpu_test.sh,
-# so a hang here also costs Groups 2-6: they run after it, sequentially.
+# so a hang here also costs Groups 2-7: they run after it, sequentially.
 test-math-cuda:
 	$(GPU_TEST_TIMEOUT) cargo test -p math-cuda --release --features test-faults -- --test-threads=1
 
@@ -549,11 +546,12 @@ test-cli:
 # canonical 6-round table, the official multi-block vectors against the
 # `Blake3Chain` construction, and every leaf kernel's byte stream through it.
 #
-# BOTH ROUND COUNTS are built and run. The 6-round arm is the one the campaign
-# ships and the one no other CI job compiles (risk R10), and the round count is a
-# compile-time knob, so a single-arm run would leave the shipping configuration
-# ungated. The two arms differ only in `-DBLAKE3_ROUNDS`, exactly as build.rs
-# drives the cubin from the `blake3-6round` feature.
+# BOTH ROUND COUNTS are built and run. The 7-round arm is the shipping BLAKE3;
+# the 6-round arm is the opt-in `blake3-6round` variant that no other CI job
+# compiles, and the round count is a compile-time knob, so a single-arm run
+# would leave the other configuration ungated. The two arms differ only in
+# `-DBLAKE3_ROUNDS`, exactly as build.rs drives the cubin from the
+# `blake3-6round` feature.
 #
 # It checks arithmetic ONLY. Whether nvcc accepts the file, and everything about
 # execution rather than arithmetic — grid indexing, the Merkle tail's barriers,
@@ -672,14 +670,11 @@ test-fill-host-kat:
 # between rounds. A bug in the iterative composition is exactly what a single
 # source cannot catch, and check [C] compares the two constructions directly.
 #
-# It exists because 6-round BLAKE3 is computed by nothing else in the world
-# (assumption A6R), so the 6-round column of every table here rests on oracle
-# agreement rather than on a published vector.
+# It exists because 6-round BLAKE3 is computed by no other implementation, so
+# the 6-round column of every table here rests on oracle agreement rather than
+# on a published vector.
 #
-# ⚠ Checks [D] and [E] were SILENTLY DEAD from P-a Stage 1 — which moved
-# CANONICAL_VECTORS out of `prover/src/lfm/blake3.rs` into `crypto` — until
-# 2026-08-15, because nothing ever ran this: it had no target. That is why it has
-# one now. A ~1 second C compile plus a few seconds of Python; no cargo, no GPU.
+# A ~1 second C compile plus a few seconds of Python; no cargo, no GPU.
 test-blake3-second-source:
 	tooling/blake3-second-source/reference-impl/build.sh
 	python3 tooling/blake3-second-source/reference-impl/check.py
@@ -690,7 +685,7 @@ test-blake3-second-source:
 #
 # Read `formal_verification/blake3_absorb/README.md` before extending it. The 6
 # rounds are verified ONE AT A TIME because the composed query does not close —
-# commit 89aeeb8c measured 145 minutes of `unknown` — and the negative controls
+# a composed run measured 145 minutes and returned `unknown` — and the negative controls
 # are what make a green board mean anything.
 #
 # z3's Python bindings are the only dependency. No cargo, no GPU, ~25 seconds.
@@ -1049,7 +1044,7 @@ clippy:
 	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
 	# BLAKE3 at SIX rounds — the internal variant, `crypto` alone.
 	#
-	# Seven is the default now: every BLAKE3 in a default build is standard, and
+	# Seven is the default: every BLAKE3 in a default build is standard, and
 	# every blessed constant is seven. So the pass that needs writing down is the
 	# six-round one, which nothing else compiles. Scoped to `crypto`, and it has to
 	# be: `stark::config` refuses the commitment configuration at six rounds, so a
@@ -1073,7 +1068,7 @@ lint:
 	cargo clippy --workspace --all-targets --no-default-features --features lambda-vm-prover/debug-checks -- -D warnings -A clippy::op_ref
 	# BLAKE3 at SIX rounds — the internal variant, `crypto` alone.
 	#
-	# Seven is the default now: every BLAKE3 in a default build is standard, and
+	# Seven is the default: every BLAKE3 in a default build is standard, and
 	# every blessed constant is seven. So the pass that needs writing down is the
 	# six-round one, which nothing else compiles. Scoped to `crypto`, and it has to
 	# be: `stark::config` refuses the commitment configuration at six rounds, so a
@@ -1090,9 +1085,7 @@ lint:
 	# too — no GPU required. Catches cuda-gated breakage that the non-cuda passes above miss.
 	cargo clippy --workspace --all-targets --features lambda-vm-prover/cuda -- -D warnings -A clippy::op_ref
 	# `hash-metrics` is host-only and off by default, so no pass above compiles it.
-	# Without this line the feature can rot untouched — which is how its Merkle
-	# counters stayed keccak-only after a second hash arrived, reporting ZERO for
-	# the arm whose whole purpose was to change the hashing. Lints, does not run:
+	# Without this line the feature can rot untouched. Lints, does not run:
 	# its tests are in the `test` target.
 	cargo clippy -p crypto --all-targets --features hash-metrics -- -D warnings -A clippy::op_ref
 	# The prover's own `hash-metrics` passthrough gates the per-arm transcript
@@ -1103,8 +1096,8 @@ lint:
 	# `check_device_pins` and `transcript_pin::commits`, which model the GPU
 	# commit counter against the bundle's own chains — is `cfg(all(cuda,
 	# hash-metrics))`: the cuda pass has no `hash-metrics` and the two
-	# `hash-metrics` passes have no cuda, so until this line the whole model was
-	# compiled by nothing and a box run was its first compiler. No GPU needed;
+	# `hash-metrics` passes have no cuda, so without this line nothing compiles
+	# the whole model. No GPU needed;
 	# cuda clippy builds against the cubin stubs like the pass above.
 	cargo clippy -p lambda-vm-prover --all-targets --features cuda,hash-metrics -- -D warnings -A clippy::op_ref
 	# The test security posture (`security_posture`): its test-only half is

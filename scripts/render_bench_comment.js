@@ -147,7 +147,7 @@ const scenarios = {
     BASE_REAL_TIME: '162.100', BASE_REAL_PEAK: '52060', BASE_REAL_SPREAD: '3.5',
     REAL_TIME_DIFF: '-3.693', REAL_TIME_PCT: '-2.3', REAL_PEAK_DIFF: '-56', REAL_PEAK_PCT: '-0.1',
   },
-  // The 2026-08-03 incident, verbatim: a baseline recorded during an external-load
+  // A past incident, verbatim: a baseline recorded during an external-load
   // disturbance (spread 65.8%) verdicted a healthy, tight PR run (0.6% spread) as a
   // -19.4% improvement. The warning must REPLACE the celebration, not sit beside it.
   'J: noisy cached baseline — suppress the verdict': {

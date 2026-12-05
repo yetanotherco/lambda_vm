@@ -1,10 +1,9 @@
-# Tests GitHub CI skips: every test that took more than 45 s in one prover shard of GitHub run 40517634531
-# (a69ccd64f), then every test still run that took more than 42 s in run 40588562061 (d99e180f8, the first run under
-# this list: one shard took 43 min); nextest, one test at a time, on a 4-CPU runner. They still run: the full CI
-# reproduction on the project's own GPU machines runs every test, and so do `cargo test` and `cargo nextest run`
-# locally. Only the workflow's prover shards read this file (scripts/ci_slow_tests.py builds their filter from it).
+# Tests GitHub CI skips: every test that took more than about 42 s in one prover shard (nextest, one test at a time, on
+# a 4-CPU runner). They still run: the full CI reproduction on the project's own GPU machines runs every test, and so do
+# `cargo test` and `cargo nextest run` locally. Only the workflow's prover shards read this file
+# (scripts/ci_slow_tests.py builds their filter from it).
 #
-# One test a line: `<package> <test name>`, then its seconds in that run. Exact names only: a test that is not
+# One test a line: `<package> <test name>`, then its seconds on the runner. Exact names only: a test that is not
 # listed runs on GitHub, so a new slow test stays in CI until it is listed here, and a renamed test runs again
 # (the build job prints the listed names it no longer finds). Remove a line once its test is fast again.
 
@@ -218,11 +217,11 @@ lambda-vm-prover tests::block_whir_tests::a_page_opened_at_another_tables_point_
 lambda-vm-prover tests::prove_elfs_tests::test_prove_first_epoch_without_halt  # 47 s
 lambda-vm-prover tests::block_whir_tests::a_mixed_boundary_group_drops_one_class_only  # 47 s
 lambda-vm-prover tests::prove_elfs_tests::test_prove_second_epoch_from_snapshot  # 47 s
-lambda-vm-prover tests::block_whir_tests::a_tampered_partition_is_refused  # 58 s in run 40588562061
-lambda-vm-prover tests::block_whir_tests::a_block_with_a_moved_cpu_timestamp_is_refused  # 56 s in run 40588562061
-lambda-vm-prover tests::block_whir_tests::a_block_proved_without_the_provers_column_check_verifies  # 55 s in run 40588562061
-lambda-vm-prover tests::prove_elfs_tests::test_epoch_proof_commits_l2g  # 44 s in run 40588562061
-lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_two_pages  # 43 s in run 40588562061
+lambda-vm-prover tests::block_whir_tests::a_tampered_partition_is_refused  # 58 s on a 4-CPU runner
+lambda-vm-prover tests::block_whir_tests::a_block_with_a_moved_cpu_timestamp_is_refused  # 56 s on a 4-CPU runner
+lambda-vm-prover tests::block_whir_tests::a_block_proved_without_the_provers_column_check_verifies  # 55 s on a 4-CPU runner
+lambda-vm-prover tests::prove_elfs_tests::test_epoch_proof_commits_l2g  # 44 s on a 4-CPU runner
+lambda-vm-prover tests::block_whir_tests::the_dense_fixture_prepares_decode_and_two_pages  # 43 s on a 4-CPU runner
 
 # Pass 4: complete block, epoch, or recursion proofs over 40 s in the CPU replay.
 lambda-vm-prover lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security  # Pass 4: CPU 169.139 s, N12 CUDA 3.327 s
@@ -324,9 +323,9 @@ lambda-vm-prover tests::word_memory_block_tests::split_and_fused_block_proofs::t
 lambda-vm-prover tests::word_memory_block_tests::a_block_with_a_bailing_ecrecover_proves_through_the_default_entry  # 37 s on 16 threads: the default entry, both levels
 lambda-vm-prover tests::word_memory_block_tests::a_word_block_decides_every_ecrecover_in_software_or_by_ecrec  # 38 s on 16 threads: 1.7 M cycles, a recovery in software
 
-# Added after GitHub run 47018877144 (8b27d9d20, the two-machine series): its tests over 42 s on a 4-CPU runner, two
-# killed for memory, and the two pins of the range fixture ELF as clang 18.1.3 with lld 18 assemble it (the runner
-# image assembles the fixtures with a newer LLVM, so the ELF and every pin over it differ there).
+# Range tests over 42 s on a 4-CPU runner, two killed for memory, and the two pins of the range fixture ELF as clang
+# 18.1.3 with lld 18 assemble it (the runner image assembles the fixtures with a newer LLVM, so the ELF and every pin
+# over it differ there).
 lambda-vm-prover lfm::b3l_wlfm_tests::a_padded_lean_rows_cells_are_bound_under_the_prepared_binding  # 52.644 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::a_range_that_runs_every_cycle_still_ships_two_leaves  # 54.767 s on a 4-CPU runner
 lambda-vm-prover lfm::cluster_levels::tests::eight_leaves_are_accepted  # killed for memory at 154.247 s on a 4-CPU runner

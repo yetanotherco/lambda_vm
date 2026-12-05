@@ -6,7 +6,7 @@ for them, never automatically on PR open.
 
 ## Commands
 
-Comment `/ai-review` on a pull request to run the review. There is one flow —
+Comment `/ai-review` (or `/review-ai`) on a pull request to run the review. There is one flow —
 no standard/critical distinction. (A trailing word like `/ai-review critical` is
 tolerated and runs the same thing, but isn't needed.)
 

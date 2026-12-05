@@ -194,7 +194,7 @@ The real-block workflows and scripts prove mainnet block 25368371 with
 | `scripts/bench_abba.sh` | `scripts/bench_abba.sh <ref> [base] [pairs]` |
 
 The scripts default to `WORKLOAD=real`. Set `WORKLOAD=synthetic` to measure
-generic FRI over a transfer fixture. The `/bench-verify` workflow uses the
+a synthetic transfer fixture. The `/bench-verify` workflow uses the
 synthetic 20-transfer fixture. See [Measured cost of candidate blocks](#measured-cost-of-candidate-blocks)
 for the fixture-selection data and historical measurements.
 
@@ -289,27 +289,18 @@ These figures were measured on the pre-bump fixture (`61eba49b…`, 1,110,156 B)
 left as measured rather than restamped. The ethrex `4f658c2b` bump changed the fixture
 bytes, so they are a baseline for a workload that no longer exists byte-for-byte.
 
-Counterparts at the intermediate `4f658c2b` rev, measured ABBA on `vm-benchmarks-1` at
-the same epoch 2^22: **45,074,552 cycles** (−11.24%), **142.37 s** CPU prove (−10.87%),
-**936.7 MB** proof (−12.22%), peak RSS flat at ~48 GB.
-
 At the currently pinned `797df554` only the cycle count has been re-measured —
 **20,296,269 cycles**, 10,659 keccak, 116 ecsm. Before that: 21,217,647 with the
 ethrex crates unpatched (the guest builds them from a fork whose jump destinations are
 a bitmap and whose memory hot path skips checks its callers made), 23,935,913 before main's guest-side changes were merged (the copy
 accelerator's `memcpy`, `memmove` and `memset` stubs among them), and 30,498,818 before
 the guest moved to fat LTO over one
-codegen unit, the runtime's own `memcpy` and the leaner Keccak final block. Prove time,
-proof size and the GPU column
-have no counterpart at this rev yet; re-run `/bench` rather than reading the rows below
-as current.
+codegen unit, the runtime's own `memcpy` and the leaner Keccak final block. The BLAKE3
+levels workflows maintain their own timing baselines.
 
-| block | gas | cycles | GPU prove (RTX 5090) | CPU prove | proof | fixture |
-|---|---|---|---|---|---|---|
-| **mainnet 25368371** | 2.43M | **50,781,557** (clang 21)<br>50,713,534 (clang 18) | **59.87 s** @ epoch 2^22 | **158.8 s** @ epoch 2^22 (2.65x the GPU wall) | 1.15 GB CPU / 1.12 GB GPU | 1,110,156 B, `61eba49b…` |
-
-The table records the retired continuation prover. The BLAKE3 levels workflows
-maintain their own timing baselines.
+| block | gas | cycles | fixture |
+|---|---|---|---|
+| **mainnet 25368371** | 2.43M | **50,781,557** (clang 21)<br>50,713,534 (clang 18) | 1,110,156 B, `61eba49b…` |
 
 **Alternates — PRE-LTO vintage, superseded, re-measure before quoting.** These were
 taken on a mid-July guest ELF, before #861 gave the guest thin LTO; the same build
@@ -363,25 +354,15 @@ first run after a repoint reports one-sided numbers until main republishes.
 
 ## Why the JSON and not ethrex-replay's own `.bin`
 
-`ethrex-replay` can already emit a rkyv `ProgramInput`, but the type has diverged from
-what our guest expects before: back when we pinned a branch off `main` (`156cb8d6…`)
-`main` carried an extra `fee_configs` field and had moved the type from `l1::` to
-`input::`, so replay's binary would not deserialize in our guest at all.
-
-We now pin `main` directly (`797df554…`), so that particular gap is closed by
-construction. What has not closed: replay resolves rkyv itself from ethrex's `^0.8.10`
-rather than our exact `=0.8.16`, and the next bump can reopen the type gap without
-warning.
+`ethrex-replay` can emit a rkyv `ProgramInput` itself, but its type can diverge from
+what our guest expects (extra fields, moved modules), and it resolves rkyv from ethrex's
+`^0.8.10` rather than our exact `=0.8.16`.
 
 The cache JSON carries only `blocks` + `witness` + `network` as plain serde, so
 it survives that drift. This tool re-reads it with **our** pinned ethrex types
 and re-serializes with **our** rkyv, which is what keeps the output layout
 correct by construction. When the guest's ethrex `rev` is bumped, bump it here
 too (and in `tooling/ethrex-fixtures` and the guest) and regenerate.
-
-A previous real-block fixture (`ethrex_hoodi.bin`) was lost exactly to this kind
-of drift — it predated the `Crypto` trait and stopped deserializing. Reading the
-version-tolerant JSON instead of a pinned binary is the mitigation.
 
 ## Validation
 

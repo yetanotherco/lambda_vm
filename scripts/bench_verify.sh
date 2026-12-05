@@ -141,8 +141,8 @@ run_verify() {  # $1=binary $2=proof-path $3...=extra verify args -> time (s), 1
 # Both sides prove their own proof (needed for the proof-size row; per-side verify
 # needs both). Proofs are cached in $WORK like the binaries, marker
 # "<sha> <features> <ELF+input hash>". Bytes are non-deterministic (parallel grinding)
-# but size + verify cost are structural, so reusing a cached proof is valid. Any extra
-# ever gains one that is NOT passed through here (--blowup, ...), add it as well.
+# but size + verify cost are structural, so reusing a cached proof is valid. Extra prove
+# arguments are part of the cache key; pass every option that changes the proof through here.
 sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum; else shasum -a 256; fi; }
 PROOF_KEY_INPUT="$(cat "$ELF" "$INPUT" | sha256_of | cut -c1-16)"
 prove_cached() {  # $1=binary $2=proof-path $3=sha $4...=extra prove args
@@ -328,7 +328,7 @@ to_mib = lambda b: b / (1024.0 * 1024.0)
 # Say per row how it was measured. Only the timing row is ABBA; the byte size is one
 # exact reading per side. Without this the reader applies the ABBA/statistics framing to
 # every number in the comment, including the ones it does not describe.
-# In per-side mode A and B verify different proofs, so label that too (M2).
+# In per-side mode A and B verify different proofs, so label that too.
 vt_qual = f"ABBA, {n} pairs, per-side" if mode == "per-side" else f"ABBA, {n} pairs"
 print("| Metric | main | PR | Δ |")
 print("|--------|------|----|---|")
@@ -336,7 +336,7 @@ print(f"| **Verify time** ({vt_qual}) | {mB:.3f}s | {mA:.3f}s | {sign(mean)}% {i
 print(f"| **Proof size** (exact, 1 reading) | {to_mib(size_b):.2f} MiB | {to_mib(size_a):.2f} MiB | {sign(size_impr)}% {size_icon} |")
 
 # Surface why per-side kicked in (format change vs possible regression) so a green
-# table can't silently hide a backward-compat verify break (M1/M2).
+# table can't silently hide a backward-compat verify break.
 if mode == "per-side":
     print()
     print(f"> **Per-side** ({per_side_note or 'each side verified its own proof'}): "

@@ -2,8 +2,8 @@
 #
 # cross_verify_examples.sh — cross-version verification of the example AIRs.
 #
-# WHY: the single-source constraints migration must preserve the constraint
-# system EXACTLY — order, indices, num_base split, degrees, zerofier shape.
+# WHY: a refactor of the constraint system must preserve it EXACTLY — order,
+# indices, num_base split, degrees, zerofier shape.
 # Prove/verify within one version cannot see a self-consistent drift (a
 # version that reorders constraints still accepts its own proofs). Verifying
 # each side's proofs with the OTHER side's verifier does: the verifier
@@ -16,13 +16,13 @@
 #      (isolated worktree, same pattern as scripts/bench_abba.sh).
 #   2. Per example AIR: prove NEW -> verify OLD, and prove OLD -> verify NEW.
 #   3. Prints a per-example, per-direction PASS/FAIL table; exits nonzero if
-#      any direction fails. A failing direction is a REAL migration finding —
-#      diagnose and fix the migration, never the old side.
+#      any direction fails. A failing direction is a REAL finding —
+#      diagnose and fix the new side, never the old one.
 #
 # USAGE:
 #   scripts/cross_verify_examples.sh REF_OLD REF_NEW
-#     REF_OLD  ref or SHA with the pre-migration constraint system
-#     REF_NEW  ref or SHA with the migrated constraint system
+#     REF_OLD  ref or SHA with the old constraint system
+#     REF_NEW  ref or SHA with the new constraint system
 #   Env: WORK  work/output dir   (default /tmp/cross_verify_examples)
 #        WT    build worktree    (default /tmp/cross_verify_wt)
 

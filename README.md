@@ -4,7 +4,7 @@ A verifiable virtual machine developed in collaboration with [Lambdaclass](https
 
 This open-source zkVM lets users prove the correct execution of a program over a given input stream. The prover builds a BLAKE3 WHIR base over the Goldilocks field and wraps it in two BLAKE3 recursion levels. LogUp links the execution tables.
 
-Proof accelerators, GPU support, and proof compression are under development; see the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
+Proof compression levels and GPU proving (`--features cuda`) are available; more proof accelerators and GPU work are under development. See the [Roadmap](#roadmap) for the full plan and how the pieces fit together.
 
 > ⚠️ **This project is under active development and experimentation — do not use in production.**
 
@@ -16,7 +16,7 @@ The **[public roadmap](https://yetanotherco.github.io/lambda_vm_roadmap/)** lays
 
 ### Dependencies
 
-- Rust nightly with `rust-src` component
+- Rust 1.94.0 (pinned by `rust-toolchain.toml`; rustup installs it) and, for guest programs, the nightly toolchain `nightly-2026-02-01` with the `rust-src` component
 - Clang with RISC-V target support and LLD linker (used by `make compile-programs-asm`)
   - **macOS**: `brew install llvm` (the Homebrew LLVM includes `clang` and `lld` with RISC-V support)
   - **Linux**: use LLVM 21+ from apt.llvm.org or your distribution; older distro clang packages may reject the assembly fixtures' RISC-V ISA attributes
@@ -99,13 +99,13 @@ cargo build --release -p cli
 
 The binary will be available at `target/release/cli`.
 
-To get a sample program to work with, compile the bundled assembly tests:
+To get sample programs to work with, compile the bundled assembly tests:
 
 ```sh
 make compile-programs-asm
 ```
 
-This emits ELF files under `executor/program_artifacts/asm/`. With those in place, you can run the three core commands:
+This emits ELF files under `executor/program_artifacts/asm/`. They are enough for `execute`. `prove` and `verify` below use the ethrex guest, built by `make compile-programs-rust`. With those in place, you can run the three core commands:
 
 #### Execute
 
@@ -117,29 +117,33 @@ cargo run -p cli --release -- execute executor/program_artifacts/asm/add.elf
 
 #### Prove
 
-Generate a STARK proof of the execution:
+Generate a block proof of the execution: a BLAKE3 WHIR base and two BLAKE3 recursion levels. The input is the guest's private input.
 
 ```sh
-cargo run -p cli --release -- prove executor/program_artifacts/asm/add.elf -o /tmp/proof.bin
+make compile-programs-rust
+cargo run -p cli --release -- prove executor/program_artifacts/rust/ethrex.elf \
+    --input executor/tests/ethrex_empty_block.bin -o /tmp/proof.bin
 ```
 
 #### Verify
 
-Verify a proof against the ELF it was generated from. The command exits `0` on success and `1` on failure:
+Verify a proof against the trusted ELF. `verify` accepts only the ethrex guest's output, under the chain configuration hash of its network or the one given with `--chain-config-hash`. The command exits `0` on success and `1` on failure:
 
 ```sh
-cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/asm/add.elf
+cargo run -p cli --release -- verify /tmp/proof.bin executor/program_artifacts/rust/ethrex.elf \
+    --chain-config-hash <HEX>
 ```
+
+The fixture's block is on a test chain, so the hash comes from its genesis file; see [`bin/cli/README.md`](./bin/cli/README.md#verify).
 
 For block proofs, `cli prove --compression 1|2|3|4` selects a
 compression level. The default is 1. Set `LAMBDA_VM_COMPRESSION` to choose a level without
 passing the flag. The verifier reads the level from the file, and
 `cli verify --compression` can require a specific level.
 
-The BLAKE3 range coordinator and the single-process range reference take
-`--compression 1|2|3|4` after their positional arguments. Both also read
-`LAMBDA_VM_COMPRESSION`. Their version-`0x83` archives verify with
-`cli verify`. Workers keep the same leaf proof settings for every level.
+`cli prove --topology` (the multi-machine coordinator) takes the same
+`--compression` flag and also reads `LAMBDA_VM_COMPRESSION`. The range archive it writes
+verifies with `cli verify`.
 
 For the full CLI reference — including private inputs, base-only format options, timing, and flamegraph profiling — see [`bin/cli/README.md`](./bin/cli/README.md).
 
@@ -198,7 +202,6 @@ See [`spec/README.md`](./spec/README.md) for full setup instructions.
 | `make test-rust` | Compile and run Rust tests |
 | `make test-executor` | Compile all programs and run executor tests |
 | `make test-math-cuda` | math-cuda GPU kernel parity tests (requires NVIDIA GPU + nvcc; see GPU Tests) |
-| `make test-cuda-fallback` | GPU error-path / CPU-fallback tests (requires NVIDIA GPU + nvcc) |
 | `make test-prover-cuda` | Selected prover and STARK device tests (requires NVIDIA GPU + nvcc) |
 | `make test-prover-comprehensive-cuda` | Production-posture proof through the CUDA levels driver |
 | `make build` | Build all workspace crates |
@@ -239,7 +242,7 @@ You can run it with
 The CUDA test groups run only on a machine with an NVIDIA GPU and `nvcc`:
 
 - `make test-math-cuda` — GPU-vs-CPU kernel parity (NTT, LDE, barycentric, FRI, …)
-- `make test-cuda-fallback` — forces GPU dispatch errors and checks the CPU fallback still verifies
+- `make test-multilinear-cuda` — multilinear crate device tests (`.config/cuda-multilinear-tests.txt`)
 - `make test-prover-cuda` — device test selection in `.config/cuda-prover-tests.txt`
 - `make test-prover-comprehensive-cuda` — production-posture proof through the CUDA levels driver
 - `make test-cluster-cuda-smoke` — a TCP range proof compared with the local proof

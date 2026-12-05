@@ -34,13 +34,16 @@ See the root [`README.md`](../../README.md) for the toolchain setup.
 Run a RISC-V ELF program without generating a proof. Useful for testing and debugging.
 
 ```sh
-cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--flamegraph <FILE>] [--cycles]
+cargo run -p cli --release -- execute <PROGRAM.elf> [--private-input <FILE>] [--flamegraph <FILE>] [--flamegraph-raw] [--flamegraph-checkpoint-cycles <N>] [--cycle-budget <N>] [--cycles]
 ```
 
 | Flag | Description |
 |---|---|
 | `--private-input <FILE>` | Pass private input bytes to the guest (read via `get_private_input()`). |
 | `--flamegraph <FILE>` | Generate folded-stack flamegraph output. See [Guest Program Flamegraphs](#guest-program-flamegraphs). |
+| `--flamegraph-raw` | Key the folded stacks by raw hex address instead of resolving them through the ELF symbol table (pairs with `scripts/enrich_flamegraph.py`). Needs `--flamegraph`. |
+| `--flamegraph-checkpoint-cycles <N>` | Write the folded output to `--flamegraph` every N cycles, so a killed run still leaves partial output. Needs `--flamegraph`. |
+| `--cycle-budget <N>` | Stop execution early once at least N cycles have run. |
 | `--cycles` | Count instructions during execution and print the dynamic instruction count. Also reports `Keccak calls` / `Ecsm calls` / `Dma calls` (accelerator syscall invocations), plus `Dma bytes` copied and the `Dma rows` those copies add to the trace before its power-of-two padding. One guest `memcpy` is chunked into several DMA ecalls, so the byte and row lines, not the call count, are what the copies cost. The lines cover `memcpy`, `memmove` and `memset`, which share one ecall path and one table; the commit byte loop lives in that same table but is not tallied here. Combined with `--flamegraph`, the accelerator lines are omitted (the flamegraph path exposes no per-log data). |
 
 ### Estimate proving cost
@@ -92,8 +95,8 @@ boundaries.
 Prove a RISC-V program with a BLAKE3 WHIR base and two BLAKE3 recursion levels.
 The first level verifies the base and the second verifies the first level.
 The output file contains the block statement, the second level's proof, and the
-points at which the verifier evaluates the first level's instruction columns (a
-version-4 last-level file).
+points at which the verifier evaluates each digested level's instruction columns (a
+version-5 published file).
 For GPU proving, build with `cargo build --release -p cli --features cuda`.
 
 The format is fixed. The 7-round BLAKE3 base runs at blowup 2 with the WHIR round form and
@@ -260,8 +263,7 @@ cargo run -p cli --release -- verify /tmp/block.proof executor/program_artifacts
 ```
 
 The former `prove-block`, `verify-block`, and `prove-block-base` spellings
-are deprecated aliases. The old standalone FRI prover and verifier were
-removed. Reprove FRI executions to obtain a BLAKE3 levels proof.
+are deprecated aliases.
 
 The `prove` and `verify` commands refuse the retired `--blowup`, `--cells`,
 `--cycles`, `--elements`, `--whir`, `--continuations`, and `--epoch-size-log2`

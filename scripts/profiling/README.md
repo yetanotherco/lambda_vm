@@ -34,7 +34,7 @@ tooling/ethrex-fixtures/target/release/ethrex-fixtures 5 executor/tests/ethrex_5
 ```
 
 ```bash
-# Three BLAKE3 levels runs with timing logs and GPU utilization:
+# A BLAKE3 levels proof with timing logs and GPU utilization:
 scripts/profiling/run_profile.sh executor/program_artifacts/rust/ethrex.elf \
   --private-input executor/tests/ethrex_5_transfers.bin
 
@@ -96,7 +96,7 @@ Environment variables the tooling understands:
 | var | effect |
 |---|---|
 | `LAMBDA_VM_TIMELINE_JSON=<path>` | records a span timeline in tools that emit instruments JSON |
-| `LAMBDA_VM_NSYS_CAPTURE_SPAN=<label>` | cuProfilerStart/Stop around that span → with `run_profile.sh --nsys`, capture only that window (`epoch_prove`, `rounds_2to4`, …) |
+| `LAMBDA_VM_NSYS_CAPTURE_SPAN=<label>` | cuProfilerStart/Stop around that span → with `run_profile.sh --nsys`, capture only that window (`rounds_2to4`, …) |
 | `LAMBDA_VM_NVTX_LIB=<path>` | where to dlopen `libnvToolsExt.so.1` from |
 | `LAMBDA_VM_NVCC_LINEINFO=1` | build cubins with SASS→source mapping for ncu |
 
@@ -214,13 +214,13 @@ graph names the stack. For an interactive view, `samply record
 - **`Proving time` jitter above ~1%**: clocks aren't locked (`bench_mode.sh
   on`) or something else is running on the box; check
   `nvidia-smi -q -d PERFORMANCE` for throttle reasons.
-- **Spans from concurrent threads** (e.g. the epoch-pipeline branch): the
+- **Spans from concurrent threads**: the
   tree in `phase_table.md` mis-nests spans recorded on different threads
   (order-based reconstruction, no tid in `SpanRecord`). The per-instance
   tables and everything nsys-side stay correct — use those.
 
 ## Not yet built (next steps on the box)
 
-- kernel microbenchmark harness with CUDA events (plan §10) — needs GPU
+- kernel microbenchmark harness with CUDA events — needs GPU
   iteration to be worth writing;
-- nightly regression cron (plan §2.5) — depends on the microbench.
+- nightly regression cron — depends on the microbench.

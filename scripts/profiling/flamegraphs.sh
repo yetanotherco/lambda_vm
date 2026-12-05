@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# On-CPU + off-CPU flamegraphs for one prove run (plan §7 / Layer 4).
+# On-CPU + off-CPU flamegraphs for one prove run.
 #
 # The pair matters: with a GPU in the loop, wall-clock = on-CPU work + time
 # blocked waiting (cuStreamSynchronize, futexes, page faults). The on-CPU

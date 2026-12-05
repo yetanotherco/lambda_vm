@@ -52,7 +52,8 @@
 #     20      ~1h55m     0.9% / 0.5%
 #     32      ~3h        0.7% / 0.4%
 #
-#   Wall assumes epoch 2^22 (158.8 s per prove, two per pair) plus ~8 min of setup.
+#   Wall assumes 158.8 s per prove (the retired continuation prover's CPU time, not
+#   re-measured for the levels prover), two per pair, plus ~8 min of setup.
 #   The first real ABBA run MEASURES that sd — read it off the `sd` field of the
 #   paired-t line printed below — and this table should be re-pinned to it.
 #
