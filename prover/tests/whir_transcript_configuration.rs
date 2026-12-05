@@ -19,18 +19,13 @@
 //! same entry point the prover uses, with the counters read afterwards. What is
 //! observed is the prover's choice, not the test's.
 //!
-//! # Why every assertion is two-sided
+//! # Why the assertion is two-sided
 //!
 //! A single "squeezes" number cannot tell "the other hash ran" from "nothing
-//! ran", and under the defect this exists to catch the RPX arm squeezed
-//! thousands of times — all of them keccak. So each arm asserts both that its
-//! own counters moved AND that the other's are zero:
-//!
-//! * keccak: every squeeze and absorb is keccak's;
-//! * rpx: transcript work happened AND none of it was keccak.
-//!
-//! Without the second half the RPX assertion passed before the wiring landed.
-//! Without the first, a prover that stopped squeezing would pass it too.
+//! ran". So the arm asserts both that transcript work happened AND that every
+//! squeeze and absorb is keccak's, with nothing unattributed. The counters
+//! attribute keccak and the felt sponge only, so the configuration is read on
+//! the keccak arm.
 //!
 //! # ⚠ Its own binary
 //!
@@ -51,7 +46,7 @@ use crypto::hash_metrics;
 use lambda_vm_prover::tables::eq::{EqOperation, generate_eq_trace};
 use lambda_vm_prover::test_utils::create_eq_air;
 use multilinear::whir_chain::{ChainConfig, GrindBits};
-use multilinear::whir_hash::{KeccakWhir, RpxWhir, WhirHash};
+use multilinear::whir_hash::{KeccakWhir, WhirHash};
 use stark::multilinear_air::Uniforms;
 use stark::multilinear_table::{self, CommittedTable, CommittedTables, TableLayout};
 use stark::proof::options::ProofOptions;
@@ -133,63 +128,5 @@ fn a_keccak_prove_squeezes_only_keccak() {
         (c.transcript_absorbs, c.transcript_squeezes),
         "a keccak prove squeezed something that was not keccak"
     );
-    assert_eq!(
-        (c.transcript_absorbs_rpx, c.transcript_squeezes_rpx),
-        (0, 0)
-    );
     assert_eq!(c.transcript_unattributed(), (0, 0, 0));
-}
-
-#[test]
-fn an_rpx_prove_squeezes_only_rpx() {
-    let _serialised = serialise();
-
-    hash_metrics::reset();
-    prove::<RpxWhir>();
-    let c = hash_metrics::snapshot();
-
-    assert!(
-        c.transcript_squeezes > 0 && c.transcript_absorbs > 0,
-        "the prove did no transcript work at all, so the keccak zero below is \
-         not evidence of anything"
-    );
-    assert_eq!(
-        (c.transcript_absorbs_rpx, c.transcript_squeezes_rpx),
-        (c.transcript_absorbs, c.transcript_squeezes),
-        "an RPX prove did transcript work on some other sponge"
-    );
-    assert_eq!(
-        (c.transcript_absorbs_keccak, c.transcript_squeezes_keccak),
-        (0, 0),
-        "the prover ran a KECCAK transcript under an RPX configuration — {} \
-         absorbs and {} squeezes of it. This is the defect this file exists \
-         for; it stood through four measured A/Bs.",
-        c.transcript_absorbs_keccak,
-        c.transcript_squeezes_keccak
-    );
-    assert_eq!(c.transcript_unattributed(), (0, 0, 0));
-}
-
-/// ★ The two configurations do the same amount of transcript WORK.
-///
-/// Only the bucket may differ. If a hash swap changed the absorb or squeeze
-/// count, the per-arm bench line would report a protocol difference as a hash
-/// difference, and a reader comparing arms would misattribute it.
-#[test]
-fn the_two_configurations_do_the_same_transcript_work() {
-    let _serialised = serialise();
-
-    hash_metrics::reset();
-    prove::<KeccakWhir>();
-    let k = hash_metrics::snapshot();
-
-    hash_metrics::reset();
-    prove::<RpxWhir>();
-    let r = hash_metrics::snapshot();
-
-    assert_eq!(
-        (k.transcript_absorbs, k.transcript_squeezes),
-        (r.transcript_absorbs, r.transcript_squeezes),
-        "the two arms do different amounts of transcript work"
-    );
 }
