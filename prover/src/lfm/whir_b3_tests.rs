@@ -731,7 +731,7 @@ mod chain {
     use multilinear::whir::Domain;
     use multilinear::whir_chain::{
         CapPolicy, ChainConfig, ChainFormat, ChainProof, FirstFold, GrindBits, LeafOrder,
-        RoundOpenings, WhirFolds, commit, prove, verify,
+        NonceLayout, RoundOpenings, WhirFolds, commit, prove, verify,
     };
     use multilinear::whir_hash::Blake3Whir;
 
@@ -907,12 +907,28 @@ mod chain {
     }
 
     pub(super) fn arena(f: &Fixture, proof: &ChainProof<F, E>) -> Vec<LfmWord> {
+        arena_as(&f.shape, f, proof)
+    }
+
+    /// [`arena`] in `shape`'s layout: the same proof under another config.
+    fn arena_as(shape: &ChainShape, f: &Fixture, proof: &ChainProof<F, E>) -> Vec<LfmWord> {
         let mut words: Vec<LfmWord> = f.z.iter().map(ext_word).collect();
         words.push(ext_word(&f.y));
         words.extend(byte_digest_words(&f.root));
         words.push(ext_word(&proof.final_value));
-        push_round_words(&mut words, &f.shape, proof);
+        push_round_words(&mut words, shape, proof);
         words
+    }
+
+    /// The host's verdict on `proof` under `cfg` and `domain`, with its reason.
+    fn host_verdict(
+        f: &Fixture,
+        cfg: &ChainConfig,
+        domain: &Domain<F>,
+        proof: &ChainProof<F, E>,
+    ) -> Result<(), multilinear::Error> {
+        let mut t = HostTranscript::new(&[]);
+        verify::<F, E, _, Blake3Whir>(proof, &f.root, &f.z, f.y, domain, cfg, &mut t)
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
@@ -1468,6 +1484,524 @@ mod chain {
                 &natural_program,
                 arena(&made_coset, &made_coset.proof)
             ));
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // The chain refusals no gate above covers: every grind nonce, P2's query
+    // nonce, the grind bits, Q and the blowup as verifier constants, the
+    // unspent nonce slots, every cap node, the wide first-fold block, the
+    // stage-2 encoder, and a production site's config in this posture.
+    // -----------------------------------------------------------------------
+
+    /// P2's grind and layout at a test width: one grind, before each round's
+    /// queries, and one nonce word a round.
+    fn query_only(num_queries: usize, bits: u8) -> ChainConfig {
+        let mut cfg = config(num_queries, 0, CapPolicy::Off, LeafOrder::Natural, None);
+        cfg.grind = GrindBits::query_only(bits);
+        cfg.format.nonces = NonceLayout::Spent;
+        cfg
+    }
+
+    fn grind_refused(verdict: &Result<(), multilinear::Error>) -> bool {
+        matches!(verdict, Err(multilinear::Error::GrindingRejected { .. }))
+    }
+
+    /// Four flips of one nonce: the machine agrees with the host on each, a
+    /// host refusal is at the grind, and at least one flip is refused (a flip
+    /// passes an 8-bit grind with probability `2^-8`).
+    fn check_nonce_flips(
+        f: &Fixture,
+        cfg: &ChainConfig,
+        program: &LfmProgram,
+        tag: &str,
+        set: impl Fn(&mut ChainProof<F, E>, u64),
+    ) {
+        let mut refused = 0;
+        for flip in [1u64, 2, 4, 8] {
+            let mut forged = f.proof.clone();
+            set(&mut forged, flip);
+            let host = host_verdict(f, cfg, &f.domain, &forged);
+            assert!(
+                host.is_ok() || grind_refused(&host),
+                "{tag} ^ {flip}: the host refuses at the grind, got {host:?}"
+            );
+            assert_eq!(
+                runs(program, arena(f, &forged)),
+                host.is_ok(),
+                "{tag} ^ {flip}: the machine and the host disagree"
+            );
+            refused += usize::from(host.is_err());
+        }
+        assert!(refused > 0, "{tag}: no flip was refused");
+    }
+
+    /// ★ Every grind nonce a uniform chain spends is checked on both sides:
+    /// folding and query in every round, out-of-domain in every round with a
+    /// successor, `3R − 1` in all.
+    #[test]
+    fn a_blake3_chain_checks_every_grind_nonce_on_both_sides() {
+        let f = fixture(6, config(3, 8, CapPolicy::Off, LeafOrder::Natural, None));
+        let program = program(&f.shape);
+        assert!(
+            runs(&program, arena(&f, &f.proof)),
+            "the ground proof must execute"
+        );
+        let rounds = f.shape.rounds();
+        assert!(rounds >= 2, "a round with a successor and one without");
+        let mut slots = 0;
+        for r in 0..rounds {
+            check_nonce_flips(
+                &f,
+                &f.cfg,
+                &program,
+                &format!("round {r} folding"),
+                |p, x| p.rounds[r].nonces.folding ^= x,
+            );
+            check_nonce_flips(&f, &f.cfg, &program, &format!("round {r} query"), |p, x| {
+                p.rounds[r].nonces.query ^= x
+            });
+            slots += 2;
+            if f.shape.next_depth(r).is_some() {
+                check_nonce_flips(&f, &f.cfg, &program, &format!("round {r} ood"), |p, x| {
+                    p.rounds[r].nonces.ood ^= x
+                });
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, 3 * rounds - 1, "a chain spends 3R − 1 nonces");
+    }
+
+    /// ★ A query-only chain carries one nonce word a round, the query's, and
+    /// checks it in every round on both sides; its grinds are the `R` query
+    /// checks; and the uniform verifier refuses its proofs (the grind bits are
+    /// a verifier constant).
+    #[test]
+    fn a_query_only_blake3_chain_checks_its_query_nonce_in_every_round_on_both_sides() {
+        use super::super::whir_chain::chain_grind_perms;
+        let bits = 8u8;
+        for num_vars in [6usize, 9] {
+            let cfg = query_only(3, bits);
+            let f = fixture(num_vars, cfg);
+            assert_eq!(f.shape.grind, (0, 0, bits as usize));
+            let program = program(&f.shape);
+            assert!(
+                runs(&program, arena(&f, &f.proof)),
+                "S={num_vars}: the honest proof must execute"
+            );
+            let rounds = f.shape.rounds();
+            for r in 0..rounds {
+                assert_eq!(
+                    f.shape.carries(r),
+                    [false, false, true],
+                    "S={num_vars}, round {r}: one nonce word, the query's"
+                );
+                check_nonce_flips(
+                    &f,
+                    &cfg,
+                    &program,
+                    &format!("S={num_vars}, round {r} query"),
+                    |p, x| p.rounds[r].nonces.query ^= x,
+                );
+            }
+            assert_eq!(
+                chain_grind_perms(&f.shape),
+                2 * rounds,
+                "two compressions a query check, none anywhere else"
+            );
+            let uniform = config(3, bits, CapPolicy::Off, LeafOrder::Natural, None);
+            assert!(
+                host_verdict(&f, &uniform, &f.domain, &f.proof).is_err(),
+                "S={num_vars}: the uniform verifier must refuse a query-only proof"
+            );
+        }
+    }
+
+    /// ★ The grind bits and Q are verifier constants: a chain ground at 2 bits
+    /// executes on the machine built for its config, the host (at the grind)
+    /// and the machine both refuse it under 12 bits at the same Q, and the host
+    /// refuses it under a smaller Q at the query count.
+    #[test]
+    fn a_blake3_chain_ground_at_fewer_bits_is_refused_by_the_stricter_verifier() {
+        for num_vars in [6usize, 9] {
+            let f = fixture(num_vars, query_only(4, 2));
+            assert!(
+                runs(&program(&f.shape), arena(&f, &f.proof)),
+                "S={num_vars}: the honest proof must execute"
+            );
+            let strict = query_only(4, 12);
+            let host = host_verdict(&f, &strict, &f.domain, &f.proof);
+            assert!(
+                grind_refused(&host),
+                "S={num_vars}: the host refuses a 2-bit proof under 12 bits at the grind, \
+                 got {host:?}"
+            );
+            let strict_shape = ChainShape::for_hash(&strict, num_vars, WrapHash::Blake3);
+            assert!(
+                !runs(
+                    &program(&strict_shape),
+                    arena_as(&strict_shape, &f, &f.proof)
+                ),
+                "S={num_vars}: the machine must refuse a 2-bit proof under 12 bits"
+            );
+            let host = host_verdict(&f, &query_only(3, 2), &f.domain, &f.proof);
+            assert!(
+                matches!(host, Err(multilinear::Error::QueryCountMismatch { .. })),
+                "S={num_vars}: the host refuses a proof opened at a Q it does not expect, \
+                 got {host:?}"
+            );
+        }
+    }
+
+    /// ★ The base code's rate is a verifier constant, under a test chain format
+    /// and the production one: a chain committed at one blowup executes on the
+    /// machine built for its config, and the host and the machine built for the
+    /// other blowup both refuse it, each way round (every tree is a level deeper
+    /// or shallower, so the other machine's arena no longer fits the paths).
+    #[test]
+    fn a_blake3_chain_at_one_blowup_is_refused_by_the_verifier_at_the_other() {
+        let formats = [
+            ("a test chain format", query_only(4, 2).format),
+            (
+                "the production chain format",
+                crate::zf_format::ZfFormat::DEFAULT.chain_format(),
+            ),
+        ];
+        for (label, format) in formats {
+            let at = |log_blowup: usize| ChainConfig {
+                log_blowup,
+                format,
+                ..query_only(4, 2)
+            };
+            for num_vars in [6usize, 9] {
+                for (own, other) in [(1usize, 2usize), (2, 1)] {
+                    let tag = format!("{label}, S={num_vars}, blowup 2^{own}");
+                    let f = fixture(num_vars, at(own));
+                    assert_eq!(f.domain.log_size(), num_vars + own, "{tag}");
+                    assert!(
+                        runs(&program(&f.shape), arena(&f, &f.proof)),
+                        "{tag}: the honest proof must execute"
+                    );
+                    let wrong = at(other);
+                    let domain = Domain::<F>::new(num_vars + other).expect("the other domain");
+                    assert!(
+                        host_verdict(&f, &wrong, &domain, &f.proof).is_err(),
+                        "{tag}: the host at blowup 2^{other} must refuse it"
+                    );
+                    let shape = ChainShape::for_hash(&wrong, num_vars, WrapHash::Blake3);
+                    assert_ne!(shape.domain_log, f.shape.domain_log, "{tag}");
+                    assert!(
+                        !runs(&program(&shape), arena_as(&shape, &f, &f.proof)),
+                        "{tag}: the machine at blowup 2^{other} must refuse it"
+                    );
+                }
+            }
+        }
+    }
+
+    fn round_words_of(shape: &ChainShape) -> u32 {
+        (0..shape.rounds()).map(|r| round_words(shape, r)).sum()
+    }
+
+    /// ★ An unspent nonce has no word in the arena. Under `Spent`, a set
+    /// folding or out-of-domain nonce, in any round, is refused by the host as
+    /// unspent and cannot reach the machine: the arena built from the forgery
+    /// IS the honest one. Under `Three` the same field has a word and neither
+    /// side reads it: the unbound field `Spent` removes, two a round.
+    #[test]
+    fn an_unspent_nonce_has_no_word_in_the_blake3_arena() {
+        let cfg = query_only(3, 8);
+        let f = fixture(9, cfg);
+        let rounds = f.shape.rounds();
+        let honest = arena(&f, &f.proof);
+        let mut three_cfg = cfg;
+        three_cfg.format.nonces = NonceLayout::Three;
+        let three = ChainShape::for_hash(&three_cfg, 9, WrapHash::Blake3);
+        let three_program = program(&three);
+        assert_eq!(
+            round_words_of(&three) - round_words_of(&f.shape),
+            2 * rounds as u32,
+            "two nonce words fewer a round"
+        );
+        assert_eq!(
+            honest.len() + 2 * rounds,
+            arena_as(&three, &f, &f.proof).len()
+        );
+        for r in 0..rounds {
+            for slot in ["folding", "ood"] {
+                let mut forged = f.proof.clone();
+                match slot {
+                    "folding" => forged.rounds[r].nonces.folding = 1,
+                    _ => forged.rounds[r].nonces.ood = 1,
+                }
+                assert_eq!(
+                    host_verdict(&f, &cfg, &f.domain, &forged),
+                    Err(multilinear::Error::UnspentNonce),
+                    "round {r}, the {slot} slot: the host refuses a set unspent nonce"
+                );
+                assert_eq!(
+                    arena(&f, &forged),
+                    honest,
+                    "round {r}, the {slot} slot: the forgery reached the arena"
+                );
+                // The legacy layout carries it, unread on both sides.
+                assert!(
+                    host_verdict(&f, &three_cfg, &f.domain, &forged).is_ok(),
+                    "round {r}, {slot}: Three reads it"
+                );
+                let words = arena_as(&three, &f, &forged);
+                assert_ne!(words, arena_as(&three, &f, &f.proof));
+                assert!(
+                    runs(&three_program, words),
+                    "round {r}, {slot}: the Three machine reads it"
+                );
+            }
+        }
+    }
+
+    /// ★ Every cap node of tree 0, tampered one at a time, is refused by the
+    /// host at the cap and has no execution: with three queries and eight
+    /// cap nodes at least five are on no query's path, so only the in-guest
+    /// cap-to-root check can refuse those. And a successor tree's cap node.
+    #[test]
+    fn a_tampered_blake3_cap_node_cannot_execute_reached_or_not() {
+        let cap = 3usize;
+        let f = fixture(
+            6,
+            config(3, 0, CapPolicy::Fixed(3), LeafOrder::Natural, None),
+        );
+        assert_eq!(f.shape.caps[0], cap);
+        assert!(f.shape.caps[1] > 0, "a capped successor tree");
+        let program = program(&f.shape);
+        assert!(
+            runs(&program, arena(&f, &f.proof)),
+            "the untouched proof must execute"
+        );
+        let depth0 = f.shape.current_depth(0);
+        let nodes = 1usize << cap;
+        let owner = match &f.proof.rounds[0].openings {
+            RoundOpenings::Base(p) => p.current[0].proof.merkle_path.len(),
+            _ => unreachable!("round 0 opens base blocks"),
+        };
+        assert_eq!(
+            owner,
+            depth0 - cap + nodes,
+            "the owner's path: its siblings below the cap, then the cap's nodes"
+        );
+        let mut sites: Vec<(String, ChainProof<F, E>)> = Vec::new();
+        for j in 0..nodes {
+            let mut forged = f.proof.clone();
+            match &mut forged.rounds[0].openings {
+                RoundOpenings::Base(p) => p.current[0].proof.merkle_path[depth0 - cap + j][9] ^= 1,
+                _ => unreachable!("round 0 opens base blocks"),
+            }
+            sites.push((format!("tree-0 cap node {j}"), forged));
+        }
+        let mut forged = f.proof.clone();
+        match &mut forged.rounds[0].openings {
+            RoundOpenings::Base(p) => {
+                let path = &mut p.next[0].proof.merkle_path;
+                let last = path.len() - 1;
+                path[last][0] ^= 1;
+            }
+            _ => unreachable!("round 0 opens base blocks"),
+        }
+        sites.push(("a tree-1 cap node".to_string(), forged));
+        for (name, forged) in &sites {
+            let host = host_verdict(&f, &f.cfg, &f.domain, forged);
+            assert_eq!(
+                host,
+                Err(multilinear::Error::CapRejected),
+                "{name}: the host refuses it at the cap"
+            );
+            assert!(
+                !runs(&program, arena(&f, forged)),
+                "{name}: the machine must refuse it"
+            );
+        }
+    }
+
+    /// ★ The wide first-fold block: the LAST value of round 0's 64-value base
+    /// block, a round-0 Merkle sibling, and the successor block round 0 checks
+    /// its fold against. The host refuses each at the opening or the fold, and
+    /// the machine has no execution.
+    #[test]
+    fn a_tampered_first_fold_blake3_chain_cannot_execute() {
+        let f = fixture(9, config(3, 8, CapPolicy::Off, LeafOrder::Natural, Some(6)));
+        assert_eq!(f.shape.schedule[0], 6);
+        let program = program(&f.shape);
+        assert!(
+            runs(&program, arena(&f, &f.proof)),
+            "the untouched proof must execute"
+        );
+        let mut sites: Vec<(&str, ChainProof<F, E>)> = Vec::new();
+        let mut forged = f.proof.clone();
+        match &mut forged.rounds[0].openings {
+            RoundOpenings::Base(p) => {
+                assert_eq!(p.current[0].values.len(), 64, "round 0 opens 64 values");
+                p.current[0].values[63] += FE::one();
+            }
+            _ => unreachable!("round 0 opens base blocks"),
+        }
+        sites.push(("the last value of a 64-wide base block", forged));
+        let mut forged = f.proof.clone();
+        match &mut forged.rounds[0].openings {
+            RoundOpenings::Base(p) => p.current[0].proof.merkle_path[0][0] ^= 1,
+            _ => unreachable!("round 0 opens base blocks"),
+        }
+        sites.push(("a round-0 Merkle sibling", forged));
+        let mut forged = f.proof.clone();
+        match &mut forged.rounds[0].openings {
+            RoundOpenings::Base(p) => p.next[0].values[0] += FEE::one(),
+            _ => unreachable!("round 0 opens base blocks"),
+        }
+        sites.push((
+            "the successor block round 0 checks its fold against",
+            forged,
+        ));
+        for (name, forged) in &sites {
+            let host = host_verdict(&f, &f.cfg, &f.domain, forged);
+            assert!(
+                matches!(
+                    host,
+                    Err(multilinear::Error::OpeningRejected { .. }
+                        | multilinear::Error::FoldInconsistent { .. })
+                ),
+                "{name}: the host refuses it at the opening or the fold, got {host:?}"
+            );
+            assert!(
+                !runs(&program, arena(&f, forged)),
+                "{name}: the machine must refuse it"
+            );
+        }
+    }
+
+    /// The stage-2 arena encoder (`whir_block::push_chains`, shared by a
+    /// group's main and prepared stacks) refuses a chain with a round too many
+    /// or too few, a missing successor root, or a missing out-of-domain value.
+    #[test]
+    fn cluster_stage2_arena_refuses_bad_round_counts_and_missing_successors() {
+        let f = fixture(6, config(3, 0, CapPolicy::Off, LeafOrder::Natural, None));
+        let encode = |proof: ChainProof<F, E>| {
+            let opening = multilinear::stacked_eval::StackedProof { polys: vec![proof] };
+            super::super::whir_block::push_chains(&mut Vec::new(), &opening, 1, &f.shape)
+        };
+        assert!(encode(f.proof.clone()).is_ok());
+        let mut extra = f.proof.clone();
+        extra.rounds.push(extra.rounds[0].clone());
+        assert!(encode(extra).unwrap_err().contains("rounds, expected"));
+        let mut short = f.proof.clone();
+        short.rounds.pop().expect("a round");
+        assert!(encode(short).unwrap_err().contains("rounds, expected"));
+        let mut missing_root = f.proof.clone();
+        missing_root.rounds[0]
+            .next_root
+            .take()
+            .expect("a successor root");
+        assert!(
+            encode(missing_root)
+                .unwrap_err()
+                .contains("missing successor root")
+        );
+        let mut missing_ood = f.proof.clone();
+        missing_ood.rounds[0]
+            .ood_value
+            .take()
+            .expect("an out-of-domain value");
+        assert!(
+            encode(missing_ood)
+                .unwrap_err()
+                .contains("missing out-of-domain value")
+        );
+    }
+
+    /// The chain at a production site's config (`chain_config_under` at the
+    /// default format) under this build's posture: Q and the grind are the
+    /// posture's, the host verifies it, the in-guest verifier executes on it,
+    /// and a forged final value, query nonce or Merkle sibling is refused by
+    /// both.
+    #[test]
+    #[cfg_attr(
+        not(feature = "test-security"),
+        ignore = "production posture smoke; box tier"
+    )]
+    fn a_production_site_blake3_chain_verifies_on_both_sides_and_refuses_forgeries_in_this_posture()
+    {
+        let num_vars = 10;
+        let cfg = crate::multilinear_prove::chain_config_under(
+            &crate::zf_format::ZfFormat::DEFAULT,
+            &[(1, num_vars)],
+        );
+        let rounds = (1..=num_vars).map(|m| cfg.rounds(m)).max().unwrap_or(1);
+        let (bits, grind) = if crate::security_posture::TEST_POSTURE {
+            (
+                crate::security_posture::TEST_CHAIN_SECURITY_BITS,
+                crate::security_posture::TEST_GRIND_BITS,
+            )
+        } else {
+            (
+                crate::multilinear_prove::CHAIN_SECURITY_BITS,
+                crate::zf_format::PRODUCTION_WHIR_GRIND_BITS,
+            )
+        };
+        assert_eq!(cfg.grind.query, grind);
+        assert_eq!(
+            cfg.num_queries,
+            multilinear::query_count::num_queries(cfg.log_blowup, rounds, bits, grind)
+        );
+        let f = fixture(num_vars, cfg);
+        let program = program(&f.shape);
+        assert!(
+            runs(&program, arena(&f, &f.proof)),
+            "the untouched proof must execute, or the refusals below prove nothing"
+        );
+        let mut forged = f.proof.clone();
+        forged.final_value += FEE::one();
+        assert!(host_verdict(&f, &cfg, &f.domain, &forged).is_err());
+        assert!(!runs(&program, arena(&f, &forged)), "the final value");
+        check_nonce_flips(&f, &cfg, &program, "a query nonce", |p, x| {
+            p.rounds[0].nonces.query ^= x
+        });
+        let mut forged = f.proof.clone();
+        match &mut forged.rounds[0].openings {
+            RoundOpenings::Base(p) => p.current[0].proof.merkle_path[0][0] ^= 1,
+            _ => unreachable!("round 0 opens base blocks"),
+        }
+        let host = host_verdict(&f, &cfg, &f.domain, &forged);
+        assert!(
+            matches!(host, Err(multilinear::Error::OpeningRejected { .. })),
+            "a Merkle sibling: the host refuses it at the opening, got {host:?}"
+        );
+        assert!(!runs(&program, arena(&f, &forged)), "a Merkle sibling");
+    }
+
+    /// The production build refuses a chain proved in the test posture (fewer
+    /// queries, fewer grind bits) over the same polynomial and point.
+    #[test]
+    #[ignore = "requires both posture builds; run make test-cross-posture"]
+    fn a_blake3_whir_chain_rejects_test_posture() {
+        type WireProof = ([u8; 32], Vec<FEE>, FEE, ChainProof<F, E>);
+        let num_vars = 10;
+        let cfg = crate::multilinear_prove::chain_config_under(
+            &crate::zf_format::ZfFormat::DEFAULT,
+            &[(1, num_vars)],
+        );
+        let control = fixture(num_vars, cfg);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&(
+            control.root,
+            control.z.clone(),
+            control.y,
+            control.proof.clone(),
+        ))
+        .expect("serialize the chain");
+        crate::security_posture::exchange_test_proof("blake3_chain", &bytes, |foreign| {
+            let (root, z, y, proof): WireProof =
+                rkyv::from_bytes::<_, rkyv::rancor::Error>(foreign).expect("decode the TEST chain");
+            assert_eq!((root, z, y), (control.root, control.z.clone(), control.y));
+            assert!(
+                host_verdict(&control, &cfg, &control.domain, &proof).is_err(),
+                "production accepted the TEST chain"
+            );
         });
     }
 }

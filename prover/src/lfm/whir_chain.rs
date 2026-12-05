@@ -924,8 +924,8 @@ const PERMS_PER_GRIND: usize = 2;
 /// is a running quantity. It is derived here from the round structure — the
 /// absorbs, the draws, the `state()` reads and the candidates a squeeze hands
 /// out — and NOT read off [`WhirTranscript`], which is a different state
-/// machine written for a different purpose. Its gate is the host's own call
-/// stream (`whir_chain_tests::the_schedule_is_the_host_transcripts`).
+/// machine written for a different purpose. Its gate is the emitted program
+/// (`whir_b3_tests::chain::a_blake3_chain_emits_its_compression_closed_form`).
 ///
 /// Every absorb by the shape it comes from: `SUMCHECK_DEGREE ·
 /// COORDINATES_PER_EXT` felts a sumcheck round, `DIGEST_FELTS` for a successor
@@ -950,8 +950,9 @@ pub fn chain_hash_schedule(shape: &ChainShape, entry: SpongeEntry) -> Vec<Sponge
 /// one sponge through every polynomial's chain — could instead replay the
 /// structure beside this one, and that replay would be a second thing to keep
 /// in step: the schedule's gate
-/// (`whir_chain_tests::the_schedule_is_the_host_transcripts`) compares THIS
-/// walk against a real verifier's calls, and would say nothing about a copy.
+/// (`whir_b3_tests::chain::a_blake3_chain_emits_its_compression_closed_form`)
+/// compares THIS walk against the emitted program, and would say nothing about
+/// a copy.
 /// Sharing the walk puts the caller inside that gate.
 pub fn chain_sponge(shape: &ChainShape, sponge: &mut SpongeSchedule) {
     let (folding, ood, query) = shape.grind;
