@@ -48,7 +48,7 @@ fn every_selector(num_vars: usize) -> Vec<Selector> {
 
 /// The first `count` selectors emitted over one hinted point, each published.
 fn selectors_program(num_vars: usize, count: usize) -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena(num_vars.max(1) as u32);
     let point: Vec<_> = (0..num_vars)
         .map(|i| b.hint_word(arena, i as u32).as_ext())
@@ -77,8 +77,12 @@ fn the_selector_is_the_hosts_indicator() {
         validate(&program).expect("the selector leg must be admissible");
         for seed in [0x5E1EC7u64, 0xB17, 0xC0FFEE] {
             let point = pseudo(seed, num_vars);
-            let exec = execute(&program, &words(&point), &crate::lfm::HasherKind::Rpx)
-                .unwrap_or_else(|e| panic!("num_vars {num_vars}: must execute: {e:?}"));
+            let exec = execute(
+                &program,
+                &words(&point),
+                &crate::hash_pin::LEVELS_HASH_SOCKET,
+            )
+            .unwrap_or_else(|e| panic!("num_vars {num_vars}: must execute: {e:?}"));
             let got: Vec<FEE> = exec.public_words[1..]
                 .iter()
                 .map(|(_, word)| word_as_ext(word).expect("a published extension value"))
@@ -113,7 +117,7 @@ fn the_trivial_and_the_all_exempt_selectors_are_literals() {
         (Selector::ALL, FEE::one()),
         (Selector::except_last(1usize << num_vars), FEE::zero()),
     ] {
-        let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+        let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
         let arena = b.declare_arena(num_vars as u32);
         let wires: Vec<_> = (0..num_vars)
             .map(|i| b.hint_word(arena, i as u32).as_ext())
@@ -121,8 +125,12 @@ fn the_trivial_and_the_all_exempt_selectors_are_literals() {
         let value = emit_selector(&mut b, selector, &wires);
         b.public(value.as_cell());
         let program = compile(b.finish());
-        let exec = execute(&program, &words(&point), &crate::lfm::HasherKind::Rpx)
-            .expect("the literal cases must execute");
+        let exec = execute(
+            &program,
+            &words(&point),
+            &crate::hash_pin::LEVELS_HASH_SOCKET,
+        )
+        .expect("the literal cases must execute");
         let got = word_as_ext(&exec.public_words[0].1).expect("a published extension value");
         assert_eq!(got, want, "end_exemptions {}", selector.end_exemptions);
         assert_eq!(
@@ -175,7 +183,7 @@ fn the_selectors_share_one_interned_constant() {
 // ---------------------------------------------------------------------------
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use stark::constraints::builder::{ConstraintBuilder, ConstraintSet, RowDomain};
 use stark::lookup::{
     AirWithBuses, AuxiliaryTraceBuildData, BusInteraction, Multiplicity,
@@ -189,14 +197,12 @@ use stark::traits::AIR;
 use super::whir_bus::alpha_powers_read;
 use super::whir_gkr::GkrLayerWires;
 use super::whir_reduce::ReduceWires;
-use super::whir_table::{
-    TableCost, TableProofWires, TableShape, emit_table_verify, table_verify_cost,
-};
-use super::whir_transcript::{SpongeEntry, WhirTranscript};
+use super::whir_table::{TableProofWires, TableShape, emit_table_verify};
+use super::whir_transcript::WhirTranscript;
 
 type F = crate::tables::types::GoldilocksField;
 type E = crate::tables::types::GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, RpxTranscriptHash>;
+type HostTranscript = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 /// The table under gate: three constraint roots, one of them carrying a
 /// selector, over a trace that SATISFIES them.
@@ -387,16 +393,14 @@ fn flatten(proof: &TableProof<E>, z: FEE, alpha_powers: &[FEE], beta: FEE) -> Ve
     values
 }
 
-/// The assembled program, or — with `leg` false — the same hinted arena with no
-/// leg at all, so the difference is the leg.
+/// The assembled program over the hinted arena.
 fn table_program(
     proof: &TableProof<E>,
     shape: &TableShape<'_>,
     alpha_count: usize,
     total: usize,
-    leg: bool,
 ) -> LfmProgram {
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena(total as u32);
     let mut index = 0u32;
     let mut take = |b: &mut LfmBuilder, count: usize| -> Vec<super::builder::Ext> {
@@ -448,13 +452,7 @@ fn table_program(
         .collect();
     let column_values = take(&mut b, proof.constraint.reduce.column_values.len());
 
-    if !leg {
-        b.public(z.as_cell());
-        b.public(beta.as_cell());
-        return compile(b.finish());
-    }
-
-    let mut transcript = WhirTranscript::new();
+    let mut transcript = WhirTranscript::for_builder(&mut b);
     let verdict = emit_table_verify(
         &mut b,
         &mut transcript,
@@ -482,71 +480,6 @@ fn table_program(
         b.public(wire.as_cell());
     }
     compile(b.finish())
-}
-
-/// ★ G2 — F1 for the whole table: its marginal rows and its permutations.
-#[test]
-fn the_table_verify_emits_its_closed_form() {
-    for num_vars in [3usize, 4] {
-        let built = air();
-        let (proof, _, _) = real_proof(&built, num_vars);
-        let (layout, bus) = shape_of(&built, num_vars);
-        let (z, alpha, beta) = table_challenges();
-        let shape = TableShape {
-            ir: layout.shape(),
-            bus: &bus,
-            kinds: layout.kinds(),
-            num_columns: layout.num_columns(),
-            num_vars,
-        };
-        let alpha_powers = alpha_ladder(&bus, alpha);
-        let values = flatten(&proof, z, &alpha_powers, beta);
-        let with = table_program(&proof, &shape, alpha_powers.len(), values.len(), true);
-        let without = table_program(&proof, &shape, alpha_powers.len(), values.len(), false);
-        // The leg publishes the whole verdict; the bare program publishes two.
-        let published = 2 + num_vars + layout.num_columns();
-        let measured = with.instrs.len() - without.instrs.len() - (published - 2) * PUBLISH_ROW;
-
-        let cost: TableCost = table_verify_cost(&shape, SpongeEntry::fresh());
-        let consts = |p: &LfmProgram| {
-            p.instrs
-                .iter()
-                .filter(|i| matches!(i, super::instr::Instr::Const { .. }))
-                .count()
-        };
-        let measured_consts = consts(&with) - consts(&without);
-        {
-            // Diagnostic: which VALUES the program interns that the form does
-            // not name. A residual here is a leg whose own constants are not in
-            // the pool, and naming it is the point.
-            let predicted = cost.leg.constant_values();
-            let mut unnamed: Vec<LfmWord> = Vec::new();
-            for instr in &with.instrs {
-                if let super::instr::Instr::Const { value, .. } = instr
-                    && !predicted.contains(value)
-                    && !unnamed.contains(value)
-                {
-                    unnamed.push(*value);
-                }
-            }
-            assert!(
-                unnamed.is_empty(),
-                "the form must NAME every constant the program interns, and it does not name {:?}",
-                unnamed
-            );
-        }
-        println!(
-            "table num_vars={num_vars}: {measured} rows emitted ({} of them LFM_CONST), \
-             {} predicted ({} leg ops + {} constants + {} sponge rows, {} permutations)",
-            measured_consts,
-            cost.rows(),
-            cost.leg.operations(),
-            cost.leg.constants(),
-            cost.schedule.rows(),
-            cost.perms()
-        );
-        assert_eq!(measured, cost.rows(), "num_vars {num_vars}");
-    }
 }
 
 /// One forgery: what it is called, and the single value it moves.
@@ -582,10 +515,14 @@ fn the_tamper_arm_refuses_what_the_host_rejects() {
 
     let run = |proof: &TableProof<E>| -> Result<(), String> {
         let values = flatten(proof, z, &alpha_powers, beta);
-        let program = table_program(proof, &shape, alpha_powers.len(), values.len(), true);
-        execute(&program, &words(&values), &crate::lfm::HasherKind::Rpx)
-            .map(|_| ())
-            .map_err(|e| format!("{e:?}"))
+        let program = table_program(proof, &shape, alpha_powers.len(), values.len());
+        execute(
+            &program,
+            &words(&values),
+            &crate::hash_pin::LEVELS_HASH_SOCKET,
+        )
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
     };
     let host = |proof: &TableProof<E>| -> Result<(), String> {
         let mut verifier = HostTranscript::new(&[]);

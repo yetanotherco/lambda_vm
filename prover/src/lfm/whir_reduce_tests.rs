@@ -1,7 +1,7 @@
 //! Gates for the claim-reduce leg.
 //!
 //! The proof under test is a real one: `claim_reduce::prove` over real columns,
-//! under the RPX transcript the machine replays, with the factor values taken
+//! under the BLAKE3 transcript the machine replays, with the factor values taken
 //! from the host's own `evaluate_source` so the claim being reduced is the one
 //! the columns actually hold.
 //!
@@ -16,7 +16,7 @@
 //! asserts cannot happen.
 
 use crypto::fiat_shamir::default_transcript::DefaultTranscript;
-use crypto::fiat_shamir::transcript_hash::RpxTranscriptHash;
+use crypto::fiat_shamir::transcript_hash::Blake3StdTranscriptHash;
 use multilinear::claim_reduce::{self, FactorSource, ReduceProof, ReducedClaim};
 use multilinear::mle::Mle;
 
@@ -27,14 +27,12 @@ use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::validator::validate;
 use super::whir_reduce::{REDUCE_DEGREE, ReduceWires, emit_claim_reduce_verify};
-use super::whir_transcript::{
-    COORDINATES_PER_EXT, SpongeEntry, SpongeSchedule, WhirTranscript, absorb_unpack_rows,
-};
+use super::whir_transcript::WhirTranscript;
 use super::word::{LfmWord, ext_word, word_as_ext};
 
 type F = GoldilocksField;
 type E = GoldilocksExtension;
-type HostTranscript = DefaultTranscript<E, RpxTranscriptHash>;
+type HostTranscript = DefaultTranscript<E, Blake3StdTranscriptHash>;
 
 fn pseudo(seed: u64, count: usize) -> Vec<FE> {
     let mut state = seed | 1;
@@ -175,9 +173,9 @@ fn reduce_program(num_vars: usize, num_columns: usize, sources: &[FactorSource])
         num_vars,
         num_columns,
     };
-    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production());
+    let mut b = LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::Blake3);
     let arena = b.declare_arena(layout.total());
-    let mut transcript = WhirTranscript::new();
+    let mut transcript = WhirTranscript::for_builder(&mut b);
 
     let factor_values: Vec<_> = (0..sources.len())
         .map(|i| b.hint_word(arena, i as u32).as_ext())
@@ -233,29 +231,6 @@ fn reduce_arena(f: &Fixture, proof: &ReduceProof<E>, num_columns: usize) -> Vec<
     words
 }
 
-/// The sponge's own hashing for this leg, derived from its absorbs and draws.
-///
-/// Every absorb here is one extension element — the factor values, the
-/// sumcheck's evaluations, the column values — and every draw is one extension
-/// challenge. The leg reads no `state()`, because it spends no grind.
-fn reduce_schedule(num_vars: usize, num_columns: usize, factors: usize) -> SpongeSchedule {
-    let mut sponge = SpongeSchedule::new(SpongeEntry::fresh());
-    for _ in 0..factors {
-        sponge.absorb(COORDINATES_PER_EXT);
-    }
-    sponge.draw_ext();
-    for _ in 0..num_vars {
-        for _ in 0..REDUCE_DEGREE {
-            sponge.absorb(COORDINATES_PER_EXT);
-        }
-        sponge.draw_ext();
-    }
-    for _ in 0..num_columns {
-        sponge.absorb(COORDINATES_PER_EXT);
-    }
-    sponge
-}
-
 /// ★ The leg executes on a proof the host accepts, and lands on the host's
 /// point.
 ///
@@ -269,12 +244,13 @@ fn the_reduce_leg_executes_and_lands_where_the_host_does() {
         let f = fixture(num_vars, num_columns, &sources);
         let program = reduce_program(num_vars, num_columns, &sources);
         let arena = reduce_arena(&f, &f.proof, num_columns);
-        let exec = execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).unwrap_or_else(|e| {
-            panic!(
-                "{num_vars} vars, {} factors: the machine refused an accepted proof: {e:?}",
-                sources.len()
-            )
-        });
+        let exec = execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{num_vars} vars, {} factors: the machine refused an accepted proof: {e:?}",
+                    sources.len()
+                )
+            });
         let point: Vec<FEE> = exec
             .public_words
             .iter()
@@ -309,7 +285,7 @@ fn a_tampered_reduction_cannot_execute() {
         execute(
             &program,
             &[reduce_arena(&f, &f.proof, num_columns)],
-            &crate::lfm::HasherKind::Rpx
+            &crate::hash_pin::LEVELS_HASH_SOCKET
         )
         .is_ok(),
         "the ground proof must execute"
@@ -345,36 +321,10 @@ fn a_tampered_reduction_cannot_execute() {
             arena[i] = ext_word(value);
         }
         assert!(
-            execute(&program, &[arena], &crate::lfm::HasherKind::Rpx).is_err(),
+            execute(&program, &[arena], &crate::hash_pin::LEVELS_HASH_SOCKET).is_err(),
             "the machine must refuse the forgery at {site}"
         );
         refused += 1;
     }
     println!("reduce tamper arm: {refused} sites, all refused");
-}
-
-/// The absorb count the schedule is built from is the one the leg emits: one
-/// `Unpack` per absorbed extension element, and the leg absorbs the factor
-/// values, the sumcheck's evaluations and the column values and nothing else.
-///
-/// Stated as its own pin because the schedule above would otherwise be a
-/// second, unchecked description of the same sequence.
-#[test]
-fn the_reduce_leg_absorbs_exactly_what_it_reads() {
-    let (num_vars, num_columns, sources) = layouts()[2].clone();
-    let program = reduce_program(num_vars, num_columns, &sources);
-    let unpacks = program
-        .instrs
-        .iter()
-        .filter(|i| matches!(i, super::instr::Instr::Unpack { .. }))
-        .count();
-    let schedule = reduce_schedule(num_vars, num_columns, sources.len());
-    let absorbed = sources.len() + REDUCE_DEGREE * num_vars + num_columns;
-    // One `Unpack` per absorbed element, plus one per squeeze reading its
-    // digest — the two are the only `Unpack`s the leg emits.
-    assert_eq!(
-        unpacks,
-        absorbed * absorb_unpack_rows() + schedule.hashes().len(),
-        "every `Unpack` is either an absorbed element or a squeeze's digest"
-    );
 }
