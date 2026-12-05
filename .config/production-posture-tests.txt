@@ -18,6 +18,8 @@ tests::block_whir_tests::a_block_whose_nonces_fail_the_grind_is_refused
 tests::block_whir_tests::a_block_at_blowup_2_is_refused_by_a_verifier_at_blowup_4
 security_posture::tests::without_the_feature_the_posture_is_production
 lfm::whir_b3_tests::chain::a_production_site_blake3_chain_verifies_on_both_sides_and_refuses_forgeries_in_this_posture
+# Without `cuda` the next test holds 85–97 GiB of host memory (level proving on the host): run this list on a box
+# with nothing else on it.
 lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block
 lfm::whir_block::words_tests::a_blake3_local_leaf_is_pinned_without_a_proof
 lfm::whir_block::words_tests::the_pinned_blake3_local_leaf_is_pinned_without_a_proof

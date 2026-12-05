@@ -31,3 +31,10 @@ priority = 100
 [[profile.cuda.overrides]]
 filter = "all()"
 test-group = "cuda"
+
+# CPU-only level proving: on a build without `cuda` this test holds 85–97 GiB of host memory (both levels
+# commit on the host), against about 43 GiB on a card. It runs alone, claiming every slot.
+[[profile.default.overrides]]
+filter = 'package(=lambda-vm-prover) & test(=lfm::levels_tests::the_blake3_levels_driver_proves_a_small_block)'
+threads-required = "num-test-threads"
+priority = 100
