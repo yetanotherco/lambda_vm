@@ -8736,6 +8736,11 @@ pub struct StreamSkip {
     /// rows, so BITWISE answers lookups no table sends.
     #[cfg(test)]
     pub lt_merge_count_fault: bool,
+    /// A test's fault: the first bn254 call's result moved (one bit of its
+    /// `x`) in the lists the finish builds from, so no table can make its
+    /// rows and the finish must refuse it by name.
+    #[cfg(test)]
+    pub bn254_result_fault: bool,
     /// Phase 4 counts the deduplicating tables' per-row lookups (LT, BRANCH,
     /// BYTEWISE) on the whole pool, a chunk a task, counts only
     /// ([`count_row_lookups`]), instead of each chunk's list of lookups among

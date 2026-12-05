@@ -1482,6 +1482,14 @@ impl<'a> WindowedTraceBuilder<'a> {
         self
     }
 
+    /// A test's fault: the first bn254 call's result moved in the lists the
+    /// finish builds from ([`StreamSkip::bn254_result_fault`]).
+    #[cfg(test)]
+    pub(crate) fn bn254_result_fault(mut self) -> Self {
+        self.emitted.bn254_result_fault = true;
+        self
+    }
+
     /// `finish` counts the deduplicating tables' per-row lookups on the whole
     /// pool ([`StreamSkip::p4_rows`]). The tables are the same.
     pub fn p4_rows_on_pool(mut self) -> Self {
@@ -2120,6 +2128,16 @@ impl<'a> WindowedTraceBuilder<'a> {
                 };
                 (ops, decode_trace, skip, pre)
             }
+        };
+        #[cfg(test)]
+        let ops = {
+            let mut ops = ops;
+            if skip.bn254_result_fault
+                && let Some(op) = ops.word_rows.bn254.first_mut()
+            {
+                op.call.r.x[0] ^= 1;
+            }
+            ops
         };
         Ok(Finishing {
             ops,

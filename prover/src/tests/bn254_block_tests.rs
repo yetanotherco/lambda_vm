@@ -46,6 +46,15 @@ fn verifies(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
 /// `elf`'s traces from a windowed build under the word format (windows of
 /// 1000 cycles), its streamed chunks put back.
 fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
+    windowed_finish(elf, false).expect("the last window")
+}
+
+/// [`windowed_build`]'s finish, its refusal returned; with `fault`, the first
+/// bn254 call's result moved in the lists the finish builds from.
+fn windowed_finish(
+    elf: &[u8],
+    fault: bool,
+) -> Result<crate::tables::trace_builder::Traces, crate::Error> {
     use crate::tables::trace_builder::WindowedTraceBuilder;
     use crate::tables::trace_builder::in_row_forgery_tests::with_verifier_files;
     let format = words_format();
@@ -62,6 +71,7 @@ fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
         .map(|b| b.ecdas_form(format.ecdas))
         .and_then(|b| b.memory_format(format.memory))
         .and_then(|b| b.page_run_log2(format.page_run_log2))
+        .map(|b| if fault { b.bn254_result_fault() } else { b })
         .expect("the builder");
     let window = 1000;
     let body = logs.len() - 1;
@@ -70,12 +80,12 @@ fn windowed_build(elf: &[u8]) -> crate::tables::trace_builder::Traces {
     for w in logs[..cut].chunks(window) {
         chunks.extend(builder.push(w).expect("a window"));
     }
-    let mut traces = builder.finish(&logs[cut..]).expect("the last window");
+    let mut traces = builder.finish(&logs[cut..])?;
     traces
         .insert_streamed(chunks)
         .expect("every chunk has a placeholder");
     with_verifier_files(&program, &mut traces);
-    traces
+    Ok(traces)
 }
 
 /// `traces` proved as a block under the word format.
@@ -365,6 +375,27 @@ fn the_bn254_budget_takes_the_last_call_under_the_cap_and_refuses_the_first_over
 /// without its calls are refused by the statement's rule before anything is
 /// proved (`bn_steps_stated_without_calls_refused` on a block). And a call
 /// row's result moved (its first limb) is refused.
+/// A call whose result is not `[K]P` in the finish's lists (a test's fault:
+/// no executor-accepted run makes one) is refused by name in a windowed
+/// build, whose finish counts BITWISE's lookups before any table job: the
+/// count skips the call it cannot make rows for, and the call's table job
+/// names it. The guest's first call is `[1]G`, so the call table's job is
+/// the one. No panic.
+#[test]
+fn a_moved_result_in_the_finish_is_refused_by_name() {
+    let elf = asm_elf_bytes("test_bn254_mul");
+    let why = match std::panic::catch_unwind(|| windowed_finish(&elf, true)) {
+        Ok(Err(e)) => e.to_string(),
+        Ok(Ok(_)) => panic!("the finish built a moved result"),
+        Err(_) => panic!("the finish panicked instead of refusing"),
+    };
+    assert!(
+        why.contains("BN254 call 0") && why.contains("the result is not P"),
+        "{why}"
+    );
+    assert!(windowed_finish(&elf, false).is_ok());
+}
+
 #[test]
 fn a_bn254_table_left_out_or_a_result_moved_is_refused() {
     let elf = asm_elf_bytes("test_bn254_mul");

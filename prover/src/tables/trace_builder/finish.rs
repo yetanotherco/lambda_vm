@@ -629,12 +629,15 @@ fn count_bitwise(
     // The bn254 multiplications' rows' lookups: a call's row and its steps'
     // (each call's ladder made again here), a collector a block of calls;
     // none when their tables count them as they build them (`from_tables`).
+    // A call whose rows cannot be made counts nothing: its step or call
+    // table's job refuses it by name, before any proof.
     starts.push((bn254::NAME, collectors.len()));
     for slice in bn254.chunks(16).filter(|_| !from_tables) {
         collectors.push(Box::new(move |h| {
             for op in slice {
-                let (row, steps) =
-                    bn254_steps::call_rows(op).expect("a bn254 call its walk took has its rows");
+                let Ok((row, steps)) = bn254_steps::call_rows(op) else {
+                    continue;
+                };
                 h.add_ops(&bn254::row_bitwise_ops(&row));
                 for step in &steps {
                     h.add_ops(&bn254_steps::row_bitwise_ops(step));
