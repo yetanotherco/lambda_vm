@@ -657,8 +657,11 @@ fn lt(v: &[i64; LIMBS], m: &U256) -> bool {
 pub(crate) static WIDTHS: WidthHint = WidthHint::new();
 
 /// The call table of `ops` in `form`, `num_rows` rows, refusing a call its
-/// row cannot hold, named by its row and timestamp.
-pub fn try_generate_bn254_trace_as(
+/// row cannot hold, named by its row and timestamp. Only beside the step
+/// tables of the same calls (`trace_builder::bn254_call_tables`, the
+/// finish's units): a call with steps whose result is not `[K]P` is refused
+/// by the step tables' generator, not here ([`try_call_rows`]).
+pub(crate) fn try_generate_bn254_trace_as(
     ops: &[Bn254Operation],
     num_rows: usize,
     form: TraceForm,
