@@ -74,7 +74,7 @@ __device__ __forceinline__ void store_slot(uint64_t *slots, uint64_t stride, uin
 // The program's value at cube index `j`, with every factor extended to the
 // interpolation node `t`: `f(j) + t·(f(j + half) − f(j))`.
 //
-// `INT` (D-ARGUE S1-1, `sumcheck::int_nodes`): the node is a base-field
+// `INT` (`sumcheck::int_nodes`): the node is a base-field
 // integer `(k, 0, 0)` — every round's nodes are `1..=D` — so `t·(hi − lo)` is
 // the componentwise `k·(hi − lo)`: three products where the full multiply
 // spends nine. The same value; the host only takes this variant when every
@@ -163,7 +163,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void sumcheck_round_ext3(
                                num_t, d_slots, d_partials);
 }
 
-// The same round with integer nodes (D-ARGUE S1-1): see `eval_program_t`.
+// The same round with integer nodes: see `eval_program_t`.
 extern "C" __global__ __launch_bounds__(256, 2) void sumcheck_round_ext3_int(
     const uint64_t *const *__restrict__ d_factors, uint64_t half,
     const uint64_t *__restrict__ d_nodes, uint64_t num_nodes,
@@ -781,7 +781,7 @@ extern "C" __global__ void eq_dot_base_ext3_many(const uint64_t *__restrict__ co
     }
 }
 
-// The claim reduce's batched column for one offset, out of the epoch's resident
+// The claim reduce's batched column for one offset, out of the block's resident
 // columns: `out[row] = Σ_m weight[m]·column[member[m]][row]`. The columns are
 // base-field and laid end to end, `rows` each, from the start of the table's run;
 // `members` is each term's column in that run and `weights` its ext3 weight.
@@ -848,7 +848,7 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
     }
 }
 
-// ── D-ARGUE stage 1: the fused zerocheck (S1-2, S1-4, S1-5) ──────────────────
+// ── the fused zerocheck ──────────────────────────────────────────────────────
 //
 // A table's zerocheck batch is `eq(r,x)·C(x) + eq(ρ,x)·L(x)`, `C = Σ β_i·sel_i·root_i`
 // the constraint part and `L` the bus's two rules as one affine column
@@ -872,7 +872,7 @@ extern "C" __global__ void sumcheck_fold_ext3(uint64_t *const *__restrict__ d_fa
 // A factor's value on the grid point `(a, b)` of group `x`, from its four rows
 // — base limbs of the lifted ext3 factor (`stride` 3), whose upper limbs are
 // zero before the first fold (the base-field precondition), or the base column
-// itself (`stride` 1, D-BATCH M1-2: no lift). Bilinear, exact.
+// itself (`stride` 1: no lift). Bilinear, exact.
 __device__ __forceinline__ uint64_t grid_value(const uint64_t *__restrict__ column, uint64_t x,
                                                uint64_t q, uint64_t a, uint64_t b,
                                                uint64_t stride) {
@@ -1152,7 +1152,7 @@ extern "C" __global__ void zc_halve(uint64_t *__restrict__ table, uint64_t half)
     }
 }
 
-// A later round (S1-4 with S1-1): `gridDim.y` is `num_a + 2` and each block owns
+// A later round, with integer nodes: `gridDim.y` is `num_a + 2` and each block owns
 // one of them. Block row `y < num_a` sums `eq_r[j]·C(j, node[y])`, every factor
 // read at the integer node `k = node[y]` as `lo + k·(hi − lo)` (`lo` itself at
 // `k = 0`); row `num_a + b` sums `eq_rho[j]·L[j + b·half]`. The per-block sums go
@@ -1264,7 +1264,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void zc_round_gruen(
     }
 }
 
-// ── a GKR layer's rounds with Gruen's split (D-ARGUE S1-3, `crate::gkr::GruenLayer`) ─────────────
+// ── a GKR layer's rounds with Gruen's split (`crate::gkr::GruenLayer`) ─────────────
 //
 // The layer relation is `eq(u, x)·h(x)`, `h = p_lo·q_hi + p_hi·q_lo + λ·q_lo·q_hi`, over `m`
 // variables. Round `j` needs only `H(t) = Σ_{x'} eq(u_{>j}, x')·h(s_{<j}, t, x')` at two nodes: the
@@ -1876,8 +1876,8 @@ extern "C" __global__ void gkr2_finish_real(const uint64_t *__restrict__ p,
     gkr2_finish_body<true>(p, q, stride, cells, fold, s0, s1, s2, stored2, stored3, out);
 }
 
-// The fraction tree's input layer straight from the table's base columns (D-BATCH M1-2,
-// `crate::gkr::input_from_columns`): cell `(s, r)` of `p` and `q` for every interaction slot
+// The fraction tree's input layer straight from the table's base columns
+// (`crate::gkr::input_from_columns`): cell `(s, r)` of `p` and `q` for every interaction slot
 // `s < slots` and row `r`, both sides in one launch, where the old path lifts every column into
 // the extension and runs one program launch per side. Side `2s` (numerator) and `2s + 1`
 // (denominator) are `constant + Σ coeff·column[(r + shift) mod rows]` over their terms — base ×

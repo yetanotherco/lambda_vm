@@ -17,8 +17,8 @@ use crate::device::{DeviceReservation, alloc_or_trim, backend};
 
 /// Leaf-hash passes over a codeword — one per tree actually built.
 ///
-/// The quantity H4 is about: a commitment that is opened used to cost TWO of
-/// these, one for the root and one for the paths. It counts launches, not
+/// A commitment that is opened needs its leaf layer twice, once for the root
+/// and once for the paths; keeping the tree makes that one pass. It counts launches, not
 /// leaves, because "how many times was this codeword's leaf layer hashed" is
 /// the question, and a test can assert an integer.
 static LEAF_HASH_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -76,8 +76,8 @@ static LEAF_PASSES_SAVED: AtomicU64 = AtomicU64::new(0);
 /// [`RETAIN_BYTES_ADMITTED`], which only ever rises (cumulative over the run),
 /// this rises and falls with the live layers, so it is the TRUE footprint: the
 /// quantity that contends with argue for the shared budget, and the one an
-/// eviction gives back. wt16 reported the cumulative 39,057 MiB and had no name
-/// for the ~2 GiB that actually bound.
+/// eviction gives back. The cumulative figure can be many times what was ever
+/// held at once.
 static RETAIN_BYTES_LIVE: AtomicU64 = AtomicU64::new(0);
 /// ★ The PEAK of [`RETAIN_BYTES_LIVE`] over the run — the number the print wants.
 /// The instantaneous live count is ~0 by the time the base readback prints (the
@@ -108,8 +108,8 @@ pub fn retained_bytes_live() -> u64 {
 }
 
 /// ★ The PEAK simultaneous retained device footprint over the run — the largest
-/// [`retained_bytes_live`] ever reached. This is the number that bound argue in
-/// wt16 (~2 GiB); the instantaneous count is ~0 once the codewords drop, so this
+/// [`retained_bytes_live`] ever reached. This is the figure that competes with
+/// the argue for the budget; the instantaneous count is ~0 once the codewords drop, so this
 /// is what a report prints. Process-wide and monotone (a high-water), so a fresh
 /// process — which is how the launcher runs each prove — starts it at 0.
 pub fn retained_bytes_peak() -> u64 {
@@ -122,13 +122,12 @@ pub fn retained_bytes_peak() -> u64 {
 ///
 /// ⛔ THE INVARIANT: every byte kept here is promised — grown into the room of
 /// the codeword that captured it, given back when it drops — and the evictor
-/// hands it to any request it can cover. H4 kept whole node arrays OUTSIDE any
-/// promise, so a full card pushed commits to the host at ~1.5 GiB a chain, and
-/// it lost ~15 s. The leaf layer came first — half the bytes, most of the
-/// saving: a round-0 leaf absorbs a whole `2^k` coset, an inner node two
-/// digests — and the whole tree came back once both were promised and
-/// evictable (job 248, −1.00 s): what separates it from H4 is where the bytes
-/// sit, not how many there are.
+/// hands it to any request it can cover. Node arrays kept OUTSIDE any promise
+/// fill the card, so commits fall back to the host at ~1.5 GiB a chain, which
+/// costs far more than the leaf passes it saves. The leaf layer is half the
+/// bytes and most of the saving: a round-0 leaf absorbs a whole `2^k` coset, an
+/// inner node two digests. The whole tree is kept too, as both are promised and
+/// evictable: what matters is where the bytes sit, not how many there are.
 ///
 /// ⛔ THE KEY IS PART OF THE OBJECT. A leaf is the `2^log_folding` coset that
 /// folds onto one position, so a layer is valid ONLY for the width it was built
@@ -198,8 +197,7 @@ impl RetainedLeaves {
 /// at the end of its round while the source lives on to the end of the proof,
 /// and shrunk only by the evictor, a fold's layer stayed promised until the
 /// source dropped — every opened chain leaving its folds' layers in the budget
-/// for the rest of the group, and a commitment held across epochs gaining a set
-/// per epoch.
+/// for the rest of the group.
 struct KeptNodes {
     /// Freed in `Drop`, before the promise goes back.
     buffer: ManuallyDrop<CudaSlice<u8>>,
@@ -301,9 +299,9 @@ pub fn retention_futile() -> (u64, u64, bool) {
     )
 }
 
-/// Keep. Job 246 (A B B A on the block): the whole run −1.25 s and the openings'
-/// tree rebuilds −1.39 s, with no layer evicted. The argue's peak in epochs 3–5
-/// rose by the layers it kept, to 25,034 of the 25,688 MiB budget.
+/// Keep: evicting for a miss the layers cannot cover fails the request anyway
+/// and costs every opening that needed a layer its leaf pass. The argue's peak
+/// rises by the layers kept, which stay evictable for any miss they can cover.
 const KEEP_FUTILE_DEFAULT: bool = true;
 
 /// ★ Whether a budget miss the retained layers CANNOT cover leaves them held.
@@ -315,11 +313,9 @@ const KEEP_FUTILE_DEFAULT: bool = true;
 /// tree's eager probe is such a request: it asks for the whole carry, and its
 /// `None` only picks the lazy tree.
 ///
-/// On the block every eviction was of this kind. Job 243 evicted fifteen layers
-/// (2,432 MiB), and its whole-run ledger peak, 24,342 MiB, is below the 24,855
-/// MiB a request that fit after evicting would have left. Its epochs 3–5
-/// rebuilt 1.42 s more trees than epochs of the same shape, of the openings'
-/// 2.41 s — by the permutation count, those layers hashed again.
+/// On a full block such evictions were common: the whole-run peak stayed below
+/// what a request would have left even after evicting every layer, so the
+/// layers went for nothing and their openings hashed those leaves again.
 ///
 /// A miss the layers CAN cover evicts as before, so every `reserve` gets the
 /// answer it got without this switch; only the layers a failing request would
@@ -362,18 +358,16 @@ pub fn retention_whole() -> (bool, u64) {
     (whole_trees(), WHOLE_TREE_SERVES.load(Ordering::Relaxed))
 }
 
-/// Whole trees. Job 248 (A B B A on the block): the whole run −1.00 s, the base
-/// −0.90 s, the openings' tree rebuilds −0.82 s; 952 openings served a kept
-/// tree, and epoch 4's argue evicted two kept trees. The argue's peaks in
-/// epochs 3–5 were 25,633 / 25,306 / 25,681 of the 25,688 MiB budget — epoch 5
-/// within 7 MiB of it, and safe because everything kept is evictable.
+/// Whole trees: an opening served a kept tree builds nothing. The argue's peak
+/// can come close to the budget, and that is safe because everything kept is
+/// evictable.
 const WHOLE_TREES_DEFAULT: bool = true;
 
 /// ★ Whether a tree is kept WHOLE past the call that built it, not just its
 /// leaf layer.
 ///
 /// With the leaf layer kept, every opening still builds the inner levels, and
-/// on the block (job 246) that was the openings' 1.02 s of tree rebuilds: one
+/// on the block that was the openings' tree rebuilds: one
 /// permutation a node, level by level, the top levels in one block. The whole
 /// tree costs one more layer's bytes (`num_leaves − 1` nodes), and it is
 /// promised the same way — grown into the codeword's room, and given back to
@@ -430,9 +424,9 @@ fn unix_secs() -> f64 {
 }
 
 /// Whether the leaf-layer retention is enabled this process. `LFM_WHIR_RETENTION=0`
-/// turns it OFF (capture becomes a no-op), which is how the ABBA's control arm
-/// runs off the SAME binary as the retention arm — the two differ only by this
-/// flag. Read once and cached; default ON.
+/// turns it OFF (capture becomes a no-op), so a control run uses the SAME binary
+/// as a retention run and differs only by this flag. Read once and cached;
+/// default ON.
 fn retention_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| math::env_word::switch_or("LFM_WHIR_RETENTION", true))
@@ -534,19 +528,20 @@ fn check_top_readback_fault() -> Result<()> {
 ///   handle under the same mutex, so what the walk takes has no other handle
 ///   (checked there) and can get none once the slot is empty: the buffer is
 ///   freed and its promise given back as the walk drops it. The evicted buffer
-///   was allocated on the codeword's stream, and cudarc 0.19.4
-///   `CudaSlice::drop` (core.rs:776-795) first waits on the slice's own read/write
-///   events, then frees on the slice's OWN stream — `free_async(ptr,
-///   self.stream.cu_stream)` when `has_async_alloc`, else `synchronize()` +
-///   `free_sync`. So the free is ordered after any serve copy on that stream (or
-///   a full device sync). The only unsafe shape — an async free on a DIFFERENT
+///   was allocated on the codeword's stream, and cudarc 0.19.10
+///   `CudaSlice::drop` (`driver/safe/core.rs`) frees on the slice's OWN stream —
+///   `free_async(ptr, self.stream.cu_stream)` when `has_async_alloc`, else
+///   `synchronize()` + `free_sync`. (It also waits on the slice's read/write
+///   events when cudarc's event tracking is on; `Backend::init_on` turns that
+///   off, so the ordering below rests on the stream alone.) So the free is
+///   ordered after any serve copy on that stream (or a full device sync). The only unsafe shape — an async free on a DIFFERENT
 ///   stream than the copy — cannot arise here: both are the codeword's stream.
 /// - LOCK ORDER. Registry mutex, then ONE layer mutex at a time (released before
 ///   the next); `be.reserved` is lock-free. Capture registers OUTSIDE the layer
 ///   lock, so nothing ever holds layer→registry — acyclic.
 /// - `shrink` frees the BUDGET, not the bytes: never-purge keeps the raw device
 ///   allocation pooled for reuse, and the budget is exactly what argue's
-///   `reserve` is gated on ([[gpu-two-vramgates-overlap]]).
+///   `reserve` is gated on.
 fn evict_retained_layers(target: u64, eligible: &dyn Fn(usize) -> bool) -> u64 {
     let mut freed = 0u64;
     let mut reg = match RETENTION_REGISTRY.lock() {
@@ -814,7 +809,7 @@ mod futile_miss_tests {
         );
     }
 
-    /// ★ The default keeps the layers through a futile miss (job 246). A
+    /// ★ The default keeps the layers through a futile miss. A
     /// change here moves the default for every run, and must fail this first.
     #[test]
     fn the_default_keeps_the_layers_through_a_futile_miss() {
@@ -833,7 +828,7 @@ mod futile_miss_tests {
 mod whole_tree_tests {
     use super::tree_bytes;
 
-    /// ★ The default keeps whole trees (job 248). A change here moves every
+    /// ★ The default keeps whole trees. A change here moves every
     /// run's default, and must fail this first.
     #[test]
     fn the_default_keeps_whole_trees() {
@@ -1295,7 +1290,7 @@ impl DeviceCodeword {
     /// the tree it would have saved is built anyway, the commit cannot fail
     /// because of it, and `commit_stacked`'s device attempt cannot start
     /// returning `None` — which is what would send a commitment to the host and
-    /// cost the 1.5 GiB per fallen-back chain that killed H4.
+    /// cost the 1.5 GiB per fallen-back chain that makes unpromised trees a loss.
     fn capture_leaves(
         &self,
         nodes: &CudaSlice<u8>,
@@ -1304,8 +1299,8 @@ impl DeviceCodeword {
         log_folding: usize,
         hash: crate::DeviceHash,
     ) {
-        // ⛔ LFM_WHIR_RETENTION=0 disables the retention entirely (the ABBA's
-        // control arm, off the SAME binary): capture is a no-op, nothing is
+        // ⛔ LFM_WHIR_RETENTION=0 disables the retention entirely (a control run
+        // off the SAME binary): capture is a no-op, nothing is
         // retained, and the print reads admitted 0. Default ON.
         if !retention_enabled() {
             return;
@@ -1393,12 +1388,11 @@ impl DeviceCodeword {
     /// time. So whatever is kept of the last chain's tree lives from its commit
     /// to its opening, and all N exist before the first opening.
     ///
-    /// H4 kept whole trees and lost, ~+15 s in both hashes: its node arrays sat
-    /// OUTSIDE any promise, so ten chains at half a gigabyte put the card at
-    /// 96%, device allocations failed, commits silently fell back to the host,
-    /// and the host grew ~1.5 GiB per fallen-back chain. The objection was
-    /// never the bytes but where they sat. What is kept now is promised and
-    /// evictable:
+    /// Keeping whole trees outside any promise loses: ten chains at half a
+    /// gigabyte put the card at 96%, device allocations fail, commits silently
+    /// fall back to the host, and the host grows ~1.5 GiB per fallen-back chain.
+    /// The objection is never the bytes but where they sit. What is kept is
+    /// promised and evictable:
     ///
     /// - **The capture asks first.**
     ///   [`DeviceReservation::grow`](crate::device::DeviceReservation::grow)
@@ -1412,7 +1406,7 @@ impl DeviceCodeword {
     /// - **The leaf layer, then the whole tree.** The layer came first: half the
     ///   bytes and most of the saving, since a round-0 leaf absorbs a whole
     ///   `2^k` coset against two digests for an inner node. The whole tree
-    ///   ([`whole_trees`], the default since job 248: −1.00 s) keeps the inner
+    ///   ([`whole_trees`], the default) keeps the inner
     ///   levels too, and an opening served one builds nothing. Evicted, its
     ///   worst case is the leaf pass again.
     ///
@@ -1791,7 +1785,7 @@ pub fn commit_codeword_parts_placed(
 }
 
 /// The same for parts the card already holds: `(column index, offset)` into the
-/// epoch's columns. The scatter is then a copy at device bandwidth rather than
+/// block's columns. The scatter is then a copy at device bandwidth rather than
 /// the trace crossing the bus again.
 pub fn commit_codeword_resident(
     store: &crate::columns::DeviceColumns,
@@ -2318,7 +2312,7 @@ fn spread_encode_input(
 
 /// ★ The successor [`fold_resident_fused`] would make of `codeword` over
 /// `levels` levels, encoded from the message those levels' rounds bound
-/// instead (D-SPEED lever 5a).
+/// instead.
 ///
 /// Folding the committed codeword with `α` encodes the message with its first
 /// variables fixed to `α`, on the folded domain (`multilinear`'s
@@ -2496,7 +2490,7 @@ pub const fn encode_successor_transient_bytes(log_out: usize, log_evals: usize) 
 /// Either way proves the same values.
 ///
 /// On: the fold reads the whole `2^(n+blowup)` base codeword, the encode a
-/// `2^(n−k)` message (I-COPIES §12). A test's override folds.
+/// `2^(n−k)` message. A test's override folds.
 pub const ENCODE_SUCCESSOR_DEFAULT: bool = true;
 
 #[cfg(test)]

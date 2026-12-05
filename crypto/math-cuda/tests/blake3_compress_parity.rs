@@ -110,9 +110,8 @@ fn device_compression_matches_host_at_seven_rounds() {
 /// `block_len` the true length, `flags = CHUNK_START|CHUNK_END|ROOT`. The digest
 /// is `out[0..8]` little-endian.
 ///
-/// Mirrors `prover/src/lfm/blake3.rs`'s `seven_rounds_is_the_blake3_crate`, over
-/// the same 65 lengths and for the same reason: the length keys both `block_len`
-/// and the padding, and a port that ignored `block_len` would pass at one length.
+/// Runs over every length 0..=64, because the length keys both `block_len` and
+/// the padding, and a port that ignored `block_len` would pass at one length.
 #[test]
 fn seven_rounds_on_device_is_the_blake3_crate() {
     let inputs: Vec<CompressInput> = (0..=64usize)

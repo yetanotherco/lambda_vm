@@ -112,7 +112,7 @@ extern "C" __global__ void logup_term_ext3(
 }
 
 // ===========================================================================
-// Accumulated column (K4): running sum of the term columns, on device.
+// Accumulated column: running sum of the term columns, on device.
 //   row_sum[i] = sum over all term columns of term[col][i]
 //   S = inclusive prefix scan of row_sum ;  L = S[n-1] ;  offset = L / N
 //   acc[i] = S[i-1] - i * offset  (acc[0]=0)  (matches build_accumulated_column_from_terms)

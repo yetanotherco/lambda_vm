@@ -1,24 +1,25 @@
 //! ★ Known-answer tests for the DEVICE `Blake3Chain`, against references that
 //! are not this tree's Rust.
 //!
-//! # Why this file exists (risk R13)
+//! # Why this file exists
 //!
 //! Every other parity test here asserts device == host. That is necessary and
 //! not sufficient: the device kernels were transcribed from the host reference,
-//! so a shared misreading of the construction passes all of them. R13 is exactly
-//! that gap — "track G would then be checking a device port against the same
-//! code path it was derived from".
+//! so a shared misreading of the construction passes all of them. That is the
+//! gap here: a device port checked against the same code path it was derived
+//! from.
 //!
 //! Two references close it, and neither is Rust in this repository:
 //!
 //! - **At 7 rounds, the official `blake3` crate.** `Blake3Chain` over any
 //!   message of at most one chunk (1024 bytes) IS `blake3::hash`, because
 //!   standard BLAKE3's first chunk is this chain and a one-chunk message has
-//!   that chunk's output as its root (PA-PLAN §1.7.2, P1). So for the whole
+//!   that chunk's output as its root. So for the whole
 //!   range the prover actually hashes in, the device is checked against a
 //!   published, externally maintained implementation with nothing in between.
-//! - **At 6 rounds, `CHAIN_KAT_6ROUND`.** Those digests came from #903's Python
-//!   oracle, not from this code (`chain.rs:280-294`). Asserting the device
+//! - **At 6 rounds, `CHAIN_KAT_6ROUND`.** Those digests came from the Python
+//!   oracle in `tooling/blake3-second-source`, not from this code (see
+//!   `crypto/crypto/src/hash/blake3/chain.rs`). Asserting the device
 //!   against them is a check against an artifact this tree did not compute.
 //!
 //! # Why the coverage is at multiples of four bytes
@@ -28,8 +29,8 @@
 //! lengths that are not multiples of 4 (1, 31, 63, 127) are unreachable from
 //! device code by construction and are covered by the host tests in
 //! `crypto/crypto/src/hash/blake3/chain.rs` instead. What remains — 0, 64, 128,
-//! 192, 256, 1024, 1088 — still covers every structural case PA-PLAN §1.7.4
-//! names except the partial-tail ones: the empty message is one block (0), a
+//! 192, 256, 1024, 1088 — still covers every structural case except the
+//! partial-tail ones: the empty message is one block (0), a
 //! 64-byte message is the parent form (64), an exact multiple of 64 emits no
 //! spurious final block (128), interior blocks carry no flags (192, 256, 1024),
 //! and 1088 is where this construction leaves standard BLAKE3.
@@ -89,8 +90,8 @@ fn device_reachable_lengths() -> Vec<(usize, usize)> {
 /// the little-endian digest read-back, all at once.
 ///
 /// Only meaningful when the cubin is built for 7 rounds; under `blake3-6round`
-/// nothing external recomputes this, which is PA-PLAN §1.6's premise and why the
-/// 6-round arm needs the committed table instead.
+/// nothing external recomputes this, which is why the 6-round arm needs the
+/// committed table instead.
 #[test]
 fn device_chain_is_the_blake3_crate_at_seven_rounds() {
     assert_lockstep();
@@ -111,7 +112,7 @@ fn device_chain_is_the_blake3_crate_at_seven_rounds() {
     }
 }
 
-/// ★ P3, on device. Past one chunk the construction deliberately leaves standard
+/// ★ Past one chunk, on device. Past one chunk the construction deliberately leaves standard
 /// BLAKE3 — the standard would start chunk 1 with `t = 1` and a reset chaining
 /// value, this keeps chaining. Without this the test above would pass
 /// identically if the kernels had implemented the whole chunk tree, so "the
@@ -142,8 +143,7 @@ fn device_chain_leaves_the_blake3_crate_past_one_chunk() {
 /// ★ THE 6-ROUND ANCHOR. The device must reproduce the committed KAT table,
 /// whose digests came from a Python oracle rather than from this code.
 ///
-/// This is the assertion R13 asks for: at the round count the campaign actually
-/// ships, the device port is pinned by numbers no Rust in this tree produced.
+/// At the round count the prover ships, the device port is pinned by numbers no Rust in this tree produced.
 #[test]
 fn device_chain_matches_the_committed_table_at_six_rounds() {
     assert_lockstep();
@@ -188,7 +188,7 @@ fn device_chain_matches_the_host_chain() {
     }
 }
 
-/// ★ P2, on device: a 64-byte message through the chain is exactly the Merkle
+/// ★ One block, on device: a 64-byte message through the chain is exactly the Merkle
 /// parent compression.
 ///
 /// This is the invariant that lets the leaf and parent layers be one hash — and

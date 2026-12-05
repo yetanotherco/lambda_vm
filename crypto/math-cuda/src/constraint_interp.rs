@@ -182,7 +182,7 @@ pub struct CompositionAccum<'a> {
 
 /// A base-field column resident on device, uploaded once and reused across
 /// dispatches (e.g. a boundary-zerofier inverse vector, identical for every
-/// table/epoch sharing a domain). The upload synchronizes its stream, so any
+/// table sharing a domain). The upload synchronizes its stream, so any
 /// later stream may read the buffer.
 pub struct GpuBaseVec {
     buf: CudaSlice<u64>,

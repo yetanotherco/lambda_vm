@@ -1,15 +1,14 @@
 //! Parity: the device field-element serialization and 64-byte block framing must
 //! reproduce the bytes the CPU commit path hashes.
 //!
-//! The leaf byte encoding does not move under P-a: `leaves_bit_reversed_grouped`
-//! (`crypto/stark/src/commitment.rs:55`) writes each element in canonical
+//! The leaf byte encoding is the CPU commit path's: `leaves_bit_reversed_grouped`
+//! (`crypto/stark/src/commitment.rs`) writes each element in canonical
 //! big-endian form and concatenates, and `hash_bytes` hashes that buffer. BLAKE3
 //! reads a 64-byte block as 16 little-endian u32 words, so the device has to
 //! transpose: one element becomes the byte-reverse of its canonical high half,
 //! then of its low half. This pins that transposition, the canonicalisation in
 //! front of it, and the block boundaries and zero-padding around it — everything
-//! a leaf kernel needs that does not depend on the still-open chaining
-//! construction (PA-PLAN §1.6).
+//! a leaf kernel needs that does not depend on the chaining construction.
 
 use math::field::element::FieldElement;
 use math::field::goldilocks::GoldilocksField;

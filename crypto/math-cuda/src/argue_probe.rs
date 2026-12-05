@@ -1,30 +1,22 @@
-//! ⛔ ROUND-3 ARGUE DISCRIMINATOR (diagnostic; on NO production decision path).
+//! Per-surface device working-set counters for the argue (diagnostic; on NO
+//! production decision path).
 //!
-//! Round 3's remaining stage is `argue` (the WHIR field-arithmetic argument:
-//! sumcheck + gkr + columns, ~16.6s, per-table dominated by KECCAK_RND). STEP 1
-//! (the O5 device-fallback counter, read from the round-2 logs) established argue
-//! does NOT host-fall-back at the tip — it is device-side and stable. This
-//! instrument answers STEP 2: is argue's device work MEMORY-bound (a layout/reuse
-//! lever exists) or COMPUTE-bound (near a floor, like the permutation)?
-//!
-//! ncu is unavailable on the box (ERR_NVGPUCTRPERM), so the memory roofline is
-//! read by ARITHMETIC instead of a hardware counter: this records, per argue
-//! surface, the DEVICE-path bytes RESERVED and the number of device operations,
-//! at the same five `reserve` sites the fallback counter already guards
-//! (sumcheck.rs, gkr.rs, columns.rs). The harness prints the totals; divided by
-//! the known argue wall time they give an achieved HBM bandwidth:
-//!   near the card roofline (~1.7 TB/s on the 5090) ⇒ MEMORY-bound ⇒ the lever is
-//!     MLE layout/reuse (keep folds resident, fuse fold+eval, stop
-//!     re-materialising factors);
-//!   far below it ⇒ the resident data is reused from cache, argue is
-//!     COMPUTE-bound on the extension-field arithmetic ⇒ near a floor.
+//! The argue is the WHIR field-arithmetic argument: sumcheck, GKR and columns.
+//! This records, per argue surface, the DEVICE-path bytes RESERVED and the
+//! number of device operations, at the `reserve` sites that succeed (beside the
+//! `note_device_fallback()` the refusing branches call; sumcheck.rs, gkr.rs, columns.rs
+//! and card_rows.rs). A harness prints the totals; divided by the argue's wall time
+//! they give an achieved memory bandwidth to compare with the card's roofline:
+//!   near the roofline ⇒ MEMORY-bound ⇒ the lever is layout/reuse (keep folds
+//!     resident, fuse fold+eval, stop re-materialising factors);
+//!   far below it ⇒ the resident data is reused from cache, the argue is
+//!     COMPUTE-bound on the extension-field arithmetic.
 //!
 //! Reserved bytes is the DEVICE working set per operation, so summed over the run
 //! it is the HBM traffic to first order (a resident buffer re-read within an op
 //! is L2/L1, not HBM). It is a robust, additive quantity — unlike a wall-timer at
 //! these sites, which would double-count when one surface's reserved scope nests
-//! another's (gkr's layer sumcheck inside a reserve). A finer per-surface TIME /
-//! device-vs-host split is STEP 2b, added only if the byte roofline is borderline.
+//! another's (gkr's layer sumcheck inside a reserve).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 

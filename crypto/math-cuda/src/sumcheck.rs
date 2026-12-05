@@ -31,7 +31,7 @@ const MIN_BLOCK: u32 = 32;
 /// Blocks a launch aims for before it starts making them wider.
 ///
 /// A round's threads are one per cube index, so a small cube — which is every
-/// late round, and the late rounds are most of them — used to arrive as a
+/// late round, and the late rounds are most of them — would arrive as a
 /// single block of 256 on a device with a hundred and seventy
 /// multiprocessors. Spreading the same threads over narrow blocks puts them on
 /// different multiprocessors, which is where the latency of the slot file gets
@@ -410,7 +410,7 @@ impl SumcheckSession {
         };
         let num_nodes = self.num_nodes as u64;
         let num_t_u32 = num_t as u32;
-        // S1-1: integer nodes take the componentwise multiply — only when
+        // Integer nodes take the componentwise multiply — only when
         // every node is `(k, 0, 0)`, where the two are the same value.
         let kernel = if int_nodes() && t.chunks_exact(3).all(|n| n[1] == 0 && n[2] == 0) {
             &be.sumcheck_round_ext3_int
@@ -662,10 +662,9 @@ impl SumcheckSession {
     }
 }
 
-/// Whether a round with integer nodes takes the componentwise multiply
-/// (D-ARGUE S1-1): on, unless a test forces the full multiply. The same value
-/// either way: `(k, 0, 0)·d = (k·d₀, k·d₁, k·d₂)`. Turned on with the fused
-/// zerocheck, by their A/B together (FAST jobs 274 and 270).
+/// Whether a round with integer nodes takes the componentwise multiply: on,
+/// unless a test forces the full multiply. The same value
+/// either way: `(k, 0, 0)·d = (k·d₀, k·d₁, k·d₂)`.
 pub fn int_nodes() -> bool {
     test_setting!(
         INT_NODES_FORCED.load(std::sync::atomic::Ordering::Relaxed),
@@ -1235,7 +1234,7 @@ impl DeviceFactors {
             }
             // A copy made here is spent and goes at the end of this block,
             // which is stream-ordered behind the kernel that just read it; a
-            // view of the epoch's columns frees nothing, because they stay.
+            // view of the block's columns frees nothing, because they stay.
         }
 
         let addresses: Vec<u64> = {
@@ -1620,7 +1619,7 @@ pub fn eq_expand_shares_ext3(
     Ok(())
 }
 
-/// The claim reduce's session with its tables built here, out of the epoch's
+/// The claim reduce's session with its tables built here, out of the block's
 /// resident columns: per offset, in the reduce's order, the shift table and the
 /// batched column.
 ///
@@ -1843,7 +1842,7 @@ mod tests {
 /// A table's factors as the fused zerocheck's base-field rounds read them
 /// (`crate::argue_fused`): one device address a factor, `stride` u64 between
 /// rows — three for lifted factors, whose first limb is the base value, one
-/// for base columns read where they lie (D-BATCH M1-2).
+/// for base columns read where they lie.
 #[derive(Clone, Copy)]
 pub struct FactorView<'f> {
     pub stream: &'f Arc<CudaStream>,
@@ -1860,8 +1859,8 @@ pub enum ColumnSlot<'a> {
     Public(&'a [u64]),
 }
 
-/// A table's factors as base columns on the card, with no lift (D-BATCH M1-2):
-/// a committed factor is its column where the epoch's columns reside, a public
+/// A table's factors as base columns on the card, with no lift:
+/// a committed factor is its column where the block's columns reside, a public
 /// one a base copy uploaded here. Holds no column: the caller keeps the run it
 /// points into alive for as long as this lives.
 pub struct ColumnFactors {

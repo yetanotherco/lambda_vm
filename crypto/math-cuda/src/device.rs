@@ -272,8 +272,8 @@ pub struct Backend {
     // the same order. `merkle_gather_paths` has no twin: path gathering copies
     // nodes and never hashes, so it is hash-agnostic and both trees share it.
     //
-    // Keccak stays the prover's default, so no production dispatch reaches these
-    // yet — they exist so the GPU can follow the CPU's hash switch (PA-PLAN §6.1).
+    // The dispatch sites pick between the keccak and blake3 sets by
+    // [`crate::DeviceHash`], so the GPU follows the hash the CPU commits with.
     pub blake3_leaves_base_row_major_row_pair: CudaFunction,
     pub blake3_leaves_base_row_major_row_pair_range: CudaFunction,
     /// S2 one-row leaves (`rows_per_leaf = 1`): row `reverse_index(i)`, a column range.
@@ -373,7 +373,7 @@ pub struct Backend {
     pub gkr2_round_h0_real: CudaFunction,
     pub gkr2_finish: CudaFunction,
     pub gkr2_finish_real: CudaFunction,
-    // D-BATCH M1-2's input layer from the base columns (`crate::gkr::input_from_columns`).
+    // The input layer from the base columns (`crate::gkr::input_from_columns`).
     pub gkr_input_from_columns: CudaFunction,
     pub sumcheck_fold_ext3: CudaFunction,
     pub mle_fold_base_ext3: CudaFunction,
@@ -446,17 +446,15 @@ pub const MEMPOOL_RELEASE_ENV: &str = "LAMBDA_VM_MEMPOOL_RELEASE_MB";
 /// driver and reuses the block, which is what the per-table pipeline's
 /// repeated LDE/FRI buffers want.
 ///
-/// Measured, not guessed (RTX 5090, 2026-09-07, `one_lde_buffer::vram_arm`
-/// at 2^21 × 316 @ blowup 2, five commits, in-process 1 kHz peak): retain-all
+/// Measured, not guessed (RTX 5090, 2^21 × 316 @ blowup 2, five commits,
+/// in-process 1 kHz peak): retain-all
 /// 1176.9 / 1057.9 / 1055.3 / 1056.2 / 1055.6 ms against release-0
 /// 1178.5 / 1057.2 / 1077.5 / 1081.2 / 1079.3 ms — retention ≈2% faster once
 /// the first commit has populated the pool — and a peak of 15.67 GiB under
 /// both: a same-shape allocation reuses the retained block, so retention adds
-/// nothing to the peak. The unequal-shape case is covered at block scale by
-/// the multi-table q=41 wrap rung under this default (VRAM peak 28,976 MiB, no
-/// device decline): the stream-ordered allocator serves a new request from the
-/// physical chunks it retains, and the release threshold governs only what a
-/// sync hands back to the OS. The explicit release for a moment reuse cannot
+/// nothing to the peak. For unequal shapes the stream-ordered allocator serves
+/// a new request from the physical chunks it retains, and the release threshold
+/// governs only what a sync hands back to the OS. The explicit release for a moment reuse cannot
 /// serve is [`Backend::trim_mempool_to`]; the sampler runs set the knob to `0`
 /// so `total - free` reads the live set rather than the pool.
 pub const DEFAULT_MEMPOOL_RELEASE_THRESHOLD_BYTES: u64 = u64::MAX;
@@ -786,24 +784,25 @@ pub fn reserve_without_eviction(bytes: u64) -> Option<DeviceReservation> {
 /// the GKR tree's whole-tree promise in `multilinear::gpu`, counted where each
 /// one's work moves to the host.
 ///
-/// ⛔ WHY THIS EXISTS. Until this counter the only fallback number the campaign
-/// read was `multilinear::gpu::host_fallbacks()`, which has ONE caller — the
-/// COMMIT path (`multilinear/src/whir_chain.rs`) — so every `host fallbacks 0`
-/// certified that no COMMITMENT fell back and said NOTHING about the per-table
-/// ARGUMENT. wt16 was net-negative for exactly that blind spot: the leaf-layer
-/// retention grew `be.reserved`, argue's `reserve` then refused and moved to
-/// the host UNCOUNTED, and the slot-level reading looked like a clean win.
+/// ⛔ WHY THIS EXISTS. Without this counter the only fallback number is
+/// `multilinear::gpu::host_fallbacks()`, which has ONE caller — the COMMIT path
+/// (`multilinear/src/whir_chain.rs`) — so every `host fallbacks 0` certifies
+/// that no COMMITMENT fell back and says NOTHING about the per-table ARGUMENT.
+/// That blind spot hides a retention that grows `be.reserved`: argue's
+/// `reserve` then refuses and moves to the host UNCOUNTED, and the slot-level
+/// reading looks like a clean win.
 /// Read beside `host_fallbacks()`, this makes "the device did the work"
 /// distinguishable from "it quietly did not" on the argue surface.
 ///
-/// SCOPE, stated precisely, by function (line numbers go stale). NINE sites
+/// SCOPE, stated precisely, by function (line numbers go stale). TWELVE sites
 /// count here, each where its work moves to the host:
-/// - the EIGHT in `crypto/math-cuda/src`: `sumcheck.rs` (×3), `gkr.rs` (×1),
-///   `columns.rs` (×4): `DeviceColumns::upload`'s room, and
+/// - the ELEVEN in `crypto/math-cuda/src`: `sumcheck.rs` (×3), `gkr.rs` (×1),
+///   `columns.rs` (×4), `card_rows.rs` (×2), `fill.rs` (×1): `DeviceColumns::upload`'s room, and
 ///   `DeviceColumns::upload_tables`' room, its staging promise for a packed or
 ///   records table, and its fill checks (a records table whose log the card
 ///   refused: the card declines the group and its readers take the host's
-///   columns);
+///   columns); the card-rows upload's table-store room, and its decline of a
+///   group whose kernels or checks failed; `CardDecode::resident`'s room;
 /// - the GKR tree's whole-tree promise in `multilinear::gpu`'s
 ///   `input_layer_tree_impl`, on the consume path only: the host then builds
 ///   the table's factors and fraction tree. `multilinear::gpu::gkr_tree_refusals`
@@ -845,7 +844,7 @@ pub fn reset_device_fallbacks() {
     DEVICE_FALLBACKS.store(0, Ordering::Relaxed);
 }
 
-/// Record one argue-side device fallback — bumped at each of the nine sites
+/// Record one argue-side device fallback — bumped at each of the twelve sites
 /// [`DEVICE_FALLBACKS`] enumerates, and nowhere else.
 pub fn note_device_fallback() {
     DEVICE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -868,7 +867,7 @@ pub fn note_device_fallback() {
 /// The whole-run number says how close the process came to the budget; it
 /// cannot say WHEN. A change that moves one phase's reservations — giving a
 /// group's room back across the argument, say — is tested by that phase's peak,
-/// epoch by epoch, and a run's single maximum hides every epoch but one.
+/// and a run's single maximum hides every phase but the largest.
 ///
 /// Both peaks are a backend's own ([`LedgerPeaks`]): each card's ledger keeps
 /// its own, and the functions below read this thread's backend's.
@@ -908,8 +907,8 @@ pub fn reset_reserved_high_water() {
 /// at zero would read that as nothing held at all.
 ///
 /// One card's, like the whole-run peak: a window is one phase's only while
-/// nothing else on that card reserves during it. The WHIR base proves one
-/// epoch at a time; a caller that cannot say the same must mark what it reads.
+/// nothing else on that card reserves during it. A caller that overlaps other
+/// work on the card must mark what it reads.
 pub fn reset_window_high_water() {
     if let Ok(be) = backend() {
         be.peaks
@@ -928,10 +927,9 @@ pub fn window_high_water() -> u64 {
 /// so the allocator can reclaim spare retained bytes UNDER PRESSURE, on a real
 /// caller's behalf, without `device.rs` depending on `whir.rs`.
 ///
-/// This is what makes the retention a PRIORITY scheme, not a byte race
-/// ([[gpu-two-vramgates-overlap]]): it holds only genuinely-spare bytes, and the
-/// instant a real caller (argue) cannot get its reservation, the layers are
-/// given back. A plain `fn` pointer — Send + Sync, no allocation — installed once
+/// This is what makes the retention a PRIORITY scheme, not a byte race: it
+/// holds only genuinely-spare bytes, and the instant a real caller (argue)
+/// cannot get its reservation, the layers are given back. A plain `fn` pointer — Send + Sync, no allocation — installed once
 /// via `OnceLock`; it takes a byte TARGET and returns how many it actually freed.
 ///
 /// ⛔ CONTRACT the evictor MUST honour (see `whir::evict_retained_layers`): it
@@ -3253,8 +3251,7 @@ pub fn staging_totals() -> StagingTotals {
 // [`set_tree_download_override`] can still take the pageable path: one
 // pageable copy into a zeroed byte vector, converted to nodes at the end of
 // the commit. The nodes are the same bytes either way; only the transfer
-// differs. #1013's median 25475471 recursion took 2.9 s (ULTRA) and 6.3 s
-// (RYZEN) less staged (I-COPIES §6, §8).
+// differs; staged is faster (seconds on a median block).
 thread_local! {
     /// The calling thread's override of [`tree_download_staged`], so one test
     /// process can run both paths. `None` is the default, staged.
@@ -3830,14 +3827,15 @@ mod device_fallback_counter_tests {
         assert_eq!(device_fallbacks(), 0, "reset must zero it again");
     }
 
-    /// ⛔ THE SEVEN UNDRIVEN SITES' FALSIFIER. The box test drives ONE site
-    /// (`DeviceColumns::upload`); this arm is what lets the other seven fail
-    /// without seven card fixtures. `note_device_fallback` must be CALLED at
-    /// exactly the eight math-cuda argue-surface sites the counter's doc
-    /// enumerates — three in `sumcheck.rs`, one in `gkr.rs`, four in
-    /// `columns.rs`. Removing the call at ANY site changes the tuple and reddens
-    /// this test by name, which localises the loss to the file it happened in.
-    /// The ninth site, `multilinear::gpu`'s GKR tree, has its own census there.
+    /// ⛔ THE UNDRIVEN SITES' FALSIFIER. The box test drives ONE site
+    /// (`DeviceColumns::upload`); this arm is what lets the others fail without
+    /// a card fixture each. `note_device_fallback` must be CALLED at exactly the
+    /// eight sumcheck, gkr and columns sites the counter's doc enumerates —
+    /// three in `sumcheck.rs`, one in `gkr.rs`, four in `columns.rs`. Removing
+    /// the call at ANY of them changes the tuple and reddens this test by name,
+    /// which localises the loss to the file it happened in. The sites in
+    /// `card_rows.rs` (two) and `fill.rs` (one) are not counted by this census,
+    /// and `multilinear::gpu`'s GKR tree has its own census there.
     ///
     /// The pattern carries the `crate::device::` prefix so it counts CALLS and
     /// never the definition (`pub fn note_device_fallback`).
@@ -3926,7 +3924,7 @@ mod staging_report_tests {
         );
     }
 
-    /// The line's shape is a contract with the IDLE-B box script's parsers: four
+    /// The line's shape is a contract with the box scripts that parse it: four
     /// `<x> GB in` figures (upload shared, staged; download shared, staged), then
     /// the slab segment last, in GiB.
     #[test]

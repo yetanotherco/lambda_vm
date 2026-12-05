@@ -2,9 +2,8 @@
 //! launches put a tile's high index in grid.y, and at the WHIR base's largest
 //! stacks that index needs more: the NTT's first 5-level tile launches
 //! `n >> 13` blocks in y, 65,536 at a 2^29 codeword (stack 27, blowup 4), and
-//! the launch failed — every such commit fell back to the host
-//! (`thoughts/zf/gap/fix/STRUCT.md` §9.2). The launches now move the excess
-//! into grid.z (`ntt::split_grid_y`); the butterflies are the same, so the
+//! the launch failed — every such commit fell back to the host. The launches
+//! now move the excess into grid.z (`ntt::split_grid_y`); the butterflies are the same, so the
 //! output is too.
 //!
 //! The cheap tests force the split at every tile (`with_grid_y_cap(1, ..)`) on

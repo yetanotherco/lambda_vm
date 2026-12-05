@@ -439,9 +439,9 @@ mod tests {
         }
     }
 
-    /// The defaults are the record posture: every measurement in the campaign
-    /// was taken at a 2^23 block over a 1024-block grid, and only an ABBA may
-    /// move either.
+    /// The defaults are the record posture: every measurement of the prover
+    /// was taken at a 2^23 block over a 1024-block grid, and only a paired timing
+    /// comparison may move either.
     #[test]
     fn the_defaults_are_the_record_posture() {
         assert_eq!(SCAN_FACTOR_DEFAULT, 8, "the record posture's scan factor");

@@ -1,4 +1,4 @@
-// The WHIR base proof's BLAKE3 kernels (the opt-in BLAKE3 base): coset leaves over a base
+// The WHIR base proof's BLAKE3 kernels: coset leaves over a base
 // or ext3 codeword, the base leaves in the coset leaf order, and the
 // proof-of-work nonce search — all at 7 ROUNDS, standard BLAKE3, whatever
 // round count `blake3.cu`'s own cubin is built at.
@@ -42,8 +42,7 @@ extern "C" __global__ void b3w_leaves_base_coset(const uint64_t *__restrict__ co
 // `b3w_leaves_base_coset` with fold block `tid` written at tree position
 // `bitrev(tid)` over the tree's `leaf_bits` levels (`LeafOrder::Coset`), so the
 // leaves under an aligned subtree are one coset of the domain. The reads are
-// `b3w_leaves_base_coset`'s (coalesced); only the digest's slot moves. Twin of
-// `p1s_leaves_base_coset_rev`.
+// `b3w_leaves_base_coset`'s (coalesced); only the digest's slot moves.
 extern "C" __global__ void b3w_leaves_base_coset_rev(const uint64_t *__restrict__ codeword,
                                                      uint64_t num_leaves, uint64_t block,
                                                      uint32_t leaf_bits,
@@ -106,8 +105,7 @@ __device__ __forceinline__ void b3w_joint_midstate(uint64_t blocks, uint32_t log
 // then block `tid` of each of `blocks` (2..=4) base codewords in slot order,
 // end to end — `cw_p[tid + t·num_leaves]`, `t` in `[0, 2^log_block)` — its
 // digest at `bitrev(tid)` over `leaf_bits` bits (at `tid` when 0). Unused
-// codeword slots repeat `cw0` and are never read. Twin of
-// `p1s_leaves_base_coset_joint`; the host is
+// codeword slots repeat `cw0` and are never read. The host is
 // `crypto::merkle_tree::backends::blake3_joint::joint_leaf`.
 //
 // THE PREFIX is a launch constant, so its compression is too: thread 0 of

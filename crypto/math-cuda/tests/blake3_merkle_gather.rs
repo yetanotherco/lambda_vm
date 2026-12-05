@@ -2,8 +2,7 @@
 //! the CPU `MerkleTree::get_proof_by_pos` returns.
 //!
 //! `merkle_gather_paths` is HASH-AGNOSTIC — it copies sibling nodes and never
-//! hashes — so PA-PLAN §6.1 correctly says it needs no BLAKE3 twin, and none is
-//! written. What is not free is the claim that it walks a BLAKE3 tree correctly:
+//! hashes — so it needs no BLAKE3 twin, and none is written. What is not free is the claim that it walks a BLAKE3 tree correctly:
 //! that depends on `blake3::build_merkle_tree_on_device` laying nodes out in the
 //! same order the keccak builder does, which is a property of the new code. This
 //! file is that check, and it is why the gather is reused rather than twinned

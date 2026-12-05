@@ -1,5 +1,5 @@
 //! A grouped WHIR chain's two card steps against host references
-//! (`GroupFold::Indexed`, D-ONECHAIN §2.5): the run's bound tables laid slot by
+//! (`GroupFold::Indexed`): the run's bound tables laid slot by
 //! slot for the index rounds ([`OpeningSession::gather_slots`]), and its
 //! polynomials' folds combined into the round-0 successor
 //! ([`math_cuda::whir::combine_codewords`]).

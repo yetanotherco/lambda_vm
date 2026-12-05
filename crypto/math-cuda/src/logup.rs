@@ -488,8 +488,9 @@ pub fn logup_aux_resident(
 mod launch_cfg_tests {
     use super::*;
 
-    /// 6 interactions × 2^22 rows (LOCAL_TO_GLOBAL in a 2^22 epoch) launches
-    /// 98,304 blocks; it used to be refused as if it were 256× larger.
+    /// 6 interactions × 2^22 rows (LOCAL_TO_GLOBAL in a 2^22-row table) launches
+    /// 98,304 blocks, which a bound on the block count would refuse as if it
+    /// were 256× larger.
     #[test]
     fn the_first_refused_aux_build_shape_launches() {
         let c = cfg(6 << 22).expect("expressible");

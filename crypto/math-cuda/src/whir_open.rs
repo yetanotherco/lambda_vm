@@ -74,7 +74,7 @@ impl OpeningSession {
     }
 
     /// The same for parts the card already holds: `(column index, offset)` into
-    /// the epoch's columns, so the message is assembled there instead of
+    /// the block's columns, so the message is assembled there instead of
     /// crossing the bus a second time.
     pub fn from_shares_and_resident(
         shares: &[(usize, Vec<u64>, [u64; 3])],
@@ -904,7 +904,7 @@ pub struct LeanShare {
 
 /// Where a lean opening reads the message.
 pub enum LeanMessage<'a> {
-    /// In the epoch's resident columns: `(store column, stack offset)` per
+    /// In the block's resident columns: `(store column, stack offset)` per
     /// part. Nothing is copied.
     Resident {
         store: &'a crate::columns::DeviceColumns,

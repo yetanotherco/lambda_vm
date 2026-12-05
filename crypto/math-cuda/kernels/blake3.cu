@@ -3,12 +3,11 @@
 // share with the CPU commit path.
 //
 // THE PARITY REFERENCE is the host `blake3_compress_rounds(h, m, t, block_len,
-// flags, rounds)` in `prover/src/lfm/blake3.rs:125` — one function whose ONLY
+// flags, rounds)` in `crypto/crypto/src/hash/blake3/mod.rs` — one function whose ONLY
 // parameter is the round count. `blake3_compress<ROUNDS>` below is a
 // transcription of it and must agree bit-for-bit at both 6 and 7 rounds; at 7
 // rounds both are standard BLAKE3, so the `blake3` crate anchors the pair from
-// outside this tree. (P-a Stage 1 moves the host reference down into
-// `crypto/crypto`; nothing here changes when it does.)
+// outside this tree.
 //
 // ROUND COUNT is a compile-time knob with the same polarity as the host's
 // `BLAKE3_ROUNDS`: 7 (standard BLAKE3) by default, 6 when build.rs passes
@@ -17,20 +16,18 @@
 // `blake3_rounds_probe`, which exports this cubin's round count so a caller can
 // assert the match rather than discover it as a wrong commitment.
 //
-// THE CHAINING CONSTRUCTION is `Blake3Chain`, specified in PA-PLAN §1.7 and
-// implemented on host at `crypto/crypto/src/hash/blake3/chain.rs`: standard
+// THE CHAINING CONSTRUCTION is `Blake3Chain`, implemented on host at
+// `crypto/crypto/src/hash/blake3/chain.rs`: standard
 // BLAKE3 restricted to a single chunk that never ends. `t = 0` on every block,
 // CHUNK_START on the first, CHUNK_END|ROOT and the true byte count as
 // `block_len` on the last, digest = the low 8 output words little-endian. The
 // device `Blake3Chain` below is a transcription of that host type, and every
 // leaf kernel here streams its message through one.
 //
-// ⚠ The construction is a DRAFT pending ratification of forks F1-F3
-// (PA-PLAN §1.7.3): `t = 0` throughout rather than a block counter, the
-// three-flag schedule rather than one constant, and no leaf/parent domain
-// separation. It is implemented as the working default by standing decision. If
-// a fork is ratified the other way, the change lands in `Blake3Chain::finalize`
-// and `compress_pending` — the leaf kernels themselves do not move.
+// The construction's choices are `t = 0` throughout rather than a block
+// counter, the three-flag schedule rather than one constant, and no
+// leaf/parent domain separation. A change to any of these lands in `Blake3Chain::finalize` and `compress_pending` — the leaf kernels
+// themselves do not move.
 
 #include <cstdint>
 #include "goldilocks.cuh"
@@ -41,14 +38,14 @@
 #endif
 
 // The BLAKE3 IV (= SHA-256's initial state). Mirror of `BLAKE3_IV`
-// (`blake3.rs:46`). `IV[0..4]` also seeds `v[8..12]` of the working state.
+// (in `crypto/crypto/src/hash/blake3/mod.rs`). `IV[0..4]` also seeds `v[8..12]` of the working state.
 __device__ __constant__ uint32_t BLAKE3_IV[8] = {
     0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
     0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
 };
 
 // The three BLAKE3 domain flags this construction uses. Mirrors of `CHUNK_START`
-// / `CHUNK_END` / `ROOT` in `crypto/crypto/src/hash/blake3/chain.rs:53-58`.
+// / `CHUNK_END` / `ROOT` in `crypto/crypto/src/hash/blake3/chain.rs`.
 // `Blake3Chain` sets CHUNK_START on the first block only and CHUNK_END|ROOT on
 // the last only; interior blocks carry no flags at all.
 #define BLAKE3_FLAG_CHUNK_START 1u
@@ -59,7 +56,8 @@ __device__ __constant__ uint32_t BLAKE3_IV[8] = {
 // is one block of one chunk. At 7 rounds a compression under these flags with
 // `h = IV` and `t = 0` IS `blake3::hash(message)`, which is what makes the crate
 // an anchor for the framing and not just for the round function. Same framing
-// the live LFM socket uses (`blake3_socket.rs:258` `FLAGS_LFMC = 0x0B`).
+// the in-VM BLAKE3 socket uses (`FLAGS_LFMC = 0x0B` in
+// `prover/src/lfm/blake3_socket.rs`).
 #define BLAKE3_FLAGS_ONE_BLOCK \
     (BLAKE3_FLAG_CHUNK_START | BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT)
 
@@ -79,7 +77,7 @@ __device__ __forceinline__ uint32_t bswap32(uint32_t x) {
 }
 
 // The BLAKE3 quarter-round G (spec §2.1). Mirror of `blake3_g`
-// (`blake3.rs:89`); uint32_t arithmetic wraps, matching `wrapping_add`.
+// (`mod.rs`'s `blake3_g`); uint32_t arithmetic wraps, matching `wrapping_add`.
 __device__ __forceinline__ void blake3_g(uint32_t *v, int a, int b, int c, int d,
                                          uint32_t mx, uint32_t my) {
     v[a] = v[a] + v[b] + mx;
@@ -93,7 +91,7 @@ __device__ __forceinline__ void blake3_g(uint32_t *v, int a, int b, int c, int d
 }
 
 // The message-schedule permutation `m'[i] = m[PERM[i]]`, written out. The
-// indices are `BLAKE3_MSG_PERMUTATION` (`blake3.rs:52`):
+// indices are `BLAKE3_MSG_PERMUTATION` (`mod.rs`):
 //   [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
 // Spelled as literals rather than read from a constant array so it stays a
 // register shuffle after unrolling; the parity tests are what check the
@@ -157,8 +155,8 @@ __device__ __forceinline__ void blake3_compress(const uint32_t *h, const uint32_
 // ---------------------------------------------------------------------------
 // Byte serialization — shared with the leaf kernels and with the CPU commit.
 //
-// The leaf byte encoding does NOT move under P-a: `leaves_bit_reversed_grouped`
-// (`crypto/stark/src/commitment.rs:55`) serializes each field element in
+// The leaf byte encoding is the CPU commit path's: `leaves_bit_reversed_grouped`
+// (`crypto/stark/src/commitment.rs`) serializes each field element in
 // canonical BIG-endian form and concatenates. BLAKE3 reads a 64-byte block as
 // 16 LITTLE-endian u32 words, so one 8-byte element is two words: the
 // byte-reverse of its high half, then of its low half. That transposition is
@@ -178,10 +176,9 @@ __device__ __forceinline__ void blake3_words_of_felt(uint64_t raw, uint32_t &w0,
 // A 64-byte BLAKE3 message block under construction.
 //
 // The SINK is deliberately the caller's: a leaf kernel compresses each full
-// block into a chaining value, and which chaining construction that is (bare
-// cv-chain vs standard chunk tree, PA-PLAN §1.6) is still open. Everything this
-// struct does — word packing, block boundaries, zero-padding the tail, the byte
-// count the final `block_len` comes from — is the same under either.
+// block into a chaining value under the `Blake3Chain` rules below. Everything
+// this struct does — word packing, block boundaries, zero-padding the tail, the
+// byte count the final `block_len` comes from — is independent of them.
 //
 // Usage: `push_word` returns true when the block just filled, at which point the
 // caller consumes `m` and calls `reset()`; pushing into a full block is the one
@@ -216,8 +213,8 @@ struct Blake3Block {
 // `Blake3Chain` — the byte hash every leaf kernel commits with.
 //
 // Transcription of the host `Blake3Chain` (`crypto/crypto/src/hash/blake3/
-// chain.rs:98`), and the two are checked against each other by the leaf parity
-// tests at the build's round count. The construction is PA-PLAN §1.7:
+// chain.rs`), and the two are checked against each other by the leaf parity
+// tests at the build's round count. The construction:
 //
 //     n      = max(1, ceil(|M| / 64))          blocks; the empty message is ONE
 //     L      = |M| - 64*(n-1)                  0 when |M| = 0, else 1..=64
@@ -233,11 +230,11 @@ struct Blake3Block {
 // chaining value once a further word proves it was not the last. `push_word`
 // therefore compresses on the *next* push, never on filling. This mirrors the
 // host `update`, which tests `block_len == BLOCK_LEN` at the top of the loop
-// body and so only compresses when there is more input (`chain.rs:186-195`).
+// body and so only compresses when there is more input.
 //
 // Compressing eagerly on fill is the bug this shape exists to prevent: it would
 // hash a 64-byte message as two blocks (one flagged CHUNK_START, one empty
-// final) instead of one, breaking P2 — the property that a 64-byte message is
+// final) instead of one, breaking the property that a 64-byte message is
 // exactly a Merkle parent — and with it the `StarkHash` two-element invariant.
 //
 // Word granularity, not byte: every message these kernels hash is a whole
@@ -250,7 +247,7 @@ struct Blake3Chain {
     uint32_t cv[8];
     Blake3Block block;
     // Whether any block has been compressed — i.e. whether the pending block
-    // still carries CHUNK_START. Host counterpart: `started` (`chain.rs:109`).
+    // still carries CHUNK_START. Host counterpart: `started` in `chain.rs`.
     bool started;
 
     __device__ __forceinline__ void init() {
@@ -262,7 +259,7 @@ struct Blake3Chain {
 
     // The pending block's flags. CHUNK_START while nothing has been compressed
     // yet; CHUNK_END|ROOT when this is the message's last block. Mirror of the
-    // host `flags(is_final)` (`chain.rs:160`).
+    // host `flags(is_final)` in `chain.rs`.
     __device__ __forceinline__ uint32_t flags(bool is_final) const {
         uint32_t start = started ? 0u : BLAKE3_FLAG_CHUNK_START;
         uint32_t end = is_final ? (BLAKE3_FLAG_CHUNK_END | BLAKE3_FLAG_ROOT) : 0u;
@@ -323,8 +320,8 @@ struct Blake3Chain {
 // by a `Blake3Chain` and the lane byte-swap replaced by the two-word field
 // serialization. THE READ PATTERN IS IDENTICAL IN EVERY CASE — same bit
 // reversal, same column/component order, same row-pair ordering — because the
-// leaf byte layout does not move under P-a: `leaves_bit_reversed_grouped`
-// (`crypto/stark/src/commitment.rs:55`) serializes each element in canonical
+// leaf byte layout is the CPU commit path's: `leaves_bit_reversed_grouped`
+// (`crypto/stark/src/commitment.rs`) serializes each element in canonical
 // big-endian and concatenates, and only the hash over those bytes changes.
 //
 // So the correctness argument for each kernel below is two independent halves:
@@ -334,7 +331,7 @@ struct Blake3Chain {
 // ---------------------------------------------------------------------------
 
 // Goldilocks BASE-FIELD leaf hashing, one leaf per bit-reversed row.
-// Twin of `keccak256_leaves_base_batched` (`keccak.cu:152`).
+// Twin of `keccak256_leaves_base_batched` (`keccak.cu`).
 extern "C" __global__ void blake3_leaves_base_batched(
     const uint64_t *columns_base_ptr,
     uint64_t col_stride,
@@ -360,7 +357,7 @@ extern "C" __global__ void blake3_leaves_base_batched(
 // Goldilocks BASE-FIELD row-pair leaf hashing: leaf `tid` hashes bit-reversed
 // rows `2*tid` and `2*tid+1`, each written column-by-column, first row then
 // second. `num_leaves = num_rows / 2`.
-// Twin of `keccak256_leaves_base_row_pair_batched` (`keccak.cu:196`).
+// Twin of `keccak256_leaves_base_row_pair_batched` (`keccak.cu`).
 extern "C" __global__ void blake3_leaves_base_row_pair_batched(
     const uint64_t *columns_base_ptr,
     uint64_t col_stride,
@@ -391,7 +388,7 @@ extern "C" __global__ void blake3_leaves_base_row_pair_batched(
 // `columns_base_ptr[(c*3 + k)*col_stride + br]`, and per-element bytes are
 // `[comp0, comp1, comp2]` each 8 big-endian bytes (matching
 // `FieldElement::<Ext3>::write_bytes_be`).
-// Twin of `keccak256_leaves_ext3_batched` (`keccak.cu:237`).
+// Twin of `keccak256_leaves_ext3_batched` (`keccak.cu`).
 extern "C" __global__ void blake3_leaves_ext3_batched(
     const uint64_t *columns_base_ptr,
     uint64_t col_stride,
@@ -417,7 +414,7 @@ extern "C" __global__ void blake3_leaves_ext3_batched(
 // R2 composition-polynomial leaf hashing: each leaf hashes `2 * num_parts` ext3
 // values from bit-reversed rows `2*tid` and `2*tid+1`, in (row 0: parts) then
 // (row 1: parts) order, three base components per value.
-// Twin of `keccak_comp_poly_leaves_ext3` (`keccak.cu:277`).
+// Twin of `keccak_comp_poly_leaves_ext3` (`keccak.cu`).
 extern "C" __global__ void blake3_comp_poly_leaves_ext3(
     const uint64_t *parts_base_ptr,
     uint64_t col_stride,
@@ -456,7 +453,7 @@ extern "C" __global__ void blake3_comp_poly_leaves_ext3(
 // Note 48 bytes is under one block, so a FRI leaf is a SINGLE compression with
 // `flags = 0x0B` and `block_len = 48` — the chain's degenerate one-block case,
 // same shape as a Merkle parent but at a different length.
-// Twin of `keccak_fri_leaves_ext3` (`keccak.cu:326`).
+// Twin of `keccak_fri_leaves_ext3` (`keccak.cu`).
 extern "C" __global__ void blake3_fri_leaves_ext3(
     const uint64_t *evals_interleaved,  // 3 * num_evals u64s (ext3 interleaved)
     uint64_t num_leaves,                 // = num_evals / 2
@@ -505,7 +502,7 @@ extern "C" __global__ void blake3_fri_group_leaves_ext3(
 // contiguously from `data + br * m`. `m` is the row stride in u64s: base trace =
 // column count, ext3 trace = 3 * column count (an ext3 element's components are
 // consecutive, matching `write_bytes_be`).
-// Twin of `keccak256_leaves_base_row_major_row_pair` (`keccak.cu:473`).
+// Twin of `keccak256_leaves_base_row_major_row_pair` (`keccak.cu`).
 extern "C" __global__ void blake3_leaves_base_row_major_row_pair(
     const uint64_t *data,
     uint64_t m,
@@ -534,7 +531,7 @@ extern "C" __global__ void blake3_leaves_base_row_major_row_pair(
 // equals the CPU `commit_rows_bit_reversed_subset` — used for preprocessed
 // tables, whose precomputed and multiplicity column ranges commit to separate
 // Merkle trees over the same row-major LDE.
-// Twin of `keccak256_leaves_base_row_major_row_pair_range` (`keccak.cu:511`).
+// Twin of `keccak256_leaves_base_row_major_row_pair_range` (`keccak.cu`).
 extern "C" __global__ void blake3_leaves_base_row_major_row_pair_range(
     const uint64_t *data,
     uint64_t m,
@@ -593,7 +590,7 @@ extern "C" __global__ void blake3_leaves_base_row_major_row_range(
 // `h = IV`, `t = 0`, `block_len = 64`, `flags = CHUNK_START|CHUNK_END|ROOT`,
 // digest = `out[0..8]` little-endian. That is `hash_bytes(left ‖ right)`, which
 // is what `hash_new_parent` is on host for every existing backend
-// (`hash_new_parent_bytes`, `field_element_vector.rs:74`) — so a parent needs no
+// (`hash_new_parent_bytes`, `field_element_vector.rs`) — so a parent needs no
 // chaining and is construction-independent: with a single-block message the
 // chunk tree and a bare cv-chain agree bit-for-bit.
 //
@@ -711,8 +708,8 @@ extern "C" __global__ void blake3_compress_probe_default(const uint32_t *h, cons
 // `n_words` message words streamed through the device `Blake3Chain`, digest out.
 //
 // ★ This is the harness that lets the device be checked against the COMMITTED
-// KAT TABLE (`CHAIN_KAT_6ROUND`, `chain.rs:304`) rather than only against the
-// host implementation. That distinction is the whole of risk R13: a device port
+// KAT TABLE (`CHAIN_KAT_6ROUND`, in `crypto/crypto/src/hash/blake3/chain.rs`)
+// rather than only against the host implementation. That distinction matters: a device port
 // checked solely against the Rust it was transcribed from is checked against
 // nothing. The KAT digests came from a Python oracle, so asserting the device
 // against them closes the loop with an artifact this tree did not produce.

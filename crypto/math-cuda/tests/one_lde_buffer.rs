@@ -6,15 +6,6 @@
 //! before transposing. That is the pin here, for every entry point that
 //! transposes: base, ext3 and the preprocessed split-tree pair. Roots against
 //! the CPU commit are pinned by `merkle_root_parity` / `blake3_fused_parity`.
-//!
-//! `vram_arm` is the `#[ignore]`d measurement arm for the 10 Hz sampler at
-//! the production shape (2^21 × 316 by default; env-overridable). Run it
-//! with `LAMBDA_VM_MEMPOOL_RELEASE_MB=0` and the sampler attached:
-//!
-//! ```text
-//! LAMBDA_VM_MEMPOOL_RELEASE_MB=0 cargo test -p math-cuda --release \
-//!     --test one_lde_buffer vram_arm -- --ignored --nocapture
-//! ```
 
 use math::field::element::FieldElement;
 use math::field::goldilocks::GoldilocksField;

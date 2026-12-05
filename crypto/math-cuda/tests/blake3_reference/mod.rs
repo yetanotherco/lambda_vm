@@ -1,12 +1,11 @@
 //! The host BLAKE3 compression reference the device kernels are checked against.
 //!
-//! **Not a copy any more.** The compression function, the IV, the permutation
-//! and the round-count constants are re-exported from `crypto::hash::blake3`,
-//! which P-a Stage 1 made their single home — so the device kernels, the host
-//! commitment backends and the in-circuit chip are now all checked against one
-//! function rather than three transcriptions of it. `crypto` is a dev-dependency
-//! of this crate, which is what makes the re-export legal: `prover` (the old
-//! home) depends on this crate, so it could never have been imported here.
+//! The compression function, the IV, the permutation and the round-count
+//! constants are re-exported from `crypto::hash::blake3`, their single home — so
+//! the device kernels, the host commitment backends and the in-circuit chip are
+//! all checked against one function rather than three transcriptions of it.
+//! `crypto` is a dev-dependency of this crate, which is what makes the
+//! re-export legal.
 //!
 //! What stays local is [`merkle_parent`] — the *framing* a device Merkle parent
 //! uses, which is a property of the kernel, not of the primitive. It is checked

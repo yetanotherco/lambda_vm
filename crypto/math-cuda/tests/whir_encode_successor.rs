@@ -1,5 +1,5 @@
 //! A chain's first successor encoded from its bound message
-//! ([`math_cuda::whir::encode_successor`], D-SPEED lever 5a) against the fold
+//! ([`math_cuda::whir::encode_successor`]) against the fold
 //! it replaces, on the device.
 //!
 //! Runs on a GPU box. The message is bound by the opening session's own rounds

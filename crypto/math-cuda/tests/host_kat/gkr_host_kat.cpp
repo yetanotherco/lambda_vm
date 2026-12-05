@@ -28,7 +28,7 @@
 //
 // WHAT IT DOES NOT COVER, and the card tests still own: whether nvcc accepts
 // the file, the hardware's warps and memory, launch shapes from the driver
-// (`gkr_gruen_truncated.rs`, `argue_gkr_truncated.rs` on a box).
+// (`gkr_gruen_truncated.rs`, and `crypto/multilinear/tests/argue_gkr_truncated.rs`, on a box).
 //
 // Build and run with `make test-gkr-host-kat`.
 
@@ -51,9 +51,9 @@ uint64_t shared[3 * 1024];
 
 #include "sumcheck.cu"
 
-// ── today's two kernels, as they were before the kept layer ─────────────────
-// Copied from `sumcheck.cu` at the commit this change starts from, renamed.
-// Item 1 runs them beside the shipped ones.
+// ── the two kernels as they were before the kept layer ─────────────────────
+// A frozen copy of `gkr_round_gruen` and `gkr_gruen_finish` from `sumcheck.cu`,
+// renamed. Check 1 above runs them beside the shipped ones.
 void gkr_round_gruen_before(
     uint64_t *__restrict__ p, uint64_t *__restrict__ q, uint64_t half, uint64_t quarter,
     uint32_t fold, uint64_t s0, uint64_t s1, uint64_t s2, uint64_t l0, uint64_t l1, uint64_t l2,
@@ -468,7 +468,7 @@ void run_shape(const Shape &shape) {
                       rw + ": factor " + std::to_string(k) + "'s stored cells = the whole layer's, raw (every round)");
             }
             if (upper) {
-                // Item 4: the whole layer's padding is still the raw `0/1`.
+                // Check 4: the whole layer's padding is still the raw `0/1`.
                 const uint64_t *f = factor(r.wp, r.wq, k, half);
                 bool limbs = true;
                 for (uint64_t x = next_k; x < live; ++x)

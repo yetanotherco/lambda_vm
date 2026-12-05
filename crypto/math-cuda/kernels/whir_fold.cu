@@ -861,7 +861,7 @@ extern "C" __global__ void whir_tile_materialize_check(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// A chain's successor from its bound message (D-SPEED lever 5a).
+// A chain's successor from its bound message.
 //
 // The fold of a committed codeword is the encoding of the message its rounds
 // bound, on the folded domain — so the successor can be encoded from the

@@ -224,8 +224,7 @@ fn the_fused_fold_is_raw_identical_to_the_level_by_level_fold() {
 /// ★ A fold keeps its tree's leaf layer against the room of the codeword it
 /// came from, and gives those bytes back when the fold drops — not when the
 /// codeword does. A chain drops each fold at the end of its round while the
-/// committed codeword lives to the end of the group (of the run, for one held
-/// across epochs), so a room that only shrank with the codeword kept every
+/// committed codeword lives to the end of the group, so a room that only shrank with the codeword kept every
 /// opened chain's fold layers promised for all of that.
 #[test]
 fn a_folds_kept_layer_goes_back_to_the_room_when_the_fold_drops() {

@@ -2,8 +2,8 @@
 //! hashes byte for byte.
 //!
 //! Structural mirror of `keccak_leaves.rs`, and deliberately so: the leaf BYTE
-//! layout does not move under P-a. `leaves_bit_reversed_grouped`
-//! (`crypto/stark/src/commitment.rs:55`) serializes each element in canonical
+//! layout is the CPU commit path's. `leaves_bit_reversed_grouped`
+//! (`crypto/stark/src/commitment.rs`) serializes each element in canonical
 //! big-endian, concatenates, and hashes the buffer once — the same bytes for
 //! both hashes. What changes is only the hash over them, so the CPU reference
 //! here is the *production* leaf function instantiated at the BLAKE3 backend
@@ -14,7 +14,7 @@
 //! ordering) matches the CPU's, and that the device `Blake3Chain` matches the
 //! host one over multi-block messages.
 //!
-//! Needs a GPU. See `RESUME-TRACKG.md` for the run command.
+//! Needs a GPU: `make test-math-cuda`.
 
 mod blake3_reference;
 

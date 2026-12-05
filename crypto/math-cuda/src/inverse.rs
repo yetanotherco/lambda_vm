@@ -95,8 +95,8 @@ const fn ext3_fermat_exponent() -> [u64; 3] {
 
 /// One-thread Fermat inversion of `src[n-1]` into `out[0..3]`, stream-ordered.
 ///
-/// Unlike the host Fermat this used to call, a zero total maps silently to
-/// zero instead of `Err`. Unreachable with honest inputs (LogUp/barycentric
+/// Unlike a host Fermat inversion, a zero total maps silently to zero instead
+/// of `Err`. Unreachable with honest inputs (LogUp/barycentric
 /// denominators are nonzero w.h.p. under random Fiat-Shamir challenges);
 /// callers must not rely on a zero-total error. Debug builds add a D2H+sync
 /// invertibility guard (see below) that panics on a zero total so a
@@ -159,12 +159,12 @@ fn launch_invert_total(
 /// written. Up to `u32::MAX` the grid is at most 16,777,216 blocks, far inside
 /// `gridDim.x`'s 2^31 − 1, and the index arithmetic is exact.
 ///
-/// Until 2026-09 this bound was `u32::MAX / BLOCK_SIZE` — 256× too strict, as
-/// if the cast applied to the block count rather than the element count. Every
-/// LogUp aux build with more than 16,777,215 interaction·rows (at 2^22 rows,
-/// any table with five or more interactions) and every R3/R4 batch inverse
-/// past that size was refused before any launch and fell to the host, and the
-/// refusal wore a `CUDA_ERROR_INVALID_VALUE` that looked like the driver's.
+/// The bound is on the element count, not the block count: a bound of
+/// `u32::MAX / BLOCK_SIZE` would be 256× too strict and would refuse every LogUp
+/// aux build with more than 16,777,215 interaction·rows (at 2^22 rows, any table
+/// with five or more interactions) and every R3/R4 batch inverse past that size
+/// before any launch, as a `CUDA_ERROR_INVALID_VALUE` that looks like the
+/// driver's.
 pub(crate) const fn launch_total_fits(total: usize) -> bool {
     total <= u32::MAX as usize
 }
@@ -184,8 +184,8 @@ mod launch_bound_tests {
         assert!(launch_total_fits(u32::MAX as usize));
     }
 
-    /// The truncation hazard is real one past `u32::MAX`, and the old bound
-    /// sat 256× below it.
+    /// The truncation hazard is real one past `u32::MAX`, and a block-count
+    /// bound would sit 256× below it.
     #[test]
     fn the_bound_is_the_cast_not_the_block_count() {
         assert!(!launch_total_fits(u32::MAX as usize + 1));

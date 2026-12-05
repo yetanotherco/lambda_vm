@@ -47,8 +47,8 @@ inline constexpr OfficialVector OFFICIAL_VECTORS[NUM_OFFICIAL_VECTORS] = {
 // Table 2 — the ten canonical vectors, at BOTH round counts.
 //
 // Inputs and `out6` are transcribed from `CANONICAL_VECTORS`
-// (now `crypto/crypto/src/hash/blake3/vectors.rs`), whose 6-round outputs came
-// from #903's Python oracle rather than from any Rust code. `out7` is
+// (`crypto/crypto/src/hash/blake3/vectors.rs`), whose 6-round outputs came
+// from the Python oracle (`tooling/blake3-second-source/blake3-oracle`) rather than from any Rust code. `out7` is
 // `CANONICAL_OUT_7ROUND` from the same file, itself pinned by the official crate.
 //
 // This is the point of the table: it gives the SIX-round arm a known-answer
@@ -62,8 +62,7 @@ inline constexpr OfficialVector OFFICIAL_VECTORS[NUM_OFFICIAL_VECTORS] = {
 // these vectors carry `t >= 2^32`. Measured, not assumed. This table is not
 // redundant with Table 1 and must not be retired as "covered by the standard".
 //
-// ★ PROVENANCE, strengthened 2026-08-15 — the 6-round column is no longer
-// pinned by Python alone. `tooling/blake3-second-source/reference-impl/` holds UPSTREAM
+// ★ PROVENANCE — the 6-round column is not pinned by Python alone. `tooling/blake3-second-source/reference-impl/` holds UPSTREAM
 // BLAKE3 1.8.5 with a 2 KB reviewable diff (`PARAMETERISATION.diff`) whose only
 // functional edit replaces seven unrolled `round_fn` calls with a loop bounded
 // by `BLAKE3_ROUNDS_PARAM`. Built at both round counts and run over these ten
@@ -271,7 +270,7 @@ inline constexpr CanonicalVector CANONICAL_VECTORS[NUM_CANONICAL_VECTORS] = {
 // ★ These are still the OFFICIAL vectors, not an oracle's. `Blake3Chain` over a
 // message of at most one chunk (1024 bytes) IS `blake3::hash` — standard
 // BLAKE3's first chunk is exactly this chain, and a one-chunk message has that
-// chunk's output as its root (PA-PLAN §1.7.2, P1). So for every length here up
+// chunk's output as its root. So for every length here up
 // to 1024 the published hash is a direct known-answer test for the device
 // chain, with no oracle and no transcription of anything computed in this repo.
 //
@@ -281,17 +280,17 @@ inline constexpr CanonicalVector CANONICAL_VECTORS[NUM_CANONICAL_VECTORS] = {
 // generator Table 1 uses.
 //
 // `agrees` marks whether the chain must MATCH the published hash. The 1025 and
-// 2048 rows are the P3 negative control: past one chunk standard BLAKE3 starts
+// 2048 rows are the negative control: past one chunk standard BLAKE3 starts
 // chunk 1 with a reset chaining value and builds a tree, and this construction
 // deliberately does not. Without them "we implement the single-chunk chain"
 // would be unfalsifiable — the matching rows alone would pass identically if the
 // whole chunk tree had been implemented instead.
 //
-// ★ THE BOUNDARY IS LOCATED, not sampled. All 35 official cases were swept
-// (2026-08-15): agreement holds for every length up to and including 1024, and
+// ★ THE BOUNDARY IS LOCATED, not sampled. All 35 official cases were swept:
+// agreement holds for every length up to and including 1024, and
 // fails for every one of the 18 lengths >= 1025. Max agreeing 1024, min
 // differing 1025 — the divergence sits exactly on the one-chunk edge, which is
-// what P3 predicts. The 1024/1025 pair below is that boundary; the other rows
+// what the construction predicts. The 1024/1025 pair below is that boundary; the other rows
 // cover the multi-block cases in between.
 //
 // The input generator `i % 251` was itself verified empirically rather than
@@ -321,15 +320,14 @@ inline constexpr ChainVector CHAIN_VECTORS[NUM_CHAIN_VECTORS] = {
 // Table 4 — the committed 6-ROUND chain KAT.
 //
 // A byte-for-byte transcription of `CHAIN_KAT_6ROUND`
-// (`crypto/crypto/src/hash/blake3/chain.rs:304`), which is the same table
-// PA-PLAN §1.7.5 records. Message of length N is byte `i = 37i + 11 (mod 256)`.
+// (`crypto/crypto/src/hash/blake3/chain.rs`). Message of length N is byte `i = 37i + 11 (mod 256)`.
 //
 // Provenance, and why it is worth more than a self-comparison: those digests
-// were produced by #903's Python oracle
+// were produced by the Python oracle
 // (`tooling/blake3-second-source/blake3-oracle/blake3_ref.py`, tracked), a full
 // standard-BLAKE3 implementation with the round count as a parameter, whose
 // 7-round arm reproduces the official package bit-for-bit. So at the round count
-// the campaign actually ships, this pins the device chain against numbers no
+// the prover actually ships, this pins the device chain against numbers no
 // Rust and no CUDA in this tree computed.
 //
 // Duplicating the table here rather than sharing one copy is deliberate: this

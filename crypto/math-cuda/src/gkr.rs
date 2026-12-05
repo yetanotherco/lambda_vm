@@ -707,7 +707,7 @@ pub fn stored_after_round(stored: usize, quarter: usize) -> usize {
 /// over. A few blocks an SM on a 170-SM card, and the partials stay small.
 const GRUEN_MAX_GRID: u32 = 2048;
 
-/// One GKR layer's device rounds with Gruen's split (D-ARGUE S1-3): the round
+/// One GKR layer's device rounds with Gruen's split: the round
 /// sums `H(1)` and `H(2)` of `h = p_lo·q_hi + p_hi·q_lo + λ·q_lo·q_hi` under
 /// `eq(u_{>j}, ·)`, and the host puts `eq(u_{≤j})` back in (see
 /// `multilinear::gkr_gruen`). The fold by a round's challenge rides the next
@@ -1544,7 +1544,7 @@ impl InputLayer {
     }
 }
 
-/// An input layer's plan on the card (D-BATCH M1-2): each side's range of
+/// An input layer's plan on the card: each side's range of
 /// terms, the terms — where a term's column starts in the table's run of base
 /// columns and its shift — their ext3 coefficients, and each side's constant.
 /// Uploaded once a table and kept for the layer's rewrite.

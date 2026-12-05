@@ -30,7 +30,8 @@
 //
 // WHAT IT DOES NOT COVER, and the card tests own: nvcc's acceptance of the
 // file, registers and spills, the hardware's warps and memory, and the
-// driver's launches (`gkr2_gruen.rs`, `argue_gkr2_truncated.rs` on a box).
+// driver's launches (`gkr2_gruen.rs`, and `crypto/multilinear/tests/argue_gkr_gruen.rs`,
+// on a box).
 //
 // Build and run with `make test-gkr2-host-kat`.
 

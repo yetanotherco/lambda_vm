@@ -1,6 +1,6 @@
-//! D-ARGUE stage 1 on the card: a table's zerocheck rounds the fused way
-//! (`thoughts/zf/gap2/fix2/D-ARGUE.md` §2.3–2.6, §4.2), over the factors the
-//! GKR input layer already lifted.
+//! The fused zerocheck on the card: a table's zerocheck rounds computed in one
+//! pass over the factors the GKR input layer already lifted (rounds 0 and 1
+//! together, then one pass a round).
 //!
 //! The kernels are in `kernels/sumcheck.cu` (`zc_*`); the host that drives them
 //! — the program with its `ACC` steps, the bus column's coefficients, the
@@ -473,7 +473,7 @@ impl<'f> FusedZerocheck<'f> {
         Ok(out)
     }
 
-    /// Rounds 0 and 1's pass (S1-5): `T` at each grid point `(a, b)` of
+    /// Rounds 0 and 1's pass: `T` at each grid point `(a, b)` of
     /// `points` (three u64 each, in order), `U(b, c)` at `2b + c`, and the
     /// first row whose corner is not zero, if a corner was on the list and one
     /// was not. With `keep_corners` a corner is summed into `T` like any
@@ -851,7 +851,7 @@ impl<'f> FusedZerocheck<'f> {
         Ok(())
     }
 
-    /// A later round (S1-4): `A` at each integer node of `nodes`, then `B(0)`
+    /// A later round: `A` at each integer node of `nodes`, then `B(0)`
     /// and `B(1)`, then — with a second bus — `B'(0)` and `B'(1)`, three u64
     /// each.
     pub fn round(&mut self, nodes: &[u32]) -> Result<Vec<u64>> {
@@ -1040,8 +1040,8 @@ mod tests {
     use super::*;
 
     /// A table without roots has `d_C = 0`, so its grid `{0,1}²` is all
-    /// corners and, with the corners skipped, no point is left to launch —
-    /// FAST job 273's B arm, which divided by that empty row count.
+    /// corners and, with the corners skipped, no point is left to launch;
+    /// sizing that launch used to divide by the empty row count.
     #[test]
     fn a_grid_of_corners_only_sizes_no_grid_launch() {
         let words = slot_words(1 << 20, 1, 0, 3);

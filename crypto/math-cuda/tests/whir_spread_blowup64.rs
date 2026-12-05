@@ -62,12 +62,12 @@ fn encode(what: &str, evals: &[u64], l: usize, lb: usize) -> (Vec<u64>, u64) {
     (raw, codewords_encoded() - before)
 }
 
-/// ★ Spacings 32 and 64 at sizes from 2^19 to 2^30 (C2's encode: a 2^24
-/// stack at blowup 64), today's and the wide plan, the fused Möbius levels on
+/// ★ Spacings 32 and 64 at sizes from 2^19 to 2^30 (the blowup-64 encode: a
+/// 2^24 stack at blowup 64), the default and the wide plan, the fused Möbius levels on
 /// and off: the engine's codeword equals the legacy one in field values, the
 /// engine ran (the rule admits every one of these shapes), and the legacy arm
 /// ran no engine pass. A short shape the rule declines (2^9 at spacing 64 in
-/// today's plan, first pass [5, 4]) takes the legacy path. Every comparison
+/// the default plan, first pass [5, 4]) takes the legacy path. Every comparison
 /// prints its `WHIR SPREAD64 PARITY` line before it asserts.
 #[test]
 fn the_engine_encodes_the_legacy_codeword_at_blowups_32_and_64() {
@@ -140,7 +140,7 @@ fn the_engine_encodes_the_legacy_codeword_at_blowups_32_and_64() {
     });
 }
 
-/// A whole stack committed at blowup 64 (C2's round-0 commit, first fold 6):
+/// A whole stack committed at blowup 64 (the round-0 commit, first fold 6):
 /// the engine's root is the legacy encoding's, and one moved stack word moves
 /// the codeword and the root (the comparison can fail).
 #[test]
@@ -182,10 +182,9 @@ fn a_blowup_64_commit_has_the_legacy_root() {
     assert_ne!(rc, rb, "a moved word must move the root");
 }
 
-/// C2's encode, timed and its card memory read: a 2^24 stack to its 2^30
-/// codeword at blowup 64 under the engine and under the legacy path, the
-/// legacy path first cold (its 2^30 twiddle table built and uploaded, as C2
-/// pays today) then warm, median of 5 after one warm-up, the codewords
+/// The blowup-64 encode, timed and its card memory read: a 2^24 stack to its
+/// 2^30 codeword at blowup 64 under the engine and under the legacy path, the
+/// legacy path first cold (its 2^30 twiddle table built and uploaded) then warm, median of 5 after one warm-up, the codewords
 /// checked equal first. Card memory: the device's free bytes before an encode
 /// (the pool trimmed) against after it with the codeword alive — the pool's
 /// high-water over the encode. Prints `WHIR SPREAD64 BENCH` and

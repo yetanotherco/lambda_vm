@@ -1,19 +1,17 @@
 #![cfg(feature = "test-faults")]
 
-//! ★★ H4's result of record, and what replaced it — a commitment keeps its tree
-//! INSIDE ITS PROMISE: the whole tree by default, its leaf layer under
-//! `whir::whole_trees` off, and nothing of a tree outside the room it grew.
+//! ★★ A commitment keeps its tree INSIDE ITS PROMISE: the whole tree by default,
+//! its leaf layer under `whir::whole_trees` off, and nothing of a tree outside
+//! the room it grew.
 //!
-//! ⛔ H4's finding stands and is not edited away below: keeping the whole node
-//! array LOST, measured on the card at about +15 s, because its trees sat
-//! OUTSIDE any promise — one per commitment IN THE GROUP, ten of them put the
-//! device at 96%, and commits fell back to the host. What changed is WHERE the
-//! bytes sit. The leaf layer came first (half the bytes, most of the saving: a
-//! leaf absorbs a whole `2^k` coset while an inner node absorbs two digests),
-//! promised through the codeword's room and evictable; the whole tree came
-//! back on the same terms (job 248, −1.00 s). These tests pin BOTH sides of the
-//! invariant: what is kept is held AND promised, and nothing of a tree is held
-//! outside the promise.
+//! ⛔ Keeping the whole node array OUTSIDE any promise loses: one tree per
+//! commitment IN THE GROUP, ten of them put the device at 96%, and commits fall
+//! back to the host. What matters is WHERE the bytes sit. The leaf layer is half
+//! the bytes and most of the saving (a leaf absorbs a whole `2^k` coset while an
+//! inner node absorbs two digests); it is promised through the codeword's room
+//! and evictable, and the whole tree is kept on the same terms. These tests pin
+//! BOTH sides of the invariant: what is kept is held AND promised, and nothing
+//! of a tree is held outside the promise.
 //!
 //! Needs a GPU:
 //!
@@ -26,12 +24,12 @@
 //! `commit()` builds the tree and takes the root; `paths()` needs the same
 //! tree to read a kilobyte per query out of it. Every commitment on this path
 //! is opened, so without retention every one pays for two leaf-hash passes over
-//! its codeword, the second about half of a real block's device hashing. H4 cached the first tree to remove the second pass. It was
-//! measured on the card and it LOST, ~+15 s in both hashes.
+//! its codeword, the second about half of a real block's device hashing.
+//! Caching the first tree removes the second pass, but only if the cache is safe.
 //!
-//! # Why H4's tree could not work, and what the tests pin instead
+//! # Why a tree kept outside the promise cannot work, and what the tests pin
 //!
-//! Not because the cache missed — it returned exactly the hashing it promised.
+//! Not because the cache misses — it returns exactly the hashing it promises.
 //! Because the retention is one tree per commitment IN THE GROUP, not one tree.
 //! `StackedCommitment::commit` builds every chain's commitment before it
 //! returns, since all the roots enter the transcript before any query index is
@@ -59,8 +57,8 @@
 //!
 //! `Backend::reserved_bytes()` counts what callers promised, so it is silent
 //! about device memory allocated without a reservation — and it reads baseline
-//! while the card fills, which is how the H4 arm's retention stayed invisible
-//! to a unit test that passed. So the guard samples `free_vram_bytes()` across
+//! while the card fills, so retention held outside the promise would stay
+//! invisible to a unit test that only reads it. So the guard samples `free_vram_bytes()` across
 //! four live, unopened commitments and asserts two things: what they took is
 //! their codewords and what each keeps of its tree, and that equals what they
 //! PROMISED, give or take the pool. It fails if anything of a tree is ever held
@@ -166,7 +164,7 @@ fn kept_bytes(num_vars: usize, log_folding: usize, whole: bool) -> u64 {
 /// ★★ (1) THE COUNT. One leaf-hash pass per codeword while what it keeps is
 /// held, and a tree built at an opening only when no whole tree is kept.
 ///
-/// This is the cost H4 tried to remove, asserted as integers in both retention
+/// This is the cost the retention removes, asserted as integers in both retention
 /// modes. With leaf layers (`whir::whole_trees` off) each opening builds its
 /// own tree on the kept layer: `tree_builds` climbs, `leaf_passes` stays at 1.
 /// With whole trees (the default) each opening is served the kept tree: both
@@ -363,9 +361,9 @@ fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
              the same bytes"
         );
 
-        // (c) ★ What the commit kept of its tree is INSIDE the promise — H4's
-        // trees were the bytes that were not — and it is the object the mode
-        // names: the whole tree, or the leaf layer.
+        // (c) ★ What the commit kept of its tree is INSIDE the promise — bytes
+        // kept outside it are the failure this file guards — and it is the
+        // object the mode names: the whole tree, or the leaf layer.
         let kept = codeword.retained_leaf_bytes();
         assert_eq!(
             kept,
@@ -407,11 +405,10 @@ fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
 /// codewords and what each keeps of its tree — exactly what they promised — and
 /// nothing outside the promise.
 ///
-/// This is the test H4 needed and did not have. The unit test that shipped
-/// dropped ONE bare codeword and asserted the accounting returned to baseline;
-/// it passed on the leaking prover, because an O(chains) peak is not a state
-/// one codeword can be in and because the accounting it read is blind to bytes
-/// nobody promised. Four LIVE, UNOPENED commitments is the state the group
+/// A unit test that drops ONE bare codeword and asserts the accounting returns
+/// to baseline passes on a leaking retention, because an O(chains) peak is not a
+/// state one codeword can be in and because the accounting it reads is blind to
+/// bytes nobody promised. Four LIVE, UNOPENED commitments is the state the group
 /// actually reaches — `StackedCommitment::commit` builds all of them before the
 /// first opening — and the driver's own free-memory count is the instrument
 /// that cannot be fooled by where the retention is written.
@@ -429,8 +426,8 @@ fn the_codeword_is_inside_the_reservation_and_gives_it_back() {
 ///   codeword, and a capture grows that promise by what it keeps).
 /// - **Nothing is held outside the promise.** The driver's count less the
 ///   ledger's — the pool's share, after a symmetric drain — stays under one
-///   tree and one codeword (96 MiB). H4's shape, a tree kept outside the
-///   promise, would put four trees there (256 MiB); a leaf layer kept outside
+///   tree and one codeword (96 MiB). A tree kept outside the
+///   promise would put four trees there (256 MiB); a leaf layer kept outside
 ///   it, four codewords (128). The allowance is the whole-node-array mutation
 ///   run's pool share after the symmetric drain, 64 MiB — a fragmentation floor
 ///   of one largest transient, which a best-effort trim cannot release — plus a
@@ -493,8 +490,8 @@ fn a_group_holds_only_its_codewords_before_any_open() {
 
         // ⛔ SYMMETRIC SAMPLING. `free_before` is taken AFTER a drain, so this
         // one must be too: a delta between two samples is about the code only if
-        // both are taken at the same pool state. The run of 2026-09-20 read
-        // EXACTLY nine codewords on a bound of nine before this drain existed —
+        // both are taken at the same pool state. Sampled without the drain, a run
+        // read EXACTLY nine codewords on a bound of nine —
         // the pool's transients, not the code's holding — and every peak-demand
         // model missed on both sides, the signature of driver suballocation.
         math_cuda::device::drain_and_trim().expect("drain");
@@ -717,8 +714,7 @@ fn the_process_wide_counter_tracks_the_same_passes() {
 
         let _ = codeword.paths(4, &[0, 1], hash).expect("paths");
         let (b2, p2, s2, w2) = at();
-        // ★ THE LINES THAT CHANGED WITH H4's REPLACEMENTS. A tree and a leaf
-        // pass were once the same event. With the leaf layer kept, the opening
+        // ★ A tree and a leaf pass are different events. With the leaf layer kept, the opening
         // assembles a tree and does not re-hash the leaves; with the whole tree
         // kept, it assembles nothing and is served. A leaf pass here, in either
         // mode, is the retention failing to serve.
@@ -761,11 +757,11 @@ fn the_process_wide_counter_tracks_the_same_passes() {
 
 /// ⛔ THE ARGUE-SURFACE DEVICE-FALLBACK COUNTER FIRES AT A REAL SITE.
 ///
-/// wt16 read as a win at the slot level because argue's per-table device work
-/// fell back to the host UNCOUNTED — `multilinear::gpu::host_fallbacks()`
+/// A retention can read as a win at the slot level when argue's per-table device
+/// work falls back to the host UNCOUNTED — `multilinear::gpu::host_fallbacks()`
 /// counts the COMMIT path only. `math_cuda::device::device_fallbacks()` is the
 /// counter that closes that blind spot; this test proves it actually moves when
-/// an argue-surface `reserve` is refused, using the cheapest of the five sites,
+/// an argue-surface `reserve` is refused, using the cheapest of the sites,
 /// `DeviceColumns::upload`.
 ///
 /// It forces the refusal WITHOUT a budget setter and WITHOUT allocating any
@@ -776,9 +772,9 @@ fn the_process_wide_counter_tracks_the_same_passes() {
 ///
 /// The gate mutation is deleting the `note_device_fallback()` call at
 /// `columns.rs`'s `reserve`→`None` site: the count then reads 0 and the final
-/// assertion reddens by name. The four undriven sites are covered card-free by
-/// `note_device_fallback_is_called_at_exactly_the_five_argue_sites` in
-/// `device.rs`.
+/// assertion reddens by name. The sumcheck, gkr and columns sites are covered
+/// card-free by `note_device_fallback_is_called_at_exactly_the_eight_argue_sites`
+/// in `device.rs`.
 #[test]
 fn an_argue_reservation_refusal_bumps_the_device_fallback_counter() {
     let _exclusive = exclusive();

@@ -20,7 +20,7 @@ use stark::prover::{GenericProver, IsStarkProver};
 
 /// The keccak prover, named: these tests compare against the CUDA keccak
 /// kernels, so the CPU side must say keccak rather than follow the default
-/// alias (BLAKE3 since the P-a flip).
+/// alias (BLAKE3).
 type Prover<F, E, PI> = GenericProver<F, E, PI, KeccakStarkHash>;
 
 type Fp3 = FieldElement<Degree3GoldilocksExtensionField>;
@@ -77,7 +77,7 @@ fn gpu_merkle_root(columns: &[Vec<u64>], blowup: usize, weights: &[u64]) -> [u8;
     root
 }
 
-/// Run the new CPU row-major LDE (`coset_lde_full_expand_row_major`) +
+/// Run the CPU row-major LDE (`coset_lde_full_expand_row_major`) +
 /// `commit_rows_bit_reversed` and return the Merkle root.
 fn cpu_row_major_merkle_root(
     columns: &[Vec<u64>],

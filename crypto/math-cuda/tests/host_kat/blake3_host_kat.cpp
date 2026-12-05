@@ -151,7 +151,7 @@ void six_rounds_is_not_standard_blake3() {
 }
 
 // ★ The 6-round known-answer test, and the reason it is worth more than a
-// self-comparison: `out6` came from #903's Python oracle, not from any code in
+// self-comparison: `out6` came from the Python oracle, not from any code in
 // this tree. All 16 output words are checked, not just the chaining value.
 void canonical_vectors_at_both_round_counts() {
     check(NUM_CANONICAL_VECTORS == 10, "canonical vector table lost entries");
@@ -260,7 +260,7 @@ void compress_dyn(const uint32_t *h, const uint32_t *m, uint64_t t, uint32_t blo
     }
 }
 
-// `Blake3Chain` at BYTE granularity — PA-PLAN §1.7.1 written out directly.
+// `Blake3Chain` at BYTE granularity, written out directly from its definition.
 //
 // Why this exists when `blake3.cu` already has a `Blake3Chain`: the device one
 // is word-granular, because every message the kernels hash is a whole number of
@@ -359,7 +359,7 @@ void kat_message(size_t len, std::vector<uint8_t> &out) {
 // vectors are direct known-answer tests for the framing — the flag schedule
 // across blocks, the chaining value, and the final block's `block_len`.
 //
-// The `agrees == false` rows are the P3 negative control and are not decoration:
+// The `agrees == false` rows are the past-one-chunk negative control and are not decoration:
 // without them, every matching row would pass identically if the full chunk tree
 // had been implemented instead of the single unbounded chunk.
 void chain_against_official_multiblock_vectors() {
@@ -447,7 +447,7 @@ void device_chain_matches_the_reference() {
            BLAKE3_ROUNDS, checked);
 }
 
-// ★ P2 on the device struct: a 64-byte message through the chain must be the
+// ★ The 64-byte case on the device struct: a 64-byte message through the chain must be the
 // parent compression. This is the invariant that lets the leaf and parent layers
 // be one hash, and it is why `blake3_hash_merkle_parent` needs no chaining.
 void device_chain_at_64_bytes_is_the_parent() {

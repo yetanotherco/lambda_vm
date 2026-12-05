@@ -96,8 +96,7 @@ fn blake3_merkle_tree_large() {
 /// rather than merely self-consistent.
 ///
 /// Only meaningful when the kernels are built for 7 rounds; under
-/// `blake3-6round` there is nothing in the world that recomputes the parent, which
-/// is exactly PA-PLAN §1.6's premise.
+/// `blake3-6round` there is nothing in the world that recomputes the parent.
 #[test]
 fn the_parent_is_the_blake3_crate_at_seven_rounds() {
     if expected_device_rounds() != 7 {

@@ -16,31 +16,25 @@
 //! CHUNK_START|CHUNK_END|ROOT`, digest = the low 8 output words little-endian.
 //! That is `hash_bytes(left ‖ right)`, which is what `hash_new_parent` already
 //! is for every host backend (`hash_new_parent_bytes`,
-//! `crypto/crypto/src/merkle_tree/backends/field_element_vector.rs:74`), and at
+//! `crypto/crypto/src/merkle_tree/backends/field_element_vector.rs`), and at
 //! 7 rounds it is literally `blake3::hash(left ‖ right)`.
 //!
 //! A parent is therefore construction-independent: its message is a single
-//! block, and over a single block every candidate chaining construction agrees
-//! bit-for-bit. Only multi-block messages — leaves — depend on the construction,
-//! which is why the parent compressor could land before it was settled and the
-//! leaf kernels could not.
+//! block, and over a single block every chaining construction agrees
+//! bit-for-bit. Only multi-block messages — leaves — depend on the construction.
 //!
 //! # What a leaf is
 //!
 //! A leaf's bytes are unchanged from the keccak path — `leaves_bit_reversed_grouped`
-//! (`crypto/stark/src/commitment.rs:55`) serializes each element in canonical
+//! (`crypto/stark/src/commitment.rs`) serializes each element in canonical
 //! big-endian and concatenates, and only the hash over those bytes moves. The
-//! hash is `Blake3Chain` (PA-PLAN §1.7): standard BLAKE3 restricted to a single
-//! chunk that never ends, host implementation at
+//! hash is `Blake3Chain`: standard BLAKE3 restricted to a single chunk that
+//! never ends, with `t = 0` on every block, host implementation at
 //! `crypto/crypto/src/hash/blake3/chain.rs`.
-//!
-//! ⚠ That construction is a DRAFT pending ratification of forks F1-F3
-//! (PA-PLAN §1.7.3), implemented here as the working default by standing
-//! decision.
 //!
 //! # Coverage
 //!
-//! All seven leaf kernels, both tree compressors and the wrapper twins are
+//! All nine leaf kernels, both tree compressors and the wrapper twins are
 //! here; the device-side launchers (`launch_*`) are what the dispatch sites in
 //! [`crate::lde`] and [`crate::fri`] call.
 
@@ -293,7 +287,7 @@ pub(crate) fn launch_ext3_row_pair(
 /// [`crate::lde`].
 ///
 /// Returns `(num_rows / 2) * 32` hash bytes. Public because the blake3 path has
-/// no production caller yet — the parity tests are what reach this kernel, and
+/// no production caller — the parity tests are what reach this kernel, and
 /// the keccak twin's private launcher is called from the LDE pipeline instead.
 pub fn leaves_base_row_major_row_pair(data: &[u64], m: usize, num_rows: usize) -> Result<Vec<u8>> {
     leaves_row_major_row_pair_inner(data, m, 0, m, num_rows, false)
@@ -885,7 +879,7 @@ pub fn device_rounds() -> Result<u32> {
 /// per element, the byte-reverse of its canonical value's high then low half.
 ///
 /// This is the serialization the leaf kernels share with the CPU commit path
-/// (`leaves_bit_reversed_grouped`, `crypto/stark/src/commitment.rs:55`), isolated
+/// (`leaves_bit_reversed_grouped`, `crypto/stark/src/commitment.rs`), isolated
 /// from any hashing: canonicalisation, big-endian element bytes, little-endian
 /// word packing.
 pub fn serialize_felts(vals: &[u64]) -> Result<Vec<u32>> {
@@ -916,7 +910,8 @@ pub fn serialize_felts(vals: &[u64]) -> Result<Vec<u32>> {
 ///
 /// ★ This is what lets the device be asserted against the COMMITTED KAT TABLE
 /// (`crypto::hash::blake3::chain::CHAIN_KAT_6ROUND`) rather than only against
-/// the host implementation — the difference risk R13 is about. The KAT digests
+/// the host implementation. A device port checked only against the Rust it was
+/// transcribed from shares that Rust's misreadings. The KAT digests
 /// were produced by a Python oracle, so a device digest matching them is checked
 /// against an artifact this tree did not compute.
 ///

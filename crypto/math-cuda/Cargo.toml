@@ -47,8 +47,9 @@ libloading = { version = "0.8", optional = true }
 # hash; turning on only one of them is precisely the mismatch the parity tests
 # would report as a wrong root.
 default = []
-# Test-only fault injection in FriCommitState. Production builds leave this
-# off so the fault check is fully elided at compile time.
+# Test-only fault injection (`fri`, `faults`) and test overrides of settings
+# (`test_setting!` in `src/lib.rs`). Production builds leave this off so the
+# hooks are fully elided at compile time.
 test-faults = []
 # NVTX bindings for Nsight Systems profiling (ranges are emitted by the
 # stark/prover layers). Zero-cost when disabled; when enabled but

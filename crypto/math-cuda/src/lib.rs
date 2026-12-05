@@ -1,9 +1,13 @@
-//! GPU backend for the lambda-vm STARK prover.
+//! GPU backend for the lambda-vm prover.
 //!
-//! Primary entry points: [`lde::coset_lde_base`] for the LDE pipeline and
-//! [`logup::logup_aux_resident`] for the device-resident LogUp aux build.
-//! Everything else (`ntt`, element-wise arith) is either internal to those
-//! pipelines or used by the parity test suite.
+//! Entry points by stage: [`lde::coset_lde_base`] for the LDE pipeline,
+//! [`logup::logup_aux_resident`] for the device-resident LogUp aux build,
+//! [`fill`] and [`card_rows`] for table fills on the card, [`whir`] and
+//! [`whir_open`] for the WHIR commit and opening, and [`sumcheck`], [`gkr`] and
+//! [`argue_fused`] for the argument. [`device`] owns the backend, its streams
+//! and the memory budget they share. Everything else (`ntt`, element-wise
+//! arith) is either internal to those pipelines or used by the parity test
+//! suite.
 
 /// A launcher's precondition, refused as an error rather than a panic: the
 /// caller handed a shape the kernel does not take, which is

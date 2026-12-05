@@ -1,5 +1,5 @@
 //! Full coset LDE on device. Mirrors `Polynomial::coset_lde_full_expand` in
-//! `crypto/math/src/fft/polynomial.rs` algebraically:
+//! `crypto/math/src/polynomial.rs` algebraically:
 //!
 //! Input  : N evaluations (natural order) of a poly on the standard subgroup,
 //!          plus coset weights (size N). The weights include the `1/N` iFFT
@@ -1893,7 +1893,7 @@ pub fn coset_lde_row_major_split_trees_rpl(
         Ok(nodes_dev)
     };
 
-    // Cache precomputed tree nodes on the host by root. Keep each epoch's
+    // Cache precomputed tree nodes on the host by root. Keep the
     // multiplicity tree resident so Round 4 can gather paths on device.
     let build_mult = || build_subset_tree_dev(split_col as u64, cols_u64);
     let (precomputed_host, mult_nodes_dev) = if build_precomputed {
