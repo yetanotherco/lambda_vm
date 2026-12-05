@@ -2568,8 +2568,8 @@ impl CurrentBlock {
 /// ★ One chain's round wires, hinted and OWNED — because `ChainRoundWires`
 /// borrows them.
 ///
-/// Extracted from [`chain_program`] so a caller that emits SEVERAL chains in one
-/// program — `stacked_eval`'s wrapper, one chain per stacked polynomial — builds
+/// Extracted from the chain suite's one-chain program so a caller that emits
+/// SEVERAL chains in one program — `stacked_eval`'s wrapper, one chain per stacked polynomial — builds
 /// them from this walk rather than from a second copy of it. The chain suite is
 /// the control that the extraction moved nothing.
 pub struct RoundStorage {
@@ -2905,8 +2905,8 @@ pub fn round_words(shape: &ChainShape, r: usize) -> u32 {
 
 /// One chain's round wires, in the order [`RoundStorage::hint`] reads them.
 ///
-/// Split out of [`chain_arena`] for the same reason [`RoundStorage`] was split
-/// out of [`chain_program`]: a program holding several chains fills one arena
+/// Split out of the chain suite's arena filler for the same reason
+/// [`RoundStorage`] was split out of its program: a program holding several chains fills one arena
 /// with several of these, and a second copy of the order would be a second thing
 /// to keep in step with the walk that reads it.
 pub fn push_round_words(

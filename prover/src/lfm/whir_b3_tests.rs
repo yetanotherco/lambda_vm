@@ -53,8 +53,8 @@ fn builder() -> LfmBuilder {
 }
 
 fn run_program(program: &LfmProgram, arenas: &[Vec<LfmWord>]) -> Vec<LfmWord> {
-    let exec =
-        execute(program, arenas, &crate::lfm::HasherKind::Rpx).expect("the replay must execute");
+    let exec = execute(program, arenas, &crate::hash_pin::LEVELS_HASH_SOCKET)
+        .expect("the replay must execute");
     exec.public_words.iter().map(|(_, word)| *word).collect()
 }
 
@@ -313,17 +313,6 @@ fn the_blake3_arm_replays_the_blake3_std_transcript() {
     });
 }
 
-/// The scripts' host vectors under BLAKE3 are not RPX's: a replay that fell
-/// back to the felt sponge could not pass the gate above by accident.
-#[test]
-fn the_blake3_and_rpx_transcripts_differ_on_every_script() {
-    for script in super::whir_transcript_kat_tests::scripts() {
-        let b3 = run_with::<Blake3StdTranscriptHash>(script);
-        let rpx = super::whir_transcript_kats::run(script);
-        assert_ne!(b3.state, rpx.state, "{}", script.name);
-    }
-}
-
 /// ★ The runtime absorbs a verifier makes beyond the scripts': a 32-byte root
 /// as two hinted words of `u32` lanes, an extension element, and a nonce's
 /// eight big-endian bytes, each between draws, against the host's
@@ -565,7 +554,7 @@ fn a_double_miss_has_no_execution_and_every_other_draw_is_the_hosts() {
             .flat_map(|c| [*c & 0xFFFF_FFFF, *c >> 32])
             .map(|half| base_word(FE::from(half)))
             .collect();
-        execute(&program, &[words], &crate::lfm::HasherKind::Rpx)
+        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
             .ok()
             .map(|e| GoldilocksField::canonical(e.public_words[0].1[0].value()))
     };
@@ -649,7 +638,7 @@ fn the_blake3_grind_accepts_what_the_host_accepts_and_refuses_the_rest() {
                 let mut forged = arena.clone();
                 forged[seed_felts] = [FE::from(candidate), FE::zero(), FE::zero(), FE::zero()];
                 assert!(
-                    execute(&program, &[forged], &crate::lfm::HasherKind::Rpx).is_err(),
+                    execute(&program, &[forged], &crate::hash_pin::LEVELS_HASH_SOCKET).is_err(),
                     "{bits} bits, nonce {candidate}: the host rejects it, so must the machine"
                 );
                 refused += 1;
@@ -716,7 +705,12 @@ fn a_grind_over_another_state_refuses_the_hosts_nonce() {
         // ≈ 2^-10 that the host's nonce is also valid for the other seed; this
         // seed and value are fixed, so the outcome is deterministic.
         assert!(
-            execute(&program, &[arena_words], &crate::lfm::HasherKind::Rpx).is_err(),
+            execute(
+                &program,
+                &[arena_words],
+                &crate::hash_pin::LEVELS_HASH_SOCKET
+            )
+            .is_err(),
             "the nonce was ground for another state"
         );
     });
@@ -932,7 +926,7 @@ mod chain {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
-        execute(program, &[words], &crate::lfm::HasherKind::Rpx).is_ok()
+        execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
     }
 
     /// The shapes: odd and even depths, one to three rounds, natural and coset
@@ -970,7 +964,7 @@ mod chain {
                 execute(
                     &program,
                     &[arena(&f, &f.proof)],
-                    &crate::lfm::HasherKind::Rpx,
+                    &crate::hash_pin::LEVELS_HASH_SOCKET,
                 )
                 .unwrap_or_else(|e| {
                     panic!(
@@ -1200,9 +1194,12 @@ mod chain {
                 let f = fixture(num_vars, cfg);
                 assert_eq!(f.shape.final_at, Some((final_r, rem)));
                 let leg = program(&f.shape);
-                execute(&leg, &[arena(&f, &f.proof)], &crate::lfm::HasherKind::Rpx).unwrap_or_else(
-                    |e| panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}"),
-                );
+                execute(
+                    &leg,
+                    &[arena(&f, &f.proof)],
+                    &crate::hash_pin::LEVELS_HASH_SOCKET,
+                )
+                .unwrap_or_else(|e| panic!("S={num_vars} v={v}: refused an accepted proof: {e:?}"));
                 let (emitted, other) = hash_rows(&leg);
                 assert_eq!(other, 0);
                 assert_eq!(
@@ -1456,7 +1453,7 @@ mod chain {
             );
             let mut forged = words.clone();
             forged[at][2] = FE::one();
-            let err = execute(&program, &[forged], &crate::lfm::HasherKind::Rpx)
+            let err = execute(&program, &[forged], &crate::hash_pin::LEVELS_HASH_SOCKET)
                 .expect_err("a lifted lane must be refused");
             assert!(
                 matches!(err, super::super::executor::LfmExecError::NotBaseWord(_)),
@@ -2613,7 +2610,7 @@ mod stacked {
     }
 
     fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> Result<FEE, String> {
-        let exec = execute(program, &[words], &crate::lfm::HasherKind::Rpx)
+        let exec = execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
             .map_err(|e| format!("{e:?}"))?;
         word_as_ext(&exec.public_words[0].1).ok_or_else(|| "no published draw".to_string())
     }
@@ -3348,7 +3345,7 @@ fn the_packed_cap_compare_admits_the_node_and_its_partners_only() {
         words.extend(digest_words(&leaf));
         words.extend(digest_words(&root));
         words.push(base_word(FE::from(idx)));
-        execute(&program, &[words], &crate::lfm::HasherKind::Rpx).is_ok()
+        execute(&program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
     };
     under_both(|_lowering| {
         for packed in [CapMux::Plain, CapMux::Packed, CapMux::Indexed] {
@@ -3507,16 +3504,14 @@ fn emission_digest(program: &LfmProgram) -> [u8; 32] {
 
 /// ★ TODAY'S FORM EMITS WHAT IT EMITTED. Every chain program the suites above
 /// gate under today's form (`RoundForm::Fri`) — the BLAKE3 chain cases under
-/// both lowerings, the lean tail chain, the final-polynomial chains, the
-/// grouped and joint group openings, and the RPX chain at the cost shapes —
-/// hashed instruction for instruction into one digest, pinned at the value
-/// the emitter gave before the round form's in-guest verifier existed. Shape
-/// only: no proof is read but the group openings' layouts.
+/// both lowerings, the lean tail chain, the final-polynomial chains, and the
+/// grouped and joint group openings — hashed instruction for instruction into
+/// one digest, pinned at the value the emitter gave before the round form's
+/// in-guest verifier existed. Shape only: no proof is read but the group
+/// openings' layouts.
 #[test]
 fn todays_chain_programs_are_byte_identical() {
-    use multilinear::whir_chain::{
-        CapPolicy, ChainConfig, ChainFormat, FinalPoly, FirstFold, GrindBits, LeafOrder, WhirFolds,
-    };
+    use multilinear::whir_chain::{CapPolicy, FinalPoly, LeafOrder};
     let mut all = Vec::new();
     let mut count = 0usize;
     let mut push = |program: &LfmProgram| {
@@ -3550,32 +3545,6 @@ fn todays_chain_programs_are_byte_identical() {
             push(&stacked::program(&stacked::build(&case)));
         }
     });
-    let rpx = |q: usize, g: u8, k0: Option<usize>| ChainConfig {
-        log_blowup: 2,
-        log_folding: 4,
-        num_queries: q,
-        grind: GrindBits::uniform(g),
-        format: ChainFormat {
-            folds: k0.map_or(WhirFolds::Uniform, |k| {
-                WhirFolds::First(FirstFold::new(k).expect("a tested first fold"))
-            }),
-            ..ChainFormat::DEFAULT
-        },
-    };
-    for (n, q, g, k0) in [
-        (6usize, 3usize, 0u8, None),
-        (6, 5, 0, None),
-        (5, 3, 0, None),
-        (6, 3, 8, None),
-        (9, 3, 8, None),
-        (9, 3, 8, Some(6)),
-        (11, 3, 8, Some(5)),
-        (7, 3, 8, Some(6)),
-    ] {
-        push(&super::whir_chain_tests::chain_program(
-            &super::whir_chain::ChainShape::new(&rpx(q, g, k0), n),
-        ));
-    }
     let digest: [u8; 32] = {
         use digest::Digest;
         <Blake3Std as Digest>::digest(&all).into()
@@ -3587,14 +3556,16 @@ fn todays_chain_programs_are_byte_identical() {
 }
 
 /// [`todays_chain_programs_are_byte_identical`]'s programs.
-const TODAYS_CHAIN_PROGRAMS: usize = 120;
+const TODAYS_CHAIN_PROGRAMS: usize = 112;
 
 /// [`todays_chain_programs_are_byte_identical`]'s digest, as the emitter gave
 /// it before the round form's in-guest verifier (the same test run against
 /// that emitter printed this value), re-pinned when the BLAKE3 sampler's
-/// range test moved to the nonzero gadget (every chain draws challenges).
+/// range test moved to the nonzero gadget (every chain draws challenges), and
+/// again when the eight felt-sponge chain programs left the set (the emitter
+/// unchanged).
 const TODAYS_CHAIN_DIGEST: &str =
-    "ce3326d0d93a834743ca5fe83381b18f6988abad19056d987ca31e9d49e67180";
+    "94af221b01e787f20c70b014967b0905f1f6164039ead6fc09358f6b9ab21763";
 
 // ---------------------------------------------------------------------------
 // The WHIR round form's in-guest verifier, against the host.

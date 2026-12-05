@@ -4,29 +4,20 @@
 //! first fold, P2's nonce layout, the blowup and the posture) run over the
 //! BLAKE3 base in `whir_b3_tests::chain`. What stays here is hash-free: the
 //! two refusals no transcript reaches, the genesis routing constants against
-//! the chain's shape rows, and the production chain configs. The felt-sponge
-//! chain program remains for the byte-identity pin that still reads it
-//! (`whir_b3_tests::todays_chain_programs_are_byte_identical`).
+//! the chain's shape rows, and the production chain configs.
 
-use multilinear::whir::Domain;
 use multilinear::whir_chain::{
     CapPolicy, ChainConfig, ChainFormat, FirstFold, GrindBits, WhirFolds,
 };
 
-use crate::tables::types::{FEE, GoldilocksField};
+use crate::tables::types::FEE;
 
-use super::builder::{Ext, LfmBuilder};
+use super::builder::LfmBuilder;
 use super::compiler::{LfmProgram, compile};
 use super::executor::execute;
 use super::validator::validate;
-use super::whir_chain::{
-    ChainShape, RoundStorage, chain_shape_rows, emit_verify_weighted, round_words,
-};
-use super::whir_poly::emit_eq_eval;
-use super::whir_transcript::WhirTranscript;
+use super::whir_chain::{ChainShape, chain_shape_rows};
 use super::word::{LfmWord, ext_word};
-
-type F = GoldilocksField;
 
 fn config(num_queries: usize, grind: u8) -> ChainConfig {
     config_with(num_queries, grind, CapPolicy::Off)
@@ -54,85 +45,6 @@ fn first_fold_config(num_queries: usize, grind: u8, k0: usize) -> ChainConfig {
             ..ChainFormat::DEFAULT
         },
         ..config(num_queries, grind)
-    }
-}
-
-/// Where every wire of one round lives in the arena. Built once and used by
-/// both the program and the arena filler, so the two cannot drift.
-struct Layout {
-    shape: ChainShape,
-    /// The arena index each round's block of wires starts at.
-    round_at: Vec<u32>,
-    total: u32,
-}
-
-impl Layout {
-    fn new(shape: &ChainShape) -> Self {
-        let mut round_at = Vec::with_capacity(shape.rounds());
-        // z, y, the root, and the final value.
-        let mut at = (shape.num_vars + 3) as u32;
-        for r in 0..shape.rounds() {
-            round_at.push(at);
-            at += round_words(shape, r);
-        }
-        Self {
-            shape: shape.clone(),
-            round_at,
-            total: at,
-        }
-    }
-}
-
-/// Builds the program for one shape, publishing every extension challenge the
-/// machine draws in the order it draws them.
-pub(super) fn chain_program(shape: &ChainShape) -> LfmProgram {
-    let program = chain_program_from(
-        shape,
-        LfmBuilder::new().with_wrap_hash(super::edsl::WrapHash::production()),
-    );
-    validate(&program).expect("the chain leg must be admissible");
-    program
-}
-
-/// [`chain_program`]'s emission from a given (empty) builder, unvalidated —
-/// the D-HASH census emits it under a different geometry.
-pub(super) fn chain_program_from(shape: &ChainShape, b: LfmBuilder) -> LfmProgram {
-    let layout = Layout::new(shape);
-    let mut b = b;
-    let arena = b.declare_arena(layout.total);
-    let mut transcript = WhirTranscript::new();
-
-    let z: Vec<Ext> = (0..shape.num_vars)
-        .map(|i| b.hint_word(arena, i as u32).as_ext())
-        .collect();
-    let y = b.hint_word(arena, shape.num_vars as u32).as_ext();
-    let root = b.hint_word(arena, shape.num_vars as u32 + 1);
-    let root_lanes = b.unpack(root);
-    let final_value = b.hint_word(arena, shape.num_vars as u32 + 2).as_ext();
-
-    // Owned storage, because the wires borrow from it.
-    let storage = RoundStorage::hint(&mut b, arena, layout.round_at[0], shape);
-    let (current_openings, next_openings) = storage.openings();
-    let wires = storage.wires(&current_openings, &next_openings);
-
-    emit_verify_weighted(
-        &mut b,
-        &mut transcript,
-        &wires,
-        root_lanes,
-        final_value,
-        y,
-        shape,
-        &layout.shape_domain(),
-        |b, alphas| emit_eq_eval(b, &z, alphas),
-    );
-
-    compile(b.finish())
-}
-
-impl Layout {
-    fn shape_domain(&self) -> Domain<F> {
-        Domain::<F>::new(self.shape.domain_log[0]).expect("the chain's first domain")
     }
 }
 

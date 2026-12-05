@@ -364,7 +364,7 @@ fn arena_as(shape: &ChainShape, f: &Fixture, proof: &ChainProof<F, E>) -> Vec<Lf
 }
 
 pub(super) fn runs(program: &LfmProgram, words: Vec<LfmWord>) -> bool {
-    execute(program, &[words], &crate::lfm::hash::HasherKind::Rpx).is_ok()
+    execute(program, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET).is_ok()
 }
 
 /// ★ THE ROUND-FORM GATE. Every round-form chain the host accepts executes,
@@ -379,7 +379,7 @@ fn a_round_form_blake3_chain_executes_and_costs_its_closed_form() {
             execute(
                 &leg,
                 &[arena(&f, &f.proof)],
-                &crate::lfm::hash::HasherKind::Rpx,
+                &crate::hash_pin::LEVELS_HASH_SOCKET,
             )
             .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
             let (emitted, other) = hash_rows(&leg);
@@ -569,7 +569,7 @@ fn a_round_form_blake3_chain_draws_the_hosts_stream_and_closes_on_its_weight() {
             let exec = execute(
                 &leg,
                 &[arena(&f, &f.proof)],
-                &crate::lfm::hash::HasherKind::Rpx,
+                &crate::hash_pin::LEVELS_HASH_SOCKET,
             )
             .unwrap_or_else(|e| panic!("{lowering} {c:?}: refused an accepted proof: {e:?}"));
             let words: Vec<LfmWord> = exec.public_words.iter().map(|(_, w)| *w).collect();
@@ -1195,7 +1195,7 @@ fn a_lean_round_form_chain_has_no_tail_round_and_executes() {
         );
         let leg = program(&lean);
         let words = arena_as(&lean, &f, &f.proof);
-        execute(&leg, &[words], &crate::lfm::hash::HasherKind::Rpx)
+        execute(&leg, &[words], &crate::hash_pin::LEVELS_HASH_SOCKET)
             .unwrap_or_else(|e| panic!("{lowering}: the lean round-form chain refused: {e:?}"));
         assert_eq!(
             hash_rows(&leg).0,
