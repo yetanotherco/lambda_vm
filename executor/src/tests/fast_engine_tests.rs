@@ -525,13 +525,9 @@ fn bn254_calls_run_alike() {
     }
 }
 
-/// ★ The run's bn254 budget (`bn_last_call_under_the_cap_and_first_over`),
-/// on both engines alike: four calls of `[5]G` (three steps each, twelve in
-/// all) run to the end under caps of four calls and twelve steps; under
-/// three calls, or eleven steps, the fourth call is refused by name before
-/// it writes, and both engines stop with the same error at the same cycle.
-#[test]
-fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
+/// Four calls of `[5]G` (three steps each, twelve in all), each result to
+/// its own place: the program, `G`, and the last result's address.
+fn four_bn254_calls() -> (Elf, ecsm::bn254::Affine, u64) {
     use crate::bn254::{OP_MUL, words_of_point};
     let g = ecsm::bn254::Affine {
         x: [1, 0, 0, 0],
@@ -564,6 +560,17 @@ fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
     }
     let elf = program(0x1000, &regs, &extra, &body);
     let last = extra_base + 0x80 + 0x40 * (calls as u64 - 1);
+    (elf, g, last)
+}
+
+/// ★ The run's bn254 budget (`bn_last_call_under_the_cap_and_first_over`),
+/// on both engines alike: four calls of `[5]G` (three steps each, twelve in
+/// all) run to the end under caps of four calls and twelve steps; under
+/// three calls, or eleven steps, the fourth call is refused by name before
+/// it writes, and both engines stop with the same error at the same cycle.
+#[test]
+fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
+    let (elf, g, last) = four_bn254_calls();
     let run = |caps: (u64, u64)| -> [Result<u64, String>; 2] {
         let mut reference = Executor::new(&elf, vec![]).expect("the executor");
         reference.set_bn254_caps(caps.0, caps.1);
@@ -601,6 +608,82 @@ fn the_bn254_budget_takes_the_last_call_and_refuses_the_first_over() {
         assert_eq!(a, b, "{caps:?}: both engines alike");
         let why = a.expect_err("the fourth call is refused");
         assert!(why.contains(refusal), "{caps:?}: {why}");
+    }
+}
+
+/// The same budget on the fast engine's other loops: the word history and
+/// the lean stream (the prover's run) and the translated engine's state-only
+/// run (the cluster's count pass). Each takes the four calls at the caps and
+/// stops with the same refusal at the same cycle as the plain loop over them.
+#[test]
+fn the_bn254_budget_stops_every_fast_loop_alike() {
+    let (elf, g, last) = four_bn254_calls();
+    type Stop = (Result<(), String>, u64);
+    let runs = |caps: (u64, u64)| -> Vec<(&'static str, Stop, u64)> {
+        let fresh = || {
+            let mut f = FastExecutor::new(&elf, vec![]).expect("the fast engine");
+            f.set_bn254_caps(caps.0, caps.1);
+            f
+        };
+        let stop = |f: &FastExecutor, r: Result<(), ExecutorError>| -> (Stop, u64) {
+            let result = GuestMemory::load_doubleword(f.memory(), last).unwrap();
+            ((r.map_err(|e| error(&e)), f.cycles()), result)
+        };
+        let mut out = Vec::new();
+        let mut plain = fresh();
+        let r = (|| {
+            while plain.resume_with_limit(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&plain, r);
+        out.push(("plain", s, v));
+        let mut words = fresh();
+        words.enable_word_history().unwrap();
+        let r = (|| {
+            while words.resume_word_history(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&words, r);
+        out.push(("word history", s, v));
+        let mut lean = fresh();
+        lean.enable_word_history().unwrap();
+        lean.enable_lean_stream().unwrap();
+        let r = (|| {
+            while lean.resume_word_lean(1 << 10)?.is_some() {}
+            Ok(())
+        })();
+        let (s, v) = stop(&lean, r);
+        out.push(("lean", s, v));
+        let mut translated = FastExecutor::new_translated_plain(&elf, vec![]).unwrap();
+        translated.set_bn254_caps(caps.0, caps.1);
+        let r = (|| {
+            while translated.pc() != 0 {
+                translated.advance_state(1 << 10)?;
+            }
+            Ok(())
+        })();
+        let (s, v) = stop(&translated, r);
+        out.push(("translated", s, v));
+        out
+    };
+    let five = ecsm::bn254::mul(&g, &[5, 0, 0, 0]).unwrap();
+    for caps in [(4, 12), (3, 100), (100, 11)] {
+        let runs = runs(caps);
+        let (_, first, _) = &runs[0];
+        for (name, stop, value) in &runs {
+            assert_eq!(stop, first, "{caps:?}: {name} against the plain loop");
+            if caps == (4, 12) {
+                assert_eq!(stop.0, Ok(()), "{name} at the caps");
+                assert_eq!(*value, five.x[0], "{name} at the caps");
+            } else {
+                let why = stop.0.as_ref().expect_err("the fourth call is refused");
+                assert!(
+                    why.contains("OverBudget { calls: 4, steps: 12"),
+                    "{name}: {why}"
+                );
+                assert_eq!(*value, 0, "{name}: the refused call wrote nothing");
+            }
+        }
     }
 }
 

@@ -375,6 +375,50 @@ fn the_bn254_budget_takes_the_last_call_under_the_cap_and_refuses_the_first_over
 /// without its calls are refused by the statement's rule before anything is
 /// proved (`bn_steps_stated_without_calls_refused` on a block). And a call
 /// row's result moved (its first limb) is refused.
+/// ★ The block's own caps on a guest (`test_bn254_dense`, mode 1: a seed
+/// call, then `count` calls with `K = 1`): `MAX_CALLS` calls in all run to
+/// the halt on both engines, and one call more is refused at that call, by
+/// name, the same on both (about 4.2 M calls a run).
+#[test]
+fn the_dense_guest_runs_at_the_call_cap_and_is_refused_one_over() {
+    use executor::bn254::{MAX_CALLS, MAX_STEPS};
+    use executor::vm::execution::{Executor, ExecutorError};
+    use executor::vm::fast::FastExecutor;
+    let program =
+        executor::elf::Elf::load(&asm_elf_bytes("test_bn254_dense")).expect("the ELF loads");
+    let input = |count: u64| {
+        let count = u32::try_from(count).expect("a count the guest reads");
+        [count.to_le_bytes(), 1u32.to_le_bytes()].concat()
+    };
+    let run = |count: u64| -> [Result<(), String>; 2] {
+        let mut fast = FastExecutor::new(&program, input(count)).expect("the fast engine");
+        let fast = (|| {
+            while fast.resume_with_limit(1 << 20)?.is_some() {}
+            Ok::<_, ExecutorError>(())
+        })();
+        let mut reference = Executor::new(&program, input(count)).expect("the executor");
+        let reference = (|| {
+            while reference.resume_with_limit(1 << 20)?.is_some() {}
+            Ok::<_, ExecutorError>(())
+        })();
+        [fast, reference].map(|r| r.map_err(|e| format!("{e:?}")))
+    };
+    // The seed call (a dense scalar, its steps) and MAX_CALLS - 1 calls of K = 1.
+    for r in run(MAX_CALLS - 1) {
+        assert_eq!(r, Ok(()), "at the cap");
+    }
+    let refused = run(MAX_CALLS);
+    assert_eq!(refused[0], refused[1], "both engines alike");
+    let why = refused[0].clone().expect_err("one call over the cap");
+    assert!(
+        why.contains(&format!("OverBudget {{ calls: {}, ", MAX_CALLS + 1))
+            && why.contains(&format!(
+                "max_calls: {MAX_CALLS}, max_steps: {MAX_STEPS} }}"
+            )),
+        "{why}"
+    );
+}
+
 /// A call whose result is not `[K]P` in the finish's lists (a test's fault:
 /// no executor-accepted run makes one) is refused by name in a windowed
 /// build, whose finish counts BITWISE's lookups before any table job: the
