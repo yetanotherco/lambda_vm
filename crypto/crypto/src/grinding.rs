@@ -474,26 +474,3 @@ where
     let inner_hash = get_inner_hash::<D>(seed, grinding_factor);
     core::array::from_fn(|i| u64::from_le_bytes(inner_hash[i * 8..i * 8 + 8].try_into().unwrap()))
 }
-
-/// ★ The inner hash as the four BIG-endian `u64`s an ALGEBRAIC sponge absorbs —
-/// the form the Poseidon1 device search takes as input.
-///
-/// ⚠ The endianness is the whole difference from [`inner_hash_lanes`], and it is
-/// not cosmetic. `felts_from_bytes` reads consecutive eight-byte groups
-/// big-endian, so these four `u64`s ARE the felts the host sponge absorbs;
-/// keccak reads its lanes little-endian. Crossing the two compiles and runs, and
-/// produces a device search for a nonce under a message the host never hashes —
-/// every returned nonce rejected, the fallback taken on every grind, and nothing
-/// louder than one warning line to say so. That is why there are two named
-/// functions and not one with a flag.
-///
-/// The four values are already canonical: the inner hash is an algebraic
-/// digest's own output, which `digest_to_commitment` writes as four canonical
-/// big-endian `u64`s. Nothing here reduces them, and the device does not either.
-pub fn inner_hash_felts<D>(seed: &[u8; 32], grinding_factor: u8) -> [u64; 4]
-where
-    D: Digest + OutputSizeUser<OutputSize = U32> + 'static,
-{
-    let inner_hash = get_inner_hash::<D>(seed, grinding_factor);
-    core::array::from_fn(|i| u64::from_be_bytes(inner_hash[i * 8..i * 8 + 8].try_into().unwrap()))
-}

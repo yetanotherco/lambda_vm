@@ -1,9 +1,6 @@
 pub mod blake3;
-pub mod felt_bytes;
 pub mod platform_blake3;
 pub mod platform_keccak;
 pub mod poseidon;
-pub mod poseidon1_stark;
 pub mod poseidon1_w16;
-pub mod poseidon1_w8;
 pub mod sha3;

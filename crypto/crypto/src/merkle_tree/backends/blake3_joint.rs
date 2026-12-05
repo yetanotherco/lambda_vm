@@ -25,8 +25,7 @@
 //! | `56..64` | `width`, big-endian |
 //!
 //! So the prefix carries the leaf's width (its byte count) and its block
-//! count, as the Poseidon1 joint leaf's first capacity does
-//! (`poseidon1_stark::joint_leaf_capacity`), plus the block's own shape.
+//! count, plus the block's own shape.
 //!
 //! # Past one chunk
 //!

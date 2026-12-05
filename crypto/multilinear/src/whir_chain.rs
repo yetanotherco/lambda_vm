@@ -1183,8 +1183,7 @@ pub const FOLD_WORD_ONE_TREE: u64 = 1 << 45;
 /// at the run's one position set. [`One`](Self::One) commits a run of `P' ≥ 2`
 /// polynomials as ONE tree whose leaf at block `j` hashes the run's `P'`
 /// blocks `j`, laid end to end, under a tag that carries the block count
-/// (`poseidon1_stark::joint_leaf_capacity`, or under 7-round BLAKE3 the
-/// prefix of `crypto::merkle_tree::backends::blake3_joint`); a query opens one
+/// (the prefix of `crypto::merkle_tree::backends::blake3_joint`); a query opens one
 /// leaf and one path. A run of one polynomial keeps its own tree either way.
 ///
 /// ★ A FORMAT VALUE, NOT A HINT. A verifier-side constant like the rest of

@@ -1,5 +1,5 @@
-//! Poseidon1 over Goldilocks at width 16, rate 12 and capacity 4. ZisK's
-//! [`super::poseidon1_stark`] uses this permutation.
+//! Poseidon1 over Goldilocks at width 16, rate 12 and capacity 4: the
+//! permutation behind the levels' `LFM_HASH` socket.
 //!
 //! The S-box is `x^7`, the smallest exponent coprime to `p − 1`. The Poseidon
 //! bounds require at least six full and twenty partial rounds. The paper's

@@ -11,8 +11,8 @@
 //! ever gains a hash parameter of its own.
 
 pub use crypto::grinding::{
-    DeviceGrindKey, GrindDigest, generate_nonce, generate_nonce_maybe_gpu, inner_hash_felts,
-    inner_hash_lanes, is_valid_nonce,
+    DeviceGrindKey, GrindDigest, generate_nonce, generate_nonce_maybe_gpu, inner_hash_lanes,
+    is_valid_nonce,
 };
 
 /// The device grind counters, one per arm, and their reset
