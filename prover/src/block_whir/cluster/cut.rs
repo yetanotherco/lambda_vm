@@ -96,10 +96,9 @@ impl Weights {
         sha256: 0,
         arith256: 0,
         field: 0,
-        // A dense call's phase B and level-1 time on one card, 203-237 us
-        // against 55.8 ms for a window of 2^20 loop cycles on the same card,
-        // scaled to this model's window: 35,140 x 220 / 55,800.
-        bn254: 140,
+        // Fit from the two-machine leaf end times of blocks 26427147 and
+        // 26551942, with the model's time scale calibrated on zero-call blocks.
+        bn254: 1_100,
         worker: 450_000,
         coordinator: 419_000,
         prefix: 0,
