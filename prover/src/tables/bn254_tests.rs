@@ -4682,6 +4682,46 @@ fn bn_padding_row_cannot_move_a_ticket() {
     }
 }
 
+/// A result that is not `[K]P` is refused where the call's rows are made: a
+/// call with no step by the call table's generator, a call with steps by the
+/// step tables' (its ladder ends elsewhere), so a block's two tables, built
+/// from the same calls, refuse both; an honest pair builds.
+#[test]
+fn bn_a_wrong_result_is_refused_where_its_rows_are_made() {
+    use crate::tables::trace_builder::bn254_call_tables;
+    let g2 = ecsm::bn254::mul(&G, &[2, 0, 0, 0]).expect("[2]G");
+    let g46 = ecsm::bn254::mul(&G, &[46, 0, 0, 0]).expect("[46]G");
+    let blocks = |ops: &[Bn254Operation]| {
+        bn254_call_tables(ops, 1 << 10, false, TraceForm::Wide).map(|_| ())
+    };
+    // K = 1: no step, and the call table's generator refuses.
+    let one = op_with(G, [1, 0, 0, 0], g2);
+    let why = try_call_rows(std::slice::from_ref(&one)).expect_err("R = P for K = 1");
+    assert!(why.contains("the result is not P"), "{why}");
+    assert!(blocks(&[one]).is_err());
+    // K = 45: the call row alone holds no product; its steps refuse it.
+    let many = op_with(G, [45, 0, 0, 0], g46);
+    assert!(try_call_rows(std::slice::from_ref(&many)).is_ok());
+    let starts = steps::step_starts(std::slice::from_ref(&many));
+    let why = steps::try_generate_steps_trace_as(
+        std::slice::from_ref(&many),
+        &starts,
+        (0, starts[1]),
+        16,
+        TraceForm::Wide,
+    )
+    .expect_err("the ladder ends at [45]G");
+    assert!(why.contains("the result is not the ladder's"), "{why}");
+    let why = blocks(&[many]).expect_err("the block's tables refuse it");
+    assert!(
+        why.to_string().contains("the result is not the ladder's"),
+        "{why}"
+    );
+    // The honest calls build.
+    let g45 = ecsm::bn254::mul(&G, &[45, 0, 0, 0]).expect("[45]G");
+    blocks(&[op_with(G, [1, 0, 0, 0], G), op_with(G, [45, 0, 0, 0], g45)]).expect("honest calls");
+}
+
 // ---- a measurement ----
 
 /// One step table's cut at 2^16, 2^17 and 2^18 rows, and one full call table

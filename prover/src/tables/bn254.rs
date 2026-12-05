@@ -674,17 +674,23 @@ pub fn try_generate_bn254_trace_as(
 }
 
 /// The rows of `ops`' calls, refusing, named by its row and timestamp, a
-/// call whose result is not `[K]P` or that the executor refuses.
+/// call the executor refuses, or a call with no step (`K mod r = 1`) whose
+/// result is not `P`. A call with steps is not multiplied again here: the
+/// step tables' generator makes every step of every call and refuses a
+/// result that is not its ladder's last point
+/// ([`bn254_steps::call_rows`](super::bn254_steps::call_rows)), and a block
+/// builds both tables from the same calls.
 pub(crate) fn try_call_rows(ops: &[Bn254Operation]) -> Result<Vec<CallRow>, String> {
     ops.iter()
         .enumerate()
         .map(|(i, op)| {
             let refused =
                 |why: String| format!("{NAME} call {i} (timestamp {}): {why}", op.timestamp);
-            if ecsm::bn254::mul(&op.call.p, &op.call.k).ok() != Some(op.call.r) {
-                return Err(refused("the result is not [K]P".into()));
+            let row = CallRow::honest(op).map_err(refused)?;
+            if row.h == 0 && op.call.r != op.call.p {
+                return Err(refused("the result is not P, and K is 1 mod r".into()));
             }
-            CallRow::honest(op).map_err(refused)
+            Ok(row)
         })
         .collect()
 }
