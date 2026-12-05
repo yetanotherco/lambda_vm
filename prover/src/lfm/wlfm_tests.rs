@@ -123,7 +123,7 @@ fn forge(program: &LfmProgram, build: &WlfmBuild) -> WlfmProof {
 #[test]
 fn the_fixture_round_trips_at_the_production_config() {
     let program = honest();
-    assert_eq!(program.hasher(HasherKind::Rpx), HASHER, "a Hash16 program");
+    assert_eq!(program.hasher(HasherKind::Test), HASHER, "a Hash16 program");
     let build = build(&program, WlfmRate::Two);
     let a = &build.artifacts;
     assert_eq!(

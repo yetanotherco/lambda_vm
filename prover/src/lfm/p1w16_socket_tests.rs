@@ -1,14 +1,12 @@
 //! The width-16 socket: its widths, what it accepts and rejects, its bus
-//! tokens, and (on the card) what one permutation costs an LFM prove against
-//! RPX's `LFM_HASH`.
+//! tokens, and (on the card) what one permutation costs an LFM prove.
 
 use math::field::element::FieldElement;
 use stark::constraints::builder::{
     CaptureBuilder, ConstraintSet, ProverEvalFolder, RootKind, num_base_from_meta,
 };
 use stark::frame::Frame;
-use stark::lookup::{AirWithBuses, AuxiliaryTraceBuildData, BusValue, Multiplicity};
-use stark::proof::options::ProofOptions;
+use stark::lookup::{BusValue, Multiplicity};
 use stark::table::TableView;
 use stark::traits::TransitionEvaluationContext;
 
@@ -16,7 +14,6 @@ use crate::tables::types::{FE, GoldilocksExtension, GoldilocksField};
 use crypto::hash::poseidon1_w16 as p1;
 use math::field::traits::IsPrimeField;
 
-use super::airs::LfmAir;
 use super::p1w16_socket::*;
 
 type Gl = GoldilocksField;
@@ -286,26 +283,6 @@ fn a_forged_output_cell_breaks_a_constraint() {
     }
 }
 
-/// The RPX `LFM_HASH` AIR exactly as the machine builds it.
-pub(super) fn rpx_air(
-    options: &ProofOptions,
-    root: stark::config::Commitment,
-) -> LfmAir<super::chips::hash::HashConstraints> {
-    use super::chips::hash;
-    use super::hash::HasherKind;
-    AirWithBuses::new(
-        hash::num_columns(HasherKind::Rpx),
-        AuxiliaryTraceBuildData {
-            interactions: hash::bus_interactions(HasherKind::Rpx),
-        },
-        options,
-        1,
-        hash::HashConstraints::RPX,
-    )
-    .with_name("LFM_HASH")
-    .with_preprocessed(root, crate::lfm::layout::hash::PREP_WIDTH)
-}
-
 /// The evaluation cost the cell census does not see: each AIR's full
 /// composition program (its constraints plus the LogUp terms) as the card
 /// lowers it. Informational (`--nocapture`).
@@ -324,8 +301,6 @@ fn composition_program_sizes() {
         );
         dev.nodes.len()
     };
-    let rpx = report("rpx", rpx_air(&opts, [0u8; 32]).constraint_program());
-    assert!(rpx > 0);
     for form in FORMS {
         let n = report(
             &format!("p1w16 {form:?}"),

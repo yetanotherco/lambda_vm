@@ -45,7 +45,7 @@ fn chained_program() -> (LfmProgram, [FE; 16], [FE; 16]) {
 #[test]
 fn a_width16_row_under_a_twelve_felt_hasher_is_refused() {
     let (program, _, _) = chained_program();
-    let err = execute_serial(&program, &[], &HasherKind::Rpx).map(|_| ());
+    let err = execute_serial(&program, &[], &HasherKind::Test).map(|_| ());
     assert!(
         matches!(err, Err(LfmExecError::HasherRejected(_))),
         "{err:?}"
@@ -108,7 +108,7 @@ fn the_twelve_felt_contract_hands_out_no_hash_under_the_socket() {
 ///
 /// - The executor, under all three schedules: `hash_compute` reads `mode_iv`
 ///   (the zero IV), then `admits` refuses before any hashing method runs.
-/// - The trace filler over twelve-felt records (an RPX execution's) handed the
+/// - The trace filler over twelve-felt records (a twelve-felt execution's) handed the
 ///   socket's hasher: its socket arm fills no witness and hashes nothing.
 ///
 /// The other callers of the twelve-felt contract are not production entry
@@ -179,7 +179,8 @@ fn no_production_entry_point_reaches_the_twelve_felt_hash_under_the_socket() {
             );
         }
         // The trace filler: twelve-felt records, the socket's hasher.
-        let exec = execute_serial(program, &[], &HasherKind::Rpx).expect("executes under RPX");
+        let exec = execute_serial(program, &[], &HasherKind::Test)
+            .expect("executes on a twelve-felt hasher");
         let filled = catch_unwind(AssertUnwindSafe(|| {
             build_traces_with_hasher(program, &exec.records, socket);
         }));
@@ -204,8 +205,8 @@ fn a_program_mixing_the_two_widths_is_not_admitted() {
     ));
 }
 
-/// The AIR set under the socket: `LFM_HASH` is the socket's AIR, the same
-/// width as RPX's, with its eight interactions.
+/// The AIR set under the socket: `LFM_HASH` is the socket's AIR, with its
+/// eight interactions.
 #[test]
 fn the_air_set_under_the_socket_carries_the_socket_chip() {
     use super::airs::{ChipSet, LfmAirs, NUM_LFM_CHIPS};
