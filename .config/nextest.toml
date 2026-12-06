@@ -19,7 +19,7 @@ package(=lambda-vm-prover) & (
     | test(~tests::lean_stream_block_tests::the_lean_stream_proves_the_same_block::)
     | test(~tests::lean_stream_block_tests::the_lean_stream_with_the_other_host_levers_proves_the_same_block::)
     | test(=lfm::levels_tests::the_pinned_blake3_base_and_both_levels_verify_at_test_security)
-    | test(/::(card_rows_on_a_real_block_write_todays_words|the_real_blocks_words_decode_to_the_walks_rows)$/)
+    | test(/::the_real_blocks_words_decode_to_the_walks_rows$/)
     | test(/::a_batched_block_leaf_refuses_a_tampered_witness$/)
     | test(=tests::block_cut_padding_tests::a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus)
     | test(/::(block_whir_on_a_real_block|a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus)$/)

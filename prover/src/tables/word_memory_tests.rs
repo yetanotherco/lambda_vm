@@ -3911,6 +3911,371 @@ fn every_landed_call_kind_is_in_the_census() {
     );
 }
 
+/// ★ A block needs its CPU and its register file (`TableCounts::validate`,
+/// which the frame runs through `validate_block_counts`): a statement with
+/// either count 0 is refused before anything is built from it.
+#[test]
+fn a_frame_without_the_cpu_or_the_register_file_is_refused() {
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let honest = words_statement(&format, &chip_free_counts(), CPU_WORD_TABLES);
+    frame_of(&honest, &format).expect("the honest statement frames");
+    for name in ["cpu", "memw_register"] {
+        let mut statement = honest.clone();
+        match name {
+            "cpu" => statement.table_counts.cpu = 0,
+            _ => statement.table_counts.memw_register = 0,
+        }
+        match frame_of(&statement, &format) {
+            Err(crate::Error::InvalidTableCounts(msg)) => assert_eq!(
+                msg,
+                format!("{name} count is 0 — required table must have at least 1 chunk")
+            ),
+            Err(e) => panic!("{name} = 0 refused for another reason: {e:?}"),
+            Ok(_) => panic!("{name} = 0 framed"),
+        }
+    }
+}
+
+// ---- the range bus and the droppable tables, on the census's AIR set ----
+
+/// The census's frame ([`word_format_census`] under the pinned forms): one
+/// table of every family, the word tables, the chips' and every landed call
+/// kind's.
+fn census_frame() -> block_whir::BlockFrame {
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let statement = words_statement_calling(&format, &words_counts(), [1; 7], &landed_calls());
+    frame_with_chips(&statement, &format).expect("the census frame")
+}
+
+/// A table's family: its AIR's name up to the index or the page.
+fn family(name: &str) -> String {
+    name.split(['[', ':']).next().unwrap_or("").to_string()
+}
+
+/// A table's `IS_HALF` interactions on one side, as `(family, multiplicity)`.
+fn on_half(name: &str, interactions: &[BusInteraction], sender: bool) -> Vec<(String, String)> {
+    interactions
+        .iter()
+        .filter(|i| i.bus_id == u64::from(BusId::IsHalfword) && i.is_sender == sender)
+        .map(|i| (family(name), format!("{:?}", i.multiplicity)))
+        .collect()
+}
+
+/// ★ The range bus the 16-bit halves rest on takes no negative weight: every
+/// `IS_HALF` sender of the census's set, by table and multiplicity, is one of
+/// [`PINNED_HALF_WORD_SENDERS`]' kinds (a constant 1, a column or a sum
+/// constrained to a bit, or a count bounded by a lookup of weight 1). A new
+/// sender, or a sender's weight changed, fails here, to be classified before
+/// it lands. And its only receiver is BITWISE: a receiver elsewhere with a
+/// free multiplicity could take an out-of-range half as surely as a
+/// negative-weight sender could cancel one.
+#[test]
+fn every_half_word_sender_weighs_one_a_bit_or_a_bounded_count() {
+    let frame = census_frame();
+    let set = frame.airs.air_refs();
+    let senders: BTreeSet<(String, String)> = set
+        .iter()
+        .flat_map(|air| on_half(air.name(), air.bus_interactions(), true))
+        .collect();
+    for (table, m) in &senders {
+        println!("IS_HALF SENDER {table}: {m}");
+    }
+    let pinned: BTreeSet<(String, String)> = PINNED_HALF_WORD_SENDERS
+        .iter()
+        .map(|(t, m, _)| (t.to_string(), m.to_string()))
+        .collect();
+    assert_eq!(senders, pinned, "the IS_HALF senders moved: classify them");
+    let receivers: BTreeSet<String> = set
+        .iter()
+        .filter(|air| !on_half(air.name(), air.bus_interactions(), false).is_empty())
+        .map(|air| family(air.name()))
+        .collect();
+    assert_eq!(
+        receivers.into_iter().collect::<Vec<_>>(),
+        ["BITWISE"],
+        "the only IS_HALF receiver is BITWISE"
+    );
+}
+
+/// [`every_half_word_sender_weighs_one_a_bit_or_a_bounded_count`]'s census:
+/// `(table, multiplicity, why it is never negative)`, read in each table's
+/// constraints and interactions.
+const PINNED_HALF_WORD_SENDERS: &[(&str, &str, &str)] = &[
+    // The call tables: each sends its 16-bit limbs at its MU, IS_BIT in its
+    // constraints (constraint 0, or its MU_BIT rule).
+    ("ARITH256", "Column(8)", "MU, a bit column"),
+    ("ARITH256_DIV", "Column(8)", "MU, a bit column"),
+    ("ARITH256_WIDE", "Column(10)", "MU, a bit column"),
+    ("BLAKE3", "Column(3218)", "a bit column"),
+    ("BLAKE3", "Column(3219)", "a bit column"),
+    ("BLAKE3", "Column(3220)", "a bit column"),
+    ("BLAKE3", "Column(3221)", "a bit column"),
+    ("BLAKE3", "Column(3222)", "a bit column"),
+    ("BN254", "Column(8)", "MU, a bit column"),
+    (
+        "BRANCH",
+        "Column(13)",
+        "μ, a byte by ARE_BYTES[μ, 0] at weight 1",
+    ),
+    ("COPY_W", "Column(11)", "μ, a bit column"),
+    (
+        "CPU",
+        "Column(6)",
+        "read_register1, a bit column (the in-row slot's step)",
+    ),
+    (
+        "CPU",
+        "Column(7)",
+        "read_register2, a bit column (the in-row slot's step)",
+    ),
+    (
+        "CPU",
+        "Column(8)",
+        "write_register, a bit column (the in-row slot's step)",
+    ),
+    ("CPU", "One", "the constant 1"),
+    ("CPU32", "Column(37)", "a bit column"),
+    (
+        "DVRM",
+        "Sum(32, 33)",
+        "μ_q + μ_r, each a byte by ARE_BYTES at weight 1",
+    ),
+    // The limb form's μ (`ecdas::halves_cols::MU`), IS_BIT in its constraints.
+    ("ECDAS", "Column(514)", "a bit column"),
+    ("ECDAS_BN254", "Column(5)", "MU, a bit column"),
+    (
+        "ECREC_W",
+        "Column(10)",
+        "OK, a bit column (ECREC's constraints, which ECREC_W runs)",
+    ),
+    (
+        "ECREC_W",
+        "Sum(10, 1546)",
+        "OK + NQR, a bit: OK and NQR are bits (IS_BIT) and NQR·(1 − MU + OK) = 0, whose \
+         factor is 1 when OK = 1, so never both (ECREC's constraints, which ECREC_W runs)",
+    ),
+    ("ECSM", "Column(666)", "a bit column"),
+    ("EQ", "Column(11)", "a bit column"),
+    ("FP254", "Column(8)", "MU, a bit column"),
+    ("FP2_254", "Column(8)", "MU, a bit column"),
+    ("FP2_381", "Column(8)", "MU, a bit column"),
+    ("FP381", "Column(8)", "MU, a bit column"),
+    ("IS_WH", "Column(3)", "μ, 20 bits by IS_B20 at weight 1"),
+    ("KECCAK_W", "Column(402)", "μ, a bit column"),
+    ("KECCAK_W", "Column(404)", "LAST, a bit column"),
+    (
+        "LT",
+        "Column(16)",
+        "μ, a byte by ARE_BYTES[μ, 0] at weight 1",
+    ),
+    (
+        "MEMW_R",
+        "Sum3(9, 10, 11)",
+        "the residual register table's μ_read + μ_write + μ_keep, a bit (IS_BIT on the sum)",
+    ),
+    (
+        "MEMW_W",
+        "Sum(9, 10)",
+        "μ_write + μ_access, a bit (IS_BIT on each and on the sum)",
+    ),
+    (
+        "MEM_LOAD2W",
+        "Column(45)",
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    ("MEM_LOAD8", "Column(7)", "μ, a bit column"),
+    (
+        "MEM_LOADW",
+        "Column(30)",
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    (
+        "MEM_STORE2W",
+        "Column(46)",
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    ("MEM_STORE8", "Column(11)", "μ, a bit column"),
+    (
+        "MEM_STOREW",
+        "Column(30)",
+        "μ = Σ OFF_k, each OFF_k IS_BIT (`word_cpu::one_hot_constraints`): an integer in 0..=8",
+    ),
+    (
+        "MUL",
+        "Sum(24, 25)",
+        "μ_lo + μ_hi, each a byte by ARE_BYTES at weight 1",
+    ),
+    (
+        "PAGE_W",
+        "One",
+        "the constant 1: a private page's four init halves, every row (PAGE_W is a fixed table)",
+    ),
+    ("SHA256_ROUND", "Column(113)", "MU, a bit column"),
+    ("SHA256_SCHEDULE", "Column(73)", "MU, a bit column"),
+    ("SHIFT", "Column(25)", "a bit column"),
+];
+
+/// The families a census-format block always holds: those of the smallest
+/// frame (one CPU and one MEMW_R table, no other count, no word or call
+/// table). Every other family of [`census_frame`] is one a prover can state
+/// away.
+fn fixed_families() -> BTreeSet<String> {
+    let format = block_whir::BlockFormat::pinned().with_page_run(0);
+    let counts = crate::TableCounts {
+        cpu: 1,
+        memw_register: 1,
+        ..zero_counts()
+    };
+    let statement = words_statement_calling(&format, &counts, [0; 7], &[]);
+    let frame = frame_with_chips(&statement, &format).expect("the smallest frame");
+    frame
+        .airs
+        .air_refs()
+        .iter()
+        .map(|air| family(air.name()))
+        .collect()
+}
+
+/// ★ No table of the census's set is busless: a table a prover can state
+/// away is held to its counterparts only by the bus, so one with no bus
+/// interaction could be dropped unseen.
+#[test]
+fn every_table_participates_in_the_bus() {
+    let frame = census_frame();
+    let without_bus: Vec<&str> = frame
+        .airs
+        .air_refs()
+        .iter()
+        .filter(|air| !air.has_trace_interaction())
+        .map(|air| air.name())
+        .collect();
+    assert!(
+        without_bus.is_empty(),
+        "these tables carry no bus interactions, so dropping them would go undetected: {without_bus:?}"
+    );
+}
+
+/// ★ A table a prover can state away (every family of the census's set but
+/// [`fixed_families`], the word and call tables included) sends and receives
+/// nothing on a padding row: no interaction at the constant multiplicity 1,
+/// so dropping the table is the same as shipping it empty. The one exception
+/// is a byte or 20-bit range check (`ARE_BYTES`, `IS_B20`) whose values are
+/// all zero on a padding row: BITWISE answers it at a free multiplicity, so
+/// the padding's contribution is absorbed either way. That exception rests on
+/// BITWISE being the only receiver of those two buses, pinned here too.
+#[test]
+fn no_optional_table_uses_a_constant_multiplicity() {
+    let fixed = fixed_families();
+    println!("FIXED FAMILIES {fixed:?}");
+    assert!(
+        fixed.contains("CPU") && fixed.contains("MEMW_R") && fixed.contains("BITWISE"),
+        "the smallest frame holds CPU, MEMW_R and BITWISE: {fixed:?}"
+    );
+    let frame = census_frame();
+    for bus in [BusId::AreBytes, BusId::IsB20] {
+        assert_eq!(
+            receivers_of(&frame, bus),
+            ["BITWISE"],
+            "the only {bus:?} receiver is BITWISE"
+        );
+    }
+    let mut optional = BTreeSet::new();
+    for air in frame.airs.air_refs() {
+        let name = air.name();
+        if fixed.contains(&family(name)) {
+            continue;
+        }
+        optional.insert(family(name));
+        let interactions = air.bus_interactions();
+        assert!(
+            !interactions.is_empty(),
+            "{name} declares no bus interactions"
+        );
+        for (i, interaction) in interactions.iter().enumerate() {
+            let zero_on_padding = interaction.values.iter().all(|value| match value {
+                BusValue::Packed { .. } => true,
+                BusValue::Linear(terms) => terms
+                    .iter()
+                    .all(|term| !matches!(term, LinearTerm::Constant(c) if *c != 0)),
+            });
+            let byte_check = (interaction.bus_id == u64::from(BusId::AreBytes)
+                || interaction.bus_id == u64::from(BusId::IsB20))
+                && interaction.is_sender
+                && zero_on_padding;
+            assert!(
+                byte_check || !matches!(interaction.multiplicity, Multiplicity::One),
+                "{name} interaction {i} uses a constant multiplicity, so its padding rows \
+                 contribute and dropping the table stops being equivalent to shipping it empty"
+            );
+        }
+    }
+    println!("OPTIONAL FAMILIES {optional:?}");
+    for must in ["LT", "MEMW_W", "MEM_LOAD8", "COPY_W", "SHA256"] {
+        assert!(
+            optional.contains(must),
+            "{must} is a table the census reads as droppable: {optional:?}"
+        );
+    }
+}
+
+/// The families of `frame` that receive on `bus`.
+fn receivers_of(frame: &block_whir::BlockFrame, bus: BusId) -> Vec<String> {
+    let receivers: BTreeSet<String> = frame
+        .airs
+        .air_refs()
+        .iter()
+        .filter(|air| {
+            air.bus_interactions()
+                .iter()
+                .any(|i| i.bus_id == u64::from(bus) && !i.is_sender)
+        })
+        .map(|air| family(air.name()))
+        .collect();
+    receivers.into_iter().collect()
+}
+
+/// ★ A table a prover can state away (every family of the census's set but
+/// [`fixed_families`]) holds at least one term on a bus BITWISE does not
+/// receive. The verifier takes a count of 0 for such a family
+/// (`TableCounts::validate`), so a prover that omits one whose operations ran
+/// is caught by the bus balance alone; a term on a bus BITWISE receives can
+/// be cancelled by lowering BITWISE's free multiplicity, so the family must
+/// leave a term no free witness absorbs (a dispatch, a call, a word message or
+/// a chain).
+#[test]
+fn every_optional_table_holds_a_term_bitwise_cannot_absorb() {
+    let fixed = fixed_families();
+    let frame = census_frame();
+    let set = frame.airs.air_refs();
+    let absorbed: BTreeSet<u64> = set
+        .iter()
+        .filter(|air| family(air.name()) == "BITWISE")
+        .flat_map(|air| air.bus_interactions().iter())
+        .filter(|i| !i.is_sender)
+        .map(|i| i.bus_id)
+        .collect();
+    assert!(
+        absorbed.contains(&u64::from(BusId::AreBytes)),
+        "BITWISE receives the byte checks: {absorbed:?}"
+    );
+    let mut checked = 0;
+    for air in &set {
+        let name = air.name();
+        if fixed.contains(&family(name)) {
+            continue;
+        }
+        checked += 1;
+        assert!(
+            air.bus_interactions()
+                .iter()
+                .any(|i| !absorbed.contains(&i.bus_id)),
+            "{name}: every term sits on a bus BITWISE receives, so the table can be \
+             dropped with its operations run"
+        );
+    }
+    assert!(checked > 30, "the optional tables checked: {checked}");
+}
+
 /// Word-bus addresses packed into one element and a zero, `(lo + 2^32·hi, 0)`:
 /// still five values a token, refused by rule c2 alone.
 fn packed_five(interactions: Vec<BusInteraction>) -> Vec<BusInteraction> {
@@ -4021,7 +4386,7 @@ fn the_word_format_frame_holds_its_rules() {
     assert!(names[first_word + 7].starts_with("CPU32["), "{names:?}");
     assert!(
         names[first_word - 1].starts_with("BYTEWISE["),
-        "after STORE's place: {names:?}"
+        "right after BYTEWISE: {names:?}"
     );
 
     // Each retired table, stated: refused by name.
@@ -4097,8 +4462,7 @@ fn the_word_format_frame_holds_its_rules() {
 /// mutant) it frames, so the rule alone is what refuses it. COPY's tables
 /// (COPY_W's under the word format), KECCAK's (KECCAK_W's) and its round
 /// chip's, ECREC's (ECREC_W's) and ECDAS's, and MEMW_W's are the format's: a
-/// statement stating them frames. Under the split and fused formats the rule
-/// reads nothing.
+/// statement stating them frames.
 #[test]
 fn the_word_format_refuses_every_chip_table() {
     let format = block_whir::BlockFormat::pinned().with_page_run(0);

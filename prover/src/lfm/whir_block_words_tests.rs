@@ -650,9 +650,7 @@ fn small_words_plan(format: &BlockFormat) -> Result<WhirBlockPlan, String> {
 
 /// ★ A word-format plan derives from a hand-built statement (every word
 /// family, PAGE_W tables of each kind) and every leaf emits: the leaf takes
-/// the word format's tables. Under the split format the same statement is
-/// refused by the frame (it states word tables), so a word block is never
-/// planned as a split one.
+/// the word format's tables.
 #[test]
 fn a_word_plan_derives_and_every_leaf_emits() {
     let words = word_test_format();

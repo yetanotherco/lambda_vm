@@ -1174,9 +1174,8 @@ pub(crate) struct CardFill {
     /// room ([`WindowedTraceBuilder::card_fill_streamed`]).
     pub(crate) cpu: bool,
     pub(crate) memw_r: bool,
-    /// Each full streamed chunk of these families, from its rows (MEMW_A's
-    /// aligned rows, LOAD's, STORE's, MEMW's and SHIFT's ops), under the same
-    /// room rule ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
+    /// Each full streamed chunk of these families, from its rows (SHIFT's
+    /// ops), under the same room rule ([`WindowedTraceBuilder::card_fill_streamed_rows`]).
     pub(crate) rows: RowFamilies,
 }
 

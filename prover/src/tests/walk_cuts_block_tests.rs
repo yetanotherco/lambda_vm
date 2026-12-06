@@ -1,8 +1,8 @@
 //! ★ `LAMBDA_VM_WALK_CUTS` and `LAMBDA_VM_FINISH_EARLY` on real block
 //! proves: a block proved with every cut of the walk on, with every finish
 //! part on, and with both, is the block proved with none, on three walkers in
-//! record mode (the default) and on one, under the split memory format with
-//! many windows, under the word memory format with a private input across
+//! record mode (the default) and on one, under the many-group format with
+//! many windows, under the production format with a private input across
 //! two pages, and on ECREC calls whose witnesses the walk hands off (the
 //! finish taking ECDAS's lookups counted beside them): the same partition,
 //! heights, counts, output and group roots,

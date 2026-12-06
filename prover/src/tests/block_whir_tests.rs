@@ -330,10 +330,11 @@ fn a_block_at_each_blowup_prints_its_proof_bytes() {
             bytes.len(),
             &blake3::hash(&bytes).to_hex()[..32]
         );
-        // The bytes before the word counts (the proof's last field, zero
-        // under the split and fused formats) and before the fused memory pair
-        // (`[0, 0]` under the split format): a build from before either
-        // field prints these as its RATE BLOCK DIGEST.
+        // The bytes before the word counts (the proof's last field, read
+        // only when they are zero: a block with no word table) and before
+        // the fused memory pair (always `[0, 0]`, the fused tables retired):
+        // a build from before either field prints these as its RATE BLOCK
+        // DIGEST.
         if let Some(before) = before_word_counts(&proof, &bytes) {
             println!(
                 "RATE BLOCK DIGEST BEFORE WORDS blowup={blowup} groups={} bytes={} blake3={}",

@@ -1011,7 +1011,7 @@ fn a_block_leaf_at_one_blowup_refuses_a_block_at_the_other() {
 }
 
 /// Check the leaf front against the BLAKE3 host transcript. The host takes the words the format's statement absorbs after the
-/// table counts (none under the split format).
+/// table counts.
 pub(crate) fn front_draws_the_hosts_challenges(
     elf: &[u8],
     proof: &BlockWhirProof,

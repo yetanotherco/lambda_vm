@@ -309,8 +309,9 @@ impl TableCounts {
     /// the term left unmatched must sit on a bus whose other participants all
     /// have constrained multiplicities — a term whose counterparty is a free
     /// witness, like every range check received by BITWISE, can be cancelled by
-    /// lowering that witness (`no_present_table_contributes_zero_to_the_bus`
-    /// carries the argument).
+    /// lowering that witness, so each optional table must hold a term on a bus
+    /// BITWISE does not receive
+    /// (`every_optional_table_holds_a_term_bitwise_cannot_absorb`).
     ///
     /// `memw`, `memw_aligned`, `load` and `store` count retired tables: a
     /// block states them 0, and its verifier refuses any other count

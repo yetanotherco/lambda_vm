@@ -82,8 +82,8 @@ fn traces(program: &str, padding: CutPadding) -> (Elf, Vec<u8>, Traces) {
     traces_as(program, padding, None)
 }
 
-/// [`traces`], built in `format`'s register format, MEMW_A order and
-/// KECCAK_RND form when one is given (the builder's defaults otherwise).
+/// [`traces`], built in `format`'s register format, KECCAK_RND form and
+/// ECDAS form when one is given (the builder's defaults otherwise).
 fn traces_as(
     program: &str,
     padding: CutPadding,
@@ -291,7 +291,7 @@ fn a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus() {
 }
 
 /// ★ The same refusal at the pinned (production) format: lean KECCAK_RND,
-/// in-row registers, the limbs' MEMW_A order, one chain a group, the production
+/// in-row registers, one chain a group, the production
 /// stack. For each cut family, real-row tables left out three ways: the last
 /// one, a middle one (where the family has three or more), and all of them
 /// (the family's count 0). Each is refused as `BusImbalance` and accepted with

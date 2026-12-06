@@ -108,46 +108,22 @@ mod card_fill_tests;
 
 pub use types::BusId;
 
-/// Per-table maximum rows, sized so each chunk uses roughly the same memory.
-///
-/// Effective width = main_cols + 3 × bus_interactions (extension field = 3× cost).
-/// MEMW (effective width 127) at 2^19 is the baseline; other tables are scaled
-/// proportionally: max_rows = (127 × 2^19) / effective_width, rounded to 2^N and
-/// capped at 2^20.
-/// (* MEMW_A formula gives 2^20, but set to 2^19 to match MEMW chunk geometry;
-///    benchmarks show better parallel throughput with smaller chunks.)
-/// († MUL formula gives 2^19; kept at 2^20, not re-tuned since its width grew.)
-///
-/// | Table   | Main | Bus | Eff.width | Max rows |
-/// |---------|------|-----|-----------|----------|
-/// | MEMW    |  49  |  26 |    127    |  2^19    |
-/// | MEMW_A  |  29  |  20 |     89    |  2^19 *  |
-/// | CPU     |  37  |  20 |     97    |  2^19    |
-/// | DVRM    |  34  |  35 |    139    |  2^19    |
-/// | MUL     |  26  |  25 |    101    |  2^20 †  |
-/// | LT      |  17  |  10 |     47    |  2^20    |
-/// | SHIFT   |  29  |  17 |     80    |  2^20    |
-/// | LOAD    |  18  |   5 |     33    |  2^20    |
-/// | BRANCH  |  14  |   6 |     32    |  2^20    |
-/// | MEMW_R  |  10  |   7 |     31    |  2^20    |
+/// Per-table maximum rows, sized so each chunk uses roughly the same memory
+/// (effective width = main columns + 3 × bus interactions, an extension
+/// element costing three base ones): the wider a table, the fewer its rows.
 pub mod max_rows {
     pub const CPU: usize = 1 << 19; // 524,288   — eff. width 97
-    pub const MEMW: usize = 1 << 19; // 524,288  — eff. width 127 (baseline)
-    pub const MEMW_A: usize = 1 << 19; // 524,288 — eff. width 89
     pub const DVRM: usize = 1 << 19; // 524,288  — eff. width 139
     pub const MUL: usize = 1 << 20; // 1,048,576 — eff. width 101
     pub const LT: usize = 1 << 20; // 1,048,576  — eff. width 47
     pub const SHIFT: usize = 1 << 20; // 1,048,576 — eff. width 80
-    pub const LOAD: usize = 1 << 20; // 1,048,576 — eff. width 33
     pub const BRANCH: usize = 1 << 20; // 1,048,576 — eff. width 32
     pub const MEMW_R: usize = 1 << 20; // 1,048,576 — eff. width 31
     // Auxiliary ALU / memory / CPU32 dispatch chips
     pub const EQ: usize = 1 << 20;
     pub const BYTEWISE: usize = 1 << 20;
-    pub const STORE: usize = 1 << 20;
     pub const CPU32: usize = 1 << 19;
-    // The word memory format's load and store families, at LOAD's and STORE's
-    // rows.
+    // The word memory format's load and store families.
     pub const MEM_LOAD: usize = 1 << 20;
     pub const MEM_STORE: usize = 1 << 20;
 }

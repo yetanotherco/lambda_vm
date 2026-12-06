@@ -108,12 +108,15 @@ fn word_build(program: &Elf, logs: &[Log], registers: RegisterFormat, window: us
     })
 }
 
-/// The same run under the split format (the accesses' reference).
-fn split_build(program: &Elf, logs: &[Log]) -> Traces {
-    windowed(program, logs, &MaxRowsConfig::small(), 1000, &|b| {
-        b.register_format(RegisterFormat::InRow)
-            .expect("before any window")
-    })
+/// The bytes `program`'s run commits, as the executor returns them: the
+/// public output's reference, independent of any trace build.
+fn committed(program: &Elf) -> Vec<u8> {
+    executor::vm::execution::Executor::new(program, Vec::new())
+        .expect("the executor starts")
+        .run()
+        .expect("the program runs")
+        .return_values
+        .memory_values
 }
 
 /// What a build's nets leave over: every bus but the statement's with a
@@ -387,7 +390,8 @@ fn the_word_walk_builds_balanced_traces() {
 /// holds the chips' word accesses, no retired table is built, every inner bus
 /// balances under the verifier's AIR set (the commit bus against the public
 /// output as the verifier rebuilds it), every word table's and COPY_W's row
-/// meets its constraints, and the public output is the split build's.
+/// meets its constraints, and the public output is the bytes the executor
+/// committed.
 #[test]
 fn copy_calls_build_balanced_traces_under_the_word_walk() {
     let runs = COPY_ASM
@@ -395,7 +399,7 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
         .map(|&name| (name, run(name)))
         .chain(COPY_RUST.iter().map(|&name| (name, run_rust(name))));
     for (name, (program, logs)) in runs {
-        let split = split_build(&program, &logs);
+        let committed = committed(&program);
         let registers = RegisterFormat::InRow;
         for window in [1000, 7] {
             let mut build = word_build(&program, &logs, registers, window);
@@ -418,7 +422,7 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
                 "{name}: COPY's tables are COPY_W's"
             );
             assert_eq!(
-                build.public_output_bytes, split.public_output_bytes,
+                build.public_output_bytes, committed,
                 "{name}: the public output"
             );
             pages_hold_the_verifiers_columns(&build).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -441,12 +445,12 @@ fn copy_calls_build_balanced_traces_under_the_word_walk() {
 /// holds their word accesses, every inner bus balances under the verifier's
 /// set (the round chip's included, the commit bus against the public
 /// output), every word table's, COPY_W's and KECCAK_W's row meets its
-/// constraints, and the digests committed are the split build's.
+/// constraints, and the public output is the digests the executor committed.
 #[test]
 fn keccak256_calls_build_balanced_traces_under_the_word_walk() {
     let name = "test_keccak256";
     let (program, logs) = run(name);
-    let split = split_build(&program, &logs);
+    let committed = committed(&program);
     let registers = RegisterFormat::InRow;
     for window in [1000, 7] {
         let mut build = word_build(&program, &logs, registers, window);
@@ -469,7 +473,7 @@ fn keccak256_calls_build_balanced_traces_under_the_word_walk() {
             "KECCAK's tables are KECCAK_W's"
         );
         assert_eq!(
-            build.public_output_bytes, split.public_output_bytes,
+            build.public_output_bytes, committed,
             "the digests committed"
         );
         pages_hold_the_verifiers_columns(&build).unwrap_or_else(|e| panic!("{e}"));
@@ -489,14 +493,14 @@ fn keccak256_calls_build_balanced_traces_under_the_word_walk() {
 /// of 7: ECREC's tables are ECREC_W's, MEMW_W holds their word accesses,
 /// every inner bus balances under the verifier's set (ECDAS's chains
 /// included), every word table's and ECREC_W's row meets its constraints, and
-/// the keys committed are the split build's.
+/// the public output is the keys the executor committed.
 #[test]
 fn ecrec_calls_build_balanced_traces_under_the_word_walk() {
     // Runs `test_ecrec`: the ECREC forgery switch stays off meanwhile.
     let _ecrec = crate::tables::trace_builder::ecrec_forge_free();
     let name = "test_ecrec";
     let (program, logs) = run(name);
-    let split = split_build(&program, &logs);
+    let committed = committed(&program);
     for window in [1000, 7] {
         let mut build = word_build(&program, &logs, RegisterFormat::InRow, window);
         let counts = build.table_counts();
@@ -512,7 +516,7 @@ fn ecrec_calls_build_balanced_traces_under_the_word_walk() {
                 .all(|t| t.main_table.width == ecrec_w::cols::NUM_COLUMNS),
             "ECREC's tables are ECREC_W's"
         );
-        assert_eq!(build.public_output_bytes, split.public_output_bytes);
+        assert_eq!(build.public_output_bytes, committed, "the keys committed");
         let left = left(&program, &mut build, RegisterFormat::InRow);
         assert!(
             left.is_empty(),
