@@ -9,9 +9,9 @@
 //! openings have a different value type from every later one, and the type says
 //! so rather than leaving it to a reader.
 //!
-//! [`whir_eval`](crate::whir_eval) is the one-round case, and there a block
-//! *is* the message — which is what dominates its proof size and its verifier's
-//! work. Here the sumcheck runs in groups of `k`: after each group the codeword
+//! In one round (every variable folded at once) a block *is* the message —
+//! which would dominate the proof size and the verifier's work. Here the
+//! sumcheck runs in groups of `k`: after each group the codeword
 //! folds by `2^k`, the successor is committed **before** the queries are drawn,
 //! and each query checks that folding a current block really lands on the
 //! successor's value there. The last group has no successor — the message is a
@@ -842,6 +842,10 @@ pub struct WhirRounds {
     security_bits: u8,
     union_rounds: u8,
     caps_by_queries: bool,
+    /// The tallest chain (variables) the counts were derived for, when the
+    /// parameters came from [`ChainConfig::with_whir_rounds`]; see
+    /// [`Self::max_vars`].
+    max_vars: Option<u8>,
 }
 
 impl WhirRounds {
@@ -855,6 +859,10 @@ impl WhirRounds {
             security_bits,
             union_rounds,
             caps_by_queries,
+            // A refusal only ([`check_round_form_union`]): it changes no count,
+            // so it is in neither the identity nor the fold word, and the
+            // proof bytes and program identities stay what they were.
+            max_vars: _,
         } = self;
         [shrink, security_bits, union_rounds, caps_by_queries as u8]
     }
@@ -868,6 +876,7 @@ impl WhirRounds {
                 security_bits,
                 union_rounds: union_rounds as u8,
                 caps_by_queries: false,
+                max_vars: None,
             })
         } else {
             None
@@ -909,6 +918,32 @@ impl WhirRounds {
     /// ([`FOLD_WORD_WHIR_CAPS_BY_Q`]).
     pub const fn caps_by_queries(self) -> bool {
         self.caps_by_queries
+    }
+
+    /// The tallest chain, in variables, these counts were derived for:
+    /// [`ChainConfig::with_whir_rounds`]'s `num_vars`. The union bound alone
+    /// is a round count, and several heights share one (at the default
+    /// schedule `rounds(27) == rounds(30)`), so a chain taller than this is
+    /// refused by [`check_round_form_union`] even where its round count fits.
+    /// `None` for parameters built by [`Self::new`] alone: the union bound
+    /// is then the only height check.
+    pub const fn max_vars(self) -> Option<usize> {
+        match self.max_vars {
+            Some(v) => Some(v as usize),
+            None => None,
+        }
+    }
+
+    /// These parameters held to chains of at most `num_vars` variables
+    /// ([`Self::max_vars`]); `None` past 255.
+    pub const fn with_max_vars(self, num_vars: usize) -> Option<Self> {
+        if num_vars > u8::MAX as usize {
+            return None;
+        }
+        Some(Self {
+            max_vars: Some(num_vars as u8),
+            ..self
+        })
     }
 }
 
@@ -966,20 +1001,24 @@ pub fn check_round_form(config: &ChainConfig) -> Result<(), Error> {
 /// Refuses a chain of `num_vars` variables under a [`RoundForm::Whir`] config
 /// whose union bound is smaller than the chain's round count: every round's
 /// count is charged `union_rounds` rounds, and a chain with more would be
-/// charged too few. Called beside [`check_round_form`], with the chain's own
+/// charged too few. Then refuses a chain taller than the height the counts
+/// were derived for ([`WhirRounds::max_vars`]), which the round count alone
+/// does not hold. Called beside [`check_round_form`], with the chain's own
 /// variables, before it is proved and before its proof is read.
 pub fn check_round_form_union(config: &ChainConfig, num_vars: usize) -> Result<(), Error> {
     match config.format.rounds {
         RoundForm::Fri => Ok(()),
         RoundForm::Whir(w) => {
             let rounds = config.rounds(num_vars);
-            if rounds <= w.union_rounds() {
-                Ok(())
-            } else {
-                Err(Error::RoundFormUnion {
+            if rounds > w.union_rounds() {
+                return Err(Error::RoundFormUnion {
                     rounds,
                     union: w.union_rounds(),
-                })
+                });
+            }
+            match w.max_vars() {
+                Some(max) if num_vars > max => Err(Error::RoundFormHeight { num_vars, max }),
+                _ => Ok(()),
             }
         }
     }
@@ -1430,8 +1469,9 @@ impl ChainConfig {
         // ★ Integers, not `f64`. The arithmetic and its provenance are in
         // [`crate::query_count`]; what matters here is that the count a
         // verifier has to reproduce no longer needs floating point to
-        // reproduce it, and that the answers did not move — the shipped
-        // posture's 110 / 112 / 113 are pinned in both places.
+        // reproduce it, and that the answers did not move — the legacy
+        // posture's 110 / 112 / 113 and the shipped default's 229 are pinned
+        // in `query_count`.
         config.num_queries =
             crate::query_count::num_queries(log_blowup, rounds, security_bits, grind.query);
         config
@@ -1684,7 +1724,9 @@ impl ChainConfig {
             .max()
             .unwrap_or(0)
             .max(1);
-        let rounds = RoundForm::Whir(WhirRounds::new(shrink, security_bits, union)?);
+        let rounds = RoundForm::Whir(
+            WhirRounds::new(shrink, security_bits, union)?.with_max_vars(num_vars)?,
+        );
         Some(Self {
             format: ChainFormat {
                 rounds,
@@ -4086,6 +4128,12 @@ where
     W: FnOnce(&[FieldElement<E>]) -> Result<FieldElement<E>, Error>,
     H: WhirHash,
 {
+    // A chain over no variable runs no round, so it would open no tree: the
+    // closing equation alone would then accept any claimed value against any
+    // root. Refused, before anything is read.
+    if num_vars == 0 {
+        return Err(Error::ChainWithoutVariables);
+    }
     check_leaf_order::<H>(&config.format)?;
     check_round0_trees::<H>(&config.format)?;
     check_round_form(config)?;
@@ -4858,7 +4906,7 @@ mod tests {
     use crypto::fiat_shamir::default_transcript::DefaultTranscript;
     use math::field::goldilocks::GoldilocksField as F;
 
-    use crate::{whir_eval, whir_hash::KeccakWhir};
+    use crate::whir_hash::KeccakWhir;
 
     type FE = FieldElement<F>;
 
@@ -5278,6 +5326,48 @@ mod tests {
         )
     }
 
+    /// ★ A chain over zero variables runs no round and opens no tree, so a
+    /// verifier that only guarded the cap index would accept any value
+    /// against any root through the closing equation alone. It is refused by
+    /// name, for any claimed value, any root and both entry points (it used
+    /// to panic indexing round 0's cap).
+    #[test]
+    fn a_chain_over_no_variables_is_refused_and_never_accepted() {
+        let cfg = config(2);
+        let domain = Domain::<F>::new(cfg.log_blowup).unwrap();
+        for (root, y) in [([0u8; 32], FE::zero()), ([7u8; 32], FE::from(5u64))] {
+            let proof = ChainProof::<F, F> {
+                rounds: Vec::new(),
+                final_value: y,
+            };
+            assert_eq!(
+                verify::<F, F, _, KeccakWhir>(
+                    &proof,
+                    &root,
+                    &[],
+                    y,
+                    &domain,
+                    &cfg,
+                    &mut transcript()
+                ),
+                Err(Error::ChainWithoutVariables)
+            );
+            assert_eq!(
+                verify_weighted::<F, F, _, _, KeccakWhir>(
+                    &proof,
+                    &root,
+                    |_: &[FE]| Ok(FE::one()),
+                    y,
+                    0,
+                    &domain,
+                    &cfg,
+                    &mut transcript(),
+                ),
+                Err(Error::ChainWithoutVariables)
+            );
+        }
+    }
+
     /// ★ The verifier holds the caller's domain to the configuration's rate:
     /// the honest proof against a domain one size smaller or one larger is
     /// refused by name, before any opening is read; against its own it
@@ -5609,8 +5699,8 @@ mod tests {
         assert!(matches!(err, Error::RoundCountMismatch { .. }), "{err:?}");
     }
 
-    /// And what that buys, against the one-round argument on the same
-    /// polynomial.
+    /// And what that buys, against one round on the same polynomial: there a
+    /// query opens a coset of the whole message, `2^num_vars` values.
     #[test]
     fn chaining_opens_far_less_than_one_round_does() {
         let num_vars = 8;
@@ -5623,25 +5713,9 @@ mod tests {
             prove::<F, F, _, KeccakWhir>(&f, &z, &commitment, &domain, &cfg, &mut transcript())
                 .unwrap();
 
-        let one_round_cfg = whir_eval::EvalConfig {
-            log_blowup: cfg.log_blowup,
-            num_queries: cfg.num_queries,
-        };
-        let (one_commitment, one_domain) =
-            whir_eval::commit::<F, F, KeccakWhir>(&f, &one_round_cfg).unwrap();
-        let one_round = whir_eval::prove::<F, F, _, KeccakWhir>(
-            &f,
-            &z,
-            &one_commitment,
-            &one_domain,
-            &one_round_cfg,
-            &mut transcript(),
-        )
-        .unwrap();
-
-        let one_round_elements: usize = one_round.openings.iter().map(|o| o.values.len()).sum();
         // One round sends `num_queries` blocks of the whole message; chaining
         // sends small blocks, two per query per round.
+        let one_round_elements = cfg.num_queries << num_vars;
         assert_eq!(one_round_elements, 3 * (1 << num_vars));
         assert!(
             chained.opened_elements() * 4 < one_round_elements,

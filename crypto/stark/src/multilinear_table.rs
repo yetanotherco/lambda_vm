@@ -1655,9 +1655,14 @@ where
 
     transcript.append_field_element(&proof.bus_output.0);
     transcript.append_field_element(&proof.bus_output.1);
-    let gkr_claim = gkr::verify(&proof.gkr, proof.bus_output.clone(), transcript)?;
-
     let num_vars = statement.num_vars;
+    let gkr_claim = gkr::verify(
+        &proof.gkr,
+        proof.bus_output.clone(),
+        logup::input_layer_vars(interactions.len(), num_vars),
+        transcript,
+    )?;
+
     let r: Vec<FieldElement<E>> = (0..num_vars)
         .map(|_| transcript.sample_field_element())
         .collect();

@@ -945,6 +945,7 @@ fn the_round_form_census_of_a_blake3_base_group() {
         format: ChainFormat {
             rounds: RoundForm::Whir(
                 WhirRounds::new(w.shrink(), w.security_bits(), w.union_rounds())
+                    .and_then(|r| r.with_max_vars(w.max_vars().expect("the base's height")))
                     .expect("the base's parameters"),
             ),
             ..base_w3.format

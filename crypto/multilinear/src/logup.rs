@@ -1137,7 +1137,13 @@ mod tests {
         assert_eq!(proof.rounds.len(), num_vars);
 
         let mut verifier = transcript();
-        let claim = gkr::verify(&out.proof, output, &mut verifier).unwrap();
+        let claim = gkr::verify(
+            &out.proof,
+            output,
+            input_layer_vars(interactions.len(), num_vars),
+            &mut verifier,
+        )
+        .unwrap();
         let statements = claim_statements(&interactions, &claim.point, num_vars, WEIGHT).unwrap();
         let row_point = statements.row_point.clone();
 

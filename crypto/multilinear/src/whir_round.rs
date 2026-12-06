@@ -234,6 +234,33 @@ where
     })
 }
 
+/// The successor value a query's fold must land on: slot `slot` of a
+/// successor opening, which must hold exactly one block of the successor's
+/// word, `folded / successor_leaves` values (`2^k` of the next round). The
+/// leaf hash binds whatever the opening holds, so a block of another width
+/// authenticates; its width is held here, where the slot is read.
+fn successor_value<N: IsField>(
+    values: &[FieldElement<N>],
+    folded: usize,
+    successor_leaves: usize,
+    slot: usize,
+) -> Result<&FieldElement<N>, Error> {
+    let expected = folded
+        .checked_div(successor_leaves)
+        .filter(|w| w * successor_leaves == folded)
+        .ok_or(Error::NotPowerOfTwo(successor_leaves))?;
+    if values.len() != expected {
+        return Err(Error::SuccessorWidth {
+            expected,
+            got: values.len(),
+        });
+    }
+    values.get(slot).ok_or(Error::QueryOutOfRange {
+        index: slot,
+        bound: values.len(),
+    })
+}
+
 /// Checks a round against the two commitments.
 ///
 /// Re-derives the queries from the transcript, so the prover could not have
@@ -330,10 +357,7 @@ where
         }
 
         let folded = fold_coset::<F, C, N>(&cur.values, domain, q, alphas)?;
-        let claimed = nxt.values.get(slot).ok_or(Error::QueryOutOfRange {
-            index: slot,
-            bound: nxt.values.len(),
-        })?;
+        let claimed = successor_value(&nxt.values, num_leaves, commitments.next_num_leaves, slot)?;
         if folded != *claimed {
             return Err(Error::FoldInconsistent { query: i });
         }
@@ -700,10 +724,12 @@ where
                 if !verify_opening_capped::<E, H>(check, leaf, nxt, siblings) {
                     return Err(Error::OpeningRejected { query: i });
                 }
-                let claimed = nxt.values.get(slot).ok_or(Error::QueryOutOfRange {
-                    index: slot,
-                    bound: nxt.values.len(),
-                })?;
+                let claimed = successor_value(
+                    &nxt.values,
+                    domain.size() >> config.log_folding,
+                    num_leaves,
+                    slot,
+                )?;
                 if folded != *claimed {
                     return Err(Error::FoldInconsistent { query: i });
                 }
@@ -916,10 +942,12 @@ where
                 if !verify_opening_capped::<E, H>(check, leaf, nxt, siblings) {
                     return Err(Error::OpeningRejected { query: i });
                 }
-                let claimed = nxt.values.get(slot).ok_or(Error::QueryOutOfRange {
-                    index: slot,
-                    bound: nxt.values.len(),
-                })?;
+                let claimed = successor_value(
+                    &nxt.values,
+                    domain.size() >> config.log_folding,
+                    num_leaves,
+                    slot,
+                )?;
                 if folded != *claimed {
                     return Err(Error::FoldInconsistent { query: i });
                 }
@@ -1431,6 +1459,67 @@ mod tests {
             run_capped(&fx, &proof, RoundCaps::default(), label.as_bytes()),
             Err(Error::OpeningRejected { query: 0 })
         ));
+    }
+
+    /// A successor opening is one block of the successor's word: a successor
+    /// tree whose leaves hold one value more than a block (the honest block,
+    /// then anything) authenticates every opening and reads the honest slot,
+    /// so the round accepted it; the width is now held where the slot is read.
+    #[test]
+    fn a_successor_block_of_another_width_is_refused() {
+        let fx = fixture(4, 2, 1);
+        let proof = prove(
+            &fx.current,
+            &fx.next,
+            &fx.config,
+            RoundCaps::default(),
+            &mut transcript(),
+        )
+        .unwrap();
+        run(&fx, &proof).expect("the honest round");
+
+        let num_leaves = fx.domain.size() >> fx.config.log_folding;
+        let next_leaves = fx.next.num_leaves();
+        let block = num_leaves / next_leaves;
+        let queries = sample_queries::<F, _>(&mut transcript(), fx.config.num_queries, num_leaves);
+        // Every leaf one value wider: the queried ones keep their honest block
+        // in front.
+        let mut leaves: Vec<Vec<FE>> = (0..next_leaves as u64)
+            .map(|j| {
+                (0..=block as u64)
+                    .map(|s| FE::from(1000 + 10 * j + s))
+                    .collect()
+            })
+            .collect();
+        for (&q, opening) in queries.iter().zip(&proof.next) {
+            let (leaf, _) = leaf_and_slot(q, next_leaves);
+            assert_eq!(opening.values.len(), block);
+            leaves[leaf][..block].clone_from_slice(&opening.values);
+        }
+        let tree = crypto::merkle_tree::merkle::MerkleTree::<B>::build(&leaves).unwrap();
+        let mut wide = proof.clone();
+        for (&q, opening) in queries.iter().zip(wide.next.iter_mut()) {
+            let (leaf, _) = leaf_and_slot(q, next_leaves);
+            opening.values = leaves[leaf].clone();
+            opening.proof = tree.get_proof_by_pos(leaf).unwrap();
+        }
+        let current_root = fx.current.root();
+        let verdict = verify::<F, F, F, _, KeccakWhir>(
+            &wide,
+            commitments(&fx, &current_root, &tree.root),
+            &fx.domain,
+            &fx.alphas,
+            &fx.config,
+            &mut transcript(),
+        )
+        .map(|_| ());
+        assert_eq!(
+            verdict,
+            Err(Error::SuccessorWidth {
+                expected: block,
+                got: block + 1
+            })
+        );
     }
 
     /// M2: a proof with no openings at all is refused by the count guard, not

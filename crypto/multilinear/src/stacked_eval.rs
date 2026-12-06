@@ -1754,6 +1754,37 @@ mod tests {
         (0..num_vars).map(|i| FE::from(101 + i as u64)).collect()
     }
 
+    /// The stack's twin of the chain's zero-variable refusal: one column of
+    /// one row stacks to a single polynomial over no variable, whose chain
+    /// opens no tree. Whatever the claimed value or the root, the stack's
+    /// verifier refuses it (it used to panic inside the chain).
+    #[test]
+    fn a_one_cell_stack_is_refused_and_never_accepted() {
+        let layout = StackedLayout::build(&[0], 0).unwrap();
+        assert_eq!((layout.n_stack(), layout.num_polys()), (0, 1));
+        let cfg = config();
+        let domain = Domain::<F>::new(cfg.log_blowup).unwrap();
+        for (root, y) in [([0u8; 32], FE::zero()), ([9u8; 32], FE::from(3u64))] {
+            let proof = StackedProof::<F, F> {
+                polys: vec![crate::whir_chain::ChainProof {
+                    rounds: Vec::new(),
+                    final_value: y,
+                }],
+            };
+            let verdict = verify::<F, _, _, KeccakWhir>(
+                &proof,
+                &layout,
+                &[root],
+                &Claimed::Shared(&[]),
+                &[y],
+                &domain,
+                &cfg,
+                &mut transcript(),
+            );
+            assert!(verdict.is_err(), "a one-cell stack verified: {verdict:?}");
+        }
+    }
+
     /// A card commit's plan price holds every polynomial's codeword and half
     /// of one for its tree, and (with a card) its room on top: more
     /// polynomials, more bytes.

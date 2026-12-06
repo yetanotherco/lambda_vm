@@ -88,7 +88,6 @@ pub mod whir_commit;
 mod whir_commit_ood_tests;
 #[cfg(test)]
 mod whir_coset_tests;
-pub mod whir_eval;
 #[cfg(test)]
 mod whir_group_tests;
 pub mod whir_hash;
@@ -167,6 +166,8 @@ pub enum Error {
     TooManyExemptions { exemptions: usize, size: usize },
     #[error("layer {layer}: the sumcheck residual does not match the fraction-fold relation")]
     LayerRelationMismatch { layer: usize },
+    #[error("the GKR proof has {got} layers, the statement's tree {expected}")]
+    LayerCountMismatch { expected: usize, got: usize },
     #[error("a column on {column_vars} variables does not fit a {n_stack}-variable stack")]
     ColumnTallerThanStack { column_vars: usize, n_stack: usize },
     #[error("no subgroup of order 2^{l_skip} exists (field two-adicity is {two_adicity})")]
@@ -327,6 +328,20 @@ pub enum Error {
     /// smaller union. Refused before the chain is proved or its proof read.
     #[error("a chain of {rounds} rounds under a round form charged for {union}")]
     RoundFormUnion { rounds: usize, union: usize },
+    /// A chain under [`whir_chain::RoundForm::Whir`] taller than the height
+    /// its counts were derived for ([`whir_chain::WhirRounds::max_vars`]),
+    /// though within the union bound's round count. Refused before the chain
+    /// is proved or its proof read.
+    #[error("a chain of {num_vars} variables under a round form derived for at most {max}")]
+    RoundFormHeight { num_vars: usize, max: usize },
+    /// A WHIR chain over zero variables: it runs no round and opens no tree,
+    /// so nothing would bind its value to the root. Refused by the verifier.
+    #[error("a WHIR chain over zero variables opens no tree")]
+    ChainWithoutVariables,
+    /// A successor opening of another width than one block of the
+    /// successor's word ([`whir_round`]'s FRI-form checks).
+    #[error("a successor block of {got} values, its word's blocks are {expected}")]
+    SuccessorWidth { expected: usize, got: usize },
     /// Under [`whir_chain::RoundForm::Whir`] a round opened its successor's
     /// tree: the round form checks a successor through its claims, and a
     /// proof carries no successor block there.

@@ -226,7 +226,13 @@ fn a_corrupted_proof_value_cannot_execute() {
     let proved = prove(&tree, &mut proving).expect("the tree proves");
 
     let mut verifying = Recording::new(b"v1-gkr-tamper");
-    verify(&proved.proof, output, &mut verifying).expect("the control proof must verify");
+    verify(
+        &proved.proof,
+        output,
+        tree.input_layer().num_vars(),
+        &mut verifying,
+    )
+    .expect("the control proof must verify");
 
     let layers = proved.proof.layers.len();
     // The corruption sites below are `[0, 1, layers − 1]`, which is three
@@ -261,7 +267,7 @@ fn a_corrupted_proof_value_cannot_execute() {
 
             let mut fresh = Recording::new(b"v1-gkr-tamper");
             assert!(
-                verify(&forged, output, &mut fresh).is_err(),
+                verify(&forged, output, tree.input_layer().num_vars(), &mut fresh).is_err(),
                 "layer {layer}, {which}: the host must reject the forgery"
             );
 

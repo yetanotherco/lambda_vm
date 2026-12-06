@@ -1,6 +1,6 @@
 //! The argue's round trips made cheap (`LAMBDA_VM_ARGUE_ROUND_SLOT`).
 //!
-//! On — the default; `0` keeps today's round trips — a GKR layer's rounds on
+//! On — always, outside a test's override — a GKR layer's rounds on
 //! the card take their sums from a slot of pinned host memory the round
 //! kernel's last block writes (`math_cuda::round_slot`): no second launch to
 //! reduce the block partials, no pageable read-back, a host spin on a sequence
@@ -28,10 +28,10 @@ pub enum RoundSlotSetting {
     Check,
 }
 
-/// The setting `LAMBDA_VM_ARGUE_ROUND_SLOT` names: unset, empty or `1` on,
-/// `check` on and compared. Anything else is on, said once: today's second
-/// launch ([`RoundSlotSetting::Off`]) is a test's override only, and `wait`,
-/// the next round queued behind a card-side wait, is not built.
+/// The setting `LAMBDA_VM_ARGUE_ROUND_SLOT` names: unset, empty, `1` or `on`
+/// on, `check` on and compared. Any other word (`0` included) panics: today's
+/// second launch ([`RoundSlotSetting::Off`]) is a test's override only, and
+/// `wait`, the next round queued behind a card-side wait, is not built.
 pub fn round_slot_setting(value: Option<&str>) -> RoundSlotSetting {
     match value {
         None | Some("") | Some("1") | Some("on") => RoundSlotSetting::On,

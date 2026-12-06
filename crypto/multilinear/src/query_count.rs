@@ -234,22 +234,36 @@ mod tests {
         );
     }
 
-    /// ★ The shipped posture, pinned to its literal: blowup 4, 128 bits, 20
-    /// bits of query grinding, one round.
+    /// The LEGACY posture (blowup 4, 128 bits, 20 bits of query grinding),
+    /// pinned to its literal at one round. Not the shipped one: that is
+    /// blowup 2 and 18 bits, pinned in `the_default_posture_counts_are_pinned`.
     #[test]
-    fn the_shipped_posture_is_110_at_one_round() {
+    fn the_legacy_posture_is_110_at_one_round() {
         assert_eq!(num_queries(2, 1, 128, 20), 110);
     }
 
-    /// ★ And 112 / 113 at the round counts a real proof reaches.
+    /// And 112 / 113 at the round counts a real proof reaches, under the same
+    /// legacy posture.
     #[test]
-    fn the_shipped_posture_is_112_then_113_as_the_rounds_grow() {
+    fn the_legacy_posture_is_112_then_113_as_the_rounds_grow() {
         for rounds in 4..=7 {
             assert_eq!(num_queries(2, rounds, 128, 20), 112, "{rounds} rounds");
         }
         for rounds in 8..=15 {
             assert_eq!(num_queries(2, rounds, 128, 20), 113, "{rounds} rounds");
         }
+    }
+
+    /// ★ The shipped posture (blowup 2, 128 bits, 18 bits of query
+    /// grinding, a union over seven rounds): 229 queries at round 0's rate,
+    /// then 57 / 46 / 39 / 33 / 29 / 26 at the round form's later rates
+    /// (log blowup 4 to 9), the counts `whir_round_form_tests` pins on the
+    /// production config.
+    #[test]
+    fn the_default_posture_counts_are_pinned() {
+        assert_eq!(num_queries(1, 7, 128, 18), 229);
+        let later: Vec<usize> = (4..=9).map(|lb| num_queries(lb, 7, 128, 18)).collect();
+        assert_eq!(later, [57, 46, 39, 33, 29, 26]);
     }
 
     /// More grinding buys fewer queries, and a wider blowup buys more per

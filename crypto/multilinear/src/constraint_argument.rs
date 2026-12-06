@@ -2286,7 +2286,7 @@ mod tests {
         let alpha: FE = verifier.sample_field_element();
         // The bus balances exactly when the output numerator is zero; the
         // denominator is the only part of the output that has to be sent.
-        let gkr_claim = gkr::verify(&gkr_out.proof, (FE::zero(), out_q), &mut verifier)?;
+        let gkr_claim = gkr::verify(&gkr_out.proof, (FE::zero(), out_q), num_vars, &mut verifier)?;
         let vr: Vec<FE> = (0..num_vars)
             .map(|_| verifier.sample_field_element())
             .collect();

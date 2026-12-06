@@ -123,7 +123,7 @@ fn layers(proof: &GkrProof<Ext>) -> Vec<(Vec<Vec<EE>>, [EE; 4])> {
 
 fn verify(layer: &FractionLayer<Ext>, proof: &GkrProof<Ext>) -> Result<(), Error> {
     let output = FractionTree::build(layer.clone())?.output();
-    gkr::verify(proof, output, &mut transcript()).map(|_| ())
+    gkr::verify(proof, output, layer.num_vars(), &mut transcript()).map(|_| ())
 }
 
 /// The two arms' proofs, claims, transcripts and next challenges are equal.

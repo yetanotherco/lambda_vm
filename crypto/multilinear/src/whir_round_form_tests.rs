@@ -926,6 +926,58 @@ fn matches_floor(bits: f64, expected: f64) -> bool {
     (bits - expected).abs() < 0.0005
 }
 
+/// ★ The production-shaped config (first fold 6, then 4, the round form over
+/// chains of at most 27 variables) runs seven rounds at 27 and at 28 to 30,
+/// so the union bound alone admits those taller chains under counts derived
+/// for 27. The chain's own guard refuses them by height; the bound changes
+/// neither the fold word nor the program identity (it adds a refusal, no
+/// count), and parameters built without it keep the union check alone.
+#[test]
+fn a_chain_taller_than_the_bound_its_counts_were_derived_for_is_refused() {
+    use crate::whir_chain::check_round_form_union;
+    let cfg = production(1, 6, Some(3), 18, 27);
+    let RoundForm::Whir(w) = cfg.format.rounds else {
+        panic!("the round form")
+    };
+    assert_eq!(w.max_vars(), Some(27));
+    for n in [1, 12, 26, 27] {
+        assert_eq!(check_round_form_union(&cfg, n), Ok(()), "{n}");
+    }
+    for n in 28..=30 {
+        assert_eq!(
+            cfg.rounds(n),
+            cfg.rounds(27),
+            "{n}: the union alone admits it"
+        );
+        assert_eq!(
+            check_round_form_union(&cfg, n),
+            Err(Error::RoundFormHeight {
+                num_vars: n,
+                max: 27
+            }),
+            "{n}"
+        );
+    }
+    // One round more: the union check still answers first.
+    assert!(matches!(
+        check_round_form_union(&cfg, 31),
+        Err(Error::RoundFormUnion { .. })
+    ));
+    let unbounded_rounds =
+        WhirRounds::new(w.shrink(), w.security_bits(), w.union_rounds()).expect("parameters");
+    let unbounded = ChainConfig {
+        format: ChainFormat {
+            rounds: RoundForm::Whir(unbounded_rounds),
+            ..cfg.format
+        },
+        ..cfg
+    };
+    assert_eq!(unbounded.fold_word(), cfg.fold_word());
+    assert_eq!(unbounded_rounds.max_vars(), None);
+    assert_eq!(unbounded_rounds.identity_bytes(), w.identity_bytes());
+    assert_eq!(check_round_form_union(&unbounded, 30), Ok(()));
+}
+
 #[test]
 fn every_production_chain_shape_keeps_the_per_round_floor() {
     // Base uses the maximum stack height for its query union bound. Inner

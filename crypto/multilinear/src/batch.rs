@@ -862,7 +862,7 @@ mod tests {
             .collect::<Result<_, _>>()?;
 
         let mut verifier = transcript();
-        let gkr_claim = gkr::verify(&gkr_out.proof, output, &mut verifier)?;
+        let gkr_claim = gkr::verify(&gkr_out.proof, output, num_vars, &mut verifier)?;
         let vr: Vec<FE> = (0..num_vars)
             .map(|_| verifier.sample_field_element())
             .collect();

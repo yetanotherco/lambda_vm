@@ -649,15 +649,27 @@ where
 }
 
 /// Verifies the tree against a claimed output fraction.
+///
+/// `input_vars` is the input layer's variable count, from the statement and
+/// never from the proof: the proof must carry exactly that many layers. No
+/// layer depends on a later one, so a proof with its last layers removed
+/// would otherwise verify and return a claim at a shorter point.
 pub fn verify<F, T>(
     proof: &GkrProof<F>,
     output: (FieldElement<F>, FieldElement<F>),
+    input_vars: usize,
     transcript: &mut T,
 ) -> Result<GkrClaim<F>, Error>
 where
     F: IsField + 'static,
     T: IsTranscript<F>,
 {
+    if proof.layers.len() != input_vars {
+        return Err(Error::LayerCountMismatch {
+            expected: input_vars,
+            got: proof.layers.len(),
+        });
+    }
     let (mut p_claim, mut q_claim) = output;
     let mut point: Vec<FieldElement<F>> = Vec::new();
 
@@ -749,7 +761,7 @@ mod tests {
         let (p, q) = tree.output();
         let proof = prove(&tree, &mut transcript()).unwrap().proof;
 
-        assert!(verify(&proof, (p + FE::one(), q), &mut transcript()).is_err());
+        assert!(verify(&proof, (p + FE::one(), q), 4, &mut transcript()).is_err());
     }
 
     #[test]
@@ -759,7 +771,7 @@ mod tests {
         let mut proof = prove(&tree, &mut transcript()).unwrap().proof;
 
         proof.layers[1].q_lo += FE::one();
-        let err = verify(&proof, output, &mut transcript()).unwrap_err();
+        let err = verify(&proof, output, 4, &mut transcript()).unwrap_err();
         assert!(matches!(err, Error::LayerRelationMismatch { layer: 1 }));
     }
 
@@ -770,7 +782,7 @@ mod tests {
         let mut proof = prove(&tree, &mut transcript()).unwrap().proof;
 
         proof.layers[2].sumcheck.rounds[0].evaluations[0] += FE::one();
-        assert!(verify(&proof, output, &mut transcript()).is_err());
+        assert!(verify(&proof, output, 4, &mut transcript()).is_err());
     }
 
     #[test]
@@ -779,9 +791,44 @@ mod tests {
         let output = tree.output();
         let proof = prove(&tree, &mut transcript()).unwrap().proof;
 
-        verify(&proof, output, &mut transcript()).unwrap();
+        verify(&proof, output, 4, &mut transcript()).unwrap();
         let mut other = DefaultTranscript::<F>::new(b"another-statement");
-        assert!(verify(&proof, output, &mut other).is_err());
+        assert!(verify(&proof, output, 4, &mut other).is_err());
+    }
+
+    /// The layer count is the statement's: a proof with its last layer (or
+    /// more) removed, or one layer too many, is refused by `verify` itself,
+    /// before any of its layers is read.
+    #[test]
+    fn a_proof_with_its_last_layer_removed_is_refused() {
+        let tree = FractionTree::build(balanced_logup_layer(3)).unwrap();
+        let output = tree.output();
+        let proof = prove(&tree, &mut transcript()).unwrap().proof;
+        assert_eq!(proof.layers.len(), 3);
+        verify(&proof, output, 3, &mut transcript()).unwrap();
+
+        for keep in 0..3 {
+            let mut short = proof.clone();
+            short.layers.truncate(keep);
+            assert!(
+                matches!(
+                    verify(&short, output, 3, &mut transcript()),
+                    Err(Error::LayerCountMismatch { expected: 3, got }) if got == keep
+                ),
+                "{keep} layers"
+            );
+        }
+        let mut long = proof.clone();
+        long.layers.push(proof.layers[2].clone());
+        assert!(matches!(
+            verify(&long, output, 3, &mut transcript()),
+            Err(Error::LayerCountMismatch {
+                expected: 3,
+                got: 4
+            })
+        ));
+        // The honest proof against a taller statement.
+        assert!(verify(&proof, output, 4, &mut transcript()).is_err());
     }
 
     #[test]
