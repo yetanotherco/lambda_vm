@@ -121,7 +121,6 @@ fn host<L: LocalPart>(proof: &BlockWhirProof<L>, format: &BlockFormat) -> Result
             &elf(),
             &opts(),
             format,
-            false,
             stark::multilinear_table::batched::VerifierChecks::ALL,
         )
     }) {

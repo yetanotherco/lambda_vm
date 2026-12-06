@@ -1738,7 +1738,6 @@ fn a_base_labelled_by_place_and_one_labelled_by_owner_are_not_read_as_each_other
             &f.elf,
             &opts,
             &format,
-            false,
             VerifierChecks::ALL,
         )
         .map_err(|e| format!("error: {e}"))?
@@ -1852,7 +1851,7 @@ fn base_verdicts(
     checks
         .iter()
         .map(|&checks| {
-            crate::block_whir::verify_block_whir_traced(base, elf, &opts, format, false, checks)
+            crate::block_whir::verify_block_whir_traced(base, elf, &opts, format, checks)
                 .map_err(|e| format!("error: {e}"))?
                 .map_err(|refusal| format!("refused: {refusal:?}"))
         })

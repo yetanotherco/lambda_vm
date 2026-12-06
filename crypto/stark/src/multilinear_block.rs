@@ -7303,7 +7303,6 @@ where
         expected,
         config,
         transcript,
-        false,
         VerifierChecks::ALL,
         None,
     )
@@ -7314,11 +7313,12 @@ where
 /// group's fork ([`batched::verify_argue`]). The other format's messages must
 /// be absent.
 ///
-/// The prepared openings are left unchecked when `skip_prepared` — their
-/// prefixes still skipped by `check_preprocessed` — and the batched argue's
-/// checks and the bus balance are switched by `checks`. Both are mutations: a
-/// test shows each check is what refuses its forgery. Production passes
-/// `false` and [`VerifierChecks::ALL`].
+/// The prepared openings, the batched argue's checks and the bus balance are
+/// switched by `checks` (the prepared openings left unchecked have their
+/// prefixes still skipped by `check_preprocessed`). Partial forms are
+/// mutations, for the tests that show each check is what refuses its forgery;
+/// outside a test build [`VerifierChecks::ALL`] is the only value, so a
+/// release verifier checks every opening whoever calls it.
 ///
 /// `commit_ood` is every carried polynomial's commit-time out-of-domain
 /// answer, in root order: exactly one per root — none missing, none extra —
@@ -7352,7 +7352,6 @@ pub fn block_verify_with<F, E, T, H>(
     expected: &FieldElement<E>,
     config: &ChainConfig,
     transcript: &mut T,
-    skip_prepared: bool,
     checks: VerifierChecks,
     local: Option<BlockLocalCheck<'_, E>>,
 ) -> Result<(), MlError>
@@ -7380,7 +7379,6 @@ where
         expected,
         config,
         transcript,
-        skip_prepared,
         checks,
         local,
         &mut |_, _| {},
@@ -7408,7 +7406,6 @@ pub fn block_verify_observed<F, E, T, H>(
     expected: &FieldElement<E>,
     config: &ChainConfig,
     transcript: &mut T,
-    skip_prepared: bool,
     checks: VerifierChecks,
     local: Option<BlockLocalCheck<'_, E>>,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
@@ -7548,7 +7545,7 @@ where
         let prepared_at = prepared
             .iter()
             .position(|p| p.group == g)
-            .filter(|_| !skip_prepared);
+            .filter(|_| checks.prepared_stacks);
         let opened = GroupOpened {
             group: g,
             roots,

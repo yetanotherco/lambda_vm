@@ -144,7 +144,6 @@ fn verdict(
         elf,
         &ProofOptions::default_test_options(),
         format,
-        false,
         checks,
     )
     .map_err(|e| format!("{e:?}"))

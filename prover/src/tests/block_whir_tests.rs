@@ -4249,8 +4249,10 @@ fn verify_skipping_prepared(proof: &BlockWhirProof, elf: &[u8], format: &BlockFo
         elf,
         &ProofOptions::default_test_options(),
         format,
-        true,
-        VerifierChecks::ALL,
+        VerifierChecks {
+            prepared_stacks: false,
+            ..VerifierChecks::ALL
+        },
     )
     .unwrap_or(false)
 }

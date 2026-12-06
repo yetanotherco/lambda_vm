@@ -314,7 +314,6 @@ fn streamed(elf: &[u8], format: &BlockFormat) -> Result<Option<String>, String> 
         elf,
         &opts,
         format,
-        false,
         stark::multilinear_table::batched::VerifierChecks::ALL,
     );
     Ok(match why {

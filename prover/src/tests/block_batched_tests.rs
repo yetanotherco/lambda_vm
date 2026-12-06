@@ -119,7 +119,6 @@ fn verify_with(
     proof: &BlockWhirProof,
     elf: &[u8],
     format: &BlockFormat,
-    skip_prepared: bool,
     checks: VerifierChecks,
 ) -> bool {
     verify_block_whir_with(
@@ -127,14 +126,13 @@ fn verify_with(
         elf,
         &ProofOptions::default_test_options(),
         format,
-        skip_prepared,
         checks,
     )
     .unwrap_or(false)
 }
 
 fn verify(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> bool {
-    verify_with(proof, elf, format, false, VerifierChecks::ALL)
+    verify_with(proof, elf, format, VerifierChecks::ALL)
 }
 
 /// A proof argued with `faults` in group `group`.
@@ -281,8 +279,10 @@ fn prepared_openings_settle_under_the_batched_argue() {
         &proof,
         &elf,
         &format,
-        true,
-        VerifierChecks::ALL
+        VerifierChecks {
+            prepared_stacks: false,
+            ..VerifierChecks::ALL
+        }
     ));
 }
 
@@ -386,7 +386,7 @@ fn a_tampered_batched_argue_is_refused() {
         reduce_shape: false,
         ..VerifierChecks::ALL
     };
-    assert!(verify_with(&extra, &elf, &format, false, inert));
+    assert!(verify_with(&extra, &elf, &format, inert));
 }
 
 /// A batched group argued on another group's fork is refused: the index each
@@ -436,7 +436,7 @@ fn the_bus_balance_binds_the_batched_block() {
         balance: false,
         ..VerifierChecks::ALL
     };
-    assert!(verify_with(&short, &elf, &format, false, inert));
+    assert!(verify_with(&short, &elf, &format, inert));
 }
 
 /// A program's traces, built once, KECCAK_RND split at 2^`keccak_rnd_log2`.

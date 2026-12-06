@@ -1430,7 +1430,6 @@ fn indexed_leaves_execute_and_refuse_a_grouped_forgery(argue: ArgueFormat) {
         &elf,
         &opts,
         &format,
-        false,
         stark::multilinear_table::batched::VerifierChecks::ALL,
     )
     .expect("the statement frames");
@@ -1569,7 +1568,6 @@ fn forged_prepared_chain(
         &elf,
         &opts,
         &format,
-        false,
         stark::multilinear_table::batched::VerifierChecks::ALL,
     )
     .expect("the statement frames");

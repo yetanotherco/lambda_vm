@@ -533,7 +533,6 @@ fn verify(
         &EE::zero(),
         config,
         &mut transcript,
-        false,
         checks,
         digests.map(|digests| BlockLocalCheck {
             buses: &BUSES,

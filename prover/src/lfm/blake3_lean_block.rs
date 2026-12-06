@@ -695,7 +695,6 @@ where
         &FEE::zero(),
         &frame.config,
         &mut transcript,
-        false,
         VerifierChecks::ALL,
         None,
     )

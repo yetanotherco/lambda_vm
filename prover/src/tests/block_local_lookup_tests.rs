@@ -168,7 +168,6 @@ fn a_block_with_local_lookups_proves_and_verifies() {
         &elf,
         &opts(),
         &local(),
-        false,
         stark::multilinear_table::batched::VerifierChecks::ALL,
     );
     assert!(

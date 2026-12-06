@@ -1337,7 +1337,9 @@ fn the_default_batched_argue_proves_todays_bytes() {
 /// update from `ALL`, or a field written). Inside `stark` the fields are
 /// crate-private, so the compiler alone would let this crate's own code do
 /// it; outside, only a test build sees them (the `compile_fail` example on
-/// the type). Test files and every `#[cfg(test)]` module's tail are skipped.
+/// the type). Test files and every `#[cfg(test)]` module are skipped
+/// ([`shipped_lines`]); everything else in a file is read, verifier bodies
+/// included.
 #[test]
 fn no_shipped_source_builds_a_partial_verifier_check() {
     fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -1369,8 +1371,7 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
     let mut hits = Vec::new();
     for path in &sources {
         let text = std::fs::read_to_string(path).expect("read");
-        let shipped = text.split("\n#[cfg(test)]").next().unwrap_or("");
-        for (n, line) in shipped.lines().enumerate() {
+        for (n, line) in shipped_lines(&text) {
             let code = line.split("//").next().unwrap_or("");
             // The type's own `compile_fail` example is not code.
             if code.trim_start().starts_with("doc = ") {
@@ -1381,7 +1382,7 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
                 && !code.contains("impl VerifierChecks {");
             let update = code.contains("..VerifierChecks::ALL") || code.contains("..Self::ALL");
             if literal || update || sealed_field_write(code) {
-                hits.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                hits.push(format!("{}:{n}: {}", path.display(), line.trim()));
             }
         }
     }
@@ -1390,6 +1391,18 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
         "a partial VerifierChecks in shipped code (production passes ALL):\n{}",
         hits.join("\n")
     );
+    // The scan reaches the verifiers that take `checks`.
+    for (file, body) in [
+        ("multilinear_block.rs", "pub fn block_verify_observed<"),
+        ("multilinear_table/batched.rs", "fn verify_batched_with<"),
+        ("multilinear_table/batched.rs", "fn verify_local<"),
+    ] {
+        let text = std::fs::read_to_string(root.join("crypto/stark/src").join(file)).expect("read");
+        assert!(
+            shipped_lines(&text).any(|(_, line)| line.contains(body)),
+            "{file}: the census does not read `{body}`"
+        );
+    }
     // The type's own impl builds `ALL` and nothing else.
     let batched =
         std::fs::read_to_string(root.join("crypto/stark/src/multilinear_table/batched.rs"))
@@ -1403,9 +1416,58 @@ fn no_shipped_source_builds_a_partial_verifier_check() {
     assert!(!imp.contains("false"), "ALL runs every check:\n{imp}");
 }
 
-/// `checks.<field> =` (a write, not a comparison) for one of the sealed fields.
+/// A source file's lines (numbered from 1) without its `#[cfg(test)]`
+/// modules: an inline one up to its closing brace at its own indent, a
+/// declared one (`mod x;`) as that line. Every other line is kept, other
+/// `#[cfg(test)]` items included.
+fn shipped_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = vec![true; lines.len()];
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() != "#[cfg(test)]" {
+            i += 1;
+            continue;
+        }
+        let indent = &lines[i][..lines[i].len() - lines[i].trim_start().len()];
+        let mut item = i + 1;
+        while lines
+            .get(item)
+            .is_some_and(|l| l.trim_start().starts_with("#["))
+        {
+            item += 1;
+        }
+        let Some(head) = lines.get(item).map(|l| l.trim()) else {
+            break;
+        };
+        let words: Vec<&str> = head.split_whitespace().take(2).collect();
+        if !words.contains(&"mod") {
+            i += 1;
+            continue;
+        }
+        let mut end = item;
+        if head.ends_with('{') {
+            let close = format!("{indent}}}");
+            while lines.get(end).is_some_and(|l| *l != close) {
+                end += 1;
+            }
+        }
+        for k in keep.iter_mut().take(end + 1).skip(i) {
+            *k = false;
+        }
+        i = end + 1;
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .filter(move |(n, _)| keep[*n])
+        .map(|(n, line)| (n + 1, line))
+}
+
+/// `checks.<field> =` (a write, not a comparison or a match arm) for one of
+/// the sealed fields.
 fn sealed_field_write(code: &str) -> bool {
-    const FIELDS: [&str; 10] = [
+    const FIELDS: [&str; 11] = [
         "residual",
         "constraint",
         "balance",
@@ -1416,11 +1478,12 @@ fn sealed_field_write(code: &str) -> bool {
         "local_receivers",
         "local_binding",
         "local_state",
+        "prepared_stacks",
     ];
     FIELDS.iter().any(|f| {
         code.split(&format!(".{f}")).skip(1).any(|rest| {
             let rest = rest.trim_start();
-            rest.starts_with('=') && !rest.starts_with("==")
+            rest.starts_with('=') && !rest.starts_with("==") && !rest.starts_with("=>")
         }) && code.contains("checks")
     })
 }

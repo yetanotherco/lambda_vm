@@ -43,7 +43,6 @@ fn refusal(proof: &BlockWhirProof, elf: &[u8], format: &BlockFormat) -> Option<S
         elf,
         &ProofOptions::default_test_options(),
         format,
-        false,
         VerifierChecks::ALL,
     ) {
         Ok(Ok(())) => None,

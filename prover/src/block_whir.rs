@@ -4795,14 +4795,9 @@ fn verify_cluster_base(
     proof_options: &ProofOptions,
     format: &BlockFormat,
 ) -> Result<(), Error> {
-    if let Err(reason) = verify_block_whir_traced(
-        proof,
-        elf_bytes,
-        proof_options,
-        format,
-        false,
-        VerifierChecks::ALL,
-    )? {
+    if let Err(reason) =
+        verify_block_whir_traced(proof, elf_bytes, proof_options, format, VerifierChecks::ALL)?
+    {
         return Err(Error::Prover(format!(
             "the cluster base proof failed verification: {reason:?}"
         )));

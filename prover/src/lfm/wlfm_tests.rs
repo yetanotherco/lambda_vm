@@ -396,8 +396,10 @@ fn a_forged_instruction_column_is_refused_by_the_prepared_opening() {
         &build.artifacts,
         &proof,
         &proof.public_words,
-        true,
-        VerifierChecks::ALL,
+        VerifierChecks {
+            prepared_stacks: false,
+            ..VerifierChecks::ALL
+        },
     )
     .unwrap_or_else(|e| panic!("with the prepared openings skipped the forgery verifies: {e}"));
 }
@@ -443,7 +445,6 @@ fn count_zero_verify(build: &WlfmBuild, proof: &WlfmProof) -> Result<(), String>
         &expected,
         &a.config,
         &mut transcript,
-        false,
         VerifierChecks::ALL,
         None,
     )
@@ -637,7 +638,6 @@ fn a_forged_instruction_column_is_refused_by_the_evaluated_columns() {
         &build.artifacts,
         &proof,
         &proof.public_words,
-        false,
         VerifierChecks {
             preprocessed: false,
             ..VerifierChecks::ALL

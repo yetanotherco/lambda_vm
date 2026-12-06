@@ -172,7 +172,8 @@ jobs:
       # The verifier runs on the CPU in every build. The CLI built WITHOUT the
       # cuda feature (the binary `check-production-binaries` built above) proves
       # a small block and checks it with the host verifier: `prove-base` exits
-      # non-zero unless that verifier accepts.
+      # non-zero unless that verifier accepts (pipefail keeps that exit through
+      # `tee`), and its result line must read `s verified · peak`.
       - name: Restore or build the guest ELFs
         uses: ./.github/actions/guest-elfs
         with:
@@ -180,9 +181,10 @@ jobs:
 
       - name: Verify a real proof with the CLI built without cuda
         run: |
+          set -o pipefail
           cargo build --locked --release -p cli --bin cli
           target/release/cli prove-base executor/program_artifacts/asm/all_instructions_64.elf | tee prove-base.out
-          grep -q 'host verify .* verified' prove-base.out
+          grep -q 'host verify [0-9.]* s verified · peak' prove-base.out
 
       - name: Run syscalls host tests (allocator + keccak differential vs sha3)
         run: make test-syscalls

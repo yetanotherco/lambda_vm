@@ -389,37 +389,21 @@ pub fn verify_block_whir<L: LocalPart>(
     proof_options: &ProofOptions,
     format: &BlockFormat,
 ) -> Result<bool, Error> {
-    verify_block_whir_with(
-        proof,
-        elf_bytes,
-        proof_options,
-        format,
-        false,
-        VerifierChecks::ALL,
-    )
+    verify_block_whir_with(proof, elf_bytes, proof_options, format, VerifierChecks::ALL)
 }
 
-/// [`verify_block_whir`] with the prepared openings left unchecked when
-/// `skip_prepared`, and the batched argue's checks and the bus balance switched
-/// by `argue_checks` — mutations, for the tests that show each check is what refuses
-/// its forgery.
+/// [`verify_block_whir`] with the prepared openings, the batched argue's checks
+/// and the bus balance switched by `argue_checks` — mutations, for the tests
+/// that show each check is what refuses its forgery.
 pub(crate) fn verify_block_whir_with<L: LocalPart>(
     proof: &BlockWhirProof<L>,
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
-    skip_prepared: bool,
     argue_checks: VerifierChecks,
 ) -> Result<bool, Error> {
-    verify_block_whir_traced(
-        proof,
-        elf_bytes,
-        proof_options,
-        format,
-        skip_prepared,
-        argue_checks,
-    )
-    .map(|verdict| verdict.is_ok())
+    verify_block_whir_traced(proof, elf_bytes, proof_options, format, argue_checks)
+        .map(|verdict| verdict.is_ok())
 }
 
 /// Why [`verify_block_whir_traced`] refused a proof whose statement frames: the
@@ -442,7 +426,6 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
     elf_bytes: &[u8],
     proof_options: &ProofOptions,
     format: &BlockFormat,
-    skip_prepared: bool,
     argue_checks: VerifierChecks,
 ) -> Result<Result<(), BlockRefusal>, Error> {
     // Local lookups by the verifier's format: a local argue a group under
@@ -594,7 +577,6 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             &owed,
             config,
             &mut transcript,
-            skip_prepared,
             argue_checks,
             local,
         )

@@ -652,7 +652,6 @@ fn a_forged_lean_head_column_is_refused_by_the_last_levels_evaluation() {
         &build.artifacts,
         &proof,
         &proof.public_words,
-        false,
         VerifierChecks {
             preprocessed: false,
             ..VerifierChecks::ALL
@@ -692,7 +691,6 @@ fn every_lean_tables_derived_columns_are_bound_by_the_evaluation() {
                 &tampered,
                 &proof,
                 &proof.public_words,
-                false,
                 VerifierChecks {
                     preprocessed: false,
                     ..VerifierChecks::ALL
@@ -779,7 +777,6 @@ fn every_lean_table_kinds_columns_are_bound_by_the_last_levels_evaluation() {
                 &tampered,
                 &proof,
                 &proof.public_words,
-                false,
                 VerifierChecks {
                     preprocessed: false,
                     ..VerifierChecks::ALL

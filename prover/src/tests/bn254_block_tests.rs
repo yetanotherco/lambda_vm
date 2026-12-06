@@ -114,7 +114,6 @@ fn verdict(proof: &BlockWhirProof, elf: &[u8], checks: VerifierChecks) -> bool {
             elf,
             &ProofOptions::default_test_options(),
             &words_format(),
-            false,
             checks,
         ),
         Ok(Ok(()))

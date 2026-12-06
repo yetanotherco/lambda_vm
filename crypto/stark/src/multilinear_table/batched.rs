@@ -551,6 +551,11 @@ macro_rules! verifier_checks {
             /// Under local lookups: each group's fork absorbs its local
             /// transcript's state before anything else.
             $vis local_state: bool,
+            /// Each table's prepared opening against the stack the verifier
+            /// derived from the program (`multilinear_block::block_verify_with`);
+            /// off, the openings are not read (their prefixes are still skipped
+            /// by `check_preprocessed`).
+            $vis prepared_stacks: bool,
         }
     };
 }
@@ -572,6 +577,7 @@ impl VerifierChecks {
         local_receivers: true,
         local_binding: LocalBinding::ALL,
         local_state: true,
+        prepared_stacks: true,
     };
 }
 

@@ -3265,7 +3265,7 @@ fn base_verdict<L: crate::block_whir::LocalPart>(
 ) -> String {
     let format = crate::block_whir::BlockFormat::DEFAULT;
     let opts = super::proof::block_base_options_under(&format.zf);
-    match crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, false, checks) {
+    match crate::block_whir::verify_block_whir_traced(proof, elf, &opts, &format, checks) {
         Ok(Ok(())) => "ACCEPTED".to_string(),
         Ok(Err(refusal)) => format!("REFUSED: {refusal:?}"),
         Err(e) => format!("REFUSED: {e:?}"),

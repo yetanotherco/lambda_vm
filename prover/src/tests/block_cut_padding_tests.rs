@@ -257,9 +257,8 @@ fn a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus() {
         );
         tables(&mut traces).pop();
         let short = prove(&elf_program, &elf, &mut traces, &format);
-        let refusal =
-            verify_block_whir_traced(&short, &elf, &opts, &format, false, VerifierChecks::ALL)
-                .unwrap_or_else(|e| panic!("{what}: the statement did not frame: {e:?}"));
+        let refusal = verify_block_whir_traced(&short, &elf, &opts, &format, VerifierChecks::ALL)
+            .unwrap_or_else(|e| panic!("{what}: the statement did not frame: {e:?}"));
         assert!(
             matches!(
                 refusal,
@@ -272,7 +271,6 @@ fn a_block_one_table_short_of_the_real_rows_is_refused_on_the_bus() {
             &elf,
             &opts,
             &format,
-            false,
             VerifierChecks {
                 balance: false,
                 ..VerifierChecks::ALL
@@ -348,7 +346,7 @@ fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
             edit(tables(&mut traces));
             let short = prove(&elf_program, &elf, &mut traces, &format);
             let refusal =
-                verify_block_whir_traced(&short, &elf, &opts, &format, false, VerifierChecks::ALL)
+                verify_block_whir_traced(&short, &elf, &opts, &format, VerifierChecks::ALL)
                     .unwrap_or_else(|e| panic!("{what}: the statement did not frame: {e:?}"));
             assert!(
                 matches!(
@@ -362,7 +360,6 @@ fn a_block_at_the_pinned_format_short_of_real_tables_is_refused_on_the_bus() {
                 &elf,
                 &opts,
                 &format,
-                false,
                 VerifierChecks {
                     balance: false,
                     ..VerifierChecks::ALL

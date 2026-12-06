@@ -4654,17 +4654,16 @@ pub(crate) fn verify_wlfm(
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],
 ) -> Result<(), String> {
-    verify_wlfm_with(artifacts, proof, claimed, false, VerifierChecks::ALL)
+    verify_wlfm_with(artifacts, proof, claimed, VerifierChecks::ALL)
 }
 
 /// [`verify_wlfm`] with the prepared openings skipped or the batched argue's
-/// checks weakened — a mutation: a test shows each check is what refuses its
-/// forgery. Production passes `false` and [`VerifierChecks::ALL`].
+/// checks weakened by `checks` — a mutation: a test shows each check is what
+/// refuses its forgery. Production passes [`VerifierChecks::ALL`].
 pub(crate) fn verify_wlfm_with(
     artifacts: &WlfmArtifacts,
     proof: &WlfmProof,
     claimed: &[(u32, LfmWord)],
-    skip_prepared: bool,
     checks: VerifierChecks,
 ) -> Result<(), String> {
     for (position, (index, _)) in claimed.iter().enumerate() {
@@ -4718,7 +4717,6 @@ pub(crate) fn verify_wlfm_with(
         &statements,
         &layouts,
         &domains,
-        skip_prepared,
         checks,
         &mut |_, _| {},
     ))
@@ -4772,7 +4770,6 @@ pub fn wlfm_reduced_claims(
         &statements,
         &layouts,
         &domains,
-        false,
         VerifierChecks::ALL,
         &mut |t, reduced| {
             if let Some(slot) = seen.get_mut(t) {
@@ -4840,7 +4837,6 @@ fn verify_block_under<H: WhirHash>(
     statements: &[TableStatement<'_, F, E>],
     layouts: &[StackedLayout],
     domains: &[Domain<F>],
-    skip_prepared: bool,
     checks: VerifierChecks,
     observe: &mut dyn FnMut(usize, &multilinear::claim_reduce::ReducedClaim<E>),
 ) -> Result<(), String> {
@@ -4873,7 +4869,6 @@ fn verify_block_under<H: WhirHash>(
         &expected,
         &artifacts.config,
         &mut transcript,
-        skip_prepared,
         checks,
         None,
         observe,

@@ -629,7 +629,7 @@ fn round_trips_and_refuses_the_other_mode(
     let elf = asm_elf_bytes("all_instructions_64");
     let opts = ProofOptions::default_test_options();
     let traced = |proof: &BlockWhirProof, format: &BlockFormat| {
-        block_whir::verify_block_whir_traced(proof, &elf, &opts, format, false, VerifierChecks::ALL)
+        block_whir::verify_block_whir_traced(proof, &elf, &opts, format, VerifierChecks::ALL)
             .expect("the statement frames under either mode")
     };
     let base = crate::hash_pin::BLOCK_BASE;

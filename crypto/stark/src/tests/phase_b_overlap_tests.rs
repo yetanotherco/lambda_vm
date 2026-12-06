@@ -454,7 +454,6 @@ pub(super) fn verify_block_under<Hh: WhirHash>(
         &FieldElement::<Ext>::zero(),
         &config,
         &mut transcript,
-        false,
         checks,
         None,
     )
