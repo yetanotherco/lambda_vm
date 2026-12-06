@@ -48,9 +48,6 @@ use crate::tables::hint::{
     HintConstraints, bus_interactions as hint_bus_interactions, cols as hint_cols,
 };
 use crate::tables::is_wh::{bus_interactions as is_wh_bus_interactions, cols as is_wh_cols};
-use crate::tables::keccak::{
-    KeccakConstraints, bus_interactions as keccak_bus_interactions, cols as keccak_cols,
-};
 use crate::tables::keccak_rc::{
     bus_interactions as keccak_rc_bus_interactions, cols as keccak_rc_cols,
 };
@@ -602,21 +599,6 @@ pub fn create_is_wh_air(proof_options: &ProofOptions) -> ConcreteVmAir<EmptyCons
     )
 }
 
-/// Create the unified COPY AIR: one streaming copy primitive for memcpy/memmove,
-/// memset and the `write` syscall, selected by the decoded functionality columns.
-pub fn create_copy_air(
-    proof_options: &ProofOptions,
-) -> ConcreteVmAir<crate::tables::copy::CopyConstraints> {
-    build_air(
-        crate::tables::copy::cols::NUM_COLUMNS,
-        crate::tables::copy::bus_interactions(),
-        proof_options,
-        1,
-        crate::tables::copy::CopyConstraints,
-        "COPY",
-    )
-}
-
 pub fn create_arith256_air(
     proof_options: &ProofOptions,
 ) -> ConcreteVmAir<crate::tables::arith256::Arith256Constraints> {
@@ -761,18 +743,6 @@ pub fn create_register_air(
         EmptyConstraints,
         &format!("REGISTER@{final_pc_ts}"),
         false,
-    )
-}
-
-/// Create KECCAK core AIR with ADD constraints and bus interactions.
-pub fn create_keccak_air(proof_options: &ProofOptions) -> ConcreteVmAir<KeccakConstraints> {
-    build_air(
-        keccak_cols::NUM_COLUMNS,
-        keccak_bus_interactions(),
-        proof_options,
-        1,
-        KeccakConstraints,
-        "KECCAK",
     )
 }
 

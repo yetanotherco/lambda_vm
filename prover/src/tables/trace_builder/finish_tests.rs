@@ -108,7 +108,6 @@ pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
         ("HALT", &t.halt),
         ("KECCAK_RC", &t.keccak_rc),
         ("BLAKE3", &t.blake3),
-        ("L2G", &t.local_to_global),
     ] {
         let (cols, rows, words) = shape_and_words(table);
         out.push((
@@ -135,10 +134,6 @@ pub(super) fn contents_without_bitwise(t: &Traces) -> Vec<(String, String)> {
                 .map(|c| (c.page_base, c.init_values.is_some(), c.is_private_input))
                 .collect::<Vec<_>>()
         ),
-    ));
-    out.push((
-        "touched cells".into(),
-        format!("{:?}", t.touched_memory_cells),
     ));
     out
 }

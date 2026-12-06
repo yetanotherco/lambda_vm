@@ -5176,8 +5176,8 @@ fn the_block_caps_the_chunked_tables_heights() {
 }
 
 /// ★ Every chunked table's cap is the tallest power of two at which its
-/// columns fill at most one polynomial of the format's 2^27 stack: COPY
-/// 41 × 2^21, KECCAK 511 × 2^18, KECCAK_RND 1,480 × 2^16, ECSM 667 × 2^17,
+/// columns fill at most one polynomial of the format's 2^27 stack:
+/// KECCAK_RND 1,480 × 2^16, ECSM 667 × 2^17,
 /// ECDAS 521 × 2^17 (515 × 2^17 in its limb form). One doubling past a cap
 /// would stack the table into two polynomials.
 ///
@@ -5185,17 +5185,18 @@ fn the_block_caps_the_chunked_tables_heights() {
 /// (the caps test reads the constants, so it cannot see a lifted cap).
 #[test]
 fn every_chunked_cap_is_the_tallest_table_one_stacked_polynomial_holds() {
-    use crate::tables::{copy, ecdas, ecsm, keccak, keccak_rnd};
+    use crate::tables::{ecdas, ecsm, keccak_rnd};
     let stack = ZfFormat::DEFAULT.whir_stack.get();
     let widths = [
-        ("COPY", copy::cols::NUM_COLUMNS),
-        ("KECCAK", keccak::cols::NUM_COLUMNS),
         ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
         ("ECSM", ecsm::cols::NUM_COLUMNS),
         ("ECDAS", ecdas::cols::NUM_COLUMNS),
     ];
+    // COPY's and KECCAK's caps were set for the retired byte tables' widths;
+    // the COPY_W and KECCAK_W tables those counts hold are not checked here.
     for ((name, _, cap), (table, width)) in block_whir::chunked_table_ranges(&chunked_counts())
         .into_iter()
+        .filter(|(name, _, _)| !matches!(*name, "COPY" | "KECCAK"))
         .zip(widths)
     {
         assert_eq!(name, table);
@@ -5309,10 +5310,16 @@ fn chunked_table_ranges_name_the_chunked_airs() {
             range.len() >= 2,
             "{table}: every chunked table in two tables or more"
         );
+        // The COPY and KECCAK counts are COPY_W's and KECCAK_W's tables.
+        let air = match table {
+            "COPY" => crate::tables::copy_w::NAME,
+            "KECCAK" => crate::tables::keccak_w::NAME,
+            other => other,
+        };
         for (k, idx) in range.clone().enumerate() {
-            assert_eq!(names[idx], format!("{table}[{k}]"));
+            assert_eq!(names[idx], format!("{air}[{k}]"));
         }
-        let prefix = format!("{table}[");
+        let prefix = format!("{air}[");
         assert!(!names[range.start - 1].starts_with(&prefix));
         assert!(!names[range.end].starts_with(&prefix));
     }

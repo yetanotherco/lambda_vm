@@ -90,7 +90,7 @@ fn run_rust(name: &str) -> (Elf, Vec<Log>) {
 /// The buses a block's statement closes from outside the tables (the commit
 /// bus too, which [`left`] closes with the public output as the verifier
 /// does).
-const OUTSIDE: [BusId; 2] = [BusId::GlobalMemory, BusId::Decode];
+const OUTSIDE: [BusId; 1] = [BusId::Decode];
 
 fn get(t: &Table, row: usize, col: usize) -> u64 {
     t.get_main(row, col).canonical_u64()

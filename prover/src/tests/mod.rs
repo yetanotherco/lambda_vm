@@ -57,8 +57,6 @@ pub mod constraint_set_tests_b;
 #[cfg(test)]
 pub mod constraints_tests;
 #[cfg(test)]
-pub mod copy_tests;
-#[cfg(test)]
 pub mod cpu32_tests;
 #[cfg(test)]
 pub mod cpu_tests;
@@ -96,14 +94,10 @@ pub mod host_hoist_block_tests;
 pub mod is_wh_tests;
 #[cfg(test)]
 pub mod keccak_rnd_tests;
-#[cfg(test)]
-pub mod keccak_tests;
 pub mod lean_program_census;
 #[cfg(test)]
 #[cfg(feature = "parallel")]
 pub mod lean_stream_block_tests;
-#[cfg(test)]
-pub mod local_to_global_bus_tests;
 #[cfg(test)]
 pub mod lt_bus_tests;
 #[cfg(test)]

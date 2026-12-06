@@ -163,7 +163,6 @@ pub(super) struct FinishPlan<'a> {
     decode_trace: TraceTable<GoldilocksField, GoldilocksExtension>,
     decode_table: &'a DecodeTable,
     max_rows: &'a crate::tables::MaxRowsConfig,
-    l2g_memory_bookend: bool,
     skip: StreamSkip,
     cpu_ops: Vec<CpuOperation>,
     /// One a CPU op under the in-row register format; empty otherwise.
@@ -174,7 +173,6 @@ pub(super) struct FinishPlan<'a> {
     branch_ops: CompactBranch,
     mul_ops: BlockVec<(MulOperation, bool)>,
     dvrm_ops: BlockVec<(DvrmOperation, bool)>,
-    copy_ops: BlockVec<copy::CopyOperation>,
     keccak_ops: BlockVec<KeccakOperation>,
     blake3_ops: BlockVec<Blake3Operation>,
     blake3_absorb_ops: BlockVec<blake3::Blake3AbsorbOperation>,
@@ -223,7 +221,6 @@ struct P4Lists<'s> {
     ecdas_ops: &'s BlockVec<ecdas::CompactEcdasOp>,
     /// [`FinishPlan::ecdas_planes`]: added instead of `ecdas_ops` counted.
     ecdas_planes: Option<&'s [bitwise::BitwisePlane]>,
-    copy_ops: &'s BlockVec<copy::CopyOperation>,
     blake3_ops: &'s BlockVec<Blake3Operation>,
     blake3_absorb_ops: &'s BlockVec<blake3::Blake3AbsorbOperation>,
     ecsm_ops: &'s BlockVec<ecsm::EcsmOperation>,
@@ -319,7 +316,6 @@ fn count_bitwise(
         keccak_ops,
         ecdas_ops,
         ecdas_planes,
-        copy_ops,
         blake3_ops,
         blake3_absorb_ops,
         ecsm_ops,
@@ -509,12 +505,6 @@ fn count_bitwise(
                 h.add_ops(&collect_bitwise_from_compact_ecdas_in(slice, ecdas_form))
             }));
         }
-    }
-    // COPY's rows are millions at a block's size: a collector a block of
-    // them, each counted straight into its histogram.
-    starts.push(("COPY", collectors.len()));
-    for part in copy_ops.parts() {
-        collectors.push(Box::new(move |h| count_bitwise_from_copy(part, h)));
     }
     for (k, name) in ["BLAKE3", "ECSM", "HINT", "ECREC", "PADDING"]
         .into_iter()
@@ -870,7 +860,6 @@ struct P4Shared {
     keccak_ops: std::sync::Arc<BlockVec<KeccakOperation>>,
     ecdas_ops: std::sync::Arc<BlockVec<ecdas::CompactEcdasOp>>,
     ecdas_planes: Option<std::sync::Arc<Vec<bitwise::BitwisePlane>>>,
-    copy_ops: std::sync::Arc<BlockVec<copy::CopyOperation>>,
     blake3_ops: std::sync::Arc<BlockVec<Blake3Operation>>,
     blake3_absorb_ops: std::sync::Arc<BlockVec<blake3::Blake3AbsorbOperation>>,
     ecsm_ops: std::sync::Arc<BlockVec<ecsm::EcsmOperation>>,
@@ -904,7 +893,6 @@ impl P4Shared {
             keccak_ops: &self.keccak_ops,
             ecdas_ops: &self.ecdas_ops,
             ecdas_planes: self.ecdas_planes.as_deref().map(Vec::as_slice),
-            copy_ops: &self.copy_ops,
             blake3_ops: &self.blake3_ops,
             blake3_absorb_ops: &self.blake3_absorb_ops,
             ecsm_ops: &self.ecsm_ops,
@@ -1049,7 +1037,6 @@ impl<'a> FinishPlan<'a> {
         max_rows: &'a crate::tables::MaxRowsConfig,
         private_input: &[u8],
         is_final: bool,
-        l2g_memory_bookend: bool,
         skip: &StreamSkip,
         mut pre: Option<PreCounted>,
     ) -> Result<Self, Error> {
@@ -1063,7 +1050,6 @@ impl<'a> FinishPlan<'a> {
             branch_ops,
             mul_ops,
             dvrm_ops,
-            copy_ops,
             keccak_ops,
             blake3_ops,
             blake3_absorb_ops,
@@ -1076,13 +1062,6 @@ impl<'a> FinishPlan<'a> {
             mut ecrec_ops,
             word_rows,
         } = ops;
-        // The word memory format keeps no cross-epoch table: a continuation
-        // epoch's bookend has no word form.
-        if l2g_memory_bookend {
-            return Err(Error::Prover(
-                "the word memory format proves a whole run, not a continuation epoch".to_string(),
-            ));
-        }
         // The ECREC witnesses the walkers handed to the pool, in place.
         let joined = super::resolve_deferred_ecrec(
             &mut ecdas_ops,
@@ -1195,7 +1174,7 @@ impl<'a> FinishPlan<'a> {
         // computed once, here, from the image's whole pages, and both its
         // readers below take it: the same configs as computing it twice.
         let hoisted_pages: Option<Arc<Vec<PageConfig>>> = match initial_image {
-            Some(image) if skip.host_hoist.pages && !l2g_memory_bookend => {
+            Some(image) if skip.host_hoist.pages => {
                 let layout_t = std::time::Instant::now();
                 let configs = super::page_configs_hoisted(image, memory_state, private_input);
                 build_stamps::mark(&format!(
@@ -1208,37 +1187,35 @@ impl<'a> FinishPlan<'a> {
         };
         // PAGE_W's lookups, from the initial image: `IS_HALF` on each initial
         // half of a private-input page's words, none on any other page.
-        let page = initial_image
-            .filter(|_| !l2g_memory_bookend)
-            .map(|image| -> PageCount<'a> {
-                if let Some(configs) = &hoisted_pages {
-                    let configs = Arc::clone(configs);
-                    return Box::new(move |h: &mut bitwise::BitwiseHistogram| {
-                        for config in configs.iter().filter(|config| config.is_private_input) {
-                            for op in super::super::page_w::bitwise_ops(config) {
-                                h.bump(op);
-                            }
-                        }
-                    });
-                }
-                // The first page layout, timed on the build marks.
-                let layout_t = std::time::Instant::now();
-                let private: Vec<PageConfig> = page_configs_of(image, memory_state, private_input)
-                    .into_iter()
-                    .filter(|config| config.is_private_input)
-                    .collect();
-                build_stamps::mark(&format!(
-                    "p3 pages call 1 took {:.3}s",
-                    layout_t.elapsed().as_secs_f64()
-                ));
-                Box::new(move |h: &mut bitwise::BitwiseHistogram| {
-                    for config in &private {
+        let page = initial_image.map(|image| -> PageCount<'a> {
+            if let Some(configs) = &hoisted_pages {
+                let configs = Arc::clone(configs);
+                return Box::new(move |h: &mut bitwise::BitwiseHistogram| {
+                    for config in configs.iter().filter(|config| config.is_private_input) {
                         for op in super::super::page_w::bitwise_ops(config) {
                             h.bump(op);
                         }
                     }
-                })
-            });
+                });
+            }
+            // The first page layout, timed on the build marks.
+            let layout_t = std::time::Instant::now();
+            let private: Vec<PageConfig> = page_configs_of(image, memory_state, private_input)
+                .into_iter()
+                .filter(|config| config.is_private_input)
+                .collect();
+            build_stamps::mark(&format!(
+                "p3 pages call 1 took {:.3}s",
+                layout_t.elapsed().as_secs_f64()
+            ));
+            Box::new(move |h: &mut bitwise::BitwiseHistogram| {
+                for config in &private {
+                    for op in super::super::page_w::bitwise_ops(config) {
+                        h.bump(op);
+                    }
+                }
+            })
+        });
         let bitwise = if skip.p4_beside {
             // Counted by BITWISE's own table, beside the rest's builds: the
             // in-walk lookups wait for it.
@@ -1260,7 +1237,6 @@ impl<'a> FinishPlan<'a> {
                 keccak_ops: &keccak_ops,
                 ecdas_ops: &ecdas_ops,
                 ecdas_planes: ecdas_planes.as_deref().map(Vec::as_slice),
-                copy_ops: &copy_ops,
                 blake3_ops: &blake3_ops,
                 blake3_absorb_ops: &blake3_absorb_ops,
                 ecsm_ops: &ecsm_ops,
@@ -1329,9 +1305,7 @@ impl<'a> FinishPlan<'a> {
             // The hoisted layout: moved out if BITWISE's count no longer
             // holds it, else copied.
             (Some(configs), _) => Arc::try_unwrap(configs).unwrap_or_else(|held| (*held).clone()),
-            (None, Some(image)) if !l2g_memory_bookend => {
-                page_configs_of(image, memory_state, private_input)
-            }
+            (None, Some(image)) => page_configs_of(image, memory_state, private_input),
             _ => Vec::new(),
         };
         build_stamps::mark(&format!(
@@ -1536,7 +1510,6 @@ impl<'a> FinishPlan<'a> {
             decode_trace,
             decode_table,
             max_rows,
-            l2g_memory_bookend,
             skip: *skip,
             cpu_ops,
             cpu_side,
@@ -1546,7 +1519,6 @@ impl<'a> FinishPlan<'a> {
             branch_ops,
             mul_ops,
             dvrm_ops,
-            copy_ops,
             keccak_ops,
             blake3_ops,
             blake3_absorb_ops,
@@ -1654,7 +1626,6 @@ impl<'a> FinishPlan<'a> {
             decode_trace,
             decode_table,
             max_rows,
-            l2g_memory_bookend,
             skip,
             cpu_ops,
             cpu_side,
@@ -1664,7 +1635,6 @@ impl<'a> FinishPlan<'a> {
             branch_ops,
             mul_ops,
             dvrm_ops,
-            copy_ops,
             keccak_ops,
             blake3_ops,
             blake3_absorb_ops,
@@ -1702,7 +1672,6 @@ impl<'a> FinishPlan<'a> {
                     keccak_ops: &keccak_ops,
                     ecdas_ops: &ecdas_ops,
                     ecdas_planes: ecdas_planes.as_deref().map(Vec::as_slice),
-                    copy_ops: &copy_ops,
                     blake3_ops: &blake3_ops,
                     blake3_absorb_ops: &blake3_absorb_ops,
                     ecsm_ops: &ecsm_ops,
@@ -1971,8 +1940,7 @@ impl<'a> FinishPlan<'a> {
             keccak_rc::update_multiplicities(&mut keccak_rc_trace, keccak_ops.len());
             packed_if(pack, keccak_rc_trace)
         };
-        // The plan's page configs: none in a continuation epoch
-        // (l2g_memory_bookend) or without an image ([`FinishPlan::new`]).
+        // The plan's page configs: none without an image ([`FinishPlan::new`]).
         // A PAGE_W table a page table, the pages cut at the plan's page runs.
         let gen_pages = || -> Result<Vec<_>, Error> {
             let configs = &header.page_configs;
@@ -2191,16 +2159,6 @@ impl<'a> FinishPlan<'a> {
             word_tables_slot.expect(PHASE5_RAN)?;
         // IS_WH: one table of its rows, none when nothing sent `IS_WH`.
         let is_whs = generate_optional(&is_wh_rows, packed_by(pack, is_wh::generate_is_wh_trace))?;
-
-        // Continuation callers derive the real cross-epoch boundary from this set and
-        // install its L2G trace after provenance is applied. Avoid building a
-        // throwaway genesis-only L2G trace here.
-        let touched_memory_cells = if l2g_memory_bookend {
-            touched_cells_from_memory_state(memory_state)
-        } else {
-            Vec::new()
-        };
-        let local_to_global = local_to_global::generate_local_to_global_trace(&[]);
         #[cfg(feature = "instruments")]
         drop(__sp);
         let RestHeader {
@@ -2294,8 +2252,6 @@ impl<'a> FinishPlan<'a> {
             ecrecs,
             is_whs,
             memw_registers,
-            local_to_global,
-            touched_memory_cells,
             eqs,
             bytewises,
             cpu32s,
@@ -2542,8 +2498,8 @@ const FAMILIES: [(&str, usize); 41 + Field::ALL.len()] = [
     ("KECCAK_RC", keccak_rc::cols::NUM_COLUMNS),
     ("REGISTER", register::cols::NUM_COLUMNS),
     ("HALT", halt::cols::NUM_COLUMNS),
-    ("COPY", copy::cols::NUM_COLUMNS),
-    ("KECCAK", keccak::cols::NUM_COLUMNS),
+    ("COPY", copy_w::cols::NUM_COLUMNS),
+    ("KECCAK", super::super::keccak_w::cols::NUM_COLUMNS),
     ("KECCAK_RND", keccak_rnd::cols::NUM_COLUMNS),
     ("ECSM", ecsm::cols::NUM_COLUMNS),
     ("ECDAS", ecdas::cols::NUM_COLUMNS),
@@ -2938,7 +2894,6 @@ impl<'a> FinishPlan<'a> {
             decode_trace,
             decode_table,
             max_rows,
-            l2g_memory_bookend: _,
             skip,
             cpu_ops,
             cpu_side,
@@ -2948,7 +2903,6 @@ impl<'a> FinishPlan<'a> {
             branch_ops,
             mul_ops,
             dvrm_ops,
-            copy_ops,
             keccak_ops,
             blake3_ops,
             blake3_absorb_ops,
@@ -3031,7 +2985,6 @@ impl<'a> FinishPlan<'a> {
             keccak_ops: Arc::new(keccak_ops),
             ecdas_ops: Arc::new(ecdas_ops),
             ecdas_planes,
-            copy_ops: Arc::new(copy_ops),
             blake3_ops: Arc::new(blake3_ops),
             blake3_absorb_ops: Arc::new(blake3_absorb_ops),
             ecsm_ops: Arc::new(ecsm_ops),

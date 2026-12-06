@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use stark::lookup::{BusInteraction, BusValue, LinearTerm, Multiplicity};
 
-use super::copy::Functionality;
+use super::copy_w::Functionality;
 use super::copy_w::{self, CallMemory, CopyWordConstraints, CopyWordRow, cols as cw};
 use super::gpack::TraceForm;
 use super::memw_w::{self, MemwWordConstraints, MemwWordRow, MessageKind, cols as mw};

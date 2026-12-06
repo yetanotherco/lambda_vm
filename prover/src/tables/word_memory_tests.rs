@@ -4993,9 +4993,8 @@ fn on_word_buses(interactions: &[BusInteraction]) -> bool {
 
 /// ★ Buses 40, 41 and 42 are the word tables' alone: `BusId` is the one
 /// registry of bus ids, the three ids decode to the word buses (the tokens,
-/// the chips' messages, COPY_W's chain), and no table of the continuation
-/// path (the cross-epoch tables) or of the recursion's programs (every
-/// hasher's AIR set) touches them.
+/// the chips' messages, COPY_W's chain), and no table of the recursion's
+/// programs (every hasher's AIR set) touches them.
 #[test]
 fn no_other_table_or_program_uses_the_word_buses() {
     assert_eq!(BusId::try_from(40u64), Ok(BusId::MemWord));
@@ -5004,18 +5003,6 @@ fn no_other_table_or_program_uses_the_word_buses() {
     assert_eq!(u64::from(BusId::MemWord), 40);
     assert_eq!(u64::from(BusId::MemWordMsg), 41);
     assert_eq!(u64::from(BusId::CopyWordNext), 42);
-    use crate::tables::{global_memory, local_to_global};
-    for label in [
-        local_to_global::epoch_label(0),
-        local_to_global::epoch_label(7),
-    ] {
-        assert!(!on_word_buses(&local_to_global::bus_interactions(label)));
-        assert!(!on_word_buses(&local_to_global::range_check_interactions(
-            label
-        )));
-    }
-    assert!(!on_word_buses(&local_to_global::memory_bus_interactions()));
-    assert!(!on_word_buses(&global_memory::bus_interactions(0)));
     let opts = ProofOptions::default_test_options();
     let airs = crate::lfm::wlfm::whir_lfm_airs(&opts);
     for air in airs.air_refs() {

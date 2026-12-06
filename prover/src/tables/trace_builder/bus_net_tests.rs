@@ -22,12 +22,7 @@ use crate::tables::types::{BusId, FE};
 
 /// The buses a statement closes from outside the tables: a net on them is the
 /// verifier's to cancel, not a miscount.
-const OUTSIDE: [BusId; 4] = [
-    BusId::Commit,
-    BusId::Memory,
-    BusId::GlobalMemory,
-    BusId::Decode,
-];
+const OUTSIDE: [BusId; 3] = [BusId::Commit, BusId::Memory, BusId::Decode];
 
 pub(super) fn multiplicity(m: &Multiplicity, g: &dyn Fn(usize) -> FE) -> FE {
     match m {

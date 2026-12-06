@@ -2,7 +2,7 @@
 //!
 //! Two bus sets, for the reason 2c needed two shapes:
 //!
-//! - the PRODUCTION one is `l2g_memory_air`'s own interactions through the real
+//! - the PRODUCTION one is the LT AIR's own interactions through the real
 //!   `TableLayout::new`, so the slot map, the multiplicities and the packings
 //!   are the ones a real table hands `interactions`;
 //! - the STRESS one carries what that bus has not: a `QuadHL` value worth FOUR
@@ -102,27 +102,24 @@ impl BusCase {
     }
 }
 
-/// The production bus: `l2g_memory_air`'s interactions, laid out by the same
+/// The production bus: the LT AIR's interactions, laid out by the same
 /// `TableLayout::new` both sides of a real proof call.
 fn production_case() -> BusCase {
     let opts = options();
-    let air = crate::epoch_air_fixtures::l2g_memory_air(
-        &opts,
-        crate::tables::local_to_global::epoch_label(1),
-    );
+    let air = crate::table_airs::create_lt_air(&opts);
     let layout = TableLayout::<F, E>::new(
         air.constraint_program(),
         air.constraints_meta(),
         air.bus_interactions(),
-        crate::tables::local_to_global::cols::NUM_COLUMNS,
+        crate::tables::lt::cols::NUM_COLUMNS,
         4,
         Uniforms::default(),
     )
     .expect("the table lays out");
     BusCase {
-        name: "l2g_memory (production bus, production slot map)",
+        name: "lt (production bus, production slot map)",
         buses: air.bus_interactions().to_vec(),
-        width: crate::tables::local_to_global::cols::NUM_COLUMNS,
+        width: crate::tables::lt::cols::NUM_COLUMNS,
         slots: layout.slot_of().to_vec(),
         num_row_vars: 4,
     }

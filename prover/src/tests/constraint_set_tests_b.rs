@@ -174,30 +174,6 @@ mod branch {
     }
 }
 
-mod copy {
-    use super::*;
-    use crate::tables::copy::{CopyConstraints, cols};
-
-    #[test]
-    fn copy_constraint_set_folder_capture_agree() {
-        check_table("copy", &CopyConstraints, cols::NUM_COLUMNS);
-    }
-}
-
-// =============================================================================
-// keccak.rs
-// =============================================================================
-
-mod keccak {
-    use super::*;
-    use crate::tables::keccak::{KeccakConstraints, cols};
-
-    #[test]
-    fn keccak_constraint_set_folder_capture_agree() {
-        check_table("keccak", &KeccakConstraints, cols::NUM_COLUMNS);
-    }
-}
-
 // =============================================================================
 // keccak_rnd.rs
 // =============================================================================

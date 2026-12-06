@@ -39,7 +39,7 @@ use super::bitwise::{self, BitwiseOperation, BitwiseOperationType};
 use super::blake3::{self, Blake3Operation};
 use super::branch::{self, BranchOperation};
 use super::bytewise;
-use super::copy;
+use super::copy_w;
 use super::cpu::{self, CpuOp, CpuOperation};
 use super::cpu32;
 use super::decode;
@@ -56,7 +56,6 @@ use super::is_wh;
 use super::keccak::{self, KeccakOperation};
 use super::keccak_rc;
 use super::keccak_rnd::{self, KeccakRndForm, KeccakRoundOperation};
-use super::local_to_global;
 use super::lt::{self, LtOperation};
 use super::memw::MemwOperation;
 use super::memw_register::{self, RegRow};
@@ -154,8 +153,8 @@ mod direct_count_tests {
                 7,
             ));
 
-            // Range-check addr bytes (paired with the ARE_BYTES sends in
-            // keccak::bus_interactions): without this the field-element value of
+            // Range-check addr bytes (paired with the permute mode's ARE_BYTES
+            // sends): without this the field-element value of
             // the addr_lo / addr_hi linear combinations is unconstrained per byte.
             // 4 paired ops matching the (addr[2i], addr[2i+1]) sender pairing.
             for i in 0..4 {
@@ -2148,7 +2147,6 @@ pub(crate) struct WalkOutputs {
     cpu32_ops: Vec<cpu32::Cpu32Operation>,
     ecsm_ops: Vec<ecsm::EcsmOperation>,
     ecdas_ops: Vec<ecdas::EcdasOperation>,
-    copy_ops: Vec<copy::CopyOperation>,
     hint_ops: Vec<hint::HintOperation>,
     ecrec_ops: Vec<ecrec::EcrecOperation>,
     /// Under the in-row register format, one record a CPU op (its register
@@ -2186,7 +2184,6 @@ impl WalkOutputs {
             cpu32_ops: Vec::new(),
             ecsm_ops: Vec::new(),
             ecdas_ops: Vec::new(),
-            copy_ops: Vec::new(),
             hint_ops: Vec::new(),
             ecrec_ops: Vec::new(),
             cpu_side: Vec::new(),
@@ -2262,7 +2259,6 @@ impl WalkOutputs {
                 .map(ecsm::EcsmOperation::steps_heap_bytes)
                 .sum::<usize>()
             + vec_heap_bytes(&self.ecdas_ops)
-            + vec_heap_bytes(&self.copy_ops)
             + vec_heap_bytes(&self.hint_ops)
             + vec_heap_bytes(&self.ecrec_ops)
             + self
@@ -2438,7 +2434,6 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         cpu32_ops,
         ecsm_ops,
         ecdas_ops,
-        copy_ops: _,
         hint_ops,
         ecrec_ops,
         cpu_side,
@@ -2552,7 +2547,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         if op.ecall_commit() {
             let index = u64::from(current_commit_index);
             memw.extend_ops(collect_copy_register_ops(
-                copy::Functionality::Write,
+                copy_w::Functionality::Write,
                 op.timestamp,
                 op.commit_buf_addr(),
                 index,
@@ -2560,7 +2555,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 register_state,
             )?);
             word_walk::copy_call(
-                copy::Functionality::Write,
+                copy_w::Functionality::Write,
                 op.timestamp,
                 op.commit_buf_addr(),
                 index,
@@ -2734,7 +2729,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             let src = register_state.read(11).0;
             let count = register_state.read(12).0;
             memw.extend_ops(collect_copy_register_ops(
-                copy::Functionality::Copy,
+                copy_w::Functionality::Copy,
                 op.timestamp,
                 src,
                 dst,
@@ -2742,7 +2737,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 register_state,
             )?);
             word_walk::copy_call(
-                copy::Functionality::Copy,
+                copy_w::Functionality::Copy,
                 op.timestamp,
                 src,
                 dst,
@@ -2767,7 +2762,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
             let src = register_state.read(11).0;
             let count = register_state.read(12).0;
             memw.extend_ops(collect_copy_register_ops(
-                copy::Functionality::Set,
+                copy_w::Functionality::Set,
                 op.timestamp,
                 src,
                 dst,
@@ -2775,7 +2770,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
                 register_state,
             )?);
             word_walk::copy_call(
-                copy::Functionality::Set,
+                copy_w::Functionality::Set,
                 op.timestamp,
                 src,
                 dst,
@@ -2960,7 +2955,7 @@ fn walk_cpu_ops<const REST: bool, const SHAPES_ONLY: bool>(
         !REST || memory_state.is_missing() || {
             let copied_words: u64 = word_rows.copy[copy_w_before..]
                 .iter()
-                .filter(|row| row.functionality() == copy::Functionality::Write)
+                .filter(|row| row.functionality() == copy_w::Functionality::Write)
                 .filter_map(|row| row.window())
                 .map(|(start, last)| u64::from(last - start) + 1)
                 .sum();
@@ -3850,14 +3845,14 @@ impl DeferredJoin {
 /// or the advanced commit index a `write` needs); and a `write` additionally reads the
 /// file descriptor out of `x10` and returns `count` there.
 fn collect_copy_register_ops(
-    functionality: copy::Functionality,
+    functionality: copy_w::Functionality,
     timestamp: u64,
     src: u64,
     dst: u64,
     count: u64,
     register_state: &mut RegisterState,
 ) -> Result<Vec<MemwOperation>, Error> {
-    let is_write = functionality == copy::Functionality::Write;
+    let is_write = functionality == copy_w::Functionality::Write;
     let mut ops = Vec::with_capacity(4);
 
     let read_back = |reg: u8, value: u64, register_state: &mut RegisterState| {
@@ -6189,54 +6184,10 @@ pub(crate) fn build_initial_image_by_runs(elf: &Elf, private_input: &[u8]) -> Pa
     image
 }
 
-fn touched_cells_from_memory_state(memory_state: &MemoryState) -> local_to_global::EpochTouches {
-    let mut touched: Vec<(u64, u64, u64)> = memory_state
-        .cells
-        .iter()
-        .filter(|(_, cell)| cell.1 > 0)
-        .map(|(addr, cell)| (addr, cell.0 as u64, cell.1))
-        .collect();
-    touched.sort_by_key(|&(addr, _, _)| addr);
-    touched
-}
-
 /// Bucket an initial-memory image into per-page byte arrays for PAGE init columns.
 /// A byte at a time ([`crate::paged_mem::init_page_data_by_byte`]).
 pub(crate) fn build_init_page_data<I: ImageSource>(image: &I) -> HashMap<u64, Vec<u8>> {
     crate::paged_mem::init_page_data_by_byte(image)
-}
-
-/// [`collect_bitwise_from_copy`]'s lookups counted into `histogram`, with no list
-/// built: a block's COPY rows are millions, sixteen lookups at most each.
-pub(crate) fn count_bitwise_from_copy(
-    ops: &[copy::CopyOperation],
-    histogram: &mut bitwise::BitwiseHistogram,
-) {
-    for_each_copy_lookup(ops, |op| histogram.bump(op));
-}
-
-/// Every BITWISE lookup the COPY rows `ops` send, in row order.
-fn for_each_copy_lookup(ops: &[copy::CopyOperation], mut emit: impl FnMut(BitwiseOperation)) {
-    for op in ops {
-        let width = u64::from(op.width);
-        let count_decr = op.count.wrapping_sub(width);
-        let src_incr = op.src.wrapping_add(width);
-        let dst_incr = op.dst.wrapping_add(width);
-
-        for value in [src_incr, dst_incr, count_decr] {
-            for shift in [0, 16, 32, 48] {
-                let half = ((value >> shift) & 0xFFFF) as u16;
-                emit(is_half_op(half));
-            }
-        }
-
-        if op.functionality == copy::Functionality::Write {
-            for shift in [0, 16, 32, 48] {
-                let half = ((op.dst_res() >> shift) & 0xFFFF) as u16;
-                emit(is_half_op(half));
-            }
-        }
-    }
 }
 
 /// BITWISE lookups sent by the HINT table: `ARE_BYTES[out[2i], out[2i+1]]` for the
@@ -6785,7 +6736,7 @@ fn for_each_keccak_lookup(
     }
 }
 
-/// The BITWISE lookups a sponge row of KECCAK sends (`keccak::sponge_bus_interactions`):
+/// The BITWISE lookups a sponge row of KECCAK_W sends:
 /// the 136 rate XORs `INPUT = PREV ⊕ m'`, the halves of `SRC_LO + 135`, and on the
 /// last row the halves of `OUT_LO + 31`.
 fn emit_sponge_lookups(
@@ -6795,7 +6746,7 @@ fn emit_sponge_lookups(
 ) {
     let prev = kop.sponge_prev(sponge);
     let padded = sponge.padded();
-    for i in 0..keccak::cols::RATE {
+    for i in 0..keccak::RATE {
         emit(BitwiseOperation::byte_op(
             BitwiseOperationType::ByteAluXor,
             prev[i],
@@ -6834,8 +6785,8 @@ fn emit_permute_lookups(kop: &KeccakOperation, emit: &mut impl FnMut(BitwiseOper
             7,
         ));
 
-        // Range-check addr bytes (paired with the ARE_BYTES sends in
-        // keccak::bus_interactions): without this the field-element value of
+        // Range-check addr bytes (paired with the permute mode's ARE_BYTES
+        // sends): without this the field-element value of
         // the addr_lo / addr_hi linear combinations is unconstrained per byte.
         // 4 paired ops matching the (addr[2i], addr[2i+1]) sender pairing.
         for i in 0..4 {
@@ -7287,14 +7238,6 @@ pub struct Traces {
 
     /// MEMW_R register-only fast-path traces (split into chunks of max_rows::MEMW_R)
     pub memw_registers: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
-    /// Local-to-global boundary table for continuation epochs. Empty unless the
-    /// continuation driver fills it with the boundary derived from
-    /// `touched_memory_cells`.
-    pub local_to_global: TraceTable<GoldilocksField, GoldilocksExtension>,
-    /// Touched cells observed while replaying this epoch's logs, each as
-    /// `(address, end_value, end_timestamp)`. Populated only for continuation
-    /// epochs that use the L2G memory bookend.
-    pub touched_memory_cells: local_to_global::EpochTouches,
     // Auxiliary ALU / memory / CPU32 dispatch chips (split into chunks of their max_rows)
     pub eqs: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
     pub bytewises: Vec<TraceTable<GoldilocksField, GoldilocksExtension>>,
@@ -7344,8 +7287,6 @@ struct CollectedOps {
     // (their carries in 16 bits), widened as each is read.
     ecsm_ops: BlockVec<ecsm::EcsmOperation>,
     ecdas_ops: BlockVec<ecdas::CompactEcdasOp>,
-    // Unified COPY rows: memcpy/memmove, memset and the `write` byte loop.
-    copy_ops: BlockVec<copy::CopyOperation>,
     // Non-constraining hint ecall.
     hint_ops: BlockVec<hint::HintOperation>,
     // ECDSA public-key recovery.
@@ -8996,7 +8937,6 @@ fn build_traces<I: ImageSource + Sync>(
     max_rows: &super::MaxRowsConfig,
     private_input: &[u8],
     is_final: bool,
-    l2g_memory_bookend: bool,
     skip: &StreamSkip,
     pre: Option<PreCounted>,
 ) -> Result<Traces, Error> {
@@ -9011,7 +8951,6 @@ fn build_traces<I: ImageSource + Sync>(
         max_rows,
         private_input,
         is_final,
-        l2g_memory_bookend,
         skip,
         pre,
     )?
@@ -9095,8 +9034,6 @@ impl Traces {
             ecrecs,
             is_whs,
             memw_registers,
-            local_to_global,
-            touched_memory_cells: _,
             eqs,
             bytewises,
             cpu32s,
@@ -9129,18 +9066,10 @@ impl Traces {
             .into_iter()
             .map(|ts| all(ts))
             .sum::<usize>()
-            + [
-                bitwise,
-                decode,
-                register,
-                halt,
-                keccak_rc,
-                blake3,
-                local_to_global,
-            ]
-            .into_iter()
-            .map(one)
-            .sum::<usize>()
+            + [bitwise, decode, register, halt, keccak_rc, blake3]
+                .into_iter()
+                .map(one)
+                .sum::<usize>()
     }
 
     /// Returns the total number of main-trace field elements across all tables.
@@ -9167,10 +9096,10 @@ impl Traces {
         use super::halt::cols::NUM_COLUMNS as HALT_COLS;
         use super::hint::cols::NUM_COLUMNS as HINT_COLS;
         use super::is_wh::cols::NUM_COLUMNS as IS_WH_COLS;
-        use super::keccak::cols::NUM_COLUMNS as KECCAK_COLS;
         use super::keccak_rc::NUM_PRECOMPUTED_COLS as KECCAK_RC_PRECOMPUTED;
         use super::keccak_rc::cols::NUM_COLUMNS as KECCAK_RC_COLS;
         use super::keccak_rnd::cols::NUM_COLUMNS as KECCAK_RND_COLS;
+        use super::keccak_w::cols::NUM_COLUMNS as KECCAK_COLS;
         use super::lt::cols::NUM_COLUMNS as LT_COLS;
         use super::memw_register::cols::NUM_COLUMNS as MEMW_R_COLS;
         use super::mul::cols::NUM_COLUMNS as MUL_COLS;
@@ -9211,8 +9140,6 @@ impl Traces {
             call_tables,
             page_configs: _,
             public_output_bytes: _,
-            local_to_global: _,
-            touched_memory_cells: _,
         } = self;
 
         let mut total: u64 = 0;
@@ -9286,7 +9213,7 @@ impl Traces {
             total += (t.num_rows() * super::ecrec::cols::NUM_COLUMNS) as u64;
         }
         for t in copies {
-            total += (t.num_rows() * super::copy::cols::NUM_COLUMNS) as u64;
+            total += (t.num_rows() * super::copy_w::cols::NUM_COLUMNS) as u64;
         }
         for t in is_whs {
             total += (t.num_rows() * IS_WH_COLS) as u64;

@@ -36,7 +36,6 @@ pub mod constraints;
 #[cfg(feature = "debug-checks")]
 mod debug_report;
 pub mod env_words;
-mod epoch_air_fixtures;
 mod genesis;
 pub mod hash_pin;
 pub mod lfm;
@@ -88,11 +87,10 @@ use stark::traits::AIR;
 
 use crate::table_airs::{
     E, F, VmAir, create_bitwise_air, create_blake3_air, create_branch_air, create_bytewise_air,
-    create_copy_air, create_cpu_air, create_cpu32_air, create_decode_air, create_dvrm_air,
-    create_ecdas_air, create_ecrec_air, create_ecsm_air, create_eq_air, create_halt_air,
-    create_hint_air, create_is_wh_air, create_keccak_air, create_keccak_rc_air,
-    create_keccak_rnd_air, create_lt_air, create_memw_register_air, create_mul_air,
-    create_register_air, create_shift_air,
+    create_cpu_air, create_cpu32_air, create_decode_air, create_dvrm_air, create_ecdas_air,
+    create_ecrec_air, create_ecsm_air, create_eq_air, create_halt_air, create_hint_air,
+    create_is_wh_air, create_keccak_rc_air, create_keccak_rnd_air, create_lt_air,
+    create_memw_register_air, create_mul_air, create_register_air, create_shift_air,
 };
 pub use crate::tables::MaxRowsConfig;
 use crate::tables::bitwise;
@@ -112,8 +110,6 @@ thread_local! {
 // types that name the proof parameters.
 pub use stark::config::Commitment;
 pub use stark::proof::options::{GoldilocksCubicProofOptions, ProofOptions};
-#[cfg(test)]
-use stark::proof::view::MultiProofView;
 
 /// A run-length encoded range of contiguous zero-initialized 4KB pages.
 ///
@@ -1151,15 +1147,21 @@ impl VmAirs {
             })
             .collect();
         let halt: VmAir = Box::new(create_halt_air(proof_options));
+        // KECCAK's and COPY's counts are KECCAK_W's and COPY_W's tables.
         let copies: Vec<_> = (0..table_counts.copy)
             .map(|i| {
-                Box::new(create_copy_air(proof_options).with_name(&format!("COPY[{i}]"))) as VmAir
+                Box::new(
+                    crate::table_airs::create_copy_w_air(proof_options)
+                        .with_name(&format!("{}[{i}]", crate::tables::copy_w::NAME)),
+                ) as VmAir
             })
             .collect();
         let keccaks: Vec<_> = (0..table_counts.keccak)
             .map(|i| {
-                Box::new(create_keccak_air(proof_options).with_name(&format!("KECCAK[{i}]")))
-                    as VmAir
+                Box::new(
+                    crate::table_airs::create_keccak_w_air(proof_options)
+                        .with_name(&format!("{}[{i}]", crate::tables::keccak_w::NAME)),
+                ) as VmAir
             })
             .collect();
         let keccak_rnds: Vec<_> = (0..table_counts.keccak_rnd)
@@ -1421,29 +1423,13 @@ impl VmAirs {
             }
         }
         self.word_tables = word_tables;
-        // KECCAK's tables are KECCAK_W's under the word format, ECREC's
-        // ECREC_W's, COPY's COPY_W's: the same counts, in their places.
+        // ECREC's tables are ECREC_W's under the word format: the same
+        // count, in their place.
         self.ecrecs = (0..self.ecrecs.len())
             .map(|i| {
                 Box::new(
                     crate::table_airs::create_ecrec_w_air(opts)
                         .with_name(&format!("{}[{i}]", crate::tables::ecrec_w::NAME)),
-                ) as VmAir
-            })
-            .collect();
-        self.keccaks = (0..self.keccaks.len())
-            .map(|i| {
-                Box::new(
-                    crate::table_airs::create_keccak_w_air(opts)
-                        .with_name(&format!("{}[{i}]", crate::tables::keccak_w::NAME)),
-                ) as VmAir
-            })
-            .collect();
-        self.copies = (0..self.copies.len())
-            .map(|i| {
-                Box::new(
-                    crate::table_airs::create_copy_w_air(opts)
-                        .with_name(&format!("{}[{i}]", crate::tables::copy_w::NAME)),
                 ) as VmAir
             })
             .collect();
@@ -1507,27 +1493,4 @@ pub(crate) fn compute_commit_bus_offset(
             .iter()
             .fold(FieldElement::<E>::zero(), |acc, term| acc + term),
     )
-}
-
-/// Bind the final cross-epoch GlobalMemory proof to the per-epoch proofs.
-///
-/// The final proof commits one local-to-global sub-table per epoch as its first
-/// `N` tables, so `final_proof.get(i).lde_trace_main_merkle_root()` is epoch
-/// `i`'s L2G commitment. `epoch_l2g_roots[i]` is the same root as committed in
-/// epoch `i`'s own proof. Equal roots prove the cross-epoch matching ran over
-/// the very same L2G tables the epochs committed (shared commitments).
-///
-/// `final_proof` is a [`MultiProofView`] (owned or archived-in-place), so this
-/// reads straight off either representation with no `MultiProof` deserialization.
-///
-#[cfg(test)]
-pub(crate) fn verify_l2g_commitment_binding_view(
-    epoch_l2g_roots: &[Commitment],
-    final_proof: MultiProofView<'_, F, E, ()>,
-) -> bool {
-    final_proof.len() >= epoch_l2g_roots.len()
-        && epoch_l2g_roots
-            .iter()
-            .enumerate()
-            .all(|(i, root)| *final_proof.get(i).lde_trace_main_merkle_root() == *root)
 }

@@ -297,8 +297,7 @@ pub enum BusId {
     Decode = 18,
     /// System call handling (CPU → HALT/COPY/KECCAK/ECSM/HINT for all ECALLs)
     Ecall = 19,
-    // ID 20 is reserved for the removed CommitNextByte bus: COMMIT's per-byte
-    // recursion moved to COPY, which chains over [`BusId::CopyNext`].
+    // ID 20 is reserved for the removed CommitNextByte bus.
     /// Commit output bus (sent by COPY's commit rows): verifier computes the receiver contribution externally
     /// from `VmProof.public_output` using the shared LogUp challenges
     Commit = 21,
@@ -340,13 +339,7 @@ pub enum BusId {
     /// ECSM receives Bit[ts, i] for each of the 256 k bits (mult = k[i]),
     /// and sends Bit[ts, idx_k] for the MSB (mult = μ).
     Bit = 30,
-
-    // =========================================================================
-    // Continuations
-    // =========================================================================
-    /// Cross-epoch memory bus: the local-to-global table's per-cell init/fini
-    /// boundary claims, matched across epochs by the final aggregation LogUp.
-    GlobalMemory = 31,
+    // ID 31 is reserved for the removed cross-epoch memory bus.
 
     // =========================================================================
     // LFM — the Lambda Field Machine (recursion machine; `lfm` module)
@@ -373,16 +366,7 @@ pub enum BusId {
     // =========================================================================
     // Unified copy primitive
     // =========================================================================
-    /// COPY self-referential streaming bus. A row sends
-    /// `(timestamp, src_incr, dst_incr, count_decr, is_set, is_write)` to the next
-    /// row and receives `(timestamp, src, dst, count, is_set, is_write)` from the
-    /// previous one. The functionality selectors travel inside the tuple, so a chain
-    /// cannot change operation half way through it — a guarantee that separating the
-    /// operations by bus id would otherwise have to carry structurally.
-    ///
-    /// ID 36: 32–35 are the LFM and BLAKE3 absorb buses, and 20 and 29 are gaps
-    /// left by removed buses, which a stale artifact would decode as this one.
-    CopyNext = 36,
+    // ID 36 is reserved for the removed byte COPY chain bus.
 
     // =========================================================================
     // Address range checks
@@ -502,7 +486,6 @@ impl BusId {
             BusId::Decode => "Decode",
             BusId::Ecall => "Ecall",
             BusId::Commit => "Commit",
-            BusId::CopyNext => "CopyNext",
             BusId::KeccakSponge => "KeccakSponge",
             BusId::Reg => "Reg",
             BusId::Keccak => "Keccak",
@@ -513,7 +496,6 @@ impl BusId {
             BusId::Cpu32 => "Cpu32",
             BusId::Ecdas => "Ecdas",
             BusId::Bit => "Bit",
-            BusId::GlobalMemory => "GlobalMemory",
             BusId::LfmMem => "LfmMem",
             BusId::LfmRange => "LfmRange",
             BusId::LfmPublic => "LfmPublic",
@@ -562,12 +544,10 @@ impl TryFrom<u64> for BusId {
             27 => Ok(BusId::Cpu32),
             28 => Ok(BusId::Ecdas),
             30 => Ok(BusId::Bit),
-            31 => Ok(BusId::GlobalMemory),
             32 => Ok(BusId::LfmMem),
             33 => Ok(BusId::LfmRange),
             34 => Ok(BusId::LfmPublic),
             35 => Ok(BusId::Blake3Absorb),
-            36 => Ok(BusId::CopyNext),
             38 => Ok(BusId::KeccakSponge),
             39 => Ok(BusId::Reg),
             37 => Ok(BusId::IsWh),

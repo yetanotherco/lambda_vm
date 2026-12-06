@@ -302,6 +302,7 @@ impl<T: Copy> PagedMem<T> {
     }
 
     /// True if no cell was ever `set`.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.pages
             .iter()

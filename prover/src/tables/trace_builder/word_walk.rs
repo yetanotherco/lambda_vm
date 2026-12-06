@@ -18,7 +18,7 @@
 //! chip's table.
 
 use super::super::bitwise::{BitwiseHistogram, BitwiseOperation};
-use super::super::copy::Functionality;
+use super::super::copy_w::Functionality;
 use super::super::copy_w::{self, CallMemory, CopyWordRow};
 use super::super::gpack::TraceForm;
 use super::super::mem_load2w::{self, Load2WRow};

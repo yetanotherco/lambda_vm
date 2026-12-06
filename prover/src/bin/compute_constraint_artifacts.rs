@@ -17,16 +17,10 @@
 //! `artifacts_are_invariant_across_trace_length`), so a table's file covers every
 //! blowup factor and every epoch size.
 //!
-//! ⚠️  But six tables are PARAMETERIZED, so this emits ONE REPRESENTATIVE, not
-//! the complete set: `PAGE` and `GLOBAL_MEMORY` fold a page base into constant
-//! bus terms, both `L2G` tables fold an epoch label, `CPU` its table's
-//! timestamp base and `REGISTER` the final PC timestamp. Their files are the
-//! artifact at `test_utils::PAGE_TEST_BASE` / `EPOCH_TEST_LABEL` / base 0 only. A real
-//! continuation proof needs one artifact per distinct page base and per distinct
-//! epoch label — see
+//! ⚠️  But two tables are PARAMETERIZED, so this emits ONE REPRESENTATIVE, not
+//! the complete set: `CPU` folds its table's timestamp base and `REGISTER` the
+//! final PC timestamp. Their files are the artifact at base 0 only — see
 //! `constraint_artifact_tests::parameterized_airs_vary_per_parameter_value`.
-//! Treating this directory as "the constraint artifacts" would be wrong for
-//! exactly the tables a continuation proof cares most about.
 //!
 //! ⚠️  These bytes are not an oracle. Nothing about a serialized artifact proves
 //! it matches the compiled folder — only

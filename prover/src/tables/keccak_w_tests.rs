@@ -657,17 +657,13 @@ fn program_digest(
     blake3::hash(&bytes).to_hex().to_string()
 }
 
-/// ★ KECCAK's and the word chips' constraint programs, byte for byte: KECCAK
-/// and KECCAK_W share their sponge rules' code, and a change to that code that
-/// moves either program, or any of the word chips', fails here.
+/// ★ The word chips' constraint programs, byte for byte: a change to the
+/// sponge rules' code (`keccak::emit_sponge_rules`) that moves KECCAK_W's
+/// program, or to any of the word chips', fails here.
 #[test]
 fn the_keccak_and_word_chip_constraint_programs_are_pinned() {
     let opts = stark::proof::options::ProofOptions::default_test_options();
     let got = [
-        (
-            "KECCAK",
-            program_digest(&crate::test_utils::create_keccak_air(&opts)),
-        ),
         (
             keccak_w::NAME,
             program_digest(&crate::test_utils::create_keccak_w_air(&opts)),
@@ -682,10 +678,6 @@ fn the_keccak_and_word_chip_constraint_programs_are_pinned() {
         ),
     ];
     let pinned = [
-        (
-            "KECCAK",
-            "f244f497cf3d56efe5c617c34f3813cd32bb0e71b5b9624a9427fbe89c55ac26",
-        ),
         (
             keccak_w::NAME,
             "d9c8fa00644f00b1990f936258ccc816062d2eaeaa0a54469b6dba8bca70b0aa",

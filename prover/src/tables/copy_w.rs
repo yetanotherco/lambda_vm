@@ -39,7 +39,6 @@ use executor::vm::instruction::execution::{
 };
 
 use super::bitwise::{BitwiseHistogram, BitwiseOperation, BitwiseOperationType};
-use super::copy::Functionality;
 use super::gpack::{TraceForm, WidthHint, generate_main};
 use super::memw_w::{MemwWordRow, MessageKind};
 use super::types::{BusId, FE, GoldilocksExtension, GoldilocksField, VmTable};
@@ -51,6 +50,17 @@ use crate::constraints::templates::emit_is_bit;
 
 /// The commit syscall's number (ecall 64).
 const COMMIT_SYSCALL_NUMBER: u64 = 64;
+
+/// Which functionality a COPY_W call is running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Functionality {
+    /// `memcpy` / `memmove`: RAM → RAM, snapshot order.
+    Copy,
+    /// `memset`: RAM → RAM, inverted order, so the fill propagates.
+    Set,
+    /// The commit syscall (ecall 64): RAM → COMMIT domain, snapshot order.
+    Write,
+}
 
 const MEMCPY_LO32: i64 = (DMA_MEMCPY_SYSCALL_NUMBER & 0xFFFF_FFFF) as i64;
 const MEMCPY_HI32: i64 = (DMA_MEMCPY_SYSCALL_NUMBER >> 32) as i64;

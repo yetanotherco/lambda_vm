@@ -108,10 +108,9 @@ pub enum PreprocessedRoute<'a> {
     /// KECCAK_RC and REGISTER: one shared `eq(point, ·)` per table with each
     /// column folded against it, one row per NONZERO entry.
     ConstMle(&'a [&'a [FE]]),
-    /// Check GLOBAL_MEMORY's OFFSET ramp and its INIT columns at the table's reduced point. INIT is
-    /// the ELF's genesis data and the cross-epoch proof has no prepared opening, so use
-    /// [`super::preprocessed::emit_sparse_mle_at`]. PAGE has one INIT byte column and PAGE_W has
-    /// four 16-bit INIT columns.
+    /// Check a page table's OFFSET ramp and its INIT columns at the table's reduced point. INIT is
+    /// the ELF's genesis data with no prepared opening, so use
+    /// [`super::preprocessed::emit_sparse_mle_at`]. PAGE_W has four 16-bit INIT columns.
     ///
     /// Determine whether INIT belongs in preprocessing from the page config and check the expected
     /// AIR width. Private-input pages commit INIT as main columns instead. Keep OFFSET in this

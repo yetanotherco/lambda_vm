@@ -550,23 +550,16 @@ fn sparse_only_program(column: &[FE], num_vars: usize, leg: bool) -> LfmProgram 
     program
 }
 
-/// A real page's genesis column: the bytes an ELF data page loads, zero to the
-/// end of the page.
-///
-/// ★ THE REAL OBJECT, not a hand-built vector. `page::preprocessed_columns` is
-/// what `global_memory_air` hands the verifier, column 1 is INIT, and the whole
-/// claim of the sparse route is about THAT column's shape — mostly zero, with a
-/// short nonzero prefix. A synthetic column could be sparse for reasons the real
-/// one is not.
+/// A byte page's genesis column: the bytes an ELF data page loads, zero to the
+/// end of the page. Mostly zero with a short nonzero prefix: the shape the
+/// sparse route is for.
 fn real_genesis_column(bytes: &[u8]) -> Vec<FE> {
-    let config = crate::tables::page::PageConfig::with_data(0, bytes.to_vec());
-    let mut columns = crate::tables::page::preprocessed_columns(&config);
-    assert_eq!(
-        columns.len(),
-        2,
-        "a non-private page carries OFFSET and INIT"
-    );
-    columns.remove(1)
+    assert!(bytes.len() <= crate::tables::page::DEFAULT_PAGE_SIZE);
+    let mut column = crate::tables::types::zeroed_fe_vec(crate::tables::page::DEFAULT_PAGE_SIZE);
+    for (slot, &byte) in column.iter_mut().zip(bytes) {
+        *slot = FE::from(u64::from(byte));
+    }
+    column
 }
 
 /// ★★ THE SPARSE LEG AGAINST THE FOLD IT REPLACES, AND AGAINST A THIRD

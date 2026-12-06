@@ -1,8 +1,8 @@
 //! A block's memory pages: their configuration ([`PageConfig`]), the
 //! private-input page math both the prover and the verifier derive from, the
 //! OFFSET column and the commitment pipeline the word format's page tables
-//! (`super::page_w`) share, and GLOBAL_MEMORY's byte-page preprocessed
-//! columns. The byte PAGE table these were written for is retired.
+//! (`super::page_w`) share. The byte PAGE table these were written for is
+//! retired.
 
 use math::polynomial::Polynomial;
 use stark::config::Commitment;
@@ -205,128 +205,6 @@ pub(crate) fn deferred_root(
         commit(&*pair, &pair_options, LeafLayout::RowPair)
     })
     .with_one_row(move || Some(commit(&*row, &row_options, LeafLayout::Row)))
-}
-
-// =========================================================================
-// GLOBAL_MEMORY's preprocessed columns (the epoch fixtures': OFFSET and a byte
-// INIT a row); they go with that table.
-// =========================================================================
-
-/// Number of preprocessed columns (OFFSET, INIT) of a byte page.
-pub const NUM_PREPROCESSED_COLS: usize = 2;
-
-/// Number of preprocessed columns of a **private-input** byte page: OFFSET
-/// only. INIT holds the private input, so it stays a main-trace column the
-/// verifier never recomputes; OFFSET is the row's address and is pinned.
-pub const NUM_PREPROCESSED_COLS_PRIVATE: usize = 1;
-
-/// A byte page's preprocessed root (OFFSET and INIT) under the row-pair leaf
-/// layout.
-pub fn compute_precomputed_commitment(config: &PageConfig, options: &ProofOptions) -> Commitment {
-    compute_precomputed_commitment_with(config, options, LeafLayout::RowPair)
-}
-
-/// [`compute_precomputed_commitment`] under an explicit leaf layout.
-pub fn compute_precomputed_commitment_with(
-    config: &PageConfig,
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Commitment {
-    commit_preprocessed_columns(
-        &preprocessed_columns(config),
-        DEFAULT_PAGE_SIZE,
-        options,
-        layout,
-    )
-}
-
-/// A byte page's preprocessed columns, `DEFAULT_PAGE_SIZE` tall: OFFSET
-/// (`0..page_size-1`) and INIT (the page's initial bytes, zeros where the ELF
-/// has none).
-pub fn preprocessed_columns(config: &PageConfig) -> Vec<Vec<FE>> {
-    let mut init_col = crate::tables::types::zeroed_fe_vec(DEFAULT_PAGE_SIZE);
-    for (i, slot) in init_col.iter_mut().enumerate() {
-        let init_byte = config
-            .init_values
-            .as_ref()
-            .and_then(|v| v.get(i).copied())
-            .unwrap_or(0);
-        *slot = FE::from(init_byte as u64);
-    }
-    vec![offset_column(), init_col]
-}
-
-/// A zero-init byte page's preprocessed columns: OFFSET and an all-zero INIT.
-fn zero_init_columns() -> Vec<Vec<FE>> {
-    vec![
-        offset_column(),
-        crate::tables::types::zeroed_fe_vec(DEFAULT_PAGE_SIZE),
-    ]
-}
-
-/// The zero-init byte page's preprocessed root (row pairs).
-pub fn zero_init_preprocessed_commitment(options: &ProofOptions) -> Commitment {
-    commit_preprocessed_columns(
-        &zero_init_columns(),
-        DEFAULT_PAGE_SIZE,
-        options,
-        LeafLayout::RowPair,
-    )
-}
-
-/// [`zero_init_preprocessed_commitment`] under `layout`.
-pub fn zero_init_preprocessed_commitment_for(
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Option<Commitment> {
-    Some(commit_preprocessed_columns(
-        &zero_init_columns(),
-        DEFAULT_PAGE_SIZE,
-        options,
-        layout,
-    ))
-}
-
-/// A zero-init byte page's root; a supplied row-pair root is used as is.
-pub fn zero_init_lazy_commitment_from(
-    root: Commitment,
-    options: &ProofOptions,
-) -> stark::lookup::LazyCommitment {
-    let options = options.clone();
-    stark::lookup::LazyCommitment::ready(root)
-        .with_one_row(move || zero_init_preprocessed_commitment_for(&options, LeafLayout::Row))
-}
-
-/// A private byte page's OFFSET-only root, computed on first use.
-pub fn private_page_lazy_commitment(options: &ProofOptions) -> stark::lookup::LazyCommitment {
-    deferred_root(|| vec![offset_column()], options)
-}
-
-/// An ELF data byte page's commitment source: the row-pair root `supplied`
-/// by the caller or computed on first use, and the one-row root computed on
-/// first use.
-pub fn data_page_lazy_commitment(
-    config: &PageConfig,
-    options: &ProofOptions,
-    supplied: Option<Commitment>,
-) -> stark::lookup::LazyCommitment {
-    let base = match supplied {
-        Some(c) => stark::lookup::LazyCommitment::ready(c),
-        None => {
-            let (config, options) = (config.clone(), options.clone());
-            stark::lookup::LazyCommitment::deferred(move || {
-                compute_precomputed_commitment(&config, &options)
-            })
-        }
-    };
-    let (config, options) = (config.clone(), options.clone());
-    base.with_one_row(move || {
-        Some(compute_precomputed_commitment_with(
-            &config,
-            &options,
-            LeafLayout::Row,
-        ))
-    })
 }
 
 // =========================================================================

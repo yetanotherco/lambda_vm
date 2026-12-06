@@ -375,9 +375,9 @@ pub fn emit_const_mle_at(b: &mut LfmBuilder, columns: &[&[FE]], point: &[Ext]) -
 /// ★ THE IDENTITY RAMP'S MULTILINEAR EXTENSION, IN CLOSED FORM.
 ///
 /// `page::offset_column()` is `(0..DEFAULT_PAGE_SIZE).map(FE::from)` — the row
-/// index itself — and it is the preprocessed column every GLOBAL_MEMORY table
-/// carries (`continuation.rs:241-251`: OFFSET alone on a private-input page,
-/// OFFSET and INIT on any other). Its extension is the one multilinear
+/// index itself — and it is the preprocessed column every page table carries
+/// (OFFSET alone on a private-input page, OFFSET and INIT on any other). Its
+/// extension is the one multilinear
 /// polynomial with a one-line answer:
 ///
 /// ```text

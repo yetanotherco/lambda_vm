@@ -1548,7 +1548,6 @@ impl<'a> WindowedTraceBuilder<'a> {
                 &max_rows,
                 private_input,
                 terminal,
-                false,
                 &skip,
                 Some(pre),
             )?
@@ -1565,7 +1564,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             &max_rows,
             private_input,
             true,
-            false,
             &skip,
             Some(pre),
         )
@@ -1640,7 +1638,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             &max_rows,
             private_input,
             terminal,
-            false,
             &skip,
             Some(pre),
         )?;
@@ -1719,7 +1716,6 @@ impl<'a> WindowedTraceBuilder<'a> {
             &max_rows,
             private_input,
             true,
-            false,
             &skip,
             Some(pre),
         )
@@ -2396,7 +2392,7 @@ impl WalkedWindow {
         let w = &self.walk;
         let _ = write!(
             d,
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
+            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
             self.cpu_ops,
             w.memw.register_rows,
             w.lt_ops,
@@ -2408,7 +2404,6 @@ impl WalkedWindow {
             w.cpu32_ops,
             w.ecsm_ops,
             w.ecdas_ops,
-            w.copy_ops,
             w.hint_ops,
             w.ecrec_ops,
             w.word_rows,
@@ -4238,7 +4233,6 @@ struct Kept {
 /// window into a [`BlockVec`] (blocks of its table's chunk, or 64 MiB).
 pub(super) struct KeptRest {
     bitwise_ops: BlockVec<super::BitwiseOperation>,
-    copy_ops: BlockVec<super::copy::CopyOperation>,
     keccak_ops: BlockVec<super::keccak::KeccakOperation>,
     blake3_ops: BlockVec<super::Blake3Operation>,
     blake3_absorb_ops: BlockVec<super::blake3::Blake3AbsorbOperation>,
@@ -4255,10 +4249,6 @@ pub(super) struct KeptRest {
 /// compact rows, one of the two lists whose blocks pass 64 MiB.
 pub(super) const ECDAS_BLOCK_ROWS: usize = 1 << 17;
 
-/// COPY rows a block of the kept COPY ops holds: the block's COPY cut
-/// (`block_whir::BLOCK_COPY_ROWS_LOG2`), so a cut is a block (48 MiB of rows).
-pub(super) const COPY_BLOCK_ROWS: usize = 1 << 20;
-
 impl KeptRest {
     fn new(m: &crate::tables::MaxRowsConfig) -> Self {
         fn list<T>(chunk: usize) -> BlockVec<T> {
@@ -4266,7 +4256,6 @@ impl KeptRest {
         }
         Self {
             bitwise_ops: list(usize::MAX),
-            copy_ops: BlockVec::new(COPY_BLOCK_ROWS),
             keccak_ops: list(usize::MAX),
             blake3_ops: list(usize::MAX),
             blake3_absorb_ops: list(usize::MAX),
@@ -4283,7 +4272,6 @@ impl KeptRest {
     fn from_walk(walk: &mut WalkOutputs) -> Self {
         Self {
             bitwise_ops: BlockVec::from_vec(std::mem::take(&mut walk.bitwise_ops)),
-            copy_ops: BlockVec::from_vec(std::mem::take(&mut walk.copy_ops)),
             keccak_ops: BlockVec::from_vec(std::mem::take(&mut walk.keccak_ops)),
             blake3_ops: BlockVec::from_vec(std::mem::take(&mut walk.blake3_ops)),
             blake3_absorb_ops: BlockVec::from_vec(std::mem::take(&mut walk.blake3_absorb_ops)),
@@ -4302,7 +4290,7 @@ impl KeptRest {
 
     /// Each list's (name, heap bytes, largest single allocation). ECSM's
     /// counts the steps' buffer each op's witness owns as well.
-    fn sizes(&self) -> [(&'static str, usize, usize); 10] {
+    fn sizes(&self) -> [(&'static str, usize, usize); 9] {
         fn of<T>(name: &'static str, list: &BlockVec<T>) -> (&'static str, usize, usize) {
             (name, list.heap_bytes(), list.largest_bytes())
         }
@@ -4326,7 +4314,6 @@ impl KeptRest {
         };
         [
             of("bitwise", &self.bitwise_ops),
-            of("copy", &self.copy_ops),
             of("keccak", &self.keccak_ops),
             of("blake3", &self.blake3_ops),
             of("blake3_absorb", &self.blake3_absorb_ops),
@@ -4505,7 +4492,6 @@ impl Kept {
             cpu32_ops,
             ecsm_ops,
             ecdas_ops,
-            copy_ops,
             hint_ops,
             ecrec_ops,
             cpu_side,
@@ -4534,7 +4520,6 @@ impl Kept {
         }
         let rest = &mut self.rest;
         rest.bitwise_ops.extend(bitwise_ops);
-        rest.copy_ops.extend(copy_ops);
         rest.keccak_ops.extend(keccak_ops);
         rest.blake3_ops.extend(blake3_ops);
         rest.blake3_absorb_ops.extend(blake3_absorb_ops);
@@ -5314,7 +5299,6 @@ fn concatenate(
     let mut lt = Vec::with_capacity(n);
     let mut shift = Vec::with_capacity(n);
     let mut bitwise = Vec::with_capacity(n);
-    let mut copy = Vec::with_capacity(n);
     let mut keccak = Vec::with_capacity(n);
     let mut blake3 = Vec::with_capacity(n);
     let mut blake3_absorb = Vec::with_capacity(n);
@@ -5333,7 +5317,6 @@ fn concatenate(
         lt.push(walk.lt_ops);
         shift.push(walk.shift_ops);
         bitwise.push(walk.bitwise_ops);
-        copy.push(walk.copy_ops);
         keccak.push(walk.keccak_ops);
         blake3.push(walk.blake3_ops);
         blake3_absorb.push(walk.blake3_absorb_ops);
@@ -5368,7 +5351,6 @@ fn concatenate(
         cpu32_ops: cat(cpu32),
         ecsm_ops: cat(ecsm),
         ecdas_ops: cat(ecdas),
-        copy_ops: cat(copy),
         hint_ops: cat(hint),
         ecrec_ops: cat(ecrec),
     };
@@ -6035,7 +6017,6 @@ fn assemble(
     } = walk;
     let KeptRest {
         bitwise_ops,
-        copy_ops,
         keccak_ops,
         blake3_ops,
         blake3_absorb_ops,
@@ -6099,7 +6080,6 @@ fn assemble(
         branch_ops,
         mul_ops,
         dvrm_ops,
-        copy_ops,
         keccak_ops,
         blake3_ops,
         blake3_absorb_ops,
@@ -6492,7 +6472,7 @@ mod block_tests {
         let mut bare = op;
         bare.witness.steps = Vec::new();
         rest.ecsm_ops.push(bare);
-        let (name, bytes, largest) = rest.sizes()[6];
+        let (name, bytes, largest) = rest.sizes()[5];
         assert_eq!(name, "ecsm");
         assert_eq!(bytes, rest.ecsm_ops.heap_bytes() + steps);
         assert_eq!(largest, rest.ecsm_ops.largest_bytes().max(steps));

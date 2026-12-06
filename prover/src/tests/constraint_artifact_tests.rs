@@ -681,52 +681,28 @@ fn artifacts_are_invariant_across_trace_length() {
     }
 }
 
-/// The six PARAMETERIZED tables produce a different program per parameter
-/// value.
+/// The PARAMETERIZED tables produce a different program per parameter value.
 ///
-/// `PAGE` / `GLOBAL_MEMORY` fold a page base into constant bus terms; the two
-/// `L2G` tables fold an epoch label; `CPU` folds its table's timestamp base and
-/// `REGISTER` the final PC timestamp (main's preprocessed clock and final
-/// register pin). This test does not assert that away — it
-/// characterizes it, because it is a real property of the current constraints
-/// and the recursion machine has to plan around it.
+/// `CPU` folds its table's timestamp base and `REGISTER` the final PC
+/// timestamp (main's preprocessed clock and final register pin). This test
+/// does not assert that away — it characterizes it, because it is a real
+/// property of the current constraints and the recursion machine has to plan
+/// around it.
 ///
 /// # The variation is NOT confined to constant VALUES
 ///
-/// The obvious guess is that two parameter values give the same node array with
-/// one constant swapped. That is what `PAGE` and `GLOBAL_MEMORY` do, and it is
-/// wrong in general: the builder interns constants by value, so a parameter
-/// whose value happens to already be in the constant table costs no new node,
-/// while a fresh value appends one — which shifts every later node id and hence
-/// the constraint ROOTS. `L2G_GLOBAL` at `epoch_label = 1` reuses the existing
-/// `1` constant; at `epoch_label = 7` it appends. Same algebra, different node
-/// count and different root ids.
-///
-/// This matters for the machine-side fix: "swap one constant per page" would be
-/// a cheap patch and it is not available. Promoting the parameter to a runtime
-/// uniform is, because the ALGEBRA is invariant — which is what the shape and
-/// metadata assertions below pin.
+/// The builder interns constants by value, so a parameter whose value happens
+/// to already be in the constant table costs no new node, while a fresh value
+/// appends one — which shifts every later node id and hence the constraint
+/// ROOTS. "Swap one constant per table" is therefore not a cheap patch;
+/// promoting the parameter to a runtime uniform is, because the ALGEBRA is
+/// invariant — which is what the shape and metadata assertions below pin.
 #[test]
 fn parameterized_airs_vary_per_parameter_value() {
     let opts = GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 valid");
 
     // (label, artifact at parameter A, artifact at parameter B)
     let cases: Vec<(&str, ConstraintArtifact, ConstraintArtifact)> = vec![
-        (
-            "GLOBAL_MEMORY",
-            ConstraintArtifact::capture(&create_global_memory_air(&opts, 0x1000)),
-            ConstraintArtifact::capture(&create_global_memory_air(&opts, 0x9000)),
-        ),
-        (
-            "L2G_GLOBAL",
-            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_global_air(&opts, 1)),
-            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_global_air(&opts, 7)),
-        ),
-        (
-            "L2G_MEMORY",
-            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_memory_air(&opts, 1)),
-            ConstraintArtifact::capture(&crate::epoch_air_fixtures::l2g_memory_air(&opts, 7)),
-        ),
         (
             "CPU",
             ConstraintArtifact::capture(&create_cpu_air(&opts, 0)),
@@ -766,14 +742,8 @@ fn parameterized_airs_vary_per_parameter_value() {
         // constant table costs no new ConstBase node while a fresh one appends,
         // which shifts every later node id.
         //
-        // MEASURED, and note the counts are not all +1: L2G_GLOBAL moves 1 node
-        // for 1 constant, L2G_MEMORY moves 2 for 1. The second node is some
-        // further CSE difference downstream of the reused constant (L2G_MEMORY
-        // at epoch_label = 1 contributes the constant 0, which IS node id 0, so
-        // expressions over it have more chance to coincide with existing ones) —
-        // that specific explanation is inferred, not verified, so the bound
-        // below is deliberately loose. What is being pinned is only that the
-        // delta stays local rather than the algebra changing shape.
+        // What is pinned is only that the delta stays local rather than the
+        // algebra changing shape.
         //
         // CPU's base enters at each timestamp offset it sends (0, +1, +2 and the
         // previous PC's −3), so it may intern one constant per offset.
@@ -798,71 +768,6 @@ fn parameterized_airs_vary_per_parameter_value() {
         );
     }
     println!();
-}
-
-/// GLOBAL_MEMORY has a second, ENUMERABLE axis: private-input pages preprocess
-/// OFFSET only, which changes the artifact's SHAPE rather than a constant.
-///
-/// Worth separating from the parameter axis above because the two have very
-/// different consequences. A page base is an arbitrary address, so its artifact
-/// set is unbounded; `is_private_input` is a boolean, so GLOBAL_MEMORY simply has
-/// two shape variants and both can be enumerated. This pins that the difference
-/// is confined to the preprocessed-column fields and does not touch the program.
-#[test]
-fn global_memory_private_input_is_a_second_shape_not_a_second_program() {
-    use crate::tables::page::PageConfig;
-    let opts = GoldilocksCubicProofOptions::with_blowup(2).expect("blowup=2 valid");
-
-    let elf_page = PageConfig::zero_init(PAGE_TEST_BASE);
-    let mut private_page = PageConfig::zero_init(PAGE_TEST_BASE);
-    private_page.is_private_input = true;
-
-    let elf = ConstraintArtifact::capture(&crate::epoch_air_fixtures::global_memory_air(
-        &opts,
-        &elf_page,
-        Some([0u8; 32]),
-    ));
-    let private = ConstraintArtifact::capture(&crate::epoch_air_fixtures::global_memory_air(
-        &opts,
-        &private_page,
-        Some([0u8; 32]),
-    ));
-
-    // Same constraints, same metadata: the bus interactions depend only on the
-    // page base, which is equal here.
-    assert_eq!(elf.nodes, private.nodes, "the program must not vary");
-    assert_eq!(elf.base_consts, private.base_consts);
-    assert_eq!(elf.roots, private.roots);
-    assert_eq!(elf.meta, private.meta);
-
-    // The shape does vary, in exactly the preprocessed fields. Both variants are
-    // preprocessed; they differ in HOW MANY columns. An ELF page commits OFFSET
-    // and INIT, so the verifier recomputes the genesis values from the ELF. A
-    // private-input page commits OFFSET alone — INIT is the private input and
-    // stays a main-trace column, but OFFSET is the row's address and leaving it
-    // prover-chosen would let a genesis token name an arbitrary address.
-    assert!(elf.shape.is_preprocessed, "an ELF page is preprocessed");
-    assert!(
-        private.shape.is_preprocessed,
-        "a private-input page still preprocesses OFFSET"
-    );
-    assert_eq!(
-        elf.shape.num_precomputed_columns,
-        crate::tables::global_memory::NUM_PREPROCESSED_COLS as u32,
-        "an ELF page commits OFFSET and INIT"
-    );
-    assert_eq!(
-        private.shape.num_precomputed_columns,
-        crate::tables::page::NUM_PREPROCESSED_COLS_PRIVATE as u32,
-        "a private-input page commits OFFSET only"
-    );
-
-    let mut normalized = private.shape.clone();
-    normalized.num_precomputed_columns = elf.shape.num_precomputed_columns;
-    assert_eq!(
-        normalized, elf.shape,
-        "the two variants must differ ONLY in the preprocessed-column fields"
-    );
 }
 
 /// An artifact captured from one table must not validate against another.

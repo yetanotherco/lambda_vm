@@ -719,11 +719,9 @@ const SPONGE_COLUMNS: SpongeColumns = SpongeColumns {
     out_lo: cols::OUT_LO,
     out_end: cols::OUT_END,
     prev: cols::PREV,
-    msg: cols::MSG,
     full: cols::FULL,
     part: cols::PART,
     input_state: cols::INPUT_STATE,
-    msg_zero: false,
 };
 
 /// `s_i` as an expression.

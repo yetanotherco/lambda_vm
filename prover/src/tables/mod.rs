@@ -34,7 +34,6 @@ pub mod branch;
 pub mod bytewise;
 #[cfg(test)]
 mod call_tables_tests;
-pub mod copy;
 pub mod copy_w;
 #[cfg(test)]
 mod copy_w_tests;
@@ -50,7 +49,6 @@ mod ecrec_w_tests;
 pub mod ecsm;
 pub mod eq;
 pub mod fp381;
-pub mod global_memory;
 pub mod halt;
 pub mod hint;
 pub mod is_wh;
@@ -61,7 +59,6 @@ pub mod keccak_w;
 #[cfg(test)]
 mod keccak_w_tests;
 pub mod local_bytes;
-pub mod local_to_global;
 pub mod lt;
 pub mod mem_load2w;
 pub mod mem_load8;

@@ -37,12 +37,6 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
     ("BRANCH", 14, &super::branch::WIDTHS, "4,1,4x4,1x8"),
     ("BYTEWISE", 26, &super::bytewise::WIDTHS, "1x26"),
     (
-        "COPY",
-        41,
-        &super::copy::WIDTHS,
-        "4,1x9,4x2,2x4,4x2,2x5,1x5,2x4,1x9",
-    ),
-    (
         "CPU",
         42,
         &super::cpu::WIDTHS_INROW,
@@ -112,12 +106,6 @@ const SEEDS: &[(&str, usize, &WidthHint, &str)] = &[
         228,
         &super::fp381::WIDTHS_FP,
         "4,1,4x6,1x5,2x144,1x47,2x24",
-    ),
-    (
-        "KECCAK",
-        907,
-        &super::keccak::WIDTHS,
-        "4,2,1x488,2,4x4,2x4,1x408",
     ),
     ("LT", 17, &super::lt::WIDTHS, "4,1x2,4,1x4,2x4,1x5"),
     (

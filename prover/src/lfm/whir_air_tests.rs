@@ -1,15 +1,12 @@
 //! Gates for the zerocheck rule's value.
 //!
-//! The shape under test is a REAL one: `l2g_memory_air`'s, laid out by the same
+//! The shape under test is a REAL one: the LT AIR's, laid out by the same
 //! `TableLayout::new` both sides of the argument call (`multilinear_prove.rs`'s
 //! `layout_of`), so the DAG, its roots, its selectors and its factor kinds are
 //! the production ones. Its `num_vars` is small because the SHAPE is what the
-//! emitter reproduces and the shape does not vary with the row count — epoch-0
-//! heights belong to the census and to the box, not to this gate.
+//! emitter reproduces and the shape does not vary with the row count.
 //!
-//! ⚠ MEASURED, and the reason a second shape is here: the l2g memory AIR
-//! compiles to ONE root with NO selector, so on it alone the batching fold and
-//! the selector multiply are terms the form states and the gate never reaches.
+//! A second shape covers the batching fold and the selector multiply on purpose:
 //! [`ThreeRootsOneSelector`] carries both, through the same compiler.
 
 use stark::multilinear_air::{IrShape, Uniforms, beta_powers};
@@ -47,23 +44,16 @@ fn options() -> stark::proof::options::ProofOptions {
         .expect("valid options")
 }
 
-/// The production shape: the local-to-global memory AIR, laid out exactly as
-/// both sides of a real proof lay it out.
-///
-/// Chosen because it is a real AIR that this laptop can build — most of the
-/// VM's tables need the guest ELF, and the two global AIRs beside this one
-/// carry `EmptyConstraints` and so have no roots to batch at all.
+/// The production shape: the LT AIR, laid out exactly as both sides of a real
+/// proof lay it out. A real AIR with constraints that needs no guest ELF.
 fn production_shape(num_vars: usize) -> Shape {
     let opts = options();
-    let air = crate::epoch_air_fixtures::l2g_memory_air(
-        &opts,
-        crate::tables::local_to_global::epoch_label(1),
-    );
+    let air = crate::table_airs::create_lt_air(&opts);
     let layout = TableLayout::<F, E>::new(
         air.constraint_program(),
         air.constraints_meta(),
         air.bus_interactions(),
-        crate::tables::local_to_global::cols::NUM_COLUMNS,
+        crate::tables::lt::cols::NUM_COLUMNS,
         num_vars,
         Uniforms::default(),
     )
@@ -120,12 +110,12 @@ fn stress_shape(num_vars: usize) -> Shape {
         (),
         ThreeRootsOneSelector,
     >::new(
-        crate::tables::local_to_global::cols::NUM_COLUMNS,
+        crate::tables::lt::cols::NUM_COLUMNS,
         stark::lookup::AuxiliaryTraceBuildData {
             // ⚠ The layout needs a bus — `TableLayout::new` refuses a table with
             // no interactions (`EmptyPolynomial`, measured). These are the
             // production AIR's own, so the column indices they read exist.
-            interactions: crate::tables::local_to_global::memory_bus_interactions(),
+            interactions: crate::tables::lt::bus_interactions(),
         },
         &opts,
         1,
@@ -135,7 +125,7 @@ fn stress_shape(num_vars: usize) -> Shape {
         air.constraint_program(),
         air.constraints_meta(),
         air.bus_interactions(),
-        crate::tables::local_to_global::cols::NUM_COLUMNS,
+        crate::tables::lt::cols::NUM_COLUMNS,
         num_vars,
         Uniforms::default(),
     )
@@ -145,16 +135,12 @@ fn stress_shape(num_vars: usize) -> Shape {
 
 /// The shapes under gate, with a name for the failure message.
 ///
-/// ⚠ Both are the SAME AIR at two heights, because it is the only real AIR this
-/// laptop can build with constraints on it: every VM table needs the guest ELF,
-/// and the two global AIRs beside it carry `EmptyConstraints` and have no roots
-/// to batch. Whatever roots and selectors this one does not have are terms the
-/// form states and this gate does not exercise — said here rather than left to
-/// read as full coverage.
+/// The production shapes are the SAME AIR at two heights; the word format's
+/// tables are gated beside them ([`word_airs`]).
 fn shapes() -> Vec<(&'static str, Shape)> {
     vec![
-        ("l2g_memory num_vars=4", production_shape(4)),
-        ("l2g_memory num_vars=7", production_shape(7)),
+        ("lt num_vars=4", production_shape(4)),
+        ("lt num_vars=7", production_shape(7)),
         ("three roots, one selector, num_vars=4", stress_shape(4)),
         ("three roots, one selector, num_vars=6", stress_shape(6)),
     ]
