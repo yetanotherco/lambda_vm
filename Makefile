@@ -1081,11 +1081,16 @@ check-production-binaries:
 	fi
 	cargo build --locked --release -p cli --bin cli
 
-# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs.
+# Opt-in default-pipeline GPU benchmarks over checksummed mainnet inputs. The
+# CUDA CLI proves; a CLI built without cuda (copied aside first, since both
+# builds write target/release/cli) times verify, a CPU-build time.
 .PHONY: bench-mainnet-blocks
 bench-mainnet-blocks: executor/program_artifacts/rust/ethrex.elf
+	cargo build --release --locked -p cli
+	cp target/release/cli target/release/cli-verify-cpu
 	cargo build --release --locked -p cli --features cuda
 	python3 -u scripts/bench_mainnet_blocks.py --cli target/release/cli \
+		--verify-cli target/release/cli-verify-cpu \
 		--elf executor/program_artifacts/rust/ethrex.elf \
 		--inputs tooling/ethrex-block-converter/caches/mainnet-bench \
 		--out target/mainnet-bench

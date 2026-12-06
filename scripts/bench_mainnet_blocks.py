@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Prove and verify pinned mainnet fixtures with the default block pipeline."""
+"""Prove and verify pinned mainnet fixtures with the default block pipeline.
+
+Proofs are made by the production CUDA CLI (--cli). Verify is timed with a
+second CLI built WITHOUT the cuda feature (--verify-cli): the verifier runs on
+the CPU in every build, and every verify time this prints is a CPU-build time.
+"""
 
 import argparse
 import csv
@@ -15,6 +20,9 @@ RELEASE = "https://github.com/yetanotherco/lambda_vm/releases/download/bench-fix
 MANIFEST = Path(__file__).with_name("bench_mainnet_blocks.tsv")
 PRESSURE_COUNTERS = ("compact_stall", "thp_fault_fallback")
 TEST = "lfm::levels_tests::rta_a_real_block_through_its_levels"
+# Bytes only a cuda build carries: the device crate's paths and its driver
+# bindings, and a line `prove-base` prints in a cuda build only.
+CUDA_MARKERS = (b"math-cuda/src", b"cudarc", b"BLOCK BASE GRINDS ON THE CARD")
 
 
 def read_manifest(path):
@@ -96,7 +104,12 @@ def execute_census(binary, elf, input_path, path, env):
             print(line)
 
 
-def production_runs(binary, elf, number_of_runs, block, input_path, out, env):
+def cuda_build(binary):
+    data = binary.read_bytes()
+    return [marker.decode() for marker in CUDA_MARKERS if marker in data]
+
+
+def production_runs(binary, verifier, elf, number_of_runs, block, input_path, out, env):
     proof = out / "proof.bin"
     samples = []
     for attempt in range(number_of_runs + 4):
@@ -109,7 +122,7 @@ def production_runs(binary, elf, number_of_runs, block, input_path, out, env):
         after = pressure()
         delta = {key: after[key] - before[key] for key in before}
         verify, _ = logged_run(
-            [binary, "verify", proof, elf, "--time"],
+            [verifier, "verify", proof, elf, "--time"],
             out / f"{block}-{label}.verify.log", env,
         )
         if "Verification succeeded!" not in verify or "BLOCK SECURITY: production" not in prove:
@@ -122,7 +135,7 @@ def production_runs(binary, elf, number_of_runs, block, input_path, out, env):
         size = proof.stat().st_size
         print(f"RUN {block} {label} {'CLEAN' if clean else 'DIRTY'} VERIFIED "
               f"whole={whole:.3f} lock={lock:.3f} adjusted={adjusted:.3f} "
-              f"pressure={delta} proof_bytes={size} peak_rss_kib={rss} verify={verify_s:.3f}")
+              f"pressure={delta} proof_bytes={size} peak_rss_kib={rss} verify_cpu={verify_s:.3f}")
         for line in prove.splitlines():
             if line.startswith(("BLOCK PHASES:", "BLOCK LEVEL ", "BLOCK CALL TABLE ")):
                 print(line)
@@ -139,8 +152,10 @@ def production_runs(binary, elf, number_of_runs, block, input_path, out, env):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     binary = parser.add_mutually_exclusive_group(required=True)
-    binary.add_argument("--cli", type=Path, help="production CUDA CLI")
+    binary.add_argument("--cli", type=Path, help="production CUDA CLI (proves)")
     binary.add_argument("--test-bin", type=Path, help="prover lib test binary with cuda,test-security")
+    parser.add_argument("--verify-cli", type=Path,
+                        help="CLI built without the cuda feature; times verify (needed with --cli)")
     parser.add_argument("--elf", type=Path, required=True)
     parser.add_argument("--inputs", type=Path, required=True, help="fixture cache directory")
     parser.add_argument("--out", type=Path, required=True, help="run logs and last proof directory")
@@ -151,6 +166,18 @@ def main():
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
+    verifier = None
+    if args.cli:
+        if args.verify_cli is None:
+            parser.error("--cli needs --verify-cli: verify is timed on a build without cuda")
+        verifier = args.verify_cli.resolve(strict=True)
+        if verifier == args.cli.resolve(strict=True):
+            parser.error("--verify-cli is the proving CLI; build one without the cuda feature")
+        if markers := cuda_build(verifier):
+            parser.error(f"--verify-cli {verifier} is a cuda build (carries {markers})")
+        print(f"VERIFY CLI {verifier} sha256={sha256(verifier)} (no cuda: CPU-build verify times)")
+    elif args.verify_cli is not None:
+        parser.error("--verify-cli times verify after --cli; --test-bin does not time it")
 
     fixtures = read_manifest(args.manifest)
     blocks = args.block or list(fixtures)
@@ -181,7 +208,7 @@ def main():
             else:
                 cli = args.cli.resolve(strict=True)
                 execute_census(cli, elf, path, args.out / f"{block}.execute.log", env)
-                production_runs(cli, elf, args.runs, block, path, args.out, env)
+                production_runs(cli, verifier, elf, args.runs, block, path, args.out, env)
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
             print(f"BLOCK FAILED {block} {error}", file=sys.stderr)
             failed.append(block)
