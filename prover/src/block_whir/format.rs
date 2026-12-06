@@ -637,8 +637,7 @@ pub fn b3_base_group_polys() -> usize {
 /// ★ A FORMAT VALUE. The prover and the verifier of one block take it from
 /// their [`BlockFormat`] (production: [`b3_base_rounds`], the base's knob,
 /// unset the round form [`B3Rounds::WHIR3`]; the CLI's default block:
-/// [`B3Rounds::WHIR3`], a constant; the earlier pinned levels verifier,
-/// `verify_block_levels`: `Fri`); it reaches the proof through the chains'
+/// [`B3Rounds::WHIR3`], a constant); it reaches the proof through the chains'
 /// config ([`BlockFormat::chain_config`], bound by the fold word) and the
 /// statement tag (`/W<shrink>` and the cap rule, `/Cq` for caps by Q, both
 /// from [`B3Rounds::tag_word`], [`block_format_tag`]). Never read from a

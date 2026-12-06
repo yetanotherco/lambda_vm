@@ -5,9 +5,8 @@ use crate::lfm::{
     b3l_tables::B3lShape,
     block_node::{BlockBindings, bind_and_publish_with},
     executor::execute,
-    last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION, last_wire},
+    last_level::{CLUSTER_POINTS_FILE_VERSION, LAST_FILE_HEADER, LAST_FILE_VERSION},
     whir_block::{LeafChecks, leaf_program_as_carrier, leaf_program_with, range_labels},
-    wire::WireFormat,
     wlfm::LeafArtifacts,
 };
 use crate::tables::types::FE;
@@ -956,7 +955,7 @@ fn a_file_is_refused_under_any_other_map() {
     verify_file(&f.elf, f.base.statement(), &file).unwrap();
     check_range_shipment(&f.elf, f.base.statement(), &f.map, &file, PROFILE).unwrap();
     assert!(
-        levels::verify_block_levels_file(&f.elf, f.base.statement(), &file)
+        levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
             .unwrap_err()
             .contains("version")
     );
@@ -2186,7 +2185,7 @@ fn digest(bytes: &[u8]) -> String {
 // The archive pin runs under deterministic settings even when the ordinary
 // test-security suite was started without them.
 fn deterministic_pin_process(test: &str) -> bool {
-    if super::pin_process::deterministic() && last_wire() == Ok(WireFormat::Dedup) {
+    if super::pin_process::deterministic() {
         return false;
     }
     super::pin_process::run_alone(test);
@@ -2396,11 +2395,11 @@ fn proved_leaves(plan: &WhirBlockPlan, base: &AnyBlockWhirProof) -> Vec<ProvedLe
 }
 
 /// The range reader refuses a file of any other version, profile, wire code
-/// or magic before any program is derived, and each default reader refuses
+/// or magic before any program is derived, and the default reader refuses
 /// the range file by its version.
 #[test]
 fn range_and_default_readers_refuse_other_versions_before_derivation() {
-    use crate::lfm::last_level::{LAST_FILE_VERSION_POINTS, version_name};
+    use crate::lfm::last_level::LAST_FILE_VERSION_POINTS;
 
     let f = fixture();
     let file = join_file();
@@ -2441,20 +2440,6 @@ fn range_and_default_readers_refuse_other_versions_before_derivation() {
         assert_eq!(DERIVATIONS.with(std::cell::Cell::get), before);
     }
     assert_eq!(CLUSTER_COMPRESSION_FILE_VERSION, 0x83);
-    assert_eq!(
-        [0x80, 0x83, 0xff, 4, 0].map(version_name),
-        ["0x80", "0x83", "0xff", "4", "0"]
-    );
-    // The range file handed to the version-1 reader is refused by its
-    // version, named.
-    let error = crate::lfm::last_level::read_last_level_file(&file, LAST)
-        .map(drop)
-        .unwrap_err();
-    assert!(
-        error.contains("file version 0x83, this verifier reads")
-            && error.contains("(version 0x83: a range file"),
-        "{error}"
-    );
     let error = levels::verify_blake3_block_compression(&f.elf, f.base.statement(), &file, PROFILE)
         .unwrap_err();
     assert!(
@@ -2672,9 +2657,14 @@ fn a_range_that_runs_every_cycle_still_ships_two_leaves() {
     assert_eq!(map.partition.num_leaves(), 2);
     verify_file(&elf, shipped.statement.view(), &shipped.file).expect("the cluster entry accepts");
     assert!(
-        levels::verify_block_levels_file(&elf, shipped.statement.view(), &shipped.file)
-            .unwrap_err()
-            .contains("version")
+        levels::verify_blake3_block_compression(
+            &elf,
+            shipped.statement.view(),
+            &shipped.file,
+            PROFILE
+        )
+        .unwrap_err()
+        .contains("version")
     );
     let (map, order) = LeafMap::from_owners(&[1, 1, 1], 3).unwrap();
     assert!(map.is_none());

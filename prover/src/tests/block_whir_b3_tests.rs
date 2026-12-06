@@ -65,11 +65,7 @@ fn the_recursion_entry_points_refuse_a_base_only_process() {
             "fn level_plan_with(",
             "WhirBlockPlan::derive_blake3",
         ),
-        (
-            levels,
-            "fn prove_block_levels_with(",
-            "check_binding(binding, stop)",
-        ),
+        (levels, "fn prove_block_levels_format(", "check_stop(stop)"),
         (
             cluster,
             "fn cluster_plan_from(",

@@ -19,21 +19,17 @@
 //! # Never from a proof
 //!
 //! Every level's program and artifacts come from the plan (the trusted ELF and
-//! the statement) and the level below's artifacts ([`derive_levels_last`]): a
-//! verifier derives them all, with every prepared stack committed on the host,
-//! and checks only the last proof ([`verify_levels`]); each level below is
-//! checked by the one above it, in-guest. A proof is read only to fill the next
-//! level's arena — the witness.
+//! the statement) and the level below's artifacts: a verifier derives them
+//! all and checks only the last proof
+//! ([`verify_blake3_block_compression`]); each level below is checked by the
+//! one above it, in-guest. A proof is read only to fill the next level's
+//! arena — the witness.
 //!
-//! Level 1's instruction columns are bound one of two ways, a verifier
-//! constant ([`Level1Binding`]; the default block's is
-//! [`DEFAULT_BLOCK_BINDING`]): in prepared stacks whose roots level 2's
-//! program holds (the verifier then commits the columns to derive the
-//! roots), or by evaluation: level 2 publishes a digest of level 1's tables'
-//! points and claimed prefix values, the last level's file carries the
-//! points, and the verifier evaluates its own derived columns there and
-//! feeds their digest to the last proof as its public input
-//! ([`verify_blake3_block_compression`]), committing nothing.
+//! Level 1's instruction columns are bound by evaluation ([`check_stop`]):
+//! level 2 publishes a digest of level 1's tables' points and claimed prefix
+//! values, the file carries the points, and the verifier evaluates its own
+//! derived columns there and feeds their digest to the last proof as its
+//! public input, committing nothing.
 //!
 //! # The format is a constant
 //!
@@ -53,7 +49,6 @@ use super::wlfm::{
 use super::wlfm_leg::{WlfmChild, levels_leg_program, levels_leg_program_marked, wlfm_leg_arena};
 use crate::block_whir::cluster::stages::Clock;
 use crate::zf_format::ZfFormat;
-use executor::ethrex_output::{ChainConfigHash, EthrexOutput};
 use multilinear::whir_chain::GroupFold;
 use stark::proof::options::BaseFormat;
 use std::sync::{
@@ -90,15 +85,13 @@ fn level_rate() -> WlfmRate {
 /// Whether the levels' prover runs its prefix self-check: in a debug build, or
 /// when `LAMBDA_VM_TRACE` lists `prefix-check`; not in a release prove. It is the
 /// prover checking itself and nothing more. The verifier binds every table's
-/// preprocessed prefix itself: through the prepared openings under
-/// [`Level1Binding::Prepared`], through its host comparison of level 1's
-/// columns at their points ([`super::wlfm::check_digested`]) and its
-/// evaluation of the last level's own under [`Level1Binding::Evaluated`]. So a
-/// prefix the check would have caught only makes a proof the verifier
-/// rejects, never one it accepts. Off, a release prove saves the check's pass
-/// over every prefix; under the evaluation binding the prover still checks
-/// level 1's claimed prefix values against its own columns at their points,
-/// beside level 2 ([`super::wlfm::check_claims_against_columns`]).
+/// preprocessed prefix itself: level 1's through the digest of its own
+/// derived columns at the file's points, the last proof's public input, and
+/// the last level's by evaluating its own. So a prefix the check would have
+/// caught only makes a proof the verifier rejects, never one it accepts.
+/// Off, a release prove saves the check's pass over every prefix; the prover
+/// still checks level 1's claimed prefix values against its own columns at
+/// their points, beside level 2 ([`super::wlfm::check_claims_against_columns`]).
 pub fn prefix_check() -> bool {
     if cfg!(debug_assertions) {
         return true;
@@ -124,57 +117,26 @@ impl LevelStop {
     pub const DEFAULT: Self = LevelStop::Levels(2);
 }
 
-/// ★ How a chain binds level 1's instruction columns: a verifier constant,
-/// named by both sides, never read from a proof or the environment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Level1Binding {
-    /// Level 1's columns committed in prepared stacks and opened in-guest by
-    /// level 2 against the roots its program holds as constants, which the
-    /// host recomputes by committing the columns itself.
-    Prepared,
-    /// Level 1 commits no prepared stack ([`WlfmPrep::Digested`]); its
-    /// instruction columns are still committed, as the leading columns of
-    /// each table's trace, and opened in-guest by level 2 with the rest of the
-    /// trace. Level 2 publishes a digest of each level-1 table's reduced point
-    /// and its prefix's claimed values after the block's words, the last
-    /// level's file carries the points, and the host evaluates its own derived
-    /// columns at them and compares ([`super::wlfm::check_digested`]). Two
-    /// levels ([`LevelStop::DEFAULT`]) under BLAKE3 alone ([`check_binding`]).
-    Evaluated,
-}
-
-/// ★ The binding the default block's entries name
-/// ([`prove_blake3_block_compression`], [`verify_blake3_block_compression`]):
-/// level 1 bound by evaluation. The default verifier commits no prepared
-/// stack of its own, and reads a version-5 last-level file
-/// ([`super::last_level::LAST_FILE_VERSION_COMPRESSION`]).
-pub const DEFAULT_BLOCK_BINDING: Level1Binding = Level1Binding::Evaluated;
-
-/// Where `binding` is taken: [`Level1Binding::Evaluated`] under BLAKE3 at the
-/// default stop alone (its last level is the one publishing the digest, and
-/// the digest is BLAKE3's); the prepared binding everywhere. A refusal costs
-/// completeness only.
-pub fn check_binding(binding: Level1Binding, stop: LevelStop) -> Result<(), String> {
-    match binding {
-        Level1Binding::Prepared => Ok(()),
-        Level1Binding::Evaluated
-            if !matches!(
-                stop,
-                LevelStop::Levels(2..=MAX_LEVELS) | LevelStop::Wrap { polys: 1.. }
-            ) =>
-        {
-            Err(format!(
-                "level 1 bound by evaluation needs 2..={MAX_LEVELS} levels or a wrap: {stop:?}"
-            ))
-        }
-        Level1Binding::Evaluated => Ok(()),
+/// ★ Level 1's instruction columns are bound by evaluation: level 1 commits
+/// no prepared stack ([`WlfmPrep::Digested`]); its instruction columns are
+/// still committed, as the leading columns of each table's trace, and opened
+/// in-guest by level 2 with the rest of the trace. Each digested level's
+/// parent publishes a digest of its tables' reduced points and its prefixes'
+/// claimed values after the block's words, the file carries the points, and
+/// the verifier evaluates its own derived columns there and takes their
+/// digest as the last proof's public input. The chain needs a level above
+/// level 1 to publish the digest: two to [`MAX_LEVELS`] levels, or a wrap. A
+/// refusal costs completeness only.
+pub fn check_stop(stop: LevelStop) -> Result<(), String> {
+    if !matches!(
+        stop,
+        LevelStop::Levels(2..=MAX_LEVELS) | LevelStop::Wrap { polys: 1.. }
+    ) {
+        return Err(format!(
+            "level 1 bound by evaluation needs 2..={MAX_LEVELS} levels or a wrap: {stop:?}"
+        ));
     }
-}
-
-/// The statement level 1 is bound to under `binding`: the plan's id under
-/// [`Level1Binding::Evaluated`], `None` under the prepared binding.
-fn bound_of(binding: Level1Binding, plan: &WhirBlockPlan) -> Option<[u8; 32]> {
-    (binding == Level1Binding::Evaluated).then(|| *plan.id())
+    Ok(())
 }
 
 /// The BLAKE3 levels' base code and commitment layout, shared with the
@@ -250,7 +212,7 @@ fn known_last(stop: LevelStop, index: usize) -> bool {
 }
 
 /// The levers level `index` proves under, the last when `is_last`, when its
-/// chain is bound to a statement (`bound`, [`Level1Binding::Evaluated`]):
+/// chain is bound to a statement (`bound`, level 1 bound by evaluation):
 /// level 1, when it is not the last, every level's levers with its columns
 /// digested ([`WlfmPrep::Digested`]); the last, evaluated, its identity bound
 /// in place of its columns ([`WlfmPrep::EvaluatedBound`]); otherwise
@@ -279,8 +241,8 @@ pub(crate) fn levers_bound(
     }
 }
 
-/// Tests only: [`prepare_as_level_bound`] with no statement (the prepared
-/// binding).
+/// Tests only: [`prepare_as_level_bound`] with no statement (the unbound
+/// chain).
 #[cfg(test)]
 pub(crate) fn prepare_as_level(
     stop: LevelStop,
@@ -299,14 +261,14 @@ pub(crate) fn prepare_as_level(
 /// [`LastLevel::OFF`] every level's levers are one, and nothing is
 /// prepared twice.
 ///
-/// When `bound` names a statement (the plan's id, under
-/// [`Level1Binding::Evaluated`]): level 1, when it is not the last, proves
+/// When `bound` names a statement (the plan's id, level 1 bound by
+/// evaluation): level 1, when it is not the last, proves
 /// under every level's levers with its columns digested
 /// ([`WlfmPrep::Digested`]), and the last level, evaluated, has its identity
 /// bound to the statement in place of its columns
 /// ([`WlfmPrep::EvaluatedBound`]); each such prebuild is bound to `bound`
-/// ([`WlfmPrebuild::bind`]). With no statement, every level as the prepared
-/// binding proves it.
+/// ([`WlfmPrebuild::bind`]). With no statement (the tests' unbound chain,
+/// level 1's columns in prepared stacks), [`levers_for`]'s.
 pub(crate) fn prepare_as_level_bound(
     stop: LevelStop,
     index: usize,
@@ -2289,7 +2251,8 @@ pub fn level_rounds(plan: &WhirBlockPlan) -> Option<u8> {
 /// On the host (a verifier's derivation) its columns are built as
 /// [`super::wlfm::ColumnBuild::VERIFIER`] says, whatever the process's
 /// scheduling words; on the card as the process's words say. The same
-/// columns either way.
+/// columns either way. Test-only: the unbound chain's level.
+#[cfg(test)]
 pub(crate) fn build_level(
     program: LfmProgram,
     rounds: Option<u8>,
@@ -2715,12 +2678,13 @@ pub(crate) fn derive_levels_to(
     derive_levels_last(plan, stop, last, on_host)
 }
 
-/// ★ Every level of `plan`'s chain, its programs emitted and built, the last
-/// level under the NAMED format `last`: ONE derivation for the prover
-/// (`on_host = false`: prepared commits on the card) and the verifier
-/// (`on_host = true`). It reads no knob. `plan` must be one leaf over every
-/// group.
-pub fn derive_levels_last(
+/// Every level of `plan`'s unbound chain (level 1's columns in prepared
+/// stacks), its programs emitted and built, the last level under the NAMED
+/// format `last`: `on_host = false` commits the prepared stacks on the card.
+/// It reads no knob. `plan` must be one leaf over every group. Test-only:
+/// the tests' reference chain ([`prove_levels`], [`verify_levels`]).
+#[cfg(test)]
+pub(crate) fn derive_levels_last(
     plan: &WhirBlockPlan,
     stop: LevelStop,
     last: LastLevel,
@@ -2762,10 +2726,9 @@ pub fn derive_levels_last(
     Ok(levels)
 }
 
-/// Tests only: [`derive_levels_last`] under `binding`: under
-/// [`Level1Binding::Evaluated`] (two levels, BLAKE3, [`check_binding`]) level
-/// 1 digested and bound to the plan's id, level 2 over its shape; under the
-/// prepared binding [`derive_levels_last`] itself. ⛔ Not an entry: it hands
+/// Tests only: every level of `plan`'s chain bound by evaluation
+/// ([`check_stop`]): level 1 digested and bound to the plan's id, each next
+/// level over the one below's shape. ⛔ Not an entry: it hands
 /// out a digested chain's level 2 (the levels' leg program) with nothing that
 /// compares its digest words, so it exists in tests alone. The verifier
 /// derives its own and frees level 1 before level 2
@@ -2776,19 +2739,15 @@ pub(crate) fn derive_levels_bound(
     stop: LevelStop,
     last: LastLevel,
     on_host: bool,
-    binding: Level1Binding,
 ) -> Result<Vec<Level>, String> {
-    if binding == Level1Binding::Prepared {
-        return derive_levels_last(plan, stop, last, on_host);
-    }
-    check_binding(binding, stop)?;
+    check_stop(stop)?;
     let level1 = build_level_bound(
         plan.closed_block_program()?,
         level_rounds(plan),
         on_host,
         (stop, 1),
         last,
-        bound_of(binding, plan),
+        Some(*plan.id()),
     )?;
     let mut levels = vec![level1];
     while level_more(stop, levels.len(), &levels.last().expect("a level").build) {
@@ -2886,76 +2845,6 @@ pub(crate) fn prove_levels<L: crate::block_whir::LocalPart>(
         proofs.push(proof);
     }
     Ok((proofs, secs))
-}
-
-/// ★ The block's public verifier over its last level, at the pinned format:
-/// [`verify_block_levels_at`] with every named choice at its pinned value —
-/// [`BlockFormat::pinned_with`](crate::block_whir::BlockFormat::pinned_with)
-/// `Indexed`'s blowup, leaf order, round-0 trees, leaf scale, leaf query, GKR
-/// packing, memory format and page runs; the BLAKE3 base's FRI round form;
-/// the packed cap check, default chain stop and [`LastLevel::pinned`].
-///
-/// Proof only: it does not check the chain configuration an ethrex block was
-/// executed under. A consumer of an ethrex block calls
-/// [`verify_block_levels_file_with_chain_config`] (a replica file) or
-/// [`super::levels_file::BlockLevelsFile::verify_compression_ethrex`] (the
-/// CLI's file).
-pub(crate) fn verify_block_levels(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    last: &WlfmProof,
-) -> Result<(), String> {
-    let format = pin_family(
-        crate::block_whir::BlockFormat::pinned_with(GroupFold::Indexed),
-        crate::block_whir::B3Rounds::Fri,
-    )?;
-    verify_block_levels_pinned(
-        elf,
-        &format,
-        statement,
-        LevelStop::DEFAULT,
-        LastLevel::pinned(),
-        CapMux::Packed,
-        last,
-    )
-}
-
-/// ★ [`verify_block_levels`] over the last level's FILE
-/// ([`super::last_level::last_level_file`]): the file is read for the
-/// family's pinned last level ([`LastLevel::pinned`]), so a file of another
-/// version or made in another last-level format is refused by name before
-/// anything is decoded ([`super::last_level::read_last_level_file`]), and the
-/// proof it holds is verified in full by [`verify_block_levels`].
-///
-/// Proof only: it does not check the chain configuration an ethrex block was
-/// executed under. A consumer of an ethrex block calls
-/// [`verify_block_levels_file_with_chain_config`].
-pub fn verify_block_levels_file(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    file: &[u8],
-) -> Result<(), String> {
-    let last = super::last_level::read_last_level_file(file, LastLevel::pinned())?;
-    verify_block_levels(elf, statement, &last)
-}
-
-/// Verify an ethrex block's replica file ([`verify_block_levels_file`]) and
-/// the chain configuration it was executed under. The statement's public
-/// output must be the ethrex guest's ([`EthrexOutput`]): a block of a known
-/// public network is accepted only under that network's chain configuration
-/// hash, and any other chain ID only under `chain_config_hash`, the hash the
-/// caller trusts ([`EthrexOutput::check_chain_config`]). The configuration
-/// check runs before the proof's. Returns the decoded output.
-pub fn verify_block_levels_file_with_chain_config(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    file: &[u8],
-    chain_config_hash: Option<ChainConfigHash>,
-) -> Result<EthrexOutput, String> {
-    let output = EthrexOutput::decode(statement.public_output)?;
-    output.check_chain_config(chain_config_hash)?;
-    verify_block_levels_file(elf, statement, file)?;
-    Ok(output)
 }
 
 /// The last-level format of the CLI's BLAKE3 block proof.
@@ -3077,58 +2966,6 @@ pub(crate) fn verify_blake3_block_compression(
     })
 }
 
-/// ★ The block's public verifier over its last level, at the pinned format
-/// with the caller's named choices, including the BLAKE3 base's
-/// round form, the cap check, the chain stop and the last level's own format
-/// (`last_level`, [`super::last_level`]). Every one is the verifier's
-/// constant: the proof carries none of them, the format's tag is in the
-/// statement, and a caller cannot hand in a format, proof options or a plan.
-/// Then level 1's plan is derived here ([`verify_block_levels_pinned`]): its
-/// prepared roots committed on the host, the base's options under the
-/// format's own WHIR format, the leaves' share form `p · (1/q)` — never
-/// `LFM_WHIR_SHARE_INVERSE` — and the named cap check — never
-/// `LAMBDA_VM_LFM_CAP_MUX`, named before the derivation emits a program. The
-/// format knobs the derivation still reads (the BLAKE3 base's cap and final
-/// polynomial, the `LFM_HASH` split) are refused off their pinned values
-/// ([`check_process_format`]).
-///
-/// Proof only: it does not check the chain configuration an ethrex block was
-/// executed under. A consumer of an ethrex block runs
-/// [`EthrexOutput::check_chain_config`] on the statement's decoded output
-/// first, as [`verify_block_levels_file_with_chain_config`] does.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_block_levels_at(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    stop: LevelStop,
-    last_level: LastLevel,
-    last: &WlfmProof,
-    group: GroupFold,
-    blowup: crate::zf_format::WhirBlowup,
-    leaves: multilinear::whir_chain::LeafOrder,
-    trees: multilinear::whir_chain::Round0Trees,
-    leaf_query: super::whir_chain::LeafQuery,
-    pack: multilinear::whir_chain::GkrPack,
-    memory: crate::tables::fused_memory::MemoryFormat,
-    page_run_log2: u8,
-    rounds: crate::block_whir::B3Rounds,
-    cap_mux: CapMux,
-) -> Result<(), String> {
-    let presets = super::whir_block::verifier_presets_at(
-        group,
-        blowup,
-        leaves,
-        trees,
-        leaf_query,
-        pack,
-        memory,
-        page_run_log2,
-    )?;
-    let format = pin_family(presets.format, rounds)?;
-    verify_block_levels_pinned(elf, &format, statement, stop, last_level, cap_mux, last)
-}
-
 /// Apply the pinned BLAKE3 base parameters, including the
 /// group size ([`crate::block_whir::B3_BASE_GROUP_POLYS`]), its GKR ladder
 /// ([`crate::block_whir::B3_BASE_GKR_DEFAULT`]), KECCAK_RND's form (its byte
@@ -3220,36 +3057,6 @@ fn verifier_level_plan_with(
     )
 }
 
-/// The verifier body under a pinned `format`: [`verifier_level_plan`], then
-/// [`verify_levels_to`] with the last level under the named `last_level`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_block_levels_pinned(
-    elf: &[u8],
-    format: &crate::block_whir::BlockFormat,
-    statement: crate::block_whir::BlockStatement<'_>,
-    stop: LevelStop,
-    last_level: LastLevel,
-    cap_mux: CapMux,
-    last: &WlfmProof,
-) -> Result<(), String> {
-    let mut lap = Lap::start();
-    check_process_format(last_level)?;
-    check_last_level_format(last_level)?;
-    lap.stamp("format check");
-    // The derivation runs on the claimed statement before any proof byte is
-    // checked: a statement that makes an emitter panic is refused, not a
-    // crash of the verifier.
-    refuse_a_panic(|| {
-        let plan = verifier_level_plan(elf, format, statement, cap_mux)?;
-        stamp_plan(lap.take());
-        let verdict = verify_levels_to(&plan, stop, last_level, last);
-        lap.take();
-        drop(plan);
-        lap.stamp("free plan");
-        verdict
-    })
-}
-
 /// `derive`'s verdict, or a refusal naming its panic: what the public
 /// verifier answers for a statement on which a part of its derivation (a
 /// frame check, an emitter, a column build) panics.
@@ -3324,10 +3131,9 @@ fn stamp_plan(secs: f64) {
 ///
 /// The last level's own format (`LAMBDA_VM_LAST_LEVEL_EVALUATED`,
 /// `LAMBDA_VM_LAST_LEVEL_FIRST_FOLD`, `LAMBDA_VM_LAST_LEVEL_FINAL`,
-/// [`super::last_level`]) must be the verifier's named one (`last_level`;
-/// the family's pinned one, [`LastLevel::pinned`], at
-/// [`verify_block_levels`]): a process whose knobs resolve to another is
-/// refused ([`check_last_level_knobs`]).
+/// [`super::last_level`]) must be the verifier's named one (`last_level`):
+/// a process whose knobs resolve to another is refused
+/// ([`check_last_level_knobs`]).
 ///
 /// Each knob's word is parsed first, from the environment, by the knob's own
 /// parser so a malformed word returns an error. The process-wide settings
@@ -3375,9 +3181,8 @@ fn hash_split_word(raw: Option<&str>) -> Result<bool, String> {
     )
 }
 
-/// [`check_process_format`] at the family's pinned last level (the one
-/// [`verify_block_levels`] names), for the tests that run it in a process of
-/// their own.
+/// [`check_process_format`] at the family's pinned last level, for the tests
+/// that run it in a process of their own.
 #[cfg(test)]
 pub(crate) fn check_process_format_for_tests() -> Result<(), String> {
     check_process_format(LastLevel::pinned())
@@ -3430,10 +3235,11 @@ pub(crate) fn check_format_knobs(
     Ok(())
 }
 
-/// [`verify_block_levels`] under a format and proof options of the caller's:
+/// The levels' verifier under a format and proof options of the caller's:
 /// the fixture formats and options the tests prove at, and the process's cap
-/// check. The plan is still derived here (prepared roots on the host, the
-/// inverse share form). Test-only.
+/// check and last level. The plan is still derived here, then each digested
+/// level checked at its `points` (the run's, [`LevelsRun::digested_points`])
+/// and the last proof verified ([`verify_levels_with_digests`]). Test-only.
 #[cfg(test)]
 pub(crate) fn verify_block_levels_under(
     elf: &[u8],
@@ -3442,6 +3248,7 @@ pub(crate) fn verify_block_levels_under(
     statement: crate::block_whir::BlockStatement<'_>,
     stop: LevelStop,
     last: &WlfmProof,
+    points: &[TablePoints],
 ) -> Result<(), String> {
     let plan = verifier_level_plan_with(
         elf,
@@ -3450,14 +3257,15 @@ pub(crate) fn verify_block_levels_under(
         statement,
         super::merkle_cap::cap_mux(),
     )?;
-    verify_levels_to(&plan, stop, super::last_level::last_level()?, last)
+    let points: Vec<_> = points.iter().map(Vec::as_slice).collect();
+    verify_levels_with_digests(&plan, stop, super::last_level::last_level()?, last, &points)
 }
 
 /// The block's verifier over its last level, against a plan the caller
 /// derived: every level derived on the host from `plan` ([`derive_levels`]),
 /// `last` verified against the last level's artifacts, and its words claiming
-/// the block. It trusts `plan`, its prepared roots included, so it is not a
-/// public entry: [`verify_block_levels`] derives the plan itself.
+/// the block. It trusts `plan`, its prepared roots included: the tests'
+/// reference over the unbound chain.
 #[cfg(test)]
 pub(crate) fn verify_levels(plan: &WhirBlockPlan, last: &WlfmProof) -> Result<(), String> {
     verify_levels_to(
@@ -3469,7 +3277,8 @@ pub(crate) fn verify_levels(plan: &WhirBlockPlan, last: &WlfmProof) -> Result<()
 }
 
 /// [`verify_levels`] under the chain stop `stop` and the last level's format
-/// `last_level` (the verifier's constants).
+/// `last_level`. Test-only: the unbound chain's verifier.
+#[cfg(test)]
 pub(crate) fn verify_levels_to(
     plan: &WhirBlockPlan,
     stop: LevelStop,
@@ -3485,6 +3294,7 @@ pub(crate) fn verify_levels_to(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn verify_derived_level(
     plan: &WhirBlockPlan,
     last_level: LastLevel,
@@ -3507,7 +3317,7 @@ pub(super) fn verify_derived_level(
 }
 
 /// ★ The block's verifier over its last level with level 1 bound by
-/// evaluation ([`Level1Binding::Evaluated`]), against a plan the caller
+/// evaluation, against a plan the caller
 /// derived: level 1 derived on the host with its columns (and no prepared
 /// stack committed), the last proof's words cut into the block's and the
 /// columns digest, the digest checked against level 1's columns at the
@@ -3574,7 +3384,7 @@ fn verify_levels_with_points(
     points: &[&[Vec<crate::tables::types::FEE>]],
     grouped: bool,
 ) -> Result<(), String> {
-    check_binding(Level1Binding::Evaluated, stop)?;
+    check_stop(stop)?;
     let top = plan.top_layout().total();
     let digest_words = super::wlfm_leg::DIGEST_PUBLIC_WORDS;
     if !(1..MAX_LEVELS).contains(&points.len()) {
@@ -3808,7 +3618,7 @@ fn level1_with_points<'a>(
         level_rounds(plan),
         (stop, 1),
         last_level,
-        bound_of(Level1Binding::Evaluated, plan),
+        Some(*plan.id()),
     )?;
     let points = points_for_tables(&build.artifacts, points, grouped)?;
     let tables = super::wlfm::check_digested_points(&build.artifacts, &points)?;
@@ -4060,8 +3870,8 @@ pub struct LevelClock {
     pub end: f64,
 }
 
-/// What the thread beside level 2 hands back under
-/// [`Level1Binding::Evaluated`]: level 1's reduced claims, checked against the
+/// What the thread beside level 2 hands back: level 1's reduced claims,
+/// checked against the
 /// prover's own columns, and on the driver's clock when the replay started,
 /// when it ended and when the columns check ended.
 type Level1Claims = (
@@ -4071,7 +3881,7 @@ type Level1Claims = (
     f64,
 );
 
-/// Under [`Level1Binding::Evaluated`], on the driver's clock: when the replay
+/// On the driver's clock: when the replay
 /// of level 1's proof that reads its points ran (beside level 2's prove),
 /// when the prover's check of its claims against its own level-1 columns
 /// that follows it on the same thread ended
@@ -4116,8 +3926,8 @@ impl Level1PointsTimes {
 /// What a levels run measured.
 #[derive(Clone, Debug, Default)]
 pub struct LevelsTimes {
-    /// Under [`Level1Binding::Evaluated`]: level 1's points' replay and the
-    /// prover's own digest check ([`Level1PointsTimes`]).
+    /// Level 1's points' replay and the prover's own digest check
+    /// ([`Level1PointsTimes`]).
     pub level1_points: Option<Level1PointsTimes>,
     /// When the base's early statement came
     /// and what level 1 made of it ([`EarlyNote`]); `None` when none came.
@@ -4244,12 +4054,8 @@ pub struct LevelsRun {
     pub levels: Vec<Level>,
     pub proofs: Vec<WlfmProof>,
     pub times: LevelsTimes,
-    /// Under [`Level1Binding::Evaluated`]: each level-1 table's reduced
-    /// point, one a table with instruction columns in table order. `None`
-    /// under the prepared binding.
-    pub level1_points: Option<TablePoints>,
-    /// Reduced points of the digested levels in order, one per table with
-    /// instruction columns.
+    /// Reduced points of the digested levels in order (level 1's first), one
+    /// per table with instruction columns.
     pub digested_points: Vec<TablePoints>,
 }
 
@@ -4329,7 +4135,6 @@ pub fn prove_blake3_block_compression(
         compression.stop(),
         true,
         true,
-        Level1Binding::Evaluated,
         false,
         compression.last(),
         stream_wrap,
@@ -4431,43 +4236,6 @@ pub(crate) fn prove_block_levels(
     beside: bool,
     build_beside: bool,
 ) -> Result<LevelsRun, String> {
-    prove_block_levels_bound(
-        elf,
-        input,
-        base_options,
-        format,
-        options,
-        stop,
-        beside,
-        build_beside,
-        Level1Binding::Prepared,
-    )
-}
-
-/// [`prove_block_levels`] with level 1 bound per `binding`: under
-/// [`Level1Binding::Evaluated`] level 1 commits no prepared stack (its
-/// instruction columns are still committed and opened as part of each
-/// table's trace), its program's identity is bound to the plan's id, level 2
-/// publishes its columns digest after the block's words, and the run carries
-/// level 1's points ([`LevelsRun::level1_points`]), read from its proof
-/// beside level 2's prove ([`super::wlfm::wlfm_reduced_claims`]), its claims
-/// checked there against the prover's own level-1 columns
-/// ([`super::wlfm::check_claims_against_columns`]), and the claims' digest
-/// checked against the one level 2 published before the run is returned
-/// ([`level1_points_checked`]).
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) fn prove_block_levels_bound(
-    elf: &[u8],
-    input: &[u8],
-    base_options: &crate::ProofOptions,
-    format: &crate::block_whir::BlockFormat,
-    options: &crate::block_whir::BlockOptions,
-    stop: LevelStop,
-    beside: bool,
-    build_beside: bool,
-    binding: Level1Binding,
-) -> Result<LevelsRun, String> {
     prove_block_levels_with(
         elf,
         input,
@@ -4477,12 +4245,21 @@ pub(crate) fn prove_block_levels_bound(
         stop,
         beside,
         build_beside,
-        binding,
         false,
     )
 }
 
-/// The levels driver with level 1 bound per `binding` (tests).
+/// The levels driver at the process's last level (tests): level 1 commits no
+/// prepared stack (its instruction columns are still committed and opened as
+/// part of each table's trace), its program's identity is bound to the
+/// plan's id, level 2 publishes its columns digest after the block's words,
+/// and the run carries each digested level's points
+/// ([`LevelsRun::digested_points`]), read from its proof beside its parent's
+/// prove ([`super::wlfm::wlfm_reduced_claims`]), its claims checked there
+/// against the prover's own columns
+/// ([`super::wlfm::check_claims_against_columns`]), and the claims' digest
+/// checked against the one its parent published before the run is returned
+/// ([`level1_points_checked`]).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prove_block_levels_with(
@@ -4494,7 +4271,6 @@ pub(super) fn prove_block_levels_with(
     stop: LevelStop,
     beside: bool,
     build_beside: bool,
-    binding: Level1Binding,
     greedy_lean_tail: bool,
 ) -> Result<LevelsRun, String> {
     let last = super::last_level::last_level()?;
@@ -4507,7 +4283,6 @@ pub(super) fn prove_block_levels_with(
         stop,
         beside,
         build_beside,
-        binding,
         greedy_lean_tail,
         last,
         true,
@@ -4526,7 +4301,6 @@ pub(super) fn prove_block_levels_format(
     stop: LevelStop,
     beside: bool,
     build_beside: bool,
-    binding: Level1Binding,
     greedy_lean_tail: bool,
     last: LastLevel,
     stream_wrap: bool,
@@ -4536,7 +4310,7 @@ pub(super) fn prove_block_levels_format(
 
     crate::base_only::refuse_recursion()?;
     check_base(&format.zf.base)?;
-    check_binding(binding, stop)?;
+    check_stop(stop)?;
     // A test's hooks, read on the caller's thread and carried by value onto
     // the driver's threads ([`test_hooks`]).
     #[cfg(test)]
@@ -4729,12 +4503,8 @@ pub(super) fn prove_block_levels_format(
                 let rounds = level_rounds(plan);
                 // The whole-pool watch's note of the prebuild kept.
                 let note = std::cell::Cell::new(None);
-                let pre = prepare_as_level_bound(
-                    stop,
-                    1,
-                    last,
-                    bound_of(binding, plan),
-                    |rate, levers| {
+                let pre =
+                    prepare_as_level_bound(stop, 1, last, Some(*plan.id()), |rate, levers| {
                         let (pre, n) = prepare_level_watching(
                             program,
                             rate,
@@ -4745,8 +4515,7 @@ pub(super) fn prove_block_levels_format(
                         )?;
                         note.set(n);
                         Ok(pre)
-                    },
-                )?;
+                    })?;
                 let _ = whole_pool_note_ref.set(note.into_inner());
                 Ok((pre, now()))
             })
@@ -5274,10 +5043,9 @@ pub(super) fn prove_block_levels_format(
         Some(built) => built?,
         None => {
             let rounds = level_rounds(&plan);
-            let pre =
-                prepare_as_level_bound(stop, 1, last, bound_of(binding, &plan), |rate, levers| {
-                    prepare_level_as(&program, rate, levers, rounds)
-                })?;
+            let pre = prepare_as_level_bound(stop, 1, last, Some(*plan.id()), |rate, levers| {
+                prepare_level_as(&program, rate, levers, rounds)
+            })?;
             let (prepare, cells) = ((pre.secs(), pre.prepare_split()), pre.prepared_cells());
             let (settled, settle_secs, trimmed) =
                 settle_base_end(settle_late() || super::wlfm_knobs::levels_untrimmed());
@@ -5465,7 +5233,7 @@ pub(super) fn prove_block_levels_format(
         // their points, on a thread of its own beside level 2. The columns
         // are moved there (level 1 is proved, and its release drops them)
         // and dropped when the check ends.
-        let claims = (binding == Level1Binding::Evaluated).then(|| {
+        let claims = {
             let shape = levels[0].build.artifacts.without_columns();
             let columns = std::mem::take(&mut levels[0].build.artifacts.evaluated);
             // A test's fault in the prover's own columns, which the check
@@ -5490,7 +5258,7 @@ pub(super) fn prove_block_levels_format(
                 drop(columns);
                 (claims, from, replayed, t0.elapsed().as_secs_f64())
             })
-        });
+        };
         proofs.push(proved);
         times.levels.push(LevelClock {
             execute_from,
@@ -5732,57 +5500,49 @@ pub(super) fn prove_block_levels_format(
         if let Some(handle) = prior_claims {
             join_level_claims(handle, &mut deeper_claims)?;
         }
-        if let Some(handle) = claims {
-            level1_claims = Some(
-                handle
-                    .join()
-                    .map_err(|_| "level 1's claims' replay panicked".to_string())?,
-            );
-        }
+        level1_claims = Some(
+            claims
+                .join()
+                .map_err(|_| "level 1's claims' replay panicked".to_string())?,
+        );
         Ok(())
     })?;
-    let level1_points = match level1_claims {
-        None => None,
-        Some((claims, from, replayed, checked)) => {
-            // After level 2's prove, off the proving clock: the prover's own
-            // digest of the replayed claims (checked already against its own
-            // columns, beside level 2) against level 2's words.
-            let t = std::time::Instant::now();
-            let claims = claims.map_err(|e| format!("level 1's claims: {e}"))?;
-            // A test's leg digest fault makes level 2's digest wrong on
-            // purpose: then the self-check is left out, on the log, so the
-            // file reaches the verifier.
-            #[cfg(test)]
-            let digest_checked = !carried.faults_the_digest();
-            #[cfg(not(test))]
-            let digest_checked = true;
-            let points = if digest_checked {
-                level1_points_checked(
-                    &levels[0].build.artifacts,
-                    claims,
-                    proofs.last().ok_or("no last level")?,
-                    plan.top_layout().total(),
-                )?
-            } else {
-                eprintln!(
-                    "LEVELS LEVEL 1 POINTS: the digest self-check left out (a test's leg digest \
-                     fault)"
-                );
-                claims.into_iter().map(|(point, _)| point).collect()
-            };
-            let stamp = Level1PointsTimes {
-                replay_from: from,
-                replay_to: replayed,
-                columns_to: checked,
-                level2_end: times.levels.get(1).map_or(0.0, |l| l.end),
-                check: t.elapsed().as_secs_f64(),
-            };
-            eprintln!("{}", stamp.line());
-            times.level1_points = Some(stamp);
-            Some(points)
-        }
+    let (claims, from, replayed, checked) = level1_claims.ok_or("level 1 has no claims")?;
+    // After level 2's prove, off the proving clock: the prover's own digest
+    // of the replayed claims (checked already against its own columns,
+    // beside level 2) against level 2's words.
+    let t = std::time::Instant::now();
+    let claims = claims.map_err(|e| format!("level 1's claims: {e}"))?;
+    // A test's leg digest fault makes level 2's digest wrong on purpose: then
+    // the self-check is left out, on the log, so the file reaches the
+    // verifier.
+    #[cfg(test)]
+    let digest_checked = !carried.faults_the_digest();
+    #[cfg(not(test))]
+    let digest_checked = true;
+    let level1_points = if digest_checked {
+        level1_points_checked(
+            &levels[0].build.artifacts,
+            claims,
+            proofs.last().ok_or("no last level")?,
+            plan.top_layout().total(),
+        )?
+    } else {
+        eprintln!(
+            "LEVELS LEVEL 1 POINTS: the digest self-check left out (a test's leg digest fault)"
+        );
+        claims.into_iter().map(|(point, _)| point).collect()
     };
-    let mut digested_points: Vec<_> = level1_points.iter().cloned().collect();
+    let stamp = Level1PointsTimes {
+        replay_from: from,
+        replay_to: replayed,
+        columns_to: checked,
+        level2_end: times.levels.get(1).map_or(0.0, |l| l.end),
+        check: t.elapsed().as_secs_f64(),
+    };
+    eprintln!("{}", stamp.line());
+    times.level1_points = Some(stamp);
+    let mut digested_points = vec![level1_points];
     for (offset, claims) in deeper_claims.into_iter().enumerate() {
         let index = offset + 2;
         let from = plan.top_layout().total() + (index - 1) * super::wlfm_leg::DIGEST_PUBLIC_WORDS;
@@ -5817,7 +5577,6 @@ pub(super) fn prove_block_levels_format(
         levels,
         proofs,
         times,
-        level1_points,
         digested_points,
     })
 }

@@ -483,12 +483,11 @@ mod tests {
     /// the network, with or without a supplied hash; an unknown chain ID is
     /// refused without the trusted hash and, with it, reaches the proof check
     /// (here a junk last level, refused for itself); ethrex's 160-byte output
-    /// without the hash is refused. `verify`'s entries (version 5 and the
-    /// 0x83 range file) and the library entry for a replica file.
+    /// without the hash is refused. `verify`'s entries: version 5 and the 0x83
+    /// range file.
     #[test]
     fn the_ethrex_entries_check_the_chain_configuration_before_the_proof() {
         use crate::lfm::last_level::ProofCompression;
-        use crate::lfm::levels::verify_block_levels_file_with_chain_config;
         use executor::ethrex_output::{ChainConfigHash, KNOWN_CHAINS};
 
         let output = |chain_id: u64, hash: ChainConfigHash| {
@@ -507,19 +506,12 @@ mod tests {
             last_level: vec![9; 13],
         };
         let all = |file: &BlockLevelsFile, flag: Option<ChainConfigHash>| {
-            let replica = verify_block_levels_file_with_chain_config(
-                &[],
-                file.statement.view(),
-                &file.last_level,
-                flag,
-            )
-            .map(|_| ());
             let level = ProofCompression::One;
             let one = file.verify_compression_ethrex(&[], level, flag).map(|_| ());
             let range = file
                 .verify_range_compression_ethrex(&[], level, flag)
                 .map(|_| ());
-            [replica, one, range]
+            [one, range]
         };
         let (_, _, mainnet) = KNOWN_CHAINS[0];
         let mut doctored = mainnet;

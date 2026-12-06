@@ -1,7 +1,7 @@
 //! Level 1 bound by evaluation: a [`WlfmPrep::Digested`] level, its parent's
 //! columns digest ([`super::wlfm_leg`]), the host's check
 //! ([`super::wlfm::check_digested`]) and the default block's evaluation
-//! binding ([`Level1Binding::Evaluated`]).
+//! binding ([`super::levels::check_stop`]).
 //!
 //! - In small, on [`super::wlfm_tests`]'s program under BLAKE3: a digested
 //!   level proves with no prepared stack and verifies on the host; its leg
@@ -825,10 +825,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
     };
     for (function, call) in [
-        (
-            "prove_blake3_block_compression",
-            "Level1Binding::Evaluated,",
-        ),
+        ("prove_block_levels_format", "check_stop(stop)?;"),
         (
             "verify_blake3_block_compression",
             "check_default_block_words()?;",
@@ -846,10 +843,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
         ),
         ("verify_blake3_block_compression", "LastProof::Tight(body),"),
-        (
-            "verify_levels_with_points",
-            "check_binding(Level1Binding::Evaluated, stop)?;",
-        ),
+        ("verify_levels_with_points", "check_stop(stop)?;"),
         (
             "verify_levels_with_points",
             "LastProof::Tight(_) => digests.extend(super::wlfm::digest_of_values(",
@@ -862,10 +856,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
             "verify_levels_with_points",
             "level1_with_points(plan, stop, last_level, points[0], grouped, &mut lap)?;",
         ),
-        (
-            "level1_with_points",
-            "bound_of(Level1Binding::Evaluated, plan)",
-        ),
+        ("level1_with_points", "Some(*plan.id()),"),
         (
             "level1_with_points",
             "super::wlfm::check_digested_points(&build.artifacts, &points)?;",
@@ -885,8 +876,8 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         // The bound entry is the levels driver with the greedy lean tail off;
         // the driver holds the checks.
         (
-            "prove_block_levels_bound",
-            "prove_block_levels_with( elf, input, base_options, format, options, stop, beside, build_beside, binding, false, )",
+            "prove_block_levels",
+            "prove_block_levels_with( elf, input, base_options, format, options, stop, beside, build_beside, false, )",
         ),
         (
             "prove_block_levels_format",
@@ -1035,7 +1026,6 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         "b3_base_",
         "std::env",
         "last_level(",
-        "last_wire(",
         "plan_lean()",
     ];
     let reads = |b: &str, knob: &str| {
@@ -1051,8 +1041,7 @@ fn one_constant_selects_the_default_binding_and_its_verifier_reads_no_knob() {
         "derive_levels_bound",
         "build_level_bound",
         "prepare_as_level_bound",
-        "check_binding",
-        "bound_of",
+        "check_stop",
         "child_of_build",
     ] {
         let b = body(function);

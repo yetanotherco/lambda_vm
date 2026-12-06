@@ -17,10 +17,8 @@
 //! a parent test starts this binary again on one child test, under an
 //! environment scrubbed of the format words ([`child`]).
 
-use super::last_level::{LAST_FILE_HEADER, LAST_WIRE_DEFAULT, LastLevel, ProofCompression};
-use super::levels::{
-    DEFAULT_BLOCK_BINDING, DEFAULT_BLOCK_LAST, Level1Binding, LevelStop, blake3_block_format,
-};
+use super::last_level::{LAST_FILE_HEADER, LastLevel, ProofCompression};
+use super::levels::{DEFAULT_BLOCK_LAST, LevelStop, blake3_block_format};
 use super::levels_file::BlockLevelsFile;
 use crate::block_whir::BlockFormat;
 use stark::proof::options::BaseFormat;
@@ -246,7 +244,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
         }
     );
     assert_eq!(DEFAULT_BLOCK_LAST.code(), Some(7));
-    assert_eq!(format!("{LAST_WIRE_DEFAULT:?}"), "Dedup");
     assert_eq!(super::last_level::LAST_FILE_MAGIC, *b"LVLF");
     assert_eq!(super::last_level::LAST_FILE_VERSION, 1);
     assert_eq!(LAST_FILE_HEADER, 7);
@@ -269,7 +266,6 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     // Level 1 bound by evaluation: the retired points file's versions (4,
     // and before it 3 and 2), the points' caps, the columns digest's tag and
     // its two published words (256 bits).
-    assert_eq!(DEFAULT_BLOCK_BINDING, Level1Binding::Evaluated);
     assert_eq!(super::last_level::LAST_FILE_VERSION_POINTS, 4);
     assert_eq!(
         super::last_level::LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE,
@@ -358,12 +354,7 @@ fn the_default_block_format_is_pinned_constant_by_constant() {
     let bound = |index, is_last| {
         format!(
             "{:?}",
-            super::levels::levers_bound(
-                DEFAULT_BLOCK_LAST,
-                DEFAULT_BLOCK_BINDING == Level1Binding::Evaluated,
-                index,
-                is_last
-            )
+            super::levels::levers_bound(DEFAULT_BLOCK_LAST, true, index, is_last)
         )
     };
     assert_eq!(bound(1, false), LEVEL_1_BOUND_LEVERS, "level 1's levers");
@@ -433,7 +424,6 @@ fn the_default_entries_and_the_cli_name_one_format() {
                 "let format = blake3_block_format()?;",
                 "check_process_format(DEFAULT_BLOCK_LAST)?;",
                 "compression.stop(),",
-                "Level1Binding::Evaluated,",
                 "compression.last(),",
             ][..],
         ),
@@ -664,7 +654,6 @@ fn the_timing_harness_format_in_its_own_process() {
         "the harness's base options and the CLI's"
     );
     assert_eq!(super::last_level::last_level(), Ok(DEFAULT_BLOCK_LAST));
-    assert_eq!(super::last_level::last_wire(), Ok(LAST_WIRE_DEFAULT));
     assert_eq!(
         super::merkle_cap::cap_mux(),
         super::merkle_cap::CapMux::Packed
@@ -1384,8 +1373,6 @@ struct Change {
     stop: LevelStop,
     last: LastLevel,
     level_rate_four: bool,
-    /// How level 1's columns are bound.
-    binding: Level1Binding,
     /// A level's program forged (1 or 2): its first zero-divisor assertion
     /// made a multiply (`levels::test_hooks::forge_level`), its shape
     /// unchanged.
@@ -1413,7 +1400,6 @@ impl Change {
             stop: ProofCompression::DEFAULT.stop(),
             last: ProofCompression::DEFAULT.last(),
             level_rate_four: false,
-            binding: DEFAULT_BLOCK_BINDING,
             forge_level: None,
             digest_fault: super::wlfm_leg::faults::DigestFault::None,
             fault_level1_columns: false,
@@ -1590,8 +1576,8 @@ fn bins_25(c: &mut Change) {
 /// bins, 11 KECCAK_RND's form, 12 ECDAS's form, 13 page runs, 14 leaf query,
 /// share form, cap check and hash split, 15 chain stop, 16 the last level's
 /// levers, 17 the levels' rate, 18 the WHIR format's STARK fields and the
-/// prepared tables, 19 level 1's binding (its version, and under it a level
-/// forged, the leg's digest faulted, or the prover's own level-1 columns),
+/// prepared tables, 19 level 1's binding (a level forged, the leg's digest
+/// faulted, or the prover's own level-1 columns),
 /// 20 the lean tables' tail rule.
 const MUTANTS: &[Mutant] = &[
     Mutant {
@@ -2251,15 +2237,6 @@ const MUTANTS: &[Mutant] = &[
         expect: Expect::Refused(&[STATEMENT_COUNTS_DIFFER]),
     },
     Mutant {
-        name: "level1-prepared",
-        row: 19,
-        guest: ACCEPT_GUEST,
-        input: Input::None,
-        env: &[],
-        change: |c| c.binding = Level1Binding::Prepared,
-        expect: Expect::ProverRefuses(&["needs the points of every digested level"]),
-    },
-    Mutant {
         name: "level1-forged",
         row: 19,
         guest: ACCEPT_GUEST,
@@ -2593,7 +2570,6 @@ fn a_default_block_mutant_in_its_own_process() {
                 c.stop,
                 true,
                 true,
-                c.binding,
                 false,
                 c.last,
                 true,
@@ -2656,7 +2632,6 @@ fn the_default_block_file_rejects_test_posture() {
             level.stop(),
             true,
             true,
-            Level1Binding::Evaluated,
             false,
             level.last(),
             true,

@@ -9,9 +9,8 @@ use stark::multilinear_table::batched::VerifierChecks;
 use super::b3l_wlfm_tests::{honest, program};
 use super::hash::HasherKind;
 use super::last_level::{
-    LAST_FILE_HEADER, LAST_FILE_VERSION, LAST_FINAL_MEASURED, LAST_FIRST_FOLD_MEASURED,
-    LAST_WIRE_DEFAULT, LastLevel, LastLevelKnobs, evaluated_word, final_word, first_fold_word,
-    last_level_file, last_level_knobs, read_last_level_file, wire_word,
+    LAST_FINAL_MEASURED, LAST_FIRST_FOLD_MEASURED, LastLevel, LastLevelKnobs, evaluated_word,
+    final_word, first_fold_word, last_level_knobs,
 };
 use super::levels::{LevelStop, MAX_LEVELS, is_last_level, level_levers, levers_for};
 use super::wire::WireFormat;
@@ -94,13 +93,6 @@ fn the_last_level_knobs_read_their_words_and_refuse_the_rest() {
     for bad in ["1", "6", "8", "10", "11", "nine", "-3"] {
         assert!(final_word(Some(bad)).is_err(), "{bad}");
     }
-    assert_eq!(LAST_WIRE_DEFAULT, WireFormat::Dedup);
-    assert_eq!(wire_word(None), Ok(WireFormat::Dedup));
-    assert_eq!(wire_word(Some("")), Ok(WireFormat::Dedup));
-    assert_eq!(wire_word(Some("rkyv")), Ok(WireFormat::Rkyv));
-    assert_eq!(wire_word(Some("Dedup")), Ok(WireFormat::Dedup));
-    assert_eq!(wire_word(Some("compact")), Ok(WireFormat::Compact));
-    assert!(wire_word(Some("zip")).is_err());
     let on = last_level_knobs(Some("1"), Some("4"), Some("9"), None, None).expect("on");
     let off = last_level_knobs(Some("0"), Some("off"), Some("off"), None, None).expect("off");
     {
@@ -290,12 +282,12 @@ fn a_two_lever_last_level_is_refused_until_it_is_tested() {
     }
     let src = include_str!("levels.rs");
     let at = src
-        .find("fn verify_block_levels_pinned(")
-        .expect("the pinned body");
+        .find("fn verify_blake3_block_compression(")
+        .expect("the published file's verifier");
     let body = &src[at..at + src[at..].find("\n}\n").expect("its end")];
     assert!(
-        body.contains("check_last_level_format(last_level)?;"),
-        "the pinned verifier refuses an untested named format"
+        body.contains("check_last_level_format(last)?;"),
+        "the published file's verifier refuses an untested profile's last level"
     );
 }
 
@@ -595,10 +587,19 @@ fn the_lean_fixture_proves_under_each_last_level_lever() {
         if name == "all" || name == "evaluated" {
             assert!(c.compact < base_bytes, "{name}: smaller");
         }
-        // The files round-trip to the same proof, which verifies.
+        // Each encoding round-trips to the same proof, which verifies.
         for wire in [WireFormat::Compact, WireFormat::Dedup, WireFormat::Rkyv] {
-            let bytes = last_level_file(&proof, last, wire).expect("encodes");
-            let back = read_last_level_file(&bytes, last).expect("decodes");
+            let back = match wire {
+                WireFormat::Compact => super::wire::decode(&super::wire::encode(&proof)),
+                WireFormat::Dedup => super::wire::decode_dedup(&super::wire::encode_dedup(&proof)),
+                WireFormat::Rkyv => rkyv::to_bytes::<rkyv::rancor::Error>(&proof)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| {
+                        rkyv::from_bytes::<WlfmProof, rkyv::rancor::Error>(&bytes)
+                            .map_err(|e| e.to_string())
+                    }),
+            }
+            .expect("decodes");
             assert_eq!(super::wire::encode(&back), super::wire::encode(&proof));
             verify_wlfm(a, &back, &back.public_words)
                 .unwrap_or_else(|e| panic!("{name} {wire:?}: read back: {e}"));
@@ -633,73 +634,6 @@ fn each_last_level_format_has_its_own_file_code() {
     ];
     for format in untested {
         assert_eq!(format.code(), None, "{format:?}");
-    }
-}
-
-/// ★ ONE FILE VERSION AND ONE FORMAT A READER, on the lean fixture: a
-/// reader for the pinned BLAKE3 format reads a file made in it, and refuses
-/// a file made with every lever off (the format before the flip) by naming
-/// both formats, before decoding anything; the reverse holds for a reader of
-/// the off format; a file of another version, without the magic, shorter
-/// than its header, of an unknown encoding or with a byte after the proof is
-/// refused; and a file whose header is rewritten to the reader's format
-/// decodes to a proof the reader's artifacts refuse (the header decides
-/// nothing the verifier checks).
-#[test]
-fn a_last_level_file_is_read_for_one_version_and_one_format() {
-    let program = honest();
-    let on_build = build_last(&program, ALL_ON);
-    let off_build = build_last(&program, LastLevel::OFF);
-    let on = prove_last(&program, &on_build);
-    let off = prove_last(&program, &off_build);
-    let pinned = LastLevel::pinned();
-    for wire in [WireFormat::Dedup, WireFormat::Compact, WireFormat::Rkyv] {
-        let on_file = last_level_file(&on, pinned, wire).expect("the pinned file");
-        let off_file = last_level_file(&off, LastLevel::OFF, wire).expect("the off file");
-        let back = read_last_level_file(&on_file, pinned).expect("the pinned reader");
-        verify_wlfm(&on_build.artifacts, &back, &back.public_words)
-            .unwrap_or_else(|e| panic!("{wire:?}: read back: {e}"));
-        let e = read_last_level_file(&off_file, pinned).expect_err("the off file");
-        println!("PINNED READER, OFF FILE ({wire:?}): {e}");
-        assert!(
-            e.contains("format 0 (") && e.contains("format 7 (") && e.contains("committed"),
-            "{wire:?}: both formats named: {e}"
-        );
-        read_last_level_file(&off_file, LastLevel::OFF).expect("the off reader, the off file");
-        let e = read_last_level_file(&on_file, LastLevel::OFF).expect_err("the pinned file");
-        assert!(e.contains("format 7 (") && e.contains("format 0 ("), "{e}");
-        // The header's own refusals.
-        let mut version = on_file.clone();
-        version[4] = LAST_FILE_VERSION + 1;
-        let e = read_last_level_file(&version, pinned).expect_err("another version");
-        assert!(e.contains("last-level file version 2"), "{e}");
-        let mut magic = on_file.clone();
-        magic[0] ^= 1;
-        let e = read_last_level_file(&magic, pinned).expect_err("no magic");
-        assert!(e.contains("no LVLF header"), "{e}");
-        let e = read_last_level_file(&on_file[..LAST_FILE_HEADER - 1], pinned)
-            .expect_err("a short file");
-        assert!(e.contains("shorter than its header"), "{e}");
-        let mut encoding = on_file.clone();
-        encoding[6] = 3;
-        assert!(
-            read_last_level_file(&encoding, pinned).is_err(),
-            "encoding 3"
-        );
-        if wire != WireFormat::Rkyv {
-            let mut trailing = on_file.clone();
-            trailing.push(0);
-            assert!(read_last_level_file(&trailing, pinned).is_err(), "{wire:?}");
-        }
-        // A header rewritten to the reader's format: the proof is decoded
-        // and the reader's artifacts refuse it.
-        let mut relabelled = off_file.clone();
-        relabelled[5] = pinned.code().expect("a code");
-        let forged = read_last_level_file(&relabelled, pinned).expect("the header passes");
-        assert!(
-            verify_wlfm(&on_build.artifacts, &forged, &forged.public_words).is_err(),
-            "{wire:?}: an off proof under the pinned artifacts"
-        );
     }
 }
 

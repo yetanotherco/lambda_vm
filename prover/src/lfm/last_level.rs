@@ -16,10 +16,6 @@
 //! - **a final polynomial** ([`FinalPoly::Vars`]): each chain stops committing
 //!   once at most `v` variables remain and sends that polynomial.
 //!
-//! A fourth knob is an encoding, not a format: the last proof's file in the
-//! compact wire encoding with every repeated Merkle sibling sent once
-//! ([`super::wire::WireFormat::Dedup`]).
-//!
 //! # Pinned verifier format
 //!
 //! [`LastLevel::ON`] is the pinned BLAKE3 last-level format. The process
@@ -29,12 +25,13 @@
 //!
 //! # The file
 //!
-//! The last level's file ([`last_level_file`]) opens with a header: the
-//! magic [`LAST_FILE_MAGIC`], the file version [`LAST_FILE_VERSION`], the
-//! code of the format the proof was made in ([`LastLevel::code`]) and the
-//! encoding's code. A reader is given the one format it checks and refuses a
-//! file of another version or another format by name before decoding
-//! anything ([`read_last_level_file`]). The range file
+//! The last level's file opens with a header: the magic
+//! [`LAST_FILE_MAGIC`], the file version ([`LAST_FILE_VERSION_COMPRESSION`]
+//! for the published file), the compression profile's code and the tight
+//! encoding's code; then each digested level's group points and the tight
+//! final proof ([`compression_file`]). A reader is given the profile it
+//! checks and refuses a file of another version, profile or encoding before
+//! anything is derived ([`compression_file_parts`]). The range file
 //! ([`CLUSTER_COMPRESSION_FILE_VERSION`]) carries a validated leaf map as a
 //! second statement input to the range verifier
 //! (`cluster_levels::verify_range_compression`); the join's program identity
@@ -42,7 +39,6 @@
 
 use multilinear::whir_chain::FinalPoly;
 
-use super::wire::WireFormat;
 use super::wlfm::{WlfmLevers, WlfmPrep, WlfmRate};
 use crate::tables::types::FEE;
 
@@ -69,15 +65,6 @@ pub const LAST_LEVEL_BLOWUP_ENV: &str = "LAMBDA_VM_LAST_LEVEL_BLOWUP";
 
 /// Domain shrink of the last level's WHIR rounds: 3 (default) or 2.
 pub const LAST_LEVEL_SHRINK_ENV: &str = "LAMBDA_VM_LAST_LEVEL_SHRINK";
-
-/// `LAMBDA_VM_LAST_LEVEL_WIRE=dedup|compact|rkyv`: the encoding of the last
-/// level's proof file (an encoding, not a format: the decoded proof is the
-/// one the prover made). Unset or empty is [`LAST_WIRE_DEFAULT`].
-pub const LAST_WIRE_ENV: &str = "LAMBDA_VM_LAST_LEVEL_WIRE";
-
-/// The last level's file encoding when [`LAST_WIRE_ENV`] is unset: the
-/// compact encoding with every repeated Merkle sibling sent once.
-pub const LAST_WIRE_DEFAULT: WireFormat = WireFormat::Dedup;
 
 /// The last level's first fold under every lever: a round-0 leaf of 16
 /// values a polynomial, where every level's first fold of 6 opens 64.
@@ -458,21 +445,6 @@ pub fn final_word(word: Option<&str>) -> Result<Option<FinalPoly>, String> {
     }
 }
 
-/// [`LAST_WIRE_ENV`]'s word: unset or empty is [`LAST_WIRE_DEFAULT`];
-/// `rkyv`, `compact` and `dedup` name their encodings; anything else is
-/// refused.
-pub fn wire_word(word: Option<&str>) -> Result<WireFormat, String> {
-    match set_word(word).as_deref() {
-        None => Ok(LAST_WIRE_DEFAULT),
-        Some("rkyv") => Ok(WireFormat::Rkyv),
-        Some("compact") => Ok(WireFormat::Compact),
-        Some("dedup") => Ok(WireFormat::Dedup),
-        Some(other) => Err(format!(
-            "{LAST_WIRE_ENV}={other:?}: expected rkyv, compact or dedup"
-        )),
-    }
-}
-
 pub(super) fn blowup_word(word: Option<&str>) -> Result<Option<WlfmRate>, String> {
     match set_word(word).as_deref() {
         None => Ok(None),
@@ -548,23 +520,19 @@ pub fn last_level() -> Result<LastLevel, String> {
         .map(|knobs| knobs.resolve())
 }
 
-/// The last level's file encoding in this process ([`LAST_WIRE_ENV`]).
-pub fn last_wire() -> Result<WireFormat, String> {
-    wire_word(env_word(LAST_WIRE_ENV)?.as_deref())
-}
-
 /// The first bytes of a last-level file.
 pub const LAST_FILE_MAGIC: [u8; 4] = *b"LVLF";
 
-/// The last-level file's version: the header's layout and what its codes
-/// mean. A reader reads this version alone.
+/// The retired last-level file of the unbound chain: the header, then the
+/// last proof's whole body (level 1 bound by its prepared roots). No reader
+/// reads it.
 pub const LAST_FILE_VERSION: u8 = 1;
 
 /// The retired last-level file of level 1 bound by evaluation:
 /// [`LAST_FILE_VERSION`]'s header, then level 1's points, then the proof's
 /// whole body (the published file, [`LAST_FILE_VERSION_COMPRESSION`],
-/// replaced it). No reader reads it; it is named so that its refusal says
-/// what it holds.
+/// replaced it). No reader reads it; it is named so no new file takes its
+/// number.
 pub const LAST_FILE_VERSION_POINTS: u8 = 4;
 
 /// Inner compression-profile file: an ordered group-point list for every
@@ -574,12 +542,12 @@ pub const LAST_FILE_VERSION_COMPRESSION: u8 = 5;
 /// A retired version of [`LAST_FILE_VERSION_POINTS`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
 /// decompositions (the programs before the nonzero test). No reader reads
-/// it; it is named so that its refusal says what it holds.
+/// it; it is named so no new file takes its number.
 pub const LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE: u8 = 3;
 
 /// The first retired version of [`LAST_FILE_VERSION_POINTS`]: the same
 /// layout, its level 1's lean tables cut greedily (before their tail rule).
-/// No reader reads it; it is named so that its refusal says what it holds.
+/// No reader reads it; it is named so no new file takes its number.
 pub const LAST_FILE_VERSION_POINTS_GREEDY: u8 = 2;
 
 /// The most points a points file may carry (one a level-1 table with
@@ -601,13 +569,13 @@ const GOLDILOCKS: u64 = 0xFFFF_FFFF_0000_0001;
 pub const CLUSTER_FILE_VERSIONS: u8 = 0x80;
 
 /// The retired uncompressed range file of one leaf (its proof bound by its
-/// prepared roots). No reader reads it; it is named so that its refusal says
-/// what it holds.
+/// prepared roots). No reader reads it; it is named so no new file takes its
+/// number.
 pub const CLUSTER_LAST_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 1;
 
 /// The retired uncompressed range file of several leaves (the leaf map with
 /// its checksum, each leaf's points, the join's whole proof). No reader reads
-/// it; it is named so that its refusal says what it holds.
+/// it; it is named so no new file takes its number.
 pub const CLUSTER_POINTS_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 2;
 
 /// The range file: the header, the canonical leaf map, each leaf's group
@@ -619,52 +587,18 @@ pub const CLUSTER_COMPRESSION_FILE_VERSION: u8 = CLUSTER_FILE_VERSIONS | 3;
 
 /// A retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout, its
 /// levels' challenge sampler testing a candidate's range on 32-bit
-/// decompositions. No reader reads it; it is named so that its refusal says
-/// what it holds.
+/// decompositions. No reader reads it; it is named so no new file takes its
+/// number.
 pub const CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE: u8 = 6;
 
 /// The retired version of [`CLUSTER_POINTS_FILE_VERSION`]: the same layout,
 /// each base group's commit-time point drawn under its place in the block.
-/// No reader reads it; it is named so that its refusal says what it holds.
+/// No reader reads it; it is named so no new file takes its number.
 pub const CLUSTER_POINTS_FILE_VERSION_INDEXED: u8 = 5;
 
 /// The header's length: the magic, the version, the format's code and the
 /// encoding's code.
 pub const LAST_FILE_HEADER: usize = LAST_FILE_MAGIC.len() + 3;
-
-/// An encoding's code in the file header.
-pub(crate) fn wire_code(wire: WireFormat) -> u8 {
-    match wire {
-        WireFormat::Rkyv => 0,
-        WireFormat::Compact => 1,
-        WireFormat::Dedup => 2,
-    }
-}
-
-/// The last level's proof, made in `format`, as a file in `wire`'s encoding:
-/// the header ([`LAST_FILE_MAGIC`], [`LAST_FILE_VERSION`], `format`'s code,
-/// the encoding's code), then the rkyv archive or the compact bytes
-/// ([`super::wire`]).
-pub fn last_level_file(
-    proof: &super::wlfm::WlfmProof,
-    format: LastLevel,
-    wire: WireFormat,
-) -> Result<Vec<u8>, String> {
-    let code = format
-        .code()
-        .ok_or_else(|| format!("the last level's format ({format}) has no file code"))?;
-    let body = match super::wire::encode_as(proof, wire) {
-        Some(bytes) => bytes,
-        None => rkyv::to_bytes::<rkyv::rancor::Error>(proof)
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("the last level's archive: {e}"))?,
-    };
-    let mut file = Vec::with_capacity(LAST_FILE_HEADER + body.len());
-    file.extend_from_slice(&LAST_FILE_MAGIC);
-    file.extend_from_slice(&[LAST_FILE_VERSION, code, wire_code(wire)]);
-    file.extend_from_slice(&body);
-    Ok(file)
-}
 
 pub(crate) type GroupPointSets = Vec<Vec<Vec<FEE>>>;
 
@@ -901,114 +835,6 @@ pub(crate) fn compression_file_parts(
         return Err(format!("LVLF wire code {}, expected tight (3)", header[6]));
     }
     Ok(rest)
-}
-
-/// The proof a last-level file holds ([`last_level_file`]), for a verifier
-/// that checks the last level's format `format`. Refused before anything is
-/// decoded unless the file opens with the magic, is of [`LAST_FILE_VERSION`]
-/// and names `format`'s code: a file made in another format is refused with
-/// both formats named. A compact body must be exactly one proof's encoding;
-/// an archive body is validated by rkyv and is not held to one encoding. The
-/// proof read is then verified in full by the caller; the header decides
-/// nothing the verifier checks.
-pub fn read_last_level_file(
-    bytes: &[u8],
-    format: LastLevel,
-) -> Result<super::wlfm::WlfmProof, String> {
-    let (wire, body) = file_header(bytes, format, LAST_FILE_VERSION)?;
-    decode_body(wire, body)
-}
-
-/// What each version's file holds, for a refusal's text.
-/// A file version as the constants and the docs spell it: a default version
-/// in decimal, a range version ([`CLUSTER_FILE_VERSIONS`] and up) in hex, so
-/// a refusal names version 0x81, not 129.
-pub(crate) fn version_name(version: u8) -> String {
-    if version >= CLUSTER_FILE_VERSIONS {
-        format!("{version:#04x}")
-    } else {
-        version.to_string()
-    }
-}
-
-fn version_holds(version: u8) -> &'static str {
-    match version {
-        LAST_FILE_VERSION => "level 1 bound by its prepared roots, no points",
-        LAST_FILE_VERSION_POINTS => {
-            "level 1's points and the whole last proof: level 1 bound by evaluation \
-             (retired: the published file is version 5)"
-        }
-        LAST_FILE_VERSION_POINTS_DECOMPOSED_RANGE => {
-            "level 1's points, the levels' sampler testing a candidate's range on 32-bit \
-             decompositions (retired)"
-        }
-        LAST_FILE_VERSION_POINTS_GREEDY => {
-            "level 1's points, its lean tables cut before the tail rule (retired)"
-        }
-        CLUSTER_LAST_FILE_VERSION => "one range leaf bound by its prepared roots (retired)",
-        CLUSTER_POINTS_FILE_VERSION => {
-            "range leaves bound by evaluation, each leaf's points, the join's whole proof \
-             (retired)"
-        }
-        CLUSTER_COMPRESSION_FILE_VERSION => {
-            "a range file: the leaf map, each level's group points, the tight final proof"
-        }
-        CLUSTER_POINTS_FILE_VERSION_DECOMPOSED_RANGE => {
-            "range leaves bound by evaluation, the levels' sampler testing a candidate's range \
-             on 32-bit decompositions (a retired range version)"
-        }
-        CLUSTER_POINTS_FILE_VERSION_INDEXED => {
-            "range leaves bound by evaluation, groups labelled by their place (a retired range \
-             version)"
-        }
-        _ => "a layout no verifier reads",
-    }
-}
-
-fn file_header(bytes: &[u8], format: LastLevel, read: u8) -> Result<(u8, &[u8]), String> {
-    let want = format
-        .code()
-        .ok_or_else(|| format!("the verifier's last-level format ({format}) has no file code"))?;
-    let Some((header, body)) = bytes.split_at_checked(LAST_FILE_HEADER) else {
-        return Err("not a last-level file: shorter than its header".into());
-    };
-    if header[..LAST_FILE_MAGIC.len()] != LAST_FILE_MAGIC {
-        return Err("not a last-level file: no LVLF header".into());
-    }
-    let (version, code, wire) = (header[4], header[5], header[6]);
-    if version != read {
-        let (named, read_named) = (version_name(version), version_name(read));
-        return Err(format!(
-            "last-level file version {named}, this verifier reads {read_named} (version \
-             {named}: {}; version {read_named}: {})",
-            version_holds(version),
-            version_holds(read)
-        ));
-    }
-    if code != want {
-        let made = LastLevel::from_code(code)
-            .map_or_else(|| "a code no format has".to_string(), |f| f.to_string());
-        return Err(format!(
-            "the last-level file's proof is in format {code} ({made}); this verifier checks \
-             format {want} ({format})"
-        ));
-    }
-    Ok((wire, body))
-}
-
-fn decode_body(wire: u8, body: &[u8]) -> Result<super::wlfm::WlfmProof, String> {
-    match wire {
-        0 => {
-            super::wire::check_wire_len(body)?;
-            let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(body.len());
-            aligned.extend_from_slice(body);
-            rkyv::from_bytes::<super::wlfm::WlfmProof, rkyv::rancor::Error>(&aligned)
-                .map_err(|e| format!("the last level's archive: {e}"))
-        }
-        1 => super::wire::decode(body),
-        2 => super::wire::decode_dedup(body),
-        other => Err(format!("the last-level file's encoding {other} is unknown")),
-    }
 }
 
 /// A test's last-level format for this thread until the guard drops.

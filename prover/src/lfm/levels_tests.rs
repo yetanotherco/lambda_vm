@@ -5,9 +5,7 @@
 //! level fixtures run on the box.
 
 use super::executor::execute;
-use super::levels::{
-    LevelStop, derive_levels, derive_levels_to, level_plan, prove_levels, verify_levels,
-};
+use super::levels::{LevelStop, derive_levels, level_plan, prove_levels, verify_levels};
 use super::whir_block::{LeafChecks, WhirBlockPlan, block_leaf_arena, top_claims};
 use super::whir_block_tests::{
     at_blowup_4, plan_of, small_block, small_block_options, small_format,
@@ -19,6 +17,48 @@ use stark::proof::options::{BaseFormat, ProofOptions};
 /// The small blocks' format over the 7-round BLAKE3 base.
 fn b3_format() -> BlockFormat {
     crate::tests::block_whir_b3_tests::many_groups(BaseFormat::B3_WHIR)
+}
+
+/// Each level of a driver's run against its own artifacts: a digested
+/// level's proof replayed against its shape (its columns are the block
+/// verifier's to check, at the run's points), every other verified in full.
+pub(super) fn check_each_level(run: &super::levels::LevelsRun) {
+    for (k, (level, p)) in run.levels.iter().zip(&run.proofs).enumerate() {
+        match level.build.artifacts.prep {
+            super::wlfm::WlfmPrep::Digested => {
+                super::wlfm::wlfm_reduced_claims(&level.build.artifacts, p).map(drop)
+            }
+            _ => verify_wlfm(&level.build.artifacts, p, &p.public_words),
+        }
+        .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
+    }
+}
+
+/// The block's verifier over a driver's run under `plan` (the default stop,
+/// the process's last level): each digested level checked at the run's
+/// points, `last` verified and claiming the block.
+pub(super) fn verify_driven(
+    plan: &WhirBlockPlan,
+    run: &super::levels::LevelsRun,
+    last: &super::wlfm::WlfmProof,
+) -> Result<(), String> {
+    let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();
+    super::levels::verify_levels_with_digests(
+        plan,
+        LevelStop::DEFAULT,
+        super::last_level::last_level()?,
+        last,
+        &points,
+    )
+}
+
+/// A driver's chain derived again by the tests' derivation, level 1 bound
+/// by evaluation as the driver binds it (the default stop, the process's
+/// last level): the reference the driver's bytes are compared with.
+pub(super) fn derive_bound(plan: &WhirBlockPlan, on_host: bool) -> Vec<super::levels::Level> {
+    let last = super::last_level::last_level().expect("the last level");
+    super::levels::derive_levels_bound(plan, LevelStop::DEFAULT, last, on_host)
+        .expect("the levels derive")
 }
 
 /// A small block's BLAKE3 base, proved inside the levels' admission (the
@@ -245,13 +285,10 @@ fn the_blake3_levels_driver_proves_a_small_block() {
         "the base verifies"
     );
     assert_eq!(run.proofs.len(), 2);
-    for (k, (level, p)) in run.levels.iter().zip(&run.proofs).enumerate() {
-        verify_wlfm(&level.build.artifacts, p, &p.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
-    }
+    check_each_level(&run);
     let last = run.proofs.last().expect("a last level");
     let plan = b3_plan(&elf, &run.base_proof, &format);
-    verify_levels(&plan, last).expect("the block's own verifier accepts the last level");
+    verify_driven(&plan, &run, last).expect("the block's own verifier accepts the last level");
     // The verifier's derivation (prepared roots committed on the host, the
     // inverse share form), at this fixture's format and options, accepts the
     // same proof.
@@ -262,6 +299,7 @@ fn the_blake3_levels_driver_proves_a_small_block() {
         run.base_proof.statement(),
         LevelStop::DEFAULT,
         last,
+        &run.digested_points,
     )
     .expect("the verifier's own plan accepts the last level");
     // A plan given one flipped prepared root (as a prover or a file could
@@ -286,7 +324,7 @@ fn the_blake3_levels_driver_proves_a_small_block() {
     .expect("a plan takes the caller's roots, checking only their groups and count");
     assert_eq!(flipped.prepared()[0].roots, roots[0].1, "the caller's root");
     assert!(
-        verify_levels(&flipped, last).is_err(),
+        verify_driven(&flipped, &run, last).is_err(),
         "the flipped plan defines other programs"
     );
     write_identity_files(&run, &elf, &opts, &format, LevelStop::DEFAULT);
@@ -349,12 +387,9 @@ fn the_blake3_levels_driver_proves_a_local_base_to_its_last_level() {
             .expect("verify runs"),
         "the local base verifies"
     );
-    for (k, (level, p)) in run.levels.iter().zip(&run.proofs).enumerate() {
-        verify_wlfm(&level.build.artifacts, p, &p.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
-    }
+    check_each_level(&run);
     let plan = b3_plan(&elf, &run.base_proof, &format);
-    verify_levels(&plan, run.proofs.last().expect("a last level"))
+    verify_driven(&plan, &run, run.proofs.last().expect("a last level"))
         .expect("the block's own verifier accepts the last level");
     // Today's plan over the same statement is refused (its frame has no
     // LOCAL_BYTES): the last level claims a block only its own format derives.
@@ -414,7 +449,7 @@ fn the_blake3_driver_with_retired_stacks_proves_the_held_levels_bytes() {
     );
     let held = {
         let _held = set_stacks_for_test(Some(StackPlace::Card));
-        derive_levels(&run.plan, false).expect("the levels derive")
+        derive_bound(&run.plan, false)
     };
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
@@ -469,7 +504,7 @@ fn the_blake3_driver_with_its_program_fast_proves_the_same_level_bytes() {
         .validated_beside
         .expect("level 1 was validated beside its execution");
     assert!(secs > 0.0);
-    let held = derive_levels(&run.plan, false).expect("the levels derive");
+    let held = derive_bound(&run.plan, false);
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
@@ -578,7 +613,7 @@ fn the_blake3_driver_with_level_1_filled_beside_proves_the_same_level_bytes() {
         .fill_beside
         .expect("level 1 was filled beside the stacks' commit");
     assert!(fill > 0.0 && done > 0.0);
-    let held = derive_levels(&run.plan, false).expect("the levels derive");
+    let held = derive_bound(&run.plan, false);
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
@@ -628,7 +663,7 @@ fn the_blake3_driver_with_level_2_streamed_proves_the_same_level_bytes() {
         .next_stream
         .expect("level 2 was executed beside level 1's prove");
     assert!(stream.pieces >= 2 && stream.first <= stream.last && stream.last <= stream.executed);
-    let held = derive_levels(&run.plan, false).expect("the levels derive");
+    let held = derive_bound(&run.plan, false);
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
@@ -762,7 +797,7 @@ fn driven_under_chain_steps(steps: ChainSteps) -> super::levels::LevelsRun {
         (true, None) => panic!("pipelined: no early statement came"),
     }
     let reference = &measured;
-    let held = derive_levels(reference, false).expect("the levels derive");
+    let held = derive_bound(reference, false);
     let (proofs, _) = prove_levels(reference, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
@@ -1400,12 +1435,12 @@ fn driven_under_levels_split_stacks(
     let by = if by_card { ", stacks by card" } else { "" };
     let held = {
         let _held = super::levels::set_stacks_for_test(Some(super::wlfm::StackPlace::Card));
-        derive_levels(&run.plan, false).expect("the levels derive")
+        derive_bound(&run.plan, false)
     };
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(run.proofs.len(), 2, "the base feeds both recursion levels");
     assert_eq!(proofs.len(), run.proofs.len());
-    verify_levels(&run.plan, run.proofs.last().expect("the last level"))
+    verify_driven(&run.plan, &run, run.proofs.last().expect("the last level"))
         .expect("the split proof verifies and claims the block");
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
         let a = rkyv::to_bytes::<rkyv::rancor::Error>(a).expect("serializes");
@@ -1540,15 +1575,12 @@ fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
         assert_eq!(run.proofs.len(), 2);
         assert_eq!(run.times.early.map(|note| note.used), Some(true));
         assert_eq!(super::whir_block::plan_probes_for_test(), before);
-        let second_holds_a_stack = run.levels[0]
-            .build
-            .artifacts
-            .stacks
-            .iter()
-            .any(|stack| run.times.stamps[0].groups[stack.group].card == 1);
-        assert_eq!(
-            second_holds_a_stack, on,
-            "level 1 prepared stacks on card 1"
+        // Level 1 bound by evaluation commits no prepared stack: the
+        // stacks-by-card setting has none to place on card 1.
+        assert!(
+            run.levels[0].build.artifacts.stacks.is_empty(),
+            "level 1 holds no prepared stack ({})",
+            if on { "stacks by card" } else { "off" }
         );
         run
     };
@@ -1573,6 +1605,7 @@ fn the_blake3_driver_with_all_three_early_knobs_preserves_the_chain() {
         default.base_proof.statement(),
         LevelStop::DEFAULT,
         default.proofs.last().expect("the last level"),
+        &default.digested_points,
     )
     .expect("the independently derived verifier accepts the final proof");
 }
@@ -1695,6 +1728,7 @@ fn the_blake3_driver_with_stacks_and_commits_by_card_preserves_the_chain() {
         on.base_proof.statement(),
         LevelStop::DEFAULT,
         &on.proofs[1],
+        &on.digested_points,
     )
     .expect("the independently derived verifier accepts level 2");
 }
@@ -2066,7 +2100,7 @@ fn the_blake3_driver_with_the_planned_overlap_proves_the_same_level_bytes() {
     println!("LEVELS OVERLAP PLANNED: {beside} groups opened beside · {planned_out} planned out");
     let held = {
         let _held = set_stacks_for_test(Some(StackPlace::Card));
-        derive_levels(&run.plan, false).expect("the levels derive")
+        derive_bound(&run.plan, false)
     };
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
@@ -2138,15 +2172,12 @@ fn the_blake3_driver_uploading_once_proves_the_same_level_bytes() {
     );
     assert_eq!(refused, 0, "no store refused by the card");
     assert!(stamps.iter().all(|u| !u.narrow), "every store went up wide");
-    if multilinear::gpu::reserve_budget() > 0 {
-        assert!(
-            used > 0,
-            "on a card, some retired stack's columns went up once"
-        );
-    }
+    // Level 1 bound by evaluation commits no prepared stack, and the last
+    // level holds none: no level has a retired stack to put up once.
+    assert_eq!(used, 0, "no level holds a prepared stack");
     let held = {
         let _held = set_stacks_for_test(Some(StackPlace::Card));
-        derive_levels(&run.plan, false).expect("the levels derive")
+        derive_bound(&run.plan, false)
     };
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
@@ -2230,16 +2261,12 @@ fn the_blake3_driver_with_a_narrow_store_proves_the_same_level_bytes() {
             .sum::<u64>(),
     );
     assert_eq!(refused, 0, "no store refused by the card");
-    if multilinear::gpu::reserve_budget() > 0 {
-        assert!(
-            used > 0,
-            "on a card, some retired stack's columns went up once"
-        );
-        assert_eq!(narrow, used, "every store used went up narrow");
-    }
+    // Level 1 bound by evaluation commits no prepared stack, and the last
+    // level holds none: no level has a retired stack to put up once.
+    assert_eq!((used, narrow), (0, 0), "no level holds a prepared stack");
     let held = {
         let _held = set_stacks_for_test(Some(StackPlace::Card));
-        derive_levels(&run.plan, false).expect("the levels derive")
+        derive_bound(&run.plan, false)
     };
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
@@ -2382,7 +2409,7 @@ fn the_blake3_driver_settling_late_proves_the_same_level_bytes() {
         secs >= 0.0 && !trimmed,
         "the base-end reading skipped the trim"
     );
-    let held = derive_levels(&run.plan, false).expect("the levels derive");
+    let held = derive_bound(&run.plan, false);
     let (proofs, _) = prove_levels(&run.plan, &held, &run.base_proof).expect("the levels prove");
     assert_eq!(proofs.len(), run.proofs.len());
     for (k, (a, b)) in run.proofs.iter().zip(&proofs).enumerate() {
@@ -2474,7 +2501,7 @@ fn the_blake3_driver_with_the_tail_off_the_path_proves_the_same_level_bytes() {
     let (_, trimmed) = off.times.settle_base_end.expect("the base-end reading");
     assert!(trimmed, "the knobs off: the base-end reading trimmed");
     assert!(!off.times.lean_prefilled, "the knobs off: no lean prefill");
-    let held = derive_levels(&off.plan, false).expect("the levels derive");
+    let held = derive_bound(&off.plan, false);
     let (want, _) = prove_levels(&off.plan, &held, &off.base_proof).expect("the levels prove");
     let bytes = |p: &super::wlfm::WlfmProof| {
         rkyv::to_bytes::<rkyv::rancor::Error>(p)
@@ -2556,12 +2583,9 @@ fn the_blake3_levels_driver_fills_level_1_lean_tables_beside() {
             .expect("verify runs"),
         "the base verifies"
     );
-    for (k, (level, p)) in run.levels.iter().zip(&run.proofs).enumerate() {
-        verify_wlfm(&level.build.artifacts, p, &p.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", k + 1));
-    }
+    check_each_level(&run);
     let plan = b3_plan(&elf, &run.base_proof, &format);
-    verify_levels(&plan, run.proofs.last().expect("a last level"))
+    verify_driven(&plan, &run, run.proofs.last().expect("a last level"))
         .expect("the block's own verifier accepts the last level");
     println!(
         "LEVELS DRIVER B3 LEAN BESIDE: waves {} · compressions {} · fed {:.3}s · wait {:.3}s · \
@@ -2663,11 +2687,6 @@ fn rta_a_real_block_through_its_levels() {
     let runs: usize = std::env::var("RTA_RUNS").map_or(1, |v| v.trim().parse().expect("RTA_RUNS"));
     // A misspelt RTA_VERIFY refuses here, before any prove.
     let verify = RtaVerify::from_word(std::env::var("RTA_VERIFY").ok().as_deref());
-    // How level 1's instruction columns are bound: the default block's
-    // constant unless `RTA_LEVEL1_BINDING` names the other (an A/B word of
-    // the harness alone; a misspelling refuses here).
-    let binding = rta_binding(std::env::var("RTA_LEVEL1_BINDING").ok().as_deref())
-        .unwrap_or_else(|e| panic!("{e}"));
     // A pricing probe: keep the process's memory between blocks (see
     // `KEEP_MEMORY_FOR_TEST`); off unless `RTA_KEEP_MEMORY=1`.
     let keep = std::env::var("RTA_KEEP_MEMORY").is_ok_and(|v| v.trim() == "1");
@@ -2687,15 +2706,14 @@ fn rta_a_real_block_through_its_levels() {
     }
     println!(
         "RTA CONFIG: base {:?} · tag {} · group polys {} · family BLAKE3 · levels {levels} · \
-         beside {beside} · build beside {build_beside} · runs {runs} · level 1 bound {binding:?}",
+         beside {beside} · build beside {build_beside} · runs {runs}",
         cfg.format.zf.base.hash,
         String::from_utf8_lossy(&crate::block_whir::block_format_tag(&cfg.format)),
         cfg.format.group_polys
     );
     println!(
-        "RTA LAST LEVEL: {:?} · file {:?}",
-        super::last_level::last_level().unwrap_or_else(|e| panic!("{e}")),
-        super::last_level::last_wire().unwrap_or_else(|e| panic!("{e}"))
+        "RTA LAST LEVEL: {:?}",
+        super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"))
     );
     if let Ok(list) = std::env::var("RTA_L1_GROUPS") {
         let ks: Vec<usize> = list
@@ -2730,38 +2748,9 @@ fn rta_a_real_block_through_its_levels() {
             beside,
             build_beside,
             verify.for_run(k + 1 == runs.max(1)),
-            binding,
         );
     }
     println!("RTA DONE");
-}
-
-/// `RTA_LEVEL1_BINDING`: unset or empty is the default block's binding
-/// ([`super::levels::DEFAULT_BLOCK_BINDING`]), `prepared` and `evaluated`
-/// name theirs, and any other word is refused.
-fn rta_binding(word: Option<&str>) -> Result<super::levels::Level1Binding, String> {
-    use super::levels::{DEFAULT_BLOCK_BINDING, Level1Binding};
-    match word.map(str::trim) {
-        None | Some("") => Ok(DEFAULT_BLOCK_BINDING),
-        Some("prepared") => Ok(Level1Binding::Prepared),
-        Some("evaluated") => Ok(Level1Binding::Evaluated),
-        Some(other) => Err(format!(
-            "RTA_LEVEL1_BINDING is prepared or evaluated, not {other:?}"
-        )),
-    }
-}
-
-/// `RTA_LEVEL1_BINDING` takes the default unset, either binding by name,
-/// and refuses anything else before the harness proves.
-#[test]
-fn the_rta_binding_word_names_a_binding_or_is_refused() {
-    use super::levels::{DEFAULT_BLOCK_BINDING, Level1Binding};
-    assert_eq!(rta_binding(None), Ok(DEFAULT_BLOCK_BINDING));
-    assert_eq!(rta_binding(Some(" ")), Ok(DEFAULT_BLOCK_BINDING));
-    assert_eq!(rta_binding(Some("prepared")), Ok(Level1Binding::Prepared));
-    assert_eq!(rta_binding(Some("evaluated")), Ok(Level1Binding::Evaluated));
-    assert!(rta_binding(Some("Evaluated")).is_err());
-    assert!(rta_binding(Some("digested")).is_err());
 }
 
 /// `RTA_POSTURE` against the build's posture: unset or empty takes the
@@ -2924,9 +2913,8 @@ fn rta_one_run(
     beside: bool,
     build_beside: bool,
     verify: RtaRunVerify,
-    binding: super::levels::Level1Binding,
 ) {
-    use super::levels::{Level1Binding, prove_block_levels_bound};
+    use super::levels::prove_block_levels;
     let (elf, input) = (elf.to_vec(), input.to_vec());
     let opts = opts.clone();
     let usage_before = self_usage();
@@ -2935,7 +2923,7 @@ fn rta_one_run(
     // has no fallback, say) is a refused block on its own line too, never a
     // run that just stops.
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        prove_block_levels_bound(
+        prove_block_levels(
             &elf,
             &input,
             &opts,
@@ -2944,7 +2932,6 @@ fn rta_one_run(
             LevelStop::Levels(levels),
             beside,
             build_beside,
-            binding,
         )
     }))
     .unwrap_or_else(|panic| {
@@ -3424,69 +3411,37 @@ fn rta_one_run(
         }
         let levels_s = t.elapsed().as_secs_f64();
         let last = run.proofs.last().expect("a last level");
-        let (block, block_s, ok_standalone, file_s, skipped) =
-            if verify == RtaRunVerify::Full && binding == Level1Binding::Evaluated {
-                // The evaluation binding's block check: the verifier's own plan,
-                // level 1 evaluated at the run's points, the last level checked.
-                use super::levels::{verifier_level_plan, verify_levels_digested};
-                let t = std::time::Instant::now();
-                let format = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
-                let plan = verifier_level_plan(
-                    &elf,
-                    &cfg.format,
-                    run.base_proof.statement(),
-                    super::merkle_cap::cap_mux(),
-                )
-                .expect("derive the verifier's block plan");
-                let points = run.level1_points.clone().expect("the run's level-1 points");
-                let stop = LevelStop::Levels(levels);
-                let ok_last = verify_levels_digested(&plan, stop, format, last, &points)
-                    .map_err(|e| println!("RTA BLOCK REFUSED: {e}"))
-                    .is_ok();
-                let block_s = t.elapsed().as_secs_f64();
-                // No file: the published file (version 5) is the compression
-                // profile's, which this harness's chain need not be.
-                (ok_last.to_string(), block_s, ok_last, 0.0, "")
-            } else if verify == RtaRunVerify::Full {
-                use super::levels::{derive_levels_last, verifier_level_plan};
-                let t = std::time::Instant::now();
-                let format = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
-                let plan = verifier_level_plan(
-                    &elf,
-                    &cfg.format,
-                    run.base_proof.statement(),
-                    super::merkle_cap::cap_mux(),
-                )
-                .expect("derive the verifier's block plan");
-                // Both proofs use the artifacts independently derived from the
-                // ELF and the base statement. Charge the shared work to block.
-                let derived = derive_levels_last(&plan, LevelStop::Levels(levels), format, true)
-                    .expect("derive the verifier's levels");
-                let top = &derived.last().expect("a derived level").build.artifacts;
-                let verify_last = |proof: &super::wlfm::WlfmProof| {
-                    verify_wlfm(top, proof, &proof.public_words).is_ok()
-                        && top_claims(&plan, &proof.public_words)
-                };
-                let ok_last = verify_last(last);
-                let block_s = t.elapsed().as_secs_f64();
-                let t = std::time::Instant::now();
-                let ok_file = rta_last_file(last, format, verify_last);
-                (
-                    ok_last.to_string(),
-                    block_s,
-                    ok_last && ok_file,
-                    t.elapsed().as_secs_f64(),
-                    "",
-                )
-            } else {
-                (
-                    "skipped (light)".into(),
-                    0.0,
-                    true,
-                    0.0,
-                    " · block and last file skipped (light)",
-                )
-            };
+        let (block, block_s, ok_standalone, file_s, skipped) = if verify == RtaRunVerify::Full {
+            // The block check: the verifier's own plan, each digested
+            // level evaluated at the run's points, the last level checked.
+            use super::levels::{verifier_level_plan, verify_levels_with_digests};
+            let t = std::time::Instant::now();
+            let format = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
+            let plan = verifier_level_plan(
+                &elf,
+                &cfg.format,
+                run.base_proof.statement(),
+                super::merkle_cap::cap_mux(),
+            )
+            .expect("derive the verifier's block plan");
+            let points: Vec<_> = run.digested_points.iter().map(Vec::as_slice).collect();
+            let stop = LevelStop::Levels(levels);
+            let ok_last = verify_levels_with_digests(&plan, stop, format, last, &points)
+                .map_err(|e| println!("RTA BLOCK REFUSED: {e}"))
+                .is_ok();
+            let block_s = t.elapsed().as_secs_f64();
+            // No file: the published file (version 5) is the compression
+            // profile's, which this harness's chain need not be.
+            (ok_last.to_string(), block_s, ok_last, 0.0, "")
+        } else {
+            (
+                "skipped (light)".into(),
+                0.0,
+                true,
+                0.0,
+                " · block and last file skipped (light)",
+            )
+        };
         println!("RTA VERIFIED: base {ok_base} · levels {ok_levels} · block {block}");
         // A tampered last proof (one published word changed) is refused against
         // the last level's artifacts.
@@ -3520,14 +3475,8 @@ fn rta_one_run(
         let host = {
             let _host = super::levels::set_stacks_for_test(Some(StackPlace::Host));
             let last = super::last_level::last_level().unwrap_or_else(|e| panic!("{e}"));
-            super::levels::derive_levels_bound(
-                &run.plan,
-                LevelStop::Levels(levels),
-                last,
-                false,
-                binding,
-            )
-            .expect("the levels derive on the host")
+            super::levels::derive_levels_bound(&run.plan, LevelStop::Levels(levels), last, false)
+                .expect("the levels derive on the host")
         };
         let (proofs, _) = super::levels::prove_levels(&run.plan, &host, &run.base_proof)
             .expect("the levels prove");
@@ -3579,31 +3528,6 @@ fn print_level_census(k: usize, level: &super::levels::Level, p: &super::wlfm::W
         a.config.round_queries(tallest),
         c.queries
     );
-}
-
-/// The last level's proof as a file in [`super::last_level::last_wire`]'s
-/// encoding: its bytes printed, read back for the process's last-level
-/// format and verified against the independently derived artifacts.
-fn rta_last_file(
-    last: &super::wlfm::WlfmProof,
-    format: super::last_level::LastLevel,
-    verify_last: impl FnOnce(&super::wlfm::WlfmProof) -> bool,
-) -> bool {
-    use super::last_level::{last_level_file, last_wire, read_last_level_file};
-    let wire = last_wire().unwrap_or_else(|e| panic!("{e}"));
-    let bytes = last_level_file(last, format, wire).unwrap_or_else(|e| panic!("{e}"));
-    let ok = match read_last_level_file(&bytes, format) {
-        Ok(back) => verify_last(&back),
-        Err(e) => {
-            println!("RTA LAST FILE REFUSED: {e}");
-            false
-        }
-    };
-    println!(
-        "RTA LAST FILE: wire {wire:?} · {} B · read back and verified {ok}",
-        bytes.len()
-    );
-    ok
 }
 
 /// Which runs of [`rta_a_real_block_through_its_levels`] are verified off the
@@ -3739,6 +3663,7 @@ fn cluster_stage2_test_commit_4() {
         run.base_proof.statement(),
         LevelStop::DEFAULT,
         run.proofs.last().expect("last level"),
+        &run.digested_points,
     )
     .expect("the verifier derives its own plan and accepts the last level");
     write_identity_files(&run, &elf, &opts, &format, LevelStop::DEFAULT);
@@ -3811,16 +3736,11 @@ fn write_identity_files(
         "CLUSTER ARCHIVE LOCAL PHASE A: {:.6}s · {} cycles",
         run.base_stamps.phase_a, run.base_stamps.executor.cycles
     );
-    let last = super::last_level::last_level().expect("last level format");
-    let shipped = super::last_level::last_level_file(
-        run.proofs.last().expect("last level proof"),
-        last,
-        super::last_level::last_wire().expect("last level encoding"),
-    )
-    .expect("encode shipped proof");
+    // The last proof as shipped: its compact bytes, every repeated Merkle
+    // sibling sent once.
+    let shipped = super::wire::encode_dedup(run.proofs.last().expect("last level proof"));
     let start = std::time::Instant::now();
-    let decoded =
-        super::last_level::read_last_level_file(&shipped, last).expect("decode shipped proof");
+    let decoded = super::wire::decode_dedup(&shipped).expect("decode shipped proof");
     super::levels::verify_block_levels_under(
         elf,
         opts,
@@ -3828,6 +3748,7 @@ fn write_identity_files(
         run.base_proof.statement(),
         stop,
         &decoded,
+        &run.digested_points,
     )
     .expect("the shipped proof verifies before publication");
     println!(
@@ -3864,15 +3785,27 @@ fn write_identity_files(
             let proof =
                 rkyv::from_bytes::<super::wlfm::WlfmProof, rkyv::rancor::Error>(&read(&name))
                     .expect("decode level archive");
-            verify_wlfm(&level.build.artifacts, &proof, &proof.public_words)
-                .unwrap_or_else(|error| panic!("{name} archive refused: {error}"));
+            match level.build.artifacts.prep {
+                super::wlfm::WlfmPrep::Digested => {
+                    super::wlfm::wlfm_reduced_claims(&level.build.artifacts, &proof).map(drop)
+                }
+                _ => verify_wlfm(&level.build.artifacts, &proof, &proof.public_words),
+            }
+            .unwrap_or_else(|error| panic!("{name} archive refused: {error}"));
             println!("CLUSTER ARCHIVE ACCEPTED {name}");
         }
-        let shipped = read("shipped");
-        let proof = super::last_level::read_last_level_file(&shipped, last)
+        let proof = super::wire::decode_dedup(&std::fs::read(dir.join("shipped")).expect("read"))
             .expect("decode shipped archive");
-        super::levels::verify_block_levels_under(elf, opts, format, base.statement(), stop, &proof)
-            .expect("verify shipped archive");
+        super::levels::verify_block_levels_under(
+            elf,
+            opts,
+            format,
+            base.statement(),
+            stop,
+            &proof,
+            &run.digested_points,
+        )
+        .expect("verify shipped archive");
         println!("CLUSTER ARCHIVE ACCEPTED shipped");
     }
 }
@@ -4478,14 +4411,14 @@ fn no_production_code_builds_weakened_verifier_checks() {
     );
 }
 
-/// ★ The levels' public verifier derives its own plan, in a test GitHub CI
-/// runs (the one test that executes an entry is box tier). Read from the
-/// source, every function on the entry's path down to the plan and the
-/// level children, whitespace collapsed:
-/// - both public entries go through `verify_block_levels_pinned`, and neither
-///   calls `level_plan(`, reads a knob or names a root;
-/// - each link of the path: the pinned body refuses the process's format knobs
-///   (`check_process_format`) and calls `verifier_level_plan`, which calls
+/// ★ The published file's verifier derives its own plan, in a test GitHub CI
+/// runs. Read from the source, every function on the entry's path down to
+/// the plan and the level children, whitespace collapsed:
+/// - the entry (`verify_blake3_block_compression`) refuses the process's
+///   format words (`check_process_format`), derives its plan through
+///   `verifier_level_plan` under the packed cap check, and verifies the tight
+///   last proof through `verify_levels_with_points`;
+/// - each link of the path: `verifier_level_plan` calls
 ///   `verifier_level_plan_with`, which calls `level_plan_with(.., None, true,
 ///   Some(cap_mux), false)`: no prepared roots, the inverse share form, the
 ///   named cap check and no chip rows measured (one leaf reads none), before
@@ -4494,58 +4427,42 @@ fn no_production_code_builds_weakened_verifier_checks() {
 ///   `derive_blake3(`, which reads the share knob) and passes the cap check on;
 /// - every later level's child carries the plan's cap check;
 /// - no function on the path reads `share_inverse()`, `cap_mux()`,
-///   `plan_lean()` or a BLAKE3 base knob (`b3_base_…`), and `pin_family`
-///   reads no environment;
-/// - the plan-taking calls stay crate-private: `verify_levels_to` is
-///   `pub(crate)`, `verify_levels` and `verify_block_levels_under` test-only.
+///   `plan_lean()`, the process's last level or a BLAKE3 base knob
+///   (`b3_base_…`), and `pin_family` reads no environment;
+/// - the plan-taking calls and the unbound chain are test-only.
 #[test]
 fn the_levels_verifier_derives_its_plan_and_takes_none() {
     let src = include_str!("levels.rs");
     let body = |name: &str| -> String {
         let at = src
             .find(&format!("fn {name}("))
+            .or_else(|| src.find(&format!("fn {name}<")))
             .unwrap_or_else(|| panic!("levels.rs defines {name}"));
         let rest = &src[at..];
         let end = rest.find("\n}\n").expect("a body's end");
         rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
     };
-    // `last_level(` and `last_wire(` are the process's last-level knobs.
+    // `last_level(` is the process's last-level knob.
     let knobs = [
         "share_inverse()",
         "cap_mux()",
         "b3_base_",
         "std::env",
         "last_level(",
-        "last_wire(",
         "plan_lean()",
     ];
-    for public in ["verify_block_levels", "verify_block_levels_at"] {
-        let b = body(public);
-        assert!(
-            src.contains(&format!("\npub(crate) fn {public}(")),
-            "{public} is crate-private"
-        );
-        assert!(
-            b.contains("verify_block_levels_pinned("),
-            "{public} verifies through the pinned body"
-        );
-        for forbidden in knobs.iter().chain(&["level_plan(", "Some("]) {
-            assert!(!b.contains(forbidden), "{public} reads {forbidden}");
-        }
-    }
     let links = [
         (
-            "verify_block_levels_pinned",
-            "check_process_format(last_level)?;",
-        ),
-        ("verify_block_levels_pinned", "verifier_level_plan("),
-        (
-            "verify_block_levels_pinned",
-            "verify_levels_to(&plan, stop, last_level, last)",
+            "verify_blake3_block_compression",
+            "check_process_format(DEFAULT_BLOCK_LAST)?;",
         ),
         (
-            "verify_levels_to",
-            "derive_levels_last(plan, stop, last_level, true)",
+            "verify_blake3_block_compression",
+            "verifier_level_plan(elf, &format, statement, CapMux::Packed)?",
+        ),
+        (
+            "verify_blake3_block_compression",
+            "verify_levels_with_points(",
         ),
         ("verifier_level_plan", "verifier_level_plan_with("),
         ("verifier_level_plan_with", "level_plan_with("),
@@ -4559,46 +4476,6 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         ("child_of_build", "cap_mux: plan.cap_mux()"),
         ("check_process_format", "check_format_knobs("),
     ];
-    // The argument-less entry's constants: its pinned choices.
-    for constant in [
-        "BlockFormat::pinned_with(GroupFold::Indexed)",
-        "B3Rounds::Fri",
-        "LevelStop::DEFAULT",
-        "LastLevel::pinned()",
-        "CapMux::Packed",
-    ] {
-        assert!(
-            body("verify_block_levels").contains(constant),
-            "verify_block_levels passes {constant}"
-        );
-    }
-    // The file entry: read for the family's pinned format, then the pinned
-    // entry; no knob read.
-    assert!(src.contains("\npub fn verify_block_levels_file("));
-    let file = body("verify_block_levels_file");
-    for call in [
-        "read_last_level_file(file, LastLevel::pinned())?",
-        "verify_block_levels(elf, statement, &last)",
-    ] {
-        assert!(
-            file.contains(call),
-            "verify_block_levels_file must contain `{call}`"
-        );
-    }
-    for knob in knobs {
-        assert!(
-            !file.contains(knob),
-            "verify_block_levels_file reads {knob}"
-        );
-    }
-    // The derivations that read the process's last-level format are test
-    // only.
-    for derive in ["derive_levels", "derive_levels_to"] {
-        assert!(
-            src.contains(&format!("#[cfg(test)]\npub(crate) fn {derive}(")),
-            "{derive} is test only"
-        );
-    }
     for (function, call) in links {
         assert!(
             body(function).contains(call),
@@ -4625,16 +4502,15 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
         "the scan tells a knob's call from a method and from a longer name"
     );
     for function in [
-        "verify_block_levels",
-        "verify_block_levels_at",
-        "verify_block_levels_pinned",
+        "verify_blake3_block_compression",
+        "verify_levels_with_points",
+        "level1_with_points",
         "verifier_level_plan",
         "verifier_level_plan_with",
         "level_plan_with",
-        "verify_levels_to",
-        "derive_levels_last",
-        "build_level",
-        "prepare_as_level",
+        "build_level_bound",
+        "build_level_shape",
+        "prepare_as_level_bound",
         "child_of_build",
         "pin_family",
     ] {
@@ -4643,9 +4519,24 @@ fn the_levels_verifier_derives_its_plan_and_takes_none() {
             assert!(!reads(&b, knob), "{function} reads {knob}");
         }
     }
-    assert!(src.contains("\npub(crate) fn verify_levels_to("));
-    assert!(src.contains("#[cfg(test)]\npub(crate) fn verify_levels("));
-    assert!(src.contains("#[cfg(test)]\npub(crate) fn verify_block_levels_under("));
+    // The plan-taking calls, the unbound chain and the derivations that read
+    // the process's last-level format are test-only.
+    for test_only in [
+        "derive_levels",
+        "derive_levels_to",
+        "derive_levels_last",
+        "build_level",
+        "verify_levels",
+        "verify_levels_to",
+        "verify_levels_digested",
+        "verify_levels_with_digests",
+        "verify_block_levels_under",
+    ] {
+        assert!(
+            src.contains(&format!("#[cfg(test)]\npub(crate) fn {test_only}(")),
+            "{test_only} is test only"
+        );
+    }
     assert!(!src.contains("\npub fn verify_levels"));
 }
 
@@ -4851,316 +4742,13 @@ fn two_compact_blake3_levels_verify_at_test_security() {
     .expect("verify level 2");
 }
 
-#[cfg(feature = "test-security")]
-#[test]
-fn the_pinned_blake3_base_and_both_levels_verify_at_test_security() {
-    let format = super::levels::pin_family(
-        BlockFormat::pinned_with(multilinear::whir_chain::GroupFold::Indexed),
-        crate::block_whir::B3Rounds::Fri,
-    )
-    .expect("the pinned BLAKE3 format");
-    let opts = super::proof::block_base_options_under(&format.zf);
-    let elf = crate::test_utils::asm_elf_bytes("basic_program");
-    let run = super::levels::prove_block_levels(
-        &elf,
-        &[],
-        &opts,
-        &format,
-        &streamed_options(),
-        LevelStop::DEFAULT,
-        true,
-        true,
-    )
-    .expect("the block proves through both levels");
-    assert!(
-        crate::block_whir::verify_block_whir(&run.base_proof, &elf, &opts, &format)
-            .expect("base verification runs"),
-        "the BLAKE3 base verifies"
-    );
-    assert_eq!(run.levels.len(), 2, "the driver builds both levels");
-    assert_eq!(run.proofs.len(), 2, "the driver proves both levels");
-    for (index, (level, proof)) in run.levels.iter().zip(&run.proofs).enumerate() {
-        verify_wlfm(&level.build.artifacts, proof, &proof.public_words)
-            .unwrap_or_else(|e| panic!("level {} verifies: {e}", index + 1));
-    }
-    super::levels::verify_block_levels(&elf, run.base_proof.statement(), &run.proofs[1])
-        .expect("the public verifier accepts the last level");
-    // The CLI's verifier, its file's header and one group-point set well
-    // formed, so what refuses is the statement's format, not the file.
-    let mut file = super::last_level::LAST_FILE_MAGIC.to_vec();
-    file.extend_from_slice(&[
-        super::last_level::LAST_FILE_VERSION_COMPRESSION,
-        super::last_level::ProofCompression::DEFAULT.code(),
-        super::last_level::TIGHT_WIRE_CODE,
-    ]);
-    super::last_level::put_group_point_sets(&mut file, &[Vec::new()]).expect("one empty set");
-    let refused = super::levels::verify_blake3_block_compression(
-        &elf,
-        run.base_proof.statement(),
-        &file,
-        super::last_level::ProofCompression::DEFAULT,
-    )
-    .expect_err("the CLI verifier refuses split-memory FRI");
-    // A split-memory statement's tables are not the word format's: the
-    // default verifier's frame refuses it (its first page table at the split
-    // format's height, not PAGE_W's) before any proof byte is read.
-    assert!(
-        refused.starts_with("statement: ") && refused.contains("a PAGE_W table is 2^"),
-        "the frame names the table it refused: {refused}"
-    );
-}
-
-/// ★ A public entry accepts: a small block with a keccak call (`test_keccak`,
-/// so its statement holds a KECCAK_RND group closed by its LOCAL_BYTES table
-/// and the pinned format argues that group's lookups locally) proved at the format
-/// `verify_block_levels` pins (the tree's pinned format on the BLAKE3 base),
-/// under the options it derives, through its two levels, and the last level
-/// verified by `verify_block_levels` itself — so the entry's own constants
-/// (the format, the round form, the cap check, the stop) are the ones an
-/// honest proof is made at. Another program's last proof is refused at the
-/// last level's verify, after the whole derivation. And no level program the
-/// entry's plan derives has a hash row a split could cut.
-#[test]
-#[ignore = "proves a small BLAKE3 block and its levels at the pinned format; box tier"]
-fn the_public_levels_verifier_accepts_at_the_pinned_format() {
-    use crate::block_whir::{B3Rounds, BlockFormat};
-    use multilinear::whir_chain::GroupFold;
-    let format =
-        super::levels::pin_family(BlockFormat::pinned_with(GroupFold::Indexed), B3Rounds::Fri)
-            .expect("the pin");
-    let opts = super::proof::block_base_options_under(&format.zf);
-    assert!(
-        format.local_lookups(),
-        "the pinned BLAKE3 format argues local lookups"
-    );
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak");
-    // The pinned format's KECCAK_RND lean byte checks need the windowed build.
-    let run = super::levels::prove_block_levels(
-        &elf,
-        &[],
-        &opts,
-        &format,
-        &streamed_options(),
-        LevelStop::DEFAULT,
-        true,
-        true,
-    )
-    .expect("the block proves to its last level at the pinned format");
-    let local_groups = run
-        .base_proof
-        .local
-        .as_ref()
-        .expect("a base of the local kind")
-        .iter()
-        .filter(|argue| !argue.is_empty())
-        .count();
-    println!(
-        "PUBLIC LEVELS: {} groups, {local_groups} local",
-        run.base_proof.groups.len()
-    );
-    assert!(
-        local_groups >= 1,
-        "the base argues at least one local group"
-    );
-    let last = run.proofs.last().expect("a last level");
-    super::levels::verify_block_levels(&elf, run.base_proof.statement(), last)
-        .expect("the public entry accepts the honest last level");
-    let plan = super::levels::verifier_level_plan(
-        &elf,
-        &format,
-        run.base_proof.statement(),
-        super::merkle_cap::CapMux::Packed,
-    )
-    .expect("the verifier's plan derives");
-    assert_eq!(plan.cap_mux(), Some(super::merkle_cap::CapMux::Packed));
-    let levels = derive_levels_to(&plan, LevelStop::DEFAULT, true).expect("the levels derive");
-    assert!(!levels.is_empty(), "the levels derive");
-    let foreign = super::wlfm::WlfmProof {
-        proof: stark::multilinear_table::MultiProof {
-            roots: Vec::new(),
-            tables: Vec::new(),
-            columns: Vec::new(),
-            preprocessed: None,
-        },
-        argues: Vec::new(),
-        prepared: Vec::new(),
-        commit_ood: Vec::new(),
-        public_words: Vec::new(),
-    };
-    let refused = super::levels::verify_block_levels(&elf, run.base_proof.statement(), &foreign)
-        .expect_err("another program's proof");
-    assert!(
-        refused.starts_with("the last level does not verify"),
-        "the derivation ran to the last level's verify: {refused}"
-    );
-}
-
-/// [`super::levels::verify_block_levels_at`] with every named choice at the
-/// pinned entry's value (the tree's pinned format, `Indexed`, on the BLAKE3
-/// base, its FRI round form, the packed cap check, the default stop) and the
-/// last level's format `last_level`.
-fn verify_at_pinned(
-    elf: &[u8],
-    statement: crate::block_whir::BlockStatement<'_>,
-    last_level: super::last_level::LastLevel,
-    last: &super::wlfm::WlfmProof,
-) -> Result<(), String> {
-    use crate::block_whir::{B3Rounds, BlockFormat};
-    use multilinear::whir_chain::{ArgueFormat, GroupFold};
-    let f = BlockFormat::pinned_with(GroupFold::Indexed);
-    let blowup = match f.zf.whir_blowup {
-        2 => crate::zf_format::WhirBlowup::Two,
-        4 => crate::zf_format::WhirBlowup::Four,
-        other => return Err(format!("a pinned blowup of {other}")),
-    };
-    let ArgueFormat::Batched { pack, .. } = f.argue else {
-        return Err("the pinned argue is batched".into());
-    };
-    super::levels::verify_block_levels_at(
-        elf,
-        statement,
-        LevelStop::DEFAULT,
-        last_level,
-        last,
-        GroupFold::Indexed,
-        blowup,
-        f.zf.whir_leaves,
-        f.zf.whir_trees,
-        f.leaf_query,
-        pack,
-        f.memory,
-        f.page_run_log2,
-        B3Rounds::Fri,
-        super::merkle_cap::CapMux::Packed,
-    )
-}
-
-/// ★ The BLAKE3 levels' public verifier names the pinned last level (every
-/// lever on), and the format is a NAMED constant of the public entries: a
-/// small block proved at the pinned format twice, with every knob unset (the
-/// pinned last level) and with every lever off (the last level's format
-/// before the flip). In the default process the argument-less entry, the
-/// named entry at the pinned format and the file entry accept the pinned
-/// proof and refuse the off one: the proof entries AT THE LAST LEVEL'S
-/// VERIFY, naming the format they check, the file entry from the header,
-/// naming both formats, before anything is decoded. A verifier built for the
-/// off format (the named entry at it, in a process whose knobs name it)
-/// accepts the off proof and refuses the pinned one; and a process whose
-/// knobs differ from the named format is refused before anything is
-/// derived.
-#[test]
-#[ignore = "proves a small BLAKE3 block and its levels twice at the pinned format; box tier"]
-fn the_public_entries_name_the_last_levels_format() {
-    use super::last_level::{LastLevel, last_level_file, set_last_level_for_test};
-    use super::wire::WireFormat;
-    use crate::block_whir::{B3Rounds, BlockFormat};
-    use multilinear::whir_chain::GroupFold;
-    let pinned = LastLevel::pinned();
-    assert_eq!(pinned, LastLevel::ON);
-    let off = LastLevel::OFF;
-    let format =
-        super::levels::pin_family(BlockFormat::pinned_with(GroupFold::Indexed), B3Rounds::Fri)
-            .expect("the pin");
-    let opts = super::proof::block_base_options_under(&format.zf);
-    let elf = crate::test_utils::asm_elf_bytes("test_keccak");
-    let prove = || {
-        super::levels::prove_block_levels(
-            &elf,
-            &[],
-            &opts,
-            &format,
-            &streamed_options(),
-            LevelStop::DEFAULT,
-            true,
-            true,
-        )
-    };
-    // Every knob unset: the pinned format.
-    let new = prove().unwrap_or_else(|e| panic!("the block proves at the pinned last level: {e}"));
-    let old = {
-        let _off = set_last_level_for_test(off);
-        prove().unwrap_or_else(|e| panic!("the block proves with every lever off: {e}"))
-    };
-    let (n_statement, o_statement) = (new.base_proof.statement(), old.base_proof.statement());
-    let (n_last, o_last) = (
-        new.proofs.last().expect("the pinned last level"),
-        old.proofs.last().expect("the off last level"),
-    );
-    assert_eq!(
-        new.levels[1].build.artifacts.prep,
-        super::wlfm::WlfmPrep::Evaluated
-    );
-    assert_eq!(
-        old.levels[1].build.artifacts.prep,
-        super::wlfm::WlfmPrep::Stacked
-    );
-    // The default process: the pinned entries accept the pinned proof and
-    // refuse the off one at the last level's verify, naming their format.
-    super::levels::verify_block_levels(&elf, n_statement, n_last)
-        .expect("the pinned entry accepts the pinned last level");
-    verify_at_pinned(&elf, n_statement, pinned, n_last)
-        .expect("the named entry at the pinned format accepts the pinned last level");
-    for (name, e) in [
-        (
-            "the pinned entry",
-            super::levels::verify_block_levels(&elf, o_statement, o_last)
-                .expect_err("the off last level under the pinned verifier"),
-        ),
-        (
-            "the named entry at the pinned format",
-            verify_at_pinned(&elf, o_statement, pinned, o_last)
-                .expect_err("the off last level under the pinned verifier"),
-        ),
-    ] {
-        println!("PINNED VERIFIER, OFF PROOF ({name}): {e}");
-        assert!(
-            e.starts_with("the last level does not verify") && e.contains(&pinned.to_string()),
-            "{name}: {e}"
-        );
-    }
-    // The file entry: one version, one format.
-    for wire in [WireFormat::Dedup, WireFormat::Rkyv] {
-        let n_file = last_level_file(n_last, pinned, wire).expect("the pinned file");
-        let o_file = last_level_file(o_last, off, wire).expect("the off file");
-        super::levels::verify_block_levels_file(&elf, n_statement, &n_file)
-            .unwrap_or_else(|e| panic!("{wire:?}: the file entry accepts the pinned file: {e}"));
-        let e = super::levels::verify_block_levels_file(&elf, o_statement, &o_file)
-            .expect_err("the off file under the pinned verifier");
-        println!("PINNED FILE VERIFIER, OFF FILE ({wire:?}): {e}");
-        assert!(
-            e.contains("format 0 (") && e.contains("format 7 ("),
-            "{wire:?}: {e}"
-        );
-    }
-    // A verifier built for the off format: it accepts the off proof and
-    // refuses the pinned one at the last level's verify; the pinned entry
-    // refuses its process before deriving anything.
-    {
-        let _off = set_last_level_for_test(off);
-        verify_at_pinned(&elf, o_statement, off, o_last)
-            .expect("the named entry at the off format accepts the off proof");
-        let e = verify_at_pinned(&elf, n_statement, off, n_last)
-            .expect_err("the pinned last level under the off verifier");
-        println!("OFF VERIFIER, PINNED PROOF: {e}");
-        assert!(e.starts_with("the last level does not verify"), "{e}");
-        let e = super::levels::verify_block_levels(&elf, n_statement, n_last)
-            .expect_err("an off process under the pinned entry");
-        assert!(e.contains("the process asks for the last level"), "{e}");
-    }
-    // The default process, the named off format: refused before any
-    // derivation.
-    let e = verify_at_pinned(&elf, o_statement, off, o_last)
-        .expect_err("a process whose knobs are not the named format");
-    assert!(e.contains("the process asks for the last level"), "{e}");
-}
-
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "card: exercise digested chains and level 3 streaming"]
 fn the_wrap_checks_each_digest_and_streams_level_three() {
     use super::last_level::ProofCompression;
     use super::levels::{
-        Level1Binding, blake3_block_format, prove_block_levels_format, verifier_level_plan,
+        blake3_block_format, prove_block_levels_format, verifier_level_plan,
         verify_levels_with_digests,
     };
     use super::merkle_cap::CapMux;
@@ -5197,18 +4785,7 @@ fn the_wrap_checks_each_digest_and_streams_level_three() {
     };
     for (stop, stream, count) in cases {
         let run = prove_block_levels_format(
-            &elf,
-            &input,
-            &opts,
-            &format,
-            &options,
-            stop,
-            true,
-            true,
-            Level1Binding::Evaluated,
-            false,
-            last,
-            stream,
+            &elf, &input, &opts, &format, &options, stop, true, true, false, last, stream,
         )
         .expect("prove digested chain");
         assert_eq!(run.levels.len(), count);

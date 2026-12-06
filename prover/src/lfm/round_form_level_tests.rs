@@ -1080,10 +1080,7 @@ fn level_cells_by_table_under_each_form() {
 #[test]
 #[ignore = "proves two small BLAKE3 words blocks and their levels twice; box tier, deterministic grind"]
 fn the_round_form_driver_with_retired_stacks_proves_the_held_levels_bytes() {
-    use super::levels::{
-        LevelStop, derive_levels, prove_block_levels, prove_levels, set_stacks_for_test,
-        verify_levels,
-    };
+    use super::levels::{LevelStop, prove_block_levels, prove_levels, set_stacks_for_test};
     use super::wlfm::StackPlace;
     assert!(
         crypto::grinding::deterministic(),
@@ -1124,7 +1121,7 @@ fn the_round_form_driver_with_retired_stacks_proves_the_held_levels_bytes() {
         );
         let held = {
             let _held = set_stacks_for_test(Some(StackPlace::Card));
-            derive_levels(&run.plan, false).expect("the levels derive")
+            super::levels_tests::derive_bound(&run.plan, false)
         };
         for (k, level) in held.iter().enumerate() {
             assert_eq!(
@@ -1152,7 +1149,8 @@ fn the_round_form_driver_with_retired_stacks_proves_the_held_levels_bytes() {
             );
         }
         let last = run.proofs.last().expect("a last level");
-        verify_levels(&run.plan, last).expect("the block's verifier accepts");
+        super::levels_tests::verify_driven(&run.plan, &run, last)
+            .expect("the block's verifier accepts");
     }
 }
 

@@ -4858,6 +4858,20 @@ fn lock_block_pool() {
     }
 }
 
+/// The in-process cluster a test run asks for (`LAMBDA_VM_CLUSTER=inproc:N`,
+/// [`multilinear_block::InprocWorkers`]): a test build's mode alone, so a
+/// production build never reads the word.
+#[cfg(test)]
+fn inproc_workers() -> Result<Option<multilinear_block::InprocWorkers>, Error> {
+    multilinear_block::InprocWorkers::from_env().map_err(Error::Prover)
+}
+
+/// Production builds prove on one machine's cards: no in-process cluster.
+#[cfg(not(test))]
+fn inproc_workers() -> Result<Option<multilinear_block::InprocWorkers>, Error> {
+    Ok(None)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prove_block_whir_inner(
     elf_bytes: &[u8],
@@ -4870,7 +4884,7 @@ fn prove_block_whir_inner(
     early: Option<StatementObserver<'_>>,
     on_group: GroupObserver<'_>,
 ) -> Result<(BlockWhirProof<LocalArgues>, BlockStamps), Error> {
-    let inproc = multilinear_block::InprocWorkers::from_env().map_err(Error::Prover)?;
+    let inproc = inproc_workers()?;
     if inproc.is_none()
         && options.calibrated_memory(format)
         && deviations.memory_target.is_none()
@@ -5353,7 +5367,7 @@ pub(crate) fn prove_traces(
     on_statement: StatementObserver<'_>,
     stamps: &mut BlockStamps,
 ) -> Result<BlockWhirProof, Error> {
-    let inproc = multilinear_block::InprocWorkers::from_env().map_err(Error::Prover)?;
+    let inproc = inproc_workers()?;
     let proof = prove_traces_with_cluster(
         program,
         elf_bytes,

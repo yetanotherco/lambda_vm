@@ -2741,7 +2741,6 @@ fn prove_one_range<'elf>(
         compression.stop(),
         true,
         true,
-        levels::Level1Binding::Evaluated,
         false,
         compression.last(),
         wrap_stream_setting()?,
@@ -2930,7 +2929,7 @@ pub(crate) mod pin_process {
     }
 
     /// Runs `test` (ignored or not) alone in a child of this test binary
-    /// under the deterministic settings and the dedup last-level wire. Panics
+    /// under the deterministic settings. Panics
     /// unless that one test ran and passed.
     pub(crate) fn run_alone(test: &str) {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2939,7 +2938,6 @@ pub(crate) mod pin_process {
             child.env(key, "1");
         }
         let result = child
-            .env("LAMBDA_VM_LAST_LEVEL_WIRE", "dedup")
             .env_remove("LAMBDA_VM_CLUSTER")
             .env_remove("LAMBDA_VM_CLUSTER_WINDOWS")
             .output()

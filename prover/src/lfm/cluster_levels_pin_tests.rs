@@ -1,7 +1,6 @@
 //! The two-leaf programs and shipped files at the production posture.
 
 use super::*;
-use crate::lfm::{last_level::last_wire, wire::WireFormat};
 
 /// The two leaves' and the join's program ids for the test fixture's block
 /// and map, under the production parameters every level proves at.
@@ -9,7 +8,7 @@ use crate::lfm::{last_level::last_wire, wire::WireFormat};
 #[ignore = "GPU tier: proves a small range block at the production posture"]
 fn two_leaf_program_ids_are_pinned_at_the_production_posture() {
     assert!(!std::hint::black_box(crate::security_posture::TEST_POSTURE));
-    if !pin_process::deterministic() || last_wire() != Ok(WireFormat::Dedup) {
+    if !pin_process::deterministic() {
         pin_process::run_alone(
             "lfm::cluster_levels::production_pin::\
              two_leaf_program_ids_are_pinned_at_the_production_posture",
