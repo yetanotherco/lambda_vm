@@ -494,7 +494,9 @@ fn env_word(name: &str) -> Result<Option<String>, String> {
     }
 }
 
-/// The format knobs the environment sets, parsed now.
+/// The format knobs the environment sets, parsed now. Tests only: a
+/// production build reads no last-level word (`env_words::TEST_BUILD_ONLY`).
+#[cfg(test)]
 pub fn last_level_knobs_from_env() -> Result<LastLevelKnobs, String> {
     last_level_knobs(
         env_word(LAST_EVALUATED_ENV)?.as_deref(),

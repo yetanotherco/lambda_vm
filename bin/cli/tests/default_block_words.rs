@@ -1,8 +1,9 @@
 //! The default block pipeline reads its format from one constant
-//! (`BlockFormat::DEFAULT`): a retired format word is refused by name before
-//! either command reads a file, and a format word only the tests read moves
-//! nothing. Both commands run the block's production posture.
+//! (`BlockFormat::DEFAULT`): a retired format word, and a word only the
+//! prover's own test build reads, are refused by name before either command
+//! reads a file. Both commands run the block's production posture.
 
+use prover::env_words::TEST_BUILD_ONLY;
 use prover::lfm::last_level::COMPRESSION_ENV;
 use std::process::Command;
 
@@ -19,15 +20,18 @@ const RETIRED: [&str; 8] = [
     "LAMBDA_VM_LAST_LEVEL_WIRE",
 ];
 
-/// The format words only the prover's tests read (the process WHIR format's
-/// and the last level's): a production build reads none of them.
-const TEST_ONLY: [(&str, &str); 6] = [
+/// Words only the prover's own test build reads (the process WHIR format's,
+/// the last level's, the in-process cluster's), each at a value a test arm
+/// once took: a production build has no reader for them and refuses each by
+/// name. The test also runs every word of `TEST_BUILD_ONLY`.
+const TEST_ONLY: [(&str, &str); 7] = [
     ("LAMBDA_VM_ZF_WHIR_BLOWUP", "4"),
     ("LAMBDA_VM_ZF_WHIR_STACK", "26"),
     ("LAMBDA_VM_ZF_WHIR_GRIND_BITS", "20"),
     ("LAMBDA_VM_LAST_LEVEL_BLOWUP", "8"),
     ("LAMBDA_VM_LAST_LEVEL_SHRINK", "2"),
     ("LAMBDA_VM_LAST_LEVEL_EVALUATED", "0"),
+    ("LAMBDA_VM_CLUSTER", "inproc:2"),
 ];
 
 /// The CLI on the default pipeline, every word above removed from its
@@ -35,7 +39,7 @@ const TEST_ONLY: [(&str, &str); 6] = [
 fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_cli"));
     cmd.args(args).env_remove(COMPRESSION_ENV);
-    for word in RETIRED.into_iter().chain(TEST_ONLY.map(|(word, _)| word)) {
+    for word in RETIRED.into_iter().chain(TEST_BUILD_ONLY.iter().copied()) {
         cmd.env_remove(word);
     }
     for (name, value) in extra {
@@ -49,7 +53,7 @@ fn run(args: &[&str], extra: &[(&str, &str)]) -> (bool, String) {
 }
 
 #[test]
-fn the_default_block_commands_refuse_retired_format_words_and_read_no_other() {
+fn the_default_block_commands_refuse_retired_and_test_only_words_by_name() {
     let dir = tempfile::tempdir().expect("a scratch directory");
     let missing = dir.path().join("missing");
     let missing = missing.to_str().expect("a UTF-8 path");
@@ -79,14 +83,21 @@ fn the_default_block_commands_refuse_retired_format_words_and_read_no_other() {
                 "{name} under {word}: refused before any file is read\n{stderr}"
             );
         }
-        // A test-only format word moves nothing: the command goes on to its
-        // file, as with no word set.
-        for (word, value) in TEST_ONLY {
+        // A word only the prover's own test build reads is refused by name
+        // too, before any file is read: this build has no reader for it.
+        let every = TEST_BUILD_ONLY.iter().map(|&word| (word, "1"));
+        for (word, value) in TEST_ONLY.into_iter().chain(every) {
+            assert!(TEST_BUILD_ONLY.contains(&word), "{word}: a test build word");
             let (ok, stderr) = run(args, &[(word, value)]);
-            assert!(!ok, "{name} under {word}: the missing file");
+            assert!(!ok, "{name} under {word}={value}");
             assert!(
-                stderr.contains("Failed to read"),
-                "{name} under {word}: the file is read\n{stderr}"
+                stderr.contains(word)
+                    && stderr.contains("read by the prover's own test build only"),
+                "{name} under {word}={value}: the refusal names it\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("Failed to read"),
+                "{name} under {word}={value}: refused before any file is read\n{stderr}"
             );
         }
     }

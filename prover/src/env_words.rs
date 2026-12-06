@@ -9,9 +9,11 @@
 //! set to a value it does not take refuses, naming what it takes, so a bad
 //! value fails before any work rather than where the word is first read.
 //! Diagnostics-only, test-only and other crates' words are
-//! listed too, since they reach the same processes. A new word is added here
-//! with its line; `every_word_read_or_set_in_the_workspace_is_registered`
-//! fails until it is.
+//! listed too, since they reach the same processes. The registered words
+//! only the prover's own test build reads ([`TEST_BUILD_ONLY`]) refuse a
+//! production build by name too: it has no reader for them. A new word is
+//! added here with its line;
+//! `every_word_read_or_set_in_the_workspace_is_registered` fails until it is.
 
 /// The prefixes the registry covers.
 pub const PREFIXES: [&str; 3] = ["BLOCK_WHIR_", "LAMBDA_VM_", "LFM_"];
@@ -311,16 +313,66 @@ fn distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// The first covered word in `names` that is not registered, as the
-/// refusal's text naming the closest registered word.
+/// The registered words only the prover's own test build reads, sorted: the
+/// process WHIR format's (`LAMBDA_VM_ZF_*`, read by
+/// `zf_format::ZfFormat::from_env`), the last level's
+/// (`LAMBDA_VM_LAST_LEVEL_*`, read by `last_level::last_level`) and the
+/// in-process cluster's (`LAMBDA_VM_CLUSTER`, read by
+/// `block_whir::inproc_workers`), each reader `#[cfg(test)]`. A production
+/// build proves and verifies the constant format whatever they say, so it
+/// refuses each by name ([`check_names`]) rather than run under the word's
+/// name.
+pub const TEST_BUILD_ONLY: &[&str] = &[
+    "LAMBDA_VM_CLUSTER",
+    "LAMBDA_VM_LAST_LEVEL_BLOWUP",
+    "LAMBDA_VM_LAST_LEVEL_EVALUATED",
+    "LAMBDA_VM_LAST_LEVEL_FINAL",
+    "LAMBDA_VM_LAST_LEVEL_FIRST_FOLD",
+    "LAMBDA_VM_LAST_LEVEL_SHRINK",
+    "LAMBDA_VM_ZF_CAP",
+    "LAMBDA_VM_ZF_FRI",
+    "LAMBDA_VM_ZF_LFM_MERGE",
+    "LAMBDA_VM_ZF_ONE_ROW",
+    "LAMBDA_VM_ZF_WHIR_BLOWUP",
+    "LAMBDA_VM_ZF_WHIR_CAP",
+    "LAMBDA_VM_ZF_WHIR_FOLDS",
+    "LAMBDA_VM_ZF_WHIR_GRIND",
+    "LAMBDA_VM_ZF_WHIR_GRIND_BITS",
+    "LAMBDA_VM_ZF_WHIR_LEAVES",
+    "LAMBDA_VM_ZF_WHIR_STACK",
+    "LAMBDA_VM_ZF_WHIR_TREES",
+];
+
+/// Whether only the prover's own test build reads `name` ([`TEST_BUILD_ONLY`]).
+fn test_build_only(name: &str) -> bool {
+    TEST_BUILD_ONLY.binary_search(&name).is_ok()
+}
+
+/// The first covered word in `names` this build refuses, as the refusal's
+/// text: a word that is not registered, naming the closest registered word,
+/// or, outside the prover's own test build, a word only that build reads
+/// ([`TEST_BUILD_ONLY`]).
 pub fn check_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
-    let mut unknown: Vec<&str> = names
+    check_names_in(names, cfg!(test))
+}
+
+/// [`check_names`] in the prover's own test build (`test_build`) or in any
+/// other build.
+fn check_names_in<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    test_build: bool,
+) -> Result<(), String> {
+    let mut refused: Vec<&str> = names
         .into_iter()
-        .filter(|n| covered(n) && !registered(n))
+        .filter(|n| covered(n) && (!registered(n) || (!test_build && test_build_only(n))))
         .collect();
-    unknown.sort_unstable();
-    match unknown.first() {
+    refused.sort_unstable();
+    match refused.first() {
         None => Ok(()),
+        Some(name) if registered(name) => Err(format!(
+            "{name} is read by the prover's own test build only; this build \
+             refuses it rather than ignore it. Unset it"
+        )),
         Some(name) => Err(format!(
             "{name} is not a word this build reads (did you mean {}?); unset it. \
              The words are listed in prover/src/env_words.rs",

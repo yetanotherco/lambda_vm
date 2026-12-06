@@ -1,5 +1,6 @@
 use super::{
-    VALUES, Value, WORDS, check_names, check_vars, closest, covered, registered, value_of,
+    TEST_BUILD_ONLY, VALUES, Value, WORDS, check_names, check_names_in, check_vars, closest,
+    covered, registered, value_of,
 };
 
 /// Names under the registry's prefixes that are not environment words: the
@@ -85,6 +86,66 @@ fn an_unregistered_word_refuses_naming_the_closest() {
     );
     for &(word, _) in WORDS {
         assert!(check_names([word]).is_ok(), "{word}");
+    }
+}
+
+/// The words only the prover's own test build reads are every process-format
+/// and last-level word and the in-process cluster's, each registered as test
+/// only. This (test) build passes them; any other build refuses each by name,
+/// and still passes every other registered word.
+#[test]
+fn a_production_build_refuses_the_test_build_words_by_name() {
+    for pair in TEST_BUILD_ONLY.windows(2) {
+        assert!(pair[0] < pair[1], "{} then {}", pair[0], pair[1]);
+    }
+    let expected: Vec<&str> = WORDS
+        .iter()
+        .map(|&(word, _)| word)
+        .filter(|word| {
+            word.starts_with(concat!("LAMBDA_VM", "_ZF_"))
+                || word.starts_with(concat!("LAMBDA_VM", "_LAST_LEVEL_"))
+                || *word == concat!("LAMBDA_VM", "_CLUSTER")
+        })
+        .collect();
+    assert_eq!(TEST_BUILD_ONLY, expected.as_slice());
+    assert_eq!(
+        TEST_BUILD_ONLY.len(),
+        18,
+        "12 format, 5 last-level, 1 cluster"
+    );
+    for &word in TEST_BUILD_ONLY {
+        let doc = WORDS
+            .iter()
+            .find(|&&(w, _)| w == word)
+            .map(|&(_, doc)| doc)
+            .unwrap_or_else(|| panic!("{word}: registered"));
+        assert!(doc.starts_with("test only"), "{word}: {doc}");
+        assert!(
+            check_names([word]).is_ok(),
+            "{word}: the test build reads it"
+        );
+        assert!(check_names_in([word], true).is_ok(), "{word}");
+        let why = check_names_in(["PATH", word, "LFM_EXEC_PARALLEL"], false).unwrap_err();
+        assert_eq!(
+            why,
+            format!(
+                "{word} is read by the prover's own test build only; this build \
+                 refuses it rather than ignore it. Unset it"
+            )
+        );
+    }
+    for &(word, _) in WORDS {
+        assert_eq!(
+            check_names_in([word], false).is_ok(),
+            !TEST_BUILD_ONLY.contains(&word),
+            "{word}"
+        );
+    }
+    // An unregistered word is still refused as one, in either build.
+    let typo = concat!("LAMBDA_VM_ZF_WHIR", "_BLOWUPS");
+    for test_build in [true, false] {
+        let why = check_names_in([typo], test_build).unwrap_err();
+        assert!(why.contains("is not a word this build reads"), "{why}");
     }
 }
 
