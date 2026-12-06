@@ -130,6 +130,7 @@ impl Staging {
         }
         self.free();
         let size = bytes.next_power_of_two().max(1 << 16);
+        crate::device::poison_check("read-back malloc_host");
         // SAFETY: a fresh host allocation the driver pins; freed by `free`.
         self.ptr = unsafe { cudarc::driver::result::malloc_host(size, 0) }? as *mut u8;
         self.bytes = size;

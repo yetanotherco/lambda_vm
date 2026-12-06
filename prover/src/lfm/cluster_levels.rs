@@ -1421,20 +1421,14 @@ fn check_range_compression(
         return Err("a published range file needs a nonempty leaf map".into());
     }
     let map = LeafMap::decode(body.take(size)?, statement.groups.len())?;
-    let on_host = match check {
-        FileCheck::Public => true,
-        FileCheck::Shipment {
-            map: expected,
-            on_host,
-        } => {
-            if &map != expected {
-                return Err(
-                    "the range file's leaf map disagrees with the coordinator's map".into(),
-                );
-            }
-            on_host
-        }
-    };
+    if let FileCheck::Shipment { map: expected } = check
+        && &map != expected
+    {
+        return Err("the range file's leaf map disagrees with the coordinator's map".into());
+    }
+    // Every program of a check is derived on the host, the coordinator's as
+    // the public verifier's: no verifier reaches the card.
+    let on_host = true;
     let (points, wire) = take_group_point_sets(
         body.rest(),
         map.num_leaves(),
@@ -2313,7 +2307,7 @@ fn build_join_program(
 
 enum FileCheck<'a> {
     Public,
-    Shipment { map: &'a LeafMap, on_host: bool },
+    Shipment { map: &'a LeafMap },
 }
 
 #[cfg(test)]
@@ -2483,9 +2477,7 @@ impl<'elf> UncheckedClusterFile<'elf> {
 }
 
 /// Check the shipment's encoded proof using the coordinator's own inputs.
-/// Range checks derive on the host, as the public verifier does; with
-/// [`CHECK_ON_CARD`] a derivation on the card runs first, which can refuse a
-/// file but never accept one by itself.
+/// Range checks derive on the host, as the public verifier does.
 pub(crate) fn check_shipment(
     mut shipment: UncheckedClusterFile<'_>,
 ) -> Result<VerifiedClusterFile, String> {
@@ -2523,36 +2515,9 @@ pub(crate) fn check_shipment(
     })
 }
 
-/// The coordinator's word (`=1`) for its own check of a range file: the
-/// file's programs are first derived on its card (`on_host` false), and only
-/// if that check accepts, on the host, as the public verifier derives them
-/// ([`verify_range_compression`]). The card's derivation can refuse a
-/// file, never accept one by itself: a card fault shared by the prover and
-/// the check cannot make the coordinator accept a file the public verifier
-/// refuses.
-pub const CHECK_ON_CARD: &str = "LAMBDA_VM_CLUSTER_CHECK_ON_CARD";
-
-#[cfg(test)]
-thread_local! {
-    /// A test's switch: [`CHECK_ON_CARD`] on, and the card's check accepting
-    /// whatever it is given, the stand-in for a card fault the prover shares.
-    pub(crate) static CARD_CHECK_ACCEPTS_ALL: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-/// [`CHECK_ON_CARD`] in this process.
-fn check_on_card() -> bool {
-    #[cfg(test)]
-    if CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get) {
-        return true;
-    }
-    math::env_word::switch_or(CHECK_ON_CARD, false)
-}
-
 /// The coordinator's check of a 0x83 range file: the public verifier's
-/// derivation on the host (under the coordinator's map, which the file must
-/// carry), after the card's under [`CHECK_ON_CARD`]. Only the host's
-/// acceptance checks the file.
+/// derivation on the host, under the coordinator's map, which the file must
+/// carry.
 pub(crate) fn check_range_shipment(
     elf: &[u8],
     statement: BlockStatement<'_>,
@@ -2561,26 +2526,13 @@ pub(crate) fn check_range_shipment(
     compression: ProofCompression,
 ) -> Result<(), String> {
     let start = Instant::now();
-    let verify = |on_host| {
-        check_range_compression(
-            elf,
-            statement,
-            file,
-            compression,
-            FileCheck::Shipment { map, on_host },
-        )
-    };
-    if check_on_card() {
-        #[cfg(test)]
-        let simulated = CARD_CHECK_ACCEPTS_ALL.with(std::cell::Cell::get);
-        #[cfg(not(test))]
-        let simulated = false;
-        if !simulated {
-            verify(false)?;
-        }
-    }
-    // ★ The host's derivation decides, with the card's check on or off.
-    verify(true)?;
+    check_range_compression(
+        elf,
+        statement,
+        file,
+        compression,
+        FileCheck::Shipment { map },
+    )?;
     eprintln!(
         "CLUSTER RANGE FILE VERIFY {:.6}s",
         start.elapsed().as_secs_f64()

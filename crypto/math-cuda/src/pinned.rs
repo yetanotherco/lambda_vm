@@ -1037,6 +1037,7 @@ pub fn set_lock(lock: Lock) {
 }
 
 fn driver_lock(ptr: *mut u8, len: usize) -> bool {
+    crate::device::poison_check("cuMemHostRegister (pinned pool)");
     let context = CONTEXT.load(Ordering::Acquire);
     // SAFETY: `ptr..ptr + len` is a piece of the pool's own allocation, which
     // is never freed; the context is the backend's.

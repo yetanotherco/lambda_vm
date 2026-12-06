@@ -122,6 +122,7 @@ fn driver_lock(at: usize, len: usize) -> bool {
     let Ok(be) = crate::device::main_backend() else {
         return false;
     };
+    crate::device::poison_check("cuMemHostRegister (in place)");
     if be.ctx.bind_to_thread().is_err() {
         return false;
     }

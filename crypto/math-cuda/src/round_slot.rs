@@ -188,6 +188,7 @@ fn new_page(card: usize, be: &crate::device::Backend) -> Option<Vec<Place>> {
         pages.fetch_sub(1, Ordering::Relaxed);
         return None;
     }
+    crate::device::poison_check("round slot malloc_host");
     // SAFETY: a fresh allocation of `PAGE_BYTES`, mapped into the card's
     // address space; never freed, so the addresses below stay valid.
     unsafe {

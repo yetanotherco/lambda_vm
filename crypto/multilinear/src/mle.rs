@@ -129,7 +129,9 @@ impl<F: IsField + 'static> Mle<F> {
         Ok(())
     }
 
-    /// Evaluates the extension at an arbitrary point in `F^n`.
+    /// Evaluates the extension at an arbitrary point in `F^n`. In a `cuda`
+    /// build a big enough table is evaluated on the card: a PROVER's helper.
+    /// A verifier calls [`evaluate_on_host`](Self::evaluate_on_host).
     pub fn evaluate(&self, point: &[FieldElement<F>]) -> Result<FieldElement<F>, Error> {
         if point.len() != self.num_vars {
             return Err(Error::VariableCountMismatch {
@@ -138,6 +140,19 @@ impl<F: IsField + 'static> Mle<F> {
             });
         }
         Self::evaluate_at(&self.evals, point)
+    }
+
+    /// [`evaluate`](Self::evaluate) with the device never asked, whatever
+    /// the build and the table's size: a verifier's evaluation, which takes no
+    /// value from a card.
+    pub fn evaluate_on_host(&self, point: &[FieldElement<F>]) -> Result<FieldElement<F>, Error> {
+        if point.len() != self.num_vars {
+            return Err(Error::VariableCountMismatch {
+                expected: self.num_vars,
+                got: point.len(),
+            });
+        }
+        Self::evaluate_at_on_host(&self.evals, point)
     }
 
     /// The extension of `evals` at `point`, without owning an [`Mle`].
@@ -158,6 +173,20 @@ impl<F: IsField + 'static> Mle<F> {
         }
         if let Some(value) = crate::gpu::evaluate_mle(evals, point) {
             return Ok(value);
+        }
+        Self::evaluate_at_on_host(evals, point)
+    }
+
+    /// [`evaluate_at`](Self::evaluate_at) with the device never asked.
+    pub fn evaluate_at_on_host(
+        evals: &[FieldElement<F>],
+        point: &[FieldElement<F>],
+    ) -> Result<FieldElement<F>, Error> {
+        if evals.len() != 1usize << point.len() {
+            return Err(Error::VariableCountMismatch {
+                expected: point.len(),
+                got: evals.len().trailing_zeros() as usize,
+            });
         }
         let Some((first, rest)) = point.split_first() else {
             return Ok(evals[0].clone());

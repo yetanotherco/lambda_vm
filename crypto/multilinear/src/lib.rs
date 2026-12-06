@@ -76,6 +76,8 @@ pub mod stacking;
 pub mod sumcheck;
 pub mod uneven;
 pub mod uni_skip;
+#[cfg(test)]
+mod verifier_host_census_tests;
 pub mod virtual_poly;
 pub mod whir;
 #[cfg(test)]

@@ -14,6 +14,45 @@ use math::field::traits::IsFFTField;
 use crate::Result;
 use crate::ntt::{twiddles_forward, twiddles_inverse};
 
+// ── The verifier's poison (test builds) ─────────────────────────────────────
+
+/// ⛔ While set, every entry to the card in this process panics: the card set
+/// and its count (every backend, of every role, starts there), and every
+/// page-locked host allocation or registration. A test sets it around a
+/// verification to show that no verifier path reaches the card. Process-wide,
+/// so the pool's workers see it too; each hit is also counted, for a caller
+/// that catches the panic and falls back. A test build's only (`test-faults`).
+#[cfg(feature = "test-faults")]
+static DEVICE_POISONED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "test-faults")]
+static DEVICE_POISON_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Poisons (or clears) every device entry ([`DEVICE_POISONED`]).
+#[cfg(feature = "test-faults")]
+#[doc(hidden)]
+pub fn set_device_poisoned(on: bool) {
+    DEVICE_POISONED.store(on, Ordering::SeqCst);
+}
+
+/// Device entries reached while poisoned, since the process started.
+#[cfg(feature = "test-faults")]
+#[doc(hidden)]
+pub fn device_poison_hits() -> u64 {
+    DEVICE_POISON_HITS.load(Ordering::SeqCst)
+}
+
+/// Panics if the device is poisoned: called at each entry to the card.
+#[inline]
+pub(crate) fn poison_check(_entry: &'static str) {
+    #[cfg(feature = "test-faults")]
+    if DEVICE_POISONED.load(Ordering::SeqCst) {
+        DEVICE_POISON_HITS.fetch_add(1, Ordering::SeqCst);
+        panic!(
+            "math-cuda: {_entry} reached with the device poisoned (no verifier may reach the card)"
+        );
+    }
+}
+
 /// Host bytes the pinned staging buffers hold ([`PinnedStaging`]), process
 /// wide: page-locked, so they count in the process's resident set but in no
 /// allocator's statistics.
@@ -77,6 +116,7 @@ impl PinnedStaging {
         }
         let new_cap = min_elems.next_power_of_two().max(1 << 20); // at least 8 MB
         let bytes = new_cap * std::mem::size_of::<u64>();
+        poison_check("pinned staging malloc_host");
         let ptr = unsafe {
             cudarc::driver::result::malloc_host(bytes, 0 /* flags: non-WC */)?
         } as *mut u64;
@@ -1874,6 +1914,7 @@ pub fn two_card_openings_setting() -> TwoCardOpenings {
 /// The cards the driver sees, counted once; 0 without a driver (cudarc panics
 /// when it cannot load the driver library: caught here and read as none).
 pub fn card_count() -> usize {
+    poison_check("card_count");
     static COUNT: OnceLock<usize> = OnceLock::new();
     *COUNT.get_or_init(|| {
         std::panic::catch_unwind(CudaContext::device_count)
@@ -1998,6 +2039,7 @@ fn parse_cards(
 }
 
 pub fn card_set() -> &'static CardSet {
+    poison_check("card_set");
     static CARDS: OnceLock<CardSet> = OnceLock::new();
     CARDS.get_or_init(|| {
         let configured = match std::env::var("LAMBDA_VM_CARDS") {

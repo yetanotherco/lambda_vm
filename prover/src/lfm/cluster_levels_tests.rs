@@ -626,7 +626,7 @@ fn two_leaf_fixture_checks_bindings_and_files() {
     a_group_proved_in_no_leaf_is_refused_at_the_public_entry();
     a_group_proved_in_two_leaves_is_refused_at_the_public_entry();
     a_file_is_refused_under_any_other_map();
-    a_card_check_that_accepts_never_checks_a_file_the_host_refuses();
+    the_coordinators_check_refuses_what_the_public_verifier_refuses();
     a_weakened_leaf_program_from_a_worker_is_refused_before_publication();
     a_forged_leaf_is_refused_by_its_columns_digest_alone();
     each_leafs_points_are_its_own();
@@ -1041,31 +1041,20 @@ fn join_file_with_a_flipped_proof_byte() -> Vec<u8> {
     range_file(f.map.as_bytes(), &points, &body).unwrap()
 }
 
-/// ★ [`CHECK_ON_CARD`]: the coordinator's check on its card can refuse a
-/// file, never accept one by itself. With a card check that accepts
-/// whatever it is given ([`CARD_CHECK_ACCEPTS_ALL`], the stand-in for a card
-/// fault the prover shares), the honest file is checked, and a file the
+/// The coordinator's check is the public verifier's derivation on the host
+/// (no check reaches the card): the honest file is checked, and a file the
 /// public verifier refuses (one byte of the join's proof flipped) is refused
-/// by the host's derivation, which runs after the card's acceptance, with the
-/// public verifier's own reason.
-///
-/// Mutation: the host's check skipped once the card's accepts.
-fn a_card_check_that_accepts_never_checks_a_file_the_host_refuses() {
+/// with the public verifier's own reason.
+fn the_coordinators_check_refuses_what_the_public_verifier_refuses() {
     let f = fixture();
-    let file = join_file();
     let flipped = join_file_with_a_flipped_proof_byte();
     let refused = verify_file(&f.elf, f.base.statement(), &flipped)
         .expect_err("the public verifier refuses the flipped file");
     let check =
         |file: &[u8]| check_range_shipment(&f.elf, f.base.statement(), &f.map, file, PROFILE);
-    CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(true));
-    let checked = (check(&file), check(&flipped));
-    CARD_CHECK_ACCEPTS_ALL.with(|accepts| accepts.set(false));
-    checked
-        .0
-        .expect("the honest file, checked on the host after the card");
+    check(&join_file()).expect("the honest file is checked");
     assert_eq!(
-        checked.1.expect_err("no file the host refuses is checked"),
+        check(&flipped).expect_err("no file the public verifier refuses is checked"),
         refused
     );
 }
@@ -1394,7 +1383,6 @@ fn the_public_verifier_does_not_move_with_the_verifying_processs_words() {
     std::fs::write(dir.join("file"), join_file()).unwrap();
     let words = verifying_process_words();
     for word in [
-        "LAMBDA_VM_CLUSTER_CHECK_ON_CARD",
         "LAMBDA_VM_CLUSTER_ROOTS_FROM_BIND",
         "LAMBDA_VM_INROW_SIDES_PINNED",
         "LAMBDA_VM_DETERMINISTIC_GRIND",

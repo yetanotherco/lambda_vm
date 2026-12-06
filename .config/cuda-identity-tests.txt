@@ -11,3 +11,4 @@ cuda tests::word_chunks_block_tests::the_default_word_chunks_and_walkers_preserv
 cuda tests::block_local_lookup_tests::the_local_lane_moves_no_byte_on_a_real_block
 cuda lfm::default_block_tests::a_proof_with_one_constant_moved_is_refused_by_the_default_verifier
 cuda lfm::levels_tests::cluster_stage2_test_commit_4 LAMBDA_VM_CLUSTER=inproc:4
+cuda tests::verifier_device_poison_tests::every_default_verifier_runs_with_the_device_poisoned

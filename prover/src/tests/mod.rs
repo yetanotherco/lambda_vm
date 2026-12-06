@@ -166,6 +166,13 @@ pub mod statement_tests;
 pub mod test_rng;
 #[cfg(test)]
 pub mod trace_builder_tests;
+#[cfg(all(
+    test,
+    feature = "cuda",
+    feature = "test-security",
+    feature = "parallel"
+))]
+pub mod verifier_device_poison_tests;
 #[cfg(test)]
 pub mod verifier_pin_tests;
 #[cfg(test)]

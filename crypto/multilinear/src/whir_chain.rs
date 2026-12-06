@@ -4328,7 +4328,7 @@ where
                     &round_config,
                     |q| {
                         let y = generator.pow(q as u64).to_extension::<E>();
-                        poly.evaluate(&ood_point(&y, rem))
+                        poly.evaluate_on_host(&ood_point(&y, rem))
                     },
                     transcript,
                 )?;
@@ -4557,7 +4557,7 @@ where
     // Under a final polynomial the value is the polynomial's at the tail's
     // challenges, never the prover's word alone.
     if let Some(poly) = &final_poly
-        && poly.evaluate(&tail_alphas)? != proof.final_value
+        && poly.evaluate_on_host(&tail_alphas)? != proof.final_value
     {
         return Err(Error::EvaluationMismatch);
     }
