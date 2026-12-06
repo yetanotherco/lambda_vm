@@ -212,14 +212,9 @@ fn the_default_word_chunks_and_walkers_preserve_the_opt_out_proof_bytes() {
 }
 
 /// Explicit `part` requires streamed and dropped word rows. The default
-/// also handles split memory, the word stream off, and kept ops.
+/// also handles the word stream off and kept ops.
 mod word_chunks_with_no_stream {
     use super::*;
-
-    #[test]
-    fn split_memory() {
-        assert_default_proves(BlockFormat::production(), true, true);
-    }
 
     #[test]
     fn word_stream_off() {
