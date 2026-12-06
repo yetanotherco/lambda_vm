@@ -8434,15 +8434,6 @@ impl CollectedEpoch {
     pub fn touched_memory_cells(&self) -> local_to_global::EpochTouches {
         touched_cells_from_memory_state(&self.memory_state)
     }
-
-    /// The epoch's final register file (`R_{i+1}`) in
-    /// `register_word_address_list` order: the exact values
-    /// [`register::fini_from_trace`] reads off the generated REGISTER trace
-    /// (see [`register::fini_from_final_state`]), available before the trace
-    /// exists.
-    pub fn register_fini(&self, register_init: &[u32]) -> Vec<u32> {
-        register::fini_from_final_state(&self.register_state.to_final_state_map(), register_init)
-    }
 }
 
 /// All generated trace tables.

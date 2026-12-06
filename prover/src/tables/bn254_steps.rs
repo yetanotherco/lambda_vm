@@ -293,21 +293,6 @@ pub(crate) fn generate_step_rows(
     })
 }
 
-/// The step table of `ops`' steps in call order, wide, padded to a power of
-/// two (at least four rows), with every call's rows checked.
-pub fn try_generate_steps_trace(
-    ops: &[Bn254Operation],
-) -> Result<TraceTable<GoldilocksField, GoldilocksExtension>, String> {
-    let mut rows = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        let (_, steps) = call_rows(op)
-            .map_err(|why| format!("{NAME}: call {i} (timestamp {}): {why}", op.timestamp))?;
-        rows.extend(steps);
-    }
-    let n = rows.len().next_power_of_two().max(4);
-    Ok(generate_step_rows(&rows, n, TraceForm::Wide))
-}
-
 /// Each call's number of steps (`ecsm::bn254::step_count` of its reduced
 /// scalar), and their running total before each call: `starts[i]` is the
 /// first step row of call `i`, `starts[ops.len()]` all of them.

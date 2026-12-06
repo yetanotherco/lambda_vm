@@ -534,18 +534,6 @@ pub fn register_base_address(reg_idx: u8) -> u64 {
     }
 }
 
-/// Compute the Word addresses used by a register.
-pub fn register_word_addresses(reg_idx: u8) -> Vec<u64> {
-    match reg_idx {
-        254 => vec![508, 509],
-        255 => vec![510, 511],
-        _ => {
-            let base = 2 * reg_idx as u64;
-            vec![base, base + 1]
-        }
-    }
-}
-
 // =========================================================================
 // The register format, and REGISTER under its in-row form
 // =========================================================================

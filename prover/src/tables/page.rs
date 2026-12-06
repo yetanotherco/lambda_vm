@@ -588,11 +588,6 @@ pub fn zero_init_preprocessed_commitment(options: &ProofOptions) -> Commitment {
     )
 }
 
-/// The private page's OFFSET-only preprocessed root (row pairs).
-pub fn private_page_preprocessed_commitment(options: &ProofOptions) -> Commitment {
-    compute_offset_only_commitment(options)
-}
-
 pub fn zero_init_preprocessed_commitment_for(
     options: &ProofOptions,
     layout: LeafLayout,
@@ -603,13 +598,6 @@ pub fn zero_init_preprocessed_commitment_for(
         options,
         layout,
     ))
-}
-
-pub fn private_page_preprocessed_commitment_for(
-    options: &ProofOptions,
-    layout: LeafLayout,
-) -> Option<Commitment> {
-    Some(compute_offset_only_commitment_with(options, layout))
 }
 
 /// A zero-init page's root, computed on first use. Every zero-init page shares
