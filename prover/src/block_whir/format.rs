@@ -972,17 +972,6 @@ impl BlockFormat {
         self.keccak_rnd.byte_lookups_local()
     }
 
-    /// [`production`](Self::production) with each group's stacked polynomials
-    /// opened per `group`: the caller's constant, which the prover and the
-    /// verifier of one block must share (it is bound into the statement
-    /// through the fold word, and never read from a proof).
-    pub fn production_with(group: GroupFold) -> Self {
-        Self {
-            group,
-            ..Self::production()
-        }
-    }
-
     /// ★ The block VERIFIER's production format, every field a constant:
     /// [`ZfFormat::DEFAULT`] (blowup, folds, stack, grind placement and bits,
     /// the caps, the round-0 leaf order),
@@ -1014,8 +1003,7 @@ impl BlockFormat {
     }
 
     /// [`pinned`](Self::pinned) with each group's stacked polynomials opened
-    /// per `group`, the verifier's named choice
-    /// ([`production_with`](Self::production_with)).
+    /// per `group`, the verifier's named choice.
     pub fn pinned_with(group: GroupFold) -> Self {
         Self {
             group,
@@ -1028,13 +1016,6 @@ impl BlockFormat {
     /// the verifier of one block both take, never read from a proof.
     pub fn with_keccak_rnd(self, keccak_rnd: crate::tables::keccak_rnd::KeccakRndForm) -> Self {
         Self { keccak_rnd, ..self }
-    }
-
-    /// This format with ECDAS's relations in `ecdas`' form: a named constant
-    /// the prover and the verifier of one block both take, never read from a
-    /// proof.
-    pub fn with_ecdas(self, ecdas: crate::tables::ecdas::EcdasForm) -> Self {
-        Self { ecdas, ..self }
     }
 
     /// This format with MEMW_A's timestamp order in `memw_aligned`'s form: a
