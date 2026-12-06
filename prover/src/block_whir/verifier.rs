@@ -3,6 +3,7 @@
 //! entries.
 
 use super::*;
+use crate::hash_pin::BlockWhirHash;
 
 /// What a verifier derives from the program and a statement before any root,
 /// once the statement's checks pass. The host verifier and the recursion's tree
@@ -541,8 +542,9 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
     let prepared_columns = prepared_tables(airs, page_configs, format)?;
 
     let tag = block_format_tag(format);
-    Ok(crate::with_base_hash!(format.zf.base, |H| {
-        let mut transcript = <H as multilinear::whir_hash::WhirHash>::sponge();
+    crate::block_whir::checked_base(&format.zf.base)?;
+    Ok({
+        let mut transcript = <BlockWhirHash as multilinear::whir_hash::WhirHash>::sponge();
         absorb_block(
             &mut transcript,
             &tag,
@@ -564,12 +566,13 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
         // The prepared commitments, derived here from the program: their roots
         // are the verifier's, never the proof's, and committed on the host, so
         // no card kernel decides what this verifier accepts.
-        let prepared: Vec<GroupPrepared<H>> = match group_stacks(prepared_columns, &proof.groups)
-            .and_then(|stacks| commit_groups_on_host::<H>(stacks, config))
-        {
-            Ok(prepared) => prepared,
-            Err(_) => return Ok(Err(BlockRefusal::Prepared)),
-        };
+        let prepared: Vec<GroupPrepared<BlockWhirHash>> =
+            match group_stacks(prepared_columns, &proof.groups)
+                .and_then(|stacks| commit_groups_on_host::<BlockWhirHash>(stacks, config))
+            {
+                Ok(prepared) => prepared,
+                Err(_) => return Ok(Err(BlockRefusal::Prepared)),
+            };
         let checks: Vec<multilinear_block::BlockPreparedCheck<'_, F>> = prepared
             .iter()
             .map(|p| multilinear_block::BlockPreparedCheck {
@@ -601,20 +604,19 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             return Ok(Err(BlockRefusal::Owed));
         };
         // Each table's digest, the verifier's own, from its AIR set.
-        let digests = match local_argues {
-            Some(_) => local_digests::<<H as multilinear::whir_hash::WhirHash>::Sponge>(
-                &proof.groups,
-                shapes,
-                |i| air_refs.get(i).copied(),
-            )?,
-            None => Vec::new(),
-        };
+        let digests =
+            match local_argues {
+                Some(_) => local_digests::<
+                    <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
+                >(&proof.groups, shapes, |i| air_refs.get(i).copied())?,
+                None => Vec::new(),
+            };
         let local = local_argues.map(|argues| multilinear_block::BlockLocalCheck {
             buses: &local_bytes::LOCAL_BUSES,
             digests: &digests,
             argues,
         });
-        multilinear_block::block_verify_with::<_, _, _, H>(
+        multilinear_block::block_verify_with::<_, _, _, BlockWhirHash>(
             &proof.proof,
             &proof.commit_ood,
             &proof.argues,
@@ -632,5 +634,5 @@ pub(crate) fn verify_block_whir_traced<L: LocalPart>(
             local,
         )
         .map_err(BlockRefusal::Proof)
-    }))
+    })
 }

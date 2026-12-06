@@ -40,6 +40,7 @@ use stark::table::Table;
 use stark::trace::TraceTable;
 use std::time::Instant;
 
+use crate::hash_pin::BlockWhirHash;
 use crate::multilinear_prove::{
     absorb_tagged, chain_config_under, layout_of, preprocessed_mles, stacks,
     verifier_preprocessed_mles,
@@ -5484,8 +5485,9 @@ fn prove_traces_with_cluster(
             .collect()
     };
     let tag = block_format_tag(format);
-    let proof = crate::with_base_hash!(format.zf.base, |H| {
-        let mut transcript = <H as multilinear::whir_hash::WhirHash>::sponge();
+    crate::block_whir::checked_base(&format.zf.base)?;
+    let proof = {
+        let mut transcript = <BlockWhirHash as multilinear::whir_hash::WhirHash>::sponge();
         let statement = BlockStatement {
             table_num_vars: &table_num_vars,
             runtime_page_ranges: &runtime_page_ranges,
@@ -5536,8 +5538,8 @@ fn prove_traces_with_cluster(
             });
             let mut assignments = CommitAssignments::from(&rx);
             let block = BlockCommitted::commit_streamed::<
-                H,
-                <H as multilinear::whir_hash::WhirHash>::Sponge,
+                BlockWhirHash,
+                <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
             >(
                 &mut assignments,
                 &sizes,
@@ -5561,14 +5563,14 @@ fn prove_traces_with_cluster(
         stamps.prep += produced;
         stamps.phase_a = t.elapsed().as_secs_f64();
         let (prepared, tampered, derive) =
-            prover_prepared::<H>(prepared_columns, &groups, &config, deviations)?;
+            prover_prepared::<BlockWhirHash>(prepared_columns, &groups, &config, deviations)?;
         stamps.prepared = (prepared.len(), derive);
         on_statement(statement, &prepared_roots(&prepared));
         let borrowed: Vec<Vec<&Mle<F>>> = prepared
             .iter()
             .map(|p| multilinear::stacking::borrow(&p.columns))
             .collect();
-        let openings: Vec<multilinear_block::BlockPrepared<'_, F, H>> = prepared
+        let openings: Vec<multilinear_block::BlockPrepared<'_, F, BlockWhirHash>> = prepared
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
@@ -5607,7 +5609,7 @@ fn prove_traces_with_cluster(
             block.set_inproc(workers, statement, fixed);
         }
         let (proof, argues, prepared_openings, groups, commit_ood, _) =
-            multilinear_block::block_prove_on_forks::<_, _, _, H>(
+            multilinear_block::block_prove_on_forks::<_, _, _, BlockWhirHash>(
                 block
                     .with_phase_b_overlap(phase_b_overlap(options))
                     .with_overlap_faults(deviations.overlap_faults)
@@ -5662,7 +5664,7 @@ fn prove_traces_with_cluster(
         );
         stamps.groups = groups;
         (proof, argues, prepared_openings, commit_ood)
-    });
+    };
 
     Ok(BlockWhirProof {
         proof: proof.0,
@@ -9210,7 +9212,8 @@ fn prove_streamed_on_host<'a>(
     let waits = ProducerWaits::default();
     let waits = &waits;
     let tag = block_format_tag(format);
-    crate::with_base_hash!(format.zf.base, |H| {
+    crate::block_whir::checked_base(&format.zf.base)?;
+    {
         let walkers = match deviations.walkers {
             Some(walkers) => walkers,
             None => block_walkers()?,
@@ -9475,7 +9478,7 @@ fn prove_streamed_on_host<'a>(
                     };
                     std::thread::Builder::new()
                         .name("early-statement".into())
-                        .spawn_scoped(scope, move || early_statement::<H>(input))
+                        .spawn_scoped(scope, move || early_statement::<BlockWhirHash>(input))
                         .ok()
                 }
                 _ => None,
@@ -10711,7 +10714,12 @@ fn prove_streamed_on_host<'a>(
                             groups.push(group);
                             job
                         });
-                        cluster::range::commit_many::<H>(jobs, &commit_config, options, format)
+                        cluster::range::commit_many::<BlockWhirHash>(
+                            jobs,
+                            &commit_config,
+                            options,
+                            format,
+                        )
                     };
                     let committed = if let Some(card) = range.worker.and_then(|w| w.owner_card()) {
                         multilinear::gpu::in_indexed_card(card, commit)
@@ -10767,7 +10775,7 @@ fn prove_streamed_on_host<'a>(
                                     } else {
                                         index
                                     };
-                                    cluster::range::commit::<H>(
+                                    cluster::range::commit::<BlockWhirHash>(
                                         payload,
                                         index,
                                         &commit_config,
@@ -10832,8 +10840,8 @@ fn prove_streamed_on_host<'a>(
                             .collect::<Result<_, _>>()?;
                         let commit = move || {
                             BlockCommitted::commit_replica_group::<
-                                H,
-                                <H as multilinear::whir_hash::WhirHash>::Sponge,
+                                BlockWhirHash,
+                                <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
                             >(
                                 index,
                                 tables,
@@ -10882,8 +10890,8 @@ fn prove_streamed_on_host<'a>(
                 cluster::Pass::Local => {
                     let mut groups = CommitAssignments::from(&grx);
                     let block = BlockCommitted::commit_groups_probed::<
-                        H,
-                        <H as multilinear::whir_hash::WhirHash>::Sponge,
+                        BlockWhirHash,
+                        <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
                     >(
                         (&mut groups).inspect(|group| {
                             if let Some(ledger) = ledger {
@@ -11098,7 +11106,7 @@ fn prove_streamed_on_host<'a>(
                     owned.len(),
                 );
                 if let Some(tcp) = tcp {
-                    tcp.open::<H>(
+                    tcp.open::<BlockWhirHash>(
                         plan,
                         owned,
                         Some(digest.finish(&worker_statement)),
@@ -11123,7 +11131,7 @@ fn prove_streamed_on_host<'a>(
                 }
                 if let cluster::Pass::Tcp(coordinator) = pass {
                     stamps.phase_a = start.elapsed().as_secs_f64();
-                    return cluster::tcp::prove::<H>(
+                    return cluster::tcp::prove::<BlockWhirHash>(
                         coordinator,
                         plan,
                         laid,
@@ -11429,7 +11437,7 @@ fn prove_streamed_on_host<'a>(
             ));
         }
         let table_num_vars: Vec<u8> = laid.shapes.iter().map(|&(_, n)| n as u8).collect();
-        let mut transcript = <H as multilinear::whir_hash::WhirHash>::sponge();
+        let mut transcript = <BlockWhirHash as multilinear::whir_hash::WhirHash>::sponge();
         let prepared_columns = std::mem::take(&mut laid.prepared);
         let statement = laid.statement(&table_num_vars);
         let replay = block_phase_b_statement(
@@ -11442,7 +11450,7 @@ fn prove_streamed_on_host<'a>(
             format.memory,
         )?;
         let (prepared, tampered, derive) =
-            prover_prepared::<H>(prepared_columns, &laid.groups, &config, deviations)?;
+            prover_prepared::<BlockWhirHash>(prepared_columns, &laid.groups, &config, deviations)?;
         stamps.prepared = (prepared.len(), derive);
         if let Some(ledger) = ledger {
             ledger.line("prepared committed");
@@ -11477,7 +11485,7 @@ fn prove_streamed_on_host<'a>(
             .iter()
             .map(|p| multilinear::stacking::borrow(&p.columns))
             .collect();
-        let openings: Vec<multilinear_block::BlockPrepared<'_, F, H>> = prepared
+        let openings: Vec<multilinear_block::BlockPrepared<'_, F, BlockWhirHash>> = prepared
             .iter()
             .zip(&borrowed)
             .map(|(p, columns)| multilinear_block::BlockPrepared {
@@ -11599,15 +11607,13 @@ fn prove_streamed_on_host<'a>(
                 .ok_or_else(|| Error::Prover("the run's AIR set was never built".into()))?
                 .air_refs();
             let local_air: AirRef<'_> = stream_airs.local_bytes.as_ref();
-            let digests = local_digests::<<H as multilinear::whir_hash::WhirHash>::Sponge>(
-                &laid.groups,
-                &laid.shapes,
-                |i| {
-                    refs.get(i)
-                        .copied()
-                        .or_else(|| (i < laid.shapes.len()).then_some(local_air))
-                },
-            )?;
+            let digests = local_digests::<
+                <BlockWhirHash as multilinear::whir_hash::WhirHash>::Sponge,
+            >(&laid.groups, &laid.shapes, |i| {
+                refs.get(i)
+                    .copied()
+                    .or_else(|| (i < laid.shapes.len()).then_some(local_air))
+            })?;
             if block.local_digests() != Some(&digests[..]) {
                 return Err(Error::Prover(
                     "local lookups: the digests taken at commit time are not the AIRs'".into(),
@@ -11628,7 +11634,7 @@ fn prove_streamed_on_host<'a>(
             block.set_inproc_owners(workers, statement, fixed, owners);
         }
         let (proof, argues, prepared_openings, groups, commit_ood, local_argues) =
-            multilinear_block::block_prove_in_order::<_, _, _, H>(
+            multilinear_block::block_prove_in_order::<_, _, _, BlockWhirHash>(
                 block
                     .with_phase_b_overlap(phase_b_overlap(options))
                     .with_overlap_faults(deviations.overlap_faults)
@@ -11926,7 +11932,7 @@ fn prove_streamed_on_host<'a>(
             call_tables: laid.call_tables,
             local: local_argues,
         }))
-    })
+    }
 }
 
 /// The bytes [`absorb_block`] appends, in its order and with its pad: what an

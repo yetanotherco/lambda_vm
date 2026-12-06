@@ -2,6 +2,7 @@
 
 use super::stages::Clock;
 use super::*;
+use crate::hash_pin::BlockWhirHash;
 use crate::tables::types::VmTable;
 use multilinear::whir_hash::WhirHash;
 use stark::multilinear_block::Narrowing;
@@ -1984,13 +1985,14 @@ pub(in crate::block_whir) fn prove_local(
         .collect::<Vec<_>>();
     let statement = laid.statement(&heights);
     let frame = block_frame(statement, elf, opts, format)?;
-    crate::with_base_hash!(format.zf.base, |H| {
+    crate::block_whir::checked_base(&format.zf.base)?;
+    {
         let mut parts = Vec::with_capacity(laid.groups.len());
         for (index, (id, k)) in order(&metas, by_owner).into_iter().enumerate() {
             let group = pending[id][k]
                 .take()
                 .ok_or_else(|| invalid("duplicate group index"))?;
-            parts.push(Some(commit::<H>(
+            parts.push(Some(commit::<BlockWhirHash>(
                 group,
                 labels[index],
                 &frame.config,
@@ -2001,7 +2003,7 @@ pub(in crate::block_whir) fn prove_local(
         clock.mark("final-commits-done");
         let mut block = BlockCommitted::assemble_replica_groups(parts)
             .map_err(|e| invalid(&format!("{e:?}")))?;
-        let prepared = commit_groups_on_host::<H>(
+        let prepared = commit_groups_on_host::<BlockWhirHash>(
             group_stacks(
                 prepared_tables(&frame.airs, &frame.page_configs, format)?,
                 &laid.groups,
@@ -2029,7 +2031,7 @@ pub(in crate::block_whir) fn prove_local(
         stamps.phase_a = start.elapsed().as_secs_f64();
         stamps.tables = laid.shapes.len();
         let started = Instant::now();
-        let mut transcript = H::sponge();
+        let mut transcript = BlockWhirHash::sponge();
         if let Some(workers) = workers {
             let refs = frame.airs.air_refs();
             let fixed = cluster_preprocessed(&laid.groups, |i| refs.get(i).copied())?;
@@ -2049,7 +2051,7 @@ pub(in crate::block_whir) fn prove_local(
         });
         let order: Vec<_> = (0..laid.groups.len()).collect();
         let (proof, argues, prepared, groups, commit_ood, local) =
-            multilinear_block::block_prove_in_order::<_, _, _, H>(
+            multilinear_block::block_prove_in_order::<_, _, _, BlockWhirHash>(
                 block,
                 &frame.config,
                 &mut transcript,
@@ -2108,7 +2110,7 @@ pub(in crate::block_whir) fn prove_local(
         verify_cluster_base(&proof, elf, opts, format)?;
         let local = proof.local.take().unwrap_or_default();
         Ok(proof.with_local(local))
-    })
+    }
 }
 
 #[cfg(test)]

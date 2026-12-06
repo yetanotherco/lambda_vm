@@ -43,7 +43,7 @@
 //! Host verification reads nothing global: it uses the options it is given.
 //! Tests build those option values explicitly; none sets the environment.
 //!
-//! # Three rules, as in `whir_hash_knob`
+//! # Three rules
 //!
 //! **An unknown value ABORTS.** A typo that fell back to the default would
 //! produce a valid default-format proof labelled as the lever — a measurement

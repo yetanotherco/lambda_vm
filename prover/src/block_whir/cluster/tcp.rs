@@ -6,6 +6,7 @@
 use super::stages::Clock;
 use super::wire::{self, Attempt, Connection, Digest32, Kind, Reader};
 use super::{super::*, HostAirs, Owned, Pass, Plan, range};
+use crate::hash_pin::BlockWhirHash;
 use crate::lfm::{
     block_node::BlockLayout,
     cluster_levels::{self, BuiltJoin, CompiledLeaf, LeafArena, LeafMap, LeafPrebuild, MarkedLeaf},
@@ -5110,23 +5111,22 @@ fn prove_ranges_as(
     stamps: &mut BlockStamps,
     early: Option<EarlyPass<'_>>,
 ) -> Result<Proved, Error> {
-    crate::with_base_hash!(format.zf.base, |H| {
-        prove_ranges_with::<H>(
-            coordinator,
-            cuts,
-            program,
-            elf,
-            input,
-            window,
-            opts,
-            format,
-            options,
-            on_statement,
-            on_group,
-            stamps,
-            early,
-        )
-    })
+    crate::block_whir::checked_base(&format.zf.base)?;
+    prove_ranges_with::<BlockWhirHash>(
+        coordinator,
+        cuts,
+        program,
+        elf,
+        input,
+        window,
+        opts,
+        format,
+        options,
+        on_statement,
+        on_group,
+        stamps,
+        early,
+    )
 }
 
 /// The coordinator's own groups after its range build, for its commit
@@ -6175,18 +6175,17 @@ fn serve_range(
             })
         });
         drop(counts);
-        crate::with_base_hash!(format.zf.base, |H| {
-            serve_assigned::<H>(
-                worker,
-                &job,
-                built,
-                meta,
-                assign,
-                topology,
-                (elf, opts, format, options),
-                check,
-            )
-        })
+        crate::block_whir::checked_base(&format.zf.base)?;
+        serve_assigned::<BlockWhirHash>(
+            worker,
+            &job,
+            built,
+            meta,
+            assign,
+            topology,
+            (elf, opts, format, options),
+            check,
+        )
     })
 }
 
